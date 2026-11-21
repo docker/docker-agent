@@ -15,6 +15,9 @@ const (
 	// ShortDuration is the canonical short transition duration.
 	ShortDuration = 350 * time.Millisecond
 
+	// FastDuration is the canonical fast hover and fade transition duration.
+	FastDuration = 150 * time.Millisecond
+
 	// LoadingMinDuration is the minimum on-screen time for a loading
 	// placeholder before it can be replaced with real content. Together with
 	// MediumDuration and ShortDuration this ensures fast network responses still
@@ -36,6 +39,18 @@ const (
 	// WaitingSpinnerFrameDuration is the default cadence for attention/waiting
 	// indicators.
 	WaitingSpinnerFrameDuration = 100 * time.Millisecond
+
+	// BoardSpinnerFrameDuration is the cadence for busy board cards.
+	BoardSpinnerFrameDuration = 120 * time.Millisecond
+
+	// TransferRailStepDuration is the dwell on each cell of the agent-transfer rail.
+	TransferRailStepDuration = 2 * (time.Second / 14)
+
+	// TranscriptSlackRowDuration is the time to remove one blank row at the tail.
+	TranscriptSlackRowDuration = time.Second / 14
+
+	// RecordingDotsStepDuration is the cadence for voice recording indicator dots.
+	RecordingDotsStepDuration = 400 * time.Millisecond
 
 	// SpinnerLightStepDuration is the default cadence for the loading text
 	// highlight sweep in the reusable spinner component.

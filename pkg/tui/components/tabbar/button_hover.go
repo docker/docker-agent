@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	buttonHoverDuration = 150 * time.Millisecond
+	buttonHoverDuration = animation.FastDuration
 	buttonPulseDuration = 280 * time.Millisecond
 )
 
@@ -72,7 +72,9 @@ func (t *TabBar) UpdateHover(x int) tea.Cmd {
 
 // TickHover advances button fades on the owner's clock.
 func (t *TabBar) TickHover(tick animation.TickMsg) {
-	t.buttonHover.Tick(tick)
+	if t.buttonHover.Tick() {
+		tick.MarkDirty()
+	}
 	if t.plusPulse.Running() {
 		t.plusPulse.Tick()
 		tick.MarkDirty()

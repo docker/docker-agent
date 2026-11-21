@@ -5,7 +5,6 @@ import (
 	"image/color"
 	"math"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -14,7 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
-const fadeDuration = 150 * time.Millisecond
+const fadeDuration = animation.FastDuration
 
 // Reveal fades edge hover and direct handle hover independently. It holds one
 // subscription, only while either value is changing. The zero value snaps to

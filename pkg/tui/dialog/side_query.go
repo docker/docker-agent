@@ -12,6 +12,7 @@ import (
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/markdown"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
@@ -44,10 +45,16 @@ type SideQueryUpdateMsg struct {
 // BroadcastToDialogs implements Broadcastable.
 func (SideQueryUpdateMsg) BroadcastToDialogs() {}
 
-type sideQueryTickMsg struct{ owner *sideQueryDialog }
+type sideQueryTickMsg struct {
+	owner *sideQueryDialog
+	at    time.Time
+}
 
 // BroadcastToDialogs implements Broadcastable.
 func (sideQueryTickMsg) BroadcastToDialogs() {}
+
+// sideQueryFrameDuration is how long each "Answering…" spinner frame shows.
+const sideQueryFrameDuration = animation.ChatSpinnerFrameDuration
 
 type sideQueryKeyMap struct {
 	Close, Ask, Retry, Copy key.Binding
@@ -80,6 +87,7 @@ type sideQueryDialog struct {
 	updates    <-chan sideQueryResult
 	scrollview *scrollview.Model
 	frame      int
+	startedAt  time.Time
 }
 
 // NewSideQueryDialog creates the /btw dialog. When question is empty, the
@@ -124,6 +132,7 @@ func (d *sideQueryDialog) start() tea.Cmd {
 	}
 	d.input.Blur()
 	d.running, d.answer, d.err = true, "", nil
+	d.frame, d.startedAt = 0, time.Now()
 	d.generation++
 	ctx, cancel := context.WithCancel(d.ctx)
 	d.cancel = cancel
@@ -161,7 +170,7 @@ func (d *sideQueryDialog) wait() tea.Cmd {
 }
 
 func (d *sideQueryDialog) tick() tea.Cmd {
-	return tea.Tick(100*time.Millisecond, func(time.Time) tea.Msg { return sideQueryTickMsg{owner: d} })
+	return tea.Tick(sideQueryFrameDuration, func(at time.Time) tea.Msg { return sideQueryTickMsg{owner: d, at: at} })
 }
 
 func (d *sideQueryDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -185,7 +194,8 @@ func (d *sideQueryDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return d, cmd
 	case sideQueryTickMsg:
 		if msg.owner == d && d.running {
-			d.frame++
+			// Derive the frame from elapsed time so delayed ticks do not slow the spinner.
+			d.frame = int(max(0, msg.at.Sub(d.startedAt)) / sideQueryFrameDuration)
 			cmd := d.tick()
 			return d, cmd
 		}
