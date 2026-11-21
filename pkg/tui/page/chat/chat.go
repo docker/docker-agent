@@ -182,6 +182,10 @@ type Page interface {
 	// SetShowBanner controls whether the ASCII-art startup banner is drawn
 	// on an empty conversation.
 	SetShowBanner(show bool)
+	// SetCompactWorkLog groups agent activity into compact Work blocks.
+	SetCompactWorkLog(enabled bool) tea.Cmd
+	// SetVisibleReplies sets how many prose answers per exchange stay visible.
+	SetVisibleReplies(policy msgtypes.VisibleReplies)
 	// SetRoutingID records the tab identity used to address this page's
 	// one-shot UI timers back to it (messages.RoutedMsg.SessionID). The
 	// appModel keys its chat pages — and the supervisor its event routing —
@@ -237,7 +241,9 @@ type chatPage struct {
 	sessionState *service.SessionState
 
 	// State
-	working        bool
+	working bool
+	// workStartedAt is when the current turn began; it feeds the Work header duration.
+	workStartedAt  time.Time
 	leanMode       bool
 	hideSidebar    bool
 	layoutSettings msgtypes.LayoutSettings
@@ -468,6 +474,7 @@ func WithRunLifecycle(start, cancel func(), finish func(string)) PageOption {
 }
 
 func (p *chatPage) startedRun() {
+	p.workStartedAt = time.Now()
 	if p.onRunStart != nil {
 		p.onRunStart()
 	}
@@ -595,6 +602,9 @@ func Cleanup(page Page) {
 		p.ClearScrollbarPointer()
 		ResetSidebarGrip(p)
 		p.cancelBanner()
+		if p.messages != nil {
+			p.messages.StopAnimations()
+		}
 		if p.inputScope != nil {
 			p.inputScope.close()
 		}
@@ -828,17 +838,35 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 }
 
 func (p *chatPage) setWorking(working bool) tea.Cmd {
-	wasWorking := p.working
-	p.working = working
-
-	if working != wasWorking {
-		return core.CmdHandler(msgtypes.WorkingStateChangedMsg{
-			Working:     working,
-			QueueLength: len(p.messageQueue),
-		})
+	if working && p.workStartedAt.IsZero() {
+		p.workStartedAt = time.Now()
 	}
+	return p.updateWorkingStatus(working, 0)
+}
 
-	return nil
+// finishWorkTurn settles elapsed wall time at the turn boundary, even when
+// working is already false because the user was answering an attention prompt.
+func (p *chatPage) finishWorkTurn() tea.Cmd {
+	var elapsed time.Duration
+	if !p.workStartedAt.IsZero() {
+		elapsed = time.Since(p.workStartedAt)
+		p.workStartedAt = time.Time{}
+	}
+	return p.updateWorkingStatus(false, elapsed)
+}
+
+func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.Cmd {
+	if working == p.working {
+		if elapsed > 0 {
+			return p.messages.SetWorkStatus(working, elapsed)
+		}
+		return nil
+	}
+	p.working = working
+	return tea.Batch(p.messages.SetWorkStatus(working, elapsed), core.CmdHandler(msgtypes.WorkingStateChangedMsg{
+		Working:     working,
+		QueueLength: len(p.messageQueue),
+	}))
 }
 
 // setPendingResponse adds or removes the pending-response spinner message
@@ -1115,7 +1143,7 @@ func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
 	// Send StreamCancelledMsg to all components to handle cleanup
 	return tea.Batch(
 		core.CmdHandler(msgtypes.StreamCancelledMsg{ShowMessage: showCancelMessage}),
-		p.setWorking(false),
+		p.finishWorkTurn(),
 	)
 }
 
@@ -1742,6 +1770,17 @@ func CancelStartupBanner(page Page) {
 	if p, ok := page.(*chatPage); ok {
 		p.cancelBanner()
 	}
+}
+
+// SetCompactWorkLog groups this tab's agent activity into Work blocks, or restores
+// the ungrouped transcript.
+func (p *chatPage) SetCompactWorkLog(enabled bool) tea.Cmd {
+	return p.messages.SetCompactWorkLog(enabled)
+}
+
+// SetVisibleReplies applies the visible-replies policy to this tab's transcript.
+func (p *chatPage) SetVisibleReplies(policy msgtypes.VisibleReplies) {
+	_ = p.messages.SetVisibleReplies(policy)
 }
 
 // SetRoutingID records the tab identity this page's routed UI timers are
