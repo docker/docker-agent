@@ -398,8 +398,8 @@ type model struct {
 	// dot while any transfer_task hop is in flight. The frame counts shared
 	// coordinator ticks since the visible (innermost) hop appeared and is
 	// divided down to the rail phase (see transferPhase).
-	transferAnimation      animation.Subscription
-	transferAnimationFrame int
+	transferAnimation animation.Subscription
+	transferStartedAt time.Duration
 
 	ctx func() context.Context
 
@@ -795,12 +795,12 @@ func (m *model) resyncTransferPresentation(prev transferPresentation, prevOK boo
 	m.invalidateCache()
 	cur, ok := m.visibleTransfer()
 	if !ok {
-		m.transferAnimationFrame = 0
+		m.transferStartedAt = 0
 		m.transferAnimation.Stop()
 		return nil
 	}
 	if !prevOK || cur != prev {
-		m.transferAnimationFrame = 0
+		m.transferStartedAt = m.ar.Now()
 	}
 	return m.transferAnimation.Start()
 }
@@ -819,7 +819,7 @@ func (m *model) clearTransferPresentation() {
 	m.agentTransfers = nil
 	m.agentReturn = nil
 	m.transferAnimation.Stop()
-	m.transferAnimationFrame = 0
+	m.transferStartedAt = 0
 }
 
 // SetToolsetInfo sets the number of available tools and loading state
@@ -1538,16 +1538,15 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		m.invalidateCache()
 		return m, nil
 	default:
-		var cmds []tea.Cmd
+		tick, isTick := msg.(animation.TickMsg)
+		if !isTick {
+			return m, nil
+		}
 		needsInvalidate := false
 
-		// Advance the transfer-box rail on the shared animation tick while a
-		// transfer is in flight; the phase math divides the coordinator's
-		// 14 FPS down to a sober dot movement (see transferPhase).
-		if tick, isTick := msg.(animation.TickMsg); isTick && m.transferAnimation.IsActive() {
-			before := m.transferPhase()
-			m.transferAnimationFrame++
-			if before != m.transferPhase() {
+		if m.transferAnimation.IsActive() {
+			before, after := tick.ElapsedBounds()
+			if m.transferPhaseAt(before) != m.transferPhaseAt(after) {
 				needsInvalidate = true
 				tick.MarkDirty()
 			}
@@ -1555,18 +1554,16 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		// Update main spinner when tools are loading, agent is working, or title is regenerating
 		if m.toolsLoading || m.workingAgent != "" || m.titleRegenerating {
-			model, cmd := m.spinner.Update(msg)
-			m.spinner = model.(spinner.Spinner)
-			cmds = append(cmds, cmd)
-			needsInvalidate = true
+			if m.spinner.UpdateTick(tick) {
+				needsInvalidate = true
+			}
 		}
 
 		// Update each RAG indexing spinner
 		for _, state := range m.ragIndexing {
-			model, cmd := state.spinner.Update(msg)
-			state.spinner = model.(spinner.Spinner)
-			cmds = append(cmds, cmd)
-			needsInvalidate = true
+			if state.spinner.UpdateTick(tick) {
+				needsInvalidate = true
+			}
 		}
 
 		// Invalidate cache when animations advance to show their new frames.
@@ -1576,7 +1573,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			m.invalidateAnimation()
 		}
 
-		return m, tea.Batch(cmds...)
+		return m, nil
 	}
 }
 
@@ -2807,15 +2804,18 @@ const (
 	transferDot            = "●"
 	transferArrowHead      = "►"
 	transferRailCells      = 3
-
-	// transferFramesPerStep divides the shared 14 FPS animation tick down to
-	// a sober ~7 FPS dot movement.
-	transferFramesPerStep = 2
 )
 
 // transferPhase returns the rail cell currently occupied by the dot.
 func (m *model) transferPhase() int {
-	return m.transferAnimationFrame / transferFramesPerStep % transferRailCells
+	if !m.transferAnimation.IsActive() {
+		return 0
+	}
+	return m.transferPhaseAt(m.ar.Now())
+}
+
+func (m *model) transferPhaseAt(elapsed time.Duration) int {
+	return animation.TimedStep(elapsed-m.transferStartedAt, animation.TransferRailStepDuration) % transferRailCells
 }
 
 // transferRailView renders the animated rail: three track cells with the

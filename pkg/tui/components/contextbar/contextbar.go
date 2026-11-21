@@ -106,28 +106,23 @@ func (m *Model) SetContextUsageDirect(used, limit int64) {
 	m.animTo = newPercent
 }
 
-// Update handles animation tick messages.
-func (m *Model) Update(msg tea.Msg) {
-	if tick, ok := msg.(animation.TickMsg); ok && m.anim.Running() {
-		before := m.View()
-		m.anim.Tick()
-		m.contextPercent = m.animFrom + (m.animTo-m.animFrom)*m.anim.Value()
-		if !m.anim.Running() {
-			m.contextPercent = m.animTo
-		}
-		if before != m.View() {
-			tick.MarkDirty()
-		}
-	}
+type barLayout struct {
+	label     string
+	barWidth  int
+	fillWidth int
+	fillFg    color.Color
 }
 
-// View renders the bar as a single line of [blockFill] characters followed
-// by a "Context xx%" label.
-func (m *Model) View() string {
-	if m.width <= 0 {
-		return ""
-	}
+type visualState struct {
+	label     string
+	fillWidth int
+	r, g, b   uint32
+}
 
+func (m *Model) computeLayout() barLayout {
+	if m.width <= 0 {
+		return barLayout{}
+	}
 	label := " Context —"
 	if reading := m.Label(); reading != "" {
 		label = " Context " + reading
@@ -142,20 +137,57 @@ func (m *Model) View() string {
 	if label != "" && m.width > widest {
 		scale = min(barWidth, m.width-widest)
 	}
-
 	fillWidth := 0
 	if m.contextPercent > 0 && barWidth > 0 {
 		fillWidth = min(max(1, int(math.Round(float64(scale)*m.contextPercent))), barWidth)
 	}
+	return barLayout{
+		label:     label,
+		barWidth:  barWidth,
+		fillWidth: fillWidth,
+		fillFg:    fillColor(m.contextPercent),
+	}
+}
 
+func (l barLayout) visualState() visualState {
+	var r, g, b uint32
+	if l.fillWidth > 0 && l.fillFg != nil {
+		ri, gi, bi, _ := l.fillFg.RGBA()
+		r, g, b = ri>>8, gi>>8, bi>>8
+	}
+	return visualState{label: l.label, fillWidth: l.fillWidth, r: r, g: g, b: b}
+}
+
+// Update handles animation tick messages.
+func (m *Model) Update(msg tea.Msg) {
+	if tick, ok := msg.(animation.TickMsg); ok && m.anim.Running() {
+		before := m.computeLayout().visualState()
+		m.anim.Tick()
+		m.contextPercent = m.animFrom + (m.animTo-m.animFrom)*m.anim.Value()
+		if !m.anim.Running() {
+			m.contextPercent = m.animTo
+		}
+		if before != m.computeLayout().visualState() {
+			tick.MarkDirty()
+		}
+	}
+}
+
+// View renders the bar as a single line of [blockFill] characters followed
+// by a "Context xx%" label.
+func (m *Model) View() string {
+	if m.width <= 0 {
+		return ""
+	}
+
+	lay := m.computeLayout()
 	const gradientLen = 5
-	gradWidth := min(gradientLen, fillWidth)
-	solidWidth := fillWidth - gradWidth
-	trackWidth := barWidth - fillWidth
+	gradWidth := min(gradientLen, lay.fillWidth)
+	solidWidth := lay.fillWidth - gradWidth
+	trackWidth := lay.barWidth - lay.fillWidth
 
-	fillFg := fillColor(m.contextPercent)
 	trackFg := styles.Background
-	baseFg := styles.BlendColor(trackFg, fillFg, 1.0/float64(gradientLen+1))
+	baseFg := styles.BlendColor(trackFg, lay.fillFg, 1.0/float64(gradientLen+1))
 	bg := lipgloss.NewStyle().Background(styles.EditorBg)
 
 	var sb strings.Builder
@@ -164,13 +196,13 @@ func (m *Model) View() string {
 	}
 	for i := range gradWidth {
 		t := float64(i+1) / float64(gradWidth+1)
-		sb.WriteString(bg.Foreground(styles.BlendColor(trackFg, fillFg, t)).Render(blockFill))
+		sb.WriteString(bg.Foreground(styles.BlendColor(trackFg, lay.fillFg, t)).Render(blockFill))
 	}
 	if trackWidth > 0 {
 		sb.WriteString(bg.Foreground(trackFg).Render(strings.Repeat(blockFill, trackWidth)))
 	}
-	if label != "" {
-		sb.WriteString(lipgloss.NewStyle().Foreground(styles.TextMuted).Render(label))
+	if lay.label != "" {
+		sb.WriteString(lipgloss.NewStyle().Foreground(styles.TextMuted).Render(lay.label))
 	}
 	return sb.String()
 }
