@@ -979,12 +979,14 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 	s.Cost = cost
 }
 
-// SetCost records the session-level cost under s.mu, so that a row written
-// from this session carries the same cost the store was last told.
-func (s *Session) SetCost(cost float64) {
+// SyncCost records the session's total cost, sub-sessions included, in the
+// session-level field under s.mu and returns it, so that rows written from
+// this session carry the same cost the store was last told.
+func (s *Session) SyncCost() float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Cost = cost
+	s.Cost = s.totalCostLocked()
+	return s.Cost
 }
 
 // SetTitle updates the session title under s.mu. Title writers (title
