@@ -93,7 +93,7 @@ func TestSidebarNearHoverBrightness(t *testing.T) {
 	var r Reveal
 	r.Set(true, false, false)
 	base := styles.ResizeHandleStyle
-	want := base.Foreground(blend(base.GetForeground(), styles.TextPrimary, 0.30))
+	want := base.Foreground(styles.BlendColor(base.GetForeground(), styles.TextPrimary, 0.30))
 	_, grip := r.RenderOnSeparator(0)
 	assert.Equal(t, want.Render("│"), grip)
 	assert.Equal(t, base.Render("─"), r.Render("─", 1))
