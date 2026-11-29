@@ -99,6 +99,13 @@ func (r *agentRouter) popTransfer(id uint64, fallback string) (string, bool) {
 	return base, false
 }
 
+// transferring reports whether any foreground transfer is active.
+func (r *agentRouter) transferring() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.transfers) > 0
+}
+
 // isActiveTransfer reports whether sessionID currently owns an active transfer.
 func (r *agentRouter) isActiveTransfer(sessionID string) bool {
 	if sessionID == "" {

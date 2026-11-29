@@ -250,8 +250,9 @@ type LocalRuntime struct {
 	toolDeferrals tools.DeferralTracker
 	team          *team.Team
 	agents        *agentRouter
-	// transferEmitMu serializes transfer stack transitions with AgentSwitching/AgentInfo
-	// emissions (lock order: transferEmitMu -> agents.mu; never held across hooks).
+	// transferEmitMu serializes transfer stack transitions and handoffs with their
+	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
+	// never held across hooks).
 	transferEmitMu            sync.Mutex
 	resumeChan                chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
 	tracer                    trace.Tracer

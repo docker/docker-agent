@@ -238,7 +238,7 @@ func (r *LocalRuntime) applyRoute(ctx context.Context, sess *session.Session, fr
 		action = agentSwitchKindForceHandoff
 	}
 	r.executeOnAgentSwitchHooks(ctx, from, sess.ID, from.Name(), next.Name(), action)
-	r.switchSessionAgent(ctx, sess, next.Name())
+	r.switchSessionAgent(ctx, sess, next, events)
 	if phase != string(hooks.EventBeforeAgentRun) {
 		note := session.ImplicitUserMessage(forcedHandoffNote(from.Name()))
 		sess.AddMessage(note)
@@ -308,23 +308,25 @@ func (r *LocalRuntime) recordUnroutedDecision(sess *session.Session, a *agent.Ag
 	r.recordRoutingDecision(sess, a.Name(), "", route, phase, action, reason, result, events)
 }
 
-// switchSessionAgent makes name the active agent. Routed sessions switch only
+// switchSessionAgent makes next the active agent. Routed sessions switch only
 // their own session; others keep the shared-agent behavior handoffs always had.
-func (r *LocalRuntime) switchSessionAgent(ctx context.Context, sess *session.Session, name string) {
-	if sess.Routed() {
-		sess.SetRouteAgent(name)
-		return
-	}
-	// A sibling transfer return must finish publishing before the stack entry changes.
+func (r *LocalRuntime) switchSessionAgent(ctx context.Context, sess *session.Session, next *agent.Agent, evts EventSink) {
+	name := next.Name()
+	// Serialized with transfer returns so the last AgentInfo matches the session's agent.
 	r.transferEmitMu.Lock()
-	handedOff := r.agents.handoffSession(sess, name)
-	r.transferEmitMu.Unlock()
-	if handedOff {
+	defer r.transferEmitMu.Unlock()
+	switch {
+	case sess.Routed():
+		sess.SetRouteAgent(name)
+	case r.agents.handoffSession(sess, name), sess.AgentName != "":
 		return
-	}
-	if sess.AgentName == "" {
+	default:
 		r.setCurrentAgent(name)
 		runRecordFrom(ctx).currentAgentIs(sess, name)
+	}
+	// An active transfer's final return publishes the switch instead.
+	if evts != nil && !r.agents.transferring() {
+		evts.Emit(AgentInfo(name, agentModelLabel(ctx, next), next.Description(), next.WelcomeMessage()))
 	}
 }
 

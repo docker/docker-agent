@@ -2916,7 +2916,7 @@ func TestTransferTask_ChildHandoffWaitsForSiblingReturnEmission(t *testing.T) {
 	handedOff := make(chan struct{})
 	go func() {
 		defer close(handedOff)
-		rt.switchSessionAgent(t.Context(), triageSess, "specialist")
+		rt.switchSessionAgent(t.Context(), triageSess, specialist, sink)
 	}()
 	select {
 	case <-handedOff:
@@ -2929,6 +2929,101 @@ func TestTransferTask_ChildHandoffWaitsForSiblingReturnEmission(t *testing.T) {
 	<-handedOff
 	assert.Equal(t, "triage", lastInfo, "return must publish the agent that was active when it popped")
 	assert.Equal(t, "specialist", rt.CurrentAgent().Name())
+}
+
+func TestTransferTask_RootHandoffAndLastReturnAgreeOnAgentInfo(t *testing.T) {
+	t.Parallel()
+
+	newRuntime := func(t *testing.T) (rt *LocalRuntime, root, helper, reviewer *agent.Agent) {
+		t.Helper()
+		prov := &mockProvider{id: "test/mock-model"}
+		root = agent.New("root", "", agent.WithModel(prov))
+		helper = agent.New("helper", "", agent.WithModel(prov))
+		reviewer = agent.New("reviewer", "", agent.WithModel(prov))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, helper, reviewer)),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+		return rt, root, helper, reviewer
+	}
+
+	for _, routed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("routed=%t/handoff after the last return", routed), func(t *testing.T) {
+			t.Parallel()
+			rt, root, helper, reviewer := newRuntime(t)
+			parent := session.New()
+			if routed {
+				parent.SetRouted()
+			}
+
+			// Park the last return between its stack pop and its AgentInfo.
+			inReturn := make(chan struct{})
+			release := make(chan struct{})
+			var lastInfo string
+			sink := EventSinkFunc(func(ev Event) {
+				switch e := ev.(type) {
+				case *AgentSwitchingEvent:
+					if !e.Switching {
+						close(inReturn)
+						<-release
+					}
+				case *AgentInfoEvent:
+					lastInfo = e.AgentName
+				}
+			})
+
+			restore := rt.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				restore()
+			}()
+			<-inReturn
+
+			handedOff := make(chan struct{})
+			go func() {
+				defer close(handedOff)
+				rt.switchSessionAgent(t.Context(), parent, reviewer, sink)
+			}()
+			select {
+			case <-handedOff:
+				assert.Fail(t, "root handoff advanced while the last return was publishing AgentInfo")
+			case <-time.After(50 * time.Millisecond):
+			}
+
+			close(release)
+			<-returned
+			<-handedOff
+			assert.Equal(t, "reviewer", rt.resolveSessionAgent(parent).Name())
+			assert.Equal(t, "reviewer", lastInfo, "the handoff must publish its target with no further parent turn")
+		})
+
+		t.Run(fmt.Sprintf("routed=%t/handoff before the last return", routed), func(t *testing.T) {
+			t.Parallel()
+			rt, root, helper, reviewer := newRuntime(t)
+			parent := session.New()
+			if routed {
+				parent.SetRouted()
+			}
+
+			var infos []string
+			sink := EventSinkFunc(func(ev Event) {
+				if e, ok := ev.(*AgentInfoEvent); ok {
+					infos = append(infos, e.AgentName)
+				}
+			})
+
+			restore := rt.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
+			rt.switchSessionAgent(t.Context(), parent, reviewer, sink)
+			assert.Equal(t, []string{"helper"}, infos, "a deferred handoff must not publish over the active transfer")
+
+			restore()
+			assert.Equal(t, "reviewer", rt.resolveSessionAgent(parent).Name())
+			assert.Equal(t, []string{"helper", "reviewer"}, infos)
+		})
+	}
 }
 
 func TestTransferTask_ParallelChildHandoffStaysLocal(t *testing.T) {
