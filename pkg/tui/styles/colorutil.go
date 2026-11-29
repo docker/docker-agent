@@ -52,26 +52,32 @@ func RGBToHex(r, g, b float64) string {
 	return fmt.Sprintf("#%02x%02x%02x", clamp8(r), clamp8(g), clamp8(b))
 }
 
-// RGBToColor converts normalized [0,1] sRGB components to a lipgloss color.
+// RGBToColor converts normalized [0,1] sRGB components to an 8-bit sRGB color.
 func RGBToColor(r, g, b float64) color.Color {
-	return lipgloss.Color(RGBToHex(r, g, b))
+	return color.RGBA{R: clamp8(r), G: clamp8(g), B: clamp8(b), A: 0xff}
 }
 
 // BlendColor mixes two colors by ratio (0 = a, 1 = b).
 func BlendColor(a, b color.Color, ratio float64) color.Color {
+	if ratio <= 0 {
+		return a
+	}
+	if ratio >= 1 {
+		return b
+	}
 	ar, ag, ab := ColorToRGB(a)
 	br, bg, bb := ColorToRGB(b)
 	return RGBToColor(ar+(br-ar)*ratio, ag+(bg-ag)*ratio, ab+(bb-ab)*ratio)
 }
 
-func clamp8(v float64) int {
+func clamp8(v float64) uint8 {
 	if v < 0 {
 		return 0
 	}
 	if v > 1 {
 		return 255
 	}
-	return int(v*255 + 0.5)
+	return uint8(v*255 + 0.5)
 }
 
 // --- sRGB linearization ---
