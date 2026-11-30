@@ -150,6 +150,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "straitly",
 		},
 		{
+			name: "morse api key present",
+			envVars: map[string]string{
+				"MORSE_API_KEY": "test-key",
+			},
+			expectedProvider: "morse",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -456,6 +463,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "straitly",
 			expectedModel:     "deepseek/deepseek-v4-1-flash",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "morse provider",
+			envVars: map[string]string{
+				"MORSE_API_KEY": "test-key",
+			},
+			expectedProvider:  "morse",
+			expectedModel:     "deepseek/deepseek-v4.1-flash",
 			expectedMaxTokens: 32000,
 		},
 		{

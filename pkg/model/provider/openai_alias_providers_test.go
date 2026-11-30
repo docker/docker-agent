@@ -141,6 +141,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_STRAITLY_LIVE_TEST",
 	},
 	{
+		provider:        "morse",
+		envVar:          "MORSE_API_KEY",
+		testKey:         "test-morse-key",
+		model:           "deepseek/deepseek-v4.1-flash",
+		greeting:        "Hello from Morse",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_MORSE_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",
