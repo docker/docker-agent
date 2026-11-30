@@ -3,7 +3,7 @@
 models:
   together_model:
     provider: togetherai
-    model: meta-llama/Llama-3.3-70B-Instruct-Turbo
+    model: Qwen/Qwen3.7-Plus
 
 agents:
   root:

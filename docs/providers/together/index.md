@@ -31,7 +31,7 @@ Use the provider ID `togetherai`. The legacy ID `together` is also accepted.
 ```yaml
 agents:
   root:
-    model: togetherai/meta-llama/Llama-3.3-70B-Instruct-Turbo
+    model: togetherai/Qwen/Qwen3.7-Plus
     description: Assistant using Together AI
     instruction: You are a helpful assistant.
 ```
@@ -42,7 +42,7 @@ agents:
 models:
   together_model:
     provider: togetherai
-    model: meta-llama/Llama-3.3-70B-Instruct-Turbo
+    model: Qwen/Qwen3.7-Plus
     temperature: 0.7
     max_tokens: 8192
 
@@ -61,9 +61,9 @@ current model IDs, context limits, and pricing.
 
 | Model | Description |
 | --- | --- |
-| `meta-llama/Llama-3.3-70B-Instruct-Turbo` | Llama 3.3 70B, general-purpose chat and tool calling |
-| `Qwen/Qwen3-235B-A22B-Instruct-2507-tput` | Qwen3 235B mixture-of-experts instruct model |
-| `deepseek-ai/DeepSeek-V3` | DeepSeek-V3, strong coding and reasoning |
+| `Qwen/Qwen3.7-Plus` | Qwen3.7 Plus, general-purpose chat and tool calling |
+| `zai-org/GLM-5.3` | GLM-5.3, strong coding and reasoning |
+| `deepseek-ai/DeepSeek-V4.1-Flash` | DeepSeek V4.1 Flash, fast coding and reasoning with vision |
 
 > Model IDs are case-sensitive and must be passed exactly as the catalogue lists
 > them.

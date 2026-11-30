@@ -536,7 +536,7 @@ func TestAutoModelConfig(t *testing.T) {
 				"TOGETHER_API_KEY": "test-key",
 			},
 			expectedProvider:  "togetherai",
-			expectedModel:     "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+			expectedModel:     "Qwen/Qwen3.7-Plus",
 			expectedMaxTokens: 32000,
 		},
 		{
@@ -677,7 +677,7 @@ func TestDefaultModels(t *testing.T) {
 	assert.Equal(t, "accounts/fireworks/models/kimi-k3", DefaultModels["fireworks-ai"])
 	assert.Equal(t, "deepseek-v4-pro", DefaultModels["deepseek"])
 	assert.Equal(t, "gpt-oss-120b", DefaultModels["cerebras"])
-	assert.Equal(t, "meta-llama/Llama-3.3-70B-Instruct-Turbo", DefaultModels["togetherai"])
+	assert.Equal(t, "Qwen/Qwen3.7-Plus", DefaultModels["togetherai"])
 	assert.Equal(t, "meta-llama/Llama-3.3-70B-Instruct", DefaultModels["huggingface"])
 	assert.Equal(t, "kimi-k3", DefaultModels["moonshotai"])
 	assert.Equal(t, "openai/gpt-5.6-sol", DefaultModels["vercel"])

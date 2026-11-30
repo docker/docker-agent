@@ -23,12 +23,12 @@ func TestRunStream_CatalogAliasesFilterImages(t *testing.T) {
 
 	for _, provider := range []struct{ configured, catalog, model string }{
 		{"fireworks", "fireworks-ai", "accounts/fireworks/models/kimi-k3"},
-		{"together", "togetherai", "Qwen/Qwen3.5-397B-A17B"},
+		{"together", "togetherai", "Qwen/Qwen3.8-Flash"},
 		{"moonshot", "moonshotai", "kimi-k3"},
 		{"opencode-zen", "opencode", "kimi-k3"},
 		{"ovhcloud", "ovhcloud", "Qwen3.5-397B-A17B"},
 		{"fireworks-ai", "fireworks-ai", "accounts/fireworks/models/kimi-k3"},
-		{"togetherai", "togetherai", "Qwen/Qwen3.5-397B-A17B"},
+		{"togetherai", "togetherai", "Qwen/Qwen3.8-Flash"},
 		{"moonshotai", "moonshotai", "kimi-k3"},
 		{"opencode", "opencode", "kimi-k3"},
 	} {
