@@ -186,6 +186,8 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 
 	case *TokenUsageEvent:
 		if e.Usage != nil {
+			// Token counts are updated by the runtime before it emits the event.
+			sess.SetCost(e.Usage.Cost)
 			if err := p.store.UpdateSessionTokens(ctx, sess.ID, e.Usage.InputTokens, e.Usage.OutputTokens, e.Usage.Cost); err != nil {
 				slog.WarnContext(ctx, "Failed to persist token usage", "session_id", sess.ID, "error", err)
 			}
