@@ -18,7 +18,9 @@ provider catalog.
 ## Setup
 
 1. Create an API key in the [Morse console](https://console.trymorse.ai).
-2. Set the environment variable:
+2. Add credits to the account in the console before the first call. A valid key
+   on an unfunded account returns `402 insufficient_balance`.
+3. Set the environment variable:
 
    ```bash
    export MORSE_API_KEY=your-api-key
@@ -72,7 +74,7 @@ curl https://inference.trymorse.ai/v1/models
 
 Use an ID from the response unchanged as the `model` value, for example
 `z-ai/glm-5.3`, `qwen/qwen3-coder` or `moonshotai/kimi-k3.1-pro`. Each entry
-also lists its `input_modalities` and `supported_parameters`. The same list is
+lists its `supported_parameters`, and its `input_modalities` when available. The same list is
 on the [models page](https://trymorse.ai/inference/models).
 
 Morse is absent from Docker Agent's embedded models.dev catalog. Docker Agent
