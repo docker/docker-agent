@@ -146,7 +146,22 @@ func TestReadAgentsIgnoreGlobsLongLine(t *testing.T) {
 	require.NoError(t, err, "an over-long line must not fail the whole load")
 	assert.Equal(t, []string{long, "*.log"}, globs)
 
-	patterns, err := readAgentsIgnorePatterns(filepath.Join(dir, AgentsIgnoreFile))
+	lines, patterns, err := readAgentsIgnorePatterns(filepath.Join(dir, AgentsIgnoreFile))
 	require.NoError(t, err)
+	assert.Equal(t, []string{long, "*.log"}, lines)
 	assert.Len(t, patterns, 2)
+}
+
+func TestAgentsIgnoreMatcherPatternsReturnsClone(t *testing.T) {
+	dir := t.TempDir()
+	writeAgentsIgnore(t, dir, "# comment\nsecrets.env\n!public.key\n")
+
+	m, err := NewAgentsIgnoreMatcher(dir)
+	require.NoError(t, err)
+	require.NotNil(t, m)
+
+	got := m.Patterns()
+	assert.Equal(t, []string{"secrets.env", "!public.key"}, got)
+	got[0] = "mutated"
+	assert.Equal(t, []string{"secrets.env", "!public.key"}, m.Patterns())
 }

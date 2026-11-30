@@ -28,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
@@ -1315,17 +1316,49 @@ func (r *LocalRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Ses
 	return nil
 }
 
-// PermissionsInfo returns the team-level permission patterns.
+type agentsIgnorePatternProvider interface {
+	AgentsIgnorePatterns() []string
+}
+
+// PermissionsInfo returns the team-level permission patterns and any advisory
+// .agentsignore deny patterns captured by the active agent's filesystem toolset.
 // Returns nil if no permissions are configured.
 func (r *LocalRuntime) PermissionsInfo() *PermissionsInfo {
 	permChecker := r.team.Permissions()
-	if permChecker == nil || permChecker.IsEmpty() {
+	var allow, ask, deny []string
+	if permChecker != nil && !permChecker.IsEmpty() {
+		allow = permChecker.AllowPatterns()
+		ask = permChecker.AskPatterns()
+		deny = append(deny, permChecker.DenyPatterns()...)
+	}
+	if currentAgent := r.CurrentAgent(); currentAgent != nil {
+		seen := make(map[string]struct{}, len(deny))
+		for _, p := range deny {
+			seen[p] = struct{}{}
+		}
+		for _, toolset := range currentAgent.ToolSets() {
+			for _, provider := range tools.FindAll[agentsIgnorePatternProvider](toolset) {
+				ignoreChecker := permissions.FromAgentsIgnorePatterns(provider.AgentsIgnorePatterns())
+				if ignoreChecker == nil {
+					continue
+				}
+				for _, p := range ignoreChecker.DenyPatterns() {
+					if _, ok := seen[p]; ok {
+						continue
+					}
+					seen[p] = struct{}{}
+					deny = append(deny, p)
+				}
+			}
+		}
+	}
+	if len(allow) == 0 && len(ask) == 0 && len(deny) == 0 {
 		return nil
 	}
 	return &PermissionsInfo{
-		Allow: permChecker.AllowPatterns(),
-		Ask:   permChecker.AskPatterns(),
-		Deny:  permChecker.DenyPatterns(),
+		Allow: allow,
+		Ask:   ask,
+		Deny:  deny,
 	}
 }
 

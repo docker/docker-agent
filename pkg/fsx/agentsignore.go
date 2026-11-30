@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/go-git/go-git/v5/plumbing/format/gitignore"
@@ -16,8 +17,9 @@ import (
 const AgentsIgnoreFile = ".agentsignore"
 
 type AgentsIgnoreMatcher struct {
-	root    string
-	matcher gitignore.Matcher
+	root     string
+	matcher  gitignore.Matcher
+	patterns []string
 }
 
 func FindAgentsIgnore(startDir string) string {
@@ -43,7 +45,7 @@ func NewAgentsIgnoreMatcher(startDir string) (*AgentsIgnoreMatcher, error) {
 	if path == "" {
 		return nil, nil
 	}
-	patterns, err := readAgentsIgnorePatterns(path)
+	lines, patterns, err := readAgentsIgnorePatterns(path)
 	if err != nil {
 		return nil, err
 	}
@@ -55,28 +57,28 @@ func NewAgentsIgnoreMatcher(startDir string) (*AgentsIgnoreMatcher, error) {
 		root = resolved
 	}
 	slog.Debug("Loaded .agentsignore", "file", path, "patterns", len(patterns))
-	return &AgentsIgnoreMatcher{root: root, matcher: gitignore.NewMatcher(patterns)}, nil
+	return &AgentsIgnoreMatcher{root: root, matcher: gitignore.NewMatcher(patterns), patterns: lines}, nil
 }
 
-func readAgentsIgnorePatterns(path string) ([]gitignore.Pattern, error) {
+func readAgentsIgnorePatterns(path string) ([]string, []gitignore.Pattern, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 
 	lines, err := readIgnoreLines(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	patterns := make([]gitignore.Pattern, 0, len(lines))
 	for _, line := range lines {
 		patterns = append(patterns, gitignore.ParsePattern(line, nil))
 	}
-	return patterns, nil
+	return lines, patterns, nil
 }
 
 func ReadAgentsIgnoreGlobs(path string) ([]string, error) {
@@ -162,4 +164,12 @@ func (m *AgentsIgnoreMatcher) Root() string {
 		return ""
 	}
 	return m.root
+}
+
+// Patterns returns a copy of the raw .agentsignore lines captured when this matcher was created.
+func (m *AgentsIgnoreMatcher) Patterns() []string {
+	if m == nil || len(m.patterns) == 0 {
+		return nil
+	}
+	return slices.Clone(m.patterns)
 }
