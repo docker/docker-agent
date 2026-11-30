@@ -85,6 +85,10 @@ type Updater struct {
 
 	HTTPClient *http.Client
 
+	// ReExecEnv holds extra KEY=VALUE entries appended only to the verified
+	// re-exec environment (never exported into os.Environ or verifyBinary).
+	ReExecEnv []string
+
 	// resolveExecutable returns the absolute, symlink-resolved path of the
 	// binary to replace. Overridable in tests.
 	resolveExecutable func() (string, error)
@@ -146,11 +150,13 @@ func Enabled() bool {
 //
 // When a newer release is available and the session is interactive, the user
 // is prompted to confirm the upgrade; non-interactive sessions auto-confirm.
-func Run(ctx context.Context, stdin io.Reader, stderr io.Writer) {
+func Run(ctx context.Context, stdin io.Reader, stderr io.Writer, reExecEnv ...string) {
 	if !Enabled() {
 		return
 	}
-	New(currentVersion()).run(ctx, stdin, stderr)
+	u := New(currentVersion())
+	u.ReExecEnv = reExecEnv
+	u.run(ctx, stdin, stderr)
 }
 
 // run is the testable core. It logs and swallows every error.
@@ -220,6 +226,7 @@ func (u *Updater) tryUpdate(ctx context.Context, stdin io.Reader, stderr io.Writ
 	// inherited self-update markers first so a stale backup path from a prior
 	// cycle cannot shadow the one we set (getenv returns the first match).
 	env := append(selfUpdateEnv(os.Environ()), envReExecMarker+"=1", envBackupMarker+"="+backup)
+	env = append(env, u.ReExecEnv...)
 	if err := u.reExec(exePath, os.Args, env); err != nil {
 		if restoreErr := restore(); restoreErr != nil {
 			return fmt.Errorf("re-executing updated binary and restoring previous binary: %w", errors.Join(err, restoreErr))
