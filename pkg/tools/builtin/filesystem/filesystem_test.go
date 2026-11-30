@@ -603,6 +603,82 @@ func TestFilesystemTool_EditFileCRLF(t *testing.T) {
 	}
 }
 
+// strings.Replace(s, old, new, 1) rewrites only the first match, so an oldText
+// that occurs more than once would edit a site the model may not have meant
+// while the tool still reports success.
+func TestFilesystemTool_EditFileRejectsAmbiguousOldText(t *testing.T) {
+	t.Parallel()
+
+	const original = "def dev():\n    debug = True\ndef prod():\n    debug = True\n"
+
+	tests := []struct {
+		name     string
+		original string
+		edits    []Edit
+		want     string
+		wantErr  string
+	}{
+		{
+			name:     "oldText matching twice is refused",
+			original: original,
+			edits:    []Edit{{OldText: "    debug = True", NewText: "    debug = False"}},
+			wantErr:  "Edit 1 failed: old text appears 2 times",
+		},
+		{
+			name:     "ambiguous edit after a valid one leaves the file untouched",
+			original: original,
+			edits: []Edit{
+				{OldText: "def dev():", NewText: "def development():"},
+				{OldText: "    debug = True", NewText: "    debug = False"},
+			},
+			wantErr: "Edit 2 failed: old text appears 2 times",
+		},
+		{
+			name:     "ambiguous LF edit in a CRLF file is refused",
+			original: "a\r\nb\r\na\r\nb\r\n",
+			edits:    []Edit{{OldText: "a\nb", NewText: "x"}},
+			wantErr:  "Edit 1 failed: old text appears 2 times",
+		},
+		{
+			name:     "an earlier edit can make a later oldText unique",
+			original: original,
+			edits: []Edit{
+				{OldText: "def dev():\n    debug = True", NewText: "def dev():\n    debug = False"},
+				{OldText: "    debug = True", NewText: "    debug = None"},
+			},
+			want: "def dev():\n    debug = False\ndef prod():\n    debug = None\n",
+		},
+		{
+			name:     "oldText with more context matches once",
+			original: original,
+			edits:    []Edit{{OldText: "def prod():\n    debug = True", NewText: "def prod():\n    debug = False"}},
+			want:     "def dev():\n    debug = True\ndef prod():\n    debug = False\n",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			tmpDir := t.TempDir()
+			tool := New(tmpDir)
+			require.NoError(t, os.WriteFile(filepath.Join(tmpDir, "f.txt"), []byte(tc.original), 0o644))
+
+			result, err := tool.handleEditFile(t.Context(), EditFileArgs{Path: "f.txt", Edits: tc.edits})
+			require.NoError(t, err)
+
+			after, err := os.ReadFile(filepath.Join(tmpDir, "f.txt"))
+			require.NoError(t, err)
+			if tc.wantErr != "" {
+				assert.True(t, result.IsError)
+				assert.Contains(t, result.Output, tc.wantErr)
+				assert.Equal(t, tc.original, string(after), "the file must be left untouched")
+				return
+			}
+			assert.False(t, result.IsError, result.Output)
+			assert.Equal(t, tc.want, string(after))
+		})
+	}
+}
+
 // An empty oldText is never a meaningful edit: strings.Contains(s, "") is always
 // true and strings.Replace(s, "", new, 1) inserts at offset 0, so without a guard
 // the file is silently prepended to and the tool still reports success.

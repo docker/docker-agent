@@ -454,8 +454,11 @@ func (t *FilesystemToolset) handleEditFile(ctx context.Context, toolCall tools.T
 		if edit.OldText == "" {
 			return tools.ResultError(fmt.Sprintf("Edit %d failed: oldText must not be empty", i+1)), nil
 		}
-		if !strings.Contains(modifiedContent, edit.OldText) {
+		switch n := strings.Count(modifiedContent, edit.OldText); {
+		case n == 0:
 			return tools.ResultError(fmt.Sprintf("Edit %d failed: old text not found", i+1)), nil
+		case n > 1:
+			return tools.ResultError(fmt.Sprintf("Edit %d failed: old text appears %d times; include more surrounding context so it matches exactly once", i+1, n)), nil
 		}
 		modifiedContent = strings.Replace(modifiedContent, edit.OldText, edit.NewText, 1)
 	}

@@ -19,7 +19,7 @@ func TestEditFileRecordsAggregateDiff(t *testing.T) {
 	}{
 		{"deletion", "package main\n\nimport (\n\t\"context\"\n\t\"fmt\"\n)\n", "package main\n\nimport (\n\t\"fmt\"\n)\n", []Edit{{OldText: "\t\"context\"\n"}}},
 		{"sequential", "first\nsecond\nthird\n", "first\nthird\n", []Edit{{OldText: "second\n", NewText: "temporary\n"}, {OldText: "temporary\n"}}},
-		{"repeated text", "same\nsame\n", "same\n", []Edit{{OldText: "same\n"}}},
+		{"repeated text", "same\nsame\n", "same\n", []Edit{{OldText: "same\nsame\n", NewText: "same\n"}}},
 		{"whole file", "obsolete\n", "", []Edit{{OldText: "obsolete\n"}}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

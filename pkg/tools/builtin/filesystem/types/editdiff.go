@@ -28,15 +28,22 @@ func ApplyEdits(content string, edits []Edit) (string, error) {
 			return "", fmt.Errorf("Edit %d failed: oldText must not be empty", i+1)
 		}
 		oldText, newText := edit.OldText, edit.NewText
-		if !strings.Contains(content, oldText) {
+		n := strings.Count(content, oldText)
+		if n == 0 {
 			// Models usually send LF-only text even when the file uses CRLF
 			// (e.g. a Windows checkout with core.autocrlf). Retry with the
 			// file's line endings so the edit applies and CRLF is preserved.
-			crlfOld, crlfNew, ok := toCRLF(content, oldText, newText)
-			if !ok || !strings.Contains(content, crlfOld) {
-				return "", fmt.Errorf("Edit %d failed: old text not found", i+1)
+			if crlfOld, crlfNew, ok := toCRLF(content, oldText, newText); ok {
+				n = strings.Count(content, crlfOld)
+				oldText, newText = crlfOld, crlfNew
 			}
-			oldText, newText = crlfOld, crlfNew
+		}
+		switch {
+		case n == 0:
+			return "", fmt.Errorf("Edit %d failed: old text not found", i+1)
+		case n > 1:
+			// Replace would silently pick the first match, which may not be the one the model meant.
+			return "", fmt.Errorf("Edit %d failed: old text appears %d times; include more surrounding context so it matches exactly once", i+1, n)
 		}
 		content = strings.Replace(content, oldText, newText, 1)
 	}

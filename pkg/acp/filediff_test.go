@@ -39,10 +39,10 @@ func fileDiff(t *testing.T, result *tools.ToolCallResult) *acpsdk.ToolCallConten
 
 func TestEditDiffCapturesWholeFile(t *testing.T) {
 	t.Parallel()
-	original := "header\r\nalpha alpha\r\nfooter"
+	original := "header\r\nalpha gamma\r\nfooter"
 	fs, ctx, peer := newPolicyFileFixture(t, t.TempDir(), latest.Toolset{})
 	peer.content = original
-	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta alpha","newText":"finished"}]}`}}, tools.NopRuntime{})
+	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"alpha","newText":"beta"},{"oldText":"beta gamma","newText":"finished"}]}`}}, tools.NopRuntime{})
 	require.NoError(t, err)
 	require.False(t, result.IsError, result.Output)
 	diff := fileDiff(t, result)
@@ -60,6 +60,18 @@ func TestEditDiffCapturesWholeFile(t *testing.T) {
 	reads, writes = peer.counts()
 	assert.Equal(t, 1, reads)
 	assert.Equal(t, 1, writes)
+}
+
+func TestEditRefusesAmbiguousOldText(t *testing.T) {
+	t.Parallel()
+	fs, ctx, peer := newPolicyFileFixture(t, t.TempDir(), latest.Toolset{})
+	peer.content = "debug = True\ndebug = True\n"
+	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"debug = True","newText":"debug = False"}]}`}}, tools.NopRuntime{})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	assert.Contains(t, result.Output, "Edit 1 failed: old text appears 2 times")
+	_, writes := peer.counts()
+	assert.Zero(t, writes)
 }
 
 func TestWriteCompletionDoesNotReadOrInventBeforeState(t *testing.T) {
