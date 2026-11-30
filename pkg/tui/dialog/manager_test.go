@@ -1,9 +1,12 @@
 package dialog
 
 import (
+	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -67,6 +70,58 @@ func TestManagerBackgroundDialog(t *testing.T) {
 	assert.False(t, mgr.TopIsBackground())
 	assert.Nil(t, mgr.TopBackgroundEvent())
 	assert.Nil(t, mgr.TopDialog())
+}
+
+func TestManagerDismissesSideQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		dismiss tea.Msg
+	}{
+		{"pop", CloseDialogMsg{}},
+		{"close all", CloseAllDialogsMsg{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				mgr := New()
+				started := make(chan context.Context, 1)
+				release := make(chan struct{})
+				run := func(ctx context.Context, _ string, _ func(string)) error {
+					started <- ctx
+					<-release // Returning would let the worker's deferred cancel mask a missed dismissal.
+					return nil
+				}
+				query := NewSideQueryDialog(t.Context(), "question", run, nil)
+				_, init := mgr.Update(OpenDialogMsg{Model: query})
+				var cmds sync.WaitGroup
+				for _, cmd := range init().(tea.BatchMsg) {
+					cmds.Go(func() { cmd() })
+				}
+				t.Cleanup(func() {
+					close(release)
+					cmds.Wait()
+				})
+
+				var ctx context.Context
+				select {
+				case ctx = <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("side query did not start")
+				}
+				mgr.Update(CloseDialogMsg{ElicitationID: "stale"})
+				require.NoError(t, ctx.Err(), "an unmatched close must leave the request running")
+				mgr.Update(OpenDialogMsg{Model: NewExitConfirmationDialog()})
+				require.NoError(t, ctx.Err(), "covering the dialog must leave the request running")
+				if _, pop := tc.dismiss.(CloseDialogMsg); pop {
+					mgr.Update(CloseDialogMsg{})
+					require.NoError(t, ctx.Err(), "popping the cover must leave the request running")
+				}
+				mgr.Update(tc.dismiss)
+				require.ErrorIs(t, ctx.Err(), context.Canceled, "dismissal must cancel the in-flight request")
+				assert.False(t, mgr.Open())
+			})
+		})
+	}
 }
 
 // TestManagerHasDialog verifies HasDialog sees the whole stack, including

@@ -334,6 +334,34 @@ func TestRestorePendingMessagesUsesActiveTabEditor(t *testing.T) {
 	assert.Equal(t, "second pending message", secondEditor.Value())
 }
 
+func TestSessionResetDisposesDialogs(t *testing.T) {
+	for _, name := range []string{"clear", "branch from edit"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			m := newTabLifecycleModel(t)
+			parent := m.application.Session()
+			var msg tea.Msg = messages.ClearSessionMsg{}
+			if name == "branch from edit" {
+				store := session.NewInMemorySessionStore()
+				require.NoError(t, store.AddSession(t.Context(), parent))
+				m.application = app.New(t.Context(), storeRuntime{store: store}, parent)
+				m.supervisor.ReplaceRunnerApp(t.Context(), m.supervisor.ActiveID(), m.application, "/initial", nil)
+				msg = messages.BranchFromEditMsg{ParentSessionID: parent.ID}
+			}
+			old := m.dialogMgr
+			for range 2 {
+				old.Update(dialog.OpenDialogMsg{Model: &stubDialog{}})
+			}
+			require.Len(t, old.GetLayers(), 2)
+
+			m.Update(msg)
+
+			require.NotEqual(t, parent.ID, m.application.Session().ID)
+			assert.False(t, old.Open(), "reset must synchronously drain the old manager")
+		})
+	}
+}
+
 func TestClearSessionPersistsNewConversation(t *testing.T) {
 	paths.SetDataDir(t.TempDir())
 	t.Cleanup(func() { paths.SetDataDir("") })

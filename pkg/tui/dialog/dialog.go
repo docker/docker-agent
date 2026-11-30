@@ -307,11 +307,19 @@ func (d *manager) handleOpen(msg OpenDialogMsg) (layout.Model, tea.Cmd) {
 	return d, tea.Batch(cmds...)
 }
 
+// discardDialog releases a permanently removed dialog, not one parked for replay.
+func discardDialog(model Dialog) {
+	if query, ok := model.(*sideQueryDialog); ok {
+		query.Close()
+	}
+	animation.StopView(model)
+}
+
 // handleClose processes dialog closing requests (pops top dialog from stack)
 func (d *manager) handleClose() (layout.Model, tea.Cmd) {
 	d.ClearScrollbarPointer()
 	if len(d.stack) > 0 {
-		animation.StopView(d.stack[len(d.stack)-1].dialog)
+		discardDialog(d.stack[len(d.stack)-1].dialog)
 		d.stack = d.stack[:len(d.stack)-1]
 	}
 	d.bindTopScrollbar()
@@ -335,7 +343,7 @@ func (d *manager) handleClosePlanDetail(msg ClosePlanDetailMsg) (layout.Model, t
 func (d *manager) handleCloseAll() (layout.Model, tea.Cmd) {
 	d.ClearScrollbarPointer()
 	for _, entry := range d.stack {
-		animation.StopView(entry.dialog)
+		discardDialog(entry.dialog)
 	}
 	d.stack = nil
 	d.drag.active = false
