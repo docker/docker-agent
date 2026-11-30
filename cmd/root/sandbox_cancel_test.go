@@ -47,7 +47,7 @@ func TestCloudCancellationCleansOwnedSandbox(t *testing.T) {
 			require.NoError(t, cmd.ParseFlags([]string{"--model", "openai/gpt-5.6"}))
 			cmd.SetOut(io.Discard)
 			cmd.SetErr(&cancelWhenReady{cancel: cancel})
-			err := runInCloudSandbox(ctx, cmd, []string{"default"}, sandbox.NewBackend(true, true), sandbox.Options{Cloud: true, TTL: time.Hour})
+			err := runInCloudSandbox(ctx, cmd, []string{"default"}, sandbox.NewBackend(true), sandbox.Options{Cloud: true, TTL: time.Hour})
 			var status cli.StatusError
 			require.ErrorAs(t, err, &status)
 			assert.Equal(t, 130, status.StatusCode)

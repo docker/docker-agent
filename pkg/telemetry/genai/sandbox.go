@@ -78,7 +78,7 @@ func InjectTraceContextEnv(ctx context.Context) []string {
 
 // SandboxSpan handles the lifecycle of a sandbox.exec span and the
 // matching sandbox.exec.duration histogram. Use to wrap the actual
-// `docker sandbox exec` (or equivalent) subprocess invocation so the
+// `sbx exec` (or equivalent) subprocess invocation so the
 // host side has timing, exit code, runtime kind, and image information
 // alongside the inherited child trace from inside the sandbox.
 type SandboxSpan struct {

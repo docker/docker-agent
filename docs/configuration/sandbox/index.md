@@ -9,10 +9,8 @@ canonical: https://docs.docker.com/ai/docker-agent/configuration/sandbox/
 ## Overview
 
 Sandbox mode integrates Docker Agent with [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/).
-Docker Agent prefers the standalone `sbx` CLI when available and otherwise
-uses the `docker sandbox` CLI plugin. `--sbx=false` forces the plugin backend.
-The `--sandbox` flag asks the selected backend to create or reuse a VM and
-launches Docker Agent inside it.
+With `--sandbox`, Docker Agent uses the standalone `sbx` CLI to create or
+reuse a VM and launch the agent inside it.
 
 For local sandboxes, agent processes run inside the VM and the working directory is mounted read-write.
 The Docker Agent configuration directory and staged kit are mounted read-only;
@@ -20,14 +18,14 @@ resolved built-in agent definitions are also staged read-only so guest aliases c
 for a local agent config outside the working directory, its parent directory is
 also mounted read-only. An agent config inside the working directory remains on
 the read-write mount. Files exposed through these mounts remain accessible to the agent. Docker Agent does not implement the sandbox or
-start a raw `docker run` container; it orchestrates the selected sandbox CLI.
+start a raw `docker run` container; it orchestrates `sbx`.
 
 > [!NOTE]
 > **Requirements**
 >
 > Install and configure [Docker Sandboxes](https://docs.docker.com/ai/sandboxes/) before
-> using `--sandbox`. The standalone `sbx` CLI is optional if `docker sandbox` is available.
-> Cloud mode requires a cloud-enabled build of the selected CLI and a Docker login; it does not require a local Docker Desktop VM. Kits v3 require a v3-capable sbx release.
+> using `--sandbox`, and make sure the standalone `sbx` CLI is on your `PATH`.
+> Cloud mode requires a cloud-enabled build of `sbx` and a Docker login; it does not require a local Docker Desktop VM. Kits v3 require a v3-capable sbx release.
 
 ## Usage
 
@@ -37,8 +35,8 @@ Enable sandbox mode with the `--sandbox` flag on the `docker agent run` command:
 docker agent run --sandbox agent.yaml
 ```
 
-Docker Agent asks the selected sandbox backend to launch or reuse a sandbox VM, mounts the current
-working directory, and runs the agent inside it.
+Docker Agent asks `sbx` to launch or reuse a sandbox VM, mount the current
+working directory, and run the agent inside it.
 
 ## Flags
 
@@ -46,7 +44,6 @@ working directory, and runs the agent inside it.
 | ------------- | -------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `--sandbox`   | `false`                                      | Enable sandbox mode.                                                                                      |
 | `--template`  | `docker/docker-agent-sbx-templates:latest`   | Local OCI image, or an existing cloud template name with `--cloud`. The local default is not forwarded in cloud mode. See [Sandbox templates](#sandbox-templates). |
-| `--sbx` | `true` | Prefer standalone `sbx` when available; set `--sbx=false` to force `docker sandbox`. |
 | `--cloud` | `false` | Run in the cloud; implies `--sandbox`. No automatic host workspace/config upload. |
 | `--sandbox-kit` | unset | Workload kit reference, passed as sbx's positional launch source. Mutually exclusive with `--template`. |
 | `--kit` | unset | Additional mixin kit reference; repeatable. |
@@ -339,7 +336,7 @@ docker agent run --sandbox agent.yaml
 
 ## How local sandbox mode works
 
-1. `--sandbox` tells Docker Agent to invoke standalone `sbx` when available, or `docker sandbox` otherwise.
+1. `--sandbox` tells Docker Agent to invoke the standalone `sbx` CLI.
 2. A new sandbox VM is created from the image passed via `--template`.
 3. The current working directory is mounted into the VM; the image or workload kit supplies the agent binary.
 4. The [auto-kit](#auto-kit) is staged on the host and bind-mounted read-only into the VM, so the agent sees its skills and prompt files inside the sandbox.

@@ -25,15 +25,14 @@ func (b *Backend) CreateCloud(ctx context.Context, opts Options, stderr io.Write
 		return "", fmt.Errorf("generating cloud sandbox name: %w", err)
 	}
 	name := "docker-agent-" + hex.EncodeToString(nonce[:])
-	args := []string{"--detach", "--new", "--name", name, "--ttl", opts.TTL.String(), "--on-timeout", "stop"}
+	args := []string{"run", "--detach", "--new", "--name", name, "--ttl", opts.TTL.String(), "--on-timeout", "stop"}
 	args = append(args, opts.kitFlags()...)
 	if opts.Template != "" {
 		args = append(args, "--template", opts.Template)
 	} else {
 		args = append(args, opts.agent())
 	}
-	cmd := exec.CommandContext(ctx, b.program, b.args("run", args...)...)
-	b.applyEnv(cmd)
+	cmd := b.command(ctx, nil, args...)
 	cmd.Stderr = stderr
 	gracefulCancel(cmd)
 	out, err := cmd.Output()
@@ -61,8 +60,7 @@ func (b *Backend) CreateCloud(ctx context.Context, opts Options, stderr io.Write
 
 // Stop preserves the remote filesystem while releasing cloud compute.
 func (b *Backend) Stop(ctx context.Context, name string, stderr io.Writer) error {
-	cmd := exec.CommandContext(ctx, b.program, b.args("stop", name)...)
-	b.applyEnv(cmd)
+	cmd := b.command(ctx, nil, "stop", name)
 	cmd.Stdout = stderr
 	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {

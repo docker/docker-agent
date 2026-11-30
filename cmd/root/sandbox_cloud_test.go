@@ -97,7 +97,7 @@ esac
 			var stdout, stderr bytes.Buffer
 			cmd.SetOut(&stdout)
 			cmd.SetErr(&stderr)
-			err := runInCloudSandbox(t.Context(), cmd, []string{"default"}, sandbox.NewBackend(true, true), sandbox.Options{Cloud: true, TTL: time.Hour})
+			err := runInCloudSandbox(t.Context(), cmd, []string{"default"}, sandbox.NewBackend(true), sandbox.Options{Cloud: true, TTL: time.Hour})
 			if tc.wantError {
 				require.Error(t, err)
 			} else {
@@ -194,7 +194,7 @@ func TestSandboxAliasSafetyDoesNotOverrideResumedSession(t *testing.T) {
 
 func TestCloudRejectsInvalidUserConfigBeforeProvisioning(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX backend stub")
+		t.Skip("POSIX sbx stub")
 	}
 	dir := t.TempDir()
 	paths.SetConfigDir(dir)
@@ -219,8 +219,7 @@ func TestCloudRejectsInvalidUserConfigBeforeProvisioning(t *testing.T) {
 	require.ErrorContains(t, cmd.ExecuteContext(t.Context()), "loading user config")
 	data, err := os.ReadFile(calls)
 	require.NoError(t, err)
-	assert.NotContains(t, string(data), "run")
-	assert.NotContains(t, string(data), "exec")
+	assert.Equal(t, "--cloud version\n", string(data))
 }
 
 func TestCloudBuiltinsRequireExplicitModel(t *testing.T) {
@@ -286,7 +285,7 @@ func TestSandboxCommandCancellationStatus(t *testing.T) {
 
 func TestSandboxResolvedSelectionSurvivesAliasChange(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX backend stub")
+		t.Skip("POSIX sbx stub")
 	}
 	configDir := t.TempDir()
 	paths.SetConfigDir(configDir)
@@ -321,22 +320,22 @@ agents:
 	newConfig := "aliases:\n  selected:\n    path: " + secondPath + "\n    safety: autonomous\n"
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-case "$1 $2" in
-  "sandbox version") ;;
-  "sandbox ls")
+case "$1" in
+  "version") ;;
+  "ls")
     printf '%%s' %q > %q
     printf '{"sandboxes":[]}\n' ;;
-  "sandbox create"|"sandbox policy"|"sandbox exec") ;;
+  "create"|"policy"|"exec") ;;
   *) exit 99 ;;
 esac
 `, calls, newConfig, configPath)
-	writeMockCLI(t, filepath.Join(fakeDir, "docker"), script)
+	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
 	t.Setenv("PATH", fakeDir)
 	cmd := newRunCmd()
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
 	rc := &config.RuntimeConfig{Config: config.Config{WorkingDir: workspace}}
-	require.NoError(t, runInSandbox(t.Context(), cmd, []string{"selected"}, rc, false, true, sandbox.Options{}))
+	require.NoError(t, runInSandbox(t.Context(), cmd, []string{"selected"}, rc, true, sandbox.Options{}))
 	data, err := os.ReadFile(calls)
 	require.NoError(t, err)
 	canonical, err := sandbox.CanonicalFilePath(firstPath)

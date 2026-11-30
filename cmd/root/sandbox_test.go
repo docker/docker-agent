@@ -15,6 +15,13 @@ import (
 	"github.com/docker/docker-agent/pkg/sandbox/kit"
 )
 
+func TestRunRejectsRemovedSbxFlag(t *testing.T) {
+	t.Parallel()
+
+	cmd := newRunCmd()
+	require.ErrorContains(t, cmd.ParseFlags([]string{"--sandbox", "--sbx=false"}), "unknown flag: --sbx")
+}
+
 // TestDockerAgentArgs_NoDuplicateArgs is a regression test for a bug where the
 // agent file and --config-dir were appended twice, causing the agent file to be
 // passed as the first message inside the sandbox.
@@ -56,10 +63,9 @@ func TestDockerAgentArgs_NoDuplicateArgs(t *testing.T) {
 	assert.Less(t, cfgIdx, agentIdx)
 	assert.Less(t, slices.Index(got, "--"), agentIdx)
 
-	// --sandbox and --sbx flags must be stripped so we don't recurse into
-	// another sandbox.
+	// Disable sandboxing in the guest so it cannot start another sandbox.
 	assert.NotContains(t, got, "--sandbox")
-	assert.NotContains(t, got, "--sbx")
+	assert.Contains(t, got, "--sandbox=false")
 
 	// --yolo is added by default so tool calls run unattended in the sandbox.
 	assert.Contains(t, got, "--yolo")

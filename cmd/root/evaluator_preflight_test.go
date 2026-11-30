@@ -69,7 +69,7 @@ func writeEvaluatorPreflightFixture(t *testing.T, hooksInSettings bool) (workspa
 
 func TestRunInSandboxForwardsInheritedEvaluatorCredentials(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("fake Docker script is POSIX-only")
+		t.Skip("fake sbx script is POSIX-only")
 	}
 
 	for _, tc := range []struct {
@@ -104,16 +104,16 @@ func TestRunInSandboxForwardsInheritedEvaluatorCredentials(t *testing.T) {
 			t.Setenv("EVALUATOR_TEST_EXEC_ARGS", argsFile)
 			t.Setenv("EVALUATOR_TEST_EXEC_ENV", envFile)
 			t.Setenv("PATH", fakeDir)
-			writeMockCLI(t, filepath.Join(fakeDir, "docker"), `#!/bin/sh
+			writeMockCLI(t, filepath.Join(fakeDir, "sbx"), `#!/bin/sh
 set -eu
-case "$1 $2" in
-  "sandbox version"|"sandbox policy"|"sandbox create") ;;
-  "sandbox ls") printf '%s\n' "$EVALUATOR_TEST_SANDBOX_LIST" ;;
-  "sandbox exec")
+case "$1" in
+  "version"|"policy"|"create") ;;
+  "ls") printf '%s\n' "$EVALUATOR_TEST_SANDBOX_LIST" ;;
+  "exec")
     printf '%s\000' "$@" > "$EVALUATOR_TEST_EXEC_ARGS"
     printf '%s' "${EVALUATOR_PREFLIGHT_KEY-}" > "$EVALUATOR_TEST_EXEC_ENV"
     ;;
-  *) printf 'unexpected Docker invocation: %s\n' "$*" >&2; exit 99 ;;
+  *) printf 'unexpected sbx invocation: %s\n' "$*" >&2; exit 99 ;;
 esac
 `)
 
@@ -121,7 +121,7 @@ esac
 			require.Nil(t, rc.GlobalHooks, "sandbox dispatch happens before runOrExec loads hooks")
 			cmd := &cobra.Command{}
 			cmd.SetOut(io.Discard)
-			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, true, sandbox.Options{}))
+			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, true, sandbox.Options{}))
 			assert.Nil(t, rc.GlobalHooks, "preflight must not mutate the caller's runtime config")
 
 			argsData, err := os.ReadFile(argsFile)
