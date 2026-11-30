@@ -77,7 +77,13 @@ func StartProxy(ctx context.Context, cassettePath string, opts ...ProxyOption) (
 	for _, opt := range opts {
 		opt(options)
 	}
-	return StartProxyWithOptions(ctx, cassettePath, recorder.ModeReplayOnly, nil, nil, options)
+	return StartReplayProxy(ctx, cassettePath, options, nil)
+}
+
+// StartReplayProxy replays a cassette without forwarding requests upstream.
+// onMatchError, if set, is called when the matcher cannot read a request body.
+func StartReplayProxy(ctx context.Context, cassettePath string, options *ProxyOptions, onMatchError func(error)) (string, func() error, error) {
+	return StartProxyWithOptions(ctx, cassettePath, recorder.ModeReplayOnly, DefaultMatcher(onMatchError), nil, options)
 }
 
 // StartRecordingProxy starts a proxy that records AI API interactions to a cassette file.

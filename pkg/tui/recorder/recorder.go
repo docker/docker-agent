@@ -12,11 +12,11 @@
 package recorder
 
 import (
-	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
+
+	"github.com/docker/docker-agent/pkg/tui/internal/ansiline"
 )
 
 type eventKind int
@@ -85,13 +85,6 @@ func (r *Recorder) SetProgram(p *tea.Program) {
 // nothing worth generating a test from.
 func (r *Recorder) HasInput() bool { return len(r.events) > 0 }
 
-// frame renders the wrapped model with ANSI codes stripped and trailing
-// whitespace trimmed, matching tuitest's frame normalization so anchors
-// derived from recorded frames match replayed frames.
 func (r *Recorder) frame() string {
-	lines := strings.Split(ansi.Strip(r.inner.View().Content), "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimRight(line, " \t")
-	}
-	return strings.Join(lines, "\n")
+	return ansiline.PlainFrame(r.inner.View().Content)
 }

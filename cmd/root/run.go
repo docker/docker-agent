@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/mattn/go-isatty"
 	"github.com/spf13/cobra"
@@ -42,7 +41,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tour"
 	"github.com/docker/docker-agent/pkg/tui"
 	tuiimage "github.com/docker/docker-agent/pkg/tui/image"
-	"github.com/docker/docker-agent/pkg/tui/recorder"
 	"github.com/docker/docker-agent/pkg/tui/styles"
 	"github.com/docker/docker-agent/pkg/userconfig"
 	"github.com/docker/docker-agent/pkg/worktree"
@@ -593,28 +591,21 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		opts = append(opts, hookOpt)
 	}
 
-	var rec *recorder.Recorder
 	tuiOptions := f.tuiOpts(args)
 	if dir := f.explicitDefaultWorkingDir(sess); dir != "" {
 		tuiOptions = append(tuiOptions, tui.WithDefaultWorkingDir(dir))
 	}
-	runErr := func() error {
-		if f.lean {
-			return f.runLeanTUI(ctx, rt, sess, cleanup, args, opts...)
-		}
-		if cassettePath != "" {
-			// Record keystrokes and clicks alongside the model traffic so a
-			// complete tuitest e2e test can be generated when the session ends.
-			wrap := func(m tea.Model) tea.Model {
-				rec = recorder.New(m)
-				return rec
-			}
-			return runTUIWrapped(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, wrap, opts...)
-		}
-		return runTUI(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, opts...)
-	}()
-	if rec != nil && rec.HasInput() {
-		writeGeneratedTUITest(ctx, out, rec, cassettePath, agentFileName)
+
+	var runErr error
+	switch {
+	case f.lean:
+		runErr = f.runLeanTUI(ctx, rt, sess, cleanup, args, opts...)
+	case cassettePath != "":
+		wrap, finish := recordTUITest(ctx, out, cassettePath, agentFileName)
+		runErr = runTUIWrapped(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, wrap, opts...)
+		finish()
+	default:
+		runErr = runTUI(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, opts...)
 	}
 	if runErr != nil {
 		// On a TUI error we deliberately leave the worktree in place rather
