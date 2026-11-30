@@ -13,16 +13,16 @@
 
 agents:
   root:
-    model: github-copilot/gpt-5.5
+    model: github-copilot/gpt-5.6-sol
     description: A helpful AI assistant powered by GitHub Copilot
     instruction: |
       You are a helpful AI assistant.
       Be helpful, accurate, and concise in your responses.
 
 models:
-  github-copilot/gpt-5.5:
+  github-copilot/gpt-5.6-sol:
     provider: github-copilot
-    model: gpt-5.5
+    model: gpt-5.6-sol
     # Optional: override the default Copilot-Integration-Id header or add
     # any other custom HTTP headers. Header names are matched
     # case-insensitively against the default.
