@@ -32,6 +32,7 @@ type tabModel struct {
 	pendingRestore          *string
 	pendingUsage            *runtime.TokenUsageEvent
 	pendingSidebarCollapsed *bool
+	needsInit               bool
 	// Keys are runtime event pointers; retain every prompt's unfinished input.
 	attentionDialogs map[tea.Msg]dialog.Dialog
 }
@@ -50,9 +51,16 @@ func (m *appModel) ensureTab(tabID string) *tabModel {
 	return tab
 }
 
+// persistTabsEnabled reports whether tab layout mutations should be persisted
+// to the shared tuistate database. Resumed instances and explicit --session
+// runs leave the shared restore_tabs layout untouched.
+func (m *appModel) persistTabsEnabled() bool {
+	return m.tuiStore != nil && !m.isolateTabState && !m.explicitSession
+}
+
 // persistActiveTab writes the active tab ID to the tuistate store.
 func (m *appModel) persistActiveTab(persistedID string) {
-	if m.tuiStore == nil {
+	if !m.persistTabsEnabled() {
 		return
 	}
 	if err := m.tuiStore.SetActiveTab(m.ctx(), persistedID); err != nil {
@@ -62,7 +70,7 @@ func (m *appModel) persistActiveTab(persistedID string) {
 
 // persistFreshTab clears the tab store and writes a single initial tab.
 func (m *appModel) persistFreshTab(ctx context.Context, sessionID, workingDir string) {
-	if m.tuiStore == nil {
+	if !m.persistTabsEnabled() {
 		return
 	}
 	if err := m.tuiStore.ClearTabs(ctx); err != nil {
@@ -73,6 +81,42 @@ func (m *appModel) persistFreshTab(ctx context.Context, sessionID, workingDir st
 	}
 	if err := m.tuiStore.SetActiveTab(ctx, sessionID); err != nil {
 		slog.WarnContext(ctx, "Failed to set active tab", "error", err)
+	}
+}
+
+func (m *appModel) clearFailedRestoreTab(tabID, oldSessionID, fallbackID string) {
+	m.supervisor.SetRunnerTitle(tabID, "")
+	if m.persistTabsEnabled() {
+		if err := m.tuiStore.UpdateTabSessionID(m.ctx(), oldSessionID, fallbackID); err != nil {
+			slog.Warn("Failed to update fallback tab session ID", "error", err)
+		}
+	}
+}
+
+// restoreInstanceTabs mounts and attaches the already-loaded tabs of a resumed
+// instance in their saved order before event delivery starts so background tabs
+// retain startup agent, team, and toolset events without touching shared tuistate.
+func (m *appModel) restoreInstanceTabs(ctx context.Context, sv *supervisor.Supervisor, initialTabID string) {
+	for _, tab := range m.instanceTabs {
+		if tab.App == nil || tab.Session == nil {
+			continue
+		}
+		tm := m.ensureTab(tab.Session.ID)
+		ss := service.NewSessionState(tab.Session)
+		ss.SetCurrentAgentName(tab.Session.AgentName)
+		cp := chat.New(m.ar, m.ctx(), tab.App, ss, append(m.chatPageOpts(), m.runLifecycleOption(tm))...)
+		cp.SetRoutingID(tab.Session.ID)
+		tm.sessionState = ss
+		tm.chatPage = cp
+		tm.editor = editor.New(m.history, m.editorOpts()...)
+		tm.needsInit = true
+
+		id := sv.AddSession(ctx, tab.App, tab.Session, tab.WorkingDir, tab.Cleanup)
+		m.ensureTab(id)
+	}
+	if m.instanceActiveID != "" && m.instanceActiveID != initialTabID {
+		m.ensureTab(initialTabID).needsInit = true
+		m.pendingActiveTab = m.instanceActiveID
 	}
 }
 
@@ -87,7 +131,7 @@ func (m *appModel) restoreTabs(
 	initialApp *app.App,
 	initialTabID, initialWorkingDir string,
 ) {
-	if ts == nil {
+	if ts == nil || m.explicitSession || m.isolateTabState {
 		return
 	}
 

@@ -81,7 +81,7 @@ func (m *appModel) handleBranchFromEdit(msg messages.BranchFromEditMsg) (tea.Mod
 	activeID := m.supervisor.ActiveID()
 
 	// Update tuistate so the tab points to the branched session on re-launch.
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		oldPersistedID := m.persistedSessionID(activeID)
 		if err := m.tuiStore.UpdateTabSessionID(ctx, oldPersistedID, newSess.ID); err != nil {
 			slog.WarnContext(ctx, "Failed to update tab session ID after branch", "error", err)
@@ -151,7 +151,7 @@ func (m *appModel) handleForkSession() (tea.Model, tea.Cmd) {
 	a.ReplaceSession(ctx, forkedSession)
 	m.supervisor.AddSession(ctx, a, forkedSession, forkedSession.WorkingDir, cleanup)
 
-	if m.tuiStore != nil {
+	if m.persistTabsEnabled() {
 		if err := m.tuiStore.AddTab(ctx, forkedSession.ID, forkedSession.WorkingDir); err != nil {
 			slog.WarnContext(ctx, "Failed to persist forked tab", "error", err)
 		}
