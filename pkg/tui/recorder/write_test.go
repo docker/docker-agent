@@ -1,4 +1,4 @@
-package root
+package recorder
 
 import (
 	"os"
@@ -24,14 +24,16 @@ func TestWriteUniqueFile_NeverOverwrites(t *testing.T) {
 	assert.Equal(t, "precious", string(got), "pre-existing file must not be clobbered")
 }
 
-func TestWriteUniqueFile_WritesFirstCandidate(t *testing.T) {
+func TestWriteTest_WritesNextToCassette(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "rec")
 
-	path, err := writeUniqueFile(base, []byte("generated"))
+	r := New(&fakeModel{})
+	opts := GenerateOptions{AgentFile: "basic.yaml", CassettePath: base + ".yaml"}
+	path, err := r.WriteTest(opts)
 	require.NoError(t, err)
 
 	assert.Equal(t, base+"_test.go", path)
 	got, err := os.ReadFile(path)
 	require.NoError(t, err)
-	assert.Equal(t, "generated", string(got))
+	assert.Equal(t, r.GenerateTest(opts), string(got))
 }
