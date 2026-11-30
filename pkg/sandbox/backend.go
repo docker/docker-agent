@@ -9,52 +9,15 @@ import (
 	"strings"
 )
 
-// Backend describes how to invoke sandbox CLI commands.
-// The two supported backends are "docker sandbox" and "sbx". Both are
-// built from the same source and expose the same command surface; they
-// differ only in the executable, the sub-command prefix, and the env
-// needed to run outside the Docker CLI plugin harness.
+const sbx = "sbx"
+
+// Backend invokes the standalone sbx CLI in local or cloud mode.
 type Backend struct {
-	// program is the executable name ("docker" or "sbx").
-	program string
-	// prefix is the sub-command prefix prepended to every command.
-	// For "docker sandbox" this is ["sandbox"]; for "sbx" it is empty.
-	prefix []string
-	// extraEnv holds extra environment variables to set on every command.
-	extraEnv []string
-	cloud    bool
+	cloud bool
 }
 
-// NewBackend returns the appropriate backend.  When preferSbx is true
-// and the "sbx" binary is on PATH, the sbx backend is used; otherwise
-// it falls back to "docker sandbox".
-func NewBackend(preferSbx, cloud bool) *Backend {
-	var backend *Backend
-	if preferSbx {
-		if _, err := exec.LookPath("sbx"); err == nil {
-			backend = sbxBackend()
-		}
-	}
-	if backend == nil {
-		backend = dockerSandboxBackend()
-	}
-	backend.cloud = cloud
-	return backend
-}
-
-func dockerSandboxBackend() *Backend {
-	return &Backend{
-		program: "docker",
-		prefix:  []string{"sandbox"},
-	}
-}
-
-func sbxBackend() *Backend {
-	return &Backend{
-		program:  "sbx",
-		prefix:   nil,
-		extraEnv: []string{"DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND="},
-	}
+func NewBackend(cloud bool) *Backend {
+	return &Backend{cloud: cloud}
 }
 
 // AllowHosts adds a sandbox-scoped network allow rule for each entry
@@ -91,40 +54,24 @@ func (b *Backend) AllowHosts(ctx context.Context, name string, hosts []string) e
 		return nil
 	}
 
-	args := b.args("policy", "allow", "network", "--sandbox", name, strings.Join(cleaned, ","))
-	cmd := exec.CommandContext(ctx, b.program, args...)
-	b.applyEnv(cmd)
+	cmd := b.command(ctx, nil, "policy", "allow", "network", "--sandbox", name, strings.Join(cleaned, ","))
 
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("%s %s: %w (output: %s)", b.program, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("%s: %w (output: %s)", strings.Join(cmd.Args, " "), err, strings.TrimSpace(string(out)))
 	}
 	slog.DebugContext(ctx, "Allowed sandbox network access",
 		"sandbox", name, "hosts", cleaned, "output", strings.TrimSpace(string(out)))
 	return nil
 }
 
-// command builds an exec.Cmd for the given sandbox sub-command and arguments.
-// For example, command(ctx, "ls", "--json") produces either
-// "docker sandbox ls --json" or "sbx ls --json".
-func (b *Backend) args(subCmd string, extra ...string) []string {
-	args := make([]string, 0, len(b.prefix)+1+len(extra))
-	args = append(args, b.prefix...)
+func (b *Backend) command(ctx context.Context, env []string, args ...string) *exec.Cmd {
 	if b.cloud {
-		args = append(args, "--cloud")
+		args = append([]string{"--cloud"}, args...)
 	}
-	args = append(args, subCmd)
-	args = append(args, extra...)
-	return args
-}
-
-// applyEnv augments the command's environment with any backend-specific
-// variables.  It must be called on every exec.Cmd created for the backend.
-func (b *Backend) applyEnv(cmd *exec.Cmd) {
-	if len(b.extraEnv) > 0 {
-		if cmd.Env == nil {
-			cmd.Env = os.Environ()
-		}
-		cmd.Env = append(cmd.Env, b.extraEnv...)
-	}
+	cmd := exec.CommandContext(ctx, sbx, args...)
+	cmd.Env = append(os.Environ(), env...)
+	// Docker Agent can itself be running as a Docker CLI plugin.
+	cmd.Env = append(cmd.Env, "DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=")
+	return cmd
 }

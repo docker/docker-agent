@@ -103,13 +103,13 @@ func loadAgentConfig(ctx context.Context, agentRef string, flavors []string) *la
 
 // runInSandbox delegates the current command to a Docker sandbox.
 // It ensures a sandbox exists (creating or recreating as needed), then
-// executes docker agent inside it via the sandbox exec command.
-func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runConfig *config.RuntimeConfig, preferSbx, noKit bool, opts sandbox.Options) error {
+// executes docker agent inside it via sbx exec.
+func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runConfig *config.RuntimeConfig, noKit bool, opts sandbox.Options) error {
 	if environment.InSandbox() {
 		return fmt.Errorf("already running inside a Docker sandbox (VM %s)", os.Getenv("SANDBOX_VM_ID"))
 	}
 
-	backend := sandbox.NewBackend(preferSbx, opts.Cloud)
+	backend := sandbox.NewBackend(opts.Cloud)
 
 	if err := backend.CheckAvailable(ctx); err != nil {
 		return err
@@ -143,7 +143,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	}
 
 	// Resolve wd to an absolute path so that it matches the absolute
-	// workspace paths returned by `docker sandbox ls --json`.
+	// workspace paths returned by `sbx ls --json`.
 	wd, err := sandbox.CanonicalPath(cmp.Or(runConfig.WorkingDir, "."))
 	if err != nil {
 		return fmt.Errorf("resolving workspace path: %w", err)
@@ -254,7 +254,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	envFlags, envVars := sandbox.EnvForSource(ctx, source, envProvider, runConfig.Flavors, envConfig)
 
 	// Forward the gateway by name so a URL with credentials never
-	// shows up in the slog'd `docker sandbox exec` argv.
+	// shows up in the slog'd `sbx exec` argv.
 	if gateway := runConfig.ModelsGateway; gateway != "" {
 		envFlags = append(envFlags, "-e", envModelsGateway)
 		envVars = append(envVars, envModelsGateway+"="+gateway)
@@ -277,7 +277,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	// exposes extra workspaces at the same path as on the host, so we
 	// forward HostDir verbatim. We use the `-e KEY=VALUE` form so the
 	// value is set directly inside the container; we deliberately do not
-	// append it to envVars (which would set it on the host docker CLI
+	// append it to envVars (which would set it on the host sbx
 	// process too — a path that only makes sense inside the sandbox).
 	if kitResult != nil {
 		envFlags = append(envFlags, "-e", skills.KitDirEnv+"="+kitResult.HostDir)
@@ -294,10 +294,10 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	defer sbxSpan.End()
 	envFlags = append(envFlags, genai.InjectSandboxEnv(ctx)...)
 
-	dockerCmd := backend.BuildExecCmd(ctx, name, wd, sandboxTTY(cmd), dockerAgentArgs, envFlags, envVars)
-	slog.DebugContext(ctx, "Executing in sandbox", "name", name, "args", dockerCmd.Args)
+	sbxCmd := backend.BuildExecCmd(ctx, name, wd, sandboxTTY(cmd), dockerAgentArgs, envFlags, envVars)
+	slog.DebugContext(ctx, "Executing in sandbox", "name", name, "args", sbxCmd.Args)
 
-	if err := dockerCmd.Run(); err != nil {
+	if err := sbxCmd.Run(); err != nil {
 		err = sandboxCommandError(ctx, err)
 		sbxSpan.SetExitCode(sandboxExitCode(err))
 		sbxSpan.RecordError(err, "")
@@ -311,7 +311,6 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 func dockerAgentArgs(cmd *cobra.Command, args []string, configDir string, alias *userconfig.Alias, extraFlags ...string) []string {
 	skip := map[string]bool{
 		"sandbox":        true,
-		"sbx":            true,
 		"config-dir":     true,
 		"no-kit":         true,
 		"template":       true,

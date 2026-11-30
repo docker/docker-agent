@@ -20,19 +20,18 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
-// CheckAvailable checks the selected CLI without requiring a local daemon.
+// CheckAvailable checks sbx without requiring a local daemon.
 func (b *Backend) CheckAvailable(ctx context.Context) error {
-	if _, err := exec.LookPath(b.program); err != nil {
-		return fmt.Errorf("--sandbox requires Docker Sandboxes (%s): %w\nInstall from https://docs.docker.com/ai/sandboxes/", b.program, err)
+	if _, err := exec.LookPath(sbx); err != nil {
+		return fmt.Errorf("--sandbox requires Docker Sandboxes (%s): %w\nInstall from https://docs.docker.com/ai/sandboxes/", sbx, err)
 	}
-	cmd := exec.CommandContext(ctx, b.program, b.args("version")...)
-	b.applyEnv(cmd)
+	cmd := b.command(ctx, nil, "version")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		mode := ""
 		if b.cloud {
 			mode = " with cloud support"
 		}
-		return fmt.Errorf("--sandbox requires a working Docker Sandboxes CLI%s: %w\n%s", mode, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("--sandbox requires a working sbx CLI%s: %w\n%s", mode, err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -123,20 +122,19 @@ func (b *Backend) Ensure(ctx context.Context, wd string, extras []string, config
 		return name, nil
 	}
 
-	createExtra := []string{"--name", name}
-	createExtra = append(createExtra, opts.kitFlags()...)
+	createArgs := []string{"create", "--name", name}
+	createArgs = append(createArgs, opts.kitFlags()...)
 	if opts.Template != "" {
-		createExtra = append(createExtra, "-t", opts.Template)
+		createArgs = append(createArgs, "-t", opts.Template)
 	}
 	if loginKit != "" {
-		createExtra = append(createExtra, "--kit="+csvValue(loginKit))
+		createArgs = append(createArgs, "--kit="+csvValue(loginKit))
 	}
-	createExtra = append(createExtra, opts.agent(), wd)
+	createArgs = append(createArgs, opts.agent(), wd)
 	for _, e := range extras {
-		createExtra = append(createExtra, e+":ro")
+		createArgs = append(createArgs, e+":ro")
 	}
-	createCmd := exec.CommandContext(ctx, b.program, b.args("create", createExtra...)...)
-	b.applyEnv(createCmd)
+	createCmd := b.command(ctx, nil, createArgs...)
 	createCmd.Stdin = os.Stdin
 	// Keep machine-readable agent output separate from provisioning messages.
 	createCmd.Stdout = os.Stderr
@@ -148,8 +146,7 @@ func (b *Backend) Ensure(ctx context.Context, wd string, extras []string, config
 }
 
 func (b *Backend) list(ctx context.Context) ([]Existing, error) {
-	cmd := exec.CommandContext(ctx, b.program, b.args("ls", "--json")...)
-	b.applyEnv(cmd)
+	cmd := b.command(ctx, nil, "ls", "--json")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("listing sandboxes: %w", err)
@@ -157,7 +154,7 @@ func (b *Backend) list(ctx context.Context) ([]Existing, error) {
 	var raw struct {
 		Sandboxes []Existing `json:"sandboxes"`
 	}
-	// Recent sbx releases return an array; older CLIs wrap it in an object.
+	// Recent sbx releases return an array; older releases wrap it in an object.
 	if bytes.HasPrefix(bytes.TrimSpace(out), []byte("[")) {
 		err = json.Unmarshal(out, &raw.Sandboxes)
 	} else {
@@ -209,37 +206,33 @@ func sameWorkspaces(actual, wanted []string) bool {
 
 // BuildExecCmd assembles the sandbox exec command.
 func (b *Backend) BuildExecCmd(ctx context.Context, name, wd string, tty bool, cagentArgs, envFlags, envVars []string) *exec.Cmd {
-	execExtra := []string{"-i"}
+	execArgs := []string{"exec", "-i"}
 	if tty {
-		execExtra = append(execExtra, "-t")
+		execArgs = append(execArgs, "-t")
 	}
 	if wd != "" {
-		execExtra = append(execExtra, "-w", wd)
+		execArgs = append(execArgs, "-w", wd)
 	}
-	execExtra = append(execExtra, envFlags...)
+	execArgs = append(execArgs, envFlags...)
 
 	// Improve the rendering of the TUI. C.UTF-8 is the only UTF-8 locale
 	// shipped by the template image; a locale it lacks (en_US.UTF-8) makes
 	// vim fall back to latin1 and mangle non-ASCII input.
-	execExtra = append(execExtra,
+	execArgs = append(execArgs,
 		"-e", "TERM=xterm-256color",
 		"-e", "COLORTERM=truecolor",
 		"-e", "LANG=C.UTF-8",
 		name, "docker-agent", "run",
 	)
-	execExtra = append(execExtra, cagentArgs...)
+	execArgs = append(execArgs, cagentArgs...)
 
-	args := b.args("exec", execExtra...)
-
-	cmd := exec.CommandContext(ctx, b.program, args...)
+	cmd := b.command(ctx, envVars, execArgs...)
 	if b.cloud {
 		gracefulCancel(cmd)
 	}
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), envVars...)
-	b.applyEnv(cmd)
 
 	return cmd
 }
@@ -262,7 +255,7 @@ var proxyManagedEnvVars = []string{
 
 // EnvForAgent loads the agent config and gathers the environment
 // variables it requires. It returns:
-//   - flags: `-e KEY` args for docker sandbox exec (name only, no value)
+//   - flags: `-e KEY` args for sbx exec (name only, no value)
 //   - envVars: `KEY=VALUE` entries to set on the exec process environment
 //
 // Variables that Docker Desktop already proxies are skipped.

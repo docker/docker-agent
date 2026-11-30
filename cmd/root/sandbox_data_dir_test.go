@@ -104,7 +104,7 @@ func TestSandboxStateDirs_DataDirEnvironment(t *testing.T) {
 
 func TestSandboxStateDirs_ImplicitRun(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("POSIX backend stub")
+		t.Skip("POSIX sbx stub")
 	}
 	wd, err := sandbox.CanonicalPath(t.TempDir())
 	require.NoError(t, err)
@@ -131,14 +131,14 @@ agents:
 	calls := filepath.Join(fakeDir, "calls")
 	script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
-case "$1 $2" in
-  "sandbox version") ;;
-  "sandbox ls") printf '{"sandboxes":[]}\n' ;;
-  "sandbox create"|"sandbox policy"|"sandbox exec") ;;
+case "$1" in
+  "version") ;;
+  "ls") printf '{"sandboxes":[]}\n' ;;
+  "create"|"policy"|"exec") ;;
   *) exit 99 ;;
 esac
 `, calls)
-	writeMockCLI(t, filepath.Join(fakeDir, "docker"), script)
+	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
 	t.Setenv("PATH", fakeDir)
 	logger := slog.Default()
 	t.Cleanup(func() {
@@ -170,11 +170,11 @@ esac
 			require.NoError(t, readErr)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
-				assert.NotContains(t, string(data), "sandbox exec")
+				assert.NotContains(t, string(data), "\nexec ")
 				return
 			}
 			require.NoError(t, err)
-			assert.Contains(t, string(data), "sandbox exec")
+			assert.Contains(t, string(data), "\nexec ")
 			assert.Contains(t, string(data), "--data-dir "+tt.env)
 		})
 	}

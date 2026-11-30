@@ -15,7 +15,7 @@
 // [promptfiles.Paths]) consult [skills.KitDirEnv] to read from the kit
 // instead of the user's $HOME — which doesn't exist inside the sandbox.
 //
-// The kit solves four constraints inherent to the docker sandbox CLI:
+// The kit solves four constraints inherent to sbx:
 //   - the user's $HOME inside the sandbox is unrelated to the host's;
 //   - sandbox mounts target directories, not individual files;
 //   - host files may contain secrets that must not leak;

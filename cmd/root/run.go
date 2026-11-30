@@ -97,7 +97,6 @@ type runExecFlags struct {
 	sandbox           bool
 	sandboxTemplate   string
 	sandboxOptions    sandbox.Options
-	sbx               bool
 	noKit             bool
 	agentPickerSpec   string
 	worktree          bool
@@ -218,9 +217,8 @@ func addRunOrExecFlags(cmd *cobra.Command, flags *runExecFlags) {
 	cmd.PersistentFlags().BoolVar(&flags.sidebar, "sidebar", true, "Show the sidebar in the TUI (set --sidebar=false to hide it)")
 	cmd.PersistentFlags().StringVar(&flags.theme, "theme", "", "Preselect a TUI theme by name, or \"auto\" to match the terminal's light/dark background (overrides the theme from user config; ignored outside the interactive TUI)")
 	_ = cmd.RegisterFlagCompletionFunc("theme", completeTheme)
-	cmd.PersistentFlags().BoolVar(&flags.sandbox, "sandbox", false, "Run the agent inside a Docker sandbox")
+	cmd.PersistentFlags().BoolVar(&flags.sandbox, "sandbox", false, "Run the agent inside a Docker sandbox using sbx")
 	cmd.PersistentFlags().StringVar(&flags.sandboxTemplate, "template", "docker/docker-agent-sbx-templates:latest", "Local sandbox OCI image, or cloud template name with --cloud")
-	cmd.PersistentFlags().BoolVar(&flags.sbx, "sbx", true, "Prefer the sbx CLI backend when available (set --sbx=false to force docker sandbox)")
 	cmd.PersistentFlags().BoolVar(&flags.noKit, "no-kit", false, "Do not stage a docker-agent kit (skills, prompt files) when running in a sandbox")
 	cmd.PersistentFlags().BoolVar(&flags.sandboxOptions.Cloud, "cloud", false, "Use a cloud sandbox (implies --sandbox; no host files or credentials are uploaded)")
 	cmd.PersistentFlags().StringVar(&flags.sandboxOptions.Workload, "sandbox-kit", "", "Sandbox workload kit reference (directory, ZIP, git, or OCI; must provide docker-agent)")
@@ -399,7 +397,7 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 		if cmd.Flags().Changed("template") || (!f.sandboxOptions.Cloud && f.sandboxOptions.Workload == "") {
 			f.sandboxOptions.Template = f.sandboxTemplate
 		}
-		return runInSandbox(ctx, cmd, args, &f.runConfig, f.sbx, f.noKit, f.sandboxOptions)
+		return runInSandbox(ctx, cmd, args, &f.runConfig, f.noKit, f.sandboxOptions)
 	}
 
 	// --worktree was provided (with or without a value). The string flag lets
