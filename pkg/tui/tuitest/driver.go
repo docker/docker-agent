@@ -25,13 +25,13 @@ package tuitest
 
 import (
 	"io"
-	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
+
+	"github.com/docker/docker-agent/pkg/tui/internal/ansiline"
 )
 
 // defaultWaitTimeout bounds WaitFor polling. Generous because cassette replay
@@ -331,7 +331,7 @@ type captureModel struct {
 }
 
 func (c *captureModel) recordFrame() {
-	frame := stripFrame(c.inner.View())
+	frame := ansiline.PlainFrame(c.inner.View().Content)
 	// Feed the sink before the store: the store push is what sendSync/WaitFor
 	// synchronize on, so any sink side effect (dump file, live output) must be
 	// complete by the time a test observes the frame and inspects that output.
@@ -364,16 +364,4 @@ func (c *captureModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (c *captureModel) View() tea.View {
 	return c.inner.View()
-}
-
-// stripFrame renders a tea.View to plain text with ANSI escape codes removed
-// and trailing whitespace on each line trimmed, so assertions and goldens are
-// stable across color profiles and padding.
-func stripFrame(v tea.View) string {
-	plain := ansi.Strip(v.Content)
-	lines := strings.Split(plain, "\n")
-	for i, line := range lines {
-		lines[i] = strings.TrimRight(line, " \t")
-	}
-	return strings.Join(lines, "\n")
 }

@@ -190,18 +190,6 @@ func TestMatchers(t *testing.T) {
 	}
 }
 
-func TestStripFrame(t *testing.T) {
-	t.Parallel()
-
-	// ANSI bold red around "hi", with trailing padding that must be trimmed.
-	v := tea.NewView("\x1b[1;31mhi\x1b[0m   \nworld   ")
-	got := stripFrame(v)
-	want := "hi\nworld"
-	if got != want {
-		t.Errorf("stripFrame = %q, want %q", got, want)
-	}
-}
-
 type lockedBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer
