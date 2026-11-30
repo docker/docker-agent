@@ -238,8 +238,12 @@ func resolveAttachTarget(ctx context.Context, runs attachRuns, target string) (a
 //     resolver's clear "tab was closed" error, even when a live tab's ID
 //     extends it;
 //  3. a partial ID (the same substring match the run registry uses) selects a
-//     live tab only when it matches a single live session; several matches are
-//     reported as ambiguous instead of picking one of them.
+//     live tab only when it matches a single live session and every discovered
+//     run answered; several matches are reported as ambiguous instead of
+//     picking one of them. When a run could not be queried, a partial match is
+//     not known to be unique - the unanswered run may host another tab whose ID
+//     contains the target - so the lookup asks for the full session ID or a
+//     retry instead of binding the proxy.
 func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target string) (addr, sessionID string, err error) {
 	records, err := runs.List()
 	if err != nil {
@@ -255,7 +259,10 @@ func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target s
 	for i, rec := range records {
 		if probes[i].err != nil {
 			// One unreachable run must not hide a tab that lives on another;
-			// report it only when nothing matches anywhere.
+			// report it only when nothing matches anywhere. Remember that the
+			// live view is incomplete: a partial match can no longer be assumed
+			// unique, because the run that did not answer may host a tab whose
+			// ID also contains the target.
 			unreachable = append(unreachable, fmt.Sprintf("%s: %v", rec.Addr, probes[i].err))
 			continue
 		}
@@ -294,13 +301,19 @@ func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target s
 			partial = append(partial, sess)
 		}
 	}
-	switch len(partial) {
-	case 1:
-		return partial[0].addr, partial[0].sessionID, nil
-	case 0:
-		return "", "", noLiveAttachSessionError(target, sessions, unreachable)
-	default:
+	switch {
+	case len(partial) > 1:
 		return "", "", ambiguousAttachSessionError(target, partial)
+	case len(partial) == 1 && len(unreachable) > 0:
+		// The bounded discovery deadline turned this probe into a partial view:
+		// the run that did not answer in time may serve another tab whose ID
+		// also contains the target, so the match is not known to be unique.
+		// Binding the proxy here would let later MCP sends go to the wrong tab.
+		return "", "", unverifiedPartialAttachError(target, partial[0], unreachable)
+	case len(partial) == 1:
+		return partial[0].addr, partial[0].sessionID, nil
+	default:
+		return "", "", noLiveAttachSessionError(target, sessions, unreachable)
 	}
 }
 
@@ -358,6 +371,15 @@ func ambiguousAttachSessionError(target string, matches []attachSession) error {
 		options = append(options, fmt.Sprintf("%s (run at %s)", match.sessionID, match.addr))
 	}
 	return fmt.Errorf("session %q is ambiguous: it matches %s; select one explicitly with --attach=<session-id>", target, strings.Join(options, ", "))
+}
+
+// unverifiedPartialAttachError reports a partial match that cannot be trusted
+// because at least one discovered run did not answer. A partial ID is only
+// unique across the live tabs the lookup could actually see; ask the caller for
+// the full session ID or a retry instead of starting the proxy on a guess.
+func unverifiedPartialAttachError(target string, match attachSession, unreachable []string) error {
+	slices.Sort(unreachable)
+	return fmt.Errorf("session %q only partly matches the live tab %s on the run at %s, but not every docker-agent run could be queried: %s; a partial session ID may also occur on a tab of a run that did not answer, so it is not safe to bind: pass the full session ID with --attach=<session-id> or retry", target, match.sessionID, match.addr, strings.Join(unreachable, ", "))
 }
 
 // noLiveAttachSessionError reports that an explicitly named session is not

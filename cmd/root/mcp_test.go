@@ -321,6 +321,48 @@ func TestResolveAttachTarget_StalledRunDoesNotDelayHealthyExactMatch(t *testing.
 		"a stalled unrelated run must not delay a healthy exact match for the full request timeout")
 }
 
+// TestResolveAttachTarget_StalledRunBlocksPartialMatchBinding is the regression
+// test for the fourth #4931 review: the bounded discovery deadline used to turn a
+// partial match on the run that answered into a "unique" match, even though the
+// run that did not answer within attachDiscoveryTimeout may serve another tab
+// whose ID also contains the target. A timed-out probe leaves a partial match
+// unverified, so the lookup must not bind the proxy to it; it must ask for the
+// full session ID or a retry.
+func TestResolveAttachTarget_StalledRunBlocksPartialMatchBinding(t *testing.T) {
+	t.Parallel()
+
+	stalled := attachStalledSessionsServer(t)
+	healthy := attachSessionsServer(t, "ab12-spawned")
+	runs := &fakeAttachRuns{records: []runregistry.Record{
+		attachTestRecord(stalled.URL, "stalled-initial"),
+		attachTestRecord(healthy.URL, "initial-tab"),
+	}}
+
+	_, _, err := resolveAttachTarget(t.Context(), runs, "ab12")
+	require.Error(t, err, "a timed-out probe must not turn a partial match into a unique one")
+	assert.Contains(t, err.Error(), "full session ID", "the error must ask for the full session ID")
+	assert.Contains(t, err.Error(), "retry", "the error must offer a retry")
+	assert.Contains(t, err.Error(), "ab12-spawned", "the partial match is reported to the caller")
+}
+
+func TestResolveAttachTarget_StalledRunStillAllowsHealthyExactMatch(t *testing.T) {
+	t.Parallel()
+
+	// Same two runs, but the target is the healthy run's complete session ID:
+	// a full-ID match does not depend on the unanswered run, so it still binds.
+	stalled := attachStalledSessionsServer(t)
+	healthy := attachSessionsServer(t, "ab12-spawned")
+	runs := &fakeAttachRuns{records: []runregistry.Record{
+		attachTestRecord(stalled.URL, "stalled-initial"),
+		attachTestRecord(healthy.URL, "initial-tab"),
+	}}
+
+	addr, sessionID, err := resolveAttachTarget(t.Context(), runs, "ab12-spawned")
+	require.NoError(t, err)
+	assert.Equal(t, healthy.URL, addr)
+	assert.Equal(t, "ab12-spawned", sessionID)
+}
+
 func TestResolveAttachTarget_RunDiscoveryStillResolvesLiveTab(t *testing.T) {
 	t.Parallel()
 
@@ -456,6 +498,30 @@ func TestMCPAttachSpaceSeparatedValueSelectsNamedTab(t *testing.T) {
 	require.Equal(t, 1, recorder.calls)
 	assert.Equal(t, srv.URL, recorder.addr)
 	assert.Equal(t, "spawned-b", recorder.sessionID)
+}
+
+// TestMCPAttachDoesNotStartProxyOnUnverifiedPartialMatch is the command-level
+// half of the fourth #4931 review: with a stalled run and a healthy run whose
+// only answered tab contains the requested partial ID, the advertised command
+// must fail with the "full session ID or retry" guidance and must not start the
+// stdio proxy at all.
+func TestMCPAttachDoesNotStartProxyOnUnverifiedPartialMatch(t *testing.T) {
+	t.Parallel()
+
+	stalled := attachStalledSessionsServer(t)
+	healthy := attachSessionsServer(t, "ab12-spawned")
+	runs := &fakeAttachRuns{records: []runregistry.Record{
+		attachTestRecord(stalled.URL, "stalled-initial"),
+		attachTestRecord(healthy.URL, "initial-tab"),
+	}}
+
+	cmd, recorder := newAttachTestCommand(runs)
+	cmd.SetArgs([]string{"--attach=ab12"})
+	err := cmd.ExecuteContext(t.Context())
+	require.Error(t, err, "an unverified partial match must fail instead of attaching")
+	assert.Zero(t, recorder.calls, "the stdio proxy must not be started on an unverified partial match")
+	assert.Contains(t, err.Error(), "full session ID", "the error must ask for the full session ID")
+	assert.Contains(t, err.Error(), "retry", "the error must offer a retry")
 }
 
 // TestMCPAttachWithoutValueSelectsMostRecentRun pins the bare --attach meaning:
