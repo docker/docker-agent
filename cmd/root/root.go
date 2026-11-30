@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/logging"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/paths"
+	"github.com/docker/docker-agent/pkg/programresume"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/jscommands"
 	"github.com/docker/docker-agent/pkg/selfupdate"
@@ -208,6 +209,17 @@ We collect anonymous usage data to help improve docker agent. To disable:
 }
 
 func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
+	// Remove the capability before startup can spawn any child, including the updater.
+	token := os.Getenv(programresume.TokenEnv)
+	if err := os.Unsetenv(programresume.TokenEnv); err != nil {
+		return err
+	}
+	var reExecEnv []string
+	if programresume.ValidToken(token) && plugin.RunningStandalone() {
+		ctx = context.WithValue(ctx, resumeTokenKey{}, token)
+		reExecEnv = []string{programresume.TokenEnv + "=" + token}
+	}
+
 	// Back MCP OAuth with the OS keyring for the CLI. Embedders that don't
 	// import cmd/root keep the default in-memory store.
 	keyringstore.Register()
@@ -222,8 +234,8 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 	// release and re-exec before doing any real work. Skipped for invocations
 	// where restarting would be wrong (plugin metadata handshake, shell
 	// completion) and always falls back to the current binary on any failure.
-	if selfupdate.Enabled() && !isManagementInvocation(args) {
-		selfupdate.Run(ctx, stdin, stderr)
+	if selfupdate.Enabled() && !isManagementInvocation(args) && !isResumeInstanceInvocation(args) {
+		selfupdate.Run(ctx, stdin, stderr, reExecEnv...)
 	}
 
 	rootCmd := NewRootCmd()
@@ -323,6 +335,18 @@ func isManagementInvocation(args []string) bool {
 	// just to print help text.
 	for _, arg := range args {
 		if arg == "--help" || arg == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+func isResumeInstanceInvocation(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "--resume-instance" || strings.HasPrefix(arg, "--resume-instance=") {
 			return true
 		}
 	}
