@@ -25,19 +25,22 @@ import (
 )
 
 // runStreamRecordingClient is a stubBackend variant that records the
-// model ref forwarded to RunAgent / RunAgentWithAgentName and lets the test
-// inject a synthetic dispatch error so the early-error path is exercised.
+// model ref and messages forwarded to RunAgent / RunAgentWithAgentName and
+// lets the test inject a synthetic dispatch error so the early-error path is
+// exercised.
 type runStreamRecordingClient struct {
 	stubBackend
 
 	runErr        error
 	gotModel      string
 	gotInvocation int
+	gotMessages   [][]api.Message
 }
 
-func (c *runStreamRecordingClient) RunAgent(_ context.Context, _, _ string, _ []api.Message, model string) (<-chan agentruntime.Event, error) {
+func (c *runStreamRecordingClient) RunAgent(_ context.Context, _, _ string, msgs []api.Message, model string) (<-chan agentruntime.Event, error) {
 	c.gotInvocation++
 	c.gotModel = model
+	c.gotMessages = append(c.gotMessages, msgs)
 	if c.runErr != nil {
 		return nil, c.runErr
 	}
@@ -113,6 +116,103 @@ func TestRuntime_SetAgentModel_LatestQueuedWins(t *testing.T) {
 	got := rt.pendingModelOverride
 	rt.pendingMu.Unlock()
 	assert.Equal(t, "second", got)
+}
+
+func newRecordingRuntime(t *testing.T) (*Runtime, *runStreamRecordingClient) {
+	t.Helper()
+
+	client := &runStreamRecordingClient{
+		stubBackend: stubBackend{
+			cfg: &latest.Config{Agents: latest.Agents{{Name: "test"}}},
+		},
+	}
+	rt, err := NewRuntime(client)
+	require.NoError(t, err)
+	return rt, client
+}
+
+// runTurn adds prompts to sess as user messages, then runs it to completion.
+func runTurn(t *testing.T, rt *Runtime, sess *session.Session, prompts ...string) {
+	t.Helper()
+
+	for _, prompt := range prompts {
+		sess.AddMessage(session.UserMessage(prompt))
+	}
+	for range rt.RunStream(t.Context(), sess) {
+	}
+}
+
+// submittedContents returns the text of the messages each run submitted.
+func submittedContents(runs [][]api.Message) [][]string {
+	contents := make([][]string, len(runs))
+	for i, run := range runs {
+		contents[i] = []string{}
+		for _, msg := range run {
+			contents[i] = append(contents[i], msg.Content)
+		}
+	}
+	return contents
+}
+
+// TestRuntime_RunStream_SubmitsOnlyNewMessages pins the fix for remote turns
+// resubmitting the whole conversation: the server appends every submitted
+// message to the session, so a run must carry only input it does not hold yet.
+func TestRuntime_RunStream_SubmitsOnlyNewMessages(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithID("s1"))
+
+	runTurn(t, rt, sess, "first")
+	runTurn(t, rt, sess, "second")
+	runTurn(t, rt, sess, "third")
+
+	assert.Equal(t, [][]string{{"first"}, {"second"}, {"third"}}, submittedContents(client.gotMessages))
+}
+
+// A retry adds no message: the server resumes from the history it holds.
+func TestRuntime_RunStream_RetrySubmitsNothing(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithID("s1"))
+
+	runTurn(t, rt, sess, "first")
+	runTurn(t, rt, sess)
+
+	assert.Equal(t, [][]string{{"first"}, {}}, submittedContents(client.gotMessages))
+}
+
+// A message the server never accepted goes out with the next run instead of
+// being dropped.
+func TestRuntime_RunStream_ResubmitsAfterDispatchError(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithID("s1"))
+
+	client.runErr = errors.New("dial tcp: connection refused")
+	runTurn(t, rt, sess, "first")
+
+	client.runErr = nil
+	runTurn(t, rt, sess, "second")
+	runTurn(t, rt, sess, "third")
+
+	assert.Equal(t, [][]string{{"first"}, {"first", "second"}, {"third"}}, submittedContents(client.gotMessages))
+}
+
+func TestRuntime_RunStream_TracksSubmissionsPerSession(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	first := session.New(session.WithID("s1"))
+	second := session.New(session.WithID("s2"))
+
+	runTurn(t, rt, first, "a1")
+	runTurn(t, rt, second, "b1")
+	runTurn(t, rt, first, "a2")
+
+	assert.Equal(t, [][]string{{"a1"}, {"b1"}, {"a2"}}, submittedContents(client.gotMessages))
 }
 
 // mcpPromptsClient is a stubBackend variant returning MCP prompts the

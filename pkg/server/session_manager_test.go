@@ -34,6 +34,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
@@ -331,6 +332,39 @@ func TestRunSession_MessagesNotAddedWhenBusy(t *testing.T) {
 	close(release)
 	for range ch1 {
 	}
+}
+
+// TestRunSession_RemoteRuntimeSubmitsEachPromptOnce guards the client/server
+// contract for remote turns: RunSession appends every message it receives, so
+// the remote runtime must not resend history the server already holds.
+func TestRunSession_RemoteRuntimeSubmitsEachPromptOnce(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New()
+	sm := newTestSessionManager(t, sess, &fakeRuntime{})
+	srv := httptest.NewServer(NewWithManager(sm, "").e)
+	t.Cleanup(srv.Close)
+	client, err := remote.NewClient(srv.URL)
+	require.NoError(t, err)
+	rt, err := remote.NewRuntime(client)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	local := session.New(session.WithID(sess.ID))
+	for _, prompt := range []string{"first", "second", "third"} {
+		local.AddMessage(session.UserMessage(prompt))
+		for range rt.RunStream(t.Context(), local) {
+		}
+	}
+	// A retry runs the session again without new input.
+	for range rt.RunStream(t.Context(), local) {
+	}
+
+	var got []string
+	for _, msg := range sess.GetAllMessages() {
+		got = append(got, msg.Message.Content)
+	}
+	assert.Equal(t, []string{"first", "second", "third"}, got)
 }
 
 // TestAddMessage_RejectsWhileSessionStreaming verifies the 409-busy guard

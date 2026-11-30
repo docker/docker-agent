@@ -54,7 +54,11 @@ type Runtime struct {
 	resolvedDefault   string
 	resolvedDefaultMu sync.Mutex
 
-	stateMu sync.Mutex // sessionID and pendingOAuthElicitations
+	// submitted counts, per session, the messages the server has accepted.
+	// A session first seen here is assumed to hold only unsent input.
+	submitted map[string]int
+
+	stateMu sync.Mutex // sessionID, submitted and pendingOAuthElicitations
 
 	reconcileMu       sync.RWMutex // snapshots must not race foreground delivery
 	backgroundInit    sync.Mutex
@@ -290,6 +294,7 @@ func NewRuntime(client Backend, opts ...Option) (*Runtime, error) {
 		client:        client,
 		agentFilename: "agent.yaml",
 		team:          team.New(),
+		submitted:     make(map[string]int),
 	}
 
 	for _, opt := range opts {
@@ -488,6 +493,8 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 			clear(r.pendingOAuthElicitations)
 		}
 		r.sessionID = sess.ID
+		// The server appends every message it receives to the session.
+		pending := messages[min(r.submitted[sess.ID], len(messages)):]
 		r.stateMu.Unlock()
 		r.startBackgroundEvents(ctx, sess.ID)
 
@@ -503,15 +510,20 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		var err error
 
 		if r.currentAgent != "" {
-			streamChan, err = r.client.RunAgentWithAgentName(ctx, sess.ID, r.agentFilename, r.currentAgent, messages, model)
+			streamChan, err = r.client.RunAgentWithAgentName(ctx, sess.ID, r.agentFilename, r.currentAgent, pending, model)
 		} else {
-			streamChan, err = r.client.RunAgent(ctx, sess.ID, r.agentFilename, messages, model)
+			streamChan, err = r.client.RunAgent(ctx, sess.ID, r.agentFilename, pending, model)
 		}
 
+		// On failure the messages stay pending and go out with the next run.
 		if err != nil {
 			sendClientEvent(ctx, events, agentruntime.Error(fmt.Sprintf("failed to start remote agent: %v", err)))
 			return
 		}
+
+		r.stateMu.Lock()
+		r.submitted[sess.ID] = len(messages)
+		r.stateMu.Unlock()
 
 		// Server accepted the request, so the override (if any) has been
 		// forwarded; clear it but only if no concurrent SetAgentModel
