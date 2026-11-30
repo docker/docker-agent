@@ -1,14 +1,11 @@
 package tui_test
 
 import (
-	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/config"
@@ -156,31 +153,16 @@ func startReplayProxy(t *testing.T, options *fake.ProxyOptions) *config.RuntimeC
 
 	cassettePath := filepath.Join("testdata", "cassettes", t.Name())
 
-	matcher := fake.DefaultMatcher(func(err error) { require.NoError(t, err) })
-
-	proxyURL, cleanup, err := fake.StartProxyWithOptions(
-		t.Context(),
-		cassettePath,
-		recorder.ModeReplayOnly,
-		matcher,
-		func(string, *http.Request) {}, // no API keys needed for replay
-		options,
-	)
+	proxyURL, cleanup, err := fake.StartReplayProxy(t.Context(), cassettePath, options, func(err error) {
+		require.NoError(t, err)
+	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cleanup()) })
 
 	return &config.RuntimeConfig{
 		Config: config.Config{ModelsGateway: proxyURL},
-		EnvProviderForTests: &mapEnvProvider{
+		EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{
 			environment.DockerDesktopTokenEnv: "DUMMY",
-		},
+		}),
 	}
-}
-
-// mapEnvProvider is a static environment.Provider for tests.
-type mapEnvProvider map[string]string
-
-func (p *mapEnvProvider) Get(_ context.Context, name string) (string, bool) {
-	v, ok := (*p)[name]
-	return v, ok
 }
