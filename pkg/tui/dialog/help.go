@@ -155,7 +155,7 @@ func (d *helpDialog) renderMatches(c *helpCatalog, terms []string) {
 func renderHelpRow(width int, match helpBindingMatch) []string {
 	const gap = 2
 	label := strings.Join(match.binding.Keys(), ", ")
-	description := match.binding.Help().Desc
+	description := match.description()
 	keyStyle := styles.HighlightWhiteStyle
 	descStyle := styles.SecondaryStyle
 	if width < 8 {

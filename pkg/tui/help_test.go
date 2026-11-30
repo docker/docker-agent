@@ -53,6 +53,7 @@ func TestStatusBarOnlyAdvertisesHelp(t *testing.T) {
 	open := openHelpWithKey(t, m, tea.KeyPressMsg{Code: 'h', Mod: tea.ModCtrl})
 	view := ansi.Strip(open.Model.View())
 	require.Contains(t, view, "Composer")
+	require.Contains(t, view, "Send message")
 	require.Contains(t, view, "shift+enter, ctrl+j")
 	require.Contains(t, view, "Application")
 	require.Contains(t, view, "ctrl+k")

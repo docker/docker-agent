@@ -115,6 +115,11 @@ type helpBindingMatch struct {
 	desc    []helpSpan
 }
 
+// description is shared by search and rendering so highlight offsets stay aligned.
+func (m helpBindingMatch) description() string {
+	return capitalizeFirst(m.binding.Help().Desc)
+}
+
 type helpMatch struct {
 	section     int
 	title, note []helpSpan
@@ -175,8 +180,9 @@ func matchHelpBinding(binding key.Binding, terms []helpTerm, sectionScores []int
 			return strings.EqualFold(alias, terms[0].text)
 		})
 	}
+	description := match.description()
 	for i, term := range terms {
-		keys, desc := term.matchKeys(binding.Keys()), term.match(binding.Help().Desc)
+		keys, desc := term.matchKeys(binding.Keys()), term.match(description)
 		match.keys = addHelpSpan(match.keys, keys)
 		match.desc = addHelpSpan(match.desc, desc)
 		if direct := max(keys.score, desc.score); direct > 0 {

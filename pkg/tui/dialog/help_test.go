@@ -92,7 +92,7 @@ func TestHelpHighlightsMatchSources(t *testing.T) {
 	d := NewHelpDialog([]HelpSection{{
 		Title: "Tabs", Note: "After closing the dialog.",
 		Bindings: []key.Binding{
-			key.NewBinding(key.WithKeys("ctrl+n", "alt+right"), key.WithHelp("", "Next tab")),
+			key.NewBinding(key.WithKeys("ctrl+n", "alt+right"), key.WithHelp("", "next tab")),
 			key.NewBinding(key.WithKeys("ctrl+p"), key.WithHelp("", "Previous tab")),
 		},
 	}}).(*helpDialog)
@@ -107,7 +107,8 @@ func TestHelpHighlightsMatchSources(t *testing.T) {
 	catalog := view("")
 	require.Contains(t, catalog, heading.Render("Tabs"))
 	require.Contains(t, catalog, styles.HighlightWhiteStyle.Render("ctrl+n, alt+right"))
-	mixed := view("tabs dialog alt+right next")
+	require.Contains(t, catalog, styles.SecondaryStyle.Render("Next tab"))
+	mixed := view("tabs dialog alt+right NEXT")
 	require.Contains(t, mixed, highlight(heading, "Tabs"))
 	require.Contains(t, mixed, highlight(styles.DialogHelpStyle, "dialog"))
 	require.Contains(t, mixed, highlight(styles.HighlightWhiteStyle, "alt+right"))
