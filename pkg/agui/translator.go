@@ -21,15 +21,16 @@ const (
 	emptyToolResult = "(no output)"
 )
 
-// translator turns the runtime events of one run into AG-UI events. It keeps
-// the stream well formed: every started message, tool call and step is ended
-// before RUN_FINISHED, and nothing follows a terminal event.
+// translator keeps the stream well formed: everything started is ended before
+// the terminal event, and nothing follows it.
 type translator struct {
 	threadID string
 	runID    string
 
 	started bool
 	done    bool
+	// lastError is reported when the run stops: not every error ends a run.
+	lastError *runtime.ErrorEvent
 
 	text      streamedMessage
 	reasoning streamedMessage
@@ -99,21 +100,14 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if e.SessionID != t.threadID {
 			break
 		}
-		switch e.Reason {
-		case runtime.TurnEndReasonCanceled:
-			out = t.fail("run canceled", errorCodeCanceled)
-		case runtime.TurnEndReasonError:
-			out = t.fail("run failed", errorCodeFailed)
-		default:
-			out = t.finish(out)
-		}
+		out = t.stop(e.Reason)
 
 	case *runtime.ErrorEvent:
 		// A sub-agent failure is reported to its parent as a tool result.
 		if e.SessionID != "" && e.SessionID != t.threadID {
 			break
 		}
-		out = t.fail(cmp.Or(e.Error, "run failed"), cmp.Or(e.Code, errorCodeFailed))
+		t.lastError = e
 
 	case *runtime.AgentChoiceEvent:
 		if e.Content == "" {
@@ -180,7 +174,7 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 			break
 		}
 		if _, known := t.toolCalls[id]; !known {
-			out = t.startToolCall(out, id, cmp.Or(e.ToolDefinition.Name, "tool"))
+			out = t.startToolCall(out, id, e.ToolDefinition.Name)
 		}
 		out = t.endToolCall(out, id)
 		out = append(out, events.NewToolCallResultEvent(id+"-result", id, cmp.Or(e.Response, emptyToolResult)))
@@ -209,16 +203,37 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 	return out
 }
 
-// end terminates a run whose event stream closed. canceled tells whether the
-// request was abandoned.
+// end terminates a run whose event stream closed without a stop event.
 func (t *translator) end(canceled bool) []events.Event {
-	if t.done {
+	switch {
+	case t.done:
 		return nil
-	}
-	if canceled {
+	case canceled:
 		return t.fail("run canceled", errorCodeCanceled)
+	case t.lastError != nil:
+		return t.failWithLastError("", errorCodeFailed)
 	}
-	return t.finish(nil)
+	return t.fail("run ended without reporting its outcome", errorCodeFailed)
+}
+
+// stop terminates the run for the reason the runtime gave.
+func (t *translator) stop(reason string) []events.Event {
+	switch reason {
+	case runtime.TurnEndReasonCanceled:
+		return t.fail("run canceled", errorCodeCanceled)
+	case runtime.TurnEndReasonError:
+		return t.failWithLastError("run failed", errorCodeFailed)
+	case runtime.TurnEndReasonNormal:
+		return t.finish()
+	case "":
+		// No turn ran: a cached answer, or a failure before the first turn.
+		if t.lastError != nil {
+			return t.failWithLastError("", errorCodeFailed)
+		}
+		return t.finish()
+	}
+	// The run was cut short: iteration or budget limit, hook, loop detection.
+	return t.failWithLastError("run stopped: "+reason, reason)
 }
 
 func (t *translator) start(out []events.Event) []events.Event {
@@ -229,22 +244,39 @@ func (t *translator) start(out []events.Event) []events.Event {
 	return append(out, events.NewRunStartedEvent(t.threadID, t.runID))
 }
 
-func (t *translator) finish(out []events.Event) []events.Event {
-	out = t.closeMessages(t.start(out))
-	for _, id := range slices.Clone(t.openCalls) {
-		out = t.endToolCall(out, id)
-	}
-	for len(t.steps) > 0 {
-		out = t.finishStep(out, t.steps[len(t.steps)-1])
+func (t *translator) finish() []events.Event {
+	out := t.closeAll(t.start(nil))
+	// The run went on after this error.
+	if t.lastError != nil {
+		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
 	}
 	t.done = true
 	return append(out, events.NewRunFinishedEvent(t.threadID, t.runID))
 }
 
 func (t *translator) fail(message, code string) []events.Event {
-	out := t.start(nil)
+	out := t.closeAll(t.start(nil))
 	t.done = true
 	return append(out, events.NewRunErrorEvent(message, events.WithErrorCode(code), events.WithRunID(t.runID)))
+}
+
+// failWithLastError prefers the runtime's own error over the defaults.
+func (t *translator) failWithLastError(message, code string) []events.Event {
+	if e := t.lastError; e != nil {
+		message, code = cmp.Or(e.Error, message), cmp.Or(e.Code, code)
+	}
+	return t.fail(cmp.Or(message, "run failed"), code)
+}
+
+func (t *translator) closeAll(out []events.Event) []events.Event {
+	out = t.closeMessages(out)
+	for _, id := range slices.Clone(t.openCalls) {
+		out = t.endToolCall(out, id)
+	}
+	for len(t.steps) > 0 {
+		out = t.finishStep(out, t.steps[len(t.steps)-1])
+	}
+	return out
 }
 
 func (t *translator) custom(name string, value any) []events.Event {
@@ -278,7 +310,8 @@ func (t *translator) startToolCall(out []events.Event, id, name string) []events
 	out = t.closeMessages(t.start(out))
 	t.toolCalls[id] = true
 	t.openCalls = append(t.openCalls, id)
-	return append(out, events.NewToolCallStartEvent(id, name))
+	// The SDK rejects a tool call without a name.
+	return append(out, events.NewToolCallStartEvent(id, cmp.Or(name, "tool")))
 }
 
 func (t *translator) endToolCall(out []events.Event, id string) []events.Event {

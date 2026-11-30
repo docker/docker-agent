@@ -30,6 +30,7 @@ func TestRun_ServesUntilCanceled(t *testing.T) {
 	post := func(token string) int {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+ln.Addr().String()+Path, strings.NewReader(`{"threadId":"t"}`))
 		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		}

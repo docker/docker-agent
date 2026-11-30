@@ -150,11 +150,13 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 				"RUN_STARTED runId=run threadId=thread",
 				"TEXT_MESSAGE_START messageId=m1 role=assistant",
 				"TEXT_MESSAGE_CONTENT delta=partial messageId=m1",
+				"TEXT_MESSAGE_END messageId=m1",
 				"RUN_ERROR code=rate_limited message=slow down runId=run",
 			},
 		},
-		"error before the stream started": {
+		"error without a stop event": {
 			events: []runtime.Event{runtime.Error("no model")},
+			end:    true,
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
 				"RUN_ERROR code=run_failed message=no model runId=run",
@@ -182,7 +184,54 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 				"TEXT_MESSAGE_START messageId=m1 role=assistant",
 				"TEXT_MESSAGE_CONTENT delta=partial messageId=m1",
 				"TEXT_MESSAGE_END messageId=m1",
+				"RUN_ERROR code=run_failed message=run ended without reporting its outcome runId=run",
+			},
+		},
+		"failed before the first turn": {
+			events: []runtime.Event{
+				runtime.ErrorForSession("thread", "tool setup failed"),
+				runtime.StreamStopped("thread", "root", ""),
+			},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"RUN_ERROR code=run_failed message=tool setup failed runId=run",
+			},
+		},
+		"no turn ran": {
+			events: []runtime.Event{runtime.StreamStopped("thread", "root", "")},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
 				"RUN_FINISHED runId=run threadId=thread",
+			},
+		},
+		"iteration limit": {
+			events: []runtime.Event{
+				partial("call-1", "lookup", "{}"),
+				runtime.StreamStopped("thread", "root", runtime.StreamStopReasonMaxIterations),
+			},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"TOOL_CALL_START toolCallId=call-1 toolCallName=lookup",
+				"TOOL_CALL_ARGS delta={} toolCallId=call-1",
+				"TOOL_CALL_END toolCallId=call-1",
+				"RUN_ERROR code=max_iterations message=run stopped: max_iterations runId=run",
+			},
+		},
+		"budget exceeded": {
+			events: []runtime.Event{runtime.StreamStopped("thread", "root", "budget_exceeded")},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"RUN_ERROR code=budget_exceeded message=run stopped: budget_exceeded runId=run",
+			},
+		},
+		"hook blocked": {
+			events: []runtime.Event{
+				runtime.ErrorWithCodeForSession("thread", runtime.ErrorCodeHookBlocked, "denied by policy"),
+				runtime.StreamStopped("thread", "root", "hook_blocked"),
+			},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"RUN_ERROR code=" + runtime.ErrorCodeHookBlocked + " message=denied by policy runId=run",
 			},
 		},
 		"stream closed by a cancellation": {
@@ -235,4 +284,55 @@ func TestTranslator_CustomEvents(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"docker-agent.warning", "docker-agent.session_title", "docker-agent.model_fallback"}, names)
+}
+
+// A failed compaction reports an error and the run goes on.
+func TestTranslator_ErrorDoesNotEndTheRun(t *testing.T) {
+	t.Parallel()
+
+	tr := newTranslator("thread", "run")
+	compaction := runtime.ErrorForSession("thread", "compaction failed")
+	var out []events.Event
+	for _, event := range []runtime.Event{
+		runtime.StreamStarted("thread", "root"),
+		compaction,
+		runtime.AgentChoice("root", "thread", "answer", "msg-1"),
+		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+	} {
+		out = append(out, tr.translate(event)...)
+	}
+	require.NoError(t, events.ValidateSequence(out))
+
+	kinds := make([]events.EventType, 0, len(out))
+	for _, event := range out {
+		kinds = append(kinds, event.Type())
+	}
+	require.Equal(t, []events.EventType{
+		events.EventTypeRunStarted,
+		events.EventTypeTextMessageStart,
+		events.EventTypeTextMessageContent,
+		events.EventTypeTextMessageEnd,
+		events.EventTypeCustom,
+		events.EventTypeRunFinished,
+	}, kinds)
+	custom, ok := out[4].(*events.CustomEvent)
+	require.True(t, ok)
+	assert.Equal(t, "docker-agent.error", custom.Name)
+	assert.Same(t, compaction, custom.Value)
+}
+
+// The SDK encoder rejects a tool call without a name, which would end the stream.
+func TestTranslator_UnnamedToolCallIsValid(t *testing.T) {
+	t.Parallel()
+
+	tr := newTranslator("thread", "run")
+	for _, event := range []runtime.Event{
+		runtime.ToolCall(tools.ToolCall{ID: "whole"}, tools.Tool{}, "root"),
+		partial("streamed", "", "{}"),
+		runtime.ToolCallResponse("orphan", tools.Tool{}, nil, "ok", "root"),
+	} {
+		for _, out := range tr.translate(event) {
+			require.NoError(t, out.Validate(), out.Type())
+		}
+	}
 }

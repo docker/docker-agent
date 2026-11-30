@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -12,6 +13,9 @@ import (
 )
 
 const maxIDLength = 256
+
+// The threadId becomes the session ID, which names files and directories.
+var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 var knownRoles = []types.Role{
 	types.RoleDeveloper, types.RoleSystem, types.RoleAssistant, types.RoleUser,
@@ -32,8 +36,7 @@ type runInput struct {
 	newMessages []userMessage
 }
 
-// decodeRunInput reads and validates a RunAgentInput. Fields this server does
-// not implement are rejected rather than ignored.
+// decodeRunInput reads and validates a RunAgentInput; tools, state and resume are rejected.
 func decodeRunInput(body io.Reader) (*runInput, error) {
 	dec := json.NewDecoder(body)
 	var raw json.RawMessage
@@ -55,6 +58,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err := validateID("threadId", in.ThreadID); err != nil {
 		return nil, err
 	}
+	if !threadIDPattern.MatchString(in.ThreadID) {
+		return nil, errors.New("threadId must start with a letter or digit and contain only letters, digits, '.', '_' and '-'")
+	}
 	if err := validateID("runId", in.RunID); err != nil {
 		return nil, err
 	}
@@ -68,27 +74,41 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		return nil, errors.New("resume: interrupts are not supported")
 	}
 
-	messages := make([]userMessage, 0, len(in.Messages))
+	// The session is the source of truth: only the trailing user messages are read.
+	var tail []int
 	for i, m := range in.Messages {
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
+		}
+		if len(m.ID) > maxIDLength {
+			return nil, fmt.Errorf("messages[%d]: id is longer than %d bytes", i, maxIDLength)
 		}
 		if !slices.Contains(knownRoles, m.Role) {
 			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
 		}
 		if m.Role != types.RoleUser {
-			// The server-side session is the source of truth for history.
-			messages = messages[:0]
+			tail = tail[:0]
 			continue
 		}
+		tail = append(tail, i)
+	}
+	if len(tail) == 0 {
+		return nil, errors.New("messages: the history must end with a user message")
+	}
+
+	messages := make([]userMessage, 0, len(tail))
+	seen := make(map[string]bool, len(tail))
+	for _, i := range tail {
+		m := in.Messages[i]
+		if seen[m.ID] {
+			return nil, fmt.Errorf("messages[%d]: duplicate id %q", i, m.ID)
+		}
+		seen[m.ID] = true
 		text, err := userText(m.Content)
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
 		messages = append(messages, userMessage{id: m.ID, text: text})
-	}
-	if len(messages) == 0 {
-		return nil, errors.New("messages: the history must end with a user message")
 	}
 
 	return &runInput{threadID: in.ThreadID, runID: in.RunID, newMessages: messages}, nil

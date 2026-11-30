@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -118,7 +119,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	}
 
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
-	handler, err := srv.handler(options)
+	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
 	}
@@ -132,8 +133,8 @@ type server struct {
 	safety     servesafety.Resolved
 	workingDir string
 
-	// active holds the threads with a run in progress.
-	active concurrent.Map[string, struct{}]
+	active       concurrent.Map[string, struct{}]
+	drainTimeout time.Duration
 
 	// mu orders new runs against shutdown: none starts once closing is set.
 	mu      sync.Mutex
@@ -141,7 +142,6 @@ type server struct {
 	runs    sync.WaitGroup
 }
 
-// beginRun registers a run, unless the server is shutting down.
 func (s *server) beginRun() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,10 +153,11 @@ func (s *server) beginRun() bool {
 }
 
 func newServer(t *team.Team, agentName string, store session.Store, safety servesafety.Resolved, workingDir string) *server {
-	return &server{team: t, agentName: agentName, store: store, safety: safety, workingDir: workingDir}
+	return &server{team: t, agentName: agentName, store: store, safety: safety, workingDir: workingDir, drainTimeout: runDrainTimeout}
 }
 
-func (s *server) handler(options RunOptions) (http.Handler, error) {
+// handler serves the endpoint for a listener bound to addr.
+func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -175,20 +176,37 @@ func (s *server) handler(options RunOptions) (http.Handler, error) {
 	e.Use(echolog.RedactedRequestLogger())
 	e.Use(middleware.BodyLimit(strconv.Itoa(maxRequestBytes)))
 
-	e.POST(Path, s.handleRun)
+	e.POST(Path, s.handleRun, requireJSON)
 
+	var handler http.Handler = e
+	// Without a token, only the Host check stops a DNS-rebinding page.
+	if tcp, ok := addr.(*net.TCPAddr); ok && tcp.IP.IsLoopback() && options.AuthToken == "" {
+		handler = httpsec.LoopbackHost(handler)
+	}
 	// otelhttp extracts the caller's trace context; the span covers the stream.
-	return otelhttp.NewHandler(e, "agui.run"), nil
+	return otelhttp.NewHandler(handler, "agui.run"), nil
 }
 
-// serve runs httpServer until ctx is canceled, then returns once the runs it
-// was serving have stopped using the session store.
+// requireJSON makes a cross-origin browser request need a CORS preflight.
+func requireJSON(next echo.HandlerFunc) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		mediaType, _, err := mime.ParseMediaType(c.Request().Header.Get(echo.HeaderContentType))
+		if err != nil || mediaType != echo.MIMEApplicationJSON {
+			return writeError(c, http.StatusUnsupportedMediaType, "Content-Type must be application/json")
+		}
+		return next(c)
+	}
+}
+
+// serve runs httpServer until ctx is canceled, then gives its runs drainTimeout to stop.
 func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.Listener) error {
 	// Closing the connections cancels the in-flight runs.
 	stop := context.AfterFunc(ctx, func() { _ = httpServer.Close() })
 	defer stop()
 
 	err := httpServer.Serve(ln)
+	// Serve may also fail on its own: the runs are canceled either way.
+	_ = httpServer.Close()
 
 	s.mu.Lock()
 	s.closing = true
@@ -200,8 +218,9 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	}()
 	select {
 	case <-drained:
-	case <-time.After(runDrainTimeout):
-		slog.WarnContext(ctx, "AG-UI runs still active at shutdown")
+	case <-time.After(s.drainTimeout):
+		// A run that ignores its cancellation must not block the shutdown.
+		slog.WarnContext(ctx, "Abandoning AG-UI runs still active at shutdown")
 	}
 
 	if err != nil && !errors.Is(err, http.ErrServerClosed) && ctx.Err() == nil {
@@ -223,7 +242,8 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {
-		cfg.AllowOriginFunc = func(origin string) (bool, error) { return origins.MatchPattern(origin), nil }
+		// Echo ignores AllowOrigins once AllowOriginFunc is set.
+		cfg.AllowOriginFunc = func(origin string) (bool, error) { return origins.Match(origin), nil }
 	}
 	return cfg, nil
 }
@@ -316,7 +336,7 @@ func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Ses
 			return nil, errNoNewMessage
 		}
 
-		// Tool and history limits are not persisted.
+		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
 			opt(sess)
 		}
@@ -354,9 +374,8 @@ func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Ses
 	return sess, nil
 }
 
-// addUserMessages appends messages to sess. The runtime stores the session
-// and its prompt (the last message) when the run starts; the messages before
-// the prompt are stored here.
+// addUserMessages appends messages to sess. The runtime stores the prompt
+// (the last message); the ones before it are stored here.
 func (s *server) addUserMessages(ctx context.Context, sess *session.Session, messages []userMessage) error {
 	if len(messages) > 1 {
 		if err := s.store.UpdateSession(ctx, sess); err != nil {
@@ -377,7 +396,6 @@ func (s *server) addUserMessages(ctx context.Context, sess *session.Session, mes
 	return nil
 }
 
-// runner is the part of the runtime a run needs.
 type runner interface {
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
@@ -405,6 +423,11 @@ func (s *server) stream(c echo.Context, rt runner, sess *session.Session, in *ru
 			if !writable || ctx.Err() != nil {
 				return
 			}
+			// Not a write failure: the client is still there.
+			if err := ev.Validate(); err != nil {
+				slog.ErrorContext(ctx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				continue
+			}
 			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
 				// The client is gone: stop the run, keep draining it.
 				slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
@@ -416,9 +439,11 @@ func (s *server) stream(c echo.Context, rt runner, sess *session.Session, in *ru
 
 	tr := newTranslator(in.threadID, in.runID)
 	for event := range rt.RunStream(ctx, sess) {
-		// Nobody can answer over AG-UI yet, and the runtime waits for a reply.
+		// Nobody can answer over AG-UI, and the runtime waits for a reply.
 		if e, ok := event.(*runtime.ElicitationRequestEvent); ok {
-			_ = rt.ResumeElicitation(ctx, tools.ElicitationActionDecline, nil, e.ElicitationID)
+			if err := rt.ResumeElicitation(ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
+				slog.WarnContext(ctx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
+			}
 		}
 		write(tr.translate(event))
 	}

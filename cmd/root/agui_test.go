@@ -32,5 +32,7 @@ func TestAGUIRejectsInvalidSafety(t *testing.T) {
 
 	cmd := newAGUICmd()
 	cmd.SetArgs([]string{"agent.yaml", "--safety", "reckless"})
-	require.Error(t, cmd.ExecuteContext(t.Context()))
+	err := cmd.ExecuteContext(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid --safety value")
 }

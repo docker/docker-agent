@@ -181,12 +181,17 @@ type testServer struct {
 // startServer serves tm over AG-UI on a loopback port until the test ends.
 func startServer(t *testing.T, tm *team.Team, store session.Store, options RunOptions) *testServer {
 	t.Helper()
+	return startServerWithSafety(t, tm, store, session.SafetyPolicyAutonomous, options)
+}
 
-	srv := newServer(tm, "root", store, autonomous, testWorkspaceRoot)
-	handler, err := srv.handler(options)
-	require.NoError(t, err)
+func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions) *testServer {
+	t.Helper()
 
 	ln := listen(t)
+	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
+	handler, err := srv.handler(options, ln.Addr())
+	require.NoError(t, err)
+
 	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	done := make(chan error, 1)
 	go func() { done <- srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}, ln) }()
@@ -269,6 +274,9 @@ func (s *testServer) exchange(ctx context.Context, req request) (*reply, error) 
 	httpReq.Header.Set("Accept", "text/event-stream")
 	for key, value := range req.headers {
 		httpReq.Header.Set(key, value)
+	}
+	if host := req.headers["Host"]; host != "" {
+		httpReq.Host = host
 	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {

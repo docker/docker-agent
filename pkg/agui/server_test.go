@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -414,6 +415,12 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"missing threadId":      {`{"runId":"r","messages":[` + user + `]}`, "threadId is required"},
 		"blank threadId":        {`{"threadId":" ","runId":"r","messages":[` + user + `]}`, "threadId is required"},
 		"oversized threadId":    {`{"threadId":"` + strings.Repeat("x", 257) + `","runId":"r","messages":[` + user + `]}`, "threadId is longer"},
+		"parent dir threadId":   {`{"threadId":"..","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"current dir threadId":  {`{"threadId":".","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"path threadId":         {`{"threadId":"a/../b","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"control char threadId": {`{"threadId":"a\nb","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"oversized message id":  {`{"threadId":"t","runId":"r","messages":[{"id":"` + strings.Repeat("x", 257) + `","role":"user","content":"Hi"}]}`, "messages[0]: id is longer"},
+		"duplicate message id":  {`{"threadId":"t","runId":"r","messages":[` + user + `,` + user + `]}`, "messages[1]: duplicate id"},
 		"mistyped threadId":     {`{"threadId":7,"runId":"r","messages":[` + user + `]}`, "invalid RunAgentInput"},
 		"missing runId":         {`{"threadId":"t","messages":[` + user + `]}`, "runId is required"},
 		"frontend tools":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"confirm","description":"d","parameters":{}}]}`, "frontend tools are not supported"},
@@ -568,10 +575,10 @@ func TestServe_ShutdownWaitsForRuns(t *testing.T) {
 	prov := script(toolCall("wait", "{}"))
 	tm := singleAgentTeam(prov, dagent.WithTools(blockingTool(started, &canceled)))
 	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
-	handler, err := srv.handler(RunOptions{})
+	ln := listen(t)
+	handler, err := srv.handler(RunOptions{}, ln.Addr())
 	require.NoError(t, err)
 
-	ln := listen(t)
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
 	served := make(chan error, 1)
@@ -612,4 +619,236 @@ func TestRun_RejectedWhileShuttingDown(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, status)
 	assert.Contains(t, body, "shutting down")
 	assert.Zero(t, prov.callCount())
+}
+
+// The session ID names the directory removed when a session ends: ".."
+// would name the temp dir itself. Not parallel: it confines os.TempDir.
+func TestRun_ThreadIDCannotEscapeTheToolResultDir(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "tmp")
+	sentinel := filepath.Join(tmp, "docker-agent-tool-results", "other-session", "result.txt")
+	require.NoError(t, os.MkdirAll(filepath.Dir(sentinel), 0o700))
+	require.NoError(t, os.WriteFile(sentinel, []byte("kept"), 0o600))
+	t.Setenv("TMPDIR", tmp)
+
+	prov := script(text("never"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	for _, threadID := range []string{"..", ".", "../x", "x/..", `..\x`, "-rf", ".hidden"} {
+		status, _, body := server.post(t, userInput(threadID, "run-1", "u1:Hi"))
+		assert.Equal(t, http.StatusBadRequest, status, threadID)
+		assert.Contains(t, body, "threadId", threadID)
+	}
+	assert.Zero(t, prov.callCount())
+	assert.FileExists(t, sentinel)
+
+	lines := server.run(t, userInput("3f2b8c1e-7a4d-4a0b-9f6e-1c2d3e4f5a6b", "run-1", "u1:Hi"))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=3f2b8c1e-7a4d-4a0b-9f6e-1c2d3e4f5a6b", lines[len(lines)-1])
+	assert.FileExists(t, sentinel)
+}
+
+func TestRun_DiscardedHistoryIsNotValidated(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("ok"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	lines := server.run(t, `{"threadId":"thread-1","runId":"run-1","messages":[
+		{"id":"u1","role":"user","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]},
+		{"id":"u1","role":"user","content":""},
+		{"id":"a1","role":"assistant","content":"seen"},
+		{"id":"u2","role":"user","content":"Hi"}
+	]}`)
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+	assert.Equal(t, []string{"user: Hi"}, prov.conversation(0))
+}
+
+// A page on another site can only send a "simple" request without a preflight,
+// and reaches a loopback server only through a rebound DNS name.
+func TestServer_RejectsCrossSiteRequestsWithoutToken(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hello"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+	body := userInput("thread-1", "run-1", "u1:Hi")
+
+	for name, tc := range map[string]struct {
+		headers map[string]string
+		want    int
+	}{
+		"simple content type": {map[string]string{"Content-Type": "text/plain", "Origin": "https://evil.example.com"}, http.StatusUnsupportedMediaType},
+		"form content type":   {map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, http.StatusUnsupportedMediaType},
+		"no content type":     {map[string]string{"Content-Type": ""}, http.StatusUnsupportedMediaType},
+		"rebound host":        {map[string]string{"Host": "evil.example.com"}, http.StatusForbidden},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := server.exchange(t.Context(), request{body: body, headers: tc.headers})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got.status, got.body)
+		})
+	}
+	assert.Zero(t, prov.callCount())
+	sessions, err := server.store.GetSessions(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, sessions)
+
+	got, err := server.exchange(t.Context(), request{body: body, headers: map[string]string{"Content-Type": "application/json; charset=utf-8"}})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, got.status, got.body)
+}
+
+// A token-protected server is reached by name: the token is its protection.
+func TestServer_TokenAllowsAnyHost(t *testing.T) {
+	t.Parallel()
+
+	server := startServer(t, singleAgentTeam(script(text("Hello"))), session.NewInMemorySessionStore(), RunOptions{AuthToken: "secret"})
+
+	got, err := server.exchange(t.Context(), request{
+		body:    userInput("thread-1", "run-1", "u1:Hi"),
+		headers: map[string]string{"Host": "agent.example.com", "Authorization": "Bearer secret"},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, got.status, got.body)
+}
+
+func TestServer_CORSOrigins(t *testing.T) {
+	t.Parallel()
+
+	const (
+		literal = "https://app.example.com"
+		pattern = `~^https://[a-z]+\.dev\.example\.com$`
+	)
+	for name, tc := range map[string]struct {
+		spec    string
+		allowed []string
+		denied  []string
+	}{
+		"literal": {literal, []string{"https://app.example.com"}, []string{"https://x.dev.example.com", "https://evil.example.com"}},
+		"pattern": {pattern, []string{"https://x.dev.example.com"}, []string{"https://app.example.com", "https://evil.example.com"}},
+		"mixed":   {literal + "," + pattern, []string{"https://app.example.com", "https://x.dev.example.com"}, []string{"https://evil.example.com"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			server := startServer(t, singleAgentTeam(script()), session.NewInMemorySessionStore(), RunOptions{CORSOrigin: tc.spec})
+			preflight := func(origin string) string {
+				got, err := server.exchange(t.Context(), request{method: http.MethodOptions, headers: map[string]string{
+					"Origin":                        origin,
+					"Access-Control-Request-Method": http.MethodPost,
+				}})
+				require.NoError(t, err)
+				return got.header.Get("Access-Control-Allow-Origin")
+			}
+			for _, origin := range tc.allowed {
+				assert.Equal(t, origin, preflight(origin))
+			}
+			for _, origin := range tc.denied {
+				assert.Empty(t, preflight(origin), origin)
+			}
+		})
+	}
+}
+
+// Without an approver, a tool that needs one is denied, not awaited.
+func TestRun_SafetyPolicyDeniesTools(t *testing.T) {
+	t.Parallel()
+
+	for _, policy := range []session.SafetyPolicy{session.SafetyPolicyRestricted, session.SafetyPolicyStrict, session.SafetyPolicyBalanced} {
+		t.Run(string(policy), func(t *testing.T) {
+			t.Parallel()
+
+			var executions atomic.Int32
+			prov := script(toolCall("lookup", "{}"), text("done"))
+			server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(), policy, RunOptions{})
+
+			lines := server.run(t, userInput("thread-1", "run-1", "u1:Weather?"))
+			assert.Zero(t, executions.Load())
+			assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+			var result string
+			for _, line := range lines {
+				if strings.HasPrefix(line, "TOOL_CALL_RESULT") {
+					result = line
+				}
+			}
+			assert.NotEmpty(t, result, lines)
+			assert.NotContains(t, result, "sunny")
+		})
+	}
+}
+
+// A thread created under a wider policy does not keep it.
+func TestRun_ResumedThreadFollowsTheServerSafetyPolicy(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	var executions atomic.Int32
+	prov := script(toolCall("lookup", "{}"), text("one"), toolCall("lookup", "{}"), text("two"))
+	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
+
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	startServer(t, tm, store, RunOptions{}).run(t, userInput("thread-1", "run-1", "u1:first"))
+	require.EqualValues(t, 1, executions.Load())
+	require.NoError(t, store.Close())
+
+	reopened, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	restricted := startServerWithSafety(t, tm, reopened, session.SafetyPolicyRestricted, RunOptions{})
+
+	lines := restricted.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	assert.EqualValues(t, 1, executions.Load())
+}
+
+// A run that ignores its cancellation is abandoned, not waited for.
+func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	stubborn := tools.Tool{
+		Name:        "stubborn",
+		Description: "test tool",
+		Parameters:  map[string]any{},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			close(started)
+			<-release
+			return tools.ResultSuccess("late"), nil
+		},
+	}
+	srv := newServer(singleAgentTeam(script(toolCall("stubborn", "{}")), dagent.WithTools(stubborn)), "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv.drainTimeout = 50 * time.Millisecond
+	ln := listen(t)
+	handler, err := srv.handler(RunOptions{}, ln.Addr())
+	require.NoError(t, err)
+
+	ctx, shutdown := context.WithCancel(t.Context())
+	defer shutdown()
+	served := make(chan error, 1)
+	go func() { served <- srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}, ln) }()
+	client := make(chan *reply, 1)
+	go func() {
+		target := &testServer{url: "http://" + ln.Addr().String() + Path}
+		got, _ := target.exchange(context.WithoutCancel(ctx), request{body: userInput("thread-1", "run-1", "u1:Wait")})
+		client <- got
+	}()
+	<-started
+
+	shutdown()
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("a run that ignores its cancellation blocked the shutdown")
+	}
+	_, running := srv.active.Load("thread-1")
+	assert.True(t, running, "the run was expected to still be active")
+
+	// The client's stream ended without a terminal event.
+	if got := <-client; got != nil {
+		for _, event := range got.events {
+			assert.NotContains(t, []string{"RUN_FINISHED", "RUN_ERROR"}, event.kind())
+		}
+	}
 }

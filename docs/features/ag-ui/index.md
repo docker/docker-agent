@@ -111,8 +111,13 @@ The AG-UI `threadId` is the Docker Agent session ID.
   that end `messages` and ignores the rest of that history, including system,
   assistant and tool messages.
 - A user message is identified by its `id`. A message the thread already holds
-  is not appended twice, so a client can retry a failed run with the same
-  messages.
+  is not appended twice.
+- A run needs something to answer: a request whose user messages are all
+  already stored is rejected with `400 Bad Request` (`no new user message for
+  this thread`). The exception is a thread that still ends on a user message,
+  because its last run failed before storing any output: resending the same
+  messages retries it. A run that failed after storing output (for example
+  after a tool call) is not retried this way; send a new user message.
 - Only one run at a time per thread. A run on a thread that already has a run
   in progress is rejected with `409 Conflict`.
 - A `threadId` that matches a session created another way (the TUI, the API
@@ -130,7 +135,7 @@ tightened to the server's policy, never relaxed.
 | Docker Agent runtime event              | AG-UI event                                                   |
 | --------------------------------------- | ------------------------------------------------------------- |
 | Run started / stopped                   | `RUN_STARTED` / `RUN_FINISHED`                                |
-| Error, canceled run                     | `RUN_ERROR`                                                   |
+| Failed, canceled or cut-short run       | `RUN_ERROR`                                                   |
 | Assistant text                          | `TEXT_MESSAGE_START` / `TEXT_MESSAGE_CONTENT` / `TEXT_MESSAGE_END` |
 | Reasoning                               | `REASONING_START` / `REASONING_MESSAGE_START` / `REASONING_MESSAGE_CONTENT` / `REASONING_MESSAGE_END` / `REASONING_END` |
 | Tool call being streamed by the model   | `TOOL_CALL_START` / `TOOL_CALL_ARGS`                          |
@@ -143,12 +148,20 @@ Notes:
 - Tools run on the server. Tool events show progress; the client is not asked
   to execute anything.
 - The server ends every message, tool call and step it started before
-  `RUN_FINISHED`. Nothing follows `RUN_FINISHED` or `RUN_ERROR`.
-- `RUN_ERROR` carries a `code`: `canceled` for a canceled run, the runtime
-  error code when there is one, `run_failed` otherwise.
+  `RUN_FINISHED` or `RUN_ERROR`. Nothing follows either of them.
+- `RUN_FINISHED` means the run completed normally. A run that was cut short
+  ends with `RUN_ERROR`, whose `code` is:
+  - `canceled` for a run canceled on the server. A client that disconnects
+    cancels its run and receives nothing more.
+  - the runtime error code when the runtime reported one;
+  - the reason the run was stopped: `max_iterations`, `budget_exceeded`,
+    `hook_blocked` or `loop_detected`;
+  - `run_failed` otherwise.
 - `CUSTOM` events are named `docker-agent.token_usage`, `docker-agent.warning`,
-  `docker-agent.session_title` and `docker-agent.model_fallback`. Their `value`
-  is the runtime event, in the format of the [API server](../api-server/index.md).
+  `docker-agent.session_title`, `docker-agent.model_fallback` and
+  `docker-agent.error`. Their `value` is the runtime event, in the format of the
+  [API server](../api-server/index.md). `docker-agent.error` reports an error
+  the run recovered from; it is sent just before `RUN_FINISHED`.
 
 ## Input validation
 
@@ -158,26 +171,66 @@ nothing: the same `threadId` still accepts a valid request.
 
 | Field            | Rule                                                                      |
 | ---------------- | ------------------------------------------------------------------------- |
-| `threadId`, `runId` | Required, at most 256 bytes.                                           |
-| `messages`       | Every message needs an `id` and a known `role`. The history must end with at least one user message whose content is non-empty text (a string, or a list of `text` parts). |
+| `threadId`       | Required, at most 256 bytes. Starts with a letter or digit and contains only letters, digits, `.`, `_` and `-` (a UUID qualifies). |
+| `runId`          | Required, at most 256 bytes.                                               |
+| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message; those trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). The content of earlier messages is not read. |
 | `tools`          | Must be empty: frontend tools are not supported.                           |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
 | `resume`         | Must be empty: interrupts are not supported.                               |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
-Unsupported fields are rejected rather than silently ignored, so a client finds
-out immediately that a feature it relies on is missing. A request body larger
-than 8 MiB is rejected with `413 Request Entity Too Large`.
+`tools`, `state` and `resume` are rejected rather than silently ignored, so a
+client finds out immediately that a feature it relies on is missing.
+
+Other responses:
+
+| Status | When                                                                              |
+| ------ | --------------------------------------------------------------------------------- |
+| `401`  | `--auth-token` is set and the bearer token is missing or wrong.                    |
+| `403`  | No `--auth-token`, loopback listener, and the `Host` header is not a loopback name. |
+| `409`  | The thread has a run in progress, or the `threadId` belongs to another kind of session. |
+| `413`  | The request body is larger than 8 MiB.                                             |
+| `415`  | `Content-Type` is not `application/json`.                                          |
+| `503`  | The server is shutting down.                                                       |
+
+## Shutdown and restart
+
+When the server is stopped it rejects new runs with `503`, closes the client
+connections, cancels the runs in progress and waits up to 10 seconds for them
+to stop. A run that has not stopped by then (typically a tool that ignores
+cancellation) is abandoned: the process exits without it.
+
+- A client whose run was interrupted sees its stream end without
+  `RUN_FINISHED` or `RUN_ERROR`. Treat a stream that ends that way as a failed
+  run.
+- Runs are not resumed at startup. The thread keeps what was stored before the
+  interruption; output an abandoned run produced after that point is lost.
+- After a restart the thread accepts a new run. Send a new user message, or
+  resend the same messages if the interrupted run had stored no output yet
+  (see [Threads and sessions](#threads-and-sessions)).
 
 ## Authentication and network exposure
 
 Loopback listeners may run without authentication. Non-loopback listeners
-require `--auth-token` unless `--insecure-no-auth` explicitly acknowledges the
-exposure. Clients must send `Authorization: Bearer <token>`.
+require `--auth-token`. Clients must send `Authorization: Bearer <token>`.
+
+`--insecure-no-auth` lifts that requirement: anyone who can reach the address
+can then start runs, and their tools execute on the server under its
+[tool safety](#tool-safety) policy. Use it only on a network you trust.
+
+Two checks protect a server from web pages the user visits:
+
+- Requests must be sent with `Content-Type: application/json`. A browser only
+  sends that header cross-origin after a CORS preflight, which fails unless the
+  page's origin is allowed.
+- A loopback listener without `--auth-token` only accepts a loopback `Host`
+  (`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages.
 
 Browser access is off by default. Enable it with `--cors-origin`; it accepts
 comma-separated literal origins or `~`-prefixed regular expressions. Allowed
 origins may send the `Authorization`, `Content-Type` and `Accept` headers.
+Preflight requests are answered without credentials. On a loopback listener
+without `--auth-token`, any page served from an allowed origin can start runs.
 
 ```bash
 $ docker agent serve ag-ui ./agent.yaml --auth-token "$AG_UI_TOKEN" \
