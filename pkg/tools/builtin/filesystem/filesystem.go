@@ -972,7 +972,7 @@ func (t *ToolSet) handleReadFile(ctx context.Context, args ReadFileArgs) (*tools
 				Meta:    ReadFileMeta{Path: args.Path, Error: errMsg},
 			}, nil
 		}
-		return t.readImageFile(resolvedPath, args.Path)
+		return t.readImageFile(resolvedPath, args.Path, chat.ResizeImage)
 	}
 
 	if args.Line != nil || args.Limit != nil {
@@ -1094,7 +1094,7 @@ func (t *ToolSet) readFileLineRange(resolved string, line, limit *int) ([]byte, 
 
 // readImageFile reads an image file and returns it as base64-encoded image content.
 // The caller must ensure the file exists (e.g. via os.Stat) before calling this method.
-func (t *ToolSet) readImageFile(resolvedPath, originalPath string) (*tools.ToolCallResult, error) {
+func (t *ToolSet) readImageFile(resolvedPath, originalPath string, resize func([]byte, string) (*chat.ImageResizeResult, error)) (*tools.ToolCallResult, error) {
 	data, err := t.readFile(resolvedPath)
 	if err != nil {
 		errMsg := err.Error()
@@ -1110,7 +1110,14 @@ func (t *ToolSet) readImageFile(resolvedPath, originalPath string) (*tools.ToolC
 	mimeType := chat.DetectMimeType(resolvedPath)
 
 	// Resize the image if it exceeds provider limits (max 2000×2000, max 4.5MB).
-	resized, err := chat.ResizeImage(data, mimeType)
+	resized, err := resize(data, mimeType)
+	if errors.Is(err, chat.ErrImageDimensions) {
+		return &tools.ToolCallResult{
+			Output:  err.Error(),
+			IsError: true,
+			Meta:    ReadFileMeta{Path: originalPath, Error: err.Error()},
+		}, nil
+	}
 	if err != nil {
 		// Check if the original exceeds limits before falling back
 		if len(data) > chat.MaxImageBytes {

@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"io"
 	"log/slog"
 
 	"golang.org/x/image/draw"
@@ -17,13 +18,16 @@ import (
 )
 
 const (
-	// maxDecodedDimension is the absolute upper bound on decoded image dimensions.
-	// Images exceeding this are rejected before processing to guard against
-	// decompression bombs (small files that expand to huge pixel buffers).
+	// Bound both the longest axis and the pixel buffer before decoding.
 	maxDecodedDimension = 20_000
+	maxDecodedPixels    = 16_000_000
 	// jpegQuality is the default JPEG encoding quality.
 	jpegQuality = 80
 )
+
+// ErrImageDimensions means the declared input dimensions were rejected before
+// pixel decoding. Callers must not fall back to using the original image.
+var ErrImageDimensions = errors.New("image dimensions too large")
 
 // ResizeImage takes raw image bytes and ensures they fit within provider limits
 // (max 2000×2000 pixels, max 4.5 MB). If the image already fits, it is returned
@@ -32,20 +36,20 @@ const (
 // The function tries to produce the smallest output by comparing PNG and JPEG
 // encoding, and progressively reducing JPEG quality and dimensions if needed.
 func ResizeImage(data []byte, mimeType string) (*ImageResizeResult, error) {
-	img, _, err := image.Decode(bytes.NewReader(data))
+	// Check the declared dimensions before decoding: the decoder allocates the
+	// full pixel buffer up front, so an oversized header must be rejected while
+	// only the header has been parsed.
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
+	}
+	img, err := decodeImagePixels(bytes.NewReader(data), cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	bounds := img.Bounds()
 	origW, origH := bounds.Dx(), bounds.Dy()
-
-	// Guard against decompression bombs: reject images whose decoded
-	// dimensions are absurdly large. A small compressed file can expand
-	// to hundreds of megabytes in memory (e.g. 20000×20000×4 ≈ 1.6 GB).
-	if origW > maxDecodedDimension || origH > maxDecodedDimension {
-		return nil, fmt.Errorf("image dimensions too large: %dx%d (max %d)", origW, origH, maxDecodedDimension)
-	}
 
 	// If the image already fits within all limits, return unchanged.
 	if origW <= MaxImageDimension && origH <= MaxImageDimension && len(data) <= MaxImageBytes {
@@ -136,6 +140,18 @@ func ResizeImage(data []byte, mimeType string) (*ImageResizeResult, error) {
 		Height:         newH,
 		Resized:        true,
 	}, nil
+}
+
+func decodeImagePixels(r io.Reader, cfg image.Config) (image.Image, error) {
+	w, h := cfg.Width, cfg.Height
+	if w <= 0 || h <= 0 || w > maxDecodedDimension || h > maxDecodedDimension || w > maxDecodedPixels/h {
+		return nil, fmt.Errorf("%w: %dx%d (1..%d per axis, max %d pixels)", ErrImageDimensions, w, h, maxDecodedDimension, maxDecodedPixels)
+	}
+	img, _, err := image.Decode(r)
+	if err != nil {
+		return nil, fmt.Errorf("decode image: %w", err)
+	}
+	return img, nil
 }
 
 // fitDimensions returns new dimensions that fit within maxW×maxH while
