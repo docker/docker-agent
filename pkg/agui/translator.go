@@ -20,7 +20,17 @@ const (
 	errorCodeFailed   = "run_failed"
 	errorCodeLength   = "length"
 
-	emptyToolResult = "(no output)"
+	emptyToolResult     = "(no output)"
+	retractedToolResult = "(retracted: the call was not executed)"
+	missingToolResult   = "(no result)"
+)
+
+type toolCallState int
+
+const (
+	toolCallOpen toolCallState = iota + 1
+	toolCallEnded
+	toolCallAnswered
 )
 
 // translator keeps the stream well formed: everything started is ended before
@@ -37,10 +47,10 @@ type translator struct {
 	text      streamedMessage
 	reasoning streamedMessage
 
-	// toolCalls maps a tool call ID to whether it is still open.
-	toolCalls map[string]bool
-	openCalls []string
-	steps     []string
+	toolCalls map[string]toolCallState
+	// callIDs lists the tool calls in the order they started.
+	callIDs []string
+	steps   []string
 }
 
 // streamedMessage tracks one kind of streamed message (text or reasoning).
@@ -79,7 +89,7 @@ func (m *streamedMessage) begin(source, suffix string) string {
 }
 
 func newTranslator(threadID, runID string) *translator {
-	return &translator{threadID: threadID, runID: runID, toolCalls: make(map[string]bool)}
+	return &translator{threadID: threadID, runID: runID, toolCalls: make(map[string]toolCallState)}
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -148,7 +158,7 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if _, known := t.toolCalls[id]; !known {
 			out = t.startToolCall(out, id, e.ToolCall.Function.Name)
 		}
-		if t.toolCalls[id] && e.ToolCall.Function.Arguments != "" {
+		if t.toolCalls[id] == toolCallOpen && e.ToolCall.Function.Arguments != "" {
 			out = append(out, events.NewToolCallArgsEvent(id, e.ToolCall.Function.Arguments))
 		}
 
@@ -166,8 +176,11 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		out = t.endToolCall(out, id)
 
 	case *runtime.ToolCallsRetractedEvent:
+		// A client counts a call without a result as pending.
 		for _, id := range e.ToolCallIDs {
-			out = t.endToolCall(out, id)
+			if _, known := t.toolCalls[id]; known {
+				out = t.answerToolCall(out, id, retractedToolResult)
+			}
 		}
 
 	case *runtime.ToolCallResponseEvent:
@@ -178,8 +191,7 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if _, known := t.toolCalls[id]; !known {
 			out = t.startToolCall(out, id, e.ToolDefinition.Name)
 		}
-		out = t.endToolCall(out, id)
-		out = append(out, events.NewToolCallResultEvent(id+"-result", id, cmp.Or(e.Response, emptyToolResult)))
+		out = t.answerToolCall(out, id, cmp.Or(e.Response, emptyToolResult))
 
 	case *runtime.AgentSwitchingEvent:
 		if e.Switching {
@@ -251,7 +263,12 @@ func (t *translator) start(out []events.Event) []events.Event {
 }
 
 func (t *translator) finish() []events.Event {
-	out := t.closeAll(t.start(nil))
+	out := t.closeMessages(t.start(nil))
+	// A successful run leaves no call for the client to answer.
+	for _, id := range t.callIDs {
+		out = t.answerToolCall(out, id, missingToolResult)
+	}
+	out = t.closeAll(out)
 	// The run went on after this error.
 	if t.lastError != nil {
 		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
@@ -276,7 +293,7 @@ func (t *translator) failWithLastError(message, code string) []events.Event {
 
 func (t *translator) closeAll(out []events.Event) []events.Event {
 	out = t.closeMessages(out)
-	for _, id := range slices.Clone(t.openCalls) {
+	for _, id := range t.callIDs {
 		out = t.endToolCall(out, id)
 	}
 	for len(t.steps) > 0 {
@@ -314,19 +331,28 @@ func (t *translator) closeReasoning(out []events.Event) []events.Event {
 
 func (t *translator) startToolCall(out []events.Event, id, name string) []events.Event {
 	out = t.closeMessages(t.start(out))
-	t.toolCalls[id] = true
-	t.openCalls = append(t.openCalls, id)
+	t.toolCalls[id] = toolCallOpen
+	t.callIDs = append(t.callIDs, id)
 	// The SDK rejects a tool call without a name.
 	return append(out, events.NewToolCallStartEvent(id, cmp.Or(name, "tool")))
 }
 
 func (t *translator) endToolCall(out []events.Event, id string) []events.Event {
-	if !t.toolCalls[id] {
+	if t.toolCalls[id] != toolCallOpen {
 		return out
 	}
-	t.toolCalls[id] = false
-	t.openCalls = slices.DeleteFunc(t.openCalls, func(open string) bool { return open == id })
+	t.toolCalls[id] = toolCallEnded
 	return append(out, events.NewToolCallEndEvent(id))
+}
+
+// answerToolCall ends the call and gives it its only result.
+func (t *translator) answerToolCall(out []events.Event, id, content string) []events.Event {
+	out = t.endToolCall(out, id)
+	if t.toolCalls[id] != toolCallEnded {
+		return out
+	}
+	t.toolCalls[id] = toolCallAnswered
+	return append(out, events.NewToolCallResultEvent(id+"-result", id, content))
 }
 
 // finishStep ends name and the steps nested in it.

@@ -66,6 +66,7 @@ func TestTranslator_MessageBoundariesFollowMessageID(t *testing.T) {
 		"TEXT_MESSAGE_CONTENT delta=c messageId=m3",
 		"TEXT_MESSAGE_END messageId=m3",
 		"TOOL_CALL_END toolCallId=call-1",
+		"TOOL_CALL_RESULT content=(no result) messageId=call-1-result role=tool toolCallId=call-1",
 		"RUN_FINISHED runId=run threadId=thread",
 	}, got)
 }
@@ -95,9 +96,41 @@ func TestTranslator_ToolCallVariants(t *testing.T) {
 		"TOOL_CALL_START toolCallId=retracted toolCallName=lookup",
 		"TOOL_CALL_ARGS delta={ toolCallId=retracted",
 		"TOOL_CALL_END toolCallId=retracted",
+		"TOOL_CALL_RESULT content=(retracted: the call was not executed) messageId=retracted-result role=tool toolCallId=retracted",
 		"TOOL_CALL_START toolCallId=orphan toolCallName=lookup",
 		"TOOL_CALL_END toolCallId=orphan",
 		"TOOL_CALL_RESULT content=ok messageId=orphan-result role=tool toolCallId=orphan",
+		"RUN_FINISHED runId=run threadId=thread",
+	}, got)
+}
+
+// A client reports every call without a result as pending when a run succeeds.
+func TestTranslator_FinishedRunLeavesNoPendingToolCall(t *testing.T) {
+	t.Parallel()
+
+	got := translateAll(t, newTranslator("thread", "run"),
+		partial("open", "lookup", "{}"),
+		runtime.ToolCall(tools.ToolCall{ID: "dispatched", Function: tools.FunctionCall{Name: "lookup"}}, tools.Tool{}, "root"),
+		partial("retracted", "lookup", "{}"),
+		runtime.ToolCallsRetracted([]string{"retracted"}, "root"),
+		// A late result does not answer the call twice.
+		runtime.ToolCallResponse("retracted", tools.Tool{Name: "lookup"}, nil, "late", "root"),
+		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+	)
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run threadId=thread",
+		"TOOL_CALL_START toolCallId=open toolCallName=lookup",
+		"TOOL_CALL_ARGS delta={} toolCallId=open",
+		"TOOL_CALL_START toolCallId=dispatched toolCallName=lookup",
+		"TOOL_CALL_END toolCallId=dispatched",
+		"TOOL_CALL_START toolCallId=retracted toolCallName=lookup",
+		"TOOL_CALL_ARGS delta={} toolCallId=retracted",
+		"TOOL_CALL_END toolCallId=retracted",
+		"TOOL_CALL_RESULT content=(retracted: the call was not executed) messageId=retracted-result role=tool toolCallId=retracted",
+		"TOOL_CALL_END toolCallId=open",
+		"TOOL_CALL_RESULT content=(no result) messageId=open-result role=tool toolCallId=open",
+		"TOOL_CALL_RESULT content=(no result) messageId=dispatched-result role=tool toolCallId=dispatched",
 		"RUN_FINISHED runId=run threadId=thread",
 	}, got)
 }

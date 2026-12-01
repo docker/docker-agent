@@ -149,6 +149,10 @@ Notes:
   to execute anything.
 - The server ends every message, tool call and step it started before
   `RUN_FINISHED` or `RUN_ERROR`. Nothing follows either of them.
+- Every tool call has a `TOOL_CALL_RESULT` before `RUN_FINISHED`, so a client
+  finds no pending call. A call the model started and a provider fallback then
+  withdrew was never executed: its result is
+  `(retracted: the call was not executed)`.
 - `RUN_FINISHED` means the run completed normally. A run that was cut short
   ends with `RUN_ERROR`, whose `code` is:
   - `canceled` for a run canceled on the server. A client that disconnects

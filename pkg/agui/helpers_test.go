@@ -319,6 +319,29 @@ func (s *testServer) run(t *testing.T, body string) []string {
 	return render(events)
 }
 
+// pendingToolCalls applies the rule of the AG-UI clients: a call the run
+// started that got no TOOL_CALL_RESULT is pending once the run succeeds.
+func pendingToolCalls(events []wireEvent) []string {
+	var started []string
+	answered := map[string]bool{}
+	for _, event := range events {
+		id := fmt.Sprint(event["toolCallId"])
+		switch event.kind() {
+		case "TOOL_CALL_START":
+			started = append(started, id)
+		case "TOOL_CALL_RESULT":
+			answered[id] = true
+		}
+	}
+	var pending []string
+	for _, id := range started {
+		if !answered[id] {
+			pending = append(pending, id)
+		}
+	}
+	return pending
+}
+
 // readEvents decodes SSE frames until the stream ends. onEvent, when set, is
 // called for each event as it arrives.
 func readEvents(r io.Reader, onEvent func(wireEvent)) ([]wireEvent, error) {
