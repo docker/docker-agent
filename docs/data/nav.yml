@@ -223,6 +223,8 @@
       url: /providers/mistral/
     - title: Moonshot AI
       url: /providers/moonshot/
+    - title: Morse
+      url: /providers/morse/
     - title: Nativ
       url: /providers/nativ/
     - title: Nebius
