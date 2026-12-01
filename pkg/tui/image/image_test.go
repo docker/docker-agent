@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"container/list"
 	"encoding/base64"
+	"errors"
+	"fmt"
 	stdimage "image"
 	"image/color"
 	"image/png"
@@ -15,6 +17,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/chat"
 )
 
 func resetInlineRegistry() {
@@ -52,6 +56,31 @@ func TestLoadMarkdownReferenceDataURI(t *testing.T) {
 	assert.Equal(t, 2, inline.Width)
 	assert.Equal(t, 1, inline.Height)
 	assert.NotEmpty(t, inline.PNGData)
+}
+
+func TestDecodeInlineResizeError(t *testing.T) {
+	t.Parallel()
+	var data bytes.Buffer
+	require.NoError(t, png.Encode(&data, stdimage.NewRGBA(stdimage.Rect(0, 0, 2, 1))))
+	policyErr := fmt.Errorf("resize: %w", chat.ErrImageDimensions)
+
+	t.Run("dimension policy", func(t *testing.T) {
+		r := bytes.NewReader(data.Bytes())
+		inline, ok := decodeInline("chart", "image/png", r, policyErr)
+		assert.False(t, ok)
+		assert.Zero(t, inline)
+		assert.Equal(t, data.Len(), r.Len(), "the original must not be read")
+	})
+	t.Run("ordinary error with same text", func(t *testing.T) {
+		r := bytes.NewReader(data.Bytes())
+		inline, ok := decodeInline("chart", "image/png", r, errors.New(policyErr.Error()))
+		require.True(t, ok)
+		assert.Equal(t, 2, inline.Width)
+		assert.Equal(t, 1, inline.Height)
+		assert.Equal(t, "image/png", inline.MIME)
+		assert.NotEmpty(t, inline.PNGData)
+		assert.Less(t, r.Len(), data.Len())
+	})
 }
 
 func TestLoadMarkdownReferenceRejectsLocalSchemes(t *testing.T) {

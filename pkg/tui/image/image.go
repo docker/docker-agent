@@ -6,6 +6,7 @@ import (
 	"container/list"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	stdimage "image"
@@ -283,12 +284,19 @@ func FromBytes(name, mimeType string, data []byte) (Inline, bool) {
 	if !chat.IsImageMimeType(mimeType) {
 		return Inline{}, false
 	}
-	if resized, resizeErr := chat.ResizeImage(data, mimeType); resizeErr == nil {
+	resized, resizeErr := chat.ResizeImage(data, mimeType)
+	if resizeErr == nil {
 		data = resized.Data
 		mimeType = resized.MimeType
 	}
+	return decodeInline(name, mimeType, bytes.NewReader(data), resizeErr)
+}
 
-	img, _, err := stdimage.Decode(bytes.NewReader(data))
+func decodeInline(name, mimeType string, r io.Reader, resizeErr error) (Inline, bool) {
+	if errors.Is(resizeErr, chat.ErrImageDimensions) {
+		return Inline{}, false
+	}
+	img, _, err := stdimage.Decode(r)
 	if err != nil {
 		return Inline{}, false
 	}

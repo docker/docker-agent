@@ -2,7 +2,10 @@ package filesystem
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -17,6 +20,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/tools"
 	filesystemtypes "github.com/docker/docker-agent/pkg/tools/builtin/filesystem/types"
 )
@@ -404,6 +408,38 @@ func TestFilesystemTool_ReadImageFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.IsError)
 	assert.Equal(t, "not found", result.Output)
+}
+
+func TestFilesystemTool_ReadImageFileResizeError(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	tool := New(dir)
+	const name = "chart.png"
+	path := filepath.Join(dir, name)
+	data := createTestPNG(t, 2, 1)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+
+	readWithError := func(resizeErr error) (*tools.ToolCallResult, error) {
+		return tool.readImageFile(path, name, func([]byte, string) (*chat.ImageResizeResult, error) {
+			return nil, resizeErr
+		})
+	}
+	policyErr := fmt.Errorf("resize: %w", chat.ErrImageDimensions)
+	t.Run("dimension policy", func(t *testing.T) {
+		result, err := readWithError(policyErr)
+		require.NoError(t, err)
+		assert.True(t, result.IsError)
+		assert.Contains(t, result.Output, policyErr.Error())
+		assert.Equal(t, ReadFileMeta{Path: name, Error: policyErr.Error()}, result.Meta)
+		assert.Empty(t, result.Images)
+	})
+	t.Run("ordinary error with same text", func(t *testing.T) {
+		result, err := readWithError(errors.New(policyErr.Error()))
+		require.NoError(t, err)
+		assert.False(t, result.IsError)
+		assert.Equal(t, ReadFileMeta{Path: name}, result.Meta)
+		assert.Equal(t, []tools.ImageContent{{Data: base64.StdEncoding.EncodeToString(data), MimeType: "image/png"}}, result.Images)
+	})
 }
 
 func TestFilesystemTool_ReadMultipleFiles(t *testing.T) {
