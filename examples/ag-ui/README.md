@@ -1,0 +1,122 @@
+# AG-UI demo page
+
+A one-file web page that chats with a Docker Agent agent through the
+[AG-UI protocol](https://docs.ag-ui.com), to try `docker agent serve ag-ui`
+without writing a client. The conversation is on the left, the raw AG-UI
+events on the right.
+
+The page uses the official TypeScript client (`@ag-ui/client`, loaded from
+[esm.sh](https://esm.sh), so it needs Internet access): the same client checks
+the event sequence the server sends.
+
+## Files
+
+- `index.html`: the page. No build step, no dependency to install.
+- `agent.yaml`: the agent served to the page. It is not in the repository
+  (`agent.yaml` files are git-ignored): create it as shown below.
+
+## Prepare the agent
+
+Create `examples/ag-ui/agent.yaml`. This small team (an assistant and a poet)
+produces every kind of event the server sends: text, reasoning, tool calls
+and steps.
+
+```yaml
+models:
+  main:
+    provider: anthropic        # or openai, google, dmr...
+    model: claude-haiku-5-5    # a model of this provider
+    thinking_budget: low       # remove it if the model has no reasoning
+
+agents:
+  root:
+    model: main
+    description: Assistant of the AG-UI demo page
+    instruction: |
+      You are a concise assistant answering in a web chat.
+      Use the think tool before answering a question that needs several steps.
+      Hand every request for a poem, a haiku or a rhyme to the poet, then give
+      its text to the user unchanged.
+    sub_agents: [poet]
+    toolsets:
+      - type: think
+
+  poet:
+    model: main
+    description: Writes short poems and haikus
+    instruction: |
+      You write short poems. Answer with the poem only, six lines at most.
+```
+
+Pick the `provider` and `model` you have access to, and set the matching API
+key in the environment (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
+`GOOGLE_API_KEY`...). The [providers guide](../../docs/providers/) lists them.
+
+## Run it
+
+From the root of the repository, build the binary first: the `docker agent`
+plugin installed with Docker may not have `serve ag-ui` yet (it then fails
+with `unknown flag: --cors-origin`).
+
+```console
+$ task build
+```
+
+Then, with the API key of your provider set:
+
+```console
+# Terminal 1: the agent, as an AG-UI server
+$ ./bin/docker-agent serve ag-ui examples/ag-ui/agent.yaml \
+    --cors-origin http://127.0.0.1:8000
+Listening on 127.0.0.1:8084
+AG-UI endpoint: http://127.0.0.1:8084/ag-ui
+Tool safety policy: restricted (source: serve default)
+
+# Terminal 2: the page
+$ python3 -m http.server 8000 --bind 127.0.0.1 --directory examples/ag-ui
+```
+
+Open <http://127.0.0.1:8000/>.
+
+`--cors-origin` must be the origin shown in the browser's address bar. The
+page cannot be opened as a file (`file://`): the server would refuse its
+requests.
+
+## What to try
+
+| Try this | What you see |
+|----------|--------------|
+| Say hello | `TEXT_MESSAGE_START` / `CONTENT` / `END`: the answer is streamed. |
+| Ask something that needs several steps | A collapsed **Reasoning** block (`REASONING_*`) and a `think` tool call (`TOOL_CALL_*`). |
+| "Write a haiku about containers" | A `transfer_task` tool call, then `STEP_STARTED` / `STEP_FINISHED` around the poet's answer. |
+| Ask for a long text, then **Stop** | The client closes the connection, which cancels the run on the server. |
+| Reload the page and ask "what did I say before?" | The thread ID is kept, and the conversation is stored on the server: the agent remembers. |
+| **New thread** | A fresh conversation, in a new server-side session. |
+| Open the page in two tabs with the same thread ID and send in both | The second run is refused with `409`: one run at a time per thread. |
+| Stop the server, restart it, send a message | The thread survives the restart. |
+| Start the server with a wrong API key, send a message | The run ends with `RUN_ERROR` and its `code`. Fix the key, restart, press **Retry**: the same prompt is submitted again. |
+| Start the server with `--auth-token secret` | Requests fail with `401` until the token is typed in the page. |
+
+**Retry** sends the same messages again. The server accepts it when the last
+run stored no output, and answers `400` (`no new user message for this thread`)
+otherwise: send a new message instead.
+
+Tools run on the server under the `restricted` safety policy unless `--safety`
+says otherwise. The guide has the details:
+[AG-UI Protocol](../../docs/features/ag-ui/index.md).
+
+## Without a browser
+
+```console
+$ curl -N http://127.0.0.1:8084/ag-ui \
+    -H 'Content-Type: application/json' \
+    -d '{"threadId":"demo","runId":"run-1","messages":[{"id":"m1","role":"user","content":"Hello"}]}'
+```
+
+## Troubleshooting
+
+- **`Request failed: Failed to fetch`**: the server is not running, the
+  endpoint is wrong, or `--cors-origin` does not match the page's origin
+  (`http://localhost:8000` and `http://127.0.0.1:8000` are different origins).
+- **The page stays empty**: the browser could not load the client from
+  esm.sh. Check the browser console.
