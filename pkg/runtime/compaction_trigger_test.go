@@ -168,6 +168,14 @@ func TestCompactionController_CustomThreshold(t *testing.T) {
 			"43%% usage must trigger compaction with compaction_threshold: 0.25")
 	})
 
+	t.Run("token threshold triggers on the same session", func(t *testing.T) {
+		t.Parallel()
+		assert.True(t, run(t, agent.WithCompactionThresholdTokens(25_000)),
+			"~43k tokens must trigger compaction with compaction_threshold_tokens: 25000")
+		assert.False(t, run(t, agent.WithCompactionThresholdTokens(60_000)),
+			"~43k tokens must not trigger compaction with compaction_threshold_tokens: 60000")
+	})
+
 	t.Run("threshold of 1 suppresses the trigger even at high usage", func(t *testing.T) {
 		t.Parallel()
 		prov := &mockProvider{id: "test/model", stream: &mockStream{}}

@@ -454,6 +454,9 @@
         "compaction_threshold": {
           "type": "number"
         },
+        "compaction_threshold_tokens": {
+          "type": "integer"
+        },
         "compaction_model": {
           "type": "string"
         },
@@ -4416,6 +4419,9 @@
         },
         "compaction_threshold": {
           "type": "number"
+        },
+        "compaction_threshold_tokens": {
+          "type": "integer"
         },
         "capabilities": {
           "$ref": "#/$defs/CapabilitiesConfig"

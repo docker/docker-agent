@@ -785,9 +785,16 @@ type AgentConfig struct {
 	SessionCompaction *bool `json:"session_compaction,omitempty"`
 	// CompactionThreshold is the fraction of the context window at which
 	// proactive auto-compaction triggers for this agent. Must be greater than
-	// 0 and at most 1; defaults to 0.9 when unset. A `compaction_threshold`
-	// set on the agent's model takes precedence.
+	// 0 and at most 1; defaults to 0.9 when unset. Cannot be combined with
+	// `compaction_threshold_tokens` on the same agent. A threshold set on the
+	// agent's model takes precedence.
 	CompactionThreshold *float64 `json:"compaction_threshold,omitempty"`
+	// CompactionThresholdTokens is the absolute token count at which proactive
+	// auto-compaction triggers for this agent (capped at the model's context
+	// window). Must be greater than 0 and cannot be combined with
+	// `compaction_threshold` on the same agent. A threshold set on the agent's
+	// model takes precedence.
+	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`
 	// CompactionModel names the model used to summarize the conversation when
 	// this agent's session is compacted. The value can be a model name from
 	// the models section or an inline "provider/model" spec. It has the
@@ -1238,11 +1245,16 @@ type ModelConfig struct {
 	CompactionModel string `json:"compaction_model,omitempty"`
 	// CompactionThreshold overrides, for agents running this model, the
 	// fraction of the context window at which proactive auto-compaction
-	// triggers. Must be greater than 0 and at most 1. It takes precedence over
-	// the agent-level `compaction_threshold`; when both are unset the default
-	// of 0.9 applies. Useful next to CompactionModel: a model that compacts
-	// with a slower/smaller summarizer may want to trigger earlier.
+	// triggers. Must be greater than 0 and at most 1. Cannot be combined with
+	// `compaction_threshold_tokens` or `first_available`. Takes precedence over
+	// any agent-level threshold; when both are unset the default of 0.9 applies.
 	CompactionThreshold *float64 `json:"compaction_threshold,omitempty"`
+	// CompactionThresholdTokens overrides, for agents running this model, the
+	// absolute token count at which proactive auto-compaction triggers (capped
+	// at the model's context window). Must be greater than 0. Cannot be
+	// combined with `compaction_threshold` or `first_available`. Takes
+	// precedence over any agent-level threshold.
+	CompactionThresholdTokens *int64 `json:"compaction_threshold_tokens,omitempty"`
 	// Capabilities optionally declares the model's attachment (input)
 	// capabilities, overriding the automatic models.dev-based detection. See
 	// [CapabilitiesConfig].
@@ -1544,6 +1556,7 @@ func (f *FlexibleModelConfig) isShorthandOnly() bool {
 		f.TitleModel == "" &&
 		f.CompactionModel == "" &&
 		f.CompactionThreshold == nil &&
+		f.CompactionThresholdTokens == nil &&
 		f.Capabilities == nil &&
 		f.OutputCapabilities == nil &&
 		f.Cost == nil

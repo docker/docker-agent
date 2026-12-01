@@ -51,7 +51,7 @@ func (t *Config) Validate() error {
 		if err := m.validateFirstAvailable(); err != nil {
 			return fmt.Errorf("models.%s: %w", name, err)
 		}
-		if err := validateCompactionThreshold(m.CompactionThreshold); err != nil {
+		if err := validateCompactionThresholds(m.CompactionThreshold, m.CompactionThresholdTokens); err != nil {
 			return fmt.Errorf("models.%s: %w", name, err)
 		}
 		if err := m.Cost.validate(); err != nil {
@@ -105,7 +105,7 @@ func (t *Config) Validate() error {
 		if err := agent.StructuredOutput.validate(); err != nil {
 			return fmt.Errorf("agents.%s.structured_output: %w", agent.Name, err)
 		}
-		if err := validateCompactionThreshold(agent.CompactionThreshold); err != nil {
+		if err := validateCompactionThresholds(agent.CompactionThreshold, agent.CompactionThresholdTokens); err != nil {
 			return fmt.Errorf("agents.%s: %w", agent.Name, err)
 		}
 		if agent.AddPromptFilesDepth < 0 {
@@ -199,6 +199,9 @@ func (m *ModelConfig) validateFirstAvailable() error {
 	if m.CompactionThreshold != nil {
 		return errors.New("first_available cannot be combined with compaction_threshold")
 	}
+	if m.CompactionThresholdTokens != nil {
+		return errors.New("first_available cannot be combined with compaction_threshold_tokens")
+	}
 	if m.Cost != nil {
 		return errors.New("first_available cannot be combined with cost (set it on the candidate models instead)")
 	}
@@ -219,6 +222,22 @@ func (m *ModelConfig) validateFirstAvailable() error {
 func (m *ModelConfig) validateContextWindow() error {
 	if m.ContextWindow != nil && *m.ContextWindow <= 0 {
 		return fmt.Errorf("context_window must be greater than 0, got %d", *m.ContextWindow)
+	}
+	return nil
+}
+
+// validateCompactionThresholds validates compaction_threshold and
+// compaction_threshold_tokens, ensuring at most one is set and its value is
+// within range.
+func validateCompactionThresholds(fraction *float64, tokens *int64) error {
+	if fraction != nil && tokens != nil {
+		return errors.New("cannot set both compaction_threshold and compaction_threshold_tokens")
+	}
+	if err := validateCompactionThreshold(fraction); err != nil {
+		return err
+	}
+	if tokens != nil && *tokens <= 0 {
+		return fmt.Errorf("compaction_threshold_tokens must be greater than 0, got %d", *tokens)
 	}
 	return nil
 }

@@ -122,7 +122,7 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 		b.applied = outcome == CompactionOutcomeApplied
 		modelID := r.getEffectiveModelID(ctx, b.agent)
 		limit := r.effectiveContextLimit(ctx, b.agent, r.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
-		events.Emit(NewTokenUsageEvent(sess.ID, b.agent.Name(), SessionUsage(sess, limit, b.agent.CompactionThreshold())))
+		events.Emit(NewTokenUsageEvent(sess.ID, b.agent.Name(), SessionUsage(sess, limit, b.agent.CompactionTrigger().EffectiveFraction(limit))))
 	}
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, b.agent.Name()))
 	b.result = nil

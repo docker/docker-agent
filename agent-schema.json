@@ -757,10 +757,19 @@
           "exclusiveMinimum": 0,
           "maximum": 1,
           "default": 0.9,
-          "description": "Fraction of the model's context window at which proactive auto-compaction triggers for this agent. Must be greater than 0 and at most 1. Defaults to 0.9 (90% of the context window). A compaction_threshold set on the agent's model takes precedence over this value.",
+          "description": "Fraction of the model's context window at which proactive auto-compaction triggers for this agent. Must be greater than 0 and at most 1. Defaults to 0.9 (90% of the context window). Cannot be combined with compaction_threshold_tokens on the same agent. A threshold set on the agent's model takes precedence over this value.",
           "examples": [
             0.75,
             0.9
+          ]
+        },
+        "compaction_threshold_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Absolute token count at which proactive auto-compaction triggers for this agent (capped at the model's context window). Must be greater than 0. Cannot be combined with compaction_threshold on the same agent. A threshold set on the agent's model takes precedence over this value.",
+          "examples": [
+            50000,
+            100000
           ]
         },
         "compaction_model": {
@@ -1890,10 +1899,19 @@
           "exclusiveMinimum": 0,
           "maximum": 1,
           "default": 0.9,
-          "description": "Fraction of the context window at which proactive auto-compaction triggers for agents running this model. Must be greater than 0 and at most 1. Defaults to 0.9 (90% of the context window). Takes precedence over the agent-level compaction_threshold. Cannot be combined with first_available.",
+          "description": "Fraction of the context window at which proactive auto-compaction triggers for agents running this model. Must be greater than 0 and at most 1. Defaults to 0.9 (90% of the context window). Takes precedence over any agent-level threshold. Cannot be combined with compaction_threshold_tokens or first_available.",
           "examples": [
             0.75,
             0.9
+          ]
+        },
+        "compaction_threshold_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Absolute token count at which proactive auto-compaction triggers for agents running this model (capped at the model's context window). Must be greater than 0. Takes precedence over any agent-level threshold. Cannot be combined with compaction_threshold or first_available.",
+          "examples": [
+            50000,
+            100000
           ]
         },
         "capabilities": {

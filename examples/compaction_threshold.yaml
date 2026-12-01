@@ -46,3 +46,12 @@ agents:
     # this when full history matters more than the risk of hitting the
     # model's context limit.
     session_compaction: false
+
+  bounded:
+    model: anthropic/claude-sonnet-5
+    description: An assistant that compacts after a fixed token budget.
+    instruction: You are a helpful assistant.
+    # Compact once estimated usage exceeds 100,000 tokens regardless of the
+    # model's context window size (cannot be combined with `compaction_threshold`
+    # on the same agent or model).
+    compaction_threshold_tokens: 100000

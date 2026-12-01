@@ -114,7 +114,7 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	}
 	if restoredInput > 0 || restoredOutput > 0 {
 		contextLimit := r.contextLimitForAgentModel(ctx, a, modelID)
-		usage := SessionUsage(sess, contextLimit, a.CompactionThreshold())
+		usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 
 		// Reconstruct LastMessage from the parent session's last assistant
 		// message so that FinishReason (and other per-message fields) are

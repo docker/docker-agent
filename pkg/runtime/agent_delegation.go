@@ -562,12 +562,13 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Sessio
 	// sub-session row to the UI and clobber per-agent context accounting.
 	// Check that before resolving the context limit — the model lookup is
 	// pure overhead for a snapshot that is never emitted.
-	finalUsage := SessionUsage(s, 0, child.CompactionThreshold())
+	finalUsage := SessionUsage(s, 0)
 	usageCtx := context.WithoutCancel(ctx)
 	if finalUsage.ContextLength > 0 || finalUsage.Cost > 0 {
 		// usageCtx: the context-limit lookup must still resolve for a
 		// cancelled task.
 		finalUsage.ContextLimit = r.contextLimitForAgentModel(usageCtx, child, r.getEffectiveModelID(usageCtx, child))
+		finalUsage.CompactionThreshold = child.CompactionTrigger().EffectiveFraction(finalUsage.ContextLimit)
 		r.emitBackgroundEvent(ctx, NewTokenUsageEvent(s.ID, cfg.AgentName, finalUsage))
 	}
 

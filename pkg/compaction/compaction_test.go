@@ -698,3 +698,50 @@ func TestReportedMessageTokensIncludesPersistedReasoning(t *testing.T) {
 	msg.OpenAIResponse = nil
 	assert.Equal(t, int64(50), reportedMessageTokens(msg))
 }
+
+func TestThresholdTokens(t *testing.T) {
+	t.Parallel()
+
+	t.Run("triggers strictly above token threshold", func(t *testing.T) {
+		t.Parallel()
+		th := Threshold{Tokens: 50_000}
+		assert.Equal(t, int64(50_000), th.TokenLimit(200_000))
+		assert.False(t, th.ShouldCompact(40_000, 10_000, 0, 200_000))
+		assert.True(t, th.ShouldCompact(40_000, 10_000, 1, 200_000))
+		assert.InDelta(t, 0.25, th.EffectiveFraction(200_000), 1e-9)
+	})
+
+	t.Run("caps at context limit when token threshold exceeds window", func(t *testing.T) {
+		t.Parallel()
+		th := Threshold{Tokens: 150_000}
+		assert.Equal(t, int64(100_000), th.TokenLimit(100_000))
+		assert.False(t, th.ShouldCompact(100_000, 0, 0, 100_000))
+		assert.True(t, th.ShouldCompact(100_001, 0, 0, 100_000))
+		assert.InDelta(t, 1.0, th.EffectiveFraction(100_000), 1e-9)
+	})
+
+	t.Run("unknown context limit disables trigger and returns zero fraction", func(t *testing.T) {
+		t.Parallel()
+		th := Threshold{Tokens: 50_000}
+		assert.Zero(t, th.TokenLimit(0))
+		assert.False(t, th.ShouldCompact(60_000, 0, 0, 0))
+		assert.Zero(t, th.EffectiveFraction(0))
+	})
+
+	t.Run("fraction fallback when tokens unset", func(t *testing.T) {
+		t.Parallel()
+		th := Threshold{Fraction: 0.75}
+		assert.Equal(t, int64(75_000), th.TokenLimit(100_000))
+		assert.InDelta(t, 0.75, th.EffectiveFraction(100_000), 1e-9)
+		assert.Equal(t, int64(90_000), (Threshold{}).TokenLimit(100_000))
+		assert.Zero(t, (Threshold{}).EffectiveFraction(100_000))
+	})
+
+	t.Run("small positive fraction rounding to zero still triggers on positive usage", func(t *testing.T) {
+		t.Parallel()
+		th := Threshold{Fraction: 0.000001}
+		assert.Zero(t, th.TokenLimit(100_000))
+		assert.False(t, th.ShouldCompact(0, 0, 0, 100_000))
+		assert.True(t, th.ShouldCompact(1, 0, 0, 100_000))
+	})
+}

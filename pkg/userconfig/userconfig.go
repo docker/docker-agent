@@ -128,7 +128,8 @@ type Settings struct {
 	CacheStablePrompts *bool `yaml:"cache_stable_prompts,omitempty"`
 	// BackgroundCompaction overlaps automatic summarization with agent work.
 	BackgroundCompaction bool `yaml:"background_compaction,omitempty"`
-	// BackgroundCompactionThreshold is a context-window percentage (1–99).
+	// BackgroundCompactionThreshold is a percentage (1–99) of the agent's
+	// blocking compaction threshold at which background compaction starts.
 	BackgroundCompactionThreshold int `yaml:"background_compaction_threshold,omitempty"`
 	// WarnOnCacheMiss shows a warning when a model call after the first one in
 	// a session reports no cached input tokens. Defaults to false.

@@ -145,6 +145,19 @@ func WithCompactionThreshold(threshold float64) Opt {
 	return func(a *Agent) {
 		if threshold > 0 && threshold <= 1 {
 			a.compactionThreshold = threshold
+			a.compactionThresholdTokens = 0
+		}
+	}
+}
+
+// WithCompactionThresholdTokens sets the absolute token count at which
+// proactive auto-compaction triggers (capped at the model's context window).
+// Non-positive values are ignored.
+func WithCompactionThresholdTokens(tokens int64) Opt {
+	return func(a *Agent) {
+		if tokens > 0 {
+			a.compactionThresholdTokens = tokens
+			a.compactionThreshold = 0
 		}
 	}
 }

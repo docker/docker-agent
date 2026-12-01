@@ -41,6 +41,36 @@ func TestValidateCompactionThreshold(t *testing.T) {
 	}
 }
 
+func TestValidateCompactionThresholdTokens(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		fraction *float64
+		tokens   *int64
+		wantErr  string
+	}{
+		{name: "both nil"},
+		{name: "positive tokens", tokens: new(int64(50_000))},
+		{name: "one token", tokens: new(int64(1))},
+		{name: "zero tokens", tokens: new(int64(0)), wantErr: "compaction_threshold_tokens must be greater than 0, got 0"},
+		{name: "negative tokens", tokens: new(int64(-100)), wantErr: "compaction_threshold_tokens must be greater than 0, got -100"},
+		{name: "both fraction and tokens", fraction: new(0.8), tokens: new(int64(50_000)), wantErr: "cannot set both compaction_threshold and compaction_threshold_tokens"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := validateCompactionThresholds(tt.fraction, tt.tokens)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestModelConfigValidateFirstAvailable(t *testing.T) {
 	t.Parallel()
 
@@ -75,6 +105,7 @@ func TestModelConfigValidateFirstAvailable(t *testing.T) {
 		{name: "with title_model", model: ModelConfig{FirstAvailable: candidates, TitleModel: "small"}, wantErr: "first_available cannot be combined with title_model"},
 		{name: "with compaction_model", model: ModelConfig{FirstAvailable: candidates, CompactionModel: "small"}, wantErr: "first_available cannot be combined with compaction_model"},
 		{name: "with compaction_threshold", model: ModelConfig{FirstAvailable: candidates, CompactionThreshold: new(0.5)}, wantErr: "first_available cannot be combined with compaction_threshold"},
+		{name: "with compaction_threshold_tokens", model: ModelConfig{FirstAvailable: candidates, CompactionThresholdTokens: new(int64(50_000))}, wantErr: "first_available cannot be combined with compaction_threshold_tokens"},
 		{name: "with cost", model: ModelConfig{FirstAvailable: candidates, Cost: &CostConfig{Input: 1}}, wantErr: "first_available cannot be combined with cost"},
 		{name: "with output_capabilities", model: ModelConfig{FirstAvailable: candidates, OutputCapabilities: &OutputCapabilitiesConfig{Image: new(true)}}, wantErr: "first_available cannot be combined with output_capabilities"},
 		{name: "with output_capabilities false", model: ModelConfig{FirstAvailable: candidates, OutputCapabilities: &OutputCapabilitiesConfig{Image: new(false)}}, wantErr: "first_available cannot be combined with output_capabilities"},
