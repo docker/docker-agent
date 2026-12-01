@@ -418,7 +418,7 @@ func (r *LocalRuntime) recordHarnessAssistantMessage(sess *session.Session, a *a
 		Model:        modelID,
 		FinishReason: chat.FinishReasonStop,
 	}
-	usageEvent := SessionUsage(sess, 0, a.CompactionThreshold())
+	usageEvent := SessionUsage(sess, 0, a.CompactionTrigger().EffectiveFraction(0))
 	usageEvent.LastMessage = msgUsage
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), usageEvent))
 	if shouldWarnOnCacheMiss(sess, msgUsage) {

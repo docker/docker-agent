@@ -44,20 +44,24 @@ func (c *compactionController) check(ctx context.Context, a *agent.Agent, limit,
 		return
 	}
 	input, output := c.session.Usage()
-	if compaction.ShouldCompact(input, output, added, limit, a.CompactionThreshold()) {
+	blocking := a.CompactionTrigger()
+	if blocking.ShouldCompact(input, output, added, limit) {
 		if c.collect(ctx, true) {
 			added = 0
 		}
 		input, output = c.session.Usage()
-		if ctx.Err() == nil && compaction.ShouldCompact(input, output, added, limit, a.CompactionThreshold()) {
+		if ctx.Err() == nil && blocking.ShouldCompact(input, output, added, limit) {
 			if err := c.runtime.compactWithReason(ctx, c.session, "", compactionReasonThreshold, c.events); err != nil {
 				c.events.Emit(Warning(err.Error(), a.Name()))
 			}
 		}
 		return
 	}
-	if c.backgroundThreshold > 0 && c.job == nil && !hasPendingCompactionTools(c.session) && compaction.ShouldCompact(input, output, added, limit, c.backgroundThreshold) {
-		c.job = c.runtime.startBackgroundCompaction(ctx, c.session, a)
+	if c.backgroundThreshold > 0 && c.job == nil && !hasPendingCompactionTools(c.session) {
+		blockingLimit := blocking.TokenLimit(limit)
+		if compaction.ShouldCompact(input, output, added, blockingLimit, c.backgroundThreshold) {
+			c.job = c.runtime.startBackgroundCompaction(ctx, c.session, a)
+		}
 	}
 }
 

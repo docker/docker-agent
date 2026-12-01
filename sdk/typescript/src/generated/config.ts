@@ -77,6 +77,7 @@ export interface AgentConfig {
   num_history_items?: number;
   session_compaction?: boolean;
   compaction_threshold?: number;
+  compaction_threshold_tokens?: number;
   compaction_model?: string;
   add_prompt_files?: string[];
   add_prompt_files_depth?: number;
@@ -640,6 +641,7 @@ export interface ModelConfig {
   title_model?: string;
   compaction_model?: string;
   compaction_threshold?: number;
+  compaction_threshold_tokens?: number;
   capabilities?: CapabilitiesConfig;
   output_capabilities?: OutputCapabilitiesConfig;
   cost?: CostConfig;

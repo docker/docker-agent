@@ -52,6 +52,7 @@ models:
     title_model: string # Optional: model used for session-title generation
     compaction_model: string # Optional: model used for session-compaction (summary generation)
     compaction_threshold: float # Optional: context-window fraction that triggers auto-compaction (0–1, default: 0.9)
+    compaction_threshold_tokens: integer # Optional: absolute token count that triggers auto-compaction (> 0)
     bypass_models_gateway: boolean # Optional: skip the models gateway for this model (implied by a custom base_url)
 ```
 
@@ -126,7 +127,8 @@ agents:
 | `provider_opts`       | object     | ✗        | Provider-specific options (see provider pages)                                        |
 | `title_model`         | string     | ✗        | Model used for session-title generation. Can be a named model from the `models:` section or an inline `provider/model` string. When omitted, the agent's primary model generates titles. Cannot be combined with `first_available`. |
 | `compaction_model`    | string     | ✗        | Model used for session compaction (summary generation). Can be a named model or an inline `provider/model` string. The agent-level `compaction_model` takes precedence over this value, which in turn takes precedence over a provider-level default. When none is set, the primary model compacts. Cannot be combined with `first_available`. See the [Context & Compaction guide](../../guides/compaction/index.md). |
-| `compaction_threshold` | float     | ✗        | Fraction of the context window at which proactive auto-compaction triggers for agents running this model. Must be greater than `0` and at most `1`. Takes precedence over the agent-level `compaction_threshold`. Cannot be combined with `first_available`. Default: `0.9`. See the [Context & Compaction guide](../../guides/compaction/index.md). |
+| `compaction_threshold` | float     | ✗        | Fraction of the context window at which proactive auto-compaction triggers for agents running this model. Must be greater than `0` and at most `1`. Takes precedence over any agent-level threshold. Cannot be combined with `compaction_threshold_tokens` or `first_available`. Default: `0.9`. See the [Context & Compaction guide](../../guides/compaction/index.md). |
+| `compaction_threshold_tokens` | int | ✗        | Absolute token count at which proactive auto-compaction triggers for agents running this model (capped at the model's context window). Must be greater than `0`. Takes precedence over any agent-level threshold. Cannot be combined with `compaction_threshold` or `first_available`. See the [Context & Compaction guide](../../guides/compaction/index.md). |
 | `bypass_models_gateway` | boolean  | ✗        | When `true`, this model connects directly to its provider even when a models gateway (`--models-gateway` / `DOCKER_AGENT_MODELS_GATEWAY`) is configured. Implied by a custom `base_url`. See [Gateway Bypass](#gateway-bypass). |
 
 Built-in provider IDs use models.dev names: `fireworks-ai`, `togetherai`,
@@ -355,11 +357,12 @@ naming the model and asking for `context_window`. Pair a dedicated
 ### Compaction thresholds
 
 `context_window` is capacity, not a fixed-token trigger. `compaction_threshold`
-on the model or agent (default `0.9`) and background compaction (user setting,
-default `70%`) apply their thresholds
-to the effective window. With `context_window: 200000`, the default foreground
-trigger fires above 180,000 tokens; the context gauge and `/context` use the same
-limit.
+(default `0.9`) or `compaction_threshold_tokens` on the model or agent sets the
+blocking compaction threshold against the effective window. Background
+compaction (user setting, default `70%`) is a percentage of that blocking
+threshold. With `context_window: 200000` and defaults, the foreground trigger
+fires above 180,000 tokens and background compaction starts above 126,000
+tokens; the context gauge and `/context` use the same limit.
 
 A dedicated `compaction_model` caps that limit at the smaller window so the summary
 call can ingest the conversation. A 32,000-token compaction model paired with a

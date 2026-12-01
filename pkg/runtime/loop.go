@@ -1121,7 +1121,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 
 	msgUsage := r.recordAssistantMessage(ctx, sess, a, res, agentTools, modelID.String(), msgCost, events)
 
-	usage := SessionUsage(sess, contextLimit, a.CompactionThreshold())
+	usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.LastMessage = msgUsage
 	usageEvent := NewTokenUsageEvent(sess.ID, a.Name(), usage).(*TokenUsageEvent)
 	usageEvent.AssistantMessageEmpty = strings.TrimSpace(res.Content) == "" && len(res.Calls) == 0

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/docker/docker-agent/pkg/cache"
+	"github.com/docker/docker-agent/pkg/compaction"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
@@ -23,48 +24,49 @@ import (
 
 // Agent represents an AI agent
 type Agent struct {
-	name                    string
-	description             string
-	welcomeMessage          string
-	instruction             string
-	toolsets                []*tools.StartableToolSet
-	ownedToolsets           []*tools.StartableToolSet
-	models                  []provider.Provider
-	fallbackModels          []provider.Provider                 // Fallback models to try if primary fails
-	fallbackRetries         int                                 // Number of retries per fallback model with exponential backoff
-	fallbackCooldown        time.Duration                       // Duration to stick with fallback after non-retryable error
-	titleModel              provider.Provider                   // Optional dedicated model for session-title generation
-	compactionModel         provider.Provider                   // Optional dedicated model for session compaction (summary generation)
-	compactionThreshold     float64                             // Custom proactive-compaction trigger fraction; 0 means "use the default"
-	sessionCompactionOff    bool                                // True when the agent opted out of automatic session compaction
-	modelOverrides          atomic.Pointer[[]provider.Provider] // Optional model override(s) set at runtime (supports alloy)
-	subAgents               []*Agent
-	handoffs                []*Agent
-	forceHandoff            *Agent
-	routing                 Routing
-	parents                 []*Agent
-	addDate                 bool
-	addEnvironmentInfo      bool
-	addDescriptionParameter bool
-	redactSecrets           bool
-	streamIdleTimeout       *latest.StreamIdleTimeout
-	safety                  latest.SafetyMode // Author-declared safety-mode default for new sessions; empty when unset
-	maxIterations           int
-	maxConsecutiveToolCalls int
-	maxOldToolCallTokens    int
-	maxToolResultTokens     int
-	numHistoryItems         int
-	addPromptFiles          []string
-	addPromptFilesDepth     int
-	tools                   []tools.Tool
-	commands                types.Commands
-	harness                 *latest.HarnessConfig
-	harnessEffort           atomic.Pointer[string] // Optional harness effort override set at runtime
-	hooks                   *latest.HooksConfig
-	evaluators              map[string]evaluator.Evaluator
-	cache                   *cache.Cache
-	workingDirFactory       func(context.Context, string) (*Agent, error)
-	structuredOutput        *latest.StructuredOutput
+	name                      string
+	description               string
+	welcomeMessage            string
+	instruction               string
+	toolsets                  []*tools.StartableToolSet
+	ownedToolsets             []*tools.StartableToolSet
+	models                    []provider.Provider
+	fallbackModels            []provider.Provider                 // Fallback models to try if primary fails
+	fallbackRetries           int                                 // Number of retries per fallback model with exponential backoff
+	fallbackCooldown          time.Duration                       // Duration to stick with fallback after non-retryable error
+	titleModel                provider.Provider                   // Optional dedicated model for session-title generation
+	compactionModel           provider.Provider                   // Optional dedicated model for session compaction (summary generation)
+	compactionThreshold       float64                             // Custom proactive-compaction trigger fraction; 0 means "use the default"
+	compactionThresholdTokens int64                               // Custom proactive-compaction trigger token count; 0 means "use fraction/default"
+	sessionCompactionOff      bool                                // True when the agent opted out of automatic session compaction
+	modelOverrides            atomic.Pointer[[]provider.Provider] // Optional model override(s) set at runtime (supports alloy)
+	subAgents                 []*Agent
+	handoffs                  []*Agent
+	forceHandoff              *Agent
+	routing                   Routing
+	parents                   []*Agent
+	addDate                   bool
+	addEnvironmentInfo        bool
+	addDescriptionParameter   bool
+	redactSecrets             bool
+	streamIdleTimeout         *latest.StreamIdleTimeout
+	safety                    latest.SafetyMode // Author-declared safety-mode default for new sessions; empty when unset
+	maxIterations             int
+	maxConsecutiveToolCalls   int
+	maxOldToolCallTokens      int
+	maxToolResultTokens       int
+	numHistoryItems           int
+	addPromptFiles            []string
+	addPromptFilesDepth       int
+	tools                     []tools.Tool
+	commands                  types.Commands
+	harness                   *latest.HarnessConfig
+	harnessEffort             atomic.Pointer[string] // Optional harness effort override set at runtime
+	hooks                     *latest.HooksConfig
+	evaluators                map[string]evaluator.Evaluator
+	cache                     *cache.Cache
+	workingDirFactory         func(context.Context, string) (*Agent, error)
+	structuredOutput          *latest.StructuredOutput
 	// structuredOutputTool lazily compiles the tool-mode output tool once
 	// per agent (sync.OnceValues over structuredoutput.New); nil when the
 	// agent has no tool-mode structured output. WithStructuredOutput
@@ -383,6 +385,22 @@ func (a *Agent) CompactionModel() provider.Provider {
 // model switching.
 func (a *Agent) CompactionThreshold() float64 {
 	return a.compactionThreshold
+}
+
+// CompactionThresholdTokens returns the configured absolute token count at
+// which proactive auto-compaction triggers, or 0 when fraction-based
+// thresholding applies.
+func (a *Agent) CompactionThresholdTokens() int64 {
+	return a.compactionThresholdTokens
+}
+
+// CompactionTrigger returns the agent's configured proactive-compaction
+// threshold (token-based when set, otherwise fraction-based / default).
+func (a *Agent) CompactionTrigger() compaction.Threshold {
+	return compaction.Threshold{
+		Fraction: a.compactionThreshold,
+		Tokens:   a.compactionThresholdTokens,
+	}
 }
 
 // SessionCompaction reports whether automatic session compaction (the

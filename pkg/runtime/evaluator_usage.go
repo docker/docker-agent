@@ -128,7 +128,7 @@ func (ac *evaluatorAccounting) record(ctx context.Context, name string, record e
 		ac.events.Emit(Warning(fmt.Sprintf("Evaluator %q spend is unknown; session cost is incomplete. Configure evaluator cost rates when pricing is missing; requests without reported usage cannot be priced.", name), ac.a.Name()))
 	}
 	contextLimit := ac.r.contextLimitForAgentModel(ctx, ac.a, ac.r.getEffectiveModelID(ctx, ac.a))
-	usage := SessionUsage(ac.sess, contextLimit, ac.a.CompactionThreshold())
+	usage := SessionUsage(ac.sess, contextLimit, ac.a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.SnapshotOnly = true
 	ac.events.Emit(NewTokenUsageEvent(ac.sess.ID, ac.a.Name(), usage))
 	return valid

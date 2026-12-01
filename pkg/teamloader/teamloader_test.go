@@ -677,6 +677,71 @@ agents:
 		require.NoError(t, err)
 
 		assert.Zero(t, root.CompactionThreshold())
+		assert.Zero(t, root.CompactionThresholdTokens())
+	})
+
+	t.Run("agent-level token threshold", func(t *testing.T) {
+		data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    compaction_threshold_tokens: 50000
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+
+		assert.Equal(t, int64(50_000), root.CompactionThresholdTokens())
+		assert.Zero(t, root.CompactionThreshold())
+	})
+
+	t.Run("model-level token threshold overrides agent-level fraction", func(t *testing.T) {
+		data := []byte(`models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-4-5
+    compaction_threshold_tokens: 60000
+agents:
+  root:
+    model: primary
+    compaction_threshold: 0.75
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+
+		assert.Equal(t, int64(60_000), root.CompactionThresholdTokens())
+		assert.Zero(t, root.CompactionThreshold())
+	})
+
+	t.Run("model-level fraction overrides agent-level token threshold", func(t *testing.T) {
+		data := []byte(`models:
+  primary:
+    provider: anthropic
+    model: claude-sonnet-4-5
+    compaction_threshold: 0.6
+agents:
+  root:
+    model: primary
+    compaction_threshold_tokens: 50000
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("threshold.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+
+		assert.InEpsilon(t, 0.6, root.CompactionThreshold(), 1e-9)
+		assert.Zero(t, root.CompactionThresholdTokens())
 	})
 }
 

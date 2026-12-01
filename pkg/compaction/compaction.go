@@ -59,6 +59,54 @@ const (
 	calibrationMax = 2.0
 )
 
+// Threshold configures when proactive automatic compaction triggers.
+// When Tokens > 0, compaction triggers once total tokens exceed Tokens
+// (capped at the model's context limit). Otherwise Fraction (in (0, 1],
+// defaulting to [DefaultThreshold]) is applied to the context limit.
+type Threshold struct {
+	Fraction float64
+	Tokens   int64
+}
+
+// TokenLimit returns the token count above which compaction should trigger
+// for the given contextLimit, or 0 when contextLimit <= 0.
+func (t Threshold) TokenLimit(contextLimit int64) int64 {
+	if contextLimit <= 0 {
+		return 0
+	}
+	if t.Tokens > 0 {
+		return min(t.Tokens, contextLimit)
+	}
+	f := t.Fraction
+	if !(f > 0 && f <= 1) {
+		f = DefaultThreshold
+	}
+	return int64(float64(contextLimit) * f)
+}
+
+// ShouldCompact reports whether total token usage (input + output + added)
+// has crossed this threshold for the given contextLimit.
+func (t Threshold) ShouldCompact(inputTokens, outputTokens, addedTokens, contextLimit int64) bool {
+	if contextLimit <= 0 {
+		return false
+	}
+	return (inputTokens + outputTokens + addedTokens) > t.TokenLimit(contextLimit)
+}
+
+// EffectiveFraction returns the context-window fraction corresponding to this
+// threshold for UI gauges. When Tokens > 0 it converts the token limit to a
+// fraction of contextLimit (capped at 1, or 0 if contextLimit <= 0); otherwise
+// it returns Fraction verbatim (0 means unset / default).
+func (t Threshold) EffectiveFraction(contextLimit int64) float64 {
+	if t.Tokens > 0 {
+		if contextLimit <= 0 {
+			return 0
+		}
+		return min(1.0, float64(t.Tokens)/float64(contextLimit))
+	}
+	return t.Fraction
+}
+
 // ShouldCompact reports whether a session's context usage has crossed the
 // compaction threshold. It returns true when the total token count
 // (input + output + addedTokens) exceeds threshold*contextLimit.
@@ -67,13 +115,7 @@ const (
 // values outside (0, 1] (including 0 for "not configured") fall back to
 // [DefaultThreshold], so callers can pass an unset value verbatim.
 func ShouldCompact(inputTokens, outputTokens, addedTokens, contextLimit int64, threshold float64) bool {
-	if contextLimit <= 0 {
-		return false
-	}
-	if !(threshold > 0 && threshold <= 1) {
-		threshold = DefaultThreshold
-	}
-	return (inputTokens + outputTokens + addedTokens) > int64(float64(contextLimit)*threshold)
+	return (Threshold{Fraction: threshold}).ShouldCompact(inputTokens, outputTokens, addedTokens, contextLimit)
 }
 
 // EstimateMessageTokens returns a token estimate for a single chat

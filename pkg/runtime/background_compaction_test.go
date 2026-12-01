@@ -30,7 +30,9 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	sess.NonInteractive = true
 	sess.ExcludedTools = []string{"excluded"}
 	sess.AllowedTools = []string{"allowed"}
-	sess.SetUsage(60_000, 0)
+	// With a 100k context window and default 0.9 blocking threshold (90k),
+	// background_compaction_threshold: 60 triggers above 60% of 90k (54k).
+	sess.SetUsage(54_000, 0)
 	ctx := t.Context()
 	var events []Event
 	sink := EventSinkFunc(func(e Event) { events = append(events, e) })
@@ -38,7 +40,7 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	defer c.Close(ctx)
 	c.BeforeTurn(ctx, root, 100_000)
 	assert.Nil(t, c.job, "threshold is strictly greater than the configured percentage")
-	sess.SetUsage(60_001, 0)
+	sess.SetUsage(54_001, 0)
 	c.BeforeTurn(ctx, root, 100_000)
 	require.NotNil(t, c.job)
 	b := c.job
@@ -178,4 +180,74 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	assert.Equal(t, "LLM summary", loaded.LastSummary())
 	messages := loaded.GetMessages(root)
 	assert.Equal(t, "after the snapshot", messages[len(messages)-1].Content)
+}
+
+func TestBackgroundCompactionScalesWithBlockingThreshold(t *testing.T) {
+	t.Parallel()
+
+	t.Run("scales with compaction_threshold_tokens", func(t *testing.T) {
+		t.Parallel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		prov := &mockCompactor{
+			id:     "anthropic/claude-test",
+			opts:   map[string]any{nativeCompactionOpt: true},
+			result: nativeResult(),
+			onCall: func() { close(entered); <-release },
+		}
+		// Blocking at 50k tokens on a 200k window; 80% of 50k = 40k.
+		root := agent.New("root", "help", agent.WithModel(prov), agent.WithCompactionThresholdTokens(50_000))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStoreWithLimit{limit: 200_000}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := nativeTestSession()
+		c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
+			BackgroundCompaction:          true,
+			BackgroundCompactionThreshold: 80,
+		})
+		defer c.Close(t.Context())
+
+		sess.SetUsage(40_000, 0)
+		c.BeforeTurn(t.Context(), root, 200_000)
+		assert.Nil(t, c.job, "threshold is strictly greater than 80% of 50k")
+
+		sess.SetUsage(40_001, 0)
+		c.BeforeTurn(t.Context(), root, 200_000)
+		require.NotNil(t, c.job)
+		close(release)
+		<-entered
+	})
+
+	t.Run("scales with custom compaction_threshold fraction", func(t *testing.T) {
+		t.Parallel()
+		entered, release := make(chan struct{}), make(chan struct{})
+		prov := &mockCompactor{
+			id:     "anthropic/claude-test",
+			opts:   map[string]any{nativeCompactionOpt: true},
+			result: nativeResult(),
+			onCall: func() { close(entered); <-release },
+		}
+		// Blocking at 0.5 of 100k = 50k; 70% of 50k = 35k.
+		root := agent.New("root", "help", agent.WithModel(prov), agent.WithCompactionThreshold(0.5))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStoreWithLimit{limit: 100_000}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := nativeTestSession()
+		c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
+			BackgroundCompaction:          true,
+			BackgroundCompactionThreshold: 70,
+		})
+		defer c.Close(t.Context())
+
+		sess.SetUsage(35_000, 0)
+		c.BeforeTurn(t.Context(), root, 100_000)
+		assert.Nil(t, c.job)
+
+		sess.SetUsage(35_001, 0)
+		c.BeforeTurn(t.Context(), root, 100_000)
+		require.NotNil(t, c.job)
+		close(release)
+		<-entered
+	})
 }

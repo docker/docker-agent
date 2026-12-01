@@ -562,8 +562,11 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 				opts = append(opts, agent.WithCompactionModel(compactionModel))
 			}
 
-			if threshold := compactionThresholdForAgent(cfg, &agentConfig); threshold != nil {
-				opts = append(opts, agent.WithCompactionThreshold(*threshold))
+			fraction, tokens := compactionThresholdForAgent(cfg, &agentConfig)
+			if tokens != nil {
+				opts = append(opts, agent.WithCompactionThresholdTokens(*tokens))
+			} else if fraction != nil {
+				opts = append(opts, agent.WithCompactionThreshold(*fraction))
 			}
 		}
 
@@ -871,17 +874,17 @@ func getCompactionModelForAgent(ctx context.Context, cfg *latest.Config, a *late
 }
 
 // compactionThresholdForAgent resolves the proactive-compaction threshold for
-// an agent, or nil when neither the agent nor its models set one (the
-// compaction package default then applies). The `compaction_threshold` of the
-// first of the agent's configured models that sets it wins; the agent-level
-// value is the fallback.
-func compactionThresholdForAgent(cfg *latest.Config, a *latest.AgentConfig) *float64 {
+// an agent, returning (nil, nil) when neither the agent nor its models set one
+// (the compaction package default then applies). The threshold of the first of
+// the agent's configured models that sets either `compaction_threshold` or
+// `compaction_threshold_tokens` wins; the agent-level value is the fallback.
+func compactionThresholdForAgent(cfg *latest.Config, a *latest.AgentConfig) (*float64, *int64) {
 	for name := range strings.SplitSeq(a.Model, ",") {
-		if modelCfg, ok := cfg.Models[name]; ok && modelCfg.CompactionThreshold != nil {
-			return modelCfg.CompactionThreshold
+		if modelCfg, ok := cfg.Models[name]; ok && (modelCfg.CompactionThreshold != nil || modelCfg.CompactionThresholdTokens != nil) {
+			return modelCfg.CompactionThreshold, modelCfg.CompactionThresholdTokens
 		}
 	}
-	return a.CompactionThreshold
+	return a.CompactionThreshold, a.CompactionThresholdTokens
 }
 
 // agentToolOptions builds fresh ordinary and fork-skill toolsets for one workspace.
