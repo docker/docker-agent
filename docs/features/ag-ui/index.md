@@ -164,6 +164,9 @@ Notes:
   finds no pending call. A call the model started and a provider fallback then
   withdrew was never executed: its result is
   `(retracted: the call was not executed)`.
+- A `toolCallId` names one call within the run. Models whose tool calls are
+  parsed from text reuse IDs from one turn to the next (`call_0`): a reused ID
+  gets a suffix (`call_0-2`).
 - `RUN_FINISHED` means the run completed normally. A run that was cut short
   ends with `RUN_ERROR`, whose `code` is:
   - `canceled` for a run canceled on the server. A client that disconnects

@@ -81,7 +81,9 @@ func TestTranslator_ToolCallVariants(t *testing.T) {
 		// A streamed call the model then retracts.
 		partial("retracted", "lookup", "{"),
 		runtime.ToolCallsRetracted([]string{"retracted", "unknown"}, "root"),
-		partial("retracted", "lookup", "}"),
+		// The runtime drops a retracted call: its ID now names a new call.
+		partial("retracted", "lookup", "{}"),
+		runtime.ToolCallResponse("retracted", tools.Tool{Name: "lookup"}, nil, "done", "root"),
 		// A result without any announced call.
 		runtime.ToolCallResponse("orphan", tools.Tool{Name: "lookup"}, nil, "ok", "root"),
 		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
@@ -97,9 +99,38 @@ func TestTranslator_ToolCallVariants(t *testing.T) {
 		"TOOL_CALL_ARGS delta={ toolCallId=retracted",
 		"TOOL_CALL_END toolCallId=retracted",
 		"TOOL_CALL_RESULT content=(retracted: the call was not executed) messageId=retracted-result role=tool toolCallId=retracted",
+		"TOOL_CALL_START toolCallId=retracted-2 toolCallName=lookup",
+		"TOOL_CALL_ARGS delta={} toolCallId=retracted-2",
+		"TOOL_CALL_END toolCallId=retracted-2",
+		"TOOL_CALL_RESULT content=done messageId=retracted-2-result role=tool toolCallId=retracted-2",
 		"TOOL_CALL_START toolCallId=orphan toolCallName=lookup",
 		"TOOL_CALL_END toolCallId=orphan",
 		"TOOL_CALL_RESULT content=ok messageId=orphan-result role=tool toolCallId=orphan",
+		"RUN_FINISHED runId=run threadId=thread",
+	}, got)
+}
+
+// Agents number their calls independently: a sub-agent can reuse the ID of
+// the parent call that is still waiting for it.
+func TestTranslator_SubAgentReusesAnOpenCallID(t *testing.T) {
+	t.Parallel()
+
+	got := translateAll(t, newTranslator("session", "thread", "run"),
+		runtime.ToolCall(tools.ToolCall{ID: "call_0", Function: tools.FunctionCall{Name: "transfer_task"}}, tools.Tool{}, "root"),
+		runtime.ToolCall(tools.ToolCall{ID: "call_0", Function: tools.FunctionCall{Name: "lookup"}}, tools.Tool{}, "helper"),
+		runtime.ToolCallResponse("call_0", tools.Tool{Name: "lookup"}, nil, "sunny", "helper"),
+		runtime.ToolCallResponse("call_0", tools.Tool{Name: "transfer_task"}, nil, "done", "root"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
+	)
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run threadId=thread",
+		"TOOL_CALL_START toolCallId=call_0 toolCallName=transfer_task",
+		"TOOL_CALL_END toolCallId=call_0",
+		"TOOL_CALL_START toolCallId=call_0-2 toolCallName=lookup",
+		"TOOL_CALL_END toolCallId=call_0-2",
+		"TOOL_CALL_RESULT content=sunny messageId=call_0-2-result role=tool toolCallId=call_0-2",
+		"TOOL_CALL_RESULT content=done messageId=call_0-result role=tool toolCallId=call_0",
 		"RUN_FINISHED runId=run threadId=thread",
 	}, got)
 }
@@ -113,8 +144,6 @@ func TestTranslator_FinishedRunLeavesNoPendingToolCall(t *testing.T) {
 		runtime.ToolCall(tools.ToolCall{ID: "dispatched", Function: tools.FunctionCall{Name: "lookup"}}, tools.Tool{}, "root"),
 		partial("retracted", "lookup", "{}"),
 		runtime.ToolCallsRetracted([]string{"retracted"}, "root"),
-		// A late result does not answer the call twice.
-		runtime.ToolCallResponse("retracted", tools.Tool{Name: "lookup"}, nil, "late", "root"),
 		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
 	)
 

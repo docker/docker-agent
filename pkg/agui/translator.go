@@ -34,6 +34,19 @@ const (
 	toolCallAnswered
 )
 
+// invocation is one tool call: the runtime may reuse a call ID in a later turn
+// (the XML fallback numbers calls from call_0), so each gets its own wire ID.
+type invocation struct {
+	id    string
+	state toolCallState
+}
+
+// toolCallKey names a runtime call: sub-agents number their calls too.
+type toolCallKey struct {
+	agent string
+	id    string
+}
+
 // translator keeps the stream well formed: everything started is ended before
 // the terminal event, and nothing follows it.
 type translator struct {
@@ -50,9 +63,11 @@ type translator struct {
 	text      streamedMessage
 	reasoning streamedMessage
 
-	toolCalls map[string]toolCallState
-	// callIDs lists the tool calls in the order they started.
-	callIDs []string
+	// toolCalls holds the latest invocation of each runtime call.
+	toolCalls map[toolCallKey]*invocation
+	// calls lists the invocations in the order they started.
+	calls   []*invocation
+	wireIDs map[string]bool
 	steps   []string
 }
 
@@ -92,7 +107,13 @@ func (m *streamedMessage) begin(source, suffix string) string {
 }
 
 func newTranslator(sessionID, threadID, runID string) *translator {
-	return &translator{sessionID: sessionID, threadID: threadID, runID: runID, toolCalls: make(map[string]toolCallState)}
+	return &translator{
+		sessionID: sessionID,
+		threadID:  threadID,
+		runID:     runID,
+		toolCalls: make(map[toolCallKey]*invocation),
+		wireIDs:   make(map[string]bool),
+	}
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -158,11 +179,12 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if id == "" {
 			break
 		}
-		if _, known := t.toolCalls[id]; !known {
-			out = t.startToolCall(out, id, e.ToolCall.Function.Name)
+		call := t.invocation(e.AgentName, id)
+		if call == nil {
+			out, call = t.startToolCall(out, e.AgentName, id, e.ToolCall.Function.Name)
 		}
-		if t.toolCalls[id] == toolCallOpen && e.ToolCall.Function.Arguments != "" {
-			out = append(out, events.NewToolCallArgsEvent(id, e.ToolCall.Function.Arguments))
+		if call.state == toolCallOpen && e.ToolCall.Function.Arguments != "" {
+			out = append(out, events.NewToolCallArgsEvent(call.id, e.ToolCall.Function.Arguments))
 		}
 
 	case *runtime.ToolCallEvent:
@@ -170,19 +192,20 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if id == "" {
 			break
 		}
-		if _, known := t.toolCalls[id]; !known {
-			out = t.startToolCall(out, id, e.ToolCall.Function.Name)
+		call := t.invocation(e.AgentName, id)
+		if call == nil {
+			out, call = t.startToolCall(out, e.AgentName, id, e.ToolCall.Function.Name)
 			if args := e.ToolCall.Function.Arguments; args != "" {
-				out = append(out, events.NewToolCallArgsEvent(id, args))
+				out = append(out, events.NewToolCallArgsEvent(call.id, args))
 			}
 		}
-		out = t.endToolCall(out, id)
+		out = t.endToolCall(out, call)
 
 	case *runtime.ToolCallsRetractedEvent:
 		// A client counts a call without a result as pending.
 		for _, id := range e.ToolCallIDs {
-			if _, known := t.toolCalls[id]; known {
-				out = t.answerToolCall(out, id, retractedToolResult)
+			if call := t.invocation(e.AgentName, id); call != nil {
+				out = t.answerToolCall(out, call, retractedToolResult)
 			}
 		}
 
@@ -191,10 +214,11 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if id == "" {
 			break
 		}
-		if _, known := t.toolCalls[id]; !known {
-			out = t.startToolCall(out, id, e.ToolDefinition.Name)
+		call := t.invocation(e.AgentName, id)
+		if call == nil {
+			out, call = t.startToolCall(out, e.AgentName, id, e.ToolDefinition.Name)
 		}
-		out = t.answerToolCall(out, id, cmp.Or(e.Response, emptyToolResult))
+		out = t.answerToolCall(out, call, cmp.Or(e.Response, emptyToolResult))
 
 	case *runtime.AgentSwitchingEvent:
 		if e.Switching {
@@ -271,8 +295,8 @@ func (t *translator) start(out []events.Event) []events.Event {
 func (t *translator) finish() []events.Event {
 	out := t.closeMessages(t.start(nil))
 	// A successful run leaves no call for the client to answer.
-	for _, id := range t.callIDs {
-		out = t.answerToolCall(out, id, missingToolResult)
+	for _, call := range t.calls {
+		out = t.answerToolCall(out, call, missingToolResult)
 	}
 	out = t.closeAll(out)
 	// The run went on after this error.
@@ -299,8 +323,8 @@ func (t *translator) failWithLastError(message, code string) []events.Event {
 
 func (t *translator) closeAll(out []events.Event) []events.Event {
 	out = t.closeMessages(out)
-	for _, id := range t.callIDs {
-		out = t.endToolCall(out, id)
+	for _, call := range t.calls {
+		out = t.endToolCall(out, call)
 	}
 	for len(t.steps) > 0 {
 		out = t.finishStep(out, t.steps[len(t.steps)-1])
@@ -335,30 +359,45 @@ func (t *translator) closeReasoning(out []events.Event) []events.Event {
 	)
 }
 
-func (t *translator) startToolCall(out []events.Event, id, name string) []events.Event {
-	out = t.closeMessages(t.start(out))
-	t.toolCalls[id] = toolCallOpen
-	t.callIDs = append(t.callIDs, id)
-	// The SDK rejects a tool call without a name.
-	return append(out, events.NewToolCallStartEvent(id, cmp.Or(name, "tool")))
+// invocation returns the unanswered invocation of a runtime call, if any.
+func (t *translator) invocation(agent, id string) *invocation {
+	call := t.toolCalls[toolCallKey{agent, id}]
+	if call == nil || call.state == toolCallAnswered {
+		return nil
+	}
+	return call
 }
 
-func (t *translator) endToolCall(out []events.Event, id string) []events.Event {
-	if t.toolCalls[id] != toolCallOpen {
+func (t *translator) startToolCall(out []events.Event, agent, id, name string) ([]events.Event, *invocation) {
+	out = t.closeMessages(t.start(out))
+	wireID := id
+	for n := 2; t.wireIDs[wireID]; n++ {
+		wireID = fmt.Sprintf("%s-%d", id, n)
+	}
+	t.wireIDs[wireID] = true
+	call := &invocation{id: wireID, state: toolCallOpen}
+	t.toolCalls[toolCallKey{agent, id}] = call
+	t.calls = append(t.calls, call)
+	// The SDK rejects a tool call without a name.
+	return append(out, events.NewToolCallStartEvent(wireID, cmp.Or(name, "tool"))), call
+}
+
+func (t *translator) endToolCall(out []events.Event, call *invocation) []events.Event {
+	if call.state != toolCallOpen {
 		return out
 	}
-	t.toolCalls[id] = toolCallEnded
-	return append(out, events.NewToolCallEndEvent(id))
+	call.state = toolCallEnded
+	return append(out, events.NewToolCallEndEvent(call.id))
 }
 
 // answerToolCall ends the call and gives it its only result.
-func (t *translator) answerToolCall(out []events.Event, id, content string) []events.Event {
-	out = t.endToolCall(out, id)
-	if t.toolCalls[id] != toolCallEnded {
+func (t *translator) answerToolCall(out []events.Event, call *invocation, content string) []events.Event {
+	out = t.endToolCall(out, call)
+	if call.state != toolCallEnded {
 		return out
 	}
-	t.toolCalls[id] = toolCallAnswered
-	return append(out, events.NewToolCallResultEvent(id+"-result", id, content))
+	call.state = toolCallAnswered
+	return append(out, events.NewToolCallResultEvent(call.id+"-result", call.id, content))
 }
 
 // finishStep ends name and the steps nested in it.

@@ -104,6 +104,36 @@ func TestRun_ToolCall(t *testing.T) {
 	assert.EqualValues(t, 1, executions.Load())
 }
 
+// The XML fallback numbers the calls of every turn from call_0.
+func TestRun_ReusedToolCallIDsReachTheClient(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	xmlCall := text(`<tool_call>{"name":"lookup","arguments":{"city":"Paris"}}</tool_call>`)
+	prov := script(xmlCall, xmlCall, text("It is sunny"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Weather?"))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"TOOL_CALL_START toolCallId=call_0 toolCallName=lookup",
+		`TOOL_CALL_ARGS delta={"city":"Paris"} toolCallId=call_0`,
+		"TOOL_CALL_END toolCallId=call_0",
+		"TOOL_CALL_RESULT content=sunny messageId=call_0-result role=tool toolCallId=call_0",
+		"TOOL_CALL_START toolCallId=call_0-2 toolCallName=lookup",
+		`TOOL_CALL_ARGS delta={"city":"Paris"} toolCallId=call_0-2`,
+		"TOOL_CALL_END toolCallId=call_0-2",
+		"TOOL_CALL_RESULT content=sunny messageId=call_0-2-result role=tool toolCallId=call_0-2",
+		"TEXT_MESSAGE_START messageId=m1 role=assistant",
+		"TEXT_MESSAGE_CONTENT delta=It is sunny messageId=m1",
+		"TEXT_MESSAGE_END messageId=m1",
+		"RUN_FINISHED runId=run-1 threadId=thread-1",
+	}, render(events))
+	assert.Empty(t, pendingToolCalls(events))
+	assert.EqualValues(t, 2, executions.Load())
+}
+
 // A provider fallback withdraws the tool calls of the model it replaces.
 func TestRun_RetractedToolCallIsNotLeftPending(t *testing.T) {
 	t.Parallel()
