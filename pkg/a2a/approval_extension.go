@@ -7,6 +7,7 @@ import (
 	adka2a "google.golang.org/adk/v2/server/adka2a/v2"
 
 	"github.com/docker/docker-agent/pkg/permissions"
+	"github.com/docker/docker-agent/pkg/toolapproval"
 )
 
 // toolApprovalExtensionURI identifies the tool-approval A2A extension: the
@@ -23,37 +24,6 @@ func toolApprovalExtension() *a2a.AgentExtension {
 		URI:         toolApprovalExtensionURI,
 		Description: "Approve or reject tool calls of tasks paused in TASK_STATE_INPUT_REQUIRED.",
 		Required:    false,
-	}
-}
-
-// approvalResponseSchema is the JSON Schema of the function response a client
-// sends back, readable by a UI and by a model. A2A metadata only accepts
-// []any slices.
-func approvalResponseSchema(grant string) map[string]any {
-	decisions := allowedDecisions(grant)
-	enum := make([]any, len(decisions))
-	for i, d := range decisions {
-		enum[i] = d
-	}
-	description := "approve: run this call only; reject: skip it"
-	if grant != "" {
-		description = fmt.Sprintf("approve: run this call only; approve-in-context: run it and allow later calls "+
-			"matching %q in this context (contextId); reject: skip it", grant)
-	}
-	return map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"decision": map[string]any{
-				"type":        "string",
-				"enum":        enum,
-				"description": description,
-			},
-			"reason": map[string]any{
-				"type":        "string",
-				"description": "Optional explanation passed to the model on reject",
-			},
-		},
-		"required": []any{"decision"},
 	}
 }
 
@@ -80,7 +50,7 @@ func annotateApprovalParts(event a2a.Event, approvals *approvalRegistry) {
 		name, _ := data["name"].(string)
 		meta := map[string]any{
 			"prompt":         fmt.Sprintf("Tool %q requires approval", name),
-			"responseSchema": approvalResponseSchema(run.grant),
+			"responseSchema": toolapproval.ResponseSchema(run.grant, "context (contextId)"),
 		}
 		if run.rawArgs != "" {
 			meta["rawArguments"] = run.rawArgs
