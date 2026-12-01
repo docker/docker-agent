@@ -92,7 +92,29 @@ func (r *Registry) Write(rec Record) (func(), error) {
 		return nil, err
 	}
 
-	return func() { _ = os.Remove(path) }, nil
+	return func() { removeRecord(path) }, nil
+}
+
+const removeRetryTimeout = 5 * time.Second
+
+// removeRecord deletes path, retrying transient failures. A record left behind
+// by a live pid is never pruned by List, so a single failed attempt would
+// advertise a dead control plane until the process exits.
+func removeRecord(path string) {
+	delay := 10 * time.Millisecond
+	deadline := time.Now().Add(removeRetryTimeout)
+	for {
+		err := os.Remove(path)
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		if !isTransientRemoveErr(err) || time.Now().After(deadline) {
+			slog.Warn("Could not remove run registry record", "path", path, "error", err)
+			return
+		}
+		time.Sleep(delay)
+		delay = min(2*delay, 250*time.Millisecond)
+	}
 }
 
 // List returns every record currently registered. Stale records (whose pid is
