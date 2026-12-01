@@ -222,8 +222,9 @@ Other responses:
 
 When the server is stopped it rejects new runs with `503`, closes the client
 connections, cancels the runs in progress and waits up to 10 seconds for them
-to stop. A run that has not stopped by then (typically a tool that ignores
-cancellation) is abandoned: the process exits without it.
+to stop, including the background agents of finished runs, which are stopped
+once their run ends. A run that has not stopped by then (typically a tool that
+ignores cancellation) is abandoned: the process exits without it.
 
 - A client whose run was interrupted sees its stream end without
   `RUN_FINISHED` or `RUN_ERROR`. Treat a stream that ends that way as a failed

@@ -156,7 +156,7 @@ type server struct {
 	// mu orders new runs against shutdown: none starts once closing is set.
 	mu      sync.Mutex
 	closing bool
-	runs    sync.WaitGroup
+	runs    sync.WaitGroup // runs, and runtimes still closing
 }
 
 func (s *server) beginRun() bool {
@@ -317,7 +317,19 @@ func (s *server) handleRun(c echo.Context) error {
 	}
 
 	s.stream(c, rt, sess, in)
+	s.closeRuntime(ctx, rt, in.threadID)
 	return nil
+}
+
+// closeRuntime stops the run's background agents, which ignore the request's
+// cancellation. It runs off the response path, and shutdown waits for it.
+func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID string) {
+	ctx = context.WithoutCancel(ctx)
+	s.runs.Go(func() {
+		if err := rt.Close(); err != nil {
+			slog.WarnContext(ctx, "Failed to close AG-UI runtime", "thread_id", threadID, "error", err)
+		}
+	})
 }
 
 // resolveSession returns the session of the thread, ending on the prompt of
