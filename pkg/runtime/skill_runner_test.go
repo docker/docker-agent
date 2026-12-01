@@ -204,7 +204,7 @@ func TestHandoffPinnedBackgroundDoesNotSwitchGlobalAgent(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	sess := session.New(session.WithAgentName("root"))
-	result, err := rt.handleHandoff(t.Context(), sess, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"agent":"target"}`}}, root)
+	result, err := rt.handleHandoff(t.Context(), sess, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"agent":"target"}`}}, EventSinkFunc(func(Event) {}), root)
 	require.NoError(t, err)
 	assert.True(t, result.IsError)
 	assert.Equal(t, "root", rt.CurrentAgent().Name())

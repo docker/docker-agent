@@ -64,7 +64,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		return r.handleTaskTransfer(ctx, sess, tc, events, caller)
 	}
 	handlers[handoff.ToolNameHandoff] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-		return r.handleHandoff(ctx, sess, tc, caller)
+		return r.handleHandoff(ctx, sess, tc, events, caller)
 	}
 	handlers[skills.ToolNameRunSkill] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
 		return r.handleRunSkill(ctx, sess, tc, events, rt, caller)
