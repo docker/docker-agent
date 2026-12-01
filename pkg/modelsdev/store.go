@@ -545,7 +545,7 @@ func saveToCache(cacheFile string, database *Database, etag string) error {
 var datePattern = regexp.MustCompile(`-\d{4}-?\d{2}-?\d{2}$`)
 
 // ResolveModelAlias resolves a model alias to its pinned version.
-// For example, ("anthropic", "claude-sonnet-4-5") might resolve to "claude-sonnet-4-5-20250929".
+// For example, ("anthropic", "claude-haiku-4-5") might resolve to "claude-haiku-4-5-20251001".
 // If the model is not an alias (already pinned or unknown), the original model name is returned.
 // This method uses the models.dev database to find the corresponding pinned version.
 func (s *Store) ResolveModelAlias(ctx context.Context, providerID, modelName string) string {

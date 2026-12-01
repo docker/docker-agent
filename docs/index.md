@@ -47,7 +47,7 @@ You describe what your agent does — its model, personality, tools, and teammat
 # agent.yaml — this is all you need
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A coding assistant
     instruction: |
       You are an expert developer. Help users write clean,
@@ -76,7 +76,7 @@ import anthropic, json, subprocess
 from pathlib import Path
 
 client = anthropic.Anthropic()
-MODEL = "claude-sonnet-4-5"
+MODEL = "claude-sonnet-5-5"
 TOOLS = [
   {"name": "read_file", "input_schema": {...}},
   {"name": "write_file", "input_schema": {...}},
@@ -111,7 +111,7 @@ while True:
 # agent.yaml — 8 lines, no glue code
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A coding assistant
     instruction: You are an expert developer.
     toolsets:
@@ -293,7 +293,7 @@ agents:
     sub_agents: [coder, reviewer]
 
   coder:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Writes and modifies code
     instruction: Write clean, tested code.
     toolsets:
@@ -301,7 +301,7 @@ agents:
       - type: shell
 
   reviewer:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Reviews code for quality
     instruction: Review code for bugs, style, and best practices.
     toolsets:

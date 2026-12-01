@@ -10,7 +10,7 @@ import (
 )
 
 // ResolveModelAliases resolves model aliases to their pinned versions in the config.
-// For example, "claude-sonnet-4-5" might resolve to "claude-sonnet-4-5-20250929".
+// For example, "claude-haiku-4-5" might resolve to "claude-haiku-4-5-20251001".
 // This modifies the config in place.
 //
 // NOTE: Alias resolution is skipped for models with custom base_url configurations,

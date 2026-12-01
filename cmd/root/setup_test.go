@@ -667,7 +667,7 @@ func TestSetupWizard_ClaudeHarnessGeneratedFileIsValidConfig(t *testing.T) {
 	t.Parallel()
 
 	script := &claudeProbeScript{statuses: []codingharness.ClaudeCLIStatus{claudeAuthenticatedStatus}}
-	wizard, _, _ := newClaudeHarnessWizard(t, "4\nclaude-sonnet-4-5\nmax\n", script)
+	wizard, _, _ := newClaudeHarnessWizard(t, "4\nclaude-sonnet-5-5\nmax\n", script)
 
 	result, err := wizard.run(t.Context())
 	require.NoError(t, err)
@@ -678,7 +678,7 @@ func TestSetupWizard_ClaudeHarnessGeneratedFileIsValidConfig(t *testing.T) {
 	agent := cfg.Agents[0]
 	require.NotNil(t, agent.Harness)
 	assert.Equal(t, "claude-code", agent.Harness.Type)
-	assert.Equal(t, "claude-sonnet-4-5", agent.Harness.Model)
+	assert.Equal(t, "claude-sonnet-5-5", agent.Harness.Model)
 	assert.Equal(t, "max", agent.Harness.Effort)
 }
 

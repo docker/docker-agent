@@ -18,9 +18,9 @@ func TestEffectiveCompactionModelRef(t *testing.T) {
 			"corp": {Provider: "anthropic", CompactionModel: "provider-default"},
 		},
 		Models: map[string]latest.ModelConfig{
-			"plain":     {Provider: "anthropic", Model: "claude-sonnet-4-5"},
-			"with":      {Provider: "anthropic", Model: "claude-sonnet-4-5", CompactionModel: "model-level"},
-			"corporate": {Provider: "corp", Model: "claude-sonnet-4-5"},
+			"plain":     {Provider: "anthropic", Model: "claude-sonnet-5-5"},
+			"with":      {Provider: "anthropic", Model: "claude-sonnet-5-5", CompactionModel: "model-level"},
+			"corporate": {Provider: "corp", Model: "claude-sonnet-5-5"},
 		},
 	}
 
@@ -56,7 +56,7 @@ func TestResolveFirstAvailableModels_ProviderCompactionModel(t *testing.T) {
 			"corp": {Provider: "anthropic", CompactionModel: "summarizer"},
 		},
 		Models: map[string]latest.ModelConfig{
-			"primary":    {Provider: "corp", Model: "claude-sonnet-4-5"},
+			"primary":    {Provider: "corp", Model: "claude-sonnet-5-5"},
 			"summarizer": {FirstAvailable: []string{"openai/gpt-4o-mini"}},
 		},
 	}
@@ -76,7 +76,7 @@ func TestResolveFirstAvailableModels_AgentCompactionModel(t *testing.T) {
 	cfg := &latest.Config{
 		Agents: []latest.AgentConfig{{Name: "root", Model: "primary", CompactionModel: "summarizer"}},
 		Models: map[string]latest.ModelConfig{
-			"primary":    {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+			"primary":    {Provider: "anthropic", Model: "claude-sonnet-5-5"},
 			"summarizer": {FirstAvailable: []string{"openai/gpt-4o-mini"}},
 		},
 	}
@@ -105,7 +105,7 @@ func TestGatherEnvVarsForModels_CompactionModel(t *testing.T) {
 			cfg: &latest.Config{
 				Agents: []latest.AgentConfig{{Name: "root", Model: "primary", CompactionModel: "openai/gpt-4o-mini"}},
 				Models: map[string]latest.ModelConfig{
-					"primary": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+					"primary": {Provider: "anthropic", Model: "claude-sonnet-5-5"},
 				},
 			},
 			want: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"},
@@ -115,7 +115,7 @@ func TestGatherEnvVarsForModels_CompactionModel(t *testing.T) {
 			cfg: &latest.Config{
 				Agents: []latest.AgentConfig{{Name: "root", Model: "primary"}},
 				Models: map[string]latest.ModelConfig{
-					"primary": {Provider: "anthropic", Model: "claude-sonnet-4-5", CompactionModel: "fast"},
+					"primary": {Provider: "anthropic", Model: "claude-sonnet-5-5", CompactionModel: "fast"},
 					"fast":    {Provider: "openai", Model: "gpt-4o-mini"},
 				},
 			},
@@ -129,7 +129,7 @@ func TestGatherEnvVarsForModels_CompactionModel(t *testing.T) {
 					"corp": {Provider: "anthropic", CompactionModel: "openai/gpt-4o-mini"},
 				},
 				Models: map[string]latest.ModelConfig{
-					"primary": {Provider: "corp", Model: "claude-sonnet-4-5"},
+					"primary": {Provider: "corp", Model: "claude-sonnet-5-5"},
 				},
 			},
 			want: []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY"},

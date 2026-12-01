@@ -91,14 +91,14 @@ Two agents collaborate on a shared plan — the architect drafts it and the buil
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Coordinator
     instruction: |
       Route work between the architect and the builder.
     handoffs: [architect, builder]
 
   architect:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Drafts high-level plans
     instruction: |
       Use list_plans and read_plan to inspect existing plans, then write_plan

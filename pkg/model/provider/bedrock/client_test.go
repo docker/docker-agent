@@ -623,7 +623,7 @@ func TestBuildAdditionalModelRequestFields_Enabled(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:  "amazon-bedrock",
-				Model:     "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:     "global.anthropic.claude-sonnet-4-6",
 				MaxTokens: &maxTokens,
 				ThinkingBudget: &latest.ThinkingBudget{
 					Tokens: 16384,
@@ -644,7 +644,7 @@ func TestBuildAdditionalModelRequestFields_Nil(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:       "amazon-bedrock",
-				Model:          "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:          "global.anthropic.claude-sonnet-4-6",
 				ThinkingBudget: nil, // Not configured
 			},
 		},
@@ -662,7 +662,7 @@ func TestBuildAdditionalModelRequestFields_BelowMinimum(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider: "amazon-bedrock",
-				Model:    "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:    "global.anthropic.claude-sonnet-4-6",
 				ThinkingBudget: &latest.ThinkingBudget{
 					Tokens: 500, // Below 1024 minimum
 				},
@@ -683,7 +683,7 @@ func TestBuildAdditionalModelRequestFields_ExceedsMaxTokens(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:  "amazon-bedrock",
-				Model:     "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:     "global.anthropic.claude-sonnet-4-6",
 				MaxTokens: &maxTokens,
 				ThinkingBudget: &latest.ThinkingBudget{
 					Tokens: 64000, // Exceeds max_tokens
@@ -705,7 +705,7 @@ func TestBuildAdditionalModelRequestFields_NoMaxTokensSet(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:  "amazon-bedrock",
-				Model:     "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:     "global.anthropic.claude-sonnet-4-6",
 				MaxTokens: nil, // Not set
 				ThinkingBudget: &latest.ThinkingBudget{
 					Tokens: 16384,
@@ -788,7 +788,7 @@ func TestBuildAdditionalModelRequestFields_Adaptive(t *testing.T) {
 			// use token-based thinking; Bedrock rejects it with a clear API
 			// error instead of docker-agent silently dropping it.
 			name:       "explicit adaptive forwarded on token-thinking model",
-			model:      "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+			model:      "global.anthropic.claude-sonnet-4-6",
 			budget:     latest.ThinkingBudget{Effort: "adaptive"},
 			wantEffort: "high",
 		},
@@ -818,7 +818,7 @@ func TestBuildAdditionalModelRequestFields_EffortMapsToTokens(t *testing.T) {
 	// On models that still support token-based thinking, effort levels map
 	// to token budgets instead of adaptive thinking.
 	client := bedrockThinkingClient(
-		"global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+		"global.anthropic.claude-sonnet-4-6",
 		&latest.ThinkingBudget{Effort: "high"},
 	)
 
@@ -876,7 +876,7 @@ func TestBuildInferenceConfig_DisablesTempTopPWhenThinkingEnabled(t *testing.T) 
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:    "amazon-bedrock",
-				Model:       "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:       "global.anthropic.claude-sonnet-4-6",
 				MaxTokens:   &maxTokens,
 				Temperature: &temp,
 				TopP:        &topP,
@@ -905,7 +905,7 @@ func TestBuildInferenceConfig_SetsTempTopPWhenThinkingNotConfigured(t *testing.T
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:    "amazon-bedrock",
-				Model:       "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:       "global.anthropic.claude-sonnet-4-6",
 				MaxTokens:   &maxTokens,
 				Temperature: &temp,
 				TopP:        &topP,
@@ -933,7 +933,7 @@ func TestBuildInferenceConfig_SetsTempTopPWhenThinkingBudgetInvalid(t *testing.T
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider:    "amazon-bedrock",
-				Model:       "global.anthropic.claude-sonnet-4-5-20250929-v1:0",
+				Model:       "global.anthropic.claude-sonnet-4-6",
 				MaxTokens:   &maxTokens,
 				Temperature: &temp,
 				TopP:        &topP,
@@ -1585,7 +1585,7 @@ func TestConverseStream_ThinkingBinding(t *testing.T) {
 		{name: "required thinking cannot be disabled", model: "anthropic.claude-mythos-5-2", noThink: true, thinking: "drop_block", output: map[string]any{"effort": "low"}, beta: []any{"thinking-binding-controls-2026-08-01"}},
 		{name: "nonchecking registry model", model: "anthropic.claude-mythos-5-1", option: "error"},
 		{name: "unlisted future model", model: "anthropic.claude-fable-5-3", option: "error"},
-		{name: "older claude keeps interleaved beta", model: "anthropic.claude-sonnet-4-5", budget: &latest.ThinkingBudget{Tokens: 2048}, option: "error", thinking: map[string]any{"type": "enabled", "budget_tokens": float64(2048)}, beta: []any{"interleaved-thinking-2025-05-14"}},
+		{name: "older claude keeps interleaved beta", model: "anthropic.claude-sonnet-4-6", budget: &latest.ThinkingBudget{Tokens: 2048}, option: "error", thinking: map[string]any{"type": "enabled", "budget_tokens": float64(2048)}, beta: []any{"interleaved-thinking-2025-05-14"}},
 		{name: "non claude", model: "amazon.nova-pro-v1:0", option: "error"},
 	}
 	for _, tc := range cases {

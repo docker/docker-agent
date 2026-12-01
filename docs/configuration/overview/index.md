@@ -31,7 +31,7 @@ metadata:
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 64000
 
 # 4. Agents — define AI agents with their behavior (at least one is required)
@@ -448,7 +448,7 @@ providers:
     provider: anthropic
     token_key: TEAM_ANTHROPIC_KEY
     max_tokens: 32768
-    thinking_budget: 16384
+    thinking_budget: high
 
 models:
   azure_gpt:
@@ -457,7 +457,7 @@ models:
 
   claude:
     provider: team_anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     # Inherits max_tokens, thinking_budget from provider
 
 agents:
@@ -495,13 +495,13 @@ Reuse a value verbatim with an anchor and an alias:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Coordinator.
     instruction: &house_rules |
       You are part of the Acme engineering team.
       Cite the files you looked at and keep changes minimal.
   reviewer:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Reviews code changes.
     instruction: *house_rules        # the same instruction, declared once
 ```
@@ -511,7 +511,7 @@ Compose a block with a merge key (`<<`), then override individual fields:
 ```yaml
 agents:
   reviewer: &specialist
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Reviews code changes.
     instruction: |
       You are a meticulous software professional.

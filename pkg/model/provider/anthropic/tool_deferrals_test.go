@@ -18,7 +18,7 @@ import (
 func TestSupportsDeferredToolsCompatibility(t *testing.T) {
 	t.Parallel()
 
-	assert.True(t, (&Client{Config: base.Config{ModelConfig: latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5"}}}).supportsDeferredTools())
+	assert.True(t, (&Client{Config: base.Config{ModelConfig: latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-5-5"}}}).supportsDeferredTools())
 	assert.False(t, (&Client{Config: base.Config{ModelConfig: latest.ModelConfig{Provider: "anthropic", Model: "claude-haiku-4-5"}}}).supportsDeferredTools())
 	assert.True(t, (&Client{Config: base.Config{ModelConfig: latest.ModelConfig{
 		Provider: "anthropic-proxy", Model: "claude-opus-4-6", ProviderOpts: map[string]any{"supports_deferred_tools": true},
@@ -89,8 +89,8 @@ func TestDeferredToolsAnchoredAtErrorResultLoadUpfront(t *testing.T) {
 		{Role: chat.MessageRoleTool, ToolCallID: "todos-1", Content: "todo not found", IsError: true},
 	}
 	apis := map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
-		"beta":     {Provider: "anthropic", Model: "claude-sonnet-4-5", ProviderOpts: map[string]any{"interleaved_thinking": true}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-5"},
+		"beta":     {Provider: "anthropic", Model: "claude-sonnet-5", ProviderOpts: map[string]any{"interleaved_thinking": true}},
 	}
 	loadPoints := map[string]struct {
 		toolCallID   string

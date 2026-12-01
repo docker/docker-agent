@@ -1496,7 +1496,7 @@ func (m *ModelConfig) ExpandEnv(expand func(string) (string, error)) error {
 
 // FlexibleModelConfig wraps ModelConfig to support both shorthand and full syntax.
 // It can be unmarshaled from either:
-//   - A shorthand string: "provider/model" (e.g., "anthropic/claude-sonnet-4-5")
+//   - A shorthand string: "provider/model" (e.g., "anthropic/claude-sonnet-5-5")
 //   - A full model definition with all options
 type FlexibleModelConfig struct {
 	ModelConfig

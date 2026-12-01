@@ -31,9 +31,8 @@ Define models in a `models` section and reference them by name:
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 64000
-    temperature: 0.7
 
 agents:
   root:
@@ -53,7 +52,7 @@ keys are present, but still work with a local fallback:
 models:
   smart:
     first_available:
-      - anthropic/claude-sonnet-4-5
+      - anthropic/claude-sonnet-5-5
       - openai/gpt-5
       - dmr/ai/qwen3
 
@@ -110,8 +109,8 @@ or minimum effort. Check your model's behavior in the
 models:
   deep-thinker:
     provider: anthropic
-    model: claude-sonnet-4-5
-    thinking_budget: 16384
+    model: claude-sonnet-5-5
+    thinking_budget: high
 
   fast-responder:
     provider: openai
@@ -131,7 +130,7 @@ models:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5,openai/gpt-5
+    model: anthropic/claude-sonnet-5-5,openai/gpt-5
     instruction: You are a helpful assistant.
 ```
 

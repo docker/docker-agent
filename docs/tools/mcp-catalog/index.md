@@ -82,7 +82,7 @@ Servers that require a caller-provided API key are intentionally excluded from t
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Agent that can on-demand connect to remote MCP servers from the Docker MCP Catalog.
     instruction: |
       You can discover and activate remote MCP servers on demand.

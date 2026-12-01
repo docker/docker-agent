@@ -54,7 +54,7 @@ func TestServerFallbackKeepsLegacyRequestShape(t *testing.T) {
 	t.Run("sampling without thinking", func(t *testing.T) {
 		t.Parallel()
 		req := captureFinalRequest(t, latest.ModelConfig{
-			Provider: "anthropic", Model: "claude-sonnet-4-5", Temperature: new(0.3), TopP: new(0.9),
+			Provider: "anthropic", Model: "claude-sonnet-4-6", Temperature: new(0.3), TopP: new(0.9),
 			ProviderOpts: map[string]any{"fallbacks": []any{"claude-haiku-4-5"}},
 		}, env)
 		assert.Equal(t, "beta=true", req.query)
@@ -66,7 +66,7 @@ func TestServerFallbackKeepsLegacyRequestShape(t *testing.T) {
 	t.Run("interleaved thinking opt-out", func(t *testing.T) {
 		t.Parallel()
 		req := captureFinalRequest(t, latest.ModelConfig{
-			Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048},
+			Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048},
 			ProviderOpts: map[string]any{"fallbacks": []any{"claude-haiku-4-5"}, "interleaved_thinking": false},
 		}, env)
 		assert.Equal(t, "beta=true", req.query)

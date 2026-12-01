@@ -77,7 +77,7 @@ Set an explicit number of thinking tokens (at least 1024). This must be less tha
 models:
   claude-thinker:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-4-6
     thinking_budget: 16384   # tokens reserved for internal reasoning
 ```
 
@@ -107,20 +107,20 @@ models:
 
 **Adaptive effort levels and per-model support:**
 
-| Level     | Opus 4.5 | Sonnet 4.5 / Haiku | Sonnet 4.6 | Opus 4.6 | Opus 4.7 / 4.8 | Fable 5 | Mythos 5 | Mythos preview |
-| --------- | :------: | :----------------: | :--------: | :------: | :------------: | :-----: | :------: | :------------: |
-| `low`     | ✓        | ✓                  | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
-| `medium`  | ✓        | ✓                  | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
-| `high`    | ✓        | ✓                  | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
-| `xhigh`   | —        | —                  | —          | —        | ✓              | ✓       | ✓        | —              |
-| `max`     | —        | —                  | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
+| Level     | Opus 4.5 | Haiku 4.5 | Sonnet 4.6 | Opus 4.6 | Opus 4.7 / 4.8 | Fable 5 | Mythos 5 | Mythos preview |
+| --------- | :------: | :-------: | :--------: | :------: | :------------: | :-----: | :------: | :------------: |
+| `low`     | ✓        | ✓         | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
+| `medium`  | ✓        | ✓         | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
+| `high`    | ✓        | ✓         | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
+| `xhigh`   | —        | —         | —          | —        | ✓              | ✓       | ✓        | —              |
+| `max`     | —        | —         | ✓          | ✓        | ✓              | ✓       | ✓        | ✓              |
 
 `minimal` is treated as `low` (bare form only). `high` is the default when `adaptive` is used without an effort level.
 
 > [!WARNING]
 > **Effort strings are adapted to the model**
 >
-> On adaptive-capable Claude models, effort strings use adaptive thinking (`output_config.effort`). For older models such as Sonnet 4.5 and Haiku 4.5, Docker Agent converts effort strings, including `adaptive/<effort>`, into fixed token budgets and logs a warning. Models that only support adaptive thinking have positive token budgets converted to `adaptive` instead.
+> On adaptive-capable Claude models, effort strings use adaptive thinking (`output_config.effort`). For older models such as Haiku 4.5, Docker Agent converts effort strings, including `adaptive/<effort>`, into fixed token budgets and logs a warning. Models that only support adaptive thinking have positive token budgets converted to `adaptive` instead.
 
 ### Disabling thinking (Claude)
 
@@ -140,7 +140,7 @@ Interleaved thinking lets the model reason between tool calls — useful for com
 models:
   claude-interleaved:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-4-6
     thinking_budget: 16384
     # interleaved_thinking is auto-enabled; disable it explicitly if needed:
     provider_opts:
@@ -252,14 +252,14 @@ Bedrock Claude uses a token budget like Anthropic. String effort levels (`minima
 models:
   bedrock-claude-thinker:
     provider: amazon-bedrock
-    model: global.anthropic.claude-sonnet-4-5-20250929-v1:0
+    model: global.anthropic.claude-sonnet-4-6
     thinking_budget: 8192   # or use an effort level: medium
     provider_opts:
       region: us-east-1
 
   bedrock-claude-interleaved:
     provider: amazon-bedrock
-    model: global.anthropic.claude-sonnet-4-5-20250929-v1:0
+    model: global.anthropic.claude-sonnet-4-6
     thinking_budget: high
     provider_opts:
       region: us-east-1

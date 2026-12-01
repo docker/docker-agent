@@ -24,7 +24,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Search coordinator that routes queries to appropriate search agents
     instruction: |
       You are a search coordinator that helps users find information.
@@ -112,7 +112,7 @@ agents:
       - summarizer
 
   summarizer:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Presents search results and summaries in a clear, organized format
     instruction: |
       You are the final presentation agent that summarizes and presents search results.

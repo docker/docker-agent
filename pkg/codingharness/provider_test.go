@@ -20,10 +20,10 @@ func TestNewProviderOmitsModelFlagWhenModelEmpty(t *testing.T) {
 
 func TestNewProviderUsesConfiguredModel(t *testing.T) {
 	t.Parallel()
-	p, err := NewProvider(&latest.HarnessConfig{Type: TypeClaudeCode, Model: "claude-sonnet-4-5", Effort: "high"})
+	p, err := NewProvider(&latest.HarnessConfig{Type: TypeClaudeCode, Model: "claude-sonnet-5-5", Effort: "high"})
 	require.NoError(t, err)
 
 	cmd := p.PrintCommand("do it")
-	require.Contains(t, cmd, "--model 'claude-sonnet-4-5'")
+	require.Contains(t, cmd, "--model 'claude-sonnet-5-5'")
 	require.Contains(t, cmd, "--effort high")
 }

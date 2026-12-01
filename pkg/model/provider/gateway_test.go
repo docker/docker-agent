@@ -47,7 +47,7 @@ func TestGatewayProviderRequests(t *testing.T) {
 			response:   "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
 		},
 		{
-			provider: "anthropic", model: "claude-sonnet-4-5", factory: anthropicTestFactory,
+			provider: "anthropic", model: "claude-sonnet-5-5", factory: anthropicTestFactory,
 			path: "/gateway/v1/messages", forward: "https://api.anthropic.com/",
 			authHeader: "X-Api-Key",
 			response:   "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",

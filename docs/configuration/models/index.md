@@ -105,7 +105,7 @@ agents:
 | --------------------- | ---------- | -------- | ------------------------------------------------------------------------------------- |
 | `first_available`     | array      | ✗        | Candidate model references tried in order; selects the first whose credentials are configured. Mutually exclusive with other model settings. |
 | `provider`            | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Provider: `openai`, `anthropic`, `google`, `amazon-bedrock`, `dmr`, `mistral`, `xai`, `nebius`, `nvidia`, `minimax`, `baseten`, `daoxe`, `ovhcloud`, `groq`, `fireworks-ai`, `deepseek`, `cerebras`, `togetherai`, `huggingface`, `moonshotai`, `vercel`, `cloudflare-workers-ai`, `cloudflare-ai-gateway`, `requesty`, `openrouter`, `opper`, `runcrate`, `api-route`, `lunaroute`, `orcarouter`, `atlascloud`, `popnow`, `cloudgpu`, `obscurify`, `hopbase`, `straitly`, `morse`, `azure`, `ollama`, `github-copilot`, `chatgpt`, `opencode`, `opencode-go`, or any [named provider](../../providers/custom/index.md). |
-| `model`               | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Model name (e.g., `gpt-4o`, `claude-sonnet-4-5`, `gemini-3.5-flash`) |
+| `model`               | string     | ✓/✗      | Required for regular model definitions; omitted for `first_available` selectors. Model name (e.g., `gpt-4o`, `claude-sonnet-5-5`, `gemini-3.5-flash`) |
 | `description`         | string     | ✗        | Informational, human-readable summary of the model's purpose or strengths (e.g., "fast and cheap, good for summaries"). Not sent to the model. Can be combined with `first_available` (a selector's description is kept when it resolves). |
 | `stream_idle_timeout` | duration/int | ✗ | Maximum silence between stream chunks; overrides `runtime.stream_idle_timeout`. See [Stream idle timeout](#stream-idle-timeout). |
 | `temperature`         | float      | ✗        | Sampling randomness. Range is provider-dependent — typically `0.0–2.0` (Anthropic caps at `1.0`). `0.0` is deterministic. |
@@ -279,7 +279,7 @@ models:
   # Also works for catalogued models, e.g. a negotiated enterprise discount:
   discounted-sonnet:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     cost:
       input: 2.4
       output: 12.0
@@ -435,7 +435,7 @@ compaction (summary generation) call to a smaller, faster model:
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: fast
   fast:
     provider: anthropic
@@ -475,7 +475,7 @@ agent, and automatic compaction can be disabled entirely per agent with
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: fast
     # Compact at 80% of the window instead of the default 90%.
     compaction_threshold: 0.8
@@ -505,7 +505,7 @@ models:
 
   direct-model:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     bypass_models_gateway: true  # uses ANTHROPIC_API_KEY directly
 ```
 
@@ -583,9 +583,9 @@ Control how much reasoning the model does before responding with `thinking_budge
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 32768
-    thinking_budget: 16384
+    thinking_budget: high
 ```
 
 ### OpenAI
@@ -738,7 +738,7 @@ models:
   # Anthropic
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 64000
 
   # Google Gemini
@@ -750,7 +750,7 @@ models:
   # AWS Bedrock
   bedrock:
     provider: amazon-bedrock
-    model: global.anthropic.claude-sonnet-4-5-20250929-v1:0
+    model: global.anthropic.claude-sonnet-5-5
     provider_opts:
       region: us-east-1
 

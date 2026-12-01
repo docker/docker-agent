@@ -200,7 +200,7 @@ func TestContextLimit_FromModelsDev(t *testing.T) {
 		Providers: map[string]modelsdev.Provider{
 			"anthropic": {
 				Models: map[string]modelsdev.Model{
-					"claude-sonnet-4-5": {Limit: modelsdev.Limit{Context: 1000000}},
+					"claude-sonnet-5-5": {Limit: modelsdev.Limit{Context: 1000000}},
 					"claude-fable-5":    {Limit: modelsdev.Limit{Context: 1000000}},
 				},
 			},
@@ -208,7 +208,7 @@ func TestContextLimit_FromModelsDev(t *testing.T) {
 	})
 
 	withStore := &Client{Config: base.Config{
-		ModelConfig:  latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5"},
+		ModelConfig:  latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-5-5"},
 		ModelOptions: optionsFromStore(store),
 	}}
 	assert.Equal(t, int64(1000000), withStore.contextLimit(t.Context()))
@@ -229,7 +229,7 @@ func TestContextLimit_FromModelsDev(t *testing.T) {
 
 	// No store configured: conservative Claude window.
 	noStore := &Client{Config: base.Config{
-		ModelConfig: latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5"},
+		ModelConfig: latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-5-5"},
 	}}
 	assert.Equal(t, int64(modelinfo.DefaultAnthropicContextLimit), noStore.contextLimit(t.Context()))
 }

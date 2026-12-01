@@ -91,7 +91,7 @@ func run() error {
 func newRuntime(ctx context.Context, store session.Store) (*runtime.DurableRuntime, error) {
     llm, err := anthropic.NewClient(ctx, &latest.ModelConfig{
         Provider: "anthropic",
-        Model:    "claude-sonnet-4-5",
+        Model:    "claude-sonnet-5-5",
     }, environment.NewOsEnvProvider())
     if err != nil {
         return nil, err

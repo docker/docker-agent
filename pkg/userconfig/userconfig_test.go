@@ -870,7 +870,7 @@ func TestConfig_CredentialHelper_Empty(t *testing.T) {
 func TestDefaultModelConfig_Shorthand(t *testing.T) {
 	t.Parallel()
 
-	yamlContent := `default_model: anthropic/claude-sonnet-4-5`
+	yamlContent := `default_model: anthropic/claude-sonnet-5-5`
 
 	var config Config
 	err := yaml.Unmarshal([]byte(yamlContent), &config)
@@ -878,7 +878,7 @@ func TestDefaultModelConfig_Shorthand(t *testing.T) {
 
 	require.NotNil(t, config.DefaultModel)
 	assert.Equal(t, "anthropic", config.DefaultModel.Provider)
-	assert.Equal(t, "claude-sonnet-4-5", config.DefaultModel.Model)
+	assert.Equal(t, "claude-sonnet-5-5", config.DefaultModel.Model)
 	assert.Nil(t, config.DefaultModel.MaxTokens)
 }
 
@@ -887,7 +887,7 @@ func TestDefaultModelConfig_FullDefinition(t *testing.T) {
 
 	yamlContent := `default_model:
   provider: anthropic
-  model: claude-sonnet-4-5
+  model: claude-sonnet-5-5
   max_tokens: 64000
   thinking_budget: 10000`
 
@@ -897,7 +897,7 @@ func TestDefaultModelConfig_FullDefinition(t *testing.T) {
 
 	require.NotNil(t, config.DefaultModel)
 	assert.Equal(t, "anthropic", config.DefaultModel.Provider)
-	assert.Equal(t, "claude-sonnet-4-5", config.DefaultModel.Model)
+	assert.Equal(t, "claude-sonnet-5-5", config.DefaultModel.Model)
 	require.NotNil(t, config.DefaultModel.MaxTokens)
 	assert.Equal(t, int64(64000), *config.DefaultModel.MaxTokens)
 	require.NotNil(t, config.DefaultModel.ThinkingBudget)
@@ -929,7 +929,7 @@ func TestDefaultModelConfig_Marshal_ShorthandOutput(t *testing.T) {
 	config := &latest.FlexibleModelConfig{
 		ModelConfig: latest.ModelConfig{
 			Provider: "anthropic",
-			Model:    "claude-sonnet-4-5",
+			Model:    "claude-sonnet-5-5",
 		},
 	}
 
@@ -937,7 +937,7 @@ func TestDefaultModelConfig_Marshal_ShorthandOutput(t *testing.T) {
 	require.NoError(t, err)
 
 	// Should output shorthand format when only provider/model are set
-	assert.Equal(t, "anthropic/claude-sonnet-4-5\n", string(data))
+	assert.Equal(t, "anthropic/claude-sonnet-5-5\n", string(data))
 }
 
 func TestDefaultModelConfig_Marshal_FullOutput(t *testing.T) {
@@ -947,7 +947,7 @@ func TestDefaultModelConfig_Marshal_FullOutput(t *testing.T) {
 	config := &latest.FlexibleModelConfig{
 		ModelConfig: latest.ModelConfig{
 			Provider:  "anthropic",
-			Model:     "claude-sonnet-4-5",
+			Model:     "claude-sonnet-5-5",
 			MaxTokens: &maxTokens,
 		},
 	}
@@ -972,7 +972,7 @@ func TestDefaultModelConfig_InvalidShorthand(t *testing.T) {
 		{"no slash", "default_model: anthropic", true},
 		{"empty provider", "default_model: /model", true},
 		{"empty model", "default_model: provider/", true},
-		{"valid shorthand", "default_model: anthropic/claude-sonnet-4-5", false},
+		{"valid shorthand", "default_model: anthropic/claude-sonnet-5-5", false},
 	}
 
 	for _, tt := range tests {
@@ -1000,7 +1000,7 @@ func TestConfig_DefaultModel_SaveAndLoad(t *testing.T) {
 		DefaultModel: &latest.FlexibleModelConfig{
 			ModelConfig: latest.ModelConfig{
 				Provider:       "anthropic",
-				Model:          "claude-sonnet-4-5",
+				Model:          "claude-sonnet-5-5",
 				MaxTokens:      &maxTokens,
 				ThinkingBudget: &latest.ThinkingBudget{Tokens: 10000},
 			},
@@ -1014,7 +1014,7 @@ func TestConfig_DefaultModel_SaveAndLoad(t *testing.T) {
 
 	require.NotNil(t, loaded.DefaultModel)
 	assert.Equal(t, "anthropic", loaded.DefaultModel.Provider)
-	assert.Equal(t, "claude-sonnet-4-5", loaded.DefaultModel.Model)
+	assert.Equal(t, "claude-sonnet-5-5", loaded.DefaultModel.Model)
 	require.NotNil(t, loaded.DefaultModel.MaxTokens)
 	assert.Equal(t, int64(64000), *loaded.DefaultModel.MaxTokens)
 	require.NotNil(t, loaded.DefaultModel.ThinkingBudget)

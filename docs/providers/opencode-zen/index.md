@@ -132,7 +132,7 @@ These models use the `/v1/messages` endpoint and require a [custom provider defi
 | `claude-opus-4-5`       | Claude Opus 4.5 model         |
 | `claude-opus-4-1`       | Claude Opus 4.1 model         |
 | `claude-sonnet-4-6`     | Claude Sonnet 4.6 model       |
-| `claude-sonnet-4-5`     | Claude Sonnet 4.5 model       |
+| `claude-sonnet-5-5`     | Claude Sonnet 5.5 model       |
 | `claude-sonnet-4`       | Claude Sonnet 4 model         |
 | `claude-haiku-4-5`      | Claude Haiku 4.5 model        |
 | `qwen3.7-max`           | Qwen 3.7 Max model            |

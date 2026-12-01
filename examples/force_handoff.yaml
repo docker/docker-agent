@@ -12,7 +12,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Extracts the key facts and entities from the user's input
     instruction: |
       You are the first stage of a two-stage pipeline.
@@ -22,7 +22,7 @@ agents:
     force_handoff: summarizer
 
   summarizer:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Produces the final summary from the extracted facts
     instruction: |
       You are the final stage of a two-stage pipeline.

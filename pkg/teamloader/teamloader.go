@@ -326,7 +326,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 		}
 	}
 
-	// Resolve model aliases (e.g., "claude-sonnet-4-5" -> "claude-sonnet-4-5-20250929")
+	// Resolve model aliases (e.g., "claude-haiku-4-5" -> "claude-haiku-4-5-20251001")
 	// This ensures the API uses the pinned model version. The original name is preserved
 	// in DisplayModel so the sidebar and other UI elements show the user-configured name.
 	modelsStore, err := runConfig.ModelsDevStore()

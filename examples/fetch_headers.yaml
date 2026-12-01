@@ -7,7 +7,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Fetches pages from an internal documentation portal that requires a bearer token.
     instruction: |
       You can fetch pages from https://docs.internal.example.com.

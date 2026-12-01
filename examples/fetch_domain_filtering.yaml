@@ -5,7 +5,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An agent restricted to Docker and GitHub documentation.
     instruction: |
       You are a documentation assistant. You may only fetch pages from the
@@ -25,7 +25,7 @@ agents:
   # metadata endpoints, internal services). Switch the active agent to
   # `safe_fetch` with `-a safe_fetch` to try this variant.
   safe_fetch:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An agent that can fetch the open web except a few sensitive hosts.
     instruction: |
       You are a research assistant. Use the fetch tool to gather information

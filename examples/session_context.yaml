@@ -11,7 +11,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Assistant that can build on earlier sessions
     instruction: |
       You can reuse work from earlier sessions. When the user refers to a

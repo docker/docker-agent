@@ -198,7 +198,7 @@ into `instruction`:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A helpful coding assistant
     instruction: You are an expert software developer.
     add_prompt_files:
@@ -222,7 +222,7 @@ listing of what it finds, paths only:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A coding assistant for a monorepo
     instruction: You are an expert software developer.
     add_prompt_files:
@@ -386,7 +386,7 @@ Toolsets support `defer` to expose tool definitions to the model on demand and r
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Multi-purpose assistant
     instruction: You have access to many tools.
     toolsets:
@@ -414,7 +414,7 @@ Automatically switch to backup models when the primary fails:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     fallback:
       models:
         - openai/gpt-5
@@ -461,7 +461,7 @@ You can also set `readonly: true` on an individual toolset to restrict only that
 agents:
   # Agent-level readonly: every toolset is restricted to read-only tools.
   inspector:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Read-only inspector that can explore but never modify.
     instruction: Explore the project. Do not make changes.
     readonly: true
@@ -472,7 +472,7 @@ agents:
   # Toolset-level readonly: only the filesystem toolset is restricted;
   # the shell toolset keeps all of its tools.
   mixed:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Read-only file access, full shell access.
     instruction: You can read files and run any shell command.
     toolsets:
@@ -494,7 +494,7 @@ See [`examples/readonly.yaml`](https://github.com/docker/docker-agent/blob/main/
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 64000
 
 agents:

@@ -16,7 +16,7 @@ Error message: `context_length_exceeded` or similar.
 
 - Use `/compact` in the TUI to summarize and reduce conversation history
 - Set `num_history_items` in agent config to limit messages sent to the model
-- Switch to a model with larger context (Claude Sonnet 4.5 supports 1M tokens, Gemini up to 2M)
+- Switch to a model with larger context (Claude Sonnet 5.5 supports 1M tokens, Gemini up to 2M)
 - Break large tasks into smaller conversations
 
 ### Max Iterations Reached
@@ -40,7 +40,7 @@ Configure fallback behavior in your agent config:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     fallback:
       models: [openai/gpt-5-mini, openai/gpt-4o-mini]
       retries: 2 # retries per model for 5xx errors

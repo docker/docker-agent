@@ -32,7 +32,7 @@ import (
 //
 //   - embedding_model (string, required): embedding model name (same as chunked-embeddings)
 //   - chat_model (string, required): chat model used to generate semantic
-//     representations for each chunk (e.g., "anthropic/claude-sonnet-4-5")
+//     representations for each chunk (e.g., "anthropic/claude-sonnet-5-5")
 //   - vector_dimensions (int, required): embedding vector dimensions
 //   - semantic_prompt (string, optional): prompt template for the semantic LLM
 //   - ast_context (bool, optional): when true, include TreeSitter-derived AST

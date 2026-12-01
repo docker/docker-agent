@@ -17,7 +17,7 @@ func TestRecoveredContentPreservesTextBoundaries(t *testing.T) {
 	t.Parallel()
 
 	for name, cfg := range map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-opus-4-8", ProviderOpts: map[string]any{"fallbacks": []any{"claude-sonnet-4-6"}}},
 	} {
 		for _, fallback := range []bool{false, true} {
@@ -117,7 +117,7 @@ func TestRecoveredContentTextEdits(t *testing.T) {
 	}
 
 	for name, cfg := range map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-fable-5-1"},
 	} {
 		t.Run(name+"/ambiguous text edit", func(t *testing.T) {

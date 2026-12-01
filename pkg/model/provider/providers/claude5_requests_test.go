@@ -215,7 +215,7 @@ func TestClaude5FinalRequests(t *testing.T) {
 	t.Run("legacy bedrock unchanged", func(t *testing.T) {
 		t.Parallel()
 		req := captureFinalRequest(t, latest.ModelConfig{
-			Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-4-5",
+			Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-4-6",
 			ThinkingBudget: &latest.ThinkingBudget{Effort: "high"},
 		}, bedrockEnv)
 		assert.Equal(t, "enabled", field(req.body, "additionalModelRequestFields", "thinking", "type"))

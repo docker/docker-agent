@@ -1,6 +1,6 @@
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Demonstrates the use of Code Mode with tools
     instruction: Use your tool to help the user with their github requests.
     code_mode_tools: true

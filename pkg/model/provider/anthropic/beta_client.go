@@ -348,7 +348,7 @@ func (c *Client) Rerank(ctx context.Context, query string, documents []types.Doc
 // extractAnthropicStructuredOutputJSON extracts the structured JSON string
 // from a BetaMessage when using JSON outputs with output_format=json_schema.
 // Per Anthropic docs, the JSON is returned as text content in response.content[0].text
-// for models like claude-sonnet-4.5 when the structured-outputs beta is enabled.
+// for models like claude-sonnet-5-5 when the structured-outputs beta is enabled.
 func extractAnthropicStructuredOutputJSON(msg *anthropic.BetaMessage) (string, error) {
 	if msg == nil {
 		return "", errors.New("anthropic BetaMessage is nil")

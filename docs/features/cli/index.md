@@ -82,14 +82,14 @@ $ docker agent run [config] [message...] [flags]
 $ docker agent run agent.yaml
 $ docker agent run agent.yaml "Fix the bug in auth.go"
 $ docker agent run agent.yaml -a developer --yolo
-$ docker agent run agent.yaml --model anthropic/claude-sonnet-4-5
-$ docker agent run agent.yaml --model "dev=openai/gpt-4o,reviewer=anthropic/claude-sonnet-4-5"
+$ docker agent run agent.yaml --model anthropic/claude-sonnet-5-5
+$ docker agent run agent.yaml --model "dev=openai/gpt-4o,reviewer=anthropic/claude-sonnet-5-5"
 $ docker agent run agent.yaml --session -1  # resume last session
 $ docker agent run agent.yaml --session -1 --session-read-only  # review last session without sending messages
 $ docker agent run agent.yaml --prompt-file ./context.md  # include file as context
-$ docker agent run agent.yaml --model "root=openai/gpt-4o,anthropic/claude-sonnet-4-5"  # agent-scoped alloy: commas stay inside the spec
-$ docker agent run agent.yaml --model "openai/gpt-4o,anthropic/claude-sonnet-4-5"  # global alloy applied to every agent
-$ docker agent run agent.yaml --model openai/gpt-4o --model "reviewer=anthropic/claude-sonnet-4-5"  # mix global + agent-scoped via repeated flags
+$ docker agent run agent.yaml --model "root=openai/gpt-4o,anthropic/claude-sonnet-5-5"  # agent-scoped alloy: commas stay inside the spec
+$ docker agent run agent.yaml --model "openai/gpt-4o,anthropic/claude-sonnet-5-5"  # global alloy applied to every agent
+$ docker agent run agent.yaml --model openai/gpt-4o --model "reviewer=anthropic/claude-sonnet-5-5"  # mix global + agent-scoped via repeated flags
 
 # Add hooks from the command line
 $ docker agent run agent.yaml --hook-session-start "./scripts/setup-env.sh"
@@ -635,7 +635,7 @@ $ docker agent alias add yolo-coder myorg/coder --yolo
 $ docker agent alias add careful-coder myorg/coder --safety balanced
 $ docker agent alias add fast-coder myorg/coder --model openai/gpt-4o-mini
 $ docker agent alias add safe-coder myorg/coder --sandbox
-$ docker agent alias add turbo myorg/coder --yolo --model anthropic/claude-sonnet-4-5
+$ docker agent alias add turbo myorg/coder --yolo --model anthropic/claude-sonnet-5-5
 
 # Use an alias
 $ docker agent run pirate
@@ -659,7 +659,7 @@ $ docker agent alias ls
 Registered aliases (3):
 
   fast-coder  → myorg/coder [model=openai/gpt-4o-mini]
-  turbo       → myorg/coder [yolo, model=anthropic/claude-sonnet-4-5]
+  turbo       → myorg/coder [yolo, model=anthropic/claude-sonnet-5-5]
   yolo-coder  → myorg/coder [yolo]
 
 Run an alias with: docker agent run <alias>
@@ -679,7 +679,7 @@ $ docker agent alias list --json
     "name": "turbo",
     "path": "myorg/coder",
     "yolo": true,
-    "model": "anthropic/claude-sonnet-4-5"
+    "model": "anthropic/claude-sonnet-5-5"
   },
   {
     "name": "yolo-coder",

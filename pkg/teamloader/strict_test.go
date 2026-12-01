@@ -20,7 +20,7 @@ const strictYAML = `
 models:
   main:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: main
@@ -72,7 +72,7 @@ func TestLoadStrict_PassesWhenEverythingIsEnabled(t *testing.T) {
 models:
   main:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: main
@@ -98,7 +98,7 @@ func TestLoadNonStrict_UnknownToolsetIsOnlyAWarning(t *testing.T) {
 models:
   main:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: main
@@ -143,7 +143,7 @@ func TestLoadExternalAgent_InheritsLoaderOptions(t *testing.T) {
 models:
   main:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: main
@@ -156,7 +156,7 @@ agents:
 models:
   main:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: main
@@ -226,7 +226,7 @@ models:
   pick:
     first_available:
       - openai/gpt-4o
-      - anthropic/claude-sonnet-4-5
+      - anthropic/claude-sonnet-5-5
 agents:
   root:
     model: pick

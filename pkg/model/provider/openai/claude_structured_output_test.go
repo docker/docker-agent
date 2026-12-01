@@ -153,7 +153,7 @@ func TestChatCompletions_CustomProviderClaudeStructuredOutputInstruction(t *test
 	req := structuredOutputChatRequest(t,
 		&latest.ModelConfig{
 			Provider: "litellm",
-			Model:    "claude-sonnet-4-5",
+			Model:    "claude-sonnet-5-5",
 			TokenKey: "MY_TOKEN",
 			ProviderOpts: map[string]any{
 				"api_type": "openai_chatcompletions",

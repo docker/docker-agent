@@ -83,7 +83,7 @@ func TestBackgroundAgentCountBandHeightMatchesRendering(t *testing.T) {
 			t.Parallel()
 			p := newLayoutTestPage(t, position)
 			p.sessionState.SetCurrentAgentName("root")
-			p.sidebar.SetAgentInfo("root", "anthropic/claude-sonnet-4-5", "", 0, "", 0)
+			p.sidebar.SetAgentInfo("root", "anthropic/claude-sonnet-5-5", "", 0, "", 0)
 			p.sidebar.SetTeamInfo([]runtime.AgentDetails{{Name: "root"}, {Name: "worker"}})
 			p.SetLayoutSettings(msgtypes.LayoutSettings{
 				SidebarPosition: position, HideSessionPath: true, HideUsage: true, HideTools: true, HideTodos: true,

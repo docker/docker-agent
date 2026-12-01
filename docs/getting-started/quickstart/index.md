@@ -56,7 +56,7 @@ Create an `agent.yaml` by hand for full control. Here's a minimal example:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A helpful coding assistant
     instruction: |
       You are an expert software developer. Help users write
@@ -119,7 +119,7 @@ Give your agent persistent memory and web search:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Research assistant with memory
     instruction: |
       You are a research assistant. Search the web for information,
