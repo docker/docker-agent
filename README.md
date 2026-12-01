@@ -1,25 +1,45 @@
-# 🤖 Docker Agent 🤖
+# Docker Agent
 
-> Build, run, and share AI agents with a declarative YAML config, rich tool ecosystem, and multi-agent orchestration.
+Build, run, and share AI agents defined in YAML. Start with a single assistant or build a team of agents that delegate tasks to one another.
 
-![docker agent in action](docs/demo.gif)
+![Docker Agent running in a terminal](docs/demo.gif)
 
-## What is Docker Agent?
+## Quick start
 
-`docker-agent` lets you create and run intelligent AI agents that collaborate to solve complex problems — no code required.
+### 1. Install Docker Agent
 
-`docker-agent` is a `docker` CLI plugin and can be run with `docker agent`.
+- **Docker Desktop 4.63 or later** includes the plugin. Run `docker agent` in your terminal.
+- **Homebrew** users can run `brew install docker-agent`.
+- **Standalone binaries** are available from [GitHub Releases](https://github.com/docker/docker-agent/releases).
 
-Define agents in YAML, give them tools, and let them work.
+With Homebrew or a standalone binary, use `docker-agent` in the commands below. To use the `docker agent` form, symlink the binary to `~/.docker/cli-plugins/docker-agent`.
+
+### 2. Set up a model
+
+For example, to use OpenAI, set your API key in your shell:
+
+```sh
+export OPENAI_API_KEY=sk-...
+```
+
+For other providers or local models with Docker Model Runner, see [Set Up a Model](https://docker.github.io/docker-agent/getting-started/set-up-a-model).
+
+### 3. Run an agent
+
+Launch the default agent in the interactive terminal UI:
+
+```sh
+docker agent run
+```
+
+To configure your own assistant, save this example as `agent.yaml`. It uses OpenAI and adds web search through the DuckDuckGo MCP server, which runs in a container and requires Docker Desktop.
 
 ```yaml
 agents:
   root:
     model: openai/gpt-5-mini
     description: A helpful AI assistant
-    instruction: |
-      You are a knowledgeable assistant that helps users with various tasks.
-      Be helpful, accurate, and concise in your responses.
+    instruction: Help users with their questions. Be accurate and concise.
     toolsets:
       - type: mcp
         ref: docker:duckduckgo
@@ -29,53 +49,20 @@ agents:
 docker agent run agent.yaml
 ```
 
-## Key Features
+Use `docker agent new` to generate a config interactively, or `docker agent run myorg/agent:tag` to run an agent from an OCI registry. Browse the [example configurations](examples/README.md) for more ideas.
 
-- **Multi-agent architecture** — Create teams of specialized agents that delegate tasks automatically
-- **Rich tool ecosystem** — Built-in tools + any [MCP](https://modelcontextprotocol.io/) server (local, remote, or Docker-based)
-- **AI provider agnostic** — OpenAI, Anthropic, Gemini, AWS Bedrock, Mistral, xAI, [Docker Model Runner](https://docs.docker.com/ai/model-runner/), and more
-- **YAML configuration** — Declarative, versionable, shareable
-- **Advanced reasoning** — Built-in think, todo, and memory tools
-- **RAG** — Pluggable retrieval with BM25, embeddings, hybrid search, and reranking
-- **Package & share** — Push agents to any OCI registry, pull and run them anywhere
+## What you can build
 
-## Install
+- **Agent teams** that delegate tasks to specialized agents.
+- **Tool-using assistants** with built-in tools for thinking, tracking tasks, and remembering information, plus local, remote, or containerized [MCP servers](https://modelcontextprotocol.io/).
+- **Agents that search your data** using retrieval-augmented generation (RAG) with BM25, embeddings, hybrid search, and reranking.
+- **Cloud or local agents** using providers such as OpenAI, Anthropic, Gemini, AWS Bedrock, Mistral, xAI, and [Docker Model Runner](https://docs.docker.com/ai/model-runner/).
 
-**Docker Desktop** (4.63+) — docker-agent CLI plugin is pre-installed. Just run `docker agent`.
-
-**Homebrew** — `brew install docker-agent`. Run `docker-agent` directly or symlink the binary to `~/.docker/cli-plugins/docker-agent` and run `docker agent`.
-
-**Binary releases** — Download from [GitHub Releases](https://github.com/docker/docker-agent/releases). Symlink the `docker-agent` binary to `~/.docker/cli-plugins/docker-agent` to be able to use `docker agent`, or use `docker-agent` directly.
-
-Set at least one API key (or use [Docker Model Runner](https://docs.docker.com/ai/model-runner/) for local models):
-
-```sh
-export OPENAI_API_KEY=sk-...        # or ANTHROPIC_API_KEY, GOOGLE_API_KEY, etc.
-```
-
-See [Set Up a Model](https://docker.github.io/docker-agent/getting-started/set-up-a-model) for the full walkthrough of both paths (cloud API key or local model).
-
-## Quick Start
-
-```sh
-# Run the default agent
-docker agent run
-
-# Run from an OCI registry
-docker agent run myorg/agent:tag
-
-# Generate a new agent interactively
-docker agent new
-
-# Run your own config
-docker agent run agent.yaml
-```
-
-More examples in the [`examples/`](examples/README.md) directory.
+Keep agent definitions in version control, or package and share them through an OCI registry.
 
 ## Documentation
 
-📖 **[Full documentation](https://docker.github.io/docker-agent/)**
+**[Full documentation](https://docker.github.io/docker-agent/)**
 
 - [Installation](https://docker.github.io/docker-agent/getting-started/installation) · [Set Up a Model](https://docker.github.io/docker-agent/getting-started/set-up-a-model) · [Quick Start](https://docker.github.io/docker-agent/getting-started/quickstart)
 - [Agents](https://docker.github.io/docker-agent/concepts/agents) · [Models](https://docker.github.io/docker-agent/concepts/models) · [Tools](https://docker.github.io/docker-agent/concepts/tools) · [Multi-Agent](https://docker.github.io/docker-agent/concepts/multi-agent)
@@ -93,10 +80,10 @@ docker agent run ./golang_developer.yaml
 
 ## Telemetry
 
-We collect anonymous usage data to improve the tool. See [Telemetry](https://docker.github.io/docker-agent/configuration/telemetry).
+We collect anonymous usage data to improve the tool. See [the telemetry documentation](https://docker.github.io/docker-agent/configuration/telemetry).
 
 ## Community
 
-[Docker Community Slack](http://dockr.ly/comm-slack) · [#docker-agent channel](https://dockercommunity.slack.com/archives/C09DASHHRU4)
+[Docker Community Slack](https://dockr.ly/comm-slack) · [#docker-agent channel](https://dockercommunity.slack.com/archives/C09DASHHRU4)
 
 Explore [community projects, videos, and articles](docs/community/resources/index.md) about Docker Agent.
