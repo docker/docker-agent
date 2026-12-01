@@ -2,9 +2,11 @@ package a2a
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -135,10 +137,10 @@ func (w *blockingWorker) BaseConfig() base.Config { return base.Config{} }
 
 func (w *blockingWorker) MaxTokens() int { return 0 }
 
-// dispatchingProvider starts a background agent, then answers once it runs.
+// dispatchingProvider starts a background agent, then answers once ready is closed.
 type dispatchingProvider struct {
-	worker *blockingWorker
-	calls  atomic.Int32
+	ready <-chan struct{}
+	calls atomic.Int32
 }
 
 func (p *dispatchingProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
@@ -154,7 +156,7 @@ func (p *dispatchingProvider) CreateChatCompletionStream(ctx context.Context, _ 
 		}}, nil
 	}
 	select {
-	case <-p.worker.started:
+	case <-p.ready:
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -177,7 +179,7 @@ func TestRunDockerAgent_StopsBackgroundAgentsWhenTheRunEnds(t *testing.T) {
 	worker := &blockingWorker{started: make(chan struct{})}
 	child := dagent.New("worker", "You work", dagent.WithModel(worker))
 	root := dagent.New("root", "You delegate",
-		dagent.WithModel(&dispatchingProvider{worker: worker}),
+		dagent.WithModel(&dispatchingProvider{ready: worker.started}),
 		dagent.WithSubAgents(child),
 		dagent.WithToolSets(agenttool.New()),
 	)
@@ -195,5 +197,7 @@ func TestRunDockerAgent_StopsBackgroundAgentsWhenTheRunEnds(t *testing.T) {
 
 	workerCtx := worker.ctx.Load()
 	require.NotNil(t, workerCtx, "the background agent must have called its model")
-	assert.ErrorIs(t, (*workerCtx).Err(), context.Canceled, "the background agent must be stopped once the run ends")
+	// The runtime is closed off the response path.
+	assert.Eventually(t, func() bool { return errors.Is((*workerCtx).Err(), context.Canceled) }, 5*time.Second, 10*time.Millisecond,
+		"the background agent must be stopped once the run ends")
 }

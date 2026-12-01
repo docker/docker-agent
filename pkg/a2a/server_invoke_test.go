@@ -33,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 type sequentialMockProvider struct {
@@ -512,4 +513,74 @@ func startInvokeServer(t *testing.T, tm *team.Team, store session.Store, safety 
 	go func() { _ = e.Server.Serve(ln) }()
 	t.Cleanup(func() { require.NoError(t, e.Server.Close()) })
 	return ln
+}
+
+// A background agent's cleanup can outlast its cancellation (a session_end
+// hook runs with cancellation stripped). The task must still complete as
+// soon as the foreground answer is ready, while shutdown waits for it.
+func TestServer_CompletesBeforeBackgroundAgentCleanup(t *testing.T) {
+	t.Parallel()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseCleanup := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseCleanup)
+	hold := tools.Tool{
+		Name:        "hold",
+		Description: "test tool",
+		Parameters:  map[string]any{},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			close(entered)
+			<-release
+			return tools.ResultSuccess("released"), nil
+		},
+	}
+	worker := dagent.New("worker", "You work",
+		dagent.WithModel(&sequentialMockProvider{id: modelsdev.NewID("test", "worker"), streams: []chat.MessageStream{toolCallStream(hold.Name)}}),
+		dagent.WithTools(hold),
+	)
+	root := dagent.New("root", "You delegate",
+		dagent.WithModel(&dispatchingProvider{ready: entered}),
+		dagent.WithSubAgents(worker),
+		dagent.WithToolSets(agenttool.New()),
+	)
+
+	approvals := newApprovalRegistry(t.Context(), false)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	e, err := newServer(t.Context(), team.New(team.WithAgents(root, worker)), "test.yaml", "root",
+		session.NewInMemorySessionStore(), newTestTaskDeps(t),
+		servesafety.Resolved{Policy: session.SafetyPolicyAutonomous},
+		testWorkspaceRoot, ln.Addr().String(), RunOptions{approvals: approvals})
+	require.NoError(t, err)
+	go func() { _ = e.Server.Serve(ln) }()
+	t.Cleanup(func() { _ = e.Server.Close() })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	got, err := newA2AClient(t, fmt.Sprintf("http://%s/invoke", ln.Addr())).SendMessage(ctx, &a2a.SendMessageRequest{
+		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("dispatch")),
+	})
+	require.NoError(t, err, "the task must not wait for the background agent's cleanup")
+	task, ok := got.(*a2a.Task)
+	require.True(t, ok)
+	require.Equal(t, a2a.TaskStateCompleted, task.Status.State)
+
+	shutdown := make(chan struct{})
+	go func() {
+		approvals.close()
+		close(shutdown)
+	}()
+	select {
+	case <-shutdown:
+		t.Fatal("shutdown must wait for the background agent's cleanup")
+	case <-time.After(100 * time.Millisecond):
+	}
+	releaseCleanup()
+	select {
+	case <-shutdown:
+	case <-time.After(5 * time.Second):
+		t.Fatal("shutdown did not return once the cleanup finished")
+	}
 }

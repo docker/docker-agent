@@ -76,6 +76,7 @@ type pausedRun struct {
 	created   time.Time
 	user      *a2asrv.User      // caller that owns the task in the task store
 	spanCtx   trace.SpanContext // invocation that started the run, linked from resumes
+	reg       *approvalRegistry // tracks the runtime's close for shutdown
 }
 
 func (p *pausedRun) cancelAndDrain() {
@@ -83,11 +84,7 @@ func (p *pausedRun) cancelAndDrain() {
 	for range p.events {
 	}
 	// Background agents outlive the stream on purpose: only Close stops them.
-	if p.rt != nil {
-		if err := p.rt.Close(); err != nil {
-			slog.Warn("Failed to close A2A runtime", "task_id", p.taskID, "error", err)
-		}
-	}
+	p.reg.closeRuntime(p.rt, p.taskID)
 }
 
 // approvalRegistry keeps runtimes alive between the request that pauses on a
@@ -112,7 +109,7 @@ type approvalRegistry struct {
 	settling    int                      // handoffs not ended yet, deferred abandon included
 	settled     chan struct{}            // closed while settling is zero
 	onAbandon   abandonFunc
-	live        int           // runtimes whose event stream is still open
+	live        int           // runtimes whose event stream is still open, or that are still closing
 	idle        chan struct{} // closed while live is zero
 
 	hook func(approvalHookPoint, a2a.TaskID) // tests only
@@ -201,29 +198,58 @@ func (r *approvalRegistry) track(events <-chan runtime.Event) <-chan runtime.Eve
 	if r == nil {
 		return events
 	}
-	r.mu.Lock()
-	if r.live == 0 {
-		r.idle = make(chan struct{})
-	}
-	r.live++
-	r.mu.Unlock()
+	r.enterLive()
 
 	out := make(chan runtime.Event)
 	go func() {
-		defer func() {
-			r.mu.Lock()
-			defer r.mu.Unlock()
-			r.live--
-			if r.live == 0 {
-				close(r.idle)
-			}
-		}()
+		defer r.leaveLive()
 		defer close(out)
 		for ev := range events {
 			out <- ev
 		}
 	}()
 	return out
+}
+
+// closeRuntime closes rt off the caller's path, counting it as live until it
+// returns: background agents may take long to stop, and the task must not
+// wait for them, but shutdown does.
+func (r *approvalRegistry) closeRuntime(rt runtime.Runtime, taskID a2a.TaskID) {
+	if rt == nil {
+		return
+	}
+	closeRuntime := func() {
+		if err := rt.Close(); err != nil {
+			slog.Warn("Failed to close A2A runtime", "task_id", taskID, "error", err)
+		}
+	}
+	if r == nil {
+		closeRuntime()
+		return
+	}
+	r.enterLive()
+	go func() {
+		defer r.leaveLive()
+		closeRuntime()
+	}()
+}
+
+func (r *approvalRegistry) enterLive() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.live == 0 {
+		r.idle = make(chan struct{})
+	}
+	r.live++
+}
+
+func (r *approvalRegistry) leaveLive() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.live--
+	if r.live == 0 {
+		close(r.idle)
+	}
 }
 
 // toolApproval reports whether out-of-band tool approval is enabled. Nil-safe
