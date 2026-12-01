@@ -5,5 +5,10 @@
 		"ghcr.io/eitsupi/devcontainer-features/go-task:1": {},
 		"ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
 	},
+	"forwardPorts": [8000, 8084],
+	"portsAttributes": {
+		"8000": { "label": "AG-UI demo page", "requireLocalPort": true },
+		"8084": { "label": "AG-UI server", "requireLocalPort": true }
+	},
 	"postCreateCommand": "go install golang.org/x/tools/gopls@latest"
 }
