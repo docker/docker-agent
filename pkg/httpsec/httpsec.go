@@ -82,6 +82,19 @@ func (m *OriginMatcher) MatchPattern(origin string) bool {
 	return false
 }
 
+// Match reports whether origin is allowed by any literal origin, the "*"
+// wildcard, or a configured regular expression. Use this when a single
+// predicate must cover literals and patterns together (e.g. echo's
+// AllowOriginFunc, which ignores AllowOrigins once it is set).
+func (m *OriginMatcher) Match(origin string) bool {
+	for _, literal := range m.literals {
+		if literal == "*" || literal == origin {
+			return true
+		}
+	}
+	return m.MatchPattern(origin)
+}
+
 func validateOrigin(origin string) error {
 	if origin == "*" {
 		return nil
