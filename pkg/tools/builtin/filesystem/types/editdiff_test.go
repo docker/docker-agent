@@ -75,6 +75,8 @@ func TestApplyEdits(t *testing.T) {
 	assert.Equal(t, "same\n", after)
 	_, err = ApplyEdits("same\nsame\n", []Edit{{OldText: "same\n"}})
 	require.EqualError(t, err, "Edit 1 failed: old text appears 2 times; include more surrounding context so it matches exactly once")
+	_, err = ApplyEdits("header\nsame\nsame\nfooter\n", []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}})
+	require.EqualError(t, err, "Edit 1 failed: old text appears 2 times; include more surrounding context so it matches exactly once")
 	_, err = ApplyEdits("original", []Edit{{NewText: "injected"}})
 	require.EqualError(t, err, "Edit 1 failed: oldText must not be empty")
 	_, err = ApplyEdits("original", []Edit{{OldText: "original", NewText: "updated"}, {OldText: "absent"}})

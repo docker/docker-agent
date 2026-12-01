@@ -28,13 +28,13 @@ func ApplyEdits(content string, edits []Edit) (string, error) {
 			return "", fmt.Errorf("Edit %d failed: oldText must not be empty", i+1)
 		}
 		oldText, newText := edit.OldText, edit.NewText
-		n := strings.Count(content, oldText)
+		n := CountMatches(content, oldText)
 		if n == 0 {
 			// Models usually send LF-only text even when the file uses CRLF
 			// (e.g. a Windows checkout with core.autocrlf). Retry with the
 			// file's line endings so the edit applies and CRLF is preserved.
 			if crlfOld, crlfNew, ok := toCRLF(content, oldText, newText); ok {
-				n = strings.Count(content, crlfOld)
+				n = CountMatches(content, crlfOld)
 				oldText, newText = crlfOld, crlfNew
 			}
 		}
@@ -48,6 +48,22 @@ func ApplyEdits(content string, edits []Edit) (string, error) {
 		content = strings.Replace(content, oldText, newText, 1)
 	}
 	return content, nil
+}
+
+// CountMatches counts the start offsets at which substr occurs in s, including
+// overlapping ones. strings.Count skips overlaps, so "\nsame\n" would count
+// once in "a\nsame\nsame\nb" even though it matches at two places.
+// substr must not be empty; callers reject an empty oldText first.
+func CountMatches(s, substr string) int {
+	n := 0
+	for {
+		i := strings.Index(s, substr)
+		if i < 0 {
+			return n
+		}
+		n++
+		s = s[i+1:]
+	}
 }
 
 // toCRLF converts LF-only oldText and newText to CRLF when the file uses

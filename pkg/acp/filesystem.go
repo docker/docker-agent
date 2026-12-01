@@ -14,6 +14,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem"
+	"github.com/docker/docker-agent/pkg/tools/builtin/filesystem/types"
 )
 
 type contextKey string
@@ -454,7 +455,7 @@ func (t *FilesystemToolset) handleEditFile(ctx context.Context, toolCall tools.T
 		if edit.OldText == "" {
 			return tools.ResultError(fmt.Sprintf("Edit %d failed: oldText must not be empty", i+1)), nil
 		}
-		switch n := strings.Count(modifiedContent, edit.OldText); {
+		switch n := types.CountMatches(modifiedContent, edit.OldText); {
 		case n == 0:
 			return tools.ResultError(fmt.Sprintf("Edit %d failed: old text not found", i+1)), nil
 		case n > 1:

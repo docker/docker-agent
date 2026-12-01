@@ -74,6 +74,18 @@ func TestEditRefusesAmbiguousOldText(t *testing.T) {
 	assert.Zero(t, writes)
 }
 
+func TestEditRefusesOverlappingOldText(t *testing.T) {
+	t.Parallel()
+	fs, ctx, peer := newPolicyFileFixture(t, t.TempDir(), latest.Toolset{})
+	peer.content = "header\nsame\nsame\nfooter\n"
+	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"\nsame\n","newText":"\nother\n"}]}`}}, tools.NopRuntime{})
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	assert.Contains(t, result.Output, "Edit 1 failed: old text appears 2 times")
+	_, writes := peer.counts()
+	assert.Zero(t, writes)
+}
+
 func TestWriteCompletionDoesNotReadOrInventBeforeState(t *testing.T) {
 	t.Parallel()
 	for _, readSupported := range []bool{false, true} {

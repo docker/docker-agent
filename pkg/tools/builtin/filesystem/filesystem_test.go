@@ -640,6 +640,18 @@ func TestFilesystemTool_EditFileRejectsAmbiguousOldText(t *testing.T) {
 			wantErr:  "Edit 1 failed: old text appears 2 times",
 		},
 		{
+			name:     "overlapping matches are refused",
+			original: "header\nsame\nsame\nfooter\n",
+			edits:    []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}},
+			wantErr:  "Edit 1 failed: old text appears 2 times",
+		},
+		{
+			name:     "overlapping LF matches in a CRLF file are refused",
+			original: "header\r\nsame\r\nsame\r\nfooter\r\n",
+			edits:    []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}},
+			wantErr:  "Edit 1 failed: old text appears 2 times",
+		},
+		{
 			name:     "an earlier edit can make a later oldText unique",
 			original: original,
 			edits: []Edit{
