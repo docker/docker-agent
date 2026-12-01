@@ -24,6 +24,7 @@ type aguiFlags struct {
 	authToken      string
 	corsOrigin     string
 	insecureNoAuth bool
+	toolApproval   bool
 	stdout         io.Writer
 	runConfig      config.RuntimeConfig
 }
@@ -51,6 +52,7 @@ over Server-Sent Events, for any AG-UI client SDK to consume.`,
 	cmd.Flags().StringVar(&flags.authToken, "auth-token", "", "Bearer token required for all AG-UI requests")
 	cmd.Flags().StringVar(&flags.corsOrigin, "cors-origin", "", "Allowed browser origin(s), comma-separated; empty disables CORS")
 	cmd.Flags().BoolVar(&flags.insecureNoAuth, "insecure-no-auth", false, "Allow unauthenticated non-loopback binding (insecure)")
+	cmd.Flags().BoolVar(&flags.toolApproval, "tool-approval", false, "Let clients approve or reject tool calls through AG-UI interrupts (default: deny)")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
 
 	return cmd
@@ -89,9 +91,10 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 	out.Println("Listening on", ln.Addr().String())
 	out.Println("AG-UI endpoint: http://" + ln.Addr().String() + agui.Path)
 	return agui.Run(ctx, args[0], f.agentName, sessionDBPath(f.sessionDB), &f.runConfig, ln, agui.RunOptions{
-		CLISafety:  session.SafetyPolicy(f.safety),
-		AuthToken:  f.authToken,
-		CORSOrigin: f.corsOrigin,
+		CLISafety:    session.SafetyPolicy(f.safety),
+		AuthToken:    f.authToken,
+		CORSOrigin:   f.corsOrigin,
+		ToolApproval: f.toolApproval,
 		OnSafetyPolicy: func(resolved servesafety.Resolved) {
 			out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
 		},

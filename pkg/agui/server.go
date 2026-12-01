@@ -79,6 +79,9 @@ type RunOptions struct {
 	OnSafetyPolicy func(servesafety.Resolved)
 	AuthToken      string
 	CORSOrigin     string
+	// ToolApproval lets the client approve a tool call the safety policy asks
+	// about, through an interrupt; otherwise such calls are denied.
+	ToolApproval bool
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
@@ -134,6 +137,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	}
 
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
+	srv.approvals = newApprovals(options.ToolApproval)
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -148,7 +152,9 @@ type server struct {
 	safety     servesafety.Resolved
 	workingDir string
 
+	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
+	approvals    *approvals
 	drainTimeout time.Duration
 	// runtimeOpts adds options to the runtime of each run.
 	runtimeOpts func() []runtime.Opt
@@ -170,7 +176,10 @@ func (s *server) beginRun() bool {
 }
 
 func newServer(t *team.Team, agentName string, store session.Store, safety servesafety.Resolved, workingDir string) *server {
-	return &server{team: t, agentName: agentName, store: store, safety: safety, workingDir: workingDir, drainTimeout: runDrainTimeout}
+	return &server{
+		team: t, agentName: agentName, store: store, safety: safety, workingDir: workingDir,
+		approvals: newApprovals(false), drainTimeout: runDrainTimeout,
+	}
 }
 
 // handler serves the endpoint for a listener bound to addr.
@@ -220,6 +229,9 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	// Closing the connections cancels the in-flight runs.
 	stop := context.AfterFunc(ctx, func() { _ = httpServer.Close() })
 	defer stop()
+	janitorCtx, stopJanitor := context.WithCancel(ctx)
+	defer stopJanitor()
+	go s.approvals.janitor(janitorCtx)
 
 	err := httpServer.Serve(ln)
 	// Serve may also fail on its own: the runs are canceled either way.
@@ -228,6 +240,8 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
+	// Parked runs hold a slot of s.runs until they are drained.
+	s.approvals.shutdown()
 	drained := make(chan struct{})
 	go func() {
 		s.runs.Wait()
@@ -277,22 +291,77 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
+	if len(in.resume) > 0 && !s.approvals.enabled {
+		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server")
+	}
 
 	if !s.beginRun() {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
 	}
-	defer s.runs.Done()
+	abandoning := false
+	if len(in.resume) > 0 {
+		proceed, err := s.resumeRun(c, in)
+		if !proceed {
+			s.runs.Done()
+			return err
+		}
+		// The interrupt is gone and the client abandons it: a new run.
+		abandoning = true
+	}
+
 	sessionID := sessionIDFor(in.threadID)
-	if _, running := s.active.LoadOrStore(sessionID, struct{}{}); running {
+	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
+		s.runs.Done()
+		if run, parked := s.approvals.pending(in.threadID); parked {
+			return writeError(c, http.StatusConflict, fmt.Sprintf("the thread is waiting for interrupt %s: send a resume", run.interruptID))
+		}
 		return writeError(c, http.StatusConflict, "a run is already in progress for this threadId")
 	}
-	defer s.active.Delete(sessionID)
-
+	// The thread and the shutdown slot belong to the run, parked or not.
+	// Captured now: release may run after the handler, when echo reuses c.
 	ctx := c.Request().Context()
+	var (
+		once sync.Once
+		rt   runtime.Runtime
+	)
+	release := func() {
+		once.Do(func() {
+			// Only once the run has ended: a parked run still needs its runtime.
+			if rt != nil {
+				s.closeRuntime(ctx, rt, in.threadID)
+			}
+			s.active.Delete(sessionID)
+			s.runs.Done()
+		})
+	}
+	owned := true
+	defer func() {
+		if owned {
+			release()
+		}
+	}()
+
+	var abandoned pausedCalls
+	if abandoning {
+		var unknown []string
+		abandoned, unknown = s.approvals.takeAbandoned(in.threadID, in.resume)
+		for _, id := range unknown {
+			// Lost in a restart, or already abandoned: nothing waits for it.
+			slog.WarnContext(ctx, "Ignoring a cancelled AG-UI interrupt the server does not know", "thread_id", in.threadID, "interrupt_id", id)
+		}
+	}
+
+	if abandoning && len(in.newMessages) == 0 {
+		writeAbandoned(c, in, sessionID, abandoned)
+		return nil
+	}
 	sess, err := s.resolveSession(ctx, sessionID, in)
 	switch {
 	case errors.Is(err, errThreadUnavailable):
 		return writeError(c, http.StatusConflict, err.Error())
+	case errors.Is(err, errNoNewMessage) && abandoning:
+		writeAbandoned(c, in, sessionID, abandoned)
+		return nil
 	case errors.Is(err, errNoNewMessage):
 		return writeError(c, http.StatusBadRequest, err.Error())
 	case err != nil:
@@ -310,15 +379,119 @@ func (s *server) handleRun(c echo.Context) error {
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
 	}
-	rt, err := runtime.New(ctx, s.team, opts...)
+	rt, err = runtime.New(ctx, s.team, opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create runtime", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
-	s.stream(c, rt, sess, in)
-	s.closeRuntime(ctx, rt, in.threadID)
+	owned = false
+	run := s.startRun(ctx, rt, sess, release)
+	tr := newTranslator(sess.ID, in.threadID, in.runID)
+	if abandoning {
+		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
+	}
+	s.stream(c, run, tr, in)
 	return nil
+}
+
+// startRun starts the run of sess. It keeps the values of the request (trace)
+// but not its cancellation, so a parked run survives the request; stream
+// binds it to the request while it streams.
+func (s *server) startRun(ctx context.Context, rt runner, sess *session.Session, release func()) *liveRun {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return &liveRun{rt: rt, sess: sess, ctx: runCtx, cancel: cancel, events: rt.RunStream(runCtx, sess), release: release}
+}
+
+// resumeRun answers the interrupt of the run parked on the thread and streams
+// the rest of that run. Nothing changes until the resume is validated. It
+// returns true, having written nothing, when the resume only abandons
+// interrupts that no run waits for: the request then starts a new run.
+func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
+	ctx := c.Request().Context()
+	run, parked := s.approvals.pending(in.threadID)
+	if parked && s.approvals.expireDue(run, time.Now()) {
+		// The janitor has not run yet: expiresAt is the contract.
+		run.cancelAndDrain()
+		parked = false
+	}
+	if !parked {
+		return s.noPendingInterrupt(c, in)
+	}
+	if err := checkResume(run, in.resume); err != nil {
+		return false, writeResumeError(c, err)
+	}
+	if err := s.checkNoNewMessage(ctx, in); err != nil {
+		return false, writeResumeError(c, err)
+	}
+	if taken, expired := s.approvals.take(run, time.Now()); !taken {
+		if expired {
+			run.cancelAndDrain()
+		}
+		// Expired, or resolved by a concurrent request.
+		return s.noPendingInterrupt(c, in)
+	}
+
+	req := resumeRequest(run, in.resume)
+	if req.Type == runtime.ResumeTypeApproveTool {
+		// The next run reloads the session from the store: the grant is stored
+		// before the call runs, or the run stays parked for a retry.
+		stored := run.sess.Clone()
+		stored.AppendPermissionAllow(run.grant)
+		if err := s.store.UpdateSession(context.WithoutCancel(ctx), stored); err != nil {
+			slog.ErrorContext(ctx, "Failed to persist tool approval", "thread_id", in.threadID, "error", err)
+			if !s.approvals.park(run) {
+				run.cancelAndDrain()
+			}
+			return false, writeError(c, http.StatusInternalServerError, "failed to store the grant: the interrupt is still pending, retry the resume")
+		}
+		run.sess.AppendPermissionAllow(run.grant)
+	}
+	run.rt.Resume(ctx, req)
+	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, run.pendingCalls), in)
+	return false, nil
+}
+
+// noPendingInterrupt answers a resume for a thread with no parked run. A
+// resume that only cancels lets the client move past an interrupt that
+// expired or was lost in a restart, as the AG-UI coverage rule requires.
+func (s *server) noPendingInterrupt(c echo.Context, in *runInput) (bool, error) {
+	if !slices.ContainsFunc(in.resume, func(e resumeEntry) bool { return !e.cancelled }) {
+		return true, nil
+	}
+	for _, e := range in.resume {
+		if !e.cancelled && s.approvals.expiredID(in.threadID, e.interruptID) {
+			return false, writeError(c, http.StatusBadRequest, fmt.Sprintf("resume: interrupt %s expired: its run was canceled; cancel it to continue the thread", e.interruptID))
+		}
+	}
+	if _, busy := s.active.Load(sessionIDFor(in.threadID)); busy {
+		return false, writeError(c, http.StatusConflict, "a run is already in progress for this threadId")
+	}
+	// Also after a restart: parked runs are held in memory only.
+	return false, writeError(c, http.StatusConflict, "resume: no interrupt is pending on this threadId")
+}
+
+// checkNoNewMessage rejects a resume that also sends a new user message.
+func (s *server) checkNoNewMessage(ctx context.Context, in *runInput) error {
+	if len(in.newMessages) == 0 {
+		return nil
+	}
+	stored, err := s.store.GetSessionByOrigin(ctx, sessionIDFor(in.threadID), sessionOrigin)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to load AG-UI session", "thread_id", in.threadID, "error", err)
+		return &resumeError{status: http.StatusInternalServerError, message: "failed to load the thread"}
+	}
+	if _, err := nextPrompt(stored.Clone(), in.newMessages); !errors.Is(err, errNoNewMessage) {
+		return badResume("messages: a resume cannot send a new user message")
+	}
+	return nil
+}
+
+func writeResumeError(c echo.Context, err error) error {
+	if re, ok := errors.AsType[*resumeError](err); ok {
+		return writeError(c, re.status, re.message)
+	}
+	return writeError(c, http.StatusInternalServerError, err.Error())
 }
 
 // closeRuntime stops the run's background agents, which ignore the request's
@@ -363,6 +536,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		}
 		sess.SetSafetyPolicy(servesafety.ResumeCeiling(sess.GetSafetyPolicy(), s.safety.Policy))
 		sess.NonInteractive = true
+		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
 		sess.AddMessage(prompt)
 		return sess, nil
@@ -384,6 +558,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithOrigin(sessionOrigin),
 		session.WithSafetyPolicy(s.safety.Policy),
 		session.WithNonInteractive(true),
+		session.WithToolApproval(s.approvals.enabled),
 		session.WithWorkingDir(s.workingDir),
 	)...)
 	rememberBatch(sess, in.newMessages)
@@ -500,54 +675,112 @@ func promptOf(messages []userMessage) *session.Message {
 
 type runner interface {
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
+	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
 }
 
-// stream runs the agent and writes its events as AG-UI events. It returns
-// once the runtime has stopped, also when the client disconnects.
-func (s *server) stream(c echo.Context, rt runner, sess *session.Session, in *runInput) {
+// stream writes the events of run as AG-UI events. It returns once the run
+// has stopped, also when the client disconnects, or once it is parked on an
+// interrupt: the registry owns it then.
+func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInput) {
+	w := openStream(c)
+
+	reqCtx := c.Request().Context()
+	unbind := context.AfterFunc(reqCtx, run.cancel)
+
+	// The SDK writer refuses a canceled context and logs every failed write.
+	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
+	writeCtx := context.WithoutCancel(reqCtx)
+	writable, parked := true, false
+	write := func(evts []events.Event) {
+		for _, ev := range evts {
+			if !writable || reqCtx.Err() != nil {
+				return
+			}
+			// Not a write failure: the client is still there.
+			if err := ev.Validate(); err != nil {
+				slog.ErrorContext(reqCtx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				continue
+			}
+			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
+				slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				writable = false
+				// The client is gone: stop the run, keep draining it. A parked
+				// run waits for a resume, which may come from another client.
+				if !parked {
+					run.cancel()
+				}
+			}
+		}
+	}
+
+	write(tr.start(nil))
+	for event := range run.events {
+		switch e := event.(type) {
+		case *runtime.ElicitationRequestEvent:
+			// Nobody can answer over AG-UI, and the runtime waits for a reply.
+			if err := run.rt.ResumeElicitation(run.ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
+				slog.WarnContext(reqCtx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
+			}
+		case *runtime.ToolCallConfirmationEvent:
+			write(tr.translate(event))
+			if p := s.park(reqCtx, run, tr, in, e, writable, unbind); p != nil {
+				// Parked first: a client resuming on RUN_FINISHED finds the run.
+				parked = true
+				write(tr.interrupt(p.interrupt()))
+				return
+			}
+			continue
+		}
+		write(tr.translate(event))
+	}
+	unbind()
+	write(tr.end(run.ctx.Err() != nil))
+	run.release()
+}
+
+func openStream(c echo.Context) *echo.Response {
 	w := c.Response()
 	w.Header().Set(echo.HeaderContentType, "text/event-stream")
 	w.Header().Set(echo.HeaderCacheControl, "no-cache")
 	w.Header().Set(echo.HeaderConnection, "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	w.Flush()
+	return w
+}
 
-	ctx, cancel := context.WithCancel(c.Request().Context())
-	defer cancel()
+// writeAbandoned answers the calls an abandoned interrupt left pending, in a
+// run with nothing else to do.
+func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
+	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
+	writeStream(c, in, append(tr.start(nil), tr.finish()...))
+}
 
-	// The SDK writer refuses a canceled context and logs every failed write.
+// writeStream streams events that no runtime produces.
+func writeStream(c echo.Context, in *runInput, evts []events.Event) {
+	w := openStream(c)
+	ctx := c.Request().Context()
 	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
-	writeCtx := context.WithoutCancel(ctx)
-	writable := true
-	write := func(evts []events.Event) {
-		for _, ev := range evts {
-			if !writable || ctx.Err() != nil {
-				return
-			}
-			// Not a write failure: the client is still there.
-			if err := ev.Validate(); err != nil {
-				slog.ErrorContext(ctx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
-				continue
-			}
-			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
-				// The client is gone: stop the run, keep draining it.
-				slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
-				writable = false
-				cancel()
-			}
+	for _, ev := range evts {
+		if err := writer.WriteEvent(context.WithoutCancel(ctx), w, ev); err != nil {
+			slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+			return
 		}
 	}
+}
 
-	tr := newTranslator(sess.ID, in.threadID, in.runID)
-	for event := range rt.RunStream(ctx, sess) {
-		// Nobody can answer over AG-UI, and the runtime waits for a reply.
-		if e, ok := event.(*runtime.ElicitationRequestEvent); ok {
-			if err := rt.ResumeElicitation(ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
-				slog.WarnContext(ctx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
-			}
-		}
-		write(tr.translate(event))
+// park hands a run waiting for a tool approval to the registry. A run that
+// cannot be parked is canceled: the runtime would wait for an answer forever.
+func (s *server) park(ctx context.Context, run *liveRun, tr *translator, in *runInput, e *runtime.ToolCallConfirmationEvent, writable bool, unbind func() bool) *parkedRun {
+	// unbind fails once the end of the request has canceled the run.
+	if !s.approvals.enabled || !writable || ctx.Err() != nil || !unbind() {
+		run.cancel()
+		return nil
 	}
-	write(tr.end(ctx.Err() != nil))
+	parked := s.approvals.newParkedRun(ctx, run, in.threadID, e.ToolCall, tr.wireID(e.AgentName, e.ToolCall.ID), tr.paused())
+	if !s.approvals.park(parked) {
+		run.cancel()
+		return nil
+	}
+	return parked
 }

@@ -36,3 +36,11 @@ func TestAGUIRejectsInvalidSafety(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --safety value")
 }
+
+func TestAGUIToolApprovalIsOptIn(t *testing.T) {
+	t.Parallel()
+
+	flag := newAGUICmd().Flags().Lookup("tool-approval")
+	require.NotNil(t, flag)
+	assert.Equal(t, "false", flag.DefValue)
+}
