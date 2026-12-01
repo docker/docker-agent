@@ -17,8 +17,8 @@ func TestResolveModelAliases(t *testing.T) {
 		Providers: map[string]modelsdev.Provider{
 			"anthropic": {
 				Models: map[string]modelsdev.Model{
-					"claude-sonnet-4-5":          {Name: "Claude Sonnet 4.5 (latest)"},
-					"claude-sonnet-4-5-20250929": {Name: "Claude Sonnet 4.5"},
+					"claude-haiku-4-5":          {Name: "Claude Haiku 4.5 (latest)"},
+					"claude-haiku-4-5-20251001": {Name: "Claude Haiku 4.5"},
 				},
 			},
 		},
@@ -35,12 +35,12 @@ func TestResolveModelAliases(t *testing.T) {
 			name: "resolves model in models section",
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5"},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5-20250929", DisplayModel: "claude-sonnet-4-5"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5-20251001", DisplayModel: "claude-haiku-4-5"},
 				},
 			},
 		},
@@ -49,13 +49,13 @@ func TestResolveModelAliases(t *testing.T) {
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{},
 				Agents: []latest.AgentConfig{
-					{Name: "root", Model: "anthropic/claude-sonnet-4-5"},
+					{Name: "root", Model: "anthropic/claude-haiku-4-5"},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{},
 				Agents: []latest.AgentConfig{
-					{Name: "root", Model: "anthropic/claude-sonnet-4-5"},
+					{Name: "root", Model: "anthropic/claude-haiku-4-5"},
 				},
 			},
 		},
@@ -63,7 +63,7 @@ func TestResolveModelAliases(t *testing.T) {
 			name: "resolves model config but not agent reference",
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5"},
 				},
 				Agents: []latest.AgentConfig{
 					{Name: "root", Model: "my_model"},
@@ -71,7 +71,7 @@ func TestResolveModelAliases(t *testing.T) {
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5-20250929", DisplayModel: "claude-sonnet-4-5"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5-20251001", DisplayModel: "claude-haiku-4-5"},
 				},
 				Agents: []latest.AgentConfig{
 					{Name: "root", Model: "my_model"},
@@ -82,12 +82,12 @@ func TestResolveModelAliases(t *testing.T) {
 			name: "keeps already pinned model unchanged",
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5-20250929"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5-20251001"},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"my_model": {Provider: "anthropic", Model: "claude-sonnet-4-5-20250929"},
+					"my_model": {Provider: "anthropic", Model: "claude-haiku-4-5-20251001"},
 				},
 			},
 		},
@@ -111,13 +111,13 @@ func TestResolveModelAliases(t *testing.T) {
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{},
 				Agents: []latest.AgentConfig{
-					{Name: "root", Model: "anthropic/claude-sonnet-4-5,my_ref"},
+					{Name: "root", Model: "anthropic/claude-haiku-4-5,my_ref"},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{},
 				Agents: []latest.AgentConfig{
-					{Name: "root", Model: "anthropic/claude-sonnet-4-5,my_ref"},
+					{Name: "root", Model: "anthropic/claude-haiku-4-5,my_ref"},
 				},
 			},
 		},
@@ -125,12 +125,12 @@ func TestResolveModelAliases(t *testing.T) {
 			name: "does not resolve inline model entries added for CLI overrides",
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"anthropic/claude-sonnet-4-5": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+					"anthropic/claude-haiku-4-5": {Provider: "anthropic", Model: "claude-haiku-4-5"},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"anthropic/claude-sonnet-4-5": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+					"anthropic/claude-haiku-4-5": {Provider: "anthropic", Model: "claude-haiku-4-5"},
 				},
 			},
 		},
@@ -140,9 +140,9 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"router": {
 						Provider: "anthropic",
-						Model:    "claude-sonnet-4-5",
+						Model:    "claude-haiku-4-5",
 						Routing: []latest.RoutingRule{
-							{Model: "anthropic/claude-sonnet-4-5", Examples: []string{"example"}},
+							{Model: "anthropic/claude-haiku-4-5", Examples: []string{"example"}},
 						},
 					},
 				},
@@ -151,10 +151,10 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"router": {
 						Provider:     "anthropic",
-						Model:        "claude-sonnet-4-5-20250929",
-						DisplayModel: "claude-sonnet-4-5",
+						Model:        "claude-haiku-4-5-20251001",
+						DisplayModel: "claude-haiku-4-5",
 						Routing: []latest.RoutingRule{
-							{Model: "anthropic/claude-sonnet-4-5-20250929", Examples: []string{"example"}},
+							{Model: "anthropic/claude-haiku-4-5-20251001", Examples: []string{"example"}},
 						},
 					},
 				},
@@ -166,7 +166,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"azure_model": {
 						Provider: "anthropic",
-						Model:    "claude-sonnet-4-5",
+						Model:    "claude-haiku-4-5",
 						BaseURL:  "https://my-foundry.ai.azure.com/anthropic/v1",
 					},
 				},
@@ -175,7 +175,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"azure_model": {
 						Provider: "anthropic",
-						Model:    "claude-sonnet-4-5", // NOT resolved - has custom base_url
+						Model:    "claude-haiku-4-5", // NOT resolved - has custom base_url
 						BaseURL:  "https://my-foundry.ai.azure.com/anthropic/v1",
 					},
 				},
@@ -193,7 +193,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"azure_model": {
 						Provider: "azure_foundry",
-						Model:    "claude-sonnet-4-5",
+						Model:    "claude-haiku-4-5",
 					},
 				},
 			},
@@ -207,7 +207,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"azure_model": {
 						Provider: "azure_foundry",
-						Model:    "claude-sonnet-4-5", // NOT resolved - provider has custom base_url
+						Model:    "claude-haiku-4-5", // NOT resolved - provider has custom base_url
 					},
 				},
 			},
@@ -227,7 +227,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"my_model": {
 						Provider: "my_anthropic",
-						Model:    "claude-sonnet-4-5",
+						Model:    "claude-haiku-4-5",
 					},
 				},
 			},
@@ -240,7 +240,7 @@ func TestResolveModelAliases(t *testing.T) {
 				Models: map[string]latest.ModelConfig{
 					"my_model": {
 						Provider: "my_anthropic",
-						Model:    "claude-sonnet-4-5", // NOT resolved - custom provider name
+						Model:    "claude-haiku-4-5", // NOT resolved - custom provider name
 					},
 				},
 			},
@@ -249,12 +249,12 @@ func TestResolveModelAliases(t *testing.T) {
 			name: "skips first_available selector",
 			cfg: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"smart": {FirstAvailable: []string{"anthropic/claude-sonnet-4-5"}},
+					"smart": {FirstAvailable: []string{"anthropic/claude-haiku-4-5"}},
 				},
 			},
 			expected: &latest.Config{
 				Models: map[string]latest.ModelConfig{
-					"smart": {FirstAvailable: []string{"anthropic/claude-sonnet-4-5"}},
+					"smart": {FirstAvailable: []string{"anthropic/claude-haiku-4-5"}},
 				},
 			},
 		},
@@ -281,7 +281,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "no base_url anywhere",
 			modelCfg: &latest.ModelConfig{
 				Provider: "anthropic",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 			},
 			providers: nil,
 			expected:  false,
@@ -290,7 +290,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "direct base_url on model",
 			modelCfg: &latest.ModelConfig{
 				Provider: "anthropic",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 				BaseURL:  "https://custom.example.com/v1",
 			},
 			providers: nil,
@@ -300,7 +300,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "base_url from provider",
 			modelCfg: &latest.ModelConfig{
 				Provider: "my_provider",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 			},
 			providers: map[string]latest.ProviderConfig{
 				"my_provider": {
@@ -314,7 +314,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "provider exists but no base_url",
 			modelCfg: &latest.ModelConfig{
 				Provider: "my_provider",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 			},
 			providers: map[string]latest.ProviderConfig{
 				"my_provider": {
@@ -328,7 +328,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "provider not found in providers map",
 			modelCfg: &latest.ModelConfig{
 				Provider: "nonexistent",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 			},
 			providers: map[string]latest.ProviderConfig{
 				"other_provider": {
@@ -341,7 +341,7 @@ func TestHasCustomBaseURL(t *testing.T) {
 			name: "empty provider name",
 			modelCfg: &latest.ModelConfig{
 				Provider: "",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 			},
 			providers: map[string]latest.ProviderConfig{
 				"my_provider": {

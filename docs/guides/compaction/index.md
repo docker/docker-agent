@@ -21,7 +21,7 @@ By default, every agent proactively compacts its own session once estimated toke
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A long-running research assistant
     instruction: You are a helpful assistant.
 ```
@@ -41,7 +41,7 @@ Lower the threshold to compact earlier and keep individual requests smaller and 
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     # Compact at 80% of the window instead of the default 90%.
     compaction_threshold: 0.8
 ```
@@ -52,7 +52,7 @@ Compaction itself is a model call — feeding the full conversation to a model a
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: fast
   fast:
     provider: anthropic
@@ -81,7 +81,7 @@ Disable compaction only when you specifically want a session to keep full, unabr
 ```yaml
 agents:
   archivist:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An assistant that never auto-compacts its sessions.
     instruction: You keep full conversation history and never lose context.
     session_compaction: false
@@ -119,7 +119,7 @@ Compaction deals with the whole conversation at once. For sessions dominated by 
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An assistant whose tool results are capped at ~2000 tokens each.
     instruction: |
       You are a helpful assistant with shell access. Very large command

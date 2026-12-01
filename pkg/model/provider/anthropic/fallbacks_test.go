@@ -188,14 +188,14 @@ func TestValidateFallbackRequestShape(t *testing.T) {
 		"temperature with thinking on": {
 			cfg: latest.ModelConfig{Model: "claude-opus-4-6", Temperature: new(0.7), ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
 		},
-		// Sonnet 4.5 has no adaptive thinking: its effort level goes out as a
+		// Haiku 4.5 has no adaptive thinking: its effort level goes out as a
 		// token budget, which a Claude 5.x fallback refuses.
 		"effort sent as tokens": {
-			cfg:     latest.ModelConfig{Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
+			cfg:     latest.ModelConfig{Model: "claude-haiku-4-5", ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
 			wantErr: "thinks with a token budget",
 		},
 		"token budget": {
-			cfg:     latest.ModelConfig{Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 8000}},
+			cfg:     latest.ModelConfig{Model: "claude-haiku-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 8000}},
 			wantErr: "thinks with a token budget",
 		},
 		"effort":      {cfg: latest.ModelConfig{Model: "claude-opus-4-6", ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}}},

@@ -7,7 +7,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Coordinator that routes work between the architect and the builder
     instruction: |
       You coordinate a planning session between two specialists.
@@ -20,7 +20,7 @@ agents:
       - builder
 
   architect:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Drafts and revises high-level plans
     instruction: |
       You are a software architect. Use list_plans to see existing plans and

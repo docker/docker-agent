@@ -299,7 +299,7 @@ func TestTitleModelResolution(t *testing.T) {
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     title_model: fast
   fast:
     provider: openai
@@ -324,14 +324,14 @@ agents:
 		models := root.TitleModels(t.Context())
 		require.Len(t, models, 2)
 		assert.Equal(t, "openai/gpt-4o-mini", models[0].ID().String())
-		assert.Equal(t, "anthropic/claude-sonnet-4-5", models[1].ID().String())
+		assert.Equal(t, "anthropic/claude-sonnet-5-5", models[1].ID().String())
 	})
 
 	t.Run("inline title model", func(t *testing.T) {
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     title_model: openai/gpt-4o-mini
 agents:
   root:
@@ -380,7 +380,7 @@ func TestCompactionModelResolution(t *testing.T) {
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: fast
   fast:
     provider: openai
@@ -401,14 +401,14 @@ agents:
 		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
 		// The dedicated compaction model is independent of the primary model
 		// that runs the conversation.
-		assert.Equal(t, "anthropic/claude-sonnet-4-5", root.Model(t.Context()).ID().String())
+		assert.Equal(t, "anthropic/claude-sonnet-5-5", root.Model(t.Context()).ID().String())
 	})
 
 	t.Run("inline compaction model", func(t *testing.T) {
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: openai/gpt-4o-mini
 agents:
   root:
@@ -433,7 +433,7 @@ agents:
     model: gpt-4o-mini
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     compaction_model: fast
     instruction: test
 `)
@@ -451,7 +451,7 @@ agents:
 	t.Run("agent-level inline compaction model", func(t *testing.T) {
 		data := []byte(`agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     compaction_model: openai/gpt-4o-mini
     instruction: test
 `)
@@ -469,7 +469,7 @@ agents:
 	t.Run("unknown agent-level compaction model fails the load", func(t *testing.T) {
 		data := []byte(`agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     compaction_model: typo
     instruction: test
 `)
@@ -482,7 +482,7 @@ agents:
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: openai/gpt-4o-mini
 agents:
   root:
@@ -509,7 +509,7 @@ agents:
 models:
   primary:
     provider: myanthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 agents:
   root:
     model: primary
@@ -534,7 +534,7 @@ agents:
 models:
   primary:
     provider: myanthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
   fast:
     provider: openai
     model: gpt-4o-mini
@@ -562,7 +562,7 @@ agents:
 models:
   primary:
     provider: myanthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_model: openai/gpt-4o-mini
 agents:
   root:
@@ -624,7 +624,7 @@ func TestCompactionThresholdResolution(t *testing.T) {
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_threshold: 0.6
 agents:
   root:
@@ -645,7 +645,7 @@ agents:
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_threshold: 0.6
 agents:
   root:
@@ -702,7 +702,7 @@ agents:
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_threshold_tokens: 60000
 agents:
   root:
@@ -725,7 +725,7 @@ agents:
 		data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     compaction_threshold: 0.6
 agents:
   root:
@@ -1842,7 +1842,7 @@ func TestWithModelOptions_TransportWrapperReachesAgentModel(t *testing.T) {
 	data := []byte(`models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     base_url: ` + server.URL + `
 agents:
   root:

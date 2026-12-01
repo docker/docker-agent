@@ -142,7 +142,7 @@ func TestApplyModelDefaults(t *testing.T) {
 		},
 		{
 			name:   "bedrock global claude: no default thinking",
-			config: &latest.ModelConfig{Provider: "amazon-bedrock", Model: "global.anthropic.claude-sonnet-4-5-20250929-v1:0"},
+			config: &latest.ModelConfig{Provider: "amazon-bedrock", Model: "global.anthropic.claude-sonnet-4-6"},
 		},
 		{
 			name:            "bedrock claude: explicit budget enables interleaved_thinking",

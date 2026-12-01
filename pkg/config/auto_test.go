@@ -1079,7 +1079,7 @@ func TestAutoModelConfig_UserDefaultModelWithOptions(t *testing.T) {
 
 	defaultModel := &latest.ModelConfig{
 		Provider:       "anthropic",
-		Model:          "claude-sonnet-4-5",
+		Model:          "claude-sonnet-5-5",
 		MaxTokens:      &customMaxTokens,
 		ThinkingBudget: thinkingBudget,
 	}
@@ -1087,7 +1087,7 @@ func TestAutoModelConfig_UserDefaultModelWithOptions(t *testing.T) {
 	modelConfig := AutoModelConfig(t.Context(), "", environment.NewNoEnvProvider(), defaultModel, nil)
 
 	assert.Equal(t, "anthropic", modelConfig.Provider)
-	assert.Equal(t, "claude-sonnet-4-5", modelConfig.Model)
+	assert.Equal(t, "claude-sonnet-5-5", modelConfig.Model)
 	assert.Equal(t, int64(64000), *modelConfig.MaxTokens)
 	assert.NotNil(t, modelConfig.ThinkingBudget)
 	assert.Equal(t, 10000, modelConfig.ThinkingBudget.Tokens)

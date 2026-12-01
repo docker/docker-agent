@@ -1,6 +1,6 @@
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Orchestrator that runs external coding harnesses in parallel
     instruction: |
       You coordinate coding work across external coding harnesses.

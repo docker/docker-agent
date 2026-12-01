@@ -16,7 +16,7 @@ providers:
 models:
   main:
     provider: corp
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     title_model: openai/gpt-4o-mini
   cheap:
     provider: mistral
@@ -149,7 +149,7 @@ models:
   pick:
     first_available:
       - openai/gpt-4o
-      - anthropic/claude-sonnet-4-5
+      - anthropic/claude-sonnet-5-5
 agents:
   root:
     model: pick

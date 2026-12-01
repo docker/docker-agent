@@ -17,7 +17,7 @@
 agents:
   # Agent-level readonly: every toolset is restricted to its read-only tools.
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A read-only agent that can inspect but never modify the project.
     instruction: |
       You can explore the filesystem and run read-only shell commands to
@@ -33,7 +33,7 @@ agents:
   # Toolset-level readonly: only the filesystem toolset is restricted; the
   # shell toolset keeps all of its tools.
   inspector:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An agent whose filesystem access is read-only but can still run shell commands.
     instruction: |
       Use the filesystem tools to read and search files (you cannot write
@@ -46,7 +46,7 @@ agents:
   # A regular read-write agent used as a read-only handoff target would stay
   # read-write; mark the agent itself readonly to constrain it everywhere.
   editor:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: An agent that can modify files.
     instruction: |
       You can read and write files. Make the requested changes carefully.

@@ -326,8 +326,8 @@ func TestResolveModelAlias(t *testing.T) {
 			"anthropic": {
 				Models: map[string]Model{
 					// Pattern 1: alias has same prefix as pinned
-					"claude-sonnet-4-5":          {Name: "Claude Sonnet 4.5 (latest)"},
-					"claude-sonnet-4-5-20250929": {Name: "Claude Sonnet 4.5"},
+					"claude-haiku-4-5":          {Name: "Claude Haiku 4.5 (latest)"},
+					"claude-haiku-4-5-20251001": {Name: "Claude Haiku 4.5"},
 					// Pattern 2: alias ends with -0 which gets dropped
 					"claude-sonnet-4-0":        {Name: "Claude Sonnet 4 (latest)"},
 					"claude-sonnet-4-20250514": {Name: "Claude Sonnet 4"},
@@ -355,10 +355,10 @@ func TestResolveModelAlias(t *testing.T) {
 		model    string
 		expected string
 	}{
-		{"resolves alias with same prefix", "anthropic", "claude-sonnet-4-5", "claude-sonnet-4-5-20250929"},
+		{"resolves alias with same prefix", "anthropic", "claude-haiku-4-5", "claude-haiku-4-5-20251001"},
 		{"resolves alias with -0 suffix", "anthropic", "claude-sonnet-4-0", "claude-sonnet-4-20250514"},
 		{"resolves alias with -latest suffix", "anthropic", "claude-3-5-sonnet-latest", "claude-3-5-sonnet-20241022"},
-		{"keeps pinned model unchanged", "anthropic", "claude-sonnet-4-5-20250929", "claude-sonnet-4-5-20250929"},
+		{"keeps pinned model unchanged", "anthropic", "claude-haiku-4-5-20251001", "claude-haiku-4-5-20251001"},
 		{"keeps pinned model without alias unchanged", "anthropic", "claude-3-opus-20240229", "claude-3-opus-20240229"},
 		{"resolves openai alias", "openai", "gpt-4o", "gpt-4o-2024-11-20"},
 		{"returns original for unknown provider", "unknown", "model", "model"},
@@ -382,10 +382,10 @@ func TestDatePattern(t *testing.T) {
 		modelID string
 		matches bool
 	}{
-		{"claude-sonnet-4-5-20250929", true},
+		{"claude-haiku-4-5-20251001", true},
 		{"gpt-4o-2024-11-20", true},
 		{"claude-3-opus-20240229", true},
-		{"claude-sonnet-4-5", false},
+		{"claude-haiku-4-5", false},
 		{"gpt-4o", false},
 		{"some-model-123", false},
 	}

@@ -92,7 +92,7 @@ func TestNewClient(t *testing.T) {
 			},
 			models: map[string]latest.ModelConfig{
 				"fast":    {Provider: "anthropic", Model: "claude-haiku-4-5"},
-				"capable": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+				"capable": {Provider: "anthropic", Model: "claude-sonnet-5-5"},
 			},
 			wantRoutes: 2,
 		},
@@ -337,7 +337,7 @@ func TestClient_EnvStoredInBaseConfig(t *testing.T) {
 
 	models := map[string]latest.ModelConfig{
 		"fast":    {Provider: "anthropic", Model: "claude-haiku-4-5"},
-		"capable": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+		"capable": {Provider: "anthropic", Model: "claude-sonnet-5-5"},
 	}
 
 	cfg := &latest.ModelConfig{

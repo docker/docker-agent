@@ -1014,7 +1014,7 @@ openaiClient, _ := openai.NewClient(ctx, &latest.ModelConfig{
 // Anthropic
 anthropicClient, _ := anthropic.NewClient(ctx, &latest.ModelConfig{
     Provider: "anthropic",
-    Model:    "claude-sonnet-4-5",
+    Model:    "claude-sonnet-5-5",
 }, env)
 
 // Google Gemini

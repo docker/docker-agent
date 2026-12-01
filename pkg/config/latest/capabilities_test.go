@@ -103,7 +103,7 @@ func TestModelConfigBypassModelsGatewayYAMLRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	const in = `provider: anthropic
-model: claude-sonnet-4-5
+model: claude-sonnet-5-5
 bypass_models_gateway: true
 `
 	var f FlexibleModelConfig

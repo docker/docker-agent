@@ -368,7 +368,7 @@ func TestCheckRequiredEnvVars_BypassModelsGateway(t *testing.T) {
 	cfg := &latest.Config{
 		Agents: []latest.AgentConfig{{Name: "root", Model: "direct"}},
 		Models: map[string]latest.ModelConfig{
-			"direct": {Provider: "anthropic", Model: "claude-sonnet-4-5", BypassModelsGateway: true},
+			"direct": {Provider: "anthropic", Model: "claude-sonnet-5-5", BypassModelsGateway: true},
 		},
 	}
 
@@ -437,7 +437,7 @@ func TestCheckRequiredEnvVars_CustomBaseURLImpliesBypass(t *testing.T) {
 		cfg := &latest.Config{
 			Agents: []latest.AgentConfig{{Name: "root", Model: "routed"}},
 			Models: map[string]latest.ModelConfig{
-				"routed": {Provider: "anthropic", Model: "claude-sonnet-4-5"},
+				"routed": {Provider: "anthropic", Model: "claude-sonnet-5-5"},
 			},
 		}
 
@@ -453,7 +453,7 @@ func TestCheckRequiredEnvVars_CustomBaseURLImpliesBypass(t *testing.T) {
 			Models: map[string]latest.ModelConfig{
 				"router": {
 					Provider: "anthropic",
-					Model:    "claude-sonnet-4-5",
+					Model:    "claude-sonnet-5-5",
 					BaseURL:  "https://proxy.example.com/v1",
 					TokenKey: "PROXY_KEY",
 					Routing:  []latest.RoutingRule{{Model: "openai/gpt-5", Examples: []string{"code"}}},
@@ -532,7 +532,7 @@ func TestCheckRequiredEnvVars_BypassModelsGatewayRouting(t *testing.T) {
 			Models: map[string]latest.ModelConfig{
 				"router": {
 					Provider:            "anthropic",
-					Model:               "claude-sonnet-4-5",
+					Model:               "claude-sonnet-5-5",
 					BypassModelsGateway: true,
 					Routing:             []latest.RoutingRule{{Model: "openai/gpt-5", Examples: []string{"code"}}},
 				},
@@ -556,7 +556,7 @@ func TestCheckRequiredEnvVars_BypassModelsGatewayRouting(t *testing.T) {
 			Models: map[string]latest.ModelConfig{
 				"router": {
 					Provider: "anthropic",
-					Model:    "claude-sonnet-4-5",
+					Model:    "claude-sonnet-5-5",
 					Routing:  []latest.RoutingRule{{Model: "direct", Examples: []string{"code"}}},
 				},
 				"direct": {Provider: "openai", Model: "gpt-5", BypassModelsGateway: true},

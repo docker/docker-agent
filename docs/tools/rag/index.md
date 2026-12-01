@@ -74,12 +74,12 @@ rag:
 
 agents:
   researcher:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     toolsets:
       - type: rag
         ref: my_docs   # shares one index...
   writer:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     toolsets:
       - type: rag
         ref: my_docs   # ...with this reference

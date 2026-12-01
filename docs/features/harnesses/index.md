@@ -56,13 +56,13 @@ agents:
     description: Claude Code coding agent
     harness:
       type: claude-code
-      model: claude-sonnet-4-5 # optional: alias (sonnet, opus, haiku) or full model ID
+      model: claude-sonnet-5-5 # optional: alias (sonnet, opus, haiku) or full model ID
       effort: high # low | medium | high | xhigh | max
 ```
 
 - `model` accepts whatever the `claude` CLI accepts for `--model`: an alias
   like `sonnet`, `opus`, or `haiku`, or a full model ID like
-  `claude-sonnet-4-5`. Omit it to use Claude Code's own default model. This is
+  `claude-sonnet-5-5`. Omit it to use Claude Code's own default model. This is
   **not** a Docker Agent `provider/model` reference — the harness model never
   goes through Docker Agent's model providers or routing.
 - `effort` is forwarded as `--effort` and must be one of `low`, `medium`,
@@ -255,7 +255,7 @@ agents:
     harness:
       type: claude-code
       effort: medium # low | medium | high | xhigh | max; omit for the Claude Code default
-      # model: claude-sonnet-4-5   # optional; omit for the Claude Code default
+      # model: claude-sonnet-5-5   # optional; omit for the Claude Code default
 ```
 
 ```bash
@@ -273,7 +273,7 @@ An orchestrator plans the work and delegates to specialized harness agents one a
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 
 agents:
   root:
@@ -291,7 +291,7 @@ agents:
     description: Claude Code specialist for complex refactors
     harness:
       type: claude-code
-      model: claude-sonnet-4-5
+      model: claude-sonnet-5-5
       effort: xhigh
 
   codex-coder:
@@ -316,7 +316,7 @@ Combine the `background_agents` toolset with harness sub-agents to dispatch mult
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 
 agents:
   root:

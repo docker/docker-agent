@@ -140,7 +140,7 @@ Bedrock Claude models support extended thinking — an internal reasoning phase 
 models:
   bedrock-claude-thinking:
     provider: amazon-bedrock
-    model: global.anthropic.claude-sonnet-4-5-20250929-v1:0
+    model: global.anthropic.claude-sonnet-4-6
     thinking_budget: 8192   # tokens, or use an effort string like "medium"
     max_tokens: 16384       # must be > thinking_budget
     provider_opts:
@@ -163,7 +163,7 @@ models:
       region: us-east-1
 ```
 
-Docker Agent recognizes these models (including Bedrock-style IDs) and transparently coerces a configured token budget or effort level to adaptive thinking, logging a warning — so `thinking_budget: 32768` on Opus 4.8 won't fail, but `adaptive` or `adaptive/<effort>` is the recommended configuration. On older models that still use token-based thinking (e.g. Sonnet 4.5), `adaptive` is forwarded as-is and rejected by Bedrock — use a token count or effort level there instead.
+Docker Agent recognizes these models (including Bedrock-style IDs) and transparently coerces a configured token budget or effort level to adaptive thinking, logging a warning — so `thinking_budget: 32768` on Opus 4.8 won't fail, but `adaptive` or `adaptive/<effort>` is the recommended configuration. On older models that still use token-based thinking (e.g. Haiku 4.5), `adaptive` is forwarded as-is and rejected by Bedrock — use a token count or effort level there instead.
 
 > [!NOTE]
 > **Temperature and top_p**

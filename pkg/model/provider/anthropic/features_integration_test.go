@@ -266,7 +266,7 @@ func TestThinkingPrefixMismatch_ExplicitOption(t *testing.T) {
 		t.Parallel()
 		srv := newScriptedServer(t, textReply("msg_1", "ok"))
 		client := newScriptedClient(srv, latest.ModelConfig{
-			Provider: "anthropic", Model: "claude-sonnet-4-5",
+			Provider: "anthropic", Model: "claude-sonnet-4-6",
 			ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048},
 			ProviderOpts:   map[string]any{"fallbacks": []any{"claude-fable-5-2"}},
 		})
@@ -839,7 +839,7 @@ func TestForeignProviderStateKeepsThinking(t *testing.T) {
 	}
 
 	for name, cfg := range map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-fable-5-1"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -878,7 +878,7 @@ func TestUnreplayableRawState(t *testing.T) {
 	t.Parallel()
 
 	thinking := map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-fable-5-1"},
 	}
 
@@ -929,7 +929,7 @@ func TestUnreplayableRawState(t *testing.T) {
 	t.Run("thinking off allows the edited active-loop turn", func(t *testing.T) {
 		t.Parallel()
 		srv := newScriptedServer(t, textReply("msg_1", "ok"))
-		cfg := latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5", ProviderOpts: map[string]any{"interleaved_thinking": false}}
+		cfg := latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-6", ProviderOpts: map[string]any{"interleaved_thinking": false}}
 		chatTurn(t, newScriptedClient(srv, cfg), []chat.Message{user("q"), editedToolTurn("t1"), toolResult("t1")}, nil)
 		assert.Equal(t, 1, srv.count())
 	})
@@ -956,7 +956,7 @@ func TestIntactThinkingSurvivesRuntimeTransforms(t *testing.T) {
 	}
 
 	cfgs := map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-fable-5-1"},
 	}
 	for name, cfg := range cfgs {
@@ -997,7 +997,7 @@ func TestRecordedThinkingRecovery(t *testing.T) {
 	t.Parallel()
 
 	cfgs := map[string]latest.ModelConfig{
-		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
+		"standard": {Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 2048}, ProviderOpts: map[string]any{"interleaved_thinking": false}},
 		"beta":     {Provider: "anthropic", Model: "claude-fable-5-1"},
 	}
 	sanitize := func(m *chat.Message) {

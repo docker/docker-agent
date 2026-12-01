@@ -169,7 +169,7 @@ func TestNoTaskBudget_UsesStandardPath(t *testing.T) {
 
 	client := newTestClient(srv, latest.ModelConfig{
 		Provider: "anthropic",
-		Model:    "claude-sonnet-4-5-20250929",
+		Model:    "claude-sonnet-5",
 	})
 
 	stream, err := client.CreateChatCompletionStream(
@@ -199,7 +199,7 @@ func TestZeroTaskBudget_DisablesFeature(t *testing.T) {
 	// Simulate what UnmarshalYAML produces for `task_budget: 0`.
 	client := newTestClient(srv, latest.ModelConfig{
 		Provider:   "anthropic",
-		Model:      "claude-sonnet-4-5-20250929",
+		Model:      "claude-sonnet-5",
 		TaskBudget: &latest.TaskBudget{Type: "tokens", Total: 0},
 	})
 

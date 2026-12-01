@@ -138,7 +138,7 @@ Docker Agent auto-generates a short title for each session from your first messa
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     # Generate session titles with the cheaper Haiku model instead of Sonnet.
     title_model: fast
   fast:

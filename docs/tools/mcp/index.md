@@ -220,7 +220,7 @@ mcps:
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Full-featured developer assistant
     instruction: You are an expert developer.
     toolsets:

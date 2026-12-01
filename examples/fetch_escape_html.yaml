@@ -3,7 +3,7 @@
 
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Fetches pages using legacy JSON encoding.
     instruction: |
       Fetch the user's URLs together in one call and summarize the content.

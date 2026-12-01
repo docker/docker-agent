@@ -152,7 +152,7 @@ Background agents work equally well with [harness-backed sub-agents](../../featu
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Orchestrator that fans out coding tasks
     instruction: |
       Dispatch the frontend and backend tasks in parallel,

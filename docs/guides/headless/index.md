@@ -174,7 +174,7 @@ A bare OCI registry reference (`myorg/coder`) has no local config you control, s
 # .github/agents/review-agent.yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Reviews the changes in a pull request for bugs and security issues
     instruction: Review the changes in this PR for bugs and security issues.
     toolsets:

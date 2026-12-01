@@ -1,6 +1,6 @@
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Moby Project Expert
     instruction: You are an AI assistant with expertise in the moby/moby project's documentation.
     toolsets:

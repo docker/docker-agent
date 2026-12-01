@@ -71,7 +71,7 @@ func TestModelConfig_Clone_MinimalFields(t *testing.T) {
 	t.Parallel()
 	original := &latest.ModelConfig{
 		Provider: "anthropic",
-		Model:    "claude-sonnet-4-5",
+		Model:    "claude-sonnet-5-5",
 	}
 
 	clone := original.Clone()

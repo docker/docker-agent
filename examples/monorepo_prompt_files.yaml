@@ -1,6 +1,6 @@
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: A coding assistant for a monorepo
     instruction: You are an expert software developer.
     toolsets:

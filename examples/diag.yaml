@@ -1,6 +1,6 @@
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Expert developer specialized in log analysis and diagnostics
     instruction: |
       You are a diagnostic expert focused on analyzing log files and identifying issues. Your primary responsibilities are:

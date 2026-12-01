@@ -102,8 +102,8 @@ func TestModelSupportsThinking(t *testing.T) {
 		{"openai o3", latest.ModelConfig{Provider: "openai", Model: "o3"}, true},
 		{"openai non-reasoning gpt-4o", latest.ModelConfig{Provider: "openai", Model: "gpt-4o"}, false},
 		{"openai gpt-5-chat is non-reasoning", latest.ModelConfig{Provider: "openai", Model: "gpt-5-chat"}, false},
-		{"anthropic claude", latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5"}, true},
-		{"bedrock claude", latest.ModelConfig{Provider: "amazon-bedrock", Model: "us.anthropic.claude-sonnet-4-5"}, true},
+		{"anthropic claude", latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-5-5"}, true},
+		{"bedrock claude", latest.ModelConfig{Provider: "amazon-bedrock", Model: "us.anthropic.claude-sonnet-5-5"}, true},
 		{"gemini 4 hydrogen", latest.ModelConfig{Provider: "google", Model: "gemini-4-hydrogen"}, true},
 		{"gemini 4 neon", latest.ModelConfig{Provider: "google", Model: "gemini-4-neon"}, true},
 		{"gemini 4 carbon", latest.ModelConfig{Provider: "google", Model: "gemini-4-carbon"}, true},
@@ -178,7 +178,7 @@ func TestAgentThinkingLabel(t *testing.T) {
 		{"reasoning model with effort", latest.ModelConfig{Provider: "openai", Model: "gpt-5", ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}}, "high"},
 		{"reasoning model disabled shows off", latest.ModelConfig{Provider: "openai", Model: "gpt-5", ThinkingBudget: &latest.ThinkingBudget{Effort: "none"}}, "off"},
 		{"adaptive budget shows adaptive", latest.ModelConfig{Provider: "anthropic", Model: "claude-opus-4-7", ThinkingBudget: &latest.ThinkingBudget{Effort: "adaptive"}}, "adaptive"},
-		{"token budget shows token count", latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-5", ThinkingBudget: &latest.ThinkingBudget{Tokens: 4096}}, "4096"},
+		{"token budget shows token count", latest.ModelConfig{Provider: "anthropic", Model: "claude-sonnet-4-6", ThinkingBudget: &latest.ThinkingBudget{Tokens: 4096}}, "4096"},
 		{"non-reasoning model hides line", latest.ModelConfig{Provider: "openai", Model: "gpt-4o"}, ""},
 	}
 

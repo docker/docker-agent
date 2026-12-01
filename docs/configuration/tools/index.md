@@ -331,7 +331,7 @@ The `model` field on a toolset overrides which LLM is invoked for the **next tur
 models:
   primary:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
   fast:
     provider: anthropic
     model: claude-haiku-4-5
@@ -488,7 +488,7 @@ See [`examples/deferred_native_tool_search.yaml`](https://github.com/docker/dock
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Full-featured developer assistant
     instruction: You are an expert developer.
     toolsets:

@@ -260,7 +260,7 @@ func TestSupportedThinkingLevels(t *testing.T) {
 		{
 			name:     "vercel with a non-openai qualified model is not reclassified",
 			provider: "vercel",
-			modelID:  "anthropic/claude-sonnet-4.5",
+			modelID:  "anthropic/claude-sonnet-5-5",
 			want:     []effort.Level{effort.None, effort.Low, effort.Medium, effort.High},
 		},
 		{

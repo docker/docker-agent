@@ -83,7 +83,7 @@ func TestModelConfigValidateFirstAvailable(t *testing.T) {
 	}{
 		{name: "nil selector", model: ModelConfig{Provider: "openai", Model: "gpt-4o"}},
 		{name: "single candidate", model: ModelConfig{FirstAvailable: candidates}},
-		{name: "multiple candidates", model: ModelConfig{FirstAvailable: []string{"anthropic/claude-sonnet-4-5", "dmr/local"}}},
+		{name: "multiple candidates", model: ModelConfig{FirstAvailable: []string{"anthropic/claude-sonnet-5-5", "dmr/local"}}},
 		{name: "empty selector", model: ModelConfig{FirstAvailable: []string{}}, wantErr: "first_available must contain at least one candidate"},
 		{name: "blank candidate", model: ModelConfig{FirstAvailable: []string{"openai/gpt-4o", "  "}}, wantErr: "first_available[1] must not be empty"},
 		{name: "with provider", model: ModelConfig{FirstAvailable: candidates, Provider: "openai"}, wantErr: "first_available cannot be combined with provider/model"},
@@ -372,7 +372,7 @@ func TestToolsetValidateValidToolsets(t *testing.T) {
 		{name: "lsp", toolset: Toolset{Type: "lsp", Command: "gopls", Args: []string{"serve"}, FileTypes: []string{"go"}, Version: "golang/tools", WorkingDir: ".", Env: map[string]string{"A": "b"}, Lifecycle: &LifecycleConfig{Profile: LifecycleProfileStrict}}},
 		{name: "openapi", toolset: Toolset{Type: "openapi", URL: "https://api.example.com/spec.yaml", Headers: map[string]string{"A": "b"}}},
 		{name: "open_url", toolset: Toolset{Type: "open_url", URL: "https://example.com", Name: "docs"}},
-		{name: "model_picker", toolset: Toolset{Type: "model_picker", Models: []string{"openai/gpt-4o", "anthropic/claude-sonnet-4-5"}}},
+		{name: "model_picker", toolset: Toolset{Type: "model_picker", Models: []string{"openai/gpt-4o", "anthropic/claude-sonnet-5-5"}}},
 		{name: "rag with ref", toolset: Toolset{Type: "rag", Ref: "docs", Name: "kb"}},
 		{name: "rag with inline config", toolset: Toolset{Type: "rag", RAGConfig: &RAGConfig{}}},
 		{name: "background_agents", toolset: Toolset{Type: "background_agents"}},
@@ -649,12 +649,12 @@ func TestConfigValidateValidConfig(t *testing.T) {
 		},
 		Models: map[string]ModelConfig{
 			"main": {Provider: "openai", Model: "gpt-4o", CompactionThreshold: new(0.8)},
-			"pick": {FirstAvailable: []string{"anthropic/claude-sonnet-4-5", "dmr/local"}},
+			"pick": {FirstAvailable: []string{"anthropic/claude-sonnet-5-5", "dmr/local"}},
 			// Auth on a model routed through a custom provider exercises the
 			// EffectiveProviderType indirection in Config.Validate.
 			"wif": {
 				Provider: "corp",
-				Model:    "claude-sonnet-4-5",
+				Model:    "claude-sonnet-5-5",
 				Auth: &AuthConfig{
 					Type: AuthTypeWorkloadIdentityFederation,
 					Federation: &FederationAuthConfig{

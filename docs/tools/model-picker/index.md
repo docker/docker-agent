@@ -18,7 +18,7 @@ toolsets:
   - type: model_picker
     models:
       - openai/gpt-5-mini
-      - anthropic/claude-sonnet-4-5
+      - anthropic/claude-sonnet-5-5
       - openai/gpt-5
 ```
 
@@ -40,12 +40,12 @@ agents:
     model: openai/gpt-5-mini  # Default model
     instruction: |
       You are a helpful assistant. For simple questions, use gpt-5-mini.
-      For complex reasoning or coding tasks, switch to claude-sonnet-4-5 or gpt-5.
+      For complex reasoning or coding tasks, switch to claude-sonnet-5-5 or gpt-5.
     toolsets:
       - type: model_picker
         models:
           - openai/gpt-5-mini
-          - anthropic/claude-sonnet-4-5
+          - anthropic/claude-sonnet-5-5
           - openai/gpt-5
 ```
 

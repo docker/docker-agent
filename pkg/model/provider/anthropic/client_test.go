@@ -78,7 +78,7 @@ func TestCreateChatCompletionStream_ErrorOnEmptyMessages(t *testing.T) {
 		Config: base.Config{
 			ModelConfig: latest.ModelConfig{
 				Provider: "anthropic",
-				Model:    "claude-sonnet-4-5-20250929",
+				Model:    "claude-sonnet-5-5",
 			},
 		},
 		clientFn: func(_ context.Context) (anthropic.Client, error) {

@@ -19,7 +19,7 @@ An agent in Docker Agent is defined by:
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     description: Expert software developer
     instruction: |
       You are an expert developer. Write clean, efficient code
@@ -62,7 +62,7 @@ Agents can automatically fail over to alternative models when the primary model 
 ```yaml
 agents:
   root:
-    model: anthropic/claude-sonnet-4-5
+    model: anthropic/claude-sonnet-5-5
     fallback:
       models:
         - openai/gpt-5

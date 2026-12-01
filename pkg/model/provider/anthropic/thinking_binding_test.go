@@ -63,7 +63,7 @@ func TestApplyThinkingBinding(t *testing.T) {
 
 	t.Run("enabled", func(t *testing.T) {
 		t.Parallel()
-		c := clientWithModel("claude-sonnet-4-5", &latest.ThinkingBudget{Tokens: 2048}, map[string]any{"thinking_prefix_mismatch": "drop_block"})
+		c := clientWithModel("claude-sonnet-4-6", &latest.ThinkingBudget{Tokens: 2048}, map[string]any{"thinking_prefix_mismatch": "drop_block"})
 		params := anthropic.BetaMessageNewParams{}
 		c.applyBetaThinkingConfig(&params, 8192)
 		c.applyThinkingBinding(&params)

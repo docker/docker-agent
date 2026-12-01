@@ -33,7 +33,7 @@ A simple rule of thumb:
   command on the same line. Output, when shown, has no prompt.
 - YAML/HCL examples should be runnable as-is when reasonable, or end
   in `# ...` to make truncation explicit.
-- The canonical example agent uses `model: anthropic/claude-sonnet-4-5`.
+- The canonical example agent uses `model: anthropic/claude-sonnet-5-5`.
   Use a different model only when the example is *about* that model.
 - File names in prose are in `monospace` (`agent.yaml`, not "agent.yaml").
 

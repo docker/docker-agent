@@ -278,7 +278,7 @@ func TestCreateDirectProvider_CustomBaseURLImpliesGatewayBypass(t *testing.T) {
 		},
 		{
 			name:        "custom provider without base_url keeps gateway",
-			cfg:         &latest.ModelConfig{Provider: "my_anthropic", Model: "claude-sonnet-4-5"},
+			cfg:         &latest.ModelConfig{Provider: "my_anthropic", Model: "claude-sonnet-5-5"},
 			wantGateway: gateway,
 		},
 		{

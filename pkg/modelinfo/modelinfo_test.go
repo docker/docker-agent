@@ -70,7 +70,7 @@ func TestAtLeastGPT(t *testing.T) {
 		{"gpt-6-astra", 6, 0, true},
 		{"gpt-7", 5, 6, true},
 		{"gpt-4.1", 5, 6, false},
-		{"claude-sonnet-4-5", 5, 6, false},
+		{"claude-sonnet-5-5", 5, 6, false},
 		{"", 5, 6, false},
 	}
 	for _, tc := range cases {
@@ -115,7 +115,7 @@ func TestSupportsResponsesAPI(t *testing.T) {
 		{"gpt-4o-mini", false},
 		{"gpt-3.5-turbo", false},
 		{"text-davinci-003", false},
-		{"claude-sonnet-4-5", false},
+		{"claude-sonnet-5-5", false},
 		{"gemini-2.5-pro", false},
 		{"", false},
 
@@ -132,7 +132,7 @@ func TestSupportsResponsesAPI(t *testing.T) {
 		// Unrelated provider-style prefixes must NOT be stripped: they are
 		// the model's actual catalog path, not an OpenAI wrapper.
 		{"ai/qwen3", false},
-		{"anthropic/claude-sonnet-4-5", false},
+		{"anthropic/claude-sonnet-5-5", false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.model, func(t *testing.T) {
@@ -304,7 +304,7 @@ func TestAlwaysReasons(t *testing.T) {
 		{"gpt-5-chat", false},
 		{"gpt-4.1", false},
 		{"gpt-4o", false},
-		{"claude-sonnet-4-5", false},
+		{"claude-sonnet-5-5", false},
 		{"", false},
 		// gpt-6 can also produce visible output without reasoning, same as
 		// gpt-5: it is not classified as "always reasons".
@@ -339,7 +339,7 @@ func TestHasOpenAIQualifier(t *testing.T) {
 		{"openai/gpt-4o", true},
 		{"gpt-5.6-sol", false},
 		{"ai/qwen3", false},
-		{"anthropic/claude-sonnet-4-5", false},
+		{"anthropic/claude-sonnet-5-5", false},
 		{"meta-llama/Llama-3.3-70B-Instruct-Turbo", false},
 		{"", false},
 	}
@@ -374,7 +374,7 @@ func TestIsOpenAIVendor(t *testing.T) {
 		{"mistral is not openai even with a gpt-5.6-shaped model", "mistral", "gpt-5.6-sol", false},
 		{"vercel with openai/ qualified model is openai", "vercel", "openai/gpt-5.6-sol", true},
 		{"vercel without the qualifier is not openai", "vercel", "gpt-5.6", false},
-		{"vercel with an unrelated vendor's model is not openai", "vercel", "anthropic/claude-sonnet-4.5", false},
+		{"vercel with an unrelated vendor's model is not openai", "vercel", "anthropic/claude-sonnet-5.5", false},
 		{"unknown provider without qualifier is not openai", "some-custom-provider", "gpt-5.6", false},
 	}
 	for _, tc := range cases {
@@ -696,7 +696,7 @@ func TestHasGoogleQualifier(t *testing.T) {
 		{"  gemini/gemini-4-argon  ", true},
 		{"gemini-4-neon", false},
 		{"openai/gemini-4-neon", false},
-		{"anthropic/claude-sonnet-4.5", false},
+		{"anthropic/claude-sonnet-5.5", false},
 		{"", false},
 	} {
 		t.Run(tc.modelID, func(t *testing.T) {
@@ -714,17 +714,17 @@ func TestIsBedrockClaudeID(t *testing.T) {
 		want  bool
 	}{
 		{"anthropic.claude-3-5-sonnet-20241022-v2:0", true},
-		{"anthropic.claude-sonnet-4-5-20250929-v1:0", true},
+		{"anthropic.claude-sonnet-5-5", true},
 		{"global.anthropic.claude-opus-4-5-20251101-v1:0", true},
 		{"us.anthropic.claude-3-haiku-20240307-v1:0", true},
 		{"eu.anthropic.claude-3-5-sonnet-20241022-v2:0", true},
-		{"apac.anthropic.claude-sonnet-4-5-20250929-v1:0", true},
+		{"apac.anthropic.claude-sonnet-5-5", true},
 		{"AU.ANTHROPIC.CLAUDE-OPUS-4-6-V1", true}, // case-insensitive
 
 		{"amazon.titan-text-express-v1", false},
 		{"meta.llama3-2-90b-instruct-v1:0", false},
 		{"openai.gpt-oss-safeguard-120b", false},
-		{"claude-sonnet-4-5", false}, // bare Anthropic id, not Bedrock
+		{"claude-sonnet-5-5", false}, // bare Anthropic id, not Bedrock
 		{"anthropic", false},
 		{"", false},
 	}
@@ -754,12 +754,12 @@ func TestLookupFamily(t *testing.T) {
 		Providers: map[string]modelsdev.Provider{
 			"anthropic": {
 				Models: map[string]modelsdev.Model{
-					"claude-sonnet-4-5": {Family: "claude-sonnet"},
+					"claude-sonnet-5-5": {Family: "claude-sonnet"},
 				},
 			},
 			"amazon-bedrock": {
 				Models: map[string]modelsdev.Model{
-					"anthropic.claude-sonnet-4-5-20250929-v1:0": {Family: "claude-sonnet"},
+					"anthropic.claude-sonnet-5-5": {Family: "claude-sonnet"},
 				},
 			},
 		},
@@ -767,11 +767,11 @@ func TestLookupFamily(t *testing.T) {
 
 	t.Run("known", func(t *testing.T) {
 		t.Parallel()
-		assert.Equal(t, "claude-sonnet", LookupFamily(t.Context(), store, modelsdev.NewID("anthropic", "claude-sonnet-4-5")))
+		assert.Equal(t, "claude-sonnet", LookupFamily(t.Context(), store, modelsdev.NewID("anthropic", "claude-sonnet-5-5")))
 	})
 	t.Run("known on bedrock", func(t *testing.T) {
 		t.Parallel()
-		got := LookupFamily(t.Context(), store, modelsdev.NewID("amazon-bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"))
+		got := LookupFamily(t.Context(), store, modelsdev.NewID("amazon-bedrock", "anthropic.claude-sonnet-5-5"))
 		assert.Equal(t, "claude-sonnet", got)
 	})
 	t.Run("unknown model", func(t *testing.T) {
@@ -784,11 +784,11 @@ func TestLookupFamily(t *testing.T) {
 	})
 	t.Run("nil store", func(t *testing.T) {
 		t.Parallel()
-		assert.Empty(t, LookupFamily(t.Context(), nil, modelsdev.NewID("anthropic", "claude-sonnet-4-5")))
+		assert.Empty(t, LookupFamily(t.Context(), nil, modelsdev.NewID("anthropic", "claude-sonnet-5-5")))
 	})
 	t.Run("empty inputs", func(t *testing.T) {
 		t.Parallel()
-		assert.Empty(t, LookupFamily(t.Context(), store, modelsdev.NewID("", "claude-sonnet-4-5")))
+		assert.Empty(t, LookupFamily(t.Context(), store, modelsdev.NewID("", "claude-sonnet-5-5")))
 		assert.Empty(t, LookupFamily(t.Context(), store, modelsdev.NewID("anthropic", "")))
 	})
 }
@@ -800,7 +800,7 @@ func TestIsClaude(t *testing.T) {
 		Providers: map[string]modelsdev.Provider{
 			"anthropic": {
 				Models: map[string]modelsdev.Model{
-					"claude-sonnet-4-5": {Family: "claude-sonnet"},
+					"claude-sonnet-5-5": {Family: "claude-sonnet"},
 				},
 			},
 			"vertex-anthropic": {
@@ -814,7 +814,7 @@ func TestIsClaude(t *testing.T) {
 	ctx := t.Context()
 
 	// Resolved via models.dev.
-	assert.True(t, IsClaude(ctx, store, modelsdev.NewID("anthropic", "claude-sonnet-4-5")))
+	assert.True(t, IsClaude(ctx, store, modelsdev.NewID("anthropic", "claude-sonnet-5-5")))
 	assert.True(t, IsClaude(ctx, store, modelsdev.NewID("vertex-anthropic", "claude-opus-4-7")))
 
 	// Resolved via Bedrock-style name pattern even without store data.
@@ -844,7 +844,7 @@ func TestIsClaude_StoreErrorFallsBackToPattern(t *testing.T) {
 	// the bare-name fallback to identify Claude models correctly.
 	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{}})
 
-	require.True(t, IsClaude(t.Context(), store, modelsdev.NewID("anthropic", "claude-sonnet-4-5")))
+	require.True(t, IsClaude(t.Context(), store, modelsdev.NewID("anthropic", "claude-sonnet-5-5")))
 	require.False(t, IsClaude(t.Context(), store, modelsdev.NewID("openai", "gpt-4o")))
 }
 

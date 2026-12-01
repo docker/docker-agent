@@ -23,7 +23,7 @@ agents:
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
     max_tokens: 1000
 flavors:
   cheap:
@@ -52,7 +52,7 @@ func TestFlavorsIgnoredWhenNoneEnabled(t *testing.T) {
 	cfg, err := loadFlavored(t, flavoredConfig)
 	require.NoError(t, err)
 
-	assert.Equal(t, "claude-sonnet-4-5", cfg.Models["claude"].Model)
+	assert.Equal(t, "claude-sonnet-5-5", cfg.Models["claude"].Model)
 	assert.Equal(t, "base description", cfg.Agents.First().Description)
 	assert.Len(t, cfg.Flavors, 4)
 }
@@ -115,7 +115,7 @@ func TestFlavorsEmptyIsNoOp(t *testing.T) {
 
 	cfg, err := loadFlavored(t, flavoredConfig, "empty")
 	require.NoError(t, err)
-	assert.Equal(t, "claude-sonnet-4-5", cfg.Models["claude"].Model)
+	assert.Equal(t, "claude-sonnet-5-5", cfg.Models["claude"].Model)
 }
 
 func TestFlavorsEnabledOnConfigWithoutFlavors(t *testing.T) {
@@ -262,7 +262,7 @@ const removeConfig = `agents:
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
   spare:
     provider: openai
     model: gpt-5
@@ -434,7 +434,7 @@ func TestFlavorsRemoveMappingEntryMustBeKeyName(t *testing.T) {
 models:
   claude:
     provider: anthropic
-    model: claude-sonnet-4-5
+    model: claude-sonnet-5-5
 flavors:
   bad:
     models-:
