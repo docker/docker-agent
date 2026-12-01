@@ -156,7 +156,7 @@ func runDockerAgent(ctx agent.InvocationContext, t *team.Team, agentName string,
 		info := taskInfoFrom(ctx)
 		run := &pausedRun{
 			taskID: info.TaskID, contextID: info.ContextID, rt: rt, sess: sess, events: eventsChan, cancel: cancel,
-			spanCtx: trace.SpanContextFromContext(ctx),
+			spanCtx: trace.SpanContextFromContext(ctx), reg: reg,
 		}
 		if callCtx, ok := a2asrv.CallContextFrom(ctx); ok {
 			run.user = callCtx.User
