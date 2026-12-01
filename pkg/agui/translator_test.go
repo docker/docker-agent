@@ -264,6 +264,15 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 				"RUN_ERROR code=length message=the model reached its output token limit: the answer is incomplete runId=run",
 			},
 		},
+		"refusal": {
+			events: []runtime.Event{
+				&runtime.StreamStoppedEvent{SessionID: "session", Reason: runtime.TurnEndReasonNormal, FinishReason: chat.FinishReasonRefusal},
+			},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"RUN_ERROR code=refusal message=the model refused to answer runId=run",
+			},
+		},
 		"budget exceeded": {
 			events: []runtime.Event{runtime.StreamStopped("session", "root", "budget_exceeded")},
 			want: []string{

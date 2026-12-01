@@ -19,6 +19,7 @@ const (
 	errorCodeCanceled = "canceled"
 	errorCodeFailed   = "run_failed"
 	errorCodeLength   = "length"
+	errorCodeRefusal  = "refusal"
 
 	emptyToolResult     = "(no output)"
 	retractedToolResult = "(retracted: the call was not executed)"
@@ -240,9 +241,12 @@ func (t *translator) stop(reason string, finish chat.FinishReason) []events.Even
 	case runtime.TurnEndReasonError:
 		return t.failWithLastError("run failed", errorCodeFailed)
 	case runtime.TurnEndReasonNormal:
-		// The runtime ends a truncated answer as a normal turn.
-		if finish == chat.FinishReasonLength {
+		// The runtime ends a truncated or refused answer as a normal turn.
+		switch finish {
+		case chat.FinishReasonLength:
 			return t.fail("the model reached its output token limit: the answer is incomplete", errorCodeLength)
+		case chat.FinishReasonRefusal:
+			return t.fail("the model refused to answer", errorCodeRefusal)
 		}
 		return t.finish()
 	case "":

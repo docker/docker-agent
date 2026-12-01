@@ -206,6 +206,24 @@ func TestRun_TokenLimitedAnswerIsNotASuccess(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", complete[len(complete)-1])
 }
 
+// The runtime ends a refused answer as a normal turn.
+func TestRun_RefusalIsNotASuccess(t *testing.T) {
+	t.Parallel()
+
+	refused := []chat.MessageStreamResponse{
+		{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonRefusal}}},
+	}
+	server := startServer(t, singleAgentTeam(script(refused, text("Hello"))), session.NewInMemorySessionStore(), RunOptions{})
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"RUN_ERROR code=refusal message=the model refused to answer runId=run-1",
+	}, server.run(t, userInput("thread-1", "run-1", "u1:Question")))
+
+	complete := server.run(t, userInput("thread-1", "run-2", "u1:Question", "u2:Again"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", complete[len(complete)-1])
+}
+
 func TestRun_CustomEvents(t *testing.T) {
 	t.Parallel()
 
