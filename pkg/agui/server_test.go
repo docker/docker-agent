@@ -3,6 +3,7 @@ package agui
 import (
 	"context"
 	"errors"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -412,6 +413,8 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"malformed JSON":        {`{"threadId":`, "invalid JSON body"},
 		"not an object":         {`[]`, "must be a RunAgentInput object"},
 		"trailing data":         {`{"threadId":"t","runId":"r","messages":[` + user + `]} {}`, "unexpected data"},
+		"stray closing brace":   {`{"threadId":"t","runId":"r","messages":[` + user + `]}}`, "unexpected data"},
+		"stray closing bracket": {`{"threadId":"t","runId":"r","messages":[` + user + `]}]`, "unexpected data"},
 		"missing threadId":      {`{"runId":"r","messages":[` + user + `]}`, "threadId is required"},
 		"blank threadId":        {`{"threadId":" ","runId":"r","messages":[` + user + `]}`, "threadId is required"},
 		"oversized threadId":    {`{"threadId":"` + strings.Repeat("x", 257) + `","runId":"r","messages":[` + user + `]}`, "threadId is longer"},
@@ -467,6 +470,25 @@ func TestRun_RejectsOversizedBody(t *testing.T) {
 	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", maxRequestBytes)))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, status)
 	assert.Zero(t, prov.callCount())
+
+	// A chunked body has no length to refuse upfront: the limit is hit while
+	// reading the whitespace that follows a valid object.
+	padded := io.MultiReader(
+		strings.NewReader(userInput("thread-1", "run-1", "u1:Hi")),
+		strings.NewReader(strings.Repeat(" ", maxRequestBytes)),
+	)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.url, padded)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusRequestEntityTooLarge, resp.StatusCode)
+	assert.Zero(t, prov.callCount())
+
+	sessions, err := server.store.GetSessions(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, sessions)
 }
 
 func TestServer_AuthAndCORS(t *testing.T) {

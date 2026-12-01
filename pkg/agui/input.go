@@ -43,8 +43,14 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err := dec.Decode(&raw); err != nil {
 		return nil, fmt.Errorf("invalid JSON body: %w", err)
 	}
-	if dec.More() {
-		return nil, errors.New("invalid JSON body: unexpected data after the RunAgentInput object")
+	// Only EOF ends the body: More misses a stray closing bracket and read errors.
+	const trailing = "invalid JSON body: unexpected data after the RunAgentInput object"
+	switch err := dec.Decode(new(json.RawMessage)); {
+	case errors.Is(err, io.EOF):
+	case err == nil:
+		return nil, errors.New(trailing)
+	default:
+		return nil, fmt.Errorf(trailing+": %w", err)
 	}
 	if trimmed := strings.TrimSpace(string(raw)); !strings.HasPrefix(trimmed, "{") {
 		return nil, errors.New("request body must be a RunAgentInput object")
