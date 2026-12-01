@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -215,6 +216,19 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 				"TOOL_CALL_ARGS delta={} toolCallId=call-1",
 				"TOOL_CALL_END toolCallId=call-1",
 				"RUN_ERROR code=max_iterations message=run stopped: max_iterations runId=run",
+			},
+		},
+		"token limit": {
+			events: []runtime.Event{
+				runtime.AgentChoice("root", "thread", "partial", "msg-1"),
+				&runtime.StreamStoppedEvent{SessionID: "thread", Reason: runtime.TurnEndReasonNormal, FinishReason: chat.FinishReasonLength},
+			},
+			want: []string{
+				"RUN_STARTED runId=run threadId=thread",
+				"TEXT_MESSAGE_START messageId=m1 role=assistant",
+				"TEXT_MESSAGE_CONTENT delta=partial messageId=m1",
+				"TEXT_MESSAGE_END messageId=m1",
+				"RUN_ERROR code=length message=the model reached its output token limit: the answer is incomplete runId=run",
 			},
 		},
 		"budget exceeded": {

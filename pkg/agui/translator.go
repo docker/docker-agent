@@ -8,6 +8,7 @@ import (
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 )
 
@@ -17,6 +18,7 @@ const customEventPrefix = "docker-agent."
 const (
 	errorCodeCanceled = "canceled"
 	errorCodeFailed   = "run_failed"
+	errorCodeLength   = "length"
 
 	emptyToolResult = "(no output)"
 )
@@ -100,7 +102,7 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if e.SessionID != t.threadID {
 			break
 		}
-		out = t.stop(e.Reason)
+		out = t.stop(e.Reason, e.FinishReason)
 
 	case *runtime.ErrorEvent:
 		// A sub-agent failure is reported to its parent as a tool result.
@@ -217,13 +219,17 @@ func (t *translator) end(canceled bool) []events.Event {
 }
 
 // stop terminates the run for the reason the runtime gave.
-func (t *translator) stop(reason string) []events.Event {
+func (t *translator) stop(reason string, finish chat.FinishReason) []events.Event {
 	switch reason {
 	case runtime.TurnEndReasonCanceled:
 		return t.fail("run canceled", errorCodeCanceled)
 	case runtime.TurnEndReasonError:
 		return t.failWithLastError("run failed", errorCodeFailed)
 	case runtime.TurnEndReasonNormal:
+		// The runtime ends a truncated answer as a normal turn.
+		if finish == chat.FinishReasonLength {
+			return t.fail("the model reached its output token limit: the answer is incomplete", errorCodeLength)
+		}
 		return t.finish()
 	case "":
 		// No turn ran: a cached answer, or a failure before the first turn.

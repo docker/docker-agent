@@ -150,6 +150,28 @@ func TestRun_Error(t *testing.T) {
 	assert.NotEmpty(t, last["code"])
 }
 
+// The runtime ends a token-limited answer as a normal turn.
+func TestRun_TokenLimitedAnswerIsNotASuccess(t *testing.T) {
+	t.Parallel()
+
+	truncated := []chat.MessageStreamResponse{
+		delta(chat.MessageDelta{Content: "The answer is"}),
+		{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonLength}}},
+	}
+	server := startServer(t, singleAgentTeam(script(truncated, text("The answer is 42"))), session.NewInMemorySessionStore(), RunOptions{})
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"TEXT_MESSAGE_START messageId=m1 role=assistant",
+		"TEXT_MESSAGE_CONTENT delta=The answer is messageId=m1",
+		"TEXT_MESSAGE_END messageId=m1",
+		"RUN_ERROR code=length message=the model reached its output token limit: the answer is incomplete runId=run-1",
+	}, server.run(t, userInput("thread-1", "run-1", "u1:Question")))
+
+	complete := server.run(t, userInput("thread-1", "run-2", "u1:Question", "u2:Again"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", complete[len(complete)-1])
+}
+
 func TestRun_CustomEvents(t *testing.T) {
 	t.Parallel()
 

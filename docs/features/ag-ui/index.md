@@ -156,6 +156,8 @@ Notes:
   - the runtime error code when the runtime reported one;
   - the reason the run was stopped: `max_iterations`, `budget_exceeded`,
     `hook_blocked` or `loop_detected`;
+  - `length` when the model reached its output token limit: the answer
+    streamed so far is incomplete;
   - `run_failed` otherwise.
 - `CUSTOM` events are named `docker-agent.token_usage`, `docker-agent.warning`,
   `docker-agent.session_title`, `docker-agent.model_fallback` and
