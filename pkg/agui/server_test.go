@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,8 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -354,12 +357,13 @@ func TestRun_ThreadKeepsServerSideHistory(t *testing.T) {
 		{"id":"u3","role":"user","content":[{"type":"text","text":"third"}]}
 	]}`
 	server.run(t, second)
-	assert.Equal(t, []string{"user: first", "assistant: one", "user: second", "user: third"}, prov.conversation(1))
+	// New user messages make one prompt.
+	assert.Equal(t, []string{"user: first", "assistant: one", "user: second\n\nthird"}, prov.conversation(1))
 
-	// A client that resends an already stored message does not duplicate it.
-	server.run(t, userInput("thread-1", "run-3", "u3:third", "u4:fourth"))
+	// A client that resends messages the thread already holds does not duplicate them.
+	server.run(t, userInput("thread-1", "run-3", "u2:second", "u3:third", "u4:fourth"))
 	assert.Equal(t, []string{
-		"user: first", "assistant: one", "user: second", "user: third", "assistant: two", "user: fourth",
+		"user: first", "assistant: one", "user: second\n\nthird", "assistant: two", "user: fourth",
 	}, prov.conversation(2))
 
 	// Nothing new to answer.
@@ -369,16 +373,71 @@ func TestRun_ThreadKeepsServerSideHistory(t *testing.T) {
 	assert.Equal(t, 3, prov.callCount())
 
 	assert.Equal(t, []string{
-		"user: first", "assistant: one", "user: second", "user: third", "assistant: two", "user: fourth", "assistant: three",
+		"user: first", "assistant: one", "user: second\n\nthird", "assistant: two", "user: fourth", "assistant: three",
 	}, server.transcript(t))
 }
 
-func TestRun_RetryAfterFailedRunDoesNotDuplicateMessage(t *testing.T) {
+// blockForbidden makes every run submit its prompt to a user_prompt_submit
+// hook that blocks the word "forbidden", and returns the agent option that
+// configures it. seen receives each prompt the hook was given.
+func blockForbidden(t *testing.T, seen *[]string) (dagent.Opt, func() []runtime.Opt) {
+	t.Helper()
+
+	const name = "test-block-forbidden"
+	var mu sync.Mutex
+	hook := func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		*seen = append(*seen, in.Prompt)
+		if strings.Contains(in.Prompt, "forbidden") {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}
+	opts := func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		require.NoError(t, registry.RegisterBuiltin(name, hook))
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+	config := &latest.HooksConfig{UserPromptSubmit: []latest.HookDefinition{{Type: "builtin", Command: name}}}
+	return dagent.WithHooks(config), opts
+}
+
+// Every user text reaches the model through a prompt the hooks accepted.
+func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	t.Parallel()
 
+	const blocked = "RUN_ERROR code=" + runtime.ErrorCodeHookBlocked + " message=denied by policy runId=run-1"
+	var seen []string
+	withHook, runtimeOpts := blockForbidden(t, &seen)
+	prov := script(text("never"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = runtimeOpts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
+	assert.Equal(t, blocked, first[len(first)-1])
+
+	// A retry submits the prompt again: it is not sent because the thread holds it.
+	retried := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
+	assert.Equal(t, blocked, retried[len(retried)-1])
+
+	// Every new message is checked, not only the last one.
+	batch := server.run(t, userInput("thread-2", "run-1", "u1:forbidden", "u2:fine"))
+	assert.Equal(t, blocked, batch[len(batch)-1])
+
+	assert.Equal(t, []string{"forbidden", "forbidden", "forbidden\n\nfine"}, seen)
+	assert.Zero(t, prov.callCount())
+}
+
+func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, runtimeOpts := blockForbidden(t, &seen)
 	prov := script(text("recovered"))
 	prov.setErr(errors.New("simulated model failure"))
-	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = runtimeOpts
 
 	failed := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
 	require.Contains(t, failed[len(failed)-1], "RUN_ERROR")
@@ -386,12 +445,18 @@ func TestRun_RetryAfterFailedRunDoesNotDuplicateMessage(t *testing.T) {
 	prov.setErr(nil)
 	retried := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
-	assert.Equal(t, []string{"user: Hi"}, prov.conversation(prov.callCount()-1))
-	assert.Equal(t, []string{"user: Hi", "assistant: recovered"}, server.transcript(t))
+	// The thread keeps both submissions; the hooks saw each of them.
+	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: recovered"}, server.transcript(t))
+	assert.Equal(t, []string{"Hi", "Hi"}, seen)
+
+	// The message is known: it is not submitted a third time.
+	status, _, body := server.post(t, userInput("thread-1", "run-3", "u1:Hi"))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "no new user message")
 }
 
 // A run cut off before any answer leaves a thread that ends on its prompt.
-func TestRun_RetryOfUnansweredMessageDoesNotStoreItTwice(t *testing.T) {
+func TestRun_RetryOfUnansweredPrompt(t *testing.T) {
 	t.Parallel()
 
 	store := sqliteStore(t)
@@ -403,11 +468,11 @@ func TestRun_RetryOfUnansweredMessageDoesNotStoreItTwice(t *testing.T) {
 	server := startServer(t, singleAgentTeam(script(text("hello"), text("again"))), store, RunOptions{})
 
 	server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
-	assert.Equal(t, []string{"user: Hi", "assistant: hello"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello"}, server.transcript(t))
 
 	// The next message is announced and stored as usual.
 	server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:More"))
-	assert.Equal(t, []string{"user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
 }
 
 func TestRun_ThreadSurvivesRestart(t *testing.T) {

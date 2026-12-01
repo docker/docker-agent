@@ -12,7 +12,9 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -144,6 +146,8 @@ type server struct {
 
 	active       concurrent.Map[string, struct{}]
 	drainTimeout time.Duration
+	// runtimeOpts adds options to the runtime of each run.
+	runtimeOpts func() []runtime.Opt
 
 	// mu orders new runs against shutdown: none starts once closing is set.
 	mu      sync.Mutex
@@ -292,13 +296,17 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
-	rt, err := runtime.New(ctx, s.team,
+	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.agentName),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
 		runtime.WithSessionStore(s.store),
 		// Same tracer scope as the CLI, or runtime spans are no-ops.
 		runtime.WithTracer(otel.Tracer(version.AppName)),
-	)
+	}
+	if s.runtimeOpts != nil {
+		opts = append(opts, s.runtimeOpts()...)
+	}
+	rt, err := runtime.New(ctx, s.team, opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create runtime", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
@@ -308,8 +316,8 @@ func (s *server) handleRun(c echo.Context) error {
 	return nil
 }
 
-// resolveSession returns the session of the thread with the new user messages
-// appended, creating it for an unknown threadId.
+// resolveSession returns the session of the thread, ending on the prompt of
+// the run, and creates it for an unknown threadId.
 func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, error) {
 	a, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
@@ -327,23 +335,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
 		sess := stored.Clone()
-		messages := sess.GetAllMessages()
-		known := make(map[string]bool, len(messages))
-		for _, m := range messages {
-			if m.Message.Role == chat.MessageRoleUser && m.Message.MessageID != "" {
-				known[m.Message.MessageID] = true
-			}
-		}
-		var fresh []userMessage
-		for _, m := range in.newMessages {
-			if !known[m.id] {
-				fresh = append(fresh, m)
-			}
-		}
-		// A retry of a failed run resends a message the thread already has.
-		unanswered := len(messages) > 0 && messages[len(messages)-1].Message.Role == chat.MessageRoleUser
-		if len(fresh) == 0 && !unanswered {
-			return nil, errNoNewMessage
+		prompt, err := nextPrompt(sess, in.newMessages)
+		if err != nil {
+			return nil, err
 		}
 
 		// Limits follow the current agent config, not the stored session.
@@ -352,11 +346,8 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		}
 		sess.SetSafetyPolicy(servesafety.ResumeCeiling(sess.GetSafetyPolicy(), s.safety.Policy))
 		sess.NonInteractive = true
-		// The runtime stores the prompt it announces: not again on a retry.
-		sess.SendUserMessage = len(fresh) > 0
-		if err := s.addUserMessages(ctx, sess, fresh); err != nil {
-			return nil, err
-		}
+		sess.SendUserMessage = true
+		sess.AddMessage(prompt)
 		return sess, nil
 
 	case !errors.Is(err, session.ErrNotFound):
@@ -378,32 +369,58 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithNonInteractive(true),
 		session.WithWorkingDir(s.workingDir),
 	)...)
-	if err := s.addUserMessages(ctx, sess, in.newMessages); err != nil {
-		return nil, err
-	}
+	sess.AddMessage(promptOf(in.newMessages))
 	return sess, nil
 }
 
-// addUserMessages appends messages to sess. The runtime stores the prompt
-// (the last message); the ones before it are stored here.
-func (s *server) addUserMessages(ctx context.Context, sess *session.Session, messages []userMessage) error {
-	if len(messages) > 1 {
-		if err := s.store.UpdateSession(ctx, sess); err != nil {
-			return fmt.Errorf("store AG-UI session: %w", err)
+// nextPrompt returns the prompt of a run on a stored thread. The runtime
+// announces and stores it, and submits it to the user_prompt_submit hooks:
+// every user text reaches the model through a prompt.
+func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, error) {
+	known := make(map[string]bool)
+	for _, m := range sess.GetAllMessages() {
+		if m.Message.Role == chat.MessageRoleUser && m.Message.MessageID != "" {
+			known[m.Message.MessageID] = true
 		}
 	}
-	for i, m := range messages {
-		msg := session.UserMessage(m.text)
-		// Keeps the client ID so a resent message is recognised.
-		msg.Message.MessageID = m.id
-		if i < len(messages)-1 {
-			if _, err := s.store.AddMessage(ctx, sess.ID, msg); err != nil {
-				return fmt.Errorf("store AG-UI message: %w", err)
+	// A prompt carries the ID of its last message only: what precedes the
+	// last message the thread knows is history too.
+	fresh := trailing
+	for i, m := range trailing {
+		if known[m.id] {
+			fresh = trailing[i+1:]
+		}
+	}
+	if len(fresh) > 0 {
+		return promptOf(fresh), nil
+	}
+
+	// A retry resends a prompt whose run stored no output: submit it again.
+	for _, item := range slices.Backward(sess.Messages) {
+		switch {
+		case item.IsSubSession():
+			return nil, errNoNewMessage
+		case item.IsMessage():
+			m := item.Message
+			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
+				return nil, errNoNewMessage
 			}
+			return promptOf([]userMessage{{id: m.Message.MessageID, text: m.Message.Content}}), nil
 		}
-		sess.AddMessage(msg)
 	}
-	return nil
+	return nil, errNoNewMessage
+}
+
+// promptOf merges user messages into one prompt, so the hooks see all of it.
+func promptOf(messages []userMessage) *session.Message {
+	texts := make([]string, len(messages))
+	for i, m := range messages {
+		texts[i] = m.text
+	}
+	prompt := session.UserMessage(strings.Join(texts, "\n\n"))
+	// Keeps the client ID so a resent message is recognised.
+	prompt.Message.MessageID = messages[len(messages)-1].id
+	return prompt
 }
 
 type runner interface {

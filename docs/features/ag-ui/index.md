@@ -111,17 +111,23 @@ Each AG-UI thread is a Docker Agent session.
   that differ only by case must not share them on a case-insensitive
   filesystem. Events carry the `threadId` the client sent.
 - **The server-side session is the source of truth.** AG-UI clients resend the
-  whole conversation on every run. The server appends only the user messages
+  whole conversation on every run. The server reads only the user messages
   that end `messages` and ignores the rest of that history, including system,
   assistant and tool messages.
-- A user message is identified by its `id`. A message the thread already holds
-  is not appended twice.
-- A run needs something to answer: a request whose user messages are all
-  already stored is rejected with `400 Bad Request` (`no new user message for
-  this thread`). The exception is a thread that still ends on a user message,
-  because its last run failed before storing any output: resending the same
-  messages retries it. A run that failed after storing output (for example
-  after a tool call) is not retried this way; send a new user message.
+- A user message is identified by its `id`. Among the user messages that end
+  `messages`, those up to the last one the thread already holds are history;
+  the ones after it are new.
+- The new user messages make the prompt of the run. Several of them are joined
+  into one prompt, separated by a blank line, so `user_prompt_submit` hooks
+  check all the text before any of it reaches the model.
+- A run needs something to answer: a request without a new user message is
+  rejected with `400 Bad Request` (`no new user message for this thread`). The
+  exception is a thread that still ends on a prompt, because its last run
+  stored no output (it failed, or a hook blocked the prompt): resending the
+  same messages submits that prompt again. It goes through the
+  `user_prompt_submit` hooks again, and the thread keeps both submissions. A
+  run that failed after storing output (for example after a tool call) is not
+  retried this way; send a new user message.
 - Only one run at a time per thread. A run on a thread that already has a run
   in progress is rejected with `409 Conflict`.
 - A thread never resumes a session created another way (the TUI, the API
