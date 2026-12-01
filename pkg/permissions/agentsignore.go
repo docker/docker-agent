@@ -32,7 +32,16 @@ func FromAgentsIgnore(startDir string) *Checker {
 		return nil
 	}
 	patterns, err := fsx.ReadAgentsIgnoreGlobs(path)
-	if err != nil || len(patterns) == 0 {
+	if err != nil {
+		return nil
+	}
+	return FromAgentsIgnorePatterns(patterns)
+}
+
+// FromAgentsIgnorePatterns derives advisory deny rules from already-loaded
+// .agentsignore lines so display stays in sync with the runtime's matcher snapshot.
+func FromAgentsIgnorePatterns(patterns []string) *Checker {
+	if len(patterns) == 0 {
 		return nil
 	}
 

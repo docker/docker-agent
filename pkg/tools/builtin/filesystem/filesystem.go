@@ -133,6 +133,11 @@ func WithAgentsIgnore(m *fsx.AgentsIgnoreMatcher) Opt {
 	}
 }
 
+// AgentsIgnorePatterns returns the .agentsignore patterns captured when this toolset was created.
+func (t *ToolSet) AgentsIgnorePatterns() []string {
+	return t.agentsIgnore.Patterns()
+}
+
 // WithAllowList restricts every filesystem operation to paths that resolve
 // under one of the supplied roots. Each entry may be:
 //   - "." — the agent's working directory

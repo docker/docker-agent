@@ -103,6 +103,7 @@ type runExecFlags struct {
 	worktreePR        string
 	worktreeBase      string
 	sessionReadOnly   bool
+	resumeInstanceID  string
 
 	// Exec only
 	exec          bool
@@ -204,6 +205,7 @@ func addRunOrExecFlags(cmd *cobra.Command, flags *runExecFlags) {
 	cmd.PersistentFlags().StringVar(&flags.remoteAuthToken, "remote-auth-token", "", "Bearer token for --remote (defaults to DOCKER_AGENT_REMOTE_AUTH_TOKEN)")
 	cmd.PersistentFlags().StringVarP(&flags.sessionDB, "session-db", "s", "", "Path to the session database (default: <data-dir>/session.db)")
 	cmd.PersistentFlags().StringVar(&flags.sessionID, "session", "", "Continue from a previous session by ID or relative offset (e.g., -1 for last session). An explicit ID that does not exist yet is created with that ID.")
+	cmd.PersistentFlags().StringVar(&flags.resumeInstanceID, "resume-instance", "", "Resume a previously reported interactive terminal instance by ID")
 	cmd.PersistentFlags().StringVar(&flags.fakeResponses, "fake", "", "Replay AI responses from cassette file (for testing)")
 	cmd.PersistentFlags().IntVar(&flags.fakeStreamDelay, "fake-stream", 0, "Simulate streaming with delay in ms between chunks (default 15ms if no value given)")
 	cmd.Flag("fake-stream").NoOptDefVal = "15" // --fake-stream without value uses 15ms
@@ -330,6 +332,13 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	useTUI := !f.exec && (f.forceTUI || isatty.IsTerminal(os.Stdout.Fd()))
 	f.leanChanged = cmd.Flags().Changed("lean")
 
+	if f.resumeInstanceID != "" {
+		if err := f.validateResumeInstanceInvocation(cmd, args, useTUI); err != nil {
+			return err
+		}
+		return f.runResumeInstance(ctx, dataDirExplicitlyConfigured(cmd))
+	}
+
 	// When --agent-picker is set, show a full-screen picker up front and use
 	// the chosen ref as the agent to run. Resolving it here (before sandbox
 	// and alias resolution) means the selected agent's own sandbox/alias
@@ -426,6 +435,7 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 
 	// When an interactive run cannot find any usable model, offer the setup
 	// wizard instead of leaving the user alone with the error.
+	ctx = f.withProgramResume(ctx, cmd, args, useTUI)
 	err := f.runOrExec(ctx, out, args, useTUI)
 	return f.offerSetupOnNoModel(ctx, cmd, out, args, useTUI, err)
 }
@@ -466,7 +476,18 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	// User settings only apply if the flag wasn't explicitly set by the user
 	userSettings := userCfg.GetSettings()
 	f.applyUserSettings(ctx, userSettings)
-	f.runConfig.GlobalHooks = config.MergeHooks(userSettings.GlobalHooks(), config.LoadHookDropIns())
+	f.runConfig.GlobalHooks = nil
+	if programResumeFromContext(ctx) != nil {
+		if globalHooks, hooksErr := resumeHooks(); hooksErr == nil {
+			f.runConfig.GlobalHooks = globalHooks
+		} else {
+			// The ordinary run may continue, but must not advertise an unsafe resume.
+			ctx = context.WithValue(ctx, resumeReporterKey{}, (*resumeReporter)(nil))
+		}
+	}
+	if programResumeFromContext(ctx) == nil {
+		f.runConfig.GlobalHooks = config.MergeHooks(userSettings.GlobalHooks(), config.LoadHookDropIns())
+	}
 
 	// Apply alias options if this is an alias reference
 	// Alias options only apply if the flag wasn't explicitly set by the user
@@ -617,6 +638,15 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	}
 
 	tuiOptions := f.tuiOpts(args)
+	if f.sessionID != "" {
+		tuiOptions = append(tuiOptions, tui.WithExplicitSession())
+	}
+	if resume := programResumeFromContext(ctx); resume != nil && !f.lean && cassettePath == "" && f.fakeResponses == "" {
+		if err := resume.openStore(); err == nil {
+			defer resume.closeStore()
+			tuiOptions = append(tuiOptions, tui.WithProgramResume(resume.update, resume.clear, resume.resumed))
+		}
+	}
 	if dir := f.explicitDefaultWorkingDir(sess); dir != "" {
 		tuiOptions = append(tuiOptions, tui.WithDefaultWorkingDir(dir))
 	}
@@ -1178,7 +1208,7 @@ func (f *runExecFlags) explicitDefaultWorkingDir(sess *session.Session) string {
 // explicit --tour flag (or the getting-started command) bypasses the offer
 // and starts the tour directly.
 func (f *runExecFlags) shouldOfferTour(args []string) bool {
-	if f.lean || f.exitAfterResponse || f.sessionReadOnly || f.recordPath != "" || f.fakeResponses != "" {
+	if f.lean || f.exitAfterResponse || f.sessionReadOnly || f.recordPath != "" || f.fakeResponses != "" || f.resumeInstanceID != "" {
 		return false
 	}
 	if len(args) > 1 {
@@ -1388,10 +1418,6 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		// Merge global permissions into the team's checker
 		if f.globalPermissions != nil && !f.globalPermissions.IsEmpty() {
 			t.SetPermissions(permissions.Merge(t.Permissions(), f.globalPermissions))
-		}
-
-		if ignoreRules := permissions.FromAgentsIgnore(f.runConfig.WorkingDir); ignoreRules != nil {
-			t.SetPermissions(permissions.Merge(t.Permissions(), ignoreRules))
 		}
 
 		rtOpts, ctrl, err := f.builtinRuntimeOpts()

@@ -113,6 +113,22 @@ settings:
   restore_tabs: true
 ```
 
+An explicit `--session` takes precedence over `restore_tabs`: it opens the requested session rather than the saved tab layout without replacing the saved layout at startup.
+
+### Terminal program resume
+
+Terminals that support [OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume) can restore a running standalone `docker-agent run ./agent.yaml` after the terminal application restarts. In Rex, session restore also requires an opt-in trust rule for the host executable and the reported command; see [Rex session restore](https://www.superlogical.com/rex/docs/features/session-restore) and [resume rules](https://www.superlogical.com/rex/docs/customize/resume-rules). Only trust terminal programs when you trust the host application. The terminal decides whether to restore a report.
+
+Each eligible interactive process maintains an independent, private, versioned instance file under `<data-dir>/resume-instances/<id>.json` and reports `docker-agent run --resume-instance <id>` (preserving an absolute `--data-dir <path>` when `--data-dir` or `DOCKER_AGENT_DATA_DIR` was explicitly set). Resuming an instance restores its ordered persisted session tabs in their validated working directories and activates the saved active tab, without reading or overwriting shared `restore_tabs` state or changing ordinary `--session` behavior.
+
+Reporting and `--resume-instance` are deliberately bounded and fail closed:
+
+- **Supported runs**: interactive, full-TUI (non-lean) standalone runs targeting a local regular agent file with a persisted active session. Plugin (`docker agent`), sandbox, remote, recorded/fake, read-only, worktree, tour, and non-interactive runs are not reported. Runs with initial prompts, attachments, `--prompt-file`, other CLI flags (beyond `--config-dir`, `--data-dir`, `--session`, `--session-db`, and `--resume-instance`), or `DOCKER_AGENT_MODELS_GATEWAY` / `DOCKER_AGENT_DEFAULT_MODEL` overrides are not reported, and `--resume-instance` rejects extra flags, positional arguments, or those environment overrides.
+- **Validation and policy checks**: preflight verifies every tab before starting any runtime, checking the canonical agent file, session ID, working directory and pinned symlink target, saved safety policy, and session permissions fingerprint. Invalid or unreadable `settings.hooks` or `hooks.d` drop-ins prevent reporting and fail closed on resume. Workspaces with a present or uninspectable `.agentsignore` (in the workspace or an ancestor) also prevent reporting and fail closed on resume. Valid changes to the agent file, user settings, hooks, or global permissions between runs are loaded from the instance's saved config directory on resume and are not rejected.
+- **Not restored**: unsent composer text, unpersisted tabs, live tool processes, and the original process environment are not restored. Neither OSC 7577 output nor instance state files contain `OSC7577_TOKEN`, credentials, or conversation messages.
+- **Lifecycle**: intentional exit (`/exit` on the last tab or confirmed quit) clears the terminal resume record and deletes the instance file. Shutdown or hangup preserves both so the terminal can restore the instance, and a resumed process re-reports once its tabs are restored. `OSC7577_TOKEN` is stripped from the environment before startup spawns any child process (preserved only across a verified self-update `re-exec`), and automatic self-update is skipped for `--resume-instance` invocations.
+- **Platform support**: private instance storage is currently supported on Linux and cgo-enabled macOS builds, where ancestor ownership/permissions, private directory/file modes, and ACLs are verified before reading or writing state. Windows and non-cgo macOS builds fail closed because platform ACL verification is not yet implemented there.
+
 ## Session Titles
 
 Docker Agent auto-generates a short title for each session from your first message, using a one-shot call to the agent's own model. Point that call at a smaller, cheaper model instead with `title_model` on a model definition:

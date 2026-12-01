@@ -234,6 +234,25 @@ func TestTryUpdateUppercaseDigest(t *testing.T) {
 	assert.True(t, capt.called)
 }
 
+func TestTryUpdatePassesReExecEnvOnlyToReExec(t *testing.T) {
+	t.Parallel()
+	// Verify script fails if OSC7577_TOKEN leaks into verifyBinary's environment.
+	payload := []byte("#!/bin/sh\nif [ -n \"${OSC7577_TOKEN:-}\" ]; then exit 9; fi\necho verified\n")
+	srv, _ := newFakeRelease(t, "v2.0.0", payload, sha256Digest(payload))
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "docker-agent")
+	require.NoError(t, os.WriteFile(exePath, []byte("old binary"), 0o755))
+
+	u, capt := newTestUpdater(t, srv, "v1.0.0", exePath)
+	u.ReExecEnv = []string{"OSC7577_TOKEN=reexec-handoff-token-value"}
+
+	var stderr strings.Builder
+	require.NoError(t, u.tryUpdate(t.Context(), nil, &stderr))
+	require.True(t, capt.called)
+	assert.Contains(t, capt.env, "OSC7577_TOKEN=reexec-handoff-token-value")
+}
+
 func TestTryUpdateDeclinedDoesNotUpdate(t *testing.T) {
 	t.Parallel()
 	payload := []byte("#!/bin/sh\necho new binary\n")
