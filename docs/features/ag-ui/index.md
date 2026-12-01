@@ -120,6 +120,8 @@ Each AG-UI thread is a Docker Agent session.
 - The new user messages make the prompt of the run. Several of them are joined
   into one prompt, separated by a blank line, so `user_prompt_submit` hooks
   check all the text before any of it reaches the model.
+- A prompt a hook blocked stays in the thread but never reaches the model:
+  later runs leave it out of the history they send.
 - A run needs something to answer: a request without a new user message is
   rejected with `400 Bad Request` (`no new user message for this thread`). The
   exception is a thread that still ends on a prompt, because its last run

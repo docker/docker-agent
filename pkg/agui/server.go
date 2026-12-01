@@ -339,6 +339,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err != nil {
 			return nil, err
 		}
+		hideRejectedPrompts(sess)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -409,6 +410,25 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		}
 	}
 	return nil, errNoNewMessage
+}
+
+// hideRejectedPrompts keeps the prompts a hook rejected out of the model's
+// history. Only this run's copy changes: the store keeps them.
+func hideRejectedPrompts(sess *session.Session) {
+	for i, item := range sess.Messages {
+		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+			continue
+		}
+		for _, next := range sess.Messages[i+1:] {
+			if next.IsMessage() || next.IsSubSession() {
+				break
+			}
+			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
+				sess.Messages[i].Message = nil
+				break
+			}
+		}
+	}
 }
 
 // promptOf merges user messages into one prompt, so the hooks see all of it.

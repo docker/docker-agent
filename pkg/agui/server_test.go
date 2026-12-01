@@ -458,7 +458,7 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	const blocked = "RUN_ERROR code=" + runtime.ErrorCodeHookBlocked + " message=denied by policy runId=run-1"
 	var seen []string
 	withHook, runtimeOpts := blockForbidden(t, &seen)
-	prov := script(text("never"))
+	prov := script(text("answer"))
 	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
 	server.srv.runtimeOpts = runtimeOpts
 
@@ -475,6 +475,14 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 
 	assert.Equal(t, []string{"forbidden", "forbidden", "forbidden\n\nfine"}, seen)
 	assert.Zero(t, prov.callCount())
+
+	// An allowed follow-up does not carry the rejected prompts as history.
+	allowed := server.run(t, userInput("thread-1", "run-2", "u1:forbidden", "u2:fine"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
+	// The thread keeps them.
+	assert.Equal(t, []string{"user: forbidden", "user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
 }
 
 func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
