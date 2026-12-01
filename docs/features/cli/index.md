@@ -427,7 +427,7 @@ $ docker agent serve ag-ui <config> [flags]
 | `--cors-origin <origins>` | (none)                  | Allowed browser origins, comma-separated; empty disables CORS.                          |
 | `--insecure-no-auth`      | `false`                 | Allow an unauthenticated non-loopback listener (unsafe).                                |
 | `--safety <policy>`       | `restricted`            | Tool safety policy; `autonomous` is permitted only through this explicit CLI flag.      |
-| `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. An AG-UI `threadId` is a session ID in it.         |
+| `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. Each AG-UI thread is a session in it.        |
 
 All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
 

@@ -229,7 +229,7 @@ func userInput(threadID, runID string, messages ...string) string {
 func (s *testServer) transcript(t *testing.T) []string {
 	t.Helper()
 
-	sess, err := s.store.GetSession(t.Context(), "thread-1")
+	sess, err := s.store.GetSession(t.Context(), sessionIDFor("thread-1"))
 	require.NoError(t, err)
 	var out []string
 	for _, m := range sess.GetAllMessages() {

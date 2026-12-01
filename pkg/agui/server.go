@@ -4,6 +4,8 @@ package agui
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -58,6 +60,13 @@ var (
 	errThreadUnavailable = errors.New("threadId is not available")
 	errNoNewMessage      = errors.New("messages: no new user message for this thread")
 )
+
+// sessionIDFor derives the session ID of a thread. The session ID names a
+// directory, and some filesystems compare names without their case.
+func sessionIDFor(threadID string) string {
+	sum := sha256.Sum256([]byte(threadID))
+	return sessionOrigin + "-" + hex.EncodeToString(sum[:])
+}
 
 type RunOptions struct {
 	CLISafety      session.SafetyPolicy
@@ -265,13 +274,14 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
 	}
 	defer s.runs.Done()
-	if _, running := s.active.LoadOrStore(in.threadID, struct{}{}); running {
+	sessionID := sessionIDFor(in.threadID)
+	if _, running := s.active.LoadOrStore(sessionID, struct{}{}); running {
 		return writeError(c, http.StatusConflict, "a run is already in progress for this threadId")
 	}
-	defer s.active.Delete(in.threadID)
+	defer s.active.Delete(sessionID)
 
 	ctx := c.Request().Context()
-	sess, err := s.resolveSession(ctx, in)
+	sess, err := s.resolveSession(ctx, sessionID, in)
 	switch {
 	case errors.Is(err, errThreadUnavailable):
 		return writeError(c, http.StatusConflict, err.Error())
@@ -300,7 +310,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 // resolveSession returns the session of the thread with the new user messages
 // appended, creating it for an unknown threadId.
-func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Session, error) {
+func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, error) {
 	a, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
 		return nil, err
@@ -312,7 +322,7 @@ func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Ses
 		session.WithMaxToolResultTokens(a.MaxToolResultTokens()),
 	}
 
-	stored, err := s.store.GetSessionByOrigin(ctx, in.threadID, sessionOrigin)
+	stored, err := s.store.GetSessionByOrigin(ctx, sessionID, sessionOrigin)
 	switch {
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
@@ -354,7 +364,7 @@ func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Ses
 	}
 
 	// The ID may belong to a session created through another entry point.
-	switch _, err := s.store.GetSession(ctx, in.threadID); {
+	switch _, err := s.store.GetSession(ctx, sessionID); {
 	case err == nil:
 		return nil, errThreadUnavailable
 	case !errors.Is(err, session.ErrNotFound):
@@ -362,7 +372,7 @@ func (s *server) resolveSession(ctx context.Context, in *runInput) (*session.Ses
 	}
 
 	sess := session.New(append(limits,
-		session.WithID(in.threadID),
+		session.WithID(sessionID),
 		session.WithOrigin(sessionOrigin),
 		session.WithSafetyPolicy(s.safety.Policy),
 		session.WithNonInteractive(true),
@@ -437,7 +447,7 @@ func (s *server) stream(c echo.Context, rt runner, sess *session.Session, in *ru
 		}
 	}
 
-	tr := newTranslator(in.threadID, in.runID)
+	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	for event := range rt.RunStream(ctx, sess) {
 		// Nobody can answer over AG-UI, and the runtime waits for a reply.
 		if e, ok := event.(*runtime.ElicitationRequestEvent); ok {

@@ -36,8 +36,10 @@ const (
 // translator keeps the stream well formed: everything started is ended before
 // the terminal event, and nothing follows it.
 type translator struct {
-	threadID string
-	runID    string
+	// sessionID is the session of the run: sub-sessions report events too.
+	sessionID string
+	threadID  string
+	runID     string
 
 	started bool
 	done    bool
@@ -88,8 +90,8 @@ func (m *streamedMessage) begin(source, suffix string) string {
 	return id
 }
 
-func newTranslator(threadID, runID string) *translator {
-	return &translator{threadID: threadID, runID: runID, toolCalls: make(map[string]toolCallState)}
+func newTranslator(sessionID, threadID, runID string) *translator {
+	return &translator{sessionID: sessionID, threadID: threadID, runID: runID, toolCalls: make(map[string]toolCallState)}
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -104,19 +106,19 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 	var out []events.Event
 	switch e := event.(type) {
 	case *runtime.StreamStartedEvent:
-		if e.SessionID == t.threadID {
+		if e.SessionID == t.sessionID {
 			out = t.start(out)
 		}
 
 	case *runtime.StreamStoppedEvent:
-		if e.SessionID != t.threadID {
+		if e.SessionID != t.sessionID {
 			break
 		}
 		out = t.stop(e.Reason, e.FinishReason)
 
 	case *runtime.ErrorEvent:
 		// A sub-agent failure is reported to its parent as a tool result.
-		if e.SessionID != "" && e.SessionID != t.threadID {
+		if e.SessionID != "" && e.SessionID != t.sessionID {
 			break
 		}
 		t.lastError = e

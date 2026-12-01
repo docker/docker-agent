@@ -101,11 +101,15 @@ await agent.runAgent({}, {
 
 ## Threads and sessions
 
-The AG-UI `threadId` is the Docker Agent session ID.
+Each AG-UI thread is a Docker Agent session.
 
 - An unknown `threadId` creates a session; a known one resumes it. Sessions are
   stored in the session database (`--session-db`), so a thread survives a
   server restart.
+- The session ID is `ag-ui-` followed by the SHA-256 of the `threadId`, in
+  hexadecimal. The session ID names files and directories, and two `threadId`s
+  that differ only by case must not share them on a case-insensitive
+  filesystem. Events carry the `threadId` the client sent.
 - **The server-side session is the source of truth.** AG-UI clients resend the
   whole conversation on every run. The server appends only the user messages
   that end `messages` and ignores the rest of that history, including system,
@@ -120,9 +124,10 @@ The AG-UI `threadId` is the Docker Agent session ID.
   after a tool call) is not retried this way; send a new user message.
 - Only one run at a time per thread. A run on a thread that already has a run
   in progress is rejected with `409 Conflict`.
-- A `threadId` that matches a session created another way (the TUI, the API
-  server, A2A) is rejected with `409 Conflict`, and that session is left
-  untouched.
+- A thread never resumes a session created another way (the TUI, the API
+  server, A2A), even when its `threadId` is that session's ID. If the session
+  ID derived from a `threadId` is already taken by such a session, the request
+  is rejected with `409 Conflict` and that session is left untouched.
 - Closing the connection cancels the run.
 
 Before each resumed run, Docker Agent reapplies the selected agent's
@@ -194,7 +199,7 @@ Other responses:
 | ------ | --------------------------------------------------------------------------------- |
 | `401`  | `--auth-token` is set and the bearer token is missing or wrong.                    |
 | `403`  | No `--auth-token`, loopback listener, and the `Host` header is not a loopback name. |
-| `409`  | The thread has a run in progress, or the `threadId` belongs to another kind of session. |
+| `409`  | The thread has a run in progress, or its session ID is taken by another kind of session. |
 | `413`  | The request body is larger than 8 MiB.                                             |
 | `415`  | `Content-Type` is not `application/json`.                                          |
 | `503`  | The server is shutting down.                                                       |

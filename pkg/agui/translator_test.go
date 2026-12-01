@@ -41,16 +41,16 @@ func partial(id, name, args string) runtime.Event {
 func TestTranslator_MessageBoundariesFollowMessageID(t *testing.T) {
 	t.Parallel()
 
-	got := translateAll(t, newTranslator("thread", "run"),
-		runtime.StreamStarted("thread", "root"),
-		runtime.AgentChoice("root", "thread", "a", "msg-1"),
-		runtime.AgentChoice("root", "thread", "", "msg-1"),
-		runtime.AgentChoice("root", "thread", "b", "msg-2"),
+	got := translateAll(t, newTranslator("session", "thread", "run"),
+		runtime.StreamStarted("session", "root"),
+		runtime.AgentChoice("root", "session", "a", "msg-1"),
+		runtime.AgentChoice("root", "session", "", "msg-1"),
+		runtime.AgentChoice("root", "session", "b", "msg-2"),
 		// Text of the same message after a tool call needs a new wire message.
 		partial("call-1", "lookup", ""),
-		runtime.AgentChoice("root", "thread", "c", "msg-2"),
-		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
-		runtime.AgentChoice("root", "thread", "late", "msg-3"),
+		runtime.AgentChoice("root", "session", "c", "msg-2"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
+		runtime.AgentChoice("root", "session", "late", "msg-3"),
 	)
 
 	assert.Equal(t, []string{
@@ -74,7 +74,7 @@ func TestTranslator_MessageBoundariesFollowMessageID(t *testing.T) {
 func TestTranslator_ToolCallVariants(t *testing.T) {
 	t.Parallel()
 
-	got := translateAll(t, newTranslator("thread", "run"),
+	got := translateAll(t, newTranslator("session", "thread", "run"),
 		// A provider that does not stream tool calls.
 		runtime.ToolCall(tools.ToolCall{ID: "whole", Function: tools.FunctionCall{Name: "lookup", Arguments: `{"a":1}`}}, tools.Tool{}, "root"),
 		runtime.ToolCallResponse("whole", tools.Tool{}, nil, "", "root"),
@@ -84,7 +84,7 @@ func TestTranslator_ToolCallVariants(t *testing.T) {
 		partial("retracted", "lookup", "}"),
 		// A result without any announced call.
 		runtime.ToolCallResponse("orphan", tools.Tool{Name: "lookup"}, nil, "ok", "root"),
-		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
 	)
 
 	assert.Equal(t, []string{
@@ -108,14 +108,14 @@ func TestTranslator_ToolCallVariants(t *testing.T) {
 func TestTranslator_FinishedRunLeavesNoPendingToolCall(t *testing.T) {
 	t.Parallel()
 
-	got := translateAll(t, newTranslator("thread", "run"),
+	got := translateAll(t, newTranslator("session", "thread", "run"),
 		partial("open", "lookup", "{}"),
 		runtime.ToolCall(tools.ToolCall{ID: "dispatched", Function: tools.FunctionCall{Name: "lookup"}}, tools.Tool{}, "root"),
 		partial("retracted", "lookup", "{}"),
 		runtime.ToolCallsRetracted([]string{"retracted"}, "root"),
 		// A late result does not answer the call twice.
 		runtime.ToolCallResponse("retracted", tools.Tool{Name: "lookup"}, nil, "late", "root"),
-		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
 	)
 
 	assert.Equal(t, []string{
@@ -138,8 +138,8 @@ func TestTranslator_FinishedRunLeavesNoPendingToolCall(t *testing.T) {
 func TestTranslator_SubSessionEventsDoNotEndTheRun(t *testing.T) {
 	t.Parallel()
 
-	got := translateAll(t, newTranslator("thread", "run"),
-		runtime.StreamStarted("thread", "root"),
+	got := translateAll(t, newTranslator("session", "thread", "run"),
+		runtime.StreamStarted("session", "root"),
 		runtime.AgentSwitching(true, "root", "child"),
 		runtime.AgentSwitching(true, "root", "child"),
 		runtime.StreamStarted("sub", "child"),
@@ -148,7 +148,7 @@ func TestTranslator_SubSessionEventsDoNotEndTheRun(t *testing.T) {
 		runtime.ErrorForSession("sub", "child failed"),
 		runtime.StreamStopped("sub", "child", runtime.TurnEndReasonError),
 		// The run ends with the step still open.
-		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
 		runtime.AgentSwitching(false, "child", "root"),
 	)
 
@@ -176,9 +176,9 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 	}{
 		"root error": {
 			events: []runtime.Event{
-				runtime.AgentChoice("root", "thread", "partial", "msg-1"),
-				runtime.ErrorWithCodeForSession("thread", "rate_limited", "slow down"),
-				runtime.StreamStopped("thread", "root", runtime.TurnEndReasonError),
+				runtime.AgentChoice("root", "session", "partial", "msg-1"),
+				runtime.ErrorWithCodeForSession("session", "rate_limited", "slow down"),
+				runtime.StreamStopped("session", "root", runtime.TurnEndReasonError),
 			},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -197,21 +197,21 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 			},
 		},
 		"stopped on error without an error event": {
-			events: []runtime.Event{runtime.StreamStopped("thread", "root", runtime.TurnEndReasonError)},
+			events: []runtime.Event{runtime.StreamStopped("session", "root", runtime.TurnEndReasonError)},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
 				"RUN_ERROR code=run_failed message=run failed runId=run",
 			},
 		},
 		"canceled": {
-			events: []runtime.Event{runtime.StreamStopped("thread", "root", runtime.TurnEndReasonCanceled)},
+			events: []runtime.Event{runtime.StreamStopped("session", "root", runtime.TurnEndReasonCanceled)},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
 				"RUN_ERROR code=canceled message=run canceled runId=run",
 			},
 		},
 		"stream closed without a stop event": {
-			events: []runtime.Event{runtime.AgentChoice("root", "thread", "partial", "msg-1")},
+			events: []runtime.Event{runtime.AgentChoice("root", "session", "partial", "msg-1")},
 			end:    true,
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -223,8 +223,8 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 		},
 		"failed before the first turn": {
 			events: []runtime.Event{
-				runtime.ErrorForSession("thread", "tool setup failed"),
-				runtime.StreamStopped("thread", "root", ""),
+				runtime.ErrorForSession("session", "tool setup failed"),
+				runtime.StreamStopped("session", "root", ""),
 			},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -232,7 +232,7 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 			},
 		},
 		"no turn ran": {
-			events: []runtime.Event{runtime.StreamStopped("thread", "root", "")},
+			events: []runtime.Event{runtime.StreamStopped("session", "root", "")},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
 				"RUN_FINISHED runId=run threadId=thread",
@@ -241,7 +241,7 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 		"iteration limit": {
 			events: []runtime.Event{
 				partial("call-1", "lookup", "{}"),
-				runtime.StreamStopped("thread", "root", runtime.StreamStopReasonMaxIterations),
+				runtime.StreamStopped("session", "root", runtime.StreamStopReasonMaxIterations),
 			},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -253,8 +253,8 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 		},
 		"token limit": {
 			events: []runtime.Event{
-				runtime.AgentChoice("root", "thread", "partial", "msg-1"),
-				&runtime.StreamStoppedEvent{SessionID: "thread", Reason: runtime.TurnEndReasonNormal, FinishReason: chat.FinishReasonLength},
+				runtime.AgentChoice("root", "session", "partial", "msg-1"),
+				&runtime.StreamStoppedEvent{SessionID: "session", Reason: runtime.TurnEndReasonNormal, FinishReason: chat.FinishReasonLength},
 			},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -265,7 +265,7 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 			},
 		},
 		"budget exceeded": {
-			events: []runtime.Event{runtime.StreamStopped("thread", "root", "budget_exceeded")},
+			events: []runtime.Event{runtime.StreamStopped("session", "root", "budget_exceeded")},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
 				"RUN_ERROR code=budget_exceeded message=run stopped: budget_exceeded runId=run",
@@ -273,8 +273,8 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 		},
 		"hook blocked": {
 			events: []runtime.Event{
-				runtime.ErrorWithCodeForSession("thread", runtime.ErrorCodeHookBlocked, "denied by policy"),
-				runtime.StreamStopped("thread", "root", "hook_blocked"),
+				runtime.ErrorWithCodeForSession("session", runtime.ErrorCodeHookBlocked, "denied by policy"),
+				runtime.StreamStopped("session", "root", "hook_blocked"),
 			},
 			want: []string{
 				"RUN_STARTED runId=run threadId=thread",
@@ -293,7 +293,7 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			tr := newTranslator("thread", "run")
+			tr := newTranslator("session", "thread", "run")
 			got := translateAll(t, tr, tc.events...)
 			if tc.end {
 				require.False(t, tr.terminated())
@@ -315,11 +315,11 @@ func TestTranslator_TerminalEvents(t *testing.T) {
 func TestTranslator_CustomEvents(t *testing.T) {
 	t.Parallel()
 
-	tr := newTranslator("thread", "run")
+	tr := newTranslator("session", "thread", "run")
 	var names []string
 	for _, event := range []runtime.Event{
 		runtime.Warning("careful", "root"),
-		runtime.SessionTitle("thread", "A title"),
+		runtime.SessionTitle("session", "A title"),
 		runtime.ModelFallback("root", "a", "b", "overloaded", 1, 3),
 	} {
 		for _, out := range tr.translate(event) {
@@ -337,14 +337,14 @@ func TestTranslator_CustomEvents(t *testing.T) {
 func TestTranslator_ErrorDoesNotEndTheRun(t *testing.T) {
 	t.Parallel()
 
-	tr := newTranslator("thread", "run")
-	compaction := runtime.ErrorForSession("thread", "compaction failed")
+	tr := newTranslator("session", "thread", "run")
+	compaction := runtime.ErrorForSession("session", "compaction failed")
 	var out []events.Event
 	for _, event := range []runtime.Event{
-		runtime.StreamStarted("thread", "root"),
+		runtime.StreamStarted("session", "root"),
 		compaction,
-		runtime.AgentChoice("root", "thread", "answer", "msg-1"),
-		runtime.StreamStopped("thread", "root", runtime.TurnEndReasonNormal),
+		runtime.AgentChoice("root", "session", "answer", "msg-1"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
 	} {
 		out = append(out, tr.translate(event)...)
 	}
@@ -372,7 +372,7 @@ func TestTranslator_ErrorDoesNotEndTheRun(t *testing.T) {
 func TestTranslator_UnnamedToolCallIsValid(t *testing.T) {
 	t.Parallel()
 
-	tr := newTranslator("thread", "run")
+	tr := newTranslator("session", "thread", "run")
 	for _, event := range []runtime.Event{
 		runtime.ToolCall(tools.ToolCall{ID: "whole"}, tools.Tool{}, "root"),
 		partial("streamed", "", "{}"),

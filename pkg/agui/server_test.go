@@ -273,7 +273,7 @@ func TestRun_ClientDisconnectCancelsRun(t *testing.T) {
 
 	// The run is canceled and its thread released, without any client left.
 	require.Eventually(t, func() bool {
-		_, running := server.srv.active.Load("thread-1")
+		_, running := server.srv.active.Load(sessionIDFor("thread-1"))
 		return !running
 	}, 10*time.Second, 10*time.Millisecond)
 	assert.True(t, canceled.Load(), "the tool context was not canceled")
@@ -330,7 +330,7 @@ func TestRun_RejectsConcurrentRunOnThread(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
 
 	// The rejected run left no trace in the thread.
-	sess, err := server.store.GetSession(t.Context(), "thread-1")
+	sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
 	require.NoError(t, err)
 	for _, m := range sess.GetAllMessages() {
 		assert.NotEqual(t, "Again", m.Message.Content)
@@ -395,7 +395,7 @@ func TestRun_RetryOfUnansweredMessageDoesNotStoreItTwice(t *testing.T) {
 	t.Parallel()
 
 	store := sqliteStore(t)
-	unanswered := session.New(session.WithID("thread-1"), session.WithOrigin(sessionOrigin))
+	unanswered := session.New(session.WithID(sessionIDFor("thread-1")), session.WithOrigin(sessionOrigin))
 	prompt := session.UserMessage("Hi")
 	prompt.Message.MessageID = "u1"
 	unanswered.AddMessage(prompt)
@@ -432,24 +432,57 @@ func TestRun_ThreadSurvivesRestart(t *testing.T) {
 	assert.Equal(t, []string{"user: first", "assistant: one", "user: second"}, prov.conversation(1))
 }
 
-func TestRun_RejectsThreadOfAnotherOrigin(t *testing.T) {
+func TestRun_ThreadCannotReachASessionOfAnotherOrigin(t *testing.T) {
 	t.Parallel()
 
-	prov := script(text("leak"))
+	prov := script(text("own thread"))
 	store := session.NewInMemorySessionStore()
-	existing := session.New(session.WithID("private-session"), session.WithOrigin("run"), session.WithTitle("private"))
-	require.NoError(t, store.AddSession(t.Context(), existing))
+	for _, id := range []string{"private-session", sessionIDFor("taken")} {
+		require.NoError(t, store.AddSession(t.Context(), session.New(session.WithID(id), session.WithOrigin("run"), session.WithTitle("private"))))
+	}
 	server := startServer(t, singleAgentTeam(prov), store, RunOptions{})
 
-	status, _, body := server.post(t, userInput("private-session", "run-1", "u1:Hi"))
+	// A threadId is not a session ID: naming a session does not resume it.
+	lines := server.run(t, userInput("private-session", "run-1", "u1:Hi"))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=private-session", lines[len(lines)-1])
+
+	// The session of a thread may exist already, created another way.
+	status, _, body := server.post(t, userInput("taken", "run-1", "u1:Hi"))
 	assert.Equal(t, http.StatusConflict, status)
 	assert.Contains(t, body, "threadId is not available")
-	assert.Zero(t, prov.callCount())
+	assert.Equal(t, 1, prov.callCount())
 
-	stored, err := store.GetSession(t.Context(), "private-session")
+	for _, id := range []string{"private-session", sessionIDFor("taken")} {
+		stored, err := store.GetSession(t.Context(), id)
+		require.NoError(t, err)
+		assert.Equal(t, "run", stored.Origin)
+		assert.Empty(t, stored.GetAllMessages())
+	}
+}
+
+// The session ID names the directory of large tool results, removed when a
+// run ends: on a case-insensitive filesystem "Thread-A" and "thread-a" would
+// share it.
+func TestRun_ThreadIDsDifferingByCaseDoNotShareASession(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("one"), text("two"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+
+	upper := server.run(t, userInput("Thread-A", "run-1", "u1:first"))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=Thread-A", upper[len(upper)-1])
+	lower := server.run(t, userInput("thread-a", "run-1", "u1:second"))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-a", lower[len(lower)-1])
+	assert.Equal(t, []string{"user: second"}, prov.conversation(1))
+
+	sessions, err := server.store.GetSessions(t.Context())
 	require.NoError(t, err)
-	assert.Equal(t, "run", stored.Origin)
-	assert.Empty(t, stored.GetAllMessages())
+	require.Len(t, sessions, 2)
+	assert.False(t, strings.EqualFold(sessions[0].ID, sessions[1].ID))
+	for _, sess := range sessions {
+		assert.Equal(t, strings.ToLower(sess.ID), sess.ID)
+		assert.Regexp(t, `^[a-z0-9-]+$`, sess.ID)
+	}
 }
 
 func TestRun_RejectsInvalidInput(t *testing.T) {
@@ -676,7 +709,7 @@ func TestServe_ShutdownWaitsForRuns(t *testing.T) {
 	}
 	// The run was canceled and had released the store when serve returned.
 	assert.True(t, canceled.Load())
-	_, running := srv.active.Load("thread-1")
+	_, running := srv.active.Load(sessionIDFor("thread-1"))
 	assert.False(t, running)
 	<-client
 }
@@ -917,7 +950,7 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("a run that ignores its cancellation blocked the shutdown")
 	}
-	_, running := srv.active.Load("thread-1")
+	_, running := srv.active.Load(sessionIDFor("thread-1"))
 	assert.True(t, running, "the run was expected to still be active")
 
 	// The client's stream ended without a terminal event.

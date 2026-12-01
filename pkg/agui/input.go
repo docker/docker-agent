@@ -14,7 +14,7 @@ import (
 
 const maxIDLength = 256
 
-// The threadId becomes the session ID, which names files and directories.
+// The threadId is logged and echoed in events: a plain token only.
 var threadIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 var knownRoles = []types.Role{
