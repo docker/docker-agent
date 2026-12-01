@@ -28,13 +28,13 @@ func ApplyEdits(content string, edits []Edit) (string, error) {
 			return "", fmt.Errorf("Edit %d failed: oldText must not be empty", i+1)
 		}
 		oldText, newText := edit.OldText, edit.NewText
-		n := CountMatches(content, oldText)
+		n := CountMatchesUpTo(content, oldText, 2)
 		if n == 0 {
 			// Models usually send LF-only text even when the file uses CRLF
 			// (e.g. a Windows checkout with core.autocrlf). Retry with the
 			// file's line endings so the edit applies and CRLF is preserved.
 			if crlfOld, crlfNew, ok := toCRLF(content, oldText, newText); ok {
-				n = CountMatches(content, crlfOld)
+				n = CountMatchesUpTo(content, crlfOld, 2)
 				oldText, newText = crlfOld, crlfNew
 			}
 		}
@@ -43,27 +43,31 @@ func ApplyEdits(content string, edits []Edit) (string, error) {
 			return "", fmt.Errorf("Edit %d failed: old text not found", i+1)
 		case n > 1:
 			// Replace would silently pick the first match, which may not be the one the model meant.
-			return "", fmt.Errorf("Edit %d failed: old text appears %d times; include more surrounding context so it matches exactly once", i+1, n)
+			return "", fmt.Errorf("Edit %d failed: old text matches more than once; include more surrounding context so it matches exactly once", i+1)
 		}
 		content = strings.Replace(content, oldText, newText, 1)
 	}
 	return content, nil
 }
 
-// CountMatches counts the start offsets at which substr occurs in s, including
-// overlapping ones. strings.Count skips overlaps, so "\nsame\n" would count
-// once in "a\nsame\nsame\nb" even though it matches at two places.
+// CountMatchesUpTo counts the start offsets at which substr occurs in s,
+// including overlapping ones, and stops once it reaches limit. strings.Count
+// skips overlaps, so "\nsame\n" would count once in "a\nsame\nsame\nb" even
+// though it matches at two places. Callers only need to tell zero, one and
+// "more than one" apart, so stopping early keeps a rejected edit cheap on
+// large files full of repeated text.
 // substr must not be empty; callers reject an empty oldText first.
-func CountMatches(s, substr string) int {
+func CountMatchesUpTo(s, substr string, limit int) int {
 	n := 0
-	for {
+	for n < limit {
 		i := strings.Index(s, substr)
 		if i < 0 {
-			return n
+			break
 		}
 		n++
 		s = s[i+1:]
 	}
+	return n
 }
 
 // toCRLF converts LF-only oldText and newText to CRLF when the file uses

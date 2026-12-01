@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aymanbagabas/go-udiff"
 	"github.com/stretchr/testify/assert"
@@ -74,9 +75,9 @@ func TestApplyEdits(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "same\n", after)
 	_, err = ApplyEdits("same\nsame\n", []Edit{{OldText: "same\n"}})
-	require.EqualError(t, err, "Edit 1 failed: old text appears 2 times; include more surrounding context so it matches exactly once")
+	require.EqualError(t, err, "Edit 1 failed: old text matches more than once; include more surrounding context so it matches exactly once")
 	_, err = ApplyEdits("header\nsame\nsame\nfooter\n", []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}})
-	require.EqualError(t, err, "Edit 1 failed: old text appears 2 times; include more surrounding context so it matches exactly once")
+	require.EqualError(t, err, "Edit 1 failed: old text matches more than once; include more surrounding context so it matches exactly once")
 	_, err = ApplyEdits("original", []Edit{{NewText: "injected"}})
 	require.EqualError(t, err, "Edit 1 failed: oldText must not be empty")
 	_, err = ApplyEdits("original", []Edit{{OldText: "original", NewText: "updated"}, {OldText: "absent"}})
@@ -88,5 +89,53 @@ func TestDecodeEditFileMetaRejectsMissingMetadata(t *testing.T) {
 	for _, value := range []any{nil, map[string]any{}, "invalid", make(chan int)} {
 		_, ok := DecodeEditFileMeta(value)
 		assert.False(t, ok)
+	}
+}
+
+func TestCountMatchesUpTo(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		s, substr string
+		limit     int
+		want      int
+	}{
+		{"abc", "x", 2, 0},
+		{"abc", "b", 2, 1},
+		{"a\nsame\nsame\nb", "\nsame\n", 2, 2},
+		{"aaaa", "aa", 2, 2},
+		{"aaaa", "aa", 10, 3},
+		{"aaaa", "a", 1, 1},
+	} {
+		assert.Equal(t, tc.want, CountMatchesUpTo(tc.s, tc.substr, tc.limit), "%q in %q, limit %d", tc.substr, tc.s, tc.limit)
+	}
+}
+
+// denselyOverlapping returns a file of repeated short lines and an oldText
+// taken from it, so oldText matches at every line start.
+func denselyOverlapping() (string, string) {
+	content := strings.Repeat("abc\n", 4<<20) // 16 MiB
+	return content, content[:32<<10]          // 32 KiB
+}
+
+// TestApplyEditsDenselyOverlappingIsRejectedQuickly guards the early stop: the
+// ambiguous edit must be rejected after two matches, not after millions of
+// overlapping comparisons.
+func TestApplyEditsDenselyOverlappingIsRejectedQuickly(t *testing.T) {
+	t.Parallel()
+	content, oldText := denselyOverlapping()
+	start := time.Now()
+	_, err := ApplyEdits(content, []Edit{{OldText: oldText, NewText: "x"}})
+	require.EqualError(t, err, "Edit 1 failed: old text matches more than once; include more surrounding context so it matches exactly once")
+	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+func BenchmarkApplyEditsDenselyOverlapping(b *testing.B) {
+	content, oldText := denselyOverlapping()
+	edits := []Edit{{OldText: oldText, NewText: "x"}}
+	b.ResetTimer()
+	for b.Loop() {
+		if _, err := ApplyEdits(content, edits); err == nil {
+			b.Fatal("expected an ambiguous-match error")
+		}
 	}
 }

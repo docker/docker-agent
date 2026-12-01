@@ -69,7 +69,7 @@ func TestEditRefusesAmbiguousOldText(t *testing.T) {
 	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"debug = True","newText":"debug = False"}]}`}}, tools.NopRuntime{})
 	require.NoError(t, err)
 	require.True(t, result.IsError)
-	assert.Contains(t, result.Output, "Edit 1 failed: old text appears 2 times")
+	assert.Contains(t, result.Output, "Edit 1 failed: old text matches more than once")
 	_, writes := peer.counts()
 	assert.Zero(t, writes)
 }
@@ -81,7 +81,7 @@ func TestEditRefusesOverlappingOldText(t *testing.T) {
 	result, err := fs.handleEditFile(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "edit_file", Arguments: `{"path":"file.txt","edits":[{"oldText":"\nsame\n","newText":"\nother\n"}]}`}}, tools.NopRuntime{})
 	require.NoError(t, err)
 	require.True(t, result.IsError)
-	assert.Contains(t, result.Output, "Edit 1 failed: old text appears 2 times")
+	assert.Contains(t, result.Output, "Edit 1 failed: old text matches more than once")
 	_, writes := peer.counts()
 	assert.Zero(t, writes)
 }

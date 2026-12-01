@@ -622,7 +622,7 @@ func TestFilesystemTool_EditFileRejectsAmbiguousOldText(t *testing.T) {
 			name:     "oldText matching twice is refused",
 			original: original,
 			edits:    []Edit{{OldText: "    debug = True", NewText: "    debug = False"}},
-			wantErr:  "Edit 1 failed: old text appears 2 times",
+			wantErr:  "Edit 1 failed: old text matches more than once",
 		},
 		{
 			name:     "ambiguous edit after a valid one leaves the file untouched",
@@ -631,25 +631,25 @@ func TestFilesystemTool_EditFileRejectsAmbiguousOldText(t *testing.T) {
 				{OldText: "def dev():", NewText: "def development():"},
 				{OldText: "    debug = True", NewText: "    debug = False"},
 			},
-			wantErr: "Edit 2 failed: old text appears 2 times",
+			wantErr: "Edit 2 failed: old text matches more than once",
 		},
 		{
 			name:     "ambiguous LF edit in a CRLF file is refused",
 			original: "a\r\nb\r\na\r\nb\r\n",
 			edits:    []Edit{{OldText: "a\nb", NewText: "x"}},
-			wantErr:  "Edit 1 failed: old text appears 2 times",
+			wantErr:  "Edit 1 failed: old text matches more than once",
 		},
 		{
 			name:     "overlapping matches are refused",
 			original: "header\nsame\nsame\nfooter\n",
 			edits:    []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}},
-			wantErr:  "Edit 1 failed: old text appears 2 times",
+			wantErr:  "Edit 1 failed: old text matches more than once",
 		},
 		{
 			name:     "overlapping LF matches in a CRLF file are refused",
 			original: "header\r\nsame\r\nsame\r\nfooter\r\n",
 			edits:    []Edit{{OldText: "\nsame\n", NewText: "\nother\n"}},
-			wantErr:  "Edit 1 failed: old text appears 2 times",
+			wantErr:  "Edit 1 failed: old text matches more than once",
 		},
 		{
 			name:     "an earlier edit can make a later oldText unique",
