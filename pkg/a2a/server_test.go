@@ -145,3 +145,39 @@ func TestCorsMiddlewareConfigRejectsInvalidOrigin(t *testing.T) {
 	_, err := corsMiddlewareConfig("not an origin")
 	require.Error(t, err)
 }
+
+// A spec mixing a literal origin and a wildcard pattern must allow both. Echo
+// ignores AllowOrigins once AllowOriginFunc is set, so the literal origin is
+// dropped unless the func also matches literals (regression for #5086).
+func TestCorsMiddlewareConfigMixedLiteralAndPattern(t *testing.T) {
+	t.Parallel()
+
+	tm := team.New(team.WithAgents(agent.New("root", "test")))
+	store := session.NewInMemorySessionStore()
+	server, err := newServer(t.Context(), tm, "test.yaml", "root", store, newTestTaskDeps(t), servesafety.Resolved{}, testWorkspaceRoot, "127.0.0.1:0", RunOptions{
+		AuthToken:  "secret",
+		CORSOrigin: "https://app.example.com,~^https://[a-z]+\\.preview\\.example\\.com$",
+	})
+	require.NoError(t, err)
+
+	request := func(method string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(t.Context(), method, "/invoke", http.NoBody)
+		for key, value := range headers {
+			r.Header.Set(key, value)
+		}
+		w := httptest.NewRecorder()
+		server.ServeHTTP(w, r)
+		return w
+	}
+
+	for _, origin := range []string{"https://app.example.com", "https://staging.preview.example.com"} {
+		preflight := request(http.MethodOptions, map[string]string{
+			"Origin": origin, "Access-Control-Request-Method": http.MethodPost,
+		})
+		require.Equal(t, http.StatusNoContent, preflight.Code, "preflight for %s", origin)
+		require.Equal(t, origin, preflight.Header().Get("Access-Control-Allow-Origin"), "preflight for %s", origin)
+
+		actual := request(http.MethodPost, map[string]string{"Origin": origin, "Authorization": "Bearer secret"})
+		require.Equal(t, origin, actual.Header().Get("Access-Control-Allow-Origin"), "actual response for %s", origin)
+	}
+}

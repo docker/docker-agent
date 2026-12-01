@@ -59,13 +59,14 @@ func TestParseOrigins(t *testing.T) {
 		wantLiterals []string
 		wantPatterns bool
 		matches      map[string]bool
+		allowed      map[string]bool
 		wantErr      string
 	}{
-		{name: "literal", spec: "https://example.com", wantLiterals: []string{"https://example.com"}},
+		{name: "literal", spec: "https://example.com", wantLiterals: []string{"https://example.com"}, allowed: map[string]bool{"https://example.com": true, "https://other.com": false}},
 		{name: "literals with whitespace", spec: " https://example.com, http://localhost:3000 ", wantLiterals: []string{"https://example.com", "http://localhost:3000"}},
-		{name: "wildcard", spec: "*", wantLiterals: []string{"*"}},
+		{name: "wildcard", spec: "*", wantLiterals: []string{"*"}, allowed: map[string]bool{"https://anything.example.com": true}},
 		{name: "pattern", spec: "~^https://[a-z]+\\.example\\.com$", wantPatterns: true, matches: map[string]bool{"https://app.example.com": true, "https://example.com": false}},
-		{name: "literal and pattern", spec: "https://example.com,~^https://[a-z]+\\.example\\.com$", wantLiterals: []string{"https://example.com"}, wantPatterns: true},
+		{name: "literal and pattern", spec: "https://example.com,~^https://[a-z]+\\.example\\.com$", wantLiterals: []string{"https://example.com"}, wantPatterns: true, allowed: map[string]bool{"https://example.com": true, "https://app.example.com": true, "https://other.com": false}},
 		{name: "blank entries", spec: ",, https://example.com, ,", wantLiterals: []string{"https://example.com"}},
 		{name: "empty", spec: " , ", wantErr: "no usable CORS origins"},
 		{name: "invalid pattern", spec: "~[", wantErr: "invalid CORS regex"},
@@ -91,6 +92,9 @@ func TestParseOrigins(t *testing.T) {
 			assert.Equal(t, tc.wantPatterns, matcher.HasPatterns())
 			for origin, want := range tc.matches {
 				assert.Equal(t, want, matcher.MatchPattern(origin))
+			}
+			for origin, want := range tc.allowed {
+				assert.Equal(t, want, matcher.Match(origin), "Match(%q)", origin)
 			}
 		})
 	}

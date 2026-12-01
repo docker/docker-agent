@@ -376,7 +376,9 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {
-		cfg.AllowOriginFunc = func(origin string) (bool, error) { return origins.MatchPattern(origin), nil }
+		// Echo ignores AllowOrigins once AllowOriginFunc is set, so the func
+		// must also cover the literal origins and the "*" wildcard.
+		cfg.AllowOriginFunc = func(origin string) (bool, error) { return origins.Match(origin), nil }
 	}
 	return cfg, nil
 }
