@@ -2036,6 +2036,12 @@ func (m *appModel) replaceActiveSession(ctx context.Context, sess *session.Sessi
 	return m, cmd
 }
 
+func (m *appModel) resetDialogManager() {
+	// A queued close-all would target the replacement stack.
+	m.dialogMgr.Update(dialog.CloseAllDialogsMsg{})
+	m.dialogMgr = dialog.NewWithAnimation(m.ar)
+}
+
 // handleClearSession resets the current tab by creating a fresh session
 // in the same working directory.
 func (m *appModel) handleClearSession() (tea.Model, tea.Cmd) {
@@ -2055,8 +2061,7 @@ func (m *appModel) handleClearSession() (tea.Model, tea.Cmd) {
 
 	// Rebuild all per-session UI components.
 	m.initSessionComponents(activeID, m.application, newSess)
-	m.clearDialogScrollbarPointer()
-	m.dialogMgr = dialog.NewWithAnimation(m.ar)
+	m.resetDialogManager()
 	m.supervisor.SetRunnerTitle(activeID, "")
 	m.activeTab.sessionState.SetSessionTitle("")
 	m.activeTab.sessionState.SetPreviousMessage(nil)
