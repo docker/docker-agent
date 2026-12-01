@@ -553,6 +553,37 @@ func TestRun_ThreadSurvivesRestart(t *testing.T) {
 	assert.Equal(t, []string{"user: first", "assistant: one", "user: second"}, prov.conversation(1))
 }
 
+// A client that trims its history can resend a merged message without the
+// message whose ID the prompt kept.
+func TestRun_ResentBatchMemberIsNotReplayed(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	prov := script(text("one"), text("two"), text("three"))
+
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+	before.run(t, userInput("thread-1", "run-1", "u1:first", "u2:second"))
+	before.run(t, userInput("thread-1", "run-2", "u1:first", "u3:third"))
+	assert.Equal(t, []string{"user: first\n\nsecond", "assistant: one", "user: third"}, prov.conversation(1))
+	require.NoError(t, store.Close())
+
+	reopened, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
+
+	after.run(t, userInput("thread-1", "run-3", "u1:first", "u4:fourth"))
+	assert.Equal(t, []string{
+		"user: first\n\nsecond", "assistant: one", "user: third", "assistant: two", "user: fourth",
+	}, prov.conversation(2))
+
+	status, _, body := after.post(t, userInput("thread-1", "run-4", "u1:first"))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "no new user message")
+}
+
 func TestRun_ThreadCannotReachASessionOfAnotherOrigin(t *testing.T) {
 	t.Parallel()
 

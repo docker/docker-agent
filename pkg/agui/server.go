@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -50,6 +51,9 @@ const (
 
 	// sessionOrigin marks the sessions this server may resume.
 	sessionOrigin = "ag-ui"
+	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
+	// messages merged before it.
+	batchesAttribute = "ag-ui.batches"
 
 	// maxRequestBytes bounds a RunAgentInput: clients resend their history.
 	maxRequestBytes = 8 << 20
@@ -370,6 +374,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithNonInteractive(true),
 		session.WithWorkingDir(s.workingDir),
 	)...)
+	rememberBatch(sess, in.newMessages)
 	sess.AddMessage(promptOf(in.newMessages))
 	return sess, nil
 }
@@ -378,14 +383,17 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 // announces and stores it, and submits it to the user_prompt_submit hooks:
 // every user text reaches the model through a prompt.
 func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, error) {
+	batches := storedBatches(sess)
 	known := make(map[string]bool)
 	for _, m := range sess.GetAllMessages() {
-		if m.Message.Role == chat.MessageRoleUser && m.Message.MessageID != "" {
-			known[m.Message.MessageID] = true
+		if id := m.Message.MessageID; m.Message.Role == chat.MessageRoleUser && id != "" {
+			known[id] = true
+			for _, merged := range batches[id] {
+				known[merged] = true
+			}
 		}
 	}
-	// A prompt carries the ID of its last message only: what precedes the
-	// last message the thread knows is history too.
+	// What precedes the last message the thread knows is history too.
 	fresh := trailing
 	for i, m := range trailing {
 		if known[m.id] {
@@ -393,6 +401,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		}
 	}
 	if len(fresh) > 0 {
+		rememberBatch(sess, fresh)
 		return promptOf(fresh), nil
 	}
 
@@ -410,6 +419,40 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		}
 	}
 	return nil, errNoNewMessage
+}
+
+// storedBatches returns the batches of the thread: an ID counts only once
+// the prompt that keeps it is stored.
+func storedBatches(sess *session.Session) map[string][]string {
+	var batches map[string][]string
+	if raw, ok := sess.AttributesSnapshot()[batchesAttribute]; ok {
+		if err := json.Unmarshal([]byte(raw), &batches); err != nil {
+			slog.Warn("Ignoring unreadable AG-UI batches", "session_id", sess.ID, "error", err)
+		}
+	}
+	return batches
+}
+
+// rememberBatch records the IDs merged into a prompt. The runtime stores the
+// session before the prompt, so a stored prompt always has its batch.
+func rememberBatch(sess *session.Session, messages []userMessage) {
+	if len(messages) < 2 {
+		return
+	}
+	batches := storedBatches(sess)
+	if batches == nil {
+		batches = make(map[string][]string)
+	}
+	merged := make([]string, len(messages)-1)
+	for i, m := range messages[:len(messages)-1] {
+		merged[i] = m.id
+	}
+	batches[messages[len(messages)-1].id] = merged
+	raw, err := json.Marshal(batches)
+	if err != nil {
+		return
+	}
+	sess.SetAttribute(batchesAttribute, string(raw))
 }
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
