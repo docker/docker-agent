@@ -3,6 +3,7 @@ package a2a
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -80,6 +81,12 @@ type pausedRun struct {
 func (p *pausedRun) cancelAndDrain() {
 	p.cancel()
 	for range p.events {
+	}
+	// Background agents outlive the stream on purpose: only Close stops them.
+	if p.rt != nil {
+		if err := p.rt.Close(); err != nil {
+			slog.Warn("Failed to close A2A runtime", "task_id", p.taskID, "error", err)
+		}
 	}
 }
 

@@ -9,12 +9,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 // stallingStream yields its chunks and then parks until the model call is
@@ -111,4 +114,86 @@ func TestRunDockerAgent_EarlyStopCancelsAndDrainsRuntime(t *testing.T) {
 			assert.True(t, stream.closed.Load(), "the adapter must drain the runtime stream before returning")
 		})
 	}
+}
+
+// blockingWorker is a model that never answers until its call is cancelled.
+type blockingWorker struct {
+	started chan struct{}
+	once    sync.Once
+	ctx     atomic.Pointer[context.Context]
+}
+
+func (w *blockingWorker) ID() modelsdev.ID { return modelsdev.NewID("test", "worker") }
+
+func (w *blockingWorker) CreateChatCompletionStream(ctx context.Context, _ []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+	w.ctx.Store(&ctx)
+	w.once.Do(func() { close(w.started) })
+	return &stallingStream{ctx: ctx}, nil
+}
+
+func (w *blockingWorker) BaseConfig() base.Config { return base.Config{} }
+
+func (w *blockingWorker) MaxTokens() int { return 0 }
+
+// dispatchingProvider starts a background agent, then answers once it runs.
+type dispatchingProvider struct {
+	worker *blockingWorker
+	calls  atomic.Int32
+}
+
+func (p *dispatchingProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
+
+func (p *dispatchingProvider) CreateChatCompletionStream(ctx context.Context, _ []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+	if p.calls.Add(1) == 1 {
+		return &mockStream{responses: []chat.MessageStreamResponse{
+			{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{ToolCalls: []tools.ToolCall{{
+				ID: "call-1", Type: "function",
+				Function: tools.FunctionCall{Name: agenttool.ToolNameRunBackgroundAgent, Arguments: `{"agent":"worker","task":"wait"}`},
+			}}}}}},
+			{Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonToolCalls}}},
+		}}, nil
+	}
+	select {
+	case <-p.worker.started:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return &mockStream{responses: []chat.MessageStreamResponse{
+		{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: "dispatched"}}}},
+		{Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}}},
+	}}, nil
+}
+
+func (p *dispatchingProvider) BaseConfig() base.Config { return base.Config{} }
+
+func (p *dispatchingProvider) MaxTokens() int { return 0 }
+
+// Background agents ignore the request's cancellation on purpose, and a new
+// runtime serves every A2A request: one left running when its invocation ends
+// can no longer be reached, so the runtime must be closed to stop it.
+func TestRunDockerAgent_StopsBackgroundAgentsWhenTheRunEnds(t *testing.T) {
+	t.Parallel()
+
+	worker := &blockingWorker{started: make(chan struct{})}
+	child := dagent.New("worker", "You work", dagent.WithModel(worker))
+	root := dagent.New("root", "You delegate",
+		dagent.WithModel(&dispatchingProvider{worker: worker}),
+		dagent.WithSubAgents(child),
+		dagent.WithToolSets(agenttool.New()),
+	)
+	tm := team.New(team.WithAgents(root, child))
+	ctx := newFakeInvocationContext(t.Context(), "a2a-ctx-background", "Go")
+
+	var final string
+	for ev, err := range runDockerAgent(ctx, tm, root.Name(), root, session.NewInMemorySessionStore(), servesafety.Resolved{Policy: session.SafetyPolicyAutonomous}, testWorkspaceRoot, testApprovals(ctx)) {
+		require.NoError(t, err)
+		if ev.TurnComplete {
+			final = eventText(t, ev)
+		}
+	}
+	require.Equal(t, "dispatched", final)
+
+	workerCtx := worker.ctx.Load()
+	require.NotNil(t, workerCtx, "the background agent must have called its model")
+	assert.ErrorIs(t, (*workerCtx).Err(), context.Canceled, "the background agent must be stopped once the run ends")
 }
