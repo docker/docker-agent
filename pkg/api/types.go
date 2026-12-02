@@ -249,6 +249,44 @@ type UpdateMessageRequest struct {
 	Message *session.Message `json:"message"`
 }
 
+// CompactSessionRequest is the optional body of POST /api/sessions/:id/compact.
+// The whole body may be omitted.
+type CompactSessionRequest struct {
+	// AdditionalPrompt carries extra summarization instructions, exactly
+	// like the argument of the TUI's /compact command.
+	AdditionalPrompt string `json:"additional_prompt,omitempty"`
+}
+
+// Compaction statuses reported by [CompactSessionResponse.Status].
+const (
+	// CompactionStatusCompacted means a summary replaced part of the history.
+	CompactionStatusCompacted = "compacted"
+	// CompactionStatusSkipped means the request was a no-op: nothing to
+	// compact, the model produced no summary, or a hook vetoed it.
+	CompactionStatusSkipped = "skipped"
+)
+
+// CompactSessionResponse is the response to POST /api/sessions/:id/compact.
+//
+// Token counts are the session's input/output tallies right before and
+// right after the compaction (after a successful one, the input tally is
+// the summary's size). Summary, FirstKeptEntry, Cost and Model describe the
+// applied summary and are only set when Status is "compacted"; Reason
+// explains a "skipped" status.
+type CompactSessionResponse struct {
+	SessionID          string  `json:"session_id"`
+	Status             string  `json:"status"`
+	Reason             string  `json:"reason,omitempty"`
+	Summary            string  `json:"summary,omitempty"`
+	FirstKeptEntry     int     `json:"first_kept_entry,omitempty"`
+	Cost               float64 `json:"cost,omitempty"`
+	Model              string  `json:"model,omitempty"`
+	InputTokensBefore  int64   `json:"input_tokens_before"`
+	OutputTokensBefore int64   `json:"output_tokens_before"`
+	InputTokensAfter   int64   `json:"input_tokens_after"`
+	OutputTokensAfter  int64   `json:"output_tokens_after"`
+}
+
 // AddSummaryRequest represents a request to add a summary to a session
 type AddSummaryRequest struct {
 	Summary string `json:"summary"`

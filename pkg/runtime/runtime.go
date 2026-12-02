@@ -1583,6 +1583,18 @@ func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace
 // Internal callers (proactive threshold, overflow recovery) use
 // [LocalRuntime.compactWithReason] directly to forward a more specific reason.
 func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) {
+	if err := r.CompactSession(ctx, sess, additionalPrompt, events); err != nil {
+		events.Emit(ErrorForSession(sess.ID, err.Error()))
+	}
+}
+
+// CompactSession is [LocalRuntime.Summarize] for callers that need to know
+// whether the compaction could start: it runs the exact same manual
+// compaction path but returns the precondition error (e.g.
+// [ErrCompactionInProgress]) instead of emitting it as an ErrorEvent.
+// Failures that happen while summarizing are still reported through events,
+// exactly as for Summarize.
+func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) error {
 	// Manual compaction bypasses RunStream, but native compaction may start tools.
 	ctx = genai.WithConversationID(ctx, sess.ID)
 	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
@@ -1592,9 +1604,7 @@ func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, add
 		},
 	})
 	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	if err := r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
-		events.Emit(ErrorForSession(sess.ID, err.Error()))
-	}
+	return r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events)
 }
 
 // compactWithReason runs a session compaction with the supplied reason and

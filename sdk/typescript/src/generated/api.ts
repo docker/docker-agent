@@ -60,6 +60,26 @@ export interface BatchExportSessionsResponse {
   session_count: number;
 }
 
+/** Go: pkg/api/types.go CompactSessionRequest */
+export interface CompactSessionRequest {
+  additional_prompt?: string;
+}
+
+/** Go: pkg/api/types.go CompactSessionResponse */
+export interface CompactSessionResponse {
+  session_id: string;
+  status: string;
+  reason?: string;
+  summary?: string;
+  first_kept_entry?: number;
+  cost?: number;
+  model?: string;
+  input_tokens_before: number;
+  output_tokens_before: number;
+  input_tokens_after: number;
+  output_tokens_after: number;
+}
+
 /** Go: pkg/api/types.go CreateAgentConfigRequest */
 export interface CreateAgentConfigRequest {
   filename: string;

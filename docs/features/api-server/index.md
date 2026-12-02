@@ -69,6 +69,7 @@ For an agent loaded from a remote HTTP(S) configuration source, endpoints that n
 | `POST`   | `/api/sessions/:id/fork`            | Fork a session at a user message — creates a new session with messages `[0, message_index)` of the parent (see [Session Forking](#session-forking)) |
 | `POST`   | `/api/sessions/:id/messages`        | Append a message directly to a session's history (bypasses the model). Returns `409 Conflict` while the session has an active run (see [Agent Execution](#agent-execution)). |
 | `PATCH`  | `/api/sessions/:id/messages/:msg_id` | Update an existing message by ID. Returns `409 Conflict` while the session has an active run. |
+| `POST`   | `/api/sessions/:id/compact`         | Force a compaction (summarization) of an idle session's history, like the TUI's `/compact` — see [Session Compaction](#session-compaction). |
 | `POST`   | `/api/sessions/:id/resume`          | Resume a paused session (after tool confirmation)       |
 | `POST`   | `/api/sessions/:id/tools/toggle`    | Toggle auto-approve (YOLO) mode                         |
 | `POST`   | `/api/sessions/:id/elicitation`     | Respond to an MCP tool elicitation request. Pass the `elicitation_id` from the `elicitation_request` event to target a specific concurrent request; omitted, it resolves the sole pending one. |
@@ -470,6 +471,35 @@ $ curl -X POST http://localhost:8080/api/sessions/$SID/fork \
 
 - Out-of-range ordinals (negative, or at/past the user-message count) return `400 Bad Request`.
 - An ordinal that resolves to a user message inside a sub-session returns `400 Bad Request`. A sub-session is a nested session created when a multi-agent config delegates work to a child agent; its messages are embedded within the parent session's message list and cannot be used as a fork boundary.
+
+## Session Compaction
+
+`POST /api/sessions/:id/compact` summarizes the session's conversation history
+on demand, exactly like the TUI's `/compact` command (same summarization
+model, `pre_compact` / `before_compaction` / `after_compaction` hooks and
+persistence). The call blocks until the compaction finishes. The body is
+optional; `additional_prompt` adds summarization instructions:
+
+```bash
+$ curl -X POST http://localhost:8080/api/sessions/$SID/compact \
+  -H 'Content-Type: application/json' \
+  -d '{"additional_prompt": "focus on the code changes"}'
+# => {"session_id":"...","status":"compacted","summary":"...",
+#     "input_tokens_before":91234,"output_tokens_before":4100,
+#     "input_tokens_after":812,"output_tokens_after":0}
+```
+
+`status` is `compacted` (a summary replaced part of the history; `summary`,
+`first_kept_entry`, `cost` and `model` describe it) or `skipped` (a no-op with
+a `reason`: nothing to compact, the model returned no summary, or a hook
+vetoed it). Compaction events are also delivered on
+`GET /api/sessions/:id/events`.
+
+- `404 Not Found` — the session does not exist.
+- `409 Conflict` — the session has no active runtime yet (run it once first),
+  is currently running a turn, or is already being compacted.
+- `500 Internal Server Error` — the compaction ran but failed (e.g. the
+  summarization model returned an error).
 
 ## Idempotent follow-ups
 

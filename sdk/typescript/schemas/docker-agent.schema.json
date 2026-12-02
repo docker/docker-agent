@@ -1590,6 +1590,62 @@
       },
       "$comment": "pkg/config/types/commands.go Command"
     },
+    "CompactSessionRequest": {
+      "type": "object",
+      "properties": {
+        "additional_prompt": {
+          "type": "string"
+        }
+      },
+      "$comment": "pkg/api/types.go CompactSessionRequest"
+    },
+    "CompactSessionResponse": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "first_kept_entry": {
+          "type": "integer"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "model": {
+          "type": "string"
+        },
+        "input_tokens_before": {
+          "type": "integer"
+        },
+        "output_tokens_before": {
+          "type": "integer"
+        },
+        "input_tokens_after": {
+          "type": "integer"
+        },
+        "output_tokens_after": {
+          "type": "integer"
+        }
+      },
+      "$comment": "pkg/api/types.go CompactSessionResponse",
+      "required": [
+        "session_id",
+        "status",
+        "input_tokens_before",
+        "output_tokens_before",
+        "input_tokens_after",
+        "output_tokens_after"
+      ]
+    },
     "CompactionResult": {
       "type": "object",
       "properties": {

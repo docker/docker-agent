@@ -129,6 +129,7 @@ func (s *Server) registerRoutes() {
 	group.POST("/sessions/:id/messages", s.addMessage, requireJSON)
 	group.PATCH("/sessions/:id/messages/:msg_id", s.updateMessage, requireJSON)
 	group.POST("/sessions/:id/summaries", s.addSummary, requireJSON)
+	group.POST("/sessions/:id/compact", s.compactSession)
 	group.GET("/sessions/:id/queue", s.getSessionQueueStatus)
 	group.GET("/sessions/:id/recovery", s.getSessionRecoveryData)
 	group.POST("/sessions/batch/delete", s.batchDeleteSessions, requireJSON)
@@ -873,6 +874,45 @@ func (s *Server) addSummary(c echo.Context) error {
 	}
 
 	return c.JSON(http.StatusCreated, map[string]string{"status": "added"})
+}
+
+// compactSession forces a compaction of the session's conversation history,
+// running the same manual compaction path as the TUI's /compact command, and
+// responds once it has finished.
+//
+// The JSON body ({"additional_prompt": "..."}) is optional; when a body is
+// sent it must be application/json.
+//
+//   - 200 with status "compacted" (summary and token counts) or "skipped"
+//     (with a reason: nothing to compact, empty summary, hook veto).
+//   - 404 when the session does not exist.
+//   - 409 when the session has no active runtime yet, is streaming, or is
+//     already being compacted.
+//   - 500 when the compaction ran but failed.
+func (s *Server) compactSession(c echo.Context) error {
+	var req api.CompactSessionRequest
+	if c.Request().ContentLength != 0 {
+		if err := checkJSONContentType(c); err != nil {
+			return err
+		}
+		if err := c.Bind(&req); err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		}
+	}
+
+	resp, err := s.sm.CompactSession(c.Request().Context(), c.Param("id"), req.AdditionalPrompt)
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrSessionNotFound):
+			return echo.NewHTTPError(http.StatusNotFound, err.Error())
+		case errors.Is(err, ErrSessionNotRunning),
+			errors.Is(err, ErrSessionBusy),
+			errors.Is(err, runtime.ErrCompactionInProgress):
+			return echo.NewHTTPError(http.StatusConflict, err.Error())
+		}
+		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to compact session: %v", err))
+	}
+	return c.JSON(http.StatusOK, resp)
 }
 
 // maxSummaryModelNameLen bounds the model attribution accepted on a summary
