@@ -174,6 +174,13 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 			if err := a.sendReplayUpdate(ctx, s.id, update); err != nil {
 				return err
 			}
+			if state != nil && isTodoTool(state.definition.Name) && msg.Message.ToolResultMeta != nil {
+				if plan := buildPlanUpdateFromTodos(msg.Message.ToolResultMeta); plan != nil {
+					if err := a.sendReplayUpdate(ctx, s.id, *plan); err != nil {
+						return err
+					}
+				}
+			}
 		}
 	}
 	return nil

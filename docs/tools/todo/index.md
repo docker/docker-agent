@@ -57,7 +57,8 @@ A todo list belongs to one conversation, calling agent and todo toolset. The
 session store keeps it: the built-in SQLite store across reloads and restarts,
 so a resumed session (`--session`) finds the list its agent left, and the
 in-memory store for its lifetime. A sub-agent starts a new list for each task
-delegated to it.
+delegated to it. Reopening a session also shows its last list again, in the TUI's
+TO-DO panel and as the session's plan for ACP clients.
 
 A list the store has never written starts from the last list the conversation's
 history shows for that agent, so a branch, a fork, an imported conversation or
