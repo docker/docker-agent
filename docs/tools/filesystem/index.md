@@ -55,6 +55,8 @@ The `edit_file` tool applies a sequence of find-and-replace edits to a file in m
 
 An empty `oldText` is never a meaningful edit: Go's `strings.Contains(s, "")` is always `true`, and `strings.Replace(s, "", new, 1)` silently inserts at offset 0. Without validation, this would prepend content to the file while still reporting success. The tool now returns an explicit error ("oldText must not be empty") when an edit has an empty `oldText`, and no changes are written to disk.
 
+Each `oldText` must also match exactly once in the content produced by any earlier edits in the same call. Matches are counted at every start offset, so overlapping matches count separately. An `oldText` that is not found, or that matches more than once, is rejected with an error and the file is left unchanged; add surrounding context to make it unique.
+
 When a sequence contains multiple edits and a later one is rejected, the entire operation fails and the file is left untouched — edits are applied in memory and only written once at the end, so partial application is not possible.
 
 ## Configuration
