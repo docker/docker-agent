@@ -3,6 +3,99 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.168.0] - 2026-12-02
+
+This release adds AG-UI protocol server support, opt-in tool approval for A2A, OSC 7577 terminal program resume, a durable runtime, and an interactive startup banner, alongside numerous bug fixes across the runtime, A2A server, filesystem tools, and session management.
+
+## What's New
+
+- Adds `serve ag-ui` command implementing the AG-UI protocol server, allowing any AG-UI client SDK to drive a Docker Agent agent over SSE
+- Adds opt-in tool approval via `INPUT_REQUIRED` for `serve a2a`, letting A2A clients approve or reject tool calls out-of-band instead of auto-denying them
+- Adds a durable runtime that keeps runs on record in the session store while in flight and supports resuming a run cut off by a crash or shutdown
+- Adds OSC 7577 protocol support (`--resume-instance`) for terminal program resume, enabling compatible terminals to restore TUI sessions with ordered persisted tabs
+- Adds `compaction_threshold_tokens` configuration option for models and agents to trigger proactive auto-compaction by absolute token count
+- Adds Morse to the built-in provider catalog
+- Adds interactive repulsion to the startup banner — hover pushes dots away, left-click gives a stronger burst, and dots spring back to the wordmark
+- Adds the `tool-approval/v1` A2A extension spec
+
+## Improvements
+
+- Redesigns the main TUI input area
+- Raises the maximum request size to 32MiB (up from 1MiB) to better support image and multi-attachment requests
+- Stops settled banner particle work and skips unchanged redraws
+- Composites banner particles across the full terminal viewport
+- Requires the standalone `sbx` CLI for sandboxes instead of falling back to the legacy `docker sandbox` plugin; provides an actionable error when `sbx` is missing
+- Capitalizes shortcut descriptions in the TUI Help dialog
+
+## Bug Fixes
+
+- Fixes TUI tab runtimes not being detached when a tab is closed in `--listen` mode, preventing resource leaks
+- Fixes `Escape` failing to cancel running tools in the lean TUI after mid-stream compaction
+- Fixes `edit_file` accepting an `oldText` that matches more than once; now rejects ambiguous matches
+- Fixes `git_log` path filter to match directories and relative paths, not just exact file names
+- Fixes session cost being overwritten by stale in-memory values when token usage is persisted
+- Fixes `change_model` and `revert_model` overrides not being recorded on the session, causing them to be lost after a resume
+- Fixes A2A server not closing the runtime when a run ends, leaving background agents running indefinitely after task completion
+- Fixes A2A CORS handling to allow literal origins alongside wildcard patterns
+- Fixes A2A tool approval tasks to remain cancellable and properly report cancellation outcomes
+- Fixes A2A to reject null message parts, non-string approval reasons, and non-JSON-object tool arguments shown to approvers
+- Fixes remote mode submitting the entire message history on each run instead of only new messages
+- Fixes oversized image headers being decoded before dimension checks, guarding against image bomb attacks
+- Fixes `redact_secrets` to scrub tool attachment documents and run redaction before configured transform hooks
+- Fixes deleted session toolset teardown to dispose server-owned teams and respect shutdown deadlines
+- Fixes `/btw` dialog requests not being canceled when the dialog is dismissed programmatically
+- Fixes run registry record removal on Windows by retrying on file sharing violations
+- Fixes `change_model` overrides in isolated worktrees being applied globally instead of locally
+- Fixes A2A to never store a whole-tool grant for an unscoped command and to fail tasks whose tool approval pause is abandoned before persisting
+- Replaces models removed from the models.dev snapshot to prevent CI failures
+
+## Technical Changes
+
+- Refactors the runtime run loop: what a run carries between steps is gathered into one value, and a turn is split into three steps
+- Refactors TUI recording and replay plumbing to isolate responsibilities between the CLI, recorder, and fake package
+- Refreshes the models.dev catalog snapshot
+- Replaces deprecated `claude-sonnet-4-5` with `claude-sonnet-5-5`
+- Regenerates the TypeScript SDK for tool approval and compaction threshold tokens
+- Updates Go dependencies
+### Pull Requests
+
+- [#4909](https://github.com/docker/docker-agent/pull/4909) - fix(server): detach the initial tab when it closes
+- [#4931](https://github.com/docker/docker-agent/pull/4931) - fix(server): detach a closed TUI tab's runtime
+- [#4976](https://github.com/docker/docker-agent/pull/4976) - feat(a2a): add opt-in tool approval via INPUT_REQUIRED
+- [#5017](https://github.com/docker/docker-agent/pull/5017) - fix(redact_secrets): scrub tool attachment documents
+- [#5030](https://github.com/docker/docker-agent/pull/5030) - fix(runtime): isolate parallel transfer_task sessions
+- [#5038](https://github.com/docker/docker-agent/pull/5038) - fix(git): match directories in git_log path filter
+- [#5047](https://github.com/docker/docker-agent/pull/5047) - fix: complete deleted session toolset teardown
+- [#5048](https://github.com/docker/docker-agent/pull/5048) - feat(runtime): add a durable runtime
+- [#5050](https://github.com/docker/docker-agent/pull/5050) - docs: update CHANGELOG.md for v1.167.0
+- [#5051](https://github.com/docker/docker-agent/pull/5051) - fix(leantui): keep run cancel intact across mid-stream compaction
+- [#5057](https://github.com/docker/docker-agent/pull/5057) - feat(tui): make the startup banner interactive
+- [#5058](https://github.com/docker/docker-agent/pull/5058) - fix(runtime): record change_model overrides on the session
+- [#5059](https://github.com/docker/docker-agent/pull/5059) - TUI - redesigned main input area
+- [#5060](https://github.com/docker/docker-agent/pull/5060) - docs: add a dedicated durable runtime section
+- [#5061](https://github.com/docker/docker-agent/pull/5061) - docs: auto-update for merged PRs (2026-11-28)
+- [#5063](https://github.com/docker/docker-agent/pull/5063) - fix(session): keep the session cost current when token usage is persisted
+- [#5064](https://github.com/docker/docker-agent/pull/5064) - Raise max request size to 32MiB
+- [#5065](https://github.com/docker/docker-agent/pull/5065) - feat: support multi-tab OSC 7577 terminal program resume
+- [#5067](https://github.com/docker/docker-agent/pull/5067) - feat: add AG-UI protocol server (serve ag-ui)
+- [#5068](https://github.com/docker/docker-agent/pull/5068) - fix(chat): reject oversized image headers before decoding
+- [#5070](https://github.com/docker/docker-agent/pull/5070) - chore: refresh models.dev snapshot (+670 -743 ~760)
+- [#5071](https://github.com/docker/docker-agent/pull/5071) - refactor(tui): isolate e2e recording and replay plumbing
+- [#5072](https://github.com/docker/docker-agent/pull/5072) - fix(sandbox): require the standalone sbx CLI
+- [#5073](https://github.com/docker/docker-agent/pull/5073) - Fix help dialog description capitalization
+- [#5074](https://github.com/docker/docker-agent/pull/5074) - fix: replace models removed from the models.dev snapshot
+- [#5075](https://github.com/docker/docker-agent/pull/5075) - feat: add Morse to the built-in provider catalog
+- [#5077](https://github.com/docker/docker-agent/pull/5077) - fix(remote): submit only new messages on each remote run
+- [#5078](https://github.com/docker/docker-agent/pull/5078) - fix(filesystem): refuse an edit_file oldText that matches more than once
+- [#5081](https://github.com/docker/docker-agent/pull/5081) - fix(tui): cancel /btw requests when the dialog is dismissed
+- [#5082](https://github.com/docker/docker-agent/pull/5082) - fix(a2a): close the runtime when a run ends
+- [#5084](https://github.com/docker/docker-agent/pull/5084) - chore: replace deprecated claude-sonnet-4-5 with claude-sonnet-5-5
+- [#5085](https://github.com/docker/docker-agent/pull/5085) - feat(compaction): add compaction_threshold_tokens and scale background threshold
+- [#5088](https://github.com/docker/docker-agent/pull/5088) - fix(a2a): allow literal CORS origins alongside patterns
+- [#5089](https://github.com/docker/docker-agent/pull/5089) - fix(runregistry): retry record removal on Windows sharing violations
+- [#5090](https://github.com/docker/docker-agent/pull/5090) - chore: update Go dependencies
+
+
 ## [v1.167.0] - 2026-11-27
 
 This release adds `/btw` side question support to the lean TUI and fixes several issues including session cleanup on deletion, git worktree race conditions, and a scrollbar rendering bug.
@@ -7821,3 +7914,5 @@ This release improves the terminal user interface with better error handling and
 [v1.166.0]: https://github.com/docker/docker-agent/releases/tag/v1.166.0
 
 [v1.167.0]: https://github.com/docker/docker-agent/releases/tag/v1.167.0
+
+[v1.168.0]: https://github.com/docker/docker-agent/releases/tag/v1.168.0
