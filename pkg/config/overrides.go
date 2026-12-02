@@ -11,10 +11,8 @@ import (
 )
 
 type modelOverrideReceipt struct {
-	sourceModel       string
 	sourcePolicy      *bool
 	eligible          bool
-	requestedModel    string
 	expectedPostModel string
 	expectedPostValue latest.ModelConfig
 }
@@ -65,7 +63,6 @@ func sourceReceipt(cfg *latest.Config, state *modelOverrideState, agent latest.A
 
 	model, exists := cfg.Models[agent.Model]
 	return modelOverrideReceipt{
-		sourceModel:  agent.Model,
 		sourcePolicy: cloneBool(model.ParallelToolCalls),
 		eligible:     agent.Harness == nil && exists && isConcreteModelConfig(model),
 	}
@@ -129,7 +126,6 @@ func ApplyModelOverrides(cfg *latest.Config, overrides []string) error {
 				parallelToolCalls: cloneBool(receipt.sourcePolicy),
 			}
 		}
-		receipt.requestedModel = requestedRef
 		receipt.expectedPostModel = requestedRef
 		receipt.expectedPostValue = target
 		state.receipts[agent.Name] = receipt
