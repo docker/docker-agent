@@ -1,10 +1,5 @@
 package runtime
 
-import (
-	"context"
-	"errors"
-)
-
 // CompactionStatus is the outcome of [LocalRuntime.CompactSession].
 type CompactionStatus string
 
@@ -52,16 +47,12 @@ type CompactionResult struct {
 	OutputTokensAfter  int64
 }
 
-// errCompactionCommitRefused is reported when a [CompactionCommitGuard]
-// refuses to let a compaction persist.
-var errCompactionCommitRefused = errors.New("session compaction was not persisted")
-
-// CompactionCommitGuard wraps the step that persists a compaction summary.
-// It must call commit at most once and return its error, or return a
-// non-nil error without calling it to refuse the commit (e.g. because the
-// session is being deleted). Embedders use it to serialise the commit with
-// their own lifecycle operations.
-type CompactionCommitGuard func(commit func() error) error
+// CompactionCommitGuard is called right before a compaction summary is
+// persisted. It returns a release func, called once the commit is done, or
+// an error to refuse the commit (e.g. because the session is being
+// deleted). Embedders use it to serialise the commit with their own
+// lifecycle operations, typically by taking a lock until release.
+type CompactionCommitGuard func() (release func(), err error)
 
 // CompactOption configures [LocalRuntime.CompactSession].
 type CompactOption func(*compactOptions)
@@ -74,20 +65,4 @@ type compactOptions struct {
 // through guard.
 func WithCompactionCommitGuard(guard CompactionCommitGuard) CompactOption {
 	return func(o *compactOptions) { o.commitGuard = guard }
-}
-
-// commitCompaction runs commit through guard, if any, and refuses to
-// commit once ctx is canceled. The guard is passed explicitly (not through
-// ctx) so it is not inherited by the compaction agent and its tools.
-func commitCompaction(ctx context.Context, guard CompactionCommitGuard, commit func() error) error {
-	guarded := func() error {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(errCompactionCommitRefused, err)
-		}
-		return commit()
-	}
-	if guard != nil {
-		return guard(guarded)
-	}
-	return guarded()
 }

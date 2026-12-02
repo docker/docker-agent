@@ -146,7 +146,7 @@ func (r *LocalRuntime) startBackgroundCompaction(ctx context.Context, sess *sess
 			}
 			return
 		}
-		b.result = r.generateCompaction(jobCtx, snapshot, a, prompt, compactionReasonThreshold, b)
+		b.result = r.generateCompaction(jobCtx, snapshot, a, prompt, compactionReasonThreshold, b, nil)
 	}()
 	return b
 }

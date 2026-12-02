@@ -165,7 +165,7 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	b := &backgroundCompaction{done: done, cancel: jobCancel, snapshot: snapshot, agent: root}
 	go func() {
 		defer close(done)
-		b.result = rt.generateCompaction(ctx, snapshot, root, "", compactionReasonThreshold, b)
+		b.result = rt.generateCompaction(ctx, snapshot, root, "", compactionReasonThreshold, b, nil)
 	}()
 	<-done
 	require.NotNil(t, b.result)

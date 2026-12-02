@@ -51,7 +51,7 @@ func (c *compactionController) check(ctx context.Context, a *agent.Agent, limit,
 		}
 		input, output = c.session.Usage()
 		if ctx.Err() == nil && blocking.ShouldCompact(input, output, added, limit) {
-			if err := c.runtime.compactWithReason(ctx, c.session, "", compactionReasonThreshold, c.events); err != nil {
+			if _, err := c.runtime.compactWithReason(ctx, c.session, "", compactionReasonThreshold, c.events, nil); err != nil {
 				c.events.Emit(Warning(err.Error(), a.Name()))
 			}
 		}

@@ -311,7 +311,7 @@ func (r *LocalRuntime) runLiveCompactionRequest(ctx context.Context, sess *sessi
 		}
 		req.events.Emit(event)
 	})
-	if err := r.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink); err != nil {
+	if _, err := r.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink, nil); err != nil {
 		sink.Emit(ErrorForSession(sess.ID, err.Error()))
 	}
 	if !completed {

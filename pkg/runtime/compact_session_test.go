@@ -183,14 +183,16 @@ func TestLocalRuntimeCompactSession_CommitGuard(t *testing.T) {
 		t.Parallel()
 		rt, store, sess := newCompactSessionRuntime(t, "guarded")
 		var calls int
-		guard := WithCompactionCommitGuard(func(commit func() error) error {
+		var released bool
+		guard := WithCompactionCommitGuard(func() (func(), error) {
 			calls++
-			return commit()
+			return func() { released = true }, nil
 		})
 		res, err := rt.CompactSession(t.Context(), sess, "", NewChannelSink(make(chan Event, 64)), guard)
 		require.NoError(t, err)
 		assert.Equal(t, CompactionCompacted, res.Status)
 		assert.Equal(t, 1, calls)
+		assert.True(t, released, "the guard must be released after the commit")
 		assert.Equal(t, []string{"guarded"}, storedSummaries(t, store, sess.ID))
 	})
 
@@ -198,7 +200,7 @@ func TestLocalRuntimeCompactSession_CommitGuard(t *testing.T) {
 		t.Parallel()
 		rt, store, sess := newCompactSessionRuntime(t, "refused")
 		refused := errors.New("session is being deleted")
-		guard := WithCompactionCommitGuard(func(func() error) error { return refused })
+		guard := WithCompactionCommitGuard(func() (func(), error) { return nil, refused })
 		res, err := rt.CompactSession(t.Context(), sess, "", NewChannelSink(make(chan Event, 64)), guard)
 		require.NoError(t, err)
 		assert.Equal(t, CompactionFailed, res.Status)
@@ -241,3 +243,7 @@ func TestLocalRuntimeTakeQueuedMessage(t *testing.T) {
 
 	require.Error(t, rt.RequeueQueuedMessage(ctx, msg, "bogus"))
 }
+
+// compactErr drops the outcome of compactWithReason for tests that only
+// check its error.
+func compactErr(_ compactOutcome, err error) error { return err }

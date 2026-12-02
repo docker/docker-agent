@@ -155,13 +155,13 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	// DELETE either waits for the commit (and then removes the summary with
 	// the session) or makes the commit refuse, so a compaction can never
 	// resurrect a deleted session.
-	guard := runtime.WithCompactionCommitGuard(func(commit func() error) error {
+	guard := runtime.WithCompactionCommitGuard(func() (func(), error) {
 		rs.modelSwitch.Lock()
-		defer rs.modelSwitch.Unlock()
 		if !sm.runtimeActive(sessionID, rs) {
-			return errCompactionInterrupted
+			rs.modelSwitch.Unlock()
+			return nil, errCompactionInterrupted
 		}
-		return commit()
+		return rs.modelSwitch.Unlock, nil
 	})
 
 	res, err := compactor.CompactSession(compactCtx, sess, additionalPrompt, sink, guard)

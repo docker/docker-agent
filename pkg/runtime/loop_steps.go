@@ -194,7 +194,7 @@ func (r *LocalRuntime) handleStreamError(
 			"The conversation has exceeded the model's context window. Automatically compacting the conversation history...",
 			a.Name(),
 		))
-		if err := r.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
+		if _, err := r.compactWithReason(ctx, sess, "", compactionReasonOverflow, events, nil); err != nil {
 			events.Emit(ErrorForSession(sess.ID, err.Error()))
 			return streamErrorFatal
 		}

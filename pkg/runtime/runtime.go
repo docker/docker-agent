@@ -1544,9 +1544,6 @@ func (r *LocalRuntime) TakeQueuedMessage(ctx context.Context) (QueuedMessage, Qu
 	return QueuedMessage{}, "", false
 }
 
-// errRequeueFailed is returned when a taken message cannot be put back.
-var errRequeueFailed = errors.New("queued message could not be put back")
-
 // RequeueQueuedMessage puts a message obtained from
 // [LocalRuntime.TakeQueuedMessage] back into the queue it came from. The
 // default in-memory queues put it back at the front, preserving order, even
@@ -1560,14 +1557,14 @@ func (r *LocalRuntime) RequeueQueuedMessage(ctx context.Context, msg QueuedMessa
 	case QueueFollowUp:
 		q = r.followUpQueue
 	default:
-		return fmt.Errorf("%w: unknown queue %q", errRequeueFailed, kind)
+		return fmt.Errorf("cannot requeue message: unknown queue %q", kind)
 	}
 	if mq, ok := q.(*inMemoryMessageQueue); ok {
 		mq.pushFront(msg)
 		return nil
 	}
 	if !q.Enqueue(context.WithoutCancel(ctx), msg) {
-		return fmt.Errorf("%w: %s queue rejected it", errRequeueFailed, kind)
+		return fmt.Errorf("cannot requeue message: the %s queue rejected it", kind)
 	}
 	return nil
 }
@@ -1661,7 +1658,32 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 		},
 	})
 	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	return r.compact(ctx, sess, additionalPrompt, compactionReasonManual, events, o)
+
+	res := &CompactionResult{}
+	res.InputTokensBefore, res.OutputTokensBefore = sess.Usage()
+	out, err := r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events, o.commitGuard)
+	if err != nil {
+		return nil, err
+	}
+	res.InputTokensAfter, res.OutputTokensAfter = sess.Usage()
+	switch {
+	case out.status == compactionOutcomeVetoed:
+		res.Status, res.SkipReason = CompactionSkipped, CompactionSkipVetoed
+	case out.status == CompactionOutcomeApplied && out.applied != nil:
+		res.Status = CompactionCompacted
+		res.Summary, res.FirstKeptEntry, res.Cost, res.Model = out.applied.Summary, out.applied.FirstKeptEntry, out.applied.Cost, out.applied.Model
+	case out.status == CompactionOutcomeFailed:
+		res.Status, res.Err = CompactionFailed, out.err
+		if res.Err == nil {
+			res.Err = errors.New("compaction failed")
+		}
+	case ctx.Err() != nil:
+		// Abandoned, not a no-op: the summary was never produced.
+		res.Status, res.Err = CompactionFailed, context.Cause(ctx)
+	default:
+		res.Status, res.SkipReason = CompactionSkipped, CompactionSkipNothingToCompact
+	}
+	return res, nil
 }
 
 // compactWithReason runs a session compaction with the supplied reason and
@@ -1679,17 +1701,10 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 // compaction or contribute additional steering text. BeforeCompaction
 // hooks then fire inside [LocalRuntime.doCompact] with [Input.CompactionReason]
 // set to the canonical reason; they may veto or supply a custom summary.
-func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
-	_, err := r.compact(ctx, sess, additionalPrompt, reason, events, compactOptions{})
-	return err
-}
-
-// compact is [LocalRuntime.compactWithReason] returning the outcome.
-func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink, opts compactOptions) (*CompactionResult, error) {
+func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink, guard CompactionCommitGuard) (compactOutcome, error) {
 	if !r.acquireCompaction(sess.ID) {
-		return nil, ErrCompactionInProgress
+		return compactOutcome{}, ErrCompactionInProgress
 	}
-	inputBefore, outputBefore := sess.Usage()
 	defer r.activeCompactions.Delete(sess.ID)
 	// Stamp the session ID on ctx so the compaction LLM call carries
 	// `X-Cagent-Session-Id` to the gateway. Manual compaction
@@ -1707,20 +1722,11 @@ func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, addit
 		if msg != "" {
 			events.Emit(Warning(msg, a.Name()))
 		}
-		return &CompactionResult{
-			Status:             CompactionSkipped,
-			SkipReason:         CompactionSkipVetoed,
-			InputTokensBefore:  inputBefore,
-			OutputTokensBefore: outputBefore,
-			InputTokensAfter:   inputBefore,
-			OutputTokensAfter:  outputBefore,
-		}, nil
+		return compactOutcome{status: compactionOutcomeVetoed}, nil
 	}
 	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
 
-	res := r.doCompact(ctx, sess, a, additionalPrompt, reason, events, opts.commitGuard)
-	res.InputTokensBefore, res.OutputTokensBefore = inputBefore, outputBefore
-	res.InputTokensAfter, res.OutputTokensAfter = sess.Usage()
+	out := r.doCompact(ctx, sess, a, additionalPrompt, reason, events, guard)
 
 	// Emit a TokenUsageEvent so the sidebar immediately reflects the
 	// compaction: tokens drop to the summary size, context % drops, and
@@ -1728,7 +1734,7 @@ func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, addit
 	modelID := r.getEffectiveModelID(ctx, a)
 	contextLimit := r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
-	return res, nil
+	return out, nil
 }
 
 // preCompactSourceFor maps the canonical compaction reason

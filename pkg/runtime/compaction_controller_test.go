@@ -69,13 +69,13 @@ func TestCompactionControllerRejectsConcurrentCompaction(t *testing.T) {
 				} else {
 					go func() {
 						defer close(finished)
-						assert.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, sink))
+						assert.NoError(t, compactErr(rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, sink, nil)))
 					}()
 				}
 				<-entered
 				assert.Nil(t, rt.startBackgroundCompaction(t.Context(), sess, root), "background requests also respect the guard")
 				if reason == compactionReasonManual {
-					require.ErrorIs(t, rt.compactWithReason(t.Context(), sess, "custom instructions", reason, sink), ErrCompactionInProgress)
+					require.ErrorIs(t, compactErr(rt.compactWithReason(t.Context(), sess, "custom instructions", reason, sink, nil)), ErrCompactionInProgress)
 					entry := rt.registerLiveSession(sess)
 					require.ErrorIs(t, rt.CompactLiveSession(t.Context(), sess.ID, "", sink), ErrCompactionInProgress)
 					rt.finishLiveSession(t.Context(), entry)
@@ -98,7 +98,7 @@ func TestCompactionControllerRejectsConcurrentCompaction(t *testing.T) {
 				assert.Equal(t, "native summary", sess.LastSummary())
 				assert.Equal(t, 1, prov.callCount(), "must not send a second compaction")
 				prov.onCall = nil
-				assert.NoError(t, rt.compactWithReason(t.Context(), sess, "", reason, sink), "guard is released after completion")
+				assert.NoError(t, compactErr(rt.compactWithReason(t.Context(), sess, "", reason, sink, nil)), "guard is released after completion")
 			})
 		}
 	}
