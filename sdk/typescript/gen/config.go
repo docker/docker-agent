@@ -144,6 +144,7 @@ func defaultConfig() *config {
 			reflect.TypeFor[session.Message]():          "SessionMessage",
 		},
 		enums: map[reflect.Type][]string{
+			reflect.TypeFor[api.CompactionStatus]():  nil,
 			reflect.TypeFor[chat.ArtifactRootKind](): nil,
 			reflect.TypeFor[chat.FinishReason]():     nil,
 			reflect.TypeFor[chat.ImageURLDetail]():   nil,

@@ -20,7 +20,16 @@ var ErrSessionNotFound = errors.New("session not found")
 // unknown context window, persistence failure, ...).
 var ErrCompactionFailed = errors.New("compaction failed")
 
-// sessionCompactor is the optional runtime capability behind
+// ErrCompactionUnsupported is returned by [SessionManager.CompactSession]
+// when the session's runtime does not implement [sessionCompactor] (e.g. a
+// remote runtime attached through --listen).
+var ErrCompactionUnsupported = errors.New("session compaction is not supported by this runtime")
+
+// errCompactionInterrupted is the cancellation cause used when the session
+// is deleted or detached while a compaction is running.
+var errCompactionInterrupted = fmt.Errorf("%w: session was deleted or detached during compaction", ErrSessionNotRunning)
+
+// sessionCompactor is the runtime capability behind
 // [SessionManager.CompactSession]: the same manual compaction path as
 // [runtime.Runtime.Summarize] (the TUI /compact command), but returning
 // precondition errors such as [runtime.ErrCompactionInProgress] instead of
@@ -39,30 +48,62 @@ type sessionCompactor interface {
 // recalls exactly like any other turn; a session that is already streaming
 // is rejected with [ErrSessionBusy] rather than compacted mid-turn.
 //
+// The compaction is detached from ctx (a client disconnect does not throw
+// away a summary that is already being paid for) and is instead bound to the
+// session's lifetime: like a run, it registers its cancel func so
+// DeleteSession aborts it, and for attached runtimes it also stops when the
+// session is detached. An interrupted compaction never applies its summary.
+//
 // Every event the compaction emits (started/completed, summary, token
 // usage, warnings, errors) is appended to the session's event log so
 // GET /api/sessions/:id/events subscribers observe it as they would a
 // compaction triggered during a run.
 //
 // Errors: [ErrSessionNotFound] for unknown sessions, [ErrSessionNotRunning]
-// for stored sessions without an active runtime (or one being torn down),
-// [ErrSessionBusy] or [runtime.ErrCompactionInProgress] for concurrent work,
-// and [ErrCompactionFailed] when the compaction ran but failed. A no-op
-// (nothing to compact, empty summary, hook veto) is not an error: it yields
-// a response with [api.CompactionStatusSkipped].
+// for stored sessions without an active runtime (or one deleted/detached
+// meanwhile), [ErrSessionBusy] or [runtime.ErrCompactionInProgress] for
+// concurrent work, [ErrCompactionUnsupported] for runtimes without the
+// capability, and [ErrCompactionFailed] when the compaction ran but failed.
+// A no-op (nothing to compact, empty summary, hook veto) is not an error: it
+// yields a response with [api.CompactionStatusSkipped].
 func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additionalPrompt string) (*api.CompactSessionResponse, error) {
 	sm.mux.Lock()
 	rs, ok := sm.runtimeSessions.Load(sessionID)
 	if !ok {
 		sm.mux.Unlock()
 		if _, err := sm.sessionStore.GetSession(ctx, sessionID); err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrSessionNotFound, err)
+			if errors.Is(err, session.ErrNotFound) {
+				return nil, ErrSessionNotFound
+			}
+			return nil, fmt.Errorf("loading session: %w", err)
 		}
 		return nil, ErrSessionNotRunning
+	}
+	compactor, ok := rs.runtime.(sessionCompactor)
+	if !ok {
+		sm.mux.Unlock()
+		return nil, ErrCompactionUnsupported
 	}
 	if !rs.streaming.TryLock() {
 		sm.mux.Unlock()
 		return nil, ErrSessionBusy
+	}
+	// Bind the compaction to the session rather than to the request. Same
+	// rule as RunSession/recallSession: only server-owned entries swap in
+	// the per-operation cancel; attached runtimes keep their attach-lifetime
+	// cancel and are watched through rs.done below.
+	compactCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	defer cancel(nil)
+	if rs.done == nil {
+		rs.cancel = func() { cancel(errCompactionInterrupted) }
+	} else {
+		go func() {
+			select {
+			case <-rs.done:
+				cancel(errCompactionInterrupted)
+			case <-compactCtx.Done():
+			}
+		}()
 	}
 	// Do not hold sm.mux across the (slow) summarization call. The guard is
 	// released through unlockStream so a detach that landed meanwhile is
@@ -77,10 +118,13 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	}
 	sess := rs.session
 	if sess == nil {
-		loaded, err := sm.sessionStore.GetSession(ctx, sessionID)
+		loaded, err := sm.sessionStore.GetSession(compactCtx, sessionID)
 		if err != nil {
 			rs.modelSwitch.Unlock()
-			return nil, fmt.Errorf("%w: %w", ErrSessionNotFound, err)
+			if errors.Is(err, session.ErrNotFound) {
+				return nil, ErrSessionNotFound
+			}
+			return nil, fmt.Errorf("loading session: %w", err)
 		}
 		sess = loaded
 		rs.session = sess
@@ -101,14 +145,13 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 		sm.appendSessionEvent(sessionID, event)
 	})
 
-	if compactor, ok := rs.runtime.(sessionCompactor); ok {
-		if err := compactor.CompactSession(ctx, sess, additionalPrompt, sink); err != nil {
-			return nil, err
-		}
-	} else {
-		rs.runtime.Summarize(ctx, sess, additionalPrompt, sink)
+	err := compactor.CompactSession(compactCtx, sess, additionalPrompt, sink)
+	if cause := context.Cause(compactCtx); errors.Is(cause, errCompactionInterrupted) && obs.summary == nil {
+		return nil, cause
 	}
-
+	if err != nil {
+		return nil, err
+	}
 	if err := obs.failure(); err != nil {
 		return nil, err
 	}
@@ -166,7 +209,9 @@ func (o *compactionObservation) observe(event runtime.Event) {
 }
 
 // failure reports the compaction as failed when the runtime said so, or
-// when an error surfaced without any summary being applied.
+// when an error surfaced without any summary being applied. The last
+// warning is only used to explain a failed outcome that carried no error
+// (e.g. an unknown summary-model context window).
 func (o *compactionObservation) failure() error {
 	failed := o.outcome == runtime.CompactionOutcomeFailed ||
 		(o.summary == nil && o.outcome == "" && o.lastErr != "")
@@ -179,15 +224,19 @@ func (o *compactionObservation) failure() error {
 	return ErrCompactionFailed
 }
 
+// Skip reasons reported by [SessionManager.CompactSession]. They are derived
+// from the shape of the compaction events only, never from free-form
+// warnings, so they stay stable for clients.
+const (
+	skipReasonVetoed = "compaction was vetoed by a pre_compact or before_compaction hook"
+	skipReasonNoop   = "nothing to compact: no conversation to summarize, the model returned an empty summary, or the compaction budget is exhausted"
+)
+
 func (o *compactionObservation) skipReason() string {
-	switch {
-	case o.lastWarn != "":
-		return o.lastWarn
-	case !o.started:
+	if !o.started {
 		// No started/completed pair: a pre_compact or before_compaction
 		// hook vetoed the compaction before it began.
-		return "compaction was vetoed by a hook"
-	default:
-		return "nothing to compact"
+		return skipReasonVetoed
 	}
+	return skipReasonNoop
 }

@@ -881,13 +881,18 @@ func (s *Server) addSummary(c echo.Context) error {
 // responds once it has finished.
 //
 // The JSON body ({"additional_prompt": "..."}) is optional; when a body is
-// sent it must be application/json.
+// sent it must be application/json, and additional_prompt is capped at
+// [api.MaxCompactAdditionalPromptBytes].
 //
 //   - 200 with status "compacted" (summary and token counts) or "skipped"
-//     (with a reason: nothing to compact, empty summary, hook veto).
-//   - 404 when the session does not exist.
-//   - 409 when the session has no active runtime yet, is streaming, or is
-//     already being compacted.
+//     (with a reason: nothing to compact, empty summary, budget, hook veto).
+//   - 400 for an invalid body or an oversized additional_prompt.
+//   - 404 (code unknown_session) when the session does not exist.
+//   - 409 when the session has no active runtime (code session_not_running),
+//     is streaming (session_busy) or is already being compacted
+//     (compaction_in_progress).
+//   - 501 (code compaction_unsupported) when the session's runtime cannot
+//     compact on demand.
 //   - 500 when the compaction ran but failed.
 func (s *Server) compactSession(c echo.Context) error {
 	var req api.CompactSessionRequest
@@ -899,20 +904,40 @@ func (s *Server) compactSession(c echo.Context) error {
 			return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 		}
 	}
+	if len(req.AdditionalPrompt) > api.MaxCompactAdditionalPromptBytes {
+		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("additional_prompt exceeds %d bytes", api.MaxCompactAdditionalPromptBytes))
+	}
 
 	resp, err := s.sm.CompactSession(c.Request().Context(), c.Param("id"), req.AdditionalPrompt)
 	if err != nil {
-		switch {
-		case errors.Is(err, ErrSessionNotFound):
-			return echo.NewHTTPError(http.StatusNotFound, err.Error())
-		case errors.Is(err, ErrSessionNotRunning),
-			errors.Is(err, ErrSessionBusy),
-			errors.Is(err, runtime.ErrCompactionInProgress):
-			return echo.NewHTTPError(http.StatusConflict, err.Error())
-		}
-		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to compact session: %v", err))
+		return compactErrorResponse(c, err)
 	}
 	return c.JSON(http.StatusOK, resp)
+}
+
+// compactErrorResponse maps [SessionManager.CompactSession] errors to their
+// HTTP status and, for the ones clients react to, an [api.ErrorResponse]
+// code.
+func compactErrorResponse(c echo.Context, err error) error {
+	var (
+		status int
+		code   string
+	)
+	switch {
+	case errors.Is(err, ErrSessionNotFound):
+		status, code = http.StatusNotFound, api.ErrCodeUnknownSession
+	case errors.Is(err, ErrSessionNotRunning):
+		status, code = http.StatusConflict, api.ErrCodeSessionNotRunning
+	case errors.Is(err, ErrSessionBusy):
+		status, code = http.StatusConflict, api.ErrCodeSessionBusy
+	case errors.Is(err, runtime.ErrCompactionInProgress):
+		status, code = http.StatusConflict, api.ErrCodeCompactionInProgress
+	case errors.Is(err, ErrCompactionUnsupported):
+		status, code = http.StatusNotImplemented, api.ErrCodeCompactionUnsupported
+	default:
+		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to compact session: %v", err))
+	}
+	return c.JSON(status, api.ErrorResponse{Code: code, Message: err.Error()})
 }
 
 // maxSummaryModelNameLen bounds the model attribution accepted on a summary

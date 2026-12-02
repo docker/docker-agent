@@ -68,7 +68,7 @@ export interface CompactSessionRequest {
 /** Go: pkg/api/types.go CompactSessionResponse */
 export interface CompactSessionResponse {
   session_id: string;
-  status: string;
+  status: CompactionStatus;
   reason?: string;
   summary?: string;
   first_kept_entry?: number;
@@ -79,6 +79,9 @@ export interface CompactSessionResponse {
   input_tokens_after: number;
   output_tokens_after: number;
 }
+
+/** Go: pkg/api/types.go CompactionStatus */
+export type CompactionStatus = 'compacted' | 'skipped';
 
 /** Go: pkg/api/types.go CreateAgentConfigRequest */
 export interface CreateAgentConfigRequest {

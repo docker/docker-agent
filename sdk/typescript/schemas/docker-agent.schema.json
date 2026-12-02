@@ -1606,7 +1606,7 @@
           "type": "string"
         },
         "status": {
-          "type": "string"
+          "$ref": "#/$defs/CompactionStatus"
         },
         "reason": {
           "type": "string"
@@ -1675,6 +1675,14 @@
         "summary",
         "provider",
         "usage"
+      ]
+    },
+    "CompactionStatus": {
+      "type": "string",
+      "$comment": "pkg/api/types.go CompactionStatus",
+      "enum": [
+        "compacted",
+        "skipped"
       ]
     },
     "Config": {

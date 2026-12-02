@@ -193,6 +193,12 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// Atomically persist the metadata and summary before mutating the live
 	// session. A failed write is a failed compaction: no success summary event
 	// is emitted and the in-memory continuation remains unchanged.
+	// A caller that abandoned the compaction (e.g. the session was deleted
+	// while the summary was being generated) must not get it persisted.
+	if err := ctx.Err(); err != nil {
+		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Session compaction canceled: %v", err)))
+		return CompactionOutcomeFailed
+	}
 	if err := flushObservers(ctx); err != nil {
 		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to flush events before session compaction: %v", err)))
 		return CompactionOutcomeFailed

@@ -491,15 +491,32 @@ $ curl -X POST http://localhost:8080/api/sessions/$SID/compact \
 
 `status` is `compacted` (a summary replaced part of the history; `summary`,
 `first_kept_entry`, `cost` and `model` describe it) or `skipped` (a no-op with
-a `reason`: nothing to compact, the model returned no summary, or a hook
-vetoed it). Compaction events are also delivered on
-`GET /api/sessions/:id/events`.
+a fixed `reason`: a `pre_compact` / `before_compaction` hook vetoed it, or
+there was nothing to compact — empty history, empty model summary or
+exhausted compaction budget). Compaction events are also delivered on
+`GET /api/sessions/:id/events`. `additional_prompt` is limited to 32 KiB.
 
-- `404 Not Found` — the session does not exist.
-- `409 Conflict` — the session has no active runtime yet (run it once first),
-  is currently running a turn, or is already being compacted.
+The compaction runs detached from the HTTP request: a client that disconnects
+does not abort it, while `DELETE /api/sessions/:id` cancels it and nothing is
+persisted. Sessions attached from a TUI (`--listen`) receive the compaction
+events on `/events` only: the TUI's transcript and context gauge are not
+updated by an HTTP-triggered compaction.
+
+Errors use the `{"code": ..., "message": ...}` body when a `code` is listed:
+
+- `400 Bad Request` — invalid JSON body or oversized `additional_prompt`.
+- `404 Not Found` (`unknown_session`) — the session does not exist.
+- `409 Conflict` — the session exists but cannot be compacted now:
+  `session_not_running` (no active runtime yet: run it once first; also
+  returned when the session is deleted during the compaction),
+  `session_busy` (a turn or another compaction request is running) or
+  `compaction_in_progress` (a compaction started elsewhere, e.g. the TUI).
+  Unlike `/status` or `/queue`, a stored session that never ran is a `409`,
+  not a `404`: it exists and only needs to be run first.
+- `501 Not Implemented` (`compaction_unsupported`) — the session's runtime
+  cannot compact on demand (e.g. a remote runtime).
 - `500 Internal Server Error` — the compaction ran but failed (e.g. the
-  summarization model returned an error).
+  summarization model returned an error or its context window is unknown).
 
 ## Idempotent follow-ups
 

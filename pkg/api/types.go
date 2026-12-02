@@ -30,6 +30,24 @@ type Agent struct {
 // that predates the endpoint).
 const ErrCodeUnknownSession = "unknown_session"
 
+// [ErrorResponse.Code] values returned by POST /api/sessions/:id/compact
+// alongside 409 Conflict / 501 Not Implemented, so clients can tell a
+// session that must be run first from one that is merely busy.
+const (
+	// ErrCodeSessionNotRunning: the session exists but has no active runtime
+	// on this server (it never ran here, or it was deleted/detached).
+	ErrCodeSessionNotRunning = "session_not_running"
+	// ErrCodeSessionBusy: the session is running a turn or another
+	// server-side operation; retry once it is idle.
+	ErrCodeSessionBusy = "session_busy"
+	// ErrCodeCompactionInProgress: another compaction of the session (e.g. a
+	// TUI /compact) is already running.
+	ErrCodeCompactionInProgress = "compaction_in_progress"
+	// ErrCodeCompactionUnsupported: the session's runtime cannot compact on
+	// demand (e.g. a remote runtime).
+	ErrCodeCompactionUnsupported = "compaction_unsupported"
+)
+
 // ErrorResponse is the body of an API error that clients may need to react
 // to programmatically. Message is human-readable; Code, when set, is a
 // stable machine-readable classifier (e.g. [ErrCodeUnknownSession]).
@@ -257,14 +275,21 @@ type CompactSessionRequest struct {
 	AdditionalPrompt string `json:"additional_prompt,omitempty"`
 }
 
-// Compaction statuses reported by [CompactSessionResponse.Status].
+// CompactionStatus is the outcome reported by [CompactSessionResponse.Status].
+type CompactionStatus string
+
 const (
 	// CompactionStatusCompacted means a summary replaced part of the history.
-	CompactionStatusCompacted = "compacted"
+	CompactionStatusCompacted CompactionStatus = "compacted"
 	// CompactionStatusSkipped means the request was a no-op: nothing to
-	// compact, the model produced no summary, or a hook vetoed it.
-	CompactionStatusSkipped = "skipped"
+	// compact, the model produced no summary, the compaction budget is
+	// exhausted, or a hook vetoed it.
+	CompactionStatusSkipped CompactionStatus = "skipped"
 )
+
+// MaxCompactAdditionalPromptBytes is the maximum size of
+// [CompactSessionRequest.AdditionalPrompt], in bytes.
+const MaxCompactAdditionalPromptBytes = 32 << 10
 
 // CompactSessionResponse is the response to POST /api/sessions/:id/compact.
 //
@@ -274,17 +299,17 @@ const (
 // applied summary and are only set when Status is "compacted"; Reason
 // explains a "skipped" status.
 type CompactSessionResponse struct {
-	SessionID          string  `json:"session_id"`
-	Status             string  `json:"status"`
-	Reason             string  `json:"reason,omitempty"`
-	Summary            string  `json:"summary,omitempty"`
-	FirstKeptEntry     int     `json:"first_kept_entry,omitempty"`
-	Cost               float64 `json:"cost,omitempty"`
-	Model              string  `json:"model,omitempty"`
-	InputTokensBefore  int64   `json:"input_tokens_before"`
-	OutputTokensBefore int64   `json:"output_tokens_before"`
-	InputTokensAfter   int64   `json:"input_tokens_after"`
-	OutputTokensAfter  int64   `json:"output_tokens_after"`
+	SessionID          string           `json:"session_id"`
+	Status             CompactionStatus `json:"status"`
+	Reason             string           `json:"reason,omitempty"`
+	Summary            string           `json:"summary,omitempty"`
+	FirstKeptEntry     int              `json:"first_kept_entry,omitempty"`
+	Cost               float64          `json:"cost,omitempty"`
+	Model              string           `json:"model,omitempty"`
+	InputTokensBefore  int64            `json:"input_tokens_before"`
+	OutputTokensBefore int64            `json:"output_tokens_before"`
+	InputTokensAfter   int64            `json:"input_tokens_after"`
+	OutputTokensAfter  int64            `json:"output_tokens_after"`
 }
 
 // AddSummaryRequest represents a request to add a summary to a session

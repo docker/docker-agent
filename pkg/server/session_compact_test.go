@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,12 +38,28 @@ type summaryModel struct {
 	reply string
 	err   error
 	calls atomic.Int32
+
+	// When gate is set, each call signals entered and then blocks until
+	// gate is closed or the request context is canceled.
+	gate    chan struct{}
+	entered chan struct{}
 }
 
 func (m *summaryModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/summary-model") }
 
-func (m *summaryModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+func (m *summaryModel) CreateChatCompletionStream(ctx context.Context, _ []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
 	m.calls.Add(1)
+	if m.gate != nil {
+		select {
+		case m.entered <- struct{}{}:
+		default:
+		}
+		select {
+		case <-m.gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 	if m.err != nil {
 		return nil, m.err
 	}
@@ -72,21 +91,36 @@ type compactServer struct {
 	store session.Store
 	sess  *session.Session
 	model *summaryModel
+	rt    *runtime.LocalRuntime
 	att   *RuntimeAttachment
 }
 
 func newCompactServer(t *testing.T, model *summaryModel, sess *session.Session) *compactServer {
+	t.Helper()
+	return newCompactServerWith(t, model, sess, nil)
+}
+
+// gatedSummaryModel returns a summary model whose calls block until the
+// returned release func is called.
+func gatedSummaryModel(reply string) (*summaryModel, func()) {
+	m := &summaryModel{reply: reply, gate: make(chan struct{}), entered: make(chan struct{}, 1)}
+	var once sync.Once
+	return m, func() { once.Do(func() { close(m.gate) }) }
+}
+
+func newCompactServerWith(t *testing.T, model *summaryModel, sess *session.Session, agentOpts []agent.Opt, rtOpts ...runtime.Opt) *compactServer {
 	t.Helper()
 	ctx := t.Context()
 
 	store := session.NewInMemorySessionStore()
 	require.NoError(t, store.AddSession(ctx, sess))
 
-	tm := team.New(team.WithAgents(agent.New("root", "root", agent.WithModel(model))))
-	rt, err := runtime.NewLocalRuntime(ctx, tm,
+	tm := team.New(team.WithAgents(agent.New("root", "root", append([]agent.Opt{agent.WithModel(model)}, agentOpts...)...)))
+	rt, err := runtime.NewLocalRuntime(ctx, tm, append([]runtime.Opt{
 		runtime.WithSessionCompaction(false),
 		runtime.WithModelStore(knownContextStore{}),
-		runtime.WithSessionStore(store))
+		runtime.WithSessionStore(store),
+	}, rtOpts...)...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 
@@ -98,6 +132,7 @@ func newCompactServer(t *testing.T, model *summaryModel, sess *session.Session) 
 		store: store,
 		sess:  sess,
 		model: model,
+		rt:    rt,
 		att:   att,
 	}
 }
@@ -167,9 +202,28 @@ func TestCompactSession_Compacts(t *testing.T) {
 	assert.Equal(t, []string{"Refactored the parser and added tests."}, summaries)
 
 	// Compaction events reach /events subscribers through the session's log.
-	seq, ok := s.sm.LastEventSeq(s.sess.ID)
-	assert.True(t, ok)
-	assert.Positive(t, seq)
+	types := loggedEventTypes(t, s.sm, s.sess.ID)
+	assert.Contains(t, types, "*runtime.SessionCompactionEvent")
+	assert.Contains(t, types, "*runtime.SessionSummaryEvent")
+	assert.Contains(t, types, "*runtime.TokenUsageEvent")
+}
+
+// loggedEventTypes replays the session's event log and returns the Go types
+// of the events appended so far.
+func loggedEventTypes(t *testing.T, sm *SessionManager, sessionID string) []string {
+	t.Helper()
+	last, ok := sm.LastEventSeq(sessionID)
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var types []string
+	sm.StreamEvents(ctx, sessionID, nil, func(seq uint64, event any) {
+		types = append(types, fmt.Sprintf("%T", event))
+		if seq >= last {
+			cancel()
+		}
+	})
+	return types
 }
 
 func TestCompactSession_ForwardsAdditionalPrompt(t *testing.T) {
@@ -204,7 +258,7 @@ func TestCompactSession_EmptySessionIsSkipped(t *testing.T) {
 	var got api.CompactSessionResponse
 	require.NoError(t, json.Unmarshal(body, &got))
 	assert.Equal(t, api.CompactionStatusSkipped, got.Status)
-	assert.Equal(t, "nothing to compact", got.Reason)
+	assert.Equal(t, skipReasonNoop, got.Reason)
 	assert.Empty(t, got.Summary)
 	assert.Zero(t, s.model.calls.Load(), "an empty session must not reach the model")
 }
