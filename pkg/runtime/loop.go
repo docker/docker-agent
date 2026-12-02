@@ -1311,12 +1311,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// Re-check steer queue: closes the race between the mid-loop drain and this stop.
 	// Routed conversations defer it to this boundary and start a new invocation.
 	if sr := r.drainSteeredQueueAtBoundary(ctx, sess, a, ls, events); sr.drained {
-		if r.applySteering(ctx, sess, a, ls, sr, events) {
-			return turnExit, turnEndReasonHookBlocked
-		}
-		r.restartRouting(sess, ls)
-		ls.compaction.AfterMessages(ctx, a, contextLimit, messageCountBefore)
-		return turnContinue, turnEndReasonSteered
+		return r.continueSteered(ctx, t, sr, messageCountBefore)
 	}
 
 	// --- FOLLOW-UP: end-of-turn injection ---
@@ -1343,11 +1338,26 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		return turnContinue, turnEndReasonContinue // re-enter the loop for a new turn
 	}
 
+	// Last read before stopping: covers steers sent during the follow-up check.
+	if sr := r.drainSteeredQueueAtBoundary(ctx, sess, a, ls, events); sr.drained {
+		return r.continueSteered(ctx, t, sr, messageCountBefore)
+	}
+
 	ls.finishReason = answer.FinishReason
 	if answer.Validated {
 		ls.finishReason = chat.FinishReasonStop
 	}
 	return turnExit, turnEndReasonNormal
+}
+
+// continueSteered runs the turn on with steers drained where it would stop.
+func (r *LocalRuntime) continueSteered(ctx context.Context, t *turn, sr steerResult, messageCountBefore int) (turnControl, string) {
+	if r.applySteering(ctx, t.sess, t.a, t.ls, sr, t.events) {
+		return turnExit, turnEndReasonHookBlocked
+	}
+	r.restartRouting(t.sess, t.ls)
+	t.ls.compaction.AfterMessages(ctx, t.a, t.contextLimit, messageCountBefore)
+	return turnContinue, turnEndReasonSteered
 }
 
 // Run executes the agent loop synchronously and returns the final session
