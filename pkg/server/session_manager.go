@@ -559,6 +559,38 @@ func (a *RuntimeAttachment) Detach() {
 	sm.finishDetach(a.sessionID, a.rs)
 }
 
+// RegisterEventSource is [SessionManager.RegisterEventSource] scoped to this
+// attachment: it is a no-op once the attachment has been detached or replaced
+// by a same-ID [SessionManager.AttachRuntime], so a late registration from a
+// closed view can neither recreate state for a detached session nor overwrite
+// the registration of its replacement.
+func (a *RuntimeAttachment) RegisterEventSource(src EventSource) {
+	a.sm.mux.Lock()
+	defer a.sm.mux.Unlock()
+	if a.ownsSessionLocked() {
+		a.sm.RegisterEventSource(a.sessionID, src)
+	}
+}
+
+// RegisterFollowUpInjector is [SessionManager.RegisterFollowUpInjector] scoped
+// to this attachment, like [RuntimeAttachment.RegisterEventSource].
+func (a *RuntimeAttachment) RegisterFollowUpInjector(fn FollowUpInjector) {
+	a.sm.mux.Lock()
+	defer a.sm.mux.Unlock()
+	if a.ownsSessionLocked() {
+		a.sm.RegisterFollowUpInjector(a.sessionID, fn)
+	}
+}
+
+// ownsSessionLocked reports whether this attachment is still the live one for
+// its session ID. Detach clears the per-ID registrations under sm.mux, so
+// checking and registering under it too cannot interleave with a detach. The
+// caller holds sm.mux.
+func (a *RuntimeAttachment) ownsSessionLocked() bool {
+	current, ok := a.sm.runtimeSessions.Load(a.sessionID)
+	return ok && current == a.rs && !a.rs.closing.Load()
+}
+
 // finishDetach drops a closing attachment's runtimeSessions entry once its
 // streaming guard is released. The identity check keeps a late finish for a
 // replaced attachment from deleting its replacement.
@@ -582,6 +614,21 @@ func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
 		return // a stream is still running; its release calls finishDetach again.
 	}
 	defer rs.streaming.Unlock()
+	// Nor while a metadata write (title, model override...) that passed its
+	// runtimeActive check before the detach is still persisting: once the entry
+	// is gone a later update takes the stored-session path, and the in-flight
+	// write would overwrite it. closing rejects new writes, so waiting for
+	// modelSwitch drains them; the wait runs in its own goroutine so that
+	// finishDetach still never blocks.
+	if !rs.modelSwitch.TryLock() {
+		go func() {
+			rs.modelSwitch.Lock()
+			rs.modelSwitch.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
+			sm.finishDetach(sessionID, rs)
+		}()
+		return
+	}
+	defer rs.modelSwitch.Unlock()
 	sm.mux.Lock()
 	defer sm.mux.Unlock()
 	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs {

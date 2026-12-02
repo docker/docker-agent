@@ -301,3 +301,96 @@ func TestDetachRuntime_ReattachContinuesSSECursor(t *testing.T) {
 	require.Equal(t, []uint64{cursor + 1}, seqs)
 	second.Detach()
 }
+
+// gatedUpdateStore holds UpdateSession open until release is closed.
+type gatedUpdateStore struct {
+	session.Store
+
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedUpdateStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	close(s.entered)
+	<-s.release
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+// TestDetachRuntime_WaitsForInFlightMetadataWrite checks that a detach does not
+// make the session look inactive while a metadata write that started before it
+// is still persisting: a later update would then take the stored-session path
+// and be overwritten by the in-flight one.
+func TestDetachRuntime_WaitsForInFlightMetadataWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	updated := make(chan error, 1)
+	go func() { updated <- sm.UpdateSessionTitle(ctx, sess.ID, "old") }()
+	<-store.entered
+
+	detached := make(chan struct{})
+	go func() {
+		attachment.Detach()
+		close(detached)
+	}()
+
+	assert.Never(t, func() bool {
+		_, ok := sm.runtimeSessions.Load(sess.ID)
+		return !ok
+	}, 100*time.Millisecond, 10*time.Millisecond, "the session must stay registered until the write is persisted")
+
+	close(store.release)
+	require.NoError(t, <-updated)
+	<-detached
+	require.Eventually(t, func() bool {
+		_, ok := sm.runtimeSessions.Load(sess.ID)
+		return !ok
+	}, 10*time.Second, time.Millisecond, "the teardown must finish once the write is persisted")
+}
+
+// TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment checks that a late
+// registration from a detached view is dropped, and that a stale attachment
+// cannot overwrite the registrations of a same-ID replacement.
+func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sm, sess := newDetachTestManager(t)
+
+	old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	old.Detach()
+	old.RegisterEventSource(blockUntilCancelled)
+	old.RegisterFollowUpInjector(func(context.Context, string) {})
+	assert.False(t, sm.HasEventSource(sess.ID), "a detached attachment must not register an event source")
+	_, ok := sm.followUpInjectors.Load(sess.ID)
+	assert.False(t, ok, "a detached attachment must not register a follow-up injector")
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	var delivered []string
+	replacement.RegisterEventSource(blockUntilCancelled)
+	replacement.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "replacement") })
+	want, ok := sm.eventLogs.Load(sess.ID)
+	require.True(t, ok)
+
+	old.RegisterEventSource(blockUntilCancelled)
+	old.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "old") })
+
+	got, ok := sm.eventLogs.Load(sess.ID)
+	require.True(t, ok)
+	assert.Same(t, want, got, "a stale attachment must not replace the event source")
+	inject, ok := sm.followUpInjectors.Load(sess.ID)
+	require.True(t, ok)
+	inject(ctx, "hi")
+	assert.Equal(t, []string{"replacement"}, delivered)
+	replacement.Detach()
+}

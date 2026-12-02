@@ -45,16 +45,16 @@ func (f *runExecFlags) recallCoordinatorOpt(ctx context.Context, rt runtime.Runt
 	return func(a *app.App) {
 		app.WithStreamGuard(attachment)(a)
 		if exposed {
-			registerAppEventSource(sm, sess.ID, a)
+			registerAppEventSource(attachment, a)
 		}
-		sm.RegisterFollowUpInjector(sess.ID, a.InjectUserMessage)
+		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
 	}, attachment.Detach
 }
 
 // registerAppEventSource exposes an App's runtime events on the control
 // plane's per-session event log (GET /api/sessions/:id/events).
-func registerAppEventSource(sm *server.SessionManager, sessionID string, a *app.App) {
-	sm.RegisterEventSource(sessionID, func(ctx context.Context, send func(any)) {
+func registerAppEventSource(attachment *server.RuntimeAttachment, a *app.App) {
+	attachment.RegisterEventSource(func(ctx context.Context, send func(any)) {
 		a.SubscribeReliable(ctx, func(msg tea.Msg) {
 			if ev, ok := msg.(runtime.Event); ok {
 				send(ev)
@@ -115,10 +115,10 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 
 	return func(a *app.App) {
 		app.WithStreamGuard(attachment)(a)
-		registerAppEventSource(sm, sess.ID, a)
+		registerAppEventSource(attachment, a)
 		// Route control-plane follow-ups and idle recalls into the TUI App so
 		// each starts a real turn and streams events to every subscriber.
-		sm.RegisterFollowUpInjector(sess.ID, a.InjectUserMessage)
+		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
 	}, attachment.Detach, nil
 }
 
