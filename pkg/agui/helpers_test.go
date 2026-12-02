@@ -189,6 +189,7 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 
 	ln := listen(t)
 	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
+	srv.approvals = newApprovals(options.ToolApproval)
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 

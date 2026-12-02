@@ -7,9 +7,11 @@ import (
 	"uuid"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // customEventPrefix namespaces the runtime events forwarded as AG-UI CUSTOM.
@@ -24,6 +26,7 @@ const (
 	emptyToolResult     = "(no output)"
 	retractedToolResult = "(retracted: the call was not executed)"
 	missingToolResult   = "(no result)"
+	abandonedToolResult = "(canceled: the run ended before reporting a result)"
 )
 
 type toolCallState int
@@ -37,8 +40,13 @@ const (
 // invocation is one tool call: the runtime may reuse a call ID in a later turn
 // (the XML fallback numbers calls from call_0), so each gets its own wire ID.
 type invocation struct {
+	key   toolCallKey
 	id    string
 	state toolCallState
+	// running: the tool runs, or its approval was answered; a result follows.
+	running bool
+	// result is what the call returned after its run was parked.
+	result string
 }
 
 // toolCallKey names a runtime call: sub-agents number their calls too.
@@ -57,6 +65,8 @@ type translator struct {
 
 	started bool
 	done    bool
+	// abandoning answers the inherited calls as soon as the run starts.
+	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
 
@@ -114,6 +124,92 @@ func newTranslator(sessionID, threadID, runID string) *translator {
 		toolCalls: make(map[toolCallKey]*invocation),
 		wireIDs:   make(map[string]bool),
 	}
+}
+
+// pausedCalls is the tool call state a resumed run inherits: the calls that
+// have no result yet, and the wire IDs already used.
+type pausedCalls struct {
+	pending []invocation
+	wireIDs []string
+}
+
+// newResumeTranslator continues a run paused on an interrupt for the call
+// resumed (a wire ID). Its pending tool calls were streamed by the
+// interrupted run: only their results follow.
+func newResumeTranslator(sessionID, threadID, runID string, paused pausedCalls, resumed string) *translator {
+	t := newTranslator(sessionID, threadID, runID)
+	for _, id := range paused.wireIDs {
+		t.wireIDs[id] = true
+	}
+	for _, p := range paused.pending {
+		call := &invocation{key: p.key, id: p.id, state: toolCallEnded, running: p.running || p.id == resumed, result: p.result}
+		t.toolCalls[p.key] = call
+		t.calls = append(t.calls, call)
+	}
+	return t
+}
+
+// newAbandonTranslator starts a run on a thread whose interrupted run ended
+// without a resume: the calls it left pending are answered first.
+func newAbandonTranslator(sessionID, threadID, runID string, paused pausedCalls) *translator {
+	t := newResumeTranslator(sessionID, threadID, runID, paused, "")
+	t.abandoning = true
+	return t
+}
+
+// record keeps the result of a pending call that ran, from the events of its
+// parked run as it is drained.
+func (p *pausedCalls) record(event runtime.Event) {
+	switch e := event.(type) {
+	case *runtime.ToolCallEvent:
+		if call := p.call(e.AgentName, e.ToolCall.ID); call != nil {
+			call.running = true
+		}
+	case *runtime.ToolCallResponseEvent:
+		// A call that never ran only gets the runtime's cancellation.
+		if call := p.call(e.AgentName, e.ToolCallID); call != nil && call.running {
+			call.result = cmp.Or(e.Response, emptyToolResult)
+		}
+	}
+}
+
+func (p *pausedCalls) call(agent, id string) *invocation {
+	for i := range p.pending {
+		if call := &p.pending[i]; call.key == (toolCallKey{agent, id}) && call.result == "" {
+			return call
+		}
+	}
+	return nil
+}
+
+// paused returns what a resumed run inherits.
+func (t *translator) paused() pausedCalls {
+	var out pausedCalls
+	for _, call := range t.calls {
+		if call.state != toolCallAnswered {
+			out.pending = append(out.pending, *call)
+		}
+	}
+	for id := range t.wireIDs {
+		out.wireIDs = append(out.wireIDs, id)
+	}
+	return out
+}
+
+// wireID returns the ID the client sees for a runtime call.
+func (t *translator) wireID(agent, id string) string {
+	if call := t.toolCalls[toolCallKey{agent, id}]; call != nil {
+		return call.id
+	}
+	return id
+}
+
+// running reports whether a call still has a result to report: an
+// interrupt waits for it, or the client would see it one run late.
+func (t *translator) running() bool {
+	return slices.ContainsFunc(t.calls, func(call *invocation) bool {
+		return call.running && call.state != toolCallAnswered
+	})
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -188,18 +284,14 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		}
 
 	case *runtime.ToolCallEvent:
-		id := e.ToolCall.ID
-		if id == "" {
-			break
+		out = t.dispatchToolCall(e.AgentName, e.ToolCall)
+		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil {
+			call.running = true
 		}
-		call := t.invocation(e.AgentName, id)
-		if call == nil {
-			out, call = t.startToolCall(out, e.AgentName, id, e.ToolCall.Function.Name)
-			if args := e.ToolCall.Function.Arguments; args != "" {
-				out = append(out, events.NewToolCallArgsEvent(call.id, args))
-			}
-		}
-		out = t.endToolCall(out, call)
+
+	case *runtime.ToolCallConfirmationEvent:
+		// The call that asks for approval is the one the client sees.
+		out = t.dispatchToolCall(e.AgentName, e.ToolCall)
 
 	case *runtime.ToolCallsRetractedEvent:
 		// A client counts a call without a result as pending.
@@ -289,7 +381,13 @@ func (t *translator) start(out []events.Event) []events.Event {
 		return out
 	}
 	t.started = true
-	return append(out, events.NewRunStartedEvent(t.threadID, t.runID))
+	out = append(out, events.NewRunStartedEvent(t.threadID, t.runID))
+	if t.abandoning {
+		for _, call := range t.calls {
+			out = t.answerToolCall(out, call, cmp.Or(call.result, abandonedToolResult))
+		}
+	}
+	return out
 }
 
 func (t *translator) finish() []events.Event {
@@ -305,6 +403,17 @@ func (t *translator) finish() []events.Event {
 	}
 	t.done = true
 	return append(out, events.NewRunFinishedEvent(t.threadID, t.runID))
+}
+
+// interrupt ends the run paused on in. Its pending tool calls are ended but
+// get no result: the resumed run sends them.
+func (t *translator) interrupt(in types.Interrupt) []events.Event {
+	out := t.closeAll(t.start(nil))
+	if t.lastError != nil {
+		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
+	}
+	t.done = true
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome([]types.Interrupt{in})))
 }
 
 func (t *translator) fail(message, code string) []events.Event {
@@ -375,11 +484,27 @@ func (t *translator) startToolCall(out []events.Event, agent, id, name string) (
 		wireID = fmt.Sprintf("%s-%d", id, n)
 	}
 	t.wireIDs[wireID] = true
-	call := &invocation{id: wireID, state: toolCallOpen}
-	t.toolCalls[toolCallKey{agent, id}] = call
+	call := &invocation{key: toolCallKey{agent, id}, id: wireID, state: toolCallOpen}
+	t.toolCalls[call.key] = call
 	t.calls = append(t.calls, call)
 	// The SDK rejects a tool call without a name.
 	return append(out, events.NewToolCallStartEvent(wireID, cmp.Or(name, "tool"))), call
+}
+
+// dispatchToolCall streams a call the model may not have streamed, and ends it.
+func (t *translator) dispatchToolCall(agent string, tc tools.ToolCall) []events.Event {
+	if tc.ID == "" {
+		return nil
+	}
+	var out []events.Event
+	call := t.invocation(agent, tc.ID)
+	if call == nil {
+		out, call = t.startToolCall(out, agent, tc.ID, tc.Function.Name)
+		if args := tc.Function.Arguments; args != "" {
+			out = append(out, events.NewToolCallArgsEvent(call.id, args))
+		}
+	}
+	return t.endToolCall(out, call)
 }
 
 func (t *translator) endToolCall(out []events.Event, call *invocation) []events.Event {
@@ -392,7 +517,8 @@ func (t *translator) endToolCall(out []events.Event, call *invocation) []events.
 
 // answerToolCall ends the call and gives it its only result.
 func (t *translator) answerToolCall(out []events.Event, call *invocation, content string) []events.Event {
-	out = t.endToolCall(out, call)
+	// A resumed run may begin with the result of its paused call.
+	out = t.endToolCall(t.start(out), call)
 	if call.state != toolCallEnded {
 		return out
 	}

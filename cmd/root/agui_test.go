@@ -1,10 +1,15 @@
 package root
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/cli"
+	"github.com/docker/docker-agent/pkg/servesafety"
+	"github.com/docker/docker-agent/pkg/session"
 )
 
 func TestAGUIRejectsUnauthenticatedNonLoopbackBind(t *testing.T) {
@@ -35,4 +40,38 @@ func TestAGUIRejectsInvalidSafety(t *testing.T) {
 	err := cmd.ExecuteContext(t.Context())
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid --safety value")
+}
+
+func TestAGUIToolApprovalIsOptIn(t *testing.T) {
+	t.Parallel()
+
+	flag := newAGUICmd().Flags().Lookup("tool-approval")
+	require.NotNil(t, flag)
+	assert.Equal(t, "false", flag.DefValue)
+}
+
+// --tool-approval raises interrupts only under a policy that asks.
+func TestAGUIWarnsWhenToolApprovalHasNoEffect(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		policy       session.SafetyPolicy
+		toolApproval bool
+		warns        bool
+	}{
+		{session.SafetyPolicyRestricted, true, true},
+		{session.SafetyPolicyAutonomous, true, true},
+		{session.SafetyPolicyBalanced, true, false},
+		{session.SafetyPolicyStrict, true, false},
+		{session.SafetyPolicyRestricted, false, false},
+	} {
+		var buf bytes.Buffer
+		reportAGUISafety(cli.NewPrinter(&buf), tc.toolApproval)(servesafety.Resolved{Policy: tc.policy, Source: servesafety.SourceDefault})
+		assert.Contains(t, buf.String(), "Tool safety policy: "+string(tc.policy))
+		if tc.warns {
+			assert.Contains(t, buf.String(), "Warning: --tool-approval has no effect with the "+string(tc.policy)+" safety policy", tc.policy)
+		} else {
+			assert.NotContains(t, buf.String(), "Warning", tc.policy)
+		}
+	}
 }

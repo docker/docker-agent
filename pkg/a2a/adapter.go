@@ -26,6 +26,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	cgenai "github.com/docker/docker-agent/pkg/telemetry/genai"
+	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/version"
 )
 
@@ -269,7 +270,7 @@ func pumpEvents(ctx agent.InvocationContext, yield func(*adksession.Event, error
 			parked.callID = e.ToolCall.ID
 			// Reset: run still carries the previous pause's value.
 			parked.rawArgs = ""
-			if _, ok := decodeToolArgs(e.ToolCall.Function.Arguments); !ok {
+			if _, ok := toolapproval.DecodeArgs(e.ToolCall.Function.Arguments); !ok {
 				parked.rawArgs = e.ToolCall.Function.Arguments
 			}
 			parked.created = time.Now()

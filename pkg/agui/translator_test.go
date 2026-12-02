@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -420,4 +421,122 @@ func TestTranslator_UnnamedToolCallIsValid(t *testing.T) {
 			require.NoError(t, out.Validate(), out.Type())
 		}
 	}
+}
+
+// An interrupt ends everything the run started but leaves the paused call
+// without a result; the resumed run sends only that result.
+func TestTranslator_InterruptAndResume(t *testing.T) {
+	t.Parallel()
+
+	call := tools.ToolCall{ID: "call-1", Function: tools.FunctionCall{Name: "lookup", Arguments: `{"city":"Paris"}`}}
+	tr := newTranslator("session", "thread", "run-1")
+	var out []events.Event
+	for _, event := range []runtime.Event{
+		runtime.StreamStarted("session", "root"),
+		runtime.AgentSwitching(true, "root", "helper"),
+		runtime.AgentChoice("helper", "session", "Let me check", "msg-1"),
+		runtime.ToolCallConfirmation(call, tools.Tool{Name: "lookup"}, "helper", nil),
+	} {
+		out = append(out, tr.translate(event)...)
+	}
+	paused := tr.paused()
+	require.Len(t, paused.pending, 1)
+	assert.Equal(t, "call-1", paused.pending[0].id)
+	out = append(out, tr.interrupt(types.Interrupt{ID: "interrupt-1", Reason: "tool_call", ToolCallID: "call-1"})...)
+	require.NoError(t, events.ValidateSequence(out))
+	assert.Nil(t, tr.translate(runtime.AgentChoice("helper", "session", "late", "msg-2")))
+
+	var kinds []events.EventType
+	for _, event := range out {
+		kinds = append(kinds, event.Type())
+	}
+	assert.Equal(t, []events.EventType{
+		events.EventTypeRunStarted,
+		events.EventTypeStepStarted,
+		events.EventTypeTextMessageStart, events.EventTypeTextMessageContent, events.EventTypeTextMessageEnd,
+		events.EventTypeToolCallStart, events.EventTypeToolCallArgs, events.EventTypeToolCallEnd,
+		events.EventTypeStepFinished,
+		events.EventTypeRunFinished,
+	}, kinds)
+	finished := out[len(out)-1].(*events.RunFinishedEvent)
+	require.NotNil(t, finished.Outcome)
+	assert.Equal(t, events.RunFinishedOutcomeTypeInterrupt, finished.Outcome.Type)
+
+	resumed := newResumeTranslator("session", "thread", "run-2", paused, "call-1")
+	got := translateAll(t, resumed,
+		runtime.ToolCall(call, tools.Tool{Name: "lookup"}, "helper"),
+		runtime.ToolCallResponse("call-1", tools.Tool{Name: "lookup"}, tools.ResultSuccess("sunny"), "sunny", "helper"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
+	)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread",
+		"TOOL_CALL_RESULT content=sunny messageId=call-1-result role=tool toolCallId=call-1",
+		"RUN_FINISHED runId=run-2 threadId=thread",
+	}, got)
+}
+
+// A resumed run keeps the wire IDs of the paused one: a reused call ID never
+// names two calls the client has seen.
+func TestTranslator_ResumeKeepsWireIDs(t *testing.T) {
+	t.Parallel()
+
+	call := tools.ToolCall{ID: "call_0", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	tr := newTranslator("session", "thread", "run-1")
+	translateAll(t, tr,
+		runtime.ToolCall(call, tools.Tool{}, "root"),
+		runtime.ToolCallResponse("call_0", tools.Tool{Name: "lookup"}, nil, "first", "root"),
+		runtime.ToolCallConfirmation(call, tools.Tool{Name: "lookup"}, "root", nil),
+	)
+	assert.Equal(t, "call_0-2", tr.wireID("root", "call_0"))
+
+	resumed := newResumeTranslator("session", "thread", "run-2", tr.paused(), "call_0-2")
+	got := translateAll(t, resumed,
+		runtime.ToolCall(call, tools.Tool{Name: "lookup"}, "root"),
+		runtime.ToolCallResponse("call_0", tools.Tool{Name: "lookup"}, nil, "second", "root"),
+		runtime.ToolCall(call, tools.Tool{}, "root"),
+		runtime.ToolCallResponse("call_0", tools.Tool{Name: "lookup"}, nil, "third", "root"),
+		runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal),
+	)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread",
+		"TOOL_CALL_RESULT content=second messageId=call_0-2-result role=tool toolCallId=call_0-2",
+		"TOOL_CALL_START toolCallId=call_0-3 toolCallName=lookup",
+		"TOOL_CALL_ARGS delta={} toolCallId=call_0-3",
+		"TOOL_CALL_END toolCallId=call_0-3",
+		"TOOL_CALL_RESULT content=third messageId=call_0-3-result role=tool toolCallId=call_0-3",
+		"RUN_FINISHED runId=run-2 threadId=thread",
+	}, got)
+}
+
+// A parked run drained on expiry: a pending call that ran keeps its result
+// for the run that abandons the interrupt; one that never ran is canceled.
+func TestTranslator_AbandonKeepsResultsOfCallsThatRan(t *testing.T) {
+	t.Parallel()
+
+	lookup := tools.Tool{Name: "lookup"}
+	stream := make(chan runtime.Event, 3)
+	stream <- runtime.ToolCall(tools.ToolCall{ID: "call-2", Function: tools.FunctionCall{Name: "lookup"}}, lookup, "root")
+	stream <- runtime.ToolCallResponse("call-2", lookup, tools.ResultSuccess("sunny"), "sunny", "root")
+	stream <- runtime.ToolCallResponse("call-1", lookup, tools.ResultError("canceled"), "canceled", "root")
+	close(stream)
+	var released bool
+	run := &parkedRun{
+		liveRun: &liveRun{cancel: func() {}, events: stream, release: func() { released = true }},
+		pendingCalls: &pausedCalls{pending: []invocation{
+			{key: toolCallKey{"root", "call-1"}, id: "call-1", state: toolCallEnded},
+			{key: toolCallKey{"root", "call-2"}, id: "call-2", state: toolCallEnded},
+		}},
+	}
+	run.cancelAndDrain()
+	require.True(t, released)
+
+	tr := newAbandonTranslator("session", "thread", "run-2", *run.pendingCalls)
+	out := append(tr.start(nil), tr.finish()...)
+	var results []string
+	for _, ev := range out {
+		if r, ok := ev.(*events.ToolCallResultEvent); ok {
+			results = append(results, r.ToolCallID+"="+r.Content)
+		}
+	}
+	assert.Equal(t, []string{"call-1=" + abandonedToolResult, "call-2=sunny"}, results)
 }

@@ -19,10 +19,11 @@ Any AG-UI client can talk to the agent, whatever its language: the
 TypeScript, Python, Go and more. You don't write protocol code.
 
 > [!WARNING]
-> **First step of AG-UI support**
+> **Early AG-UI support**
 >
-> This release covers a streaming chat. Human-in-the-loop, frontend tools,
-> shared state and attachments are not implemented yet. See
+> This release covers a streaming chat and, with `--tool-approval`, tool
+> approval through interrupts. Elicitation, frontend tools, shared state and
+> attachments are not implemented yet. See
 > [Current limitations](#current-limitations).
 
 ## Usage
@@ -167,11 +168,14 @@ Notes:
 - Every tool call has a `TOOL_CALL_RESULT` before `RUN_FINISHED`, so a client
   finds no pending call. A call the model started and a provider fallback then
   withdrew was never executed: its result is
-  `(retracted: the call was not executed)`.
-- A `toolCallId` names one call within the run. Models whose tool calls are
+  `(retracted: the call was not executed)`. The exception is a run paused on an
+  [interrupt](#tool-approval-interrupts): its calls without a result get it in
+  the resumed run.
+- A `toolCallId` names one call within the run and the runs that resume it. Models whose tool calls are
   parsed from text reuse IDs from one turn to the next (`call_0`): a reused ID
   gets a suffix (`call_0-2`).
-- `RUN_FINISHED` means the run completed normally. A run that was cut short
+- `RUN_FINISHED` means the run completed normally, or paused on an interrupt
+  when it carries `outcome: {"type": "interrupt"}`. A run that was cut short
   ends with `RUN_ERROR`, whose `code` is:
   - `canceled` for a run canceled on the server. A client that disconnects
     cancels its run and receives nothing more.
@@ -201,11 +205,13 @@ nothing: the same `threadId` still accepts a valid request.
 | `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message; those trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). The content of earlier messages is not read. |
 | `tools`          | Must be empty: frontend tools are not supported.                           |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
-| `resume`         | Must be empty: interrupts are not supported.                               |
+| `resume`         | Only with `--tool-approval`, to resolve an interrupt: see [Tool approval](#tool-approval-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
-`tools`, `state` and `resume` are rejected rather than silently ignored, so a
-client finds out immediately that a feature it relies on is missing.
+`tools` and `state` are rejected rather than silently ignored, so a client
+finds out immediately that a feature it relies on is missing. So is `resume`
+when the server runs without `--tool-approval`. A request with `resume` does
+not need to end with a user message.
 
 Other responses:
 
@@ -213,7 +219,7 @@ Other responses:
 | ------ | --------------------------------------------------------------------------------- |
 | `401`  | `--auth-token` is set and the bearer token is missing or wrong.                    |
 | `403`  | No `--auth-token`, loopback listener, and the `Host` header is not a loopback name. |
-| `409`  | The thread has a run in progress, or its session ID is taken by another kind of session. |
+| `409`  | The thread has a run in progress or paused on an interrupt, its session ID is taken by another kind of session, or a `resume` resolves an interrupt that is no longer pending (already resolved, or lost in a restart). |
 | `413`  | The request body is larger than 8 MiB.                                             |
 | `415`  | `Content-Type` is not `application/json`.                                          |
 | `503`  | The server is shutting down.                                                       |
@@ -231,6 +237,9 @@ ignores cancellation) is abandoned: the process exits without it.
   run.
 - Runs are not resumed at startup. The thread keeps what was stored before the
   interruption; output an abandoned run produced after that point is lost.
+- Runs paused on an interrupt are canceled at shutdown: their paused call is
+  answered as canceled. After a restart, resolving their interrupt fails with
+  `409 Conflict`.
 - After a restart the thread accepts a new run. Send a new user message, or
   resend the same messages if the interrupted run had stored no output yet
   (see [Threads and sessions](#threads-and-sessions)).
@@ -270,14 +279,142 @@ AG-UI threads default to the `restricted` tool safety policy. Precedence is the
 `balanced`, or `restricted`; `--safety autonomous` is the only way to opt in to
 autonomous tool execution.
 
-Nobody can approve a tool call over AG-UI yet. A tool call that the policy does
-not allow is denied, and the agent is told so. An elicitation request from an
-MCP server is declined.
+By default nobody can approve a tool call over AG-UI: a call that would ask for
+confirmation is denied, and the agent is told so. `--tool-approval` lets the
+client approve it instead (see below). An elicitation request from an MCP
+server is declined in both cases.
+
+## Tool approval (interrupts)
+
+With `--tool-approval`, a tool call that would ask for confirmation pauses the
+run, and the client approves or rejects it through an AG-UI interrupt. Calls
+that the policy allows or denies outright are unchanged. `restricted` denies
+instead of asking and `autonomous` never asks, so pair the flag with `strict`
+or `balanced`; the server prints a warning at startup otherwise:
+
+```bash
+$ docker agent serve ag-ui ./agent.yaml --safety balanced --tool-approval
+```
+
+When a call needs approval, the run streams the call (`TOOL_CALL_START`,
+`TOOL_CALL_ARGS` with the raw arguments, `TOOL_CALL_END`), gives it no result,
+and ends with an interrupt:
+
+```json
+{
+  "type": "RUN_FINISHED",
+  "threadId": "thread-1",
+  "runId": "run-1",
+  "outcome": {
+    "type": "interrupt",
+    "interrupts": [{
+      "id": "interrupt-9b6c…",
+      "reason": "tool_call",
+      "message": "Tool \"shell\" requires approval",
+      "toolCallId": "call_123",
+      "expiresAt": "2026-12-01T16:00:00Z",
+      "metadata": {
+        "ag-ui:tool-execution": "server",
+        "toolName": "shell",
+        "arguments": "{\"cmd\":\"ls -la\"}",
+        "grant": "shell:cmd=ls*",
+        "grantLabel": "allow ls* in this thread"
+      },
+      "responseSchema": {
+        "type": "object",
+        "required": ["decision"],
+        "additionalProperties": false,
+        "properties": {
+          "decision": {"type": "string", "enum": ["approve", "approve-in-context", "reject"]},
+          "reason": {"type": "string"},
+          "grant": {"type": "string", "const": "shell:cmd=ls*"}
+        }
+      }
+    }]
+  }
+}
+```
+
+`metadata.arguments` holds the arguments verbatim, also when they are not
+valid JSON: some tools repair and run such arguments.
+`"ag-ui:tool-execution": "server"` marks the tool as run by the server: the
+client sends a decision, never a result of its own.
+
+The client resolves the interrupt with a new run on the same `threadId`. It
+must not send a new user message with it; resending the history is fine:
+
+```json
+{
+  "threadId": "thread-1",
+  "runId": "run-2",
+  "messages": [...],
+  "resume": [{
+    "interruptId": "interrupt-9b6c…",
+    "status": "resolved",
+    "payload": {"decision": "approve"}
+  }]
+}
+```
+
+`decision` is one of:
+
+- `approve`: run this call only; the next matching call asks again.
+- `approve-in-context`: run it and allow later calls matching `grant` in this
+  thread. The grant is stored with the thread's session, so it survives a
+  restart. As in the TUI, a shell command grants its first word
+  (`ls` → `shell:cmd=ls*`); other tools grant the tool name. Only offered when
+  the interrupt has a `grant`: a shell call that cannot be scoped to one
+  command (empty, or a glob, `:` or `\` in its first word) has none. `grant`
+  in the payload is optional, must equal the interrupt's, and is refused when
+  the interrupt has none. The grant is stored before the call runs: if that
+  fails, the resume gets `500` and the interrupt stays pending for a retry.
+- `reject`: skip it, with an optional `reason` passed to the model.
+
+`status: "cancelled"` (without `payload`) rejects the call too.
+
+The resumed run starts with `RUN_STARTED`, sends the `TOOL_CALL_RESULT` of the
+paused call (no new `TOOL_CALL_START`), and continues. It may pause again on
+another call.
+
+Rules:
+
+- A resume is validated before anything changes. It must address the pending
+  interrupt of its thread and nothing else: an unknown `interruptId` (or one
+  from another thread), a decision outside the schema, an unknown or mistyped
+  payload field, or a new user message gets `400 Bad Request`. The run stays
+  paused and a valid resume still works.
+- A paused run holds its thread: a request without `resume` gets
+  `409 Conflict` until the interrupt is resolved. Its background agents keep
+  running; they are stopped once the run ends, expires or is canceled.
+- Paused runs are held in memory. Once `expiresAt` has passed the run is
+  canceled and its call answered as canceled: a resume that resolves the
+  interrupt gets `400 Bad Request` (`expired`). As the AG-UI coverage rule
+  requires, the client moves past it with a `cancelled` entry, alone or with a
+  new user message. That run starts with a `TOOL_CALL_RESULT` for each call
+  the paused run left without one (its real result if the call ran, canceled
+  otherwise), then answers the message if there is one.
+- At shutdown, paused runs are canceled. After a restart their interrupt can
+  no longer be resolved (`409 Conflict`); a `cancelled` entry is accepted as
+  above, but the server no longer knows the calls to answer, so a client that
+  tracks pending tool calls must drop them itself. Delivery is best effort: a
+  client that loses the `RUN_FINISHED` can still resolve the interrupt before
+  it expires.
+- Only calls of the thread itself can be approved. Sub-agents reached through
+  `transfer_task` and background agents keep denying.
 
 ## Current limitations
 
-- **No human-in-the-loop.** Tool approval and elicitation through AG-UI
-  interrupts are not implemented (`resume` is rejected).
+- **No elicitation.** MCP elicitation requests are declined; only tool calls
+  raise interrupts, and only with `--tool-approval`.
+- **Interrupts don't survive a restart.** Paused runs are held in memory.
+- **One interrupt per run.** Parallel calls that need approval are asked one
+  run at a time, not as several interrupts in one `RUN_FINISHED`. A run
+  resumed on one of them reports the results of the calls of its turn that
+  are running before it pauses on the next, waiting at most 5 seconds for
+  them; a result that comes later is reported by the next run. An approval a
+  running tool asks for (a command embedded in a skill) is not held.
+- **No messages snapshot.** No `MESSAGES_SNAPSHOT` is sent before an
+  interrupt; the client keeps the history it streamed.
 - **No frontend tools.** A non-empty `tools` field is rejected.
 - **No shared state.** `STATE_SNAPSHOT` and `STATE_DELTA` are never sent, and a
   non-empty `state` is rejected.
