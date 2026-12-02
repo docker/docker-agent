@@ -92,6 +92,7 @@ type Session struct {
 	turns       chan struct{}
 	cancel      context.CancelFunc
 	generation  uint64
+	steering    turnSteering
 	closed      bool
 	loading     bool
 	failed      error
@@ -101,9 +102,10 @@ type Session struct {
 
 var errSessionClosed = errors.New("ACP session closed")
 
-func (s *Session) cancelTurn() {
+func (s *Session) cancelTurn(ctx context.Context) {
 	s.mu.Lock()
 	cancel := s.cancel
+	s.endSteeringLocked(ctx)
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -120,6 +122,7 @@ func (s *Session) close(ctx context.Context) <-chan struct{} {
 	if s.cancel != nil {
 		s.cancel()
 	}
+	s.endSteeringLocked(ctx)
 	s.initTurns()
 	s.cleanupDone = make(chan struct{})
 	var terminalsClosed chan error
@@ -172,63 +175,90 @@ func (s *Session) initTurns() {
 	}
 }
 
+// turnReservation is a turn that owns a generation but not yet the run token.
+type turnReservation struct {
+	ctx        context.Context //nolint:containedctx // handed to admitTurn
+	cancel     context.CancelFunc
+	generation uint64
+	previous   context.CancelFunc
+	turns      chan struct{}
+}
+
+// activeTurn holds the run token until finish.
+type activeTurn struct {
+	ctx        context.Context //nolint:containedctx // the turn's lifetime
+	generation uint64
+	finish     func()
+}
+
 func (s *Session) startTurn(ctx context.Context) (context.Context, func(), error) {
-	if err := ctx.Err(); err != nil {
+	turn, err := s.beginTurn(ctx)
+	if err != nil {
 		return nil, nil, err
 	}
+	return turn.ctx, turn.finish, nil
+}
 
-	turnCtx, cancel := context.WithCancel(ctx)
+func (s *Session) beginTurn(ctx context.Context) (*activeTurn, error) {
 	s.mu.Lock()
+	reservation, err := s.reserveTurnLocked(ctx, true)
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return s.admitTurn(reservation)
+}
+
+// reserveTurnLocked makes the new turn steerable at once, so steers never fall
+// between two turns. Without preempt it runs after the current turn instead of
+// cancelling it. Called with s.mu held.
+func (s *Session) reserveTurnLocked(ctx context.Context, preempt bool) (*turnReservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.closed {
-		s.mu.Unlock()
-		cancel()
-		return nil, nil, errSessionClosed
+		return nil, errSessionClosed
 	}
 	if s.loading {
-		s.mu.Unlock()
-		cancel()
-		return nil, nil, acp.NewInvalidRequest("session is loading; retry after load completes")
+		return nil, acp.NewInvalidRequest("session is loading; retry after load completes")
 	}
 	if s.terminals != nil {
 		if err := s.terminals.failure(); err != nil {
-			s.mu.Unlock()
-			cancel()
-			return nil, nil, err
+			return nil, err
 		}
 	}
 	if s.failed != nil {
-		err := s.failed
-		s.mu.Unlock()
-		cancel()
-		return nil, nil, err
+		return nil, s.failed
 	}
-	if err := ctx.Err(); err != nil {
-		s.mu.Unlock()
-		cancel()
-		return nil, nil, err
-	}
+	turnCtx, cancel := context.WithCancel(ctx)
 	s.initTurns()
-	turns := s.turns
-	previous := s.cancel
+	var previous context.CancelFunc
+	if preempt {
+		previous = s.cancel
+	}
 	s.generation++
-	generation := s.generation
 	s.cancel = cancel
-	s.mu.Unlock()
+	s.endSteeringLocked(ctx)
+	s.steering.turn = s.generation
+	return &turnReservation{ctx: turnCtx, cancel: cancel, generation: s.generation, previous: previous, turns: s.turns}, nil
+}
 
-	if previous != nil {
-		previous()
+func (s *Session) admitTurn(r *turnReservation) (*activeTurn, error) {
+	if r.previous != nil {
+		r.previous()
 	}
 
+	turns := r.turns
 	select {
-	case <-turnCtx.Done():
-		s.clearTurn(generation, cancel)
+	case <-r.ctx.Done():
+		s.clearTurn(r.ctx, r.generation, r.cancel)
 		s.mu.Lock()
 		closed := s.closed
 		s.mu.Unlock()
 		if closed {
-			return nil, nil, errSessionClosed
+			return nil, errSessionClosed
 		}
-		return nil, nil, turnCtx.Err()
+		return nil, r.ctx.Err()
 	case <-turns:
 	}
 
@@ -238,37 +268,40 @@ func (s *Session) startTurn(ctx context.Context) (context.Context, func(), error
 	if s.terminals != nil {
 		failed = errors.Join(failed, s.terminals.failure())
 	}
-	current := s.generation == generation
-	err := turnCtx.Err()
+	current := s.generation == r.generation
+	err := r.ctx.Err()
 	s.mu.Unlock()
 	if closed || failed != nil || !current || err != nil {
 		turns <- struct{}{}
-		s.clearTurn(generation, cancel)
+		s.clearTurn(r.ctx, r.generation, r.cancel)
 		if closed {
-			return nil, nil, errSessionClosed
+			return nil, errSessionClosed
 		}
 		if failed != nil {
-			return nil, nil, failed
+			return nil, failed
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		return nil, nil, context.Canceled
+		return nil, context.Canceled
 	}
 
 	finish := func() {
 		turns <- struct{}{}
-		s.clearTurn(generation, cancel)
+		s.clearTurn(r.ctx, r.generation, r.cancel)
 	}
-	return turnCtx, finish, nil
+	return &activeTurn{ctx: r.ctx, generation: r.generation, finish: finish}, nil
 }
 
-func (s *Session) clearTurn(generation uint64, cancel context.CancelFunc) {
+func (s *Session) clearTurn(ctx context.Context, generation uint64, cancel context.CancelFunc) {
 	cancel()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.generation == generation {
 		s.cancel = nil
+	}
+	if s.steering.turn == generation {
+		s.endSteeringLocked(ctx)
 	}
 }
 
@@ -379,6 +412,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 				Sse:  true,
 			},
 		},
+		Meta: map[string]any{steeringCapabilityKey: map[string]any{"supported": true}},
 	}, nil
 }
 
@@ -728,7 +762,7 @@ func (a *Agent) Cancel(ctx context.Context, params acp.CancelNotification) error
 	a.mu.Unlock()
 
 	if ok && acpSess != nil {
-		acpSess.cancelTurn()
+		acpSess.cancelTurn(ctx)
 	}
 
 	return nil
@@ -741,32 +775,62 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	sid := string(params.SessionId)
 	slog.DebugContext(ctx, "ACP Prompt called", "session_id", sid)
 
-	a.mu.Lock()
-	if err := a.authenticationErrorLocked(); err != nil {
-		a.mu.Unlock()
+	acpSess, err := a.promptSession(sid)
+	if err != nil {
 		return acp.PromptResponse{}, err
+	}
+	turn, err := acpSess.beginTurn(ctx)
+	if err != nil {
+		return turnStartResponse(sid, err)
+	}
+	return a.runTurn(acpSess, turn, a.promptInput(acpSess, params.Prompt))
+}
+
+func (a *Agent) promptSession(sid string) (*Session, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.authenticationErrorLocked(); err != nil {
+		return nil, err
 	}
 	acpSess, ok := a.sessions[sid]
-	a.mu.Unlock()
-
 	if !ok {
+		return nil, sessionNotFound(sid)
+	}
+	return acpSess, nil
+}
+
+func turnStartResponse(sid string, err error) (acp.PromptResponse, error) {
+	if errors.Is(err, errSessionClosed) {
 		return acp.PromptResponse{}, sessionNotFound(sid)
 	}
-
-	turnCtx, finish, err := acpSess.startTurn(ctx)
-	if err != nil {
-		if errors.Is(err, errSessionClosed) {
-			return acp.PromptResponse{}, sessionNotFound(sid)
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
-		}
-		return acp.PromptResponse{}, err
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
-	defer finish()
-	turnCtx = withSessionID(turnCtx, sid)
+	return acp.PromptResponse{}, err
+}
+
+// turnInput resolves, inside the turn, the user message it answers; handled
+// means a command already answered it.
+type turnInput func(ctx context.Context) (msg *session.Message, handled bool, err error)
+
+func (a *Agent) promptInput(acpSess *Session, prompt []acp.ContentBlock) turnInput {
+	return func(ctx context.Context) (*session.Message, bool, error) {
+		prompt, handled, err := a.dispatchCommand(ctx, acpSess, prompt)
+		if err != nil || handled {
+			return nil, handled, err
+		}
+		return a.buildUserMessage(ctx, acpSess.id, prompt), false, nil
+	}
+}
+
+// runTurn runs an admitted turn; steers its run leaves unread go to a
+// following turn.
+func (a *Agent) runTurn(acpSess *Session, turn *activeTurn, input turnInput) (resp acp.PromptResponse, err error) {
+	defer turn.finish()
+	defer func() { a.settleSteering(acpSess, turn, err == nil && resp.StopReason == acp.StopReasonEndTurn) }()
+	turnCtx := withSessionID(turn.ctx, acpSess.id)
 	turnCtx = context.WithValue(turnCtx, terminalOwnerKey{}, acpSess.terminals)
-	prompt, handled, err := a.dispatchCommand(turnCtx, acpSess, params.Prompt)
+	userMsg, handled, err := input(turnCtx)
 	if turnCtx.Err() != nil {
 		return acp.PromptResponse{StopReason: acp.StopReasonCancelled}, nil
 	}
@@ -776,11 +840,11 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	if handled {
 		return acp.PromptResponse{StopReason: acp.StopReasonEndTurn}, nil
 	}
-	userMsg := a.buildUserMessage(turnCtx, sid, prompt)
-	if userMsg != nil && (userMsg.Message.Content != "" || len(userMsg.Message.MultiContent) > 0) {
+	if userMsg.Message.Content != "" || len(userMsg.Message.MultiContent) > 0 {
 		userMsg.Message.MessageID = uuid.NewV4().String()
 		acpSess.sess.AddMessage(userMsg)
 	}
+	acpSess.startSteering(turnCtx, turn.generation)
 
 	stopReason, err := a.runAgent(turnCtx, acpSess)
 	if turnCtx.Err() != nil {
@@ -789,7 +853,6 @@ func (a *Agent) Prompt(ctx context.Context, params acp.PromptRequest) (acp.Promp
 	if err != nil {
 		return acp.PromptResponse{}, err
 	}
-
 	return acp.PromptResponse{StopReason: stopReason}, nil
 }
 
@@ -867,6 +930,10 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 
 		case *runtime.MessageAddedEvent:
 			messages.finish(e.SessionID, e.AgentName)
+
+		case *runtime.UserMessageEvent:
+			// The run read its steer queue, which may have room again.
+			acpSess.queueHeldSteers(ctx)
 
 		case *runtime.ToolCallConfirmationEvent:
 			state, err := toolCalls.report(ctx, a, acpSess, e.AgentName, e.ToolCall, e.ToolDefinition, acp.ToolCallStatusPending)
