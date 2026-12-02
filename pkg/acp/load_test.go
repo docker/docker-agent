@@ -25,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 )
 
 func loadRequest(s *Session) acpsdk.LoadSessionRequest {
@@ -106,6 +107,29 @@ func TestLoadReplaysHistoryWithoutExecution(t *testing.T) {
 	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(s.id), Cwd: s.workingDir})
 	require.NoError(t, err)
 	assert.Len(t, out.lines(), firstCount*2+1, "resume only refreshes commands")
+}
+
+func TestLoadReplaysTodoPlan(t *testing.T) {
+	t.Parallel()
+	a, s := newResumeFixture(t, t.TempDir())
+	out := &captureWriter{}
+	captureReplay(t, a, out)
+	call := tools.ToolCall{ID: "plan", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos, Arguments: `{"descriptions":["plan","ship"]}`}}
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}, ToolDefinitions: []tools.Tool{{Name: todo.ToolNameCreateTodos, Category: "todo"}}}})
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: "plan", Content: "created", ToolResultMeta: []todo.Todo{
+		{ID: "todo_1", Description: "plan", Status: "completed"},
+		{ID: "todo_2", Description: "ship", Status: "in-progress"},
+	}}})
+	_, err := a.LoadSession(t.Context(), loadRequest(s))
+	require.NoError(t, err)
+	updates := replayUpdates(t, out, s.id)
+	require.Len(t, updates, 4)
+	require.NotNil(t, updates[1].ToolCallUpdate)
+	require.NotNil(t, updates[2].Plan, "the plan follows the todo result that set it")
+	assert.Equal(t, []acpsdk.PlanEntry{
+		{Content: "plan", Status: acpsdk.PlanEntryStatusCompleted, Priority: acpsdk.PlanEntryPriorityMedium},
+		{Content: "ship", Status: acpsdk.PlanEntryStatusInProgress, Priority: acpsdk.PlanEntryPriorityMedium},
+	}, updates[2].Plan.Entries)
 }
 
 func TestLoadToolOccurrencesAndMissingResults(t *testing.T) {
