@@ -77,7 +77,7 @@ func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
 // into every model call (see [LocalRuntime.executeSessionStartHooks]), so
 // env / cwd / OS info is automatically present after a compaction without
 // any extra dispatch.
-func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) *CompactionResult {
+func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink, guard CompactionCommitGuard) *CompactionResult {
 	res := &CompactionResult{}
 	result, attempt := r.generateCompactionAttempt(ctx, sess, a, additionalPrompt, reason, events)
 	if result == nil {
@@ -95,7 +95,7 @@ func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *
 		}
 		return res
 	}
-	outcome, err := r.applyCompactionResultErr(ctx, sess, a, result, reason, events)
+	outcome, err := r.applyCompactionResultErr(ctx, sess, a, result, reason, events, guard)
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
 	if outcome != CompactionOutcomeApplied {
 		res.Status, res.Err = CompactionFailed, cmp.Or(err, errors.New("compaction failed"))
@@ -212,13 +212,13 @@ func (r *LocalRuntime) generateCompactionAttempt(ctx context.Context, sess *sess
 }
 
 func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
-	outcome, _ := r.applyCompactionResultErr(ctx, sess, a, result, reason, events)
+	outcome, _ := r.applyCompactionResultErr(ctx, sess, a, result, reason, events, nil)
 	return outcome
 }
 
 // applyCompactionResultErr is applyCompactionResult that also returns the
 // cause of a failed outcome.
-func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) (string, error) {
+func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink, guard CompactionCommitGuard) (string, error) {
 	contextLimit := r.compactionContextLimit(ctx, a)
 	// Capture the pre-compaction token counts so the after_compaction
 	// hook can observe what was summarized ("compacted from X to Y").
@@ -249,7 +249,7 @@ func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *sessi
 	// The commit is refused once ctx is canceled (the caller abandoned the
 	// compaction, e.g. the session was deleted) and runs through the
 	// caller's commit guard, if any, so it can be serialised with deletion.
-	if err := commitCompaction(ctx, func() error {
+	if err := commitCompaction(ctx, guard, func() error {
 		return r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item)
 	}); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)

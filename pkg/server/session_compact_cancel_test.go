@@ -157,6 +157,8 @@ func TestCompactSession_ClientDisconnectDoesNotAbort(t *testing.T) {
 		stored, err := s.store.GetSession(t.Context(), s.sess.ID)
 		return err == nil && hasSummary(stored)
 	}, 10*time.Second, 10*time.Millisecond, "the summary must be persisted despite the disconnect")
+	// The detached compaction must be over before the runtime is closed.
+	waitStreamIdle(t, s.sm, s.sess.ID, s.att.rs)
 }
 
 // TestCompactSession_ConcurrentRequests: a second compaction while the first

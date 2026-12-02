@@ -62,6 +62,10 @@ type SessionManager struct {
 	sessionStore    session.Store
 	Sources         config.Sources
 
+	// beforeCompactionRelease, when set (tests only), runs at the end of a
+	// manual compaction while it still holds the stream guard.
+	beforeCompactionRelease atomic.Pointer[func(sessionID string, rs *activeRuntimes)]
+
 	runConfig *config.RuntimeConfig
 
 	// sessionWorkingDirRoot, when non-empty, confines the user-supplied
@@ -1588,12 +1592,26 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 	if !acquired {
 		return rt.runtime.Steer(ctx, msg)
 	}
+	if err := sm.startTurnLocked(ctx, sessionID, rt, msg); err != nil {
+		rt.unlockStream(sm, sessionID)
+		return err
+	}
+	return nil
+}
 
+// errTurnMessageAdded marks a [SessionManager.startTurnLocked] failure that
+// happened after msg was appended to the live session (persisting it
+// failed): the message is not lost, so it must not be queued again.
+var errTurnMessageAdded = errors.New("message added to the live session but not persisted")
+
+// startTurnLocked starts a headless turn for msg. The caller holds
+// rt.streaming; on success the turn's goroutine owns it and releases it when
+// the turn ends, on error the caller still owns it.
+func (sm *SessionManager) startTurnLocked(ctx context.Context, sessionID string, rt *activeRuntimes, msg runtime.QueuedMessage) error {
 	runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
 	rt.modelSwitch.Lock()
 	if !sm.runtimeActive(sessionID, rt) {
 		rt.modelSwitch.Unlock()
-		rt.unlockStream(sm, sessionID)
 		runCancel()
 		return ErrSessionNotRunning
 	}
@@ -1603,7 +1621,6 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 		sess, err = sm.sessionStore.GetSession(ctx, sessionID)
 		if err != nil {
 			rt.modelSwitch.Unlock()
-			rt.unlockStream(sm, sessionID)
 			runCancel()
 			return err
 		}
@@ -1611,8 +1628,10 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 	sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
 	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
 		rt.modelSwitch.Unlock()
-		rt.unlockStream(sm, sessionID)
 		runCancel()
+		if sess == rt.session {
+			return fmt.Errorf("%w: %w", errTurnMessageAdded, err)
+		}
 		return err
 	}
 	rt.session = sess

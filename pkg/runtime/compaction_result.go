@@ -76,25 +76,17 @@ func WithCompactionCommitGuard(guard CompactionCommitGuard) CompactOption {
 	return func(o *compactOptions) { o.commitGuard = guard }
 }
 
-type commitGuardKey struct{}
-
-func contextWithCommitGuard(ctx context.Context, guard CompactionCommitGuard) context.Context {
-	if guard == nil {
-		return ctx
-	}
-	return context.WithValue(ctx, commitGuardKey{}, guard)
-}
-
-// commitCompaction runs commit through the guard carried by ctx, if any,
-// and refuses to commit once ctx is canceled.
-func commitCompaction(ctx context.Context, commit func() error) error {
+// commitCompaction runs commit through guard, if any, and refuses to
+// commit once ctx is canceled. The guard is passed explicitly (not through
+// ctx) so it is not inherited by the compaction agent and its tools.
+func commitCompaction(ctx context.Context, guard CompactionCommitGuard, commit func() error) error {
 	guarded := func() error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(errCompactionCommitRefused, err)
 		}
 		return commit()
 	}
-	if guard, ok := ctx.Value(commitGuardKey{}).(CompactionCommitGuard); ok {
+	if guard != nil {
 		return guard(guarded)
 	}
 	return guarded()

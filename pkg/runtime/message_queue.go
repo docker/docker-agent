@@ -99,6 +99,14 @@ func (q *inMemoryMessageQueue) Dequeue(_ context.Context) (QueuedMessage, bool) 
 	return msg, true
 }
 
+// pushFront puts msg back at the head of the queue, bypassing the capacity
+// check: it is only used to return a message that was just dequeued.
+func (q *inMemoryMessageQueue) pushFront(msg QueuedMessage) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.messages = append([]QueuedMessage{msg}, q.messages...)
+}
+
 func (q *inMemoryMessageQueue) Drain(_ context.Context) []QueuedMessage {
 	q.mu.Lock()
 	defer q.mu.Unlock()

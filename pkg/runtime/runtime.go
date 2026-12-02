@@ -1519,14 +1519,57 @@ func (r *LocalRuntime) FollowUp(ctx context.Context, msg QueuedMessage) error {
 	return nil
 }
 
+// QueueKind names the queue a [QueuedMessage] was taken from.
+type QueueKind string
+
+const (
+	// QueueSteer is the mid-turn steering queue (see [LocalRuntime.Steer]).
+	QueueSteer QueueKind = "steer"
+	// QueueFollowUp is the end-of-turn follow-up queue (see [LocalRuntime.FollowUp]).
+	QueueFollowUp QueueKind = "follow_up"
+)
+
 // TakeQueuedMessage removes and returns the next pending steer message, or
-// else the next follow-up, for embedders that start a turn on behalf of input
-// queued while no agent loop was running (e.g. during a manual compaction).
-func (r *LocalRuntime) TakeQueuedMessage(ctx context.Context) (QueuedMessage, bool) {
+// else the next follow-up, together with the queue it came from. It is for
+// embedders that start a turn on behalf of input queued while no agent loop
+// was running (e.g. during a manual compaction); see
+// [LocalRuntime.RequeueQueuedMessage] to give it back if that fails.
+func (r *LocalRuntime) TakeQueuedMessage(ctx context.Context) (QueuedMessage, QueueKind, bool) {
 	if msg, ok := r.steerQueue.Dequeue(ctx); ok {
-		return msg, true
+		return msg, QueueSteer, true
 	}
-	return r.followUpQueue.Dequeue(ctx)
+	if msg, ok := r.followUpQueue.Dequeue(ctx); ok {
+		return msg, QueueFollowUp, true
+	}
+	return QueuedMessage{}, "", false
+}
+
+// errRequeueFailed is returned when a taken message cannot be put back.
+var errRequeueFailed = errors.New("queued message could not be put back")
+
+// RequeueQueuedMessage puts a message obtained from
+// [LocalRuntime.TakeQueuedMessage] back into the queue it came from. The
+// default in-memory queues put it back at the front, preserving order, even
+// when they are full (it was already accepted once); custom queues get it
+// appended through Enqueue, which may reorder it or fail.
+func (r *LocalRuntime) RequeueQueuedMessage(ctx context.Context, msg QueuedMessage, kind QueueKind) error {
+	var q MessageQueue
+	switch kind {
+	case QueueSteer:
+		q = r.steerQueue
+	case QueueFollowUp:
+		q = r.followUpQueue
+	default:
+		return fmt.Errorf("%w: unknown queue %q", errRequeueFailed, kind)
+	}
+	if mq, ok := q.(*inMemoryMessageQueue); ok {
+		mq.pushFront(msg)
+		return nil
+	}
+	if !q.Enqueue(context.WithoutCancel(ctx), msg) {
+		return fmt.Errorf("%w: %s queue rejected it", errRequeueFailed, kind)
+	}
+	return nil
 }
 
 func (r *LocalRuntime) CancelSteer(_ context.Context, id string) bool {
@@ -1609,7 +1652,6 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 	for _, opt := range opts {
 		opt(&o)
 	}
-	ctx = contextWithCommitGuard(ctx, o.commitGuard)
 	// Manual compaction bypasses RunStream, but native compaction may start tools.
 	ctx = genai.WithConversationID(ctx, sess.ID)
 	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
@@ -1619,7 +1661,7 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 		},
 	})
 	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	return r.compact(ctx, sess, additionalPrompt, compactionReasonManual, events)
+	return r.compact(ctx, sess, additionalPrompt, compactionReasonManual, events, o)
 }
 
 // compactWithReason runs a session compaction with the supplied reason and
@@ -1638,12 +1680,12 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 // hooks then fire inside [LocalRuntime.doCompact] with [Input.CompactionReason]
 // set to the canonical reason; they may veto or supply a custom summary.
 func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
-	_, err := r.compact(ctx, sess, additionalPrompt, reason, events)
+	_, err := r.compact(ctx, sess, additionalPrompt, reason, events, compactOptions{})
 	return err
 }
 
 // compact is [LocalRuntime.compactWithReason] returning the outcome.
-func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) (*CompactionResult, error) {
+func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink, opts compactOptions) (*CompactionResult, error) {
 	if !r.acquireCompaction(sess.ID) {
 		return nil, ErrCompactionInProgress
 	}
@@ -1676,7 +1718,7 @@ func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, addit
 	}
 	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
 
-	res := r.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+	res := r.doCompact(ctx, sess, a, additionalPrompt, reason, events, opts.commitGuard)
 	res.InputTokensBefore, res.OutputTokensBefore = inputBefore, outputBefore
 	res.InputTokensAfter, res.OutputTokensAfter = sess.Usage()
 
