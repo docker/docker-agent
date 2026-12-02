@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"uuid"
 
 	"github.com/docker/docker-agent/pkg/agent"
@@ -18,6 +22,8 @@ import (
 	"github.com/docker/docker-agent/pkg/tools/builtin/modelpicker"
 	"github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/builtin/think"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+	todotypes "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
@@ -72,6 +78,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 
 	d := &toolexec.Dispatcher{
 		AppendThought:       r.thoughtAppender(ctx, sess, caller),
+		TodoLists:           r.todoLists(ctx, sess, caller),
 		Tracer:              r.tracer,
 		Hooks:               &hookDispatcher{r: r, events: events},
 		Resume:              r.resumeChan,
@@ -196,7 +203,13 @@ func addAgentMessage(sess *session.Session, a *agent.Agent, msg *chat.Message, e
 type scratchpadRootKey struct{}
 
 func thinkOwners(caller *agent.Agent, extras []tools.ToolSet) map[*think.ToolSet]string {
-	owners := make(map[*think.ToolSet]string)
+	return toolsetOwners(caller, extras, func(*think.ToolSet) bool { return true })
+}
+
+// toolsetOwners keys each T that keep accepts among the caller's and the
+// session's extra toolsets by its position among them.
+func toolsetOwners[T comparable](caller *agent.Agent, extras []tools.ToolSet, keep func(T) bool) map[T]string {
+	owners := make(map[T]string)
 	for category, sets := range [][]tools.ToolSet{caller.ToolSets(), extras} {
 		prefix := "cfg"
 		if category == 1 {
@@ -205,7 +218,7 @@ func thinkOwners(caller *agent.Agent, extras []tools.ToolSet) map[*think.ToolSet
 		ordinal := 0
 		for _, ts := range sets {
 			tools.Walk(ts, func(ts tools.ToolSet) bool {
-				if owner, ok := ts.(*think.ToolSet); ok {
+				if owner, ok := ts.(T); ok && keep(owner) {
 					if _, seen := owners[owner]; !seen {
 						owners[owner] = fmt.Sprintf("%s:%d", prefix, ordinal)
 						ordinal++
@@ -249,6 +262,12 @@ func (r *LocalRuntime) thoughtAppender(streamCtx context.Context, sess *session.
 }
 
 func (r *LocalRuntime) thoughtRoot(ctx context.Context, sess *session.Session) (string, error) {
+	return r.stateRoot(ctx, sess, "think", session.ErrScratchpadOwner)
+}
+
+// stateRoot resolves the persisted root session that owns the conversation
+// state a toolset keeps for sess.
+func (r *LocalRuntime) stateRoot(ctx context.Context, sess *session.Session, kind string, errOwner error) (string, error) {
 	root, _ := ctx.Value(scratchpadRootKey{}).(string)
 	// Resumed children and their descendants may inherit an intermediate ancestor.
 	// Resolve stored ancestry once per batch, never from a mutable live registry.
@@ -261,12 +280,12 @@ func (r *LocalRuntime) thoughtRoot(ctx context.Context, sess *session.Session) (
 		seen := make(map[string]bool)
 		for {
 			if seen[root] {
-				return "", session.ErrScratchpadOwner
+				return "", errOwner
 			}
 			seen[root] = true
 			parent, err := r.sessionStore.GetSession(ctx, root)
 			if err != nil {
-				return "", fmt.Errorf("resolve think root: %w", err)
+				return "", fmt.Errorf("resolve %s root: %w", kind, err)
 			}
 			if parent.ParentID == "" {
 				break
@@ -277,8 +296,159 @@ func (r *LocalRuntime) thoughtRoot(ctx context.Context, sess *session.Session) (
 	// Delegated children need not have the protocol origin of their root.
 	if root == sess.ID {
 		if _, err := r.sessionStore.GetSessionByOrigin(ctx, root, sess.Origin); err != nil {
-			return "", fmt.Errorf("think root unavailable: %w", err)
+			return "", fmt.Errorf("%s root unavailable: %w", kind, err)
 		}
 	}
 	return root, nil
+}
+
+// todoLists binds the caller's todo toolsets to the conversation's lists, or
+// returns nil when the session store cannot keep them.
+func (r *LocalRuntime) todoLists(streamCtx context.Context, sess *session.Session, caller *agent.Agent) todotypes.ConversationLists {
+	store, supported := r.sessionStore.(session.TodoListStore)
+	if !supported {
+		return nil
+	}
+	owners := toolsetOwners(caller, sess.ExtraToolSets, func(ts *todo.ToolSet) bool { return !ts.KeepsOwnList() })
+	if len(owners) == 0 {
+		return nil
+	}
+	lineage, _ := streamCtx.Value(scratchpadRootKey{}).(string)
+	return &conversationTodoLists{
+		store:     store,
+		owners:    owners,
+		sessionID: sess.ID,
+		agentName: caller.Name(),
+		resolveRoot: func(ctx context.Context) (string, error) {
+			return r.stateRoot(context.WithValue(ctx, scratchpadRootKey{}, lineage), sess, "todo", session.ErrTodoListOwner)
+		},
+		seed: sync.OnceValue(func() todotypes.List {
+			// Which of several toolsets a recorded result came from is unknown.
+			if len(owners) != 1 {
+				return todotypes.List{}
+			}
+			return todoListFromHistory(sess, caller.Name())
+		}),
+	}
+}
+
+type conversationTodoLists struct {
+	store       session.TodoListStore
+	owners      map[*todo.ToolSet]string
+	sessionID   string
+	agentName   string
+	resolveRoot func(context.Context) (string, error)
+	seed        func() todotypes.List
+
+	rootMu sync.Mutex
+	root   string
+}
+
+// rootID resolves the root on the first call that needs it, since that loads
+// stored sessions. Only a resolved root is kept: a failure may be transient.
+func (l *conversationTodoLists) rootID(ctx context.Context) (string, error) {
+	l.rootMu.Lock()
+	defer l.rootMu.Unlock()
+	if l.root == "" {
+		root, err := l.resolveRoot(ctx)
+		if err != nil {
+			return "", err
+		}
+		l.root = root
+	}
+	return l.root, nil
+}
+
+func (l *conversationTodoLists) key(ctx context.Context, owner any) (string, session.TodoListKey, error) {
+	if err := ctx.Err(); err != nil {
+		return "", session.TodoListKey{}, err
+	}
+	ts, ok := owner.(*todo.ToolSet)
+	if !ok {
+		return "", session.TodoListKey{}, errors.New("unknown todo list owner")
+	}
+	key, ok := l.owners[ts]
+	if !ok {
+		return "", session.TodoListKey{}, errors.New("unknown todo list owner")
+	}
+	root, err := l.rootID(ctx)
+	if err != nil {
+		return "", session.TodoListKey{}, err
+	}
+	return root, session.TodoListKey{SessionID: l.sessionID, AgentName: l.agentName, ToolsetKey: key}, nil
+}
+
+// seeded returns list, or for a list never written, the list the
+// conversation's history last showed: a branch, a fork or a conversation
+// recorded before lists were stored keeps the IDs its history refers to.
+func (l *conversationTodoLists) seeded(list todotypes.List) todotypes.List {
+	if list.LastID != 0 || len(list.Todos) != 0 {
+		return list
+	}
+	seed := l.seed()
+	return todotypes.List{Todos: slices.Clone(seed.Todos), LastID: seed.LastID}
+}
+
+func (l *conversationTodoLists) UpdateTodoList(ctx context.Context, owner any, update func(todotypes.List) (todotypes.List, error)) (todotypes.List, error) {
+	root, key, err := l.key(ctx, owner)
+	if err != nil {
+		return todotypes.List{}, err
+	}
+	return l.store.UpdateTodoList(ctx, root, key, func(list todotypes.List) (todotypes.List, error) {
+		return update(l.seeded(list))
+	})
+}
+
+func (l *conversationTodoLists) ReadTodoList(ctx context.Context, owner any) (todotypes.List, error) {
+	root, key, err := l.key(ctx, owner)
+	if err != nil {
+		return todotypes.List{}, err
+	}
+	list, err := l.store.ReadTodoList(ctx, root, key)
+	if err != nil {
+		return todotypes.List{}, err
+	}
+	return l.seeded(list), nil
+}
+
+// todoListFromHistory returns the list of agentName's last successful todo
+// result in sess, its sub-sessions aside, with the highest ID it shows.
+func todoListFromHistory(sess *session.Session, agentName string) todotypes.List {
+	var list todotypes.List
+	todoCalls := make(map[string]bool)
+	for _, item := range sess.MessagesSnapshot() {
+		if !item.IsMessage() || item.Message.AgentName != agentName {
+			continue
+		}
+		msg := item.Message.Message
+		switch msg.Role {
+		case chat.MessageRoleAssistant:
+			for _, call := range msg.ToolCalls {
+				todoCalls[call.ID] = isTodoTool(call.Function.Name)
+			}
+		case chat.MessageRoleTool:
+			if !todoCalls[msg.ToolCallID] || msg.IsError {
+				continue
+			}
+			if todos, ok := tools.DecodeResultMeta[[]todotypes.Todo](msg.ToolResultMeta); ok {
+				list = todotypes.List{Todos: todos}
+			}
+		}
+	}
+	for _, item := range list.Todos {
+		if n, ok := strings.CutPrefix(item.ID, "todo_"); ok {
+			if id, err := strconv.Atoi(n); err == nil && id > list.LastID {
+				list.LastID = id
+			}
+		}
+	}
+	return list
+}
+
+func isTodoTool(name string) bool {
+	switch name {
+	case todo.ToolNameCreateTodo, todo.ToolNameCreateTodos, todo.ToolNameUpdateTodos, todo.ToolNameListTodos:
+		return true
+	}
+	return false
 }

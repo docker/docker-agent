@@ -16,6 +16,9 @@ const (
 	// CapabilityRecall indicates [Runtime.Recall] can inject messages into
 	// a running agent loop.
 	CapabilityRecall Capability = "recall"
+	// CapabilityTodoLists indicates the runtime keeps the todo toolset's lists
+	// with the conversation.
+	CapabilityTodoLists Capability = "todo_lists"
 )
 
 // ConfirmedRun describes an action a tool has to perform on the user's machine

@@ -1,0 +1,354 @@
+package runtime
+
+import (
+	"context"
+	"encoding/json"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+)
+
+func todoStream(id, name, args string) chat.MessageStream {
+	return newStreamBuilder().AddToolCallName(id, name).AddToolCallArguments(id, args).AddToolCallStopWithUsage(1, 1).Build()
+}
+
+func drainTodos(t *testing.T, rt *LocalRuntime, sess *session.Session) []*tools.ToolCallResult {
+	t.Helper()
+	var results []*tools.ToolCallResult
+	for ev := range rt.RunStream(t.Context(), sess) {
+		switch ev := ev.(type) {
+		case *ToolCallResponseEvent:
+			if ev.ToolDefinition.Category == "todo" {
+				results = append(results, ev.Result)
+			}
+		case *ErrorEvent:
+			t.Errorf("runtime error: %v", ev)
+		}
+	}
+	return results
+}
+
+func dispatchTodo(t *testing.T, rt *LocalRuntime, sess *session.Session, caller *agent.Agent, ts tools.ToolSet, name, args string) *tools.ToolCallResult {
+	t.Helper()
+	available, err := ts.Tools(t.Context())
+	require.NoError(t, err)
+	events := make(chan Event, 64)
+	rt.processToolCalls(t.Context(), sess, caller, []tools.ToolCall{{ID: "call", Type: "function", Function: tools.FunctionCall{Name: name, Arguments: args}}}, available, NewChannelSink(events), nil)
+	close(events)
+	var result *tools.ToolCallResult
+	for ev := range events {
+		if ev, ok := ev.(*ToolCallResponseEvent); ok {
+			result = ev.Result
+		}
+	}
+	require.NotNil(t, result)
+	return result
+}
+
+func TestTodoListSurvivesResume(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"memory", "sqlite"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "session.db")
+			store := session.NewInMemorySessionStore()
+			if kind == "sqlite" {
+				var err error
+				store, err = sqlitestore.New(t.Context(), path)
+				require.NoError(t, err)
+			}
+			first := &queueProvider{streams: []chat.MessageStream{
+				todoStream("create", todo.ToolNameCreateTodos, `{"descriptions":["plan","ship"]}`), thinkStop(),
+			}}
+			tm := team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(first), agent.WithToolSets(todo.New()))))
+			rt := thinkRuntime(t, tm, store, "root")
+			sess := session.New(session.WithUserMessage("start"))
+			sess.ToolsApproved = true
+			results := drainTodos(t, rt, sess)
+			require.Len(t, results, 1)
+			require.False(t, results[0].IsError, results[0].Output)
+			require.NoError(t, rt.Close())
+			if kind == "sqlite" {
+				require.NoError(t, store.Close())
+				var err error
+				store, err = sqlitestore.New(t.Context(), path)
+				require.NoError(t, err)
+			}
+			t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+			// A resumed session loads its team, and so its todo toolset, afresh.
+			second := &queueProvider{streams: []chat.MessageStream{
+				todoStream("update", todo.ToolNameUpdateTodos, `{"updates":[{"id":"todo_1","status":"completed"}]}`), thinkStop(),
+				todoStream("create", todo.ToolNameCreateTodo, `{"description":"announce"}`), thinkStop(),
+			}}
+			tm = team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(second), agent.WithToolSets(todo.New()))))
+			rt = thinkRuntime(t, tm, store, "root")
+			reloaded, err := store.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			reloaded.ToolsApproved = true
+			results = drainTodos(t, rt, reloaded)
+			require.Len(t, results, 1)
+			assert.False(t, results[0].IsError, results[0].Output)
+			results = drainTodos(t, rt, reloaded)
+			require.Len(t, results, 1)
+			var out todo.CreateTodoOutput
+			require.NoError(t, json.Unmarshal([]byte(results[0].Output), &out))
+			assert.Equal(t, "todo_3", out.Created.ID)
+			assert.Equal(t, []todo.Todo{
+				{ID: "todo_1", Description: "plan", Status: "completed"},
+				{ID: "todo_2", Description: "ship", Status: "pending"},
+				{ID: "todo_3", Description: "announce", Status: "pending"},
+			}, out.AllTodos)
+			require.NoError(t, rt.Close())
+		})
+	}
+}
+
+func TestTodoListIsolatedPerConversation(t *testing.T) {
+	t.Parallel()
+	prov := &queueProvider{streams: []chat.MessageStream{
+		todoStream("one", todo.ToolNameCreateTodo, `{"description":"first conversation"}`), thinkStop(),
+		todoStream("two", todo.ToolNameListTodos, `{}`), thinkStop(),
+	}}
+	tm := team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov), agent.WithToolSets(todo.New()))))
+	rt := thinkRuntime(t, tm, session.NewInMemorySessionStore(), "root")
+	one := session.New(session.WithUserMessage("start"))
+	one.ToolsApproved = true
+	require.Len(t, drainTodos(t, rt, one), 1)
+	two := session.New(session.WithUserMessage("start"))
+	two.ToolsApproved = true
+	results := drainTodos(t, rt, two)
+	require.Len(t, results, 1)
+	assert.JSONEq(t, `{"todos":[]}`, results[0].Output)
+	require.NoError(t, rt.Close())
+}
+
+func TestTodoListOfDelegatedChild(t *testing.T) {
+	t.Parallel()
+	ts := todo.New()
+	caller := agent.New("worker", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+	store := session.NewInMemorySessionStore()
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "worker")
+	root := session.New()
+	root.ToolsApproved = true
+	require.NoError(t, store.UpdateSession(t.Context(), root))
+	child := session.New()
+	child.ParentID = root.ID
+	child.ToolsApproved = true
+
+	res := dispatchTodo(t, rt, child, caller, ts, todo.ToolNameCreateTodo, `{"description":"delegated"}`)
+	require.False(t, res.IsError, res.Output)
+	res = dispatchTodo(t, rt, root, caller, ts, todo.ToolNameListTodos, `{}`)
+	assert.JSONEq(t, `{"todos":[]}`, res.Output, "a delegation keeps its own list")
+	res = dispatchTodo(t, rt, child, caller, ts, todo.ToolNameListTodos, `{}`)
+	assert.Contains(t, res.Output, "delegated")
+
+	require.NoError(t, store.DeleteSession(t.Context(), root.ID))
+	res = dispatchTodo(t, rt, child, caller, ts, todo.ToolNameListTodos, `{}`)
+	assert.True(t, res.IsError)
+	assert.Contains(t, res.Output, "resolve todo root")
+	require.NoError(t, rt.Close())
+}
+
+type noTodoListStore struct{ session.Store }
+
+func TestTodoListWithoutStoreSupport(t *testing.T) {
+	t.Parallel()
+	ts := todo.New()
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), noTodoListStore{session.NewInMemorySessionStore()}, "root")
+	one, two := session.New(), session.New()
+	one.ToolsApproved, two.ToolsApproved = true, true
+
+	res := dispatchTodo(t, rt, one, caller, ts, todo.ToolNameCreateTodo, `{"description":"kept by the toolset"}`)
+	require.False(t, res.IsError, res.Output)
+	res = dispatchTodo(t, rt, two, caller, ts, todo.ToolNameListTodos, `{}`)
+	assert.Contains(t, res.Output, "kept by the toolset", "without store support the toolset keeps its own list")
+	require.NoError(t, rt.Close())
+}
+
+type countingTodoStore struct {
+	*session.InMemorySessionStore
+
+	lookups atomic.Int32
+}
+
+func (s *countingTodoStore) GetSessionByOrigin(ctx context.Context, id, origin string) (*session.Session, error) {
+	s.lookups.Add(1)
+	return s.InMemorySessionStore.GetSessionByOrigin(ctx, id, origin)
+}
+
+func TestTodoListRootResolvedOnlyWhenUsed(t *testing.T) {
+	t.Parallel()
+	store := &countingTodoStore{InMemorySessionStore: session.NewInMemorySessionStore().(*session.InMemorySessionStore)}
+	ts := todo.New()
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	sess := session.New()
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+	lists := rt.todoLists(t.Context(), sess, caller)
+	require.NotNil(t, lists)
+	assert.Zero(t, store.lookups.Load(), "a batch without todo calls loads no session")
+	for range 2 {
+		_, err := lists.ReadTodoList(t.Context(), ts)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, int32(1), store.lookups.Load(), "the root is resolved once per batch")
+	require.NoError(t, rt.Close())
+}
+
+// recordedTodos is a todo call and its result as a conversation records them.
+func recordedTodos(agentName, callID string, todos ...todo.Todo) []session.Item {
+	meta, err := json.Marshal(todos)
+	if err != nil {
+		panic(err)
+	}
+	var decoded any
+	if err := json.Unmarshal(meta, &decoded); err != nil {
+		panic(err)
+	}
+	return []session.Item{
+		session.NewMessageItem(session.NewAgentMessage(agentName, &chat.Message{
+			Role:      chat.MessageRoleAssistant,
+			ToolCalls: []tools.ToolCall{{ID: callID, Type: "function", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos}}},
+		})),
+		session.NewMessageItem(session.NewAgentMessage(agentName, &chat.Message{
+			Role: chat.MessageRoleTool, ToolCallID: callID, Content: "recorded", ToolResultMeta: decoded,
+		})),
+	}
+}
+
+func TestTodoListStartsFromHistory(t *testing.T) {
+	t.Parallel()
+	recorded := []todo.Todo{
+		{ID: "todo_1", Description: "plan", Status: "completed"},
+		{ID: "todo_2", Description: "ship", Status: "pending"},
+		{ID: "todo_3", Description: "announce", Status: "pending"},
+	}
+
+	t.Run("conversation recorded before lists were stored", func(t *testing.T) {
+		t.Parallel()
+		ts := todo.New()
+		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+		res := dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameListTodos, `{}`)
+		assert.Contains(t, res.Output, "announce")
+		res = dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameUpdateTodos, `{"updates":[{"id":"todo_2","status":"completed"}]}`)
+		require.False(t, res.IsError, res.Output)
+		res = dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameCreateTodo, `{"description":"follow up"}`)
+		var out todo.CreateTodoOutput
+		require.NoError(t, json.Unmarshal([]byte(res.Output), &out))
+		assert.Equal(t, "todo_4", out.Created.ID, "no ID of the history is handed out again")
+		assert.Len(t, out.AllTodos, 4)
+		assert.Equal(t, "completed", out.AllTodos[1].Status)
+		require.NoError(t, rt.Close())
+	})
+
+	t.Run("fork", func(t *testing.T) {
+		t.Parallel()
+		ts := todo.New()
+		prov := &queueProvider{streams: []chat.MessageStream{
+			todoStream("create", todo.ToolNameCreateTodos, `{"descriptions":["plan","ship"]}`), thinkStop(),
+		}}
+		caller := agent.New("root", "test", agent.WithModel(prov), agent.WithToolSets(ts))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+		parent := session.New(session.WithUserMessage("start"))
+		parent.ToolsApproved = true
+		require.Len(t, drainTodos(t, rt, parent), 1)
+
+		fork, err := session.ForkSession(parent, len(parent.MessagesSnapshot()))
+		require.NoError(t, err)
+		fork.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), fork))
+		res := dispatchTodo(t, rt, fork, caller, ts, todo.ToolNameUpdateTodos, `{"updates":[{"id":"todo_1","status":"completed"}]}`)
+		require.False(t, res.IsError, res.Output)
+		res = dispatchTodo(t, rt, parent, caller, ts, todo.ToolNameListTodos, `{}`)
+		var listed todo.ListTodosOutput
+		require.NoError(t, json.Unmarshal([]byte(res.Output), &listed))
+		assert.Equal(t, "pending", listed.Todos[0].Status, "the fork's list is its own")
+		require.NoError(t, rt.Close())
+	})
+
+	t.Run("only the calling agent's results", func(t *testing.T) {
+		t.Parallel()
+		ts := todo.New()
+		caller := agent.New("worker", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "worker")
+		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), sess))
+		res := dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameListTodos, `{}`)
+		assert.JSONEq(t, `{"todos":[]}`, res.Output)
+		require.NoError(t, rt.Close())
+	})
+
+	t.Run("not with several todo toolsets", func(t *testing.T) {
+		t.Parallel()
+		first, second := todo.New(), todo.New()
+		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(first, second))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), sess))
+		res := dispatchTodo(t, rt, sess, caller, first, todo.ToolNameListTodos, `{}`)
+		assert.JSONEq(t, `{"todos":[]}`, res.Output, "a recorded result does not say which toolset it came from")
+		require.NoError(t, rt.Close())
+	})
+}
+
+func TestTodoListOwnStorageSpansConversations(t *testing.T) {
+	t.Parallel()
+	ts := todo.New(todo.WithStorage(todo.NewMemoryTodoStorage()))
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+	store := session.NewInMemorySessionStore()
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	one, two := session.New(), session.New()
+	for _, sess := range []*session.Session{one, two} {
+		sess.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), sess))
+	}
+	assert.Nil(t, rt.todoLists(t.Context(), one, caller), "a toolset with its own storage needs no conversation list")
+	res := dispatchTodo(t, rt, one, caller, ts, todo.ToolNameCreateTodo, `{"description":"kept by the toolset"}`)
+	require.False(t, res.IsError, res.Output)
+	res = dispatchTodo(t, rt, two, caller, ts, todo.ToolNameListTodos, `{}`)
+	assert.Contains(t, res.Output, "kept by the toolset")
+	require.NoError(t, rt.Close())
+}
+
+func TestTodoListRootResolutionRetries(t *testing.T) {
+	t.Parallel()
+	ts := todo.New()
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+	store := session.NewInMemorySessionStore()
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	sess := session.New()
+	lists := rt.todoLists(t.Context(), sess, caller)
+	require.NotNil(t, lists)
+
+	_, err := lists.ReadTodoList(t.Context(), ts)
+	require.ErrorContains(t, err, "todo root unavailable")
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+	_, err = lists.ReadTodoList(t.Context(), ts)
+	require.NoError(t, err, "a failed resolution is not kept")
+	require.NoError(t, rt.Close())
+}
