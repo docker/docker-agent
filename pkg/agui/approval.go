@@ -26,6 +26,10 @@ const (
 
 	approvalJanitorInterval = time.Minute
 
+	// defaultInterruptHold bounds how long an interrupt waits for the calls of
+	// its batch still running: one of them may itself wait for an approval.
+	defaultInterruptHold = 5 * time.Second
+
 	interruptReasonToolCall = "tool_call"
 
 	// grantScope names where an approve-in-context grant applies.
@@ -120,6 +124,7 @@ type expiredInterrupt struct {
 type approvals struct {
 	enabled bool
 	ttl     time.Duration
+	hold    time.Duration
 
 	mu      sync.Mutex
 	runs    map[string]*parkedRun
@@ -131,6 +136,7 @@ func newApprovals(enabled bool) *approvals {
 	return &approvals{
 		enabled: enabled,
 		ttl:     defaultApprovalTTL,
+		hold:    defaultInterruptHold,
 		runs:    make(map[string]*parkedRun),
 		expired: make(map[string]expiredInterrupt),
 	}

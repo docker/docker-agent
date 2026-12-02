@@ -715,26 +715,45 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	}
 
 	write(tr.start(nil))
-	var confirmation *runtime.ToolCallConfirmationEvent
-	for event := range run.events {
-		switch e := event.(type) {
-		case *runtime.ElicitationRequestEvent:
-			// Nobody can answer over AG-UI, and the runtime waits for a reply.
-			if err := run.rt.ResumeElicitation(run.ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
-				slog.WarnContext(reqCtx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
+	var (
+		confirmation *runtime.ToolCallConfirmationEvent
+		// hold: calls of the batch still running report their result before
+		// the interrupt, as the runtime asks for the next approval as soon as
+		// the previous one is answered.
+		hold    bool
+		holdEnd <-chan time.Time
+	)
+	for {
+		select {
+		case event, ok := <-run.events:
+			if !ok {
+				unbind()
+				write(tr.end(run.ctx.Err() != nil))
+				run.release()
+				return
 			}
-		case *runtime.ToolCallConfirmationEvent:
-			confirmation = e
-		}
-		write(tr.translate(event))
-		// Calls of the batch still running report their result before the
-		// interrupt: the runtime asks for the next approval as soon as the
-		// previous one is answered.
-		if confirmation == nil || tr.running() {
-			continue
+			switch e := event.(type) {
+			case *runtime.ElicitationRequestEvent:
+				// Nobody can answer over AG-UI, and the runtime waits for a reply.
+				if err := run.rt.ResumeElicitation(run.ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
+					slog.WarnContext(reqCtx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
+				}
+			case *runtime.ToolCallConfirmationEvent:
+				confirmation = e
+				// A call the model did not ask for is asked by a running tool
+				// (a skill), which waits for the answer: hold nothing.
+				hold = tr.invocation(e.AgentName, e.ToolCall.ID) != nil
+				holdEnd = time.After(s.approvals.hold)
+			}
+			write(tr.translate(event))
+			if confirmation == nil || (hold && tr.running()) {
+				continue
+			}
+		case <-holdEnd:
+			// A running call may be a tool waiting to ask its own approval.
 		}
 		e := confirmation
-		confirmation = nil
+		confirmation, holdEnd = nil, nil
 		if tr.invocation(e.AgentName, e.ToolCall.ID) == nil {
 			// Answered while waiting, e.g. canceled.
 			continue
@@ -746,9 +765,6 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			return
 		}
 	}
-	unbind()
-	write(tr.end(run.ctx.Err() != nil))
-	run.release()
 }
 
 func openStream(c echo.Context) *echo.Response {

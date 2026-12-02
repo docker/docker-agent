@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -786,4 +788,140 @@ func TestApproval_TwoCallsInOneTurnSecondExpires(t *testing.T) {
 	}
 	assert.Equal(t, "sunny", results[approved])
 	assert.Contains(t, results[waiting], "cancel")
+}
+
+// expandTool asks for approval of a shell command while it runs, as a skill
+// expanding a command of its body does. It runs without approval of its own.
+func expandTool(executions *atomic.Int32, delay time.Duration) tools.Tool {
+	return tools.Tool{
+		Name:        "expand",
+		Description: "test skill",
+		Parameters:  map[string]any{},
+		Annotations: tools.ToolAnnotations{ReadOnlyHint: true},
+		Handler: func(ctx context.Context, _ tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+			// Lets the other call of the batch ask first.
+			time.Sleep(delay) //nolint:forbidigo // no event to wait on; the fix passes at any timing
+			out, err := rt.ConfirmAndRun(ctx, tools.ConfirmedRun{ToolName: "shell", Args: map[string]any{"cmd": "deploy-the-thing"}},
+				func(context.Context, tools.ConfirmedRun) (string, error) {
+					executions.Add(1)
+					return "deployed", nil
+				})
+			if err != nil {
+				return nil, err
+			}
+			return tools.ResultSuccess("expanded " + out), nil
+		},
+	}
+}
+
+// approveAll approves every interrupt of thread-1 until a run finishes, and
+// returns the tool names asked for.
+func approveAll(t *testing.T, server *testServer) []string {
+	t.Helper()
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Weather?"))
+	var asked []string
+	for i := 2; ; i++ {
+		require.Equal(t, http.StatusOK, status, body)
+		require.NotEmpty(t, events)
+		outcome, _ := events[len(events)-1]["outcome"].(map[string]any)
+		if outcome == nil || outcome["type"] != "interrupt" {
+			require.Equal(t, "RUN_FINISHED", events[len(events)-1].kind(), render(events))
+			return asked
+		}
+		require.Less(t, i, 10, "too many interrupts: %v", asked)
+		interrupt := interruptOf(t, events)
+		asked = append(asked, interrupt["metadata"].(map[string]any)["toolName"].(string))
+		status, events, body = server.post(t, resumeInput("thread-1", "run-"+strconv.Itoa(i), resolved(interrupt["id"].(string), decision("approve"))))
+	}
+}
+
+// A tool asking for approval while it runs gets its interrupt: holding it
+// until the tool ends would wait for the tool forever.
+func TestApproval_ToolAskingWhileItRuns(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(toolCall("expand", "{}"), text("done"))
+	server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithTools(expandTool(&executions, 0))),
+		session.NewInMemorySessionStore(), session.SafetyPolicyBalanced, RunOptions{ToolApproval: true})
+	// The hold must not be what sends the interrupt.
+	server.srv.approvals.hold = time.Hour
+
+	assert.Equal(t, []string{"shell"}, approveAll(t, server))
+	assert.EqualValues(t, 1, executions.Load())
+}
+
+// A batch with a tool asking while it runs finishes, whichever call asks first.
+func TestApproval_BatchWithAToolAskingWhileItRuns(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	calls := []tools.ToolCall{
+		{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "expand", Arguments: "{}"}},
+		{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}},
+	}
+	prov := script([]chat.MessageStreamResponse{
+		delta(chat.MessageDelta{ToolCalls: calls}),
+		{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonToolCalls}}},
+	}, text("done"))
+	server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithTools(expandTool(&executions, 50*time.Millisecond), echoTool(&executions))),
+		session.NewInMemorySessionStore(), session.SafetyPolicyBalanced, RunOptions{ToolApproval: true})
+	server.srv.approvals.hold = 100 * time.Millisecond
+
+	assert.ElementsMatch(t, []string{"lookup", "shell"}, approveAll(t, server))
+	assert.EqualValues(t, 2, executions.Load())
+}
+
+// openRunner replays fixed runtime events, then blocks like a runtime waiting
+// for an answer.
+type openRunner struct{ stubRunner }
+
+func (r *openRunner) RunStream(ctx context.Context, _ *session.Session) <-chan runtime.Event {
+	ch := make(chan runtime.Event, len(r.events))
+	for _, event := range r.events {
+		ch <- event
+	}
+	context.AfterFunc(ctx, func() { close(ch) })
+	return ch
+}
+
+// An interrupt held for a running call of its batch is sent once the hold
+// ends: that call may be a tool waiting to ask its own approval.
+func TestStream_HeldInterruptDoesNotWaitForAToolAsking(t *testing.T) {
+	t.Parallel()
+
+	expand := tools.ToolCall{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "expand", Arguments: "{}"}}
+	lookup := tools.ToolCall{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	rt := &openRunner{stubRunner{events: []runtime.Event{
+		runtime.StreamStarted("thread-1", "root"),
+		runtime.PartialToolCall(expand, tools.Tool{Name: "expand"}, "root"),
+		runtime.PartialToolCall(lookup, tools.Tool{Name: "lookup"}, "root"),
+		runtime.ToolCall(expand, tools.Tool{Name: "expand"}, "root"),
+		runtime.ToolCallConfirmation(lookup, tools.Tool{Name: "lookup"}, "root", nil),
+	}}}
+	rec := httptest.NewRecorder()
+	c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
+
+	srv := newServer(nil, "root", nil, autonomous, testWorkspaceRoot)
+	srv.approvals = newApprovals(true)
+	srv.approvals.hold = 50 * time.Millisecond
+	sess := session.New(session.WithID("thread-1"))
+	run := srv.startRun(t.Context(), rt, sess, func() {})
+	t.Cleanup(run.cancel)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		srv.stream(c, run, newTranslator(sess.ID, "thread-1", "run-1"), &runInput{threadID: "thread-1", runID: "run-1"})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the interrupt waits for the running call")
+	}
+
+	events, err := readEvents(rec.Body, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "call-2", interruptOf(t, events)["toolCallId"])
 }

@@ -410,7 +410,9 @@ Rules:
 - **One interrupt per run.** Parallel calls that need approval are asked one
   run at a time, not as several interrupts in one `RUN_FINISHED`. A run
   resumed on one of them reports the results of the calls of its turn that
-  are running before it pauses on the next.
+  are running before it pauses on the next, waiting at most 5 seconds for
+  them; a result that comes later is reported by the next run. An approval a
+  running tool asks for (a command embedded in a skill) is not held.
 - **No messages snapshot.** No `MESSAGES_SNAPSHOT` is sent before an
   interrupt; the client keeps the history it streamed.
 - **No frontend tools.** A non-empty `tools` field is rejected.
