@@ -99,7 +99,6 @@ func insertTask(h *Handler, id, agentName string, status taskStatus) *task {
 	t := &task{
 		id:        id,
 		agentName: agentName,
-		taskDesc:  "test task",
 		cancel:    func() {},
 		done:      make(chan struct{}),
 		startTime: time.Now(),

@@ -162,8 +162,6 @@ type editor struct {
 
 	// fileLoadID is incremented each time we start a new file load to ignore stale results
 	fileLoadID uint64
-	// fileLoadStarted tracks whether we've started initial loading for the current completion
-	fileLoadStarted bool
 	// fileFullLoadStarted tracks whether we've started full file loading (triggered by typing)
 	fileFullLoadStarted bool
 	// fileLoadCancel cancels any in-progress file loading
@@ -798,7 +796,6 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		e.argumentPrefix = ""
 		e.refreshSuggestion()
 		// Reset file loading state
-		e.fileLoadStarted = false
 		e.fileFullLoadStarted = false
 		if e.fileLoadCancel != nil {
 			e.fileLoadCancel()
@@ -1270,7 +1267,6 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 // startInitialFileLoad starts a shallow file scan for immediate display.
 // It loads ~100 files from 2 levels deep for a snappy initial UX.
 func (e *editor) startInitialFileLoad() tea.Cmd {
-	e.fileLoadStarted = true
 	e.fileLoadID++
 	loadID := e.fileLoadID
 

@@ -158,20 +158,20 @@ func NewDatabaseStore(db *Database) *Store {
 
 // GetDatabase returns the models.dev database, fetching from cache or API as needed.
 func (s *Store) GetDatabase(ctx context.Context) (*Database, error) {
-	return s.getDatabase(ctx, true)
+	return s.getDatabase(ctx, true), nil
 }
 
 // getDatabase returns the models.dev database. When allowFetch is false the
 // catalog is served from memory or the on-disk cache only and the network is
-// never touched; a cache miss yields an empty database rather than an error.
-func (s *Store) getDatabase(ctx context.Context, allowFetch bool) (*Database, error) {
+// never touched; a cache miss yields an empty database.
+func (s *Store) getDatabase(ctx context.Context, allowFetch bool) *Database {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	// The authoritative catalog, once loaded, serves every lookup — including
 	// fetch-disallowed ones, which then benefit from the fresher data.
 	if s.db != nil {
-		return s.db, nil
+		return s.db
 	}
 
 	if !allowFetch {
@@ -181,7 +181,7 @@ func (s *Store) getDatabase(ctx context.Context, allowFetch bool) (*Database, er
 		if s.cacheDB == nil {
 			s.cacheDB, _ = loadDatabase(ctx, s.cacheFile, false, s.fetcher(), s.fallback)
 		}
-		return s.cacheDB, nil
+		return s.cacheDB
 	}
 
 	db, authoritative := loadDatabase(ctx, s.cacheFile, true, s.fetcher(), s.fallback)
@@ -192,7 +192,7 @@ func (s *Store) getDatabase(ctx context.Context, allowFetch bool) (*Database, er
 	if authoritative {
 		s.db = db
 	}
-	return db, nil
+	return db
 }
 
 // Refresh forces a catalog fetch, bypassing the refresh interval. The ETag
@@ -259,10 +259,7 @@ func (s *Store) fetcher() fetcher {
 func (s *Store) getProvider(ctx context.Context, providerID string) (*Provider, error) {
 	allowFetch := s.knownProvider == nil || s.knownProvider(providerID)
 
-	db, err := s.getDatabase(ctx, allowFetch)
-	if err != nil {
-		return nil, err
-	}
+	db := s.getDatabase(ctx, allowFetch)
 
 	provider, exists := db.Providers[providerID]
 	if !exists {
@@ -301,10 +298,7 @@ func (s *Store) GetModel(ctx context.Context, id ID) (*Model, error) {
 	}
 
 	allowFetch := s.knownProvider == nil || s.knownProvider(id.Provider)
-	db, err := s.getDatabase(ctx, allowFetch)
-	if err != nil {
-		return nil, err
-	}
+	db := s.getDatabase(ctx, allowFetch)
 
 	provider, exists := db.Providers[id.Provider]
 	if model, ok := lookupModel(provider, id); ok {
