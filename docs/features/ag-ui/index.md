@@ -289,7 +289,8 @@ server is declined in both cases.
 With `--tool-approval`, a tool call that would ask for confirmation pauses the
 run, and the client approves or rejects it through an AG-UI interrupt. Calls
 that the policy allows or denies outright are unchanged. `restricted` denies
-instead of asking, so pair the flag with `strict` or `balanced`:
+instead of asking and `autonomous` never asks, so pair the flag with `strict`
+or `balanced`; the server prints a warning at startup otherwise:
 
 ```bash
 $ docker agent serve ag-ui ./agent.yaml --safety balanced --tool-approval

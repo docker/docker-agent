@@ -91,12 +91,34 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 	out.Println("Listening on", ln.Addr().String())
 	out.Println("AG-UI endpoint: http://" + ln.Addr().String() + agui.Path)
 	return agui.Run(ctx, args[0], f.agentName, sessionDBPath(f.sessionDB), &f.runConfig, ln, agui.RunOptions{
-		CLISafety:    session.SafetyPolicy(f.safety),
-		AuthToken:    f.authToken,
-		CORSOrigin:   f.corsOrigin,
-		ToolApproval: f.toolApproval,
-		OnSafetyPolicy: func(resolved servesafety.Resolved) {
-			out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
-		},
+		CLISafety:      session.SafetyPolicy(f.safety),
+		AuthToken:      f.authToken,
+		CORSOrigin:     f.corsOrigin,
+		ToolApproval:   f.toolApproval,
+		OnSafetyPolicy: reportAGUISafety(out, f.toolApproval),
 	})
+}
+
+func reportAGUISafety(out *cli.Printer, toolApproval bool) func(servesafety.Resolved) {
+	return func(resolved servesafety.Resolved) {
+		out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
+		if !toolApproval {
+			return
+		}
+		if warning := toolApprovalWarning(resolved.Policy); warning != "" {
+			out.Println(warning)
+		}
+	}
+}
+
+// toolApprovalWarning explains why --tool-approval raises no interrupt under
+// a policy that never asks.
+func toolApprovalWarning(policy session.SafetyPolicy) string {
+	switch policy {
+	case session.SafetyPolicyRestricted:
+		return "Warning: --tool-approval has no effect with the restricted safety policy: calls that need approval are denied, not interrupted. Use --safety balanced or strict."
+	case session.SafetyPolicyAutonomous:
+		return "Warning: --tool-approval has no effect with the autonomous safety policy: every call runs without approval. Use --safety balanced or strict."
+	}
+	return ""
 }

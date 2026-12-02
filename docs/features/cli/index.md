@@ -428,7 +428,7 @@ $ docker agent serve ag-ui <config> [flags]
 | `--insecure-no-auth`      | `false`                 | Allow an unauthenticated non-loopback listener (unsafe).                                |
 | `--safety <policy>`       | `restricted`            | Tool safety policy; `autonomous` is permitted only through this explicit CLI flag.      |
 | `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. Each AG-UI thread is a session in it.        |
-| `--tool-approval`         | `false`                 | Let the client approve or reject, through an AG-UI interrupt, a tool call that would otherwise ask for confirmation (and is denied without the flag). Calls the policy allows or denies outright are unchanged; `restricted` denies instead of asking, so use `strict` or `balanced`. |
+| `--tool-approval`         | `false`                 | Let the client approve or reject, through an AG-UI interrupt, a tool call that would otherwise ask for confirmation (and is denied without the flag). Calls the policy allows or denies outright are unchanged; `restricted` denies instead of asking and `autonomous` never asks, so use `strict` or `balanced` (a warning is printed otherwise). |
 
 All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
 
