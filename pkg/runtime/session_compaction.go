@@ -82,8 +82,11 @@ func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *
 	if result == nil {
 		return out
 	}
+	// Recorded regardless of whether the commit succeeds: callers only read
+	// applied when status is [CompactionOutcomeApplied], so a failed persist
+	// never reports a summary.
 	out.applied = result
-	out.status, out.err = r.applyCompactionResultErr(ctx, sess, a, result, reason, events, guard)
+	out.status, out.err = r.applyCompactionResult(ctx, sess, a, result, reason, events, guard)
 	events.Emit(SessionCompactionCompleted(sess.ID, out.status, a.Name()))
 	return out
 }
@@ -201,14 +204,9 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 	return result
 }
 
-func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
-	outcome, _ := r.applyCompactionResultErr(ctx, sess, a, result, reason, events, nil)
-	return outcome
-}
-
-// applyCompactionResultErr is applyCompactionResult that also returns the
-// cause of a failed outcome.
-func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink, guard CompactionCommitGuard) (string, error) {
+// applyCompactionResult persists result and applies it to sess. It returns
+// a CompactionOutcome* value and, for a failed outcome, its cause.
+func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink, guard CompactionCommitGuard) (string, error) {
 	contextLimit := r.compactionContextLimit(ctx, a)
 	// Capture the pre-compaction token counts so the after_compaction
 	// hook can observe what was summarized ("compacted from X to Y").
@@ -236,23 +234,7 @@ func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *sessi
 		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to flush events before session compaction: %v", err)))
 		return CompactionOutcomeFailed, err
 	}
-	// The commit is refused once ctx is canceled (the caller abandoned the
-	// compaction, e.g. the session was deleted) and runs through the
-	// caller's commit guard, if any, so it can be serialised with deletion.
-	// The guard is passed explicitly (not through ctx) so the compaction
-	// agent and its tools do not inherit it.
-	err := ctx.Err()
-	var release func()
-	if err == nil && guard != nil {
-		release, err = guard()
-	}
-	if err == nil {
-		err = r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item)
-	}
-	if release != nil {
-		release()
-	}
-	if err != nil {
+	if err := r.commitCompaction(ctx, sess, result.InputTokens, item, guard); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)
 		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to persist session compaction: %v", err)))
 		return CompactionOutcomeFailed, err
@@ -276,6 +258,28 @@ func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *sessi
 	// returns and are exposed via the next TokenUsageEvent.
 	r.executeAfterCompactionHooks(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
 	return CompactionOutcomeApplied, nil
+}
+
+// commitCompaction persists the compaction item through the caller's commit
+// guard, if any, so the commit can be serialised with e.g. session deletion.
+// The guard is passed explicitly (not through ctx) so the compaction agent
+// and its tools do not inherit it. The commit is refused once ctx is
+// canceled (the caller abandoned the compaction); ctx is checked after the
+// guard is acquired since acquiring it may block on such a cancellation.
+func (r *LocalRuntime) commitCompaction(ctx context.Context, sess *session.Session, inputTokens int64, item session.Item, guard CompactionCommitGuard) error {
+	if guard != nil {
+		release, err := guard()
+		if err != nil {
+			return err
+		}
+		if release != nil {
+			defer release()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("session compaction was not persisted: %w", err)
+	}
+	return r.sessionStore.PersistCompaction(ctx, sess, inputTokens, 0, item)
 }
 
 // summaryUsage lifts a result's usage into the *chat.Usage form session

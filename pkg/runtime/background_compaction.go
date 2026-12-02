@@ -118,7 +118,7 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 				b.result.InputTokens += compaction.EstimateMessageTokens(&item.Message.Message)
 			}
 		}
-		outcome = r.applyCompactionResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events)
+		outcome, _ = r.applyCompactionResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events, nil)
 		b.applied = outcome == CompactionOutcomeApplied
 		modelID := r.getEffectiveModelID(ctx, b.agent)
 		limit := r.effectiveContextLimit(ctx, b.agent, r.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
