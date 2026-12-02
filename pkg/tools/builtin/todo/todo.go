@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -168,22 +169,26 @@ func (s *MemoryTodoStorage) Clear(_ context.Context) {
 type Option func(*ToolSet)
 
 // WithStorage sets a custom storage implementation for the Tool.
-// The provided storage must not be nil.
+// The provided storage must not be nil. The list then stays in it instead of
+// following the conversation.
 func WithStorage(storage Storage) Option {
 	if storage == nil {
 		panic("todo: storage must not be nil")
 	}
 	return func(t *ToolSet) {
 		t.handler.storage = storage
+		t.handler.ownStorage = true
 	}
 }
 
 type todoHandler struct {
-	storage Storage
-	nextID  atomic.Int64
+	owner      *ToolSet
+	storage    Storage
+	ownStorage bool
+	nextID     atomic.Int64
 }
 
-var newSharedTodoTool = sync.OnceValue(func() *ToolSet { return New() })
+var newSharedTodoTool = sync.OnceValue(func() *ToolSet { return New(WithStorage(NewMemoryTodoStorage())) })
 
 func New(opts ...Option) *ToolSet {
 	t := &ToolSet{
@@ -191,10 +196,17 @@ func New(opts ...Option) *ToolSet {
 			storage: NewMemoryTodoStorage(),
 		},
 	}
+	t.handler.owner = t
 	for _, opt := range opts {
 		opt(t)
 	}
 	return t
+}
+
+// KeepsOwnList reports whether the toolset keeps its list itself (shared, or
+// built with WithStorage) instead of with the conversation.
+func (t *ToolSet) KeepsOwnList() bool {
+	return t.handler.ownStorage
 }
 
 func (t *ToolSet) Instructions() string {
@@ -208,73 +220,177 @@ Track task progress with todos:
 - Never leave todos pending or in-progress when done`
 }
 
-// addTodo creates a new todo and adds it to storage.
-func (h *todoHandler) addTodo(ctx context.Context, description string) Todo {
-	todo := Todo{
-		ID:          fmt.Sprintf("todo_%d", h.nextID.Add(1)),
+// todoList is where a call reads and writes its todos.
+type todoList interface {
+	add(ctx context.Context, descriptions []string) (created, all []Todo, err error)
+	setStatuses(ctx context.Context, updates []Update) (updated []Update, notFound []string, all []Todo, err error)
+	all(ctx context.Context) ([]Todo, error)
+}
+
+// list returns the conversation's list when the runtime keeps one, and the
+// toolset's own storage otherwise.
+func (h *todoHandler) list(rt tools.Runtime) todoList {
+	if !h.ownStorage && rt != nil && rt.Supports(tools.CapabilityTodoLists) {
+		if lists, ok := rt.(types.ConversationLists); ok {
+			return conversationList{lists: lists, owner: h.owner}
+		}
+	}
+	return storageList{h: h}
+}
+
+type storageList struct {
+	h *todoHandler
+}
+
+func (l storageList) add(ctx context.Context, descriptions []string) (created, all []Todo, err error) {
+	created = make([]Todo, 0, len(descriptions))
+	for _, desc := range descriptions {
+		created = append(created, l.h.addTodo(ctx, desc))
+	}
+	return created, l.h.storage.All(ctx), nil
+}
+
+func (l storageList) setStatuses(ctx context.Context, updates []Update) (updated []Update, notFound []string, all []Todo, err error) {
+	for _, update := range updates {
+		idx := l.h.storage.FindByID(ctx, update.ID)
+		if idx == -1 {
+			notFound = append(notFound, update.ID)
+			continue
+		}
+
+		l.h.storage.Update(ctx, idx, func(t Todo) Todo {
+			t.Status = update.Status
+			return t
+		})
+		updated = append(updated, update)
+	}
+	return updated, notFound, l.h.storage.All(ctx), nil
+}
+
+func (l storageList) all(ctx context.Context) ([]Todo, error) {
+	return l.h.storage.All(ctx), nil
+}
+
+type conversationList struct {
+	lists types.ConversationLists
+	owner *ToolSet
+}
+
+func (l conversationList) add(ctx context.Context, descriptions []string) (created, all []Todo, err error) {
+	list, err := l.lists.UpdateTodoList(ctx, l.owner, func(list types.List) (types.List, error) {
+		created = make([]Todo, 0, len(descriptions))
+		for _, desc := range descriptions {
+			list.LastID++
+			todo := newTodo(int64(list.LastID), desc)
+			list.Todos = append(list.Todos, todo)
+			created = append(created, todo)
+		}
+		return list, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return created, orEmpty(list.Todos), nil
+}
+
+func (l conversationList) setStatuses(ctx context.Context, updates []Update) (updated []Update, notFound []string, all []Todo, err error) {
+	list, err := l.lists.UpdateTodoList(ctx, l.owner, func(list types.List) (types.List, error) {
+		updated, notFound = nil, nil
+		for _, update := range updates {
+			idx := slices.IndexFunc(list.Todos, func(t Todo) bool { return t.ID == update.ID })
+			if idx == -1 {
+				notFound = append(notFound, update.ID)
+				continue
+			}
+			list.Todos[idx].Status = update.Status
+			updated = append(updated, update)
+		}
+		return list, nil
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return updated, notFound, orEmpty(list.Todos), nil
+}
+
+func (l conversationList) all(ctx context.Context) ([]Todo, error) {
+	list, err := l.lists.ReadTodoList(ctx, l.owner)
+	if err != nil {
+		return nil, err
+	}
+	return orEmpty(list.Todos), nil
+}
+
+// orEmpty reports an empty list as [], as the toolset's own storage does.
+func orEmpty(todos []Todo) []Todo {
+	if todos == nil {
+		return []Todo{}
+	}
+	return todos
+}
+
+func newTodo(id int64, description string) Todo {
+	return Todo{
+		ID:          fmt.Sprintf("todo_%d", id),
 		Description: description,
 		Status:      "pending",
 	}
+}
+
+// addTodo creates a new todo and adds it to storage.
+func (h *todoHandler) addTodo(ctx context.Context, description string) Todo {
+	todo := newTodo(h.nextID.Add(1), description)
 	h.storage.Add(ctx, todo)
 	return todo
 }
 
-// jsonResult builds a ToolCallResult with a JSON-serialized output and current storage as Meta.
-func (h *todoHandler) jsonResult(ctx context.Context, v any) (*tools.ToolCallResult, error) {
+// jsonResult builds a ToolCallResult with a JSON-serialized output and the list as Meta.
+func jsonResult(v any, all []Todo) (*tools.ToolCallResult, error) {
 	out, err := json.Marshal(v)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling todo output: %w", err)
 	}
 	return &tools.ToolCallResult{
 		Output: string(out),
-		Meta:   h.storage.All(ctx),
+		Meta:   all,
 	}, nil
 }
 
-func (h *todoHandler) createTodo(ctx context.Context, params CreateTodoArgs) (*tools.ToolCallResult, error) {
-	created := h.addTodo(ctx, params.Description)
-	all := h.storage.All(ctx)
+func (h *todoHandler) createTodo(ctx context.Context, params CreateTodoArgs, rt tools.Runtime) (*tools.ToolCallResult, error) {
+	created, all, err := h.list(rt).add(ctx, []string{params.Description})
+	if err != nil {
+		return tools.ResultError(err.Error()), nil
+	}
 	annotateTodoSpan(ctx, "create_todo", 1, len(all), countCompleted(all))
-	return h.jsonResult(ctx, CreateTodoOutput{
-		Created:  created,
+	return jsonResult(CreateTodoOutput{
+		Created:  created[0],
 		AllTodos: all,
-		Reminder: h.incompleteReminder(ctx),
-	})
+		Reminder: incompleteReminder(all),
+	}, all)
 }
 
-func (h *todoHandler) createTodos(ctx context.Context, params CreateTodosArgs) (*tools.ToolCallResult, error) {
-	created := make([]Todo, 0, len(params.Descriptions))
-	for _, desc := range params.Descriptions {
-		created = append(created, h.addTodo(ctx, desc))
+func (h *todoHandler) createTodos(ctx context.Context, params CreateTodosArgs, rt tools.Runtime) (*tools.ToolCallResult, error) {
+	created, all, err := h.list(rt).add(ctx, params.Descriptions)
+	if err != nil {
+		return tools.ResultError(err.Error()), nil
 	}
-	all := h.storage.All(ctx)
 	annotateTodoSpan(ctx, "create_todos", len(params.Descriptions), len(all), countCompleted(all))
-	return h.jsonResult(ctx, CreateTodosOutput{
+	return jsonResult(CreateTodosOutput{
 		Created:  created,
 		AllTodos: all,
-		Reminder: h.incompleteReminder(ctx),
-	})
+		Reminder: incompleteReminder(all),
+	}, all)
 }
 
-func (h *todoHandler) updateTodos(ctx context.Context, params UpdateTodosArgs) (*tools.ToolCallResult, error) {
-	result := UpdateTodosOutput{}
-
-	for _, update := range params.Updates {
-		idx := h.storage.FindByID(ctx, update.ID)
-		if idx == -1 {
-			result.NotFound = append(result.NotFound, update.ID)
-			continue
-		}
-
-		h.storage.Update(ctx, idx, func(t Todo) Todo {
-			t.Status = update.Status
-			return t
-		})
-		result.Updated = append(result.Updated, update)
+func (h *todoHandler) updateTodos(ctx context.Context, params UpdateTodosArgs, rt tools.Runtime) (*tools.ToolCallResult, error) {
+	updated, notFound, all, err := h.list(rt).setStatuses(ctx, params.Updates)
+	if err != nil {
+		return tools.ResultError(err.Error()), nil
 	}
+	result := UpdateTodosOutput{Updated: updated, NotFound: notFound}
 
 	if len(result.NotFound) > 0 && len(result.Updated) == 0 {
-		res, err := h.jsonResult(ctx, result)
+		res, err := jsonResult(result, all)
 		if err != nil {
 			return nil, err
 		}
@@ -282,17 +398,16 @@ func (h *todoHandler) updateTodos(ctx context.Context, params UpdateTodosArgs) (
 		return res, nil
 	}
 
-	result.AllTodos = h.storage.All(ctx)
-	result.Reminder = h.incompleteReminder(ctx)
+	result.AllTodos = all
+	result.Reminder = incompleteReminder(all)
 	annotateTodoSpan(ctx, "update_todos", len(params.Updates), len(result.AllTodos), countCompleted(result.AllTodos))
 
-	return h.jsonResult(ctx, result)
+	return jsonResult(result, all)
 }
 
 // incompleteReminder returns a reminder string listing any non-completed todos,
-// or an empty string if all are completed (or storage is empty).
-func (h *todoHandler) incompleteReminder(ctx context.Context) string {
-	all := h.storage.All(ctx)
+// or an empty string if all are completed (or the list is empty).
+func incompleteReminder(all []Todo) string {
 	var pending, inProgress []string
 	for _, todo := range all {
 		switch todo.Status {
@@ -317,15 +432,20 @@ func (h *todoHandler) incompleteReminder(ctx context.Context) string {
 	return b.String()
 }
 
-func (h *todoHandler) listTodos(ctx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-	todos := h.storage.All(ctx)
+func (h *todoHandler) listTodos(ctx context.Context, _ tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+	all, err := h.list(rt).all(ctx)
+	if err != nil {
+		return tools.ResultError(err.Error()), nil
+	}
+	todos := all
 	if todos == nil {
 		todos = []Todo{}
 	}
 	annotateTodoSpan(ctx, "list_todos", 0, len(todos), countCompleted(todos))
-	out := ListTodosOutput{Todos: todos}
-	out.Reminder = h.incompleteReminder(ctx)
-	return h.jsonResult(ctx, out)
+	return jsonResult(ListTodosOutput{
+		Todos:    todos,
+		Reminder: incompleteReminder(all),
+	}, all)
 }
 
 func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
@@ -336,7 +456,7 @@ func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 			Description:  "Create a new todo item with a description",
 			Parameters:   tools.MustSchemaFor[CreateTodoArgs](),
 			OutputSchema: tools.MustSchemaFor[CreateTodoOutput](),
-			Handler:      tools.NewHandler(t.handler.createTodo),
+			Handler:      tools.NewRuntimeHandler(t.handler.createTodo),
 			Annotations: tools.ToolAnnotations{
 				Title:        "Create TODO",
 				ReadOnlyHint: true, // Technically not read-only but has practically no destructive side effects.
@@ -348,7 +468,7 @@ func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 			Description:  "Create a list of new todo items with descriptions",
 			Parameters:   tools.MustSchemaFor[CreateTodosArgs](),
 			OutputSchema: tools.MustSchemaFor[CreateTodosOutput](),
-			Handler:      tools.NewHandler(t.handler.createTodos),
+			Handler:      tools.NewRuntimeHandler(t.handler.createTodos),
 			Annotations: tools.ToolAnnotations{
 				Title:        "Create TODOs",
 				ReadOnlyHint: true, // Technically not read-only but has practically no destructive side effects.
@@ -360,7 +480,7 @@ func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 			Description:  "Update the status of one or more todo item(s)",
 			Parameters:   tools.MustSchemaFor[UpdateTodosArgs](),
 			OutputSchema: tools.MustSchemaFor[UpdateTodosOutput](),
-			Handler:      tools.NewHandler(t.handler.updateTodos),
+			Handler:      tools.NewRuntimeHandler(t.handler.updateTodos),
 			Annotations: tools.ToolAnnotations{
 				Title:        "Update TODOs",
 				ReadOnlyHint: true, // Technically not read-only but has practically no destructive side effects.

@@ -28,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 // Verdicts and sources surfaced via [HookDispatcher.NotifyApprovalDecision].
@@ -239,6 +240,10 @@ type Dispatcher struct {
 
 	// AppendThought binds internal scratchpad mutation to this batch's caller.
 	AppendThought func(ctx context.Context, owner any, thought string) ([]string, error)
+
+	// TodoLists binds the todo lists of this batch's conversation to its
+	// caller. May be nil: todo toolsets then keep their own lists.
+	TodoLists todo.ConversationLists
 
 	// Journal keeps track of how far each call gets, so a batch that was
 	// cut off can be processed again without running a tool twice. May be
@@ -1305,6 +1310,20 @@ func (r callRuntime) AppendThought(ctx context.Context, owner any, thought strin
 	return r.c.d.AppendThought(ctx, owner, thought)
 }
 
+func (r callRuntime) UpdateTodoList(ctx context.Context, owner any, update func(todo.List) (todo.List, error)) (todo.List, error) {
+	if r.c.d.TodoLists == nil {
+		return todo.List{}, errors.New("todo lists unavailable in this runtime")
+	}
+	return r.c.d.TodoLists.UpdateTodoList(ctx, owner, update)
+}
+
+func (r callRuntime) ReadTodoList(ctx context.Context, owner any) (todo.List, error) {
+	if r.c.d.TodoLists == nil {
+		return todo.List{}, errors.New("todo lists unavailable in this runtime")
+	}
+	return r.c.d.TodoLists.ReadTodoList(ctx, owner)
+}
+
 func (r callRuntime) Recall(ctx context.Context, message string) error {
 	if r.c.d.Recall == nil {
 		return tools.ErrRecallNotSupported
@@ -1341,6 +1360,8 @@ func (r callRuntime) Supports(capability tools.Capability) bool {
 		return true
 	case tools.CapabilityRecall:
 		return r.c.d.Recall != nil
+	case tools.CapabilityTodoLists:
+		return r.c.d.TodoLists != nil
 	}
 	return false
 }

@@ -50,3 +50,27 @@ toolsets:
   - type: todo
     shared: true
 ```
+
+## Scope and Lifetime
+
+A todo list belongs to one conversation, calling agent and todo toolset. The
+session store keeps it: the built-in SQLite store across reloads and restarts,
+so a resumed session (`--session`) finds the list its agent left, and the
+in-memory store for its lifetime. A sub-agent starts a new list for each task
+delegated to it.
+
+A list the store has never written starts from the last list the conversation's
+history shows for that agent, so a branch, a fork, an imported conversation or
+one recorded before lists were stored keeps the IDs its history refers to. This
+needs a single todo toolset on the agent, since a recorded result does not say
+which toolset it came from: with several, each list starts empty, and the lists
+follow the toolsets' configuration order.
+
+Deleting a session deletes its lists and those of its sub-sessions. A store
+failure is a tool error, never a silent switch to another list.
+
+A shared list (`shared: true`) stays in memory: every conversation of the
+process sees it, and it does not survive a restart. A host whose session store
+cannot keep lists keeps each toolset's list in memory as well. A todo tool run
+from a command (`!list_todos()`) is outside any conversation: it uses a list of
+the toolset's own, not the conversation's.
