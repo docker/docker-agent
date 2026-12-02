@@ -1,10 +1,10 @@
 package server
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -35,8 +35,15 @@ var errCompactionInterrupted = fmt.Errorf("%w: session was deleted or detached d
 // precondition errors such as [runtime.ErrCompactionInProgress] instead of
 // only emitting them as events. Implemented by [runtime.LocalRuntime].
 type sessionCompactor interface {
-	CompactSession(ctx context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink) error
+	CompactSession(ctx context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink, opts ...runtime.CompactOption) (*runtime.CompactionResult, error)
 }
+
+// [runtime.LocalRuntime] must keep implementing the capabilities the
+// compaction endpoint relies on; the type assertions would silently fail.
+var (
+	_ sessionCompactor   = (*runtime.LocalRuntime)(nil)
+	_ queuedMessageTaker = (*runtime.LocalRuntime)(nil)
+)
 
 // CompactSession forces a manual compaction of an idle live session — the
 // HTTP counterpart of the TUI's /compact command — and reports its outcome.
@@ -109,7 +116,10 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	// released through unlockStream so a detach that landed meanwhile is
 	// finished (see finishDetach); that takes sm.mux, hence after Unlock.
 	sm.mux.Unlock()
-	defer rs.unlockStream(sm, sessionID)
+	defer func() {
+		rs.unlockStream(sm, sessionID)
+		sm.resumeQueuedInput(context.WithoutCancel(ctx), sessionID, rs)
+	}()
 
 	rs.modelSwitch.Lock()
 	if !sm.runtimeActive(sessionID, rs) {
@@ -131,13 +141,9 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	}
 	rs.modelSwitch.Unlock()
 
-	inputBefore, outputBefore := sess.Usage()
-
 	sm.ensureEventLog(sessionID)
 	_, skipMirroredElicitation := rs.runtime.(elicitationSinkMirror)
-	var obs compactionObservation
 	sink := runtime.EventSinkFunc(func(event runtime.Event) {
-		obs.observe(event)
 		// See recallSession: the OnElicitationRequest sink already logged it.
 		if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 			return
@@ -145,98 +151,89 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 		sm.appendSessionEvent(sessionID, event)
 	})
 
-	err := compactor.CompactSession(compactCtx, sess, additionalPrompt, sink)
-	if cause := context.Cause(compactCtx); errors.Is(cause, errCompactionInterrupted) && obs.summary == nil {
-		return nil, cause
-	}
+	// Persist the summary under the same lock deleteSession holds while it
+	// removes the store row, and only if the session is still live: a
+	// DELETE either waits for the commit (and then removes the summary with
+	// the session) or makes the commit refuse, so a compaction can never
+	// resurrect a deleted session.
+	guard := runtime.WithCompactionCommitGuard(func(commit func() error) error {
+		rs.modelSwitch.Lock()
+		defer rs.modelSwitch.Unlock()
+		if !sm.runtimeActive(sessionID, rs) {
+			return errCompactionInterrupted
+		}
+		return commit()
+	})
+
+	res, err := compactor.CompactSession(compactCtx, sess, additionalPrompt, sink, guard)
 	if err != nil {
 		return nil, err
 	}
-	if err := obs.failure(); err != nil {
-		return nil, err
+	if res.Status != runtime.CompactionCompacted && (errors.Is(context.Cause(compactCtx), errCompactionInterrupted) || errors.Is(res.Err, errCompactionInterrupted)) {
+		return nil, errCompactionInterrupted
 	}
-
-	inputAfter, outputAfter := sess.Usage()
-	resp := &api.CompactSessionResponse{
-		SessionID:          sessionID,
-		InputTokensBefore:  inputBefore,
-		OutputTokensBefore: outputBefore,
-		InputTokensAfter:   inputAfter,
-		OutputTokensAfter:  outputAfter,
-	}
-	if s := obs.summary; s != nil {
-		resp.Status = api.CompactionStatusCompacted
-		resp.Summary = s.Summary
-		resp.FirstKeptEntry = s.FirstKeptEntry
-		resp.Cost = s.Cost
-		resp.Model = s.Model
-		return resp, nil
-	}
-	resp.Status = api.CompactionStatusSkipped
-	resp.Reason = obs.skipReason()
-	return resp, nil
+	return compactResponse(sessionID, res)
 }
 
-// compactionObservation folds the events of one manual compaction into its
-// outcome. The runtime emits them synchronously from the calling goroutine,
-// so no locking is needed.
-type compactionObservation struct {
-	// started/outcome come from the SessionCompactionEvent pair; outcome
-	// is empty until the terminal "completed" event is seen.
-	started  bool
-	outcome  string
-	summary  *runtime.SessionSummaryEvent
-	lastErr  string
-	lastWarn string
-}
-
-func (o *compactionObservation) observe(event runtime.Event) {
-	switch e := event.(type) {
-	case *runtime.SessionCompactionEvent:
-		switch e.Status {
-		case "started":
-			o.started = true
-		case "completed":
-			o.outcome = e.Outcome
-		}
-	case *runtime.SessionSummaryEvent:
-		o.summary = e
-	case *runtime.ErrorEvent:
-		o.lastErr = e.Error
-	case *runtime.WarningEvent:
-		o.lastWarn = e.Message
-	}
-}
-
-// failure reports the compaction as failed when the runtime said so, or
-// when an error surfaced without any summary being applied. The last
-// warning is only used to explain a failed outcome that carried no error
-// (e.g. an unknown summary-model context window).
-func (o *compactionObservation) failure() error {
-	failed := o.outcome == runtime.CompactionOutcomeFailed ||
-		(o.summary == nil && o.outcome == "" && o.lastErr != "")
-	if !failed {
-		return nil
-	}
-	if msg := cmp.Or(o.lastErr, o.lastWarn); msg != "" {
-		return fmt.Errorf("%w: %s", ErrCompactionFailed, msg)
-	}
-	return ErrCompactionFailed
-}
-
-// Skip reasons reported by [SessionManager.CompactSession]. They are derived
-// from the shape of the compaction events only, never from free-form
-// warnings, so they stay stable for clients.
+// Skip reasons reported by [SessionManager.CompactSession], mapped from the
+// runtime's typed [runtime.CompactionSkipReason] so they stay stable.
 const (
 	skipReasonVetoed = "compaction was vetoed by a pre_compact or before_compaction hook"
 	skipReasonNoop   = "nothing to compact: no conversation to summarize, the model returned an empty summary, or the compaction budget is exhausted"
 )
 
-func (o *compactionObservation) skipReason() string {
-	if !o.started {
-		// No started/completed pair: a pre_compact or before_compaction
-		// hook vetoed the compaction before it began.
-		return skipReasonVetoed
+func compactResponse(sessionID string, res *runtime.CompactionResult) (*api.CompactSessionResponse, error) {
+	resp := &api.CompactSessionResponse{
+		SessionID:          sessionID,
+		InputTokensBefore:  res.InputTokensBefore,
+		OutputTokensBefore: res.OutputTokensBefore,
+		InputTokensAfter:   res.InputTokensAfter,
+		OutputTokensAfter:  res.OutputTokensAfter,
 	}
-	return skipReasonNoop
+	switch res.Status {
+	case runtime.CompactionCompacted:
+		resp.Status = api.CompactionStatusCompacted
+		resp.Summary = res.Summary
+		resp.FirstKeptEntry = res.FirstKeptEntry
+		resp.Cost = res.Cost
+		resp.Model = res.Model
+	case runtime.CompactionSkipped:
+		resp.Status = api.CompactionStatusSkipped
+		resp.Reason = skipReasonNoop
+		if res.SkipReason == runtime.CompactionSkipVetoed {
+			resp.Reason = skipReasonVetoed
+		}
+	default:
+		if res.Err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrCompactionFailed, res.Err)
+		}
+		return nil, ErrCompactionFailed
+	}
+	return resp, nil
+}
+
+// queuedMessageTaker is implemented by runtimes whose steer/follow-up queues
+// can be popped from outside a run (see [runtime.LocalRuntime]).
+type queuedMessageTaker interface {
+	TakeQueuedMessage(ctx context.Context) (runtime.QueuedMessage, bool)
+}
+
+// resumeQueuedInput starts a turn for input that was queued while a
+// non-turn operation (a manual compaction) held the stream guard. Follow-ups
+// and recalls accepted then were reported as consumed by the "current turn",
+// but no agent loop was running to pick them up. The first pending message
+// starts the turn (like an idle recall); the run's loop consumes the rest
+// at its turn boundaries.
+func (sm *SessionManager) resumeQueuedInput(ctx context.Context, sessionID string, rs *activeRuntimes) {
+	taker, ok := rs.runtime.(queuedMessageTaker)
+	if !ok || !sm.runtimeActive(sessionID, rs) {
+		return
+	}
+	msg, ok := taker.TakeQueuedMessage(ctx)
+	if !ok {
+		return
+	}
+	if err := sm.recallSession(ctx, sessionID, msg); err != nil {
+		slog.WarnContext(ctx, "Failed to resume input queued during compaction", "session_id", sessionID, "error", err)
+	}
 }

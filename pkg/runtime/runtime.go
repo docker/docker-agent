@@ -1519,6 +1519,16 @@ func (r *LocalRuntime) FollowUp(ctx context.Context, msg QueuedMessage) error {
 	return nil
 }
 
+// TakeQueuedMessage removes and returns the next pending steer message, or
+// else the next follow-up, for embedders that start a turn on behalf of input
+// queued while no agent loop was running (e.g. during a manual compaction).
+func (r *LocalRuntime) TakeQueuedMessage(ctx context.Context) (QueuedMessage, bool) {
+	if msg, ok := r.steerQueue.Dequeue(ctx); ok {
+		return msg, true
+	}
+	return r.followUpQueue.Dequeue(ctx)
+}
+
 func (r *LocalRuntime) CancelSteer(_ context.Context, id string) bool {
 	q, ok := r.steerQueue.(cancelableMessageQueue)
 	return ok && q.Cancel(id)
@@ -1583,18 +1593,23 @@ func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace
 // Internal callers (proactive threshold, overflow recovery) use
 // [LocalRuntime.compactWithReason] directly to forward a more specific reason.
 func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) {
-	if err := r.CompactSession(ctx, sess, additionalPrompt, events); err != nil {
+	if _, err := r.CompactSession(ctx, sess, additionalPrompt, events); err != nil {
 		events.Emit(ErrorForSession(sess.ID, err.Error()))
 	}
 }
 
-// CompactSession is [LocalRuntime.Summarize] for callers that need to know
-// whether the compaction could start: it runs the exact same manual
-// compaction path but returns the precondition error (e.g.
-// [ErrCompactionInProgress]) instead of emitting it as an ErrorEvent.
-// Failures that happen while summarizing are still reported through events,
-// exactly as for Summarize.
-func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) error {
+// CompactSession is [LocalRuntime.Summarize] for callers that need its
+// outcome: it runs the exact same manual compaction path but returns the
+// precondition error (e.g. [ErrCompactionInProgress]) instead of emitting it
+// as an ErrorEvent, and otherwise a [CompactionResult] describing what
+// happened. Failures that happen while summarizing are reported through
+// events, exactly as for Summarize, and as a [CompactionFailed] result.
+func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink, opts ...CompactOption) (*CompactionResult, error) {
+	var o compactOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	ctx = contextWithCommitGuard(ctx, o.commitGuard)
 	// Manual compaction bypasses RunStream, but native compaction may start tools.
 	ctx = genai.WithConversationID(ctx, sess.ID)
 	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
@@ -1604,7 +1619,7 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 		},
 	})
 	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	return r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events)
+	return r.compact(ctx, sess, additionalPrompt, compactionReasonManual, events)
 }
 
 // compactWithReason runs a session compaction with the supplied reason and
@@ -1623,9 +1638,16 @@ func (r *LocalRuntime) CompactSession(ctx context.Context, sess *session.Session
 // hooks then fire inside [LocalRuntime.doCompact] with [Input.CompactionReason]
 // set to the canonical reason; they may veto or supply a custom summary.
 func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
+	_, err := r.compact(ctx, sess, additionalPrompt, reason, events)
+	return err
+}
+
+// compact is [LocalRuntime.compactWithReason] returning the outcome.
+func (r *LocalRuntime) compact(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) (*CompactionResult, error) {
 	if !r.acquireCompaction(sess.ID) {
-		return ErrCompactionInProgress
+		return nil, ErrCompactionInProgress
 	}
+	inputBefore, outputBefore := sess.Usage()
 	defer r.activeCompactions.Delete(sess.ID)
 	// Stamp the session ID on ctx so the compaction LLM call carries
 	// `X-Cagent-Session-Id` to the gateway. Manual compaction
@@ -1643,11 +1665,20 @@ func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Sess
 		if msg != "" {
 			events.Emit(Warning(msg, a.Name()))
 		}
-		return nil
+		return &CompactionResult{
+			Status:             CompactionSkipped,
+			SkipReason:         CompactionSkipVetoed,
+			InputTokensBefore:  inputBefore,
+			OutputTokensBefore: outputBefore,
+			InputTokensAfter:   inputBefore,
+			OutputTokensAfter:  outputBefore,
+		}, nil
 	}
 	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
 
-	r.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+	res := r.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+	res.InputTokensBefore, res.OutputTokensBefore = inputBefore, outputBefore
+	res.InputTokensAfter, res.OutputTokensAfter = sess.Usage()
 
 	// Emit a TokenUsageEvent so the sidebar immediately reflects the
 	// compaction: tokens drop to the summary size, context % drops, and
@@ -1655,7 +1686,7 @@ func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Sess
 	modelID := r.getEffectiveModelID(ctx, a)
 	contextLimit := r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
-	return nil
+	return res, nil
 }
 
 // preCompactSourceFor maps the canonical compaction reason

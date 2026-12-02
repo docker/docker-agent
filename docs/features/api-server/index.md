@@ -498,7 +498,10 @@ exhausted compaction budget). Compaction events are also delivered on
 
 The compaction runs detached from the HTTP request: a client that disconnects
 does not abort it, while `DELETE /api/sessions/:id` cancels it and nothing is
-persisted. Sessions attached from a TUI (`--listen`) receive the compaction
+persisted (a delete that races the final write waits for it, then removes
+the session with its summary). Follow-ups sent while a compaction runs are
+reported as `queued_streaming` and start a turn as soon as it finishes.
+Sessions attached from a TUI (`--listen`) receive the compaction
 events on `/events` only: the TUI's transcript and context gauge are not
 updated by an HTTP-triggered compaction.
 

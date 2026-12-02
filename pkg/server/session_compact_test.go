@@ -345,13 +345,15 @@ type compactingRuntime struct {
 	prompt atomic.Value
 }
 
-func (f *compactingRuntime) CompactSession(_ context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink) error {
+func (f *compactingRuntime) CompactSession(_ context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink, _ ...runtime.CompactOption) (*runtime.CompactionResult, error) {
 	f.prompt.Store(additionalPrompt)
 	if f.err != nil {
-		return f.err
+		return nil, f.err
 	}
 	events.Emit(runtime.SessionCompaction(sess.ID, "started", "root"))
 	events.Emit(runtime.SessionSummary(sess.ID, "canned summary", "root", 0, 0, "", nil))
 	events.Emit(runtime.SessionCompactionCompleted(sess.ID, runtime.CompactionOutcomeApplied, "root"))
-	return nil
+	return &runtime.CompactionResult{Status: runtime.CompactionCompacted, Summary: "canned summary"}, nil
 }
+
+var _ sessionCompactor = (*compactingRuntime)(nil)

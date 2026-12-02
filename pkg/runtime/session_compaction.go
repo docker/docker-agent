@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -76,16 +77,50 @@ func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
 // into every model call (see [LocalRuntime.executeSessionStartHooks]), so
 // env / cwd / OS info is automatically present after a compaction without
 // any extra dispatch.
-func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) {
-	result := r.generateCompaction(ctx, sess, a, additionalPrompt, reason, events)
+func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) *CompactionResult {
+	res := &CompactionResult{}
+	result, attempt := r.generateCompactionAttempt(ctx, sess, a, additionalPrompt, reason, events)
 	if result == nil {
-		return
+		switch {
+		case attempt.vetoed:
+			res.Status, res.SkipReason = CompactionSkipped, CompactionSkipVetoed
+		case attempt.outcome == CompactionOutcomeFailed:
+			res.Status, res.Err = CompactionFailed, cmp.Or(attempt.err, errors.New("compaction failed"))
+		case ctx.Err() != nil:
+			// An abandoned compaction is not a no-op: the summary was
+			// simply never produced.
+			res.Status, res.Err = CompactionFailed, context.Cause(ctx)
+		default:
+			res.Status, res.SkipReason = CompactionSkipped, CompactionSkipNothingToCompact
+		}
+		return res
 	}
-	outcome := r.applyCompactionResult(ctx, sess, a, result, reason, events)
+	outcome, err := r.applyCompactionResultErr(ctx, sess, a, result, reason, events)
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
+	if outcome != CompactionOutcomeApplied {
+		res.Status, res.Err = CompactionFailed, cmp.Or(err, errors.New("compaction failed"))
+		return res
+	}
+	res.Status = CompactionCompacted
+	res.Summary, res.FirstKeptEntry, res.Cost, res.Model = result.Summary, result.FirstKeptEntry, result.Cost, result.Model
+	return res
 }
 
-func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result) {
+func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) *compactor.Result {
+	result, _ := r.generateCompactionAttempt(ctx, sess, a, additionalPrompt, reason, events)
+	return result
+}
+
+// compactionAttempt explains why [LocalRuntime.generateCompactionAttempt]
+// produced no result: a before_compaction veto, or the terminal outcome
+// (skipped/failed) with the failure cause.
+type compactionAttempt struct {
+	vetoed  bool
+	outcome string
+	err     error
+}
+
+func (r *LocalRuntime) generateCompactionAttempt(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result, attempt compactionAttempt) {
 	contextLimit, limitErr := r.compactionContextLimitChecked(ctx, a)
 
 	// before_compaction: hooks can veto or supply a custom summary.
@@ -95,7 +130,8 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 			"session_id", sess.ID, "agent", a.Name(), "reason", reason,
 			"hook_message", pre.Message,
 		)
-		return nil
+		attempt.vetoed = true
+		return nil, attempt
 	}
 
 	slog.DebugContext(ctx, "Generating summary for session", "session_id", sess.ID, "reason", reason)
@@ -106,8 +142,10 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 	// emitted. UIs use it to avoid announcing success for a compaction
 	// that did nothing.
 	outcome := CompactionOutcomeApplied
+	var failErr error
 	defer func() {
 		if result == nil {
+			attempt.outcome, attempt.err = outcome, failErr
 			events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
 		}
 	}()
@@ -121,23 +159,26 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
 			events.Emit(ErrorForSession(sess.ID, err.Error()))
+			failErr = err
 			outcome = CompactionOutcomeFailed
-			return nil
+			return nil, attempt
 		}
 		if native != nil {
 			result, err = r.compactNatively(ctx, sess, a, native, additionalPrompt, events)
 		} else {
 			if limitErr != nil {
 				events.Emit(ErrorForSession(sess.ID, limitErr.Error()))
+				failErr = limitErr
 				outcome = CompactionOutcomeFailed
-				return nil
+				return nil, attempt
 			}
 			if contextLimit <= 0 {
 				slog.WarnContext(ctx, "Session compaction cannot run: summary model context window unknown",
 					"session_id", sess.ID, "agent", a.Name())
 				events.Emit(WarningForSession(sess.ID, unknownContextWindowMessage(ctx, a), a.Name()))
+				failErr = errors.New(unknownContextWindowMessage(ctx, a))
 				outcome = CompactionOutcomeFailed
-				return nil
+				return nil, attempt
 			}
 			result, err = compactor.RunLLM(ctx, compactor.LLMArgs{
 				Session:          sess,
@@ -151,25 +192,33 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		}
 		if errors.Is(err, errCompactionBudgetExceeded) {
 			outcome = CompactionOutcomeSkipped
-			return nil
+			return nil, attempt
 		}
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
 			events.Emit(ErrorForSession(sess.ID, err.Error()))
+			failErr = err
 			outcome = CompactionOutcomeFailed
-			return nil
+			return nil, attempt
 		}
 		if result == nil {
 			// Empty summary — bail without applying anything.
 			outcome = CompactionOutcomeSkipped
-			return nil
+			return nil, attempt
 		}
 	}
 
-	return result
+	return result, attempt
 }
 
 func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
+	outcome, _ := r.applyCompactionResultErr(ctx, sess, a, result, reason, events)
+	return outcome
+}
+
+// applyCompactionResultErr is applyCompactionResult that also returns the
+// cause of a failed outcome.
+func (r *LocalRuntime) applyCompactionResultErr(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) (string, error) {
 	contextLimit := r.compactionContextLimit(ctx, a)
 	// Capture the pre-compaction token counts so the after_compaction
 	// hook can observe what was summarized ("compacted from X to Y").
@@ -193,20 +242,19 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// Atomically persist the metadata and summary before mutating the live
 	// session. A failed write is a failed compaction: no success summary event
 	// is emitted and the in-memory continuation remains unchanged.
-	// A caller that abandoned the compaction (e.g. the session was deleted
-	// while the summary was being generated) must not get it persisted.
-	if err := ctx.Err(); err != nil {
-		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Session compaction canceled: %v", err)))
-		return CompactionOutcomeFailed
-	}
 	if err := flushObservers(ctx); err != nil {
 		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to flush events before session compaction: %v", err)))
-		return CompactionOutcomeFailed
+		return CompactionOutcomeFailed, err
 	}
-	if err := r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item); err != nil {
+	// The commit is refused once ctx is canceled (the caller abandoned the
+	// compaction, e.g. the session was deleted) and runs through the
+	// caller's commit guard, if any, so it can be serialised with deletion.
+	if err := commitCompaction(ctx, func() error {
+		return r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item)
+	}); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)
 		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to persist session compaction: %v", err)))
-		return CompactionOutcomeFailed
+		return CompactionOutcomeFailed, err
 	}
 
 	if result.Compaction != nil {
@@ -226,7 +274,7 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// counts live on sess.InputTokens / sess.OutputTokens after this
 	// returns and are exposed via the next TokenUsageEvent.
 	r.executeAfterCompactionHooks(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
-	return CompactionOutcomeApplied
+	return CompactionOutcomeApplied, nil
 }
 
 // summaryUsage lifts a result's usage into the *chat.Usage form session
