@@ -462,7 +462,7 @@ func TestTranslator_InterruptAndResume(t *testing.T) {
 	require.NotNil(t, finished.Outcome)
 	assert.Equal(t, events.RunFinishedOutcomeTypeInterrupt, finished.Outcome.Type)
 
-	resumed := newResumeTranslator("session", "thread", "run-2", paused)
+	resumed := newResumeTranslator("session", "thread", "run-2", paused, "call-1")
 	got := translateAll(t, resumed,
 		runtime.ToolCall(call, tools.Tool{Name: "lookup"}, "helper"),
 		runtime.ToolCallResponse("call-1", tools.Tool{Name: "lookup"}, tools.ResultSuccess("sunny"), "sunny", "helper"),
@@ -489,7 +489,7 @@ func TestTranslator_ResumeKeepsWireIDs(t *testing.T) {
 	)
 	assert.Equal(t, "call_0-2", tr.wireID("root", "call_0"))
 
-	resumed := newResumeTranslator("session", "thread", "run-2", tr.paused())
+	resumed := newResumeTranslator("session", "thread", "run-2", tr.paused(), "call_0-2")
 	got := translateAll(t, resumed,
 		runtime.ToolCall(call, tools.Tool{Name: "lookup"}, "root"),
 		runtime.ToolCallResponse("call_0", tools.Tool{Name: "lookup"}, nil, "second", "root"),
@@ -506,4 +506,37 @@ func TestTranslator_ResumeKeepsWireIDs(t *testing.T) {
 		"TOOL_CALL_RESULT content=third messageId=call_0-3-result role=tool toolCallId=call_0-3",
 		"RUN_FINISHED runId=run-2 threadId=thread",
 	}, got)
+}
+
+// A parked run drained on expiry: a pending call that ran keeps its result
+// for the run that abandons the interrupt; one that never ran is canceled.
+func TestTranslator_AbandonKeepsResultsOfCallsThatRan(t *testing.T) {
+	t.Parallel()
+
+	lookup := tools.Tool{Name: "lookup"}
+	stream := make(chan runtime.Event, 3)
+	stream <- runtime.ToolCall(tools.ToolCall{ID: "call-2", Function: tools.FunctionCall{Name: "lookup"}}, lookup, "root")
+	stream <- runtime.ToolCallResponse("call-2", lookup, tools.ResultSuccess("sunny"), "sunny", "root")
+	stream <- runtime.ToolCallResponse("call-1", lookup, tools.ResultError("canceled"), "canceled", "root")
+	close(stream)
+	var released bool
+	run := &parkedRun{
+		liveRun: &liveRun{cancel: func() {}, events: stream, release: func() { released = true }},
+		pendingCalls: &pausedCalls{pending: []invocation{
+			{key: toolCallKey{"root", "call-1"}, id: "call-1", state: toolCallEnded},
+			{key: toolCallKey{"root", "call-2"}, id: "call-2", state: toolCallEnded},
+		}},
+	}
+	run.cancelAndDrain()
+	require.True(t, released)
+
+	tr := newAbandonTranslator("session", "thread", "run-2", *run.pendingCalls)
+	out := append(tr.start(nil), tr.finish()...)
+	var results []string
+	for _, ev := range out {
+		if r, ok := ev.(*events.ToolCallResultEvent); ok {
+			results = append(results, r.ToolCallID+"="+r.Content)
+		}
+	}
+	assert.Equal(t, []string{"call-1=" + abandonedToolResult, "call-2=sunny"}, results)
 }

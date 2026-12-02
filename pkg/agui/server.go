@@ -448,7 +448,7 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		run.sess.AppendPermissionAllow(run.grant)
 	}
 	run.rt.Resume(ctx, req)
-	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, run.pendingCalls), in)
+	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, run.toolCallID), in)
 	return false, nil
 }
 
@@ -715,6 +715,7 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	}
 
 	write(tr.start(nil))
+	var confirmation *runtime.ToolCallConfirmationEvent
 	for event := range run.events {
 		switch e := event.(type) {
 		case *runtime.ElicitationRequestEvent:
@@ -723,16 +724,27 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 				slog.WarnContext(reqCtx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
 			}
 		case *runtime.ToolCallConfirmationEvent:
-			write(tr.translate(event))
-			if p := s.park(reqCtx, run, tr, in, e, writable, unbind); p != nil {
-				// Parked first: a client resuming on RUN_FINISHED finds the run.
-				parked = true
-				write(tr.interrupt(p.interrupt()))
-				return
-			}
-			continue
+			confirmation = e
 		}
 		write(tr.translate(event))
+		// Calls of the batch still running report their result before the
+		// interrupt: the runtime asks for the next approval as soon as the
+		// previous one is answered.
+		if confirmation == nil || tr.running() {
+			continue
+		}
+		e := confirmation
+		confirmation = nil
+		if tr.invocation(e.AgentName, e.ToolCall.ID) == nil {
+			// Answered while waiting, e.g. canceled.
+			continue
+		}
+		if p := s.park(reqCtx, run, tr, in, e, writable, unbind); p != nil {
+			// Parked first: a client resuming on RUN_FINISHED finds the run.
+			parked = true
+			write(tr.interrupt(p.interrupt()))
+			return
+		}
 	}
 	unbind()
 	write(tr.end(run.ctx.Err() != nil))

@@ -391,7 +391,8 @@ Rules:
   interrupt gets `400 Bad Request` (`expired`). As the AG-UI coverage rule
   requires, the client moves past it with a `cancelled` entry, alone or with a
   new user message. That run starts with a `TOOL_CALL_RESULT` for each call
-  the paused run left without one, then answers the message if there is one.
+  the paused run left without one (its real result if the call ran, canceled
+  otherwise), then answers the message if there is one.
 - At shutdown, paused runs are canceled. After a restart their interrupt can
   no longer be resolved (`409 Conflict`); a `cancelled` entry is accepted as
   above, but the server no longer knows the calls to answer, so a client that
@@ -407,7 +408,9 @@ Rules:
   raise interrupts, and only with `--tool-approval`.
 - **Interrupts don't survive a restart.** Paused runs are held in memory.
 - **One interrupt per run.** Parallel calls that need approval are asked one
-  run at a time, not as several interrupts in one `RUN_FINISHED`.
+  run at a time, not as several interrupts in one `RUN_FINISHED`. A run
+  resumed on one of them reports the results of the calls of its turn that
+  are running before it pauses on the next.
 - **No messages snapshot.** No `MESSAGES_SNAPSHOT` is sent before an
   interrupt; the client keeps the history it streamed.
 - **No frontend tools.** A non-empty `tools` field is rejected.

@@ -43,6 +43,10 @@ type invocation struct {
 	key   toolCallKey
 	id    string
 	state toolCallState
+	// running: the tool runs, or its approval was answered; a result follows.
+	running bool
+	// result is what the call returned after its run was parked.
+	result string
 }
 
 // toolCallKey names a runtime call: sub-agents number their calls too.
@@ -129,15 +133,16 @@ type pausedCalls struct {
 	wireIDs []string
 }
 
-// newResumeTranslator continues a run paused on an interrupt. Its pending
-// tool calls were streamed by the interrupted run: only their results follow.
-func newResumeTranslator(sessionID, threadID, runID string, paused pausedCalls) *translator {
+// newResumeTranslator continues a run paused on an interrupt for the call
+// resumed (a wire ID). Its pending tool calls were streamed by the
+// interrupted run: only their results follow.
+func newResumeTranslator(sessionID, threadID, runID string, paused pausedCalls, resumed string) *translator {
 	t := newTranslator(sessionID, threadID, runID)
 	for _, id := range paused.wireIDs {
 		t.wireIDs[id] = true
 	}
 	for _, p := range paused.pending {
-		call := &invocation{key: p.key, id: p.id, state: toolCallEnded}
+		call := &invocation{key: p.key, id: p.id, state: toolCallEnded, running: p.running || p.id == resumed, result: p.result}
 		t.toolCalls[p.key] = call
 		t.calls = append(t.calls, call)
 	}
@@ -147,9 +152,34 @@ func newResumeTranslator(sessionID, threadID, runID string, paused pausedCalls) 
 // newAbandonTranslator starts a run on a thread whose interrupted run ended
 // without a resume: the calls it left pending are answered first.
 func newAbandonTranslator(sessionID, threadID, runID string, paused pausedCalls) *translator {
-	t := newResumeTranslator(sessionID, threadID, runID, paused)
+	t := newResumeTranslator(sessionID, threadID, runID, paused, "")
 	t.abandoning = true
 	return t
+}
+
+// record keeps the result of a pending call that ran, from the events of its
+// parked run as it is drained.
+func (p *pausedCalls) record(event runtime.Event) {
+	switch e := event.(type) {
+	case *runtime.ToolCallEvent:
+		if call := p.call(e.AgentName, e.ToolCall.ID); call != nil {
+			call.running = true
+		}
+	case *runtime.ToolCallResponseEvent:
+		// A call that never ran only gets the runtime's cancellation.
+		if call := p.call(e.AgentName, e.ToolCallID); call != nil && call.running {
+			call.result = cmp.Or(e.Response, emptyToolResult)
+		}
+	}
+}
+
+func (p *pausedCalls) call(agent, id string) *invocation {
+	for i := range p.pending {
+		if call := &p.pending[i]; call.key == (toolCallKey{agent, id}) && call.result == "" {
+			return call
+		}
+	}
+	return nil
 }
 
 // paused returns what a resumed run inherits.
@@ -172,6 +202,14 @@ func (t *translator) wireID(agent, id string) string {
 		return call.id
 	}
 	return id
+}
+
+// running reports whether a call still has a result to report: an
+// interrupt waits for it, or the client would see it one run late.
+func (t *translator) running() bool {
+	return slices.ContainsFunc(t.calls, func(call *invocation) bool {
+		return call.running && call.state != toolCallAnswered
+	})
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -247,6 +285,9 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 
 	case *runtime.ToolCallEvent:
 		out = t.dispatchToolCall(e.AgentName, e.ToolCall)
+		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil {
+			call.running = true
+		}
 
 	case *runtime.ToolCallConfirmationEvent:
 		// The call that asks for approval is the one the client sees.
@@ -343,7 +384,7 @@ func (t *translator) start(out []events.Event) []events.Event {
 	out = append(out, events.NewRunStartedEvent(t.threadID, t.runID))
 	if t.abandoning {
 		for _, call := range t.calls {
-			out = t.answerToolCall(out, call, abandonedToolResult)
+			out = t.answerToolCall(out, call, cmp.Or(call.result, abandonedToolResult))
 		}
 	}
 	return out

@@ -17,6 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -682,4 +683,107 @@ func TestApproval_DisabledStillDenies(t *testing.T) {
 	assert.Nil(t, events[len(events)-1]["outcome"])
 	assert.Contains(t, toolResult(t, render(events)), "non-interactive")
 	assert.Zero(t, executions.Load())
+}
+
+// toolCalls streams the calls ids of name in one turn.
+func toolCalls(name string, ids ...string) []chat.MessageStreamResponse {
+	var calls []tools.ToolCall
+	for _, id := range ids {
+		calls = append(calls, tools.ToolCall{ID: id, Type: "function", Function: tools.FunctionCall{Name: name, Arguments: "{}"}})
+	}
+	return []chat.MessageStreamResponse{
+		delta(chat.MessageDelta{ToolCalls: calls}),
+		{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonToolCalls}}},
+	}
+}
+
+// pauseOnTwoCalls pauses a run on one of two calls needing approval in one
+// turn, approves it, and checks that its result comes before the interrupt
+// for the other. It returns the second interrupt and the two call IDs.
+func pauseOnTwoCalls(t *testing.T, server *testServer, executions *atomic.Int32) (interruptID, approved, waiting string) {
+	t.Helper()
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Weather?"))
+	require.Equal(t, http.StatusOK, status, body)
+	first := interruptOf(t, events)
+	approved = first["toolCallId"].(string)
+	waiting = map[string]string{"call-1": "call-2", "call-2": "call-1"}[approved]
+	require.NotEmpty(t, waiting, approved)
+
+	status, events, body = server.post(t, resumeInput("thread-1", "run-2", resolved(first["id"].(string), decision("approve"))))
+	require.Equal(t, http.StatusOK, status, body)
+	second := interruptOf(t, events)
+	assert.Equal(t, waiting, second["toolCallId"])
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread-1",
+		"TOOL_CALL_RESULT content=sunny messageId=" + approved + "-result role=tool toolCallId=" + approved,
+	}, render(events[:len(events)-1]))
+	assert.EqualValues(t, 1, executions.Load())
+	return second["id"].(string), approved, waiting
+}
+
+func slowTool(executions *atomic.Int32) tools.Tool {
+	tool := echoTool(executions)
+	tool.Handler = func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+		// Only shows the bug: the runtime asks for the next approval while this
+		// call runs, and nothing observable says when.
+		time.Sleep(50 * time.Millisecond) //nolint:forbidigo // no event to wait on; the fix passes at any timing
+
+		executions.Add(1)
+		return tools.ResultSuccess("sunny"), nil
+	}
+	return tool
+}
+
+// Two calls needing approval in one turn: the run resumed on the first
+// reports its result before pausing on the second.
+func TestApproval_TwoCallsInOneTurn(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(toolCalls("lookup", "call-1", "call-2"), text("done"))
+	server := approvalServer(t, prov, session.NewInMemorySessionStore(), slowTool(&executions))
+	id, approved, waiting := pauseOnTwoCalls(t, server, &executions)
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-3 threadId=thread-1",
+		"TOOL_CALL_RESULT content=sunny messageId=" + waiting + "-result role=tool toolCallId=" + waiting,
+		"TEXT_MESSAGE_START messageId=m1 role=assistant",
+		"TEXT_MESSAGE_CONTENT delta=done messageId=m1",
+		"TEXT_MESSAGE_END messageId=m1",
+		"RUN_FINISHED runId=run-3 threadId=thread-1",
+	}, server.run(t, resumeInput("thread-1", "run-3", resolved(id, decision("approve")))))
+	assert.EqualValues(t, 2, executions.Load())
+	assert.NotEqual(t, approved, waiting)
+}
+
+// Abandoning the second interrupt of a turn answers only the call that never
+// ran: the one that ran was reported with its result.
+func TestApproval_TwoCallsInOneTurnSecondExpires(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(toolCalls("lookup", "call-1", "call-2"), text("done"))
+	server := approvalServer(t, prov, session.NewInMemorySessionStore(), slowTool(&executions))
+	id, approved, waiting := pauseOnTwoCalls(t, server, &executions)
+
+	server.srv.approvals.evictExpired(time.Now().Add(defaultApprovalTTL + time.Minute))
+
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-3 threadId=thread-1",
+		"TOOL_CALL_RESULT content=" + abandonedToolResult + " messageId=" + waiting + "-result role=tool toolCallId=" + waiting,
+		"RUN_FINISHED runId=run-3 threadId=thread-1",
+	}, server.run(t, resumeInput("thread-1", "run-3", cancelled(id))))
+	assert.EqualValues(t, 1, executions.Load())
+
+	sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	results := map[string]string{}
+	for _, m := range sess.GetAllMessages() {
+		if m.Message.ToolCallID != "" {
+			results[m.Message.ToolCallID] = m.Message.Content
+		}
+	}
+	assert.Equal(t, "sunny", results[approved])
+	assert.Contains(t, results[waiting], "cancel")
 }

@@ -48,13 +48,6 @@ type liveRun struct {
 	release func()
 }
 
-func (r *liveRun) cancelAndDrain() {
-	r.cancel()
-	for range r.events {
-	}
-	r.release()
-}
-
 // parkedRun is a run paused on a tool call that needs approval.
 type parkedRun struct {
 	*liveRun
@@ -67,8 +60,19 @@ type parkedRun struct {
 	// grant is the permission pattern approve-in-context stores; "" disables it.
 	grant string
 	// pendingCalls are the tool calls of the run that have no result yet.
-	pendingCalls pausedCalls
+	pendingCalls *pausedCalls
 	expiresAt    time.Time
+}
+
+// cancelAndDrain cancels the run. A pending call that ran keeps its result
+// for the run that abandons the interrupt: that run waits for the thread,
+// released once drained.
+func (p *parkedRun) cancelAndDrain() {
+	p.cancel()
+	for event := range p.events {
+		p.pendingCalls.record(event)
+	}
+	p.release()
 }
 
 func (p *parkedRun) interrupt() types.Interrupt {
@@ -108,7 +112,7 @@ type expiredInterrupt struct {
 	id    string
 	until time.Time
 	// pending are the calls the client saw that the run left unanswered.
-	pending pausedCalls
+	pending *pausedCalls
 }
 
 // approvals holds the runs paused on a tool call, keyed by threadId: a thread
@@ -141,7 +145,7 @@ func (a *approvals) newParkedRun(ctx context.Context, run *liveRun, threadID str
 		call:         call,
 		toolCallID:   toolCallID,
 		grant:        permissions.ScopedPermissionPattern(ctx, call),
-		pendingCalls: pending,
+		pendingCalls: &pending,
 		expiresAt:    time.Now().Add(a.ttl),
 	}
 }
@@ -186,7 +190,7 @@ func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pause
 	var unknown []string
 	for _, entry := range entries {
 		if ok && entry.interruptID == e.id {
-			pending = e.pending
+			pending = *e.pending
 			delete(a.expired, threadID)
 			continue
 		}
