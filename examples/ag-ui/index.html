@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Docker Agent · AG-UI demo</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f6f7f9; --panel: #fff; --line: #d9dde3; --text: #1c2128; --muted: #667085;
+    --accent: #1d63ed; --user: #e7efff; --tool: #f3f0ff; --error: #b42318; --error-bg: #fef3f2;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1419; --panel: #171c23; --line: #2b323c; --text: #e6e9ee; --muted: #98a2b3;
+      --accent: #6ea3ff; --user: #1c2c4a; --tool: #241f3a; --error: #ff8a80; --error-bg: #3a1a17;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font: 14px/1.5 system-ui, sans-serif; background: var(--bg); color: var(--text); display: flex; flex-direction: column; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: end; padding: 12px 16px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 15px; margin: 0 8px 4px 0; }
+  label { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
+  input, textarea, button { font: inherit; color: inherit; }
+  input, textarea { background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+  input:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #endpoint { width: 250px; } #thread { width: 290px; font-family: var(--mono); font-size: 12px; } #token { width: 130px; }
+  button { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .45; cursor: default; }
+  #status { margin-left: auto; font-size: 12px; color: var(--muted); align-self: center; }
+  #status.running { color: var(--accent); } #status.failed { color: var(--error); }
+  main { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
+  section { display: flex; flex-direction: column; min-height: 0; }
+  section + section { border-left: 1px solid var(--line); }
+  h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 0; padding: 8px 16px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
+  #chat, #log { flex: 1; overflow-y: auto; padding: 16px; }
+  #chat { display: flex; flex-direction: column; gap: 10px; }
+  .hint { color: var(--muted); max-width: 60ch; }
+  .msg { max-width: 85%; padding: 8px 12px; border-radius: 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.user { align-self: flex-end; background: var(--user); }
+  .msg.assistant { align-self: flex-start; background: var(--panel); border: 1px solid var(--line); }
+  details.reasoning, .tool { align-self: flex-start; max-width: 85%; font-size: 12px; border-radius: 8px; padding: 6px 10px; }
+  details.reasoning { color: var(--muted); border: 1px dashed var(--line); }
+  details.reasoning div { white-space: pre-wrap; margin-top: 4px; }
+  .tool { background: var(--tool); }
+  .tool b { font-family: var(--mono); }
+  .tool pre { margin: 4px 0 0; font: 11px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
+  .tool .result { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 4px; }
+  .step { align-self: center; font-size: 11px; color: var(--muted); }
+  .error { align-self: stretch; background: var(--error-bg); color: var(--error); border-radius: 8px; padding: 8px 12px; }
+  .error code { font-family: var(--mono); font-weight: 600; }
+  #log { font: 11px/1.45 var(--mono); padding: 8px 16px; }
+  #log div { padding: 2px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+  #log .type { color: var(--accent); font-weight: 600; }
+  #log .run { color: var(--muted); border-bottom: 0; padding-top: 10px; }
+  form { display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--line); background: var(--panel); }
+  textarea { flex: 1; resize: none; height: 38px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; grid-template-rows: 3fr 2fr; } section + section { border-left: 0; border-top: 1px solid var(--line); } }
+</style>
+</head>
+<body>
+<header>
+  <h1>Docker Agent · AG-UI demo</h1>
+  <label>Endpoint <input id="endpoint" spellcheck="false"></label>
+  <label>Bearer token (optional) <input id="token" type="password" autocomplete="off"></label>
+  <label>Thread <input id="thread" spellcheck="false"></label>
+  <button id="new-thread" type="button">New thread</button>
+  <span id="status">idle</span>
+</header>
+<main>
+  <section>
+    <h2>Conversation</h2>
+    <div id="chat">
+      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet.</p>
+    </div>
+    <form id="composer">
+      <textarea id="prompt" placeholder="Message the agent — Enter to send, Shift+Enter for a new line" autofocus></textarea>
+      <button class="primary" id="send">Send</button>
+      <button type="button" id="retry" title="Send the same messages again" disabled>Retry</button>
+      <button type="button" id="stop" disabled>Stop</button>
+    </form>
+  </section>
+  <section>
+    <h2>AG-UI events <button type="button" id="clear-log">Clear</button></h2>
+    <div id="log"></div>
+  </section>
+</main>
+
+<script type="module">
+// The official AG-UI client does the protocol work: it POSTs the
+// RunAgentInput, reads the SSE stream and verifies the event sequence.
+import { HttpAgent } from "https://esm.sh/@ag-ui/client@1.0.5";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+};
+
+const stored = (key, fallback) => localStorage.getItem("ag-ui-demo." + key) ?? fallback;
+const store = (key, value) => localStorage.setItem("ag-ui-demo." + key, value);
+
+$("endpoint").value = stored("endpoint", "http://127.0.0.1:8084/ag-ui");
+$("thread").value = stored("thread", crypto.randomUUID());
+store("thread", $("thread").value);
+
+// What the client believes the history is. The server only reads the user
+// messages that end it, and keeps its own copy of everything else.
+let messages = [];
+let agent = null;
+let running = false;
+
+function setStatus(text, kind = "") {
+  $("status").textContent = text;
+  $("status").className = kind;
+}
+
+function setRunning(value) {
+  running = value;
+  $("send").disabled = value;
+  $("stop").disabled = !value;
+  if (value) $("retry").disabled = true;
+}
+
+function scroll(node) { node.scrollTop = node.scrollHeight; }
+
+function addToChat(node) {
+  $("hint")?.remove();
+  $("chat").append(node);
+  scroll($("chat"));
+  return node;
+}
+
+function logLine(className, type, detail) {
+  const row = el("div", className);
+  row.append(el("span", "type", type), " " + detail);
+  $("log").append(row);
+  scroll($("log"));
+}
+
+// One renderer per run: AG-UI IDs (messages, tool calls) are scoped to it.
+function renderer() {
+  const texts = new Map();
+  const reasonings = new Map();
+  const toolCalls = new Map();
+
+  return (event) => {
+    const { type, timestamp, rawEvent, ...fields } = event;
+    logLine("", type, JSON.stringify(fields));
+
+    switch (type) {
+      case "TEXT_MESSAGE_START":
+        texts.set(event.messageId, addToChat(el("div", "msg assistant")));
+        break;
+      case "TEXT_MESSAGE_CONTENT":
+        texts.get(event.messageId)?.append(event.delta);
+        break;
+      case "REASONING_MESSAGE_START": {
+        const details = addToChat(el("details", "reasoning"));
+        details.append(el("summary", "", "Reasoning"));
+        reasonings.set(event.messageId, details.appendChild(el("div")));
+        break;
+      }
+      case "REASONING_MESSAGE_CONTENT":
+        reasonings.get(event.messageId)?.append(event.delta);
+        break;
+      case "TOOL_CALL_START": {
+        const card = addToChat(el("div", "tool"));
+        card.append("Tool call ", el("b", "", event.toolCallName));
+        toolCalls.set(event.toolCallId, { card, args: card.appendChild(el("pre")) });
+        break;
+      }
+      case "TOOL_CALL_ARGS":
+        toolCalls.get(event.toolCallId)?.args.append(event.delta);
+        break;
+      case "TOOL_CALL_RESULT": {
+        const call = toolCalls.get(event.toolCallId);
+        if (call) call.card.append(el("pre", "result", event.content));
+        break;
+      }
+      case "STEP_STARTED":
+        addToChat(el("div", "step", `→ ${event.stepName} takes over`));
+        break;
+      case "STEP_FINISHED":
+        addToChat(el("div", "step", `← ${event.stepName} is done`));
+        break;
+      case "RUN_ERROR": {
+        const banner = addToChat(el("div", "error"));
+        banner.append("Run failed (", el("code", "", event.code ?? "no code"), "): " + event.message);
+        break;
+      }
+    }
+    scroll($("chat"));
+  };
+}
+
+async function run() {
+  if (running) return;
+  const url = $("endpoint").value.trim();
+  const threadId = $("thread").value.trim();
+  const token = $("token").value;
+  store("endpoint", url);
+  store("thread", threadId);
+
+  agent = new HttpAgent({
+    url,
+    threadId,
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+    initialMessages: messages,
+  });
+
+  const runId = crypto.randomUUID();
+  logLine("run", "run", runId);
+  setRunning(true);
+  setStatus("running…", "running");
+
+  let outcome = "finished";
+  const render = renderer();
+  try {
+    await agent.runAgent({ runId }, {
+      onEvent: ({ event }) => {
+        if (event.type === "RUN_ERROR") outcome = event.code ?? "failed";
+        render(event);
+      },
+    });
+  } catch (error) {
+    // RUN_ERROR was rendered from the stream. What is left is a request the
+    // server refused (400, 401, 409, 415, 503) or a network or CORS failure.
+    if (outcome === "finished") {
+      outcome = "request failed";
+      addToChat(el("div", "error", `Request failed: ${error?.message ?? error}`));
+    }
+  }
+  // Keep what the client rebuilt, as a real application would. After a
+  // failure the history still ends on the user message, so Retry can resend it.
+  if (outcome === "finished") messages = agent.messages;
+  setRunning(false);
+  setStatus(outcome, outcome === "finished" ? "" : "failed");
+  $("retry").disabled = outcome === "finished";
+}
+
+$("composer").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = $("prompt").value.trim();
+  if (!text || running) return;
+  $("prompt").value = "";
+  messages = [...messages, { id: crypto.randomUUID(), role: "user", content: text }];
+  addToChat(el("div", "msg user", text));
+  run();
+});
+
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("composer").requestSubmit();
+  }
+});
+
+// Sends the same messages again: the server retries a prompt whose run stored
+// no output, and answers 400 when there is nothing to retry.
+$("retry").addEventListener("click", run);
+
+// Closing the connection cancels the run on the server.
+$("stop").addEventListener("click", () => agent?.abortRun());
+
+$("new-thread").addEventListener("click", () => {
+  if (running) return;
+  $("thread").value = crypto.randomUUID();
+  store("thread", $("thread").value);
+  messages = [];
+  $("chat").replaceChildren();
+  $("retry").disabled = true;
+  setStatus("idle");
+});
+
+$("clear-log").addEventListener("click", () => $("log").replaceChildren());
+</script>
+</body>
+</html>

@@ -55,14 +55,11 @@ func TestAutoComplete(t *testing.T) {
 	t.Run("cli plugin auto-complete docker-agent sub commands", func(t *testing.T) {
 		res, err := ExecWithContext(t.Context(), binDir+"/docker-agent", "__complete", "serve", "")
 		require.NoError(t, err)
-		props := lines(res.Stdout)
-		require.Greater(t, len(props), 5)
-		require.Contains(t, props[0], "a2a")
-		require.Contains(t, props[0], "Start an agent as an A2A")
-		require.Contains(t, props[1], "acp")
-		require.Contains(t, props[2], "api")
-		require.Contains(t, props[3], "chat")
-		require.Contains(t, props[4], "mcp")
+		commands := completions(res.Stdout)
+		for _, name := range []string{"a2a", "acp", "ag-ui", "api", "chat", "mcp"} {
+			require.Contains(t, commands, name)
+		}
+		require.Contains(t, commands["a2a"], "Start an agent as an A2A")
 	})
 
 	t.Run("cli plugin auto-complete docker agent", func(t *testing.T) {
@@ -75,11 +72,22 @@ func TestAutoComplete(t *testing.T) {
 	t.Run("cli plugin auto-complete docker agent sub commands", func(t *testing.T) {
 		res, err := ExecWithContextAndEnv(t.Context(), []string{"DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=/docker-agent"}, binDir+"/docker-agent", "__complete", "agent", "serve", "")
 		require.NoError(t, err)
-		props := lines(res.Stdout)
-		require.Greater(t, len(props), 2)
-		require.Contains(t, props[0], "a2a")
-		require.Contains(t, props[1], "acp")
+		commands := completions(res.Stdout)
+		for _, name := range []string{"a2a", "acp", "ag-ui"} {
+			require.Contains(t, commands, name)
+		}
 	})
+}
+
+// completions maps each completed command name to its description.
+func completions(stdout string) map[string]string {
+	out := make(map[string]string)
+	for _, line := range lines(stdout) {
+		if name, description, ok := strings.Cut(line, "\t"); ok {
+			out[name] = description
+		}
+	}
+	return out
 }
 
 func lines(s string) []string {

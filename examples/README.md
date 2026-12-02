@@ -194,6 +194,12 @@ remote MCP endpoints.
 | [`tic-tac-toe.yaml`](tic-tac-toe.yaml) | Game-master + two players communicating over **A2A**. |
 | [`tic-tac-toe-mcp.yaml`](tic-tac-toe-mcp.yaml) | Same demo, players exposed as **MCP** servers instead. |
 
+### User-facing applications (AG-UI)
+
+| File | What it shows |
+|------|---------------|
+| [`ag-ui/`](ag-ui/) | A one-file web page chatting with an agent served by `docker agent serve ag-ui`, next to the raw **AG-UI** events. |
+
 ---
 
 ## Models, providers & routing
