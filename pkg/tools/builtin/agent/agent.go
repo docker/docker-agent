@@ -136,7 +136,6 @@ func (s taskStatus) String() string {
 type task struct {
 	id        string
 	agentName string
-	taskDesc  string
 
 	cancel    context.CancelFunc
 	done      chan struct{} // Closed after execution and cleanup, not when cancellation is requested.
@@ -401,7 +400,6 @@ func (h *Handler) HandleRun(ctx context.Context, sess *session.Session, toolCall
 	t := &task{
 		id:        taskID,
 		agentName: params.Agent,
-		taskDesc:  params.Task,
 		cancel:    cancel,
 		done:      make(chan struct{}),
 		startTime: time.Now(),
