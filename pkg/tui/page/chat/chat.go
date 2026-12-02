@@ -293,9 +293,6 @@ type chatPage struct {
 	interruptMode msgtypes.InterruptMode
 	// lastInterruptTime tracks when the last Esc was pressed for double-tap mode.
 	lastInterruptTime time.Time
-	// waitingForDoubleTap indicates the user pressed Esc once and is waiting
-	// for a second press to confirm the interrupt.
-	waitingForDoubleTap bool
 
 	ctx func() context.Context
 
@@ -1101,7 +1098,6 @@ func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
 	p.streamCancelled = true
 	p.streamDepth = 0
 	p.agentStack = nil
-	p.waitingForDoubleTap = false
 	p.setPendingResponse(false)
 	// Send StreamCancelledMsg to all components to handle cleanup
 	return tea.Batch(
@@ -1125,11 +1121,9 @@ func (p *chatPage) handleInterrupt() tea.Cmd {
 		now := time.Now()
 		if !p.lastInterruptTime.IsZero() && now.Sub(p.lastInterruptTime) <= time.Second {
 			p.lastInterruptTime = time.Time{}
-			p.waitingForDoubleTap = false
 			return p.cancelStream(true)
 		}
 		p.lastInterruptTime = now
-		p.waitingForDoubleTap = true
 		return nil
 	case "none":
 		return p.cancelStream(true)
