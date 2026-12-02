@@ -64,8 +64,14 @@ func (a *Agent) refreshCommands(ctx context.Context, s *Session) {
 	}
 }
 
-// dispatchCommand only interprets directly supplied leading text, never attached resource contents.
-func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.ContentBlock) ([]acp.ContentBlock, bool, error) {
+type slashCommand struct {
+	name        string
+	args        string
+	attachments []acp.ContentBlock
+}
+
+// parseSlashCommand only interprets directly supplied leading text, never attached resource contents.
+func parseSlashCommand(prompt []acp.ContentBlock) (slashCommand, bool) {
 	var leading strings.Builder
 	count := 0
 	for _, block := range prompt {
@@ -77,7 +83,7 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 	}
 	name, ok := strings.CutPrefix(leading.String(), "/")
 	if !ok {
-		return prompt, false, nil
+		return slashCommand{}, false
 	}
 	args := ""
 	if i := strings.IndexFunc(name, unicode.IsSpace); i >= 0 {
@@ -85,7 +91,29 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 		args = name[i+width:]
 		name = name[:i]
 	}
-	attachments := prompt[count:]
+	return slashCommand{name: name, args: args, attachments: prompt[count:]}, true
+}
+
+// isCommand reports whether dispatchCommand would treat prompt as a command.
+func isCommand(ctx context.Context, s *Session, prompt []acp.ContentBlock) bool {
+	parsed, ok := parseSlashCommand(prompt)
+	if !ok {
+		return false
+	}
+	switch parsed.name {
+	case "new", "usage", "compact":
+		return true
+	}
+	_, ok = s.rt.CurrentAgentInfo(ctx).Commands[parsed.name]
+	return ok
+}
+
+func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.ContentBlock) ([]acp.ContentBlock, bool, error) {
+	parsed, ok := parseSlashCommand(prompt)
+	if !ok {
+		return prompt, false, nil
+	}
+	name, args, attachments := parsed.name, parsed.args, parsed.attachments
 	switch name {
 	case "new":
 		return nil, true, acp.NewInvalidParams("/new is not supported; use session/new to start a new conversation")

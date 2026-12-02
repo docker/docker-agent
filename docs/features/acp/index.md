@@ -82,6 +82,7 @@ The stable ACP v1 surface is covered by wire and behavior tests. `initialize` ad
 | Configuration | Advertised select options and legacy modes | Session configuration suite |
 | Message/tool metadata | Persisted message IDs, bounded replay, programmatic tool names | Message-ID/tool-name suites |
 | Tracing | Request-scoped W3C trace context; no tracing handshake | ACP tracing suite and MCP callback ownership tests |
+| Steering | `_session/steering` extension, advertised as `_meta.steering.supported` | Steering suite |
 
 Session forking, editor provider configuration, document synchronization, MCP-over-ACP, and next-edit suggestions are not advertised or implemented. Unsupported requests return method-not-found; unsupported notifications have no response. Terminal authentication and experimental environment-variable authentication remain unadvertised. This matrix is not a claim of ACP draft/v2 support or universal model modality support.
 
@@ -163,6 +164,34 @@ Commands share the session's normal turn admission, cancellation, and cleanup. M
 Cancellation takes precedence, and responses wait until runtime events have fully drained. Child-session outcomes, recoverable compaction diagnostics, warnings, and model fallbacks do not by themselves fail the root prompt. A later successful response supersedes an earlier model stop during a continued turn.
 
 Fatal root-runtime failures return JSON-RPC internal error `-32603` with `data.sessionId`, `data.runtimeCode`, and `data.error`. Budget termination is reported this way as `budget_exceeded`, not confused with an output-token or iteration limit. Diagnostic updates may already have streamed before the error response. Missing prompt/resume/load sessions return `-32002` (resource not found); invalid workspace parameters return `-32602` (invalid params).
+
+## Steering
+
+A new `session/prompt` cancels the running turn. To add to a running turn without cancelling it, send a `_session/steering` request. This is the same extension that [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) implements. `initialize` advertises it as `_meta.steering.supported: true`.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 7,
+  "method": "_session/steering",
+  "params": {
+    "sessionId": "…",
+    "prompt": [{"type": "text", "text": "Use the v2 API instead"}],
+    "_meta": {"steering": {"idleBehavior": "promptRequired"}}
+  }
+}
+```
+
+| `outcome` | When |
+| --- | --- |
+| `injected` | A turn is running. The agent reads the message after the current tool calls finish or when the model stops, and answers it in the same turn. Updates arrive on that turn's `session/prompt`. If the turn finishes before reading it, a following turn answers it, and its updates arrive as `session/update` notifications. |
+| `startedNewTurn` | No turn is running. The message starts a turn. Its updates arrive as `session/update` notifications, and no `session/prompt` response is sent for it. |
+| `promptRequired` (`reason: "noRunningTurn"`) | No turn is running and the request set `idleBehavior: "promptRequired"`. Nothing happens, so the client can send the content as a `session/prompt`. |
+
+- A turn that is waiting for permission still accepts the message. The agent reads it when the turn continues.
+- If the turn is cancelled, replaced by a new prompt, fails, or stops for any reason other than `end_turn`, the agent discards any steered messages it has not read yet instead of answering them later.
+- Slash commands cannot be steered; that returns `-32602`. Send them with `session/prompt`.
+- Other errors are reported as `session/prompt` reports them: `-32002` for an unknown session, and `-32602` for an empty `sessionId`, an empty `prompt`, or an unknown `idleBehavior`.
 
 ## Authentication and Logout
 
