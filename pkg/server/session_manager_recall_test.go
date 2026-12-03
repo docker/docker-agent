@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"testing/synctest"
@@ -10,9 +11,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 )
 
 func TestRecallSession_CreatesReplayableEventLogBeforeFirstEvent(t *testing.T) {
@@ -72,4 +75,34 @@ func TestRecallSession_RemoteRuntimeReceivesIdleRecallAfterTurnCancellation(t *t
 		t.Fatal("remote runtime missed server-owned idle recall")
 	}
 	assert.Empty(t, background, "foreground answer must not be delivered again")
+}
+
+// failingUpdateStore fails every UpdateSession.
+type failingUpdateStore struct{ session.Store }
+
+func (failingUpdateStore) UpdateSession(context.Context, *session.Session) error {
+	return errors.New("store unavailable")
+}
+
+// A recall whose run cannot start is not added to the session (nothing would
+// store it) but kept queued for the session's next run.
+func TestRecallSession_RunStartFailureKeepsMessageQueued(t *testing.T) {
+	t.Parallel()
+
+	sess := conversationSession()
+	tm := team.New(team.WithAgents(agent.New("root", "root", agent.WithModel(&summaryModel{reply: "unused"}))))
+	rt, err := runtime.NewLocalRuntime(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithModelStore(knownContextStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+	sm := newTestSessionManager(t, sess, rt)
+	sm.sessionStore = failingUpdateStore{Store: sm.sessionStore}
+	before := len(sess.GetAllMessages())
+
+	require.NoError(t, sm.recallSession(t.Context(), sess.ID, runtime.QueuedMessage{Content: "wake up"}))
+
+	assert.Len(t, sess.GetAllMessages(), before)
+	assert.Equal(t, 1, rt.QueueStatus().SteerDepth)
+	rs, _ := sm.runtimeSessions.Load(sess.ID)
+	require.True(t, rs.streaming.TryLock(), "no run may hold the stream guard")
+	rs.streaming.Unlock()
 }

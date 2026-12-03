@@ -500,7 +500,16 @@ The compaction runs detached from the HTTP request: a client that disconnects
 does not abort it, while `DELETE /api/sessions/:id` cancels it and nothing is
 persisted (a delete that races the final write waits for it, then removes
 the session with its summary). Follow-ups sent while a compaction runs are
-reported as `queued_streaming` and start a turn as soon as it finishes.
+reported as `queued_streaming` and start a turn as soon as it finishes; like
+any queued input they go through the `user_followup_submit` (or, for steered
+messages, `user_steering_messages_submit`) hooks, which can still stop them
+before the model is called.
+
+Limitation: hook-routed sessions (a `before_agent_run` hook picks the agent)
+only take queued input when a new invocation starts, so no turn is started
+for them after a compaction: follow-ups sent during the compaction are still
+reported as `queued_streaming` but wait, queued, for the session's next run.
+
 Sessions attached from a TUI (`--listen`) receive the compaction
 events on `/events` only: the TUI's transcript and context gauge are not
 updated by an HTTP-triggered compaction.

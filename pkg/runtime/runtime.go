@@ -1519,56 +1519,6 @@ func (r *LocalRuntime) FollowUp(ctx context.Context, msg QueuedMessage) error {
 	return nil
 }
 
-// QueueKind names the queue a [QueuedMessage] was taken from.
-type QueueKind string
-
-const (
-	// QueueSteer is the mid-turn steering queue (see [LocalRuntime.Steer]).
-	QueueSteer QueueKind = "steer"
-	// QueueFollowUp is the end-of-turn follow-up queue (see [LocalRuntime.FollowUp]).
-	QueueFollowUp QueueKind = "follow_up"
-)
-
-// TakeQueuedMessage removes and returns the next pending steer message, or
-// else the next follow-up, together with the queue it came from. It is for
-// embedders that start a turn on behalf of input queued while no agent loop
-// was running (e.g. during a manual compaction); see
-// [LocalRuntime.RequeueQueuedMessage] to give it back if that fails.
-func (r *LocalRuntime) TakeQueuedMessage(ctx context.Context) (QueuedMessage, QueueKind, bool) {
-	if msg, ok := r.steerQueue.Dequeue(ctx); ok {
-		return msg, QueueSteer, true
-	}
-	if msg, ok := r.followUpQueue.Dequeue(ctx); ok {
-		return msg, QueueFollowUp, true
-	}
-	return QueuedMessage{}, "", false
-}
-
-// RequeueQueuedMessage puts a message obtained from
-// [LocalRuntime.TakeQueuedMessage] back into the queue it came from. The
-// default in-memory queues put it back at the front, preserving order, even
-// when they are full (it was already accepted once); custom queues get it
-// appended through Enqueue, which may reorder it or fail.
-func (r *LocalRuntime) RequeueQueuedMessage(ctx context.Context, msg QueuedMessage, kind QueueKind) error {
-	var q MessageQueue
-	switch kind {
-	case QueueSteer:
-		q = r.steerQueue
-	case QueueFollowUp:
-		q = r.followUpQueue
-	default:
-		return fmt.Errorf("cannot requeue message: unknown queue %q", kind)
-	}
-	if mq, ok := q.(*inMemoryMessageQueue); ok {
-		mq.pushFront(msg)
-		return nil
-	}
-	if !q.Enqueue(context.WithoutCancel(ctx), msg) {
-		return fmt.Errorf("cannot requeue message: the %s queue rejected it", kind)
-	}
-	return nil
-}
-
 func (r *LocalRuntime) CancelSteer(_ context.Context, id string) bool {
 	q, ok := r.steerQueue.(cancelableMessageQueue)
 	return ok && q.Cancel(id)

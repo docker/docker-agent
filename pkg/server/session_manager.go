@@ -46,6 +46,14 @@ type activeRuntimes struct {
 	session  *session.Session        // The actual session object used by the runtime
 	titleGen *sessiontitle.Generator // Title generator (includes fallback models)
 
+	// queueGate makes "enqueue input, then probe whether a run will take
+	// it" (FollowUpSession, recallSession) atomic with "check for queued
+	// input, then hand the stream guard to a run or release it" at the end
+	// of a manual compaction (releaseAfterCompaction). Without it, input
+	// landing between that check and the release would be told a run takes
+	// it while none does. Lock order: queueGate, then snapshotBoundary and
+	// streaming (TryLock only), then modelSwitch and sm.mux.
+	queueGate        sync.Mutex
 	snapshotBoundary sync.Mutex  // Separates idle snapshot ownership from live turn state.
 	streaming        sync.Mutex  // Held while a RunStream is in progress; serialises concurrent requests
 	modelSwitch      sync.Mutex  // Serialises model changes with manager-owned session persistence
@@ -62,9 +70,10 @@ type SessionManager struct {
 	sessionStore    session.Store
 	Sources         config.Sources
 
-	// beforeCompactionRelease, when set (tests only), runs at the end of a
-	// manual compaction while it still holds the stream guard.
-	beforeCompactionRelease atomic.Pointer[func(sessionID string, rs *activeRuntimes)]
+	// afterCompactionQueueCheck, when set (tests only), runs at the end of a
+	// manual compaction, once it has checked for queued input but while it
+	// still holds the stream guard.
+	afterCompactionQueueCheck atomic.Pointer[func(sessionID string, rs *activeRuntimes)]
 
 	runConfig *config.RuntimeConfig
 
@@ -374,6 +383,35 @@ func (sm *SessionManager) appendSessionEvent(sessionID string, event any) {
 	if pe := sm.ensureEventLog(sessionID); pe != nil {
 		pe.log.append(event)
 	}
+}
+
+// sessionEventSink returns the sink for the events of a run or compaction
+// that rs performs for sessionID, or false if rs is no longer the session's
+// live runtime. The sink is bound to the session's event log as it is now:
+// the log is looked up (or created) once, under sm.mux, which Detach holds
+// while it closes and removes the log. Events emitted after a detach or a
+// delete therefore land in the closed log, a no-op, instead of recreating a
+// log nobody would ever close or reaching a replacement attachment's log.
+//
+// Elicitation requests are skipped for runtimes whose OnElicitationRequest
+// sink already logged them exactly once (see elicitationSinkMirror).
+func (sm *SessionManager) sessionEventSink(sessionID string, rs *activeRuntimes) (runtime.EventSink, bool) {
+	sm.mux.Lock()
+	defer sm.mux.Unlock()
+	if !sm.runtimeActive(sessionID, rs) {
+		return nil, false
+	}
+	pe := sm.ensureEventLog(sessionID)
+	if pe == nil {
+		return nil, false
+	}
+	_, skipMirroredElicitation := rs.runtime.(elicitationSinkMirror)
+	return runtime.EventSinkFunc(func(event runtime.Event) {
+		if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
+			return
+		}
+		pe.log.append(event)
+	}), true
 }
 
 // sessionElicitationSink returns the OnElicitationRequest handler that
@@ -1555,6 +1593,11 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 		return true, false, nil
 	}
 
+	// Enqueue and probe under queueGate so a compaction that is about to
+	// release the guard either sees this input or is already done (see
+	// releaseAfterCompaction).
+	rt.queueGate.Lock()
+	defer rt.queueGate.Unlock()
 	for _, msg := range messages {
 		if err := rt.runtime.FollowUp(ctx, runtime.QueuedMessage{
 			Content:      msg.Content,
@@ -1568,7 +1611,7 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 	// will be consumed by the current turn or sit idle until the next.
 	// unlockStream (not a plain Unlock) also completes a detach that landed
 	// while this probe held the guard (see finishDetach).
-	streaming = !rt.streaming.TryLock()
+	streaming = !rt.tryLockStream()
 	if !streaming {
 		rt.unlockStream(sm, sessionID)
 	}
@@ -1586,28 +1629,68 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 	if !exists || rt.closing.Load() {
 		return ErrSessionNotRunning
 	}
-	rt.snapshotBoundary.Lock()
-	acquired := rt.streaming.TryLock()
-	rt.snapshotBoundary.Unlock()
-	if !acquired {
+	// Probe and steer under queueGate, like FollowUpSession: a busy guard
+	// held by a compaction that is about to release it must still see the
+	// steered message (see releaseAfterCompaction). An idle session starts a
+	// run with the recall as its prompt instead.
+	rt.queueGate.Lock()
+	defer rt.queueGate.Unlock()
+	if !rt.tryLockStream() {
 		return rt.runtime.Steer(ctx, msg)
 	}
-	if err := sm.startTurnLocked(ctx, sessionID, rt, msg); err != nil {
-		rt.unlockStream(sm, sessionID)
+	err := sm.startRunLocked(ctx, sessionID, rt, &msg)
+	if err == nil {
+		return nil
+	}
+	rt.unlockStream(sm, sessionID)
+	if errors.Is(err, ErrSessionNotRunning) {
 		return err
 	}
-	return nil
+	// The run did not start, so nothing stored the message: keep it queued
+	// for the session's next run, as if a turn had been running.
+	slog.WarnContext(ctx, "Could not start a run for a recall; queued it for the next run", "session_id", sessionID, "error", err)
+	return rt.runtime.Steer(ctx, msg)
 }
 
-// errTurnMessageAdded marks a [SessionManager.startTurnLocked] failure that
-// happened after msg was appended to the live session (persisting it
-// failed): the message is not lost, so it must not be queued again.
-var errTurnMessageAdded = errors.New("message added to the live session but not persisted")
+// tryLockStream takes the stream guard if no turn holds it. An idle snapshot
+// is waited for rather than mistaken for a turn: it holds snapshotBoundary
+// while it owns the guard.
+func (rs *activeRuntimes) tryLockStream() bool {
+	rs.snapshotBoundary.Lock()
+	defer rs.snapshotBoundary.Unlock()
+	return rs.streaming.TryLock()
+}
 
-// startTurnLocked starts a headless turn for msg. The caller holds
-// rt.streaming; on success the turn's goroutine owns it and releases it when
-// the turn ends, on error the caller still owns it.
-func (sm *SessionManager) startTurnLocked(ctx context.Context, sessionID string, rt *activeRuntimes, msg runtime.QueuedMessage) error {
+// queuedInputResumer is implemented by runtimes that can start a run for
+// queued input only (see [runtime.ResumeQueuedOnly]).
+type queuedInputResumer interface {
+	RunStreamWithOptions(ctx context.Context, sess *session.Session, opts ...runtime.RunOption) <-chan runtime.Event
+}
+
+// startRunLocked starts a headless run of the session. With a prompt, the
+// run answers it; without, it is a [runtime.ResumeQueuedOnly] run for the
+// input queued while no run was there to take it, which the run takes with
+// the hooks of its queue.
+//
+// The caller holds rt.streaming: on success the run's goroutine owns it and
+// releases it when the run ends; on error the caller still owns it and the
+// session is left untouched.
+func (sm *SessionManager) startRunLocked(ctx context.Context, sessionID string, rt *activeRuntimes, prompt *runtime.QueuedMessage) error {
+	run := rt.runtime.RunStream
+	if prompt == nil {
+		resumer, ok := rt.runtime.(queuedInputResumer)
+		if !ok {
+			return errors.New("runtime cannot run for queued input only")
+		}
+		run = func(ctx context.Context, sess *session.Session) <-chan runtime.Event {
+			return resumer.RunStreamWithOptions(ctx, sess, runtime.ResumeQueuedOnly())
+		}
+	}
+	sink, ok := sm.sessionEventSink(sessionID, rt)
+	if !ok {
+		return ErrSessionNotRunning
+	}
+
 	runCtx, runCancel := context.WithCancel(context.WithoutCancel(ctx))
 	rt.modelSwitch.Lock()
 	if !sm.runtimeActive(sessionID, rt) {
@@ -1625,14 +1708,16 @@ func (sm *SessionManager) startTurnLocked(ctx context.Context, sessionID string,
 			return err
 		}
 	}
-	sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		rt.modelSwitch.Unlock()
-		runCancel()
-		if sess == rt.session {
-			return fmt.Errorf("%w: %w", errTurnMessageAdded, err)
+	if prompt != nil {
+		// UpdateSession only writes metadata (the run stores the message),
+		// so it goes first: if it fails, the prompt was never added and the
+		// caller still owns it.
+		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+			rt.modelSwitch.Unlock()
+			runCancel()
+			return err
 		}
-		return err
+		sess.AddMessage(session.UserMessage(prompt.Content, prompt.MultiContent...))
 	}
 	rt.session = sess
 	// Same rule as RunSession: never clobber an attached runtime's
@@ -1642,27 +1727,17 @@ func (sm *SessionManager) startTurnLocked(ctx context.Context, sessionID string,
 	}
 	rt.modelSwitch.Unlock()
 
-	sm.ensureEventLog(sessionID)
-	_, skipMirroredElicitation := rt.runtime.(elicitationSinkMirror)
 	go func() {
 		defer rt.unlockStream(sm, sessionID)
 		defer runCancel()
 		// Merge before appending so replay sequence numbers name merged events.
 		// The log must still get the events emitted while the run is torn
 		// down, hence the uncancelled context.
-		stream := eventmerge.Coalesce(context.WithoutCancel(runCtx), rt.runtime.RunStream(runCtx, sess), sm.streamCoalesceWindow)
-		for event := range stream {
-			// Already appended exactly once via the OnElicitationRequest
-			// sink (see runtimeForSession); skip the best-effort RunStream
-			// mirror copy so the event log doesn't carry the same request
-			// twice (#3584).
-			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
-				continue
-			}
-			sm.appendSessionEvent(sessionID, event)
+		for event := range eventmerge.Coalesce(context.WithoutCancel(runCtx), run(runCtx, sess), sm.streamCoalesceWindow) {
+			sink.Emit(event)
 		}
 		if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
-			slog.WarnContext(ctx, "Failed to persist recalled session", "session_id", sessionID, "error", err)
+			slog.WarnContext(ctx, "Failed to persist headless run", "session_id", sessionID, "error", err)
 		}
 	}()
 

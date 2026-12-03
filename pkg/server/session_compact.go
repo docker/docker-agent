@@ -42,7 +42,7 @@ type sessionCompactor interface {
 // compaction endpoint relies on; the type assertions would silently fail.
 var (
 	_ sessionCompactor   = (*runtime.LocalRuntime)(nil)
-	_ queuedMessageTaker = (*runtime.LocalRuntime)(nil)
+	_ queuedInputResumer = (*runtime.LocalRuntime)(nil)
 )
 
 // CompactSession forces a manual compaction of an idle live session — the
@@ -95,10 +95,13 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 		sm.mux.Unlock()
 		return nil, ErrSessionBusy
 	}
-	// Bind the compaction to the session rather than to the request. Same
-	// rule as RunSession/recallSession: only server-owned entries swap in
-	// the per-operation cancel; attached runtimes keep their attach-lifetime
-	// cancel and are watched through rs.done below.
+	// Bind the compaction to the session rather than to the request: a
+	// client disconnect must not abort a summary that is being paid for,
+	// and DeleteSession must cancel it, or PersistCompaction would recreate
+	// the row the delete just removed. Same rule as RunSession/recallSession:
+	// only server-owned entries swap in the per-operation cancel; attached
+	// runtimes keep their attach-lifetime cancel and are watched through
+	// rs.done below.
 	compactCtx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	defer cancel(nil)
 	if rs.done == nil {
@@ -116,8 +119,10 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	// released through unlockStream so a detach that landed meanwhile is
 	// finished (see finishDetach); that takes sm.mux, hence after Unlock.
 	sm.mux.Unlock()
-	// Release the stream guard, or hand it straight to a turn for input
-	// queued during the compaction (see releaseAfterCompaction).
+	// Release the stream guard, or hand it straight to a run for input
+	// queued during the compaction: releasing and re-acquiring it would let
+	// a probe grab it in between and strand that input (see
+	// releaseAfterCompaction).
 	defer sm.releaseAfterCompaction(context.WithoutCancel(ctx), sessionID, rs)
 
 	rs.modelSwitch.Lock()
@@ -140,15 +145,10 @@ func (sm *SessionManager) CompactSession(ctx context.Context, sessionID, additio
 	}
 	rs.modelSwitch.Unlock()
 
-	sm.ensureEventLog(sessionID)
-	_, skipMirroredElicitation := rs.runtime.(elicitationSinkMirror)
-	sink := runtime.EventSinkFunc(func(event runtime.Event) {
-		// See recallSession: the OnElicitationRequest sink already logged it.
-		if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
-			return
-		}
-		sm.appendSessionEvent(sessionID, event)
-	})
+	sink, ok := sm.sessionEventSink(sessionID, rs)
+	if !ok {
+		return nil, ErrSessionNotRunning
+	}
 
 	// Persist the summary under the same lock deleteSession holds while it
 	// removes the store row, and only if the session is still live: a
@@ -211,69 +211,74 @@ func compactResponse(sessionID string, res *runtime.CompactionResult) (*api.Comp
 	return resp, nil
 }
 
-// queuedMessageTaker is implemented by runtimes whose steer/follow-up queues
-// can be popped from outside a run (see [runtime.LocalRuntime]).
-type queuedMessageTaker interface {
-	TakeQueuedMessage(ctx context.Context) (runtime.QueuedMessage, runtime.QueueKind, bool)
-	RequeueQueuedMessage(ctx context.Context, msg runtime.QueuedMessage, kind runtime.QueueKind) error
-}
-
 // releaseAfterCompaction releases rs.streaming at the end of a manual
 // compaction. Follow-ups and recalls accepted while the compaction held the
-// guard were answered "queued_streaming", but no agent loop was running to
-// consume them, so when one is pending the guard is handed over to a new
-// turn for it (the turn's loop consumes the rest at its turn boundaries)
-// instead of being released: releasing and re-acquiring would let a probe
-// (status, snapshot, AddMessage) grab the guard in between, and the message
-// would be steered into a queue no run drains.
+// guard were told a run would take them ("queued_streaming", or a recall
+// steered into the queue), but no agent loop was running to do so. When such
+// input may be pending, the guard is handed straight to a
+// [runtime.ResumeQueuedOnly] run, which takes it with the hooks of its queue
+// (user_steering_messages_submit, user_followup_submit) before any model
+// call, and stops without one if a hook vetoes it or nothing is left.
+// Releasing the guard first would let a probe (status, snapshot, AddMessage)
+// take it in between and strand the input.
 //
-// This also happens after a skipped or failed compaction: the queued input
-// was accepted for "the current turn" either way. A runtime attached from a
-// TUI without a follow-up injector is resumed server-side too, exactly like
-// an idle recall (see recallSession); with an injector the message goes to
-// the TUI instead. If the turn cannot start, the message is put back at the
-// front of its original queue; if even that fails, the failure is logged
-// and reported on the session's event log rather than dropped silently.
+// The check and the handoff or release happen under rs.queueGate, which
+// FollowUpSession and recallSession hold while they enqueue and probe the
+// guard: input either lands before the check and is handed to the run, or
+// lands once the guard is released and finds the session idle.
+//
+// This happens after a skipped or failed compaction too: the queued input
+// was accepted either way.
 func (sm *SessionManager) releaseAfterCompaction(ctx context.Context, sessionID string, rs *activeRuntimes) {
-	if hook := sm.beforeCompactionRelease.Load(); hook != nil {
+	rs.queueGate.Lock()
+	defer rs.queueGate.Unlock()
+	pending := sm.queuedInputAwaitsRun(sessionID, rs)
+	if hook := sm.afterCompactionQueueCheck.Load(); hook != nil {
 		(*hook)(sessionID, rs)
 	}
-	taker, ok := rs.runtime.(queuedMessageTaker)
-	if !ok || !sm.runtimeActive(sessionID, rs) {
-		rs.unlockStream(sm, sessionID)
-		return
-	}
-	msg, kind, ok := taker.TakeQueuedMessage(ctx)
-	if !ok {
-		rs.unlockStream(sm, sessionID)
-		return
-	}
-	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		// The TUI owns its turns (and takes the stream guard to run them).
-		// The injector only carries text; MultiContent is dropped here as
-		// for every other injected follow-up/recall.
-		rs.unlockStream(sm, sessionID)
-		inject(ctx, msg.Content)
-		return
-	}
-	err := sm.startTurnLocked(ctx, sessionID, rs, msg)
-	if err == nil {
-		return // the turn now owns rs.streaming
-	}
-	if errors.Is(err, errTurnMessageAdded) {
-		// Already in the live session's history: queuing it again would
-		// duplicate it.
-		sm.reportResumeFailure(ctx, sessionID, fmt.Errorf("resuming input queued during compaction: %w", err))
-	} else if rqErr := taker.RequeueQueuedMessage(ctx, msg, kind); rqErr != nil {
-		sm.reportResumeFailure(ctx, sessionID, fmt.Errorf("resuming input queued during compaction: %w (and putting it back failed: %w)", err, rqErr))
-	} else {
-		slog.WarnContext(ctx, "Could not resume input queued during compaction; kept it queued",
-			"session_id", sessionID, "queue", kind, "error", err)
+	if pending && sm.resumeQueuedInputLocked(ctx, sessionID, rs) {
+		return // the run now owns rs.streaming
 	}
 	rs.unlockStream(sm, sessionID)
 }
 
-func (sm *SessionManager) reportResumeFailure(ctx context.Context, sessionID string, err error) {
-	slog.ErrorContext(ctx, "Queued input not processed", "session_id", sessionID, "error", err)
-	sm.appendSessionEvent(sessionID, runtime.ErrorForSession(sessionID, err.Error()))
+// queuedInputAwaitsRun reports whether rs may hold queued input that only a
+// server-started run would take. The default in-memory queues report their
+// depth; custom queues report none (zero capacity), so whether they hold
+// anything is unknown and the run itself looks.
+//
+// Sessions with a follow-up injector are left alone: their owner (the TUI)
+// runs its own turns and drains the queues on its next run. So are routed
+// sessions, which take queued input only at an invocation boundary (see
+// [runtime.ResumeQueuedOnly]): their input waits for their next run.
+func (sm *SessionManager) queuedInputAwaitsRun(sessionID string, rs *activeRuntimes) bool {
+	if _, ok := rs.runtime.(queuedInputResumer); !ok {
+		return false
+	}
+	if _, ok := sm.followUpInjectors.Load(sessionID); ok {
+		return false
+	}
+	rs.modelSwitch.Lock()
+	routed := rs.session != nil && rs.session.Routed()
+	rs.modelSwitch.Unlock()
+	if routed || !sm.runtimeActive(sessionID, rs) {
+		return false
+	}
+	q := rs.runtime.QueueStatus()
+	if q.SteerCapacity == 0 || q.FollowupCapacity == 0 {
+		return true
+	}
+	return q.SteerDepth > 0 || q.FollowupDepth > 0
+}
+
+// resumeQueuedInputLocked starts a run for queued input while the caller
+// holds rs.streaming, and reports whether the run took the guard over. When
+// the run cannot start the input stays queued for the session's next run.
+func (sm *SessionManager) resumeQueuedInputLocked(ctx context.Context, sessionID string, rs *activeRuntimes) bool {
+	err := sm.startRunLocked(ctx, sessionID, rs, nil)
+	if err != nil && !errors.Is(err, ErrSessionNotRunning) {
+		slog.WarnContext(ctx, "Could not resume input queued during compaction; it stays queued for the next run",
+			"session_id", sessionID, "error", err)
+	}
+	return err == nil
 }

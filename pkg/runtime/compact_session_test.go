@@ -210,40 +210,6 @@ func TestLocalRuntimeCompactSession_CommitGuard(t *testing.T) {
 	})
 }
 
-func TestLocalRuntimeTakeQueuedMessage(t *testing.T) {
-	t.Parallel()
-	rt, _, _ := newCompactSessionRuntime(t, "unused")
-	ctx := t.Context()
-
-	_, _, ok := rt.TakeQueuedMessage(ctx)
-	assert.False(t, ok)
-
-	require.NoError(t, rt.FollowUp(ctx, QueuedMessage{Content: "f1"}))
-	require.NoError(t, rt.FollowUp(ctx, QueuedMessage{Content: "f2"}))
-	require.NoError(t, rt.Steer(ctx, QueuedMessage{Content: "s1"}))
-
-	msg, kind, ok := rt.TakeQueuedMessage(ctx)
-	require.True(t, ok)
-	assert.Equal(t, "s1", msg.Content, "steer messages come first")
-	assert.Equal(t, QueueSteer, kind)
-
-	msg, kind, ok = rt.TakeQueuedMessage(ctx)
-	require.True(t, ok)
-	assert.Equal(t, "f1", msg.Content)
-	assert.Equal(t, QueueFollowUp, kind)
-
-	// Giving it back restores it at the front of its own queue.
-	require.NoError(t, rt.RequeueQueuedMessage(ctx, msg, kind))
-	assert.Equal(t, 2, rt.QueueStatus().FollowupDepth)
-	assert.Zero(t, rt.QueueStatus().SteerDepth)
-	msg, kind, ok = rt.TakeQueuedMessage(ctx)
-	require.True(t, ok)
-	assert.Equal(t, "f1", msg.Content, "requeue must preserve order")
-	assert.Equal(t, QueueFollowUp, kind)
-
-	require.Error(t, rt.RequeueQueuedMessage(ctx, msg, "bogus"))
-}
-
 // compactErr drops the outcome of compactWithReason for tests that only
 // check its error.
 func compactErr(_ compactOutcome, err error) error { return err }

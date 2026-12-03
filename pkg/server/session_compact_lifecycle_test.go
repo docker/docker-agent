@@ -2,13 +2,11 @@ package server
 
 import (
 	"context"
-	"errors"
 	"io"
 	"net/http"
 	goruntime "runtime"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -145,7 +144,7 @@ func TestCompactSession_ProbeAtReleaseDoesNotStrandQueuedInput(t *testing.T) {
 	rs := s.att.rs
 
 	probeDone := make(chan struct{})
-	s.sm.setBeforeCompactionRelease(func(string, *activeRuntimes) {
+	s.sm.setAfterCompactionQueueCheck(func(string, *activeRuntimes) {
 		// A status/busy probe that grabs the guard the moment it is free
 		// and holds it for a while. It holds snapshotBoundary until it has
 		// the guard so that, if the guard were released before the resumed
@@ -180,82 +179,134 @@ func TestCompactSession_ProbeAtReleaseDoesNotStrandQueuedInput(t *testing.T) {
 	assert.Zero(t, s.rt.QueueStatus().SteerDepth, "the follow-up must not be turned into a stranded steer message")
 }
 
-// failingGetStore fails GetSession while fail is set.
-type failingGetStore struct {
-	session.Store
-
-	fail atomic.Bool
-}
-
-func (s *failingGetStore) GetSession(ctx context.Context, id string) (*session.Session, error) {
-	if s.fail.Load() {
-		return nil, errors.New("store unavailable")
-	}
-	return s.Store.GetSession(ctx, id)
-}
-
-// TestCompactSession_ResumeFailureRequeuesIntoOriginalQueue: when the turn
-// for queued input cannot start, the message goes back to the front of the
-// queue it came from, so neither its kind nor the order is lost.
-func TestCompactSession_ResumeFailureRequeuesIntoOriginalQueue(t *testing.T) {
+// TestCompactSession_NoQueuedInputStartsNoRun: with the default queues known
+// to be empty, the compaction releases the guard without starting a run.
+func TestCompactSession_NoQueuedInputStartsNoRun(t *testing.T) {
 	t.Parallel()
-	ctx := t.Context()
 
-	store := session.NewInMemorySessionStore()
-	sess := conversationSession()
-	require.NoError(t, store.AddSession(ctx, sess))
-	smStore := &failingGetStore{Store: store}
+	s := newCompactServer(t, &summaryModel{reply: "summary"}, conversationSession())
+	status, body := postCompact(t, s.addr, s.sess.ID, nil, "")
+	require.Equal(t, http.StatusOK, status, string(body))
+
+	waitStreamIdle(t, s.sm, s.sess.ID, s.att.rs)
+	assert.Equal(t, int32(1), s.model.calls.Load(), "only the summary call")
+	assert.NotContains(t, loggedEventTypes(t, s.sm, s.sess.ID), "stream_started")
+}
+
+// TestCompactSession_InputRacingReleaseIsNotStranded: input sent while the
+// compaction checks the queues and releases the guard, with a probe taking
+// the guard as soon as it is free, is serialised after the release: it finds
+// the session idle and is never told a run takes it when none does.
+func TestCompactSession_InputRacingReleaseIsNotStranded(t *testing.T) {
+	t.Parallel()
+
+	// raceRelease runs send concurrently with the compaction's release, and
+	// a snapshot probe in a loop, and returns once send is done.
+	raceRelease := func(t *testing.T, s *compactServer, send func()) {
+		t.Helper()
+		sent := make(chan struct{})
+		s.sm.setAfterCompactionQueueCheck(func(sessionID string, _ *activeRuntimes) {
+			go func() {
+				defer close(sent)
+				send()
+			}()
+			go func() {
+				for {
+					select {
+					case <-sent:
+						return
+					default:
+						_, _ = s.sm.GetSessionSnapshot(context.WithoutCancel(t.Context()), sessionID)
+					}
+				}
+			}()
+		})
+		status, body := postCompact(t, s.addr, s.sess.ID, nil, "")
+		require.Equal(t, http.StatusOK, status, string(body))
+		<-sent
+	}
+
+	t.Run("follow-up", func(t *testing.T) {
+		t.Parallel()
+		s := newCompactServer(t, &summaryModel{reply: "summary"}, conversationSession())
+		var streaming bool
+		var err error
+		raceRelease(t, s, func() {
+			streaming, _, err = s.sm.FollowUpSession(t.Context(), s.sess.ID, []api.Message{{Content: "late"}}, "")
+		})
+		require.NoError(t, err)
+		assert.False(t, streaming, "the follow-up lands once the compaction released the guard")
+		waitStreamIdle(t, s.sm, s.sess.ID, s.att.rs)
+		assert.Equal(t, 1, s.rt.QueueStatus().FollowupDepth, "an idle follow-up waits for the next run")
+	})
+
+	t.Run("recall", func(t *testing.T) {
+		t.Parallel()
+		s := newCompactServer(t, &summaryModel{reply: "recall answered"}, conversationSession())
+		var err error
+		raceRelease(t, s, func() {
+			err = s.sm.recallSession(t.Context(), s.sess.ID, runtime.QueuedMessage{Content: "recalled"})
+		})
+		require.NoError(t, err)
+		waitAnswered(t, s, "recalled")
+	})
+}
+
+// TestCompactSession_RunStartFailureKeepsInputQueued: when the run for input
+// queued during the compaction cannot start, the guard is released and the
+// input stays queued for the session's next run.
+func TestCompactSession_RunStartFailureKeepsInputQueued(t *testing.T) {
+	t.Parallel()
 
 	model, release := gatedSummaryModel("summary")
 	t.Cleanup(release)
-	tm := team.New(team.WithAgents(agent.New("root", "root", agent.WithModel(model))))
-	rt, err := runtime.NewLocalRuntime(ctx, tm,
-		runtime.WithSessionCompaction(false),
-		runtime.WithModelStore(knownContextStore{}),
-		runtime.WithSessionStore(store))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = rt.Close() })
-
-	sm := NewSessionManager(ctx, config.Sources{}, smStore, 0, &config.RuntimeConfig{})
-	att := sm.AttachRuntime(ctx, sess.ID, rt, sess)
-	addr := startAttachedServer(t, ctx, sm)
-
-	// Make starting the resumed turn fail: it has to reload the session
-	// from a store that is now unavailable.
-	sm.setBeforeCompactionRelease(func(_ string, rs *activeRuntimes) {
+	s := newCompactServer(t, model, conversationSession())
+	// Starting the run has to reload the session from the store, which no
+	// longer has it.
+	s.sm.setAfterCompactionQueueCheck(func(sessionID string, rs *activeRuntimes) {
 		rs.modelSwitch.Lock()
 		rs.session = nil
 		rs.modelSwitch.Unlock()
-		smStore.fail.Store(true)
+		assert.NoError(t, s.store.DeleteSession(t.Context(), sessionID))
 	})
 
-	compaction := postCompactAsync(t, addr, sess.ID)
+	compaction := postCompactAsync(t, s.addr, s.sess.ID)
 	waitEntered(t, model)
-	require.NoError(t, rt.FollowUp(ctx, runtime.QueuedMessage{Content: "f1"}))
-	require.NoError(t, rt.FollowUp(ctx, runtime.QueuedMessage{Content: "f2"}))
-	require.NoError(t, rt.Steer(ctx, runtime.QueuedMessage{Content: "s1"}))
+	status, body := postFollowUp(t, s.addr, s.sess.ID, "f")
+	require.Equal(t, http.StatusAccepted, status, body)
 
 	release()
 	r := waitResult(t, compaction)
 	require.Equal(t, http.StatusOK, r.status, string(r.body))
 
-	// The guard was released and no turn ran.
-	require.True(t, att.rs.streaming.TryLock(), "the stream guard must be released after a failed resume")
-	att.rs.unlockStream(sm, sess.ID)
-	assert.Equal(t, int32(1), model.calls.Load())
+	waitStreamIdle(t, s.sm, s.sess.ID, s.att.rs)
+	assert.Equal(t, int32(1), model.calls.Load(), "only the summary call")
+	assert.Equal(t, 1, s.rt.QueueStatus().FollowupDepth)
+}
 
-	status := rt.QueueStatus()
-	assert.Equal(t, 1, status.SteerDepth)
-	assert.Equal(t, 2, status.FollowupDepth)
-	var got []string
-	for {
-		msg, kind, ok := rt.TakeQueuedMessage(ctx)
-		if !ok {
-			break
-		}
-		got = append(got, string(kind)+":"+msg.Content)
-	}
-	assert.Equal(t, []string{"steer:s1", "follow_up:f1", "follow_up:f2"}, got)
+// TestCompactSession_DetachDuringCompactionDropsLateEvents: events the
+// compaction emits after its attachment was detached, here once a
+// replacement is attached under the same ID, neither recreate the detached
+// event log nor reach the replacement's.
+func TestCompactSession_DetachDuringCompactionDropsLateEvents(t *testing.T) {
+	t.Parallel()
+
+	model, release := gatedSummaryModel("summary")
+	t.Cleanup(release)
+	s := newCompactServer(t, model, conversationSession())
+
+	compaction := postCompactAsync(t, s.addr, s.sess.ID)
+	waitEntered(t, model)
+	require.True(t, s.sm.HasEventSource(s.sess.ID))
+
+	s.att.Detach()
+	require.False(t, s.sm.HasEventSource(s.sess.ID))
+	s.sm.AttachRuntime(t.Context(), s.sess.ID, s.rt, s.sess)
+
+	release()
+	r := waitResult(t, compaction)
+	require.Equal(t, http.StatusConflict, r.status, string(r.body))
+	assert.False(t, s.sm.HasEventSource(s.sess.ID), "late compaction events must not create an event log")
 }
 
 // waitAnswered waits until the resumed turn has answered content and has
@@ -302,6 +353,6 @@ func postFollowUp(t *testing.T, addr, sessionID, content string) (int, string) {
 
 func gosched() { goruntime.Gosched() }
 
-func (sm *SessionManager) setBeforeCompactionRelease(fn func(string, *activeRuntimes)) {
-	sm.beforeCompactionRelease.Store(&fn)
+func (sm *SessionManager) setAfterCompactionQueueCheck(fn func(string, *activeRuntimes)) {
+	sm.afterCompactionQueueCheck.Store(&fn)
 }
