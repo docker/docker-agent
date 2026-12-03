@@ -248,6 +248,8 @@ type Dispatcher struct {
 
 	confirmationMu         *sync.Mutex
 	fallbackConfirmationMu sync.Mutex
+	// todoOrder keeps todo results in the order their lists changed.
+	todoOrder sync.Mutex
 }
 
 // CallProgress is how far a tool call had got when its batch was last processed.
@@ -370,6 +372,7 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	outcomes := concurrent.MapSlice(calls, func(tc tools.ToolCall) CallOutcome {
 		c := d.newCall(sess, em, a, tc, toolByName)
 		outcome := c.run(batchCtx)
+		c.releaseTodoOrder()
 		switch {
 		case outcome.Canceled:
 			stopOnce.Do(func() { cancelBatch(errBatchCanceledByUser) })
@@ -457,6 +460,12 @@ type call struct {
 	record func()
 	// journalErr is why the journal could not keep track of the call.
 	journalErr error
+
+	// todoOrderMu guards the call's hold on Dispatcher.todoOrder: a tool's
+	// background work may still use the call's runtime once it is recorded.
+	todoOrderMu   sync.Mutex
+	todoOrderHeld bool
+	todoOrderDone bool
 }
 
 // safetyLabel labels the call for the (mode × label) table: command
@@ -1275,6 +1284,7 @@ func (r callRuntime) UpdateTodoList(ctx context.Context, owner any, update func(
 	if r.c.d.TodoLists == nil {
 		return todo.List{}, errors.New("todo lists unavailable in this runtime")
 	}
+	r.c.holdTodoOrder()
 	return r.c.d.TodoLists.UpdateTodoList(ctx, owner, update)
 }
 
@@ -1282,7 +1292,30 @@ func (r callRuntime) ReadTodoList(ctx context.Context, owner any) (todo.List, er
 	if r.c.d.TodoLists == nil {
 		return todo.List{}, errors.New("todo lists unavailable in this runtime")
 	}
+	r.c.holdTodoOrder()
 	return r.c.d.TodoLists.ReadTodoList(ctx, owner)
+}
+
+// holdTodoOrder keeps the batch's other calls off the todo lists until this
+// call's result is recorded. A nested call records none.
+func (c *call) holdTodoOrder() {
+	c.todoOrderMu.Lock()
+	defer c.todoOrderMu.Unlock()
+	if c.outOfBand || c.todoOrderHeld || c.todoOrderDone {
+		return
+	}
+	c.d.todoOrder.Lock()
+	c.todoOrderHeld = true
+}
+
+func (c *call) releaseTodoOrder() {
+	c.todoOrderMu.Lock()
+	defer c.todoOrderMu.Unlock()
+	if c.todoOrderHeld {
+		c.d.todoOrder.Unlock()
+		c.todoOrderHeld = false
+	}
+	c.todoOrderDone = true
 }
 
 func (r callRuntime) Recall(ctx context.Context, message string) error {
@@ -1568,6 +1601,7 @@ func (c *call) addMessage(ctx context.Context, msg *chat.Message, res *tools.Too
 	record := func() {
 		c.sess.AddMessage(agentMsg)
 		c.em.EmitMessageAdded(c.sess.ID, agentMsg, c.a.Name())
+		c.releaseTodoOrder()
 	}
 	switch {
 	case c.d.Journal == nil:
