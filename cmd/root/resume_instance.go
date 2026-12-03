@@ -365,12 +365,6 @@ func (f *runExecFlags) buildInstanceTabRuntime(
 	}
 
 	sess.HideToolResults = f.hideToolResults
-	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && localRt.SupportsModelSwitching() {
-		for agentName, modelRef := range overrides {
-			if err := localRt.SetAgentModel(ctx, agentName, modelRef); err != nil {
-				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
-			}
-		}
-	}
+	applyStoredModelOverrides(ctx, localRt, sess)
 	return localRt, ctrl, nil
 }

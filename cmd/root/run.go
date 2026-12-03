@@ -1077,13 +1077,7 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 			sess.HideToolResults = req.HideToolResults
 
 			// Apply any stored model overrides from the session
-			if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && localRt.SupportsModelSwitching() {
-				for agentName, modelRef := range overrides {
-					if err := localRt.SetAgentModel(ctx, agentName, modelRef); err != nil {
-						slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
-					}
-				}
-			}
+			applyStoredModelOverrides(ctx, localRt, sess)
 
 			slog.DebugContext(ctx, "Loaded existing session", "session_id", resolvedID, "session_ref", req.ResumeSessionID, "agent", agentName)
 		case errors.Is(err, session.ErrNotFound) && !session.IsRelativeSessionRef(req.ResumeSessionID):
@@ -1106,6 +1100,16 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 	}
 
 	return localRt, sess, nil
+}
+
+func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session) {
+	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && rt.SupportsModelSwitching() {
+		for agentName, modelRef := range overrides {
+			if err := rt.SetAgentModel(ctx, agentName, modelRef); err != nil {
+				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
+			}
+		}
+	}
 }
 
 func (f *runExecFlags) handleExecMode(ctx context.Context, out *cli.Printer, rt runtime.Runtime, sess *session.Session, args []string) error {
