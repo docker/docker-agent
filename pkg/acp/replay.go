@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"mime"
 	"strconv"
 	"strings"
@@ -23,7 +24,10 @@ import (
 const (
 	replayTextChunkBytes = 64 << 10
 	maxReplayUpdateBytes = 1 << 20
+	replayPlanEntryBytes = 4 << 10
 )
+
+var errReplayUpdateTooLarge = errors.New("historical update exceeds replay size limit")
 
 func (s *Session) finishLoading() {
 	s.mu.Lock()
@@ -176,7 +180,7 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 			}
 			if state != nil && isTodoTool(state.definition.Name) && msg.Message.ToolResultMeta != nil {
 				if plan := buildPlanUpdateFromTodos(msg.Message.ToolResultMeta); plan != nil {
-					if err := a.sendReplayUpdate(ctx, s.id, *plan); err != nil {
+					if err := a.sendReplayPlan(ctx, s.id, *plan); err != nil {
 						return err
 					}
 				}
@@ -194,14 +198,35 @@ func historicalStatus(result *session.Message) acp.ToolCallStatus {
 }
 
 func replayToolText(text string) string {
-	if len(text) <= replayTextChunkBytes {
+	return truncateReplayText(text, replayTextChunkBytes, "\n[Historical tool output truncated for replay.]")
+}
+
+func truncateReplayText(text string, limit int, marker string) string {
+	if len(text) <= limit {
 		return text
 	}
-	end := replayTextChunkBytes
+	end := limit
 	for end > 0 && !utf8.RuneStart(text[end]) {
 		end--
 	}
-	return text[:end] + "\n[Historical tool output truncated for replay.]"
+	return text[:end] + marker
+}
+
+// sendReplayPlan shortens the entries of a plan too large to replay, and skips
+// the plan if it still is: a plan is display only, the transcript is not.
+func (a *Agent) sendReplayPlan(ctx context.Context, sid string, plan acp.SessionUpdate) error {
+	err := a.sendReplayUpdate(ctx, sid, plan)
+	if errors.Is(err, errReplayUpdateTooLarge) && plan.Plan != nil {
+		for i := range plan.Plan.Entries {
+			plan.Plan.Entries[i].Content = truncateReplayText(plan.Plan.Entries[i].Content, replayPlanEntryBytes, " [truncated for replay]")
+		}
+		err = a.sendReplayUpdate(ctx, sid, plan)
+	}
+	if errors.Is(err, errReplayUpdateTooLarge) {
+		slog.DebugContext(ctx, "Skipping a todo plan too large to replay", "session_id", sid)
+		return nil
+	}
+	return err
 }
 
 func (a *Agent) replayMessageContent(ctx context.Context, sid string, msg chat.Message, messageID ...string) error {
@@ -307,7 +332,7 @@ func (a *Agent) sendReplayUpdate(ctx context.Context, sid string, update acp.Ses
 		return fmt.Errorf("encoding replay update: %w", err)
 	}
 	if len(encoded) > maxReplayUpdateBytes {
-		return errors.New("historical update exceeds replay size limit")
+		return errReplayUpdateTooLarge
 	}
 	return a.sendUpdate(ctx, sid, update)
 }
