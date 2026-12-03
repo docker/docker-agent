@@ -175,13 +175,15 @@ func TestRuntime_RunStream_SkipsSupersededAttempts(t *testing.T) {
 
 	rt, client := newRecordingRuntime(t)
 	sess := session.New(session.WithUserMessage("first"))
-	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "partial", SupersededAttempt: true}))
-	interrupted := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "interrupted"})
-	sess.AddMessage(interrupted)
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "first-attempt", Content: "partial"}))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant, MessageID: "second-attempt", RetryOf: "first-attempt", Content: "interrupted",
+	}))
 	runTurn(t, rt, sess)
 
-	interrupted.Message.SupersededAttempt = true
-	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "complete"}))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant, MessageID: "third-attempt", RetryOf: "first-attempt", Content: "complete",
+	}))
 	runTurn(t, rt, sess, "resume")
 
 	assert.Equal(t, [][]string{{"first", "interrupted"}, {"complete", "resume"}}, submittedContents(client.gotMessages))

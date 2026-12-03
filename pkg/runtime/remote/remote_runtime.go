@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -656,19 +657,27 @@ func (r *Runtime) Summarize(ctx context.Context, sess *session.Session, _ string
 }
 
 func pendingSessionMessages(history []session.Message, submitted int) ([]api.Message, int) {
-	pending := make([]api.Message, 0)
 	seen := 0
 	for i := range history {
+		if role := history[i].Message.Role; role == chat.MessageRoleUser || role == chat.MessageRoleAssistant {
+			seen++
+		}
+	}
+	remaining := max(0, seen-submitted)
+	pending := make([]api.Message, 0, remaining)
+	var retries chat.StreamRetryHistory
+	for i := len(history) - 1; i >= 0 && remaining > 0; i-- {
 		msg := &history[i].Message
 		if msg.Role != chat.MessageRoleUser && msg.Role != chat.MessageRoleAssistant {
 			continue
 		}
-		seen++
-		if seen <= submitted || msg.Role == chat.MessageRoleAssistant && msg.SupersededAttempt {
+		remaining--
+		if retries.Superseded(msg) {
 			continue
 		}
 		pending = append(pending, api.Message{Role: msg.Role, Content: msg.Content})
 	}
+	slices.Reverse(pending)
 	return pending, seen
 }
 

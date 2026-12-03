@@ -204,17 +204,26 @@ func (si *Item) IsMessage() bool {
 	return si.Message != nil
 }
 
-func isSupersededAttempt(item Item) bool {
-	return item.Message != nil && item.Message.Message.Role == chat.MessageRoleAssistant && item.Message.Message.SupersededAttempt
-}
-
 // ConversationItems excludes abandoned stream attempts so history positions match the live run.
 // It leaves the input untouched and can return it when every item belongs to the conversation.
 func ConversationItems(items []Item) []Item {
-	if !slices.ContainsFunc(items, isSupersededAttempt) {
+	var retries chat.StreamRetryHistory
+	var superseded []int
+	for i, item := range slices.Backward(items) {
+		if item.IsMessage() && retries.Superseded(&item.Message.Message) {
+			superseded = append(superseded, i)
+		}
+	}
+	if len(superseded) == 0 {
 		return items
 	}
-	return slices.DeleteFunc(slices.Clone(items), isSupersededAttempt)
+	conversation := make([]Item, 0, len(items)-len(superseded))
+	start := 0
+	for _, i := range slices.Backward(superseded) {
+		conversation = append(conversation, items[start:i]...)
+		start = i + 1
+	}
+	return append(conversation, items[start:]...)
 }
 
 // IsSubSession returns true if this item contains a sub-session
@@ -1299,7 +1308,7 @@ func (s *Session) GetAllMessages() []Message {
 
 	var messages []Message
 	for _, item := range items {
-		if item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem {
+		if isNonSystemMessage(item) {
 			messages = append(messages, *item.Message)
 		} else if item.IsSubSession() {
 			// Recursively get messages from sub-sessions
@@ -1328,18 +1337,18 @@ func (s *Session) GetAllErrors() []Error {
 	return errs
 }
 
-func isOwnConversationMessage(item Item) bool {
-	return item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem && !isSupersededAttempt(item)
+func isNonSystemMessage(item Item) bool {
+	return item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem
 }
 
 // OwnMessages returns this session's non-system conversation messages for prompt
 // accounting. GetAllMessages also includes sub-sessions and superseded attempts.
 func (s *Session) OwnMessages() []Message {
-	items := s.snapshotItems()
+	items := ConversationItems(s.snapshotItems())
 
 	var messages []Message
 	for _, item := range items {
-		if isOwnConversationMessage(item) {
+		if isNonSystemMessage(item) {
 			messages = append(messages, *item.Message)
 		}
 	}
@@ -1351,8 +1360,9 @@ func (s *Session) OwnMessageCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := 0
-	for _, item := range s.Messages {
-		if isOwnConversationMessage(item) {
+	var retries chat.StreamRetryHistory
+	for _, item := range slices.Backward(s.Messages) {
+		if isNonSystemMessage(item) && !retries.Superseded(&item.Message.Message) {
 			n++
 		}
 	}
@@ -1401,14 +1411,16 @@ func (s *Session) getLastMessageContentByRole(role chat.MessageRole) string {
 func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	var retries chat.StreamRetryHistory
 	for _, item := range slices.Backward(s.Messages) {
 		switch {
-		case isOwnConversationMessage(item):
-			if isUsageOnlyMessage(&item.Message.Message) {
+		case isNonSystemMessage(item):
+			msg := &item.Message.Message
+			if retries.Superseded(msg) || isUsageOnlyMessage(msg) {
 				continue
 			}
-			if item.Message.Message.Role == role {
-				return strings.TrimSpace(item.Message.Message.Content), true
+			if msg.Role == role {
+				return strings.TrimSpace(msg.Content), true
 			}
 		case item.IsSubSession():
 			if content, ok := item.SubSession.lastMessageContentByRole(role); ok {
@@ -1733,7 +1745,7 @@ func (s *Session) TryAgentHandoff(name string) bool {
 func (s *Session) VisibleExchanges() []chat.Message {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return visibleExchanges(s.Messages)
+	return visibleExchanges(ConversationItems(s.Messages))
 }
 
 // Prompt returns the message a run of the session starts from, and its
@@ -1766,19 +1778,20 @@ func (s *Session) Prompt() (prompt chat.Message, position int, ok bool) {
 func (s *Session) NewestRequest() (request string, history []chat.Message, answered bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for i, item := range slices.Backward(s.Messages) {
+	items := ConversationItems(s.Messages)
+	for i, item := range slices.Backward(items) {
 		if item.IsMessage() && !item.Message.Implicit && item.Message.Message.Role == chat.MessageRoleUser {
-			replies := visibleExchanges(s.Messages[i+1:])
-			return item.Message.Message.Content, visibleExchanges(s.Messages[:i]), len(replies) > 0
+			replies := visibleExchanges(items[i+1:])
+			return item.Message.Message.Content, visibleExchanges(items[:i]), len(replies) > 0
 		}
 	}
-	return "", visibleExchanges(s.Messages), false
+	return "", visibleExchanges(items), false
 }
 
 func visibleExchanges(items []Item) []chat.Message {
 	var out []chat.Message
 	for _, item := range items {
-		if !item.IsMessage() || item.Message.Implicit || isSupersededAttempt(item) {
+		if !item.IsMessage() || item.Message.Implicit {
 			continue
 		}
 		msg := item.Message.Message
@@ -2514,6 +2527,7 @@ func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
 		// the wrong request.
 		msg.Cost = 0
 		msg.CacheControl = false
+		msg.RetryOf = ""
 		messages = append(messages, msg)
 		sessIndices = append(sessIndices, i)
 	}
@@ -2652,7 +2666,9 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 			updateIndex++
 		}
 		if i < len(items) && items[i].IsMessage() && !isUsageOnlyMessage(&items[i].Message.Message) {
-			messages = append(messages, items[i].Message.Message)
+			msg := items[i].Message.Message
+			msg.RetryOf = ""
+			messages = append(messages, msg)
 		}
 	}
 

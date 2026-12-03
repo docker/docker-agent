@@ -256,6 +256,7 @@ type AgentChoiceEvent struct {
 	Content   string `json:"content"`
 	SessionID string `json:"session_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
+	retryOf   string
 }
 
 func (e *AgentChoiceEvent) GetSessionID() string { return e.SessionID }
@@ -281,6 +282,7 @@ type AgentChoiceReasoningEvent struct {
 	Content   string `json:"content"`
 	SessionID string `json:"session_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
+	retryOf   string
 }
 
 func (e *AgentChoiceReasoningEvent) GetSessionID() string { return e.SessionID }

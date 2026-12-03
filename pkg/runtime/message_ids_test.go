@@ -43,16 +43,15 @@ func TestPersistentMessageIDsSeparateStreamAttempts(t *testing.T) {
 	assert.Equal(t, "user-id", msgs[0].Message.MessageID)
 	assert.Equal(t, "attempt-one", msgs[1].Message.MessageID)
 	assert.Equal(t, "partial", msgs[1].Message.Content)
-	assert.True(t, msgs[1].Message.SupersededAttempt)
 	assert.Equal(t, "attempt-two", msgs[2].Message.MessageID)
 	assert.Equal(t, "think", msgs[2].Message.ReasoningContent)
 	assert.Equal(t, "attempt-three", msgs[3].Message.MessageID)
 	assert.Equal(t, "unfinished", msgs[3].Message.Content)
-	assert.False(t, msgs[3].Message.SupersededAttempt)
 	assert.Equal(t, chat.MessageRoleTool, msgs[4].Message.Role)
 
 	a := agent.New("root", "test")
 	history := saved.GetMessages(a)
+	assert.Contains(t, history, msgs[1].Message, "a different message ID alone does not indicate a retry")
 	assert.Contains(t, history, msgs[3].Message, "an interrupted stream with no replacement remains available")
 }
 
@@ -77,13 +76,20 @@ func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
 			_, err := store.AddMessage(t.Context(), live.ID, user)
 			require.NoError(t, err)
 			obs.OnEvent(t.Context(), live, AgentChoice("root", live.ID, "half an answer", "first"))
-			obs.OnEvent(t.Context(), live, AgentChoiceReasoning("root", live.ID, "another attempt", "second"))
+			retryEvents := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(t.Context(), live, e) }), "first")
+			retryEvents.Emit(AgentChoiceReasoning("root", live.ID, "another attempt", "second"))
+			interim, err := store.GetSession(t.Context(), live.ID)
+			require.NoError(t, err)
+			visible := interim.OwnMessages()
+			require.Len(t, visible, 2)
+			assert.Equal(t, "another attempt", visible[1].Message.ReasoningContent)
 
 			reply.Role = chat.MessageRoleAssistant
 			reply.MessageID = "last"
+			reply.RetryOf = "first"
 			final := session.NewAgentMessage("root", &reply)
 			if reply.Content != "" {
-				obs.OnEvent(t.Context(), live, AgentChoice("root", live.ID, reply.Content, reply.MessageID))
+				retryEvents.Emit(AgentChoice("root", live.ID, reply.Content, reply.MessageID))
 			}
 			live.AddMessage(final)
 			obs.OnEvent(t.Context(), live, MessageAdded(live.ID, final, "root"))
