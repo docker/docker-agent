@@ -42,12 +42,14 @@ func TestAGUIRejectsInvalidSafety(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid --safety value")
 }
 
-func TestAGUIToolApprovalIsOptIn(t *testing.T) {
+func TestAGUIInterruptsAreOptIn(t *testing.T) {
 	t.Parallel()
 
-	flag := newAGUICmd().Flags().Lookup("tool-approval")
-	require.NotNil(t, flag)
-	assert.Equal(t, "false", flag.DefValue)
+	for _, name := range []string{"tool-approval", "elicitation"} {
+		flag := newAGUICmd().Flags().Lookup(name)
+		require.NotNil(t, flag, name)
+		assert.Equal(t, "false", flag.DefValue, name)
+	}
 }
 
 // --tool-approval raises interrupts only under a policy that asks.

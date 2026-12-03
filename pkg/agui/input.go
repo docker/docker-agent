@@ -30,7 +30,8 @@ type userMessage struct {
 	text string
 }
 
-// resumeEntry is a validated answer to an interrupt.
+// resumeEntry is a validated answer to an interrupt: cancelled, a tool
+// approval decision, or an elicitation answer.
 type resumeEntry struct {
 	interruptID string
 	cancelled   bool
@@ -38,6 +39,8 @@ type resumeEntry struct {
 	reason      string
 	// grant is nil when the payload has none.
 	grant *string
+	// elicitation is set by a payload with an action.
+	elicitation *elicitationAnswer
 }
 
 // runInput is a validated RunAgentInput.
@@ -159,7 +162,7 @@ func decodeResume(entries []types.ResumeEntry) ([]resumeEntry, error) {
 			}
 			entry.cancelled = true
 		case types.ResumeStatusResolved:
-			if err := decodeDecision(e.Payload, &entry); err != nil {
+			if err := decodePayload(e.Payload, &entry); err != nil {
 				return nil, fmt.Errorf("resume[%d].payload: %w", i, err)
 			}
 		default:
@@ -170,12 +173,24 @@ func decodeResume(entries []types.ResumeEntry) ([]resumeEntry, error) {
 	return out, nil
 }
 
-// decodeDecision reads a tool approval payload; unknown fields are rejected.
-func decodeDecision(payload any, entry *resumeEntry) error {
+// decodePayload reads a resolved payload: an elicitation answer has an
+// action, a tool approval a decision. Which one the interrupt expects is
+// checked against the parked run.
+func decodePayload(payload any, entry *resumeEntry) error {
 	fields, ok := payload.(map[string]any)
 	if !ok {
 		return errors.New("must be an object")
 	}
+	if _, ok := fields["action"]; ok {
+		answer, err := decodeElicitationAnswer(fields)
+		entry.elicitation = answer
+		return err
+	}
+	return decodeDecision(fields, entry)
+}
+
+// decodeDecision reads a tool approval payload; unknown fields are rejected.
+func decodeDecision(fields map[string]any, entry *resumeEntry) error {
 	for key, value := range fields {
 		text, isString := value.(string)
 		switch key {

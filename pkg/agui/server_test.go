@@ -793,19 +793,26 @@ func TestServer_AuthAndCORS(t *testing.T) {
 }
 
 // stubRunner replays fixed runtime events and records elicitation replies.
+// Elicitation requests also go to the sink, as the runtime delivers them.
 type stubRunner struct {
 	events   []runtime.Event
 	declined []string
+	sink     func(runtime.Event)
 }
 
 func (r *stubRunner) RunStream(context.Context, *session.Session) <-chan runtime.Event {
 	ch := make(chan runtime.Event, len(r.events))
 	for _, event := range r.events {
+		if _, ok := event.(*runtime.ElicitationRequestEvent); ok && r.sink != nil {
+			r.sink(event)
+		}
 		ch <- event
 	}
 	close(ch)
 	return ch
 }
+
+func (r *stubRunner) OnElicitationRequest(handler func(runtime.Event)) { r.sink = handler }
 
 func (r *stubRunner) Resume(context.Context, runtime.ResumeRequest) {}
 
@@ -816,7 +823,8 @@ func (r *stubRunner) ResumeElicitation(_ context.Context, action tools.Elicitati
 	return nil
 }
 
-// The runtime blocks on an elicitation until it gets a reply.
+// The runtime blocks on an elicitation until it gets a reply: without
+// --elicitation, the sink declines it.
 func TestStream_DeclinesElicitation(t *testing.T) {
 	t.Parallel()
 

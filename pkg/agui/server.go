@@ -82,6 +82,9 @@ type RunOptions struct {
 	// ToolApproval lets the client approve a tool call the safety policy asks
 	// about, through an interrupt; otherwise such calls are denied.
 	ToolApproval bool
+	// Elicitation lets the client answer the elicitations of the thread's
+	// tools, through an interrupt; otherwise they are declined.
+	Elicitation bool
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
@@ -138,6 +141,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
 	srv.approvals = newApprovals(options.ToolApproval)
+	srv.approvals.elicitation = options.Elicitation
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -291,8 +295,8 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
-	if len(in.resume) > 0 && !s.approvals.enabled {
-		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server")
+	if len(in.resume) > 0 && !s.approvals.interrupting() {
+		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
 
 	if !s.beginRun() {
@@ -313,7 +317,7 @@ func (s *server) handleRun(c echo.Context) error {
 	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
 		s.runs.Done()
 		if run, parked := s.approvals.pending(in.threadID); parked {
-			return writeError(c, http.StatusConflict, fmt.Sprintf("the thread is waiting for interrupt %s: send a resume", run.interruptID))
+			return writeError(c, http.StatusConflict, fmt.Sprintf("the thread is waiting for interrupt %s: send a resume", strings.Join(run.interruptIDs(), ", ")))
 		}
 		return writeError(c, http.StatusConflict, "a run is already in progress for this threadId")
 	}
@@ -400,7 +404,12 @@ func (s *server) handleRun(c echo.Context) error {
 // binds it to the request while it streams.
 func (s *server) startRun(ctx context.Context, rt runner, sess *session.Session, release func()) *liveRun {
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	return &liveRun{rt: rt, sess: sess, ctx: runCtx, cancel: cancel, events: rt.RunStream(runCtx, sess), release: release}
+	run := &liveRun{rt: rt, sess: sess, ctx: runCtx, cancel: cancel, elicitations: newElicitations(), release: release}
+	// The sink is the runtime's exactly-once delivery: the copy on the
+	// stream is best effort.
+	rt.OnElicitationRequest(s.onElicitation(run))
+	run.events = rt.RunStream(runCtx, sess)
+	return run
 }
 
 // resumeRun answers the interrupt of the run parked on the thread and streams
@@ -432,12 +441,15 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return s.noPendingInterrupt(c, in)
 	}
 
-	req := resumeRequest(run, in.resume)
-	if req.Type == runtime.ResumeTypeApproveTool {
+	var req runtime.ResumeRequest
+	if run.approval != nil {
+		req = run.approval.resumeRequest(in.resume)
+	}
+	if run.approval != nil && req.Type == runtime.ResumeTypeApproveTool {
 		// The next run reloads the session from the store: the grant is stored
 		// before the call runs, or the run stays parked for a retry.
 		stored := run.sess.Clone()
-		stored.AppendPermissionAllow(run.grant)
+		stored.AppendPermissionAllow(run.approval.grant)
 		if err := s.store.UpdateSession(context.WithoutCancel(ctx), stored); err != nil {
 			slog.ErrorContext(ctx, "Failed to persist tool approval", "thread_id", in.threadID, "error", err)
 			if !s.approvals.park(run) {
@@ -445,10 +457,20 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 			}
 			return false, writeError(c, http.StatusInternalServerError, "failed to store the grant: the interrupt is still pending, retry the resume")
 		}
-		run.sess.AppendPermissionAllow(run.grant)
+		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
-	run.rt.Resume(ctx, req)
-	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, run.toolCallID), in)
+	for _, e := range in.resume {
+		if elicitation := run.elicitation(e.interruptID); elicitation != nil {
+			action, content := elicitation.result(e)
+			answerElicitation(run.liveRun, elicitation.request, action, content)
+		}
+	}
+	resumed := ""
+	if run.approval != nil {
+		run.rt.Resume(ctx, req)
+		resumed = run.approval.toolCallID
+	}
+	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed), in)
 	return false, nil
 }
 
@@ -677,6 +699,7 @@ type runner interface {
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
 	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
+	OnElicitationRequest(handler func(runtime.Event))
 }
 
 // stream writes the events of run as AG-UI events. It returns once the run
@@ -717,28 +740,33 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	write(tr.start(nil))
 	var (
 		confirmation *runtime.ToolCallConfirmationEvent
-		// hold: calls of the batch still running report their result before
-		// the interrupt, as the runtime asks for the next approval as soon as
-		// the previous one is answered.
+		// asked are the elicitations the run will raise.
+		asked []*pendingElicitation
+		// hold: calls of the batch still running report their result, or ask
+		// for input, before the interrupt, as the runtime asks for the next
+		// approval as soon as the previous one is answered.
 		hold    bool
 		holdEnd <-chan time.Time
 	)
 	for {
+		held := false
 		select {
 		case event, ok := <-run.events:
 			if !ok {
 				unbind()
+				for _, a := range asked {
+					declineElicitation(run, a.request)
+				}
+				endElicitations(run)
 				write(tr.end(run.ctx.Err() != nil))
 				run.release()
 				return
 			}
-			switch e := event.(type) {
-			case *runtime.ElicitationRequestEvent:
-				// Nobody can answer over AG-UI, and the runtime waits for a reply.
-				if err := run.rt.ResumeElicitation(run.ctx, tools.ElicitationActionDecline, nil, e.ElicitationID); err != nil {
-					slog.WarnContext(reqCtx, "Failed to decline an elicitation", "thread_id", in.threadID, "error", err)
-				}
-			case *runtime.ToolCallConfirmationEvent:
+			if _, mirror := event.(*runtime.ElicitationRequestEvent); mirror {
+				// Already delivered through the sink.
+				continue
+			}
+			if e, ok := event.(*runtime.ToolCallConfirmationEvent); ok {
 				confirmation = e
 				// A call the model did not ask for is asked by a running tool
 				// (a skill), which waits for the answer: hold nothing.
@@ -746,24 +774,51 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 				holdEnd = time.After(s.approvals.hold)
 			}
 			write(tr.translate(event))
-			if confirmation == nil || (hold && tr.running()) {
+		case <-run.elicitations.ready:
+			fresh := run.elicitations.take()
+			if len(fresh) == 0 {
 				continue
 			}
+			if len(asked) == 0 && confirmation == nil {
+				hold, holdEnd = true, time.After(s.approvals.hold)
+			}
+			asked = append(asked, fresh...)
 		case <-holdEnd:
 			// A running call may be a tool waiting to ask its own approval.
+			held = true
+		}
+		if confirmation == nil && len(asked) == 0 {
+			continue
+		}
+		if hold && !held {
+			running, idle := tr.unansweredCalls()
+			// Each eliciting call runs until it is answered: fewer running
+			// calls means the stream lags behind the sink. Without a
+			// confirmation, an idle call of the batch is about to run.
+			if running != len(asked) || (confirmation == nil && idle > 0) {
+				continue
+			}
 		}
 		e := confirmation
 		confirmation, holdEnd = nil, nil
-		if tr.invocation(e.AgentName, e.ToolCall.ID) == nil {
+		if e != nil && tr.invocation(e.AgentName, e.ToolCall.ID) == nil {
 			// Answered while waiting, e.g. canceled.
+			e = nil
+		}
+		if e == nil && len(asked) == 0 {
 			continue
 		}
-		if p := s.park(reqCtx, run, tr, in, e, writable, unbind); p != nil {
+		p := s.park(reqCtx, run, tr, in, e, asked, writable, unbind)
+		if p != nil {
 			// Parked first: a client resuming on RUN_FINISHED finds the run.
 			parked = true
-			write(tr.interrupt(p.interrupt()))
+			write(tr.interrupt(p.interrupts()))
 			return
 		}
+		for _, a := range asked {
+			declineElicitation(run, a.request)
+		}
+		asked = nil
 	}
 }
 
@@ -797,15 +852,20 @@ func writeStream(c echo.Context, in *runInput, evts []events.Event) {
 	}
 }
 
-// park hands a run waiting for a tool approval to the registry. A run that
-// cannot be parked is canceled: the runtime would wait for an answer forever.
-func (s *server) park(ctx context.Context, run *liveRun, tr *translator, in *runInput, e *runtime.ToolCallConfirmationEvent, writable bool, unbind func() bool) *parkedRun {
+// park hands a run waiting for a tool approval or elicitations to the
+// registry. A run that cannot be parked is canceled: the runtime would wait
+// for an answer forever.
+func (s *server) park(ctx context.Context, run *liveRun, tr *translator, in *runInput, e *runtime.ToolCallConfirmationEvent, asked []*pendingElicitation, writable bool, unbind func() bool) *parkedRun {
 	// unbind fails once the end of the request has canceled the run.
-	if !s.approvals.enabled || !writable || ctx.Err() != nil || !unbind() {
+	if (e != nil && !s.approvals.enabled) || !writable || ctx.Err() != nil || !unbind() {
 		run.cancel()
 		return nil
 	}
-	parked := s.approvals.newParkedRun(ctx, run, in.threadID, e.ToolCall, tr.wireID(e.AgentName, e.ToolCall.ID), tr.paused())
+	var approval *pendingApproval
+	if e != nil {
+		approval = newApproval(ctx, e.ToolCall, tr.wireID(e.AgentName, e.ToolCall.ID))
+	}
+	parked := s.approvals.newParkedRun(run, in.threadID, approval, asked, tr.paused())
 	if !s.approvals.park(parked) {
 		run.cancel()
 		return nil

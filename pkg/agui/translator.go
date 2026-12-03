@@ -204,12 +204,19 @@ func (t *translator) wireID(agent, id string) string {
 	return id
 }
 
-// running reports whether a call still has a result to report: an
-// interrupt waits for it, or the client would see it one run late.
-func (t *translator) running() bool {
-	return slices.ContainsFunc(t.calls, func(call *invocation) bool {
-		return call.running && call.state != toolCallAnswered
-	})
+// unansweredCalls counts the calls that still have a result to report:
+// those that run, and those that have yet to.
+func (t *translator) unansweredCalls() (running, idle int) {
+	for _, call := range t.calls {
+		switch {
+		case call.state == toolCallAnswered:
+		case call.running:
+			running++
+		default:
+			idle++
+		}
+	}
+	return running, idle
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -407,13 +414,13 @@ func (t *translator) finish() []events.Event {
 
 // interrupt ends the run paused on in. Its pending tool calls are ended but
 // get no result: the resumed run sends them.
-func (t *translator) interrupt(in types.Interrupt) []events.Event {
+func (t *translator) interrupt(interrupts []types.Interrupt) []events.Event {
 	out := t.closeAll(t.start(nil))
 	if t.lastError != nil {
 		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
 	}
 	t.done = true
-	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome([]types.Interrupt{in})))
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome(interrupts)))
 }
 
 func (t *translator) fail(message, code string) []events.Event {

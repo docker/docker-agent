@@ -21,9 +21,9 @@ TypeScript, Python, Go and more. You don't write protocol code.
 > [!WARNING]
 > **Early AG-UI support**
 >
-> This release covers a streaming chat and, with `--tool-approval`, tool
-> approval through interrupts. Elicitation, frontend tools, shared state and
-> attachments are not implemented yet. See
+> This release covers a streaming chat and, through interrupts, tool approval
+> (`--tool-approval`) and MCP elicitation (`--elicitation`). Frontend tools,
+> shared state and attachments are not implemented yet. See
 > [Current limitations](#current-limitations).
 
 ## Usage
@@ -205,12 +205,12 @@ nothing: the same `threadId` still accepts a valid request.
 | `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message; those trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). The content of earlier messages is not read. |
 | `tools`          | Must be empty: frontend tools are not supported.                           |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
-| `resume`         | Only with `--tool-approval`, to resolve an interrupt: see [Tool approval](#tool-approval-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
+| `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
 `tools` and `state` are rejected rather than silently ignored, so a client
 finds out immediately that a feature it relies on is missing. So is `resume`
-when the server runs without `--tool-approval`. A request with `resume` does
+when the server runs with neither `--tool-approval` nor `--elicitation`. A request with `resume` does
 not need to end with a user message.
 
 Other responses:
@@ -237,7 +237,7 @@ ignores cancellation) is abandoned: the process exits without it.
   run.
 - Runs are not resumed at startup. The thread keeps what was stored before the
   interruption; output an abandoned run produced after that point is lost.
-- Runs paused on an interrupt are canceled at shutdown: their paused call is
+- Runs paused on an interrupt are canceled at shutdown: their paused calls are
   answered as canceled. After a restart, resolving their interrupt fails with
   `409 Conflict`.
 - After a restart the thread accepts a new run. Send a new user message, or
@@ -281,8 +281,9 @@ autonomous tool execution.
 
 By default nobody can approve a tool call over AG-UI: a call that would ask for
 confirmation is denied, and the agent is told so. `--tool-approval` lets the
-client approve it instead (see below). An elicitation request from an MCP
-server is declined in both cases.
+client approve it instead (see below). Likewise, an elicitation request from
+an MCP server is declined unless `--elicitation` lets the client answer it
+(see [Elicitation](#elicitation-interrupts)).
 
 ## Tool approval (interrupts)
 
@@ -402,12 +403,113 @@ Rules:
 - Only calls of the thread itself can be approved. Sub-agents reached through
   `transfer_task` and background agents keep denying.
 
+## Elicitation (interrupts)
+
+An MCP server can ask the user for input while one of its tools runs
+([MCP elicitation](https://modelcontextprotocol.io/specification/draft/client/elicitation)).
+With `--elicitation`, the request pauses the run and the client answers it
+through an AG-UI interrupt; without the flag it is declined, and the tool is
+told so. The flag does not depend on the safety policy and can be combined
+with `--tool-approval`:
+
+```bash
+$ docker agent serve ag-ui ./agent.yaml --elicitation
+```
+
+The run streams the tool call, gives it no result, and ends with an interrupt
+whose `reason` is `input_required`. Its `responseSchema` is the answer the
+client sends: an `action`, plus, for a form, the `content` the MCP server
+asked for (its `requestedSchema`, verbatim):
+
+```json
+{
+  "type": "RUN_FINISHED",
+  "threadId": "thread-1",
+  "runId": "run-1",
+  "outcome": {
+    "type": "interrupt",
+    "interrupts": [{
+      "id": "interrupt-4f1a…",
+      "reason": "input_required",
+      "message": "Which repository should I use?",
+      "expiresAt": "2026-12-01T16:00:00Z",
+      "metadata": {"mode": "form"},
+      "responseSchema": {
+        "type": "object",
+        "required": ["action"],
+        "additionalProperties": false,
+        "properties": {
+          "action": {"type": "string", "enum": ["accept", "decline"]},
+          "content": {
+            "type": "object",
+            "properties": {"repo": {"type": "string"}},
+            "required": ["repo"]
+          }
+        },
+        "allOf": [
+          {"if": {"properties": {"action": {"const": "decline"}}},
+           "then": {"not": {"required": ["content"]}}},
+          {"if": {"properties": {"action": {"const": "accept"}}},
+           "then": {"required": ["content"]}}
+        ]
+      }
+    }]
+  }
+}
+```
+
+The client resolves it like an approval, with a new run on the same
+`threadId`:
+
+```json
+"resume": [{
+  "interruptId": "interrupt-4f1a…",
+  "status": "resolved",
+  "payload": {"action": "accept", "content": {"repo": "docker/docker-agent"}}
+}]
+```
+
+- `accept` with `content` answers the form. The content is validated against
+  the form: a missing required field, a mistyped value or a field the form
+  does not declare gets `400 Bad Request`. `accept` needs `content` when the
+  form has required fields; otherwise it may omit it, for an empty form.
+- `decline` refuses, without `content`.
+- `status: "cancelled"` (without `payload`) cancels the request.
+
+In URL mode (`metadata.mode` is `url`), the MCP server asks the user to open
+`metadata.url`, for instance to grant consent in a browser. The client shows
+the URL and answers `accept` once the user has opened it, or `decline`;
+`content` is refused.
+
+The resumed run starts with `RUN_STARTED`, sends the `TOOL_CALL_RESULT` of the
+tool once it has used the answer, and continues.
+
+Rules:
+
+- The rules of [tool approval](#tool-approval-interrupts) apply: a resume is
+  validated before anything changes, a paused run holds its thread, and an
+  interrupt expires at `expiresAt`, is canceled at shutdown and is lost in a
+  restart.
+- A run pauses once on every request raised by the calls of its turn: two
+  tools eliciting in parallel, or an elicitation and a call that needs
+  approval, give one `RUN_FINISHED` with several interrupts, approval first.
+  The resume must address each of them, each with the payload of its kind:
+  a missing one gets `400 Bad Request`. A request raised later, as the runtime
+  orders them, pauses the next run.
+- Only requests of the thread itself raise an interrupt. Sub-agents reached
+  through `transfer_task` and background agents are declined.
+- Requests that would collect credentials are declined, as over ACP: a form
+  whose message, title or field names ask for a password, token, API key or
+  similar, a form that is not a flat object of primitive fields, the MCP OAuth
+  flow, and a URL that is not an absolute `http`/`https` URL without user
+  info.
+- The interrupt carries no `toolCallId`: MCP does not say which call raised
+  the request.
+
 ## Current limitations
 
-- **No elicitation.** MCP elicitation requests are declined; only tool calls
-  raise interrupts, and only with `--tool-approval`.
 - **Interrupts don't survive a restart.** Paused runs are held in memory.
-- **One interrupt per run.** Parallel calls that need approval are asked one
+- **One approval per run.** Parallel calls that need approval are asked one
   run at a time, not as several interrupts in one `RUN_FINISHED`. A run
   resumed on one of them reports the results of the calls of its turn that
   are running before it pauses on the next, waiting at most 5 seconds for
