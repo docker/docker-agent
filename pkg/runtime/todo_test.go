@@ -210,8 +210,8 @@ func TestTodoListRootResolvedOnlyWhenUsed(t *testing.T) {
 	require.NoError(t, rt.Close())
 }
 
-// recordedTodos is a todo call and its result as a conversation records them.
-func recordedTodos(agentName, callID string, todos ...todo.Todo) []session.Item {
+// recordedTodos is a todo call of root and its result as a conversation records them.
+func recordedTodos(todos ...todo.Todo) []session.Item {
 	meta, err := json.Marshal(todos)
 	if err != nil {
 		panic(err)
@@ -221,12 +221,12 @@ func recordedTodos(agentName, callID string, todos ...todo.Todo) []session.Item 
 		panic(err)
 	}
 	return []session.Item{
-		session.NewMessageItem(session.NewAgentMessage(agentName, &chat.Message{
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
 			Role:      chat.MessageRoleAssistant,
-			ToolCalls: []tools.ToolCall{{ID: callID, Type: "function", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos}}},
+			ToolCalls: []tools.ToolCall{{ID: "old", Type: "function", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos}}},
 		})),
-		session.NewMessageItem(session.NewAgentMessage(agentName, &chat.Message{
-			Role: chat.MessageRoleTool, ToolCallID: callID, Content: "recorded", ToolResultMeta: decoded,
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role: chat.MessageRoleTool, ToolCallID: "old", Content: "recorded", ToolResultMeta: decoded,
 		})),
 	}
 }
@@ -245,7 +245,7 @@ func TestTodoListStartsFromHistory(t *testing.T) {
 		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
 		store := session.NewInMemorySessionStore()
 		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
-		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess := session.New(session.WithMessages(recordedTodos(recorded...)))
 		sess.ToolsApproved = true
 		require.NoError(t, store.UpdateSession(t.Context(), sess))
 
@@ -294,7 +294,7 @@ func TestTodoListStartsFromHistory(t *testing.T) {
 		caller := agent.New("worker", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
 		store := session.NewInMemorySessionStore()
 		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "worker")
-		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess := session.New(session.WithMessages(recordedTodos(recorded...)))
 		sess.ToolsApproved = true
 		require.NoError(t, store.UpdateSession(t.Context(), sess))
 		res := dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameListTodos, `{}`)
@@ -308,11 +308,25 @@ func TestTodoListStartsFromHistory(t *testing.T) {
 		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(first, second))
 		store := session.NewInMemorySessionStore()
 		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
-		sess := session.New(session.WithMessages(recordedTodos("root", "old", recorded...)))
+		sess := session.New(session.WithMessages(recordedTodos(recorded...)))
 		sess.ToolsApproved = true
 		require.NoError(t, store.UpdateSession(t.Context(), sess))
 		res := dispatchTodo(t, rt, sess, caller, first, todo.ToolNameListTodos, `{}`)
 		assert.JSONEq(t, `{"todos":[]}`, res.Output, "a recorded result does not say which toolset it came from")
+		require.NoError(t, rt.Close())
+	})
+
+	t.Run("not with a shared toolset beside a private one", func(t *testing.T) {
+		t.Parallel()
+		shared, private := todo.NewShared(), todo.New()
+		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(shared, private))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+		sess := session.New(session.WithMessages(recordedTodos(recorded...)))
+		sess.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), sess))
+		res := dispatchTodo(t, rt, sess, caller, private, todo.ToolNameListTodos, `{}`)
+		assert.JSONEq(t, `{"todos":[]}`, res.Output, "the recorded result may be the shared list's")
 		require.NoError(t, rt.Close())
 	})
 }

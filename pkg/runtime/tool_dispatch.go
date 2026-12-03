@@ -203,12 +203,12 @@ func addAgentMessage(sess *session.Session, a *agent.Agent, msg *chat.Message, e
 type scratchpadRootKey struct{}
 
 func thinkOwners(caller *agent.Agent, extras []tools.ToolSet) map[*think.ToolSet]string {
-	return toolsetOwners(caller, extras, func(*think.ToolSet) bool { return true })
+	return toolsetOwners[*think.ToolSet](caller, extras)
 }
 
-// toolsetOwners keys each T that keep accepts among the caller's and the
-// session's extra toolsets by its position among them.
-func toolsetOwners[T comparable](caller *agent.Agent, extras []tools.ToolSet, keep func(T) bool) map[T]string {
+// toolsetOwners keys each T among the caller's and the session's extra
+// toolsets by its position among them.
+func toolsetOwners[T comparable](caller *agent.Agent, extras []tools.ToolSet) map[T]string {
 	owners := make(map[T]string)
 	for category, sets := range [][]tools.ToolSet{caller.ToolSets(), extras} {
 		prefix := "cfg"
@@ -218,7 +218,7 @@ func toolsetOwners[T comparable](caller *agent.Agent, extras []tools.ToolSet, ke
 		ordinal := 0
 		for _, ts := range sets {
 			tools.Walk(ts, func(ts tools.ToolSet) bool {
-				if owner, ok := ts.(T); ok && keep(owner) {
+				if owner, ok := ts.(T); ok {
 					if _, seen := owners[owner]; !seen {
 						owners[owner] = fmt.Sprintf("%s:%d", prefix, ordinal)
 						ordinal++
@@ -321,7 +321,13 @@ func (r *LocalRuntime) bindTodoLists(sess *session.Session, caller *agent.Agent,
 	if !supported {
 		return nil
 	}
-	owners := toolsetOwners(caller, sess.ExtraToolSets, func(ts *todo.ToolSet) bool { return !ts.KeepsOwnList() })
+	all := toolsetOwners[*todo.ToolSet](caller, sess.ExtraToolSets)
+	owners := make(map[*todo.ToolSet]string, len(all))
+	for ts, key := range all {
+		if !ts.KeepsOwnList() {
+			owners[ts] = key
+		}
+	}
 	if len(owners) == 0 {
 		return nil
 	}
@@ -333,8 +339,9 @@ func (r *LocalRuntime) bindTodoLists(sess *session.Session, caller *agent.Agent,
 		resolveRoot:  resolveRoot,
 		storeSession: storeSession,
 		seed: sync.OnceValue(func() todotypes.List {
-			// Which of several toolsets a recorded result came from is unknown.
-			if len(owners) != 1 {
+			// A recorded result does not say which toolset, shared ones
+			// included, it came from.
+			if len(all) != 1 {
 				return todotypes.List{}
 			}
 			return todoListFromHistory(sess, caller.Name())
