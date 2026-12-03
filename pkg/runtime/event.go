@@ -356,18 +356,11 @@ type ErrorEvent struct {
 func (e *ErrorEvent) GetSessionID() string { return e.SessionID }
 
 func Error(msg string) Event {
-	return &ErrorEvent{
-		Type:  "error",
-		Error: msg,
-	}
+	return ErrorWithCodeForSession("", "", msg)
 }
 
 func ErrorWithCode(code, msg string) Event {
-	return &ErrorEvent{
-		Type:  "error",
-		Error: msg,
-		Code:  code,
-	}
+	return ErrorWithCodeForSession("", code, msg)
 }
 
 // ErrorForSession creates an error event tagged with the session ID that
@@ -375,11 +368,7 @@ func ErrorWithCode(code, msg string) Event {
 // available so that isRootEvent can distinguish root-session errors from
 // child-session errors forwarded by runForwarding.
 func ErrorForSession(sessionID, msg string) Event {
-	return &ErrorEvent{
-		Type:      "error",
-		SessionID: sessionID,
-		Error:     msg,
-	}
+	return ErrorWithCodeForSession(sessionID, "", msg)
 }
 
 // ErrorWithCodeForSession creates an error event with a code and session ID.
