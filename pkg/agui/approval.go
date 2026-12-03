@@ -12,6 +12,8 @@ import (
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -48,21 +50,85 @@ type liveRun struct {
 	ctx    context.Context //nolint:containedctx // the run's own context, detached from the request
 	cancel context.CancelFunc
 	events <-chan runtime.Event
+	// elicitations are the requests of the run's session not yet raised.
+	elicitations *elicitations
+	// gate holds the run's model calls while it is parked.
+	gate *pauseGate
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
 }
 
-// parkedRun is a run paused on a tool call that needs approval.
-type parkedRun struct {
-	*liveRun
+// pauseGate holds the model calls of a parked run's session until a request
+// streams it again: a tool that stops waiting while the client sees the run
+// paused must not let the run go on unseen.
+type pauseGate struct {
+	// sessionID is the run's session; other sessions (background agents) go on.
+	sessionID string
 
-	threadID    string
+	mu sync.Mutex
+	// resumed is closed when the run streams again; nil while it streams.
+	resumed chan struct{}
+}
+
+func (g *pauseGate) pause() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.resumed == nil {
+		g.resumed = make(chan struct{})
+	}
+}
+
+func (g *pauseGate) resume() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.resumed != nil {
+		close(g.resumed)
+		g.resumed = nil
+	}
+}
+
+// hold is a message transform: the runtime runs it before each model call.
+// A canceled run is released and fails the call itself.
+func (g *pauseGate) hold(ctx context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+	if in.SessionID != g.sessionID {
+		return msgs, nil
+	}
+	g.mu.Lock()
+	resumed := g.resumed
+	g.mu.Unlock()
+	if resumed != nil {
+		select {
+		case <-resumed:
+		case <-ctx.Done():
+		}
+	}
+	return msgs, nil
+}
+
+// pendingApproval is a tool call that needs approval.
+type pendingApproval struct {
 	interruptID string
 	call        tools.ToolCall
 	// toolCallID is the wire ID of call.
 	toolCallID string
 	// grant is the permission pattern approve-in-context stores; "" disables it.
 	grant string
+}
+
+// parkedRun is a run paused on its interrupts: a tool call that needs
+// approval, elicitations, or both.
+type parkedRun struct {
+	*liveRun
+
+	threadID     string
+	approval     *pendingApproval
+	elicitations []*pendingElicitation
 	// pendingCalls are the tool calls of the run that have no result yet.
 	pendingCalls *pausedCalls
 	expiresAt    time.Time
@@ -76,10 +142,34 @@ func (p *parkedRun) cancelAndDrain() {
 	for event := range p.events {
 		p.pendingCalls.record(event)
 	}
+	endElicitations(p.liveRun)
 	p.release()
 }
 
-func (p *parkedRun) interrupt() types.Interrupt {
+// interruptIDs returns the IDs of the interrupts of the run.
+func (p *parkedRun) interruptIDs() []string {
+	var ids []string
+	if p.approval != nil {
+		ids = append(ids, p.approval.interruptID)
+	}
+	for _, e := range p.elicitations {
+		ids = append(ids, e.interruptID)
+	}
+	return ids
+}
+
+func (p *parkedRun) interrupts() []types.Interrupt {
+	var out []types.Interrupt
+	if p.approval != nil {
+		out = append(out, p.approval.interrupt(p.expiresAt))
+	}
+	for _, e := range p.elicitations {
+		out = append(out, e.interrupt(p.expiresAt))
+	}
+	return out
+}
+
+func (p *pendingApproval) interrupt(expiresAt time.Time) types.Interrupt {
 	responseSchema := toolapproval.ResponseSchema(p.grant, grantScope)
 	properties := responseSchema["properties"].(map[string]any)
 	// What is validated is what is advertised: no other field is accepted.
@@ -105,26 +195,29 @@ func (p *parkedRun) interrupt() types.Interrupt {
 		Message:        fmt.Sprintf("Tool %q requires approval", p.call.Function.Name),
 		ToolCallID:     p.toolCallID,
 		ResponseSchema: responseSchema,
-		ExpiresAt:      p.expiresAt.UTC().Format(time.RFC3339),
+		ExpiresAt:      expiresAt.UTC().Format(time.RFC3339),
 		Metadata:       metadata,
 	}
 }
 
-// expiredInterrupt remembers an interrupt dropped by the TTL, so a late
-// resume is told it expired and abandoning it answers its calls.
+// expiredInterrupt remembers the interrupts of a run dropped by the TTL, so
+// a late resume is told they expired and abandoning them answers its calls.
 type expiredInterrupt struct {
-	id    string
+	ids   []string
 	until time.Time
 	// pending are the calls the client saw that the run left unanswered.
 	pending *pausedCalls
 }
 
-// approvals holds the runs paused on a tool call, keyed by threadId: a thread
-// has at most one run. A resume must name the interrupt of that run.
+// approvals holds the runs paused on interrupts, keyed by threadId: a thread
+// has at most one run. A resume must answer every interrupt of that run.
 type approvals struct {
+	// enabled raises an interrupt for a tool call that needs approval.
 	enabled bool
-	ttl     time.Duration
-	hold    time.Duration
+	// elicitation raises an interrupt for an elicitation.
+	elicitation bool
+	ttl         time.Duration
+	hold        time.Duration
 
 	mu      sync.Mutex
 	runs    map[string]*parkedRun
@@ -142,15 +235,28 @@ func newApprovals(enabled bool) *approvals {
 	}
 }
 
-// newParkedRun describes run, paused on call, as a parked run.
-func (a *approvals) newParkedRun(ctx context.Context, run *liveRun, threadID string, call tools.ToolCall, toolCallID string, pending pausedCalls) *parkedRun {
+// interrupting reports whether the server raises any interrupt.
+func (a *approvals) interrupting() bool {
+	return a.enabled || a.elicitation
+}
+
+// newApproval describes call, which needs approval, as an interrupt.
+func newApproval(ctx context.Context, call tools.ToolCall, toolCallID string) *pendingApproval {
+	return &pendingApproval{
+		interruptID: "interrupt-" + uuid.NewV4().String(),
+		call:        call,
+		toolCallID:  toolCallID,
+		grant:       permissions.ScopedPermissionPattern(ctx, call),
+	}
+}
+
+// newParkedRun describes run, paused on its interrupts, as a parked run.
+func (a *approvals) newParkedRun(run *liveRun, threadID string, approval *pendingApproval, asked []*pendingElicitation, pending pausedCalls) *parkedRun {
 	return &parkedRun{
 		liveRun:      run,
 		threadID:     threadID,
-		interruptID:  "interrupt-" + uuid.NewV4().String(),
-		call:         call,
-		toolCallID:   toolCallID,
-		grant:        permissions.ScopedPermissionPattern(ctx, call),
+		approval:     approval,
+		elicitations: asked,
 		pendingCalls: &pending,
 		expiresAt:    time.Now().Add(a.ttl),
 	}
@@ -182,12 +288,12 @@ func (a *approvals) expiredID(threadID, id string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.expired[threadID]
-	return ok && e.id == id
+	return ok && slices.Contains(e.ids, id)
 }
 
-// takeAbandoned removes the interrupt of threadID that entries abandon, if it
-// expired, and returns the calls it left unanswered and the entries naming
-// no interrupt the server knows.
+// takeAbandoned removes the interrupts of threadID that entries abandon, if
+// they expired, and returns the calls they left unanswered and the entries
+// naming no interrupt the server knows.
 func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pausedCalls, []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -195,12 +301,14 @@ func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pause
 	var pending pausedCalls
 	var unknown []string
 	for _, entry := range entries {
-		if ok && entry.interruptID == e.id {
+		if ok && slices.Contains(e.ids, entry.interruptID) {
 			pending = *e.pending
-			delete(a.expired, threadID)
 			continue
 		}
 		unknown = append(unknown, entry.interruptID)
+	}
+	if len(unknown) < len(entries) {
+		delete(a.expired, threadID)
 	}
 	return pending, unknown
 }
@@ -236,7 +344,7 @@ func (a *approvals) expireDue(run *parkedRun, now time.Time) bool {
 
 func (a *approvals) expireLocked(run *parkedRun, now time.Time) {
 	delete(a.runs, run.threadID)
-	a.expired[run.threadID] = expiredInterrupt{id: run.interruptID, until: now.Add(a.ttl), pending: run.pendingCalls}
+	a.expired[run.threadID] = expiredInterrupt{ids: run.interruptIDs(), until: now.Add(a.ttl), pending: run.pendingCalls}
 }
 
 // janitor cancels the runs whose interrupt expired, until ctx ends.
@@ -300,54 +408,93 @@ type resumeError struct {
 func (e *resumeError) Error() string { return e.message }
 
 // checkResume validates the resume entries of a request against the run
-// parked on its thread. It changes nothing.
+// parked on its thread: every interrupt answered, each payload valid for its
+// interrupt. It changes nothing.
 func checkResume(run *parkedRun, entries []resumeEntry) error {
 	var unknown []string
-	answered := false
+	answered := make(map[string]bool, len(entries))
 	for _, e := range entries {
-		if e.interruptID != run.interruptID {
+		var err error
+		switch elicitation := run.elicitation(e.interruptID); {
+		case run.approval != nil && e.interruptID == run.approval.interruptID:
+			err = run.approval.check(e)
+		case elicitation != nil && e.cancelled:
+		case elicitation != nil && run.liveRun.elicitations.isRetired(elicitation):
+			// The answer would be lost: the client must know.
+			err = notAnswerable(e.interruptID)
+		case elicitation != nil:
+			err = elicitation.check(e.elicitation)
+		default:
 			unknown = append(unknown, e.interruptID)
 			continue
 		}
-		answered = true
-		if e.cancelled {
-			continue
+		if err != nil {
+			return err
 		}
-		if allowed := toolapproval.AllowedDecisions(run.grant); !slices.Contains(allowed, e.decision) {
-			return badResume(fmt.Sprintf("resume: decision %q not allowed for interrupt %s; expected [%s]", e.decision, run.interruptID, strings.Join(allowed, ", ")))
-		}
-		switch {
-		case e.grant == nil:
-		case run.grant == "":
-			// The schema of this interrupt has no grant property.
-			return badResume(fmt.Sprintf("resume: interrupt %s offers no grant", run.interruptID))
-		case *e.grant != run.grant:
-			return badResume(fmt.Sprintf("resume: grant %q does not match the grant of interrupt %s", *e.grant, run.interruptID))
-		}
+		answered[e.interruptID] = true
 	}
 	if len(unknown) > 0 {
 		return badResume(fmt.Sprintf("resume: unknown interruptId %q for this threadId", unknown[0]))
 	}
-	if !answered {
-		return badResume(fmt.Sprintf("resume: interrupt %s is not addressed", run.interruptID))
+	for _, id := range run.interruptIDs() {
+		if !answered[id] {
+			return badResume(fmt.Sprintf("resume: interrupt %s is not addressed", id))
+		}
 	}
 	return nil
+}
+
+// elicitation returns the elicitation interrupt id of the run.
+func (p *parkedRun) elicitation(id string) *pendingElicitation {
+	for _, e := range p.elicitations {
+		if e.interruptID == id {
+			return e
+		}
+	}
+	return nil
+}
+
+// check validates a resume entry answering the tool approval.
+func (p *pendingApproval) check(e resumeEntry) error {
+	if e.cancelled {
+		return nil
+	}
+	if e.elicitation != nil {
+		return badResume(fmt.Sprintf("resume: interrupt %s expects a tool approval decision", p.interruptID))
+	}
+	if allowed := toolapproval.AllowedDecisions(p.grant); !slices.Contains(allowed, e.decision) {
+		return badResume(fmt.Sprintf("resume: decision %q not allowed for interrupt %s; expected [%s]", e.decision, p.interruptID, strings.Join(allowed, ", ")))
+	}
+	switch {
+	case e.grant == nil:
+	case p.grant == "":
+		// The schema of this interrupt has no grant property.
+		return badResume(fmt.Sprintf("resume: interrupt %s offers no grant", p.interruptID))
+	case *e.grant != p.grant:
+		return badResume(fmt.Sprintf("resume: grant %q does not match the grant of interrupt %s", *e.grant, p.interruptID))
+	}
+	return nil
+}
+
+func notAnswerable(interruptID string) error {
+	return badResume(fmt.Sprintf("resume: interrupt %s can no longer be answered: its tool stopped waiting; cancel it to continue", interruptID))
 }
 
 func badResume(message string) error {
 	return &resumeError{status: http.StatusBadRequest, message: message}
 }
 
-// resumeRequest maps the entry resolving run to the runtime decision.
-func resumeRequest(run *parkedRun, entries []resumeEntry) runtime.ResumeRequest {
+// resumeRequest maps the entry resolving the tool approval to the runtime
+// decision.
+func (p *pendingApproval) resumeRequest(entries []resumeEntry) runtime.ResumeRequest {
 	for _, e := range entries {
-		if e.interruptID != run.interruptID {
+		if e.interruptID != p.interruptID {
 			continue
 		}
 		if e.cancelled {
 			return runtime.ResumeReject("the user cancelled the approval request")
 		}
-		return toolapproval.ResumeRequest(e.decision, e.reason, run.grant)
+		return toolapproval.ResumeRequest(e.decision, e.reason, p.grant)
 	}
 	return runtime.ResumeReject("")
 }

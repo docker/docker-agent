@@ -12,11 +12,13 @@ import (
 	"sync"
 
 	"github.com/coder/acp-go-sdk"
+
+	"github.com/docker/docker-agent/pkg/elicitationform"
 )
 
 const (
 	elicitationSessionKey = "docker-agent/internal-acp-session"
-	maxElicitationBytes   = 256 << 10
+	maxElicitationBytes   = elicitationform.MaxBytes
 )
 
 // NewConnection binds the pinned SDK with elicitation scope and tool-name adapters.
@@ -235,7 +237,7 @@ func (r *elicitationReader) Read(p []byte) (int, error) {
 				}
 				valid := len(line) <= maxElicitationBytes && json.Unmarshal(message.Result, &result) == nil
 				if result.Action == "accept" && mode == "form" && valid {
-					valid = safeElicitationNumbers(message.Result)
+					valid = elicitationform.SafeNumbers(message.Result)
 				}
 				if !valid {
 					message.Result = json.RawMessage(`{"action":"decline"}`)

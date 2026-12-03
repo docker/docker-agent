@@ -23,6 +23,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/elicitationform"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -416,7 +417,7 @@ func TestElicitationNumbersBeforeSDKDecoding(t *testing.T) {
 		{"1e999999999", false},
 	} {
 		t.Run(test.number, func(t *testing.T) {
-			assert.Equal(t, test.safe, safeElicitationNumbers([]byte(`{"number":`+test.number+`}`)))
+			assert.Equal(t, test.safe, elicitationform.SafeNumbers([]byte(`{"number":`+test.number+`}`)))
 			a := &Agent{}
 			newElicitationPeer(t, a, &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}}, func(map[string]any) any {
 				return json.RawMessage(`{"action":"accept","content":{"answer":` + test.number + `}}`)
