@@ -1616,6 +1616,14 @@ func (r *LocalRuntime) QueueStatus() QueueStatus {
 	return status
 }
 
+// queuesKnownEmpty reports whether both queues are known to hold nothing.
+// Only the default in-memory queues report their depth: custom queues cannot
+// be inspected without taking from them, so they are never known empty.
+func (r *LocalRuntime) queuesKnownEmpty() bool {
+	q := r.QueueStatus()
+	return q.SteerCapacity > 0 && q.FollowupCapacity > 0 && q.SteerDepth == 0 && q.FollowupDepth == 0
+}
+
 func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	if r.tracer == nil {
 		return ctx, trace.SpanFromContext(ctx)

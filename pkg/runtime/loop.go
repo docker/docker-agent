@@ -148,7 +148,38 @@ func (r *LocalRuntime) streamStoppedTimeout() time.Duration {
 // the response, executes any tool calls, and loops until the model signals stop
 // or the iteration limit is reached.
 func (r *LocalRuntime) RunStream(ctx context.Context, sess *session.Session) <-chan Event {
-	return r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), nil)
+	return r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), nil, runOptions{})
+}
+
+// RunOption configures a run started with [LocalRuntime.RunStreamWithOptions].
+type RunOption func(*runOptions)
+
+type runOptions struct {
+	resumeQueuedOnly bool
+}
+
+// ResumeQueuedOnly makes the run exist only to process input queued while no
+// run was there to take it (e.g. during a manual compaction). The run never
+// treats the transcript's trailing user message as its prompt: it drains the
+// steer queue, or else takes one follow-up, before the first model call,
+// firing the hooks of that queue (user_steering_messages_submit or
+// user_followup_submit). With nothing to take it stops without calling the
+// model; when the queues are known to be empty (the default in-memory
+// queues report their depth) it stops before the session_start hooks.
+// Routed sessions only take queued input at an invocation boundary, never
+// ahead of the routing decision, so for them the run stops right away and
+// the input stays queued for their next run.
+func ResumeQueuedOnly() RunOption {
+	return func(o *runOptions) { o.resumeQueuedOnly = true }
+}
+
+// RunStreamWithOptions is [LocalRuntime.RunStream] with run options.
+func (r *LocalRuntime) RunStreamWithOptions(ctx context.Context, sess *session.Session, opts ...RunOption) <-chan Event {
+	var o runOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	return r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), nil, o)
 }
 
 func (r *LocalRuntime) streamStartAgentName(sess *session.Session) string {
@@ -162,7 +193,7 @@ func (r *LocalRuntime) streamStartAgentName(sess *session.Session) string {
 
 // runStream starts the run loop for sess. resume is the checkpoint the run is
 // taken up from; it is nil for a new run.
-func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idleRetryPolicy idleStreamRetryPolicy, resume *checkpoint) <-chan Event {
+func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idleRetryPolicy idleStreamRetryPolicy, resume *checkpoint, opts runOptions) <-chan Event {
 	slog.DebugContext(ctx, "Starting runtime stream", "agent", r.streamStartAgentName(sess), "session_id", sess.ID)
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
@@ -185,7 +216,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
 		}
-		r.runStreamLoop(withObserverFlush(ctx, events), sess, entry, resume, events)
+		r.runStreamLoop(withObserverFlush(ctx, events), sess, entry, resume, opts, events)
 	}()
 	return out
 }
@@ -193,7 +224,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
 // goroutine so it has a real name in stack traces and is easier to navigate
 // in editors.
-func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
+func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, opts runOptions, events chan Event) {
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 
@@ -323,7 +354,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// announced it already.
 	var prompt chat.Message
 	var promptEvent *UserMessageEvent
-	if starting && sess.SendUserMessage {
+	if starting && sess.SendUserMessage && !opts.resumeQueuedOnly {
 		if msg, position, ok := sess.Prompt(); ok {
 			prompt = msg
 			if resume == nil {
@@ -336,6 +367,13 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			streamReason = r.stopUnrecorded(ctx, sess, a, err, sink)
 			return
 		}
+	}
+	// A run for queued input only has nothing to do when the queues are
+	// known to be empty, or for a routed session, which takes no queued
+	// input ahead of its routing decision (see drainAndEmitSteered): stop
+	// before session_start or any routing hook runs.
+	if opts.resumeQueuedOnly && (sess.Routed() || r.queuesKnownEmpty()) {
+		return
 	}
 	emitPrompt := func() {
 		if promptEvent != nil {
@@ -482,6 +520,13 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// recorded says the record already stands where the run is: at the step
 	// it is taken up at. Saving it again would pass for progress.
 	recorded := !starting
+	// A root run that starts without new input to answer (a retry, a run
+	// for queued input only) takes queued input before its first model call:
+	// steering messages are drained for every run anyway, and when there are
+	// none it takes one follow-up as its input, which a run with a prompt
+	// would only take at its turn boundary.
+	_, _, hasPrompt := sess.Prompt()
+	awaitingInput := starting && !sess.IsSubSession() && (opts.resumeQueuedOnly || !hasPrompt)
 
 	for {
 		// A turn is prepared for its model step unless the run is taken up
@@ -632,7 +677,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 
 			// Drain steer messages queued while idle or before the first model call
 			// (covers idle-window and first-turn-miss races).
-			if sr := r.drainAndEmitSteered(ctx, sess, a, sink); sr.drained {
+			sr := r.drainAndEmitSteered(ctx, sess, a, sink)
+			if sr.drained {
 				if r.applySteering(ctx, sess, a, ls, sr, sink) {
 					return
 				}
@@ -640,7 +686,22 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				// The run has new input: where it stands is no longer what
 				// is on record.
 				recorded = false
+			} else if awaitingInput && !sess.Routed() {
+				messageCountBefore := sess.OwnMessageCount()
+				switch r.injectFollowUp(ctx, sess, a, ls, sink) {
+				case followUpStopped:
+					streamReason = turnEndReasonHookBlocked
+					return
+				case followUpInjected:
+					ls.compaction.AfterMessages(ctx, a, contextLimit, messageCountBefore)
+					recorded = false
+				case followUpNone:
+					if opts.resumeQueuedOnly {
+						return
+					}
+				}
 			}
+			awaitingInput = false
 
 			// Proactive compaction may have exhausted the budget since the first check.
 			if r.enforceBudget(ctx, sess, a, sink) == iterationStop {
@@ -1315,27 +1376,15 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	}
 
 	// --- FOLLOW-UP: end-of-turn injection ---
-	// Pop exactly one follow-up message. Unlike steered
-	// messages, follow-ups are plain user messages that start
-	// a new turn — the model sees them as fresh input, not a
-	// mid-stream interruption. Each follow-up gets a full
-	// undivided agent turn.
-	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
-		userMsg := session.UserMessage(followUp.Content, followUp.MultiContent...)
-		userMsg.Message.MessageID = uuid.NewV4().String()
-		pos := sess.AddMessage(userMsg)
-		events.Emit(userMessageEvent(userMsg.Message, sess.ID, pos))
-		stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(ctx, sess, a, followUp.Content, events)
-		if stop {
-			slog.WarnContext(ctx, "user_followup_submit hook signalled run termination",
-				"agent", a.Name(), "session_id", sess.ID, "reason", msg)
-			r.emitHookDrivenShutdown(ctx, a, sess, msg, events)
-			return turnExit, turnEndReasonHookBlocked
-		}
-		ls.UserPromptMsgs = ctxMsgs
+	// Each follow-up gets a full undivided agent turn.
+	switch r.injectFollowUp(ctx, sess, a, ls, events) {
+	case followUpStopped:
+		return turnExit, turnEndReasonHookBlocked
+	case followUpInjected:
 		r.restartRouting(sess, ls)
 		ls.compaction.AfterMessages(ctx, a, contextLimit, messageCountBefore)
 		return turnContinue, turnEndReasonContinue // re-enter the loop for a new turn
+	case followUpNone:
 	}
 
 	// Last read before stopping: covers steers sent during the follow-up check.
@@ -1358,6 +1407,43 @@ func (r *LocalRuntime) continueSteered(ctx context.Context, t *turn, sr steerRes
 	r.restartRouting(t.sess, t.ls)
 	t.ls.compaction.AfterMessages(ctx, t.a, t.contextLimit, messageCountBefore)
 	return turnContinue, turnEndReasonSteered
+}
+
+// followUpResult is the outcome of [LocalRuntime.injectFollowUp].
+type followUpResult int
+
+const (
+	// followUpNone — the follow-up queue was empty.
+	followUpNone followUpResult = iota
+	// followUpInjected — a follow-up is the session's new input.
+	followUpInjected
+	// followUpStopped — a user_followup_submit hook ended the run.
+	followUpStopped
+)
+
+// injectFollowUp pops exactly one follow-up message and adds it to sess.
+// Unlike steered messages, follow-ups are plain user messages that start a
+// new turn — the model sees them as fresh input, not a mid-stream
+// interruption. The user_followup_submit hooks then run: they may end the run
+// or contribute transient context for the turn that answers the follow-up.
+func (r *LocalRuntime) injectFollowUp(ctx context.Context, sess *session.Session, a *agent.Agent, ls *loopState, events EventSink) followUpResult {
+	followUp, ok := r.followUpQueue.Dequeue(ctx)
+	if !ok {
+		return followUpNone
+	}
+	userMsg := session.UserMessage(followUp.Content, followUp.MultiContent...)
+	userMsg.Message.MessageID = uuid.NewV4().String()
+	pos := sess.AddMessage(userMsg)
+	events.Emit(userMessageEvent(userMsg.Message, sess.ID, pos))
+	stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(ctx, sess, a, followUp.Content, events)
+	if stop {
+		slog.WarnContext(ctx, "user_followup_submit hook signalled run termination",
+			"agent", a.Name(), "session_id", sess.ID, "reason", msg)
+		r.emitHookDrivenShutdown(ctx, a, sess, msg, events)
+		return followUpStopped
+	}
+	ls.UserPromptMsgs = ctxMsgs
+	return followUpInjected
 }
 
 // Run executes the agent loop synchronously and returns the final session

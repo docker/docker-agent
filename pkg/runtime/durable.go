@@ -110,7 +110,7 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 	if err := r.restoreAgent(ctx, sess, cp); err != nil {
 		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q cannot be continued: %w", sessionID, err))
 	}
-	return sess, r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), cp), nil
+	return sess, r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), cp, runOptions{}), nil
 }
 
 // DiscardRun gives up the run of a session that was cut off, for a host that

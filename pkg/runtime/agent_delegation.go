@@ -422,7 +422,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	if req.directNativeTransfer {
 		idleRetryPolicy = idleStreamRetryPolicy{enabled: true, parentSessionID: parent.ID}
 	}
-	childEvents := r.runStream(ctx, s, idleRetryPolicy, nil)
+	childEvents := r.runStream(ctx, s, idleRetryPolicy, nil, runOptions{})
 	var subSessionErr error
 	for event := range childEvents {
 		evts.Emit(event)
