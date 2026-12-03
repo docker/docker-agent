@@ -43,10 +43,6 @@ func (b *workdirRecordingBackend) LoadTeam(context.Context, runtime.LoadTeamRequ
 	return nil, nil
 }
 
-func (b *workdirRecordingBackend) CreateSessionRequest(workingDir string) runtime.CreateSessionRequest {
-	return runtime.CreateSessionRequest{WorkingDir: workingDir}
-}
-
 func (b *workdirRecordingBackend) CreateSession(context.Context, *teamloader.LoadResult, runtime.CreateSessionRequest) (runtime.Runtime, *session.Session, func(), error) {
 	return nil, nil, func() {}, nil
 }

@@ -968,17 +968,10 @@ func (c *Client) convertMessagesToResponseInput(ctx context.Context, messages []
 					case chat.MessagePartTypeImageURL:
 						// Note: superseded by MessagePartTypeDocument.
 						if part.ImageURL != nil {
-							detail := responses.ResponseInputImageContentDetailAuto
-							switch part.ImageURL.Detail {
-							case chat.ImageURLDetailHigh:
-								detail = responses.ResponseInputImageContentDetailHigh
-							case chat.ImageURLDetailLow:
-								detail = responses.ResponseInputImageContentDetailLow
-							}
 							contentParts = append(contentParts, responses.ResponseInputContentUnionParam{
 								OfInputImage: &responses.ResponseInputImageParam{
 									ImageURL: param.NewOpt(part.ImageURL.URL),
-									Detail:   responses.ResponseInputImageDetail(detail),
+									Detail:   responses.ResponseInputImageDetail(responseImageDetail(part.ImageURL.Detail)),
 								},
 							})
 						}

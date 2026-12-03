@@ -81,11 +81,7 @@ func buildSession(messages []ChatCompletionMessage, workingDir string) *session.
 			if len(parts) == 0 {
 				continue
 			}
-			sess.AddMessage(&session.Message{Message: chat.Message{
-				Role:         chat.MessageRoleUser,
-				Content:      m.Content,
-				MultiContent: parts,
-			}})
+			sess.AddMessage(multipartUserMessage(m.Content, parts))
 			hasUser = true
 			continue
 		}
@@ -120,6 +116,14 @@ func buildSession(messages []ChatCompletionMessage, workingDir string) *session.
 		return nil
 	}
 	return sess
+}
+
+func multipartUserMessage(content string, parts []chat.MessagePart) *session.Message {
+	return &session.Message{Message: chat.Message{
+		Role:         chat.MessageRoleUser,
+		Content:      content,
+		MultiContent: parts,
+	}}
 }
 
 // convertParts maps the chatserver wire shape to chat.MessagePart so
@@ -171,11 +175,7 @@ func appendLatestUser(sess *session.Session, msgs []ChatCompletionMessage) bool 
 		}
 		parts := convertParts(m.Parts)
 		if len(parts) > 0 {
-			sess.AddMessage(&session.Message{Message: chat.Message{
-				Role:         chat.MessageRoleUser,
-				Content:      m.Content,
-				MultiContent: parts,
-			}})
+			sess.AddMessage(multipartUserMessage(m.Content, parts))
 			return true
 		}
 		content := strings.TrimSpace(m.Content)

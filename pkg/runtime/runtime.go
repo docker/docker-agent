@@ -965,16 +965,7 @@ func (r *LocalRuntime) AgentConfigInfo(ctx context.Context, name string) inspect
 // another (StartableToolSet, Multiplexer) are unwrapped so the inner
 // supervisor's state is visible.
 func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
-	a := r.CurrentAgent()
-	if a == nil {
-		return nil
-	}
-	toolSets := a.ToolSets()
-	statuses := make([]tools.ToolsetStatus, 0, len(toolSets))
-	for _, ts := range toolSets {
-		statuses = append(statuses, inspection.ToolsetStatus(ts))
-	}
-	return statuses
+	return agentToolsetStatuses(r.CurrentAgent())
 }
 
 // AgentToolsetStatuses returns one ToolsetStatus per toolset of the named
@@ -984,7 +975,14 @@ func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
 // Unknown agents yield nil, so callers degrade gracefully.
 func (r *LocalRuntime) AgentToolsetStatuses(name string) []tools.ToolsetStatus {
 	a, err := r.team.Agent(name)
-	if err != nil || a == nil {
+	if err != nil {
+		return nil
+	}
+	return agentToolsetStatuses(a)
+}
+
+func agentToolsetStatuses(a *agent.Agent) []tools.ToolsetStatus {
+	if a == nil {
 		return nil
 	}
 	toolSets := a.ToolSets()

@@ -986,14 +986,10 @@ func getToolsForAgent(ctx context.Context, a *latest.AgentConfig, parentDir stri
 			continue
 		}
 
-		wrapped := WithToolsFilter(tool, toolset.Tools...)
-		wrapped = WithReadOnlyFilter(wrapped, toolset.ReadOnly || a.ReadOnly)
-		wrapped = WithInstructions(wrapped, expander.Expand(ctx, toolset.Instruction, nil))
-		wrapped, err = loadOpts.withToon(wrapped, toolset.Toon)
+		wrapped, err := loadOpts.wrapToolset(ctx, tool, toolset, a.ReadOnly, expander)
 		if err != nil {
 			return nil, nil, err
 		}
-		wrapped = WithModelOverride(wrapped, toolset.Model)
 
 		// Handle deferred tools
 		if !toolset.Defer.IsEmpty() {
@@ -1145,16 +1141,10 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 				warnings = append(warnings, fmt.Sprintf("skill %s toolset %s failed: %v", skill.Name, ref, err))
 				continue
 			}
-			wrapped := WithToolsFilter(tool, toolset.Tools...)
-			// Honor the agent-level readonly flag, exactly like getToolsForAgent:
-			// a readonly agent must not gain mutating tools through a fork skill.
-			wrapped = WithReadOnlyFilter(wrapped, toolset.ReadOnly || a.ReadOnly)
-			wrapped = WithInstructions(wrapped, expander.Expand(ctx, toolset.Instruction, nil))
-			wrapped, err = loadOpts.withToon(wrapped, toolset.Toon)
+			wrapped, err := loadOpts.wrapToolset(ctx, tool, toolset, a.ReadOnly, expander)
 			if err != nil {
 				return nil, nil, err
 			}
-			wrapped = WithModelOverride(wrapped, toolset.Model)
 			// Wrap for lazy, single-flight start + failure-dedup, matching
 			// agent.WithToolSets. skillSubSessionTools calls Start() on every
 			// run-loop iteration, so the toolset must tolerate repeated starts.
@@ -1168,6 +1158,17 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 		}
 	}
 	return result, warnings, nil
+}
+
+func (o *loadOptions) wrapToolset(ctx context.Context, inner tools.ToolSet, cfg latest.Toolset, agentReadOnly bool, expander Expander) (tools.ToolSet, error) {
+	wrapped := WithToolsFilter(inner, cfg.Tools...)
+	wrapped = WithReadOnlyFilter(wrapped, cfg.ReadOnly || agentReadOnly)
+	wrapped = WithInstructions(wrapped, expander.Expand(ctx, cfg.Instruction, nil))
+	wrapped, err := o.withToon(wrapped, cfg.Toon)
+	if err != nil {
+		return nil, err
+	}
+	return WithModelOverride(wrapped, cfg.Model), nil
 }
 
 // withToon applies the configured TOON wrapper when a toolset asks for it.

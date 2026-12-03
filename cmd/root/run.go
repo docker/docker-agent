@@ -387,11 +387,7 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	// An explicit --sandbox=<bool> on the CLI always wins, so we only
 	// consult the lower-priority sources when the flag wasn't set.
 	if !cmd.Flags().Changed("sandbox") && !f.sandboxOptions.Cloud {
-		var agentRef string
-		if len(args) > 0 {
-			agentRef = args[0]
-		}
-		f.sandbox, _ = resolveSandboxDefault(ctx, agentRef, f.sandbox, f.runConfig.Flavors)
+		f.sandbox, _ = resolveSandboxDefault(ctx, firstArg(args), f.sandbox, f.runConfig.Flavors)
 	}
 
 	out := cli.NewPrinter(cmd.OutOrStdout())
@@ -461,7 +457,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		}
 	}()
 
-	agentFileName := f.resolveRunAgentFileName(args)
+	agentFileName := firstArg(args)
 
 	// Load the user config once and fail loudly: falling back to defaults
 	// here would silently drop the user's settings (safety, permissions,
@@ -588,7 +584,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 			}
 		}
 	}
-	rt, sess, cleanup, err := b.CreateSession(ctx, loadResult, b.CreateSessionRequest(wd))
+	rt, sess, cleanup, err := b.CreateSession(ctx, loadResult, f.createSessionRequest(wd))
 	if err != nil {
 		return err
 	}
@@ -682,13 +678,6 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		f.cleanupWorktree(context.WithoutCancel(ctx), out, createdWorktree)
 	}
 	return nil
-}
-
-func (f *runExecFlags) resolveRunAgentFileName(args []string) string {
-	if len(args) > 0 {
-		return args[0]
-	}
-	return ""
 }
 
 func (f *runExecFlags) discoverRunAgentArgs(args []string) ([]string, bool) {
@@ -1077,13 +1066,7 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 			sess.HideToolResults = req.HideToolResults
 
 			// Apply any stored model overrides from the session
-			if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && localRt.SupportsModelSwitching() {
-				for agentName, modelRef := range overrides {
-					if err := localRt.SetAgentModel(ctx, agentName, modelRef); err != nil {
-						slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
-					}
-				}
-			}
+			applyStoredModelOverrides(ctx, localRt, sess)
 
 			slog.DebugContext(ctx, "Loaded existing session", "session_id", resolvedID, "session_ref", req.ResumeSessionID, "agent", agentName)
 		case errors.Is(err, session.ErrNotFound) && !session.IsRelativeSessionRef(req.ResumeSessionID):
@@ -1106,6 +1089,16 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 	}
 
 	return localRt, sess, nil
+}
+
+func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session) {
+	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && rt.SupportsModelSwitching() {
+		for agentName, modelRef := range overrides {
+			if err := rt.SetAgentModel(ctx, agentName, modelRef); err != nil {
+				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
+			}
+		}
+	}
 }
 
 func (f *runExecFlags) handleExecMode(ctx context.Context, out *cli.Printer, rt runtime.Runtime, sess *session.Session, args []string) error {

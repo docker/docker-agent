@@ -74,18 +74,7 @@ func applyMCPDefaults(ts, def *latest.Toolset) {
 	if ts.Config == nil {
 		ts.Config = def.Config
 	}
-	if ts.Name == "" {
-		ts.Name = def.Name
-	}
-	if ts.Instruction == "" {
-		ts.Instruction = def.Instruction
-	}
-	if len(ts.Tools) == 0 {
-		ts.Tools = def.Tools
-	}
-	if ts.Defer.IsEmpty() {
-		ts.Defer = def.Defer
-	}
+	applyToolsetDefaults(ts, def)
 	if ts.AllowPrivateIPs == nil {
 		ts.AllowPrivateIPs = def.AllowPrivateIPs
 	}

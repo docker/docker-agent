@@ -519,14 +519,7 @@ func (d *sessionBrowserDialog) View() string {
 
 	var scrollableContent string
 	if total == 0 {
-		// Empty state: render manually so "No sessions found" is centered
-		emptyLines := []string{"", styles.DialogContentStyle.
-			Italic(true).Align(lipgloss.Center).Width(contentWidth).
-			Render("No sessions found")}
-		for len(emptyLines) < visibleLines {
-			emptyLines = append(emptyLines, "")
-		}
-		scrollableContent = d.scrollview.ViewWithLines(emptyLines)
+		scrollableContent = d.scrollview.ViewWithLines(browserEmptyLines("No sessions found", contentWidth, visibleLines))
 	} else {
 		offset := d.scrollview.ScrollOffset()
 		end := min(offset+visibleLines, total)
@@ -675,6 +668,12 @@ func (d *sessionBrowserDialog) renderSectionHeader(header string, maxWidth int) 
 	}
 
 	return styles.MutedStyle.Bold(true).Render(label) + styles.MutedStyle.Render(dir)
+}
+
+func browserEmptyLines(message string, width, height int) []string {
+	lines := make([]string, max(2, height))
+	lines[1] = styles.DialogContentStyle.Italic(true).Align(lipgloss.Center).Width(width).Render(message)
+	return lines
 }
 
 func (d *sessionBrowserDialog) timeAgo(t time.Time) string {

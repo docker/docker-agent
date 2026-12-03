@@ -39,18 +39,7 @@ func applyRAGDefaults(ts, def *latest.Toolset, refName string) {
 	if ts.RAGConfig == nil {
 		ts.RAGConfig = def.RAGConfig
 	}
-	if ts.Instruction == "" {
-		ts.Instruction = def.Instruction
-	}
-	if len(ts.Tools) == 0 {
-		ts.Tools = def.Tools
-	}
-	if ts.Defer.IsEmpty() {
-		ts.Defer = def.Defer
-	}
-	if ts.Name == "" {
-		ts.Name = def.Name
-	}
+	applyToolsetDefaults(ts, def)
 	// If name is still empty after applying defaults from the definition,
 	// use the ref key (e.g., "rag1") so that multiple RAG tools get unique
 	// tool names instead of all defaulting to "rag".
