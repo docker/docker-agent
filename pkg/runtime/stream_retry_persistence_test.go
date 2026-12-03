@@ -37,14 +37,35 @@ func (s *failingReplyStream) Recv() (chat.MessageStreamResponse, error) {
 func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name          string
-		maxIterations int
-		reply         string
-		wantAnswer    string
+		name               string
+		maxIterations      int
+		retryReply         string
+		wantPrimaryCalls   int
+		wantAnswer         string
+		wantPartialVisible bool
 	}{
-		{"iteration cap", 1, "unused", "Execution stopped after reaching the configured max_iterations limit (1)."},
-		{"retry after compaction", 2, "replacement answer", "replacement answer"},
-		{"usage-only retry", 2, "", ""},
+		{
+			name:               "iteration cap",
+			maxIterations:      1,
+			retryReply:         "unused",
+			wantPrimaryCalls:   1,
+			wantAnswer:         "Execution stopped after reaching the configured max_iterations limit (1).",
+			wantPartialVisible: true,
+		},
+		{
+			name:               "retry after compaction",
+			maxIterations:      2,
+			retryReply:         "replacement answer",
+			wantPrimaryCalls:   2,
+			wantAnswer:         "replacement answer",
+			wantPartialVisible: false,
+		},
+		{
+			name:               "usage-only retry",
+			maxIterations:      2,
+			wantPrimaryCalls:   2,
+			wantPartialVisible: true,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -54,7 +75,7 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 					mockStream: newStreamBuilder().AddContent("unfinished answer").Build(),
 					err:        modelerrors.NewContextOverflowError(errors.New("context window exceeded")),
 				},
-				newStreamBuilder().AddContent(tc.reply).AddStopWithUsage(12, 3).Build(),
+				newStreamBuilder().AddContent(tc.retryReply).AddStopWithUsage(12, 3).Build(),
 			}}
 			summarizer := &queueProvider{id: "test/summary", streams: []chat.MessageStream{
 				newStreamBuilder().AddContent("compacted context").AddStopWithUsage(15, 3).Build(),
@@ -66,8 +87,9 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
 
 			sess := session.New(session.WithUserMessage("prompt"), session.WithMaxIterations(tc.maxIterations), session.WithNonInteractive(true))
+			queuedReplies := len(primary.streams)
 			requireNoErrorEvents(t, drainRunStream(t, rt, sess))
-			require.Len(t, primary.streams, 2-tc.maxIterations)
+			require.Equal(t, tc.wantPrimaryCalls, queuedReplies-len(primary.streams))
 			reloaded, err := store.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			require.Equal(t, "compacted context", reloaded.LastSummary())
@@ -75,16 +97,17 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 			require.Len(t, raw, 3)
 			assert.Equal(t, "unfinished answer", raw[1].Message.Content)
 			assert.Equal(t, tc.wantAnswer, raw[2].Message.Content)
-			if tc.maxIterations == 1 || tc.reply == "" {
-				assert.Empty(t, raw[2].Message.RetryOf)
-				assert.Equal(t, raw, reloaded.OwnMessages())
-			} else {
-				assert.Equal(t, raw[1].Message.MessageID, raw[2].Message.RetryOf)
+			wantVisible := raw
+			var wantRetryOf string
+			if !tc.wantPartialVisible {
+				wantVisible = []session.Message{raw[0], raw[2]}
+				wantRetryOf = raw[1].Message.MessageID
 				synctest.Test(t, func(t *testing.T) {
 					assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
 				})
-				assert.Equal(t, []session.Message{raw[0], raw[2]}, reloaded.OwnMessages())
 			}
+			assert.Equal(t, wantRetryOf, raw[2].Message.RetryOf)
+			assert.Equal(t, wantVisible, reloaded.OwnMessages())
 		})
 	}
 }

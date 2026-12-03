@@ -131,6 +131,10 @@ func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
 				assert.Equal(t, live.GetMessages(a), reloaded.GetMessages(a))
 			})
 
+			// Both reply types use the same compacted history for this request.
+			if reply.FinishReason != chat.FinishReasonStop {
+				return
+			}
 			server := anthropictest.NewServer(t, anthropictest.TextReply("side", "ok", 10))
 			rt := claude5Runtime(t, server, nil, store)
 			for _, sess := range []*session.Session{live, reloaded} {
