@@ -28,13 +28,10 @@ func NewToolsetRegistry(creators map[string]ToolsetCreator) ToolsetRegistry {
 	return &toolsetRegistry{creators: copied}
 }
 
-var defaultToolsetCreators map[string]ToolsetCreator
-
-// NewDefaultToolsetRegistry returns the package-level default registry. It is
-// empty unless an application explicitly wires creators into this package; YAML
-// applications should use pkg/teamloader/toolsets.NewDefaultToolsetRegistry.
+// NewDefaultToolsetRegistry returns an empty registry. Applications that load
+// built-in toolsets should use pkg/teamloader/toolsets.NewDefaultToolsetRegistry.
 func NewDefaultToolsetRegistry() ToolsetRegistry {
-	return NewToolsetRegistry(defaultToolsetCreators)
+	return NewToolsetRegistry(nil)
 }
 
 // toolsetRegistry manages the registration of toolset creators by type.
