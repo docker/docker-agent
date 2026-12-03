@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -53,7 +54,10 @@ func (e *pendingElicitation) interrupt(expiresAt time.Time) types.Interrupt {
 	metadata := types.Metadata{"mode": e.mode}
 	switch e.mode {
 	case elicitationModeForm:
-		properties["content"] = e.form.Schema
+		// The server refuses undeclared fields: so does the advertised schema.
+		content := maps.Clone(e.form.Schema)
+		content["additionalProperties"] = false
+		properties["content"] = content
 		// Content answers the form: a decline carries none, an accept the
 		// fields the form requires.
 		rules := []any{whenAction(tools.ElicitationActionDecline, map[string]any{"not": map[string]any{"required": []string{"content"}}})}

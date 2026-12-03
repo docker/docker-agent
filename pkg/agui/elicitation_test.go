@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -92,6 +93,19 @@ func interruptsOf(t *testing.T, events []wireEvent) []map[string]any {
 		out = append(out, i.(map[string]any))
 	}
 	return out
+}
+
+// resolveSchema compiles a responseSchema as a client would.
+func resolveSchema(t *testing.T, raw any) *jsonschema.Resolved {
+	t.Helper()
+
+	data, err := json.Marshal(raw)
+	require.NoError(t, err)
+	var schema jsonschema.Schema
+	require.NoError(t, json.Unmarshal(data, &schema))
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	return resolved
 }
 
 func TestElicitation_FormAnswered(t *testing.T) {
@@ -200,7 +214,11 @@ func TestElicitation_InvalidAnswerLeavesTheRunParked(t *testing.T) {
 
 	prov := script(toolCall("ask", "{}"), text("ok"))
 	server := elicitationServer(t, prov, true, askTool(formParams()))
-	id := pause(t, server)
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	interrupt := interruptOf(t, events)
+	id := interrupt["id"].(string)
+	advertised := resolveSchema(t, interrupt["responseSchema"])
 
 	for name, payload := range map[string]map[string]any{
 		"unknown action":     {"action": "maybe"},
@@ -214,12 +232,16 @@ func TestElicitation_InvalidAnswerLeavesTheRunParked(t *testing.T) {
 		"content on decline": {"action": "decline", "content": map[string]any{"name": "Ada"}},
 		"approval decision":  decision("approve"),
 	} {
+		// What the server refuses, the advertised schema refuses too.
+		require.Error(t, advertised.Validate(payload), name)
 		status, _, body := server.post(t, resumeInput("thread-1", "run-2", resolved(id, payload)))
 		assert.Equal(t, http.StatusBadRequest, status, "%s: %s", name, body)
 	}
 	assert.Equal(t, 1, prov.callCount())
 
-	lines := server.run(t, resumeInput("thread-1", "run-2", resolved(id, elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))))
+	valid := elicitationAnswerOf("accept", map[string]any{"name": "Ada"})
+	require.NoError(t, advertised.Validate(valid))
+	lines := server.run(t, resumeInput("thread-1", "run-2", resolved(id, valid)))
 	assert.Equal(t, `TOOL_CALL_RESULT content=accept {"name":"Ada"} messageId=call-1-result role=tool toolCallId=call-1`, toolResult(t, lines))
 }
 

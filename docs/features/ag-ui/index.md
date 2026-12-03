@@ -419,7 +419,7 @@ $ docker agent serve ag-ui ./agent.yaml --elicitation
 The run streams the tool call, gives it no result, and ends with an interrupt
 whose `reason` is `input_required`. Its `responseSchema` is the answer the
 client sends: an `action`, plus, for a form, the `content` the MCP server
-asked for (its `requestedSchema`, verbatim):
+asked for (its `requestedSchema`, closed to undeclared fields):
 
 ```json
 {
@@ -443,7 +443,8 @@ asked for (its `requestedSchema`, verbatim):
           "content": {
             "type": "object",
             "properties": {"repo": {"type": "string"}},
-            "required": ["repo"]
+            "required": ["repo"],
+            "additionalProperties": false
           }
         },
         "allOf": [
