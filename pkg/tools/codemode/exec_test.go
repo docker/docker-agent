@@ -30,7 +30,8 @@ func TestRunJavascript_error(t *testing.T) {
 	result, err := tool.runJavascript(t.Context(), tools.NopRuntime{}, `==`)
 	require.NoError(t, err)
 
-	assert.Equal(t, "SyntaxError: SyntaxError: (anonymous): Line 2:1 Unexpected token == (and 2 more errors)", result.Value)
+	assert.Contains(t, result.Value, "SyntaxError")
+	assert.Contains(t, result.Value, "Unexpected token ==")
 	assert.Empty(t, result.StdOut)
 	assert.Empty(t, result.StdErr)
 }
