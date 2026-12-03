@@ -2,7 +2,9 @@ package oaistream
 
 import (
 	"errors"
+	"fmt"
 
+	"github.com/docker/portcullis"
 	openaisdk "github.com/openai/openai-go/v3"
 
 	"github.com/docker/docker-agent/pkg/modelerrors"
@@ -19,6 +21,10 @@ func WrapOpenAIError(err error) error {
 	apiErr, ok := errors.AsType[*openaisdk.Error](err)
 	if !ok {
 		return err
+	}
+	// The SDK no longer includes the response body in Error().
+	if raw := apiErr.RawJSON(); raw != "" {
+		err = fmt.Errorf("%w %s", err, portcullis.Redact(raw))
 	}
 	return modelerrors.WrapHTTPError(apiErr.StatusCode, apiErr.Response, err)
 }
