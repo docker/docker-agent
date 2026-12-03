@@ -69,6 +69,8 @@ type translator struct {
 	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
+	// warnings are sent once the run starts.
+	warnings []*runtime.WarningEvent
 
 	text      streamedMessage
 	reasoning streamedMessage
@@ -389,6 +391,9 @@ func (t *translator) start(out []events.Event) []events.Event {
 	}
 	t.started = true
 	out = append(out, events.NewRunStartedEvent(t.threadID, t.runID))
+	for _, w := range t.warnings {
+		out = append(out, events.NewCustomEvent(customEventPrefix+w.Type, events.WithValue(w)))
+	}
 	if t.abandoning {
 		for _, call := range t.calls {
 			out = t.answerToolCall(out, call, cmp.Or(call.result, abandonedToolResult))
@@ -446,6 +451,10 @@ func (t *translator) closeAll(out []events.Event) []events.Event {
 		out = t.finishStep(out, t.steps[len(t.steps)-1])
 	}
 	return out
+}
+
+func (t *translator) warn(message string) {
+	t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: message, SessionID: t.sessionID})
 }
 
 func (t *translator) custom(name string, value any) []events.Event {

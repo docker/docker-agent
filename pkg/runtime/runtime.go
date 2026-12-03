@@ -264,6 +264,7 @@ type LocalRuntime struct {
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
 	directElicitation         tools.ElicitationHandler
+	foregroundElicitationOnly bool
 	startupInfoEmitted        atomic.Bool        // Track if startup info has been emitted to avoid unnecessary duplication
 	elicitation               elicitationBridge  // Owns the per-stream events channel for outbound elicitation requests
 	elicitationWaiters        elicitationWaiters // Routes elicitation responses to the request awaiting them, keyed by ID (#3584)
@@ -488,6 +489,13 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
 	return func(r *LocalRuntime) { r.directElicitation = handler }
+}
+
+// WithForegroundElicitationOnly keeps background agents' requests away from
+// the elicitation sink: they are declined, with a note for the model, as when
+// no sink is registered.
+func WithForegroundElicitationOnly() Opt {
+	return func(r *LocalRuntime) { r.foregroundElicitationOnly = true }
 }
 
 // WithNonInteractive marks the runtime as headless (e.g., MCP serve mode).

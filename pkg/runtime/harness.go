@@ -251,7 +251,7 @@ func (r *LocalRuntime) harnessElicitation(ctx context.Context, sess *session.Ses
 	if r.nonInteractive || sess.NonInteractive {
 		return nil
 	}
-	if !tools.InteractivePromptsAllowed(ctx) && !r.hasElicitationSink() && r.directElicitation == nil {
+	if r.backgroundElicitationUnanswerable(ctx) {
 		return nil
 	}
 	return func(ctx context.Context, req *mcp.ElicitParams) (tools.ElicitationResult, error) {

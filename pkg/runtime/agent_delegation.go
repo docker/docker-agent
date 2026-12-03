@@ -471,6 +471,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 // callers like background agents PinAgent the child session so the
 // runtime never mutates the shared currentAgent state.
 func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
+	ctx = withBackgroundAgent(ctx)
 	var s *session.Session
 	defer func() {
 		if cfg.workspace != nil {

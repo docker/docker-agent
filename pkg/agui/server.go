@@ -379,6 +379,8 @@ func (s *server) handleRun(c echo.Context) error {
 		runtime.WithSessionStore(s.store),
 		// Same tracer scope as the CLI, or runtime spans are no-ops.
 		runtime.WithTracer(otel.Tracer(version.AppName)),
+		// Background agents' requests are declined by the runtime, which tells the model why.
+		runtime.WithForegroundElicitationOnly(),
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
@@ -408,6 +410,8 @@ func (s *server) startRun(ctx context.Context, rt runner, sess *session.Session,
 	// The sink is the runtime's exactly-once delivery: the copy on the
 	// stream is best effort.
 	rt.OnElicitationRequest(s.onElicitation(run))
+	// Closures come out of band: they reach a parked run too.
+	rt.OnBackgroundEvent(onClosed(run))
 	run.events = rt.RunStream(runCtx, sess)
 	return run
 }
@@ -441,6 +445,15 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return s.noPendingInterrupt(c, in)
 	}
 
+	// Before the grant: a resume rejected here changes nothing.
+	lost, delivered := run.answerElicitations(in.resume)
+	if len(lost) > 0 && !delivered {
+		if !s.approvals.park(run) {
+			run.cancelAndDrain()
+		}
+		return false, writeResumeError(c, notAnswerable(lost[0]))
+	}
+
 	var req runtime.ResumeRequest
 	if run.approval != nil {
 		req = run.approval.resumeRequest(in.resume)
@@ -459,18 +472,19 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
-	for _, e := range in.resume {
-		if elicitation := run.elicitation(e.interruptID); elicitation != nil {
-			action, content := elicitation.result(e)
-			answerElicitation(run.liveRun, elicitation.request, action, content)
-		}
-	}
 	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
 		resumed = run.approval.toolCallID
 	}
-	s.stream(c, run.liveRun, newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed), in)
+	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	for _, id := range lost {
+		// Other answers were delivered: AG-UI has the run go on without an
+		// entry it cannot use, and warn. The tool reports its own result.
+		slog.WarnContext(ctx, "AG-UI elicitation answer arrived after its tool stopped waiting", "thread_id", in.threadID, "interrupt_id", id)
+		tr.warn(fmt.Sprintf("interrupt %s was answered after its tool stopped waiting: the answer was dropped", id))
+	}
+	s.stream(c, run.liveRun, tr, in)
 	return false, nil
 }
 
@@ -700,6 +714,7 @@ type runner interface {
 	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
 	OnElicitationRequest(handler func(runtime.Event))
+	OnBackgroundEvent(handler func(runtime.Event))
 }
 
 // stream writes the events of run as AG-UI events. It returns once the run
@@ -776,13 +791,11 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			write(tr.translate(event))
 		case <-run.elicitations.ready:
 			fresh := run.elicitations.take()
-			if len(fresh) == 0 {
-				continue
-			}
-			if len(asked) == 0 && confirmation == nil {
+			if len(asked) == 0 && confirmation == nil && len(fresh) > 0 {
 				hold, holdEnd = true, time.After(s.approvals.hold)
 			}
-			asked = append(asked, fresh...)
+			// A retired request no longer runs: it must not hold the interrupt.
+			asked = run.elicitations.live(append(asked, fresh...))
 		case <-holdEnd:
 			// A running call may be a tool waiting to ask its own approval.
 			held = true
@@ -805,6 +818,7 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Answered while waiting, e.g. canceled.
 			e = nil
 		}
+		asked = run.elicitations.live(asked)
 		if e == nil && len(asked) == 0 {
 			continue
 		}

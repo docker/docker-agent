@@ -361,10 +361,12 @@ func checkResume(run *parkedRun, entries []resumeEntry) error {
 		switch elicitation := run.elicitation(e.interruptID); {
 		case run.approval != nil && e.interruptID == run.approval.interruptID:
 			err = run.approval.check(e)
+		case elicitation != nil && e.cancelled:
+		case elicitation != nil && run.liveRun.elicitations.isRetired(elicitation):
+			// The answer would be lost: the client must know.
+			err = notAnswerable(e.interruptID)
 		case elicitation != nil:
-			if !e.cancelled {
-				err = elicitation.check(e.elicitation)
-			}
+			err = elicitation.check(e.elicitation)
 		default:
 			unknown = append(unknown, e.interruptID)
 			continue
@@ -415,6 +417,10 @@ func (p *pendingApproval) check(e resumeEntry) error {
 		return badResume(fmt.Sprintf("resume: grant %q does not match the grant of interrupt %s", *e.grant, p.interruptID))
 	}
 	return nil
+}
+
+func notAnswerable(interruptID string) error {
+	return badResume(fmt.Sprintf("resume: interrupt %s can no longer be answered: its tool stopped waiting; cancel it to continue", interruptID))
 }
 
 func badResume(message string) error {

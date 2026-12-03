@@ -163,12 +163,25 @@ type elicitations struct {
 	mu      sync.Mutex
 	closed  bool
 	pending []*pendingElicitation
-	// ready signals a queued request.
+	// raised are the queued requests neither answered nor retired yet, by
+	// elicitation ID.
+	raised map[string]bool
+	// retired are the queued requests the runtime closed unanswered: their
+	// tool stopped waiting.
+	retired map[string]bool
+	// answered are the requests a resume delivered an answer to.
+	answered map[string]bool
+	// ready signals a queued or retired request.
 	ready chan struct{}
 }
 
 func newElicitations() *elicitations {
-	return &elicitations{ready: make(chan struct{}, 1)}
+	return &elicitations{
+		ready:    make(chan struct{}, 1),
+		raised:   make(map[string]bool),
+		retired:  make(map[string]bool),
+		answered: make(map[string]bool),
+	}
 }
 
 // add queues e. It returns false once the run has ended or the queue is full.
@@ -179,11 +192,56 @@ func (q *elicitations) add(e *pendingElicitation) bool {
 		return false
 	}
 	q.pending = append(q.pending, e)
+	q.raised[e.request.ElicitationID] = true
+	q.signal()
+	return true
+}
+
+func (q *elicitations) signal() {
 	select {
 	case q.ready <- struct{}{}:
 	default:
 	}
-	return true
+}
+
+// retire drops the request id the runtime closed, if it was queued and not
+// answered: the runtime closes every request, answered or not.
+func (q *elicitations) retire(id string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if !q.raised[id] {
+		return
+	}
+	delete(q.raised, id)
+	q.retired[id] = true
+	q.pending = slices.DeleteFunc(q.pending, func(e *pendingElicitation) bool { return e.request.ElicitationID == id })
+	q.signal()
+}
+
+// isRetired reports whether the runtime closed e unanswered.
+func (q *elicitations) isRetired(e *pendingElicitation) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.retired[e.request.ElicitationID]
+}
+
+// answer marks e answered: its closure no longer retires it.
+func (q *elicitations) answer(e *pendingElicitation) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.raised, e.request.ElicitationID)
+	q.answered[e.request.ElicitationID] = true
+}
+
+func (q *elicitations) isAnswered(e *pendingElicitation) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.answered[e.request.ElicitationID]
+}
+
+// live drops the retired requests from asked.
+func (q *elicitations) live(asked []*pendingElicitation) []*pendingElicitation {
+	return slices.DeleteFunc(asked, q.isRetired)
 }
 
 // take returns the queued requests.
@@ -222,6 +280,16 @@ func (s *server) onElicitation(run *liveRun) func(runtime.Event) {
 	}
 }
 
+// onClosed retires the requests of run the runtime closed: a tool canceled or
+// timed out while its request was pending.
+func onClosed(run *liveRun) func(runtime.Event) {
+	return func(event runtime.Event) {
+		if ev, ok := event.(*runtime.ElicitationClosedEvent); ok {
+			run.elicitations.retire(ev.ElicitationID)
+		}
+	}
+}
+
 // endElicitations declines the requests run will never raise.
 func endElicitations(run *liveRun) {
 	for _, p := range run.elicitations.close() {
@@ -230,16 +298,57 @@ func endElicitations(run *liveRun) {
 }
 
 func declineElicitation(run *liveRun, ev *runtime.ElicitationRequestEvent) {
-	answerElicitation(run, ev, tools.ElicitationActionDecline, nil)
+	if err := answerElicitation(run, ev, tools.ElicitationActionDecline, nil); err != nil {
+		// The request is gone: its tool was canceled.
+		slog.DebugContext(run.ctx, "Failed to decline an elicitation", "session_id", run.sess.ID, "error", err)
+	}
 }
 
-func answerElicitation(run *liveRun, ev *runtime.ElicitationRequestEvent, action tools.ElicitationAction, content map[string]any) {
-	ctx := context.WithoutCancel(run.ctx)
-	// The content is user data: never logged.
-	if err := run.rt.ResumeElicitation(ctx, action, content, ev.ElicitationID); err != nil {
-		// The request is gone: its tool was canceled.
-		slog.DebugContext(ctx, "Failed to answer an elicitation", "session_id", run.sess.ID, "action", action, "error", err)
+// answerElicitations delivers the answers of entries to the elicitations of
+// run. Only the runtime knows whether a tool still waits, so the answers that
+// would be lost go first, and delivery stops at the first one refused while
+// nothing was delivered: the resume can still be rejected as a whole. It
+// returns the interrupts resolved after their tool stopped waiting, and
+// whether any answer was delivered. An answer delivered by an earlier attempt
+// is not sent again.
+func (p *parkedRun) answerElicitations(entries []resumeEntry) (lost []string, delivered bool) {
+	ordered := slices.Clone(entries)
+	slices.SortStableFunc(ordered, func(a, b resumeEntry) int {
+		switch {
+		case a.cancelled == b.cancelled:
+			return 0
+		case b.cancelled:
+			return -1
+		default:
+			return 1
+		}
+	})
+	for _, e := range ordered {
+		elicitation := p.elicitation(e.interruptID)
+		if elicitation == nil || p.liveRun.elicitations.isAnswered(elicitation) {
+			continue
+		}
+		action, content := elicitation.result(e)
+		if err := answerElicitation(p.liveRun, elicitation.request, action, content); err != nil {
+			// A cancel lost nothing.
+			p.liveRun.elicitations.retire(elicitation.request.ElicitationID)
+			if !e.cancelled {
+				lost = append(lost, e.interruptID)
+				if !delivered {
+					return lost, false
+				}
+			}
+			continue
+		}
+		p.liveRun.elicitations.answer(elicitation)
+		delivered = true
 	}
+	return lost, delivered
+}
+
+func answerElicitation(run *liveRun, ev *runtime.ElicitationRequestEvent, action tools.ElicitationAction, content map[string]any) error {
+	// The content is user data: never logged.
+	return run.rt.ResumeElicitation(context.WithoutCancel(run.ctx), action, content, ev.ElicitationID)
 }
 
 // elicitationAnswer is a decoded elicitation payload: {action, content}.

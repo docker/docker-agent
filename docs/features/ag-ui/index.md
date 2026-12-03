@@ -497,7 +497,17 @@ Rules:
   a missing one gets `400 Bad Request`. A request raised later, as the runtime
   orders them, pauses the next run.
 - Only requests of the thread itself raise an interrupt. Sub-agents reached
-  through `transfer_task` and background agents are declined.
+  through `transfer_task` and background agents are declined; a background
+  agent's result tells the model that its tool asked for input and why it got
+  none.
+- A request whose tool stops waiting (canceled, or timed out by its MCP
+  server) raises no interrupt if the run has not paused yet. Once the run is
+  paused, resolving it gets `400 Bad Request` (`can no longer be answered`): cancel
+  it, and the resumed run sends the tool's own result. Nothing of that resume
+  was applied. If the tool stops waiting while the resume is applied, after
+  another of its answers was delivered, the run resumes anyway: the late answer
+  is dropped, a `docker-agent.warning` event names its interrupt, and the tool
+  sends its own result.
 - Requests that would collect credentials are declined, as over ACP: a form
   whose message, title or field names ask for a password, token, API key or
   similar, a form that is not a flat object of primitive fields, the MCP OAuth

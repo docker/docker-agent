@@ -3,9 +3,11 @@ package agui
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,7 +20,9 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 var nameForm = map[string]any{
@@ -364,6 +368,151 @@ func TestElicitation_OtherSessionsAreDeclined(t *testing.T) {
 	assert.Len(t, run.elicitations.take(), 1)
 }
 
+// abortingAskTool elicits like askTool, but the request of a call in abort
+// stops waiting once abort tells it to.
+func abortingAskTool(abort func(call tools.ToolCall) <-chan struct{}) tools.Tool {
+	tool := askTool(formParams())
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		if stop := abort(call); stop != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			go func() {
+				select {
+				case <-stop:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+		}
+		return handler(ctx, call, rt)
+	}
+	return tool
+}
+
+// A request whose tool stops waiting before the run parks raises no
+// interrupt: the run parks on the requests still pending only.
+func TestElicitation_RetiredBeforeThePause(t *testing.T) {
+	t.Parallel()
+
+	firstDone := make(chan struct{})
+	tool := abortingAskTool(func(call tools.ToolCall) <-chan struct{} {
+		if call.ID != "call-1" {
+			return nil
+		}
+		abort := make(chan struct{})
+		time.AfterFunc(50*time.Millisecond, func() { close(abort) })
+		return abort
+	})
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		if call.ID == "call-1" {
+			defer close(firstDone)
+		} else {
+			// Running without asking holds the interrupt until call-1 is retired.
+			<-firstDone
+		}
+		return handler(ctx, call, rt)
+	}
+	prov := script(toolCalls("ask", "call-1", "call-2"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+
+	start := time.Now()
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Less(t, time.Since(start), defaultInterruptHold, "a retired request must not hold the interrupt")
+	interrupts := interruptsOf(t, events)
+	require.Len(t, interrupts, 1, "only call-2 still waits for an answer")
+	assert.Contains(t, toolResult(t, render(events)), "toolCallId=call-1")
+
+	lines := server.run(t, resumeInput("thread-1", "run-2", resolved(interrupts[0]["id"].(string), elicitationAnswerOf("decline", nil))))
+	assert.Contains(t, lines, "TOOL_CALL_RESULT content=decline messageId=call-2-result role=tool toolCallId=call-2")
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+}
+
+// An answer to a request whose tool stopped waiting while the run was parked
+// is refused, not lost: the client cancels it and the resumed run streams the
+// tool's own result.
+func TestElicitation_RetiredWhileParked(t *testing.T) {
+	t.Parallel()
+
+	abort := make(chan struct{})
+	returned := make(chan struct{})
+	tool := abortingAskTool(func(tools.ToolCall) <-chan struct{} { return abort })
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		// The runtime retires the request before the tool returns.
+		defer close(returned)
+		return handler(ctx, call, rt)
+	}
+	prov := script(toolCall("ask", "{}"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	id := interruptOf(t, events)["id"].(string)
+
+	close(abort)
+	select {
+	case <-returned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the tool did not stop waiting")
+	}
+
+	status, _, body = server.post(t, resumeInput("thread-1", "run-2", resolved(id, elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "its tool stopped waiting")
+
+	lines := server.run(t, resumeInput("thread-1", "run-2", cancelled(id)))
+	assert.Contains(t, toolResult(t, lines), "context canceled")
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+}
+
+// backgroundRootProvider starts the worker in the background, waits for it
+// and stops.
+type backgroundRootProvider struct{ scriptedProvider }
+
+func (p *backgroundRootProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+	call := func(id, name, args string) chat.MessageStream {
+		return &mockStream{responses: []chat.MessageStreamResponse{
+			delta(chat.MessageDelta{ToolCalls: []tools.ToolCall{{ID: id, Type: "function", Function: tools.FunctionCall{Name: name, Arguments: args}}}}),
+			{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonToolCalls}}},
+		}}
+	}
+	last := messages[len(messages)-1]
+	if last.Role != chat.MessageRoleTool {
+		return call("call-run", "run_background_agent", `{"agent":"worker","task":"ask the user"}`), nil
+	}
+	if taskID, ok := strings.CutPrefix(last.Content, "Background agent task started with ID: "); ok {
+		taskID, _, _ = strings.Cut(taskID, "\n")
+		return call("call-wait", "wait_background_agents", `{"task_ids":["`+taskID+`"]}`), nil
+	}
+	return &mockStream{responses: text("done")}, nil
+}
+
+// A background agent's request never reaches the client, and the model learns
+// why: the runtime declines it with a note, as before elicitation support.
+func TestElicitation_BackgroundAgentDeclinedWithNote(t *testing.T) {
+	t.Parallel()
+
+	worker := dagent.New("worker", "Worker agent", dagent.WithModel(script(toolCall("ask", "{}"), text("worker done"))), dagent.WithTools(askTool(formParams())))
+	root := dagent.New("root", "Root agent", dagent.WithModel(&backgroundRootProvider{}), dagent.WithSubAgents(worker), dagent.WithToolSets(agenttool.New()))
+	server := startServer(t, team.New(team.WithAgents(root, worker)), session.NewInMemorySessionStore(), RunOptions{Elicitation: true})
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Nil(t, events[len(events)-1]["outcome"], "a background agent's request must not raise an interrupt")
+	var waited string
+	for _, line := range render(events) {
+		if strings.HasPrefix(line, "TOOL_CALL_RESULT") && strings.Contains(line, "toolCallId=call-wait") {
+			waited = line
+		}
+	}
+	assert.Contains(t, waited, "worker done")
+	assert.Contains(t, waited, "while running as a background task", "the model must learn why the tool got no answer")
+}
+
 // A parked elicitation expires or is shut down like an approval: its tool is
 // answered and the thread moves on.
 func TestElicitation_Expired(t *testing.T) {
@@ -495,4 +644,242 @@ type elicitationRecorder struct {
 func (r *elicitationRecorder) ResumeElicitation(_ context.Context, action tools.ElicitationAction, _ map[string]any, _ ...string) error {
 	r.answers <- action
 	return nil
+}
+
+// lateAnswers runs before just before the n-th elicitation answer reaches the
+// runtime: a tool that stops waiting after the resume was checked.
+type lateAnswers struct {
+	runner
+
+	n      int32
+	calls  atomic.Int32
+	before func()
+}
+
+func (r *lateAnswers) ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, ids ...string) error {
+	if r.calls.Add(1) == r.n {
+		r.before()
+	}
+	return r.runner.ResumeElicitation(ctx, action, content, ids...)
+}
+
+// answerLate makes the run parked on thread-1 answer its elicitations late.
+func answerLate(t *testing.T, srv *server, n int32, before func()) {
+	t.Helper()
+
+	srv.approvals.mu.Lock()
+	defer srv.approvals.mu.Unlock()
+	run, parked := srv.approvals.runs["thread-1"]
+	require.True(t, parked)
+	run.rt = &lateAnswers{runner: run.rt, n: n, before: before}
+}
+
+func waitClosed(t *testing.T, done <-chan struct{}, what string) {
+	t.Helper()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal(what)
+	}
+}
+
+// A tool that stops waiting between the check of a resume and its answer
+// rejects the resume as a whole: nothing was delivered, the run stays
+// parked, and cancelling the interrupt then resumes it.
+func TestElicitation_RetiredWhileResuming(t *testing.T) {
+	t.Parallel()
+
+	abort := make(chan struct{})
+	returned := make(chan struct{})
+	tool := abortingAskTool(func(tools.ToolCall) <-chan struct{} { return abort })
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		defer close(returned)
+		return handler(ctx, call, rt)
+	}
+	prov := script(toolCall("ask", "{}"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	id := interruptOf(t, events)["id"].(string)
+	answerLate(t, server.srv, 1, func() {
+		close(abort)
+		waitClosed(t, returned, "the tool did not stop waiting")
+	})
+
+	status, _, body = server.post(t, resumeInput("thread-1", "run-2", resolved(id, elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "its tool stopped waiting")
+	run, parked := server.srv.approvals.pending("thread-1")
+	require.True(t, parked)
+	assert.Equal(t, []string{id}, run.interruptIDs())
+
+	status, events, body = server.post(t, resumeInput("thread-1", "run-2", cancelled(id)))
+	require.Equal(t, http.StatusOK, status, body)
+	lines := render(events)
+	assert.Contains(t, toolResult(t, lines), "context canceled")
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	assert.Empty(t, warningsOf(events))
+}
+
+// Once an answer was delivered, a later one whose tool stopped waiting
+// cannot reject the resume: the run goes on and the client is warned.
+func TestElicitation_RetiredAfterAnotherAnswer(t *testing.T) {
+	t.Parallel()
+
+	abort := make(chan struct{})
+	var returned sync.WaitGroup
+	returned.Add(2)
+	tool := abortingAskTool(func(tools.ToolCall) <-chan struct{} { return abort })
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		defer returned.Done()
+		return handler(ctx, call, rt)
+	}
+	prov := script(toolCalls("ask", "call-1", "call-2"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	interrupts := interruptsOf(t, events)
+	require.Len(t, interrupts, 2)
+	first, second := interrupts[0]["id"].(string), interrupts[1]["id"].(string)
+	answerLate(t, server.srv, 2, func() {
+		// The first answer already won: only the second tool stops waiting.
+		close(abort)
+		both := make(chan struct{})
+		go func() {
+			returned.Wait()
+			close(both)
+		}()
+		waitClosed(t, both, "the tools did not return")
+	})
+
+	status, events, body = server.post(t, resumeInput("thread-1", "run-2",
+		resolved(first, elicitationAnswerOf("accept", map[string]any{"name": "Ada"})),
+		resolved(second, elicitationAnswerOf("accept", map[string]any{"name": "Bob"}))))
+	require.Equal(t, http.StatusOK, status, body)
+	lines := render(events)
+	var results []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "TOOL_CALL_RESULT") {
+			results = append(results, line)
+		}
+	}
+	require.Len(t, results, 2)
+	joined := strings.Join(results, "\n")
+	assert.Contains(t, joined, `accept {"name":"Ada"}`)
+	assert.Contains(t, joined, "context canceled")
+	assert.NotContains(t, joined, "Bob")
+	warnings := warningsOf(events)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], second)
+	assert.Contains(t, warnings[0], "the answer was dropped")
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+}
+
+// warningsOf returns the messages of the warnings in events.
+func warningsOf(events []wireEvent) []string {
+	var out []string
+	for _, event := range events {
+		if event.kind() != "CUSTOM" || event["name"] != customEventPrefix+"warning" {
+			continue
+		}
+		if value, ok := event["value"].(map[string]any); ok {
+			out = append(out, fmt.Sprint(value["message"]))
+		}
+	}
+	return out
+}
+
+// A retried resume, e.g. after its grant failed to store, does not answer
+// again an elicitation it already answered, and its closure does not make it
+// look unanswerable.
+func TestElicitation_AnswerDeliveredOnce(t *testing.T) {
+	t.Parallel()
+
+	answers := make(chan tools.ElicitationAction, 4)
+	run := &liveRun{ctx: t.Context(), rt: &elicitationRecorder{answers: answers}, sess: session.New(), elicitations: newElicitations()}
+	e := newPendingElicitation(&runtime.ElicitationRequestEvent{SessionID: run.sess.ID, Message: "Who are you?", Schema: nameForm, ElicitationID: "e-1"})
+	require.NotNil(t, e)
+	require.True(t, run.elicitations.add(e))
+	parked := &parkedRun{liveRun: run, elicitations: []*pendingElicitation{e}}
+	entries := []resumeEntry{{interruptID: e.interruptID, elicitation: &elicitationAnswer{action: "decline"}}}
+
+	lost, delivered := parked.answerElicitations(entries)
+	assert.Empty(t, lost)
+	assert.True(t, delivered)
+	run.elicitations.retire("e-1")
+	assert.False(t, run.elicitations.isRetired(e))
+
+	require.NoError(t, checkResume(parked, entries))
+	lost, delivered = parked.answerElicitations(entries)
+	assert.Empty(t, lost)
+	assert.False(t, delivered)
+	assert.Len(t, answers, 1)
+}
+
+// The first answer refused stops the resume before any other is delivered:
+// the client can still cancel that interrupt and answer the others.
+func TestElicitation_RetiredBeforeTheOtherAnswers(t *testing.T) {
+	t.Parallel()
+
+	aborts := map[string]chan struct{}{"call-1": make(chan struct{}), "call-2": make(chan struct{})}
+	returned := map[string]chan struct{}{"call-1": make(chan struct{}), "call-2": make(chan struct{})}
+	tool := askTool(formParams())
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		defer close(returned[call.ID])
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-aborts[call.ID]:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		return askTool(&mcp.ElicitParams{Message: "Who is " + call.ID + "?", RequestedSchema: nameForm}).Handler(ctx, call, rt)
+	}
+	prov := script(toolCalls("ask", "call-1", "call-2"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+
+	status, events, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	ids := map[string]string{}
+	for _, interrupt := range interruptsOf(t, events) {
+		ids[interrupt["message"].(string)] = interrupt["id"].(string)
+	}
+	late, other := ids["Who is call-1?"], ids["Who is call-2?"]
+	require.NotEmpty(t, late)
+	require.NotEmpty(t, other)
+	answerLate(t, server.srv, 1, func() {
+		close(aborts["call-1"])
+		waitClosed(t, returned["call-1"], "the tool did not stop waiting")
+	})
+
+	status, _, body = server.post(t, resumeInput("thread-1", "run-2",
+		resolved(late, elicitationAnswerOf("accept", map[string]any{"name": "Ada"})),
+		resolved(other, elicitationAnswerOf("accept", map[string]any{"name": "Bob"}))))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, late)
+	run, parked := server.srv.approvals.pending("thread-1")
+	require.True(t, parked)
+	assert.ElementsMatch(t, []string{late, other}, run.interruptIDs())
+	select {
+	case <-returned["call-2"]:
+		t.Fatal("the other tool got an answer from the rejected resume")
+	default:
+	}
+
+	status, events, body = server.post(t, resumeInput("thread-1", "run-2",
+		cancelled(late),
+		resolved(other, elicitationAnswerOf("accept", map[string]any{"name": "Bob"}))))
+	require.Equal(t, http.StatusOK, status, body)
+	lines := render(events)
+	assert.Contains(t, lines, `TOOL_CALL_RESULT content=accept {"name":"Bob"} messageId=call-2-result role=tool toolCallId=call-2`)
+	assert.Contains(t, strings.Join(lines, "\n"), "context canceled")
+	assert.Empty(t, warningsOf(events))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
 }

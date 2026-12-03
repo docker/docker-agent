@@ -814,6 +814,8 @@ func (r *stubRunner) RunStream(context.Context, *session.Session) <-chan runtime
 
 func (r *stubRunner) OnElicitationRequest(handler func(runtime.Event)) { r.sink = handler }
 
+func (r *stubRunner) OnBackgroundEvent(func(runtime.Event)) {}
+
 func (r *stubRunner) Resume(context.Context, runtime.ResumeRequest) {}
 
 func (r *stubRunner) ResumeElicitation(_ context.Context, action tools.ElicitationAction, _ map[string]any, ids ...string) error {
