@@ -588,7 +588,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 			}
 		}
 	}
-	rt, sess, cleanup, err := b.CreateSession(ctx, loadResult, b.CreateSessionRequest(wd))
+	rt, sess, cleanup, err := b.CreateSession(ctx, loadResult, f.createSessionRequest(wd))
 	if err != nil {
 		return err
 	}

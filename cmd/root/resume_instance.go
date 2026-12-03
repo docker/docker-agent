@@ -189,7 +189,7 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 		}
 	}()
 
-	sessStore, err := b.sessionStore(ctx, b.CreateSessionRequest(""))
+	sessStore, err := b.sessionStore(ctx, f.createSessionRequest(""))
 	if err != nil {
 		return nil, err
 	}
