@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+	todotypes "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 // CommandEvaluator expands ${...} JavaScript expressions in a /command
@@ -82,6 +85,54 @@ type commandSource interface {
 	commandTools
 }
 
+type sessionCommandTools interface {
+	SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error)
+}
+
+func commandAgentTools(ctx context.Context, rt commandTools, sess *session.Session) ([]tools.Tool, error) {
+	if st, ok := rt.(sessionCommandTools); ok && sess != nil {
+		return st.SessionAgentTools(ctx, sess)
+	}
+	return rt.CurrentAgentTools(ctx)
+}
+
+// SessionAgentTools is [LocalRuntime.CurrentAgentTools] bound to sess: the
+// todo tools a command runs read and write the current agent's lists in sess.
+func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
+	a := r.CurrentAgent()
+	agentTools, err := a.Tools(ctx)
+	if err != nil {
+		return agentTools, err
+	}
+	rt := skillRuntime{runtime: r, agent: a, sessionID: sess.ID}
+	if !todo.ConversationListsEnabled {
+		return bindSkillRuntime(agentTools, rt), nil
+	}
+	var storeSession func(context.Context) error
+	if sess.ParentID == "" {
+		// A command can come before the session's first turn stores it.
+		storeSession = func(ctx context.Context) error { return r.sessionStore.UpdateSession(ctx, sess) }
+	}
+	lists := r.bindTodoLists(sess, a, func(ctx context.Context) (string, error) {
+		return r.stateRoot(ctx, sess, "todo", session.ErrTodoListOwner)
+	}, storeSession)
+	if lists == nil {
+		return bindSkillRuntime(agentTools, rt), nil
+	}
+	return bindSkillRuntime(agentTools, sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists}), nil
+}
+
+// sessionCommandRuntime lends the tools a command runs the conversation's
+// todo lists.
+type sessionCommandRuntime struct {
+	skillRuntime
+	todotypes.ConversationLists
+}
+
+func (sessionCommandRuntime) Supports(capability tools.Capability) bool {
+	return capability == tools.CapabilityTodoLists
+}
+
 // LookupCommand parses userInput as a /command invocation and returns the
 // matching command along with its trailing arguments. The boolean is false
 // when userInput doesn't start with '/' or doesn't match a configured
@@ -118,6 +169,13 @@ func LookupCommand(ctx context.Context, rt commandLookup, userInput string) (cmd
 // command has no instruction and no arguments, the result is the empty
 // string, signalling "no message to send".
 func ResolveCommand(ctx context.Context, rt commandSource, userInput string) string {
+	return ResolveSessionCommand(ctx, rt, nil, userInput)
+}
+
+// ResolveSessionCommand is [ResolveCommand] for a command typed in sess. When
+// rt implements SessionAgentTools, as [LocalRuntime] does, the tools the
+// command runs share sess's state with the agent, such as its todo lists.
+func ResolveSessionCommand(ctx context.Context, rt commandSource, sess *session.Session, userInput string) string {
 	command, rest, ok := LookupCommand(ctx, rt, userInput)
 	if !ok {
 		return userInput
@@ -146,14 +204,14 @@ func ResolveCommand(ctx context.Context, rt commandSource, userInput string) str
 		if strings.Contains(instruction, "${") {
 			slog.WarnContext(ctx, "No JavaScript evaluator registered; ${...} expressions left unexpanded (call jscommands.Register to enable them)")
 		}
-	} else if agentTools, err := rt.CurrentAgentTools(ctx); err != nil {
+	} else if agentTools, err := commandAgentTools(ctx, rt, sess); err != nil {
 		slog.WarnContext(ctx, "Failed to get agent tools for JS expression execution", "error", err)
 	} else {
 		instruction = factory(agentTools).Evaluate(ctx, instruction, args)
 	}
 
 	// Execute tool commands and substitute their output (legacy !tool() syntax)
-	instruction = executeToolCommands(ctx, rt, instruction)
+	instruction = executeToolCommands(ctx, rt, sess, instruction)
 
 	// Append remaining text if no placeholders were used
 	if rest != "" && !argsPlaceholderRegex.MatchString(command.Instruction) {
@@ -283,13 +341,13 @@ func isWordChar(b byte) bool {
 }
 
 // executeToolCommands executes !tool_name(arg=value) patterns and replaces them with output.
-func executeToolCommands(ctx context.Context, rt commandTools, instruction string) string {
+func executeToolCommands(ctx context.Context, rt commandTools, sess *session.Session, instruction string) string {
 	commands := parseToolCommands(instruction)
 	if len(commands) == 0 {
 		return instruction
 	}
 
-	agentTools, err := rt.CurrentAgentTools(ctx)
+	agentTools, err := commandAgentTools(ctx, rt, sess)
 	if err != nil {
 		slog.WarnContext(ctx, "Failed to get agent tools for command execution", "error", err)
 		return instruction

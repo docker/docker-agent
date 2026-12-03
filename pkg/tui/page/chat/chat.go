@@ -1286,7 +1286,7 @@ func (p *chatPage) steerMessage(msg msgtypes.SendMsg) tea.Cmd {
 		if ctx.Err() != nil {
 			return nil
 		}
-		content := application.ResolveInput(ctx, msg.Content)
+		content := application.ResolveInputForSession(ctx, sess, msg.Content)
 		queued, err := application.QueueSteerMessageForSession(ctx, sess, content, msg.Attachments)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -1311,7 +1311,7 @@ func (p *chatPage) followUpMessage(msg msgtypes.SendMsg) tea.Cmd {
 		if ctx.Err() != nil {
 			return nil
 		}
-		content := application.ResolveInput(ctx, msg.Content)
+		content := application.ResolveInputForSession(ctx, sess, msg.Content)
 		queued, err := application.QueueFollowUpMessageForSession(ctx, sess, content, msg.Attachments)
 		if err != nil {
 			if ctx.Err() != nil {

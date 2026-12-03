@@ -308,6 +308,15 @@ func (r *LocalRuntime) todoLists(streamCtx context.Context, sess *session.Sessio
 	if !todo.ConversationListsEnabled {
 		return nil
 	}
+	lineage, _ := streamCtx.Value(scratchpadRootKey{}).(string)
+	return r.bindTodoLists(sess, caller, func(ctx context.Context) (string, error) {
+		return r.stateRoot(context.WithValue(ctx, scratchpadRootKey{}, lineage), sess, "todo", session.ErrTodoListOwner)
+	}, nil)
+}
+
+// bindTodoLists binds caller's todo toolsets to sess's lists. storeSession, when
+// set, stores a session that no turn has stored before its first list change.
+func (r *LocalRuntime) bindTodoLists(sess *session.Session, caller *agent.Agent, resolveRoot func(context.Context) (string, error), storeSession func(context.Context) error) todotypes.ConversationLists {
 	store, supported := r.sessionStore.(session.TodoListStore)
 	if !supported {
 		return nil
@@ -316,15 +325,13 @@ func (r *LocalRuntime) todoLists(streamCtx context.Context, sess *session.Sessio
 	if len(owners) == 0 {
 		return nil
 	}
-	lineage, _ := streamCtx.Value(scratchpadRootKey{}).(string)
 	return &conversationTodoLists{
-		store:     store,
-		owners:    owners,
-		sessionID: sess.ID,
-		agentName: caller.Name(),
-		resolveRoot: func(ctx context.Context) (string, error) {
-			return r.stateRoot(context.WithValue(ctx, scratchpadRootKey{}, lineage), sess, "todo", session.ErrTodoListOwner)
-		},
+		store:        store,
+		owners:       owners,
+		sessionID:    sess.ID,
+		agentName:    caller.Name(),
+		resolveRoot:  resolveRoot,
+		storeSession: storeSession,
 		seed: sync.OnceValue(func() todotypes.List {
 			// Which of several toolsets a recorded result came from is unknown.
 			if len(owners) != 1 {
@@ -336,12 +343,13 @@ func (r *LocalRuntime) todoLists(streamCtx context.Context, sess *session.Sessio
 }
 
 type conversationTodoLists struct {
-	store       session.TodoListStore
-	owners      map[*todo.ToolSet]string
-	sessionID   string
-	agentName   string
-	resolveRoot func(context.Context) (string, error)
-	seed        func() todotypes.List
+	store        session.TodoListStore
+	owners       map[*todo.ToolSet]string
+	sessionID    string
+	agentName    string
+	resolveRoot  func(context.Context) (string, error)
+	storeSession func(context.Context) error
+	seed         func() todotypes.List
 
 	rootMu sync.Mutex
 	root   string
@@ -394,6 +402,11 @@ func (l *conversationTodoLists) seeded(list todotypes.List) todotypes.List {
 
 func (l *conversationTodoLists) UpdateTodoList(ctx context.Context, owner any, update func(todotypes.List) (todotypes.List, error)) (todotypes.List, error) {
 	root, key, err := l.key(ctx, owner)
+	if l.storeSession != nil && errors.Is(err, session.ErrNotFound) {
+		if err = l.storeSession(ctx); err == nil {
+			root, key, err = l.key(ctx, owner)
+		}
+	}
 	if err != nil {
 		return todotypes.List{}, err
 	}
@@ -404,6 +417,10 @@ func (l *conversationTodoLists) UpdateTodoList(ctx context.Context, owner any, u
 
 func (l *conversationTodoLists) ReadTodoList(ctx context.Context, owner any) (todotypes.List, error) {
 	root, key, err := l.key(ctx, owner)
+	if l.storeSession != nil && errors.Is(err, session.ErrNotFound) {
+		// A session never stored has no list written.
+		return l.seeded(todotypes.List{}), nil
+	}
 	if err != nil {
 		return todotypes.List{}, err
 	}

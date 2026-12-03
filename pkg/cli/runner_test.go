@@ -454,7 +454,7 @@ func TestPrepareUserMessage_AgentSwitching(t *testing.T) {
 				}
 			}
 
-			msg, attachPath, err := PrepareUserMessage(t.Context(), rt, tt.userInput, "")
+			msg, attachPath, err := PrepareUserMessage(t.Context(), rt, nil, tt.userInput, "")
 			if tt.expectError {
 				assert.Assert(t, err != nil, "Expected error but got nil")
 				return
@@ -493,7 +493,7 @@ func TestPrepareUserMessage_EmptyMessageForAgentOnlyCommand(t *testing.T) {
 		}
 	}
 
-	msg, attachPath, err := PrepareUserMessage(t.Context(), rt, "/plan", "")
+	msg, attachPath, err := PrepareUserMessage(t.Context(), rt, nil, "/plan", "")
 	assert.NilError(t, err)
 
 	// Agent-only command with no args should produce nil message
@@ -520,7 +520,7 @@ func TestPrepareUserMessage_CommandResolution(t *testing.T) {
 		}
 	}
 
-	msg, _, err := PrepareUserMessage(t.Context(), rt, "/fix main.go", "")
+	msg, _, err := PrepareUserMessage(t.Context(), rt, nil, "/fix main.go", "")
 	assert.NilError(t, err)
 
 	assert.Equal(t, "Fix the file main.go", msg.Message.Content, "Command should be resolved with args")
