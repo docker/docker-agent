@@ -73,10 +73,7 @@ func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string
 		if !ok || fn.Recv != nil || fn.Name.Name != "init" || fn.Body == nil {
 			continue
 		}
-		body := text(fn.Body)
-		if !strings.Contains(body, "apijson.RegisterUnion[") && !strings.Contains(body, "apijson.RegisterFieldValidator[") {
-			continue
-		}
+		// Every SDK init registers metadata. One left as is would stay linked.
 		updated.Write(src[pos:fset.Position(fn.Pos()).Offset])
 		if typ, args, ok := registration(fn); ok && unions[typ] {
 			fmt.Fprintf(&updated, "func (*%s) APIJSONUnion() (string, []apijson.UnionVariant) {\nreturn %s, []apijson.UnionVariant{\n", typ, text(args[0]))
@@ -88,7 +85,7 @@ func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string
 			}
 			updated.WriteString("}\n}")
 		} else if !writeOpenAIValidators(&updated, fn.Body.List, text) {
-			return fmt.Errorf("unexpected OpenAI registration at %s", fset.Position(fn.Pos()))
+			return fmt.Errorf("unexpected OpenAI init at %s", fset.Position(fn.Pos()))
 		}
 		pos = fset.Position(fn.End()).Offset
 	}
