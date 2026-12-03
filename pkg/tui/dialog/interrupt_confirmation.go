@@ -1,51 +1,25 @@
 package dialog
 
 import (
-	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
-	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
 // InterruptConfirmedMsg is sent when the user confirms they want to
 // interrupt the current stream.
 type InterruptConfirmedMsg struct{}
 
-type interruptConfirmationKeyMap struct {
-	Yes key.Binding
-	No  key.Binding
-	Esc key.Binding
-}
-
-func defaultInterruptConfirmationKeyMap() interruptConfirmationKeyMap {
-	return interruptConfirmationKeyMap{
-		Yes: key.NewBinding(
-			key.WithKeys("y", "Y"),
-			key.WithHelp("Y", "yes"),
-		),
-		No: key.NewBinding(
-			key.WithKeys("n", "N"),
-			key.WithHelp("N", "no"),
-		),
-		Esc: key.NewBinding(
-			key.WithKeys("esc"),
-			key.WithHelp("Esc", "cancel"),
-		),
-	}
-}
-
 type interruptConfirmationDialog struct {
 	BaseDialog
 
-	keyMap interruptConfirmationKeyMap
+	keyMap confirmationKeyMap
 }
 
 // NewInterruptConfirmationDialog creates a new interrupt confirmation dialog.
 func NewInterruptConfirmationDialog() Dialog {
 	return &interruptConfirmationDialog{
-		keyMap: defaultInterruptConfirmationKeyMap(),
+		keyMap: newConfirmationKeyMap("y", "Y"),
 	}
 }
 
@@ -56,24 +30,7 @@ func (d *interruptConfirmationDialog) Init() tea.Cmd {
 
 // Update handles messages for the interrupt confirmation dialog.
 func (d *interruptConfirmationDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		cmd := d.SetSize(msg.Width, msg.Height)
-		return d, cmd
-
-	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, d.keyMap.Yes):
-			return d, tea.Sequence(
-				core.CmdHandler(CloseDialogMsg{}),
-				core.CmdHandler(InterruptConfirmedMsg{}),
-			)
-		case key.Matches(msg, d.keyMap.No), key.Matches(msg, d.keyMap.Esc):
-			return d, core.CmdHandler(CloseDialogMsg{})
-		}
-	}
-
-	return d, nil
+	return d, updateConfirmation(&d.BaseDialog, d.keyMap, msg, InterruptConfirmedMsg{})
 }
 
 // Position returns the dialog position (centered).
@@ -83,20 +40,5 @@ func (d *interruptConfirmationDialog) Position() (row, col int) {
 
 // View renders the interrupt confirmation dialog.
 func (d *interruptConfirmationDialog) View() string {
-	dialogWidth := d.ComputeDialogWidth(50, 30, 50)
-	contentWidth := d.ContentWidth(dialogWidth, 2)
-
-	content := NewContent(contentWidth).
-		AddTitle("Interrupt").
-		AddSeparator().
-		AddSpace().
-		AddQuestion("Stop the current response?").
-		AddSpace().
-		AddHelpKeys("Y", "yes", "N", "no").
-		Build()
-
-	return styles.DialogStyle.
-		Padding(1, 2).
-		Width(dialogWidth).
-		Render(content)
+	return viewConfirmation(&d.BaseDialog, "Interrupt", "Stop the current response?")
 }
