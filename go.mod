@@ -13,7 +13,7 @@ require (
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/a2aproject/a2a-go v0.3.15
 	github.com/a2aproject/a2a-go/v2 v2.6.0
-	github.com/ag-ui-protocol/ag-ui/sdks/community/go v0.0.0-20261203084610-327b88c55a59
+	github.com/ag-ui-protocol/ag-ui/sdks/community/go v0.0.0-20261203160956-c917b7bd59f1
 	github.com/alecthomas/chroma/v2 v2.27.0
 	github.com/alpkeskin/gotoon v0.1.1
 	github.com/anthropics/anthropic-sdk-go v1.84.0
@@ -33,11 +33,11 @@ require (
 	github.com/clipperhouse/uax29/v2 v2.7.0
 	github.com/coder/acp-go-sdk v0.13.5
 	github.com/creack/pty v1.1.24
-	github.com/dgageot/rubocop-go v1.4.0
+	github.com/dgageot/rubocop-go v1.5.0
 	github.com/docker/aijson v0.1.0
 	github.com/docker/cli v29.10.1+incompatible
 	github.com/docker/go-units v0.5.0
-	github.com/docker/portcullis v1.1.5
+	github.com/docker/portcullis v1.1.7
 	github.com/docker/secrets-engine/client v1.0.0
 	github.com/docker/secrets-engine/secrets v1.0.0
 	github.com/dop251/goja v0.0.0-20261202220427-71e94f4462ff
@@ -54,7 +54,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/hashicorp/hcl/v2 v2.25.0
 	github.com/junegunn/fzf v0.75.0
-	github.com/k3a/html2text v1.5.1
+	github.com/k3a/html2text v1.5.2
 	github.com/labstack/echo/v4 v4.16.6
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-runewidth v0.0.31
@@ -226,7 +226,7 @@ require (
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.40.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.47.0 // indirect
 	go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc v1.40.0 // indirect
-	go.yaml.in/yaml/v3 v3.0.5 // indirect
+	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
