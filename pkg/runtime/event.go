@@ -444,11 +444,7 @@ type WarningEvent struct {
 }
 
 func Warning(message, agentName string) Event {
-	return &WarningEvent{
-		Type:         "warning",
-		Message:      message,
-		AgentContext: newAgentContext(agentName),
-	}
+	return WarningForSession("", message, agentName)
 }
 
 // WarningForSession is a [Warning] tagged with the session it concerns, so a
