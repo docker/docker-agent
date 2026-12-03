@@ -197,6 +197,15 @@
     ]
   },
   {
+    "name": "uncensoredlabs",
+    "api_type": "openai",
+    "base_url": "https://uncensoredlabs.dev/v1",
+    "default_model": "deepseek-v4.1-flash-fast",
+    "token_env_vars": [
+      "UNCENSOREDLABS_API_KEY"
+    ]
+  },
+  {
     "name": "baseten",
     "merge_consecutive_messages": true,
     "api_type": "openai",
