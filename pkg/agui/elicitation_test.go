@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+	"github.com/labstack/echo/v4"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -904,4 +906,59 @@ func TestElicitation_RetiredBeforeTheOtherAnswers(t *testing.T) {
 	assert.Contains(t, strings.Join(lines, "\n"), "context canceled")
 	assert.Empty(t, warningsOf(events))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+}
+
+// sinkFirstRunner delivers its elicitation through the sink before its stream
+// reports anything: the stream lags behind the sink.
+type sinkFirstRunner struct {
+	openRunner
+
+	request *runtime.ElicitationRequestEvent
+}
+
+func (r *sinkFirstRunner) RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event {
+	r.sink(r.request)
+	return r.openRunner.RunStream(ctx, sess)
+}
+
+// An elicitation the sink queued before a confirmation joins its interrupt
+// round, whichever the stream loop reads first.
+func TestStream_QueuedElicitationJoinsTheApprovalRound(t *testing.T) {
+	t.Parallel()
+
+	lookup := tools.ToolCall{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	// The loop picks the confirmation before the queue half of the time.
+	for i := range 40 {
+		rt := &sinkFirstRunner{
+			openRunner: openRunner{stubRunner{events: []runtime.Event{
+				runtime.ToolCallConfirmation(lookup, tools.Tool{Name: "lookup"}, "root", nil),
+			}}},
+			request: &runtime.ElicitationRequestEvent{Message: "Who are you?", Schema: nameForm, ElicitationID: "elicitation-1", SessionID: "thread-1"},
+		}
+		rec := httptest.NewRecorder()
+		c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
+
+		srv := newServer(nil, "root", nil, autonomous, testWorkspaceRoot)
+		srv.approvals = newApprovals(true)
+		srv.approvals.elicitation = true
+		srv.approvals.hold = 20 * time.Millisecond
+		sess := session.New(session.WithID("thread-1"))
+		run := srv.startRun(t.Context(), rt, sess, func() {})
+		t.Cleanup(run.cancel)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.stream(c, run, newTranslator(sess.ID, "thread-1", "run-1"), &runInput{threadID: "thread-1", runID: "run-1"})
+		}()
+		waitClosed(t, done, "the stream does not park")
+
+		events, err := readEvents(rec.Body, nil)
+		require.NoError(t, err)
+		var reasons []string
+		for _, interrupt := range interruptsOf(t, events) {
+			reasons = append(reasons, interrupt["reason"].(string))
+		}
+		require.ElementsMatch(t, []string{"tool_call", "input_required"}, reasons, "attempt %d", i)
+	}
 }

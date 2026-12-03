@@ -790,16 +790,20 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			}
 			write(tr.translate(event))
 		case <-run.elicitations.ready:
-			fresh := run.elicitations.take()
-			if len(asked) == 0 && confirmation == nil && len(fresh) > 0 {
-				hold, holdEnd = true, time.After(s.approvals.hold)
-			}
-			// A retired request no longer runs: it must not hold the interrupt.
-			asked = run.elicitations.live(append(asked, fresh...))
 		case <-holdEnd:
 			// A running call may be a tool waiting to ask its own approval.
 			held = true
 		}
+		// Whatever woke the loop: a request the sink already queued joins
+		// this round.
+		if fresh := run.elicitations.take(); len(fresh) > 0 {
+			if len(asked) == 0 && confirmation == nil {
+				hold, holdEnd = true, time.After(s.approvals.hold)
+			}
+			asked = append(asked, fresh...)
+		}
+		// A retired request no longer runs: it must not hold the interrupt.
+		asked = run.elicitations.live(asked)
 		if confirmation == nil && len(asked) == 0 {
 			continue
 		}
@@ -818,7 +822,8 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Answered while waiting, e.g. canceled.
 			e = nil
 		}
-		asked = run.elicitations.live(asked)
+		// Up to the park: a request queued since the loop woke joins too.
+		asked = run.elicitations.live(append(asked, run.elicitations.take()...))
 		if e == nil && len(asked) == 0 {
 			continue
 		}
