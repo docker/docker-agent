@@ -188,8 +188,8 @@ github.com/docker/go-metrics v0.0.1 h1:AgB/0SvBxihN0X8OR4SjsblXkbMvalQ8cjmtKQ2rQ
 github.com/docker/go-metrics v0.0.1/go.mod h1:cG1hvH2utMXtqgqqYE9plW6lDxS3/5ayHzueweSI3Vw=
 github.com/docker/go-units v0.5.0 h1:69rxXcBk27SvSaaxTtLh/8llcHD8vYHT7WSdRZ/jvr4=
 github.com/docker/go-units v0.5.0/go.mod h1:fgPhTUdO+D/Jk86RDLlptpiXQzgHJF7gydDDbaIK4Dk=
-github.com/docker/portcullis v1.1.6 h1:WFEnBCmK9lR/RsNOOItIR8Vkb7Dz4TnIYEIyhshtDTI=
-github.com/docker/portcullis v1.1.6/go.mod h1:Jg8lmnF9cqI22koA/IASXmJN+SKqEPZokvXOJMozVAU=
+github.com/docker/portcullis v1.1.7 h1:FUeikeYXa+m05zCAMlWNpFzEH1I+pwK16zx3D0k3pLQ=
+github.com/docker/portcullis v1.1.7/go.mod h1:Jg8lmnF9cqI22koA/IASXmJN+SKqEPZokvXOJMozVAU=
 github.com/docker/secrets-engine/client v1.0.0 h1:/zMCWoch4OOoMQoCo257H6siYUuUcQiTZBcX081uQm0=
 github.com/docker/secrets-engine/client v1.0.0/go.mod h1:EGa8hWWhSWBQ4+Yn2BHO4xeXZ4wYCI9eAQ3U1Fy1sIA=
 github.com/docker/secrets-engine/secrets v1.0.0 h1:29fYA7dLYYN6dbyCoDUX7VVu0usZ8bKvpJolCbs8TAw=

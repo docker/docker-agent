@@ -37,7 +37,7 @@ require (
 	github.com/docker/aijson v0.1.0
 	github.com/docker/cli v29.10.1+incompatible
 	github.com/docker/go-units v0.5.0
-	github.com/docker/portcullis v1.1.6
+	github.com/docker/portcullis v1.1.7
 	github.com/docker/secrets-engine/client v1.0.0
 	github.com/docker/secrets-engine/secrets v1.0.0
 	github.com/dop251/goja v0.0.0-20261202220427-71e94f4462ff
