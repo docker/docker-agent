@@ -236,19 +236,18 @@ func (c *Client) convertBetaToolResultBlockWithDeferred(ctx context.Context, msg
 }
 
 func betaToolResultImageContent(part chat.MessagePart) []anthropic.BetaToolResultBlockParamContentUnion {
-	if part.ImageURL == nil || !strings.HasPrefix(part.ImageURL.URL, "data:") {
+	if part.ImageURL == nil {
 		return nil
 	}
-	urlParts := strings.SplitN(part.ImageURL.URL, ",", 2)
-	if len(urlParts) != 2 {
+	data, mediaType, ok := parseImageDataURL(part.ImageURL.URL)
+	if !ok {
 		return nil
 	}
-	mediaType := extractMediaType(urlParts[0])
 	return []anthropic.BetaToolResultBlockParamContentUnion{{
 		OfImage: &anthropic.BetaImageBlockParam{
 			Source: anthropic.BetaImageBlockParamSourceUnion{
 				OfBase64: &anthropic.BetaBase64ImageSourceParam{
-					Data:      urlParts[1],
+					Data:      data,
 					MediaType: anthropic.BetaBase64ImageSourceMediaType(mediaType),
 				},
 			},
@@ -271,14 +270,13 @@ func (c *Client) convertBetaUserMultiContent(ctx context.Context, parts []chat.M
 				continue
 			}
 			if strings.HasPrefix(part.ImageURL.URL, "data:") {
-				urlParts := strings.SplitN(part.ImageURL.URL, ",", 2)
-				if len(urlParts) == 2 {
+				if data, mediaType, ok := parseImageDataURL(part.ImageURL.URL); ok {
 					contentBlocks = append(contentBlocks, anthropic.BetaContentBlockParamUnion{
 						OfImage: &anthropic.BetaImageBlockParam{
 							Source: anthropic.BetaImageBlockParamSourceUnion{
 								OfBase64: &anthropic.BetaBase64ImageSourceParam{
-									Data:      urlParts[1],
-									MediaType: anthropic.BetaBase64ImageSourceMediaType(extractMediaType(urlParts[0])),
+									Data:      data,
+									MediaType: anthropic.BetaBase64ImageSourceMediaType(mediaType),
 								},
 							},
 						},

@@ -42,13 +42,17 @@ func (f *runExecFlags) recallCoordinatorOpt(ctx context.Context, rt runtime.Runt
 		sm = server.NewSessionManager(ctx, nil, rt.SessionStore(), 0, &f.runConfig, server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot))
 	}
 	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	return withCoordinator(attachment, exposed), attachment.Detach
+}
+
+func withCoordinator(attachment *server.RuntimeAttachment, exposed bool) app.Opt {
 	return func(a *app.App) {
 		app.WithStreamGuard(attachment)(a)
 		if exposed {
 			registerAppEventSource(attachment, a)
 		}
 		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
-	}, attachment.Detach
+	}
 }
 
 // registerAppEventSource exposes an App's runtime events on the control
@@ -113,13 +117,7 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 		}
 	}()
 
-	return func(a *app.App) {
-		app.WithStreamGuard(attachment)(a)
-		registerAppEventSource(attachment, a)
-		// Route control-plane follow-ups and idle recalls into the TUI App so
-		// each starts a real turn and streams events to every subscriber.
-		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
-	}, attachment.Detach, nil
+	return withCoordinator(attachment, true), attachment.Detach, nil
 }
 
 // detachOnClose runs detach before cleanup, once, so a closed tab stops being

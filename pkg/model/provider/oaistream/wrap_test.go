@@ -26,7 +26,6 @@ func makeTestOpenAIError(t *testing.T, statusCode int, retryAfterValue string) *
 	resp := httptest.NewRecorder().Result()
 	resp.StatusCode = statusCode
 	resp.Header = header
-	// openai.Error.Error() dereferences Request, so we must provide a non-nil one.
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.openai.com/v1/chat/completions", http.NoBody)
 	return &openaisdk.Error{
 		StatusCode: statusCode,

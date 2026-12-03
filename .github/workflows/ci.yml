@@ -291,7 +291,7 @@ jobs:
       - name: Check licenses
         run: |
           go install github.com/google/go-licenses@v1.6.0
-          go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
+          go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause,ISC --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
 
   # setup-go saves only on main. Refresh the test caches when merge-queue
   # validation skips their jobs, without running tests again.

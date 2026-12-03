@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 
 	goa2a "github.com/a2aproject/a2a-go/a2a"
@@ -34,7 +35,12 @@ func TestNilExpander(t *testing.T) {
 			t.Parallel()
 			expander := NewToolset("test", "https://example.com", nil, WithExpander(tc.expander)).expander
 			assert.Nil(t, expander.ExpandMap(t.Context(), nil))
-			assert.Panics(t, func() { expander.ExpandMap(t.Context(), map[string]string{}) })
+			t.Run("nonempty map", func(t *testing.T) {
+				if runtime.GOOS == "windows" {
+					t.Skip("recovered hardware faults can corrupt memory on Windows: golang/go#81238")
+				}
+				assert.Panics(t, func() { expander.ExpandMap(t.Context(), map[string]string{}) })
+			})
 		})
 	}
 }

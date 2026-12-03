@@ -30,7 +30,6 @@ type backend interface {
 	LoadTeamRequest() runtime.LoadTeamRequest
 	LoadTeam(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error)
 
-	CreateSessionRequest(workingDir string) runtime.CreateSessionRequest
 	CreateSession(ctx context.Context, loaded *teamloader.LoadResult, req runtime.CreateSessionRequest) (runtime.Runtime, *session.Session, func(), error)
 
 	// ResumeWorkingDir returns the working directory stored on the session
@@ -84,10 +83,6 @@ func (b *localBackend) LoadTeamRequest() runtime.LoadTeamRequest {
 
 func (b *localBackend) LoadTeam(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error) {
 	return b.flags.loadAgentFrom(ctx, req)
-}
-
-func (b *localBackend) CreateSessionRequest(workingDir string) runtime.CreateSessionRequest {
-	return b.flags.createSessionRequest(workingDir)
 }
 
 // sessionStore returns the backend-owned session store, opening it on
@@ -201,10 +196,6 @@ func (b *remoteBackend) LoadTeam(context.Context, runtime.LoadTeamRequest) (*tea
 	// The server owns the team; no client-side load. Returning a nil
 	// LoadResult signals 'no client-side cleanup needed' to runOrExec.
 	return nil, nil
-}
-
-func (b *remoteBackend) CreateSessionRequest(workingDir string) runtime.CreateSessionRequest {
-	return b.flags.createSessionRequest(workingDir)
 }
 
 func (b *remoteBackend) CreateSession(ctx context.Context, _ *teamloader.LoadResult, req runtime.CreateSessionRequest) (runtime.Runtime, *session.Session, func(), error) {

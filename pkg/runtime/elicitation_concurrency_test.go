@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -365,6 +366,86 @@ func TestElicitationBridge_SendNeverBlocksReliableSink(t *testing.T) {
 			t.Fatal("elicitationHandler must not be blocked by a wedged bridge channel")
 		}
 	})
+}
+
+// A sink limited to the foreground (AG-UI) never sees a background agent's
+// request: the runtime declines it and the tool result tells the model why.
+func TestRunAgent_ForegroundOnlySinkDeclinesBackgroundWithNote(t *testing.T) {
+	t.Parallel()
+
+	ask := tools.Tool{
+		Name:        "ask",
+		Parameters:  map[string]any{},
+		Annotations: tools.ToolAnnotations{ReadOnlyHint: true},
+		Handler: func(ctx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+			result, err := tools.ScopedElicitationHandler(ctx, &mcp.ElicitParams{Message: "pick a color"})
+			if err != nil {
+				return tools.ResultError(err.Error()), nil
+			}
+			return tools.ResultSuccess(string(result.Action)), nil
+		},
+	}
+	workerProv := &worktreeProviderFunc{fn: func(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+		for _, msg := range messages {
+			if msg.Role == chat.MessageRoleTool {
+				return newStreamBuilder().AddContent("worker done: "+msg.Content).AddStopWithUsage(2, 1).Build(), nil
+			}
+		}
+		return newStreamBuilder().AddToolCallName("call-1", "ask").AddToolCallArguments("call-1", "{}").AddToolCallStopWithUsage(2, 1).Build(), nil
+	}}
+	worker := agent.New("worker", "Worker agent", agent.WithModel(workerProv), agent.WithTools(ask))
+	root := agent.New("root", "Root agent", agent.WithModel(&mockProvider{id: "test/mock-model", stream: &mockStream{}}))
+	agent.WithSubAgents(worker)(root)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithForegroundElicitationOnly())
+	require.NoError(t, err)
+	var sunk atomic.Int32
+	rt.OnElicitationRequest(func(ev Event) {
+		sunk.Add(1)
+		if e, ok := ev.(*ElicitationRequestEvent); ok {
+			_ = rt.ResumeElicitation(t.Context(), tools.ElicitationActionDecline, nil, e.ElicitationID)
+		}
+	})
+
+	done := make(chan *agenttool.RunResult, 1)
+	go func() {
+		done <- rt.RunAgent(t.Context(), agenttool.RunParams{
+			AgentName:     "worker",
+			Task:          "ask the user",
+			ParentSession: session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true)),
+		})
+	}()
+	var result *agenttool.RunResult
+	select {
+	case result = <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunAgent did not return")
+	}
+
+	require.Empty(t, result.ErrMsg)
+	assert.Zero(t, sunk.Load(), "a background request must not reach a foreground-only sink")
+	assert.Contains(t, result.Result, "worker done: decline")
+	assert.Contains(t, result.Result, backgroundElicitationDeclinedNote("pick a color"))
+}
+
+func TestElicitationHandler_ForegroundOnlySinkStillGetsForeground(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model"}
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(prov)))),
+		WithModelStore(mockModelStore{}), WithForegroundElicitationOnly())
+	require.NoError(t, err)
+	rt.OnElicitationRequest(func(ev Event) {
+		if e, ok := ev.(*ElicitationRequestEvent); ok {
+			_ = rt.ResumeElicitation(t.Context(), tools.ElicitationActionAccept, nil, e.ElicitationID)
+		}
+	})
+
+	ctx := genai.WithConversationID(t.Context(), "fg-sess")
+	result, err := rt.elicitationHandler(ctx, &mcp.ElicitParams{Message: "confirm?"})
+	require.NoError(t, err)
+	assert.Equal(t, tools.ElicitationActionAccept, result.Action)
+	assert.Empty(t, rt.elicitationDeclines.drain("fg-sess"))
 }
 
 // --- elicitationHandler: headless fast-decline (#3584 item 5) ---

@@ -648,38 +648,49 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		body string
 		want string
 	}{
-		"malformed JSON":        {`{"threadId":`, "invalid JSON body"},
-		"not an object":         {`[]`, "must be a RunAgentInput object"},
-		"trailing data":         {`{"threadId":"t","runId":"r","messages":[` + user + `]} {}`, "unexpected data"},
-		"stray closing brace":   {`{"threadId":"t","runId":"r","messages":[` + user + `]}}`, "unexpected data"},
-		"stray closing bracket": {`{"threadId":"t","runId":"r","messages":[` + user + `]}]`, "unexpected data"},
-		"missing threadId":      {`{"runId":"r","messages":[` + user + `]}`, "threadId is required"},
-		"blank threadId":        {`{"threadId":" ","runId":"r","messages":[` + user + `]}`, "threadId is required"},
-		"oversized threadId":    {`{"threadId":"` + strings.Repeat("x", 257) + `","runId":"r","messages":[` + user + `]}`, "threadId is longer"},
-		"parent dir threadId":   {`{"threadId":"..","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
-		"current dir threadId":  {`{"threadId":".","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
-		"path threadId":         {`{"threadId":"a/../b","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
-		"control char threadId": {`{"threadId":"a\nb","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
-		"oversized message id":  {`{"threadId":"t","runId":"r","messages":[{"id":"` + strings.Repeat("x", 257) + `","role":"user","content":"Hi"}]}`, "messages[0]: id is longer"},
-		"duplicate message id":  {`{"threadId":"t","runId":"r","messages":[` + user + `,` + user + `]}`, "messages[1]: duplicate id"},
-		"mistyped threadId":     {`{"threadId":7,"runId":"r","messages":[` + user + `]}`, "invalid RunAgentInput"},
-		"missing runId":         {`{"threadId":"t","messages":[` + user + `]}`, "runId is required"},
-		"frontend tools":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"confirm","description":"d","parameters":{}}]}`, "frontend tools are not supported"},
-		"mistyped tools":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":"confirm"}`, "invalid RunAgentInput"},
-		"shared state":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":{"count":1}}`, "shared state is not supported"},
-		"scalar state":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":3}`, "shared state is not supported"},
-		"resume":                {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved"}]}`, "interrupts are not supported"},
-		"no messages":           {`{"threadId":"t","runId":"r"}`, "must end with a user message"},
-		"null messages":         {`{"threadId":"t","runId":"r","messages":null}`, "must end with a user message"},
-		"null message":          {`{"threadId":"t","runId":"r","messages":[null]}`, "messages[0]: id is required"},
-		"message without id":    {`{"threadId":"t","runId":"r","messages":[{"role":"user","content":"Hi"}]}`, "messages[0]: id is required"},
-		"unknown role":          {`{"threadId":"t","runId":"r","messages":[{"id":"x","role":"robot","content":"Hi"}]}`, `unknown role`},
-		"history ends with bot": {`{"threadId":"t","runId":"r","messages":[` + user + `,{"id":"a1","role":"assistant","content":"Hello"}]}`, "must end with a user message"},
-		"empty user message":    {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":"  "}]}`, "user message content is empty"},
-		"binary content":        {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]}]}`, "only text content is supported"},
-		"null content part":     {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[null]}]}`, "content[0] is not an object"},
-		"mistyped content part": {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"text","text":5}]}]}`, "text must be a string"},
-		"object content":        {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":{"text":"Hi"}}]}`, "content must be a string"},
+		"malformed JSON":           {`{"threadId":`, "invalid JSON body"},
+		"not an object":            {`[]`, "must be a RunAgentInput object"},
+		"trailing data":            {`{"threadId":"t","runId":"r","messages":[` + user + `]} {}`, "unexpected data"},
+		"stray closing brace":      {`{"threadId":"t","runId":"r","messages":[` + user + `]}}`, "unexpected data"},
+		"stray closing bracket":    {`{"threadId":"t","runId":"r","messages":[` + user + `]}]`, "unexpected data"},
+		"missing threadId":         {`{"runId":"r","messages":[` + user + `]}`, "threadId is required"},
+		"blank threadId":           {`{"threadId":" ","runId":"r","messages":[` + user + `]}`, "threadId is required"},
+		"oversized threadId":       {`{"threadId":"` + strings.Repeat("x", 257) + `","runId":"r","messages":[` + user + `]}`, "threadId is longer"},
+		"parent dir threadId":      {`{"threadId":"..","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"current dir threadId":     {`{"threadId":".","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"path threadId":            {`{"threadId":"a/../b","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"control char threadId":    {`{"threadId":"a\nb","runId":"r","messages":[` + user + `]}`, "threadId must start with a letter or digit"},
+		"oversized message id":     {`{"threadId":"t","runId":"r","messages":[{"id":"` + strings.Repeat("x", 257) + `","role":"user","content":"Hi"}]}`, "messages[0]: id is longer"},
+		"duplicate message id":     {`{"threadId":"t","runId":"r","messages":[` + user + `,` + user + `]}`, "messages[1]: duplicate id"},
+		"mistyped threadId":        {`{"threadId":7,"runId":"r","messages":[` + user + `]}`, "invalid RunAgentInput"},
+		"missing runId":            {`{"threadId":"t","messages":[` + user + `]}`, "runId is required"},
+		"frontend tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":[{"name":"confirm","description":"d","parameters":{}}]}`, "frontend tools are not supported"},
+		"mistyped tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":"confirm"}`, "invalid RunAgentInput"},
+		"shared state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":{"count":1}}`, "shared state is not supported"},
+		"scalar state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":3}`, "shared state is not supported"},
+		"resume without approval":  {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"approve"}}]}`, "tool approval is disabled"},
+		"mistyped resume":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":"approve"}`, "invalid RunAgentInput"},
+		"null resume entry":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[null]}`, "resume[0].interruptId is required"},
+		"resume without id":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"status":"cancelled"}]}`, "resume[0].interruptId is required"},
+		"duplicate interruptId":    {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"cancelled"},{"interruptId":"i","status":"cancelled"}]}`, "resume[1]: duplicate interruptId"},
+		"unknown resume status":    {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"done"}]}`, `status must be \"resolved\" or \"cancelled\"`},
+		"resolved without payload": {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved"}]}`, "resume[0].payload: must be an object"},
+		"scalar payload":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":true}]}`, "resume[0].payload: must be an object"},
+		"unknown decision":         {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"yes"}}]}`, "decision must be one of"},
+		"mistyped reason":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"reject","reason":5}}]}`, "reason must be a string"},
+		"unknown payload field":    {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"approve","scope":"all"}}]}`, `unknown field \"scope\"`},
+		"cancelled with payload":   {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"cancelled","payload":{"decision":"approve"}}]}`, "a cancelled interrupt takes no payload"},
+		"no messages":              {`{"threadId":"t","runId":"r"}`, "must end with a user message"},
+		"null messages":            {`{"threadId":"t","runId":"r","messages":null}`, "must end with a user message"},
+		"null message":             {`{"threadId":"t","runId":"r","messages":[null]}`, "messages[0]: id is required"},
+		"message without id":       {`{"threadId":"t","runId":"r","messages":[{"role":"user","content":"Hi"}]}`, "messages[0]: id is required"},
+		"unknown role":             {`{"threadId":"t","runId":"r","messages":[{"id":"x","role":"robot","content":"Hi"}]}`, `unknown role`},
+		"history ends with bot":    {`{"threadId":"t","runId":"r","messages":[` + user + `,{"id":"a1","role":"assistant","content":"Hello"}]}`, "must end with a user message"},
+		"empty user message":       {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":"  "}]}`, "user message content is empty"},
+		"binary content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]}]}`, "only text content is supported"},
+		"null content part":        {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[null]}]}`, "content[0] is not an object"},
+		"mistyped content part":    {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"text","text":5}]}]}`, "text must be a string"},
+		"object content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":{"text":"Hi"}}]}`, "content must be a string"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			status, _, body := server.post(t, tc.body)
@@ -782,19 +793,30 @@ func TestServer_AuthAndCORS(t *testing.T) {
 }
 
 // stubRunner replays fixed runtime events and records elicitation replies.
+// Elicitation requests also go to the sink, as the runtime delivers them.
 type stubRunner struct {
 	events   []runtime.Event
 	declined []string
+	sink     func(runtime.Event)
 }
 
 func (r *stubRunner) RunStream(context.Context, *session.Session) <-chan runtime.Event {
 	ch := make(chan runtime.Event, len(r.events))
 	for _, event := range r.events {
+		if _, ok := event.(*runtime.ElicitationRequestEvent); ok && r.sink != nil {
+			r.sink(event)
+		}
 		ch <- event
 	}
 	close(ch)
 	return ch
 }
+
+func (r *stubRunner) OnElicitationRequest(handler func(runtime.Event)) { r.sink = handler }
+
+func (r *stubRunner) OnBackgroundEvent(func(runtime.Event)) {}
+
+func (r *stubRunner) Resume(context.Context, runtime.ResumeRequest) {}
 
 func (r *stubRunner) ResumeElicitation(_ context.Context, action tools.ElicitationAction, _ map[string]any, ids ...string) error {
 	if action == tools.ElicitationActionDecline {
@@ -803,7 +825,8 @@ func (r *stubRunner) ResumeElicitation(_ context.Context, action tools.Elicitati
 	return nil
 }
 
-// The runtime blocks on an elicitation until it gets a reply.
+// The runtime blocks on an elicitation until it gets a reply: without
+// --elicitation, the sink declines it.
 func TestStream_DeclinesElicitation(t *testing.T) {
 	t.Parallel()
 
@@ -816,7 +839,8 @@ func TestStream_DeclinesElicitation(t *testing.T) {
 	c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
 
 	srv := newServer(nil, "root", nil, autonomous, testWorkspaceRoot)
-	srv.stream(c, rt, session.New(session.WithID("thread-1")), &runInput{threadID: "thread-1", runID: "run-1"})
+	sess := session.New(session.WithID("thread-1"))
+	srv.stream(c, srv.startRun(t.Context(), rt, sess, func() {}), newTranslator(sess.ID, "thread-1", "run-1"), &runInput{threadID: "thread-1", runID: "run-1"})
 
 	assert.Equal(t, []string{"elicitation-1"}, rt.declined)
 	events, err := readEvents(rec.Body, nil)

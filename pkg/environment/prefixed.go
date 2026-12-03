@@ -17,13 +17,12 @@ const settingsPrefix = "DOCKER_AGENT_"
 // shadows <NAME>. This keeps values other tools cannot read (such as op://
 // references) out of variables those tools share with docker-agent.
 type PrefixedProvider struct {
-	providers []Provider
-	chain     Provider
+	chain *MultiProvider
 }
 
 // NewPrefixedProvider looks providers up in order, overrides first.
 func NewPrefixedProvider(providers ...Provider) Provider {
-	return &PrefixedProvider{providers: providers, chain: NewMultiProvider(providers...)}
+	return &PrefixedProvider{chain: NewMultiProvider(providers...)}
 }
 
 // Get skips empty overrides source by source, so a blank line or `export X=`
@@ -31,7 +30,7 @@ func NewPrefixedProvider(providers ...Provider) Provider {
 func (p *PrefixedProvider) Get(ctx context.Context, name string) (string, bool) {
 	names := LookupNames(name)
 	for _, candidate := range names[:len(names)-1] {
-		for _, provider := range p.providers {
+		for _, provider := range p.chain.providers {
 			if value, found := provider.Get(ctx, candidate); found && value != "" {
 				return value, true
 			}

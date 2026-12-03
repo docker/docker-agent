@@ -264,6 +264,7 @@ type LocalRuntime struct {
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
 	directElicitation         tools.ElicitationHandler
+	foregroundElicitationOnly bool
 	startupInfoEmitted        atomic.Bool        // Track if startup info has been emitted to avoid unnecessary duplication
 	elicitation               elicitationBridge  // Owns the per-stream events channel for outbound elicitation requests
 	elicitationWaiters        elicitationWaiters // Routes elicitation responses to the request awaiting them, keyed by ID (#3584)
@@ -488,6 +489,13 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
 	return func(r *LocalRuntime) { r.directElicitation = handler }
+}
+
+// WithForegroundElicitationOnly keeps background agents' requests away from
+// the elicitation sink: they are declined, with a note for the model, as when
+// no sink is registered.
+func WithForegroundElicitationOnly() Opt {
+	return func(r *LocalRuntime) { r.foregroundElicitationOnly = true }
 }
 
 // WithNonInteractive marks the runtime as headless (e.g., MCP serve mode).
@@ -965,16 +973,7 @@ func (r *LocalRuntime) AgentConfigInfo(ctx context.Context, name string) inspect
 // another (StartableToolSet, Multiplexer) are unwrapped so the inner
 // supervisor's state is visible.
 func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
-	a := r.CurrentAgent()
-	if a == nil {
-		return nil
-	}
-	toolSets := a.ToolSets()
-	statuses := make([]tools.ToolsetStatus, 0, len(toolSets))
-	for _, ts := range toolSets {
-		statuses = append(statuses, inspection.ToolsetStatus(ts))
-	}
-	return statuses
+	return agentToolsetStatuses(r.CurrentAgent())
 }
 
 // AgentToolsetStatuses returns one ToolsetStatus per toolset of the named
@@ -984,7 +983,14 @@ func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
 // Unknown agents yield nil, so callers degrade gracefully.
 func (r *LocalRuntime) AgentToolsetStatuses(name string) []tools.ToolsetStatus {
 	a, err := r.team.Agent(name)
-	if err != nil || a == nil {
+	if err != nil {
+		return nil
+	}
+	return agentToolsetStatuses(a)
+}
+
+func agentToolsetStatuses(a *agent.Agent) []tools.ToolsetStatus {
+	if a == nil {
 		return nil
 	}
 	toolSets := a.ToolSets()

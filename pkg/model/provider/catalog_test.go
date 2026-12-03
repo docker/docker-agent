@@ -73,17 +73,18 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 	t.Parallel()
 	db := embedded.Snapshot()
 	absent := map[string]string{
-		"api-route":  "model IDs come from API Route's /v1/models endpoint, not models.dev",
-		"atlascloud": "model IDs come from Atlas Cloud's /v1/models endpoint, not models.dev",
-		"popnow":     "model IDs come from PopNow's /v1/models endpoint, not models.dev",
-		"cloudgpu":   "model IDs come from CloudGPU's /v1/models endpoint, not models.dev",
-		"chatgpt":    "subscription backend, distinct from OpenAI",
-		"hopbase":    "model IDs come from HopBase's /v1/models endpoint, not models.dev",
-		"straitly":   "model IDs come from Straitly's /v1/models endpoint, not models.dev",
-		"morse":      "model IDs come from Morse's /v1/models endpoint, not models.dev",
-		"lunaroute":  "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
-		"dmr":        "local Docker Model Runner",
-		"ollama":     "local Ollama server",
+		"api-route":      "model IDs come from API Route's /v1/models endpoint, not models.dev",
+		"atlascloud":     "model IDs come from Atlas Cloud's /v1/models endpoint, not models.dev",
+		"popnow":         "model IDs come from PopNow's /v1/models endpoint, not models.dev",
+		"cloudgpu":       "model IDs come from CloudGPU's /v1/models endpoint, not models.dev",
+		"chatgpt":        "subscription backend, distinct from OpenAI",
+		"hopbase":        "model IDs come from HopBase's /v1/models endpoint, not models.dev",
+		"straitly":       "model IDs come from Straitly's /v1/models endpoint, not models.dev",
+		"morse":          "model IDs come from Morse's /v1/models endpoint, not models.dev",
+		"uncensoredlabs": "model IDs come from UncensoredLabs' /v1/models endpoint, not models.dev",
+		"lunaroute":      "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
+		"dmr":            "local Docker Model Runner",
+		"ollama":         "local Ollama server",
 	}
 	for _, name := range catalog.AllProviders() {
 		t.Run(name, func(t *testing.T) {

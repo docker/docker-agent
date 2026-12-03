@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+
+	"github.com/docker/docker-agent/pkg/toolapproval"
 )
 
 const maxIDLength = 256
@@ -28,15 +30,29 @@ type userMessage struct {
 	text string
 }
 
+// resumeEntry is a validated answer to an interrupt: cancelled, a tool
+// approval decision, or an elicitation answer.
+type resumeEntry struct {
+	interruptID string
+	cancelled   bool
+	decision    string
+	reason      string
+	// grant is nil when the payload has none.
+	grant *string
+	// elicitation is set by a payload with an action.
+	elicitation *elicitationAnswer
+}
+
 // runInput is a validated RunAgentInput.
 type runInput struct {
 	threadID string
 	runID    string
 	// newMessages are the user messages that end the client history.
 	newMessages []userMessage
+	resume      []resumeEntry
 }
 
-// decodeRunInput reads and validates a RunAgentInput; tools, state and resume are rejected.
+// decodeRunInput reads and validates a RunAgentInput; tools and state are rejected.
 func decodeRunInput(body io.Reader) (*runInput, error) {
 	dec := json.NewDecoder(body)
 	var raw json.RawMessage
@@ -76,8 +92,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if !isEmptyValue(in.State) {
 		return nil, errors.New("state: shared state is not supported")
 	}
-	if len(in.Resume) > 0 {
-		return nil, errors.New("resume: interrupts are not supported")
+	resume, err := decodeResume(in.Resume)
+	if err != nil {
+		return nil, err
 	}
 
 	// The session is the source of truth: only the trailing user messages are read.
@@ -98,7 +115,8 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		}
 		tail = append(tail, i)
 	}
-	if len(tail) == 0 {
+	// A resume answers an interrupt: the history ends on the paused tool call.
+	if len(tail) == 0 && len(resume) == 0 {
 		return nil, errors.New("messages: the history must end with a user message")
 	}
 
@@ -117,7 +135,85 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		messages = append(messages, userMessage{id: m.ID, text: text})
 	}
 
-	return &runInput{threadID: in.ThreadID, runID: in.RunID, newMessages: messages}, nil
+	return &runInput{threadID: in.ThreadID, runID: in.RunID, newMessages: messages, resume: resume}, nil
+}
+
+var resumeDecisions = []string{toolapproval.Approve, toolapproval.ApproveInContext, toolapproval.Reject}
+
+// decodeResume validates the shape of the resume entries. Whether they match
+// the interrupt of the thread is checked against the parked run.
+func decodeResume(entries []types.ResumeEntry) ([]resumeEntry, error) {
+	out := make([]resumeEntry, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for i, e := range entries {
+		if err := validateID(fmt.Sprintf("resume[%d].interruptId", i), e.InterruptID); err != nil {
+			return nil, err
+		}
+		if seen[e.InterruptID] {
+			return nil, fmt.Errorf("resume[%d]: duplicate interruptId %q", i, e.InterruptID)
+		}
+		seen[e.InterruptID] = true
+
+		entry := resumeEntry{interruptID: e.InterruptID}
+		switch e.Status {
+		case types.ResumeStatusCancelled:
+			if e.Payload != nil {
+				return nil, fmt.Errorf("resume[%d]: a cancelled interrupt takes no payload", i)
+			}
+			entry.cancelled = true
+		case types.ResumeStatusResolved:
+			if err := decodePayload(e.Payload, &entry); err != nil {
+				return nil, fmt.Errorf("resume[%d].payload: %w", i, err)
+			}
+		default:
+			return nil, fmt.Errorf("resume[%d]: status must be %q or %q", i, types.ResumeStatusResolved, types.ResumeStatusCancelled)
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
+// decodePayload reads a resolved payload: an elicitation answer has an
+// action, a tool approval a decision. Which one the interrupt expects is
+// checked against the parked run.
+func decodePayload(payload any, entry *resumeEntry) error {
+	fields, ok := payload.(map[string]any)
+	if !ok {
+		return errors.New("must be an object")
+	}
+	if _, ok := fields["action"]; ok {
+		answer, err := decodeElicitationAnswer(fields)
+		entry.elicitation = answer
+		return err
+	}
+	return decodeDecision(fields, entry)
+}
+
+// decodeDecision reads a tool approval payload; unknown fields are rejected.
+func decodeDecision(fields map[string]any, entry *resumeEntry) error {
+	for key, value := range fields {
+		text, isString := value.(string)
+		switch key {
+		case "decision", "reason", "grant":
+			if !isString {
+				return fmt.Errorf("%s must be a string", key)
+			}
+		default:
+			return fmt.Errorf("unknown field %q", key)
+		}
+		switch key {
+		case "decision":
+			entry.decision = text
+		case "reason":
+			entry.reason = text
+		case "grant":
+			entry.grant = &text
+		}
+	}
+	if !slices.Contains(resumeDecisions, entry.decision) {
+		return fmt.Errorf("decision must be one of [%s]", strings.Join(resumeDecisions, ", "))
+	}
+	return nil
 }
 
 func validateID(field, value string) error {

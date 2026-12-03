@@ -3,6 +3,29 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.168.1] - 2026-12-02
+
+This release adds support for the `_session/steering` ACP extension and fixes a runtime issue with steers sent during follow-up checks, alongside internal dead-code cleanup.
+
+## What's New
+- Adds support for the `_session/steering` ACP extension, allowing a client to inject a message into a running turn without cancelling it
+
+## Bug Fixes
+- Fixes an issue where steers sent during the follow-up check were not read before stopping
+
+## Technical Changes
+- Removes unreachable database error checks in the models.dev module
+- Removes unused background task description field in the agent
+- Removes unused model override receipt fields from config
+- Removes write-only input flags from the TUI
+- Removes orphaned e2e recordings
+### Pull Requests
+
+- [#5095](https://github.com/docker/docker-agent/pull/5095) - feat(acp): support the _session/steering extension
+- [#5096](https://github.com/docker/docker-agent/pull/5096) - docs: update CHANGELOG.md for v1.168.0
+- [#5097](https://github.com/docker/docker-agent/pull/5097) - refactor: remove dead code and orphaned e2e recordings
+
+
 ## [v1.168.0] - 2026-12-02
 
 This release adds AG-UI protocol server support, opt-in tool approval for A2A, OSC 7577 terminal program resume, a durable runtime, and an interactive startup banner, alongside numerous bug fixes across the runtime, A2A server, filesystem tools, and session management.
@@ -7916,3 +7939,5 @@ This release improves the terminal user interface with better error handling and
 [v1.167.0]: https://github.com/docker/docker-agent/releases/tag/v1.167.0
 
 [v1.168.0]: https://github.com/docker/docker-agent/releases/tag/v1.168.0
+
+[v1.168.1]: https://github.com/docker/docker-agent/releases/tag/v1.168.1

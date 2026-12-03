@@ -3,7 +3,6 @@ package root
 import (
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/spf13/cobra"
 
@@ -24,7 +23,8 @@ type aguiFlags struct {
 	authToken      string
 	corsOrigin     string
 	insecureNoAuth bool
-	stdout         io.Writer
+	toolApproval   bool
+	elicitation    bool
 	runConfig      config.RuntimeConfig
 }
 
@@ -51,6 +51,8 @@ over Server-Sent Events, for any AG-UI client SDK to consume.`,
 	cmd.Flags().StringVar(&flags.authToken, "auth-token", "", "Bearer token required for all AG-UI requests")
 	cmd.Flags().StringVar(&flags.corsOrigin, "cors-origin", "", "Allowed browser origin(s), comma-separated; empty disables CORS")
 	cmd.Flags().BoolVar(&flags.insecureNoAuth, "insecure-no-auth", false, "Allow unauthenticated non-loopback binding (insecure)")
+	cmd.Flags().BoolVar(&flags.toolApproval, "tool-approval", false, "Let clients approve or reject tool calls through AG-UI interrupts (default: deny)")
+	cmd.Flags().BoolVar(&flags.elicitation, "elicitation", false, "Let clients answer the agent's MCP elicitations through AG-UI interrupts (default: decline)")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
 
 	return cmd
@@ -75,10 +77,7 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 		return errors.New("non-loopback AG-UI listeners require --auth-token or --insecure-no-auth")
 	}
 
-	out := cli.NewPrinter(f.stdout)
-	if f.stdout == nil {
-		out = cli.NewPrinter(cmd.OutOrStdout())
-	}
+	out := cli.NewPrinter(cmd.OutOrStdout())
 
 	ln, cleanup, err := newListener(ctx, f.listenAddr)
 	if err != nil {
@@ -89,11 +88,35 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 	out.Println("Listening on", ln.Addr().String())
 	out.Println("AG-UI endpoint: http://" + ln.Addr().String() + agui.Path)
 	return agui.Run(ctx, args[0], f.agentName, sessionDBPath(f.sessionDB), &f.runConfig, ln, agui.RunOptions{
-		CLISafety:  session.SafetyPolicy(f.safety),
-		AuthToken:  f.authToken,
-		CORSOrigin: f.corsOrigin,
-		OnSafetyPolicy: func(resolved servesafety.Resolved) {
-			out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
-		},
+		CLISafety:      session.SafetyPolicy(f.safety),
+		AuthToken:      f.authToken,
+		CORSOrigin:     f.corsOrigin,
+		ToolApproval:   f.toolApproval,
+		Elicitation:    f.elicitation,
+		OnSafetyPolicy: reportAGUISafety(out, f.toolApproval),
 	})
+}
+
+func reportAGUISafety(out *cli.Printer, toolApproval bool) func(servesafety.Resolved) {
+	return func(resolved servesafety.Resolved) {
+		out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
+		if !toolApproval {
+			return
+		}
+		if warning := toolApprovalWarning(resolved.Policy); warning != "" {
+			out.Println(warning)
+		}
+	}
+}
+
+// toolApprovalWarning explains why --tool-approval raises no interrupt under
+// a policy that never asks.
+func toolApprovalWarning(policy session.SafetyPolicy) string {
+	switch policy {
+	case session.SafetyPolicyRestricted:
+		return "Warning: --tool-approval has no effect with the restricted safety policy: calls that need approval are denied, not interrupted. Use --safety balanced or strict."
+	case session.SafetyPolicyAutonomous:
+		return "Warning: --tool-approval has no effect with the autonomous safety policy: every call runs without approval. Use --safety balanced or strict."
+	}
+	return ""
 }

@@ -82,6 +82,17 @@ func convertDocumentToResponseInputWithCaps(ctx context.Context, doc chat.Docume
 	}
 }
 
+func responseImageDetail(detail chat.ImageURLDetail) responses.ResponseInputImageContentDetail {
+	switch detail {
+	case chat.ImageURLDetailHigh:
+		return responses.ResponseInputImageContentDetailHigh
+	case chat.ImageURLDetailLow:
+		return responses.ResponseInputImageContentDetailLow
+	default:
+		return responses.ResponseInputImageContentDetailAuto
+	}
+}
+
 // convertToolResultOutput keeps multimodal content associated with its call ID.
 func (c *Client) convertToolResultOutput(ctx context.Context, msg chat.Message) responses.ResponseInputItemFunctionCallOutputOutputUnionParam {
 	var content responses.ResponseFunctionCallOutputItemListParam
@@ -96,15 +107,8 @@ func (c *Client) convertToolResultOutput(ctx context.Context, msg chat.Message) 
 			})
 		case chat.MessagePartTypeImageURL:
 			if part.ImageURL != nil {
-				detail := responses.ResponseInputImageContentDetailAuto
-				switch part.ImageURL.Detail {
-				case chat.ImageURLDetailHigh:
-					detail = responses.ResponseInputImageContentDetailHigh
-				case chat.ImageURLDetailLow:
-					detail = responses.ResponseInputImageContentDetailLow
-				}
 				content = append(content, responses.ResponseFunctionCallOutputItemUnionParam{
-					OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: param.NewOpt(part.ImageURL.URL), Detail: detail},
+					OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: param.NewOpt(part.ImageURL.URL), Detail: responseImageDetail(part.ImageURL.Detail)},
 				})
 			}
 		case chat.MessagePartTypeDocument:

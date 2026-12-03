@@ -603,19 +603,18 @@ func toolResultText(text string) string {
 }
 
 func toolResultImageContent(part chat.MessagePart) []anthropic.ToolResultBlockParamContentUnion {
-	if part.ImageURL == nil || !strings.HasPrefix(part.ImageURL.URL, "data:") {
+	if part.ImageURL == nil {
 		return nil
 	}
-	urlParts := strings.SplitN(part.ImageURL.URL, ",", 2)
-	if len(urlParts) != 2 {
+	data, mediaType, ok := parseImageDataURL(part.ImageURL.URL)
+	if !ok {
 		return nil
 	}
-	mediaType := extractMediaType(urlParts[0])
 	return []anthropic.ToolResultBlockParamContentUnion{{
 		OfImage: &anthropic.ImageBlockParam{
 			Source: anthropic.ImageBlockParamSourceUnion{
 				OfBase64: &anthropic.Base64ImageSourceParam{
-					Data:      urlParts[1],
+					Data:      data,
 					MediaType: anthropic.Base64ImageSourceMediaType(mediaType),
 				},
 			},
@@ -656,6 +655,17 @@ func hasRichToolResultMultiContent(parts []chat.MessagePart) bool {
 	return false
 }
 
+func parseImageDataURL(url string) (data, mediaType string, ok bool) {
+	if !strings.HasPrefix(url, "data:") {
+		return "", "", false
+	}
+	prefix, data, ok := strings.Cut(url, ",")
+	if !ok {
+		return "", "", false
+	}
+	return data, extractMediaType(prefix), true
+}
+
 // extractMediaType extracts the media type from a data URL prefix (e.g. "data:image/png;base64").
 func extractMediaType(prefix string) string {
 	switch {
@@ -687,11 +697,10 @@ func (c *Client) convertUserMultiContent(ctx context.Context, parts []chat.Messa
 				continue
 			}
 			if strings.HasPrefix(part.ImageURL.URL, "data:") {
-				urlParts := strings.SplitN(part.ImageURL.URL, ",", 2)
-				if len(urlParts) == 2 {
+				if data, mediaType, ok := parseImageDataURL(part.ImageURL.URL); ok {
 					contentBlocks = append(contentBlocks, anthropic.NewImageBlock(anthropic.Base64ImageSourceParam{
-						Data:      urlParts[1],
-						MediaType: anthropic.Base64ImageSourceMediaType(extractMediaType(urlParts[0])),
+						Data:      data,
+						MediaType: anthropic.Base64ImageSourceMediaType(mediaType),
 					}))
 				}
 			} else if strings.HasPrefix(part.ImageURL.URL, "http://") || strings.HasPrefix(part.ImageURL.URL, "https://") {

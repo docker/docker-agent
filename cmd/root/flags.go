@@ -48,6 +48,13 @@ func addRuntimeConfigFlags(cmd *cobra.Command, runConfig *config.RuntimeConfig) 
 			"flow and return an access token (legacy behavior).")
 }
 
+func firstArg(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	return args[0]
+}
+
 // sessionDBPath resolves the session database path from the --session-db
 // flag. The default is resolved lazily, at command run time, because the
 // data dir must reflect a --data-dir override applied by the root

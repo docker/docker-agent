@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -75,7 +76,7 @@ func TestDecodeToolArgs(t *testing.T) {
 		{raw: `["ls"]`},
 		{raw: `"ls"`},
 	} {
-		args, ok := decodeToolArgs(tc.raw)
+		args, ok := toolapproval.DecodeArgs(tc.raw)
 		assert.Equal(t, tc.wantOK, ok, tc.raw)
 		assert.Equal(t, tc.want, args, tc.raw)
 	}

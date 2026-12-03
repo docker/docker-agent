@@ -174,10 +174,11 @@ func ContextGaugeLevelFor(fill, threshold float64) ContextGaugeLevel {
 	}
 }
 
+// Theme-dependent styles are initialized by ApplyTheme.
 var (
 	NoStyle   = lipgloss.NewStyle()
-	BaseStyle = NoStyle.Foreground(TextPrimary)
-	AppStyle  = BaseStyle.Padding(0, AppPadding, 0, AppPadding)
+	BaseStyle lipgloss.Style
+	AppStyle  lipgloss.Style
 )
 
 // Text Styles
@@ -185,166 +186,78 @@ var (
 	// HighlightWhiteStyle emphasizes text drawn on the app background (key
 	// hints, selected values). It uses TextBright, not White: White is the
 	// selection foreground and would be unreadable on light themes.
-	HighlightWhiteStyle = BaseStyle.Foreground(TextBright).Bold(true)
-	MutedStyle          = BaseStyle.Foreground(TextMutedGray)
-	SecondaryStyle      = BaseStyle.Foreground(TextSecondary)
-	BoldStyle           = BaseStyle.Bold(true)
-	FadingStyle         = NoStyle.Foreground(FadedGray) // Very dim for fade-out animations (rebuilt by ApplyTheme)
+	HighlightWhiteStyle lipgloss.Style
+	MutedStyle          lipgloss.Style
+	SecondaryStyle      lipgloss.Style
+	BoldStyle           lipgloss.Style
+	FadingStyle         lipgloss.Style // Very dim for fade-out animations.
 )
 
 // Status Styles
 var (
-	SuccessStyle    = BaseStyle.Foreground(Success)
-	ErrorStyle      = BaseStyle.Foreground(Error)
-	WarningStyle    = BaseStyle.Foreground(Warning)
-	InfoStyle       = BaseStyle.Foreground(Info)
-	ActiveStyle     = BaseStyle.Foreground(Success)
-	ToBeDoneStyle   = BaseStyle.Foreground(TextPrimary)
-	InProgressStyle = BaseStyle.Foreground(Highlight)
-	CompletedStyle  = BaseStyle.Foreground(TextMutedGray)
+	SuccessStyle    lipgloss.Style
+	ErrorStyle      lipgloss.Style
+	WarningStyle    lipgloss.Style
+	InfoStyle       lipgloss.Style
+	ActiveStyle     lipgloss.Style
+	ToBeDoneStyle   lipgloss.Style
+	InProgressStyle lipgloss.Style
+	CompletedStyle  lipgloss.Style
 )
 
 // Layout Styles
 var (
-	CenterStyle = BaseStyle.Align(lipgloss.Center, lipgloss.Center)
+	CenterStyle lipgloss.Style
 )
 
 // Border Styles
 var (
-	BaseMessageStyle = BaseStyle.
-				Padding(1, 1).
-				BorderLeft(true).
-				BorderStyle(lipgloss.HiddenBorder()).
-				BorderForeground(BorderPrimary)
-
-	UserMessageStyle = BaseMessageStyle.
-				BorderStyle(lipgloss.ThickBorder()).
-				BorderForeground(BorderPrimary).
-				Foreground(TextPrimary).
-				Background(BackgroundAlt).
-				Bold(true)
-
-	AssistantMessageStyle = BaseMessageStyle.
-				Padding(0, 1)
-
-	WelcomeMessageStyle = BaseMessageStyle.
-				BorderStyle(lipgloss.DoubleBorder()).
-				Bold(true)
-
-	ErrorMessageStyle = BaseMessageStyle.
-				BorderStyle(lipgloss.ThickBorder()).
-				Foreground(Error)
-
-	SelectedMessageStyle = AssistantMessageStyle.
-				BorderStyle(lipgloss.NormalBorder()).
-				BorderForeground(Success)
-
-	SelectedUserMessageStyle = UserMessageStyle.
-					BorderStyle(lipgloss.ThickBorder()).
-					BorderForeground(Success)
+	BaseMessageStyle         lipgloss.Style
+	UserMessageStyle         lipgloss.Style
+	AssistantMessageStyle    lipgloss.Style
+	WelcomeMessageStyle      lipgloss.Style
+	ErrorMessageStyle        lipgloss.Style
+	SelectedMessageStyle     lipgloss.Style
+	SelectedUserMessageStyle lipgloss.Style
 )
 
 // Dialog Styles
 var (
-	DialogStyle = BaseStyle.
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(BorderSecondary).
-			Foreground(TextPrimary).
-			Padding(1, 2).
-			Align(lipgloss.Left)
-
-	DialogWarningStyle = BaseStyle.
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(BorderWarning).
-				Foreground(TextPrimary).
-				Padding(1, 2).
-				Align(lipgloss.Left)
-
-	DialogTitleStyle = BaseStyle.
-				Bold(true).
-				Foreground(TextSecondary).
-				Align(lipgloss.Center)
-
-	DialogTitleWarningStyle = BaseStyle.
-				Bold(true).
-				Foreground(Warning).
-				Align(lipgloss.Center)
-
-	DialogTitleInfoStyle = BaseStyle.
-				Bold(true).
-				Foreground(Info).
-				Align(lipgloss.Center)
-
-	DialogContentStyle = BaseStyle.
-				Foreground(TextPrimary)
-
-	DialogSeparatorStyle = BaseStyle.
-				Foreground(BorderMuted)
-
-	DialogQuestionStyle = BaseStyle.
-				Bold(true).
-				Foreground(TextPrimary).
-				Align(lipgloss.Center)
-
-	DialogOptionsStyle = BaseStyle.
-				Foreground(TextMuted).
-				Align(lipgloss.Center)
-
-	DialogHelpStyle = BaseStyle.
-			Foreground(TextMuted).
-			Italic(true)
-
-	TabTitleStyle = BaseStyle.
-			Foreground(TabPrimaryFg)
-
-	TabPrimaryStyle = BaseStyle.
-			Foreground(TextPrimary)
-
-	TabStyle = TabPrimaryStyle.
-			Padding(1, 0)
-
-	TabAccentStyle = BaseStyle.
-			Foreground(TabAccentFg)
+	DialogStyle             lipgloss.Style
+	DialogWarningStyle      lipgloss.Style
+	DialogTitleStyle        lipgloss.Style
+	DialogTitleWarningStyle lipgloss.Style
+	DialogTitleInfoStyle    lipgloss.Style
+	DialogContentStyle      lipgloss.Style
+	DialogSeparatorStyle    lipgloss.Style
+	DialogQuestionStyle     lipgloss.Style
+	DialogOptionsStyle      lipgloss.Style
+	DialogHelpStyle         lipgloss.Style
+	TabTitleStyle           lipgloss.Style
+	TabPrimaryStyle         lipgloss.Style
+	TabStyle                lipgloss.Style
+	TabAccentStyle          lipgloss.Style
 )
 
 // Command Palette Styles - rebuilt by ApplyTheme()
 var (
-	PaletteCategoryStyle = BaseStyle.
-				Bold(true).
-				Foreground(TextBright).
-				MarginTop(1)
-
-	PaletteUnselectedActionStyle = BaseStyle.
-					Foreground(TextPrimary).
-					Bold(true)
-
-	PaletteSelectedActionStyle = PaletteUnselectedActionStyle.
-					Background(MobyBlue).
-					Foreground(White)
-
-	PaletteUnselectedDescStyle = BaseStyle.
-					Foreground(TextSecondary)
-
-	PaletteSelectedDescStyle = PaletteUnselectedDescStyle.
-					Background(MobyBlue).
-					Foreground(White)
+	PaletteCategoryStyle         lipgloss.Style
+	PaletteUnselectedActionStyle lipgloss.Style
+	PaletteSelectedActionStyle   lipgloss.Style
+	PaletteUnselectedDescStyle   lipgloss.Style
+	PaletteSelectedDescStyle     lipgloss.Style
 
 	// Badge styles for model picker - use color vars set by ApplyTheme()
 
-	BadgeAlloyStyle = BaseStyle.
-			Foreground(BadgePurple)
-
-	BadgeDefaultStyle = BaseStyle.
-				Foreground(BadgeCyan)
-
-	BadgeCurrentStyle = BaseStyle.
-				Foreground(BadgeGreen)
+	BadgeAlloyStyle   lipgloss.Style
+	BadgeDefaultStyle lipgloss.Style
+	BadgeCurrentStyle lipgloss.Style
 )
 
 // Star Styles for session browser and sidebar
 var (
-	StarredStyle   = BaseStyle.Foreground(Success)
-	UnstarredStyle = BaseStyle.Foreground(TextMuted)
+	StarredStyle   lipgloss.Style
+	UnstarredStyle lipgloss.Style
 )
 
 // StarIndicator returns the styled star indicator for a given starred status
@@ -357,267 +270,134 @@ func StarIndicator(starred bool) string {
 
 // Diff Styles (matching glamour markdown theme)
 var (
-	DiffAddStyle = BaseStyle.
-			Background(DiffAddBg).
-			Foreground(DiffAddFg)
-
-	DiffRemoveStyle = BaseStyle.
-			Background(DiffRemoveBg).
-			Foreground(DiffRemoveFg)
-
-	DiffUnchangedStyle = BaseStyle.Background(BackgroundAlt)
+	DiffAddStyle       lipgloss.Style
+	DiffRemoveStyle    lipgloss.Style
+	DiffUnchangedStyle lipgloss.Style
 
 	// DiffAddEmphStyle and DiffRemoveEmphStyle highlight the specific tokens
 	// that changed within a modified line. They share the foreground of the
 	// surrounding diff line but use a stronger background so the changed
 	// words are unmistakable.
-	DiffAddEmphStyle = BaseStyle.
-				Background(DiffAddEmphBg).
-				Foreground(DiffAddFg)
-
-	DiffRemoveEmphStyle = BaseStyle.
-				Background(DiffRemoveEmphBg).
-				Foreground(DiffRemoveFg)
-
-	DiffAddGutterStyle = BaseStyle.
-				Foreground(LineNumber).
-				Background(DiffAddBg)
-
-	DiffRemoveGutterStyle = BaseStyle.
-				Foreground(LineNumber).
-				Background(DiffRemoveBg)
-
-	DiffHunkHeaderStyle = BaseStyle.
-				Foreground(LineNumber).
-				Background(BackgroundAlt)
+	DiffAddEmphStyle      lipgloss.Style
+	DiffRemoveEmphStyle   lipgloss.Style
+	DiffAddGutterStyle    lipgloss.Style
+	DiffRemoveGutterStyle lipgloss.Style
+	DiffHunkHeaderStyle   lipgloss.Style
 )
 
 // Syntax highlighting UI element styles
 var (
-	LineNumberStyle = BaseStyle.Foreground(LineNumber).Background(BackgroundAlt)
-	SeparatorStyle  = BaseStyle.Foreground(Separator).Background(BackgroundAlt)
+	LineNumberStyle lipgloss.Style
+	SeparatorStyle  lipgloss.Style
 )
 
 // Tool Call Styles
 var (
-	ToolMessageStyle = BaseStyle.
-				Foreground(TextMutedGray)
-
-	ToolErrorMessageStyle = BaseStyle.
-				Foreground(ErrorStrong)
-
-	ToolName = ToolMessageStyle.
-			Foreground(TextMutedGray).
-			Padding(0, 1)
-
-	ToolNameError = ToolName.
-			Foreground(ErrorStrong).
-			Background(ErrorDark)
-
-	ToolNameDim = ToolMessageStyle.
-			Foreground(TextMutedGray).
-			Italic(true)
-
-	ToolDescription = ToolMessageStyle.
-			Foreground(TextPrimary)
-
-	ToolCompletedIcon = BaseStyle.
-				MarginLeft(2).
-				Foreground(TextMutedGray)
-
-	ToolErrorIcon = ToolCompletedIcon.
-			Background(ErrorStrong)
-
-	ToolPendingIcon = ToolCompletedIcon.
-			Background(Warning)
-
-	ToolCallArgs = ToolMessageStyle.
-			Padding(0, 0, 0, 2)
-
-	ToolCallResult = ToolMessageStyle.
-			Padding(0, 0, 0, 2)
+	ToolMessageStyle      lipgloss.Style
+	ToolErrorMessageStyle lipgloss.Style
+	ToolName              lipgloss.Style
+	ToolNameError         lipgloss.Style
+	ToolNameDim           lipgloss.Style
+	ToolDescription       lipgloss.Style
+	ToolCompletedIcon     lipgloss.Style
+	ToolErrorIcon         lipgloss.Style
+	ToolPendingIcon       lipgloss.Style
+	ToolCallArgs          lipgloss.Style
+	ToolCallResult        lipgloss.Style
 )
 
 // Input Styles
 var (
-	InputStyle = textarea.Styles{
-		Focused: textarea.StyleState{
-			Base:        BaseStyle,
-			Placeholder: BaseStyle.Foreground(PlaceholderColor),
-		},
-		Blurred: textarea.StyleState{
-			Base:        BaseStyle,
-			Placeholder: BaseStyle.Foreground(PlaceholderColor),
-		},
-		Cursor: textarea.CursorStyle{
-			Color: Accent,
-		},
-	}
+	InputStyle textarea.Styles
 
 	// DialogInputStyle is the style for textinput fields in dialogs,
 	// matching the main editor's look (cursor color, text color).
-	DialogInputStyle = textinput.Styles{
-		Focused: textinput.StyleState{
-			Text:        BaseStyle,
-			Placeholder: BaseStyle.Foreground(PlaceholderColor),
-		},
-		Blurred: textinput.StyleState{
-			Text:        BaseStyle,
-			Placeholder: BaseStyle.Foreground(PlaceholderColor),
-		},
-		Cursor: textinput.CursorStyle{
-			Color: Accent,
-		},
-	}
-	EditorStyle = BaseStyle.Margin(0, EditorHMargin).Padding(1, AppPadding).Background(EditorBg)
+	DialogInputStyle textinput.Styles
+	EditorStyle      lipgloss.Style
 	// SuggestionGhostStyle renders inline auto-complete hints in a muted tone.
 	// Use a distinct grey so suggestion text is visually separate from the user's input.
-	// NOTE: Rebuilt by ApplyTheme() using theme's suggestion_ghost color.
-	SuggestionGhostStyle = BaseStyle.Foreground(TextMutedGray)
+	SuggestionGhostStyle lipgloss.Style
 	// SuggestionCursorStyle renders the first character of a suggestion inside the cursor.
 	// Uses the same blue accent background as the normal cursor, with ghost-colored foreground text.
-	// NOTE: Rebuilt by ApplyTheme().
-	SuggestionCursorStyle = BaseStyle.Background(Accent).Foreground(TextMutedGray)
+	SuggestionCursorStyle lipgloss.Style
 
 	// Attachment banner styles - polished look with subtle border
 
-	AttachmentBannerStyle = BaseStyle.
-				Foreground(TextSecondary)
-
-	AttachmentBadgeStyle = BaseStyle.
-				Foreground(Info).
-				Bold(true)
-
-	AttachmentSizeStyle = BaseStyle.
-				Foreground(TextMuted).
-				Italic(true)
-
-	AttachmentIconStyle = BaseStyle.
-				Foreground(Info)
+	AttachmentBannerStyle lipgloss.Style
+	AttachmentBadgeStyle  lipgloss.Style
+	AttachmentSizeStyle   lipgloss.Style
+	AttachmentIconStyle   lipgloss.Style
 )
 
 // Scrollbar
 var (
-	TrackStyle       = lipgloss.NewStyle().Foreground(BorderSecondary)
-	ThumbStyle       = lipgloss.NewStyle().Foreground(Info).Background(BackgroundAlt)
-	ThumbActiveStyle = lipgloss.NewStyle().Foreground(TextBright).Background(BackgroundAlt)
+	TrackStyle       lipgloss.Style
+	ThumbStyle       lipgloss.Style
+	ThumbActiveStyle lipgloss.Style
 )
 
 // Resize Handle Style
 var (
-	ResizeHandleStyle = BaseStyle.
-				Foreground(BorderSecondary)
-
-	ResizeHandleHoverStyle = BaseStyle.
-				Foreground(Info).
-				Bold(true)
-
-	ResizeHandleActiveStyle = BaseStyle.
-				Foreground(TextBright).
-				Bold(true)
+	ResizeHandleStyle       lipgloss.Style
+	ResizeHandleHoverStyle  lipgloss.Style
+	ResizeHandleActiveStyle lipgloss.Style
 )
 
 // Notification Styles
 var (
-	NotificationStyle = BaseStyle.
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(Success).
-				Padding(0, 3, 0, 1)
-
-	NotificationInfoStyle = BaseStyle.
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(Info).
-				Padding(0, 3, 0, 1)
-
-	NotificationWarningStyle = BaseStyle.
-					Border(lipgloss.RoundedBorder()).
-					BorderForeground(Warning).
-					Padding(0, 3, 0, 1)
-
-	NotificationErrorStyle = BaseStyle.
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(Error).
-				Padding(0, 3, 0, 1)
+	NotificationStyle        lipgloss.Style
+	NotificationInfoStyle    lipgloss.Style
+	NotificationWarningStyle lipgloss.Style
+	NotificationErrorStyle   lipgloss.Style
 )
 
 // Completion Styles
 var (
-	CompletionBoxStyle = BaseStyle.
-				Border(lipgloss.RoundedBorder()).
-				BorderForeground(BorderSecondary).
-				Padding(0, 1)
-
-	CompletionNormalStyle = BaseStyle.
-				Foreground(TextPrimary).
-				Bold(true)
-
-	CompletionSelectedStyle = CompletionNormalStyle.
-				Foreground(White).
-				Background(MobyBlue)
-
-	CompletionDescStyle = BaseStyle.
-				Foreground(TextSecondary)
-
-	CompletionSelectedDescStyle = CompletionDescStyle.
-					Foreground(White).
-					Background(MobyBlue)
-
-	CompletionNoResultsStyle = BaseStyle.
-					Foreground(TextMuted).
-					Italic(true).
-					Align(lipgloss.Center)
+	CompletionBoxStyle          lipgloss.Style
+	CompletionNormalStyle       lipgloss.Style
+	CompletionSelectedStyle     lipgloss.Style
+	CompletionDescStyle         lipgloss.Style
+	CompletionSelectedDescStyle lipgloss.Style
+	CompletionNoResultsStyle    lipgloss.Style
 
 	// CompletionDisabledStyle renders a completion item that is shown for
 	// context but cannot be submitted (e.g. a non-restartable toolset for
 	// /toolset-restart): dim and unbolded so it reads as inert next to the
 	// selectable entries.
-	CompletionDisabledStyle = BaseStyle.
-				Foreground(TextMuted).
-				Italic(true)
+	CompletionDisabledStyle lipgloss.Style
 
 	// CompletionDisabledSelectedStyle is CompletionDisabledStyle with the
 	// cursor position still visible (underline) but without the selected
 	// blue background, so the cursor can rest on a disabled row without it
 	// looking submittable.
-	CompletionDisabledSelectedStyle = CompletionDisabledStyle.
-					Underline(true)
-
-	CompletionDisabledDescStyle = CompletionDisabledStyle
+	CompletionDisabledSelectedStyle lipgloss.Style
+	CompletionDisabledDescStyle     lipgloss.Style
 )
 
 // Agent and transfer badge styles
 var (
-	AgentBadgeStyle = BaseStyle.
-			Foreground(AgentBadgeFg).
-			Background(AgentBadgeBg).
-			Padding(0, 1)
-
-	ThinkingBadgeStyle = BaseStyle.
-				Foreground(TextMuted). // Muted blue, distinct from gray italic content
-				Bold(true).
-				Italic(true)
+	AgentBadgeStyle    lipgloss.Style
+	ThinkingBadgeStyle lipgloss.Style
 )
 
 // Deprecated styles (kept for backward compatibility)
 var (
-	ChatStyle = BaseStyle
+	ChatStyle = NoStyle.Foreground(TextPrimary)
 )
 
 // Selection Styles
 var (
-	SelectionStyle = BaseStyle.
-		Background(Selected).
-		Foreground(SelectedFg)
+	SelectionStyle lipgloss.Style
 )
 
 // Spinner Styles - rebuilt by ApplyTheme() with actual spinner colors from theme
 var (
-	SpinnerDotsAccentStyle    = BaseStyle.Foreground(Accent)
-	SpinnerDotsHighlightStyle = BaseStyle.Foreground(TabAccentFg)
-	SpinnerTextBrightestStyle = BaseStyle.Foreground(Accent)
-	SpinnerTextBrightStyle    = BaseStyle.Foreground(Accent)
-	SpinnerTextDimStyle       = BaseStyle.Foreground(Accent)
-	SpinnerTextDimmestStyle   = BaseStyle.Foreground(Accent)
+	SpinnerDotsAccentStyle    lipgloss.Style
+	SpinnerDotsHighlightStyle lipgloss.Style
+	SpinnerTextBrightestStyle lipgloss.Style
+	SpinnerTextBrightStyle    lipgloss.Style
+	SpinnerTextDimStyle       lipgloss.Style
+	SpinnerTextDimmestStyle   lipgloss.Style
 )
 
 func toChroma(style ansi.StylePrimitive) string {

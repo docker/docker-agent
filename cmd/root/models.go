@@ -360,17 +360,7 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 	// user has not configured credentials for the alias.
 	if f.providerFilter != "" && (f.all || availableProviders[f.providerFilter]) && liveFetchProviders[f.providerFilter] {
 		if _, exists := db.Providers[f.providerFilter]; !exists {
-			for _, m := range fetchProviderModels(ctx, f.providerFilter, env) {
-				if isEmbeddingModel(m, m) {
-					continue
-				}
-				ref := f.providerFilter + "/" + m
-				if seen[ref] {
-					continue
-				}
-				seen[ref] = true
-				rows = append(rows, modelRow{Provider: f.providerFilter, Model: m})
-			}
+			rows = appendLiveModelRows(rows, seen, f.providerFilter, fetchProviderModels(ctx, f.providerFilter, env))
 		}
 	}
 
@@ -409,17 +399,22 @@ func (f *modelsListFlags) collectCustomProviderModels(ctx context.Context, env e
 			continue
 		}
 
-		for _, m := range fetchOpenAICompatibleModels(ctx, baseURL, token) {
-			if isEmbeddingModel(m, m) {
-				continue
-			}
-			ref := name + "/" + m
-			if seen[ref] {
-				continue
-			}
-			seen[ref] = true
-			rows = append(rows, modelRow{Provider: name, Model: m})
+		rows = appendLiveModelRows(rows, seen, name, fetchOpenAICompatibleModels(ctx, baseURL, token))
+	}
+	return rows
+}
+
+func appendLiveModelRows(rows []modelRow, seen map[string]bool, provider string, models []string) []modelRow {
+	for _, model := range models {
+		if isEmbeddingModel(model, model) {
+			continue
 		}
+		ref := provider + "/" + model
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
+		rows = append(rows, modelRow{Provider: provider, Model: model})
 	}
 	return rows
 }

@@ -462,6 +462,27 @@ func (r *LocalRuntime) hasElicitationSink() bool {
 	return r.onElicitationRequest != nil || r.onElicitationContext != nil
 }
 
+type backgroundAgentKey struct{}
+
+// withBackgroundAgent marks ctx as running a background agent's session.
+func withBackgroundAgent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundAgentKey{}, true)
+}
+
+// backgroundElicitationUnanswerable reports whether nobody can answer an
+// elicitation raised on ctx: a non-interactive context with no sink, or a
+// background agent whose sink takes only the foreground.
+func (r *LocalRuntime) backgroundElicitationUnanswerable(ctx context.Context) bool {
+	if r.directElicitation != nil {
+		return false
+	}
+	if !tools.InteractivePromptsAllowed(ctx) && !r.hasElicitationSink() {
+		return true
+	}
+	background, _ := ctx.Value(backgroundAgentKey{}).(bool)
+	return background && r.foregroundElicitationOnly
+}
+
 // elicitationDeclineNotes accumulates model-readable notes for elicitations
 // that were auto-declined because a background session had no UI available
 // to answer them (see elicitationHandler). runCollecting drains these after
@@ -572,10 +593,11 @@ func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationS
 	// elicitations reach here regardless of that marker, so extend the same
 	// fast-fail idea: if this call is running in such a context AND no
 	// embedder has registered a sink to surface it (headless use — e.g. the
-	// --exec CLI path, which never registers OnElicitationRequest), nobody at
+	// --exec CLI path, which never registers OnElicitationRequest, or a
+	// background agent and a sink limited by WithForegroundElicitationOnly), nobody at
 	// all can answer this request. Decline immediately with a model-readable
 	// note instead of parking a goroutine forever (#3584).
-	if !tools.InteractivePromptsAllowed(ctx) && !r.hasElicitationSink() && r.directElicitation == nil {
+	if r.backgroundElicitationUnanswerable(ctx) {
 		slog.WarnContext(ctx, "Declining elicitation: background session has no UI to answer it", "message", spec.message)
 		r.elicitationDeclines.record(sessionID, backgroundElicitationDeclinedNote(spec.message))
 		return tools.ElicitationResult{

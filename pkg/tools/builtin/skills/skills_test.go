@@ -549,7 +549,12 @@ func TestSkillsToolset_FindSkill(t *testing.T) {
 	assert.Nil(t, st.FindSkill("Alpha"))
 	assert.Nil(t, New(nil, "").FindSkill("alpha"))
 	assert.Nil(t, New([]skills.Skill{}, "").FindSkill(""))
-	assert.Panics(t, func() { (*ToolSet)(nil).FindSkill("alpha") })
+	t.Run("nil receiver panics", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("recovered hardware faults can corrupt memory on Windows: golang/go#81238")
+		}
+		assert.Panics(t, func() { (*ToolSet)(nil).FindSkill("alpha") })
+	})
 }
 
 func TestSkillsToolset_Instructions_ForkSkills(t *testing.T) {

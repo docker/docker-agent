@@ -428,12 +428,15 @@ $ docker agent serve ag-ui <config> [flags]
 | `--insecure-no-auth`      | `false`                 | Allow an unauthenticated non-loopback listener (unsafe).                                |
 | `--safety <policy>`       | `restricted`            | Tool safety policy; `autonomous` is permitted only through this explicit CLI flag.      |
 | `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. Each AG-UI thread is a session in it.        |
+| `--tool-approval`         | `false`                 | Let the client approve or reject, through an AG-UI interrupt, a tool call that would otherwise ask for confirmation (and is denied without the flag). Calls the policy allows or denies outright are unchanged; `restricted` denies instead of asking and `autonomous` never asks, so use `strict` or `balanced` (a warning is printed otherwise). |
+| `--elicitation`           | `false`                 | Let the client answer, through an AG-UI interrupt, the elicitation requests of the thread's MCP tools (declined without the flag). Forms that ask for credentials, the MCP OAuth flow and non-`http(s)` URLs are still declined. |
 
 All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
 
 ```bash
 # Examples
 $ docker agent serve ag-ui agent.yaml
+$ docker agent serve ag-ui agent.yaml --safety balanced --tool-approval
 $ docker agent serve ag-ui ./team.yaml --agent reviewer
 $ docker agent serve ag-ui myorg/agent:tag --listen 127.0.0.1:9090
 $ docker agent serve ag-ui agent.yaml --auth-token "$AG_UI_TOKEN" --cors-origin http://localhost:3000

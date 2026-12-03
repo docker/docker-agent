@@ -2,9 +2,7 @@ package a2a
 
 import (
 	"context"
-	"encoding/json"
 	"log/slog"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -553,7 +552,7 @@ func (r *approvalRegistry) endTask(run *pausedRun, state a2a.TaskState, reason s
 // status-message DataPart (metadata adk_type=function_call,
 // adk_is_long_running=true) that the client replies to.
 func inputRequiredEvent(agentName string, tc tools.ToolCall) *adksession.Event {
-	args, _ := decodeToolArgs(tc.Function.Arguments)
+	args, _ := toolapproval.DecodeArgs(tc.Function.Arguments)
 	return &adksession.Event{
 		Author: agentName,
 		LLMResponse: model.LLMResponse{
@@ -569,36 +568,12 @@ func inputRequiredEvent(agentName string, tc tools.ToolCall) *adksession.Event {
 	}
 }
 
-// decodeToolArgs decodes call arguments as a JSON object. ok is false when
-// non-empty arguments are not one.
-func decodeToolArgs(raw string) (args map[string]any, ok bool) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, true
-	}
-	if err := json.Unmarshal([]byte(raw), &args); err != nil || args == nil {
-		return nil, false
-	}
-	return args, true
-}
-
 // resumeDecision maps a validated approval response to a runtime
 // ResumeRequest. The interceptor has already rejected unknown decisions.
 func resumeDecision(fr *genai.FunctionResponse, grant string) runtime.ResumeRequest {
 	decision, _ := fr.Response["decision"].(string)
 	reason, _ := fr.Response["reason"].(string)
-	switch decision {
-	case decisionApprove:
-		return runtime.ResumeApprove()
-	case decisionApproveInContext:
-		if grant == "" {
-			// ResumeApproveTool("") would grant the whole tool.
-			return runtime.ResumeReject(reason)
-		}
-		return runtime.ResumeApproveTool(grant)
-	default:
-		return runtime.ResumeReject(reason)
-	}
+	return toolapproval.ResumeRequest(decision, reason, grant)
 }
 
 // functionResponse returns the FunctionResponse addressed to callID.
