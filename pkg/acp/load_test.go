@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -130,6 +131,47 @@ func TestLoadReplaysTodoPlan(t *testing.T) {
 		{Content: "plan", Status: acpsdk.PlanEntryStatusCompleted, Priority: acpsdk.PlanEntryPriorityMedium},
 		{Content: "ship", Status: acpsdk.PlanEntryStatusInProgress, Priority: acpsdk.PlanEntryPriorityMedium},
 	}, updates[2].Plan.Entries)
+}
+
+func TestLoadBoundsTodoPlanTooLargeToReplay(t *testing.T) {
+	t.Parallel()
+	a, s := newResumeFixture(t, t.TempDir())
+	out := &captureWriter{}
+	captureReplay(t, a, out)
+	long := strings.Repeat("x", maxReplayUpdateBytes)
+	many := make([]todo.Todo, maxReplayUpdateBytes/replayPlanEntryBytes+1)
+	for i := range many {
+		many[i] = todo.Todo{ID: fmt.Sprintf("todo_%d", i+1), Description: long[:replayPlanEntryBytes], Status: "pending"}
+	}
+	for _, result := range []struct {
+		id    string
+		todos []todo.Todo
+	}{
+		{"long", []todo.Todo{{ID: "todo_1", Description: long, Status: "pending"}}},
+		{"many", many},
+	} {
+		call := tools.ToolCall{ID: result.id, Function: tools.FunctionCall{Name: todo.ToolNameCreateTodo, Arguments: `{}`}}
+		s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}, ToolDefinitions: []tools.Tool{{Name: todo.ToolNameCreateTodo, Category: "todo"}}}})
+		s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: result.id, Content: "created", ToolResultMeta: result.todos}})
+	}
+	s.sess.AddMessage(&session.Message{AgentName: "root", Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "after the plans"}})
+	_, err := a.LoadSession(t.Context(), loadRequest(s))
+	require.NoError(t, err, "a plan too large to replay does not keep the session from loading")
+
+	var plans []*acpsdk.SessionUpdatePlan
+	var last string
+	for _, update := range replayUpdates(t, out, s.id) {
+		if update.Plan != nil {
+			plans = append(plans, update.Plan)
+		}
+		if update.AgentMessageChunk != nil {
+			last = update.AgentMessageChunk.Content.Text.Text
+		}
+	}
+	require.Len(t, plans, 1, "a plan still too large with its entries shortened is skipped")
+	require.Len(t, plans[0].Entries, 1)
+	assert.Equal(t, long[:replayPlanEntryBytes]+" [truncated for replay]", plans[0].Entries[0].Content, "a long entry is shortened")
+	assert.Equal(t, "after the plans", last, "the transcript goes on after the plans")
 }
 
 func TestLoadToolOccurrencesAndMissingResults(t *testing.T) {
