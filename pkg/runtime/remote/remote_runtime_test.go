@@ -170,6 +170,23 @@ func TestRuntime_RunStream_SubmitsOnlyNewMessages(t *testing.T) {
 	assert.Equal(t, [][]string{{"first"}, {"second"}, {"third"}}, submittedContents(client.gotMessages))
 }
 
+func TestRuntime_RunStream_SkipsSupersededAttempts(t *testing.T) {
+	t.Parallel()
+
+	rt, client := newRecordingRuntime(t)
+	sess := session.New(session.WithUserMessage("first"))
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "partial", SupersededAttempt: true}))
+	interrupted := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "interrupted"})
+	sess.AddMessage(interrupted)
+	runTurn(t, rt, sess)
+
+	interrupted.Message.SupersededAttempt = true
+	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "complete"}))
+	runTurn(t, rt, sess, "resume")
+
+	assert.Equal(t, [][]string{{"first", "interrupted"}, {"complete", "resume"}}, submittedContents(client.gotMessages))
+}
+
 // A retry adds no message: the server resumes from the history it holds.
 func TestRuntime_RunStream_RetrySubmitsNothing(t *testing.T) {
 	t.Parallel()

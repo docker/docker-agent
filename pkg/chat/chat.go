@@ -56,6 +56,9 @@ type Message struct {
 	Content      string        `json:"content"`
 	MultiContent []MessagePart `json:"multi_content,omitempty"`
 
+	// SupersededAttempt preserves a partial stream for inspection after a retry replaces it.
+	SupersededAttempt bool `json:"superseded_attempt,omitempty"`
+
 	// ReasoningContent carries the reasoning text of a reasoning model. It is a
 	// generic internal field, not one wire field: it is filled from
 	// delta.reasoning_content / delta.reasoning on OpenAI-compatible streams

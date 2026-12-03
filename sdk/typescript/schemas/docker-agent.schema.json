@@ -1503,6 +1503,9 @@
             "$ref": "#/$defs/MessagePart"
           }
         },
+        "superseded_attempt": {
+          "type": "boolean"
+        },
         "reasoning_content": {
           "type": "string"
         },

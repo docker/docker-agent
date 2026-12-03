@@ -164,7 +164,7 @@ type Item struct {
 	// Summary is a summary of the session up until this point
 	Summary string `json:"summary,omitempty"`
 
-	// FirstKeptEntry is the index (into the session's Messages slice) of the
+	// FirstKeptEntry is the index in the conversation (see [ConversationItems]) of the
 	// first message that was kept verbatim during compaction. Messages from
 	// this index onward (up to the summary item itself) are appended after
 	// the summary when reconstructing the conversation. A value of -1 (or 0
@@ -202,6 +202,19 @@ type Item struct {
 // IsMessage returns true if this item contains a message
 func (si *Item) IsMessage() bool {
 	return si.Message != nil
+}
+
+func isSupersededAttempt(item Item) bool {
+	return item.Message != nil && item.Message.Message.Role == chat.MessageRoleAssistant && item.Message.Message.SupersededAttempt
+}
+
+// ConversationItems excludes abandoned stream attempts so history positions match the live run.
+// It leaves the input untouched and can return it when every item belongs to the conversation.
+func ConversationItems(items []Item) []Item {
+	if !slices.ContainsFunc(items, isSupersededAttempt) {
+		return items
+	}
+	return slices.DeleteFunc(slices.Clone(items), isSupersededAttempt)
 }
 
 // IsSubSession returns true if this item contains a sub-session
@@ -1076,9 +1089,10 @@ func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
 	}
 
 	state := s.InstructionContext
+	items := ConversationItems(s.Messages)
 	latestSummary := -1
-	for i := range slices.Backward(s.Messages) {
-		if s.Messages[i].Summary != "" {
+	for i := range slices.Backward(items) {
+		if items[i].Summary != "" {
 			latestSummary = i
 			break
 		}
@@ -1153,7 +1167,7 @@ func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
 	}
 
 	state.Updates = append(state.Updates, InstructionUpdate{
-		Position: len(s.Messages),
+		Position: len(items),
 		Content:  "<system-update>\n" + strings.Join(rendered, "\n\n") + "\n</system-update>",
 	})
 	return true
@@ -1314,18 +1328,18 @@ func (s *Session) GetAllErrors() []Error {
 	return errs
 }
 
-// OwnMessages extracts this session's direct messages, excluding system
-// messages and WITHOUT recursing into sub-sessions. This is the set of
-// messages that actually enters this session's prompt (GetMessages skips
-// sub-session items), so token accounting that drives compaction must
-// use it: counting sub-session content would attribute phantom tokens
-// to the parent and compact a conversation that isn't actually large.
+func isOwnConversationMessage(item Item) bool {
+	return item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem && !isSupersededAttempt(item)
+}
+
+// OwnMessages returns this session's non-system conversation messages for prompt
+// accounting. GetAllMessages also includes sub-sessions and superseded attempts.
 func (s *Session) OwnMessages() []Message {
 	items := s.snapshotItems()
 
 	var messages []Message
 	for _, item := range items {
-		if item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem {
+		if isOwnConversationMessage(item) {
 			messages = append(messages, *item.Message)
 		}
 	}
@@ -1338,7 +1352,7 @@ func (s *Session) OwnMessageCount() int {
 	defer s.mu.RUnlock()
 	n := 0
 	for _, item := range s.Messages {
-		if item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem {
+		if isOwnConversationMessage(item) {
 			n++
 		}
 	}
@@ -1380,9 +1394,8 @@ func (s *Session) getLastMessageContentByRole(role chat.MessageRole) string {
 	return content
 }
 
-// lastMessageContentByRole walks items newest-first under RLock, mirroring
-// GetAllMessages' selection: a non-system message item contributes its own
-// message; a sub-session item is recursed into. The bool distinguishes a
+// lastMessageContentByRole walks conversation messages newest-first under RLock,
+// including messages in sub-sessions. The bool distinguishes a
 // blank match (stops the search) from no match. Usage-only assistant records
 // must not mask the output returned to a delegating agent.
 func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool) {
@@ -1390,7 +1403,7 @@ func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool)
 	defer s.mu.RUnlock()
 	for _, item := range slices.Backward(s.Messages) {
 		switch {
-		case item.IsMessage() && item.Message.Message.Role != chat.MessageRoleSystem:
+		case isOwnConversationMessage(item):
 			if isUsageOnlyMessage(&item.Message.Message) {
 				continue
 			}
@@ -1765,7 +1778,7 @@ func (s *Session) NewestRequest() (request string, history []chat.Message, answe
 func visibleExchanges(items []Item) []chat.Message {
 	var out []chat.Message
 	for _, item := range items {
-		if !item.IsMessage() || item.Message.Implicit {
+		if !item.IsMessage() || item.Message.Implicit || isSupersededAttempt(item) {
 			continue
 		}
 		msg := item.Message.Message
@@ -2414,7 +2427,7 @@ func (s *Session) buildSessionSummaryMessages(items []Item) ([]chat.Message, int
 }
 
 // CompactionInput returns the chat messages that the compactor should
-// summarize together with their origin indices in s.Messages. The
+// summarize together with their origin indices in ConversationItems. The
 // returned messages are independent copies safe for the caller to
 // mutate (cloned via snapshotItems); the parallel sessIndices slice
 // maps each entry back to its source item so the caller can compute a
@@ -2438,7 +2451,7 @@ func (s *Session) buildSessionSummaryMessages(items []Item) ([]chat.Message, int
 // a sub-runtime that re-applies sanitization on its own session.
 //
 // The third return value is the snapshot's total item count
-// (len(s.Messages) at the instant the snapshot was taken). Callers that
+// (including non-message items, excluding superseded attempts). Callers that
 // need an out-of-range sentinel for a split computed against messages/
 // sessIndices (i.e. "keep nothing of the tail") must use this value rather
 // than a fresh call to ItemCount(): the live count can already include an
@@ -2449,7 +2462,7 @@ func (s *Session) buildSessionSummaryMessages(items []Item) ([]chat.Message, int
 // method is safe to call concurrently with AddMessage / ApplyCompaction
 // on the same session.
 func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
-	items := s.snapshotItems()
+	items := ConversationItems(s.snapshotItems())
 
 	lastSummaryIndex := -1
 	for i := range slices.Backward(items) {
@@ -2567,7 +2580,7 @@ func (s *Session) GetMessagesAndLastSummary(a *agent.Agent, extraSystemMessages 
 	return messages, summary
 }
 
-// GetMessagesAndItemCount is GetMessages plus len(s.Messages) at the instant
+// GetMessagesAndItemCount is GetMessages plus the conversation item count at the instant
 // the prompt's history snapshot was taken. A compaction that replaces the
 // whole prompt must record this count as FirstKeptEntry rather than a fresh
 // ItemCount(): the live count can already include an append that landed
@@ -2591,7 +2604,7 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 
 	// Take a snapshot of Messages under the lock, copying Message structs
 	// to avoid racing with UpdateMessage which may modify the pointed-to objects.
-	items := s.snapshotItems()
+	items := ConversationItems(s.snapshotItems())
 	var instructionInitial []chat.Message
 	var instructionUpdates []InstructionUpdate
 	if state != nil {

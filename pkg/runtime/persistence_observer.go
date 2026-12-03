@@ -112,13 +112,13 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 
 	switch e := event.(type) {
 	case *AgentChoiceEvent:
-		p.beginStreamingMessage(e.MessageID)
+		p.beginStreamingMessage(ctx, sess.ID, e.MessageID)
 		p.streaming.content.WriteString(e.Content)
 		p.streaming.agentName = e.AgentName
 		p.persistStreamingContent(ctx, sess.ID)
 
 	case *AgentChoiceReasoningEvent:
-		p.beginStreamingMessage(e.MessageID)
+		p.beginStreamingMessage(ctx, sess.ID, e.MessageID)
 		p.streaming.reasoningContent.WriteString(e.Content)
 		p.streaming.agentName = e.AgentName
 		p.persistStreamingContent(ctx, sess.ID)
@@ -142,7 +142,12 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 		// Finalise the streaming row (if any) with the canonical
 		// MessageAddedEvent payload, then reset for the next stream.
 		var err error
-		if p.streaming.messageID != 0 && e.Message.Message.Role == chat.MessageRoleAssistant && e.Message.Message.MessageID == p.streaming.logicalID {
+		assistant := e.Message.Message.Role == chat.MessageRoleAssistant
+		if assistant {
+			// A tool-only retry can finish without emitting any text or reasoning.
+			p.beginStreamingMessage(ctx, e.SessionID, e.Message.Message.MessageID)
+		}
+		if assistant && p.streaming.messageID != 0 {
 			err = p.store.UpdateMessage(ctx, e.SessionID, p.streaming.messageID, e.Message)
 		} else {
 			_, err = p.store.AddMessage(ctx, e.SessionID, e.Message)
@@ -222,9 +227,29 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 	}
 }
 
-func (p *PersistenceObserver) beginStreamingMessage(id string) {
-	if id != p.streaming.logicalID {
-		p.streaming = streamingState{logicalID: id}
+func (p *PersistenceObserver) beginStreamingMessage(ctx context.Context, sessionID, id string) {
+	if id == p.streaming.logicalID {
+		return
+	}
+	if p.streaming.messageID != 0 && p.streaming.logicalID != "" && id != "" {
+		partial := p.streaming.message()
+		partial.Message.SupersededAttempt = true
+		if err := p.store.UpdateMessage(ctx, sessionID, p.streaming.messageID, partial); err != nil {
+			p.missed(ctx, "Failed to mark superseded stream attempt", err, "session_id", sessionID, "message_id", p.streaming.messageID)
+		}
+	}
+	p.streaming = streamingState{logicalID: id}
+}
+
+func (s *streamingState) message() *session.Message {
+	return &session.Message{
+		AgentName: s.agentName,
+		Message: chat.Message{
+			Role:             chat.MessageRoleAssistant,
+			MessageID:        s.logicalID,
+			Content:          s.content.String(),
+			ReasoningContent: s.reasoningContent.String(),
+		},
 	}
 }
 
@@ -234,15 +259,7 @@ func (p *PersistenceObserver) beginStreamingMessage(id string) {
 // response; we keep one row open and update it in place rather than
 // creating a row per chunk.
 func (p *PersistenceObserver) persistStreamingContent(ctx context.Context, sessionID string) {
-	msg := &session.Message{
-		AgentName: p.streaming.agentName,
-		Message: chat.Message{
-			Role:             chat.MessageRoleAssistant,
-			MessageID:        p.streaming.logicalID,
-			Content:          p.streaming.content.String(),
-			ReasoningContent: p.streaming.reasoningContent.String(),
-		},
-	}
+	msg := p.streaming.message()
 
 	if p.streaming.messageID == 0 {
 		id, err := p.store.AddMessage(ctx, sessionID, msg)
