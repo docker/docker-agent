@@ -32,7 +32,7 @@ func newPlansTestService(t *testing.T) (svc plans.Service, sharedDir string) {
 
 func executePlansIn(t *testing.T, svc plans.Service, stdin io.Reader, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	cmd := newPlansCmd(withPlansService(svc))
+	cmd := newPlansCmd(func() plans.Service { return svc })
 	var outBuf, errBuf bytes.Buffer
 	cmd.SetOut(&outBuf)
 	cmd.SetErr(&errBuf)

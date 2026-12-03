@@ -37,36 +37,13 @@ const (
 	plansErrCodeUnknown  = "error"
 )
 
-// plansCmdOption customizes newPlansCmd; used by tests to inject the service.
-type plansCmdOption func(*plansOptions)
-
-type plansOptions struct {
-	service plans.Service
-}
-
-// withPlansService injects the plans.Service every subcommand uses, so tests
-// run hermetically against temp-backed storage instead of the user's data.
-func withPlansService(svc plans.Service) plansCmdOption {
-	return func(o *plansOptions) { o.service = svc }
-}
-
-// resolveService builds the production service. It must only run at RunE
-// time: plan.SharedStorage() resolves the plans directory on first use, so
-// touching it before the root persistent pre-run has applied --data-dir would
-// capture (and memoize process-wide) the wrong default directory.
-func (o *plansOptions) resolveService() plans.Service {
-	if o.service != nil {
-		return o.service
-	}
+func defaultPlansService() plans.Service {
 	return plans.NewService(plan.SharedStorage())
 }
 
-func newPlansCmd(opts ...plansCmdOption) *cobra.Command {
-	options := &plansOptions{}
-	for _, opt := range opts {
-		opt(options)
-	}
-
+// newPlansCmd takes a service factory so the production storage is resolved
+// only after the root command has applied --data-dir.
+func newPlansCmd(service func() plans.Service) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "plans",
 		Short: "Manage shared plans",
@@ -92,13 +69,13 @@ failures are then reported as a single JSON object on stderr.`,
 	}
 
 	cmd.AddCommand(
-		newPlansListCmd(options),
-		newPlansGetCmd(options),
-		newPlansCreateCmd(options),
-		newPlansUpdateCmd(options),
-		newPlansStatusCmd(options),
-		newPlansExportCmd(options),
-		newPlansDeleteCmd(options),
+		newPlansListCmd(service),
+		newPlansGetCmd(service),
+		newPlansCreateCmd(service),
+		newPlansUpdateCmd(service),
+		newPlansStatusCmd(service),
+		newPlansExportCmd(service),
+		newPlansDeleteCmd(service),
 	)
 
 	// Flag-parse failures (unknown flag, bad flag value) short-circuit before
@@ -115,7 +92,7 @@ failures are then reported as a single JSON object on stderr.`,
 // runPlans adapts a subcommand handler into a cobra RunE: it tracks
 // telemetry, renders failures (human text, or the JSON error contract when
 // --json is set), and maps them to process exit codes via cli.StatusError.
-func (o *plansOptions) runPlans(sub string, jsonOut *bool, handler func(cmd *cobra.Command, svc plans.Service, args []string) error) func(*cobra.Command, []string) error {
+func runPlans(service func() plans.Service, sub string, jsonOut *bool, handler func(cmd *cobra.Command, svc plans.Service, args []string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		ctx := cmd.Context()
 		// Telemetry carries the subcommand only: positional args are plan
@@ -123,7 +100,7 @@ func (o *plansOptions) runPlans(sub string, jsonOut *bool, handler func(cmd *cob
 		// failures are reduced to their stable code by plansTelemetryError.
 		trackArgs := []string{sub}
 		telemetry.TrackCommand(ctx, "plans", trackArgs)
-		err := handler(cmd, o.resolveService(), args)
+		err := handler(cmd, service(), args)
 		telemetry.TrackCommandError(ctx, "plans", trackArgs, plansTelemetryError(err))
 		if err == nil {
 			return nil
@@ -473,7 +450,7 @@ func printPlansTable(w io.Writer, list []plans.Plan) {
 	tw.Flush()
 }
 
-func newPlansListCmd(o *plansOptions) *cobra.Command {
+func newPlansListCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json bool
 	}
@@ -488,7 +465,7 @@ Plans that exist but cannot be read are reported as warnings on stderr (in
 the "warnings" field with --json) so they are never mistaken for missing.`,
 		Args: cobra.NoArgs,
 	}
-	cmd.RunE = o.runPlans("list", &flags.json, func(cmd *cobra.Command, svc plans.Service, _ []string) error {
+	cmd.RunE = runPlans(service, "list", &flags.json, func(cmd *cobra.Command, svc plans.Service, _ []string) error {
 		result, err := svc.List(cmd.Context())
 		if err != nil {
 			return err
@@ -517,7 +494,7 @@ the "warnings" field with --json) so they are never mistaken for missing.`,
 	return cmd
 }
 
-func newPlansGetCmd(o *plansOptions) *cobra.Command {
+func newPlansGetCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json bool
 	}
@@ -532,7 +509,7 @@ byte-exact file copy).`,
   docker-agent plans get release --json`,
 		Args: cobra.MaximumNArgs(1),
 	}
-	cmd.RunE = o.runPlans("get", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "get", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		ref, err := resolvePlanRef(firstArg(args))
 		if err != nil {
 			return err
@@ -558,7 +535,7 @@ byte-exact file copy).`,
 	return cmd
 }
 
-func newPlansCreateCmd(o *plansOptions) *cobra.Command {
+func newPlansCreateCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json   bool
 		file   string
@@ -579,7 +556,7 @@ command fails with a version conflict (exit code 3) instead of overwriting.`,
   cat plan.md | docker-agent plans create release --file -`,
 		Args: cobra.ExactArgs(1),
 	}
-	cmd.RunE = o.runPlans("create", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "create", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		content, err := readPlanContent(cmd, flags.file)
 		if err != nil {
 			return err
@@ -607,7 +584,7 @@ command fails with a version conflict (exit code 3) instead of overwriting.`,
 	return cmd
 }
 
-func newPlansUpdateCmd(o *plansOptions) *cobra.Command {
+func newPlansUpdateCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json   bool
 		file   string
@@ -633,7 +610,7 @@ deliberately replaces it unconditionally.`,
   docker-agent plans update release --file ./plan.md --force --status in-progress`,
 		Args: cobra.MaximumNArgs(1),
 	}
-	cmd.RunE = o.runPlans("update", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "update", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		ref, err := resolvePlanRef(firstArg(args))
 		if err != nil {
 			return err
@@ -675,7 +652,7 @@ deliberately replaces it unconditionally.`,
 	return cmd
 }
 
-func newPlansStatusCmd(o *plansOptions) *cobra.Command {
+func newPlansStatusCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json  bool
 		guard planGuardFlags
@@ -693,7 +670,7 @@ Exactly one of --expected-version or --force must be given.`,
   docker-agent plans status release blocked --force`,
 		Args: cobra.RangeArgs(1, 2),
 	}
-	cmd.RunE = o.runPlans("status", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "status", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		if len(args) != 2 {
 			return plansUsagef("status takes a name and a status: plans status <name> <status>")
 		}
@@ -724,7 +701,7 @@ Exactly one of --expected-version or --force must be given.`,
 	return cmd
 }
 
-func newPlansExportCmd(o *plansOptions) *cobra.Command {
+func newPlansExportCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json   bool
 		output string
@@ -742,7 +719,7 @@ unless --force is given, which replaces an existing regular file atomically.`,
   docker-agent plans export release --output ./plan.md --force`,
 		Args: cobra.MaximumNArgs(1),
 	}
-	cmd.RunE = o.runPlans("export", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "export", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		ref, err := resolvePlanRef(firstArg(args))
 		if err != nil {
 			return err
@@ -767,7 +744,7 @@ unless --force is given, which replaces an existing regular file atomically.`,
 	return cmd
 }
 
-func newPlansDeleteCmd(o *plansOptions) *cobra.Command {
+func newPlansDeleteCmd(service func() plans.Service) *cobra.Command {
 	var flags struct {
 		json  bool
 		guard planGuardFlags
@@ -786,7 +763,7 @@ recovered.`,
   docker-agent plans delete release --force`,
 		Args: cobra.MaximumNArgs(1),
 	}
-	cmd.RunE = o.runPlans("delete", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
+	cmd.RunE = runPlans(service, "delete", &flags.json, func(cmd *cobra.Command, svc plans.Service, args []string) error {
 		ref, err := resolvePlanRef(firstArg(args))
 		if err != nil {
 			return err
