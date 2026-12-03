@@ -3,7 +3,6 @@ package root
 import (
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/spf13/cobra"
 
@@ -25,7 +24,6 @@ type aguiFlags struct {
 	corsOrigin     string
 	insecureNoAuth bool
 	toolApproval   bool
-	stdout         io.Writer
 	runConfig      config.RuntimeConfig
 }
 
@@ -77,10 +75,7 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 		return errors.New("non-loopback AG-UI listeners require --auth-token or --insecure-no-auth")
 	}
 
-	out := cli.NewPrinter(f.stdout)
-	if f.stdout == nil {
-		out = cli.NewPrinter(cmd.OutOrStdout())
-	}
+	out := cli.NewPrinter(cmd.OutOrStdout())
 
 	ln, cleanup, err := newListener(ctx, f.listenAddr)
 	if err != nil {
