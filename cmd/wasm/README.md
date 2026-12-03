@@ -134,12 +134,12 @@ costs 320 bytes per function: the tool removes the table and adds a start
 function that writes it back at instantiation, leaving memory byte for byte
 unchanged. Finally, `wasm-opt -Oz` optimizes the packed binary for size.
 
-The task uses `scripts/wasmsmall` to prepare local copies of two pinned
-dependencies. It makes Anthropic request-union metadata lazy so the linker
-can drop unused API types, and omits the ordered-map YAML adapter to avoid
-linking a second YAML parser. The ordered-map JSON support and the agent
-config YAML parser are unchanged. Native and default WASM builds use both
-dependencies unmodified.
+The task uses `scripts/wasmsmall` to prepare local copies of pinned
+dependencies. It makes Anthropic request-union metadata and OpenAI union and
+enum metadata lazy so the linker can drop unused API types. It also omits
+the ordered-map YAML adapter to avoid linking a second YAML parser. The
+ordered-map JSON support and the agent config YAML parser are unchanged.
+Native and default WASM builds use the unmodified dependencies.
 
 `e2e/dependencies_test.go` guards the profile's dependency closure and
 `node/small_test.js` its size.
