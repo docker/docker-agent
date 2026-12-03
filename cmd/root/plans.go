@@ -380,13 +380,6 @@ func readBoundedPlanContent(r io.Reader) (string, error) {
 	return string(data), nil
 }
 
-func firstArg(args []string) string {
-	if len(args) == 0 {
-		return ""
-	}
-	return args[0]
-}
-
 func formatPlanVersion(v *int) string {
 	if v == nil {
 		return "-"
