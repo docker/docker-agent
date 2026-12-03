@@ -46,7 +46,11 @@ func patchOpenAIDecoder(dir string) error {
 			return err
 		}
 	}
-	return os.WriteFile(filepath.Join(dir, "wasmsmall_registry.go"), []byte(openAILazyRegistry), 0o600)
+	if err := os.WriteFile(filepath.Join(dir, "wasmsmall_registry.go"), []byte(openAILazyRegistry), 0o600); err != nil {
+		return err
+	}
+	test := strings.ReplaceAll(openAILazyRegistryTest, "'", "`")
+	return os.WriteFile(filepath.Join(dir, "wasmsmall_registry_test.go"), []byte(test), 0o600)
 }
 
 const openAIRegisterValidator = `func RegisterFieldValidator[T any, V string | bool | int | float64](fieldName string, values ...V) {
@@ -104,5 +108,65 @@ func lookupValidators(t reflect.Type) []validationEntry {
 		return metadata.APIJSONValidators()
 	}
 	return validationRegistry[t]
+}
+`
+
+// The SDK's decoder tests only register eagerly. Single quotes stand for backquotes.
+const openAILazyRegistryTest = `package apijson
+
+import (
+	"testing"
+
+	"github.com/openai/openai-go/v3/packages/param"
+)
+
+type lazyTestUnion struct {
+	OfPlain *lazyTestPlain 'json:",omitzero,inline"'
+	OfEnum  *lazyTestEnum  'json:",omitzero,inline"'
+	param.APIUnion
+}
+
+func (*lazyTestUnion) APIJSONUnion() (string, []UnionVariant) {
+	return "type", []UnionVariant{
+		Discriminator[lazyTestPlain]("plain"),
+		Discriminator[lazyTestEnum]("enum"),
+	}
+}
+
+type lazyTestPlain struct {
+	Type string 'json:"type"'
+}
+
+type lazyTestEnum struct {
+	Type string 'json:"type"'
+	Mode string 'json:"mode"'
+}
+
+func (r *lazyTestEnum) UnmarshalJSON(data []byte) error { return UnmarshalRoot(data, r) }
+
+func (*lazyTestEnum) APIJSONUnionVariant() {}
+
+func (*lazyTestEnum) APIJSONValidators() []FieldValidator {
+	return []FieldValidator{NewFieldValidator[lazyTestEnum]("mode", "fast")}
+}
+
+// Without the lazy union, the first variant wins. Without the lazy validators
+// or the variant marker, an unknown mode still counts as an exact match.
+func TestLazyMetadata(t *testing.T) {
+	var union lazyTestUnion
+	if _, err := new(decoderBuilder).unmarshalWithExactness([]byte('{"type":"enum"}'), &union); err != nil || union.OfEnum == nil {
+		t.Errorf("union: enum variant %t, error %v", union.OfEnum != nil, err)
+	}
+	var holder struct {
+		Enum lazyTestEnum 'json:"enum"'
+	}
+	for raw, want := range map[string]exactness{
+		'{"enum":{"mode":"fast"}}': exact,
+		'{"enum":{"mode":"slow"}}': loose,
+	} {
+		if got, err := new(decoderBuilder).unmarshalWithExactness([]byte(raw), &holder); err != nil || got != want {
+			t.Errorf("%s: exactness %d, error %v", raw, got, err)
+		}
+	}
 }
 `
