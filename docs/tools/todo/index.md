@@ -72,6 +72,7 @@ failure is a tool error, never a silent switch to another list.
 
 A shared list (`shared: true`) stays in memory: every conversation of the
 process sees it, and it does not survive a restart. A host whose session store
-cannot keep lists keeps each toolset's list in memory as well. A todo tool run
+cannot keep lists keeps each toolset's list in memory as well, and so does the
+small browser build, where each session builds its own toolsets. A todo tool run
 from a command (`!list_todos()`) is outside any conversation: it uses a list of
 the toolset's own, not the conversation's.

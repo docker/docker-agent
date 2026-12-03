@@ -505,9 +505,13 @@ func TestTodoTool_OwnStorageIgnoresConversationList(t *testing.T) {
 	require.NoError(t, err)
 	_, err = shared.(*ToolSet).handler.updateTodos(t.Context(), UpdateTodosArgs{Updates: []Update{{ID: "todo_0", Status: "completed"}}}, rt)
 	require.NoError(t, err)
+	browserShared := NewShared()
+	_, err = browserShared.handler.createTodo(t.Context(), CreateTodoArgs{Description: "Shared"}, rt)
+	require.NoError(t, err)
 	assert.Zero(t, rt.calls, "shared and custom-storage lists stay out of the conversation")
 	assert.True(t, tool.KeepsOwnList())
 	assert.True(t, shared.(*ToolSet).KeepsOwnList())
+	assert.True(t, browserShared.KeepsOwnList())
 	assert.False(t, New().KeepsOwnList())
 }
 

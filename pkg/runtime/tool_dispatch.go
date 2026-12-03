@@ -313,6 +313,9 @@ func (r *LocalRuntime) stateRoot(ctx context.Context, sess *session.Session, kin
 // todoLists binds the caller's todo toolsets to the conversation's lists, or
 // returns nil when the session store cannot keep them.
 func (r *LocalRuntime) todoLists(streamCtx context.Context, sess *session.Session, caller *agent.Agent) todotypes.ConversationLists {
+	if !todo.ConversationListsEnabled {
+		return nil
+	}
 	store, supported := r.sessionStore.(session.TodoListStore)
 	if !supported {
 		return nil
