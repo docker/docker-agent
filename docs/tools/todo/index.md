@@ -62,12 +62,12 @@ TO-DO panel and as the session's plan for ACP clients. A todo tool run from a
 command (`!list_todos()`, `${list_todos()}`) reads and writes the list of the
 conversation the command is typed in, as the agent does.
 
-A list the store has never written starts from the last list the conversation's
-history shows for that agent, so a branch, a fork, an imported conversation or
-one recorded before lists were stored keeps the IDs its history refers to. This
-needs a single todo toolset on the agent, shared ones included, since a recorded
-result does not say which toolset it came from: with several, each list starts
-empty, and the lists follow the toolsets' configuration order.
+A list the store has never written starts from the newest list the
+conversation's history shows for that agent, so a branch, a fork, an imported
+conversation or one recorded before lists were stored keeps the IDs its history
+refers to. This needs a single todo toolset on the agent, shared ones included,
+since a recorded result does not say which toolset it came from: with several,
+each list starts empty, and the lists follow the toolsets' configuration order.
 
 Deleting a session deletes its lists and those of its sub-sessions. A store
 failure is a tool error, never a silent switch to another list.

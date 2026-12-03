@@ -446,8 +446,8 @@ func (l *conversationTodoLists) ReadTodoList(ctx context.Context, owner any) (to
 	return l.seeded(list), nil
 }
 
-// todoListFromHistory returns the list of agentName's last successful todo
-// result in sess, its sub-sessions aside, with the highest ID it shows.
+// todoListFromHistory returns the newest of agentName's todo results in sess,
+// its sub-sessions aside: IDs only grow, and results may be out of order.
 func todoListFromHistory(sess *session.Session, agentName string) todotypes.List {
 	var list todotypes.List
 	todoCalls := make(map[string]bool)
@@ -465,19 +465,28 @@ func todoListFromHistory(sess *session.Session, agentName string) todotypes.List
 			if !todoCalls[msg.ToolCallID] || msg.IsError {
 				continue
 			}
-			if todos, ok := tools.DecodeResultMeta[[]todotypes.Todo](msg.ToolResultMeta); ok {
-				list = todotypes.List{Todos: todos}
+			todos, ok := tools.DecodeResultMeta[[]todotypes.Todo](msg.ToolResultMeta)
+			if !ok {
+				continue
 			}
-		}
-	}
-	for _, item := range list.Todos {
-		if n, ok := strings.CutPrefix(item.ID, "todo_"); ok {
-			if id, err := strconv.Atoi(n); err == nil && id > list.LastID {
-				list.LastID = id
+			if last := highestTodoID(todos); last >= list.LastID {
+				list = todotypes.List{Todos: todos, LastID: last}
 			}
 		}
 	}
 	return list
+}
+
+func highestTodoID(todos []todotypes.Todo) int {
+	highest := 0
+	for _, item := range todos {
+		if n, ok := strings.CutPrefix(item.ID, "todo_"); ok {
+			if id, err := strconv.Atoi(n); err == nil && id > highest {
+				highest = id
+			}
+		}
+	}
+	return highest
 }
 
 func isTodoTool(name string) bool {

@@ -210,8 +210,17 @@ func TestTodoListRootResolvedOnlyWhenUsed(t *testing.T) {
 	require.NoError(t, rt.Close())
 }
 
-// recordedTodos is a todo call of root and its result as a conversation records them.
-func recordedTodos(todos ...todo.Todo) []session.Item {
+// todoCalls is root's assistant message making a todo call per ID.
+func todoCalls(callIDs ...string) session.Item {
+	calls := make([]tools.ToolCall, 0, len(callIDs))
+	for _, id := range callIDs {
+		calls = append(calls, tools.ToolCall{ID: id, Type: "function", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos}})
+	}
+	return session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: calls}))
+}
+
+// todoResult is the result of root's todo call as a conversation records it.
+func todoResult(callID string, todos ...todo.Todo) session.Item {
 	meta, err := json.Marshal(todos)
 	if err != nil {
 		panic(err)
@@ -220,15 +229,14 @@ func recordedTodos(todos ...todo.Todo) []session.Item {
 	if err := json.Unmarshal(meta, &decoded); err != nil {
 		panic(err)
 	}
-	return []session.Item{
-		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
-			Role:      chat.MessageRoleAssistant,
-			ToolCalls: []tools.ToolCall{{ID: "old", Type: "function", Function: tools.FunctionCall{Name: todo.ToolNameCreateTodos}}},
-		})),
-		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
-			Role: chat.MessageRoleTool, ToolCallID: "old", Content: "recorded", ToolResultMeta: decoded,
-		})),
-	}
+	return session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleTool, ToolCallID: callID, Content: "recorded", ToolResultMeta: decoded,
+	}))
+}
+
+// recordedTodos is a todo call of root and its result.
+func recordedTodos(todos ...todo.Todo) []session.Item {
+	return []session.Item{todoCalls("old"), todoResult("old", todos...)}
 }
 
 func TestTodoListStartsFromHistory(t *testing.T) {
@@ -285,6 +293,34 @@ func TestTodoListStartsFromHistory(t *testing.T) {
 		var listed todo.ListTodosOutput
 		require.NoError(t, json.Unmarshal([]byte(res.Output), &listed))
 		assert.Equal(t, "pending", listed.Todos[0].Status, "the fork's list is its own")
+		require.NoError(t, rt.Close())
+	})
+
+	t.Run("fork of results recorded out of order", func(t *testing.T) {
+		t.Parallel()
+		ts := todo.New()
+		caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts))
+		store := session.NewInMemorySessionStore()
+		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+		plan := todo.Todo{ID: "todo_1", Description: "plan", Status: "pending"}
+		ship := todo.Todo{ID: "todo_2", Description: "ship", Status: "pending"}
+		// Two calls of a batch changed the list in turn and recorded their
+		// results the other way round.
+		parent := session.New(session.WithMessages([]session.Item{
+			todoCalls("first", "second"),
+			todoResult("second", plan, ship),
+			todoResult("first", plan),
+		}))
+		fork, err := session.ForkSession(parent, len(parent.MessagesSnapshot()))
+		require.NoError(t, err)
+		fork.ToolsApproved = true
+		require.NoError(t, store.UpdateSession(t.Context(), fork))
+
+		res := dispatchTodo(t, rt, fork, caller, ts, todo.ToolNameCreateTodo, `{"description":"announce"}`)
+		var out todo.CreateTodoOutput
+		require.NoError(t, json.Unmarshal([]byte(res.Output), &out))
+		assert.Equal(t, "todo_3", out.Created.ID, "no ID of the history is handed out again")
+		assert.Equal(t, []todo.Todo{plan, ship, out.Created}, out.AllTodos, "the newest recorded list is kept")
 		require.NoError(t, rt.Close())
 	})
 
