@@ -14,15 +14,15 @@ import (
 	"testing/synctest"
 
 	secretsengine "github.com/docker/secrets-engine/client"
-	"github.com/docker/secrets-engine/x/api"
-	"github.com/docker/secrets-engine/x/secrets"
+	clientconfig "github.com/docker/secrets-engine/client/config"
+	"github.com/docker/secrets-engine/secrets"
 	"github.com/stretchr/testify/assert"
 )
 
 func sdkDialError(reason secretsengine.ConnectReason, err error) error {
 	return &secretsengine.ConnectError{
 		Reason:     reason,
-		SocketPath: api.DesktopSocketPath(),
+		SocketPath: clientconfig.DesktopSocketPath(),
 		Err:        &net.OpError{Op: "dial", Net: "unix", Err: os.NewSyscallError("connect", err)},
 	}
 }

@@ -10,7 +10,7 @@ import (
 	"time"
 
 	secretsengine "github.com/docker/secrets-engine/client"
-	"github.com/docker/secrets-engine/x/api"
+	clientconfig "github.com/docker/secrets-engine/client/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,7 +131,7 @@ func TestNewSecretsEngineInfo(t *testing.T) {
 	unknown := sdkConnectError(secretsengine.ReasonUnknown)
 	wrappedDenied := fmt.Errorf("retrieve default account metadata: %w", denied)
 	accessDenied := fmt.Errorf("retrieve default account metadata: %w", errors.New("access denied"))
-	socket := api.DesktopSocketPath()
+	socket := clientconfig.DesktopSocketPath()
 
 	for _, tt := range []struct {
 		name       string
@@ -167,7 +167,7 @@ func TestNewSecretsEngineInfo(t *testing.T) {
 }
 
 func sdkConnectError(reason secretsengine.ConnectReason) *secretsengine.ConnectError {
-	return &secretsengine.ConnectError{Reason: reason, SocketPath: api.DesktopSocketPath(), Err: errors.New("dial failed")}
+	return &secretsengine.ConnectError{Reason: reason, SocketPath: clientconfig.DesktopSocketPath(), Err: errors.New("dial failed")}
 }
 
 func TestPrintAuthInfoText_Expired(t *testing.T) {

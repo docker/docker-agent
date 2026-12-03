@@ -11,8 +11,8 @@ import (
 	"time"
 
 	secretsengine "github.com/docker/secrets-engine/client"
+	clientconfig "github.com/docker/secrets-engine/client/config"
 	"github.com/docker/secrets-engine/client/dockerhub"
-	"github.com/docker/secrets-engine/x/api"
 
 	"github.com/docker/docker-agent/pkg/hubauth"
 )
@@ -37,7 +37,7 @@ var defaultSecretsEngine = sync.OnceValue(newSecretsEngine)
 
 // newSecretsEngine connects to Docker Desktop's secrets engine, reading staging sessions on staging.
 func newSecretsEngine() *secretsEngine {
-	client, err := secretsengine.New(secretsengine.WithSocketPath(api.DesktopSocketPath()))
+	client, err := secretsengine.New(secretsengine.WithSocketPath(clientconfig.DesktopSocketPath()))
 	if err != nil {
 		return &secretsEngine{clientErr: err}
 	}
