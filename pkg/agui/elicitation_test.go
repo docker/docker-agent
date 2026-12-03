@@ -22,6 +22,7 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -1006,4 +1007,37 @@ func TestStream_QueuedElicitationJoinsTheApprovalRound(t *testing.T) {
 		}
 		require.ElementsMatch(t, []string{"tool_call", "input_required"}, reasons, "attempt %d", i)
 	}
+}
+
+// A parked run holds the model calls of its own session only, until it is
+// resumed or canceled: background agents go on.
+func TestPauseGate_HoldsOnlyTheRunSession(t *testing.T) {
+	t.Parallel()
+
+	gate := &pauseGate{sessionID: "thread-session"}
+	held := func(ctx context.Context, sessionID string) <-chan struct{} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_, _ = gate.hold(ctx, &hooks.Input{SessionID: sessionID}, nil)
+		}()
+		return done
+	}
+
+	waitClosed(t, held(t.Context(), "thread-session"), "a streaming run is held")
+
+	gate.pause()
+	waitClosed(t, held(t.Context(), "background-session"), "another session is held")
+	own := held(t.Context(), "thread-session")
+	ctx, cancel := context.WithCancel(t.Context())
+	canceled := held(ctx, "thread-session")
+	select {
+	case <-own:
+		t.Fatal("the parked run's session is not held")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	waitClosed(t, canceled, "a canceled run stays held")
+	gate.resume()
+	waitClosed(t, own, "a resumed run stays held")
 }

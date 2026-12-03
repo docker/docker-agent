@@ -373,7 +373,7 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
-	gate := &pauseGate{}
+	gate := &pauseGate{sessionID: sess.ID}
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.agentName),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
@@ -826,9 +826,13 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Answered while waiting, e.g. canceled.
 			e = nil
 		}
+		// Held before the last check: a tool that stops waiting from now on
+		// leaves the run paused.
+		run.gate.pause()
 		// Up to the park: a request queued since the loop woke joins too.
 		asked = run.elicitations.live(append(asked, run.elicitations.take()...))
 		if e == nil && len(asked) == 0 {
+			run.gate.resume()
 			continue
 		}
 		p := s.park(reqCtx, run, tr, in, e, asked, writable, unbind)
@@ -889,8 +893,6 @@ func (s *server) park(ctx context.Context, run *liveRun, tr *translator, in *run
 		approval = newApproval(ctx, e.ToolCall, tr.wireID(e.AgentName, e.ToolCall.ID))
 	}
 	parked := s.approvals.newParkedRun(run, in.threadID, approval, asked, tr.paused())
-	// Before the registry: a resume may take the run as soon as it is parked.
-	run.gate.pause()
 	if !s.approvals.park(parked) {
 		run.cancel()
 		return nil

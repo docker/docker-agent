@@ -58,10 +58,13 @@ type liveRun struct {
 	release func()
 }
 
-// pauseGate holds the model calls of a parked run until a request streams it
-// again: a tool that stops waiting while the client sees the run paused
-// must not let the run go on unseen.
+// pauseGate holds the model calls of a parked run's session until a request
+// streams it again: a tool that stops waiting while the client sees the run
+// paused must not let the run go on unseen.
 type pauseGate struct {
+	// sessionID is the run's session; other sessions (background agents) go on.
+	sessionID string
+
 	mu sync.Mutex
 	// resumed is closed when the run streams again; nil while it streams.
 	resumed chan struct{}
@@ -92,7 +95,10 @@ func (g *pauseGate) resume() {
 
 // hold is a message transform: the runtime runs it before each model call.
 // A canceled run is released and fails the call itself.
-func (g *pauseGate) hold(ctx context.Context, _ *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+func (g *pauseGate) hold(ctx context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+	if in.SessionID != g.sessionID {
+		return msgs, nil
+	}
 	g.mu.Lock()
 	resumed := g.resumed
 	g.mu.Unlock()
