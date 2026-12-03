@@ -12,6 +12,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -314,6 +315,50 @@ func TestTodoListStartsFromHistory(t *testing.T) {
 		assert.JSONEq(t, `{"todos":[]}`, res.Output, "a recorded result does not say which toolset it came from")
 		require.NoError(t, rt.Close())
 	})
+}
+
+func TestTodoListSharedWithCommands(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"memory", "sqlite"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			store := session.NewInMemorySessionStore()
+			if kind == "sqlite" {
+				var err error
+				store, err = sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, store.Close()) })
+			}
+			ts := todo.New()
+			caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(ts),
+				agent.WithCommands(types.Commands{
+					"todos": {Instruction: "!list_todos()"},
+					"add":   {Instruction: `!create_todo(description="from a command")`},
+				}))
+			rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+			sess := session.New()
+			sess.ToolsApproved = true
+			require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+			res := dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameCreateTodo, `{"description":"from the agent"}`)
+			require.False(t, res.IsError, res.Output)
+			assert.Contains(t, ResolveSessionCommand(t.Context(), rt, sess, "/todos"), `"description":"from the agent"`, "a command reads the list the agent writes")
+			assert.Contains(t, ResolveSessionCommand(t.Context(), rt, sess, "/add"), `"id":"todo_2"`)
+			res = dispatchTodo(t, rt, sess, caller, ts, todo.ToolNameUpdateTodos, `{"updates":[{"id":"todo_2","status":"completed"}]}`)
+			assert.False(t, res.IsError, "the agent updates the todo a command created: %s", res.Output)
+
+			// A command can come before the first turn stores the session.
+			fresh := session.New()
+			fresh.ToolsApproved = true
+			assert.JSONEq(t, `{"todos":[]}`, ResolveSessionCommand(t.Context(), rt, fresh, "/todos"))
+			_, err := store.GetSession(t.Context(), fresh.ID)
+			require.ErrorIs(t, err, session.ErrNotFound, "reading a list stores no session")
+			assert.Contains(t, ResolveSessionCommand(t.Context(), rt, fresh, "/add"), `"id":"todo_1"`)
+			res = dispatchTodo(t, rt, fresh, caller, ts, todo.ToolNameListTodos, `{}`)
+			assert.Contains(t, res.Output, `"description":"from a command"`)
+			require.NoError(t, rt.Close())
+		})
+	}
 }
 
 func TestTodoListOwnStorageSpansConversations(t *testing.T) {

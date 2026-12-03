@@ -58,7 +58,9 @@ session store keeps it: the built-in SQLite store across reloads and restarts,
 so a resumed session (`--session`) finds the list its agent left, and the
 in-memory store for its lifetime. A sub-agent starts a new list for each task
 delegated to it. Reopening a session also shows its last list again, in the TUI's
-TO-DO panel and as the session's plan for ACP clients.
+TO-DO panel and as the session's plan for ACP clients. A todo tool run from a
+command (`!list_todos()`, `${list_todos()}`) reads and writes the list of the
+conversation the command is typed in, as the agent does.
 
 A list the store has never written starts from the last list the conversation's
 history shows for that agent, so a branch, a fork, an imported conversation or
@@ -73,6 +75,4 @@ failure is a tool error, never a silent switch to another list.
 A shared list (`shared: true`) stays in memory: every conversation of the
 process sees it, and it does not survive a restart. A host whose session store
 cannot keep lists keeps each toolset's list in memory as well, and so does the
-small browser build, where each session builds its own toolsets. A todo tool run
-from a command (`!list_todos()`) is outside any conversation: it uses a list of
-the toolset's own, not the conversation's.
+small browser build, where each session builds its own toolsets.

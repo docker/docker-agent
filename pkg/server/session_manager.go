@@ -1308,7 +1308,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			return nil, err
 		}
 	}
-	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, messages); err != nil {
+	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, sess, messages); err != nil {
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
@@ -2138,7 +2138,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 // then apply switches. This keeps each message's interpretation
 // consistent regardless of how earlier messages in the same batch might
 // have mutated the runtime.
-func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, messages []api.Message) error {
+func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, sess *session.Session, messages []api.Message) error {
 	originalAgent := rt.CurrentAgentName(ctx)
 
 	type pending struct {
@@ -2158,7 +2158,7 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 		switches = append(switches, pending{
 			idx:     i,
 			target:  cmd.Agent,
-			content: runtime.ResolveCommand(ctx, rt, messages[i].Content),
+			content: runtime.ResolveSessionCommand(ctx, rt, sess, messages[i].Content),
 		})
 	}
 

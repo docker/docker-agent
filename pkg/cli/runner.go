@@ -109,7 +109,7 @@ func Run(ctx context.Context, out *Printer, cfg Config, rt runtime.Runtime, sess
 			return nil
 		}
 
-		userMsg, attachedPath, err := PrepareUserMessage(ctx, rt, userInput, cfg.AttachmentPath)
+		userMsg, attachedPath, err := PrepareUserMessage(ctx, rt, sess, userInput, cfg.AttachmentPath)
 		if err != nil {
 			return fmt.Errorf("failed to prepare message: %w", err)
 		}
@@ -389,6 +389,7 @@ func Run(ctx context.Context, out *Printer, cfg Config, rt runtime.Runtime, sess
 // Parameters:
 //   - ctx: context for command resolution
 //   - rt: runtime for command resolution
+//   - sess: the session the input is for, whose state the command's tools share
 //   - userInput: the raw user input (may contain /commands and /attach directives)
 //   - globalAttachPath: attachment path from --attach flag (can be empty)
 //
@@ -397,10 +398,10 @@ func Run(ctx context.Context, out *Printer, cfg Config, rt runtime.Runtime, sess
 // attachment was used), and an error if agent switching fails. Callers should
 // pass the attachment path to session.Session.AddAttachedFile so sub-agents
 // inherit the file context.
-func PrepareUserMessage(ctx context.Context, rt runtime.Runtime, userInput, globalAttachPath string) (*session.Message, string, error) {
+func PrepareUserMessage(ctx context.Context, rt runtime.Runtime, sess *session.Session, userInput, globalAttachPath string) (*session.Message, string, error) {
 	// Resolve any /command to its prompt text BEFORE switching agents.
 	// This ensures the command is looked up in the original agent's command table.
-	resolvedContent := runtime.ResolveCommand(ctx, rt, userInput)
+	resolvedContent := runtime.ResolveSessionCommand(ctx, rt, sess, userInput)
 
 	// Switch the active agent if the /command targets a sub-agent.
 	// This must happen before the message is added to the session so the
