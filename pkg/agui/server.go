@@ -373,6 +373,7 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
+	gate := &pauseGate{}
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.agentName),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
@@ -381,6 +382,7 @@ func (s *server) handleRun(c echo.Context) error {
 		runtime.WithTracer(otel.Tracer(version.AppName)),
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
+		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
@@ -393,6 +395,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	owned = false
 	run := s.startRun(ctx, rt, sess, release)
+	run.gate = gate
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
@@ -722,6 +725,7 @@ type runner interface {
 // interrupt: the registry owns it then.
 func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInput) {
 	w := openStream(c)
+	run.gate.resume()
 
 	reqCtx := c.Request().Context()
 	unbind := context.AfterFunc(reqCtx, run.cancel)
@@ -885,6 +889,8 @@ func (s *server) park(ctx context.Context, run *liveRun, tr *translator, in *run
 		approval = newApproval(ctx, e.ToolCall, tr.wireID(e.AgentName, e.ToolCall.ID))
 	}
 	parked := s.approvals.newParkedRun(run, in.threadID, approval, asked, tr.paused())
+	// Before the registry: a resume may take the run as soon as it is parked.
+	run.gate.pause()
 	if !s.approvals.park(parked) {
 		run.cancel()
 		return nil

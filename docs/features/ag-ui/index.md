@@ -503,7 +503,8 @@ Rules:
   none.
 - A request whose tool stops waiting (canceled, or timed out by its MCP
   server) raises no interrupt if the run has not paused yet. Once the run is
-  paused, resolving it gets `400 Bad Request` (`can no longer be answered`): cancel
+  paused, it stays paused: the model is not called again until a resume.
+  Resolving the request gets `400 Bad Request` (`can no longer be answered`): cancel
   it, and the resumed run sends the tool's own result. Nothing of that resume
   was applied. If the tool stops waiting while the resume is applied, after
   another of its answers was delivered, the run resumes anyway: the late answer

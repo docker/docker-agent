@@ -12,6 +12,8 @@ import (
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -50,8 +52,57 @@ type liveRun struct {
 	events <-chan runtime.Event
 	// elicitations are the requests of the run's session not yet raised.
 	elicitations *elicitations
+	// gate holds the run's model calls while it is parked.
+	gate *pauseGate
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
+}
+
+// pauseGate holds the model calls of a parked run until a request streams it
+// again: a tool that stops waiting while the client sees the run paused
+// must not let the run go on unseen.
+type pauseGate struct {
+	mu sync.Mutex
+	// resumed is closed when the run streams again; nil while it streams.
+	resumed chan struct{}
+}
+
+func (g *pauseGate) pause() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.resumed == nil {
+		g.resumed = make(chan struct{})
+	}
+}
+
+func (g *pauseGate) resume() {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.resumed != nil {
+		close(g.resumed)
+		g.resumed = nil
+	}
+}
+
+// hold is a message transform: the runtime runs it before each model call.
+// A canceled run is released and fails the call itself.
+func (g *pauseGate) hold(ctx context.Context, _ *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+	g.mu.Lock()
+	resumed := g.resumed
+	g.mu.Unlock()
+	if resumed != nil {
+		select {
+		case <-resumed:
+		case <-ctx.Done():
+		}
+	}
+	return msgs, nil
 }
 
 // pendingApproval is a tool call that needs approval.

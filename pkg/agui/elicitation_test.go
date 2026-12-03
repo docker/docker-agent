@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -483,10 +484,54 @@ func TestElicitation_RetiredWhileParked(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the tool did not stop waiting")
 	}
+	// The client still sees the run paused: it must not go on unseen.
+	assert.Never(t, func() bool { return prov.callCount() > 1 }, 500*time.Millisecond, 10*time.Millisecond, "the parked run called the model")
 
 	status, _, body = server.post(t, resumeInput("thread-1", "run-2", resolved(id, elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, "its tool stopped waiting")
+	assert.Equal(t, 1, prov.callCount())
+
+	lines := server.run(t, resumeInput("thread-1", "run-2", cancelled(id)))
+	assert.Contains(t, toolResult(t, lines), "context canceled")
+	assert.Contains(t, lines, "TEXT_MESSAGE_CONTENT delta=ok messageId=m1")
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	assert.Equal(t, 2, prov.callCount())
+}
+
+// A run held after its tool stopped waiting still expires: it drains without
+// calling the model, and abandoning the interrupt reports the tool's result.
+func TestElicitation_RetiredWhileParkedThenExpired(t *testing.T) {
+	t.Parallel()
+
+	abort := make(chan struct{})
+	returned := make(chan struct{})
+	tool := abortingAskTool(func(tools.ToolCall) <-chan struct{} { return abort })
+	handler := tool.Handler
+	tool.Handler = func(ctx context.Context, call tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+		defer close(returned)
+		return handler(ctx, call, rt)
+	}
+	prov := script(toolCall("ask", "{}"), text("ok"))
+	server := elicitationServer(t, prov, true, tool)
+	id := pause(t, server)
+	close(abort)
+	waitClosed(t, returned, "the tool did not stop waiting")
+	// The runtime has the tool's result: it is held before the model call.
+	require.Eventually(t, func() bool {
+		sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+		return err == nil && slices.ContainsFunc(sess.GetAllMessages(), func(m session.Message) bool {
+			return m.Message.ToolCallID == "call-1"
+		})
+	}, 5*time.Second, 10*time.Millisecond)
+
+	evicted := make(chan struct{})
+	go func() {
+		defer close(evicted)
+		server.srv.approvals.evictExpired(time.Now().Add(defaultApprovalTTL + time.Minute))
+	}()
+	waitClosed(t, evicted, "the held run does not drain on expiry")
+	assert.Equal(t, 1, prov.callCount())
 
 	lines := server.run(t, resumeInput("thread-1", "run-2", cancelled(id)))
 	assert.Contains(t, toolResult(t, lines), "context canceled")
