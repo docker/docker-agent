@@ -621,7 +621,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		}
 		if prompt == nil && answered.given == 0 {
 			// A retry: nothing to store, and nothing left unanswered.
-			answered = &answers{}
+			answered = &answers{restream: answered.restream}
 		}
 		if prompt == nil {
 			// A handoff moved only the previous runtime's agent.

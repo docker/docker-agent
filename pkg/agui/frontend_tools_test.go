@@ -1006,12 +1006,15 @@ func TestFrontendTools_WithAnElicitation(t *testing.T) {
 	}
 }
 
-// failingAnswerStore fails AddMessage for tool results while fail is set,
-// and UpdateSession while failUpdate is set.
+// failingAnswerStore fails AddMessage for tool results while fail is set, or
+// past the inserts allowed while limited is set, and UpdateSession while
+// failUpdate is set.
 type failingAnswerStore struct {
 	session.Store
 
 	fail       atomic.Bool
+	limited    atomic.Bool
+	allowed    atomic.Int32
 	failUpdate atomic.Bool
 }
 
@@ -1023,7 +1026,7 @@ func (s *failingAnswerStore) UpdateSession(ctx context.Context, sess *session.Se
 }
 
 func (s *failingAnswerStore) AddMessage(ctx context.Context, sessionID string, msg *session.Message) (int64, error) {
-	if s.fail.Load() && msg.Message.Role == chat.MessageRoleTool {
+	if msg.Message.Role == chat.MessageRoleTool && (s.fail.Load() || s.limited.Load() && s.allowed.Add(-1) < 0) {
 		return 0, errors.New("disk full")
 	}
 	return s.Store.AddMessage(ctx, sessionID, msg)
@@ -1102,6 +1105,36 @@ func TestFrontendTools_AnswersNotStoredLeaveTheResumeUnapplied(t *testing.T) {
 		assert.Equal(t, []string{"c1: 2026-12-25", "c2: sunny"}, prov.toolResults(1))
 	})
 
+	// The answer left out is stored before the grant fails: the retry still
+	// streams its result, once.
+	t.Run("grant after an omitted answer", func(t *testing.T) {
+		t.Parallel()
+
+		var executions atomic.Int32
+		prov := script(calls(call("c2", "lookup", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+		store := &failingAnswerStore{Store: sqliteStore(t)}
+		server := approvalServer(t, prov, store, echoTool(&executions))
+
+		_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+		interrupt := interruptOf(t, events)
+		require.Equal(t, "c2", interrupt["toolCallId"], body)
+
+		history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "lookup"), assistantCall("c1", "pick_date")}
+		resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve-in-context"))}
+		input := inputWith("thread-1", "run-2", []any{pickDate}, resume, history...)
+
+		store.failUpdate.Store(true)
+		status, _, body := server.post(t, input)
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		store.failUpdate.Store(false)
+
+		lines := server.run(t, input)
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+		results := slices.DeleteFunc(toolResults(lines), func(l string) bool { return !strings.Contains(l, "toolCallId=c1") })
+		assert.Equal(t, []string{"TOOL_CALL_RESULT content=" + unansweredToolResult + " messageId=c1-result role=tool toolCallId=c1"}, results)
+		assert.Equal(t, []string{"c1: " + unansweredToolResult + " (error)", "c2: sunny"}, prov.toolResults(1))
+	})
+
 	t.Run("elicitation", func(t *testing.T) {
 		t.Parallel()
 
@@ -1132,6 +1165,79 @@ func TestFrontendTools_AnswersNotStoredLeaveTheResumeUnapplied(t *testing.T) {
 		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1], lines)
 		assert.ElementsMatch(t, []string{"c1: 2026-12-25", `c2: accept {"name":"Ada"}`}, prov.toolResults(1))
 	})
+}
+
+// A write of the results that fails part way leaves a request its identical
+// retry completes: each result reaches the model, and the client, once.
+func TestFrontendTools_PartlyStoredAnswers(t *testing.T) {
+	t.Parallel()
+
+	for _, answered := range []string{"c1", "c2"} {
+		for _, allowed := range []int32{0, 1} {
+			t.Run(fmt.Sprintf("%s answered, %d stored", answered, allowed), func(t *testing.T) {
+				t.Parallel()
+
+				omitted := map[string]string{"c1": "c2", "c2": "c1"}[answered]
+				prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "pick_date", `{}`)), text("Booked"))
+				store := &failingAnswerStore{Store: sqliteStore(t)}
+				server := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+
+				_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+				require.Equal(t, []any{"c1", "c2"}, pendingOf(t, events), body)
+
+				history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "pick_date")}
+				input := frontendInput("thread-1", "run-2", append(history, toolMsg(answered, "2026-12-25"))...)
+				store.allowed.Store(allowed)
+				store.limited.Store(true)
+				status, _, body := server.post(t, input)
+				require.Equal(t, http.StatusInternalServerError, status, body)
+				store.limited.Store(false)
+
+				lines := server.run(t, input)
+				assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+				assert.Equal(t, []string{"TOOL_CALL_RESULT content=" + unansweredToolResult + " messageId=" + omitted + "-result role=tool toolCallId=" + omitted}, toolResults(lines))
+				assert.ElementsMatch(t, []string{answered + ": 2026-12-25", omitted + ": " + unansweredToolResult + " (error)"}, prov.toolResults(1))
+			})
+		}
+	}
+}
+
+// A refused call has a stored result while its sibling waits: a request with
+// nothing new is still refused, and the refusal the client holds is not sent
+// again.
+func TestFrontendTools_RefusedSiblingIsNotARetry(t *testing.T) {
+	t.Parallel()
+
+	confirm := map[string]any{"name": "confirm", "description": "Ask the user to confirm"}
+	prov := script(calls(call("c1", "confirm", `{}`), call("c2", "pick_date", `{}`)), text("Booked"))
+	root := dagent.New("root", "test", dagent.WithModel(prov))
+	server := startServer(t, team.New(team.WithAgents(root), team.WithPermissions(permissions.NewCheckerFromRules(nil, nil, []string{"confirm"}))), session.NewInMemorySessionStore(), RunOptions{})
+	offered := []any{pickDate, confirm}
+
+	_, events, body := server.post(t, inputWith("thread-1", "run-1", offered, nil, userMsg("u1", "Book")))
+	require.Equal(t, []any{"c2"}, pendingOf(t, events), body)
+	refusal := toolResult(t, render(events))
+	require.Contains(t, refusal, "toolCallId=c1")
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "confirm"), toolMsg("c1", "denied"), assistantCall("c2", "pick_date")}
+	status, _, body := server.post(t, inputWith("thread-1", "run-2", offered, nil, history...))
+	assert.Equal(t, http.StatusBadRequest, status, body)
+
+	lines := server.run(t, inputWith("thread-1", "run-3", offered, nil, append(history, toolMsg("c2", "2026-12-25"))...))
+	assert.Empty(t, toolResults(lines))
+	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", lines[len(lines)-1])
+	assert.Contains(t, prov.toolResults(1), "c2: 2026-12-25")
+}
+
+// toolResults returns the TOOL_CALL_RESULT lines of a rendered stream.
+func toolResults(lines []string) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.HasPrefix(l, "TOOL_CALL_RESULT ") {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // The schemas AG-UI clients build are accepted: zod-to-json-schema (draft-07),

@@ -206,6 +206,9 @@ func (t *translator) stored(a *answers) {
 	for _, p := range a.unanswered {
 		t.answerOnStart(p.wire, p.agent, p.id, unansweredToolResult)
 	}
+	for _, p := range a.restream {
+		t.answerOnStart(p.wire, p.agent, p.id, p.result)
+	}
 }
 
 // answerOnStart streams content as the result of the call wire, stored before
