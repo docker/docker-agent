@@ -430,6 +430,7 @@ type call struct {
 	outOfBand bool           // true for nested actions not recorded in the model conversation
 	started   bool           // whether an out-of-band ToolCall event was emitted
 	prompted  bool           // whether an out-of-band confirmation was emitted
+	hideInput bool           // whether events, approval hooks and response transforms see the call without its arguments
 	lastError string         // latest synthesized error response
 
 	// pre_tool_use preempt-yolo lane result cache. The first
@@ -918,7 +919,16 @@ func (c *call) notifyApproval(ctx context.Context, decision, source string) {
 	if c.d.Hooks == nil {
 		return
 	}
-	c.d.Hooks.NotifyApprovalDecision(ctx, c.sess, c.a, c.tc, decision, source, string(c.safetyLabel().Class))
+	c.d.Hooks.NotifyApprovalDecision(ctx, c.sess, c.a, c.reportedCall(), decision, source, string(c.safetyLabel().Class))
+}
+
+// reportedCall is the call as events, approval hooks and response transforms see it.
+func (c *call) reportedCall() tools.ToolCall {
+	tc := c.tc
+	if c.hideInput {
+		tc.Function.Arguments = "{}"
+	}
+	return tc
 }
 
 // logAllow emits the auto-approval debug log appropriate to the reason
@@ -1261,11 +1271,14 @@ func (r callRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.
 		tc: tc, tool: tool, available: true, outOfBand: true,
 	}
 	// The session store keeps what a todo call writes: transform its input as
-	// the agent's, so redact_secrets scrubs a value the script computed.
+	// the agent's, so redact_secrets scrubs a value the script computed. No
+	// event has carried that input yet: a denial reports the call without it.
 	if tool.Category == "todo" {
+		c.hideInput = true
 		if _, blocked := c.transformToolInput(ctx); blocked {
 			return tools.ResultError(c.lastError), nil
 		}
+		c.hideInput = false
 	}
 	c.em.EmitToolCall(c.tc, tool, c.a.Name())
 	result, err := tool.Handler(ctx, c.tc, callRuntime{c})
@@ -1473,7 +1486,7 @@ func (c *call) transformToolResult(ctx context.Context, payload string, isError 
 	if c.d.Hooks == nil {
 		return payload, meta, documents
 	}
-	in := NewPostToolHooksInput(c.sess, c.tc, &tools.ToolCallResult{Output: payload, IsError: isError, Meta: meta})
+	in := NewPostToolHooksInput(c.sess, c.reportedCall(), &tools.ToolCallResult{Output: payload, IsError: isError, Meta: meta})
 	in.ToolCategory = c.tool.Category
 	in.ToolDocuments = documents
 	result := c.d.Hooks.Dispatch(ctx, c.a, hooks.EventToolResponseTransform, in)
