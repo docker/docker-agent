@@ -313,7 +313,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// pick the agent that actually runs, before anything is prepared for it.
 	var route *routeState
 	if starting {
-		route = r.beginRouting(sess)
+		route = r.startRouting(ctx, sess)
 	} else {
 		route = resume.State.Route
 	}

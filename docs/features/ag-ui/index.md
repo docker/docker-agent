@@ -558,7 +558,9 @@ in the next run.
   reference client inserts it there, before the messages of later calls). Set `error` to report
   a failed call: the model sees the content followed by the error. The run
   needs no new user message, and the agent that made the call continues the
-  turn, also after a handoff; a new user message starts at the entry agent. Results the
+  turn, also after a handoff or a route: its routing invocation goes on, so
+  `before_agent_run` does not fire again. A new user message starts at the
+  entry agent, under a new invocation. Results the
   thread already holds, resent as history, are ignored, including those of
   threads from earlier versions, which kept no `ag-ui.tool-calls` records
   (a suffixed `call_0-2` stands for the stored `call_0`). A `toolCallId` the
