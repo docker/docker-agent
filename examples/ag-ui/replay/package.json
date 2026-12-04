@@ -1,0 +1,8 @@
+{
+  "name": "ag-ui-replay",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ag-ui/client": "1.0.5"
+  }
+}
