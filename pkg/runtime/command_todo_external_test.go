@@ -1,0 +1,71 @@
+package runtime_test
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/jscommands"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+)
+
+// idleModel satisfies the runtime's model check; commands never call it.
+type idleModel struct{}
+
+func (idleModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/idle") }
+
+func (idleModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	return nil, errors.New("idle model")
+}
+
+func (idleModel) BaseConfig() base.Config { return base.Config{} }
+func (idleModel) MaxTokens() int          { return 0 }
+
+func TestCommandTodoWritesAreRedacted(t *testing.T) {
+	t.Parallel()
+	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	path := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	root := agent.New("root", "test", agent.WithModel(idleModel{}), agent.WithRedactSecrets(true), agent.WithToolSets(todo.New()),
+		agent.WithCommands(types.Commands{
+			"tool": {Instruction: `!create_todo(description="${args[0]}")`},
+			"js":   {Instruction: "${create_todo({description: args[0]})}"},
+		}))
+	r, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		runtime.WithSessionStore(store), runtime.WithCommandEvaluatorFactory(jscommands.Factory))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	sess := session.New()
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+	for _, command := range []string{"/tool", "/js"} {
+		out := runtime.ResolveSessionCommand(t.Context(), r, sess, command+" "+secret)
+		assert.Contains(t, out, `"description":"[REDACTED]"`, command)
+	}
+
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	var todos string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
+	assert.NotContains(t, todos, secret)
+	assert.Equal(t, 2, strings.Count(todos, `"description":"[REDACTED]"`), todos)
+}

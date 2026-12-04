@@ -11,7 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
@@ -119,7 +122,42 @@ func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Sess
 	if lists == nil {
 		return bindSkillRuntime(agentTools, rt), nil
 	}
+	agentTools = r.transformTodoInputs(sess, a, agentTools)
 	return bindSkillRuntime(agentTools, sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists}), nil
+}
+
+// transformTodoInputs runs a's tool_input_transform hooks, redact_secrets
+// included, on the todo calls a command makes, as the dispatcher does for the
+// agent's: the session store keeps what they write.
+func (r *LocalRuntime) transformTodoInputs(sess *session.Session, a *agent.Agent, agentTools []tools.Tool) []tools.Tool {
+	transformed := slices.Clone(agentTools)
+	for i, t := range transformed {
+		if t.Category != "todo" || t.Handler == nil {
+			continue
+		}
+		handler := t.Handler
+		transformed[i].Handler = func(ctx context.Context, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+			in := toolexec.NewHooksInput(sess, tc)
+			in.ToolCategory = t.Category
+			result := r.dispatchHook(ctx, a, hooks.EventToolInputTransform, in, nil)
+			if result != nil && !result.Allowed {
+				message := "The tool call was rejected by a " + string(hooks.EventToolInputTransform) + " hook."
+				if reason := strings.TrimSpace(result.Message); reason != "" {
+					message += " Reason: " + reason
+				}
+				return tools.ResultError(message), nil
+			}
+			if result != nil && result.ModifiedInput != nil {
+				arguments, err := json.Marshal(result.ModifiedInput)
+				if err != nil {
+					return nil, err
+				}
+				tc.Function.Arguments = string(arguments)
+			}
+			return handler(ctx, tc, rt)
+		}
+	}
+	return transformed
 }
 
 // sessionCommandRuntime lends the tools a command runs the conversation's
