@@ -13,160 +13,97 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/genai"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
-	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/testutil/geminiintegration"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-// TestNewRequestShape_Minimal verifies that a request with no tools, no
-// thinking override, and no structured output produces an all-zero-value
-// shape (aside from the API surface), matching the actual gemini-2.5-flash-image
-// image-generation request captured in production diagnostics.
-func TestNewRequestShape_Minimal(t *testing.T) {
-	t.Parallel()
-
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image"},
-		},
-		apiSurface: apiSurfaceGeminiAPI,
-	}
-
-	config := client.buildConfig(t.Context())
-	config.Tools = client.builtInTools()
-
-	shape := newRequestShape(client, config, 0, false)
-
-	assert.False(t, shape.ResponseModalitiesSet)
-	assert.Empty(t, shape.ResponseModalities)
-	assert.Equal(t, 0, shape.BuiltInToolCount)
-	assert.Empty(t, shape.BuiltInToolKinds)
-	assert.Equal(t, 0, shape.FunctionToolCount)
-	assert.False(t, shape.HasToolConfig)
-	assert.False(t, shape.StructuredOutputPresent)
-	assert.False(t, shape.ThinkingConfigSet)
-	assert.False(t, shape.NoThinkingRequested)
-	assert.Equal(t, apiSurfaceGeminiAPI, shape.APISurface)
-	assert.False(t, shape.OutputCapabilityEnabled)
+func shapeOf(t *testing.T, client *Client, requestTools []tools.Tool) RequestShape {
+	t.Helper()
+	req, err := client.buildChatRequest(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, requestTools)
+	require.NoError(t, err)
+	return newRequestShape(client, req)
 }
 
-// TestNewRequestShape_ToolsAndBuiltIns mirrors the tool-attachment logic in
-// CreateChatCompletionStream to verify the shape captures built-in tool
-// kinds/count, custom function count, ToolConfig mode, and the server-side
-// tool invocation flag Gemini requires when mixing built-ins with functions.
+func TestNewRequestShape_Minimal(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"})
+	client.apiSurface = apiSurfaceGeminiAPI
+
+	assert.Equal(t, RequestShape{APISurface: apiSurfaceGeminiAPI}, shapeOf(t, client, nil))
+}
+
 func TestNewRequestShape_ToolsAndBuiltIns(t *testing.T) {
 	t.Parallel()
+	client := newTestClient(latest.ModelConfig{
+		Model:        "gemini-4-neon",
+		ProviderOpts: map[string]any{"google_search": true, "google_maps": true},
+	})
+	client.apiSurface = apiSurfaceVertexAI
 
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{
-				Provider:     "google",
-				Model:        "gemini-2.5-flash",
-				ProviderOpts: map[string]any{"google_search": true, "google_maps": true},
-			},
-		},
-		apiSurface: apiSurfaceVertexAI,
-	}
-
-	config := client.buildConfig(t.Context())
-	config.Tools = client.builtInTools()
-
-	requestTools := []tools.Tool{
+	shape := shapeOf(t, client, []tools.Tool{
 		{Name: "read_file", Description: "reads a file", Parameters: map[string]any{"type": "object"}},
 		{Name: "write_file", Description: "writes a file", Parameters: map[string]any{"type": "object"}},
-	}
-	allTools, err := convertToolsToGemini(requestTools)
-	require.NoError(t, err)
-	config.Tools = append(config.Tools, allTools...)
-	config.ToolConfig = &genai.ToolConfig{
-		FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAuto},
-	}
-	if len(config.Tools) > len(allTools) {
-		config.ToolConfig.IncludeServerSideToolInvocations = new(true)
-	}
+	})
 
-	shape := newRequestShape(client, config, len(requestTools), false)
-
-	assert.Equal(t, 2, shape.BuiltInToolCount)
-	assert.ElementsMatch(t, []string{"google_search", "google_maps"}, shape.BuiltInToolKinds)
+	assert.Equal(t, []string{"google_search", "google_maps"}, shape.BuiltInToolKinds)
 	assert.Equal(t, 2, shape.FunctionToolCount)
-	assert.True(t, shape.HasToolConfig)
-	assert.Equal(t, string(genai.FunctionCallingConfigModeAuto), shape.FunctionCallingMode)
-	assert.True(t, shape.ServerSideToolInvocation, "mixing built-in and function tools must set the server-side invocation flag")
+	assert.True(t, shape.StreamFunctionCallArguments)
 	assert.Equal(t, apiSurfaceVertexAI, shape.APISurface)
 }
 
-// TestNewRequestShape_ResponseModalitiesNormalized verifies modality values
-// are trimmed, upper-cased, and de-duplicated, and that "set" reflects
-// presence independent of the normalized values.
-func TestNewRequestShape_ResponseModalitiesNormalized(t *testing.T) {
+func TestNewRequestShape_ImageOutput(t *testing.T) {
 	t.Parallel()
+	client := newTestClient(latest.ModelConfig{Model: "gemini-3.1-flash-image", OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}})
 
-	client := &Client{Config: base.Config{ModelConfig: latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image"}}}
-	config := client.buildConfig(t.Context())
-	config.ResponseModalities = []string{" text ", "IMAGE", "text", ""}
-
-	shape := newRequestShape(client, config, 0, false)
-
-	assert.True(t, shape.ResponseModalitiesSet)
-	assert.Equal(t, []string{"TEXT", "IMAGE"}, shape.ResponseModalities)
+	shape := shapeOf(t, client, nil)
+	assert.Equal(t, []string{"text", "image"}, shape.ResponseFormats)
+	assert.True(t, shape.OutputCapabilityKnown)
+	assert.True(t, shape.OutputCapabilityEnabled)
+	assert.False(t, shape.StructuredOutputPresent)
 }
 
 // TestNewRequestShape_NoThinkingRequested verifies that diagnostics preserve
-// the no-thinking intent even when a non-reasoning model omits ThinkingConfig.
+// the no-thinking intent even when a non-reasoning model gets no thinking
+// configuration.
 func TestNewRequestShape_NoThinkingRequested(t *testing.T) {
 	t.Parallel()
-
 	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
-		"google": {Models: map[string]modelsdev.Model{
-			"gemini-2.5-flash-image": {Reasoning: false},
-		}},
+		"google": {Models: map[string]modelsdev.Model{"gemini-3-pro-image": {Reasoning: false}}},
 	}})
-	client := &Client{
-		Config: base.Config{
-			ModelConfig:  latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image"},
-			ModelOptions: options.Apply(options.WithNoThinking(), options.WithModelsDevStore(store)),
-		},
-	}
-	config := client.buildConfig(t.Context())
+	client := newTestClient(latest.ModelConfig{Model: "gemini-3-pro-image"}, options.WithNoThinking(), options.WithModelsDevStore(store))
 
-	shape := newRequestShape(client, config, 0, false)
-
-	assert.False(t, shape.ThinkingConfigSet)
+	shape := shapeOf(t, client, nil)
+	assert.Empty(t, shape.ThinkingLevel)
 	assert.True(t, shape.NoThinkingRequested)
+}
+
+func TestNewRequestShape_Thinking(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon", ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}})
+
+	shape := shapeOf(t, client, nil)
+	assert.Equal(t, "high", shape.ThinkingLevel)
+	assert.Equal(t, "auto", shape.ThinkingSummaries)
 }
 
 // TestNewRequestShape_StructuredOutputPresent verifies structured-output
 // presence is captured as a boolean only — never the schema contents.
 func TestNewRequestShape_StructuredOutputPresent(t *testing.T) {
 	t.Parallel()
+	client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"}, options.WithStructuredOutput(&latest.StructuredOutput{
+		Schema: map[string]any{"type": "object", "properties": map[string]any{"secret_field_name": map[string]any{"type": "string"}}},
+	}))
 
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash"},
-			ModelOptions: options.Apply(options.WithStructuredOutput(&latest.StructuredOutput{
-				Schema: map[string]any{"type": "object", "properties": map[string]any{"secret_field_name": map[string]any{"type": "string"}}},
-			})),
-		},
-	}
-	config := client.buildConfig(t.Context())
-
-	shape := newRequestShape(client, config, 0, false)
-
+	shape := shapeOf(t, client, nil)
 	require.True(t, shape.StructuredOutputPresent)
-
-	// The shape must never carry the schema itself.
-	for _, attr := range shape.LogAttrs() {
-		if s, ok := attr.(string); ok {
-			assert.NotContains(t, s, "secret_field_name")
-		}
+	for _, attr := range flattenAttrs(shape.LogAttrs()) {
+		assert.NotContains(t, attr, "secret_field_name")
 	}
 }
 
@@ -174,64 +111,42 @@ func TestNewRequestShape_StructuredOutputPresent(t *testing.T) {
 // distinguish an explicit override while reporting the resolved capability.
 func TestNewRequestShape_OutputCapabilityUsesResolvedValue(t *testing.T) {
 	t.Parallel()
+	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
+		"google": {Models: map[string]modelsdev.Model{
+			"image-model": {Modalities: modelsdev.Modalities{Output: []string{"text", "image"}}},
+		}},
+	}})
 
-	tests := []struct {
+	for _, tt := range []struct {
 		name               string
 		outputCapabilities *latest.OutputCapabilitiesConfig
-		resolvedEnabled    bool
 		wantKnown          bool
 		wantEnabled        bool
 	}{
-		{name: "catalogue enabled", outputCapabilities: nil, resolvedEnabled: true, wantKnown: false, wantEnabled: true},
-		{name: "declared false", outputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(false)}, wantKnown: true, wantEnabled: false},
-		{name: "declared true", outputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}, resolvedEnabled: true, wantKnown: true, wantEnabled: true},
-	}
-
-	for _, tt := range tests {
+		{name: "catalogue enabled", wantEnabled: true},
+		{name: "declared false", outputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(false)}, wantKnown: true},
+		{name: "declared true", outputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}, wantKnown: true, wantEnabled: true},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
+			client := newTestClient(latest.ModelConfig{Model: "image-model", OutputCapabilities: tt.outputCapabilities}, options.WithModelsDevStore(store))
 
-			client := &Client{
-				Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:           "google",
-						Model:              "gemini-2.5-flash-image",
-						OutputCapabilities: tt.outputCapabilities,
-					},
-				},
-				apiSurface: apiSurfaceGeminiAPI,
-			}
-			config := client.buildConfig(t.Context())
-
-			shape := newRequestShape(client, config, 0, tt.resolvedEnabled)
+			shape := shapeOf(t, client, nil)
 			assert.Equal(t, tt.wantKnown, shape.OutputCapabilityKnown)
 			assert.Equal(t, tt.wantEnabled, shape.OutputCapabilityEnabled)
 		})
 	}
 }
 
-// TestRequestShape_LogAttrsNeverLeaksToolSchemas is the core safety
-// regression for this diagnostic: it builds a request with a function tool
-// carrying a marker description and parameter schema, then verifies that
-// nothing serialized by LogAttrs (or logged through CreateChatCompletionStream)
-// contains that marker. This is exactly the kind of leak the previous
-// per-tool debug logging in CreateChatCompletionStream produced.
+// TestRequestShape_LogAttrsNeverLeaksToolSchemas verifies nothing serialized
+// by LogAttrs carries a tool's name, description, or parameter schema.
 func TestRequestShape_LogAttrsNeverLeaksToolSchemas(t *testing.T) {
 	t.Parallel()
-
 	const marker = "SECRET_TOOL_DESCRIPTION_MARKER"
 
-	client := &Client{Config: base.Config{ModelConfig: latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash"}}}
-	config := client.buildConfig(t.Context())
-
-	requestTools := []tools.Tool{
+	shape := shapeOf(t, newTestClient(latest.ModelConfig{Model: "gemini-4-neon"}), []tools.Tool{
 		{Name: "danger_tool", Description: marker, Parameters: map[string]any{"type": "object", "properties": map[string]any{marker: map[string]any{"type": "string"}}}},
-	}
-	allTools, err := convertToolsToGemini(requestTools)
-	require.NoError(t, err)
-	config.Tools = allTools
-
-	shape := newRequestShape(client, config, len(requestTools), false)
+	})
 
 	for _, attr := range flattenAttrs(shape.LogAttrs()) {
 		assert.NotContains(t, attr, marker, "RequestShape must never carry tool descriptions or schemas")
@@ -274,7 +189,7 @@ func TestCreateChatCompletionStream_DebugLogNeverLeaksToolSchemas(t *testing.T) 
 	}))
 	defer server.Close()
 
-	cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash", BaseURL: server.URL}
+	cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-4-neon", BaseURL: server.URL}
 	env := environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "test-key"})
 
 	client, err := NewClient(t.Context(), cfg, env)

@@ -358,7 +358,7 @@ Attached files are also recorded on the session so sub-agents spawned by task tr
 
 ## Generated Media
 
-Some models (e.g. Gemini image-output models like `gemini-2.5-flash-image`)
+Some models (e.g. Gemini image-output models like `gemini-3.1-flash-image`)
 are designed to generate an image directly as part of their reply, not just
 describe one. Whether Docker Agent asks a model for image output is decided by
 [`output_capabilities.image`](../../configuration/models/index.md#output-capabilities)
