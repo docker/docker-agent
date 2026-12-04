@@ -3,6 +3,22 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.170.1] - 2026-12-04
+
+This release adds a festive snow animation to the startup banner during December and fixes OpenAI error messages to include the request ID for easier debugging.
+
+## What's New
+- Adds a snow animation to the startup banner chat pane from December 1–26, with falling flakes and a growing drift along the bottom; respects `DOCKER_AGENT_REDUCE_MOTION` and `NO_COLOR` opt-outs
+
+## Bug Fixes
+- Fixes OpenAI error messages to include the server's `X-Request-Id` header, making it possible to match failed requests with server-side logs
+### Pull Requests
+
+- [#5121](https://github.com/docker/docker-agent/pull/5121) - docs: update CHANGELOG.md for v1.170.0
+- [#5123](https://github.com/docker/docker-agent/pull/5123) - feat(tui): let snow fall around the startup banner in December
+- [#5124](https://github.com/docker/docker-agent/pull/5124) - fix(openai): keep the X-Request-Id of failed requests in the error
+
+
 ## [v1.170.0] - 2026-12-04
 
 This release fixes OpenAI refusal handling, adds MCP elicitation support through AG-UI interrupts, and adds UncensoredLabs to the built-in provider catalog.
@@ -7973,3 +7989,5 @@ This release improves the terminal user interface with better error handling and
 [v1.168.1]: https://github.com/docker/docker-agent/releases/tag/v1.168.1
 
 [v1.170.0]: https://github.com/docker/docker-agent/releases/tag/v1.170.0
+
+[v1.170.1]: https://github.com/docker/docker-agent/releases/tag/v1.170.1
