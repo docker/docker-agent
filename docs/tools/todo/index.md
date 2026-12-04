@@ -69,6 +69,13 @@ refers to. This needs a single todo toolset on the agent, shared ones included,
 since a recorded result does not say which toolset it came from: with several,
 each list starts empty, and the lists follow the toolsets' configuration order.
 
+A todo tool run through [code mode](../../features/code-mode/index.md)
+(`code_mode_tools`) or from a command records no todo result in the history.
+The store keeps its changes, so a resumed session has them, but a branch or a
+fork starts without them and may hand out an ID the conversation already used.
+A reopened session's TO-DO panel and ACP plan, which come from the history,
+miss them too.
+
 Deleting a session deletes its lists and those of its sub-sessions. A store
 failure is a tool error, never a silent switch to another list.
 
