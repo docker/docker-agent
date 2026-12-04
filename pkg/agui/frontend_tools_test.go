@@ -681,6 +681,38 @@ func TestFrontendTools_HandoffTargets(t *testing.T) {
 	assert.Contains(t, body, `tools[0]: name \"lookup\" is a tool of agent \"booker\"`)
 }
 
+// A forced handoff or a route also moves the thread's session to another
+// agent: its tools take precedence over a frontend tool of the same name.
+func TestFrontendTools_RouteTargets(t *testing.T) {
+	t.Parallel()
+
+	for name, opt := range map[string]func(target *dagent.Agent) dagent.Opt{
+		"force_handoff": dagent.WithForceHandoff,
+		"routing": func(*dagent.Agent) dagent.Opt {
+			return dagent.WithRouting(dagent.Routing{AllowedAgents: []string{"booker"}})
+		},
+		"default route": func(*dagent.Agent) dagent.Opt { return dagent.WithRouting(dagent.Routing{DefaultAgent: "booker"}) },
+		"two hops apart": func(target *dagent.Agent) dagent.Opt {
+			return dagent.WithHandoffs(dagent.New("relay", "You relay", dagent.WithForceHandoff(target)))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var executions atomic.Int32
+			target := dagent.New("booker", "You book", dagent.WithModel(script(text("booked"))), dagent.WithTools(echoTool(&executions)))
+			rootProv := script(text("hi"))
+			root := dagent.New("root", "You route", dagent.WithModel(rootProv), opt(target))
+			server := startServer(t, team.New(team.WithAgents(root, target)), session.NewInMemorySessionStore(), RunOptions{})
+
+			status, _, body := server.post(t, inputWith("thread-1", "run-1", []any{map[string]any{"name": "lookup"}}, nil, userMsg("u1", "Book")))
+			assert.Equal(t, http.StatusBadRequest, status)
+			assert.Contains(t, body, `tools[0]: name \"lookup\" is a tool of agent \"booker\"`)
+			assert.Zero(t, rootProv.callCount())
+		})
+	}
+}
+
 // Cancelling an expired interrupt: the frontend call of its turn is answered
 // with the cancel, or stays the client's to answer.
 func TestFrontendTools_CancelledExpiredInterrupt(t *testing.T) {
