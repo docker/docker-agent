@@ -198,6 +198,7 @@ func (s *server) storeAnswers(ctx context.Context, sess *session.Session, thread
 
 // checkToolNames rejects a frontend tool named like a tool of an agent that
 // runs in the thread's session: the entry agent and its handoff targets.
+// Catalog tools count whether or not a model of the agent can search them.
 func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
 	if len(frontend) == 0 {
 		return 0, nil
@@ -212,7 +213,7 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 	for len(queue) > 0 {
 		a := queue[0]
 		queue = queue[1:]
-		list, err := a.Tools(ctx)
+		list, err := a.ToolsWithCatalog(ctx)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
 			return http.StatusInternalServerError, errors.New("failed to list the tools of the agent")

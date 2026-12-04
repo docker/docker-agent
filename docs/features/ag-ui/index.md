@@ -208,7 +208,7 @@ nothing: the same `threadId` still accepts a valid request.
 | `threadId`       | Required, at most 256 bytes. Starts with a letter or digit and contains only letters, digits, `.`, `_` and `-` (a UUID qualifies). |
 | `runId`          | Required, at most 256 bytes.                                               |
 | `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and text content; `error`, when set, must be a string. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
-| `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct and not the name of a tool of the entry agent or of its handoff targets; a `description` of at most 8 KiB; and `parameters`, absent or a JSON schema with `"type": "object"`. See [Frontend tools](#frontend-tools). |
+| `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of the entry agent or of its handoff targets, catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
@@ -540,8 +540,8 @@ in the next run.
 - **Who gets them.** The tools of a run are offered to the agent the thread
   runs: the entry agent and the agents it hands off to. Sub-agents reached
   through `transfer_task` and background agents don't get them. A tool name
-  that is already a tool of one of those agents is rejected with
-  `400 Bad Request`.
+  that is already a tool of one of those agents (catalog tools included) is
+  rejected with `400 Bad Request`.
 - **Per run.** The thread does not store the tools: send them on every run that
   offers them.
 - **The call.** The run streams `TOOL_CALL_START`, `TOOL_CALL_ARGS` and
@@ -574,8 +574,11 @@ in the next run.
 The server does not run a frontend call, so it never asks for approval and
 the [tool safety](#tool-safety) policy, which weighs what the server runs,
 neither denies it nor skips its hooks: running it is the application's
-decision. Under every policy, a permission deny rule and `pre_tool_use` hooks
-still refuse it. A refused call gets an error `TOOL_CALL_RESULT` in the stream
+decision. An `ask:` permission rule, a `pre_tool_use` hook that answers `ask`
+and `permission_request` hooks don't prompt for it either. Under every policy,
+a permission deny rule still refuses it, and so do `pre_tool_use` hooks unless
+an `allow:` or `ask:` rule matched it (such a match skips them, as for any
+tool). A refused call gets an error `TOOL_CALL_RESULT` in the stream
 and is not pending.
 
 ### With tool approval
