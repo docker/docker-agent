@@ -1,0 +1,799 @@
+package agui
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	dagent "github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/permissions"
+	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
+)
+
+var pickDate = map[string]any{
+	"name":        "pick_date",
+	"description": "Ask the user for a date",
+	"parameters":  map[string]any{"type": "object", "properties": map[string]any{"after": map[string]any{"type": "string"}}},
+}
+
+func userMsg(id, content string) map[string]any {
+	return map[string]any{"id": id, "role": "user", "content": content}
+}
+
+// assistantCall is the assistant message the reference client builds for a
+// started call: its ID is the call's.
+func assistantCall(callID, name string) map[string]any {
+	return map[string]any{"id": callID, "role": "assistant", "toolCalls": []map[string]any{{
+		"id": callID, "type": "function", "function": map[string]any{"name": name, "arguments": "{}"},
+	}}}
+}
+
+func toolMsg(callID, content string) map[string]any {
+	return map[string]any{"id": callID + "-answer", "role": "tool", "toolCallId": callID, "content": content}
+}
+
+// frontendInput builds a RunAgentInput that offers pick_date.
+func frontendInput(threadID, runID string, messages ...map[string]any) string {
+	return inputWith(threadID, runID, []any{pickDate}, nil, messages...)
+}
+
+func inputWith(threadID, runID string, offered []any, resume []map[string]any, messages ...map[string]any) string {
+	in := map[string]any{"threadId": threadID, "runId": runID, "messages": messages, "tools": offered}
+	if resume != nil {
+		in["resume"] = resume
+	}
+	body, err := json.Marshal(in)
+	if err != nil {
+		panic(err)
+	}
+	return string(body)
+}
+
+// calls streams the given calls in one turn.
+func calls(tcs ...tools.ToolCall) []chat.MessageStreamResponse {
+	return []chat.MessageStreamResponse{
+		delta(chat.MessageDelta{ToolCalls: tcs}),
+		{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonToolCalls}}},
+	}
+}
+
+func call(id, name, args string) tools.ToolCall {
+	return tools.ToolCall{ID: id, Type: "function", Function: tools.FunctionCall{Name: name, Arguments: args}}
+}
+
+// toolResults returns the tool results the n-th model call received.
+func (p *scriptedProvider) toolResults(n int) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var out []string
+	for _, m := range p.calls[n] {
+		if m.Role == chat.MessageRoleTool {
+			line := m.ToolCallID + ": " + m.Content
+			if m.IsError {
+				line += " (error)"
+			}
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func (p *scriptedProvider) offeredTo(n int) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.offered[n]
+}
+
+func pendingOf(t *testing.T, events []wireEvent) []any {
+	t.Helper()
+
+	require.NotEmpty(t, events)
+	last := events[len(events)-1]
+	require.Equal(t, "RUN_FINISHED", last.kind())
+	outcome, ok := last["outcome"].(map[string]any)
+	require.True(t, ok, "RUN_FINISHED has no outcome: %v", last)
+	assert.Equal(t, "success", outcome["type"])
+	assert.NotContains(t, outcome, "interrupts")
+	return outcome["pendingToolCallIds"].([]any)
+}
+
+func storedMessages(t *testing.T, server *testServer) int {
+	t.Helper()
+
+	sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	return len(sess.GetAllMessages())
+}
+
+func TestFrontendTools_CallIsLeftToTheClient(t *testing.T) {
+	t.Parallel()
+
+	prov := script(toolCall("pick_date", `{"after":`, `"today"}`), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book a table")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"TOOL_CALL_START toolCallId=call-1 toolCallName=pick_date",
+		`TOOL_CALL_ARGS delta={"after": toolCallId=call-1`,
+		`TOOL_CALL_ARGS delta="today"} toolCallId=call-1`,
+		"TOOL_CALL_END toolCallId=call-1",
+		"RUN_FINISHED outcome=map[pendingToolCallIds:[call-1] type:success] runId=run-1 threadId=thread-1",
+	}, render(events))
+	assert.Equal(t, []any{"call-1"}, pendingOf(t, events))
+	assert.Equal(t, []string{"call-1"}, pendingToolCalls(events))
+	assert.Equal(t, []string{"pick_date"}, prov.offeredTo(0))
+	assert.Equal(t, 1, prov.callCount())
+
+	// The next run brings the result and no prompt.
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread-1",
+		"TEXT_MESSAGE_START messageId=m1 role=assistant",
+		"TEXT_MESSAGE_CONTENT delta=Booked messageId=m1",
+		"TEXT_MESSAGE_END messageId=m1",
+		"RUN_FINISHED runId=run-2 threadId=thread-1",
+	}, server.run(t, frontendInput("thread-1", "run-2",
+		userMsg("u1", "Book a table"), assistantCall("call-1", "pick_date"), toolMsg("call-1", "2026-12-25"))))
+	assert.Equal(t, []string{"call-1: 2026-12-25"}, prov.toolResults(1))
+	assert.Equal(t, []string{"user: Book a table", "assistant: "}, prov.conversation(1))
+}
+
+func TestFrontendTools_ErrorResult(t *testing.T) {
+	t.Parallel()
+
+	prov := script(toolCall("pick_date", `{}`), text("Never mind"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book a table")))
+
+	answer := toolMsg("call-1", "")
+	answer["error"] = "the user closed the picker"
+	server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book a table"), assistantCall("call-1", "pick_date"), answer))
+	assert.Equal(t, []string{"call-1: Error: the user closed the picker (error)"}, prov.toolResults(1))
+}
+
+func TestFrontendTools_TwoCallsInOneTurn(t *testing.T) {
+	t.Parallel()
+
+	prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "pick_date", `{"after":"c1"}`)), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Two dates")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []any{"c1", "c2"}, pendingOf(t, events))
+	assert.Equal(t, 1, prov.callCount())
+
+	// Answered in another order, stored in call order.
+	server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Two dates"),
+		assistantCall("c1", "pick_date"), assistantCall("c2", "pick_date"),
+		toolMsg("c2", "2026-12-26"), toolMsg("c1", "2026-12-25")))
+	assert.Equal(t, []string{"c1: 2026-12-25", "c2: 2026-12-26"}, prov.toolResults(1))
+}
+
+func TestFrontendTools_WithAServerTool(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	lines := render(events)
+	require.Len(t, lines, 9, lines)
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"TOOL_CALL_START toolCallId=c1 toolCallName=pick_date",
+		"TOOL_CALL_ARGS delta={} toolCallId=c1",
+		"TOOL_CALL_START toolCallId=c2 toolCallName=lookup",
+		"TOOL_CALL_ARGS delta={} toolCallId=c2",
+	}, lines[:5])
+	// The dispatcher may run c2 before or after it hands c1 to the client.
+	assert.ElementsMatch(t, []string{
+		"TOOL_CALL_END toolCallId=c2",
+		"TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2",
+		"TOOL_CALL_END toolCallId=c1",
+	}, lines[5:8])
+	assert.Less(t, slices.Index(lines, "TOOL_CALL_END toolCallId=c2"), slices.Index(lines, "TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2"))
+	assert.Equal(t, "RUN_FINISHED outcome=map[pendingToolCallIds:[c1] type:success] runId=run-1 threadId=thread-1", lines[8])
+	assert.EqualValues(t, 1, executions.Load())
+
+	// The client resends the server's result as history.
+	server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book"),
+		assistantCall("c1", "pick_date"), assistantCall("c2", "lookup"),
+		toolMsg("c2", "sunny"), toolMsg("c1", "2026-12-25")))
+	assert.Equal(t, []string{"c2: sunny", "c1: 2026-12-25"}, prov.toolResults(1))
+	assert.EqualValues(t, 1, executions.Load())
+}
+
+// @ag-ui/client places a result after the message of its call, before the
+// messages of the turn's later calls.
+func TestFrontendTools_AnswerBeforeALaterCall(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"), text("Done"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+
+	history := []map[string]any{
+		userMsg("u1", "Book"),
+		assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25"),
+		assistantCall("c2", "lookup"), toolMsg("c2", "sunny"),
+	}
+	server.run(t, frontendInput("thread-1", "run-2", history...))
+	assert.ElementsMatch(t, []string{"c1: 2026-12-25", "c2: sunny"}, prov.toolResults(1))
+
+	// A new turn: the tool messages of the previous one are history.
+	history = append(history, map[string]any{"id": "a1", "role": "assistant", "content": "Booked"}, userMsg("u2", "Thanks"))
+	server.run(t, frontendInput("thread-1", "run-3", history...))
+	assert.Equal(t, 3, prov.callCount())
+	assert.EqualValues(t, 1, executions.Load())
+
+	// An unknown result in the new turn is still refused.
+	status, _, body := server.post(t, frontendInput("thread-1", "run-4", append(history, map[string]any{"id": "a2", "role": "assistant", "content": "Done"}, userMsg("u3", "Again"), toolMsg("c9", "x"))...))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, `tool call \"c9\" is unknown on this thread`)
+}
+
+// A turn with a call needing approval pauses on the interrupt: the frontend
+// call is answered with the resume.
+func TestFrontendTools_WithAnApproval(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		answers []map[string]any
+		early   []string
+		want    []string
+	}{
+		"answered": {[]map[string]any{toolMsg("c1", "2026-12-25")}, nil, []string{"c1: 2026-12-25", "c2: sunny"}},
+		"unanswered": {
+			nil,
+			[]string{"TOOL_CALL_RESULT content=" + unansweredToolResult + " messageId=c1-result role=tool toolCallId=c1"},
+			[]string{"c1: " + unansweredToolResult + " (error)", "c2: sunny"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var executions atomic.Int32
+			prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+			server := approvalServer(t, prov, sqliteStore(t), echoTool(&executions))
+
+			status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+			require.Equal(t, http.StatusOK, status, body)
+			interrupt := interruptOf(t, events)
+			assert.Equal(t, "c2", interrupt["toolCallId"])
+			assert.NotContains(t, events[len(events)-1]["outcome"], "pendingToolCallIds")
+			assert.Equal(t, 1, prov.callCount())
+
+			history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "lookup")}
+			resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve"))}
+			// The server answers the call the client left: the client sees its result.
+			want := append(append([]string{"RUN_STARTED runId=run-2 threadId=thread-1"}, tc.early...),
+				"TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2",
+				"TEXT_MESSAGE_START messageId=m1 role=assistant",
+				"TEXT_MESSAGE_CONTENT delta=Booked messageId=m1",
+				"TEXT_MESSAGE_END messageId=m1",
+				"RUN_FINISHED runId=run-2 threadId=thread-1",
+			)
+			assert.Equal(t, want, server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, append(history, tc.answers...)...)))
+			assert.Equal(t, tc.want, prov.toolResults(1))
+			assert.EqualValues(t, 1, executions.Load())
+		})
+	}
+}
+
+// An invalid answer to a resume leaves the run parked.
+func TestFrontendTools_InvalidResumeAnswerLeavesTheRunParked(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+	server := approvalServer(t, prov, session.NewInMemorySessionStore(), echoTool(&executions))
+
+	_, events, _ := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	resume := []map[string]any{resolved(interruptOf(t, events)["id"].(string), decision("approve"))}
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "lookup")}
+
+	status, _, body := server.post(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, append(history, toolMsg("c9", "x"))...))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, `tool call \"c9\" is unknown on this thread`)
+	assert.Zero(t, executions.Load())
+
+	lines := server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1], lines)
+	assert.Equal(t, []string{"c1: 2026-12-25", "c2: sunny"}, prov.toolResults(1))
+}
+
+// The XML fallback numbers the calls of every turn from call_0: the
+// frontend call reuses the ID of the server call before it.
+func TestFrontendTools_ReusedCallID(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	xmlCall := func(name string) []chat.MessageStreamResponse {
+		return text(`<tool_call>{"name":"` + name + `","arguments":{}}</tool_call>`)
+	}
+	prov := script(xmlCall("lookup"), xmlCall("pick_date"), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []any{"call_0-2"}, pendingOf(t, events))
+
+	server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book"),
+		assistantCall("call_0", "lookup"), toolMsg("call_0", "sunny"),
+		assistantCall("call_0-2", "pick_date"), toolMsg("call_0-2", "2026-12-25")))
+	assert.Equal(t, []string{"call_0: sunny", "call_0: 2026-12-25"}, prov.toolResults(2))
+}
+
+func TestFrontendTools_PendingCallSurvivesRestart(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	prov := script(calls(call("c1", "pick_date", `{}`)), calls(call("c1", "pick_date", `{}`)), text("Booked"))
+
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+	_, events, _ := before.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	assert.Equal(t, []any{"c1"}, pendingOf(t, events))
+	require.NoError(t, store.Close())
+
+	reopened, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+	_, events, _ = after.post(t, frontendInput("thread-1", "run-2", history...))
+	assert.Equal(t, []string{"c1: 2026-12-25"}, prov.toolResults(1))
+	// The wire IDs used before the restart stay taken.
+	require.Equal(t, []any{"c1-2"}, pendingOf(t, events))
+
+	after.run(t, frontendInput("thread-1", "run-3", append(history, assistantCall("c1-2", "pick_date"), toolMsg("c1-2", "2026-12-26"))...))
+	assert.Equal(t, []string{"c1: 2026-12-25", "c1: 2026-12-26"}, prov.toolResults(2))
+}
+
+func TestFrontendTools_RejectsInvalidAnswers(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c1", "pick_date", `{}`)), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), sqliteStore(t), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	stored := storedMessages(t, server)
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date")}
+	lookup := map[string]any{"name": "lookup"}
+	for name, tc := range map[string]struct {
+		body string
+		want string
+	}{
+		"unknown call":         {frontendInput("thread-1", "run-2", append(history, toolMsg("c9", "x"))...), `tool call \"c9\" is unknown on this thread`},
+		"tool of the agent":    {inputWith("thread-1", "run-2", []any{lookup}, nil, append(history, toolMsg("c1", "x"))...), `tools[0]: name \"lookup\" is a tool of agent \"root\"`},
+		"no answer, no prompt": {frontendInput("thread-1", "run-2", history...), "must end with a user message or tool results"},
+		"answer on a new thread": {
+			frontendInput("thread-2", "run-2", append(history, toolMsg("c1", "x"))...), `tool call \"c1\" is unknown on this thread`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			status, _, body := server.post(t, tc.body)
+			assert.Equal(t, http.StatusBadRequest, status)
+			assert.Contains(t, body, tc.want)
+		})
+	}
+
+	assert.Equal(t, stored, storedMessages(t, server))
+	assert.Equal(t, 1, prov.callCount())
+	_, err := server.store.GetSession(t.Context(), sessionIDFor("thread-2"))
+	require.Error(t, err)
+
+	server.run(t, frontendInput("thread-1", "run-2", append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Equal(t, []string{"c1: 2026-12-25"}, prov.toolResults(1))
+
+	// Resent once answered, the result is history: it is not stored twice.
+	stored = storedMessages(t, server)
+	status, _, body := server.post(t, frontendInput("thread-1", "run-3", append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "no new user message")
+	assert.Equal(t, stored, storedMessages(t, server))
+}
+
+// A failed run stores its calls too: the client resends the results it got,
+// under wire IDs the thread made unique.
+func TestFrontendTools_FailedRunKeepsItsCalls(t *testing.T) {
+	t.Parallel()
+
+	var prov *scriptedProvider
+	failing := tools.Tool{
+		Name:       "lookup",
+		Parameters: map[string]any{},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			prov.setErr(assert.AnError)
+			return tools.ResultSuccess("sunny"), nil
+		},
+	}
+	prov = script(calls(call("c1", "pick_date", `{}`)), calls(call("c1", "lookup", `{}`)), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(failing)), session.NewInMemorySessionStore(), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+	failed := server.run(t, frontendInput("thread-1", "run-2", history...))
+	require.Contains(t, failed, "TOOL_CALL_RESULT content=sunny messageId=c1-2-result role=tool toolCallId=c1-2")
+	require.True(t, strings.HasPrefix(failed[len(failed)-1], "RUN_ERROR"), failed)
+
+	prov.setErr(nil)
+	history = append(history, assistantCall("c1-2", "lookup"), map[string]any{"id": "c1-2-result", "role": "tool", "toolCallId": "c1-2", "content": "sunny"}, userMsg("u2", "Retry"))
+	retried := server.run(t, frontendInput("thread-1", "run-3", history...))
+	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", retried[len(retried)-1])
+}
+
+// A run that stored the results but failed before any output can be retried
+// with the same input.
+func TestFrontendTools_RetryAfterAFailedRun(t *testing.T) {
+	t.Parallel()
+
+	prov := script(calls(call("c1", "pick_date", `{}`)), text("Booked"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+
+	answer := frontendInput("thread-1", "run-2", userMsg("u1", "Book"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25"))
+	prov.setErr(assert.AnError)
+	failed := server.run(t, answer)
+	assert.True(t, strings.HasPrefix(failed[len(failed)-1], "RUN_ERROR"), failed)
+
+	prov.setErr(nil)
+	retried := server.run(t, answer)
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
+	assert.Equal(t, []string{"c1: 2026-12-25"}, prov.toolResults(2))
+}
+
+// Not parallel: it swaps the process-global default logger.
+func TestFrontendTools_UnansweredCallGetsAnError(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	prov := script(calls(call("c1", "pick_date", `{"secret":"s3cr3t"}`)), text("Sure"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+
+	lines := server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book"), assistantCall("c1", "pick_date"), userMsg("u2", "Forget it")))
+	// The client learns the result the server gave its call.
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread-1",
+		"TOOL_CALL_RESULT content=" + unansweredToolResult + " messageId=c1-result role=tool toolCallId=c1",
+	}, lines[:2])
+	assert.Equal(t, []string{"c1: " + unansweredToolResult + " (error)"}, prov.toolResults(1))
+	assert.Equal(t, []string{"user: Book", "assistant: ", "user: Forget it"}, prov.conversation(1))
+
+	out := logs.String()
+	assert.Contains(t, out, "AG-UI frontend tool call left unanswered")
+	assert.Contains(t, out, "thread_id=thread-1")
+	assert.Contains(t, out, "tool_call_id=c1")
+	assert.NotContains(t, out, "s3cr3t")
+}
+
+// Deny rules and pre_tool_use hooks apply to frontend calls: a refused call
+// gets an error result in the stream and is not pending.
+func TestFrontendTools_RefusedCallIsNotPending(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-refuse-pick-date"
+	refuse := func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+			HookEventName:            hooks.EventPreToolUse,
+			PermissionDecision:       hooks.DecisionDeny,
+			PermissionDecisionReason: "not today",
+		}}, nil
+	}
+	for name, tc := range map[string]struct {
+		team    func(*scriptedProvider) *team.Team
+		runtime func() []runtime.Opt
+		want    string
+	}{
+		"deny rule": {
+			team: func(prov *scriptedProvider) *team.Team {
+				root := dagent.New("root", "test", dagent.WithModel(prov))
+				return team.New(team.WithAgents(root), team.WithPermissions(permissions.NewCheckerFromRules(nil, nil, []string{"pick_date"})))
+			},
+			want: "denied",
+		},
+		"pre_tool_use hook": {
+			team: func(prov *scriptedProvider) *team.Team {
+				config := &latest.HooksConfig{PreToolUse: []latest.HookMatcherConfig{{Matcher: ".*", Hooks: []latest.HookDefinition{{Type: "builtin", Command: hookName}}}}}
+				return singleAgentTeam(prov, dagent.WithHooks(config))
+			},
+			runtime: func() []runtime.Opt {
+				registry := hooks.NewRegistry()
+				if err := registry.RegisterBuiltin(hookName, refuse); err != nil {
+					panic(err)
+				}
+				return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+			},
+			want: "not today",
+		},
+	} {
+		for _, policy := range servedPolicies {
+			t.Run(name+"/"+string(policy), func(t *testing.T) {
+				t.Parallel()
+
+				prov := script(calls(call("c1", "pick_date", `{}`)), text("Fine"))
+				server := startServerWithSafety(t, tc.team(prov), session.NewInMemorySessionStore(), policy, RunOptions{})
+				server.srv.runtimeOpts = tc.runtime
+
+				status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+				require.Equal(t, http.StatusOK, status, body)
+				lines := render(events)
+				assert.Contains(t, toolResult(t, lines), "toolCallId=c1")
+				assert.Contains(t, toolResult(t, lines), tc.want)
+				assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+				assert.Empty(t, pendingToolCalls(events))
+				assert.Equal(t, 2, prov.callCount())
+			})
+		}
+	}
+}
+
+var servedPolicies = []session.SafetyPolicy{
+	session.SafetyPolicyRestricted, session.SafetyPolicyStrict,
+	session.SafetyPolicyBalanced, session.SafetyPolicyAutonomous,
+}
+
+// The policy weighs what the server runs: under any of them, including the
+// default restricted, a frontend call is left to the client unasked.
+func TestFrontendTools_LeftToTheClientUnderEveryPolicy(t *testing.T) {
+	t.Parallel()
+
+	for _, policy := range servedPolicies {
+		for _, approval := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/approval=%v", policy, approval), func(t *testing.T) {
+				t.Parallel()
+
+				prov := script(calls(call("c1", "pick_date", `{}`)), text("Fine"))
+				server := startServerWithSafety(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), policy, RunOptions{ToolApproval: approval})
+
+				status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+				require.Equal(t, http.StatusOK, status, body)
+				lines := render(events)
+				assert.Equal(t, "RUN_FINISHED outcome=map[pendingToolCallIds:[c1] type:success] runId=run-1 threadId=thread-1", lines[len(lines)-1], lines)
+				assert.Equal(t, 1, prov.callCount())
+			})
+		}
+	}
+}
+
+func TestFrontendTools_NotOfferedToSubAgents(t *testing.T) {
+	t.Parallel()
+
+	childProv := script(text("found it"))
+	child := dagent.New("researcher", "You research", dagent.WithModel(childProv))
+	rootProv := script(toolCall("transfer_task", `{"agent":"researcher","task":"dig"}`), text("done"))
+	root := dagent.New("root", "You delegate", dagent.WithModel(rootProv), dagent.WithSubAgents(child), dagent.WithToolSets(transfertask.New()))
+	server := startServer(t, team.New(team.WithAgents(root, child)), session.NewInMemorySessionStore(), RunOptions{})
+
+	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Research")))
+	assert.Contains(t, rootProv.offeredTo(0), "pick_date")
+	assert.NotContains(t, childProv.offeredTo(0), "pick_date")
+}
+
+// Every agent numbers its parsed calls from call_0: a sub-agent's call with
+// the ID of the root's frontend call leaves the latter pending.
+func TestFrontendTools_SubAgentReusesTheCallID(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	childProv := script(calls(call("call_0", "lookup", `{}`)), text("found it"))
+	child := dagent.New("researcher", "You research", dagent.WithModel(childProv), dagent.WithTools(echoTool(&executions)))
+	rootProv := script(calls(call("call_0", "pick_date", `{}`), call("call_1", "transfer_task", `{"agent":"researcher","task":"dig"}`)), text("Booked"))
+	root := dagent.New("root", "You delegate", dagent.WithModel(rootProv), dagent.WithSubAgents(child), dagent.WithToolSets(transfertask.New()))
+	server := startServer(t, team.New(team.WithAgents(root, child)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	require.Equal(t, []any{"call_0"}, pendingOf(t, events))
+	require.EqualValues(t, 1, executions.Load())
+
+	server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book"),
+		assistantCall("call_0", "pick_date"), toolMsg("call_0", "2026-12-25")))
+	assert.Contains(t, rootProv.toolResults(1), "call_0: 2026-12-25")
+}
+
+// Handoff targets run in the thread's session: they get the frontend tools,
+// and a frontend tool cannot take the name of one of theirs.
+func TestFrontendTools_HandoffTargets(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	target := dagent.New("booker", "You book", dagent.WithModel(script(text("booked"))), dagent.WithTools(echoTool(&executions)))
+	root := dagent.New("root", "You route", dagent.WithModel(script(text("hi"))), dagent.WithHandoffs(target))
+	server := startServer(t, team.New(team.WithAgents(root, target)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, _, body := server.post(t, inputWith("thread-1", "run-1", []any{map[string]any{"name": "lookup"}}, nil, userMsg("u1", "Book")))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, `tools[0]: name \"lookup\" is a tool of agent \"booker\"`)
+}
+
+// Cancelling an expired interrupt: the frontend call of its turn is answered
+// with the cancel, or stays the client's to answer.
+func TestFrontendTools_CancelledExpiredInterrupt(t *testing.T) {
+	t.Parallel()
+
+	// The runtime stores its own result for the call the drain canceled.
+	const canceledC2 = "c2: The tool call was canceled by the user. (error)"
+	const abandonedC2 = "TOOL_CALL_RESULT content=" + abandonedToolResult + " messageId=c2-result role=tool toolCallId=c2"
+	for name, tc := range map[string]struct {
+		answers []map[string]any
+		want    []string
+		results []string
+	}{
+		"answered": {
+			answers: []map[string]any{toolMsg("c1", "2026-12-25")},
+			want: []string{
+				"RUN_STARTED runId=run-2 threadId=thread-1",
+				abandonedC2,
+				"TEXT_MESSAGE_START messageId=m1 role=assistant",
+				"TEXT_MESSAGE_CONTENT delta=Booked messageId=m1",
+				"TEXT_MESSAGE_END messageId=m1",
+				"RUN_FINISHED runId=run-2 threadId=thread-1",
+			},
+			results: []string{canceledC2, "c1: 2026-12-25"},
+		},
+		"unanswered": {
+			want: []string{
+				"RUN_STARTED runId=run-2 threadId=thread-1",
+				abandonedC2,
+				"RUN_FINISHED outcome=map[pendingToolCallIds:[c1] type:success] runId=run-2 threadId=thread-1",
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var executions atomic.Int32
+			prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+			server := approvalServer(t, prov, session.NewInMemorySessionStore(), echoTool(&executions))
+
+			_, events, _ := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+			id := interruptOf(t, events)["id"].(string)
+			server.srv.approvals.evictExpired(time.Now().Add(defaultApprovalTTL + time.Minute))
+
+			history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "lookup")}
+			assert.Equal(t, tc.want, server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, []map[string]any{cancelled(id)}, append(history, tc.answers...)...)))
+			if tc.results != nil {
+				assert.Equal(t, tc.results, prov.toolResults(1))
+				return
+			}
+			assert.Equal(t, 1, prov.callCount())
+
+			// The client answers it later.
+			server.run(t, frontendInput("thread-1", "run-3", append(history, toolMsg("c1", "2026-12-25"))...))
+			assert.Equal(t, []string{canceledC2, "c1: 2026-12-25"}, prov.toolResults(1))
+			assert.Zero(t, executions.Load())
+		})
+	}
+}
+
+// The interrupt comes before the frontend call is dispatched: the resume
+// carries its answer before the runtime hands it to the client.
+func TestFrontendTools_ApprovalBeforeTheFrontendCall(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		answers []map[string]any
+		want    []string
+	}{
+		// The client's answer is stored with the resume, before c2 runs.
+		"answered":   {[]map[string]any{toolMsg("c1", "2026-12-25")}, []string{"c1: 2026-12-25", "c2: sunny"}},
+		"unanswered": {nil, []string{"c1: " + unansweredToolResult + " (error)", "c2: sunny"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var executions atomic.Int32
+			prov := script(calls(call("c2", "lookup", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+			server := approvalServer(t, prov, sqliteStore(t), echoTool(&executions))
+
+			_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+			interrupt := interruptOf(t, events)
+			require.Equal(t, "c2", interrupt["toolCallId"], body)
+
+			history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "lookup"), assistantCall("c1", "pick_date")}
+			resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve"))}
+			lines := server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, append(history, tc.answers...)...))
+			assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+			assert.Equal(t, tc.want, prov.toolResults(1))
+			assert.EqualValues(t, 1, executions.Load())
+			assert.Equal(t, 2, prov.callCount())
+		})
+	}
+}
+
+// A deny rule refuses a frontend call before the approval of its batch
+// pauses the run: an answer the resume sends anyway is history.
+func TestFrontendTools_DeniedCallBeforeAnApproval(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c2", "lookup", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+	root := dagent.New("root", "test", dagent.WithModel(prov), dagent.WithTools(echoTool(&executions)))
+	tm := team.New(team.WithAgents(root), team.WithPermissions(permissions.NewCheckerFromRules(nil, nil, []string{"pick_date"})))
+	server := startServerWithSafety(t, tm, sqliteStore(t), session.SafetyPolicyStrict, RunOptions{ToolApproval: true})
+
+	_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	interrupt := interruptOf(t, events)
+	require.Equal(t, "c2", interrupt["toolCallId"], body)
+	denied := "TOOL_CALL_RESULT content=Tool 'pick_date' is denied by permissions configuration. messageId=c1-result role=tool toolCallId=c1"
+	assert.Contains(t, render(events), denied)
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "lookup"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+	resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve"))}
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-2 threadId=thread-1",
+		"TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2",
+		"TEXT_MESSAGE_START messageId=m1 role=assistant",
+		"TEXT_MESSAGE_CONTENT delta=Booked messageId=m1",
+		"TEXT_MESSAGE_END messageId=m1",
+		"RUN_FINISHED runId=run-2 threadId=thread-1",
+	}, server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, history...)))
+	assert.Equal(t, []string{"c1: Tool 'pick_date' is denied by permissions configuration. (error)", "c2: sunny"}, prov.toolResults(1))
+}
+
+// A batch with a frontend call pauses on the elicitation of a tool that runs:
+// the resume answers both.
+func TestFrontendTools_WithAnElicitation(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		answers []map[string]any
+		want    []string
+	}{
+		"answered":   {[]map[string]any{toolMsg("c1", "2026-12-25")}, []string{"c1: 2026-12-25", `c2: accept {"name":"Ada"}`}},
+		"unanswered": {nil, []string{"c1: " + unansweredToolResult + " (error)", `c2: accept {"name":"Ada"}`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			prov := script(calls(call("c2", "ask", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+			server := elicitationServer(t, prov, true, askTool(formParams()))
+			// The frontend call must not hold the pause until the hold expires.
+			server.srv.approvals.hold = time.Hour
+
+			_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+			interrupt := interruptOf(t, events)
+			require.Equal(t, "input_required", interrupt["reason"], body)
+			assert.Contains(t, render(events), "TOOL_CALL_END toolCallId=c1")
+
+			history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "ask"), assistantCall("c1", "pick_date")}
+			resume := []map[string]any{resolved(interrupt["id"].(string), elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))}
+			lines := server.run(t, inputWith("thread-1", "run-2", []any{pickDate}, resume, append(history, tc.answers...)...))
+			assert.Contains(t, lines, `TOOL_CALL_RESULT content=accept {"name":"Ada"} messageId=c2-result role=tool toolCallId=c2`)
+			assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1], lines)
+			assert.ElementsMatch(t, tc.want, prov.toolResults(1))
+		})
+	}
+}

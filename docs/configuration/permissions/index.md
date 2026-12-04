@@ -317,9 +317,9 @@ Permissions work alongside [hooks](../hooks/index.md). The evaluation order is:
 4. Check **deny** patterns — if matched, tool is blocked
 5. Check **allow** patterns — if matched, tool is auto-approved
 6. Check **ask** patterns — if matched, the user is prompted directly, skipping the default `pre_tool_use` lane
-7. If no rule matched, apply the **[safety mode](#safety-modes)** to the call's safety label — may auto-approve (or, under `restricted`, deny)
+7. If no rule matched, apply the **[safety mode](#safety-modes)** to the call's safety label — may auto-approve (or, under `restricted`, deny). A call the client application runs (an [AG-UI frontend tool](../../features/ag-ui/index.md#frontend-tools)) is routed to "ask" instead
 8. On a mode "ask", run **pre_tool_use hooks** — hooks can allow, deny, or ask
-9. If no decision, **ask user** for confirmation
+9. If no decision, **ask user** for confirmation; a call the client application runs is handed to it without a prompt
 
 Default-lane hooks only see calls the mode routed to "ask"; they cannot override deny decisions or explicit `ask:` rules. If they rewrite arguments, mandatory checks and permission rules are evaluated again before execution. A new ask during this recheck requires fresh confirmation; earlier grants cannot bypass it. See [tool phases](../hooks/index.md#tool-phases-transform-guard-approve).
 

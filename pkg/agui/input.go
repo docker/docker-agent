@@ -12,6 +12,7 @@ import (
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 
 	"github.com/docker/docker-agent/pkg/toolapproval"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 const maxIDLength = 256
@@ -43,16 +44,30 @@ type resumeEntry struct {
 	elicitation *elicitationAnswer
 }
 
+// toolMessage is a tool result the client sent in the last turn: the answer
+// to a frontend tool call, or history.
+type toolMessage struct {
+	// toolCallID is the wire ID of the call.
+	toolCallID string
+	content    string
+	isError    bool
+}
+
 // runInput is a validated RunAgentInput.
 type runInput struct {
 	threadID string
 	runID    string
 	// newMessages are the user messages that end the client history.
 	newMessages []userMessage
-	resume      []resumeEntry
+	// toolResults are the tool messages of the last turn: after the user
+	// messages that started it.
+	toolResults []toolMessage
+	// tools are the frontend tools of the run.
+	tools  []tools.Tool
+	resume []resumeEntry
 }
 
-// decodeRunInput reads and validates a RunAgentInput; tools and state are rejected.
+// decodeRunInput reads and validates a RunAgentInput; state is rejected.
 func decodeRunInput(body io.Reader) (*runInput, error) {
 	dec := json.NewDecoder(body)
 	var raw json.RawMessage
@@ -86,8 +101,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err := validateID("runId", in.RunID); err != nil {
 		return nil, err
 	}
-	if len(in.Tools) > 0 {
-		return nil, errors.New("tools: frontend tools are not supported")
+	frontendTools, err := decodeTools(raw)
+	if err != nil {
+		return nil, err
 	}
 	if !isEmptyValue(in.State) {
 		return nil, errors.New("state: shared state is not supported")
@@ -97,8 +113,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		return nil, err
 	}
 
-	// The session is the source of truth: only the trailing user messages are read.
-	var tail []int
+	// The session is the source of truth: only the trailing user messages,
+	// and the tool messages of the last turn, are read.
+	var tail, results []int
 	for i, m := range in.Messages {
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
@@ -109,15 +126,25 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		if !slices.Contains(knownRoles, m.Role) {
 			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
 		}
-		if m.Role != types.RoleUser {
+		switch m.Role {
+		case types.RoleUser:
+			tail = append(tail, i)
+		case types.RoleTool:
+			// The client adds its answers after the calls it ran.
+			results = append(results, i)
+		case types.RoleAssistant:
+			if len(tail) > 0 {
+				// User messages started a new turn.
+				results = results[:0]
+			}
 			tail = tail[:0]
-			continue
+		default:
+			tail = tail[:0]
 		}
-		tail = append(tail, i)
 	}
 	// A resume answers an interrupt: the history ends on the paused tool call.
-	if len(tail) == 0 && len(resume) == 0 {
-		return nil, errors.New("messages: the history must end with a user message")
+	if len(tail) == 0 && len(results) == 0 && len(resume) == 0 {
+		return nil, errors.New("messages: the history must end with a user message or tool results")
 	}
 
 	messages := make([]userMessage, 0, len(tail))
@@ -135,7 +162,122 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		messages = append(messages, userMessage{id: m.ID, text: text})
 	}
 
-	return &runInput{threadID: in.ThreadID, runID: in.RunID, newMessages: messages, resume: resume}, nil
+	toolResults, err := decodeToolMessages(in.Messages, results)
+	if err != nil {
+		return nil, err
+	}
+
+	return &runInput{
+		threadID: in.ThreadID, runID: in.RunID,
+		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
+	}, nil
+}
+
+// decodeToolMessages validates the tool messages at indexes. Clients place a
+// result after the message of its call, not necessarily at the end.
+func decodeToolMessages(msgs []types.Message, indexes []int) ([]toolMessage, error) {
+	out := make([]toolMessage, 0, len(indexes))
+	seen := make(map[string]bool, len(indexes))
+	for _, i := range indexes {
+		m := msgs[i]
+		if err := validateID(fmt.Sprintf("messages[%d].toolCallId", i), m.ToolCallID); err != nil {
+			return nil, err
+		}
+		if seen[m.ToolCallID] {
+			return nil, fmt.Errorf("messages[%d]: duplicate result for tool call %q", i, m.ToolCallID)
+		}
+		seen[m.ToolCallID] = true
+		text, err := contentText(m.Content)
+		if err != nil {
+			return nil, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		result := toolMessage{toolCallID: m.ToolCallID, content: text, isError: m.Error != ""}
+		if result.isError {
+			result.content = strings.TrimSpace(text + "\n\n" + "Error: " + m.Error)
+		}
+		if strings.TrimSpace(result.content) == "" {
+			result.content = emptyToolResult
+		}
+		out = append(out, result)
+	}
+	return out, nil
+}
+
+const (
+	maxFrontendTools       = 128
+	maxToolDescriptionSize = 8 << 10
+	maxToolsSize           = 256 << 10
+)
+
+// A name every provider accepts.
+var toolNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// frontendTool is a tool of RunAgentInput.tools. Metadata is ignored.
+type frontendTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// decodeTools validates the frontend tools of a RunAgentInput. Whether a name
+// collides with a tool of the agent is checked against the team.
+func decodeTools(raw json.RawMessage) ([]tools.Tool, error) {
+	var body struct {
+		Tools []json.RawMessage `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, fmt.Errorf("tools: %w", err)
+	}
+	if len(body.Tools) > maxFrontendTools {
+		return nil, fmt.Errorf("tools: at most %d tools are accepted", maxFrontendTools)
+	}
+	size := 0
+	out := make([]tools.Tool, 0, len(body.Tools))
+	seen := make(map[string]bool, len(body.Tools))
+	for i, entry := range body.Tools {
+		size += len(entry)
+		if size > maxToolsSize {
+			return nil, fmt.Errorf("tools: the tools are larger than %d bytes", maxToolsSize)
+		}
+		if trimmed := strings.TrimSpace(string(entry)); !strings.HasPrefix(trimmed, "{") {
+			return nil, fmt.Errorf("tools[%d]: must be an object", i)
+		}
+		var ft frontendTool
+		if err := json.Unmarshal(entry, &ft); err != nil {
+			return nil, fmt.Errorf("tools[%d]: %w", i, err)
+		}
+		if !toolNamePattern.MatchString(ft.Name) {
+			return nil, fmt.Errorf("tools[%d]: name must be 1 to 64 letters, digits, '_' or '-'", i)
+		}
+		if seen[ft.Name] {
+			return nil, fmt.Errorf("tools[%d]: duplicate name %q", i, ft.Name)
+		}
+		seen[ft.Name] = true
+		if len(ft.Description) > maxToolDescriptionSize {
+			return nil, fmt.Errorf("tools[%d]: description is longer than %d bytes", i, maxToolDescriptionSize)
+		}
+		params, err := toolParameters(ft.Parameters)
+		if err != nil {
+			return nil, fmt.Errorf("tools[%d].parameters: %w", i, err)
+		}
+		out = append(out, tools.Tool{Name: ft.Name, Description: ft.Description, Parameters: params})
+	}
+	return out, nil
+}
+
+// toolParameters reads a JSON schema for an object; absent means no parameters.
+func toolParameters(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(raw, &schema); err != nil || schema == nil {
+		return nil, errors.New("must be a JSON schema object")
+	}
+	if schema["type"] != "object" {
+		return nil, errors.New(`type must be "object"`)
+	}
+	return schema, nil
 }
 
 var resumeDecisions = []string{toolapproval.Approve, toolapproval.ApproveInContext, toolapproval.Reject}
@@ -241,13 +383,24 @@ func isEmptyValue(v any) bool {
 	return false
 }
 
-// userText extracts the text of a user message. Content is either a string or
-// a list of parts; only text parts are supported.
+// userText extracts the text of a user message, which must not be empty.
 func userText(content any) (string, error) {
-	var text string
+	text, err := contentText(content)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(text) == "" {
+		return "", errors.New("user message content is empty")
+	}
+	return text, nil
+}
+
+// contentText extracts the text of a message. Content is either a string or
+// a list of parts; only text parts are supported.
+func contentText(content any) (string, error) {
 	switch value := content.(type) {
 	case string:
-		text = value
+		return value, nil
 	case []any:
 		var parts []string
 		for i, item := range value {
@@ -264,13 +417,9 @@ func userText(content any) (string, error) {
 			}
 			parts = append(parts, partText)
 		}
-		text = strings.Join(parts, "\n")
+		return strings.Join(parts, "\n"), nil
 	case nil:
-	default:
-		return "", errors.New("content must be a string or a list of text parts")
+		return "", nil
 	}
-	if strings.TrimSpace(text) == "" {
-		return "", errors.New("user message content is empty")
-	}
-	return text, nil
+	return "", errors.New("content must be a string or a list of text parts")
 }
