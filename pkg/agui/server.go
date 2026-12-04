@@ -384,7 +384,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	gate := &pauseGate{sessionID: sess.ID}
 	opts := []runtime.Opt{
-		runtime.WithCurrentAgent(s.agentName),
+		runtime.WithCurrentAgent(s.runAgent(answered)),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
 		runtime.WithSessionStore(s.store),
 		// Same tracer scope as the CLI, or runtime spans are no-ops.
@@ -414,6 +414,17 @@ func (s *server) handleRun(c echo.Context) error {
 	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
+}
+
+// runAgent returns the agent a run starts with: the entry agent, or the agent
+// whose turn the run continues.
+func (s *server) runAgent(a *answers) string {
+	if a.agent != "" {
+		if _, err := s.team.Agent(a.agent); err == nil {
+			return a.agent
+		}
+	}
+	return s.agentName
 }
 
 // startRun starts the run of sess. It keeps the values of the request (trace)
@@ -611,6 +622,10 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if prompt == nil && answered.given == 0 {
 			// A retry: nothing to store, and nothing left unanswered.
 			answered = &answers{}
+		}
+		if prompt == nil {
+			// A handoff moved only the previous runtime's agent.
+			answered.agent = turnAgent(sess)
 		}
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err

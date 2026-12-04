@@ -90,6 +90,9 @@ type answers struct {
 	given int
 	// history: the input had tool messages, all already stored.
 	history bool
+	// agent continues the turn when the run has no new prompt: the agent
+	// whose calls the results answer.
+	agent string
 }
 
 // matchToolResults maps the tool messages of the input to the frontend calls
@@ -143,6 +146,16 @@ func legacyBase(wire string) string {
 		return wire
 	}
 	return wire[:i]
+}
+
+// turnAgent returns the agent of the last assistant message of the thread.
+func turnAgent(sess *session.Session) string {
+	for _, m := range slices.Backward(sess.OwnMessages()) {
+		if m.Message.Role == chat.MessageRoleAssistant {
+			return m.AgentName
+		}
+	}
+	return ""
 }
 
 func frontendResult(agentName, callID, content string, isError bool) *session.Message {
