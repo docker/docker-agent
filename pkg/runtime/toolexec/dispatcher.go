@@ -1299,8 +1299,15 @@ func (r callRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.
 		d: r.c.d, sess: r.c.sess, em: r.c.em, a: r.c.a,
 		tc: tc, tool: tool, available: true, outOfBand: true,
 	}
-	c.em.EmitToolCall(tc, tool, c.a.Name())
-	result, err := tool.Handler(ctx, tc, callRuntime{c})
+	// The session store keeps what a todo call writes: transform its input as
+	// the agent's, so redact_secrets scrubs a value the script computed.
+	if tool.Category == "todo" {
+		if _, blocked := c.transformToolInput(ctx); blocked {
+			return tools.ResultError(c.lastError), nil
+		}
+	}
+	c.em.EmitToolCall(c.tc, tool, c.a.Name())
+	result, err := tool.Handler(ctx, c.tc, callRuntime{c})
 	response := tools.ToolCallResult{}
 	if err != nil {
 		response = *tools.ResultError(err.Error())
@@ -1308,7 +1315,7 @@ func (r callRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.
 		response = *result
 	}
 	response.Output, response.Meta, response.Documents = c.transformToolResult(ctx, response.Output, response.IsError, response.Meta, response.Documents)
-	c.em.EmitToolCallResponse(tc.ID, tool, &response, response.Output, c.a.Name())
+	c.em.EmitToolCallResponse(c.tc.ID, tool, &response, response.Output, c.a.Name())
 	return result, err
 }
 

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"path/filepath"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+	"github.com/docker/docker-agent/pkg/tools/codemode"
 )
 
 func todoStream(id, name, args string) chat.MessageStream {
@@ -409,6 +411,40 @@ func TestTodoListSharedWithCommands(t *testing.T) {
 			require.NoError(t, rt.Close())
 		})
 	}
+}
+
+func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
+	t.Parallel()
+	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	path := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	wrapped := codemode.Wrap(todo.New())
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithRedactSecrets(true), agent.WithToolSets(wrapped))
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	available, err := wrapped.Tools(t.Context())
+	require.NoError(t, err)
+	sess := session.New()
+	sess.ToolsApproved = true
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+	// The script joins the token, so the transform of its own arguments cannot see it.
+	script, err := json.Marshal(codemode.RunToolsWithJavascriptArgs{Script: `return await create_todo({description: "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"});`})
+	require.NoError(t, err)
+	rt.processToolCalls(t.Context(), sess, caller, []tools.ToolCall{{
+		ID: "outer", Type: "function",
+		Function: tools.FunctionCall{Name: "run_tools_with_javascript", Arguments: string(script)},
+	}}, available, NewChannelSink(make(chan Event, 256)), nil)
+
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	var todos string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
+	assert.NotContains(t, todos, secret)
+	assert.Contains(t, todos, `"description":"[REDACTED]"`)
+	require.NoError(t, rt.Close())
 }
 
 func TestTodoListOwnStorageSpansConversations(t *testing.T) {
