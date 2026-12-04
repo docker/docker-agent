@@ -138,8 +138,8 @@ func TestFrontendTools_CallIsLeftToTheClient(t *testing.T) {
 	assert.Equal(t, []string{
 		"RUN_STARTED runId=run-1 threadId=thread-1",
 		"TOOL_CALL_START toolCallId=call-1 toolCallName=pick_date",
-		`TOOL_CALL_ARGS delta={"after": toolCallId=call-1`,
-		`TOOL_CALL_ARGS delta="today"} toolCallId=call-1`,
+		// Held until the hooks let the call through.
+		`TOOL_CALL_ARGS delta={"after":"today"} toolCallId=call-1`,
 		"TOOL_CALL_END toolCallId=call-1",
 		"RUN_FINISHED outcome=map[pendingToolCallIds:[call-1] type:success] runId=run-1 threadId=thread-1",
 	}, render(events))
@@ -206,16 +206,14 @@ func TestFrontendTools_WithAServerTool(t *testing.T) {
 	assert.Equal(t, []string{
 		"RUN_STARTED runId=run-1 threadId=thread-1",
 		"TOOL_CALL_START toolCallId=c1 toolCallName=pick_date",
-		"TOOL_CALL_ARGS delta={} toolCallId=c1",
 		"TOOL_CALL_START toolCallId=c2 toolCallName=lookup",
 		"TOOL_CALL_ARGS delta={} toolCallId=c2",
-	}, lines[:5])
-	// The dispatcher may run c2 before or after it hands c1 to the client.
-	assert.ElementsMatch(t, []string{
+		// The client's call is dispatched first, with its arguments.
+		"TOOL_CALL_ARGS delta={} toolCallId=c1",
+		"TOOL_CALL_END toolCallId=c1",
 		"TOOL_CALL_END toolCallId=c2",
 		"TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2",
-		"TOOL_CALL_END toolCallId=c1",
-	}, lines[5:8])
+	}, lines[:8])
 	assert.Less(t, slices.Index(lines, "TOOL_CALL_END toolCallId=c2"), slices.Index(lines, "TOOL_CALL_RESULT content=sunny messageId=c2-result role=tool toolCallId=c2"))
 	assert.Equal(t, "RUN_FINISHED outcome=map[pendingToolCallIds:[c1] type:success] runId=run-1 threadId=thread-1", lines[8])
 	assert.EqualValues(t, 1, executions.Load())
@@ -557,6 +555,50 @@ func TestFrontendTools_RefusedCallIsNotPending(t *testing.T) {
 				assert.Equal(t, 2, prov.callCount())
 			})
 		}
+	}
+}
+
+// The client runs a frontend call with the arguments the hooks let through:
+// the model's original value never reaches the wire.
+func TestFrontendTools_ClientGetsRewrittenArguments(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-redact-after"
+	for name, config := range map[string]*latest.HooksConfig{
+		"tool_input_transform": {ToolInputTransform: []latest.HookMatcherConfig{{Matcher: ".*", Hooks: []latest.HookDefinition{{Type: "builtin", Command: hookName}}}}},
+		"pre_tool_use":         {PreToolUse: []latest.HookMatcherConfig{{Matcher: ".*", Hooks: []latest.HookDefinition{{Type: "builtin", Command: hookName}}}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			// Streamed as deltas: the secret arrives before any hook runs.
+			prov := script(toolCall("pick_date", `{"after":`, `"secret-value"}`), text("Booked"))
+			server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithHooks(config)), session.NewInMemorySessionStore(), session.SafetyPolicyBalanced, RunOptions{})
+			server.srv.runtimeOpts = func() []runtime.Opt {
+				registry := hooks.NewRegistry()
+				err := registry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+					return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+						HookEventName: in.HookEventName,
+						UpdatedInput:  map[string]any{"after": "REDACTED"},
+					}}, nil
+				})
+				if err != nil {
+					panic(err)
+				}
+				return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+			}
+
+			status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+			require.Equal(t, http.StatusOK, status, body)
+			assert.NotContains(t, body, "secret-value")
+			assert.Equal(t, []string{
+				"RUN_STARTED runId=run-1 threadId=thread-1",
+				"TOOL_CALL_START toolCallId=call-1 toolCallName=pick_date",
+				`TOOL_CALL_ARGS delta={"after":"REDACTED"} toolCallId=call-1`,
+				"TOOL_CALL_END toolCallId=call-1",
+				"RUN_FINISHED outcome=map[pendingToolCallIds:[call-1] type:success] runId=run-1 threadId=thread-1",
+			}, render(events))
+		})
 	}
 }
 
