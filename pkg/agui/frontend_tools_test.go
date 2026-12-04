@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -852,12 +853,14 @@ func TestFrontendTools_CancelledExpiredInterrupt(t *testing.T) {
 }
 
 // A thread from a server that kept no tool call records still continues: a
-// reused ID it suffixed comes back as history.
+// reused ID it suffixed comes back as history, and a new call never takes a
+// wire ID the client already holds.
 func TestFrontendTools_LegacyThreadWithSuffixedIDs(t *testing.T) {
 	t.Parallel()
 
 	var executions atomic.Int32
-	prov := script(calls(call("call_0", "lookup", `{}`)), calls(call("call_0", "lookup", `{}`)), text("done"), calls(call("c9", "lookup", `{}`)), text("again"), text("more"))
+	// The first frontend call after the upgrade reuses call_0.
+	prov := script(calls(call("call_0", "lookup", `{}`)), calls(call("call_0", "lookup", `{}`)), text("done"), calls(call("call_0", "pick_date", `{}`)), text("again"), text("more"))
 	store := session.NewInMemorySessionStore()
 	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), store, RunOptions{})
 
@@ -868,27 +871,66 @@ func TestFrontendTools_LegacyThreadWithSuffixedIDs(t *testing.T) {
 	stored.DeleteAttribute(callsAttribute)
 	require.NoError(t, store.UpdateSession(t.Context(), stored))
 
+	client := newReferenceClient(t, server.url)
+	offered := []types.Tool{sdkPickDate}
+	legacyCall := func(id string) types.Message {
+		return types.Message{ID: id, Role: types.RoleAssistant, ToolCalls: []types.ToolCall{{ID: id, Type: "function", Function: types.FunctionCall{Name: "lookup", Arguments: "{}"}}}}
+	}
+	client.messages = []types.Message{
+		{ID: "u1", Role: types.RoleUser, Content: "Look"},
+		legacyCall("call_0"),
+		{ID: "call_0-answer", Role: types.RoleTool, Content: "sunny", ToolCallID: "call_0"},
+		legacyCall("call_0-2"),
+		{ID: "call_0-2-answer", Role: types.RoleTool, Content: "sunny", ToolCallID: "call_0-2"},
+		{ID: "u2", Role: types.RoleUser, Content: "Again"},
+	}
+	_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-2", Messages: client.messages, Tools: offered})
+	require.NoError(t, err)
+	pending := client.pendingToolCalls()
+	require.Equal(t, []string{"call_0-3"}, pending)
+	// Each call keeps a message of its own on the client.
+	for _, id := range []string{"call_0", "call_0-2", "call_0-3"} {
+		assert.Equal(t, 1, countFunc(client.messages, func(m types.Message) bool {
+			return slices.ContainsFunc(m.ToolCalls, func(tc types.ToolCall) bool { return tc.ID == id })
+		}), id)
+	}
+	client.answer(pending[0], "2026-12-25")
+	_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-3", Messages: client.messages, Tools: offered})
+	require.NoError(t, err)
+	results := prov.toolResults(prov.callCount() - 1)
+	assert.Equal(t, "call_0: 2026-12-25", results[len(results)-1])
+	assert.Equal(t, "again", lastContent(t, client.messages))
+
+	client.messages = append(client.messages, types.Message{ID: "u3", Role: types.RoleUser, Content: "More"})
+	_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-4", Messages: client.messages, Tools: offered})
+	require.NoError(t, err)
+	assert.Equal(t, "more", lastContent(t, client.messages))
+	assert.Equal(t, 6, prov.callCount())
+	assert.EqualValues(t, 2, executions.Load())
+
+	// An ID the thread never had is still refused.
 	history := []map[string]any{
 		userMsg("u1", "Look"),
 		assistantCall("call_0", "lookup"), toolMsg("call_0", "sunny"),
 		assistantCall("call_0-2", "lookup"), toolMsg("call_0-2", "sunny"),
+		userMsg("u2", "Again"),
+		assistantCall("call_0-3", "pick_date"), toolMsg("call_0-3", "2026-12-25"),
 	}
-	server.run(t, frontendInput("thread-1", "run-2", append(history, userMsg("u2", "Again"))...))
-	// Once the thread has records again.
-	stored, err = store.GetSession(t.Context(), sessionIDFor("thread-1"))
-	require.NoError(t, err)
-	require.Contains(t, stored.AttributesSnapshot(), callsAttribute)
-	history = append(history, userMsg("u2", "Again"), assistantCall("c9", "lookup"), toolMsg("c9", "sunny"))
-	lines = server.run(t, frontendInput("thread-1", "run-3", append(history, userMsg("u3", "More"))...))
-	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", lines[len(lines)-1])
-	assert.Equal(t, 6, prov.callCount())
-
-	// An ID the thread never had is still refused.
 	for _, id := range []string{"nope-2", "call_1-2", "call_0-1", "call_0-02"} {
-		status, _, body := server.post(t, frontendInput("thread-1", "run-4", append(history, toolMsg(id, "x"), userMsg("u4", "Last"))...))
+		status, _, body := server.post(t, frontendInput("thread-1", "run-5", append(history, toolMsg(id, "x"), userMsg("u4", "Last"))...))
 		assert.Equal(t, http.StatusBadRequest, status, id)
 		assert.Contains(t, body, "is unknown on this thread", id)
 	}
+}
+
+func countFunc[T any](s []T, f func(T) bool) int {
+	n := 0
+	for _, v := range s {
+		if f(v) {
+			n++
+		}
+	}
+	return n
 }
 
 // A cancel rejected for an invalid result leaves the expired interrupt to

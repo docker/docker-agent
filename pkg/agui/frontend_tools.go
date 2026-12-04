@@ -48,7 +48,32 @@ func (s *server) trackCalls(ctx context.Context, tr *translator, sess *session.S
 	for _, r := range storedCalls(sess) {
 		tr.wireIDs[r.Wire] = true
 	}
+	for _, wire := range legacyWireIDs(sess) {
+		tr.wireIDs[wire] = true
+	}
 	tr.saveCalls = s.callSaver(ctx, sess)
+}
+
+// legacyWireIDs returns the wire IDs a server without call records may have
+// streamed for the calls of the thread: X for the first call X of a run, then
+// X-2, X-3... Counting over the whole thread covers every run.
+func legacyWireIDs(sess *session.Session) []string {
+	seen := make(map[string]int)
+	var out []string
+	for _, m := range sess.GetAllMessages() {
+		for _, tc := range m.Message.ToolCalls {
+			if tc.ID == "" {
+				continue
+			}
+			seen[tc.ID]++
+			if n := seen[tc.ID]; n == 1 {
+				out = append(out, tc.ID)
+			} else {
+				out = append(out, fmt.Sprintf("%s-%d", tc.ID, n))
+			}
+		}
+	}
+	return out
 }
 
 // callSaver adds the calls of a run to those of its session, in memory and
