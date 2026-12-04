@@ -197,7 +197,8 @@ func (s *server) storeAnswers(ctx context.Context, sess *session.Session, thread
 }
 
 // checkToolNames rejects a frontend tool named like a tool of an agent that
-// runs in the thread's session: the entry agent and its handoff targets.
+// runs in the thread's session: the entry agent and every agent it may hand
+// the session to.
 // Catalog tools count whether or not a model of the agent can search them.
 func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
 	if len(frontend) == 0 {
@@ -223,7 +224,7 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 				taken[t.Name] = a.Name()
 			}
 		}
-		for _, h := range a.Handoffs() {
+		for _, h := range s.routeTargets(a) {
 			if !seen[h] {
 				seen[h] = true
 				queue = append(queue, h)
@@ -236,4 +237,23 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 		}
 	}
 	return 0, nil
+}
+
+// routeTargets returns the agents a may switch the thread's session to:
+// handoffs, its forced handoff and its routing targets.
+func (s *server) routeTargets(a *agent.Agent) []*agent.Agent {
+	targets := slices.Clone(a.Handoffs())
+	if f := a.ForceHandoff(); f != nil {
+		targets = append(targets, f)
+	}
+	routing := a.Routing()
+	for _, name := range append(slices.Clone(routing.AllowedAgents), routing.DefaultAgent) {
+		if name == "" {
+			continue
+		}
+		if t, err := s.team.Agent(name); err == nil {
+			targets = append(targets, t)
+		}
+	}
+	return targets
 }
