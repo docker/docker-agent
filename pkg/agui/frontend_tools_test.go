@@ -569,38 +569,46 @@ func TestFrontendTools_ClientGetsRewrittenArguments(t *testing.T) {
 		"tool_input_transform": {ToolInputTransform: []latest.HookMatcherConfig{{Matcher: ".*", Hooks: []latest.HookDefinition{{Type: "builtin", Command: hookName}}}}},
 		"pre_tool_use":         {PreToolUse: []latest.HookMatcherConfig{{Matcher: ".*", Hooks: []latest.HookDefinition{{Type: "builtin", Command: hookName}}}}},
 	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			// Streamed as deltas: the secret arrives before any hook runs.
-			prov := script(toolCall("pick_date", `{"after":`, `"secret-value"}`), text("Booked"))
-			server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithHooks(config)), session.NewInMemorySessionStore(), session.SafetyPolicyBalanced, RunOptions{})
-			server.srv.runtimeOpts = func() []runtime.Opt {
-				registry := hooks.NewRegistry()
-				err := registry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
-					return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
-						HookEventName: in.HookEventName,
-						UpdatedInput:  map[string]any{"after": "REDACTED"},
-					}}, nil
-				})
-				if err != nil {
-					panic(err)
-				}
-				return []runtime.Opt{runtime.WithHooksRegistry(registry)}
-			}
-
-			status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
-			require.Equal(t, http.StatusOK, status, body)
-			assert.NotContains(t, body, "secret-value")
-			assert.Equal(t, []string{
-				"RUN_STARTED runId=run-1 threadId=thread-1",
-				"TOOL_CALL_START toolCallId=call-1 toolCallName=pick_date",
-				`TOOL_CALL_ARGS delta={"after":"REDACTED"} toolCallId=call-1`,
-				"TOOL_CALL_END toolCallId=call-1",
-				"RUN_FINISHED outcome=map[pendingToolCallIds:[call-1] type:success] runId=run-1 threadId=thread-1",
-			}, render(events))
-		})
+		// The runtime repairs a malformed name before dispatch.
+		for _, streamed := range []string{"pick_date", `pick_date" after="secret-value`} {
+			t.Run(name+"/"+streamed, func(t *testing.T) {
+				t.Parallel()
+				testClientGetsRewrittenArguments(t, hookName, config, streamed)
+			})
+		}
 	}
+}
+
+func testClientGetsRewrittenArguments(t *testing.T, hookName string, config *latest.HooksConfig, streamed string) {
+	t.Helper()
+
+	// Streamed as deltas: the secret arrives before any hook runs.
+	prov := script(toolCall(streamed, `{"after":`, `"secret-value"}`), text("Booked"))
+	server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithHooks(config)), session.NewInMemorySessionStore(), session.SafetyPolicyBalanced, RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		err := registry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+				HookEventName: in.HookEventName,
+				UpdatedInput:  map[string]any{"after": "REDACTED"},
+			}}, nil
+		})
+		if err != nil {
+			panic(err)
+		}
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.NotContains(t, body, "secret-value")
+	assert.Equal(t, []string{
+		"RUN_STARTED runId=run-1 threadId=thread-1",
+		"TOOL_CALL_START toolCallId=call-1 toolCallName=pick_date",
+		`TOOL_CALL_ARGS delta={"after":"REDACTED"} toolCallId=call-1`,
+		"TOOL_CALL_END toolCallId=call-1",
+		"RUN_FINISHED outcome=map[pendingToolCallIds:[call-1] type:success] runId=run-1 threadId=thread-1",
+	}, render(events))
 }
 
 var servedPolicies = []session.SafetyPolicy{

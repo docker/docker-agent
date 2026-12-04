@@ -1464,8 +1464,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// in conversation history.
 	calls := res.Calls
 	for i, tc := range calls {
-		if !validToolNameRe.MatchString(tc.Function.Name) {
-			safe := sanitizeToolCallName(tc.Function.Name)
+		if safe := canonicalToolName(tc.Function.Name); safe != tc.Function.Name {
 			slog.WarnContext(ctx, "Sanitizing malformed tool call name",
 				"agent", a.Name(),
 				"original", tc.Function.Name,
@@ -1587,6 +1586,14 @@ func sanitizeToolCallName(name string) string {
 		return "unknown_tool"
 	}
 	return name
+}
+
+// canonicalToolName is the name a call is recorded and dispatched under.
+func canonicalToolName(name string) string {
+	if validToolNameRe.MatchString(name) {
+		return name
+	}
+	return sanitizeToolCallName(name)
 }
 
 // usageHasTokens reports whether any billable tokens were recorded for a turn.
