@@ -82,6 +82,46 @@ func TestDispatcher_ClientExecutedCallHonoursDenyRules(t *testing.T) {
 	assert.Contains(t, em.responses[0].Output, "denied by test policy")
 }
 
+// A mandatory ask enters the approval prompt before the permission rules:
+// the client shortcut must not turn it into an allow over a matching deny.
+func TestDispatcher_ClientExecutedCallMandatoryAsk(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		cfg    *hooks.Config
+		denied bool
+	}{
+		{"preempt ask with deny rule", &hooks.Config{PreToolUse: preemptYolo(hook(bVerdict, "ask", "needs a human"))}, true},
+		{"tool_guard ask with deny rule", &hooks.Config{ToolGuard: matchAll(hook(bVerdict, "ask", "needs a human"))}, true},
+		{"preempt ask without deny rule", &hooks.Config{PreToolUse: preemptYolo(hook(bVerdict, "ask", "needs a human"))}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hd, _ := newPhaseHooks(t, tc.cfg)
+			d := newDispatcher(hd, nil)
+			if tc.denied {
+				d.Permissions = func(*session.Session) []toolexec.NamedChecker {
+					return []toolexec.NamedChecker{{Checker: newDenyChecker("pick_date"), Source: "test policy"}}
+				}
+			}
+			em := &captureEmitter{}
+
+			d.Process(t.Context(), session.New(session.WithSafetyPolicy(session.SafetyPolicyAutonomous)), clientCall(), []tools.Tool{clientTool}, em)
+
+			assert.Empty(t, em.confirmations)
+			if !tc.denied {
+				require.Len(t, em.calls, 1, "the client gets the call")
+				assert.Empty(t, em.responses)
+				return
+			}
+			assert.Empty(t, em.calls, "a denied call never reaches the client")
+			require.Len(t, em.responses, 1)
+			assert.True(t, em.responses[0].IsError)
+			assert.Contains(t, em.responses[0].Output, "denied by test policy")
+		})
+	}
+}
+
 // The safety mode weighs what the server runs: it neither denies a
 // client-executed call nor skips the pre_tool_use hooks for it.
 var everyPolicy = []session.SafetyPolicy{
