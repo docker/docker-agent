@@ -773,6 +773,46 @@ func TestFrontendTools_CancelledExpiredInterrupt(t *testing.T) {
 	}
 }
 
+// A thread from a server that kept no tool call records still continues: a
+// reused ID it suffixed comes back as history.
+func TestFrontendTools_LegacyThreadWithSuffixedIDs(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("call_0", "lookup", `{}`)), calls(call("call_0", "lookup", `{}`)), text("done"), calls(call("c9", "lookup", `{}`)), text("again"), text("more"))
+	store := session.NewInMemorySessionStore()
+	server := startServer(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), store, RunOptions{})
+
+	lines := server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Look")))
+	require.Contains(t, lines, "TOOL_CALL_START toolCallId=call_0-2 toolCallName=lookup")
+	stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	stored.DeleteAttribute(callsAttribute)
+	require.NoError(t, store.UpdateSession(t.Context(), stored))
+
+	history := []map[string]any{
+		userMsg("u1", "Look"),
+		assistantCall("call_0", "lookup"), toolMsg("call_0", "sunny"),
+		assistantCall("call_0-2", "lookup"), toolMsg("call_0-2", "sunny"),
+	}
+	server.run(t, frontendInput("thread-1", "run-2", append(history, userMsg("u2", "Again"))...))
+	// Once the thread has records again.
+	stored, err = store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	require.Contains(t, stored.AttributesSnapshot(), callsAttribute)
+	history = append(history, userMsg("u2", "Again"), assistantCall("c9", "lookup"), toolMsg("c9", "sunny"))
+	lines = server.run(t, frontendInput("thread-1", "run-3", append(history, userMsg("u3", "More"))...))
+	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", lines[len(lines)-1])
+	assert.Equal(t, 6, prov.callCount())
+
+	// An ID the thread never had is still refused.
+	for _, id := range []string{"nope-2", "call_1-2", "call_0-1", "call_0-02"} {
+		status, _, body := server.post(t, frontendInput("thread-1", "run-4", append(history, toolMsg(id, "x"), userMsg("u4", "Last"))...))
+		assert.Equal(t, http.StatusBadRequest, status, id)
+		assert.Contains(t, body, "is unknown on this thread", id)
+	}
+}
+
 // A cancel rejected for an invalid result leaves the expired interrupt to
 // its corrected retry, which still reports the calls it abandoned.
 func TestFrontendTools_RejectedCancelKeepsTheExpiredInterrupt(t *testing.T) {

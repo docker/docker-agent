@@ -558,7 +558,9 @@ in the next run.
   reference client inserts it there, before the messages of later calls). Set `error` to report
   a failed call: the model sees the content followed by the error. The run
   needs no new user message, and the model continues the turn. Results the
-  thread already holds, resent as history, are ignored. A `toolCallId` the
+  thread already holds, resent as history, are ignored, including those of
+  threads from earlier versions, which kept no `ag-ui.tool-calls` records
+  (a suffixed `call_0-2` stands for the stored `call_0`). A `toolCallId` the
   thread does not know, or a call that is no longer pending, is rejected with
   `400 Bad Request`.
 - **No answer.** A run that sends a new user message without the result of a
