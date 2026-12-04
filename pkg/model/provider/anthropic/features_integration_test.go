@@ -358,6 +358,40 @@ func TestDisabledThinking(t *testing.T) {
 	})
 }
 
+// Like temperature and top_p, top_k is rejected alongside thinking.
+func TestTopKOnlyWithThinkingOff(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct{ beta, thinking bool }{
+		"standard, thinking off": {},
+		"standard, thinking on":  {thinking: true},
+		"beta, thinking off":     {beta: true},
+		"beta, thinking on":      {beta: true, thinking: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := latest.ModelConfig{
+				Provider: "anthropic", Model: "claude-sonnet-4-6",
+				ProviderOpts: samplingOpts(map[string]any{"interleaved_thinking": tc.beta}),
+			}
+			if tc.thinking {
+				cfg.ThinkingBudget = &latest.ThinkingBudget{Tokens: 2048}
+			}
+			srv := newScriptedServer(t, textReply("msg_1", "ok"))
+			chatTurn(t, newScriptedClient(srv, cfg), []chat.Message{user("hello")}, nil)
+
+			req := srv.request(t, 0)
+			assert.Equal(t, tc.beta, slices.Contains(req.betas, anthropic.AnthropicBetaInterleavedThinking2025_05_14), "Beta API")
+			assert.Equal(t, tc.thinking, req.thinking() != nil)
+			if tc.thinking {
+				assert.NotContains(t, req.body, "top_k")
+			} else {
+				assert.InDelta(t, 5, req.body["top_k"], 0)
+			}
+		})
+	}
+}
+
 func TestSonnet5_DefaultsOmitSamplingAndThinking(t *testing.T) {
 	t.Parallel()
 

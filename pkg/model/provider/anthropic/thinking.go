@@ -116,11 +116,14 @@ func (c *Client) interleavedThinkingEnabled() bool {
 	}
 }
 
+// minThinkingTokens is the smallest thinking budget Anthropic accepts.
+const minThinkingTokens = 1024
+
 // validThinkingTokens validates that the token budget is within the
 // acceptable range for Anthropic (>= 1024 and < maxTokens).
 // Returns (tokens, true) if valid, or (0, false) with a warning log if not.
 func validThinkingTokens(tokens, maxTokens int64) (int64, bool) {
-	if tokens < 1024 {
+	if tokens < minThinkingTokens {
 		slog.Warn("Anthropic thinking_budget below minimum (1024), ignoring", "tokens", tokens)
 		return 0, false
 	}

@@ -148,9 +148,9 @@ models:
 ```
 
 > [!NOTE]
-> **Temperature and top_p**
+> **Temperature, top_p and top_k**
 >
-> When extended thinking is enabled, Anthropic requires `temperature=1.0`. Docker Agent automatically suppresses any `temperature` or `top_p` settings you have configured — they are silently ignored while thinking is active.
+> When extended thinking is enabled, Anthropic requires `temperature=1.0`. Docker Agent automatically suppresses any `temperature`, `top_p` or `top_k` settings you have configured — they are silently ignored while thinking is active.
 
 ### Thinking display
 
