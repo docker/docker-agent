@@ -28,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/handoff"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
@@ -679,6 +680,75 @@ func TestFrontendTools_HandoffTargets(t *testing.T) {
 	status, _, body := server.post(t, inputWith("thread-1", "run-1", []any{map[string]any{"name": "lookup"}}, nil, userMsg("u1", "Book")))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, `tools[0]: name \"lookup\" is a tool of agent \"booker\"`)
+}
+
+// The agent a handoff moved the thread to gets the result of its call: the
+// run that answers it does not start again at the entry agent.
+func TestFrontendTools_AnswerAfterAHandoff(t *testing.T) {
+	t.Parallel()
+
+	bookerProv := script(calls(call("c1", "pick_date", `{}`)), text("Booked"), text("Rebooked"))
+	booker := dagent.New("booker", "You book", dagent.WithModel(bookerProv))
+	rootProv := script(calls(call("h1", "handoff", `{"agent":"booker"}`)), text("Hello again"))
+	root := dagent.New("root", "You route", dagent.WithModel(rootProv), dagent.WithToolSets(handoff.New()), dagent.WithHandoffs(booker))
+	server := startServer(t, team.New(team.WithAgents(root, booker)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	require.Equal(t, []any{"c1"}, pendingOf(t, events))
+	require.Equal(t, 1, rootProv.callCount())
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("h1", "handoff"), toolMsg("h1", "ok"), assistantCall("c1", "pick_date")}
+	lines := server.run(t, frontendInput("thread-1", "run-2", append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Contains(t, lines, "TEXT_MESSAGE_CONTENT delta=Booked messageId=m1")
+	assert.Equal(t, 1, rootProv.callCount(), "the entry agent is not called")
+	assert.Contains(t, bookerProv.toolResults(1), "c1: 2026-12-25")
+
+	// A new user message starts at the entry agent again.
+	history = append(history, toolMsg("c1", "2026-12-25"))
+	server.run(t, frontendInput("thread-1", "run-3", append(history, userMsg("u2", "Thanks"))...))
+	assert.Equal(t, 2, rootProv.callCount())
+	assert.Equal(t, 2, bookerProv.callCount())
+}
+
+// A routed thread too: the answer goes to the agent the route picked.
+func TestFrontendTools_AnswerAfterARoute(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-route-to-booker"
+	var routes atomic.Int32
+	bookerProv := script(calls(call("c1", "pick_date", `{}`)), text("Booked"))
+	booker := dagent.New("booker", "You book", dagent.WithModel(bookerProv))
+	rootProv := script(text("unused"))
+	root := dagent.New("root", "You route", dagent.WithModel(rootProv),
+		dagent.WithRouting(dagent.Routing{AllowedAgents: []string{"booker"}}),
+		dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: hookName}}}))
+	server := startServer(t, team.New(team.WithAgents(root, booker)), session.NewInMemorySessionStore(), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		err := registry.RegisterBuiltin(hookName, func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			routes.Add(1)
+			return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+				HookEventName: hooks.EventBeforeAgentRun,
+				Transition:    &hooks.Transition{Action: hooks.TransitionActionRoute, Agent: "booker"},
+			}}, nil
+		})
+		if err != nil {
+			panic(err)
+		}
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	status, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, http.StatusOK, status, body)
+	require.Equal(t, []any{"c1"}, pendingOf(t, events), body)
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date")}
+	lines := server.run(t, frontendInput("thread-1", "run-2", append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Contains(t, lines, "TEXT_MESSAGE_CONTENT delta=Booked messageId=m1")
+	assert.Contains(t, bookerProv.toolResults(1), "c1: 2026-12-25")
+	assert.Zero(t, rootProv.callCount())
+	assert.EqualValues(t, 1, routes.Load())
 }
 
 // A forced handoff or a route also moves the thread's session to another
