@@ -626,6 +626,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if prompt == nil {
 			// A handoff moved only the previous runtime's agent.
 			answered.agent = turnAgent(sess)
+			sess.ContinuesTurn = true
 		}
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err

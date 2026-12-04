@@ -110,6 +110,7 @@ func (s *Session) Clone() *Session {
 		AllowedTools:            slices.Clone(s.AllowedTools),
 		ExtraToolSets:           slices.Clone(s.ExtraToolSets),
 		ClientTools:             slices.Clone(s.ClientTools),
+		ContinuesTurn:           s.ContinuesTurn,
 		DisableStructuredOutput: s.DisableStructuredOutput,
 		AgentName:               s.AgentName,
 		allowAgentHandoffs:      s.allowAgentHandoffs,

@@ -760,6 +760,198 @@ func TestFrontendTools_AnswerAfterARoute(t *testing.T) {
 	assert.EqualValues(t, 1, routes.Load())
 }
 
+// The calling agent was reached after another agent completed: the run that
+// answers its calls keeps its routing activation, so its before_agent_run
+// hook, which saw the previous output, does not run again and route away.
+func TestFrontendTools_AnswerKeepsTheRoutingActivation(t *testing.T) {
+	t.Parallel()
+
+	const toBooker, bookerBefore = "test-route-to-booker", "test-booker-before"
+	var activations atomic.Int32
+	var previous []string
+	registry := func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		err := errors.Join(
+			registry.RegisterBuiltin(toBooker, func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+				return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+					HookEventName: hooks.EventAfterAgentComplete,
+					Transition:    &hooks.Transition{Action: hooks.TransitionActionRoute, Agent: "booker"},
+				}}, nil
+			}),
+			registry.RegisterBuiltin(bookerBefore, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+				activations.Add(1)
+				previous = append(previous, in.PreviousOutput)
+				if in.PreviousOutput != "" {
+					return nil, nil
+				}
+				// Without the previous output, the request goes back to root.
+				return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+					HookEventName: hooks.EventBeforeAgentRun,
+					Transition:    &hooks.Transition{Action: hooks.TransitionActionRoute, Agent: "root"},
+				}}, nil
+			}),
+		)
+		if err != nil {
+			panic(err)
+		}
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	pick := func(id string) []chat.MessageStreamResponse { return calls(call(id, "pick_date", `{}`)) }
+	rootProv := script(text("draft"), text("draft again"))
+	bookerProv := script(pick("c1"), pick("c2"), text("Booked"), text("Booked again"))
+	newTeam := func() *team.Team {
+		booker := dagent.New("booker", "You book", dagent.WithModel(bookerProv),
+			dagent.WithRouting(dagent.Routing{AllowedAgents: []string{"root"}}),
+			dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: bookerBefore}}}))
+		root := dagent.New("root", "You draft", dagent.WithModel(rootProv),
+			dagent.WithRouting(dagent.Routing{AllowedAgents: []string{"booker"}}),
+			dagent.WithHooks(&latest.HooksConfig{AfterAgentComplete: latest.HookDefinitions{{Type: "builtin", Command: toBooker}}}))
+		return team.New(team.WithAgents(root, booker))
+	}
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	before := startServer(t, newTeam(), store, RunOptions{})
+	before.srv.runtimeOpts = registry
+
+	_, events, body := before.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, []any{"c1"}, pendingOf(t, events), body)
+	require.NoError(t, store.Close())
+
+	// Taken up after a restart.
+	reopened, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	server := startServer(t, newTeam(), reopened, RunOptions{})
+	server.srv.runtimeOpts = registry
+
+	// A failed continuation is retried with the same activation.
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+	bookerProv.setErr(assert.AnError)
+	failed := server.run(t, frontendInput("thread-1", "run-2", history...))
+	require.True(t, strings.HasPrefix(failed[len(failed)-1], "RUN_ERROR"), failed)
+	bookerProv.setErr(nil)
+	_, events, body = server.post(t, frontendInput("thread-1", "run-2", history...))
+	require.Equal(t, []any{"c2"}, pendingOf(t, events), body)
+	assert.Equal(t, "c1: 2026-12-25", bookerProv.toolResults(bookerProv.callCount() - 1)[0])
+
+	// A second pause in the same invocation.
+	history = append(history, assistantCall("c2", "pick_date"), toolMsg("c2", "2026-12-26"))
+	lines := server.run(t, frontendInput("thread-1", "run-3", history...))
+	assert.Contains(t, lines, "TEXT_MESSAGE_CONTENT delta=Booked messageId=m1")
+	assert.Equal(t, []string{"c1: 2026-12-25", "c2: 2026-12-26"}, bookerProv.toolResults(bookerProv.callCount()-1))
+	assert.EqualValues(t, 1, activations.Load())
+	assert.Equal(t, 1, rootProv.callCount())
+
+	// New input starts a new invocation.
+	server.run(t, frontendInput("thread-1", "run-4", append(history, userMsg("u2", "Again"))...))
+	assert.EqualValues(t, 2, activations.Load())
+	assert.Equal(t, []string{"draft", "draft again"}, previous)
+	assert.Equal(t, 2, rootProv.callCount())
+}
+
+// The same after a handoff in a routed thread: neither agent's before_agent_run
+// runs again for the answer.
+func TestFrontendTools_AnswerAfterARoutedHandoff(t *testing.T) {
+	t.Parallel()
+
+	const rootBefore, bookerBefore = "test-root-before", "test-booker-before"
+	var rootRuns, bookerRuns atomic.Int32
+	bookerProv := script(calls(call("c1", "pick_date", `{}`)), text("Booked"))
+	booker := dagent.New("booker", "You book", dagent.WithModel(bookerProv),
+		dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: bookerBefore}}}))
+	rootProv := script(calls(call("h1", "handoff", `{"agent":"booker"}`)))
+	root := dagent.New("root", "You route", dagent.WithModel(rootProv), dagent.WithToolSets(handoff.New()), dagent.WithHandoffs(booker),
+		dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: rootBefore}}}))
+	server := startServer(t, team.New(team.WithAgents(root, booker)), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		count := func(n *atomic.Int32) hooks.BuiltinFunc {
+			return func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+				n.Add(1)
+				return nil, nil
+			}
+		}
+		if err := errors.Join(registry.RegisterBuiltin(rootBefore, count(&rootRuns)), registry.RegisterBuiltin(bookerBefore, count(&bookerRuns))); err != nil {
+			panic(err)
+		}
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, []any{"c1"}, pendingOf(t, events), body)
+	require.EqualValues(t, 1, rootRuns.Load())
+	require.EqualValues(t, 1, bookerRuns.Load())
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("h1", "handoff"), toolMsg("h1", "ok"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+	lines := server.run(t, frontendInput("thread-1", "run-2", history...))
+	assert.Contains(t, lines, "TEXT_MESSAGE_CONTENT delta=Booked messageId=m1")
+	assert.Contains(t, bookerProv.toolResults(1), "c1: 2026-12-25")
+	assert.Equal(t, 1, rootProv.callCount())
+	assert.EqualValues(t, 1, rootRuns.Load())
+	assert.EqualValues(t, 1, bookerRuns.Load())
+}
+
+// New input ends the paused invocation in the store too: a retry of its failed
+// run, which offered no frontend tool, does not take the old one up.
+func TestFrontendTools_NewInputDropsThePausedActivation(t *testing.T) {
+	t.Parallel()
+
+	const toBooker, bookerBefore = "test-route-to-booker", "test-booker-before"
+	var invocations []string
+	var bookerProv *scriptedProvider
+	failing := tools.Tool{
+		Name:       "lookup",
+		Parameters: map[string]any{},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			bookerProv.setErr(assert.AnError)
+			return tools.ResultSuccess("sunny"), nil
+		},
+	}
+	bookerProv = script(calls(call("c1", "pick_date", `{}`)), calls(call("l1", "lookup", `{}`)), text("Booked"))
+	booker := dagent.New("booker", "You book", dagent.WithModel(bookerProv), dagent.WithTools(failing),
+		dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: bookerBefore}}}))
+	root := dagent.New("root", "You route", dagent.WithModel(script()),
+		dagent.WithRouting(dagent.Routing{AllowedAgents: []string{"booker"}}),
+		dagent.WithHooks(&latest.HooksConfig{BeforeAgentRun: latest.HookDefinitions{{Type: "builtin", Command: toBooker}}}))
+	server := startServer(t, team.New(team.WithAgents(root, booker)), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		registry := hooks.NewRegistry()
+		err := errors.Join(
+			registry.RegisterBuiltin(toBooker, func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+				return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+					HookEventName: hooks.EventBeforeAgentRun,
+					Transition:    &hooks.Transition{Action: hooks.TransitionActionRoute, Agent: "booker"},
+				}}, nil
+			}),
+			registry.RegisterBuiltin(bookerBefore, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+				invocations = append(invocations, in.InvocationID)
+				return nil, nil
+			}),
+		)
+		if err != nil {
+			panic(err)
+		}
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Equal(t, []any{"c1"}, pendingOf(t, events), body)
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), userMsg("u2", "Never mind, look it up")}
+	failed := server.run(t, inputWith("thread-1", "run-2", nil, nil, history...))
+	require.True(t, strings.HasPrefix(failed[len(failed)-1], "RUN_ERROR"), failed)
+
+	bookerProv.setErr(nil)
+	history = append(history, assistantCall("l1", "lookup"), map[string]any{"id": "l1-result", "role": "tool", "toolCallId": "l1", "content": "sunny"})
+	retried := server.run(t, inputWith("thread-1", "run-3", nil, nil, history...))
+	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", retried[len(retried)-1])
+	// A new invocation, not the one paused in run-1.
+	require.Len(t, invocations, 3)
+	assert.NotContains(t, invocations[:2], invocations[2])
+}
+
 // A forced handoff or a route also moves the thread's session to another
 // agent: its tools take precedence over a frontend tool of the same name.
 func TestFrontendTools_RouteTargets(t *testing.T) {
