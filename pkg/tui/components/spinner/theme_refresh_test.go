@@ -20,9 +20,10 @@ func TestSpinnerLabelFollowsThemeChange(t *testing.T) {
 	dark := styles.DefaultTheme()
 	styles.ApplyTheme(dark)
 	fixedStyle := styles.SpinnerDotsAccentStyle
-	s := New(animation.NewSnapshotRuntime(0), ModeBoth, fixedStyle).(*spinner)
+	s := New(animation.NewSnapshotRuntime(4*lightStepDuration), ModeBoth, fixedStyle).(*spinner)
 	s.SetMessage("ABCDE")
-	s.lightPosition = 1
+	s.lightStartedAt = 0
+	require.Equal(t, 1, s.lightPositionAt(s.ar.Now()))
 
 	want := func() string {
 		return fixedStyle.Render(s.RawFrame()) + " " + strings.Join([]string{
@@ -45,7 +46,7 @@ func TestSpinnerLabelFollowsThemeChange(t *testing.T) {
 	after := s.View()
 	require.Equal(t, want(), after)
 	require.NotEqual(t, before, after)
-	require.Equal(t, 1, s.lightPosition, "the theme change does not reset the light sweep")
+	require.Equal(t, 1, s.lightPositionAt(s.ar.Now()), "the theme change does not reset the light sweep")
 }
 
 type spinnerClock struct{ now time.Time }

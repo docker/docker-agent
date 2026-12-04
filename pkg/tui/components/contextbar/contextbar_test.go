@@ -168,3 +168,30 @@ func TestFillColorAndThemeSwitch(t *testing.T) {
 		assert.Equal(t, 48, lipgloss.Width(warm))
 	}
 }
+
+func TestUpdateMarksDirtyOnlyOnVisualChange(t *testing.T) {
+	t.Parallel()
+
+	s, ar := animationtest.NewClock(time.Unix(1, 0))
+	m := New(ar)
+	m.SetWidth(40)
+	m.SetContextUsageDirect(10, 100)
+
+	// A tiny change (10% -> 10.1%) keeps the same quantized fillWidth, label, and color.
+	cmd := m.SetContextUsage(101, 1000)
+	require.NotNil(t, cmd)
+	s.Advance(16*time.Millisecond - animation.TickRate)
+	tick, ok := ar.Accept(s.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	m.Update(tick)
+	assert.False(t, tick.Dirty(), "unchanged visual state must not mark tick dirty")
+
+	// A larger change (10% -> 80%) changes fillWidth, label, and color.
+	_ = m.SetContextUsage(80, 100)
+	_ = ar.Continue()
+	s.Advance(animDuration/2 - animation.TickRate)
+	tick, ok = ar.Accept(s.Step(t).(animation.TickMsg))
+	require.True(t, ok)
+	m.Update(tick)
+	assert.True(t, tick.Dirty(), "changed visual state must mark tick dirty")
+}
