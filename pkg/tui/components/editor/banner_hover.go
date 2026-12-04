@@ -22,13 +22,13 @@ func (b *attachmentBanner) Hover(x, y int) tea.Cmd {
 }
 
 func (b *attachmentBanner) Tick(tick animation.TickMsg) {
-	if b.hoverFade.Tick(tick) {
-		b.reflow()
+	if b.hoverFade.Tick() && b.repaint() {
+		tick.MarkDirty()
 	}
 }
 
 func (b *attachmentBanner) ClearHover() {
 	if b.hoverFade.Clear() {
-		b.reflow()
+		b.repaint()
 	}
 }

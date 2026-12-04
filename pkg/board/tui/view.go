@@ -53,8 +53,6 @@ func sanitize(s string) string {
 	}, s)
 }
 
-var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-
 // projectColorAt returns the accent color of the i-th configured project.
 // The palette is read lazily: theme colors are only bound after ApplyTheme.
 func projectColorAt(i int) color.Color {
@@ -336,22 +334,15 @@ func (m *model) renderColumn(idx int, col board.Column, colWidth, boardHeight in
 // background: enough to clearly read as "in flight", still legible.
 const dragFade = 0.55
 
-// blend interpolates c1 toward c2 by the given fraction (0..1).
-func blend(c1, c2 color.Color, f float64) color.Color {
-	r1, g1, b1 := styles.ColorToRGB(c1)
-	r2, g2, b2 := styles.ColorToRGB(c2)
-	return styles.RGBToColor(r1+(r2-r1)*f, g1+(g2-g1)*f, b1+(b2-b1)*f)
-}
-
 // darken scales a color towards black by the given fraction (0..1).
 func darken(c color.Color, f float64) color.Color {
-	return blend(c, lipgloss.Color("#000000"), f)
+	return styles.BlendColor(c, lipgloss.Color("#000000"), f)
 }
 
 // fade blends a color toward the theme background, approximating the
 // transparency of a dragged card on terminals that cannot alpha-blend.
 func fade(c color.Color) color.Color {
-	return blend(c, styles.Background, dragFade)
+	return styles.BlendColor(c, styles.Background, dragFade)
 }
 
 // columnHeaderColor interpolates a column's rule color from the theme's
@@ -494,7 +485,7 @@ func (m *model) renderStatus(status board.CardStatus, width int, faded bool) str
 		fg = fade(fg)
 	}
 	style := styles.BaseStyle.Foreground(fg)
-	spinner := spinnerFrames[m.frame%len(spinnerFrames)]
+	spinner := m.spinnerGlyph()
 	switch status {
 	case board.StatusStarting, board.StatusLoading, board.StatusAttaching:
 		return style.Render(toolcommon.TruncateText(spinner+" "+string(status), width))

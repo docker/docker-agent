@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"time"
-
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/docker/docker-agent/pkg/tui/animation"
@@ -14,7 +12,7 @@ import (
 
 const (
 	composerMinRows      = 1
-	editorShrinkDelay    = 500 * time.Millisecond
+	editorShrinkDelay    = animation.MediumDuration
 	editorShrinkDuration = animation.ShortDuration
 )
 

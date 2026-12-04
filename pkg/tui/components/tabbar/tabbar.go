@@ -104,6 +104,9 @@ type TabBar struct {
 	buttonHover   animation.HoverFade[tabButton]
 	hoveredButton tabButton
 	plusPulse     animation.Transition
+	hoverRGBValid bool
+	lastPlusRGB   buttonRGB
+	lastCloseRGB  map[string]buttonRGB
 
 	visualGeneration uint64
 }
@@ -300,6 +303,7 @@ func (t *TabBar) Update(msg tea.Msg) tea.Cmd {
 			if t.hoveredButton.plus {
 				t.visualGeneration++
 				cmd = tea.Batch(cmd, t.plusPulse.Start(buttonPulseDuration, animation.EaseOutCubic))
+				t.syncHoverRGB()
 			}
 			return tea.Batch(cmd, t.handleLeftClickDown(msg.X))
 		}

@@ -5,7 +5,6 @@ import (
 	"image/color"
 	"math"
 	"strings"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -14,7 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
-const fadeDuration = 150 * time.Millisecond
+const fadeDuration = animation.FastDuration
 
 // Reveal fades edge hover and direct handle hover independently. It holds one
 // subscription, only while either value is changing. The zero value snaps to
@@ -111,7 +110,7 @@ func (r *Reveal) Render(glyph string, count int) string {
 
 // RenderOnSeparator reveals the grip over a persistent divider.
 func (r *Reveal) RenderOnSeparator(scrollbarOpacity float64) (rule, grip string) {
-	background := blend(styles.Separator, styles.Background, scrollbarOpacity)
+	background := styles.BlendColor(styles.Separator, styles.Background, scrollbarOpacity)
 	rule = " "
 	if scrollbarOpacity < 1 {
 		rule = styles.ResizeHandleStyle.Foreground(background).Render("│")
@@ -119,7 +118,7 @@ func (r *Reveal) RenderOnSeparator(scrollbarOpacity float64) (rule, grip string)
 	if r.edge == 0 && !r.dragging {
 		return rule, rule
 	}
-	near := blend(styles.ResizeHandleStyle.GetForeground(), styles.TextPrimary, 0.30)
+	near := styles.BlendColor(styles.ResizeHandleStyle.GetForeground(), styles.TextPrimary, 0.30)
 	return rule, r.renderOver("│", background, near)
 }
 
@@ -130,26 +129,14 @@ func (r *Reveal) renderOver(segment string, background, near color.Color) string
 	case r.handle == 1 && r.edge == 1:
 		return styles.ResizeHandleHoverStyle.Render(segment)
 	default:
-		fg := blend(near, styles.ResizeHandleHoverStyle.GetForeground(), r.handle)
-		return styles.ResizeHandleStyle.Foreground(blend(background, fg, r.edge)).Render(segment)
+		fg := styles.BlendColor(near, styles.ResizeHandleHoverStyle.GetForeground(), r.handle)
+		return styles.ResizeHandleStyle.Foreground(styles.BlendColor(background, fg, r.edge)).Render(segment)
 	}
 }
 
 func darkenedStyle() lipgloss.Style {
 	r, g, b := styles.ColorToRGB(styles.ResizeHandleStyle.GetForeground())
 	return styles.ResizeHandleStyle.Foreground(styles.RGBToColor(r*0.7, g*0.7, b*0.7))
-}
-
-func blend(from, to color.Color, amount float64) color.Color {
-	if amount == 0 {
-		return from
-	}
-	if amount == 1 {
-		return to
-	}
-	r, g, b := styles.ColorToRGB(from)
-	tr, tg, tb := styles.ColorToRGB(to)
-	return styles.RGBToColor(r+(tr-r)*amount, g+(tg-g)*amount, b+(tb-b)*amount)
 }
 
 // Segment gives the centered compact grip range within an existing hit area.
