@@ -1,8 +1,11 @@
 package banner
 
 import (
+	"image"
 	"math"
 	"time"
+
+	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
 const influenceRadius = 24.0
@@ -134,3 +137,26 @@ func (f *Flock) Step(elapsed time.Duration, progress float64, width int) (active
 
 // Displaced reports whether the flock owns a frame, including a resting hover.
 func (f *Flock) Displaced() bool { return len(f.dots) != 0 }
+
+// Near reports whether the pointer is within the influence radius of a dot.
+func (f *Flock) Near(x, y, progress float64, width int) bool {
+	for _, p := range f.dots {
+		px, py, _ := dustPosition(p.homeX, p.homeY, width, progress)
+		if px >= 0 && math.Hypot(float64(px)+p.x-x*2, float64(py)+p.y-y*4) < influenceRadius {
+			return true
+		}
+	}
+	return false
+}
+
+// Paint draws the displaced wordmark with its top-left cell at origin.
+func (f *Flock) Paint(c *Canvas, progress float64, paneWidth int, origin image.Point) {
+	colors := rowColors(styles.Background)
+	for _, p := range f.dots {
+		x, y, _ := dustPosition(p.homeX, p.homeY, paneWidth, progress)
+		if x < 0 {
+			continue
+		}
+		c.Dot(x+int(math.Round(p.x))+origin.X*2, y+int(math.Round(p.y))+origin.Y*4, colors[p.homeY/4])
+	}
+}
