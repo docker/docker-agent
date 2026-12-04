@@ -9,6 +9,12 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
+func paint(f *Flock) string {
+	c := NewCanvas("", image.Rect(0, 0, 100, Height), nil)
+	f.Paint(c, 1, 100, image.Point{})
+	return c.Render()
+}
+
 func TestFlockRepelsAndReturns(t *testing.T) {
 	const width = 100
 	var hover, click Flock
@@ -21,12 +27,12 @@ func TestFlockRepelsAndReturns(t *testing.T) {
 		}
 		return total
 	}
-	before := hover.Composite("", 1, width, image.Point{}, image.Rect(0, 0, width, Height), nil)
+	before := paint(&hover)
 	hover.Step(70*time.Millisecond, 1, width)
 	click.Step(70*time.Millisecond, 1, width)
 	assert.Positive(t, displacement(&hover))
 	assert.Greater(t, displacement(&click), displacement(&hover))
-	assert.NotEqual(t, before, hover.Composite("", 1, width, image.Point{}, image.Rect(0, 0, width, Height), nil))
+	assert.NotEqual(t, before, paint(&hover))
 	for _, p := range hover.dots {
 		x, y, _ := dustPosition(p.homeX, p.homeY, width, 1)
 		if p.x != 0 || p.y != 0 {

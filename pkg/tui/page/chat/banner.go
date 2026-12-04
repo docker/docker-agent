@@ -20,6 +20,22 @@ func (p *chatPage) cancelBanner() {
 	p.bannerTransition.Cancel()
 	p.bannerMotion.Stop()
 	p.bannerFlock = banner.Flock{}
+	p.bannerSnowMotion.Stop()
+}
+
+// SyncBannerSnow keeps snow ticking exactly while the banner is on screen.
+// It runs on every app update, so a non-rendering emptiness check guards the
+// transcript render inside bannerVisible.
+func SyncBannerSnow(page Page, onScreen bool) tea.Cmd {
+	p, ok := page.(*chatPage)
+	if !ok {
+		return nil
+	}
+	if onScreen && p.bannerSnowEnabled && p.messages.Empty() && p.bannerVisible(p.computeSidebarLayout()) {
+		return p.bannerSnowMotion.Start()
+	}
+	p.bannerSnowMotion.Stop()
+	return nil
 }
 
 // LeaveBanner releases hover when a dialog or another app region owns the pointer.
@@ -45,12 +61,16 @@ func ResetBanner(page Page) {
 	}
 }
 
-func (p *chatPage) bannerOrigin(sl sidebarLayout) image.Point {
+func (p *chatPage) chatOrigin(sl sidebarLayout) image.Point {
 	chatY := 0
 	if sl.mode != sidebarVertical && !sl.bandAtBottom && !p.sidebarHidden() {
 		chatY = sl.sidebarHeight
 	}
-	return image.Pt(styles.AppPadding+sl.chatStartX, chatY+(sl.chatHeight-banner.Height)/2)
+	return image.Pt(styles.AppPadding+sl.chatStartX, chatY)
+}
+
+func (p *chatPage) bannerOrigin(sl sidebarLayout) image.Point {
+	return p.chatOrigin(sl).Add(image.Pt(0, (sl.chatHeight-banner.Height)/2))
 }
 
 // PointBanner observes viewport pointer input without capturing it.
@@ -61,15 +81,31 @@ func PointBanner(page Page, x, y int, click bool) tea.Cmd {
 	return nil
 }
 
-// CompositeBanner paints particles in terminal coordinates above the base UI.
+// CompositeBanner paints particles and snow in terminal coordinates into the
+// blank cells of the base UI.
 func CompositeBanner(page Page, base string, width, height, top int, masks []image.Rectangle) string {
 	p, ok := page.(*chatPage)
-	if !ok || !p.bannerFlock.Displaced() {
+	if !ok {
+		return base
+	}
+	displaced, snowing := p.bannerFlock.Displaced(), p.bannerSnowMotion.IsActive()
+	if !displaced && !snowing {
 		return base
 	}
 	sl := p.computeSidebarLayout()
-	origin := p.bannerOrigin(sl).Add(image.Pt(0, top))
-	return p.bannerFlock.Composite(base, p.bannerProgress(), sl.chatWidth, origin, image.Rect(0, 0, width, height), masks)
+	canvas := banner.NewCanvas(base, image.Rect(0, 0, width, height), masks)
+	// The wordmark paints first so its dots keep their color under snow.
+	if displaced {
+		p.bannerFlock.Paint(canvas, p.bannerProgress(), sl.chatWidth, p.bannerOrigin(sl).Add(image.Pt(0, top)))
+	}
+	if snowing {
+		pane := p.chatOrigin(sl).Add(image.Pt(0, top))
+		wordmark := p.bannerOrigin(sl).Add(image.Pt((sl.chatWidth-banner.Width)/2, top))
+		p.bannerSnow.Paint(canvas,
+			image.Rectangle{Min: pane, Max: pane.Add(image.Pt(sl.chatWidth, sl.chatHeight))},
+			image.Rectangle{Min: wordmark, Max: wordmark.Add(image.Pt(banner.Width, banner.Height))})
+	}
+	return canvas.Render()
 }
 
 func (p *chatPage) pointBanner(x, y int, click bool) tea.Cmd {

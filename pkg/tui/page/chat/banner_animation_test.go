@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/banner"
+	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/styles"
@@ -195,4 +196,74 @@ func TestBannerPointerInteraction(t *testing.T) {
 			assert.Equal(t, static, render())
 		})
 	}
+}
+
+func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
+	p, ar := bannerPage(t)
+	render := func() string { return CompositeBanner(p, p.View(), 100, 20, 0, nil) }
+	static := render()
+
+	require.Nil(t, SyncBannerSnow(p, true), "snow is opt-in")
+	assert.EqualValues(t, 0, ar.ActiveCount())
+
+	p.bannerSnowEnabled = true
+	require.Nil(t, SyncBannerSnow(p, false))
+	assert.EqualValues(t, 0, ar.ActiveCount())
+
+	cmd := SyncBannerSnow(p, true)
+	require.NotNil(t, cmd)
+	require.EqualValues(t, 1, ar.ActiveCount())
+	assert.Nil(t, SyncBannerSnow(p, true), "already running")
+	snowy := render()
+	assert.NotEqual(t, static, snowy)
+
+	tick, ok := ar.Accept(cmd().(animation.TickMsg))
+	require.True(t, ok)
+	_, _ = p.Update(tick)
+	assert.True(t, tick.Dirty())
+	for range 14 {
+		tick, ok = ar.Accept(ar.Continue()().(animation.TickMsg))
+		require.True(t, ok)
+		_, _ = p.Update(tick)
+	}
+	assert.NotEqual(t, snowy, render(), "snow keeps falling")
+
+	_, _ = p.Update(runtime.UserMessage("hello", "", nil))
+	assert.Nil(t, SyncBannerSnow(p, true), "no banner, no snow")
+	assert.EqualValues(t, 0, ar.ActiveCount())
+}
+
+func TestBannerSnowStopsWhenCancelled(t *testing.T) {
+	p, ar := bannerPage(t)
+	p.bannerSnowEnabled = true
+	require.NotNil(t, SyncBannerSnow(p, true))
+	CancelStartupBanner(p)
+	assert.EqualValues(t, 0, ar.ActiveCount())
+}
+
+type viewCountingMessages struct {
+	messages.Model
+
+	views int
+}
+
+func (m *viewCountingMessages) View() string {
+	m.views++
+	return m.Model.View()
+}
+
+func TestBannerSnowSyncSkipsTranscriptRender(t *testing.T) {
+	p, ar := bannerPage(t)
+	p.bannerSnowEnabled = true
+	// Restored sessions keep showStartupBanner while the transcript has content.
+	p.messages.AddShellOutputMessage("restored")
+	require.True(t, p.showStartupBanner)
+	spy := &viewCountingMessages{Model: p.messages}
+	p.messages = spy
+
+	for range 10 {
+		assert.Nil(t, SyncBannerSnow(p, true))
+	}
+	assert.Zero(t, spy.views)
+	assert.EqualValues(t, 0, ar.ActiveCount())
 }

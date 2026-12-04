@@ -316,6 +316,7 @@ type appModel struct {
 	// conversation. Shared by every tab and managed via /settings.
 	showBanner             bool
 	startupBannerAnimation bool
+	bannerSnow             bool
 
 	// buildCommandCategories is a function that returns the list of command categories.
 	buildCommandCategories func(context.Context, tea.Model) []commands.Category
@@ -370,6 +371,11 @@ func WithProgramResume(update func(ProgramResumeSnapshot), clearReport, continue
 // WithStartupBannerAnimation enables the one-time startup animation.
 func WithStartupBannerAnimation() Option {
 	return func(m *appModel) { m.startupBannerAnimation = true }
+}
+
+// WithBannerSnow lets snow fall around the startup banner while it is shown.
+func WithBannerSnow() Option {
+	return func(m *appModel) { m.bannerSnow = true }
 }
 
 // WithProgramStatusProbe detects support through the running UI input parser.
@@ -793,6 +799,7 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 		chat.WithInterruptMode(m.interruptMode),
 		chat.WithShowBanner(m.showBanner),
 		chat.WithBannerInteraction(m.startupBannerAnimation),
+		chat.WithBannerSnow(m.bannerSnow),
 	}
 
 	if m.leanMode {
@@ -1061,8 +1068,16 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if _, tick := msg.(animation.TickMsg); !tick {
 		cursorCmd = m.syncInputCursor()
 	}
-	cmd = tea.Batch(cmd, pointerCmd, cursorCmd, m.syncNotificationAvoidance(), m.refreshProgramStatus())
+	cmd = tea.Batch(cmd, pointerCmd, cursorCmd, m.syncNotificationAvoidance(), m.refreshProgramStatus(), m.syncBannerSnow(previousPage))
 	return model, cmd
+}
+
+// syncBannerSnow lets only the on-screen page keep the snow ticking.
+func (m *appModel) syncBannerSnow(previousPage chat.Page) tea.Cmd {
+	if previousPage != m.activeTab.chatPage {
+		chat.SyncBannerSnow(previousPage, false)
+	}
+	return chat.SyncBannerSnow(m.activeTab.chatPage, m.ready && !m.paneHidden && !m.leanMode && m.err == nil)
 }
 
 // syncInputCursor supplies the input with the app's visibility/focus decision.
