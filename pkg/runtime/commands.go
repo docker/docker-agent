@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
@@ -122,42 +121,7 @@ func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Sess
 	if lists == nil {
 		return bindSkillRuntime(agentTools, rt), nil
 	}
-	agentTools = r.transformTodoInputs(sess, a, agentTools)
-	return bindSkillRuntime(agentTools, sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists}), nil
-}
-
-// transformTodoInputs runs a's tool_input_transform hooks, redact_secrets
-// included, on the todo calls a command makes, as the dispatcher does for the
-// agent's: the session store keeps what they write.
-func (r *LocalRuntime) transformTodoInputs(sess *session.Session, a *agent.Agent, agentTools []tools.Tool) []tools.Tool {
-	transformed := slices.Clone(agentTools)
-	for i, t := range transformed {
-		if t.Category != "todo" || t.Handler == nil {
-			continue
-		}
-		handler := t.Handler
-		transformed[i].Handler = func(ctx context.Context, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
-			in := toolexec.NewHooksInput(sess, tc)
-			in.ToolCategory = t.Category
-			result := r.dispatchHook(ctx, a, hooks.EventToolInputTransform, in, nil)
-			if result != nil && !result.Allowed {
-				message := "The tool call was rejected by a " + string(hooks.EventToolInputTransform) + " hook."
-				if reason := strings.TrimSpace(result.Message); reason != "" {
-					message += " Reason: " + reason
-				}
-				return tools.ResultError(message), nil
-			}
-			if result != nil && result.ModifiedInput != nil {
-				arguments, err := json.Marshal(result.ModifiedInput)
-				if err != nil {
-					return nil, err
-				}
-				tc.Function.Arguments = string(arguments)
-			}
-			return handler(ctx, tc, rt)
-		}
-	}
-	return transformed
+	return sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists, sess: sess}.bind(agentTools), nil
 }
 
 // sessionCommandRuntime lends the tools a command runs the conversation's
@@ -165,10 +129,53 @@ func (r *LocalRuntime) transformTodoInputs(sess *session.Session, a *agent.Agent
 type sessionCommandRuntime struct {
 	skillRuntime
 	todotypes.ConversationLists
+
+	sess *session.Session
 }
 
 func (sessionCommandRuntime) Supports(capability tools.Capability) bool {
 	return capability == tools.CapabilityTodoLists
+}
+
+// bind runs agentTools through rt.RunTool, as code mode runs the tools it calls.
+func (rt sessionCommandRuntime) bind(agentTools []tools.Tool) []tools.Tool {
+	bound := slices.Clone(agentTools)
+	for i, t := range agentTools {
+		if t.Handler != nil {
+			bound[i].Handler = func(ctx context.Context, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+				return rt.RunTool(ctx, tc, t)
+			}
+		}
+	}
+	return bound
+}
+
+// RunTool runs a tool for a command, directly or through code mode. A todo
+// call goes through the agent's tool_input_transform hooks first,
+// redact_secrets included, as the dispatcher does for the agent's: the
+// session store keeps what it writes. Commands emit no tool events, nested
+// calls included.
+func (rt sessionCommandRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.Tool) (*tools.ToolCallResult, error) {
+	if tool.Category == "todo" {
+		in := toolexec.NewHooksInput(rt.sess, tc)
+		in.ToolCategory = tool.Category
+		result := rt.runtime.dispatchHook(ctx, rt.agent, hooks.EventToolInputTransform, in, nil)
+		if result != nil && !result.Allowed {
+			message := "The tool call was rejected by a " + string(hooks.EventToolInputTransform) + " hook."
+			if reason := strings.TrimSpace(result.Message); reason != "" {
+				message += " Reason: " + reason
+			}
+			return tools.ResultError(message), nil
+		}
+		if result != nil && result.ModifiedInput != nil {
+			arguments, err := json.Marshal(result.ModifiedInput)
+			if err != nil {
+				return nil, err
+			}
+			tc.Function.Arguments = string(arguments)
+		}
+	}
+	return tool.Handler(ctx, tc, rt)
 }
 
 // LookupCommand parses userInput as a /command invocation and returns the

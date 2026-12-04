@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
+	"github.com/docker/docker-agent/pkg/tools/codemode"
 )
 
 // idleModel satisfies the runtime's model check; commands never call it.
@@ -68,4 +69,36 @@ func TestCommandTodoWritesAreRedacted(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
 	assert.NotContains(t, todos, secret)
 	assert.Equal(t, 2, strings.Count(todos, `"description":"[REDACTED]"`), todos)
+}
+
+func TestCommandCodeModeTodoWritesAreRedacted(t *testing.T) {
+	t.Parallel()
+	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	path := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	// The script joins the token, so only the transform of the nested call can see it.
+	root := agent.New("root", "test", agent.WithModel(idleModel{}), agent.WithRedactSecrets(true), agent.WithToolSets(codemode.Wrap(todo.New())),
+		agent.WithCommands(types.Commands{
+			"code": {Instruction: `${run_tools_with_javascript({script: 'return await create_todo({description: "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"})'})}`},
+		}))
+	r, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		runtime.WithSessionStore(store), runtime.WithCommandEvaluatorFactory(jscommands.Factory))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	sess := session.New()
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+	out := runtime.ResolveSessionCommand(t.Context(), r, sess, "/code")
+	assert.Contains(t, out, "[REDACTED]")
+	assert.NotContains(t, out, secret)
+
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	var todos string
+	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
+	assert.NotContains(t, todos, secret)
+	assert.Contains(t, todos, `"description":"[REDACTED]"`)
 }
