@@ -569,7 +569,9 @@ in the next run.
   `the application did not answer this tool call`, streamed as its
   `TOOL_CALL_RESULT` at the start of the run, and logs a warning with the
   thread and call IDs. The model is never called with a call left without a
-  result.
+  result. If storing the results fails, the request gets `500` and its
+  identical retry completes it: a result an earlier attempt stored is
+  streamed when the request does not carry it.
 - **Restart.** The thread stores the `toolCallId` of each call it streamed
   (session attribute `ag-ui.tool-calls`): a pending call can be answered after
   a server restart.

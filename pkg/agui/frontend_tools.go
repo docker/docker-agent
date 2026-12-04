@@ -75,13 +75,16 @@ type pendingCall struct {
 	id    string
 	name  string
 	agent string
+	// result is the stored result of a call that has one.
+	result string
 }
 
 // answers are the tool results of a run, matched against the frontend calls
 // pending on the thread.
 type answers struct {
-	// results answer every pending call, in call order: an unanswered call
-	// gets an error.
+	// results answer every pending call: an unanswered call gets an error.
+	// The client's answers come last, so a failed write always leaves one of
+	// them pending for the retry.
 	results    []*session.Message
 	unanswered []pendingCall
 	// answered lists the wire IDs of the pending calls the client answered.
@@ -93,13 +96,16 @@ type answers struct {
 	// agent continues the turn when the run has no new prompt: the agent
 	// whose calls the results answer.
 	agent string
+	// restream lists the calls of the turn whose stored result the client
+	// may not have: an earlier attempt stored it, then failed.
+	restream []pendingCall
 }
 
 // matchToolResults maps the tool messages of the input to the frontend calls
 // pending on the thread: those of its last assistant message without a result.
 // It changes nothing.
 func matchToolResults(sess *session.Session, results []toolMessage) (*answers, error) {
-	pending, _, stored := pendingFrontendCalls(sess)
+	pending, done, stored := pendingFrontendCalls(sess)
 	byWire := make(map[string]callRecord)
 	for _, r := range storedCalls(sess) {
 		byWire[r.Wire] = r
@@ -122,6 +128,7 @@ func matchToolResults(sess *session.Session, results []toolMessage) (*answers, e
 	}
 
 	out := &answers{given: len(given), history: len(results) > 0 && len(given) == 0}
+	var clientResults []*session.Message
 	for _, p := range pending {
 		m, ok := given[p.wire]
 		if !ok {
@@ -130,7 +137,13 @@ func matchToolResults(sess *session.Session, results []toolMessage) (*answers, e
 			continue
 		}
 		out.answered = append(out.answered, p.wire)
-		out.results = append(out.results, frontendResult(p.agent, p.id, m.content, m.isError))
+		clientResults = append(clientResults, frontendResult(p.agent, p.id, m.content, m.isError))
+	}
+	out.results = append(out.results, clientResults...)
+	for _, p := range done {
+		if !slices.ContainsFunc(results, func(m toolMessage) bool { return m.toolCallID == p.wire }) {
+			out.restream = append(out.restream, p)
+		}
 	}
 	return out, nil
 }
@@ -168,10 +181,10 @@ func frontendResult(agentName, callID, content string, isError bool) *session.Me
 }
 
 // pendingFrontendCalls returns the frontend calls of the last assistant
-// message of the thread that have no result, the runtime IDs of those that
-// have one, and the IDs of every stored tool result.
-func pendingFrontendCalls(sess *session.Session) (pending []pendingCall, answered, stored map[string]bool) {
-	answered, stored = make(map[string]bool), make(map[string]bool)
+// message of the thread that have no result, those that have one, and the IDs
+// of every stored tool result.
+func pendingFrontendCalls(sess *session.Session) (pending, done []pendingCall, stored map[string]bool) {
+	answered, stored := make(map[string]string), make(map[string]bool)
 	// Sub-sessions hold no frontend call: their results are in the records.
 	msgs := sess.OwnMessages()
 	last := -1
@@ -181,12 +194,12 @@ func pendingFrontendCalls(sess *session.Session) (pending []pendingCall, answere
 			last = i
 			clear(answered)
 		case chat.MessageRoleTool:
-			answered[m.Message.ToolCallID] = true
+			answered[m.Message.ToolCallID] = m.Message.Content
 			stored[m.Message.ToolCallID] = true
 		}
 	}
 	if last < 0 {
-		return nil, answered, stored
+		return nil, nil, stored
 	}
 	// A runtime ID may come back in a later turn: the latest record wins.
 	owner := msgs[last].AgentName
@@ -201,11 +214,19 @@ func pendingFrontendCalls(sess *session.Session) (pending []pendingCall, answere
 		}
 	}
 	for _, tc := range msgs[last].Message.ToolCalls {
-		if wire, ok := frontend[tc.ID]; ok && !answered[tc.ID] {
-			pending = append(pending, pendingCall{wire: wire, id: tc.ID, name: tc.Function.Name, agent: owner})
+		wire, ok := frontend[tc.ID]
+		if !ok {
+			continue
 		}
+		call := pendingCall{wire: wire, id: tc.ID, name: tc.Function.Name, agent: owner}
+		if result, has := answered[tc.ID]; has {
+			call.result = result
+			done = append(done, call)
+			continue
+		}
+		pending = append(pending, call)
 	}
-	return pending, answered, stored
+	return pending, done, stored
 }
 
 // storeAnswers adds tool results to the session and the store.
