@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -99,10 +100,10 @@ func (p *scriptedProvider) toolResults(n int) []string {
 	return out
 }
 
-func (p *scriptedProvider) offeredTo(n int) []string {
+func (p *scriptedProvider) firstOffer() []string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.offered[n]
+	return p.offered[0]
 }
 
 func pendingOf(t *testing.T, events []wireEvent) []any {
@@ -144,7 +145,7 @@ func TestFrontendTools_CallIsLeftToTheClient(t *testing.T) {
 	}, render(events))
 	assert.Equal(t, []any{"call-1"}, pendingOf(t, events))
 	assert.Equal(t, []string{"call-1"}, pendingToolCalls(events))
-	assert.Equal(t, []string{"pick_date"}, prov.offeredTo(0))
+	assert.Equal(t, []string{"pick_date"}, prov.firstOffer())
 	assert.Equal(t, 1, prov.callCount())
 
 	// The next run brings the result and no prompt.
@@ -597,8 +598,8 @@ func TestFrontendTools_NotOfferedToSubAgents(t *testing.T) {
 	server := startServer(t, team.New(team.WithAgents(root, child)), session.NewInMemorySessionStore(), RunOptions{})
 
 	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Research")))
-	assert.Contains(t, rootProv.offeredTo(0), "pick_date")
-	assert.NotContains(t, childProv.offeredTo(0), "pick_date")
+	assert.Contains(t, rootProv.firstOffer(), "pick_date")
+	assert.NotContains(t, childProv.firstOffer(), "pick_date")
 }
 
 // Every agent numbers its parsed calls from call_0: a sub-agent's call with
@@ -796,4 +797,189 @@ func TestFrontendTools_WithAnElicitation(t *testing.T) {
 			assert.ElementsMatch(t, tc.want, prov.toolResults(1))
 		})
 	}
+}
+
+// failingAnswerStore fails AddMessage for tool results while fail is set,
+// and UpdateSession while failUpdate is set.
+type failingAnswerStore struct {
+	session.Store
+
+	fail       atomic.Bool
+	failUpdate atomic.Bool
+}
+
+func (s *failingAnswerStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	if s.failUpdate.Load() {
+		return errors.New("disk full")
+	}
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+func (s *failingAnswerStore) AddMessage(ctx context.Context, sessionID string, msg *session.Message) (int64, error) {
+	if s.fail.Load() && msg.Message.Role == chat.MessageRoleTool {
+		return 0, errors.New("disk full")
+	}
+	return s.Store.AddMessage(ctx, sessionID, msg)
+}
+
+// Answers that cannot be stored leave the resume unapplied: no grant, no
+// elicitation answer delivered, and the same resume replayed goes through.
+func TestFrontendTools_AnswersNotStoredLeaveTheResumeUnapplied(t *testing.T) {
+	t.Parallel()
+
+	t.Run("grant", func(t *testing.T) {
+		t.Parallel()
+
+		var executions atomic.Int32
+		prov := script(calls(call("c2", "lookup", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+		store := &failingAnswerStore{Store: sqliteStore(t)}
+		server := approvalServer(t, prov, store, echoTool(&executions))
+
+		_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+		interrupt := interruptOf(t, events)
+		require.Equal(t, "c2", interrupt["toolCallId"], body)
+
+		history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "lookup"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+		resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve-in-context"))}
+		input := inputWith("thread-1", "run-2", []any{pickDate}, resume, history...)
+
+		store.fail.Store(true)
+		status, _, body := server.post(t, input)
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		assert.Contains(t, body, "still pending")
+		run, parked := server.srv.approvals.pending("thread-1")
+		require.True(t, parked)
+		assert.Empty(t, run.sess.Permissions)
+		stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+		require.NoError(t, err)
+		assert.Empty(t, stored.Permissions)
+		assert.Zero(t, executions.Load())
+
+		store.fail.Store(false)
+		lines := server.run(t, input)
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+		assert.EqualValues(t, 1, executions.Load())
+		assert.Equal(t, []string{"c1: 2026-12-25", "c2: sunny"}, prov.toolResults(1))
+	})
+
+	// The answers are stored before the grant fails: the replay finds them as
+	// history and each reaches the model once.
+	t.Run("grant after the answers", func(t *testing.T) {
+		t.Parallel()
+
+		var executions atomic.Int32
+		prov := script(calls(call("c2", "lookup", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+		store := &failingAnswerStore{Store: sqliteStore(t)}
+		server := approvalServer(t, prov, store, echoTool(&executions))
+
+		_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+		interrupt := interruptOf(t, events)
+		require.Equal(t, "c2", interrupt["toolCallId"], body)
+
+		history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "lookup"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+		resume := []map[string]any{resolved(interrupt["id"].(string), decision("approve-in-context"))}
+		input := inputWith("thread-1", "run-2", []any{pickDate}, resume, history...)
+
+		store.failUpdate.Store(true)
+		status, _, body := server.post(t, input)
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		assert.Contains(t, body, "failed to store the grant")
+		_, parked := server.srv.approvals.pending("thread-1")
+		require.True(t, parked)
+		assert.Zero(t, executions.Load())
+
+		store.failUpdate.Store(false)
+		lines := server.run(t, input)
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+		assert.EqualValues(t, 1, executions.Load())
+		assert.Equal(t, []string{"c1: 2026-12-25", "c2: sunny"}, prov.toolResults(1))
+	})
+
+	t.Run("elicitation", func(t *testing.T) {
+		t.Parallel()
+
+		prov := script(calls(call("c2", "ask", `{}`), call("c1", "pick_date", `{}`)), text("Booked"))
+		store := &failingAnswerStore{Store: session.NewInMemorySessionStore()}
+		server := startServer(t, singleAgentTeam(prov, dagent.WithTools(askTool(formParams()))), store, RunOptions{Elicitation: true})
+		server.srv.approvals.hold = time.Hour
+
+		_, events, body := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+		interrupt := interruptOf(t, events)
+		require.Equal(t, "input_required", interrupt["reason"], body)
+
+		history := []map[string]any{userMsg("u1", "Book"), assistantCall("c2", "ask"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
+		resume := []map[string]any{resolved(interrupt["id"].(string), elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))}
+		input := inputWith("thread-1", "run-2", []any{pickDate}, resume, history...)
+
+		store.fail.Store(true)
+		status, _, body := server.post(t, input)
+		require.Equal(t, http.StatusInternalServerError, status, body)
+		_, parked := server.srv.approvals.pending("thread-1")
+		require.True(t, parked)
+
+		store.fail.Store(false)
+		_, events, body = server.post(t, input)
+		lines := render(events)
+		assert.Contains(t, lines, `TOOL_CALL_RESULT content=accept {"name":"Ada"} messageId=c2-result role=tool toolCallId=c2`, body)
+		assert.NotContains(t, strings.Join(lines, "\n"), "answered after its tool stopped waiting")
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1], lines)
+		assert.ElementsMatch(t, []string{"c1: 2026-12-25", `c2: accept {"name":"Ada"}`}, prov.toolResults(1))
+	})
+}
+
+// The schemas AG-UI clients build are accepted: zod-to-json-schema (draft-07),
+// zod 4 (2020-12), and an empty schema, which means no parameters.
+func TestFrontendTools_AcceptsClientSchemas(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hi"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	var offered []any
+	for name, raw := range map[string]string{
+		"zod3": `{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"array","items":{"type":"number","minimum":1}},` +
+			`"home":{"type":"object","properties":{"x":{"type":"string"}}},"work":{"$ref":"#/properties/home"}},` +
+			`"required":["city"],"additionalProperties":false,"$schema":"http://json-schema.org/draft-07/schema#"}`,
+		"zod4": `{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"unit":{"type":"string","enum":["c","f"]},` +
+			`"note":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["unit"],"additionalProperties":false}`,
+		"zod3defs": `{"type":"object","properties":{"pair":{"type":"array","minItems":2,"maxItems":2,"items":[{"type":"string"},{"type":"number"}]},` +
+			`"a":{"$ref":"#/definitions/addr"},"b":{"type":["string","null"]}},"definitions":{"addr":{"type":"object"}},` +
+			`"$schema":"http://json-schema.org/draft-07/schema#"}`,
+		"zod4defs": `{"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://app.example/tool.json","type":"object",` +
+			`"properties":{"pair":{"type":"array","prefixItems":[{"type":"string"},{"type":"number"}]},"a":{"$ref":"#/$defs/addr"},` +
+			`"c":{"const":"x"},"d":{"type":"string","format":"date-time"}},"$defs":{"addr":{"type":"object"}}}`,
+		"extension": `{"type":"object","properties":{"x":{"type":"string","nullable":true,"x-ui":"picker"}}}`,
+		"empty":     `{}`,
+	} {
+		var params map[string]any
+		require.NoError(t, json.Unmarshal([]byte(raw), &params))
+		offered = append(offered, map[string]any{"name": name, "description": name, "parameters": params})
+	}
+
+	status, _, body := server.post(t, inputWith("thread-1", "run-1", offered, nil, userMsg("u1", "Hi")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Subset(t, prov.firstOffer(), []string{"zod3", "zod3defs", "zod4", "zod4defs", "extension", "empty"})
+}
+
+// catalogToolSet lists no tool: its tools are reached through hosted tool
+// search only.
+type catalogToolSet struct{ catalog []tools.Tool }
+
+func (catalogToolSet) Tools(context.Context) ([]tools.Tool, error) { return nil, nil }
+
+func (c catalogToolSet) CatalogTools(context.Context) ([]tools.Tool, error) { return c.catalog, nil }
+
+// A catalog tool is a tool of the agent too, searchable or not by its model:
+// the runtime would otherwise drop the frontend tool that takes its name.
+func TestFrontendTools_RejectsACatalogToolName(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hi"))
+	root := dagent.New("root", "test", dagent.WithModel(prov), dagent.WithToolSets(catalogToolSet{catalog: []tools.Tool{{Name: "deploy", Description: "d"}}}))
+	server := startServer(t, team.New(team.WithAgents(root)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, _, body := server.post(t, inputWith("thread-1", "run-1", []any{map[string]any{"name": "deploy"}}, nil, userMsg("u1", "Hi")))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, `tools[0]: name \"deploy\" is a tool of agent \"root\"`)
+	assert.Zero(t, prov.callCount())
 }

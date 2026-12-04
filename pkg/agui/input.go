@@ -10,9 +10,11 @@ import (
 	"strings"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/structuredoutput"
 )
 
 const maxIDLength = 256
@@ -249,6 +251,9 @@ func decodeTools(raw json.RawMessage) ([]tools.Tool, error) {
 		if !toolNamePattern.MatchString(ft.Name) {
 			return nil, fmt.Errorf("tools[%d]: name must be 1 to 64 letters, digits, '_' or '-'", i)
 		}
+		if ft.Name == structuredoutput.ToolName {
+			return nil, fmt.Errorf("tools[%d]: name %q is reserved", i, ft.Name)
+		}
 		if seen[ft.Name] {
 			return nil, fmt.Errorf("tools[%d]: duplicate name %q", i, ft.Name)
 		}
@@ -265,7 +270,10 @@ func decodeTools(raw json.RawMessage) ([]tools.Tool, error) {
 	return out, nil
 }
 
-// toolParameters reads a JSON schema for an object; absent means no parameters.
+// toolParameters reads a JSON schema for an object. Absent or empty means no
+// parameters: AG-UI gives both the same meaning. The schema is compiled here
+// rather than refused by the provider after the thread changed; remote $refs
+// do not compile (no loader).
 func toolParameters(raw json.RawMessage) (any, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
@@ -274,8 +282,18 @@ func toolParameters(raw json.RawMessage) (any, error) {
 	if err := json.Unmarshal(raw, &schema); err != nil || schema == nil {
 		return nil, errors.New("must be a JSON schema object")
 	}
+	if len(schema) == 0 {
+		return nil, nil
+	}
 	if schema["type"] != "object" {
 		return nil, errors.New(`type must be "object"`)
+	}
+	var compiled jsonschema.Schema
+	if err := json.Unmarshal(raw, &compiled); err != nil {
+		return nil, fmt.Errorf("invalid JSON schema: %w", err)
+	}
+	if _, err := compiled.Resolve(nil); err != nil {
+		return nil, fmt.Errorf("invalid JSON schema: %w", err)
 	}
 	return schema, nil
 }

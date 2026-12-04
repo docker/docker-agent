@@ -462,7 +462,17 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return s.noPendingInterrupt(c, in)
 	}
 
-	// Before the grant: a resume rejected here changes nothing.
+	// First: the only step a replay of this resume finds done (the results
+	// are then history), so a failure leaves nothing acted on.
+	if err := s.storeAnswers(ctx, run.sess, in.threadID, answered); err != nil {
+		if !s.approvals.park(run) {
+			run.cancelAndDrain()
+		}
+		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
+	}
+
+	// Before the grant: a resume rejected here leaves only the answers stored,
+	// which its replay finds as history.
 	lost, delivered := run.answerElicitations(in.resume)
 	if len(lost) > 0 && !delivered {
 		if !s.approvals.park(run) {
@@ -488,13 +498,6 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 			return false, writeError(c, http.StatusInternalServerError, "failed to store the grant: the interrupt is still pending, retry the resume")
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
-	}
-	// Before the run goes on: the batch ends once its frontend calls have a result.
-	if err := s.storeAnswers(ctx, run.sess, in.threadID, answered); err != nil {
-		if !s.approvals.park(run) {
-			run.cancelAndDrain()
-		}
-		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
 	}
 	resumed := ""
 	if run.approval != nil {
