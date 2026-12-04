@@ -31,6 +31,7 @@ const (
 type ToolSet struct {
 	mu             sync.RWMutex
 	activatedTools map[string]tools.Tool
+	pendingRestore map[string]struct{}
 	sources        []*deferredSource
 }
 
@@ -40,6 +41,7 @@ var (
 	_ tools.Instructable = (*ToolSet)(nil)
 	_ tools.Named        = (*ToolSet)(nil)
 	_ tools.Catalog      = (*ToolSet)(nil)
+	_ tools.Stateful     = (*ToolSet)(nil)
 )
 
 type deferredSource struct {
@@ -66,6 +68,87 @@ func New() *ToolSet {
 // Name implements tools.Named; loader-created, so no registry WithName wrapper.
 func (d *ToolSet) Name() string {
 	return "deferred"
+}
+
+// StateKey implements tools.Stateful.
+func (d *ToolSet) StateKey() string {
+	return d.Name()
+}
+
+// SnapshotState implements tools.Stateful by returning the sorted JSON list of
+// activated tool names (including any pending restore names for slow sources).
+func (d *ToolSet) SnapshotState() (string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	if len(d.activatedTools) == 0 && len(d.pendingRestore) == 0 {
+		return "", nil
+	}
+
+	seen := make(map[string]struct{}, len(d.activatedTools)+len(d.pendingRestore))
+	for name := range d.activatedTools {
+		seen[name] = struct{}{}
+	}
+	for name := range d.pendingRestore {
+		seen[name] = struct{}{}
+	}
+	names := slices.Sorted(maps.Keys(seen))
+	data, err := json.Marshal(names)
+	if err != nil {
+		return "", fmt.Errorf("marshaling deferred tool state: %w", err)
+	}
+	return string(data), nil
+}
+
+// RestoreState implements tools.Stateful, replacing active deferred tools from
+// data and queuing any still-unavailable names until their source lists.
+func (d *ToolSet) RestoreState(ctx context.Context, data string) error {
+	if strings.TrimSpace(data) == "" {
+		d.mu.Lock()
+		d.activatedTools = make(map[string]tools.Tool)
+		d.pendingRestore = nil
+		d.mu.Unlock()
+		return nil
+	}
+
+	var names []string
+	if err := json.Unmarshal([]byte(data), &names); err != nil {
+		return fmt.Errorf("unmarshaling deferred tool state: %w", err)
+	}
+
+	d.mu.Lock()
+	d.activatedTools = make(map[string]tools.Tool, len(names))
+	d.pendingRestore = make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		d.pendingRestore[name] = struct{}{}
+	}
+	d.reconcilePendingLocked()
+	hasPending := len(d.pendingRestore) > 0
+	d.mu.Unlock()
+
+	if hasPending {
+		d.snapshotPendingSources(ctx)
+	}
+	return nil
+}
+
+// reconcilePendingLocked activates any pending restored names found in listed
+// sources. d.mu must be held for writing.
+func (d *ToolSet) reconcilePendingLocked() {
+	for name := range d.pendingRestore {
+		if outcome, _ := d.activateLocked(name); outcome != outcomeNotFound {
+			delete(d.pendingRestore, name)
+		}
+	}
+}
+
+func (d *ToolSet) hasPendingRestore() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.pendingRestore) > 0
 }
 
 func (d *ToolSet) AddSource(toolset tools.ToolSet, deferAll bool, toolNames []string) {
@@ -137,6 +220,9 @@ func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
 		if !source.listed {
 			source.snapshot = snapshot
 			source.listed = true
+			if len(d.pendingRestore) > 0 {
+				d.reconcilePendingLocked()
+			}
 		}
 		d.mu.Unlock()
 	}
@@ -293,7 +379,11 @@ func (d *ToolSet) activateLocked(name string) (addOutcome, tools.Tool) {
 	return outcomeNotFound, tools.Tool{}
 }
 
-func (d *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
+func (d *ToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
+	if d.hasPendingRestore() {
+		d.snapshotPendingSources(ctx)
+	}
+
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 

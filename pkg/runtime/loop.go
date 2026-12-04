@@ -405,6 +405,10 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 	}
 
+	restoredAgents := make(map[string]struct{})
+	r.restoreAgentToolsetState(ctx, sess, a)
+	restoredAgents[a.Name()] = struct{}{}
+
 	agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 	if err != nil {
 		sink.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err)))
@@ -540,6 +544,11 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 
 		r.emitAgentWarnings(a, sink)
+
+		if _, ok := restoredAgents[a.Name()]; !ok {
+			r.restoreAgentToolsetState(ctx, sess, a)
+			restoredAgents[a.Name()] = struct{}{}
+		}
 
 		agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 		if err != nil {
@@ -1180,6 +1189,9 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		loopSink.recall(own[min(messageCountBeforeTools, len(own)):], answer.Calls, agentTools)
 	}
 	stopRun, stopMsg := r.processToolCalls(ctx, sess, a, dispatchCalls, agentTools, loopSink, t.rec.journal())
+	if len(answer.Calls) > 0 {
+		r.saveAgentToolsetState(ctx, sess, a, r.runs == nil)
+	}
 	if err := t.rec.failure(); err != nil {
 		return turnExit, r.stopUnrecorded(ctx, sess, a, err, events), true
 	}

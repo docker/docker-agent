@@ -346,3 +346,89 @@ func catalogNames(catalog []tools.Tool) []string {
 	}
 	return names
 }
+
+func TestDeferredToolset_SnapshotAndRestore(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	handler := tools.NewHandler(func(context.Context, struct{}) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("ok"), nil
+	})
+	source := &mockToolSet{toolList: []tools.Tool{
+		{Name: "tool1", Description: "First tool", Handler: handler},
+		{Name: "tool2", Description: "Second tool", Handler: handler},
+	}}
+
+	dt1 := New()
+	dt1.AddSource(source, true, nil)
+
+	snap, err := dt1.SnapshotState()
+	require.NoError(t, err)
+	assert.Empty(t, snap)
+
+	_, err = dt1.handleAddTool(ctx, AddToolArgs{Name: "tool1"})
+	require.NoError(t, err)
+
+	snap, err = dt1.SnapshotState()
+	require.NoError(t, err)
+	assert.Equal(t, `["tool1"]`, snap)
+
+	// New process / fresh deferred toolset restores tool1 without needing add_tool again.
+	dt2 := New()
+	dt2.AddSource(&mockToolSet{toolList: source.toolList}, true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+
+	restoredTools, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "tool1"}, catalogNames(restoredTools))
+
+	searchRes, err := dt2.handleSearchTool(ctx, SearchToolArgs{Query: "tool"})
+	require.NoError(t, err)
+	assert.Contains(t, searchRes.Output, "tool2")
+	assert.NotContains(t, searchRes.Output, `"tool1"`)
+
+	// Invalid JSON leaves active state intact.
+	require.Error(t, dt2.RestoreState(ctx, "{bad"))
+	snapAfterErr, err := dt2.SnapshotState()
+	require.NoError(t, err)
+	assert.Equal(t, `["tool1"]`, snapAfterErr)
+
+	// Empty state clears previously activated tools.
+	require.NoError(t, dt2.RestoreState(ctx, ""))
+	clearedTools, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(clearedTools))
+	snapCleared, err := dt2.SnapshotState()
+	require.NoError(t, err)
+	assert.Empty(t, snapCleared)
+}
+
+func TestDeferredToolset_RestoreSlowSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	slow := &mockToolSet{toolList: []tools.Tool{{Name: "slow_tool", Description: "Slow"}}}
+	slow.notStarted.Store(true)
+	ready := &mockToolSet{toolList: []tools.Tool{{Name: "ready_tool", Description: "Ready"}}}
+
+	dt := New()
+	dt.AddSource(slow, true, nil)
+	dt.AddSource(ready, true, nil)
+
+	require.NoError(t, dt.RestoreState(ctx, `["slow_tool","ready_tool"]`))
+
+	// ready_tool is immediately active, and slow_tool remains in the snapshot while starting.
+	current, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "ready_tool"}, catalogNames(current))
+
+	snap, err := dt.SnapshotState()
+	require.NoError(t, err)
+	assert.Equal(t, `["ready_tool","slow_tool"]`, snap)
+
+	// Once slow finishes starting, Tools activates slow_tool automatically.
+	slow.notStarted.Store(false)
+	current, err = dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{ToolNameSearchTool, ToolNameAddTool, "ready_tool", "slow_tool"}, catalogNames(current))
+}

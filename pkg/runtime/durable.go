@@ -221,6 +221,7 @@ type sessionState struct {
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
+	Attributes         map[string]string                `json:"attributes,omitempty"`
 }
 
 func sessionStateOf(sess *session.Session) sessionState {
@@ -228,6 +229,7 @@ func sessionStateOf(sess *session.Session) sessionState {
 		InstructionContext: sess.InstructionContextSnapshot(),
 		SafetyPolicy:       sess.GetSafetyPolicy(),
 		Permissions:        sess.ClonePermissions(),
+		Attributes:         sess.AttributesSnapshot(),
 	}
 	state.InputTokens, state.OutputTokens = sess.Usage()
 	return state
@@ -238,6 +240,7 @@ func (state sessionState) restore(sess *session.Session) {
 	sess.SetUsage(state.InputTokens, state.OutputTokens)
 	sess.SetSafetyPolicy(state.SafetyPolicy)
 	sess.SetPermissions(state.Permissions)
+	session.WithAttributes(state.Attributes)(sess)
 }
 
 // agentState is what puts a conversation with an agent: the runtime's current
@@ -556,6 +559,9 @@ func (rec *runRecord) CallFinished(ctx context.Context, callID string, outcome t
 	defer rec.mu.Unlock()
 	if record != nil {
 		record()
+	}
+	if rec.r != nil && rec.sess != nil {
+		rec.r.saveAgentToolsetState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), false)
 	}
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallFinished, Outcome: outcome})
 }
