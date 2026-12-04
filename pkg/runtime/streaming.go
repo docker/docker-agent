@@ -225,8 +225,8 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		fullContent.Reset()
 		fullContent.WriteString(textBefore)
 		for _, tc := range toolCalls {
-			toolDef := toolDefMap[tc.Function.Name]
-			events.Emit(PartialToolCall(tc, toolDef, a.Name()))
+			tc.Function.Name = canonicalToolName(tc.Function.Name)
+			events.Emit(PartialToolCall(tc, toolDefMap[tc.Function.Name], a.Name()))
 		}
 	}
 
@@ -369,17 +369,19 @@ mainLoop:
 					// on every token.
 					if tc.Function.Name != "" && (learningName || delta.Function.Arguments != "") {
 						if !emittedPartial[delta.ID] || delta.Function.Arguments != "" {
+							// Named as dispatch will name it: the definition says whether the call is the client's.
+							name := canonicalToolName(tc.Function.Name)
 							partial := tools.ToolCall{
 								ID:   tc.ID,
 								Type: tc.Type,
 								Function: tools.FunctionCall{
-									Name:      tc.Function.Name,
+									Name:      name,
 									Arguments: delta.Function.Arguments,
 								},
 							}
 							toolDef := tools.Tool{}
 							if !emittedPartial[delta.ID] {
-								toolDef = toolDefMap[tc.Function.Name]
+								toolDef = toolDefMap[name]
 							}
 							events.Emit(PartialToolCall(partial, toolDef, a.Name()))
 							emittedPartial[delta.ID] = true
