@@ -598,7 +598,9 @@ not pending, and a result sent for it is ignored.
 
 If the interrupt expired and the client cancels it, the frontend call stays
 the client's to answer, unless the cancelling request carries its result: the
-run lists it in `pendingToolCallIds`.
+run lists it in `pendingToolCallIds`. A cancelling request that is rejected
+leaves the interrupt as it was, so its corrected retry still reports the
+calls the interrupt left without a result.
 
 ## Current limitations
 

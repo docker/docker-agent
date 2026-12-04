@@ -351,7 +351,7 @@ func (s *server) handleRun(c echo.Context) error {
 	var abandoned pausedCalls
 	if abandoning {
 		var unknown []string
-		abandoned, unknown = s.approvals.takeAbandoned(in.threadID, in.resume)
+		abandoned, unknown = s.approvals.abandonedOf(in.threadID, in.resume)
 		for _, id := range unknown {
 			// Lost in a restart, or already abandoned: nothing waits for it.
 			slog.WarnContext(ctx, "Ignoring a cancelled AG-UI interrupt the server does not know", "thread_id", in.threadID, "interrupt_id", id)
@@ -359,6 +359,7 @@ func (s *server) handleRun(c echo.Context) error {
 	}
 
 	if abandoning && len(in.newMessages) == 0 && len(in.toolResults) == 0 {
+		s.approvals.dropAbandoned(in.threadID, in.resume)
 		writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	}
@@ -367,6 +368,7 @@ func (s *server) handleRun(c echo.Context) error {
 	case errors.Is(err, errThreadUnavailable):
 		return writeError(c, http.StatusConflict, err.Error())
 	case errors.Is(err, errNoNewMessage) && abandoning:
+		s.approvals.dropAbandoned(in.threadID, in.resume)
 		writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	case errors.Is(err, errNoNewMessage):
@@ -405,6 +407,7 @@ func (s *server) handleRun(c echo.Context) error {
 	run.gate = gate
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
+		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
 	s.trackCalls(ctx, tr, sess)
