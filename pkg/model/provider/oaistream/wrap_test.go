@@ -92,6 +92,23 @@ func TestWrapOpenAIError(t *testing.T) {
 		assert.Equal(t, 10*time.Second, retryAfter)
 	})
 
+	t.Run("X-Request-Id header is kept in the error message", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		apiErr.Response.Header.Set("X-Request-Id", "req_123")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request (Request-ID: req_123)", result.Error())
+	})
+
+	t.Run("no X-Request-Id header leaves the message unchanged", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request", result.Error())
+	})
+
 	t.Run("wrapped in fmt.Errorf still classified correctly", func(t *testing.T) {
 		t.Parallel()
 		apiErr := makeTestOpenAIError(t, 500, "")
