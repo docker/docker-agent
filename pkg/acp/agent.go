@@ -707,7 +707,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		acpSess.rememberModelSelection(name, value, "", selected.SnapshotModelOverride())
 	}
 	if restorer, ok := acpSess.rt.(interface {
-		RestoreSessionToolsetState(context.Context, *session.Session)
+		RestoreSessionToolsetState(ctx context.Context, sess *session.Session)
 	}); ok {
 		restorer.RestoreSessionToolsetState(ctx, sess)
 	}

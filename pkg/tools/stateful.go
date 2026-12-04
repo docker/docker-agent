@@ -1,6 +1,44 @@
 package tools
 
-import "context"
+import (
+	"context"
+	"time"
+)
+
+type (
+	stateScopeKey       struct{}
+	discoveryTimeoutKey struct{}
+)
+
+// WithStateScope binds a session identifier to ctx so Stateful toolsets
+// shared across sessions keep per-session state isolated.
+func WithStateScope(ctx context.Context, scope string) context.Context {
+	if scope == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stateScopeKey{}, scope)
+}
+
+// StateScope returns the session scope identifier bound to ctx, or "".
+func StateScope(ctx context.Context) string {
+	scope, _ := ctx.Value(stateScopeKey{}).(string)
+	return scope
+}
+
+// WithDiscoveryTimeout bounds lazy source discovery inside a single list call
+// so an unresponsive deferred source cannot block startup or resumed turns.
+func WithDiscoveryTimeout(ctx context.Context, d time.Duration) context.Context {
+	if d <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, discoveryTimeoutKey{}, d)
+}
+
+// DiscoveryTimeout returns the discovery bound attached to ctx, or 0.
+func DiscoveryTimeout(ctx context.Context) time.Duration {
+	d, _ := ctx.Value(discoveryTimeoutKey{}).(time.Duration)
+	return d
+}
 
 // Stateful is implemented by toolsets whose in-memory state depends on the
 // active session (for example, deferred tools activated with add_tool).
@@ -10,6 +48,6 @@ import "context"
 // resuming a session or continuing a durable run.
 type Stateful interface {
 	StateKey() string
-	SnapshotState() (string, error)
+	SnapshotState(ctx context.Context) (string, error)
 	RestoreState(ctx context.Context, data string) error
 }

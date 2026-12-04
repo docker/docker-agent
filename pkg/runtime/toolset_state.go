@@ -9,10 +9,8 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-const toolsetStateAttributePrefix = "docker-agent.toolset."
-
 func toolsetStateAttributeKey(agentName, stateKey string) string {
-	return toolsetStateAttributePrefix + agentName + "." + stateKey
+	return session.ToolsetAttributeKey(agentName, stateKey)
 }
 
 func collectStatefulToolSets(a *agent.Agent, extras []tools.ToolSet) []tools.Stateful {
@@ -50,45 +48,36 @@ func (r *LocalRuntime) restoreAgentToolsetState(ctx context.Context, sess *sessi
 		return
 	}
 
+	scopedCtx := tools.WithStateScope(ctx, sess.ID)
 	attrs := sess.AttributesSnapshot()
 	for _, s := range statefuls {
 		key := toolsetStateAttributeKey(a.Name(), s.StateKey())
-		if err := s.RestoreState(ctx, attrs[key]); err != nil {
+		if err := s.RestoreState(scopedCtx, attrs[key]); err != nil {
 			slog.WarnContext(ctx, "Failed to restore toolset state",
 				"session_id", sess.ID, "agent", a.Name(), "toolset", s.StateKey(), "error", err)
 		}
 	}
 }
 
-func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent, persist bool) {
+func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent, persist bool) bool {
 	if sess == nil || a == nil {
-		return
+		return false
 	}
 	statefuls := collectStatefulToolSets(a, sess.ExtraToolSets)
 	if len(statefuls) == 0 {
-		return
+		return false
 	}
 
-	attrs := sess.AttributesSnapshot()
+	scopedCtx := tools.WithStateScope(ctx, sess.ID)
 	changed := false
 	for _, s := range statefuls {
-		snapshot, err := s.SnapshotState()
+		snapshot, err := s.SnapshotState(scopedCtx)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to snapshot toolset state",
 				"session_id", sess.ID, "agent", a.Name(), "toolset", s.StateKey(), "error", err)
 			continue
 		}
-		key := toolsetStateAttributeKey(a.Name(), s.StateKey())
-		prev, exists := attrs[key]
-		if snapshot == "" {
-			if exists {
-				sess.DeleteAttribute(key)
-				changed = true
-			}
-			continue
-		}
-		if !exists || prev != snapshot {
-			sess.SetAttribute(key, snapshot)
+		if sess.SetToolsetState(a.Name(), s.StateKey(), snapshot) {
 			changed = true
 		}
 	}
@@ -99,6 +88,7 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 				"session_id", sess.ID, "agent", a.Name(), "error", err)
 		}
 	}
+	return changed
 }
 
 // RestoreSessionToolsetState restores persisted stateful toolset state from sess
@@ -107,11 +97,12 @@ func (r *LocalRuntime) RestoreSessionToolsetState(ctx context.Context, sess *ses
 	if sess == nil || r.team == nil {
 		return
 	}
+	scopedCtx := tools.WithStateScope(ctx, sess.ID)
 	for _, name := range r.team.AgentNames() {
 		a, err := r.team.Agent(name)
 		if err != nil || a == nil {
 			continue
 		}
-		r.restoreAgentToolsetState(ctx, sess, a)
+		r.restoreAgentToolsetState(scopedCtx, sess, a)
 	}
 }

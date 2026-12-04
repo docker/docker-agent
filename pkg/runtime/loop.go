@@ -196,6 +196,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
+	ctx = tools.WithStateScope(ctx, sess.ID)
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
@@ -1596,7 +1597,8 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 	}
 
 	// Catalog tools ride through the same session filters below.
-	agentTools, err := listAgentTools(ctx, a)
+	listCtx := tools.WithDiscoveryTimeout(ctx, r.toolListTimeout)
+	agentTools, err := listAgentTools(listCtx, a)
 	if err == nil {
 		agentTools = filterExcludedTools(agentTools, sess.ExcludedTools)
 		agentTools = r.skillSubSessionTools(ctx, sess, a, agentTools)

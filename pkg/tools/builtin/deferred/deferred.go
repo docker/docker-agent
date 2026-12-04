@@ -4,12 +4,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -21,6 +23,8 @@ import (
 const (
 	ToolNameSearchTool = "search_tool"
 	ToolNameAddTool    = "add_tool"
+
+	defaultDiscoveryTimeout = 10 * time.Second
 )
 
 // ToolSet exposes search_tool/add_tool over the deferred tools of its
@@ -28,11 +32,14 @@ const (
 // it can be listed, rather than at start: the sources are the agent's other
 // toolsets and may still be starting when the first turn runs, so a
 // start-time snapshot would race them and fail the whole toolset.
+//
+// Activation state is keyed by [tools.StateScope] so a team's shared deferred
+// toolset isolates concurrent sessions running on the same agent.
 type ToolSet struct {
-	mu             sync.RWMutex
-	activatedTools map[string]tools.Tool
-	pendingRestore map[string]struct{}
-	sources        []*deferredSource
+	mu               sync.RWMutex
+	states           map[string]*activationState
+	sources          []*deferredSource
+	discoveryTimeout time.Duration
 }
 
 // Verify interface compliance
@@ -45,6 +52,8 @@ var (
 )
 
 type deferredSource struct {
+	id       string
+	base     string
 	toolset  tools.ToolSet
 	deferAll bool
 	tools    []string
@@ -59,10 +68,42 @@ func (s *deferredSource) defers(name string) bool {
 	return s.deferAll || slices.Contains(s.tools, name)
 }
 
+type activationState struct {
+	activatedTools map[string]tools.Tool
+	activatedBy    map[string]string
+	pendingRestore map[string]string
+}
+
+func newActivationState() *activationState {
+	return &activationState{
+		activatedTools: make(map[string]tools.Tool),
+		activatedBy:    make(map[string]string),
+		pendingRestore: make(map[string]string),
+	}
+}
+
+type persistedActivation struct {
+	Name   string `json:"name"`
+	Source string `json:"source,omitempty"`
+}
+
 func New() *ToolSet {
 	return &ToolSet{
-		activatedTools: make(map[string]tools.Tool),
+		states:           make(map[string]*activationState),
+		discoveryTimeout: defaultDiscoveryTimeout,
 	}
+}
+
+// SetDiscoveryTimeout overrides the per-call bound used when listing
+// deferred sources. Non-positive values restore the default timeout.
+func (d *ToolSet) SetDiscoveryTimeout(timeout time.Duration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if timeout <= 0 {
+		d.discoveryTimeout = defaultDiscoveryTimeout
+		return
+	}
+	d.discoveryTimeout = timeout
 }
 
 // Name implements tools.Named; loader-created, so no registry WithName wrapper.
@@ -75,87 +116,161 @@ func (d *ToolSet) StateKey() string {
 	return d.Name()
 }
 
+// ensureStateLocked returns the activation state for ctx's scope, creating it
+// if needed. d.mu must be held for writing.
+func (d *ToolSet) ensureStateLocked(ctx context.Context) *activationState {
+	if d.states == nil {
+		d.states = make(map[string]*activationState)
+	}
+	scope := tools.StateScope(ctx)
+	state, ok := d.states[scope]
+	if !ok {
+		state = newActivationState()
+		d.states[scope] = state
+	}
+	return state
+}
+
+// stateLocked returns the activation state for ctx's scope, or nil.
+// d.mu must be held for reading or writing.
+func (d *ToolSet) stateLocked(ctx context.Context) *activationState {
+	return d.states[tools.StateScope(ctx)]
+}
+
 // SnapshotState implements tools.Stateful by returning the sorted JSON list of
-// activated tool names (including any pending restore names for slow sources).
-func (d *ToolSet) SnapshotState() (string, error) {
+// activated tools (with source identities) and pending restore entries for
+// ctx's session scope.
+func (d *ToolSet) SnapshotState(ctx context.Context) (string, error) {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
-	if len(d.activatedTools) == 0 && len(d.pendingRestore) == 0 {
+	state := d.stateLocked(ctx)
+	if state == nil || (len(state.activatedTools) == 0 && len(state.pendingRestore) == 0) {
 		return "", nil
 	}
 
-	seen := make(map[string]struct{}, len(d.activatedTools)+len(d.pendingRestore))
-	for name := range d.activatedTools {
-		seen[name] = struct{}{}
+	byName := make(map[string]string, len(state.activatedTools)+len(state.pendingRestore))
+	maps.Copy(byName, state.pendingRestore)
+	for name := range state.activatedTools {
+		byName[name] = state.activatedBy[name]
 	}
-	for name := range d.pendingRestore {
-		seen[name] = struct{}{}
+
+	names := slices.Sorted(maps.Keys(byName))
+	entries := make([]persistedActivation, 0, len(names))
+	for _, name := range names {
+		entries = append(entries, persistedActivation{
+			Name:   name,
+			Source: byName[name],
+		})
 	}
-	names := slices.Sorted(maps.Keys(seen))
-	data, err := json.Marshal(names)
+
+	data, err := json.Marshal(entries)
 	if err != nil {
 		return "", fmt.Errorf("marshaling deferred tool state: %w", err)
 	}
 	return string(data), nil
 }
 
-// RestoreState implements tools.Stateful, replacing active deferred tools from
-// data and queuing any still-unavailable names until their source lists.
+// RestoreState implements tools.Stateful, replacing active deferred tools for
+// ctx's session scope without eagerly calling Tools() on unlisted sources.
+// Already-listed sources are reconciled immediately; unlisted sources stay
+// pending and are probed lazily under a bounded deadline when Tools() runs.
 func (d *ToolSet) RestoreState(ctx context.Context, data string) error {
+	scope := tools.StateScope(ctx)
 	if strings.TrimSpace(data) == "" {
 		d.mu.Lock()
-		d.activatedTools = make(map[string]tools.Tool)
-		d.pendingRestore = nil
+		delete(d.states, scope)
 		d.mu.Unlock()
 		return nil
 	}
 
-	var names []string
-	if err := json.Unmarshal([]byte(data), &names); err != nil {
-		return fmt.Errorf("unmarshaling deferred tool state: %w", err)
+	entries, err := unmarshalActivations(data)
+	if err != nil {
+		return err
 	}
 
 	d.mu.Lock()
-	d.activatedTools = make(map[string]tools.Tool, len(names))
-	d.pendingRestore = make(map[string]struct{}, len(names))
-	for _, name := range names {
-		if name == "" {
+	defer d.mu.Unlock()
+
+	state := newActivationState()
+	for _, entry := range entries {
+		if entry.Name == "" {
 			continue
 		}
-		d.pendingRestore[name] = struct{}{}
+		state.pendingRestore[entry.Name] = entry.Source
 	}
-	d.reconcilePendingLocked()
-	hasPending := len(d.pendingRestore) > 0
-	d.mu.Unlock()
-
-	if hasPending {
-		d.snapshotPendingSources(ctx)
+	if d.states == nil {
+		d.states = make(map[string]*activationState)
 	}
+	d.states[scope] = state
+	d.reconcilePendingLocked(state)
 	return nil
 }
 
-// reconcilePendingLocked activates any pending restored names found in listed
-// sources. d.mu must be held for writing.
-func (d *ToolSet) reconcilePendingLocked() {
-	for name := range d.pendingRestore {
-		if outcome, _ := d.activateLocked(name); outcome != outcomeNotFound {
-			delete(d.pendingRestore, name)
+func unmarshalActivations(data string) ([]persistedActivation, error) {
+	var entries []persistedActivation
+	if err := json.Unmarshal([]byte(data), &entries); err == nil {
+		return entries, nil
+	}
+
+	// Accept legacy []string state produced before source identity tracking.
+	var names []string
+	if err := json.Unmarshal([]byte(data), &names); err == nil {
+		entries = make([]persistedActivation, 0, len(names))
+		for _, name := range names {
+			entries = append(entries, persistedActivation{Name: name})
+		}
+		return entries, nil
+	}
+
+	return nil, errors.New("unmarshaling deferred tool state: invalid payload")
+}
+
+// reconcilePendingLocked activates any pending restored names found in their
+// matching already-listed sources. d.mu must be held for writing.
+func (d *ToolSet) reconcilePendingLocked(state *activationState) {
+	for name, sourceID := range state.pendingRestore {
+		if outcome, _ := d.activateFromLocked(state, name, sourceID); outcome != outcomeNotFound {
+			delete(state.pendingRestore, name)
 		}
 	}
 }
 
-func (d *ToolSet) hasPendingRestore() bool {
+// reconcilePendingAllLocked reconciles pending restores across every session
+// scope after a deferred source finishes listing. d.mu must be held for writing.
+func (d *ToolSet) reconcilePendingAllLocked() {
+	for _, state := range d.states {
+		if len(state.pendingRestore) > 0 {
+			d.reconcilePendingLocked(state)
+		}
+	}
+}
+
+func (d *ToolSet) pendingRestoreCopy(ctx context.Context) map[string]string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	return len(d.pendingRestore) > 0
+	state := d.stateLocked(ctx)
+	if state == nil || len(state.pendingRestore) == 0 {
+		return nil
+	}
+	return maps.Clone(state.pendingRestore)
 }
 
 func (d *ToolSet) AddSource(toolset tools.ToolSet, deferAll bool, toolNames []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	base := tools.DescribeToolSet(toolset)
+	occurrence := 0
+	for _, existing := range d.sources {
+		if existing.base == base {
+			occurrence++
+		}
+	}
+
 	d.sources = append(d.sources, &deferredSource{
+		id:       fmt.Sprintf("%s#%d", base, occurrence),
+		base:     base,
 		toolset:  toolset,
 		deferAll: deferAll,
 		tools:    toolNames,
@@ -187,44 +302,125 @@ type AddToolArgs struct {
 	Name string `json:"name" jsonschema:"The name of the tool to activate"`
 }
 
-// snapshotPendingSources lists every source not yet snapshotted. Sources are
-// listed without holding d.mu (an MCP list may be a network round-trip);
-// a source that cannot list yet (typically still starting) is skipped and
-// retried on the next call, so its tools show up once it is ready.
-func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
+func (d *ToolSet) boundedDiscoveryTimeout(ctx context.Context) time.Duration {
 	d.mu.RLock()
-	var pending []*deferredSource
+	timeout := d.discoveryTimeout
+	d.mu.RUnlock()
+	if timeout <= 0 {
+		timeout = defaultDiscoveryTimeout
+	}
+	if ctxTimeout := tools.DiscoveryTimeout(ctx); ctxTimeout > 0 && ctxTimeout < timeout {
+		timeout = ctxTimeout
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return 0
+		}
+		// Keep a thin margin under an outer deadline (e.g. listToolsWithTimeout)
+		// so responsive sources finish before the outer list is aborted.
+		if rem < timeout {
+			if margin := rem * 4 / 5; margin > 0 {
+				return margin
+			}
+			return rem
+		}
+	}
+	return timeout
+}
+
+func sourceMatchesPending(source *deferredSource, pending map[string]string) bool {
+	if pending == nil {
+		return true
+	}
+	for name, sourceID := range pending {
+		if sourceID != "" && source.id != sourceID {
+			continue
+		}
+		if source.defers(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// snapshotSources probes unlisted sources concurrently under a bounded
+// deadline. When pendingFilter is non-nil, only sources matching a pending
+// restore entry are queried; otherwise every unlisted source is queried.
+func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]string) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	d.mu.RLock()
+	var targets []*deferredSource
 	for _, source := range d.sources {
-		if !source.listed {
-			pending = append(pending, source)
+		if !source.listed && sourceMatchesPending(source, pendingFilter) {
+			targets = append(targets, source)
 		}
 	}
 	d.mu.RUnlock()
 
-	for _, source := range pending {
-		allTools, err := source.toolset.Tools(ctx)
-		if err != nil {
-			slog.DebugContext(ctx, "Deferred source unavailable; skipping", "source", tools.DescribeToolSet(source.toolset), "error", err)
-			continue
-		}
+	if len(targets) == 0 {
+		return
+	}
 
-		var snapshot []tools.Tool
-		for _, tool := range allTools {
-			if source.defers(tool.Name) {
-				snapshot = append(snapshot, tool)
-			}
-		}
+	timeout := d.boundedDiscoveryTimeout(ctx)
+	if timeout <= 0 {
+		return
+	}
 
-		d.mu.Lock()
-		// A concurrent call may have snapshotted the same source; first wins.
-		if !source.listed {
-			source.snapshot = snapshot
-			source.listed = true
-			if len(d.pendingRestore) > 0 {
-				d.reconcilePendingLocked()
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for _, source := range targets {
+		wg.Go(func() {
+			allTools, err := callToolsBounded(probeCtx, source.toolset)
+			if err != nil {
+				slog.DebugContext(probeCtx, "Deferred source unavailable; skipping", "source", source.id, "error", err)
+				return
 			}
-		}
-		d.mu.Unlock()
+
+			var snapshot []tools.Tool
+			for _, tool := range allTools {
+				if source.defers(tool.Name) {
+					snapshot = append(snapshot, tool)
+				}
+			}
+
+			d.recordSourceSnapshot(source, snapshot)
+		})
+	}
+	wg.Wait()
+}
+
+func (d *ToolSet) recordSourceSnapshot(source *deferredSource, snapshot []tools.Tool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !source.listed {
+		source.snapshot = snapshot
+		source.listed = true
+		d.reconcilePendingAllLocked()
+	}
+}
+
+func callToolsBounded(ctx context.Context, toolset tools.ToolSet) ([]tools.Tool, error) {
+	type result struct {
+		tools []tools.Tool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ts, err := toolset.Tools(ctx)
+		done <- result{tools: ts, err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-done:
+		return res.tools, res.err
 	}
 }
 
@@ -233,16 +429,19 @@ func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
 // includeActivated: search_tool offers only what add_tool can still activate,
 // while the catalog covers every deferred tool regardless of activation.
 func (d *ToolSet) deferredTools(ctx context.Context, includeActivated bool) map[string]tools.Tool {
-	d.snapshotPendingSources(ctx)
+	d.snapshotSources(ctx, nil)
 
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 
+	state := d.stateLocked(ctx)
 	result := make(map[string]tools.Tool)
 	for _, source := range d.sources {
 		for _, tool := range source.snapshot {
-			if _, active := d.activatedTools[tool.Name]; active && !includeActivated {
-				continue
+			if !includeActivated && state != nil {
+				if _, active := state.activatedTools[tool.Name]; active {
+					continue
+				}
 			}
 			if _, exists := result[tool.Name]; !exists {
 				result[tool.Name] = tool
@@ -334,13 +533,17 @@ const (
 )
 
 func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.ToolCallResult, error) {
-	d.snapshotPendingSources(ctx)
+	d.snapshotSources(ctx, nil)
 
 	// Decide and apply under one lock so concurrent add_tool calls for the
 	// same name report exactly one activation.
 	d.mu.Lock()
-	outcome, tool := d.activateLocked(args.Name)
-	activatedCount := len(d.activatedTools)
+	state := d.ensureStateLocked(ctx)
+	outcome, tool := d.activateFromLocked(state, args.Name, "")
+	if outcome != outcomeNotFound {
+		delete(state.pendingRestore, args.Name)
+	}
+	activatedCount := len(state.activatedTools)
 	d.mu.Unlock()
 
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
@@ -362,16 +565,24 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 	}
 }
 
-// activateLocked activates name from the first listed source that defers it.
+// activateFromLocked activates name from the specified source (or the first
+// listed source that defers it when requiredSourceID is empty).
 // d.mu must be held for writing.
-func (d *ToolSet) activateLocked(name string) (addOutcome, tools.Tool) {
-	if tool, active := d.activatedTools[name]; active {
+func (d *ToolSet) activateFromLocked(state *activationState, name, requiredSourceID string) (addOutcome, tools.Tool) {
+	if tool, active := state.activatedTools[name]; active {
 		return outcomeAlreadyActive, tool
 	}
 	for _, source := range d.sources {
+		if !source.listed {
+			continue
+		}
+		if requiredSourceID != "" && source.id != requiredSourceID {
+			continue
+		}
 		for _, tool := range source.snapshot {
 			if tool.Name == name {
-				d.activatedTools[name] = tool
+				state.activatedTools[name] = tool
+				state.activatedBy[name] = source.id
 				return outcomeActivated, tool
 			}
 		}
@@ -380,8 +591,8 @@ func (d *ToolSet) activateLocked(name string) (addOutcome, tools.Tool) {
 }
 
 func (d *ToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
-	if d.hasPendingRestore() {
-		d.snapshotPendingSources(ctx)
+	if pending := d.pendingRestoreCopy(ctx); len(pending) > 0 {
+		d.snapshotSources(ctx, pending)
 	}
 
 	d.mu.RLock()
@@ -414,8 +625,11 @@ func (d *ToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
 		},
 	}
 
-	for _, tool := range d.activatedTools {
-		result = append(result, tool)
+	if state := d.stateLocked(ctx); state != nil && len(state.activatedTools) > 0 {
+		names := slices.Sorted(maps.Keys(state.activatedTools))
+		for _, name := range names {
+			result = append(result, state.activatedTools[name])
+		}
 	}
 
 	return result, nil
