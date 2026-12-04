@@ -302,17 +302,23 @@ func TestDetachRuntime_ReattachContinuesSSECursor(t *testing.T) {
 	second.Detach()
 }
 
-// gatedUpdateStore holds UpdateSession open until release is closed.
+// gatedUpdateStore holds the first UpdateSession open until release is closed;
+// later writes go straight through.
 type gatedUpdateStore struct {
 	session.Store
 
+	once    sync.Once
 	entered chan struct{}
 	release chan struct{}
 }
 
 func (s *gatedUpdateStore) UpdateSession(ctx context.Context, sess *session.Session) error {
-	close(s.entered)
-	<-s.release
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+	}
 	return s.Store.UpdateSession(ctx, sess)
 }
 
@@ -356,6 +362,53 @@ func TestDetachRuntime_WaitsForInFlightMetadataWrite(t *testing.T) {
 		_, ok := sm.runtimeSessions.Load(sess.ID)
 		return !ok
 	}, 10*time.Second, time.Millisecond, "the teardown must finish once the write is persisted")
+}
+
+// TestDetachRuntime_ReattachWaitsForInFlightMetadataWrite checks that a same-ID
+// reattachment does not let a newer write persist before a write that started
+// on the detached attachment: the older write would then overwrite it.
+func TestDetachRuntime_ReattachWaitsForInFlightMetadataWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	oldWrite := make(chan error, 1)
+	go func() { oldWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "old") }()
+	<-store.entered
+
+	attachment.Detach()
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+
+	newWrite := make(chan error, 1)
+	go func() { newWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "new") }()
+	assert.Never(t, func() bool { return len(newWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"a write on the replacement must wait for the detached attachment's write")
+
+	// Other session IDs are not held behind the drain.
+	other := session.New()
+	require.NoError(t, store.AddSession(ctx, other))
+	otherAttachment := sm.AttachRuntime(ctx, other.ID, &fakeRuntime{}, other)
+	require.NoError(t, sm.UpdateSessionTitle(ctx, other.ID, "other"))
+	otherAttachment.Detach()
+
+	close(store.release)
+	require.NoError(t, <-oldWrite)
+	require.NoError(t, <-newWrite)
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "new", stored.Title, "the newer title must survive")
+
+	replacement.Detach()
 }
 
 // TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment checks that a late

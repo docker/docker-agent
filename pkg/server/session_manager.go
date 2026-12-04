@@ -484,8 +484,30 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 	// Serialise the registration with Detach/finishDetach: a detach for a
 	// previous attachment must observe either the old entry or this one, never
 	// a half-swapped state where it clears the replacement's per-ID state.
+	//
+	// A metadata write that passed its runtimeActive check on the previous
+	// attachment may still be persisting. This attachment's modelSwitch is held
+	// until that write is done, so a newer write on the replacement cannot
+	// persist first and then be overwritten by it. The check runs after the
+	// swap, when no new write can pass runtimeActive on the previous attachment.
+	// Only this session ID waits, and AttachRuntime itself does not block.
 	sm.mux.Lock()
+	prev, replaced := sm.runtimeSessions.Load(sessionID)
+	rs.modelSwitch.Lock()
 	sm.runtimeSessions.Store(sessionID, rs)
+	switch {
+	case !replaced:
+		rs.modelSwitch.Unlock()
+	case prev.modelSwitch.TryLock():
+		prev.modelSwitch.Unlock()
+		rs.modelSwitch.Unlock()
+	default:
+		go func() {
+			prev.modelSwitch.Lock()
+			prev.modelSwitch.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
+			rs.modelSwitch.Unlock()
+		}()
+	}
 	sm.mux.Unlock()
 	sm.registerRecallHandler(sessionID, rt)
 	sm.markReady()
@@ -613,14 +635,16 @@ func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
 	if !rs.streaming.TryLock() {
 		return // a stream is still running; its release calls finishDetach again.
 	}
-	defer rs.streaming.Unlock()
 	// Nor while a metadata write (title, model override...) that passed its
 	// runtimeActive check before the detach is still persisting: once the entry
 	// is gone a later update takes the stored-session path, and the in-flight
 	// write would overwrite it. closing rejects new writes, so waiting for
 	// modelSwitch drains them; the wait runs in its own goroutine so that
-	// finishDetach still never blocks.
+	// finishDetach still never blocks. The streaming guard is released before
+	// the retry is started: if the retry then finds it held, that holder took
+	// it afterwards and its release calls finishDetach again.
 	if !rs.modelSwitch.TryLock() {
+		rs.streaming.Unlock()
 		go func() {
 			rs.modelSwitch.Lock()
 			rs.modelSwitch.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
@@ -628,6 +652,7 @@ func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
 		}()
 		return
 	}
+	defer rs.streaming.Unlock()
 	defer rs.modelSwitch.Unlock()
 	sm.mux.Lock()
 	defer sm.mux.Unlock()
