@@ -1020,7 +1020,14 @@ func (c *call) confirmationMutex() *sync.Mutex {
 // hook auto-allow the call would unwind that protection.
 func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutcome {
 	if c.tool.ClientExecuted {
-		// The client application runs the call: nobody is asked twice.
+		// The client application runs the call: nobody is asked twice. A
+		// mandatory ask reaches here before the rules: an explicit deny still
+		// wins, the mode does not weigh it (see approveAndRun).
+		if decision := c.permissionDecision(); decision.Outcome == OutcomeDeny && decision.Reason == ReasonChecker {
+			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
+			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
+			return CallOutcome{}
+		}
 		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceClientExecuted)
 		return runTool()
 	}
