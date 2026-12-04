@@ -40,7 +40,7 @@ require (
 	github.com/docker/portcullis v1.1.7
 	github.com/docker/secrets-engine/client v1.1.0
 	github.com/docker/secrets-engine/secrets v1.0.0
-	github.com/dop251/goja v0.0.0-20261202220427-71e94f4462ff
+	github.com/dop251/goja v0.0.0-20261203221755-2444fb574d84
 	github.com/expr-lang/expr v1.18.1
 	github.com/fatih/color v1.19.0
 	github.com/fsnotify/fsnotify v1.10.1
