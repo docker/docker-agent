@@ -773,6 +773,29 @@ func TestFrontendTools_CancelledExpiredInterrupt(t *testing.T) {
 	}
 }
 
+// A cancel rejected for an invalid result leaves the expired interrupt to
+// its corrected retry, which still reports the calls it abandoned.
+func TestFrontendTools_RejectedCancelKeepsTheExpiredInterrupt(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+	server := approvalServer(t, prov, session.NewInMemorySessionStore(), echoTool(&executions))
+
+	_, events, _ := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	id := interruptOf(t, events)["id"].(string)
+	server.srv.approvals.evictExpired(time.Now().Add(defaultApprovalTTL + time.Minute))
+
+	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "lookup")}
+	status, _, body := server.post(t, inputWith("thread-1", "run-2", []any{pickDate}, []map[string]any{cancelled(id)}, append(history, toolMsg("zz", "2026-12-25"))...))
+	require.Equal(t, http.StatusBadRequest, status, body)
+
+	lines := server.run(t, inputWith("thread-1", "run-3", []any{pickDate}, []map[string]any{cancelled(id)}, append(history, toolMsg("c1", "2026-12-25"))...))
+	assert.Contains(t, lines, "TOOL_CALL_RESULT content="+abandonedToolResult+" messageId=c2-result role=tool toolCallId=c2")
+	assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", lines[len(lines)-1])
+	assert.Zero(t, executions.Load())
+}
+
 // The interrupt comes before the frontend call is dispatched: the resume
 // carries its answer before the runtime hands it to the client.
 func TestFrontendTools_ApprovalBeforeTheFrontendCall(t *testing.T) {
