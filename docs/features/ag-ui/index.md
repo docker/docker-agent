@@ -545,7 +545,10 @@ in the next run.
 - **Per run.** The thread does not store the tools: send them on every run that
   offers them.
 - **The call.** The run streams `TOOL_CALL_START`, `TOOL_CALL_ARGS` and
-  `TOOL_CALL_END`, but no `TOOL_CALL_RESULT`. Calls to server tools in the
+  `TOOL_CALL_END`, but no `TOOL_CALL_RESULT`. `TOOL_CALL_ARGS` comes once the
+  call is dispatched, with the arguments `tool_input_transform` and
+  `pre_tool_use` hooks let through: the model's original arguments never
+  reach the client. Calls to server tools in the
   same turn run as usual. The run then ends with `RUN_FINISHED` and
   `outcome: {"type": "success", "pendingToolCallIds": ["<toolCallId>", ...]}`,
   without calling the model again.

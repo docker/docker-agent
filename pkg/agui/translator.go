@@ -356,7 +356,8 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if e.ToolDefinition != nil && e.ToolDefinition.ClientExecuted {
 			call.frontend = true
 		}
-		if call.state == toolCallOpen && e.ToolCall.Function.Arguments != "" {
+		// A frontend call's arguments wait for dispatch: hooks may rewrite them.
+		if call.state == toolCallOpen && !call.frontend && e.ToolCall.Function.Arguments != "" {
 			out = append(out, events.NewToolCallArgsEvent(call.id, e.ToolCall.Function.Arguments))
 		}
 
@@ -365,7 +366,13 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 			delete(t.resolved, key)
 			break
 		}
-		out = t.dispatchToolCall(e.AgentName, e.ToolCall)
+		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil && call.frontend && call.state == toolCallOpen {
+			// The arguments the hooks let through, the only ones the client sees.
+			if args := e.ToolCall.Function.Arguments; args != "" {
+				out = append(out, events.NewToolCallArgsEvent(call.id, args))
+			}
+		}
+		out = append(out, t.dispatchToolCall(e.AgentName, e.ToolCall)...)
 		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil {
 			call.frontend = e.ToolDefinition.ClientExecuted
 			call.running = !call.frontend
