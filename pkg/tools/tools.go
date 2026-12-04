@@ -182,6 +182,10 @@ type Tool struct { //nolint:recvcheck // JSON marshaling needs a value receiver 
 	// and its toolsets can; the runtime may auto-approve the launch, while the
 	// MCP surface must not advertise an agent containing one as read-only.
 	Delegation bool `json:"-"`
+	// ClientExecuted marks a tool the client application runs: the runtime
+	// asks no approval, records no result and ends the turn once the calls
+	// of its batch have run, leaving the client to answer.
+	ClientExecuted bool `json:"-"`
 	// AllowRepeatedCalls exempts successful calls from duplicate-loop detection.
 	AllowRepeatedCalls      bool `json:"-"`
 	AddDescriptionParameter bool `json:"-"`

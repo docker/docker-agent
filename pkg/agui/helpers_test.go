@@ -57,6 +57,8 @@ type scriptedProvider struct {
 	streams [][]chat.MessageStreamResponse
 	err     error
 	calls   [][]chat.Message
+	// offered are the tool names each call received.
+	offered [][]string
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
@@ -65,11 +67,16 @@ func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
 
 func (p *scriptedProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
 
-func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.calls = append(p.calls, messages)
+	names := make([]string, 0, len(offered))
+	for _, t := range offered {
+		names = append(names, t.Name)
+	}
+	p.offered = append(p.offered, names)
 	if p.err != nil {
 		return nil, p.err
 	}

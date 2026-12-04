@@ -1256,6 +1256,11 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		return turnExit, turnEndReasonHookBlocked, true
 	}
 
+	// Before the steered messages: the client answers its calls first.
+	if awaitsClient(sess, dispatchCalls, agentTools, messageCountBeforeTools) {
+		return turnExit, TurnEndReasonClientToolCalls, true
+	}
+
 	// Record completed tool work for the next turn's empty-reply warning.
 	ls.PrevTurnMadeToolCalls = len(answer.Calls) > 0
 
@@ -1272,6 +1277,34 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 	}
 
 	return turnContinue, "", false
+}
+
+// awaitsClient reports whether a call of the batch to a client-executed tool
+// has no result yet: the client application answers it in a later run. The
+// result may also come while the batch runs, e.g. with a tool approval.
+func awaitsClient(sess *session.Session, calls []tools.ToolCall, agentTools []tools.Tool, since int) bool {
+	client := make(map[string]bool)
+	for _, t := range agentTools {
+		if t.ClientExecuted {
+			client[t.Name] = true
+		}
+	}
+	if len(client) == 0 {
+		return false
+	}
+	answered := make(map[string]bool)
+	own := sess.OwnMessages()
+	for _, m := range own[min(since, len(own)):] {
+		if m.Message.Role == chat.MessageRoleTool {
+			answered[m.Message.ToolCallID] = true
+		}
+	}
+	for _, tc := range calls {
+		if client[tc.Function.Name] && !answered[tc.ID] {
+			return true
+		}
+	}
+	return false
 }
 
 // afterAnswer runs what follows an answer the model stopped on: structured
@@ -1604,6 +1637,7 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 		// collision with the reserved internal tool or an uncompilable schema
 		// must fail the turn loudly, not mask one of the two tools.
 		agentTools, err = appendStructuredOutputTool(agentTools, sess, a)
+		agentTools = appendClientTools(agentTools, sess.ClientTools)
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get agent tools", "agent", a.Name(), "error", err)
@@ -1615,6 +1649,29 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 
 	slog.DebugContext(ctx, "Retrieved agent tools", "agent", a.Name(), "tool_count", len(agentTools))
 	return agentTools, nil
+}
+
+// appendClientTools offers the session's client-executed tools. A tool of
+// the agent keeps its name: a client tool never shadows it.
+func appendClientTools(agentTools, client []tools.Tool) []tools.Tool {
+	if len(client) == 0 {
+		return agentTools
+	}
+	taken := make(map[string]bool, len(agentTools))
+	for _, t := range agentTools {
+		taken[t.Name] = true
+	}
+	for _, t := range client {
+		if taken[t.Name] {
+			continue
+		}
+		t.ClientExecuted = true
+		if t.Parameters == nil {
+			t.Parameters = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		agentTools = append(agentTools, t)
+	}
+	return agentTools
 }
 
 // configureToolsetHandlers installs stable request-scoped dispatchers.

@@ -1,0 +1,238 @@
+package agui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"slices"
+
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tools"
+)
+
+const (
+	// callsAttribute holds the tool calls of the last run that streamed any:
+	// a later run maps the wire IDs the client answers to runtime calls.
+	callsAttribute = "ag-ui.tool-calls"
+
+	unansweredToolResult = "the application did not answer this tool call"
+)
+
+// errStoreAnswers is a failure to store tool results: the run does not start.
+var errStoreAnswers = errors.New("failed to store the tool results")
+
+// storedCalls returns the tool calls the thread recorded.
+func storedCalls(sess *session.Session) []callRecord {
+	raw, ok := sess.AttributesSnapshot()[callsAttribute]
+	if !ok {
+		return nil
+	}
+	var records []callRecord
+	if err := json.Unmarshal([]byte(raw), &records); err != nil {
+		slog.Warn("Ignoring unreadable AG-UI tool calls", "session_id", sess.ID, "error", err)
+	}
+	return records
+}
+
+// trackCalls gives the run of tr the wire IDs of the thread and stores its
+// calls. Wire IDs are unique on the thread: @ag-ui/client merges a call into
+// an earlier message with the same ID.
+func (s *server) trackCalls(ctx context.Context, tr *translator, sess *session.Session) {
+	for _, r := range storedCalls(sess) {
+		tr.wireIDs[r.Wire] = true
+	}
+	tr.saveCalls = s.callSaver(ctx, sess)
+}
+
+// callSaver adds the calls of a run to those of its session, in memory and
+// in the store: the runtime may save the session again after the run.
+func (s *server) callSaver(ctx context.Context, sess *session.Session) func([]callRecord) error {
+	ctx = context.WithoutCancel(ctx)
+	return func(records []callRecord) error {
+		// A resumed run stores the calls of its paused run again.
+		kept := slices.DeleteFunc(storedCalls(sess), func(r callRecord) bool {
+			return slices.ContainsFunc(records, func(n callRecord) bool { return n.Wire == r.Wire })
+		})
+		raw, err := json.Marshal(append(kept, records...))
+		if err != nil {
+			return err
+		}
+		sess.SetAttribute(callsAttribute, string(raw))
+		return s.store.UpdateSession(ctx, sess.Clone())
+	}
+}
+
+// pendingCall is a frontend call that waits for the client's result.
+type pendingCall struct {
+	wire  string
+	id    string
+	name  string
+	agent string
+}
+
+// answers are the tool results of a run, matched against the frontend calls
+// pending on the thread.
+type answers struct {
+	// results answer every pending call, in call order: an unanswered call
+	// gets an error.
+	results    []*session.Message
+	unanswered []pendingCall
+	// answered lists the wire IDs of the pending calls the client answered.
+	answered []string
+	// given counts the pending calls the client answered.
+	given int
+	// history: the input had tool messages, all already stored.
+	history bool
+}
+
+// matchToolResults maps the tool messages of the input to the frontend calls
+// pending on the thread: those of its last assistant message without a result.
+// It changes nothing.
+func matchToolResults(sess *session.Session, results []toolMessage) (*answers, error) {
+	pending, _, stored := pendingFrontendCalls(sess)
+	byWire := make(map[string]callRecord)
+	for _, r := range storedCalls(sess) {
+		byWire[r.Wire] = r
+	}
+
+	given := make(map[string]toolMessage)
+	for _, m := range results {
+		r, known := byWire[m.toolCallID]
+		isPending := known && slices.ContainsFunc(pending, func(p pendingCall) bool { return p.wire == m.toolCallID })
+		switch {
+		case isPending:
+			given[m.toolCallID] = m
+		case known && (!r.Frontend || stored[r.ID]), !known && stored[m.toolCallID]:
+			// A result already stored, resent as history.
+		case !known:
+			return nil, fmt.Errorf("messages: tool call %q is unknown on this thread", m.toolCallID)
+		default:
+			return nil, fmt.Errorf("messages: tool call %q is not pending", m.toolCallID)
+		}
+	}
+
+	out := &answers{given: len(given), history: len(results) > 0 && len(given) == 0}
+	for _, p := range pending {
+		m, ok := given[p.wire]
+		if !ok {
+			out.unanswered = append(out.unanswered, p)
+			out.results = append(out.results, frontendResult(p.agent, p.id, unansweredToolResult, true))
+			continue
+		}
+		out.answered = append(out.answered, p.wire)
+		out.results = append(out.results, frontendResult(p.agent, p.id, m.content, m.isError))
+	}
+	return out, nil
+}
+
+func frontendResult(agentName, callID, content string, isError bool) *session.Message {
+	return session.NewAgentMessage(agentName, &chat.Message{
+		Role:       chat.MessageRoleTool,
+		ToolCallID: callID,
+		Content:    content,
+		IsError:    isError,
+	})
+}
+
+// pendingFrontendCalls returns the frontend calls of the last assistant
+// message of the thread that have no result, the runtime IDs of those that
+// have one, and the IDs of every stored tool result.
+func pendingFrontendCalls(sess *session.Session) (pending []pendingCall, answered, stored map[string]bool) {
+	answered, stored = make(map[string]bool), make(map[string]bool)
+	// Sub-sessions hold no frontend call: their results are in the records.
+	msgs := sess.OwnMessages()
+	last := -1
+	for i, m := range msgs {
+		switch m.Message.Role {
+		case chat.MessageRoleAssistant:
+			last = i
+			clear(answered)
+		case chat.MessageRoleTool:
+			answered[m.Message.ToolCallID] = true
+			stored[m.Message.ToolCallID] = true
+		}
+	}
+	if last < 0 {
+		return nil, answered, stored
+	}
+	// A runtime ID may come back in a later turn: the latest record wins.
+	owner := msgs[last].AgentName
+	frontend := make(map[string]string)
+	for _, r := range storedCalls(sess) {
+		switch {
+		case r.Agent != owner:
+		case r.Frontend:
+			frontend[r.ID] = r.Wire
+		default:
+			delete(frontend, r.ID)
+		}
+	}
+	for _, tc := range msgs[last].Message.ToolCalls {
+		if wire, ok := frontend[tc.ID]; ok && !answered[tc.ID] {
+			pending = append(pending, pendingCall{wire: wire, id: tc.ID, name: tc.Function.Name, agent: owner})
+		}
+	}
+	return pending, answered, stored
+}
+
+// storeAnswers adds tool results to the session and the store.
+func (s *server) storeAnswers(ctx context.Context, sess *session.Session, threadID string, a *answers) error {
+	for _, p := range a.unanswered {
+		// Never the content: tool results may hold anything.
+		slog.WarnContext(ctx, "AG-UI frontend tool call left unanswered", "thread_id", threadID, "tool_call_id", p.wire, "tool", p.name)
+	}
+	for _, m := range a.results {
+		if _, err := s.store.AddMessage(context.WithoutCancel(ctx), sess.ID, m); err != nil {
+			slog.ErrorContext(ctx, "Failed to store AG-UI tool result", "thread_id", threadID, "error", err)
+			return errStoreAnswers
+		}
+		sess.AddMessage(m)
+	}
+	return nil
+}
+
+// checkToolNames rejects a frontend tool named like a tool of an agent that
+// runs in the thread's session: the entry agent and its handoff targets.
+func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
+	if len(frontend) == 0 {
+		return 0, nil
+	}
+	entry, err := s.team.AgentOrDefault(s.agentName)
+	if err != nil {
+		return http.StatusInternalServerError, err
+	}
+	taken := make(map[string]string)
+	seen := map[*agent.Agent]bool{entry: true}
+	queue := []*agent.Agent{entry}
+	for len(queue) > 0 {
+		a := queue[0]
+		queue = queue[1:]
+		list, err := a.Tools(ctx)
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
+			return http.StatusInternalServerError, errors.New("failed to list the tools of the agent")
+		}
+		for _, t := range list {
+			if _, ok := taken[t.Name]; !ok {
+				taken[t.Name] = a.Name()
+			}
+		}
+		for _, h := range a.Handoffs() {
+			if !seen[h] {
+				seen[h] = true
+				queue = append(queue, h)
+			}
+		}
+	}
+	for i, t := range frontend {
+		if owner, ok := taken[t.Name]; ok {
+			return http.StatusBadRequest, fmt.Errorf("tools[%d]: name %q is a tool of agent %q", i, t.Name, owner)
+		}
+	}
+	return 0, nil
+}

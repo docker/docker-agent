@@ -298,6 +298,9 @@ func (s *server) handleRun(c echo.Context) error {
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
+	if status, err := s.checkToolNames(c.Request().Context(), in.tools); err != nil {
+		return writeError(c, status, err.Error())
+	}
 
 	if !s.beginRun() {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
@@ -355,11 +358,11 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 	}
 
-	if abandoning && len(in.newMessages) == 0 {
+	if abandoning && len(in.newMessages) == 0 && len(in.toolResults) == 0 {
 		writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	}
-	sess, err := s.resolveSession(ctx, sessionID, in)
+	sess, answered, err := s.resolveSession(ctx, sessionID, in)
 	switch {
 	case errors.Is(err, errThreadUnavailable):
 		return writeError(c, http.StatusConflict, err.Error())
@@ -368,6 +371,10 @@ func (s *server) handleRun(c echo.Context) error {
 		return nil
 	case errors.Is(err, errNoNewMessage):
 		return writeError(c, http.StatusBadRequest, err.Error())
+	case errors.As(err, new(*inputError)):
+		return writeError(c, http.StatusBadRequest, err.Error())
+	case errors.Is(err, errStoreAnswers):
+		return writeError(c, http.StatusInternalServerError, err.Error())
 	case err != nil:
 		slog.ErrorContext(ctx, "Failed to resolve AG-UI session", "thread_id", in.threadID, "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
@@ -400,6 +407,8 @@ func (s *server) handleRun(c echo.Context) error {
 	if abandoning {
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
+	s.trackCalls(ctx, tr, sess)
+	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
 }
@@ -440,6 +449,11 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if err := s.checkNoNewMessage(ctx, in); err != nil {
 		return false, writeResumeError(c, err)
 	}
+	// The parked session recorded the calls of its run when it paused.
+	answered, err := matchToolResults(run.sess, in.toolResults)
+	if err != nil {
+		return false, writeError(c, http.StatusBadRequest, err.Error())
+	}
 	if taken, expired := s.approvals.take(run, time.Now()); !taken {
 		if expired {
 			run.cancelAndDrain()
@@ -475,12 +489,21 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
+	// Before the run goes on: the batch ends once its frontend calls have a result.
+	if err := s.storeAnswers(ctx, run.sess, in.threadID, answered); err != nil {
+		if !s.approvals.park(run) {
+			run.cancelAndDrain()
+		}
+		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
+	}
 	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
 		resumed = run.approval.toolCallID
 	}
 	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.trackCalls(ctx, tr, run.sess)
+	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an
 		// entry it cannot use, and warn. The tool reports its own result.
@@ -546,10 +569,10 @@ func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID 
 
 // resolveSession returns the session of the thread, ending on the prompt of
 // the run, and creates it for an unknown threadId.
-func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, error) {
+func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, *answers, error) {
 	a, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	limits := []session.Opt{
 		session.WithMaxIterations(a.MaxIterations()),
@@ -563,9 +586,28 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
 		sess := stored.Clone()
-		prompt, err := nextPrompt(sess, in.newMessages)
+		answered, err := matchToolResults(sess, in.toolResults)
 		if err != nil {
-			return nil, err
+			return nil, nil, &inputError{err}
+		}
+		prompt, err := nextPrompt(sess, in.newMessages)
+		switch {
+		case err == nil:
+		case !errors.Is(err, errNoNewMessage):
+			return nil, nil, err
+		case answered.given > 0:
+			// The results are what the run answers.
+		case answered.history && len(answered.results) == 0 && endsOnToolResult(sess):
+			// A retry of a run that stored its results but no output.
+		default:
+			return nil, nil, err
+		}
+		if prompt == nil && answered.given == 0 {
+			// A retry: nothing to store, and nothing left unanswered.
+			answered = &answers{}
+		}
+		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
+			return nil, nil, err
 		}
 		hideRejectedPrompts(sess)
 
@@ -577,21 +619,30 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.NonInteractive = true
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
-		sess.AddMessage(prompt)
-		return sess, nil
+		sess.ClientTools = in.tools
+		if prompt != nil {
+			sess.AddMessage(prompt)
+		}
+		return sess, answered, nil
 
 	case !errors.Is(err, session.ErrNotFound):
-		return nil, fmt.Errorf("look up AG-UI session: %w", err)
+		return nil, nil, fmt.Errorf("look up AG-UI session: %w", err)
 	}
 
 	// The ID may belong to a session created through another entry point.
 	switch _, err := s.store.GetSession(ctx, sessionID); {
 	case err == nil:
-		return nil, errThreadUnavailable
+		return nil, nil, errThreadUnavailable
 	case !errors.Is(err, session.ErrNotFound):
-		return nil, fmt.Errorf("check AG-UI threadId: %w", err)
+		return nil, nil, fmt.Errorf("check AG-UI threadId: %w", err)
 	}
 
+	if len(in.toolResults) > 0 {
+		return nil, nil, &inputError{fmt.Errorf("messages: tool call %q is unknown on this thread", in.toolResults[0].toolCallID)}
+	}
+	if len(in.newMessages) == 0 {
+		return nil, nil, errNoNewMessage
+	}
 	sess := session.New(append(limits,
 		session.WithID(sessionID),
 		session.WithOrigin(sessionOrigin),
@@ -600,9 +651,22 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithToolApproval(s.approvals.enabled),
 		session.WithWorkingDir(s.workingDir),
 	)...)
+	sess.ClientTools = in.tools
 	rememberBatch(sess, in.newMessages)
 	sess.AddMessage(promptOf(in.newMessages))
-	return sess, nil
+	return sess, &answers{}, nil
+}
+
+// inputError is input the thread's state refuses.
+type inputError struct{ error }
+
+func (e *inputError) Unwrap() error { return e.error }
+
+// endsOnToolResult reports whether the last message of the thread is a tool
+// result.
+func endsOnToolResult(sess *session.Session) bool {
+	msgs := sess.OwnMessages()
+	return len(msgs) > 0 && msgs[len(msgs)-1].Message.Role == chat.MessageRoleTool
 }
 
 // nextPrompt returns the prompt of a run on a stored thread. The runtime
