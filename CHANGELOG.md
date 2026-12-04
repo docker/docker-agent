@@ -3,6 +3,36 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.170.0] - 2026-12-04
+
+This release fixes OpenAI refusal handling, adds MCP elicitation support through AG-UI interrupts, and adds UncensoredLabs to the built-in provider catalog.
+
+## What's New
+
+- Adds UncensoredLabs (`uncensoredlabs`) to the built-in provider catalog, using endpoint `https://uncensoredlabs.dev/v1`, default model `deepseek-v4.1-flash-fast`, and `UNCENSOREDLABS_API_KEY` for authentication
+- Adds support for answering MCP elicitations through AG-UI interrupts in `serve ag-ui` (opt-in via `--elicitation` flag; elicitations are still declined by default without it)
+
+## Bug Fixes
+
+- Fixes OpenAI refusals (from `delta.refusal` on Chat Completions and `response.refusal.delta` on Responses) now being shown as the answer and ending the turn as `refusal` instead of returning an empty answer ending as `stop`
+- Fixes elicitations whose tool stops waiting
+- Fixes elicitations being closed to undeclared fields in advertised elicitation content
+- Fixes queued elicitations being raised with the approval they came with
+- Fixes parked run model calls being held until the run is resumed
+- Fixes parked session hold to apply only from the last interrupt check
+
+## Technical Changes
+
+- Extracts elicitation form checks into `pkg/elicitationform` package
+- Updates direct Go dependencies: `ag-ui-protocol/ag-ui`, `dgageot/rubocop-go`, `docker/portcullis`, and `k3a/html2text`
+### Pull Requests
+
+- [#4932](https://github.com/docker/docker-agent/pull/4932) - fix(openai): show OpenAI refusals and end the turn as refusal
+- [#5103](https://github.com/docker/docker-agent/pull/5103) - feat(ag-ui): answer MCP elicitations through interrupts
+- [#5107](https://github.com/docker/docker-agent/pull/5107) - feat: add UncensoredLabs to the built-in provider catalog
+- [#5116](https://github.com/docker/docker-agent/pull/5116) - chore: bump direct Go dependencies
+
+
 ## [v1.168.1] - 2026-12-02
 
 This release adds support for the `_session/steering` ACP extension and fixes a runtime issue with steers sent during follow-up checks, alongside internal dead-code cleanup.
@@ -7941,3 +7971,5 @@ This release improves the terminal user interface with better error handling and
 [v1.168.0]: https://github.com/docker/docker-agent/releases/tag/v1.168.0
 
 [v1.168.1]: https://github.com/docker/docker-agent/releases/tag/v1.168.1
+
+[v1.170.0]: https://github.com/docker/docker-agent/releases/tag/v1.170.0
