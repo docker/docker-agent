@@ -1,9 +1,11 @@
 package dialog
 
 import (
+	"strings"
 	"testing"
 	"unicode/utf8"
 
+	"charm.land/lipgloss/v2"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -46,4 +48,14 @@ func TestTruncatePathKeepsOneLine(t *testing.T) {
 		path := "/home/user/" + separator + "abcdefghijklmnopqrstuvwxyzAB"
 		assert.Equal(t, "…bcdefghijklmnopqrstuvwxyzAB", truncatePath(path, 28))
 	}
+}
+
+func TestTruncatePathFitsAfterTabExpansion(t *testing.T) {
+	t.Parallel()
+
+	tail := strings.Repeat("a", 27)
+	got := truncatePath("/\t"+tail, 28)
+
+	assert.LessOrEqual(t, lipgloss.Width(lipgloss.NewStyle().Render(got)), 28)
+	assert.True(t, strings.HasSuffix(got, tail))
 }
