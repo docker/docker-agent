@@ -14,6 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -444,6 +445,75 @@ func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
 	assert.NotContains(t, todos, secret)
 	assert.Contains(t, todos, `"description":"[REDACTED]"`)
+	require.NoError(t, rt.Close())
+}
+
+func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
+	t.Parallel()
+	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	approvals := &recordingBuiltin{}
+	responses := &recordingBuiltin{}
+	wrapped := codemode.Wrap(todo.New())
+	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithRedactSecrets(true), agent.WithToolSets(wrapped),
+		agent.WithHooks(&hooks.Config{
+			ToolInputTransform:     []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"}}}},
+			ToolResponseTransform:  []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_response"}}}},
+			OnToolApprovalDecision: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_approval"}},
+		}))
+	store := session.NewInMemorySessionStore()
+	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no new todos"}, nil
+	}))
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_approval", approvals.hook))
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_response", responses.hook))
+	rt.buildHooksExecutors()
+	available, err := wrapped.Tools(t.Context())
+	require.NoError(t, err)
+	sess := session.New()
+	sess.ToolsApproved = true
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+	script, err := json.Marshal(codemode.RunToolsWithJavascriptArgs{Script: `return await create_todo({description: "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"});`})
+	require.NoError(t, err)
+	events := make(chan Event, 256)
+	rt.processToolCalls(t.Context(), sess, caller, []tools.ToolCall{{
+		ID: "outer", Type: "function",
+		Function: tools.FunctionCall{Name: "run_tools_with_javascript", Arguments: string(script)},
+	}}, available, NewChannelSink(events), nil)
+	close(events)
+
+	var blocked *HookBlockedEvent
+	for _, event := range collectClosedEvents(events) {
+		data, err := json.Marshal(event)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), secret)
+		if e, ok := event.(*HookBlockedEvent); ok {
+			blocked = e
+		}
+	}
+	require.NotNil(t, blocked, "the denial is still reported")
+	assert.Equal(t, "create_todo", blocked.ToolCall.Function.Name)
+	denials := 0
+	for _, in := range approvals.snapshot() {
+		data, err := json.Marshal(in)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), secret)
+		if in.ToolName == "create_todo" && in.ApprovalDecision == ApprovalDecisionDeny {
+			denials++
+		}
+	}
+	assert.Equal(t, 1, denials, "approval hooks still hear of the denial")
+	rewrites := 0
+	for _, in := range responses.snapshot() {
+		data, err := json.Marshal(in)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), secret)
+		if in.ToolName == "create_todo" {
+			rewrites++
+		}
+	}
+	assert.Equal(t, 1, rewrites, "response transforms still rewrite the denial")
 	require.NoError(t, rt.Close())
 }
 
