@@ -426,6 +426,7 @@ $ docker agent serve ag-ui <config> [flags]
 | `--auth-token <token>`    | (none)                  | Bearer token required for all requests (`Authorization: Bearer <token>`).               |
 | `--cors-origin <origins>` | (none)                  | Allowed browser origins, comma-separated; empty disables CORS.                          |
 | `--insecure-no-auth`      | `false`                 | Allow an unauthenticated non-loopback listener (unsafe).                                |
+| `--max-request-size <bytes>` | `33554432` (32 MiB)  | Maximum request body size; larger requests are rejected with `413`. Attachments are sent inline, so raise it for large ones. |
 | `--safety <policy>`       | `restricted`            | Tool safety policy; `autonomous` is permitted only through this explicit CLI flag.      |
 | `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. Each AG-UI thread is a session in it.        |
 | `--tool-approval`         | `false`                 | Let the client approve or reject, through an AG-UI interrupt, a tool call that would otherwise ask for confirmation (and is denied without the flag). Calls the policy allows or denies outright are unchanged; `restricted` denies instead of asking and `autonomous` never asks, so use `strict` or `balanced` (a warning is printed otherwise). |
