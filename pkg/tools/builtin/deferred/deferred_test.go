@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -345,4 +346,266 @@ func catalogNames(catalog []tools.Tool) []string {
 		names = append(names, tool.Name)
 	}
 	return names
+}
+
+func TestDeferredToolset_SnapshotAndRestore(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	handler := tools.NewHandler(func(context.Context, struct{}) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("ok"), nil
+	})
+	source := &mockToolSet{toolList: []tools.Tool{
+		{Name: "tool1", Description: "First tool", Handler: handler},
+		{Name: "tool2", Description: "Second tool", Handler: handler},
+	}}
+
+	dt1 := New()
+	dt1.AddSource(source, true, nil)
+
+	snap, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, snap)
+
+	_, err = dt1.handleAddTool(ctx, AddToolArgs{Name: "tool1"})
+	require.NoError(t, err)
+
+	snap, err = dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snap, `"tool1"`)
+
+	// New process / fresh deferred toolset restores tool1 without needing add_tool again.
+	dt2 := New()
+	dt2.AddSource(&mockToolSet{toolList: source.toolList}, true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+
+	restoredTools, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "tool1"}, catalogNames(restoredTools))
+
+	searchRes, err := dt2.handleSearchTool(ctx, SearchToolArgs{Query: "tool"})
+	require.NoError(t, err)
+	assert.Contains(t, searchRes.Output, "tool2")
+	assert.NotContains(t, searchRes.Output, `"tool1"`)
+
+	// Legacy []string snapshots remain restorable.
+	dtLegacy := New()
+	dtLegacy.AddSource(&mockToolSet{toolList: source.toolList}, true, nil)
+	require.NoError(t, dtLegacy.RestoreState(ctx, `["tool1"]`))
+	legacyTools, err := dtLegacy.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "tool1"}, catalogNames(legacyTools))
+
+	// Invalid JSON leaves active state intact.
+	require.Error(t, dt2.RestoreState(ctx, "{bad"))
+	snapAfterErr, err := dt2.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, snap, snapAfterErr)
+
+	// Empty state clears previously activated tools.
+	require.NoError(t, dt2.RestoreState(ctx, ""))
+	clearedTools, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(clearedTools))
+	snapCleared, err := dt2.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, snapCleared)
+}
+
+func TestDeferredToolset_RestoreSlowSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	slow := &mockToolSet{toolList: []tools.Tool{{Name: "slow_tool", Description: "Slow"}}}
+	slow.notStarted.Store(true)
+	ready := &mockToolSet{toolList: []tools.Tool{{Name: "ready_tool", Description: "Ready"}}}
+
+	dt := New()
+	dt.AddSource(slow, true, nil)
+	dt.AddSource(ready, true, nil)
+
+	require.NoError(t, dt.RestoreState(ctx, `["slow_tool","ready_tool"]`))
+
+	// ready_tool is immediately active, and slow_tool remains in the snapshot while starting.
+	current, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "ready_tool"}, catalogNames(current))
+
+	snap, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snap, `"ready_tool"`)
+	assert.Contains(t, snap, `"slow_tool"`)
+
+	// Once slow finishes starting, Tools activates slow_tool automatically.
+	slow.notStarted.Store(false)
+	current, err = dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{ToolNameSearchTool, ToolNameAddTool, "ready_tool", "slow_tool"}, catalogNames(current))
+}
+
+func TestDeferredToolset_ConcurrentSessionIsolation(t *testing.T) {
+	t.Parallel()
+
+	source := &mockToolSet{toolList: []tools.Tool{
+		{Name: "tool_a", Description: "Tool A"},
+		{Name: "tool_b", Description: "Tool B"},
+	}}
+	dt := New()
+	dt.AddSource(source, true, nil)
+
+	ctxA := tools.WithStateScope(t.Context(), "session-a")
+	ctxB := tools.WithStateScope(t.Context(), "session-b")
+
+	_, err := dt.handleAddTool(ctxA, AddToolArgs{Name: "tool_a"})
+	require.NoError(t, err)
+
+	// Restoring empty state in session B must not wipe session A's activation.
+	require.NoError(t, dt.RestoreState(ctxB, ""))
+
+	toolsA, err := dt.Tools(ctxA)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "tool_a"}, catalogNames(toolsA))
+
+	toolsB, err := dt.Tools(ctxB)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(toolsB))
+
+	snapA, err := dt.SnapshotState(ctxA)
+	require.NoError(t, err)
+	assert.Contains(t, snapA, `"tool_a"`)
+	snapB, err := dt.SnapshotState(ctxB)
+	require.NoError(t, err)
+	assert.Empty(t, snapB)
+
+	searchB, err := dt.handleSearchTool(ctxB, SearchToolArgs{Query: "tool_"})
+	require.NoError(t, err)
+	assert.Contains(t, searchB.Output, "tool_a")
+}
+
+type describedMockToolSet struct {
+	*mockToolSet
+
+	desc string
+}
+
+func (d *describedMockToolSet) Describe() string { return d.desc }
+
+func TestDeferredToolset_DuplicateNameDelayedOriginalSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	firstA := &describedMockToolSet{
+		desc:        "source-alpha",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "dup", Description: "from alpha"}}},
+	}
+	firstB := &describedMockToolSet{
+		desc:        "source-beta",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "dup", Description: "from beta"}}},
+	}
+
+	dt1 := New()
+	dt1.AddSource(firstA, true, nil)
+	dt1.AddSource(firstB, true, nil)
+
+	_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "dup"})
+	require.NoError(t, err)
+	snap, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	// On resume, the original source-alpha is delayed while source-beta lists immediately.
+	resumedA := &describedMockToolSet{
+		desc:        "source-alpha",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "dup", Description: "from alpha"}}},
+	}
+	resumedA.notStarted.Store(true)
+	resumedB := &describedMockToolSet{
+		desc:        "source-beta",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "dup", Description: "from beta"}}},
+	}
+
+	dt2 := New()
+	dt2.AddSource(resumedA, true, nil)
+	dt2.AddSource(resumedB, true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+
+	// Even if source-beta gets listed first via search_tool, "dup" must not bind to source-beta.
+	_, err = dt2.handleSearchTool(ctx, SearchToolArgs{Query: "nonexistent"})
+	require.NoError(t, err)
+
+	current, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(current))
+
+	// Once source-alpha comes online, "dup" activates with source-alpha's definition.
+	resumedA.notStarted.Store(false)
+	current, err = dt2.Tools(ctx)
+	require.NoError(t, err)
+	require.Len(t, current, 3)
+	assert.Equal(t, "dup", current[2].Name)
+	assert.Equal(t, "from alpha", current[2].Description)
+}
+
+type blockingMockToolSet struct {
+	release chan struct{}
+	calls   atomic.Int32
+}
+
+func (b *blockingMockToolSet) Tools(context.Context) ([]tools.Tool, error) {
+	b.calls.Add(1)
+	<-b.release
+	return nil, nil
+}
+
+func TestDeferredToolset_RestoreSkipsIrrelevantSourcesAndBoundsStalled(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	release := make(chan struct{})
+	defer close(release)
+
+	ready := &describedMockToolSet{
+		desc:        "ready-src",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "fast_tool", Description: "Fast"}}},
+	}
+	stalled := &blockingMockToolSet{release: release}
+
+	// Capture state with fast_tool active.
+	dt1 := New()
+	dt1.AddSource(ready, true, nil)
+	_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "fast_tool"})
+	require.NoError(t, err)
+	snapFastOnly, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	// RestoreState itself must not eagerly list unrelated or stalled sources.
+	dt2 := New()
+	dt2.SetDiscoveryTimeout(40 * time.Millisecond)
+	dt2.AddSource(&describedMockToolSet{
+		desc:        "ready-src",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "fast_tool", Description: "Fast"}}},
+	}, true, nil)
+	dt2.AddSource(stalled, true, nil)
+
+	require.NoError(t, dt2.RestoreState(ctx, snapFastOnly))
+	assert.Zero(t, stalled.calls.Load(), "RestoreState must not eagerly query sources")
+
+	start := time.Now()
+	listed, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "fast_tool"}, catalogNames(listed))
+	assert.Zero(t, stalled.calls.Load(), "unrelated deferred source must not be probed")
+
+	// When a pending tool belongs to the stalled source itself (which ignores ctx),
+	// Tools() must still finish within the discovery bound and keep it pending.
+	require.NoError(t, dt2.RestoreState(ctx, `[{"name":"fast_tool","source":"ready-src#0"},{"name":"stalled_tool","source":"*deferred.blockingMockToolSet#0"}]`))
+	start = time.Now()
+	listed, err = dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Less(t, time.Since(start), 300*time.Millisecond)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "fast_tool"}, catalogNames(listed))
+
+	snapAfterTimeout, err := dt2.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snapAfterTimeout, `"stalled_tool"`)
 }
