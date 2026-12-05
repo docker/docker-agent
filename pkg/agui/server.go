@@ -56,8 +56,8 @@ const (
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
 
-	// defaultMaxRequestBytes bounds a RunAgentInput: clients resend their
-	// history, inline attachments included.
+	// defaultMaxRequestBytes bounds a RunAgentInput, history included; the
+	// attachments of messages the thread holds need not be resent.
 	defaultMaxRequestBytes int64 = 32 << 20
 
 	// runDrainTimeout bounds how long shutdown waits for canceled runs.

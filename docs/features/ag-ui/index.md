@@ -697,9 +697,15 @@ the placeholders of skipped parts, the markers of media-only messages and the
 notes added for the model. They
 don't see the bytes of the attachments.
 
-The whole request is bounded by `--max-request-size` (32 MiB by default):
-AG-UI clients send the attachments of earlier messages again with every run,
-so a long conversation with large attachments may need more.
+The whole request is bounded by `--max-request-size` (32 MiB by default),
+history included. AG-UI clients resend the whole conversation with every run,
+so a conversation with large attachments soon reaches the limit, and every
+later request gets `413`. The server never reads a message the thread already
+holds: once a run with a message has finished, replace the media parts of that
+message with a short text part, such as `[Attachment: image]`, in the history
+the client keeps. `examples/ag-ui/index.html` does so. Keep them until then:
+a message the thread does not hold yet is read in full, and a retry of a
+refused request must carry them again.
 
 ## Current limitations
 

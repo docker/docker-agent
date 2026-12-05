@@ -323,6 +323,37 @@ func TestAttachments_SurviveRestart(t *testing.T) {
 	assert.Equal(t, []string{"user: What is this?", "assistant: A gray square", "user: Sure?"}, prov.conversation(1))
 }
 
+// A client may drop the attachments of messages the thread holds, so the
+// history it resends stays under the body limit: the stored ones are used,
+// by a later turn as by a retry.
+func TestAttachments_ResentHistoryWithoutMedia(t *testing.T) {
+	t.Parallel()
+
+	prov := multimodal(text("A gray square"), text("Still gray"), text("Recovered"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+	stub := userWith(textPart("What is this?"), textPart("[Attachment: image]"))
+
+	server.run(t, partsInput("run-1", userWith(textPart("What is this?"), dataPart("image", "image/png", pngImage(t)))))
+	status, events, body := server.post(t, partsInput("run-2",
+		stub, map[string]any{"id": "a1", "role": "assistant", "content": "A gray square"}, userMsg("u2", "Sure?")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Empty(t, warningsOf(events))
+	assert.Equal(t, [][]string{{"text:What is this?", "document:image/png"}, nil}, prov.parts(1, chat.MessageRoleUser))
+	assert.Equal(t, []string{"user: What is this?", "assistant: A gray square", "user: Sure?"}, prov.conversation(1))
+
+	prov.setErr(errors.New("simulated model failure"))
+	again := func(parts ...map[string]any) map[string]any {
+		return map[string]any{"id": "u3", "role": "user", "content": parts}
+	}
+	failed := server.run(t, partsInput("run-3", again(textPart("Again"), dataPart("image", "image/png", pngImage(t)))))
+	require.Contains(t, failed[len(failed)-1], "RUN_ERROR")
+	prov.setErr(nil)
+	retried := server.run(t, partsInput("run-4", again(textPart("Again"), textPart("[Attachment: image]"))))
+	assert.Equal(t, "RUN_FINISHED runId=run-4 threadId=thread-1", retried[len(retried)-1])
+	got := prov.parts(prov.callCount()-1, chat.MessageRoleUser)
+	assert.Equal(t, []string{"text:Again", "document:image/png"}, got[len(got)-1])
+}
+
 // A retry after a failed run sends the stored prompt again, attachments
 // included.
 func TestAttachments_RetryKeepsThem(t *testing.T) {

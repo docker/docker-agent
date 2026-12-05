@@ -323,7 +323,7 @@ async function run() {
   }
   // Keep what the client rebuilt, as a real application would. After a
   // failure the history still ends on the user message, so Retry can resend it.
-  if (outcome === "finished") messages = agent.messages;
+  if (outcome === "finished") messages = withoutMedia(agent.messages);
   setRunning(false);
   setStatus(outcome, outcome === "finished" ? "" : "failed");
   $("retry").disabled = outcome === "finished";
@@ -373,9 +373,15 @@ function answerCalls(ids) {
 }
 
 // Attachments travel inline, as AG-UI 1.0 content parts with a base64 "data"
-// source. The page keeps them in its history, which it sends with every run:
-// the server reads only the new messages.
+// source. The page sends its history with every run, but the server reads
+// only the new messages: once a run has finished, the thread holds the
+// attachments, and the page keeps a text stub, so the history stays under
+// the server's request size limit.
 let attached = [];
+
+const withoutMedia = (history) => history.map((m) => Array.isArray(m.content) && m.content.some((p) => p.type !== "text")
+  ? { ...m, content: m.content.map((p) => p.type === "text" ? p : { type: "text", text: `[Attachment: ${p.type}]` }) }
+  : m);
 
 const partType = (mimeType) => ["image", "audio", "video"].find((kind) => mimeType.startsWith(kind + "/")) ?? "document";
 
