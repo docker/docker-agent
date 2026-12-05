@@ -2172,6 +2172,16 @@ func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
 	return s.PriorSafetyPolicy
 }
 
+// RestoreSafetyState sets the safety policy and yolo-toggle memory atomically,
+// keeping ToolsApproved in sync.
+func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SafetyPolicy = policy.Normalize()
+	s.PriorSafetyPolicy = prior.Normalize()
+	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
+}
+
 // ToggleYolo flips the session between Autonomous and the mode that was
 // active before the escalation, so an explicit Balanced/Strict choice
 // survives a toggle round-trip. A session that was never escalated from
