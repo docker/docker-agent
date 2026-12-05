@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  infer_model:
+    provider: infer
+    model: infer/claude-opus-5-5:low-cost
+
+agents:
+  root:
+    model: infer_model
+    description: Assistant using Infer
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
