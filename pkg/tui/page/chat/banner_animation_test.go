@@ -241,6 +241,44 @@ func TestBannerSnowStopsWhenCancelled(t *testing.T) {
 	assert.EqualValues(t, 0, ar.ActiveCount())
 }
 
+func TestBannerSnowParallaxFollowsPointer(t *testing.T) {
+	pBase, arBase := bannerPage(t)
+	pBase.bannerSnowEnabled = true
+	cmdBase := SyncBannerSnow(pBase, true)
+	require.NotNil(t, cmdBase)
+
+	pHover, arHover := bannerPage(t)
+	pHover.bannerSnowEnabled = true
+	cmdHover := SyncBannerSnow(pHover, true)
+	require.NotNil(t, cmdHover)
+
+	sl := pHover.computeSidebarLayout()
+	origin := pHover.chatOrigin(sl)
+	// Point near the right edge of the chat pane, outside the wordmark.
+	PointBanner(pHover, origin.X+sl.chatWidth-1, origin.Y+sl.chatHeight-1, false)
+
+	step := func(p *chatPage, ar *animation.Runtime, cmd tea.Cmd) tea.Cmd {
+		tick, ok := ar.Accept(cmd().(animation.TickMsg))
+		require.True(t, ok)
+		_, _ = p.Update(tick)
+		return ar.Continue()
+	}
+	for range 15 {
+		cmdBase = step(pBase, arBase, cmdBase)
+		cmdHover = step(pHover, arHover, cmdHover)
+	}
+
+	render := func(p *chatPage) string { return CompositeBanner(p, p.View(), 100, 20, 0, nil) }
+	assert.NotEqual(t, render(pBase), render(pHover), "pointer over pane should shift snow via parallax")
+
+	LeaveBanner(pHover)
+	for range 40 {
+		cmdBase = step(pBase, arBase, cmdBase)
+		cmdHover = step(pHover, arHover, cmdHover)
+	}
+	assert.Equal(t, render(pBase), render(pHover), "leaving should relax snow parallax back to center")
+}
+
 type viewCountingMessages struct {
 	messages.Model
 

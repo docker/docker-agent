@@ -17,6 +17,12 @@ const (
 	snowSeed    = 0x5eed
 	// Drift height cap in braille dots (two rows).
 	maxDrift = 8
+	// Max parallax shift in braille dots at pane edges; near shifts more than far for depth.
+	nearParallaxX  = 14.0
+	nearParallaxY  = 8.0
+	farParallaxX   = 4.0
+	farParallaxY   = 2.0
+	parallaxSmooth = 6.0
 )
 
 var (
@@ -30,12 +36,31 @@ func Season(now time.Time) bool {
 }
 
 // Snow is a flake field over a pane that piles into a drift along its bottom.
-// Flake positions derive from elapsed time; only the drift carries state.
+// Flake positions derive from elapsed time; only the drift and parallax carry state.
 type Snow struct {
-	elapsed time.Duration
-	size    image.Point
+	elapsed          time.Duration
+	size             image.Point
+	targetX, targetY float64
+	offsetX, offsetY float64
 	// ground holds settled dots per dot column.
 	ground []int
+}
+
+// Point steers the parallax camera toward a pane-relative cell position.
+func (s *Snow) Point(x, y int, size image.Point) {
+	if size.X <= 0 || size.Y <= 0 {
+		return
+	}
+	nx := (float64(x)+0.5)/float64(size.X)*2 - 1
+	ny := (float64(y)+0.5)/float64(size.Y)*2 - 1
+	s.targetX = max(-1, min(1, nx))
+	s.targetY = max(-1, min(1, ny))
+}
+
+// Leave relaxes the parallax camera back to center.
+func (s *Snow) Leave() {
+	s.targetX = 0
+	s.targetY = 0
 }
 
 type flake struct {
@@ -60,7 +85,7 @@ func newFlake(i, w, h int) flake {
 	return f
 }
 
-func (f flake) x(t float64, w int) int { return wrap(f.x0+f.sway*math.Sin(f.freq*t+f.phase), w) }
+func (f flake) driftX(t float64) float64 { return f.x0 + f.sway*math.Sin(f.freq*t+f.phase) }
 
 // fall is the unwrapped fall distance; each wrap past the bottom is a landing.
 func (f flake) fall(t float64) float64 { return f.y0 + f.speed*t }
@@ -74,6 +99,11 @@ func (s *Snow) Advance(d time.Duration, size image.Point) {
 		s.size = size
 		s.ground = initialDrift(size.X * 2)
 	}
+	if dt := d.Seconds(); dt > 0 {
+		alpha := 1 - math.Exp(-parallaxSmooth*dt)
+		s.offsetX += (s.targetX - s.offsetX) * alpha
+		s.offsetY += (s.targetY - s.offsetY) * alpha
+	}
 	t0 := s.elapsed.Seconds()
 	s.elapsed += d
 	t1 := s.elapsed.Seconds()
@@ -84,7 +114,7 @@ func (s *Snow) Advance(d time.Duration, size image.Point) {
 	for i := range flakeCount(size) {
 		f := newFlake(i, w, h)
 		if math.Floor(f.fall(t1)/float64(h)) > math.Floor(f.fall(t0)/float64(h)) {
-			s.settle(f.x(t1, w))
+			s.settle(wrap(f.driftX(t1), w))
 		}
 	}
 }
@@ -146,15 +176,17 @@ func (s *Snow) Paint(c *Canvas, area, behind image.Rectangle) {
 	t := s.elapsed.Seconds()
 	for _, layerNear := range []bool{true, false} {
 		fg := far
+		dx, dy := -s.offsetX*farParallaxX, -s.offsetY*farParallaxY
 		if layerNear {
 			fg = near
+			dx, dy = -s.offsetX*nearParallaxX, -s.offsetY*nearParallaxY
 		}
 		for i := range flakeCount(area.Size()) {
 			f := newFlake(i, w, h)
 			if f.near != layerNear {
 				continue
 			}
-			x, y := f.x(t, w), wrap(f.fall(t), h)
+			x, y := wrap(f.driftX(t)+dx, w), wrap(f.fall(t)+dy, h)
 			if len(ground) > 0 && y >= h-ground[x] {
 				continue
 			}
