@@ -661,7 +661,9 @@ The model gets the parts in order, as documents of the prompt:
 
 A model that does not accept a media kind (see the `capabilities` of the
 [model configuration](../../configuration/models/index.md#attachment-capability-overrides)) does not get those
-parts; the run goes on with the rest.
+parts; the run goes on with the rest. A message without any text gets the
+marker `[Attachment: <type> <index>]` for each part it uses, so it is never
+empty once its parts are dropped.
 
 **A part the server cannot use does not fail the run**, as AG-UI requires: a
 URL or `file` source, an image that cannot be decoded or is too large, text
@@ -687,7 +689,8 @@ The `id` and `metadata` of a part, and fields the server does not know, are
 ignored.
 
 `user_prompt_submit` hooks get the text of the prompt: the text parts, with
-the placeholders of skipped parts and the notes added for the model. They
+the placeholders of skipped parts, the markers of media-only messages and the
+notes added for the model. They
 don't see the bytes of the attachments.
 
 The whole request is bounded by `--max-request-size` (32 MiB by default):

@@ -167,6 +167,7 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 		texts = append(texts, text)
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeText, Text: text})
 	}
+	var markers []string
 	for i, p := range parts {
 		if !p.isMedia() {
 			appendText(p.text)
@@ -181,6 +182,14 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 		a.used = true
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: doc})
 		appendText(note)
+		markers = append(markers, fmt.Sprintf("[Attachment: %s %d]", p.kind, i))
+	}
+	// A media-only message keeps some text: once the model's modalities strip
+	// its parts, an empty message is refused, and replayed on every turn.
+	if strings.TrimSpace(strings.Join(texts, "")) == "" {
+		for _, marker := range markers {
+			appendText(marker)
+		}
 	}
 	text := strings.Join(texts, "\n")
 	a.texts = append(a.texts, text)

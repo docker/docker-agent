@@ -139,7 +139,7 @@ func TestAttachments_ImageOnly(t *testing.T) {
 
 	lines := server.run(t, partsInput("run-1", userWith(dataPart("image", "image/png", pngImage(t)))))
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
-	assert.Equal(t, [][]string{{"document:image/png"}}, prov.parts(0, chat.MessageRoleUser))
+	assert.Equal(t, [][]string{{"document:image/png", "text:[Attachment: image 0]"}}, prov.parts(0, chat.MessageRoleUser))
 }
 
 func TestAttachments_MediaKinds(t *testing.T) {
@@ -265,6 +265,30 @@ func TestAttachments_TextOnlyModel(t *testing.T) {
 	lines := server.run(t, partsInput("run-1", userWith(textPart("Describe"), dataPart("image", "image/png", pngImage(t)))))
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
 	assert.Equal(t, [][]string{{"text:Describe"}}, prov.parts(0, chat.MessageRoleUser))
+}
+
+// A message made only of parts the model cannot take keeps some text: an
+// empty message would be refused, then replayed on every later turn.
+func TestAttachments_MediaOnlyMessageForATextOnlyModel(t *testing.T) {
+	t.Parallel()
+
+	prov := script(calls(call("c1", "pick_date", `{}`)), text("No video for me"), text("Still here"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+
+	server.run(t, frontendInput("thread-1", "run-1", userWith(dataPart("video", "video/mp4", []byte("....ftypmp42")))))
+	assert.Equal(t, [][]string{{"text:[Attachment: video 0]"}}, prov.parts(0, chat.MessageRoleUser))
+	assert.Equal(t, []string{"user: [Attachment: video 0]"}, prov.conversation(0))
+
+	answer := toolMsg("c1", "")
+	answer["content"] = []map[string]any{dataPart("image", "image/png", pngImage(t))}
+	lines := server.run(t, frontendInput("thread-1", "run-2",
+		userWith(dataPart("video", "video/mp4", []byte("....ftypmp42"))), assistantCall("c1", "pick_date"), answer))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	assert.Equal(t, []string{"c1: [Attachment: image 0]"}, prov.toolResults(1))
+	assert.Equal(t, [][]string{{"text:[Attachment: image 0]"}}, prov.parts(1, chat.MessageRoleTool))
+
+	server.run(t, frontendInput("thread-1", "run-3", userMsg("u2", "Hello?")))
+	assert.Equal(t, "user: [Attachment: video 0]", prov.conversation(2)[0])
 }
 
 // Attachments are stored with the thread: after a restart the model still
@@ -408,7 +432,7 @@ func TestAttachments_InvalidPartChangesNothing(t *testing.T) {
 	assert.Zero(t, prov.callCount())
 
 	server.run(t, partsInput("run-1", userWith(dataPart("image", "image/png", pngImage(t)))))
-	assert.Equal(t, [][]string{{"document:image/png"}}, prov.parts(0, chat.MessageRoleUser))
+	assert.Equal(t, [][]string{{"document:image/png", "text:[Attachment: image 0]"}}, prov.parts(0, chat.MessageRoleUser))
 }
 
 // The AG-UI Go SDK types build the parts as a client would.
