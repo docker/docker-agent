@@ -86,13 +86,23 @@ models, which can't be used as chat models.
 Infer is in the [models.dev](https://models.dev/) catalog. For the Infer models
 that models.dev carries, `docker agent models --provider infer` and the model
 picker list them, and Docker Agent reads their prices, context limits and input
-types from models.dev. If models.dev is unavailable, Docker Agent falls back to
-its embedded catalog snapshot.
+types from models.dev, except video (see [Attachments](#attachments)). If
+models.dev is unavailable, Docker Agent falls back to its embedded catalog
+snapshot.
 
 A model ID that models.dev doesn't list still works. Docker Agent then has no
 price or context limit for it, and attachment detection falls back to
 text-only; see
 [Attachment Capability Overrides](../../configuration/models/index.md#attachment-capability-overrides).
+
+## Attachments
+
+Docker Agent sends Infer requests through Chat Completions, and its Chat
+Completions conversion has no content part for video. Some Infer models list
+video input in models.dev, but the model picker doesn't show video for Infer
+models. A video attachment is dropped with a warning before the request is
+sent, so the model never sees it. Setting `capabilities.video: true` on the
+model doesn't change this.
 
 ## Reasoning and Tool Calls
 

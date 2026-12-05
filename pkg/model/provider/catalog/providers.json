@@ -212,6 +212,9 @@
     "default_model": "infer/claude-opus-5-5:low-cost",
     "token_env_vars": [
       "INFER_API_KEY"
+    ],
+    "unsupported_input_modalities": [
+      "video"
     ]
   },
   {
