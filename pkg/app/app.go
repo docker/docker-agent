@@ -262,7 +262,7 @@ func (a *App) SendFirstMessage() tea.Cmd {
 	cmds := []tea.Cmd{
 		func() tea.Msg {
 			// Use the shared PrepareUserMessage function for consistent attachment handling
-			userMsg, attachedPath, err := cli.PrepareUserMessage(a.ctx(), a.runtime, *a.firstMessage, a.firstMessageAttach)
+			userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, a.session, *a.firstMessage, a.firstMessageAttach)
 			if err != nil {
 				slog.Error("Failed to prepare first message", "error", err)
 				return nil
@@ -536,13 +536,19 @@ const defaultRuntimeEventBuffer = 100
 // ResolveInput resolves the user input by trying skill commands first,
 // then agent commands. Returns the resolved content ready to send to the agent.
 func (a *App) ResolveInput(ctx context.Context, input string) string {
+	return a.ResolveInputForSession(ctx, a.session, input)
+}
+
+// ResolveInputForSession is ResolveInput for input typed in sess, which the
+// app may have left by the time the input is resolved.
+func (a *App) ResolveInputForSession(ctx context.Context, sess *session.Session, input string) string {
 	if resolved, err := a.ResolveSkillCommand(ctx, input); err != nil {
 		return fmt.Sprintf("Error loading skill: %v", err)
 	} else if resolved != "" {
 		return resolved
 	}
 
-	return a.ResolveCommand(ctx, input)
+	return runtime.ResolveSessionCommand(ctx, a.runtime, sess, input)
 }
 
 // CurrentAgentModel returns the model ID for the current agent.
@@ -580,7 +586,7 @@ func (a *App) ExecuteMCPPrompt(ctx context.Context, promptName string, arguments
 
 // ResolveCommand converts /command to its prompt text
 func (a *App) ResolveCommand(ctx context.Context, userInput string) string {
-	return runtime.ResolveCommand(ctx, a.runtime, userInput)
+	return runtime.ResolveSessionCommand(ctx, a.runtime, a.session, userInput)
 }
 
 // LookupCommand parses userInput as a /command invocation and returns the

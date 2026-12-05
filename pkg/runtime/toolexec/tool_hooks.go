@@ -151,6 +151,6 @@ func (c *call) blockToolHook(ctx context.Context, event hooks.EventType, source,
 	}
 	slog.DebugContext(ctx, "Tool blocked by hook", "tool", c.tc.Function.Name, "event", event, "reason", reason, "session_id", c.sess.ID)
 	c.notifyApproval(ctx, ApprovalDecisionDeny, source)
-	c.em.EmitHookBlocked(c.tc, c.tool, message, c.a.Name())
+	c.em.EmitHookBlocked(c.reportedCall(), c.tool, message, c.a.Name())
 	c.errorResponse(ctx, message)
 }
