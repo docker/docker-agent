@@ -15,7 +15,7 @@ _Docker Agent supports multiple AI model providers. Choose the right one for you
 
 - [**OpenAI**](../openai/index.md) — GPT-5, GPT-5-mini, GPT-4o.
 - [**Anthropic**](../anthropic/index.md) — Claude models for coding and analysis. See [Claude access paths](../anthropic/index.md#claude-access-paths) for protocol, host and model-specific limits.
-- [**Google Gemini**](../google/index.md) — Gemini 2.5 Flash, Gemini 3 Pro.
+- [**Google Gemini**](../google/index.md) — Gemini 4 (Carbon, Neon, Hydrogen, Argon), Gemini 3.
 - [**AWS Bedrock**](../bedrock/index.md) — access Claude, Nova, Llama, and more through AWS infrastructure.
 - [**Docker Model Runner**](../dmr/index.md) — run models locally with Docker. No API keys, no costs.
 - [**Local Models**](../local/index.md) — run Ollama, vLLM, or LocalAI locally. No API key required.

@@ -2,1105 +2,470 @@ package gemini
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"log/slog"
+	"math"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/interactions"
+	"google.golang.org/genai/interactions/models/operations"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
+	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	ragtypes "github.com/docker/docker-agent/pkg/rag/types"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-func TestConvertMessagesToGemini_ParallelAttachmentsKeepNativeOrigins(t *testing.T) {
+func newTestClient(cfg latest.ModelConfig, opts ...options.Opt) *Client {
+	cfg.Provider = "google"
+	return &Client{Config: base.Config{ModelConfig: cfg, ModelOptions: options.Apply(opts...)}}
+}
+
+// wireRequest serializes a request body the way the SDK sends it.
+func wireRequest(t *testing.T, body interactions.CreateModelInteraction) interactionRequest {
+	t.Helper()
+	data, err := json.Marshal(operations.NewCreateInteractionRequestBody(body))
+	require.NoError(t, err)
+	return decodeInteractionRequest(t, data)
+}
+
+func wireSteps(t *testing.T, conv conversation) []map[string]any {
+	t.Helper()
+	return wireRequest(t, newTestClient(latest.ModelConfig{Model: "gemini-test"}).newInteraction(conv, nil)).Input
+}
+
+func signatureOf(sig []byte) string {
+	return base64.StdEncoding.EncodeToString(sig)
+}
+
+func TestConvertMessages_ToolCallsReplayWithNativeIDsInCallOrder(t *testing.T) {
 	t.Parallel()
 	messages := []chat.Message{
-		{Role: chat.MessageRoleAssistant, ThoughtSignature: []byte("signature"), ToolCalls: []tools.ToolCall{
-			{ID: "A", ProviderID: "native-A", Function: tools.FunctionCall{Name: "read_a", Arguments: `{}`}},
+		{Role: chat.MessageRoleUser, Content: "read both"},
+		{Role: chat.MessageRoleAssistant, Content: "Reading.", ThoughtSignature: []byte("signature"), ToolCalls: []tools.ToolCall{
+			{ID: "A", ProviderID: "native-A", Function: tools.FunctionCall{Name: "read_a", Arguments: `{"path":"a"}`}},
 			{ID: "B", ProviderID: "native-B", Function: tools.FunctionCall{Name: "read_b", Arguments: `{}`}},
 		}},
 		{Role: chat.MessageRoleTool, ToolCallID: "B", Content: "B", MultiContent: chat.BuildToolResultMultiContent("B", []tools.MediaContent{{MimeType: "image/png", Data: "Ag=="}}, nil)},
-		{Role: chat.MessageRoleTool, ToolCallID: "A", Content: "A", MultiContent: chat.BuildToolResultMultiContent("A", []tools.MediaContent{{MimeType: "image/png", Data: "AQ=="}}, nil)},
+		{Role: chat.MessageRoleTool, ToolCallID: "A", Content: "A"},
 		{Role: chat.MessageRoleUser, Content: "continue"},
 	}
 	before, err := json.Marshal(messages)
 	require.NoError(t, err)
-	converted := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{Provider: "google", Model: "gemini-3-pro"}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-	raw, err := json.Marshal(converted)
-	require.NoError(t, err)
-	var wire []map[string]any
-	require.NoError(t, json.Unmarshal(raw, &wire))
-	require.Len(t, wire, 3)
-	assert.Equal(t, "user", wire[1]["role"])
-	parts := wire[1]["parts"].([]any)
-	require.Len(t, parts, 2)
-	for i, id := range []string{"A", "B"} {
-		response := parts[i].(map[string]any)["functionResponse"].(map[string]any)
-		assert.Equal(t, "native-"+id, response["id"])
-		assert.Equal(t, map[string]any{"result": id}, response["response"])
-		assert.Equal(t, []byte{byte(i + 1)}, converted[1].Parts[i].FunctionResponse.Parts[0].InlineData.Data)
-		assert.Equal(t, "image/png", converted[1].Parts[i].FunctionResponse.Parts[0].InlineData.MIMEType)
-	}
-	assert.Equal(t, []byte("signature"), converted[0].Parts[0].ThoughtSignature)
-	assert.Empty(t, converted[0].Parts[1].ThoughtSignature)
-	assert.Equal(t, "continue", converted[2].Parts[0].Text)
+
+	steps := wireSteps(t, convertMessages(t.Context(), messages, modelinfo.CapsWith(true, true, false, false)))
+
+	assert.Equal(t, []map[string]any{
+		{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "read both"}}},
+		{"type": "thought", "signature": signatureOf([]byte("signature"))},
+		{"type": "model_output", "content": []any{map[string]any{"type": "text", "text": "Reading."}}},
+		{"type": "function_call", "id": "native-A", "name": "read_a", "arguments": map[string]any{"path": "a"}},
+		{"type": "function_call", "id": "native-B", "name": "read_b", "arguments": map[string]any{}},
+		{"type": "function_result", "call_id": "native-A", "name": "read_a", "result": "A"},
+		{"type": "function_result", "call_id": "native-B", "name": "read_b", "result": []any{
+			map[string]any{"type": "text", "text": "B"},
+			map[string]any{"type": "image", "mime_type": "image/png", "data": "Ag=="},
+		}},
+		{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "continue"}}},
+	}, steps)
+
 	after, err := json.Marshal(messages)
 	require.NoError(t, err)
-	assert.JSONEq(t, string(before), string(after))
+	assert.JSONEq(t, string(before), string(after), "conversion must not mutate the history")
 }
 
-func TestBuildConfig_NoThinking(t *testing.T) {
+func TestConvertMessages_ThoughtSignature(t *testing.T) {
 	t.Parallel()
+	realSig := []byte("real-thought-signature-from-gemini")
+	call := tools.ToolCall{ID: "call-1", Function: tools.FunctionCall{Name: "my_tool", Arguments: `{"key":"value"}`}}
 
+	for _, tc := range []struct {
+		name      string
+		message   chat.Message
+		wantTypes []string
+		wantSig   []byte
+	}{
+		{
+			name:      "tool calls keep their signature",
+			message:   chat.Message{Role: chat.MessageRoleAssistant, ThoughtSignature: realSig, ToolCalls: []tools.ToolCall{call}},
+			wantTypes: []string{"thought", "function_call"},
+			wantSig:   realSig,
+		},
+		{
+			name:      "tool calls without signature use the skip sentinel (cross-model)",
+			message:   chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}},
+			wantTypes: []string{"thought", "function_call"},
+			wantSig:   defaultThoughtSignature,
+		},
+		{
+			name:      "empty signature uses the skip sentinel",
+			message:   chat.Message{Role: chat.MessageRoleAssistant, ThoughtSignature: []byte{}, Content: "calling", ToolCalls: []tools.ToolCall{call, call}},
+			wantTypes: []string{"thought", "model_output", "function_call", "function_call"},
+			wantSig:   defaultThoughtSignature,
+		},
+		{
+			name:      "text keeps its signature",
+			message:   chat.Message{Role: chat.MessageRoleAssistant, Content: "done", ThoughtSignature: realSig},
+			wantTypes: []string{"thought", "model_output"},
+			wantSig:   realSig,
+		},
+		{
+			name:      "text without signature has no thought",
+			message:   chat.Message{Role: chat.MessageRoleAssistant, Content: "done"},
+			wantTypes: []string{"model_output"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			steps := wireSteps(t, convertMessages(t.Context(), []chat.Message{tc.message}, modelinfo.ModelCapabilities{}))
+
+			var types []string
+			for _, step := range steps {
+				types = append(types, step["type"].(string))
+			}
+			assert.Equal(t, tc.wantTypes, types)
+			if tc.wantSig != nil {
+				assert.Equal(t, signatureOf(tc.wantSig), steps[0]["signature"])
+			}
+		})
+	}
+}
+
+func TestConvertMessages_ToolResultMatching(t *testing.T) {
+	t.Parallel()
+	result := chat.Message{Role: chat.MessageRoleTool, ToolCallID: "call-1", Content: "result"}
+	messages := []chat.Message{
+		{Role: chat.MessageRoleUser, Content: "go"},
+		{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{ID: "call-1", ProviderID: "native-1", Function: tools.FunctionCall{Name: "first_tool"}}}},
+		result,
+		{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{ID: "call-1", Function: tools.FunctionCall{Name: "second_tool"}}}},
+		result,
+		{Role: chat.MessageRoleUser, Content: "next turn"},
+		result,
+	}
+
+	var results []map[string]any
+	for _, step := range wireSteps(t, convertMessages(t.Context(), messages, modelinfo.ModelCapabilities{})) {
+		if step["type"] == "function_result" {
+			results = append(results, step)
+		}
+	}
+	assert.Equal(t, []map[string]any{
+		{"type": "function_result", "call_id": "native-1", "name": "first_tool", "result": "result"},
+		// Calls from another provider have no native ID; ours stands in on both sides.
+		{"type": "function_result", "call_id": "call-1", "name": "second_tool", "result": "result"},
+		// An unmatched result must not use a previous turn's metadata.
+		{"type": "function_result", "call_id": "call-1", "result": "result"},
+	}, results)
+}
+
+func TestConvertMessages_ToolErrorAndUnparsableArguments(t *testing.T) {
+	t.Parallel()
+	messages := []chat.Message{
+		{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{ID: "call-1", Function: tools.FunctionCall{Name: "broken", Arguments: `{"truncated":`}}}},
+		{Role: chat.MessageRoleTool, ToolCallID: "call-1", Content: "boom", IsError: true},
+	}
+
+	steps := wireSteps(t, convertMessages(t.Context(), messages, modelinfo.ModelCapabilities{}))
+	require.Len(t, steps, 3)
+	assert.Equal(t, map[string]any{}, steps[1]["arguments"])
+	assert.Equal(t, true, steps[2]["is_error"])
+}
+
+func TestConvertMessages_SystemMessages(t *testing.T) {
+	t.Parallel()
+	messages := []chat.Message{
+		{Role: chat.MessageRoleSystem, Content: "You are helpful."},
+		{Role: chat.MessageRoleSystem, MultiContent: []chat.MessagePart{{Type: chat.MessagePartTypeText, Text: "Be brief."}}},
+		{Role: chat.MessageRoleUser, Content: "hi"},
+		{Role: chat.MessageRoleSystem, Content: "The user is back."},
+		{Role: chat.MessageRoleSystem},
+	}
+
+	conv := convertMessages(t.Context(), messages, modelinfo.ModelCapabilities{})
+	assert.Equal(t, "You are helpful.\n\nBe brief.", conv.systemInstruction)
+	assert.Equal(t, []map[string]any{
+		{"type": "user_input", "content": []any{map[string]any{"type": "text", "text": "hi"}}},
+		{"type": "system_input", "content": []any{map[string]any{"type": "text", "text": "The user is back."}}},
+	}, wireSteps(t, conv))
+}
+
+func TestApplyThinking_NoThinking(t *testing.T) {
+	t.Parallel()
 	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
 		"google": {Models: map[string]modelsdev.Model{
-			"gemini-2.5-flash-image": {Reasoning: false},
-			"gemini-2.5-flash":       {Reasoning: true},
 			"gemini-3-flash":         {Reasoning: true},
 			"gemini-3.1-flash-image": {Reasoning: true},
+			"gemini-3-pro-image":     {Reasoning: false},
 		}},
 	}})
 
-	tests := []struct {
+	for _, tc := range []struct {
 		name          string
 		model         string
 		maxTokens     *int64
 		opts          []options.Opt
-		wantThinking  bool
-		wantLevel     genai.ThinkingLevel
-		wantMaxTokens int32
+		wantLowLevel  bool
+		wantMaxTokens *int
 	}{
-		{
-			name:          "title generation on gemini-2.5-flash-image omits thinking config",
-			model:         "gemini-2.5-flash-image",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithGeneratingTitle(), options.WithNoThinking()},
-			wantThinking:  false,
-			wantMaxTokens: 128,
-		},
-		{
-			name:          "title generation on gemini-2.5-flash disables thinking with budget 0",
-			model:         "gemini-2.5-flash",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithGeneratingTitle(), options.WithNoThinking()},
-			wantThinking:  true,
-			wantMaxTokens: 128,
-		},
-		{
-			name:          "title generation on gemini-3-flash uses low level and floors max tokens",
-			model:         "gemini-3-flash",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithGeneratingTitle(), options.WithNoThinking()},
-			wantThinking:  true,
-			wantLevel:     genai.ThinkingLevelLow,
-			wantMaxTokens: 512,
-		},
-		{
-			name:          "title generation on gemini-4-neon uses low level and floors max tokens",
-			model:         "gemini-4-neon",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithGeneratingTitle(), options.WithNoThinking()},
-			wantThinking:  true,
-			wantLevel:     genai.ThinkingLevelLow,
-			wantMaxTokens: 512,
-		},
-		{
-			name:          "title generation on gemini-3-pro-image omits thinking config",
-			model:         "gemini-3-pro-image",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithGeneratingTitle(), options.WithNoThinking()},
-			wantThinking:  false,
-			wantMaxTokens: 128,
-		},
-		{
-			name:          "NoThinking on reasoning-capable gemini-3.1-flash-image uses low level",
-			model:         "gemini-3.1-flash-image",
-			maxTokens:     new(int64(128)),
-			opts:          []options.Opt{options.WithNoThinking()},
-			wantThinking:  true,
-			wantLevel:     genai.ThinkingLevelLow,
-			wantMaxTokens: 512,
-		},
-		{
-			name:         "MCP sampling omits thinking for non-thinking image model",
-			model:        "gemini-2.5-flash-image",
-			opts:         []options.Opt{options.WithNoThinking()},
-			wantThinking: false,
-		},
-		{
-			name:         "MCP sampling disables Gemini 3 thinking without capping unset max tokens",
-			model:        "gemini-3-flash",
-			opts:         []options.Opt{options.WithNoThinking()},
-			wantThinking: true,
-			wantLevel:    genai.ThinkingLevelLow,
-		},
-		{
-			name:         "NoThinking on gemini-4-neon keeps unset max tokens as 0",
-			model:        "gemini-4-neon",
-			opts:         []options.Opt{options.WithNoThinking()},
-			wantThinking: true,
-			wantLevel:    genai.ThinkingLevelLow,
-		},
-		{
-			name:          "NoThinking on gemini-4-neon floors small explicit max tokens to 512",
-			model:         "gemini-4-neon",
-			maxTokens:     new(int64(50)),
-			opts:          []options.Opt{options.WithNoThinking()},
-			wantThinking:  true,
-			wantLevel:     genai.ThinkingLevelLow,
-			wantMaxTokens: 512,
-		},
-		{
-			name:         "MCP sampling disables Gemini 2.5 thinking",
-			model:        "gemini-2.5-flash",
-			opts:         []options.Opt{options.WithNoThinking()},
-			wantThinking: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			client := &Client{Config: base.Config{
-				ModelConfig: latest.ModelConfig{
-					Provider:       "google",
-					Model:          tt.model,
-					MaxTokens:      tt.maxTokens,
-					ThinkingBudget: &latest.ThinkingBudget{Effort: "high"},
-				},
-				ModelOptions: options.Apply(append(tt.opts, options.WithModelsDevStore(store))...),
-			}}
-
-			config := client.buildConfig(t.Context())
-			assert.Equal(t, tt.wantMaxTokens, config.MaxOutputTokens)
-			if !tt.wantThinking {
-				assert.Nil(t, config.ThinkingConfig)
-				return
-			}
-
-			require.NotNil(t, config.ThinkingConfig)
-			assert.False(t, config.ThinkingConfig.IncludeThoughts)
-			if tt.wantLevel != "" {
-				assert.Equal(t, tt.wantLevel, config.ThinkingConfig.ThinkingLevel)
-				return
-			}
-			require.NotNil(t, config.ThinkingConfig.ThinkingBudget)
-			assert.Zero(t, *config.ThinkingConfig.ThinkingBudget)
-		})
-	}
-}
-
-func TestBuildConfig_NoThinkingNonReasoningPreservesStructuredOutput(t *testing.T) {
-	t.Parallel()
-
-	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
-		"google": {Models: map[string]modelsdev.Model{
-			"gemini-2.5-flash-image": {Reasoning: false},
-		}},
-	}})
-	schema := map[string]any{
-		"type": "object",
-		"properties": map[string]any{
-			"answer": map[string]any{"type": "string"},
-		},
-	}
-	client := &Client{Config: base.Config{
-		ModelConfig: latest.ModelConfig{
-			Provider: "google",
-			Model:    "gemini-2.5-flash-image",
-		},
-		ModelOptions: options.Apply(
-			options.WithNoThinking(),
-			options.WithStructuredOutput(&latest.StructuredOutput{Schema: schema}),
-			options.WithModelsDevStore(store),
-		),
-	}}
-
-	config := client.buildConfig(t.Context())
-
-	assert.Nil(t, config.ThinkingConfig)
-	assert.Equal(t, "application/json", config.ResponseMIMEType)
-	assert.Equal(t, schema, config.ResponseJsonSchema)
-}
-
-func TestBuildConfig_Gemini25_ThinkingBudget(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name                 string
-		model                string
-		thinkingBudget       *latest.ThinkingBudget
-		expectThinkingBudget *int32
-		expectThinkingLevel  genai.ThinkingLevel
-	}{
-		{
-			name:                 "gemini-2.5-flash with dynamic thinking (-1)",
-			model:                "gemini-2.5-flash",
-			thinkingBudget:       &latest.ThinkingBudget{Tokens: -1},
-			expectThinkingBudget: new(int32(-1)),
-			expectThinkingLevel:  "",
-		},
-		{
-			name:                 "gemini-2.5-pro with dynamic thinking (-1)",
-			model:                "gemini-2.5-pro",
-			thinkingBudget:       &latest.ThinkingBudget{Tokens: -1},
-			expectThinkingBudget: new(int32(-1)),
-			expectThinkingLevel:  "",
-		},
-		{
-			name:                 "gemini-2.5-flash with specific token budget",
-			model:                "gemini-2.5-flash",
-			thinkingBudget:       &latest.ThinkingBudget{Tokens: 8192},
-			expectThinkingBudget: new(int32(8192)),
-			expectThinkingLevel:  "",
-		},
-		{
-			name:                 "gemini-2.5-flash with thinking disabled (0)",
-			model:                "gemini-2.5-flash",
-			thinkingBudget:       &latest.ThinkingBudget{Tokens: 0},
-			expectThinkingBudget: new(int32(0)),
-			expectThinkingLevel:  "",
-		},
-		{
-			name:                 "gemini-2.5-flash-lite with dynamic thinking",
-			model:                "gemini-2.5-flash-lite",
-			thinkingBudget:       &latest.ThinkingBudget{Tokens: -1},
-			expectThinkingBudget: new(int32(-1)),
-			expectThinkingLevel:  "",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			client := &Client{
-				Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:       "google",
-						Model:          tt.model,
-						ThinkingBudget: tt.thinkingBudget,
-					},
-				},
-			}
-
-			config := client.buildConfig(t.Context())
-
-			require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set")
-			assert.True(t, config.ThinkingConfig.IncludeThoughts, "IncludeThoughts should be true")
-
-			// Verify token-based budget is used
-			require.NotNil(t, config.ThinkingConfig.ThinkingBudget, "ThinkingBudget should be set")
-			assert.Equal(t, *tt.expectThinkingBudget, *config.ThinkingConfig.ThinkingBudget, "ThinkingBudget tokens should match")
-
-			// Verify ThinkingLevel is NOT set for Gemini 2.5
-			assert.Equal(t, tt.expectThinkingLevel, config.ThinkingConfig.ThinkingLevel, "ThinkingLevel should not be set for Gemini 2.5")
-		})
-	}
-}
-
-func TestBuildConfig_Gemini3_ThinkingLevel(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name                string
-		model               string
-		thinkingBudget      *latest.ThinkingBudget
-		expectThinkingLevel genai.ThinkingLevel
-	}{
-		{
-			name:                "gemini-3-pro with high thinking level",
-			model:               "gemini-3-pro",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "high"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-3-pro with low thinking level",
-			model:               "gemini-3-pro",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "low"},
-			expectThinkingLevel: genai.ThinkingLevelLow,
-		},
-		{
-			name:                "gemini-3-flash with medium thinking level",
-			model:               "gemini-3-flash",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "medium"},
-			expectThinkingLevel: genai.ThinkingLevelMedium,
-		},
-		{
-			name:                "gemini-3-flash with minimal thinking level",
-			model:               "gemini-3-flash",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "minimal"},
-			expectThinkingLevel: genai.ThinkingLevelMinimal,
-		},
-		{
-			name:                "gemini-3-flash with high thinking level",
-			model:               "gemini-3-flash",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "high"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-3-pro-preview with high thinking level",
-			model:               "gemini-3-pro-preview",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "high"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-3-flash-preview with medium thinking level",
-			model:               "gemini-3-flash-preview",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "medium"},
-			expectThinkingLevel: genai.ThinkingLevelMedium,
-		},
-		{
-			name:                "gemini-3.1-pro-preview with high thinking level",
-			model:               "gemini-3.1-pro-preview",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "high"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-3.1-flash-preview with medium thinking level",
-			model:               "gemini-3.1-flash-preview",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "medium"},
-			expectThinkingLevel: genai.ThinkingLevelMedium,
-		},
-		{
-			name:                "gemini-4-hydrogen with xhigh thinking level",
-			model:               "gemini-4-hydrogen",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "xhigh"},
-			expectThinkingLevel: genai.ThinkingLevelXhigh,
-		},
-		{
-			name:                "gemini-4-neon with xhigh thinking level",
-			model:               "gemini-4-neon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "xhigh"},
-			expectThinkingLevel: genai.ThinkingLevelXhigh,
-		},
-		{
-			name:                "gemini-4-carbon with high thinking level",
-			model:               "gemini-4-carbon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "high"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-4-argon with medium thinking level",
-			model:               "gemini-4-argon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "medium"},
-			expectThinkingLevel: genai.ThinkingLevelMedium,
-		},
-		{
-			name:                "gemini-3-pro clamps unsupported xhigh down to high",
-			model:               "gemini-3-pro",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "xhigh"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-4-carbon clamps unsupported xhigh down to high",
-			model:               "gemini-4-carbon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "xhigh"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-4-argon clamps unsupported xhigh down to high",
-			model:               "gemini-4-argon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "xhigh"},
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "gemini-4-carbon clamps unsupported minimal up to low",
-			model:               "gemini-4-carbon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "minimal"},
-			expectThinkingLevel: genai.ThinkingLevelLow,
-		},
-		{
-			name:                "gemini-4-hydrogen clamps unsupported minimal up to low",
-			model:               "gemini-4-hydrogen",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "minimal"},
-			expectThinkingLevel: genai.ThinkingLevelLow,
-		},
-		{
-			name:                "gemini-4-neon clamps unsupported minimal up to low",
-			model:               "gemini-4-neon",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "minimal"},
-			expectThinkingLevel: genai.ThinkingLevelLow,
-		},
-		{
-			name:                "gemini-4-hydrogen clamps max down to xhigh",
-			model:               "gemini-4-hydrogen",
-			thinkingBudget:      &latest.ThinkingBudget{Effort: "max"},
-			expectThinkingLevel: genai.ThinkingLevelXhigh,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			client := &Client{
-				Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:       "google",
-						Model:          tt.model,
-						ThinkingBudget: tt.thinkingBudget,
-					},
-				},
-			}
-
-			config := client.buildConfig(t.Context())
-
-			require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set")
-			assert.True(t, config.ThinkingConfig.IncludeThoughts, "IncludeThoughts should be true")
-
-			// Verify level-based thinking is used
-			assert.Equal(t, tt.expectThinkingLevel, config.ThinkingConfig.ThinkingLevel, "ThinkingLevel should match")
-		})
-	}
-}
-
-func TestBuildConfig_NoThinkingBudget(t *testing.T) {
-	t.Parallel()
-
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{
-				Provider:       "google",
-				Model:          "gemini-2.5-flash",
-				ThinkingBudget: nil, // No thinking budget set
-			},
-		},
-	}
-
-	config := client.buildConfig(t.Context())
-
-	// When no ThinkingBudget is set, ThinkingConfig should not be configured
-	assert.Nil(t, config.ThinkingConfig, "ThinkingConfig should not be set when ThinkingBudget is nil")
-}
-
-func TestBuildConfig_Gemini3_FallbackToTokens(t *testing.T) {
-	t.Parallel()
-
-	// Test that Gemini 3 with tokens (not effort) falls back to token-based config
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{
-				Provider:       "google",
-				Model:          "gemini-3-pro",
-				ThinkingBudget: &latest.ThinkingBudget{Tokens: 8192}, // Tokens instead of effort
-			},
-		},
-	}
-
-	config := client.buildConfig(t.Context())
-
-	require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set")
-	assert.True(t, config.ThinkingConfig.IncludeThoughts, "IncludeThoughts should be true")
-
-	// Should fall back to token-based config
-	require.NotNil(t, config.ThinkingConfig.ThinkingBudget, "ThinkingBudget should be set as fallback")
-	assert.Equal(t, int32(8192), *config.ThinkingConfig.ThinkingBudget, "ThinkingBudget tokens should match")
-}
-
-func TestBuildConfig_Gemini3_DefaultEffort(t *testing.T) {
-	t.Parallel()
-
-	// Test that Gemini 3 with no effort and no tokens defaults to high
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{
-				Provider:       "google",
-				Model:          "gemini-3-pro",
-				ThinkingBudget: &latest.ThinkingBudget{}, // Empty ThinkingBudget
-			},
-		},
-	}
-
-	config := client.buildConfig(t.Context())
-
-	require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set")
-	assert.True(t, config.ThinkingConfig.IncludeThoughts, "IncludeThoughts should be true")
-
-	// Should default to high level
-	assert.Equal(t, genai.ThinkingLevelHigh, config.ThinkingConfig.ThinkingLevel, "Should default to high thinking level")
-}
-
-func TestBuildConfig_Gemini4_RejectsTokenBudget(t *testing.T) {
-	// Not parallel: swaps the process-global default logger.
-	var logs bytes.Buffer
-	prev := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
-	t.Cleanup(func() { slog.SetDefault(prev) })
-
-	for _, tc := range []struct {
-		name   string
-		model  string
-		tokens int
-	}{
-		{name: "positive token budget on gemini-4-neon", model: "gemini-4-neon", tokens: 8192},
-		{name: "dynamic -1 token budget on gemini-4-carbon", model: "gemini-4-carbon", tokens: -1},
+		{name: "title on a thinking model uses low and floors max tokens", model: "gemini-3-flash", maxTokens: new(int64(128)), opts: []options.Opt{options.WithGeneratingTitle()}, wantLowLevel: true, wantMaxTokens: new(512)},
+		{name: "title on gemini 4 uses low", model: "gemini-4-neon", maxTokens: new(int64(128)), wantLowLevel: true, wantMaxTokens: new(512)},
+		{name: "non-thinking image model gets no thinking config", model: "gemini-3-pro-image", maxTokens: new(int64(128)), wantMaxTokens: new(128)},
+		{name: "reasoning image model uses low", model: "gemini-3.1-flash-image", wantLowLevel: true},
+		{name: "unset max tokens stay unset", model: "gemini-3-flash", wantLowLevel: true},
+		{name: "large max tokens are kept", model: "gemini-4-neon", maxTokens: new(int64(4096)), wantLowLevel: true, wantMaxTokens: new(4096)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			logs.Reset()
-			client := &Client{Config: base.Config{
-				ModelConfig: latest.ModelConfig{
-					Provider:       "google",
-					Model:          tc.model,
-					ThinkingBudget: &latest.ThinkingBudget{Tokens: tc.tokens},
-				},
-			}}
+			t.Parallel()
+			client := newTestClient(
+				latest.ModelConfig{Model: tc.model, MaxTokens: tc.maxTokens, ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
+				append(tc.opts, options.WithNoThinking(), options.WithModelsDevStore(store))...,
+			)
+			config := client.generationConfig(t.Context())
+			client.applyThinking(t.Context(), config)
 
-			for range 2 {
-				config := client.buildConfig(t.Context())
-				require.NotNil(t, config.ThinkingConfig)
-				assert.True(t, config.ThinkingConfig.IncludeThoughts)
-				assert.Nil(t, config.ThinkingConfig.ThinkingBudget, "Gemini 4 must never send ThinkingBudget")
-				assert.Empty(t, config.ThinkingConfig.ThinkingLevel, "omitted ThinkingLevel lets model use its native default")
+			assert.Equal(t, tc.wantMaxTokens, config.MaxOutputTokens)
+			if !tc.wantLowLevel {
+				assert.Nil(t, config.ThinkingLevel)
+				assert.Nil(t, config.ThinkingSummaries)
+				return
 			}
-
-			assert.Equal(t, 1, strings.Count(logs.String(), "Gemini 4+ models reject token-based thinking_budget"))
+			assert.Equal(t, new(interactions.ThinkingLevelLow), config.ThinkingLevel)
+			assert.Equal(t, new(interactions.ThinkingSummariesNone), config.ThinkingSummaries)
 		})
 	}
 }
 
-func TestBuildConfig_AdaptiveThinking(t *testing.T) {
+func TestApplyThinking_Levels(t *testing.T) {
 	t.Parallel()
-
-	t.Run("gemini 4 adaptive and adaptive/effort", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name      string
-			model     string
-			effort    string
-			wantLevel genai.ThinkingLevel
-		}{
-			{name: "adaptive on neon omits level", model: "gemini-4-neon", effort: "adaptive", wantLevel: ""},
-			{name: "adaptive on carbon omits level", model: "gemini-4-carbon", effort: "adaptive", wantLevel: ""},
-			{name: "adaptive/low on neon", model: "gemini-4-neon", effort: "adaptive/low", wantLevel: genai.ThinkingLevelLow},
-			{name: "adaptive/xhigh on neon", model: "gemini-4-neon", effort: "adaptive/xhigh", wantLevel: genai.ThinkingLevelXhigh},
-			{name: "adaptive/max on neon clamps to xhigh", model: "gemini-4-neon", effort: "adaptive/max", wantLevel: genai.ThinkingLevelXhigh},
-			{name: "adaptive/xhigh on carbon clamps to high", model: "gemini-4-carbon", effort: "adaptive/xhigh", wantLevel: genai.ThinkingLevelHigh},
-		}
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				t.Parallel()
-				client := &Client{Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:       "google",
-						Model:          tt.model,
-						ThinkingBudget: &latest.ThinkingBudget{Effort: tt.effort},
-					},
-				}}
-				config := client.buildConfig(t.Context())
-				require.NotNil(t, config.ThinkingConfig)
-				assert.True(t, config.ThinkingConfig.IncludeThoughts)
-				assert.Nil(t, config.ThinkingConfig.ThinkingBudget)
-				assert.Equal(t, tt.wantLevel, config.ThinkingConfig.ThinkingLevel)
-			})
-		}
-	})
-
-	t.Run("gemini 2.5 effort and adaptive map to tokens", func(t *testing.T) {
-		t.Parallel()
-		tests := []struct {
-			name       string
-			effort     string
-			wantTokens int32
-		}{
-			{name: "adaptive maps to dynamic -1", effort: "adaptive", wantTokens: -1},
-			{name: "adaptive/low", effort: "adaptive/low", wantTokens: 2048},
-			{name: "adaptive/high", effort: "adaptive/high", wantTokens: 16384},
-			{name: "low", effort: "low", wantTokens: 2048},
-			{name: "high", effort: "high", wantTokens: 16384},
-			{name: "xhigh capped to 24576", effort: "xhigh", wantTokens: 24576},
-		}
-		for _, tt := range tests {
-			t.Run(tt.name, func(t *testing.T) {
-				t.Parallel()
-				client := &Client{Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:       "google",
-						Model:          "gemini-2.5-flash",
-						ThinkingBudget: &latest.ThinkingBudget{Effort: tt.effort},
-					},
-				}}
-				config := client.buildConfig(t.Context())
-				require.NotNil(t, config.ThinkingConfig)
-				assert.True(t, config.ThinkingConfig.IncludeThoughts)
-				require.NotNil(t, config.ThinkingConfig.ThinkingBudget)
-				assert.Equal(t, tt.wantTokens, *config.ThinkingConfig.ThinkingBudget)
-				assert.Empty(t, config.ThinkingConfig.ThinkingLevel)
-			})
-		}
-	})
+	for _, tc := range []struct {
+		model  string
+		effort string
+		want   interactions.ThinkingLevel
+	}{
+		{"gemini-3-pro", "high", interactions.ThinkingLevelHigh},
+		{"gemini-3-pro", "low", interactions.ThinkingLevelLow},
+		{"gemini-3-flash", "medium", interactions.ThinkingLevelMedium},
+		{"gemini-3-flash", "minimal", interactions.ThinkingLevelMinimal},
+		{"gemini-3.1-pro-preview", "high", interactions.ThinkingLevelHigh},
+		{"gemini-4-hydrogen", "xhigh", interactions.ThinkingLevelXhigh},
+		{"gemini-4-neon", "xhigh", interactions.ThinkingLevelXhigh},
+		{"gemini-4-argon", "medium", interactions.ThinkingLevelMedium},
+		{"GEMINI-3-PRO", "high", interactions.ThinkingLevelHigh},
+		// Unsupported efforts clamp to the nearest supported level.
+		{"gemini-3-pro", "xhigh", interactions.ThinkingLevelHigh},
+		{"gemini-4-carbon", "xhigh", interactions.ThinkingLevelHigh},
+		{"gemini-4-carbon", "minimal", interactions.ThinkingLevelLow},
+		{"gemini-4-hydrogen", "max", interactions.ThinkingLevelXhigh},
+		{"gemini-4-neon", "adaptive/low", interactions.ThinkingLevelLow},
+		{"gemini-4-neon", "adaptive/max", interactions.ThinkingLevelXhigh},
+		{"gemini-4-carbon", "adaptive/xhigh", interactions.ThinkingLevelHigh},
+	} {
+		t.Run(tc.model+"/"+tc.effort, func(t *testing.T) {
+			t.Parallel()
+			client := newTestClient(latest.ModelConfig{Model: tc.model, ThinkingBudget: &latest.ThinkingBudget{Effort: tc.effort}})
+			config := &interactions.GenerationConfig{}
+			client.applyThinking(t.Context(), config)
+			assert.Equal(t, &tc.want, config.ThinkingLevel)
+			assert.Equal(t, new(interactions.ThinkingSummariesAuto), config.ThinkingSummaries)
+		})
+	}
 }
 
-func TestBuildConfig_ClampingWarnsOnce(t *testing.T) {
-	// Not parallel: swaps the process-global default logger.
+func TestApplyThinking_ModelDefaultLevel(t *testing.T) {
+	t.Parallel()
+	for name, budget := range map[string]*latest.ThinkingBudget{
+		"plain adaptive":       {Effort: "adaptive"},
+		"dynamic token budget": {Tokens: -1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon", ThinkingBudget: budget})
+			config := &interactions.GenerationConfig{}
+			client.applyThinking(t.Context(), config)
+			assert.Nil(t, config.ThinkingLevel)
+			assert.Equal(t, new(interactions.ThinkingSummariesAuto), config.ThinkingSummaries)
+		})
+	}
+
+	client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"})
+	config := &interactions.GenerationConfig{}
+	client.applyThinking(t.Context(), config)
+	assert.Equal(t, &interactions.GenerationConfig{}, config, "no thinking_budget sends no thinking configuration")
+}
+
+// captureWarnings swaps the process-global logger, so callers must not be parallel.
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	t.Helper()
 	var logs bytes.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
-
-	client := &Client{Config: base.Config{
-		ModelConfig: latest.ModelConfig{
-			Provider:       "google",
-			Model:          "gemini-4-carbon",
-			ThinkingBudget: &latest.ThinkingBudget{Effort: "xhigh"},
-		},
-	}}
-
-	for range 2 {
-		config := client.buildConfig(t.Context())
-		require.NotNil(t, config.ThinkingConfig)
-		assert.Equal(t, genai.ThinkingLevelHigh, config.ThinkingConfig.ThinkingLevel)
-	}
-	assert.Equal(t, 1, strings.Count(logs.String(), "clamped unsupported thinking_budget effort"))
+	return &logs
 }
 
-func TestBuildRerankConfig(t *testing.T) {
-	t.Parallel()
+func TestApplyThinking_WarnsOnce(t *testing.T) {
+	logs := captureWarnings(t)
 
+	for _, tc := range []struct {
+		budget  latest.ThinkingBudget
+		warning string
+	}{
+		{latest.ThinkingBudget{Tokens: 8192}, "only accept effort levels"},
+		{latest.ThinkingBudget{Effort: "xhigh"}, "clamped unsupported thinking_budget effort"},
+	} {
+		logs.Reset()
+		client := newTestClient(latest.ModelConfig{Model: "gemini-4-carbon", ThinkingBudget: &tc.budget})
+		for range 2 {
+			client.applyThinking(t.Context(), &interactions.GenerationConfig{})
+		}
+		assert.Equal(t, 1, strings.Count(logs.String(), tc.warning), logs.String())
+	}
+}
+
+func TestGenerationConfig(t *testing.T) {
+	logs := captureWarnings(t)
+
+	client := newTestClient(latest.ModelConfig{
+		Model:            "gemini-4-neon",
+		MaxTokens:        new(int64(1000)),
+		Temperature:      new(0.5),
+		TopP:             new(0.9),
+		FrequencyPenalty: new(0.1),
+		ProviderOpts:     map[string]any{"top_k": 40},
+	})
+	for range 2 {
+		wire := wireRequest(t, client.newInteraction(conversation{}, client.generationConfig(t.Context())))
+		assert.Equal(t, map[string]any{"max_output_tokens": 1000.0, "temperature": 0.5, "top_p": 0.9}, roundFloats(wire.GenerationConfig))
+	}
+	assert.Equal(t, 1, strings.Count(logs.String(), "does not support these sampling parameters"))
+	assert.Contains(t, logs.String(), "frequency_penalty")
+	assert.Contains(t, logs.String(), "provider_opts.top_k")
+}
+
+func TestBuildChatRequest(t *testing.T) {
+	t.Parallel()
+	schema := map[string]any{"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}}
+	client := newTestClient(
+		latest.ModelConfig{Model: "gemini-4-neon", ProviderOpts: map[string]any{"google_search": true}},
+		options.WithStructuredOutput(&latest.StructuredOutput{Schema: schema}),
+	)
+	requestTools := []tools.Tool{{Name: "lookup", Description: "Look things up", Parameters: map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"q": map[string]any{"type": "string"}},
+	}}}
+
+	req, err := client.buildChatRequest(t.Context(), []chat.Message{
+		{Role: chat.MessageRoleSystem, Content: "Be helpful."},
+		{Role: chat.MessageRoleUser, Content: "hi"},
+	}, requestTools)
+	require.NoError(t, err)
+	wire := wireRequest(t, req.body)
+
+	assert.Equal(t, "gemini-4-neon", wire.Model)
+	assert.Equal(t, new(false), wire.Store, "requests must be stateless")
+	assert.Equal(t, new(true), wire.Stream)
+	assert.Equal(t, "Be helpful.", wire.SystemInstruction)
+	assert.Equal(t, []string{"google_search", "function"}, toolTypes(wire))
+	assert.Equal(t, map[string]any{
+		"type":        "function",
+		"name":        "lookup",
+		"description": "Look things up",
+		"parameters":  map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
+	}, wire.Tools[1])
+	assert.Equal(t, true, wire.GenerationConfig["stream_function_call_arguments"])
+	assert.Equal(t, []map[string]any{{"type": "text", "mime_type": "application/json", "schema": schema}}, wire.ResponseFormat)
+	assert.Equal(t, 1, req.functionToolCount)
+}
+
+func TestBuildChatRequest_WithoutFunctionToolsDoesNotStreamArguments(t *testing.T) {
+	t.Parallel()
+	req, err := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"}).buildChatRequest(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
+	require.NoError(t, err)
+	wire := wireRequest(t, req.body)
+	assert.NotContains(t, wire.GenerationConfig, "stream_function_call_arguments")
+	assert.Empty(t, wire.Tools)
+	assert.Empty(t, wire.ResponseFormat)
+}
+
+func TestBuildRerankRequest(t *testing.T) {
+	t.Parallel()
 	store := modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
 		"google": {Models: map[string]modelsdev.Model{
-			"gemini-2.5-flash-image": {Reasoning: false},
-			"gemini-2.5-flash":       {Reasoning: true},
-			"gemini-2.5-pro":         {Reasoning: true},
-			"gemini-4-neon":          {Reasoning: true},
+			"gemini-4-neon":      {Reasoning: true},
+			"gemini-3-pro-image": {Reasoning: false},
 		}},
 	}})
-	schema := map[string]any{"type": "object"}
+	documents := []ragtypes.Document{{Content: "doc one"}, {Content: "doc two"}}
 
-	t.Run("gemini-4-neon uses LOW thinking level and keeps temperature unset", func(t *testing.T) {
+	t.Run("thinking model uses the lowest level", func(t *testing.T) {
 		t.Parallel()
-		client := &Client{Config: base.Config{
-			ModelConfig:  latest.ModelConfig{Provider: "google", Model: "gemini-4-neon", ThinkingBudget: &latest.ThinkingBudget{Effort: "xhigh"}},
-			ModelOptions: options.Apply(options.WithModelsDevStore(store)),
-		}}
-		cfg := client.buildRerankConfig(t.Context(), schema)
-		require.NotNil(t, cfg.ThinkingConfig)
-		assert.False(t, cfg.ThinkingConfig.IncludeThoughts)
-		assert.Equal(t, genai.ThinkingLevelLow, cfg.ThinkingConfig.ThinkingLevel)
-		assert.Nil(t, cfg.Temperature)
-		assert.Equal(t, "application/json", cfg.ResponseMIMEType)
+		client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon", ThinkingBudget: &latest.ThinkingBudget{Effort: "xhigh"}}, options.WithModelsDevStore(store))
+		wire := wireRequest(t, client.buildRerankRequest(t.Context(), "query", documents, ""))
+
+		assert.Equal(t, "low", wire.GenerationConfig["thinking_level"])
+		assert.Equal(t, "none", wire.GenerationConfig["thinking_summaries"])
+		assert.NotContains(t, wire.GenerationConfig, "temperature")
+		assert.Equal(t, new(false), wire.Store)
+		assert.Nil(t, wire.Stream)
+		assert.Equal(t, []string{"text"}, responseFormatTypes(wire))
+		assert.Equal(t, "application/json", wire.ResponseFormat[0]["mime_type"])
+		assert.Contains(t, wire.SystemInstruction, `"scores"`)
+		require.Len(t, wire.Input, 1)
+		assert.Equal(t, "user_input", wire.Input[0]["type"])
 	})
 
-	t.Run("gemini-2.5-flash disables thinking with budget 0 and temperature 0", func(t *testing.T) {
+	t.Run("non-thinking model gets no thinking configuration", func(t *testing.T) {
 		t.Parallel()
-		client := &Client{Config: base.Config{
-			ModelConfig:  latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash"},
-			ModelOptions: options.Apply(options.WithModelsDevStore(store)),
-		}}
-		cfg := client.buildRerankConfig(t.Context(), schema)
-		require.NotNil(t, cfg.ThinkingConfig)
-		assert.False(t, cfg.ThinkingConfig.IncludeThoughts)
-		require.NotNil(t, cfg.ThinkingConfig.ThinkingBudget)
-		assert.Zero(t, *cfg.ThinkingConfig.ThinkingBudget)
-		require.NotNil(t, cfg.Temperature)
-		assert.InDelta(t, float32(0), *cfg.Temperature, 1e-6)
+		client := newTestClient(latest.ModelConfig{Model: "gemini-3-pro-image"}, options.WithModelsDevStore(store))
+		wire := wireRequest(t, client.buildRerankRequest(t.Context(), "query", documents, ""))
+		assert.NotContains(t, wire.GenerationConfig, "thinking_level")
+		assert.NotContains(t, wire.GenerationConfig, "temperature")
 	})
-
-	t.Run("gemini-2.5-pro omits budget 0 and sets temperature 0", func(t *testing.T) {
-		t.Parallel()
-		client := &Client{Config: base.Config{
-			ModelConfig:  latest.ModelConfig{Provider: "google", Model: "gemini-2.5-pro"},
-			ModelOptions: options.Apply(options.WithModelsDevStore(store)),
-		}}
-		cfg := client.buildRerankConfig(t.Context(), schema)
-		require.NotNil(t, cfg.ThinkingConfig)
-		assert.False(t, cfg.ThinkingConfig.IncludeThoughts)
-		assert.Nil(t, cfg.ThinkingConfig.ThinkingBudget)
-		require.NotNil(t, cfg.Temperature)
-		assert.InDelta(t, float32(0), *cfg.Temperature, 1e-6)
-	})
-
-	t.Run("gemini-2.5-flash-image omits thinking config and sets temperature 0", func(t *testing.T) {
-		t.Parallel()
-		client := &Client{Config: base.Config{
-			ModelConfig:  latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image"},
-			ModelOptions: options.Apply(options.WithModelsDevStore(store)),
-		}}
-		cfg := client.buildRerankConfig(t.Context(), schema)
-		assert.Nil(t, cfg.ThinkingConfig)
-		require.NotNil(t, cfg.Temperature)
-		assert.InDelta(t, float32(0), *cfg.Temperature, 1e-6)
-	})
-}
-
-func TestBuildConfig_CaseInsensitiveModel(t *testing.T) {
-	t.Parallel()
-
-	// Test that model name matching is case-insensitive
-	tests := []struct {
-		name                string
-		model               string
-		expectThinkingLevel genai.ThinkingLevel
-	}{
-		{
-			name:                "uppercase GEMINI-3-PRO",
-			model:               "GEMINI-3-PRO",
-			expectThinkingLevel: genai.ThinkingLevelHigh,
-		},
-		{
-			name:                "mixed case Gemini-3-Flash",
-			model:               "Gemini-3-Flash",
-			expectThinkingLevel: genai.ThinkingLevelMedium,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			client := &Client{
-				Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:       "google",
-						Model:          tt.model,
-						ThinkingBudget: &latest.ThinkingBudget{Effort: "high"},
-					},
-				},
-			}
-
-			// For mixed case flash model, use medium
-			if tt.model == "Gemini-3-Flash" {
-				client.ModelConfig.ThinkingBudget = &latest.ThinkingBudget{Effort: "medium"}
-			}
-
-			config := client.buildConfig(t.Context())
-
-			require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set")
-			assert.Equal(t, tt.expectThinkingLevel, config.ThinkingConfig.ThinkingLevel, "ThinkingLevel should match")
-		})
-	}
-}
-
-func TestConvertMessagesToGemini_ThoughtSignature(t *testing.T) {
-	t.Parallel()
-
-	defaultSig := thoughtSignatureOrDefault(nil) // the well-known skip sentinel
-	realSig := []byte("real-thought-signature-from-gemini")
-
-	tests := []struct {
-		name      string
-		message   chat.Message
-		wantParts int
-		wantSigs  [][]byte
-	}{
-		{
-			name: "preserves existing signature",
-			message: chat.Message{
-				Role:             chat.MessageRoleAssistant,
-				ThoughtSignature: realSig,
-				ToolCalls: []tools.ToolCall{{
-					ID:       "call-1",
-					Function: tools.FunctionCall{Name: "my_tool", Arguments: `{"key":"value"}`},
-				}},
-			},
-			wantParts: 1,
-			wantSigs:  [][]byte{realSig},
-		},
-		{
-			name: "uses default when signature is nil (cross-model)",
-			message: chat.Message{
-				Role: chat.MessageRoleAssistant,
-				ToolCalls: []tools.ToolCall{{
-					ID:       "call-1",
-					Function: tools.FunctionCall{Name: "my_tool", Arguments: `{"key":"value"}`},
-				}},
-			},
-			wantParts: 1,
-			wantSigs:  [][]byte{defaultSig},
-		},
-		{
-			name: "uses default when signature is empty (non-nil)",
-			message: chat.Message{
-				Role:             chat.MessageRoleAssistant,
-				ThoughtSignature: []byte{},
-				ToolCalls: []tools.ToolCall{{
-					ID:       "call-1",
-					Function: tools.FunctionCall{Name: "my_tool", Arguments: `{"key":"value"}`},
-				}},
-			},
-			wantParts: 1,
-			wantSigs:  [][]byte{defaultSig},
-		},
-		{
-			name: "cross-model signature only on first function call",
-			message: chat.Message{
-				Role:    chat.MessageRoleAssistant,
-				Content: "calling tools",
-				ToolCalls: []tools.ToolCall{
-					{ID: "call-1", Function: tools.FunctionCall{Name: "tool_a", Arguments: `{}`}},
-					{ID: "call-2", Function: tools.FunctionCall{Name: "tool_b", Arguments: `{"x":1}`}},
-				},
-			},
-			wantParts: 3,
-			wantSigs:  [][]byte{nil, defaultSig, nil},
-		},
-		{
-			name: "real signature only on first function call",
-			message: chat.Message{
-				Role:             chat.MessageRoleAssistant,
-				Content:          "calling tools",
-				ThoughtSignature: realSig,
-				ToolCalls: []tools.ToolCall{
-					{ID: "call-1", Function: tools.FunctionCall{Name: "tool_a", Arguments: `{}`}},
-					{ID: "call-2", Function: tools.FunctionCall{Name: "tool_b", Arguments: `{"x":1}`}},
-				},
-			},
-			wantParts: 3,
-			wantSigs:  [][]byte{nil, realSig, nil},
-		},
-		{
-			name: "text-only signature is preserved",
-			message: chat.Message{
-				Role:             chat.MessageRoleAssistant,
-				Content:          "done",
-				ThoughtSignature: realSig,
-			},
-			wantParts: 1,
-			wantSigs:  [][]byte{realSig},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			contents := convertMessagesToGemini(t.Context(), []chat.Message{
-				{Role: chat.MessageRoleUser, Content: "go"},
-				tt.message,
-			}, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-			require.Len(t, contents, 2)
-			assistant := contents[1]
-			assert.Equal(t, genai.RoleModel, assistant.Role)
-			require.Len(t, assistant.Parts, tt.wantParts)
-
-			for i, p := range assistant.Parts {
-				assert.Equal(t, tt.wantSigs[i], p.ThoughtSignature, "part %d", i)
-			}
-		})
-	}
 }
 
 func TestBuiltInTools(t *testing.T) {
 	t.Parallel()
-
-	tests := []struct {
-		name         string
-		providerOpts map[string]any
-		wantCount    int
-		wantSearch   bool
-		wantMaps     bool
-		wantCodeExec bool
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+		want []interactions.ToolType
 	}{
+		{name: "none by default"},
+		{name: "explicitly disabled", opts: map[string]any{"google_search": false, "google_maps": false}},
+		{name: "non-boolean values are ignored", opts: map[string]any{"url_context": "true", "google_search": nil}},
+		{name: "google_search", opts: map[string]any{"google_search": true}, want: []interactions.ToolType{interactions.ToolTypeGoogleSearch}},
 		{
-			name:         "no built-in tools by default",
-			providerOpts: nil,
-			wantCount:    0,
+			name: "all of them",
+			opts: map[string]any{"google_search": true, "google_maps": true, "code_execution": true, "url_context": true},
+			want: []interactions.ToolType{interactions.ToolTypeGoogleSearch, interactions.ToolTypeGoogleMaps, interactions.ToolTypeCodeExecution, interactions.ToolTypeURLContext},
 		},
-		{
-			name:         "google_search enabled",
-			providerOpts: map[string]any{"google_search": true},
-			wantCount:    1,
-			wantSearch:   true,
-		},
-		{
-			name:         "google_maps enabled",
-			providerOpts: map[string]any{"google_maps": true},
-			wantCount:    1,
-			wantMaps:     true,
-		},
-		{
-			name:         "both enabled",
-			providerOpts: map[string]any{"google_search": true, "google_maps": true},
-			wantCount:    2,
-			wantSearch:   true,
-			wantMaps:     true,
-		},
-		{
-			name:         "explicitly disabled",
-			providerOpts: map[string]any{"google_search": false, "google_maps": false},
-			wantCount:    0,
-		},
-		{
-			name:         "code_execution enabled",
-			providerOpts: map[string]any{"code_execution": true},
-			wantCount:    1,
-			wantCodeExec: true,
-		},
-		{
-			name:         "all three enabled",
-			providerOpts: map[string]any{"google_search": true, "google_maps": true, "code_execution": true},
-			wantCount:    3,
-			wantSearch:   true,
-			wantMaps:     true,
-			wantCodeExec: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-
-			client := &Client{
-				Config: base.Config{
-					ModelConfig: latest.ModelConfig{
-						Provider:     "google",
-						Model:        "gemini-2.5-flash",
-						ProviderOpts: tt.providerOpts,
-					},
-				},
+			var got []interactions.ToolType
+			for _, tool := range newTestClient(latest.ModelConfig{Model: "gemini-4-neon", ProviderOpts: tc.opts}).builtInTools() {
+				got = append(got, tool.Type)
 			}
-
-			result := client.builtInTools()
-			assert.Len(t, result, tt.wantCount)
-
-			var hasSearch, hasMaps, hasCodeExec bool
-			for _, tool := range result {
-				if tool.GoogleSearch != nil {
-					hasSearch = true
-				}
-				if tool.GoogleMaps != nil {
-					hasMaps = true
-				}
-				if tool.CodeExecution != nil {
-					hasCodeExec = true
-				}
-			}
-			assert.Equal(t, tt.wantSearch, hasSearch, "GoogleSearch")
-			assert.Equal(t, tt.wantMaps, hasMaps, "GoogleMaps")
-			assert.Equal(t, tt.wantCodeExec, hasCodeExec, "CodeExecution")
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }
 
-func TestBuildConfig_ThinkingFromBudget(t *testing.T) {
-	t.Parallel()
-
-	// Test that thinking configuration is driven by ThinkingBudget in the model config
-	client := &Client{
-		Config: base.Config{
-			ModelConfig: latest.ModelConfig{
-				Provider:       "google",
-				Model:          "gemini-3-flash",
-				ThinkingBudget: &latest.ThinkingBudget{Effort: "high"},
-			},
-		},
+// roundFloats undoes float32 widening noise in decoded JSON numbers.
+func roundFloats(m map[string]any) map[string]any {
+	for k, v := range m {
+		if f, ok := v.(float64); ok {
+			m[k] = math.Round(f*1e6) / 1e6
+		}
 	}
-
-	config := client.buildConfig(t.Context())
-
-	// ThinkingConfig should be set from ThinkingBudget
-	require.NotNil(t, config.ThinkingConfig, "ThinkingConfig should be set from ThinkingBudget")
-	assert.True(t, config.ThinkingConfig.IncludeThoughts, "IncludeThoughts should be true")
-	assert.Equal(t, genai.ThinkingLevelHigh, config.ThinkingConfig.ThinkingLevel, "ThinkingLevel should match ThinkingBudget")
-}
-
-func TestConvertMessagesToGemini_ParallelToolResponsesCoalesced(t *testing.T) {
-	t.Parallel()
-
-	// An assistant turn emits two parallel function calls, followed by the two tool
-	// responses. Vertex Gemini requires those responses to be delivered as a single
-	// Content with two FunctionResponse parts (matching the two FunctionCall parts of
-	// the preceding turn). Regression test for the "number of function response parts is
-	// equal to the number of function call parts" INVALID_ARGUMENT error.
-	messages := []chat.Message{
-		{Role: chat.MessageRoleUser, Content: "go"},
-		{
-			Role: chat.MessageRoleAssistant,
-			ToolCalls: []tools.ToolCall{
-				{ID: "call-1", Function: tools.FunctionCall{Name: "tool_a", Arguments: `{}`}},
-				{ID: "call-2", Function: tools.FunctionCall{Name: "tool_b", Arguments: `{"x":1}`}},
-			},
-		},
-		{Role: chat.MessageRoleTool, ToolCallID: "call-1", Content: "result-a"},
-		{Role: chat.MessageRoleTool, ToolCallID: "call-2", Content: "result-b"},
-	}
-
-	contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-	// user + assistant(2 function calls) + ONE coalesced tool-response content.
-	require.Len(t, contents, 3)
-
-	assistant := contents[1]
-	assert.Equal(t, genai.RoleModel, assistant.Role)
-	require.Len(t, assistant.Parts, 2)
-
-	toolResp := contents[2]
-	require.Len(t, toolResp.Parts, 2,
-		"two parallel tool responses must be coalesced into one Content with two FunctionResponse parts")
-	for i, p := range toolResp.Parts {
-		require.NotNil(t, p.FunctionResponse, "part %d should be a FunctionResponse", i)
-		assert.Equal(t, messages[1].ToolCalls[i].Function.Name, p.FunctionResponse.Name)
-		assert.Empty(t, p.FunctionResponse.ID)
-	}
-}
-
-func TestConvertMessagesToGemini_ToolResponseMatching(t *testing.T) {
-	t.Parallel()
-
-	for _, withAttachment := range []bool{false, true} {
-		t.Run(fmt.Sprintf("attachment=%t", withAttachment), func(t *testing.T) {
-			t.Parallel()
-
-			toolResult := chat.Message{Role: chat.MessageRoleTool, ToolCallID: "call-1", Content: "result"}
-			if withAttachment {
-				toolResult.MultiContent = []chat.MessagePart{{
-					Type:     chat.MessagePartTypeImageURL,
-					ImageURL: &chat.MessageImageURL{URL: "data:image/png;base64,AQID"},
-				}}
-			}
-			messages := []chat.Message{
-				{Role: chat.MessageRoleUser, Content: "go"},
-				{
-					Role: chat.MessageRoleAssistant,
-					ToolCalls: []tools.ToolCall{{
-						ID: "call-1", ProviderID: "native-1", Function: tools.FunctionCall{Name: "first_tool"},
-					}},
-				},
-				toolResult,
-				{
-					Role: chat.MessageRoleAssistant,
-					ToolCalls: []tools.ToolCall{{
-						ID: "call-1", ProviderID: "native-2", Function: tools.FunctionCall{Name: "second_tool"},
-					}},
-				},
-				toolResult,
-				{Role: chat.MessageRoleUser, Content: "next turn"},
-				toolResult,
-			}
-			contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-			require.Len(t, contents, len(messages))
-			for _, expected := range []struct {
-				index int
-				name  string
-				id    string
-			}{
-				{2, "first_tool", "native-1"},
-				{4, "second_tool", "native-2"},
-				{6, "call-1", ""}, // An unmatched result must not use a previous turn's metadata.
-			} {
-				require.Len(t, contents[expected.index].Parts, 1)
-				response := contents[expected.index].Parts[0].FunctionResponse
-				require.NotNil(t, response)
-				assert.Equal(t, expected.name, response.Name)
-				assert.Equal(t, expected.id, response.ID)
-				assert.Equal(t, map[string]any{"result": "result"}, response.Response)
-				if withAttachment {
-					require.Len(t, response.Parts, 1)
-					assert.Equal(t, []byte{1, 2, 3}, response.Parts[0].InlineData.Data)
-				} else {
-					assert.Empty(t, response.Parts)
-				}
-			}
-		})
-	}
+	return m
 }

@@ -12,7 +12,7 @@ agents:
 models:
   gemini-flex:
     provider: google
-    model: gemini-2.5-flash
+    model: gemini-4-hydrogen
     # A model override takes precedence over runtime.stream_idle_timeout.
     # Keep at least 15m for Flex, which may queue before streaming.
     stream_idle_timeout: 20m

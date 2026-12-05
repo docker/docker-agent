@@ -109,8 +109,7 @@ func TestModelSupportsThinking(t *testing.T) {
 		{"gemini 4 carbon", latest.ModelConfig{Provider: "google", Model: "gemini-4-carbon"}, true},
 		{"gemini 4 argon", latest.ModelConfig{Provider: "google", Model: "gemini-4-argon"}, true},
 		{"gemini 3", latest.ModelConfig{Provider: "google", Model: "gemini-3-pro"}, true},
-		{"gemini 2.5", latest.ModelConfig{Provider: "google", Model: "gemini-2.5-pro"}, true},
-		{"gemini 2.0 no thinking", latest.ModelConfig{Provider: "google", Model: "gemini-2.0-flash"}, false},
+		{"gemini 2.5 is no longer supported", latest.ModelConfig{Provider: "google", Model: "gemini-2.5-pro"}, false},
 		{"explicit thinking budget overrides heuristic", latest.ModelConfig{Provider: "dmr", Model: "deepseek-r1", ThinkingBudget: &latest.ThinkingBudget{Effort: "medium"}}, true},
 		{"disabled thinking budget does not count", latest.ModelConfig{Provider: "dmr", Model: "llama3", ThinkingBudget: &latest.ThinkingBudget{Effort: "none"}}, false},
 	}

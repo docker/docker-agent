@@ -3,8 +3,8 @@ package gemini
 import "strings"
 
 // RequestRejectionCategory classifies fixed field-name keywords and general
-// unsupported-feature phrases in the SDK message. It does not inspect local
-// request content or structured APIError details.
+// unsupported-feature phrases in the provider message. It does not inspect
+// local request content or the raw response body.
 type RequestRejectionCategory string
 
 const (
@@ -15,11 +15,11 @@ const (
 	// custom function tools and/or built-in tools (Search, Maps, Code
 	// Execution) enabled for the request isn't supported together.
 	RejectionIncompatibleFunctionOrBuiltinTools RequestRejectionCategory = "incompatible_function_or_builtin_tools"
-	// RejectionIncompatibleToolConfig: the ToolConfig/function-calling mode
-	// isn't supported for this request or model.
+	// RejectionIncompatibleToolConfig: the tool choice or function-calling
+	// configuration isn't supported for this request or model.
 	RejectionIncompatibleToolConfig RequestRejectionCategory = "incompatible_tool_config"
 	// RejectionStructuredOutputConflict: a structured-output option
-	// (response MIME type/schema) conflicts with another request option.
+	// (response format/schema) conflicts with another request option.
 	RejectionStructuredOutputConflict RequestRejectionCategory = "structured_output_conflict"
 	// RejectionModelOrAPICapabilityMismatch: the request used a feature
 	// (e.g. thinking configuration) the target model or API surface
@@ -40,11 +40,11 @@ var rejectionKeywords = []struct {
 }{
 	{RejectionMissingResponseModalities, []string{"response_modalities", "responsemodalities"}},
 	{RejectionStructuredOutputConflict, []string{
-		"response_schema", "response_json_schema", "response_mime_type",
+		"response_format", "response_schema", "response_json_schema", "response_mime_type",
 		"responseschema", "responsejsonschema", "responsemimetype",
 	}},
 	{RejectionIncompatibleToolConfig, []string{
-		"tool_config", "toolconfig", "function_calling_config", "functioncallingconfig",
+		"tool_choice", "stream_function_call_arguments", "tool_config", "toolconfig", "function_calling_config", "functioncallingconfig",
 	}},
 	{RejectionIncompatibleFunctionOrBuiltinTools, []string{
 		"function_declarations", "functiondeclarations",
@@ -52,7 +52,7 @@ var rejectionKeywords = []struct {
 		"built-in tool", "builtin tool",
 	}},
 	{RejectionModelOrAPICapabilityMismatch, []string{
-		"thinking_config", "thinkingconfig",
+		"thinking_level", "thinking_summaries", "thinking_config", "thinkingconfig",
 		"not supported for", "not supported by", "does not support", "is not enabled for",
 	}},
 }
