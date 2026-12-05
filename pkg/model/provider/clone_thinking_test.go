@@ -240,3 +240,74 @@ func TestCloneDirectClaudeRetainsExplicitCapOnZero(t *testing.T) {
 	}
 	request(original, 8192)
 }
+
+// /btw and title clones turn thinking off: they keep their fallbacks and leave
+// out sampling a fallback rejects. A configured none still fails at startup.
+func TestCloneWithoutThinkingKeepsFallbacks(t *testing.T) {
+	t.Parallel()
+	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "fake"})
+	for name, tc := range map[string]struct {
+		temperature *float64
+		topK        int
+		fallback    string
+		sent        bool
+	}{
+		"top_k":                     {topK: 5, fallback: "claude-sonnet-5-5"},
+		"temperature":               {temperature: new(0.7), fallback: "claude-sonnet-5-5"},
+		"fallback accepts sampling": {temperature: new(0.7), topK: 5, fallback: "claude-sonnet-4-6", sent: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &latest.ModelConfig{Provider: "anthropic", Model: "claude-opus-4-6", Temperature: tc.temperature, ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}, ProviderOpts: map[string]any{"fallbacks": []any{tc.fallback}}}
+			if tc.topK != 0 {
+				cfg.ProviderOpts["top_k"] = tc.topK
+			}
+			var body map[string]any
+			wrapper := options.WithHTTPTransportWrapper(func(http.RoundTripper) http.RoundTripper {
+				return thinkingRoundTripper(func(req *http.Request) (*http.Response, error) {
+					body = nil
+					require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+					return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"offline capture"}}`)), Request: req}, nil
+				})
+			})
+			request := func(p Provider) {
+				t.Helper()
+				stream, err := p.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hello"}}, nil)
+				if err == nil {
+					_, err = stream.Recv()
+					stream.Close()
+				}
+				require.Error(t, err)
+				assert.Equal(t, []any{map[string]any{"model": tc.fallback}}, body["fallbacks"])
+			}
+			original, err := fullTestRegistry().New(t.Context(), cfg, env, wrapper)
+			require.NoError(t, err)
+			request(original)
+			assert.Contains(t, body, "thinking")
+			assert.NotContains(t, body, "temperature")
+			assert.NotContains(t, body, "top_k")
+			for purpose, opts := range map[string][]options.Opt{
+				"btw":   {options.WithStructuredOutput(nil), options.WithNoThinking(), options.WithMaxTokens(2048), options.WithTextOnly(), options.WithDisableAutoPull()},
+				"title": {options.WithStructuredOutput(nil), options.WithMaxTokens(128), options.WithNoThinking(), options.WithGeneratingTitle()},
+			} {
+				clone, err := Clone(t.Context(), original, opts...)
+				require.NoError(t, err, purpose)
+				request(clone)
+				assert.NotContains(t, body, "thinking", purpose)
+				if tc.sent {
+					assert.InDelta(t, 0.7, body["temperature"], 0, purpose)
+					assert.InDelta(t, float64(5), body["top_k"], 0, purpose)
+				} else {
+					assert.NotContains(t, body, "temperature", purpose)
+					assert.NotContains(t, body, "top_k", purpose)
+				}
+			}
+		})
+	}
+	t.Run("configured thinking off still fails", func(t *testing.T) {
+		t.Parallel()
+		cfg := &latest.ModelConfig{Provider: "anthropic", Model: "claude-opus-4-6", ThinkingBudget: &latest.ThinkingBudget{Effort: "none"}, ProviderOpts: map[string]any{"top_k": 5, "fallbacks": []any{"claude-sonnet-5-5"}}}
+		_, err := fullTestRegistry().New(t.Context(), cfg, env)
+		require.ErrorContains(t, err, `sends top_k, which fallback "claude-sonnet-5-5" rejects`)
+	})
+}

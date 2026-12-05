@@ -58,6 +58,8 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 		return nil, errors.New("environment provider is required")
 	}
 
+	globalOptions := options.Apply(opts...)
+	cfg = withoutRejectedSampling(cfg, globalOptions.AuxiliaryNoThinking())
 	if err := validateThinkingOptions(cfg); err != nil {
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
@@ -70,7 +72,6 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
 	}
-	globalOptions := options.Apply(opts...)
 	if err := validateFallbackHost(cfg, globalOptions.Gateway()); err != nil {
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
@@ -333,7 +334,7 @@ func (c *Client) CreateChatCompletionStream(
 	}
 
 	// Forward top_k from provider_opts (Anthropic natively supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !rejectsSampling(c.ModelConfig.Model) {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !thinkingEnabled && !rejectsSampling(c.ModelConfig.Model) {
 		params.TopK = param.NewOpt(topK)
 		slog.DebugContext(ctx, "Anthropic provider_opts: set top_k", "value", topK)
 	}
