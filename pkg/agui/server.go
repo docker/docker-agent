@@ -467,6 +467,9 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if err := s.checkNoNewMessage(ctx, in); err != nil {
 		return false, writeResumeError(c, err)
 	}
+	if err := checkMedia(run.sess, in); err != nil {
+		return false, writeError(c, http.StatusBadRequest, err.Error())
+	}
 	// The parked session recorded the calls of its run when it paused.
 	answered, err := matchToolResults(run.sess, in.toolResults)
 	if err != nil {
@@ -564,7 +567,12 @@ func (s *server) checkNoNewMessage(ctx context.Context, in *runInput) error {
 		slog.ErrorContext(ctx, "Failed to load AG-UI session", "thread_id", in.threadID, "error", err)
 		return &resumeError{status: http.StatusInternalServerError, message: "failed to load the thread"}
 	}
-	if _, _, err := nextPrompt(stored.Clone(), in.newMessages); !errors.Is(err, errNoNewMessage) {
+	sess := stored.Clone()
+	// Checked first: nextPrompt would materialize the new messages.
+	if len(freshMessages(sess, in.newMessages)) > 0 {
+		return badResume("messages: a resume cannot send a new user message")
+	}
+	if _, _, err := nextPrompt(sess, in.newMessages); !errors.Is(err, errNoNewMessage) {
 		return badResume("messages: a resume cannot send a new user message")
 	}
 	return nil
@@ -607,6 +615,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
 		sess := stored.Clone()
+		if err := checkMedia(sess, in); err != nil {
+			return nil, nil, &inputError{err}
+		}
 		answered, err := matchToolResults(sess, in.toolResults)
 		if err != nil {
 			return nil, nil, &inputError{err}
@@ -670,6 +681,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	if len(in.newMessages) == 0 {
 		return nil, nil, errNoNewMessage
 	}
+	if err := checkMedia(nil, in); err != nil {
+		return nil, nil, &inputError{err}
+	}
 	sess := session.New(append(limits,
 		session.WithID(sessionID),
 		session.WithOrigin(sessionOrigin),
@@ -703,24 +717,7 @@ func endsOnToolResult(sess *session.Session) bool {
 // it to the user_prompt_submit hooks: every user text reaches the model
 // through a prompt.
 func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, []string, error) {
-	batches := storedBatches(sess)
-	known := make(map[string]bool)
-	for _, m := range sess.GetAllMessages() {
-		if id := m.Message.MessageID; m.Message.Role == chat.MessageRoleUser && id != "" {
-			known[id] = true
-			for _, merged := range batches[id] {
-				known[merged] = true
-			}
-		}
-	}
-	// What precedes the last message the thread knows is history too.
-	fresh := trailing
-	for i, m := range trailing {
-		if known[m.id] {
-			fresh = trailing[i+1:]
-		}
-	}
-	if len(fresh) > 0 {
+	if fresh := freshMessages(sess, trailing); len(fresh) > 0 {
 		rememberBatch(sess, fresh)
 		prompt, warnings := promptOf(fresh)
 		return prompt, warnings, nil
@@ -743,6 +740,53 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		}
 	}
 	return nil, nil, errNoNewMessage
+}
+
+// freshMessages returns the trailing user messages the thread does not hold.
+func freshMessages(sess *session.Session, trailing []userMessage) []userMessage {
+	batches := storedBatches(sess)
+	known := make(map[string]bool)
+	for _, m := range sess.GetAllMessages() {
+		if id := m.Message.MessageID; m.Message.Role == chat.MessageRoleUser && id != "" {
+			known[id] = true
+			for _, merged := range batches[id] {
+				known[merged] = true
+			}
+		}
+	}
+	// What precedes the last message the thread knows is history too.
+	fresh := trailing
+	for i, m := range trailing {
+		if known[m.id] {
+			fresh = trailing[i+1:]
+		}
+	}
+	return fresh
+}
+
+// checkMedia bounds the media parts a request adds to the thread, before any
+// is materialized. History is not counted: clients resend it as it was. A
+// nil sess is a new thread.
+func checkMedia(sess *session.Session, in *runInput) error {
+	fresh := in.newMessages
+	var pending []pendingCall
+	if sess != nil {
+		fresh = freshMessages(sess, in.newMessages)
+		pending, _, _ = pendingFrontendCalls(sess)
+	}
+	n := 0
+	for _, m := range fresh {
+		n += countMedia(m.parts)
+	}
+	for _, m := range in.toolResults {
+		if slices.ContainsFunc(pending, func(p pendingCall) bool { return p.wire == m.toolCallID }) {
+			n += countMedia(m.parts)
+		}
+	}
+	if n > maxMediaParts {
+		return fmt.Errorf("messages: at most %d media parts are accepted per request", maxMediaParts)
+	}
+	return nil
 }
 
 // storedBatches returns the batches of the thread: an ID counts only once

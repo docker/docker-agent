@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
@@ -433,6 +434,160 @@ func TestAttachments_InvalidPartChangesNothing(t *testing.T) {
 
 	server.run(t, partsInput("run-1", userWith(dataPart("image", "image/png", pngImage(t)))))
 	assert.Equal(t, [][]string{{"document:image/png", "text:[Attachment: image 0]"}}, prov.parts(0, chat.MessageRoleUser))
+}
+
+func images(t *testing.T, n int) []map[string]any {
+	t.Helper()
+
+	parts := make([]map[string]any, n)
+	for i := range parts {
+		parts[i] = dataPart("image", "image/png", pngImage(t))
+	}
+	return parts
+}
+
+func documents(parts [][]string) int {
+	n := 0
+	for _, message := range parts {
+		for _, part := range message {
+			if strings.HasPrefix(part, "document:") {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// The media parts a request adds to its thread are bounded across its
+// messages, before any is materialized; a request over the bound changes
+// nothing.
+func TestAttachments_MediaPartLimit(t *testing.T) {
+	t.Parallel()
+
+	t.Run("user messages", func(t *testing.T) {
+		t.Parallel()
+
+		prov := multimodal(text("Many pictures"))
+		server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+		input := func(first, second int) string {
+			return partsInput("run-1", userWith(images(t, first)...), map[string]any{"id": "u2", "role": "user", "content": images(t, second)})
+		}
+
+		status, _, body := server.post(t, input(20, maxMediaParts-19))
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Contains(t, body, "at most 32 media parts")
+		sessions, err := server.store.GetSessions(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, sessions)
+		assert.Zero(t, prov.callCount())
+
+		lines := server.run(t, input(20, maxMediaParts-20))
+		assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+		assert.Equal(t, maxMediaParts, documents(prov.parts(0, chat.MessageRoleUser)))
+	})
+
+	t.Run("tool results and user messages", func(t *testing.T) {
+		t.Parallel()
+
+		prov := multimodal(calls(call("c1", "pick_date", `{}`)), text("Many pictures"))
+		server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+		server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Take photos")))
+		before := server.transcript(t)
+		input := func(result, prompt int) string {
+			answer := toolMsg("c1", "")
+			answer["content"] = images(t, result)
+			return frontendInput("thread-1", "run-2", userMsg("u1", "Take photos"), assistantCall("c1", "pick_date"), answer,
+				map[string]any{"id": "u2", "role": "user", "content": images(t, prompt)})
+		}
+
+		status, _, body := server.post(t, input(16, maxMediaParts-15))
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Contains(t, body, "at most 32 media parts")
+		assert.Equal(t, before, server.transcript(t))
+		assert.Equal(t, 1, prov.callCount())
+
+		lines := server.run(t, input(16, maxMediaParts-16))
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+		assert.Equal(t, 16, documents(prov.parts(1, chat.MessageRoleTool)))
+		assert.Equal(t, 16, documents(prov.parts(1, chat.MessageRoleUser)))
+	})
+
+	// Results the thread holds are history, resent as they were.
+	t.Run("results of earlier calls of the turn", func(t *testing.T) {
+		t.Parallel()
+
+		prov := multimodal(calls(call("c1", "pick_date", `{}`)), calls(call("c2", "pick_date", `{}`)), text("Both seen"))
+		server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+		first, second := toolMsg("c1", ""), toolMsg("c2", "")
+		first["content"], second["content"] = images(t, 20), images(t, 20)
+		history := []map[string]any{userMsg("u1", "Take photos"), assistantCall("c1", "pick_date"), first}
+
+		server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Take photos")))
+		server.run(t, frontendInput("thread-1", "run-2", history...))
+		lines := server.run(t, frontendInput("thread-1", "run-3", append(history, assistantCall("c2", "pick_date"), second)...))
+		assert.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", lines[len(lines)-1])
+		assert.Equal(t, 40, documents(prov.parts(2, chat.MessageRoleTool)))
+	})
+
+	// A prompt the thread holds is history, though its run failed.
+	t.Run("a stored prompt and a new one", func(t *testing.T) {
+		t.Parallel()
+
+		prov := multimodal(text("Recovered"))
+		prov.setErr(errors.New("simulated model failure"))
+		server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+		stored := userWith(images(t, 20)...)
+
+		failed := server.run(t, partsInput("run-1", stored))
+		require.Contains(t, failed[len(failed)-1], "RUN_ERROR")
+		prov.setErr(nil)
+		lines := server.run(t, partsInput("run-2", stored, map[string]any{"id": "u2", "role": "user", "content": images(t, 20)}))
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	})
+
+	// URL and file sources are skipped, never decoded.
+	t.Run("skipped sources", func(t *testing.T) {
+		t.Parallel()
+
+		prov := multimodal(text("None of them"))
+		server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+		parts := []map[string]any{textPart("Look")}
+		for range maxMediaParts + 1 {
+			parts = append(parts, sourcePart("image", "url", "https://example.com/a.png"))
+		}
+
+		status, events, body := server.post(t, partsInput("run-1", userWith(parts...)))
+		require.Equal(t, http.StatusOK, status, body)
+		assert.Len(t, warningsOf(events), maxMediaParts+1)
+	})
+
+	// A resume may answer a frontend call; its media count as well.
+	t.Run("resume", func(t *testing.T) {
+		t.Parallel()
+
+		var executions atomic.Int32
+		prov := script(calls(call("c1", "pick_date", `{}`), call("c2", "lookup", `{}`)), text("Booked"))
+		prov.caps = allMedia
+		server := approvalServer(t, prov, session.NewInMemorySessionStore(), echoTool(&executions))
+
+		_, events, _ := server.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+		resume := []map[string]any{resolved(interruptOf(t, events)["id"].(string), decision("approve"))}
+		input := func(n int) string {
+			answer := toolMsg("c1", "")
+			answer["content"] = images(t, n)
+			return inputWith("thread-1", "run-2", []any{pickDate}, resume,
+				userMsg("u1", "Book"), assistantCall("c1", "pick_date"), assistantCall("c2", "lookup"), answer)
+		}
+
+		status, _, body := server.post(t, input(maxMediaParts+1))
+		assert.Equal(t, http.StatusBadRequest, status)
+		assert.Contains(t, body, "at most 32 media parts")
+		assert.Zero(t, executions.Load())
+
+		lines := server.run(t, input(maxMediaParts))
+		assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1], lines)
+		assert.Equal(t, maxMediaParts, documents(prov.parts(1, chat.MessageRoleTool)))
+	})
 }
 
 // The AG-UI Go SDK types build the parts as a client would.

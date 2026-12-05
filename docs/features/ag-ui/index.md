@@ -683,7 +683,11 @@ Rejected with `400 Bad Request`, before anything is stored:
 - a `mimeType` that is not a string or not a MIME type, or a `data` source
   without one;
 - a `data` source, or a `data:` URI, that is not valid or decodes to more than
-  20 MiB.
+  20 MiB;
+- more than 32 media parts with a `data` source or a `data:` URI in what the
+  request adds to the thread: its new user messages, and its results for the
+  thread's pending frontend calls. Messages and results the thread already
+  holds, resent as history, are not counted.
 
 The `id` and `metadata` of a part, and fields the server does not know, are
 ignored.

@@ -25,6 +25,23 @@ var mediaKinds = []string{
 	types.InputContentTypeVideo, types.InputContentTypeDocument,
 }
 
+// maxMediaParts bounds the media parts a request adds to its thread: each one
+// is materialized, an image resized, on the request path, then stored. The
+// body limit bounds their bytes.
+const maxMediaParts = 32
+
+// countMedia returns the parts of parts that materialize processes: URL and
+// file sources are skipped as they are.
+func countMedia(parts []contentPart) int {
+	n := 0
+	for _, p := range parts {
+		if p.isMedia() && p.skip == "" {
+			n++
+		}
+	}
+	return n
+}
+
 // contentPart is a validated content part. A media part holds its decoded
 // bytes, or the reason it cannot be used.
 type contentPart struct {
