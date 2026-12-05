@@ -16,6 +16,7 @@ import (
 	"github.com/coder/acp-go-sdk"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -235,7 +236,7 @@ func (a *Agent) replayMessageContent(ctx context.Context, sid string, msg chat.M
 						data := base64.StdEncoding.EncodeToString(doc.Source.InlineData)
 						switch {
 						case audio:
-							if audioMIME, ok := promptAudioMIME(doc.MimeType); ok && msg.Role == chat.MessageRoleUser {
+							if audioMIME, ok := promptattach.AudioMIME(doc.MimeType); ok && msg.Role == chat.MessageRoleUser {
 								block = acp.AudioBlock(data, audioMIME)
 							}
 						case chat.IsImageMimeType(mimeType):
