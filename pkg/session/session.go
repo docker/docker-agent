@@ -428,6 +428,16 @@ type Session struct {
 	// filter (the skill explicitly asked for them).
 	ExtraToolSets []tools.ToolSet `json:"-"`
 
+	// ClientTools are tools the client application runs, offered to the
+	// agents of this session only: sub-sessions do not inherit them. An agent
+	// tool of the same name wins. Not persisted: set per run.
+	ClientTools []tools.Tool `json:"-"`
+
+	// ContinuesTurn marks a run that continues the last turn without new user
+	// input (answers to client-executed calls, or the retry of a run that
+	// stored them): it keeps that turn's routing activation. Not persisted.
+	ContinuesTurn bool `json:"-"`
+
 	// DisableStructuredOutput, when true, exempts this session from tool-mode
 	// structured-output enforcement: the internal output tool is not offered
 	// and plain-text finals are accepted. Used by fork-mode skill

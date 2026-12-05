@@ -12,6 +12,8 @@ the event sequence the server sends.
 ## Files
 
 - `index.html`: the page. No build step, no dependency to install.
+- `replay/`: a scripted replay of frontend tool runs through the same
+  client, see [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
 - `agent.yaml`: the agent served to the page. It is not in the repository
   (`agent.yaml` files are git-ignored): create it as shown below.
 
@@ -19,7 +21,7 @@ the event sequence the server sends.
 
 Create `examples/ag-ui/agent.yaml`. This small team (an assistant and a poet)
 produces every kind of event the server sends: text, reasoning, tool calls
-and steps.
+and steps. Its instruction also uses the frontend tools the page offers.
 
 ```yaml
 models:
@@ -37,6 +39,8 @@ agents:
       Use the think tool before answering a question that needs several steps.
       Hand every request for a poem, a haiku or a rhyme to the poet, then give
       its text to the user unchanged.
+      To book something, call get_browser_context for the user's time zone,
+      ask for the date with pick_date, and call confirm before booking.
     sub_agents: [poet]
     toolsets:
       - type: think
@@ -89,6 +93,8 @@ requests.
 | Say hello | `TEXT_MESSAGE_START` / `CONTENT` / `END`: the answer is streamed. |
 | Ask something that needs several steps | A collapsed **Reasoning** block (`REASONING_*`) and a `think` tool call (`TOOL_CALL_*`). |
 | "Write a haiku about containers" | A `transfer_task` tool call, then `STEP_STARTED` / `STEP_FINISHED` around the poet's answer. |
+| With **Frontend tools** checked, "Book me a table for dinner" | The page offers `pick_date`, `confirm` and `get_browser_context` in `tools`. The run ends with `RUN_FINISHED` and `pendingToolCallIds`: the page answers `get_browser_context` itself, shows a date picker and Yes/No buttons, then sends the results in the next run, which the agent continues. |
+| Ignore the date picker and send a new message | The server gives the call the error result `the application did not answer this tool call` (`TOOL_CALL_RESULT` at the start of the run). |
 | Ask for a long text, then **Stop** | The client closes the connection, which cancels the run on the server. |
 | Reload the page and ask "what did I say before?" | The thread ID is kept, and the conversation is stored on the server: the agent remembers. |
 | **New thread** | A fresh conversation, in a new server-side session. |
@@ -104,6 +110,27 @@ otherwise: send a new message instead.
 Tools run on the server under the `restricted` safety policy unless `--safety`
 says otherwise. The guide has the details:
 [AG-UI Protocol](../../docs/features/ag-ui/index.md).
+
+Frontend tools go to the root agent only: the poet, reached through
+`transfer_task`, doesn't get them. The guide covers the details:
+[Frontend tools](../../docs/features/ag-ui/index.md#frontend-tools).
+
+## Replay through `@ag-ui/client`
+
+`replay/replay.mjs` replays frontend tool runs through `@ag-ui/client`,
+pinned to 1.0.5 with a lockfile, against a test server whose model is
+scripted: no API key needed. It checks what the client derives from the
+stream (pending calls, the call ID reused over rounds and turns, the final
+text, a refused history-only run) and exits non-zero on the first failed
+assertion. It is run by hand, not in CI:
+
+```console
+$ npm ci --prefix examples/ag-ui/replay
+$ AGUI_TS_REPLAY=1 go test -run TestTSReplay ./pkg/agui/
+```
+
+`TestTSReplay` (`pkg/agui/ts_replay_test.go`) starts the server, runs the
+script with `node` and checks the results the model got.
 
 ## Without a browser
 

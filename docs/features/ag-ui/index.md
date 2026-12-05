@@ -21,9 +21,9 @@ TypeScript, Python, Go and more. You don't write protocol code.
 > [!WARNING]
 > **Early AG-UI support**
 >
-> This release covers a streaming chat and, through interrupts, tool approval
-> (`--tool-approval`) and MCP elicitation (`--elicitation`). Frontend tools,
-> shared state and attachments are not implemented yet. See
+> This release covers a streaming chat, [frontend tools](#frontend-tools) and,
+> through interrupts, tool approval (`--tool-approval`) and MCP elicitation
+> (`--elicitation`). Shared state and attachments are not implemented yet. See
 > [Current limitations](#current-limitations).
 
 ## Usage
@@ -112,9 +112,10 @@ Each AG-UI thread is a Docker Agent session.
   that differ only by case must not share them on a case-insensitive
   filesystem. Events carry the `threadId` the client sent.
 - **The server-side session is the source of truth.** AG-UI clients resend the
-  whole conversation on every run. The server reads only the user messages
-  that end `messages` and ignores the rest of that history, including system,
-  assistant and tool messages.
+  whole conversation on every run. The server reads only the messages that end
+  `messages` (user messages, and the results of
+  [frontend tools](#frontend-tools)) and ignores the rest of that history,
+  including system and assistant messages.
 - A user message is identified by its `id`. Among the user messages that end
   `messages`, those up to the last one the thread already holds are history;
   the ones after it are new.
@@ -125,8 +126,9 @@ Each AG-UI thread is a Docker Agent session.
   `ag-ui.batches`), so any of them resent later is history.
 - A prompt a hook blocked stays in the thread but never reaches the model:
   later runs leave it out of the history they send.
-- A run needs something to answer: a request without a new user message is
-  rejected with `400 Bad Request` (`no new user message for this thread`). The
+- A run needs something to answer: a request without a new user message or
+  frontend tool result is rejected with `400 Bad Request`
+  (`no new user message for this thread`). The
   exception is a thread that still ends on a prompt, because its last run
   stored no output (it failed, or a hook blocked the prompt): resending the
   same messages submits that prompt again. It goes through the
@@ -161,8 +163,8 @@ tightened to the server's policy, never relaxed.
 
 Notes:
 
-- Tools run on the server. Tool events show progress; the client is not asked
-  to execute anything.
+- Tools run on the server, except the [frontend tools](#frontend-tools) the
+  client offers. Events of server tools show progress.
 - The server ends every message, tool call and step it started before
   `RUN_FINISHED` or `RUN_ERROR`. Nothing follows either of them.
 - Every tool call has a `TOOL_CALL_RESULT` before `RUN_FINISHED`, so a client
@@ -170,12 +172,15 @@ Notes:
   withdrew was never executed: its result is
   `(retracted: the call was not executed)`. The exception is a run paused on an
   [interrupt](#tool-approval-interrupts): its calls without a result get it in
-  the resumed run.
-- A `toolCallId` names one call within the run and the runs that resume it. Models whose tool calls are
-  parsed from text reuse IDs from one turn to the next (`call_0`): a reused ID
-  gets a suffix (`call_0-2`).
+  the resumed run. The other exception is a call to a
+  [frontend tool](#frontend-tools): the client runs it.
+- A `toolCallId` names one call of the thread, threads from earlier versions
+  included. Models reuse IDs from one turn to the next (`call_0` for tool calls parsed from text): a reused ID gets a
+  suffix (`call_0-2`), since `@ag-ui/client` merges calls that share an ID.
 - `RUN_FINISHED` means the run completed normally, or paused on an interrupt
-  when it carries `outcome: {"type": "interrupt"}`. A run that was cut short
+  when it carries `outcome: {"type": "interrupt"}`. A run that leaves calls to
+  frontend tools for the client to run carries
+  `outcome: {"type": "success", "pendingToolCallIds": [...]}`. A run that was cut short
   ends with `RUN_ERROR`, whose `code` is:
   - `canceled` for a run canceled on the server. A client that disconnects
     cancels its run and receives nothing more.
@@ -202,14 +207,14 @@ nothing: the same `threadId` still accepts a valid request.
 | ---------------- | ------------------------------------------------------------------------- |
 | `threadId`       | Required, at most 256 bytes. Starts with a letter or digit and contains only letters, digits, `.`, `_` and `-` (a UUID qualifies). |
 | `runId`          | Required, at most 256 bytes.                                               |
-| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message; those trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). The content of earlier messages is not read. |
-| `tools`          | Must be empty: frontend tools are not supported.                           |
+| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and text content; `error`, when set, must be a string. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
+| `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
-`tools` and `state` are rejected rather than silently ignored, so a client
-finds out immediately that a feature it relies on is missing. So is `resume`
+`state` is rejected rather than silently ignored, so a client finds out
+immediately that a feature it relies on is missing. So is `resume`
 when the server runs with neither `--tool-approval` nor `--elicitation`. A request with `resume` does
 not need to end with a user message.
 
@@ -284,6 +289,12 @@ confirmation is denied, and the agent is told so. `--tool-approval` lets the
 client approve it instead (see below). Likewise, an elicitation request from
 an MCP server is declined unless `--elicitation` lets the client answer it
 (see [Elicitation](#elicitation-interrupts)).
+
+The policy applies to the tools the server runs. Calls to
+[frontend tools](#frontend-tools) are the application's to run: they are not
+asked for approval, but permission deny rules and `pre_tool_use` hooks apply
+to them under every policy. They are decided before the other calls of their
+batch, so a refusal streams before an approval of the batch pauses the run.
 
 ## Tool approval (interrupts)
 
@@ -519,6 +530,85 @@ Rules:
 - The interrupt carries no `toolCallId`: MCP does not say which call raised
   the request.
 
+## Frontend tools
+
+A client offers tools that run in the application, such as a date picker or a
+confirmation dialog, in the `tools` field of `RunAgentInput`. The model calls
+them like any other tool; the application runs the call and sends its result
+in the next run.
+
+- **Who gets them.** The tools of a run are offered to the agent the thread
+  runs: the entry agent and the agents the session moves to through
+  `handoffs`, `force_handoff` or `routing`. Sub-agents reached through
+  `transfer_task` and background agents don't get them. A tool name that is
+  already a tool of one of those agents (catalog tools included) is rejected
+  with `400 Bad Request`.
+- **Per run.** The thread does not store the tools: send them on every run that
+  offers them.
+- **The call.** The run streams `TOOL_CALL_START`, `TOOL_CALL_ARGS` and
+  `TOOL_CALL_END`, but no `TOOL_CALL_RESULT`. `TOOL_CALL_ARGS` comes once the
+  call is dispatched, with the arguments `tool_input_transform` and
+  `pre_tool_use` hooks let through: the model's original arguments never
+  reach the client. Calls to server tools in the
+  same turn run as usual. The run then ends with `RUN_FINISHED` and
+  `outcome: {"type": "success", "pendingToolCallIds": ["<toolCallId>", ...]}`,
+  without calling the model again.
+- **The result.** The next run sends the result as a `tool` message whose
+  `toolCallId` is the call's, after the assistant message of the call (the
+  reference client inserts it there, before the messages of later calls). Set `error` to report
+  a failed call: the model sees the content followed by the error. The run
+  needs no new user message, and the agent that made the call continues the
+  turn, also after a handoff or a route: its routing invocation goes on, so
+  `before_agent_run` does not fire again. A new user message starts at the
+  entry agent, under a new invocation. Results the
+  thread already holds, resent as history, are ignored, including those of
+  threads from earlier versions, which kept no `ag-ui.tool-calls` records
+  (a suffixed `call_0-2` stands for the stored `call_0`). A `toolCallId` the
+  thread does not know, or a call that is no longer pending, is rejected with
+  `400 Bad Request`.
+- **No answer.** A run that sends a new user message without the result of a
+  pending call gives that call the error result
+  `the application did not answer this tool call`, streamed as its
+  `TOOL_CALL_RESULT` at the start of the run, and logs a warning with the
+  thread and call IDs. The model is never called with a call left without a
+  result. If storing the results fails, the request gets `500` and its
+  identical retry completes it: a result an earlier attempt stored is
+  streamed when the request does not carry it.
+- **Restart.** The thread stores the `toolCallId` of each call it streamed
+  (session attribute `ag-ui.tool-calls`): a pending call can be answered after
+  a server restart.
+- **Turn end.** A turn that stops for frontend calls reports the
+  `client_tool_calls` reason to [`turn_end` hooks](../../configuration/hooks/index.md).
+
+### Safety
+
+The server does not run a frontend call, so it never asks for approval and
+the [tool safety](#tool-safety) policy, which weighs what the server runs,
+neither denies it nor skips its hooks: running it is the application's
+decision. An `ask:` permission rule, a `pre_tool_use` hook that answers `ask`
+and `permission_request` hooks don't prompt for it either. Under every policy,
+a permission deny rule still refuses it, and so do `pre_tool_use` hooks unless
+an `allow:` or `ask:` rule matched it (such a match skips them, as for any
+tool). A refused call gets an error `TOOL_CALL_RESULT` in the stream
+and is not pending.
+
+### With tool approval
+
+When a turn has a frontend call and a call that needs approval, the run
+pauses on the interrupt (`outcome: {"type": "interrupt"}`, without
+`pendingToolCallIds`). The frontend call has ended in that run: send its
+result with the `resume`. A resume without it gives the call the error result
+above. An invalid result leaves the run paused, so a valid resume still
+works. The same holds for an [elicitation](#elicitation-interrupts) in the
+turn. A refused frontend call got its error result before the pause: it is
+not pending, and a result sent for it is ignored.
+
+If the interrupt expired and the client cancels it, the frontend call stays
+the client's to answer, unless the cancelling request carries its result: the
+run lists it in `pendingToolCallIds`. A cancelling request that is rejected
+leaves the interrupt as it was, so its corrected retry still reports the
+calls the interrupt left without a result.
+
 ## Current limitations
 
 - **Interrupts don't survive a restart.** Paused runs are held in memory.
@@ -530,7 +620,10 @@ Rules:
   running tool asks for (a command embedded in a skill) is not held.
 - **No messages snapshot.** No `MESSAGES_SNAPSHOT` is sent before an
   interrupt; the client keeps the history it streamed.
-- **No frontend tools.** A non-empty `tools` field is rejected.
+- **Frontend tools are for the thread's agent.** Sub-agents and background
+  agents don't get them, and a call is answered by the next run only.
+- **Tool call records grow with the thread.** The thread keeps the wire ID of
+  every call it streamed, so that IDs stay unique; they are never pruned.
 - **No shared state.** `STATE_SNAPSHOT` and `STATE_DELTA` are never sent, and a
   non-empty `state` is rejected.
 - **Text only.** Images and other attachments in user messages are rejected.
