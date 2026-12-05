@@ -684,7 +684,7 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"tool result without call": {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","content":"ok"}]}`, "messages[0].toolCallId is required"},
 		"duplicate tool result":    {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok"},{"id":"r2","role":"tool","toolCallId":"c1","content":"ok"}]}`, `messages[1]: duplicate result for tool call \"c1\"`},
 		"mistyped tool error":      {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok","error":true}]}`, "invalid RunAgentInput"},
-		"binary tool result":       {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]}]}`, "only text content is supported"},
+		"retired tool result part": {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":[{"type":"binary","mimeType":"image/png","data":"AAAA"}]}]}`, `messages[0]: content[0]: the \"binary\" part is retired`},
 		"mistyped tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":"confirm"}`, "invalid RunAgentInput"},
 		"shared state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":{"count":1}}`, "shared state is not supported"},
 		"scalar state":             {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":3}`, "shared state is not supported"},
@@ -707,8 +707,22 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"unknown role":             {`{"threadId":"t","runId":"r","messages":[{"id":"x","role":"robot","content":"Hi"}]}`, `unknown role`},
 		"history ends with bot":    {`{"threadId":"t","runId":"r","messages":[` + user + `,{"id":"a1","role":"assistant","content":"Hello"}]}`, "must end with a user message"},
 		"empty user message":       {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":"  "}]}`, "user message content is empty"},
-		"binary content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"image","source":{"type":"url","value":"https://example.com/a.png"}}]}]}`, "only text content is supported"},
-		"null content part":        {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[null]}]}`, "content[0] is not an object"},
+		"retired binary part":      {userParts(`{"type":"binary","mimeType":"image/png","data":"AAAA"}`), `content[0]: the \"binary\" part is retired`},
+		"unknown part type":        {userParts(`{"type":"sticker","source":{"type":"data","value":"AAAA","mimeType":"image/png"}}`), "content[0]: type must be one of"},
+		"untyped part":             {userParts(`{"text":"Hi"}`), "content[0]: type must be a string"},
+		"part without source":      {userParts(`{"type":"image"}`), "content[0]: source must be an object"},
+		"scalar source":            {userParts(`{"type":"image","source":"https://example.com/a.png"}`), "content[0]: source must be an object"},
+		"unknown source type":      {userParts(`{"type":"image","source":{"type":"s3","value":"bucket/a.png"}}`), "content[0]: source.type must be one of"},
+		"source without value":     {userParts(`{"type":"image","source":{"type":"data","mimeType":"image/png"}}`), "content[0]: source.value must be a string"},
+		"mistyped source value":    {userParts(`{"type":"image","source":{"type":"data","value":5,"mimeType":"image/png"}}`), "content[0]: source.value must be a string"},
+		"data without mimeType":    {userParts(`{"type":"image","source":{"type":"data","value":"AAAA"}}`), "content[0]: source.mimeType is required"},
+		"mistyped mimeType":        {userParts(`{"type":"image","source":{"type":"data","value":"AAAA","mimeType":7}}`), "content[0]: source.mimeType must be a string"},
+		"bad mimeType":             {userParts(`{"type":"image","source":{"type":"data","value":"AAAA","mimeType":"image/"}}`), "content[0]: source.mimeType is not a valid MIME type"},
+		"bad base64":               {userParts(`{"type":"image","source":{"type":"data","value":"not base64!","mimeType":"image/png"}}`), "content[0]: source.value: invalid attachment data"},
+		"data URI without comma":   {userParts(`{"type":"image","source":{"type":"url","value":"data:image/png;base64"}}`), "content[0]: source.value: data URI has no comma"},
+		"bad data URI base64":      {userParts(`{"type":"image","source":{"type":"url","value":"data:image/png;base64,@@@@"}}`), "content[0]: source.value: invalid attachment data"},
+		"null content part":        {userParts(`null`), "content[0]: must be an object"},
+		"later bad part":           {userParts(`{"type":"text","text":"Hi"}`, `{"type":"video"}`), "messages[0]: content[1]: source must be an object"},
 		"mistyped content part":    {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[{"type":"text","text":5}]}]}`, "text must be a string"},
 		"object content":           {`{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":{"text":"Hi"}}]}`, "content must be a string"},
 	} {
@@ -730,13 +744,19 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=r threadId=t", lines[len(lines)-1])
 }
 
+// userParts builds a RunAgentInput whose user message has the given raw
+// content parts.
+func userParts(parts ...string) string {
+	return `{"threadId":"t","runId":"r","messages":[{"id":"u1","role":"user","content":[` + strings.Join(parts, ",") + `]}]}`
+}
+
 func TestRun_RejectsOversizedBody(t *testing.T) {
 	t.Parallel()
 
 	prov := script(text("never"))
 	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
 
-	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", maxRequestBytes)))
+	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", int(defaultMaxRequestBytes))))
 	assert.Equal(t, http.StatusRequestEntityTooLarge, status)
 	assert.Zero(t, prov.callCount())
 
@@ -744,7 +764,7 @@ func TestRun_RejectsOversizedBody(t *testing.T) {
 	// reading the whitespace that follows a valid object.
 	padded := io.MultiReader(
 		strings.NewReader(userInput("thread-1", "run-1", "u1:Hi")),
-		strings.NewReader(strings.Repeat(" ", maxRequestBytes)),
+		strings.NewReader(strings.Repeat(" ", int(defaultMaxRequestBytes))),
 	)
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.url, padded)
 	require.NoError(t, err)
