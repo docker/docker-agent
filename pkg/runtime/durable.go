@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"sync"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -103,6 +105,17 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 	}
 	if run.Crashes >= maxRunCrashes {
 		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q died %d times in a row at the same step and was given up", sessionID, run.Crashes))
+	}
+	if retryOf := cp.State.RetryOf; retryOf != "" {
+		// An overflow can leave streamed rows at the checkpoint. The model
+		// step is still pending, and the live conversation never included them.
+		sess.Messages = slices.DeleteFunc(sess.Messages, func(item session.Item) bool {
+			if !item.IsMessage() {
+				return false
+			}
+			msg := &item.Message.Message
+			return msg.Role == chat.MessageRoleAssistant && (msg.MessageID == retryOf || msg.RetryOf == retryOf)
+		})
 	}
 	for _, opt := range opts {
 		opt(sess)

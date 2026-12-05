@@ -61,6 +61,7 @@ type streamingState struct {
 	agentName        string
 	messageID        int64 // ID of the in-flight row, 0 for none.
 	logicalID        string
+	retryOf          string
 }
 
 // newPersistenceObserver returns an observer that persists to store, or
@@ -112,13 +113,13 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 
 	switch e := event.(type) {
 	case *AgentChoiceEvent:
-		p.beginStreamingMessage(e.MessageID)
+		p.beginStreamingMessage(e.MessageID, e.retryOf)
 		p.streaming.content.WriteString(e.Content)
 		p.streaming.agentName = e.AgentName
 		p.persistStreamingContent(ctx, sess.ID)
 
 	case *AgentChoiceReasoningEvent:
-		p.beginStreamingMessage(e.MessageID)
+		p.beginStreamingMessage(e.MessageID, e.retryOf)
 		p.streaming.reasoningContent.WriteString(e.Content)
 		p.streaming.agentName = e.AgentName
 		p.persistStreamingContent(ctx, sess.ID)
@@ -222,9 +223,22 @@ func (p *PersistenceObserver) OnEvent(ctx context.Context, sess *session.Session
 	}
 }
 
-func (p *PersistenceObserver) beginStreamingMessage(id string) {
+func (p *PersistenceObserver) beginStreamingMessage(id, retryOf string) {
 	if id != p.streaming.logicalID {
-		p.streaming = streamingState{logicalID: id}
+		p.streaming = streamingState{logicalID: id, retryOf: retryOf}
+	}
+}
+
+func (s *streamingState) message() *session.Message {
+	return &session.Message{
+		AgentName: s.agentName,
+		Message: chat.Message{
+			Role:             chat.MessageRoleAssistant,
+			MessageID:        s.logicalID,
+			RetryOf:          s.retryOf,
+			Content:          s.content.String(),
+			ReasoningContent: s.reasoningContent.String(),
+		},
 	}
 }
 
@@ -234,15 +248,7 @@ func (p *PersistenceObserver) beginStreamingMessage(id string) {
 // response; we keep one row open and update it in place rather than
 // creating a row per chunk.
 func (p *PersistenceObserver) persistStreamingContent(ctx context.Context, sessionID string) {
-	msg := &session.Message{
-		AgentName: p.streaming.agentName,
-		Message: chat.Message{
-			Role:             chat.MessageRoleAssistant,
-			MessageID:        p.streaming.logicalID,
-			Content:          p.streaming.content.String(),
-			ReasoningContent: p.streaming.reasoningContent.String(),
-		},
-	}
+	msg := p.streaming.message()
 
 	if p.streaming.messageID == 0 {
 		id, err := p.store.AddMessage(ctx, sessionID, msg)

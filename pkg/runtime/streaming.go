@@ -47,6 +47,7 @@ var errStreamIdle = errors.New("model stream stalled: no data received from upst
 // and metadata such as token usage.
 type streamResult struct {
 	MessageID         string
+	RetryOf           string
 	Calls             []tools.ToolCall
 	Content           string
 	ReasoningContent  string

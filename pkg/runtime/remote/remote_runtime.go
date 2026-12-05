@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,7 +55,8 @@ type Runtime struct {
 	resolvedDefault   string
 	resolvedDefaultMu sync.Mutex
 
-	// submitted counts, per session, the messages the server has accepted.
+	// submitted counts the user and assistant rows consumed by accepted requests,
+	// including skipped attempts so marking an earlier row cannot move the cursor.
 	// A session first seen here is assumed to hold only unsent input.
 	submitted map[string]int
 
@@ -487,15 +489,16 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		}
 		defer r.reconcileMu.RUnlock()
 
-		messages := r.convertSessionMessages(sess)
+		history := sess.GetAllMessages()
 		r.stateMu.Lock()
 		if r.sessionID != sess.ID {
 			clear(r.pendingOAuthElicitations)
 		}
 		r.sessionID = sess.ID
 		// The server appends every message it receives to the session.
-		pending := messages[min(r.submitted[sess.ID], len(messages)):]
+		submitted := r.submitted[sess.ID]
 		r.stateMu.Unlock()
+		pending, next := pendingSessionMessages(history, submitted)
 		r.startBackgroundEvents(ctx, sess.ID)
 
 		// Snapshot the queued override but do NOT clear it yet: if the
@@ -522,7 +525,7 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		}
 
 		r.stateMu.Lock()
-		r.submitted[sess.ID] = len(messages)
+		r.submitted[sess.ID] = next
 		r.stateMu.Unlock()
 
 		// Server accepted the request, so the override (if any) has been
@@ -653,20 +656,29 @@ func (r *Runtime) Summarize(ctx context.Context, sess *session.Session, _ string
 	sink.Emit(agentruntime.SessionSummary(sess.ID, "Session compacted successfully", r.currentAgent, 0, 0, "", nil))
 }
 
-func (r *Runtime) convertSessionMessages(sess *session.Session) []api.Message {
-	sessionMessages := sess.GetAllMessages()
-	messages := make([]api.Message, 0, len(sessionMessages))
-
-	for i := range sessionMessages {
-		if sessionMessages[i].Message.Role == chat.MessageRoleUser || sessionMessages[i].Message.Role == chat.MessageRoleAssistant {
-			messages = append(messages, api.Message{
-				Role:    sessionMessages[i].Message.Role,
-				Content: sessionMessages[i].Message.Content,
-			})
+func pendingSessionMessages(history []session.Message, submitted int) ([]api.Message, int) {
+	seen := 0
+	for i := range history {
+		if role := history[i].Message.Role; role == chat.MessageRoleUser || role == chat.MessageRoleAssistant {
+			seen++
 		}
 	}
-
-	return messages
+	remaining := max(0, seen-submitted)
+	pending := make([]api.Message, 0, remaining)
+	var retries chat.StreamRetryHistory
+	for i := len(history) - 1; i >= 0 && remaining > 0; i-- {
+		msg := &history[i].Message
+		if msg.Role != chat.MessageRoleUser && msg.Role != chat.MessageRoleAssistant {
+			continue
+		}
+		remaining--
+		if retries.Superseded(msg) {
+			continue
+		}
+		pending = append(pending, api.Message{Role: msg.Role, Content: msg.Content})
+	}
+	slices.Reverse(pending)
+	return pending, seen
 }
 
 func (r *Runtime) trackOAuthElicitation(event agentruntime.Event) {

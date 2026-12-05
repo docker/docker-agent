@@ -536,6 +536,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			ls.ToolModelOverride = ""
 			ls.PrevTurnMadeToolCalls = false
 			ls.StructuredOutputReminders = 0
+			ls.RetryOf = ""
 			ls.PrevAgentName = a.Name()
 		}
 
@@ -633,6 +634,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			// Drain steer messages queued while idle or before the first model call
 			// (covers idle-window and first-turn-miss races).
 			if sr := r.drainAndEmitSteered(ctx, sess, a, sink); sr.drained {
+				ls.RetryOf = ""
 				if r.applySteering(ctx, sess, a, ls, sr, sink) {
 					return
 				}
@@ -715,6 +717,8 @@ type runState struct {
 	OverflowCompactions int    `json:"overflow_compactions,omitempty"`
 	ToolModelOverride   string `json:"tool_model_override,omitempty"`
 	PrevAgentName       string `json:"prev_agent_name,omitempty"`
+	// RetryOf survives an overflow compaction before the next model step.
+	RetryOf string `json:"retry_of,omitempty"`
 	// Context that session_start and user_prompt_submit hooks added to the
 	// run. It rides with every model call and never enters the transcript.
 	SessionStartMsgs       []chat.Message              `json:"session_start_msgs,omitempty"`
@@ -1024,7 +1028,8 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		}
 		return nil
 	}
-	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, ls.idleRetry, admitIdleRetry)
+	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, ls.RetryOf, ls.idleRetry, admitIdleRetry)
+	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
 		endStreamSpan()
 		return nil, turnExit, turnEndReasonBudgetExceeded
@@ -1033,6 +1038,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
+			ls.RetryOf = res.RetryOf
 			return nil, turnContinue, turnEndReasonError
 		}
 		return nil, turnExit, turnEndReasonError
@@ -1422,6 +1428,9 @@ func (r *LocalRuntime) recordAssistantMessage(
 			return nil
 		}
 		res.Content = ""
+		if res.ReasoningContent == "" {
+			res.RetryOf = ""
+		}
 	}
 
 	// Sanitize tool call names before persisting. A model may hallucinate
@@ -1480,6 +1489,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 
 	assistantMessage := chat.Message{
 		MessageID:         res.MessageID,
+		RetryOf:           res.RetryOf,
 		Role:              chat.MessageRoleAssistant,
 		Content:           res.Content,
 		ReasoningContent:  res.ReasoningContent,
