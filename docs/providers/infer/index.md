@@ -113,9 +113,10 @@ isn't carried over:
 
 - Docker Agent sends no thinking settings for Claude models through this
   provider, so `thinking_budget` has no effect on them.
-- Gemini tool calls depend on that record coming back. Tool calls with Gemini
-  models through this provider weren't checked, so the examples on this page
-  use Claude.
+- Without the record, a streamed tool call round trip still completed with
+  `infer/claude-opus-5-5:low-cost`, `infer/gemini-3.1-pro-preview:official`
+  and `infer/gemini-3.8-flash:low-cost`: the tool result went back in a second
+  request and the model used it. Other models weren't checked.
 
 ## How It Works
 
