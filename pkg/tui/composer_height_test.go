@@ -239,16 +239,3 @@ func TestComposerWrappedDraftAfterTerminalResize(t *testing.T) {
 	require.Contains(t, ansi.Strip(root.activeTab.editor.View()), "first")
 	require.Equal(t, draft, root.activeTab.editor.Value())
 }
-
-func TestSpeechSendResetsManualComposerHeight(t *testing.T) {
-	root, _, _ := frozenClockRoot(t, 80, 30)
-	root.Update(messages.RestorePendingMessagesMsg{Content: composerDraft})
-	root.handleEditorResize(root.composerDock().separatorTop - 2)
-	require.NotZero(t, root.composer.manualRows)
-
-	cmd := root.sendSpeechDraft(&speechRun{tab: root.activeTab, editor: root.activeTab.editor})
-	require.NotNil(t, cmd)
-	require.Empty(t, root.activeTab.editor.Value())
-	require.Zero(t, root.composer.manualRows)
-	require.True(t, root.composer.motion.Running())
-}

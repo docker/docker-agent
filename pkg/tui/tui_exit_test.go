@@ -191,11 +191,8 @@ func (m *mockEditor) BannerHeight() int                      { return 0 }
 func (m *mockEditor) AttachmentAt(int) (editor.AttachmentPreview, bool) {
 	return editor.AttachmentPreview{}, false
 }
-func (m *mockEditor) SetRecording(bool) tea.Cmd                   { return nil }
-func (m *mockEditor) IsRecording() bool                           { return false }
 func (m *mockEditor) IsHistorySearchActive() bool                 { return false }
 func (m *mockEditor) EnterHistorySearch() (layout.Model, tea.Cmd) { return m, nil }
-func (m *mockEditor) SendContent() tea.Cmd                        { return nil }
 
 // collectMsgs executes a command (or batch/sequence of commands) and collects all returned messages.
 func collectMsgs(cmd tea.Cmd) []tea.Msg {
@@ -257,7 +254,6 @@ func newTestModel(tb testing.TB) (*appModel, *mockEditor) {
 		ctx:          tb.Context,
 		tabs:         map[string]*tabModel{"test": tab},
 		activeTab:    tab,
-		transcriber:  &fakeTranscriber{},
 		notification: notification.New(),
 		dialogMgr:    dialog.New(),
 		completions:  completion.New(),

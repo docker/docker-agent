@@ -20,8 +20,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/docker/docker-agent/pkg/app"
-	"github.com/docker/docker-agent/pkg/audio/transcribe"
-	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/plans"
@@ -187,14 +185,6 @@ type appModel struct {
 	statusBar            statusbar.StatusBar
 	completions          completion.Manager
 
-	// Speech-to-text
-	envProvider  environment.Provider
-	transcriber  Transcriber
-	speechMu     sync.Mutex
-	speechCtx    context.Context //nolint:containedctx // Owns transcription across UI and external shutdown.
-	cancelSpeech context.CancelFunc
-	speech       *speechRun
-
 	// Lean-mode working indicator
 	workingSpinner spinner.Spinner
 
@@ -335,15 +325,6 @@ type themeFileWatcher interface {
 	Run(ctx context.Context, themeRef string, ready func()) error
 }
 
-// Transcriber is the speech-to-text interface used by the TUI. It is an
-// interface (rather than the concrete *transcribe.Transcriber) so that tests
-// can inject a fake implementation via WithTranscriber and so that the TUI
-// does not depend on a concrete audio backend.
-type Transcriber interface {
-	Run(ctx context.Context, finish <-chan struct{}, handler transcribe.TranscriptHandler, ready func(context.Context)) error
-	IsSupported() bool
-}
-
 // Option configures the TUI.
 type Option func(*appModel)
 
@@ -457,14 +438,6 @@ func WithAppName(name string) Option {
 	}
 }
 
-// WithEnvProvider sets the secret chain used by /speak to read
-// OPENAI_API_KEY. If not provided, defaults to environment.NewDefaultProvider().
-func WithEnvProvider(env environment.Provider) Option {
-	return func(m *appModel) {
-		m.envProvider = env
-	}
-}
-
 // WithVersion sets the application version.
 //
 // If not provided, defaults to version.Version.
@@ -517,17 +490,6 @@ func WithCommandBuilder(
 	}
 }
 
-// WithTranscriber overrides the speech-to-text backend used by the TUI. This
-// is intended for tests that need to exercise speech handlers without
-// connecting to a real audio device or external API.
-func WithTranscriber(t Transcriber) Option {
-	return func(m *appModel) {
-		if t != nil {
-			m.transcriber = t
-		}
-	}
-}
-
 // WithToolRenderers registers custom tool-call renderers for this TUI, keyed by tool name
 // (e.g. "add") or a "category:<name>" key (e.g. "category:compute"). Registered
 // renderers take precedence over the built-in ones, letting an embedder customize
@@ -548,7 +510,6 @@ func WithToolRenderers(renderers map[string]tool.Builder) Option {
 func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initialWorkingDir string, cleanup func(), opts ...Option) tea.Model {
 	tuiCtx := func() context.Context { return context.WithoutCancel(ctx) }
 	themeCtx, cancelThemes := context.WithCancel(ctx)
-	speechCtx, cancelSpeech := context.WithCancel(ctx)
 
 	ar := animation.NewRuntime()
 
@@ -587,8 +548,6 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		shutdownDone:  ctx.Done(),
 		themeCtx:      themeCtx,
 		cancelThemes:  cancelThemes,
-		speechCtx:     speechCtx,
-		cancelSpeech:  cancelSpeech,
 		themeChanges:  make(chan messages.ThemeFileChangedMsg),
 		toolRenderers: tooldefaults.NewRegistry(),
 		buildCommandCategories: func(ctx context.Context, _ tea.Model) []commands.Category {
@@ -622,12 +581,6 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	// Apply options
 	for _, opt := range opts {
 		opt(m)
-	}
-	if m.transcriber == nil {
-		if m.envProvider == nil {
-			m.envProvider = environment.NewDefaultProvider()
-		}
-		m.transcriber = transcribe.New(m.envProvider)
 	}
 
 	// Create initial editor (after options are applied so command builder is set)
@@ -832,9 +785,6 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	m.resetResizeGrips()
 	m.cancelSidebarPlanEdit()
 	tab := m.ensureTab(tabID)
-	if run := m.stopSpeechForTab(tab); run != nil {
-		run.editor.SetRecording(false)
-	}
 	if tab.chatPage != nil {
 		m.retireAttention(tab)
 		chat.Cleanup(tab.chatPage)
@@ -1763,21 +1713,6 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case messages.CancelLayoutPreviewMsg:
 		return m.applyLayoutSettings(msg.Original)
 
-	// --- Speech-to-text ---
-
-	case messages.StartSpeakMsg:
-		if !m.transcriber.IsSupported() {
-			return m, notification.InfoCmd("Speech-to-text is only supported on macOS")
-		}
-		return m.handleStartSpeak()
-
-	case messages.StopSpeakMsg:
-		return m.handleStopSpeak()
-
-	case speechEvent:
-		model, cmd := m.handleSpeechEvent(msg)
-		return model, tea.Batch(cmd, m.syncComposerHeight())
-
 	// --- MCP prompts ---
 
 	case messages.ShowMCPPromptInputMsg:
@@ -2276,7 +2211,6 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 		m.resetResizeGrips()
 		m.resetComposerHeight()
 		chat.CancelStartupBanner(outgoing.chatPage)
-		m.cancelSpeechSend(outgoing)
 		m.parkAttention(outgoing)
 	}
 
@@ -2462,7 +2396,6 @@ func (m *appModel) handleCloseTab(sessionID string) (tea.Model, tea.Cmd) {
 
 	// Clean up per-session state
 	if tab := m.tabs[sessionID]; tab != nil {
-		m.stopSpeechForTab(tab)
 		if tab.chatPage != nil {
 			chat.Cleanup(tab.chatPage)
 		}
@@ -2569,11 +2502,7 @@ func (m *appModel) Bindings() []key.Binding {
 	return []key.Binding{keys.Help}
 }
 
-var (
-	transcriptionEnterKey  = key.NewBinding(key.WithKeys("enter"))
-	transcriptionEscapeKey = key.NewBinding(key.WithKeys("esc"))
-	sidebarPlanCancelKey   = key.NewBinding(key.WithKeys("esc"))
-)
+var sidebarPlanCancelKey = key.NewBinding(key.WithKeys("esc"))
 
 // handleKeyPress handles all keyboard input with proper priority routing.
 func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -2585,16 +2514,6 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if key.Matches(msg, sidebarPlanCancelKey) && m.sidebarPlanEditInFlight {
 		m.cancelSidebarPlanEdit()
 		return m, nil
-	}
-	// Check if we should stop transcription on Enter or Escape
-	if m.isTranscribing() {
-		switch {
-		case key.Matches(msg, transcriptionEnterKey):
-			return m.handleFinishSpeak()
-
-		case key.Matches(msg, transcriptionEscapeKey):
-			return m.handleStopSpeak()
-		}
 	}
 
 	keys := core.GetKeys()
@@ -2698,7 +2617,7 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.openExternalEditor()
 
 	case key.Matches(msg, keys.HistorySearch):
-		if m.focusedPanel == PanelEditor && !m.activeTab.editor.IsRecording() {
+		if m.focusedPanel == PanelEditor {
 			model, cmd := m.activeTab.editor.EnterHistorySearch()
 			m.activeTab.editor = model.(editor.Editor)
 			return m, tea.Batch(cmd, m.syncComposerHeight())
@@ -3503,10 +3422,6 @@ func (m *appModel) shutdownTimeoutOrDefault() time.Duration {
 // exit) and the context watcher (external cancellation).
 func (m *appModel) cleanupManagedResources() {
 	m.cleanupOnce.Do(func() {
-		if m.cancelSpeech != nil {
-			m.cancelSpeech()
-		}
-		m.stopSpeech()
 		if m.cancelThemes != nil {
 			m.cancelThemes()
 		}
@@ -3544,9 +3459,6 @@ func (m *appModel) Shutdown() {
 func (m *appModel) cleanupAll() {
 	m.cleanupAllOnce.Do(func() {
 		m.composer.motion.Cancel()
-		if m.cancelSpeech != nil {
-			m.cancelSpeech()
-		}
 		for _, tab := range m.tabs {
 			if tab.editor != nil {
 				tab.editor.Cleanup()
