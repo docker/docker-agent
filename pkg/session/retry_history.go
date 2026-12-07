@@ -26,20 +26,25 @@ func IsEmptyStreamRetry(msg *chat.Message) bool {
 // The zero value is ready to use.
 type StreamRetryHistory map[string]struct{}
 
-// Skip records the retry for older messages and reports whether to omit msg
-// from the conversation. A completed retry without a reply still supersedes older attempts.
+// Skip reports whether to omit msg and records any supersession of older attempts.
+// An empty retry supersedes older attempts only once it has a finish reason.
 func (h *StreamRetryHistory) Skip(msg *chat.Message) bool {
 	root := StreamRetryRoot(msg)
 	if root == "" {
 		return false
 	}
 	_, superseded := (*h)[root]
-	if msg.RetryOf == "" {
+	if superseded || msg.RetryOf == "" {
 		return superseded
+	}
+	empty := IsEmptyStreamRetry(msg)
+	if empty && msg.FinishReason == "" {
+		// A server fallback can clear streamed reasoning before the retry finishes.
+		return true
 	}
 	if *h == nil {
 		*h = make(StreamRetryHistory)
 	}
 	(*h)[root] = struct{}{}
-	return superseded || IsEmptyStreamRetry(msg)
+	return empty
 }

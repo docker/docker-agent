@@ -197,6 +197,41 @@ func TestStreamRetryWaitsForOutputBeforeReplacingPartial(t *testing.T) {
 	assert.Equal(t, "replacement", saved.GetLastAssistantMessageContent())
 }
 
+func TestStreamRetryReasoningResetKeepsPreviousPartialOnFailure(t *testing.T) {
+	t.Parallel()
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	first := newStreamBuilder().AddContent("first partial").Build()
+	retry := newStreamBuilder().
+		AddReasoning("discarded reasoning").
+		AddServerFallback("test/main", "test/fallback").
+		Build()
+	model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+		&failingReplyStream{mockStream: first, err: io.ErrUnexpectedEOF},
+		&failingReplyStream{mockStream: retry, err: io.ErrUnexpectedEOF},
+	}}
+	root := agent.New("root", "test", agent.WithModel(model), agent.WithFallbackRetries(1))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("prompt"))
+	events := drainRunStream(t, rt, sess)
+	require.True(t, hasEventOfType[*AgentChoiceReasoningResetEvent](events))
+	require.True(t, hasEventOfType[*ErrorEvent](events))
+
+	reloaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	raw := reloaded.GetAllMessages()
+	require.Len(t, raw, 3)
+	assert.Equal(t, "first partial", raw[1].Message.Content)
+	assert.Empty(t, raw[2].Message.ReasoningContent)
+	assert.Equal(t, raw[1].Message.MessageID, raw[2].Message.RetryOf)
+	assert.Equal(t, raw[:2], reloaded.OwnMessages())
+	prompt := reloaded.GetMessages(root)
+	require.Len(t, prompt, 3)
+	assert.Equal(t, "first partial", prompt[2].Content)
+}
+
 func TestSQLiteRetryInsertFailure(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
