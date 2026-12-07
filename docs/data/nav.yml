@@ -215,6 +215,8 @@
       url: /providers/hopbase/
     - title: Hugging Face
       url: /providers/huggingface/
+    - title: Infer
+      url: /providers/infer/
     - title: Local Models
       url: /providers/local/
     - title: Lunaroute

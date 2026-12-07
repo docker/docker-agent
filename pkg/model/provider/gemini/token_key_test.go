@@ -156,7 +156,7 @@ func TestNewClient_VertexAIFlag(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash", ProviderOpts: tt.opts}
+			cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-4-neon", ProviderOpts: tt.opts}
 			env := environment.NewMapEnvProvider(map[string]string{
 				"GOOGLE_GENAI_USE_VERTEXAI": tt.flag,
 				"GOOGLE_CLOUD_PROJECT":      "test-project",

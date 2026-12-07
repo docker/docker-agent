@@ -1,13 +1,8 @@
 package gemini
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"net/http/httptest"
-	"slices"
-	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -24,139 +19,39 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-func TestWantsImageResponseModalities(t *testing.T) {
+func TestWantsImageOutput(t *testing.T) {
 	t.Parallel()
 
 	tests := []struct {
-		name       string
-		apiSurface string
-		enabled    bool
-		opts       []options.Opt
-		want       bool
+		name    string
+		enabled bool
+		opts    []options.Opt
+		want    bool
 	}{
-		{name: "gateway, enabled: present", apiSurface: apiSurfaceGateway, enabled: true, want: true},
-		{name: "direct Gemini API, enabled: present", apiSurface: apiSurfaceGeminiAPI, enabled: true, want: true},
-		{name: "Vertex AI, enabled: present", apiSurface: apiSurfaceVertexAI, enabled: true, want: true},
-		{name: "gateway, disabled: absent", apiSurface: apiSurfaceGateway},
-		{name: "direct Gemini API, disabled: absent", apiSurface: apiSurfaceGeminiAPI},
-		{name: "unknown surface, enabled: absent", apiSurface: "unknown", enabled: true},
-		{name: "empty surface, enabled: absent", enabled: true},
-		{
-			name: "gateway, enabled, generating title: absent", apiSurface: apiSurfaceGateway, enabled: true,
-			opts: []options.Opt{options.WithGeneratingTitle()},
-		},
-		{
-			name: "gateway, enabled, compacting: absent", apiSurface: apiSurfaceGateway, enabled: true,
-			opts: []options.Opt{options.WithCompacting()},
-		},
+		{name: "enabled", enabled: true, want: true},
+		{name: "disabled"},
+		{name: "generating title", enabled: true, opts: []options.Opt{options.WithGeneratingTitle()}},
+		{name: "compacting", enabled: true, opts: []options.Opt{options.WithCompacting()}},
+		{name: "text only", enabled: true, opts: []options.Opt{options.WithTextOnly()}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-
-			client := &Client{
-				Config: base.Config{
-					ModelOptions: options.Apply(tt.opts...),
-				},
-				apiSurface: tt.apiSurface,
-			}
-
-			assert.Equal(t, tt.want, client.wantsImageResponseModalities(tt.enabled))
+			client := &Client{Config: base.Config{ModelOptions: options.Apply(tt.opts...)}}
+			assert.Equal(t, tt.want, client.wantsImageOutput(tt.enabled))
 		})
 	}
 }
 
-// capturedRequests is a mutex-guarded log of raw request bodies received by
-// a [newBodyCapturingGeminiServer], letting tests assert exactly what was
-// (or, cheaply, was not — an empty log) serialized onto the wire.
-type capturedRequests struct {
-	mu     sync.Mutex
-	bodies [][]byte
-}
-
-func (c *capturedRequests) add(b []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.bodies = append(c.bodies, b)
-}
-
-func (c *capturedRequests) all() [][]byte {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return slices.Clone(c.bodies)
-}
-
-// newBodyCapturingGeminiServer starts an httptest server that records the
-// raw request body of every call it receives before responding via
-// respond, so tests can decode the exact generationConfig sent on the wire.
-func newBodyCapturingGeminiServer(t *testing.T, respond func(w http.ResponseWriter)) (*httptest.Server, *capturedRequests) {
+func responseFormatsInBody(t *testing.T, body []byte) []string {
 	t.Helper()
-	geminiintegration.Require(t)
-	captured := &capturedRequests{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
-		captured.add(body)
-		respond(w)
-	}))
-	t.Cleanup(server.Close)
-	return server, captured
+	return responseFormatTypes(decodeInteractionRequest(t, body))
 }
 
-// writeGeminiGenerateContentJSONResponse writes a minimal, non-streaming
-// Gemini generateContent JSON response whose sole text part is text (used
-// for Rerank, which does not use the SSE streaming endpoint).
-func writeGeminiGenerateContentJSONResponse(w http.ResponseWriter, text string) {
-	w.Header().Set("Content-Type", "application/json")
-	payload, _ := json.Marshal(map[string]any{
-		"candidates": []map[string]any{{
-			"content": map[string]any{
-				"role":  "model",
-				"parts": []map[string]any{{"text": text}},
-			},
-		}},
-	})
-	_, _ = w.Write(payload)
-}
-
-// responseModalitiesInBody decodes body's generationConfig.responseModalities
-// (see genai's generateContentConfigToMldev, which nests the serialized
-// GenerateContentConfig under a top-level "generationConfig" key for the
-// Gemini Developer API), returning nil when either key is absent.
-func responseModalitiesInBody(t *testing.T, body []byte) []string {
-	t.Helper()
-
-	var req map[string]any
-	require.NoError(t, json.Unmarshal(body, &req))
-
-	genCfg, ok := req["generationConfig"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	raw, ok := genCfg["responseModalities"].([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]string, len(raw))
-	for i, v := range raw {
-		out[i], _ = v.(string)
-	}
-	return out
-}
-
-func drainStream(t *testing.T, stream chat.MessageStream) {
-	t.Helper()
-	defer stream.Close()
-	for {
-		if _, err := stream.Recv(); err != nil {
-			break
-		}
-	}
-}
-
-// TestCreateChatCompletionStream_ImageResponseModalities_PositiveRoutes pins
-// that supported Gemini surfaces request TEXT+IMAGE output in that order.
-func TestCreateChatCompletionStream_ImageResponseModalities_PositiveRoutes(t *testing.T) {
+// TestCreateChatCompletionStream_ImageOutputFormats_PositiveRoutes pins
+// that supported Gemini surfaces request text and image output, in that order.
+func TestCreateChatCompletionStream_ImageOutputFormats_PositiveRoutes(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
 
@@ -169,7 +64,7 @@ func TestCreateChatCompletionStream_ImageResponseModalities_PositiveRoutes(t *te
 		{
 			name: "gateway",
 			cfg: func(string) *latest.ModelConfig {
-				return &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image", OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
+				return &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image", OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
 			},
 			env:     map[string]string{environment.DockerDesktopTokenEnv: "test-dd-token"},
 			gateway: true,
@@ -177,7 +72,7 @@ func TestCreateChatCompletionStream_ImageResponseModalities_PositiveRoutes(t *te
 		{
 			name: "direct Gemini API",
 			cfg: func(serverURL string) *latest.ModelConfig {
-				return &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image", BaseURL: serverURL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
+				return &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image", BaseURL: serverURL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
 			},
 			env: map[string]string{"GOOGLE_API_KEY": "test-key"},
 		},
@@ -200,12 +95,12 @@ func TestCreateChatCompletionStream_ImageResponseModalities_PositiveRoutes(t *te
 
 			bodies := captured.all()
 			require.Len(t, bodies, 1)
-			assert.Equal(t, []string{"TEXT", "IMAGE"}, responseModalitiesInBody(t, bodies[0]))
+			assert.Equal(t, []string{"text", "image"}, responseFormatsInBody(t, bodies[0]))
 		})
 	}
 }
 
-func TestCreateChatCompletionStream_ImageResponseModalities_GoogleSurfaces(t *testing.T) {
+func TestCreateChatCompletionStream_ImageOutputFormats_GoogleSurfaces(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
 
@@ -221,13 +116,13 @@ func TestCreateChatCompletionStream_ImageResponseModalities_GoogleSurfaces(t *te
 		opts     []options.Opt
 		want     []string
 	}{
-		{name: "catalogue enables omitted declaration", model: "image-model", want: []string{"TEXT", "IMAGE"}},
-		{name: "catalogue enables empty block", model: "image-model", declared: &latest.OutputCapabilitiesConfig{}, want: []string{"TEXT", "IMAGE"}},
+		{name: "catalogue enables omitted declaration", model: "image-model", want: []string{"text", "image"}},
+		{name: "catalogue enables empty block", model: "image-model", declared: &latest.OutputCapabilitiesConfig{}, want: []string{"text", "image"}},
 		{name: "explicit false beats catalogue", model: "image-model", declared: &latest.OutputCapabilitiesConfig{Image: new(false)}},
 		{name: "unknown model stays off", model: "unknown-image-model"},
-		{name: "explicit true enables unknown model", model: "unknown-image-model", declared: &latest.OutputCapabilitiesConfig{Image: new(true)}, want: []string{"TEXT", "IMAGE"}},
-		{name: "catalogue enabled title omits modalities", model: "image-model", opts: []options.Opt{options.WithGeneratingTitle()}},
-		{name: "catalogue enabled compaction omits modalities", model: "image-model", opts: []options.Opt{options.WithCompacting()}},
+		{name: "explicit true enables unknown model", model: "unknown-image-model", declared: &latest.OutputCapabilitiesConfig{Image: new(true)}, want: []string{"text", "image"}},
+		{name: "catalogue enabled title omits image output", model: "image-model", opts: []options.Opt{options.WithGeneratingTitle()}},
+		{name: "catalogue enabled compaction omits image output", model: "image-model", opts: []options.Opt{options.WithCompacting()}},
 	}
 	for _, gateway := range []bool{false, true} {
 		for _, tt := range tests {
@@ -249,27 +144,26 @@ func TestCreateChatCompletionStream_ImageResponseModalities_GoogleSurfaces(t *te
 				drainStream(t, stream)
 				bodies := captured.all()
 				require.Len(t, bodies, 1)
-				assert.Equal(t, tt.want, responseModalitiesInBody(t, bodies[0]))
+				assert.Equal(t, tt.want, responseFormatsInBody(t, bodies[0]))
 			})
 		}
 	}
 }
 
-// TestRerank_NeverSetsResponseModalities pins that Rerank — which shares
-// buildConfig with CreateChatCompletionStream but must retain its own
-// structured-output-only config — never gains response modalities, even on
-// a model explicitly declared image-output-capable.
-func TestRerank_NeverSetsResponseModalities(t *testing.T) {
+// TestRerank_NeverRequestsImageOutput pins that Rerank keeps its
+// structured-output-only response format, even on a model explicitly declared
+// image-output-capable.
+func TestRerank_NeverRequestsImageOutput(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
 
 	server, captured := newBodyCapturingGeminiServer(t, func(w http.ResponseWriter) {
-		writeGeminiGenerateContentJSONResponse(w, `{"scores":[1]}`)
+		writeInteractionJSONResponse(w, `{"scores":[1]}`)
 	})
 
 	cfg := &latest.ModelConfig{
 		Provider:           "google",
-		Model:              "gemini-2.5-flash-image",
+		Model:              "gemini-3.1-flash-image",
 		OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 	}
 	env := environment.NewMapEnvProvider(map[string]string{
@@ -284,15 +178,15 @@ func TestRerank_NeverSetsResponseModalities(t *testing.T) {
 
 	bodies := captured.all()
 	require.Len(t, bodies, 1)
-	assert.Nil(t, responseModalitiesInBody(t, bodies[0]), "Rerank must never request response modalities")
+	assert.Equal(t, []string{"text"}, responseFormatsInBody(t, bodies[0]), "Rerank must only request JSON text")
 }
 
-// TestCreateChatCompletionStream_ImageResponseModalities_GuardRejectedRoutesNeverDispatch
+// TestCreateChatCompletionStream_ImageOutputFormats_GuardRejectedRoutesNeverDispatch
 // preserves guard precedence: on every declared-image route, a request shape
 // the guard rejects (custom function tools or structured output) must still
-// make zero provider calls, so nothing — including response modalities — is
+// make zero provider calls, so nothing — including output formats — is
 // ever serialized onto the wire. Server-side built-ins remain dispatchable.
-func TestCreateChatCompletionStream_ImageResponseModalities_GuardRejectedRoutesNeverDispatch(t *testing.T) {
+func TestCreateChatCompletionStream_ImageOutputFormats_GuardRejectedRoutesNeverDispatch(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
 
@@ -300,7 +194,7 @@ func TestCreateChatCompletionStream_ImageResponseModalities_GuardRejectedRoutesN
 		t.Helper()
 		cfg := &latest.ModelConfig{
 			Provider:           "google",
-			Model:              "gemini-2.5-flash-image",
+			Model:              "gemini-3.1-flash-image",
 			OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
@@ -317,7 +211,7 @@ func TestCreateChatCompletionStream_ImageResponseModalities_GuardRejectedRoutesN
 		require.Nil(t, stream)
 		var incompatible *ImageOutputRequestIncompatibleError
 		require.ErrorAs(t, err, &incompatible)
-		assert.Empty(t, captured.all(), "guard rejection must dispatch nothing, so no modalities are ever serialized")
+		assert.Empty(t, captured.all(), "guard rejection must dispatch nothing, so no output formats are ever serialized")
 	}
 
 	t.Run("custom function tools rejected", func(t *testing.T) {
@@ -349,7 +243,7 @@ func TestCreateChatCompletionStream_ImageResponseModalities_GuardRejectedRoutesN
 			}
 		}
 		require.Len(t, captured.all(), 1)
-		assert.Equal(t, []string{"TEXT", "IMAGE"}, responseModalitiesInBody(t, captured.all()[0]))
+		assert.Equal(t, []string{"text", "image"}, responseFormatsInBody(t, captured.all()[0]))
 	})
 
 	t.Run("structured output rejected", func(t *testing.T) {

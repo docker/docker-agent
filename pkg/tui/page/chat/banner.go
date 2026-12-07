@@ -21,6 +21,7 @@ func (p *chatPage) cancelBanner() {
 	p.bannerMotion.Stop()
 	p.bannerFlock = banner.Flock{}
 	p.bannerSnowMotion.Stop()
+	p.bannerSnow.Leave()
 }
 
 // SyncBannerSnow keeps snow ticking exactly while the banner is on screen.
@@ -47,6 +48,7 @@ func LeaveBanner(page Page) tea.Cmd {
 }
 
 func (p *chatPage) leaveBanner() tea.Cmd {
+	p.bannerSnow.Leave()
 	if p.bannerFlock.Leave() {
 		return p.bannerMotion.Start()
 	}
@@ -58,6 +60,7 @@ func ResetBanner(page Page) {
 	if p, ok := page.(*chatPage); ok {
 		p.bannerMotion.Stop()
 		p.bannerFlock = banner.Flock{}
+		p.bannerSnow.Leave()
 	}
 }
 
@@ -110,6 +113,15 @@ func CompositeBanner(page Page, base string, width, height, top int, masks []ima
 
 func (p *chatPage) pointBanner(x, y int, click bool) tea.Cmd {
 	sl := p.computeSidebarLayout()
+	if p.bannerSnowMotion.IsActive() {
+		size := image.Pt(sl.chatWidth, sl.chatHeight)
+		pt := image.Pt(x, y).Sub(p.chatOrigin(sl))
+		if pt.In(image.Rectangle{Max: size}) {
+			p.bannerSnow.Point(pt.X, pt.Y, size)
+		} else {
+			p.bannerSnow.Leave()
+		}
+	}
 	origin := p.bannerOrigin(sl)
 	x -= origin.X
 	y -= origin.Y
@@ -120,7 +132,10 @@ func (p *chatPage) pointBanner(x, y int, click bool) tea.Cmd {
 	}
 	inside := x >= left && x < right && y >= 0 && y < banner.Height
 	if !p.bannerInteractive || !p.bannerVisible(sl) || (!inside && !p.bannerFlock.Near(float64(x), float64(y), p.bannerProgress(), sl.chatWidth)) {
-		return p.leaveBanner()
+		if p.bannerFlock.Leave() {
+			return p.bannerMotion.Start()
+		}
+		return nil
 	}
 	p.bannerFlock.Point(float64(x), float64(y), click, p.bannerProgress(), sl.chatWidth)
 	return p.bannerMotion.Start()

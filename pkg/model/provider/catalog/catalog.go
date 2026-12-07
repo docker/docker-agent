@@ -51,6 +51,9 @@ type Provider struct {
 	// OpenAIVendor identifies genuine OpenAI model hosts, gating OpenAI-only wire fields.
 	// Speaking the OpenAI-compatible protocol alone does not qualify.
 	OpenAIVendor bool `json:"openai_vendor,omitempty"`
+	// UnsupportedInputModalities lists models.dev input modalities that requests to this
+	// provider cannot carry, such as video over Chat Completions; the model picker omits them.
+	UnsupportedInputModalities []string `json:"unsupported_input_modalities,omitempty"`
 	// Headers supplies default HTTP headers; user http_headers override them case-insensitively.
 	Headers map[string]string `json:"headers,omitempty"`
 	// QueryParams maps string-valued provider_opts keys to URL query parameter names.

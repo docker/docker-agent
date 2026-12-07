@@ -268,9 +268,6 @@ func modelSupportsThinkingLocally(cfg *latest.ModelConfig) bool {
 		return true
 	}
 	model := strings.ToLower(cfg.Model)
-	if strings.HasPrefix(model, "gemini-2.5") {
-		return true
-	}
 	// Claude family (Anthropic / Bedrock / Vertex) supports adaptive thinking.
 	if modelinfo.IsBedrockClaudeID(cfg.Model) || strings.HasPrefix(model, "claude-") {
 		return true

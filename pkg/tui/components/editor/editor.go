@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -85,16 +84,10 @@ type Editor interface {
 	GetSize() (width, height int)
 	BannerHeight() int
 	AttachmentAt(x int) (AttachmentPreview, bool)
-	// SetRecording sets the recording mode which shows animated dots as the cursor
-	SetRecording(recording bool) tea.Cmd
-	// IsRecording returns true if the editor is in recording mode
-	IsRecording() bool
 	// IsHistorySearchActive returns true if the editor is in history search mode
 	IsHistorySearchActive() bool
 	// EnterHistorySearch activates incremental history search
 	EnterHistorySearch() (layout.Model, tea.Cmd)
-	// SendContent triggers sending the current editor content
-	SendContent() tea.Cmd
 }
 
 // fileLoadResultMsg is sent when async file loading completes.
@@ -152,13 +145,6 @@ type editor struct {
 	attachments []attachment
 	// pasteCounter tracks the next paste number for display purposes.
 	pasteCounter int
-	// recording tracks whether the editor is in recording mode (speech-to-text)
-	recording bool
-	// placeholder is the configured empty-editor placeholder, restored when
-	// transient placeholders (e.g. recording mode) end.
-	placeholder string
-	// recordingDotPhase tracks the animation phase for the recording dots cursor
-	recordingDotPhase int
 
 	// fileLoadID is incremented each time we start a new file load to ignore stale results
 	fileLoadID uint64
@@ -198,7 +184,6 @@ const defaultPlaceholder = "Type your message here…"
 // WithPlaceholder sets the editor's placeholder text (shown while empty).
 func WithPlaceholder(placeholder string) Option {
 	return func(e *editor) {
-		e.placeholder = placeholder
 		e.textarea.Placeholder = placeholder
 	}
 }
@@ -237,7 +222,6 @@ func New(hist *history.History, opts ...Option) Editor {
 		height:                        ta.Height(),
 		searchInput:                   si,
 		hist:                          hist,
-		placeholder:                   defaultPlaceholder,
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		banner:                        newAttachmentBanner(),
 	}
@@ -679,19 +663,6 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
-	case recordingDotsTickMsg:
-		if !e.recording {
-			return e, nil
-		}
-		// Cycle through dot phases: "·", "··", "···"
-		e.recordingDotPhase = (e.recordingDotPhase + 1) % 4
-		dots := strings.Repeat("·", e.recordingDotPhase)
-		if e.recordingDotPhase == 0 {
-			dots = ""
-		}
-		e.textarea.Placeholder = "🎤 Listening" + dots
-		cmd := e.tickRecordingDots()
-		return e, cmd
 	case tea.PasteMsg:
 		content, handled := e.handlePaste(msg.Content)
 		if handled {
@@ -1653,46 +1624,9 @@ func (e *editor) Cleanup() {
 	e.attachments = nil
 }
 
-// SetRecording sets the recording mode which shows animated dots as the cursor.
-// When recording is enabled, the placeholder changes to animated dots.
-func (e *editor) SetRecording(recording bool) tea.Cmd {
-	e.recording = recording
-	if recording {
-		e.recordingDotPhase = 0
-		e.textarea.Placeholder = "🎤 Listening"
-		return e.tickRecordingDots()
-	}
-	e.textarea.Placeholder = e.placeholder
-	return nil
-}
-
-// recordingDotsTickMsg is sent periodically to animate the recording dots
-type recordingDotsTickMsg struct{}
-
-// tickRecordingDots returns a command that ticks the recording dots animation
-func (e *editor) tickRecordingDots() tea.Cmd {
-	return tea.Tick(400*time.Millisecond, func(time.Time) tea.Msg {
-		return recordingDotsTickMsg{}
-	})
-}
-
-// IsRecording returns true if the editor is in recording mode
-func (e *editor) IsRecording() bool {
-	return e.recording
-}
-
 // IsHistorySearchActive returns true if the editor is in history search mode
 func (e *editor) IsHistorySearchActive() bool {
 	return e.historySearch.active
-}
-
-// SendContent triggers sending the current editor content
-func (e *editor) SendContent() tea.Cmd {
-	value := e.textarea.Value()
-	if value == "" {
-		return nil
-	}
-	return e.resetAndSend(value)
 }
 
 // normalizePasteNewlines converts CRLF and bare CR line endings to LF.

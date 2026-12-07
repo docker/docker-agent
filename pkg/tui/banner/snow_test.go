@@ -155,3 +155,57 @@ func TestSnowFlakesAreSingleDots(t *testing.T) {
 		}
 	}
 }
+
+func TestSnowParallax(t *testing.T) {
+	t.Parallel()
+
+	size := image.Pt(60, 20)
+	rect := image.Rectangle{Max: size}
+	behind := image.Rect(15, 7, 45, 13)
+
+	var base, parallax Snow
+	parallax.Point(0, 0, image.Point{}) // zero size is a no-op
+	assert.Zero(t, parallax.targetX)
+	assert.Zero(t, parallax.targetY)
+
+	parallax.Point(size.X-1, size.Y-1, size)
+	assert.Greater(t, parallax.targetX, 0.9)
+	assert.Greater(t, parallax.targetY, 0.9)
+
+	// Smoothly approaches target over ticks without snapping immediately.
+	base.Advance(time.Second/14, size)
+	parallax.Advance(time.Second/14, size)
+	assert.Positive(t, parallax.offsetX)
+	assert.Less(t, parallax.offsetX, parallax.targetX)
+
+	for range 20 {
+		base.Advance(time.Second/14, size)
+		parallax.Advance(time.Second/14, size)
+	}
+	assert.InDelta(t, parallax.targetX, parallax.offsetX, 0.05)
+	assert.InDelta(t, parallax.targetY, parallax.offsetY, 0.05)
+
+	cBase := NewCanvas(blankFrame(size.X, size.Y), rect, nil)
+	base.Paint(cBase, rect, behind)
+	cParallax := NewCanvas(blankFrame(size.X, size.Y), rect, nil)
+	parallax.Paint(cParallax, rect, behind)
+	assert.NotEqual(t, ansi.Strip(cBase.Render()), ansi.Strip(cParallax.Render()))
+
+	// Parallax flakes still stay behind the wordmark.
+	for y, line := range strings.Split(ansi.Strip(cParallax.Render()), "\n") {
+		for x, r := range []rune(line) {
+			if image.Pt(x, y).In(behind) {
+				assert.Equal(t, ' ', r, "flake in front of wordmark at %d,%d", x, y)
+			}
+		}
+	}
+
+	// Leaving relaxes parallax back to center.
+	parallax.Leave()
+	for range 40 {
+		base.Advance(time.Second/14, size)
+		parallax.Advance(time.Second/14, size)
+	}
+	assert.InDelta(t, 0, parallax.offsetX, 0.01)
+	assert.InDelta(t, 0, parallax.offsetY, 0.01)
+}

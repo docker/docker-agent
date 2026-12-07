@@ -13,7 +13,7 @@ _Docker Agent's default interface is a rich, interactive terminal UI with file a
 
 ## Launching the TUI
 
-Both the full TUI and the lean TUI display a braille “Docker Agent” title on startup. It uses a violet-to-pink-to-apricot gradient on dark backgrounds and dark grey on light backgrounds, adjusted for contrast against the selected theme’s background. On supported TrueColor terminals, the full TUI draws a twisting stream of dots from the left edge of the chat pane into a cloud that settles into the title from left to right once at launch. Set `DOCKER_AGENT_REDUCE_MOTION=1` to skip the animation; the banner remains static. In the animated banner, the dots also react to the mouse: hovering over the banner pushes nearby dots away, and a left click gives them a stronger burst; they then spring back into the wordmark. From December 1 to 26, snow also falls across the empty chat pane and passes behind the wordmark for as long as the banner is shown. Text, dialogs, completions and notifications stay on top of the dots, and mouse input is still routed normally. Terminals without detected TrueColor support, redirected output, and the lean TUI also use the static banner. In lean mode, the terminal's actual background may differ from the selected theme.
+Both the full TUI and the lean TUI display a braille “Docker Agent” title on startup. It uses a violet-to-pink-to-apricot gradient on dark backgrounds and dark grey on light backgrounds, adjusted for contrast against the selected theme’s background. On supported TrueColor terminals, the full TUI draws a twisting stream of dots from the left edge of the chat pane into a cloud that settles into the title from left to right once at launch. Set `DOCKER_AGENT_REDUCE_MOTION=1` to skip the animation; the banner remains static. In the animated banner, the dots also react to the mouse: hovering over the banner pushes nearby dots away, and a left click gives them a stronger burst; they then spring back into the wordmark. From December 1 to 26, snow also falls across the empty chat pane and passes behind the wordmark for as long as the banner is shown; the snow shifts with the mouse position for a parallax effect (nearer flakes move more than distant ones) and eases back to center when the pointer leaves the pane. Text, dialogs, completions and notifications stay on top of the dots, and mouse input is still routed normally. Terminals without detected TrueColor support, redirected output, and the lean TUI also use the static banner. In lean mode, the terminal's actual background may differ from the selected theme.
 
 - **Full TUI:** the banner is centered in the empty chat pane. It is not drawn if the pane is narrower than 76 columns or shorter than 6 rows, and it disappears as soon as the conversation has content: when you send a message, when the agent starts responding, or when the agent's `welcome_message` is shown (which replaces the banner as soon as the agent info arrives).
 - **Lean TUI:** the banner is printed left-aligned at the start of the transcript, above the resumed session if any, and stays in the scrollback as messages arrive.
@@ -127,27 +127,11 @@ Type `/` during a session to see available commands, or press <kbd>Ctrl</kbd>+<k
 | `/skills`          | List skills available to the current agent                                           |
 | `/toolset-restart` | Force a supervisor-driven reconnect of the named toolset (`/toolset-restart <name>`). Press <kbd>Tab</kbd> after `/toolset-restart` and a space to complete a toolset name; non-restartable toolsets are shown dimmed and cannot be selected. |
 | `/permissions`     | Inspect and edit tool permission rules                                               |
-| `/speak`           | Voice input via OpenAI's Realtime API (macOS only; requires `OPENAI_API_KEY`)           |
 | `/exit`            | Exit the application (aliases: `/quit`, `/q`)                                        |
 
 Slash commands (both built-in and named) execute immediately when entered. Regular chat messages sent while the agent is working are steered into the ongoing stream by default: the agent picks them up mid-turn (they appear in the transcript at the point the agent sees them) without breaking the stream. Prefer the previous end-of-turn behavior? Switch **While agent is working** to `Queue` on the **Behavior** tab of `/settings`; queued messages are processed in order once the stream stops.
 
 Agent-defined commands (prompts, URL links, agent-switching shortcuts) are configured under `commands:` in the agent YAML — see [Custom Commands](../../configuration/commands/index.md) for the full reference, including how to hide commands with `--disable-commands`.
-
-### Voice Input (`/speak`)
-
-In the full TUI on macOS, `/speak` captures microphone audio and sends it directly to OpenAI's Realtime API for transcription. It is not local or system-provided speech recognition. Its provider, endpoint, and API key are not selected from your chat model's configuration.
-
-Docker's models gateway currently does **not** support `/speak`. Even when your chat uses the gateway, voice input requires a separate OpenAI API key set in the `OPENAI_API_KEY` environment variable **before starting Docker Agent**:
-
-```bash
-export OPENAI_API_KEY=your_openai_api_key
-docker agent run agent.yaml
-```
-
-Run `/speak` to start voice input. Press <kbd>Enter</kbd> to finish transcription and send the message once the final text arrives. Press <kbd>Escape</kbd> to cancel without sending; text already received stays in the draft. Errors or a finalization timeout keep the draft instead of sending a partial message.
-
-Dictation stays with the tab where it started. Switching tabs while transcription finishes keeps the text in the original draft without sending it.
 
 ### Plans Sidebar
 
@@ -358,7 +342,7 @@ Attached files are also recorded on the session so sub-agents spawned by task tr
 
 ## Generated Media
 
-Some models (e.g. Gemini image-output models like `gemini-2.5-flash-image`)
+Some models (e.g. Gemini image-output models like `gemini-3.1-flash-image`)
 are designed to generate an image directly as part of their reply, not just
 describe one. Whether Docker Agent asks a model for image output is decided by
 [`output_capabilities.image`](../../configuration/models/index.md#output-capabilities)

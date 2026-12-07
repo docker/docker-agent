@@ -5,11 +5,24 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/genai"
 
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelinfo"
 )
+
+// assistantTexts converts messages and returns the texts of the replayed
+// assistant turn.
+func assistantTexts(t *testing.T, messages []chat.Message) []string {
+	t.Helper()
+	steps := wireSteps(t, convertMessages(t.Context(), messages, modelinfo.ModelCapabilities{}))
+	require.Len(t, steps, 2, "the placeholder turn must not be dropped")
+	assert.Equal(t, "model_output", steps[1]["type"])
+	var texts []string
+	for _, content := range steps[1]["content"].([]any) {
+		texts = append(texts, content.(map[string]any)["text"].(string))
+	}
+	return texts
+}
 
 // generatedMediaPlaceholderText mirrors the exact wording
 // pkg/runtime's stripGeneratedMediaTransform produces for a single
@@ -27,13 +40,13 @@ const (
 	generatedMediaPlaceholderText2 = "[Generated media omitted from history 2/2: dog.jpg (image/jpeg)]"
 )
 
-// TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MediaOnly verifies
+// TestConvertMessages_GeneratedMediaPlaceholder_MediaOnly verifies
 // a media-only assistant turn whose generated artifact was stripped by
 // pkg/runtime.stripGeneratedMediaTransform (Content and MultiContent both
 // carry the placeholder text, MultiContent has no document part left)
-// still produces a non-empty Gemini Content — the placeholder text part
+// still produces a non-empty model output step — the placeholder text part
 // must survive the conversion, not just Content.
-func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MediaOnly(t *testing.T) {
+func TestConvertMessages_GeneratedMediaPlaceholder_MediaOnly(t *testing.T) {
 	t.Parallel()
 
 	messages := []chat.Message{
@@ -47,21 +60,15 @@ func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MediaOnly(t *testing.
 		},
 	}
 
-	contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-	require.Len(t, contents, 2, "the media-only placeholder turn must not be dropped")
-	assistant := contents[1]
-	assert.Equal(t, genai.RoleModel, assistant.Role)
-	require.Len(t, assistant.Parts, 1)
-	assert.Equal(t, generatedMediaPlaceholderText, assistant.Parts[0].Text)
+	assert.Equal(t, []string{generatedMediaPlaceholderText}, assistantTexts(t, messages))
 }
 
-// TestConvertMessagesToGemini_GeneratedMediaPlaceholder_Mixed verifies a
+// TestConvertMessages_GeneratedMediaPlaceholder_Mixed verifies a
 // mixed text+media assistant turn keeps its original text part AND gets
 // the placeholder as an additional part, matching
 // stripGeneratedMediaTransform's "keep original text, append placeholders"
 // contract.
-func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_Mixed(t *testing.T) {
+func TestConvertMessages_GeneratedMediaPlaceholder_Mixed(t *testing.T) {
 	t.Parallel()
 
 	messages := []chat.Message{
@@ -76,21 +83,16 @@ func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_Mixed(t *testing.T) {
 		},
 	}
 
-	contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-	require.Len(t, contents, 2)
-	assistant := contents[1]
-	require.Len(t, assistant.Parts, 2, "original text part plus one placeholder part")
-	assert.Equal(t, "here you go", assistant.Parts[0].Text)
-	assert.Equal(t, generatedMediaPlaceholderText, assistant.Parts[1].Text)
+	assert.Equal(t, []string{"here you go", generatedMediaPlaceholderText}, assistantTexts(t, messages),
+		"original text plus one placeholder")
 }
 
-// TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_MediaOnly
+// TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_MediaOnly
 // is the review's "robust multi-artifact placeholder" regression: a
 // media-only turn with TWO stripped artifacts must convert to exactly two
-// Gemini text parts, one per artifact, in source order — not one combined
+// text contents, one per artifact, in source order — not one combined
 // part and not a dropped/truncated turn.
-func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_MediaOnly(t *testing.T) {
+func TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_MediaOnly(t *testing.T) {
 	t.Parallel()
 
 	messages := []chat.Message{
@@ -105,18 +107,13 @@ func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_Med
 		},
 	}
 
-	contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-	require.Len(t, contents, 2, "the media-only multi-artifact placeholder turn must not be dropped")
-	assistant := contents[1]
-	require.Len(t, assistant.Parts, 2, "one Gemini part per stripped artifact, in source order")
-	assert.Equal(t, generatedMediaPlaceholderText1, assistant.Parts[0].Text)
-	assert.Equal(t, generatedMediaPlaceholderText2, assistant.Parts[1].Text)
+	assert.Equal(t, []string{generatedMediaPlaceholderText1, generatedMediaPlaceholderText2}, assistantTexts(t, messages),
+		"one text per stripped artifact, in source order")
 }
 
-// TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_Mixed
+// TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_Mixed
 // is the mixed text+multi-artifact-media counterpart.
-func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_Mixed(t *testing.T) {
+func TestConvertMessages_GeneratedMediaPlaceholder_MultipleArtifacts_Mixed(t *testing.T) {
 	t.Parallel()
 
 	messages := []chat.Message{
@@ -132,12 +129,6 @@ func TestConvertMessagesToGemini_GeneratedMediaPlaceholder_MultipleArtifacts_Mix
 		},
 	}
 
-	contents := convertMessagesToGemini(t.Context(), messages, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil)
-
-	require.Len(t, contents, 2)
-	assistant := contents[1]
-	require.Len(t, assistant.Parts, 3, "original text part plus one placeholder part per stripped artifact")
-	assert.Equal(t, "here you go", assistant.Parts[0].Text)
-	assert.Equal(t, generatedMediaPlaceholderText1, assistant.Parts[1].Text)
-	assert.Equal(t, generatedMediaPlaceholderText2, assistant.Parts[2].Text)
+	assert.Equal(t, []string{"here you go", generatedMediaPlaceholderText1, generatedMediaPlaceholderText2}, assistantTexts(t, messages),
+		"original text plus one placeholder per stripped artifact")
 }

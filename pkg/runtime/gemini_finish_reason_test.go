@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -25,25 +26,47 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+// interactionSSE renders Gemini Interactions stream events.
+func interactionSSE(events ...string) string {
+	var out strings.Builder
+	for _, event := range events {
+		var typed struct {
+			EventType string `json:"event_type"`
+		}
+		if err := json.Unmarshal([]byte(event), &typed); err != nil {
+			panic(err)
+		}
+		fmt.Fprintf(&out, "event: %s\ndata: %s\n\n", typed.EventType, event)
+	}
+	out.WriteString("data: [DONE]\n\n")
+	return out.String()
+}
+
 // TestRunStream_GeminiTerminalFinishReasons drives a real Gemini client
-// against a scripted GenerateContent stream through LocalRuntime: MAX_TOKENS
-// and a CONTINUATION the SDK can't resume must end the turn as length, a
-// SAFETY stop after a function call must end it as refusal, and a malformed
-// function call must fail it. None of them may run the tool.
+// against a scripted Interactions stream through LocalRuntime: an incomplete
+// or budget-exceeded interaction, or one the SDK could not continue, must end
+// the turn as length, and a malformed function call must fail it. None of
+// them may run the tool.
 func TestRunStream_GeminiTerminalFinishReasons(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
 
 	const (
-		maxTokens = `data: {"candidates":[{"content":{"parts":[{"text":"partial"}],"role":"model"},"finishReason":"MAX_TOKENS"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}` + "\n\n"
-		callThen  = `data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{"q":"x"}}}],"role":"model"}}]}` + "\n\n" +
-			`data: {"candidates":[{"finishReason":"SAFETY"}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3,"totalTokenCount":5}}` + "\n\n"
-		continuation = `data: {"candidates":[{"content":{"parts":[{"text":"partial"}],"role":"model"},"finishReason":"CONTINUATION"}]}` + "\n\n"
-		// Every hop returns the same token, so the SDK resumes once and then
-		// stops for lack of progress.
-		staleToken = `data: {"candidates":[{"content":{"parts":[{"text":"partial"}],"role":"model"},"finishReason":"CONTINUATION","continuationToken":"dG9r"}]}` + "\n\n"
-		malformed  = `data: {"candidates":[{"content":{"parts":[{"text":"Looking it up."}],"role":"model"}}]}` + "\n\n" +
-			`data: {"candidates":[{"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"Malformed function call: lookup(q="}]}` + "\n\n"
+		text    = `{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"partial"}]}}`
+		call    = `{"event_type":"step.start","index":1,"step":{"type":"function_call","id":"native-1","name":"lookup","arguments":{}}}`
+		args    = `{"event_type":"step.delta","index":1,"delta":{"type":"arguments_delta","arguments":"{\"q\":"}}`
+		usage   = `"usage":{"total_input_tokens":2,"total_output_tokens":3}`
+		pending = `{"event_type":"interaction.status_update","interaction_id":"i","status":"requires_continuation"}`
+	)
+	completed := func(status string) string {
+		return `{"event_type":"interaction.completed","interaction":{"id":"i","status":"` + status + `",` + usage + `}}`
+	}
+	var (
+		maxTokens    = interactionSSE(text, completed("incomplete"))
+		callThenCut  = interactionSSE(call, args, completed("incomplete"))
+		budget       = interactionSSE(text, completed("budget_exceeded"))
+		continuation = interactionSSE(text, pending)
+		malformed    = interactionSSE(text, `{"event_type":"error","error":{"code":"MALFORMED_FUNCTION_CALL","message":"Malformed function call: lookup(q="}}`)
 	)
 
 	tests := []struct {
@@ -53,9 +76,9 @@ func TestRunStream_GeminiTerminalFinishReasons(t *testing.T) {
 		wantErr bool
 	}{
 		{"max tokens", maxTokens, chat.FinishReasonLength, false},
-		{"safety after a function call", callThen, chat.FinishReasonRefusal, false},
-		{"continuation without a token", continuation, chat.FinishReasonLength, false},
-		{"continuation that makes no progress", staleToken, chat.FinishReasonLength, false},
+		{"max tokens during a function call", callThenCut, chat.FinishReasonLength, false},
+		{"budget exceeded", budget, chat.FinishReasonLength, false},
+		{"continuation the SDK could not resume", continuation, chat.FinishReasonLength, false},
 		{"malformed function call", malformed, "", true},
 	}
 	for _, tt := range tests {
@@ -121,13 +144,16 @@ func TestRunStream_GeminiInvalidFunctionCallFallback(t *testing.T) {
 				t.Parallel()
 
 				var primaryCalls atomic.Int64
-				message, err := json.Marshal("Malformed function call: " + detail)
+				failure, err := json.Marshal(map[string]any{
+					"event_type": "error",
+					"error":      map[string]any{"code": reason, "message": "Malformed function call: " + detail},
+				})
 				require.NoError(t, err)
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					primaryCalls.Add(1)
 					assert.Contains(t, r.URL.Path, "/projects/test-project/locations/us-central1/")
 					w.Header().Set("Content-Type", "text/event-stream")
-					_, _ = fmt.Fprintf(w, "data: {\"candidates\":[{\"finishReason\":%q,\"finishMessage\":%s}]}\n\n", reason, message)
+					_, _ = io.WriteString(w, interactionSSE(string(failure)))
 				}))
 				t.Cleanup(srv.Close)
 
