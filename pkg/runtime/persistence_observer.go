@@ -251,6 +251,10 @@ func (p *PersistenceObserver) persistStreamingContent(ctx context.Context, sessi
 	msg := p.streaming.message()
 
 	if p.streaming.messageID == 0 {
+		// Wait for output or a final event before replacing a saved attempt.
+		if session.IsEmptyStreamRetry(&msg.Message) {
+			return
+		}
 		id, err := p.store.AddMessage(ctx, sessionID, msg)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to create streaming message", "session_id", sessionID, "error", err)

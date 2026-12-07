@@ -204,22 +204,22 @@ func (si *Item) IsMessage() bool {
 	return si.Message != nil
 }
 
-// ConversationItems excludes abandoned stream attempts so history positions match the live run.
-// It leaves the input untouched and can return it when every item belongs to the conversation.
+// ConversationItems is the history used to index summaries and instruction updates.
+// It omits superseded attempts and empty retry records without modifying items.
 func ConversationItems(items []Item) []Item {
-	var retries chat.StreamRetryHistory
-	var superseded []int
+	var retries StreamRetryHistory
+	var skipped []int
 	for i, item := range slices.Backward(items) {
-		if item.IsMessage() && retries.Superseded(&item.Message.Message) {
-			superseded = append(superseded, i)
+		if item.IsMessage() && retries.Skip(&item.Message.Message) {
+			skipped = append(skipped, i)
 		}
 	}
-	if len(superseded) == 0 {
+	if len(skipped) == 0 {
 		return items
 	}
-	conversation := make([]Item, 0, len(items)-len(superseded))
+	conversation := make([]Item, 0, len(items)-len(skipped))
 	start := 0
-	for _, i := range slices.Backward(superseded) {
+	for _, i := range slices.Backward(skipped) {
 		conversation = append(conversation, items[start:i]...)
 		start = i + 1
 	}
@@ -529,7 +529,7 @@ type InstructionValue struct {
 	RemovedContent string `json:"removed_content,omitempty"`
 }
 
-// InstructionUpdate records an append-only context change at a session item boundary.
+// InstructionUpdate records an append-only context change at a [ConversationItems] boundary.
 type InstructionUpdate struct {
 	Position int    `json:"position"`
 	Content  string `json:"content"`
@@ -1302,18 +1302,29 @@ func (s *Session) AllowedDirectories() []string {
 	return []string{s.WorkingDir}
 }
 
-// GetAllMessages extracts all messages from the session, including from sub-sessions
+// GetAllMessages extracts the stored messages, including sub-sessions and all stream attempts.
 func (s *Session) GetAllMessages() []Message {
+	return s.getAllMessages(false)
+}
+
+// GetAllConversationMessages includes sub-sessions and messages from before
+// compaction, while omitting superseded attempts and empty retry records.
+func (s *Session) GetAllConversationMessages() []Message {
+	return s.getAllMessages(true)
+}
+
+func (s *Session) getAllMessages(filterRetries bool) []Message {
 	items := s.snapshotItems()
+	if filterRetries {
+		items = ConversationItems(items)
+	}
 
 	var messages []Message
 	for _, item := range items {
 		if isNonSystemMessage(item) {
 			messages = append(messages, *item.Message)
 		} else if item.IsSubSession() {
-			// Recursively get messages from sub-sessions
-			subMessages := item.SubSession.GetAllMessages()
-			messages = append(messages, subMessages...)
+			messages = append(messages, item.SubSession.getAllMessages(filterRetries)...)
 		}
 	}
 	return messages
@@ -1360,9 +1371,9 @@ func (s *Session) OwnMessageCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	n := 0
-	var retries chat.StreamRetryHistory
+	var retries StreamRetryHistory
 	for _, item := range slices.Backward(s.Messages) {
-		if isNonSystemMessage(item) && !retries.Superseded(&item.Message.Message) {
+		if isNonSystemMessage(item) && !retries.Skip(&item.Message.Message) {
 			n++
 		}
 	}
@@ -1411,12 +1422,12 @@ func (s *Session) getLastMessageContentByRole(role chat.MessageRole) string {
 func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var retries chat.StreamRetryHistory
+	var retries StreamRetryHistory
 	for _, item := range slices.Backward(s.Messages) {
 		switch {
 		case isNonSystemMessage(item):
 			msg := &item.Message.Message
-			if retries.Superseded(msg) || isUsageOnlyMessage(msg) {
+			if retries.Skip(msg) || isUsageOnlyMessage(msg) {
 				continue
 			}
 			if msg.Role == role {
@@ -2463,9 +2474,8 @@ func (s *Session) buildSessionSummaryMessages(items []Item) ([]chat.Message, int
 // have hidden), supplies its own system/user prompt, and runs through
 // a sub-runtime that re-applies sanitization on its own session.
 //
-// The third return value is the snapshot's total item count
-// (including non-message items, excluding superseded attempts). Callers that
-// need an out-of-range sentinel for a split computed against messages/
+// The third return value is the number of items after [ConversationItems]
+// filtering. Callers that need an out-of-range sentinel for a split computed against messages/
 // sessIndices (i.e. "keep nothing of the tail") must use this value rather
 // than a fresh call to ItemCount(): the live count can already include an
 // append that happened after this snapshot, which would describe a longer

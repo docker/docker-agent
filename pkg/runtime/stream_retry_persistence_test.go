@@ -61,10 +61,9 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 			wantPartialVisible: false,
 		},
 		{
-			name:               "usage-only retry",
-			maxIterations:      2,
-			wantPrimaryCalls:   2,
-			wantPartialVisible: true,
+			name:             "usage-only retry",
+			maxIterations:    2,
+			wantPrimaryCalls: 2,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,7 +99,10 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 			wantVisible := raw
 			var wantRetryOf string
 			if !tc.wantPartialVisible {
-				wantVisible = []session.Message{raw[0], raw[2]}
+				wantVisible = []session.Message{raw[0]}
+				if tc.wantAnswer != "" {
+					wantVisible = append(wantVisible, raw[2])
+				}
 				wantRetryOf = raw[1].Message.MessageID
 				synctest.Test(t, func(t *testing.T) {
 					assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
@@ -112,14 +114,99 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 	}
 }
 
+func TestEmptyStreamRetryPersistsCompletion(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		content string
+		usage   bool
+	}{
+		{name: "empty with usage", usage: true},
+		{name: "empty without usage"},
+		{name: "whitespace with usage", content: " \n ", usage: true},
+		{name: "whitespace without usage", content: " \n "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+			retry := newStreamBuilder().AddContent(tc.content)
+			if tc.usage {
+				retry.AddStopWithUsage(12, 3)
+			}
+			model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+				&failingReplyStream{mockStream: newStreamBuilder().AddContent("first partial").Build(), err: io.ErrUnexpectedEOF},
+				retry.Build(),
+			}}
+			root := agent.New("root", "test", agent.WithModel(model), agent.WithFallbackRetries(1))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+			sess := session.New(session.WithUserMessage("prompt"))
+			requireNoErrorEvents(t, drainRunStream(t, rt, sess))
+			require.Empty(t, model.streams)
+			reloaded, err := store.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			raw := reloaded.GetAllMessages()
+			require.Len(t, raw, 3)
+			require.Equal(t, "first partial", raw[1].Message.Content)
+			assert.Equal(t, raw[1].Message.MessageID, raw[2].Message.RetryOf)
+			assert.Empty(t, raw[2].Message.Content)
+			assert.Equal(t, tc.usage, raw[2].Message.Usage != nil)
+
+			assert.Equal(t, raw[:1], reloaded.OwnMessages())
+			assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+			assert.Equal(t, 1, reloaded.OwnMessageCount())
+			compaction, _, count := reloaded.CompactionInput()
+			assert.Equal(t, 1, count)
+			assert.Len(t, compaction, 1)
+		})
+	}
+}
+
+func TestStreamRetryWaitsForOutputBeforeReplacingPartial(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	obs := newPersistenceObserver(store)
+	obs.OnEvent(ctx, sess, AgentChoice("root", sess.ID, "first partial", "first"))
+	retry := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(ctx, sess, e) }), "first")
+
+	retry.Emit(AgentChoice("root", sess.ID, " \n ", "retry"))
+	saved, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Len(t, saved.GetAllMessages(), 1)
+	assert.Equal(t, "first partial", saved.GetLastAssistantMessageContent())
+
+	retry.Emit(AgentChoiceReasoning("root", sess.ID, "new reasoning", "retry"))
+	saved, err = store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	visible := saved.OwnMessages()
+	require.Len(t, visible, 1)
+	assert.Equal(t, "new reasoning", visible[0].Message.ReasoningContent)
+
+	retry.Emit(AgentChoice("root", sess.ID, "replacement", "retry"))
+	saved, err = store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	raw := saved.GetAllMessages()
+	require.Len(t, raw, 2)
+	assert.Equal(t, " \n replacement", raw[1].Message.Content)
+	assert.Equal(t, "first", raw[1].Message.RetryOf)
+	assert.Equal(t, "replacement", saved.GetLastAssistantMessageContent())
+}
+
 func TestSQLiteRetryInsertFailure(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name        string
+		retryText   string
 		replacement bool
 	}{
-		{name: "failed replacement leaves the partial reply"},
-		{name: "tool-only fallback replaces a partial reply after a failed retry write", replacement: true},
+		{name: "failed replacement leaves the partial reply", retryText: "unwritable reply"},
+		{name: "failed empty retry leaves the partial reply"},
+		{name: "tool-only fallback replaces a partial reply after a failed retry write", retryText: "unwritable reply", replacement: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -132,14 +219,16 @@ func TestSQLiteRetryInsertFailure(t *testing.T) {
 			_, err = db.ExecContext(ctx, `
 				CREATE TRIGGER fail_retry_insert
 				BEFORE INSERT ON session_items
-				WHEN NEW.item_type = 'message' AND json_extract(NEW.message_json, '$.content') = 'unwritable reply'
+				WHEN NEW.item_type = 'message' AND json_extract(NEW.message_json, '$.retry_of') IS NOT NULL
+					AND json_extract(NEW.message_json, '$.content') IN ('', 'unwritable reply')
+					AND json_extract(NEW.message_json, '$.tool_calls') IS NULL
 				BEGIN
 					SELECT RAISE(ABORT, 'injected retry insert failure');
 				END`)
 			require.NoError(t, err)
 
 			first := &failingReplyStream{mockStream: newStreamBuilder().AddContent("first partial").Build(), err: io.ErrUnexpectedEOF}
-			second := newStreamBuilder().AddContent("unwritable reply")
+			second := newStreamBuilder().AddContent(tc.retryText)
 			primary := &queueProvider{id: "test/main", streams: []chat.MessageStream{first}}
 			opts := []agent.Opt{agent.WithModel(primary), agent.WithFallbackRetries(1)}
 			if tc.replacement {
@@ -189,6 +278,9 @@ func TestSQLiteRetryInsertFailure(t *testing.T) {
 			} else {
 				require.Len(t, raw, 2)
 				assert.Equal(t, "first partial", raw[1].Message.Content)
+				live := sess.GetAllMessages()
+				require.Len(t, live, 2)
+				assert.Equal(t, raw[1].Message.MessageID, live[1].Message.RetryOf)
 				assert.Contains(t, reloaded.GetMessages(root), raw[1].Message)
 			}
 		})

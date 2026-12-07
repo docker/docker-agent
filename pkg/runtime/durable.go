@@ -10,7 +10,6 @@ import (
 	"sync"
 
 	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -113,8 +112,7 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 			if !item.IsMessage() {
 				return false
 			}
-			msg := &item.Message.Message
-			return msg.Role == chat.MessageRoleAssistant && (msg.MessageID == retryOf || msg.RetryOf == retryOf)
+			return session.StreamRetryRoot(&item.Message.Message) == retryOf
 		})
 	}
 	for _, opt := range opts {

@@ -1409,7 +1409,7 @@ func shouldWarnOnCacheMiss(sess *session.Session, usage *MessageUsage) bool {
 
 // recordAssistantMessage adds the model's response to the session and returns
 // per-message usage information for the token-usage event. Empty responses with
-// usage are kept for accounting; session prompt assembly filters them out.
+// usage or retry lineage are kept without adding an empty message to the prompt.
 // cost is the precomputed per-turn cost (see pricing.ComputeMessageCost); nil records
 // as 0, matching the previous "no pricing data" behaviour.
 func (r *LocalRuntime) recordAssistantMessage(
@@ -1423,14 +1423,11 @@ func (r *LocalRuntime) recordAssistantMessage(
 	events EventSink,
 ) *MessageUsage {
 	if strings.TrimSpace(res.Content) == "" && len(res.Calls) == 0 && len(res.Media) == 0 {
-		if res.Usage == nil {
+		if res.Usage == nil && res.RetryOf == "" {
 			slog.DebugContext(ctx, "Skipping empty assistant message without usage", "agent", a.Name())
 			return nil
 		}
 		res.Content = ""
-		if res.ReasoningContent == "" {
-			res.RetryOf = ""
-		}
 	}
 
 	// Sanitize tool call names before persisting. A model may hallucinate

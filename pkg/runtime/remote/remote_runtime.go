@@ -665,14 +665,14 @@ func pendingSessionMessages(history []session.Message, submitted int) ([]api.Mes
 	}
 	remaining := max(0, seen-submitted)
 	pending := make([]api.Message, 0, remaining)
-	var retries chat.StreamRetryHistory
+	var retries session.StreamRetryHistory
 	for i := len(history) - 1; i >= 0 && remaining > 0; i-- {
 		msg := &history[i].Message
 		if msg.Role != chat.MessageRoleUser && msg.Role != chat.MessageRoleAssistant {
 			continue
 		}
 		remaining--
-		if retries.Superseded(msg) {
+		if retries.Skip(msg) {
 			continue
 		}
 		pending = append(pending, api.Message{Role: msg.Role, Content: msg.Content})
