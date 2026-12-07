@@ -42,8 +42,8 @@ agents:
 ```
 
 For an upstream model, add the provider prefix to the ID from the model list:
-the model list shows `anthropic/claude-sonnet-4.5`, so the inline reference is
-`trustedrouter/anthropic/claude-sonnet-4.5`.
+the model list shows `anthropic/claude-sonnet-4.6`, so the inline reference is
+`trustedrouter/anthropic/claude-sonnet-4.6`.
 
 ### Named Model
 
@@ -61,7 +61,7 @@ agents:
 
 In a named model, `model` is the ID from the model list as is, without the
 provider prefix: for example `provider: trustedrouter` with
-`model: anthropic/claude-sonnet-4.5`.
+`model: anthropic/claude-sonnet-4.6`.
 
 When TrustedRouter is selected automatically from available credentials, the
 default model is `trustedrouter/auto`. Other routes include
