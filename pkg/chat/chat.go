@@ -469,7 +469,9 @@ func isTextByContent(filePath string) bool {
 	}
 	defer f.Close()
 
-	buf := make([]byte, 8*1024)
+	// One extra byte tells whether the file continues past the sniffed block.
+	const sniffLen = 8 * 1024
+	buf := make([]byte, sniffLen+1)
 	n, _ := f.Read(buf)
 	if n == 0 {
 		// Empty files are treated as text
@@ -477,6 +479,9 @@ func isTextByContent(filePath string) bool {
 	}
 
 	data := buf[:n]
+	if n > sniffLen {
+		data = trimIncompleteRune(data[:sniffLen])
+	}
 
 	// Check for null bytes (strong binary indicator)
 	if slices.Contains(data, 0) {
@@ -485,4 +490,18 @@ func isTextByContent(filePath string) bool {
 
 	// Check if the content is valid UTF-8
 	return utf8.Valid(data)
+}
+
+// trimIncompleteRune drops a UTF-8 sequence cut short at the end of data.
+// Invalid bytes are kept so that validation still rejects them.
+func trimIncompleteRune(data []byte) []byte {
+	for i := len(data) - 1; i >= 0 && i >= len(data)-utf8.UTFMax; i-- {
+		if utf8.RuneStart(data[i]) {
+			if !utf8.FullRune(data[i:]) {
+				return data[:i]
+			}
+			break
+		}
+	}
+	return data
 }
