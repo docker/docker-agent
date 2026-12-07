@@ -1691,6 +1691,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleOpenModelPicker()
 
 	case messages.RefreshModelPickerMsg:
+		if !dialog.MatchesModelPickerOrigin(m.dialogMgr.TopDialog(), msg.Origin) {
+			return m, nil
+		}
 		_, closeCmd := m.dialogMgr.Update(dialog.CloseDialogMsg{})
 		model, refreshCmd := m.handleRefreshModelPicker(msg.Query)
 		return model, tea.Batch(closeCmd, refreshCmd)
