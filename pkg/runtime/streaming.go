@@ -156,6 +156,20 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice
 	emittedPartial := make(map[string]bool) // toolCallID -> whether we've emitted a partial event
+
+	// retractStreamed withdraws the calls a failed stream announced: a retry
+	// or fallback model streams its own, and may reuse their IDs.
+	retractStreamed := func() {
+		var ids []string
+		for _, tc := range toolCalls {
+			if emittedPartial[tc.ID] {
+				ids = append(ids, tc.ID)
+			}
+		}
+		if len(ids) > 0 {
+			events.Emit(ToolCallsRetracted(ids, a.Name()))
+		}
+	}
 	toolDefMap := make(map[string]tools.Tool, len(agentTools))
 
 	// xmlToolCallGate suppresses AgentChoice events once a <tool_call> tag is
@@ -261,6 +275,7 @@ mainLoop:
 				break mainLoop
 			}
 			if res.err != nil {
+				retractStreamed()
 				return failedResult(), fmt.Errorf("error receiving from stream: %w", res.err)
 			}
 
@@ -500,6 +515,7 @@ mainLoop:
 			if cancelStream != nil {
 				cancelStream(errStreamIdle)
 			}
+			retractStreamed()
 			return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
 				idleTimeout, errStreamIdle)
 		}

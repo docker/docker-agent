@@ -169,8 +169,9 @@ Notes:
   `RUN_FINISHED` or `RUN_ERROR`. Nothing follows either of them.
 - Every tool call has a `TOOL_CALL_RESULT` before `RUN_FINISHED`, so a client
   finds no pending call. A call the model started but the runtime dropped
-  (output token limit, refusal, fallback) was never executed: its result is
-  `(retracted: the call was not executed)`, frontend tools included. The
+  (output token limit, refusal, failed stream, fallback) was never executed:
+  its result is `(retracted: the call was not executed)`, frontend tools
+  included. The
   exception is a run paused on an
   [interrupt](#tool-approval-interrupts): its calls without a result get it in
   the resumed run. The other exception is a dispatched call to a

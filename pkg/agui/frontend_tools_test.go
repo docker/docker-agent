@@ -1186,6 +1186,48 @@ func TestFrontendTools_DroppedCallIsNotPending(t *testing.T) {
 	}
 }
 
+// A retry after a failed stream may reuse the dropped call's ID for another
+// frontend tool: the client gets only the replacement, under its own name and
+// arguments, as a distinct call.
+func TestFrontendTools_RetryReusesTheIDForAnotherTool(t *testing.T) {
+	t.Parallel()
+
+	partial := delta(chat.MessageDelta{ToolCalls: []tools.ToolCall{call("call-1", "pick_date", `{"after":"2026-01-01"}`)}})
+	prov := script([]chat.MessageStreamResponse{partial}, calls(call("call-1", "confirm", `{"question":"Book it?"}`)), text("Booked"))
+	prov.cuts = map[int]error{0: &modelerrors.StatusError{StatusCode: http.StatusServiceUnavailable, Err: errors.New("overloaded")}}
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	confirm := types.Tool{Name: "confirm", Description: "Ask the user to confirm", Parameters: map[string]any{"type": "object"}}
+	offered := []types.Tool{sdkPickDate, confirm}
+	client := newReferenceClient(t, server.url)
+	client.messages = []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Book a table"}}
+	decoded, err := client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages, Tools: offered})
+	require.NoError(t, err)
+
+	pending := client.pendingToolCalls()
+	require.Len(t, pending, 1)
+	assert.NotEqual(t, "call-1", pending[0], "the replacement reuses the dropped call's wire ID")
+	names := make(map[string]string)
+	args := make(map[string]string)
+	for _, e := range decoded {
+		switch e := e.(type) {
+		case *sdkevents.ToolCallStartEvent:
+			names[e.ToolCallID] = e.ToolCallName
+		case *sdkevents.ToolCallArgsEvent:
+			args[e.ToolCallID] += e.Delta
+		}
+	}
+	assert.Equal(t, "confirm", names[pending[0]])
+	assert.JSONEq(t, `{"question":"Book it?"}`, args[pending[0]])
+	assert.Equal(t, map[string]string{pending[0]: `{"question":"Book it?"}`}, args, "only the replacement streams arguments")
+
+	client.answer(pending[0], "yes")
+	_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-2", Messages: client.messages, Tools: offered})
+	require.NoError(t, err)
+	assert.Equal(t, "Booked", lastContent(t, client.messages))
+	assert.Equal(t, []string{"call-1: yes"}, prov.toolResults(2))
+}
+
 // A thread from a server that kept no tool call records continues with the
 // results that server streamed but never stored in the thread's own history:
 // a sub-agent's calls, a retracted call, also once it records its own calls. A
