@@ -67,42 +67,11 @@ func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
 		},
 	} {
 		t.Run(string(reply.FinishReason), func(t *testing.T) {
-			store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
-			live := session.New()
-			require.NoError(t, store.AddSession(t.Context(), live))
-			obs := newPersistenceObserver(store)
-			user := session.UserMessage("build it")
-			live.AddMessage(user)
-			_, err := store.AddMessage(t.Context(), live.ID, user)
-			require.NoError(t, err)
-			obs.OnEvent(t.Context(), live, AgentChoice("root", live.ID, "half an answer", "first"))
-			retryEvents := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(t.Context(), live, e) }), "first")
-			retryEvents.Emit(AgentChoiceReasoning("root", live.ID, "another attempt", "second"))
-			interim, err := store.GetSession(t.Context(), live.ID)
-			require.NoError(t, err)
-			visible := interim.OwnMessages()
-			require.Len(t, visible, 2)
-			assert.Equal(t, "another attempt", visible[1].Message.ReasoningContent)
-
-			reply.Role = chat.MessageRoleAssistant
-			reply.MessageID = "last"
-			reply.RetryOf = "first"
-			final := session.NewAgentMessage("root", &reply)
-			if reply.Content != "" {
-				retryEvents.Emit(AgentChoice("root", live.ID, reply.Content, reply.MessageID))
-			}
-			live.AddMessage(final)
-			obs.OnEvent(t.Context(), live, MessageAdded(live.ID, final, "root"))
-			if len(reply.ToolCalls) > 0 {
-				result := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleTool, ToolCallID: "lookup", Content: "found"})
-				live.AddMessage(result)
-				obs.OnEvent(t.Context(), live, MessageAdded(live.ID, result, "root"))
-			}
-			require.NoError(t, obs.Err())
+			live, store := persistRetryHistory(t, reply)
 			reloaded, err := store.GetSession(t.Context(), live.ID)
 			require.NoError(t, err)
 			raw := reloaded.GetAllMessages()
-			require.GreaterOrEqual(t, len(raw), 4)
+			require.Len(t, raw, len(live.GetAllMessages())+2)
 			assert.Equal(t, "half an answer", raw[1].Message.Content)
 			assert.Equal(t, "another attempt", raw[2].Message.ReasoningContent)
 
@@ -111,43 +80,109 @@ func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
 			assert.Equal(t, live.VisibleExchanges(), reloaded.VisibleExchanges())
 			assert.Equal(t, live.OwnMessageCount(), reloaded.OwnMessageCount())
 			assert.Len(t, reloaded.OwnMessages(), live.OwnMessageCount())
-			messages, indices, count := live.CompactionInput()
-			storedMessages, storedIndices, storedCount := reloaded.CompactionInput()
-			assert.Equal(t, messages, storedMessages)
-			assert.Equal(t, indices, storedIndices)
-			assert.Equal(t, count, storedCount)
 
-			// A summary taken in the live session must cover the same history after reload.
-			summary := session.Item{Summary: "turn complete", FirstKeptEntry: count}
-			for _, sess := range []*session.Session{live, reloaded} {
-				sess.ApplyCompaction(0, 0, summary)
-				for _, instruction := range []string{"original", "updated"} {
-					sess.PrepareInstructionContext([]session.InstructionSource{{Key: "test", Content: instruction, Available: true}})
-				}
-			}
-			assert.Equal(t, live.InstructionContextSnapshot(), reloaded.InstructionContextSnapshot())
-			// The synthetic summary is timestamped when the prompt is built.
-			synctest.Test(t, func(t *testing.T) {
-				assert.Equal(t, live.GetMessages(a), reloaded.GetMessages(a))
+			t.Run("compaction input", func(t *testing.T) {
+				messages, indices, count := live.CompactionInput()
+				storedMessages, storedIndices, storedCount := reloaded.CompactionInput()
+				assert.Equal(t, messages, storedMessages)
+				assert.Equal(t, indices, storedIndices)
+				assert.Equal(t, count, storedCount)
 			})
-
-			// Both reply types use the same compacted history for this request.
-			if reply.FinishReason != chat.FinishReasonStop {
-				return
-			}
-			server := anthropictest.NewServer(t, anthropictest.TextReply("side", "ok", 10))
-			rt := claude5Runtime(t, server, nil, store)
-			for _, sess := range []*session.Session{live, reloaded} {
-				q, err := rt.PrepareSideQuery(t.Context(), sess)
-				require.NoError(t, err)
-				require.NoError(t, q.Run(t.Context(), "What happened?", func(string) {}))
-			}
-			requests := server.Requests()
-			require.Len(t, requests, 2)
-			assert.Contains(t, requests[0].Raw, summary.Summary)
-			assert.Equal(t, requests[0].Body["messages"], requests[1].Body["messages"])
 		})
 	}
+}
+
+func TestReloadedCompactionAfterStreamRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	live, store := persistRetryHistory(t, chat.Message{FinishReason: chat.FinishReasonStop, Content: "the whole answer"})
+	summary := session.Item{Summary: "turn complete", FirstKeptEntry: 1}
+	live.ApplyCompaction(0, 0, summary)
+	require.NoError(t, store.AddSummary(ctx, live.ID, summary))
+	for _, instruction := range []string{"original", "updated"} {
+		require.True(t, live.PrepareInstructionContext([]session.InstructionSource{{Key: "test", Content: instruction, Available: true}}))
+	}
+	require.NoError(t, store.UpdateSession(ctx, live))
+	next := session.UserMessage("continue")
+	live.AddMessage(next)
+	_, err := store.AddMessage(ctx, live.ID, next)
+	require.NoError(t, err)
+	reloaded, err := store.GetSession(ctx, live.ID)
+	require.NoError(t, err)
+
+	state := reloaded.InstructionContextSnapshot()
+	require.NotNil(t, state)
+	require.Len(t, state.Updates, 1)
+	assert.Equal(t, 3, state.Updates[0].Position)
+	a := agent.New("root", "test")
+	// The synthetic summary is timestamped when the prompt is built.
+	synctest.Test(t, func(t *testing.T) {
+		history := reloaded.GetMessages(a)
+		assert.Equal(t, live.GetMessages(a), history)
+		require.Len(t, history, 6)
+		assert.Equal(t, session.SummaryMessageContent(summary.Summary), history[2].Content)
+		assert.Equal(t, "the whole answer", history[3].Content)
+		assert.Equal(t, state.Updates[0].Content, history[4].Content)
+		assert.Equal(t, "continue", history[5].Content)
+	})
+}
+
+func TestSideQueryAfterStreamRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	live, store := persistRetryHistory(t, chat.Message{FinishReason: chat.FinishReasonStop, Content: "the whole answer"})
+	summary := session.Item{Summary: "turn complete", FirstKeptEntry: 1}
+	live.ApplyCompaction(0, 0, summary)
+	require.NoError(t, store.AddSummary(ctx, live.ID, summary))
+	reloaded, err := store.GetSession(ctx, live.ID)
+	require.NoError(t, err)
+
+	server := anthropictest.NewServer(t, anthropictest.TextReply("side", "ok", 10))
+	rt := claude5Runtime(t, server, nil, store)
+	for _, sess := range []*session.Session{live, reloaded} {
+		q, err := rt.PrepareSideQuery(ctx, sess)
+		require.NoError(t, err)
+		require.NoError(t, q.Run(ctx, "What happened?", func(string) {}))
+	}
+	requests := server.Requests()
+	require.Len(t, requests, 2)
+	assert.Contains(t, requests[1].Raw, summary.Summary)
+	assert.Contains(t, requests[1].Raw, "the whole answer")
+	assert.NotContains(t, requests[1].Raw, "half an answer")
+	assert.Equal(t, requests[0].Body["messages"], requests[1].Body["messages"])
+}
+
+func persistRetryHistory(t *testing.T, reply chat.Message) (*session.Session, session.Store) {
+	t.Helper()
+	ctx := t.Context()
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	live := session.New()
+	require.NoError(t, store.AddSession(ctx, live))
+	obs := newPersistenceObserver(store)
+	user := session.UserMessage("build it")
+	live.AddMessage(user)
+	_, err := store.AddMessage(ctx, live.ID, user)
+	require.NoError(t, err)
+	obs.OnEvent(ctx, live, AgentChoice("root", live.ID, "half an answer", "first"))
+	retryEvents := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(ctx, live, e) }), "first")
+	retryEvents.Emit(AgentChoiceReasoning("root", live.ID, "another attempt", "second"))
+
+	reply.Role = chat.MessageRoleAssistant
+	reply.MessageID = "last"
+	reply.RetryOf = "first"
+	if reply.Content != "" {
+		retryEvents.Emit(AgentChoice("root", live.ID, reply.Content, reply.MessageID))
+	}
+	final := session.NewAgentMessage("root", &reply)
+	live.AddMessage(final)
+	obs.OnEvent(ctx, live, MessageAdded(live.ID, final, "root"))
+	for _, call := range reply.ToolCalls {
+		result := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleTool, ToolCallID: call.ID, Content: "found"})
+		live.AddMessage(result)
+		obs.OnEvent(ctx, live, MessageAdded(live.ID, result, "root"))
+	}
+	require.NoError(t, obs.Err())
+	return live, store
 }
 
 func TestPersistentMessageIDsStreamEvents(t *testing.T) {
