@@ -37,11 +37,13 @@ const testWorkspaceRoot = "/srv/agui-workspace"
 type mockStream struct {
 	responses []chat.MessageStreamResponse
 	idx       int
+	// err ends the stream instead of io.EOF.
+	err error
 }
 
 func (m *mockStream) Recv() (chat.MessageStreamResponse, error) {
 	if m.idx >= len(m.responses) {
-		return chat.MessageStreamResponse{}, io.EOF
+		return chat.MessageStreamResponse{}, cmp.Or(m.err, io.EOF)
 	}
 	resp := m.responses[m.idx]
 	m.idx++
@@ -59,6 +61,9 @@ type scriptedProvider struct {
 	calls   [][]chat.Message
 	// offered are the tool names each call received.
 	offered [][]string
+	// cuts ends the n-th scripted stream with an error.
+	cuts   map[int]error
+	served int
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
@@ -85,7 +90,8 @@ func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, message
 	}
 	next := p.streams[0]
 	p.streams = p.streams[1:]
-	return &mockStream{responses: next}, nil
+	p.served++
+	return &mockStream{responses: next, err: p.cuts[p.served-1]}, nil
 }
 
 func (p *scriptedProvider) BaseConfig() base.Config { return base.Config{} }

@@ -49,7 +49,10 @@ type invocation struct {
 	// result is what the call returned after its run was parked.
 	result string
 	// frontend: the client runs the call and sends its result in a later run.
+	// Set only at dispatch: a call the runtime drops is not the client's.
 	frontend bool
+	// held: a call to a frontend tool, whose arguments wait for dispatch.
+	held bool
 }
 
 // toolCallKey names a runtime call: sub-agents number their calls too.
@@ -355,12 +358,11 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if call == nil {
 			out, call = t.startToolCall(out, e.AgentName, id, e.ToolCall.Function.Name)
 		}
-		// Known before the call is dispatched: an interrupt may come first.
-		if e.ToolDefinition != nil && e.ToolDefinition.ClientExecuted {
-			call.frontend = true
-		}
 		// A frontend call's arguments wait for dispatch: hooks may rewrite them.
-		if call.state == toolCallOpen && !call.frontend && e.ToolCall.Function.Arguments != "" {
+		if e.ToolDefinition != nil && e.ToolDefinition.ClientExecuted {
+			call.held = true
+		}
+		if call.state == toolCallOpen && !call.held && e.ToolCall.Function.Arguments != "" {
 			out = append(out, events.NewToolCallArgsEvent(call.id, e.ToolCall.Function.Arguments))
 		}
 
@@ -369,7 +371,7 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 			delete(t.resolved, key)
 			break
 		}
-		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil && call.frontend && call.state == toolCallOpen {
+		if call := t.invocation(e.AgentName, e.ToolCall.ID); call != nil && call.held && call.state == toolCallOpen {
 			// The arguments the hooks let through, the only ones the client sees.
 			if args := e.ToolCall.Function.Arguments; args != "" {
 				out = append(out, events.NewToolCallArgsEvent(call.id, args))

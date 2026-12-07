@@ -168,11 +168,12 @@ Notes:
 - The server ends every message, tool call and step it started before
   `RUN_FINISHED` or `RUN_ERROR`. Nothing follows either of them.
 - Every tool call has a `TOOL_CALL_RESULT` before `RUN_FINISHED`, so a client
-  finds no pending call. A call the model started and a provider fallback then
-  withdrew was never executed: its result is
-  `(retracted: the call was not executed)`. The exception is a run paused on an
+  finds no pending call. A call the model started but the runtime dropped
+  (output token limit, refusal, fallback) was never executed: its result is
+  `(retracted: the call was not executed)`, frontend tools included. The
+  exception is a run paused on an
   [interrupt](#tool-approval-interrupts): its calls without a result get it in
-  the resumed run. The other exception is a call to a
+  the resumed run. The other exception is a dispatched call to a
   [frontend tool](#frontend-tools): the client runs it.
 - A `toolCallId` names one call of the thread, threads from earlier versions
   included. Models reuse IDs from one turn to the next (`call_0` for tool calls parsed from text): a reused ID gets a
@@ -552,7 +553,10 @@ in the next run.
   reach the client. Calls to server tools in the
   same turn run as usual. The run then ends with `RUN_FINISHED` and
   `outcome: {"type": "success", "pendingToolCallIds": ["<toolCallId>", ...]}`,
-  without calling the model again.
+  without calling the model again. A call that is never dispatched (the
+  model hit its output token limit or refused, or a fallback replaced the
+  answer) streams no arguments and gets a result like a server call: it is
+  not pending, and its result comes back as history.
 - **The result.** The next run sends the result as a `tool` message whose
   `toolCallId` is the call's, after the assistant message of the call (the
   reference client inserts it there, before the messages of later calls). Set `error` to report

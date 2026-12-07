@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	sdkevents "github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -23,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -1112,6 +1114,75 @@ func TestFrontendTools_LegacyThreadWithSuffixedIDs(t *testing.T) {
 		status, _, body := server.post(t, frontendInput("thread-1", "run-5", append(history, toolMsg(id, "x"), userMsg("u4", "Last"))...))
 		assert.Equal(t, http.StatusBadRequest, status, id)
 		assert.Contains(t, body, "is unknown on this thread", id)
+	}
+}
+
+// A frontend call the runtime drops before dispatch is not the client's to
+// answer: the client resends what it got as history and the thread goes on.
+func TestFrontendTools_DroppedCallIsNotPending(t *testing.T) {
+	t.Parallel()
+
+	partial := delta(chat.MessageDelta{ToolCalls: []tools.ToolCall{call("call-1", "pick_date", `{"after":`)}})
+	cutBy := func(reason chat.FinishReason) []chat.MessageStreamResponse {
+		return []chat.MessageStreamResponse{partial, {Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: reason}}}}
+	}
+	serverFallback := append([]chat.MessageStreamResponse{
+		partial,
+		delta(chat.MessageDelta{ServerFallback: &chat.ServerFallback{From: "big", To: "small"}}),
+	}, text("Which day?")...)
+
+	for _, tc := range []struct {
+		name     string
+		primary  []chat.MessageStreamResponse
+		cut      error
+		fallback bool
+		// retry: the same model answers again.
+		retry bool
+	}{
+		{name: "length", primary: cutBy(chat.FinishReasonLength)},
+		{name: "refusal", primary: cutBy(chat.FinishReasonRefusal)},
+		{name: "server fallback", primary: serverFallback},
+		{name: "fallback model", primary: []chat.MessageStreamResponse{partial}, cut: &modelerrors.StatusError{StatusCode: http.StatusBadRequest, Err: errors.New("bad request")}, fallback: true},
+		{name: "retry", primary: []chat.MessageStreamResponse{partial}, cut: &modelerrors.StatusError{StatusCode: http.StatusServiceUnavailable, Err: errors.New("overloaded")}, retry: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			prov := script(tc.primary, text("Booked"))
+			if tc.retry {
+				prov = script(tc.primary, text("Which day?"), text("Booked"))
+			}
+			var opts []dagent.Opt
+			if tc.cut != nil {
+				prov.cuts = map[int]error{0: tc.cut}
+			}
+			if tc.fallback {
+				opts = append(opts, dagent.WithFallbackModel(script(text("Which day?"))))
+			}
+			server := startServer(t, singleAgentTeam(prov, opts...), session.NewInMemorySessionStore(), RunOptions{})
+
+			client := newReferenceClient(t, server.url)
+			offered := []types.Tool{sdkPickDate}
+			client.messages = []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Book a table"}}
+			decoded, err := client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages, Tools: offered})
+			require.NoError(t, err)
+			assert.Empty(t, client.pendingToolCalls())
+			for _, e := range decoded {
+				if args, ok := e.(*sdkevents.ToolCallArgsEvent); ok {
+					assert.Fail(t, "a dropped call streamed its arguments", args.Delta)
+				}
+			}
+
+			client.messages = append(client.messages, types.Message{ID: "u2", Role: types.RoleUser, Content: "Tomorrow"})
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-2", Messages: client.messages, Tools: offered})
+			require.NoError(t, err)
+			assert.Equal(t, "Booked", lastContent(t, client.messages))
+
+			// The resent history stays accepted on the next turn too.
+			client.messages = append(client.messages, types.Message{ID: "u3", Role: types.RoleUser, Content: "Thanks"})
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-3", Messages: client.messages, Tools: offered})
+			require.NoError(t, err)
+		})
 	}
 }
 
