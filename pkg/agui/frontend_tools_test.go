@@ -1186,6 +1186,94 @@ func TestFrontendTools_DroppedCallIsNotPending(t *testing.T) {
 	}
 }
 
+// A thread from a server that kept no tool call records continues with the
+// results that server streamed but never stored in the thread's own history:
+// a sub-agent's calls, a retracted call, also once it records its own calls. A
+// thread created with records still refuses an unknown call.
+func TestFrontendTools_LegacyThreadWithUnstoredResults(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		team func() *team.Team
+	}{
+		{name: "sub-agent call", team: func() *team.Team {
+			var executions atomic.Int32
+			child := dagent.New("researcher", "You research", dagent.WithModel(script(calls(call("c-sub", "lookup", `{}`)), text("found it"))), dagent.WithTools(echoTool(&executions)))
+			root := dagent.New("root", "You delegate", dagent.WithModel(script(calls(call("c-root", "transfer_task", `{"agent":"researcher","task":"dig"}`)), text("done"), calls(call("c-again", "lookup", `{}`)), text("again"), text("later"))),
+				dagent.WithSubAgents(child), dagent.WithToolSets(transfertask.New()), dagent.WithTools(echoTool(&executions)))
+			return team.New(team.WithAgents(root, child))
+		}},
+		{name: "retracted call", team: func() *team.Team {
+			var executions atomic.Int32
+			cut := []chat.MessageStreamResponse{
+				delta(chat.MessageDelta{ToolCalls: []tools.ToolCall{call("c-cut", "lookup", `{"q":`)}}),
+				{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonLength}}},
+			}
+			return singleAgentTeam(script(cut, calls(call("c-again", "lookup", `{}`)), text("again"), text("later")), dagent.WithTools(echoTool(&executions)))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			server := startServer(t, tc.team(), store, RunOptions{})
+
+			client := newReferenceClient(t, server.url)
+			client.messages = []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Look"}}
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages})
+			require.NoError(t, err)
+			require.True(t, slices.ContainsFunc(client.messages, func(m types.Message) bool { return m.Role == types.RoleTool }))
+
+			// Unknown on a thread that records its calls.
+			bogus := slices.Clone(client.messages)
+			bogus = append(bogus, types.Message{ID: "x-answer", Role: types.RoleTool, Content: "x", ToolCallID: "nope"}, types.Message{ID: "u2", Role: types.RoleUser, Content: "Again"})
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-2", Messages: bogus})
+			require.ErrorContains(t, err, "is unknown on this thread")
+
+			stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+			require.NoError(t, err)
+			stored.DeleteAttribute(callsAttribute)
+			require.NoError(t, store.UpdateSession(t.Context(), stored))
+
+			client.messages = append(client.messages, types.Message{ID: "u2", Role: types.RoleUser, Content: "Again"})
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-3", Messages: client.messages})
+			require.NoError(t, err)
+			assert.Equal(t, "again", lastContent(t, client.messages))
+
+			// The run recorded its calls; the older results stay history.
+			client.messages = append(client.messages, types.Message{ID: "u3", Role: types.RoleUser, Content: "Later"})
+			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-4", Messages: client.messages})
+			require.NoError(t, err)
+			assert.Equal(t, "later", lastContent(t, client.messages))
+		})
+	}
+}
+
+// A thread created with call records is not a legacy thread before its first
+// call: it still refuses an unknown call, after a restart too.
+func TestFrontendTools_NewThreadWithoutCallsRefusesUnknownResults(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	prov := script(text("hi"))
+	startServer(t, singleAgentTeam(prov), store, RunOptions{}).run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Hello")))
+	require.NoError(t, store.Close())
+
+	reopened, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = reopened.Close() })
+	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
+	status, _, body := after.post(t, frontendInput("thread-1", "run-2",
+		userMsg("u1", "Hello"), map[string]any{"id": "m1", "role": "assistant", "content": "hi"}, toolMsg("nope", "x"), userMsg("u2", "Again")))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "is unknown on this thread")
+}
+
 func countFunc[T any](s []T, f func(T) bool) int {
 	n := 0
 	for _, v := range s {

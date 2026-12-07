@@ -565,9 +565,11 @@ in the next run.
   turn, also after a handoff or a route: its routing invocation goes on, so
   `before_agent_run` does not fire again. A new user message starts at the
   entry agent, under a new invocation. Results the
-  thread already holds, resent as history, are ignored, including those of
-  threads from earlier versions, which kept no `ag-ui.tool-calls` records
-  (a suffixed `call_0-2` stands for the stored `call_0`). A `toolCallId` the
+  thread already holds, resent as history, are ignored. On a thread from an
+  earlier version, which kept no `ag-ui.tool-calls` records, every result of
+  the last turn is history: those versions had no frontend calls, and
+  streamed results they never stored (a sub-agent's calls, retracted calls).
+  A `toolCallId` the
   thread does not know, or a call that is no longer pending, is rejected with
   `400 Bad Request`.
 - **No answer.** A run that sends a new user message without the result of a

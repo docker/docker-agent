@@ -674,6 +674,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithWorkingDir(s.workingDir),
 	)...)
 	sess.ClientTools = in.tools
+	markRecorded(sess)
 	rememberBatch(sess, in.newMessages)
 	sess.AddMessage(promptOf(in.newMessages))
 	return sess, &answers{}, nil

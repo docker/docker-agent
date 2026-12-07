@@ -8,8 +8,6 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
-	"strings"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -20,6 +18,7 @@ import (
 const (
 	// callsAttribute holds the tool calls of the last run that streamed any:
 	// a later run maps the wire IDs the client answers to runtime calls.
+	// Threads created before it existed lack it, even when empty.
 	callsAttribute = "ag-ui.tool-calls"
 
 	unansweredToolResult = "the application did not answer this tool call"
@@ -27,6 +26,19 @@ const (
 
 // errStoreAnswers is a failure to store tool results: the run does not start.
 var errStoreAnswers = errors.New("failed to store the tool results")
+
+// markRecorded marks a new thread as one whose streamed calls are recorded.
+func markRecorded(sess *session.Session) {
+	sess.SetAttribute(callsAttribute, "[]")
+}
+
+// recordsCalls reports whether the thread records its streamed calls. Older
+// servers streamed calls they never stored: sub-session calls, retracted or
+// unanswered calls.
+func recordsCalls(sess *session.Session) bool {
+	_, ok := sess.AttributesSnapshot()[callsAttribute]
+	return ok
+}
 
 // storedCalls returns the tool calls the thread recorded.
 func storedCalls(sess *session.Session) []callRecord {
@@ -131,6 +143,8 @@ type answers struct {
 // It changes nothing.
 func matchToolResults(sess *session.Session, results []toolMessage) (*answers, error) {
 	pending, done, stored := pendingFrontendCalls(sess)
+	// No frontend call can be pending on such a thread.
+	legacy := !recordsCalls(sess)
 	byWire := make(map[string]callRecord)
 	for _, r := range storedCalls(sess) {
 		byWire[r.Wire] = r
@@ -143,7 +157,7 @@ func matchToolResults(sess *session.Session, results []toolMessage) (*answers, e
 		switch {
 		case isPending:
 			given[m.toolCallID] = m
-		case known && (!r.Frontend || stored[r.ID]), !known && (stored[m.toolCallID] || stored[legacyBase(m.toolCallID)]):
+		case known && (!r.Frontend || stored[r.ID]), !known && (legacy || stored[m.toolCallID]):
 			// A result already stored, resent as history.
 		case !known:
 			return nil, fmt.Errorf("messages: tool call %q is unknown on this thread", m.toolCallID)
@@ -171,19 +185,6 @@ func matchToolResults(sess *session.Session, results []toolMessage) (*answers, e
 		}
 	}
 	return out, nil
-}
-
-// legacyBase returns the runtime ID behind a wire ID suffixed by a server that
-// kept no tool call records ("call_0" for "call_0-2"), or wire itself.
-func legacyBase(wire string) string {
-	i := strings.LastIndexByte(wire, '-')
-	if i <= 0 {
-		return wire
-	}
-	if n, err := strconv.Atoi(wire[i+1:]); err != nil || n < 2 || strconv.Itoa(n) != wire[i+1:] {
-		return wire
-	}
-	return wire[:i]
 }
 
 // turnAgent returns the agent of the last assistant message of the thread.
