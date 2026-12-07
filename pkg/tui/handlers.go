@@ -25,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
+	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/components/tool/editfile"
@@ -965,6 +966,7 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 		SplitDiffView:                 settings.GetSplitDiffView(),
 		ExpandThinking:                settings.GetExpandThinking(),
 		HideToolResults:               settings.HideToolResults,
+		StickyUserMessage:             settings.GetStickyUserMessage(),
 		RenderImages:                  settings.GetRenderImages(),
 		ShowBanner:                    settings.GetShowBanner(),
 		HideSingleTab:                 settings.GetHideSingleTab(),
@@ -999,6 +1001,7 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 	m.interruptMode = messages.ParseInterruptMode(string(preferences.InterruptConfirmation))
 	m.showBanner = preferences.ShowBanner
 	scrollview.SetEdgeFadeEnabled(preferences.FadeScrollEdges)
+	messagecomponents.SetStickyUserMessageEnabled(preferences.StickyUserMessage)
 	for _, tab := range m.tabs {
 		page := tab.chatPage
 		if page == nil {
@@ -1115,6 +1118,7 @@ func savePreferences(p messages.Preferences) error {
 		}
 		s.WarnOnCacheMiss = boolPreference(p.WarnOnCacheMiss, false)
 		s.HideToolResults = p.HideToolResults
+		s.StickyUserMessage = boolPreference(p.StickyUserMessage, true)
 		s.RenderImages = boolPreference(p.RenderImages, true)
 		s.ShowBanner = boolPreference(p.ShowBanner, true)
 		s.HideSingleTab = p.HideSingleTab
@@ -1181,7 +1185,8 @@ func saveSettingsToUserConfig(layout messages.LayoutSettings, mode messages.Send
 	return savePreferences(messages.Preferences{
 		Layout: layout, SendMode: mode, SplitDiffView: settings.GetSplitDiffView(),
 		ExpandThinking: settings.GetExpandThinking(), HideToolResults: settings.HideToolResults,
-		RenderImages: settings.GetRenderImages(), ShowBanner: settings.GetShowBanner(),
+		StickyUserMessage: settings.GetStickyUserMessage(),
+		RenderImages:      settings.GetRenderImages(), ShowBanner: settings.GetShowBanner(),
 		HideSingleTab:   settings.GetHideSingleTab(),
 		TopMargin:       settings.GetTopMargin(),
 		FadeScrollEdges: settings.GetFadeScrollEdges(),

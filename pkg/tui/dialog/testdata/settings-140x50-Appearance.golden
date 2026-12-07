@@ -28,6 +28,7 @@
 │     [x] Show startup banner                                                                                                  │
 │     [ ] Hide tabs when only one session is open                                                                              │
 │     [ ] Show top margin                                                                                                      │
+│     [ ] Pin user message                                                                                                     │
 │                                                                                                                              │
 │                                ↑↓ move  ←→/space change  tab category  enter open  esc cancel                                │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯

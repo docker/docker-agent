@@ -161,6 +161,7 @@ type Preferences struct {
 	SplitDiffView                 bool
 	ExpandThinking                bool
 	HideToolResults               bool
+	StickyUserMessage             bool
 	RenderImages                  bool
 	ShowBanner                    bool
 	HideSingleTab                 bool

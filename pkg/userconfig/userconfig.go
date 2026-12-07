@@ -71,6 +71,9 @@ type Settings struct {
 	// SplitDiffView enables side-by-side split diff rendering for file edits.
 	// Defaults to true when not set.
 	SplitDiffView *bool `yaml:"split_diff_view,omitempty"`
+	// StickyUserMessage pins the first line of the current turn's user message
+	// to the top of the chat while it is scrolled out of view. Defaults to true.
+	StickyUserMessage *bool `yaml:"sticky_user_message,omitempty"`
 	// RenderImages displays images returned by tools in supported terminals.
 	// Defaults to true when not set.
 	RenderImages *bool `yaml:"render_images,omitempty"`
@@ -299,6 +302,11 @@ func (s *Settings) GetSplitDiffView() bool {
 		return true
 	}
 	return *s.SplitDiffView
+}
+
+// GetStickyUserMessage reports whether the user message header stays pinned while scrolling, defaulting to true.
+func (s *Settings) GetStickyUserMessage() bool {
+	return s == nil || s.StickyUserMessage == nil || *s.StickyUserMessage
 }
 
 // GetRenderImages returns whether tool result images are displayed, defaulting to true.
