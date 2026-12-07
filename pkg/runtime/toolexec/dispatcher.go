@@ -958,6 +958,21 @@ func (c *call) reportedCall() tools.ToolCall {
 	return tc
 }
 
+// quietHookDispatcher is implemented by dispatchers whose events can leave
+// out what the hooks said.
+type quietHookDispatcher interface {
+	DispatchQuiet(ctx context.Context, a *agent.Agent, event hooks.EventType, in *hooks.Input) *hooks.Result
+}
+
+// dispatchHook dispatches event for the call. While its input is hidden, the
+// events carry no hook text, which may quote that input.
+func (c *call) dispatchHook(ctx context.Context, event hooks.EventType, in *hooks.Input) *hooks.Result {
+	if quiet, ok := c.d.Hooks.(quietHookDispatcher); ok && c.hideInput {
+		return quiet.DispatchQuiet(ctx, c.a, event, in)
+	}
+	return c.d.Hooks.Dispatch(ctx, c.a, event, in)
+}
+
 // logAllow emits the auto-approval debug log appropriate to the reason
 // that produced the [OutcomeAllow] decision.
 func (c *call) logAllow(d PermissionDecision) {
@@ -1528,7 +1543,7 @@ func (c *call) transformToolResult(ctx context.Context, payload string, isError 
 	in := NewPostToolHooksInput(c.sess, c.reportedCall(), &tools.ToolCallResult{Output: payload, IsError: isError, Meta: meta})
 	in.ToolCategory = c.tool.Category
 	in.ToolDocuments = documents
-	result := c.d.Hooks.Dispatch(ctx, c.a, hooks.EventToolResponseTransform, in)
+	result := c.dispatchHook(ctx, hooks.EventToolResponseTransform, in)
 	// A canceled hook can discard its rewrite; never fall back to the untransformed payload.
 	if ctx.Err() != nil {
 		return c.cancellationMessage(ctx), nil, nil

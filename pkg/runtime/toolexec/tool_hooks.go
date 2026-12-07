@@ -17,7 +17,7 @@ func (c *call) transformToolInput(ctx context.Context) (CallOutcome, bool) {
 	}
 	in := NewHooksInput(c.sess, c.tc)
 	in.ToolCategory = c.tool.Category
-	result := c.d.Hooks.Dispatch(ctx, c.a, hooks.EventToolInputTransform, in)
+	result := c.dispatchHook(ctx, hooks.EventToolInputTransform, in)
 	if outcome, canceled := c.hookCanceled(ctx); canceled {
 		return outcome, true
 	}
@@ -151,6 +151,11 @@ func (c *call) blockToolHook(ctx context.Context, event hooks.EventType, source,
 	}
 	slog.DebugContext(ctx, "Tool blocked by hook", "tool", c.tc.Function.Name, "event", event, "reason", reason, "session_id", c.sess.ID)
 	c.notifyApproval(ctx, ApprovalDecisionDeny, source)
-	c.em.EmitHookBlocked(c.reportedCall(), c.tool, message, c.a.Name())
+	reported := message
+	if c.hideInput {
+		// The reason may quote the input the event leaves out.
+		reported = fmt.Sprintf("The tool call was rejected by a %s hook.", event)
+	}
+	c.em.EmitHookBlocked(c.reportedCall(), c.tool, reported, c.a.Name())
 	c.errorResponse(ctx, message)
 }

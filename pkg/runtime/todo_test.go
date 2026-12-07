@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -504,8 +505,11 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 		}))
 	store := session.NewInMemorySessionStore()
 	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
-		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no new todos"}, nil
+	var quoted atomic.Value
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		description := fmt.Sprint(in.ToolInput["description"])
+		quoted.Store(description)
+		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no todo " + description, SystemMessage: "denied " + description}, nil
 	}))
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_approval", approvals.hook))
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_response", responses.hook))
@@ -524,18 +528,26 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 		Function: tools.FunctionCall{Name: "run_tools_with_javascript", Arguments: string(script)},
 	}}, available, NewChannelSink(events), nil)
 	close(events)
+	require.Equal(t, secret, quoted.Load(), "the denying hook quotes the input")
 
 	var blocked *HookBlockedEvent
+	var finished *HookFinishedEvent
 	for _, event := range collectClosedEvents(events) {
 		data, err := json.Marshal(event)
 		require.NoError(t, err)
 		assert.NotContains(t, string(data), secret)
-		if e, ok := event.(*HookBlockedEvent); ok {
+		switch e := event.(type) {
+		case *HookBlockedEvent:
 			blocked = e
+		case *HookFinishedEvent:
+			if e.HookEvent == hooks.EventToolInputTransform && !e.Allowed {
+				finished = e
+			}
 		}
 	}
 	require.NotNil(t, blocked, "the denial is still reported")
 	assert.Equal(t, "create_todo", blocked.ToolCall.Function.Name)
+	require.NotNil(t, finished, "the denying hook's run is still reported")
 	denials := 0
 	for _, in := range approvals.snapshot() {
 		data, err := json.Marshal(in)

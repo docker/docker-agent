@@ -173,6 +173,25 @@ func (h *hookDispatcher) Dispatch(ctx context.Context, a *agent.Agent, event hoo
 	return h.r.dispatchHook(ctx, a, event, in, h.events)
 }
 
+// DispatchQuiet is Dispatch for a call whose input no event carries: its
+// events leave out the hooks' messages, errors and warnings, which may quote it.
+func (h *hookDispatcher) DispatchQuiet(ctx context.Context, a *agent.Agent, event hooks.EventType, in *hooks.Input) *hooks.Result {
+	if h.events == nil {
+		return h.r.dispatchHook(ctx, a, event, in, nil)
+	}
+	return h.r.dispatchHook(ctx, a, event, in, EventSinkFunc(func(e Event) {
+		switch e := e.(type) {
+		case *HookFinishedEvent:
+			quiet := *e
+			quiet.Message, quiet.Error = "", ""
+			h.events.Emit(&quiet)
+		case *WarningEvent:
+		default:
+			h.events.Emit(e)
+		}
+	}))
+}
+
 func (h *hookDispatcher) NotifyUserInput(ctx context.Context, a *agent.Agent, sessionID, label string) {
 	h.r.executeOnUserInputHooks(ctx, a, sessionID, label)
 }
