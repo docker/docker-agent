@@ -414,6 +414,48 @@ func TestTodoListSharedWithCommands(t *testing.T) {
 	}
 }
 
+func TestCommandTodosUseTheSessionAgent(t *testing.T) {
+	t.Parallel()
+	for name, newSession := range map[string]func() *session.Session{
+		"pinned": func() *session.Session { return session.New(session.WithAgentName("worker")) },
+		"handed off": func() *session.Session {
+			sess := session.New(session.WithAgentHandoffs())
+			require.True(t, sess.TryAgentHandoff("worker"))
+			return sess
+		},
+		"routed": func() *session.Session {
+			sess := session.New()
+			sess.SetRouted()
+			sess.SetRouteAgent("worker")
+			return sess
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rootTodos, workerTodos := todo.New(), todo.New()
+			root := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(rootTodos),
+				agent.WithCommands(types.Commands{"add": {Instruction: `!create_todo(description="root's command")`}}))
+			worker := agent.New("worker", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithToolSets(workerTodos),
+				agent.WithCommands(types.Commands{"add": {Instruction: `!create_todo(description="worker's command")`}}))
+			store := session.NewInMemorySessionStore()
+			rt := thinkRuntime(t, team.New(team.WithAgents(root, worker)), store, "root")
+			sess := newSession()
+			sess.ToolsApproved = true
+			require.NoError(t, store.UpdateSession(t.Context(), sess))
+
+			cmd, _, ok := LookupSessionCommand(t.Context(), rt, sess, "/add")
+			require.True(t, ok)
+			assert.Contains(t, cmd.Instruction, "worker's command", "the command comes from the session's agent")
+			assert.Contains(t, ResolveSessionCommand(t.Context(), rt, sess, "/add"), `"id":"todo_1"`)
+			res := dispatchTodo(t, rt, sess, worker, workerTodos, todo.ToolNameListTodos, `{}`)
+			assert.Contains(t, res.Output, "worker's command", "the session's agent sees the todo")
+			res = dispatchTodo(t, rt, sess, root, rootTodos, todo.ToolNameListTodos, `{}`)
+			assert.JSONEq(t, `{"todos":[]}`, res.Output)
+			require.NoError(t, rt.Close())
+		})
+	}
+}
+
 func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 	t.Parallel()
 	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"

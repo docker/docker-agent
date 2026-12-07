@@ -98,10 +98,19 @@ func commandAgentTools(ctx context.Context, rt commandTools, sess *session.Sessi
 	return rt.CurrentAgentTools(ctx)
 }
 
-// SessionAgentTools is [LocalRuntime.CurrentAgentTools] bound to sess: the
-// todo tools a command runs read and write the current agent's lists in sess.
+type sessionCommandLookup interface {
+	SessionAgentCommands(ctx context.Context, sess *session.Session) types.Commands
+}
+
+// SessionAgentCommands returns the commands of the agent sess runs on.
+func (r *LocalRuntime) SessionAgentCommands(_ context.Context, sess *session.Session) types.Commands {
+	return r.resolveSessionAgent(sess).Commands()
+}
+
+// SessionAgentTools returns the tools of the agent sess runs on, bound to
+// sess: the todo tools a command runs read and write that agent's lists.
 func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
-	a := r.CurrentAgent()
+	a := r.resolveSessionAgent(sess)
 	agentTools, err := a.Tools(ctx)
 	if err != nil {
 		return agentTools, err
@@ -185,6 +194,13 @@ func (rt sessionCommandRuntime) RunTool(ctx context.Context, tc tools.ToolCall, 
 // command metadata (e.g. its target agent) typically call LookupCommand to
 // inspect the command before calling ResolveCommand.
 func LookupCommand(ctx context.Context, rt commandLookup, userInput string) (cmd types.Command, rest string, ok bool) {
+	return LookupSessionCommand(ctx, rt, nil, userInput)
+}
+
+// LookupSessionCommand is [LookupCommand] for input typed in sess. When rt
+// implements SessionAgentCommands, as [LocalRuntime] does, the command comes
+// from the agent sess runs on, which may not be the current agent.
+func LookupSessionCommand(ctx context.Context, rt commandLookup, sess *session.Session, userInput string) (cmd types.Command, rest string, ok bool) {
 	if !strings.HasPrefix(userInput, "/") {
 		return types.Command{}, "", false
 	}
@@ -192,7 +208,13 @@ func LookupCommand(ctx context.Context, rt commandLookup, userInput string) (cmd
 	head, tail, _ := strings.Cut(userInput, " ")
 	commandName := head[1:]
 
-	command, found := rt.CurrentAgentInfo(ctx).Commands[commandName]
+	var commands types.Commands
+	if sc, isSession := rt.(sessionCommandLookup); isSession && sess != nil {
+		commands = sc.SessionAgentCommands(ctx, sess)
+	} else {
+		commands = rt.CurrentAgentInfo(ctx).Commands
+	}
+	command, found := commands[commandName]
 	if !found {
 		return types.Command{}, "", false
 	}
@@ -218,10 +240,11 @@ func ResolveCommand(ctx context.Context, rt commandSource, userInput string) str
 }
 
 // ResolveSessionCommand is [ResolveCommand] for a command typed in sess. When
-// rt implements SessionAgentTools, as [LocalRuntime] does, the tools the
-// command runs share sess's state with the agent, such as its todo lists.
+// rt implements SessionAgentCommands and SessionAgentTools, as [LocalRuntime]
+// does, the command and the tools it runs are those of the agent sess runs
+// on, and share sess's state with it, such as its todo lists.
 func ResolveSessionCommand(ctx context.Context, rt commandSource, sess *session.Session, userInput string) string {
-	command, rest, ok := LookupCommand(ctx, rt, userInput)
+	command, rest, ok := LookupSessionCommand(ctx, rt, sess, userInput)
 	if !ok {
 		return userInput
 	}

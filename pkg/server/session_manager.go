@@ -2151,7 +2151,7 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 		if messages[i].Role != chat.MessageRoleUser {
 			continue
 		}
-		cmd, _, ok := runtime.LookupCommand(ctx, rt, messages[i].Content)
+		cmd, _, ok := runtime.LookupSessionCommand(ctx, rt, sess, messages[i].Content)
 		if !ok || cmd.Agent == "" {
 			continue
 		}

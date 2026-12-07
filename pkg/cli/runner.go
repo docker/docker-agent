@@ -412,7 +412,7 @@ func PrepareSessionUserMessage(ctx context.Context, rt runtime.Runtime, sess *se
 	// Switch the active agent if the /command targets a sub-agent.
 	// This must happen before the message is added to the session so the
 	// next runtime turn runs on the right agent.
-	if cmd, _, ok := runtime.LookupCommand(ctx, rt, userInput); ok && cmd.Agent != "" {
+	if cmd, _, ok := runtime.LookupSessionCommand(ctx, rt, sess, userInput); ok && cmd.Agent != "" {
 		if err := rt.SetCurrentAgent(ctx, cmd.Agent); err != nil {
 			slog.WarnContext(ctx, "Failed to switch agent for /command", "agent", cmd.Agent, "error", err)
 			return nil, "", fmt.Errorf("switch agent %q: %w", cmd.Agent, err)

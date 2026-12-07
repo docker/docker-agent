@@ -595,7 +595,7 @@ func (a *App) ResolveCommand(ctx context.Context, userInput string) string {
 // sub-agent declared via the `agent:` field) should call this before
 // ResolveCommand to inspect the raw command.
 func (a *App) LookupCommand(ctx context.Context, userInput string) (types.Command, string, bool) {
-	return runtime.LookupCommand(ctx, a.runtime, userInput)
+	return runtime.LookupSessionCommand(ctx, a.runtime, a.session, userInput)
 }
 
 // EmitStartupInfo emits initial agent, team, and toolset information to the provided channel
