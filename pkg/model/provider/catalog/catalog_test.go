@@ -45,6 +45,14 @@ func TestEmbeddedProviders(t *testing.T) {
 				assert.NotEmpty(t, key)
 				assert.NotEmpty(t, param)
 			}
+			assert.Len(t, slices.Compact(slices.Sorted(slices.Values(alias.UnsupportedInputModalities))), len(alias.UnsupportedInputModalities))
+			for _, modality := range alias.UnsupportedInputModalities {
+				switch modality {
+				case "image", "pdf", "audio", "video":
+				default:
+					t.Errorf("unknown unsupported_input_modalities entry %q", modality)
+				}
+			}
 			switch alias.APIFlavor {
 			case "", APIFlavorOpenAI, APIFlavorOpenAICompatible, APIFlavorGateway:
 			default:
