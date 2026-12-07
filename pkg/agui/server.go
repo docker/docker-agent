@@ -410,7 +410,7 @@ func (s *server) handleRun(c echo.Context) error {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
-	s.trackCalls(ctx, tr, sess)
+	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
@@ -519,7 +519,7 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		resumed = run.approval.toolCallID
 	}
 	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
-	s.trackCalls(ctx, tr, run.sess)
+	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an

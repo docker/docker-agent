@@ -1237,37 +1237,46 @@ func TestFrontendTools_LegacyThreadWithUnstoredResults(t *testing.T) {
 
 	for _, tc := range []struct {
 		name string
-		team func() *team.Team
+		// reused is the ID of the unstored call, which the root model reuses
+		// for a frontend call once the thread was upgraded.
+		reused string
+		team   func(reuse ...[]chat.MessageStreamResponse) (*team.Team, *scriptedProvider)
 	}{
-		{name: "sub-agent call", team: func() *team.Team {
+		{name: "sub-agent call", reused: "c-sub", team: func(reuse ...[]chat.MessageStreamResponse) (*team.Team, *scriptedProvider) {
 			var executions atomic.Int32
 			child := dagent.New("researcher", "You research", dagent.WithModel(script(calls(call("c-sub", "lookup", `{}`)), text("found it"))), dagent.WithTools(echoTool(&executions)))
-			root := dagent.New("root", "You delegate", dagent.WithModel(script(calls(call("c-root", "transfer_task", `{"agent":"researcher","task":"dig"}`)), text("done"), calls(call("c-again", "lookup", `{}`)), text("again"), text("later"))),
+			prov := script(append([][]chat.MessageStreamResponse{calls(call("c-root", "transfer_task", `{"agent":"researcher","task":"dig"}`)), text("done")}, reuse...)...)
+			root := dagent.New("root", "You delegate", dagent.WithModel(prov),
 				dagent.WithSubAgents(child), dagent.WithToolSets(transfertask.New()), dagent.WithTools(echoTool(&executions)))
-			return team.New(team.WithAgents(root, child))
+			return team.New(team.WithAgents(root, child)), prov
 		}},
-		{name: "retracted call", team: func() *team.Team {
+		{name: "retracted call", reused: "c-cut", team: func(reuse ...[]chat.MessageStreamResponse) (*team.Team, *scriptedProvider) {
 			var executions atomic.Int32
 			cut := []chat.MessageStreamResponse{
 				delta(chat.MessageDelta{ToolCalls: []tools.ToolCall{call("c-cut", "lookup", `{"q":`)}}),
 				{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonLength}}},
 			}
-			return singleAgentTeam(script(cut, calls(call("c-again", "lookup", `{}`)), text("again"), text("later")), dagent.WithTools(echoTool(&executions)))
+			prov := script(append([][]chat.MessageStreamResponse{cut}, reuse...)...)
+			return singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), prov
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
+			reuse := calls(call(tc.reused, "pick_date", `{}`))
+			tm, prov := tc.team(reuse, text("again"), reuse, text("later"))
 			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = store.Close() })
-			server := startServer(t, tc.team(), store, RunOptions{})
+			server := startServer(t, tm, store, RunOptions{})
 
 			client := newReferenceClient(t, server.url)
 			client.messages = []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Look"}}
 			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-1", Messages: client.messages})
 			require.NoError(t, err)
-			require.True(t, slices.ContainsFunc(client.messages, func(m types.Message) bool { return m.Role == types.RoleTool }))
+			require.True(t, slices.ContainsFunc(client.messages, func(m types.Message) bool {
+				return m.Role == types.RoleTool && m.ToolCallID == tc.reused
+			}))
 
 			// Unknown on a thread that records its calls.
 			bogus := slices.Clone(client.messages)
@@ -1280,16 +1289,28 @@ func TestFrontendTools_LegacyThreadWithUnstoredResults(t *testing.T) {
 			stored.DeleteAttribute(callsAttribute)
 			require.NoError(t, store.UpdateSession(t.Context(), stored))
 
-			client.messages = append(client.messages, types.Message{ID: "u2", Role: types.RoleUser, Content: "Again"})
-			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-3", Messages: client.messages})
-			require.NoError(t, err)
-			assert.Equal(t, "again", lastContent(t, client.messages))
+			// The upgraded thread reuses the unstored ID, then again once it
+			// records its calls: each is a distinct call for the client.
+			offered := []types.Tool{sdkPickDate}
+			seen := []string{tc.reused}
+			for i, step := range []struct{ prompt, answer, reply string }{
+				{"Again", "Friday", "again"},
+				{"Later", "Monday", "later"},
+			} {
+				client.messages = append(client.messages, types.Message{ID: fmt.Sprintf("p%d", i), Role: types.RoleUser, Content: step.prompt})
+				_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: fmt.Sprintf("ask-%d", i), Messages: client.messages, Tools: offered})
+				require.NoError(t, err)
+				pending := client.pendingToolCalls()
+				require.Len(t, pending, 1)
+				assert.NotContains(t, seen, pending[0], "the client merges the new call into an earlier one")
+				seen = append(seen, pending[0])
 
-			// The run recorded its calls; the older results stay history.
-			client.messages = append(client.messages, types.Message{ID: "u3", Role: types.RoleUser, Content: "Later"})
-			_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: "run-4", Messages: client.messages})
-			require.NoError(t, err)
-			assert.Equal(t, "later", lastContent(t, client.messages))
+				client.answer(pending[0], step.answer)
+				_, err = client.run(types.RunAgentInput{ThreadID: "thread-1", RunID: fmt.Sprintf("answer-%d", i), Messages: client.messages, Tools: offered})
+				require.NoError(t, err)
+				assert.Equal(t, step.reply, lastContent(t, client.messages))
+				assert.Contains(t, prov.toolResults(prov.callCount()-1), tc.reused+": "+step.answer)
+			}
 		})
 	}
 }

@@ -67,6 +67,9 @@ type runInput struct {
 	// tools are the frontend tools of the run.
 	tools  []tools.Tool
 	resume []resumeEntry
+	// callIDs are the tool call IDs of the client history: a new call must
+	// not reuse one, also one the thread never stored (a retracted call).
+	callIDs []string
 }
 
 // decodeRunInput reads and validates a RunAgentInput; state is rejected.
@@ -118,6 +121,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	// The session is the source of truth: only the trailing user messages,
 	// and the tool messages of the last turn, are read.
 	var tail, results []int
+	var callIDs []string
 	for i, m := range in.Messages {
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
@@ -127,6 +131,12 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		}
 		if !slices.Contains(knownRoles, m.Role) {
 			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
+		}
+		for _, tc := range m.ToolCalls {
+			callIDs = append(callIDs, tc.ID)
+		}
+		if m.ToolCallID != "" {
+			callIDs = append(callIDs, m.ToolCallID)
 		}
 		switch m.Role {
 		case types.RoleUser:
@@ -172,6 +182,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	return &runInput{
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
+		callIDs: callIDs,
 	}, nil
 }
 

@@ -53,14 +53,17 @@ func storedCalls(sess *session.Session) []callRecord {
 	return records
 }
 
-// trackCalls gives the run of tr the wire IDs of the thread and stores its
-// calls. Wire IDs are unique on the thread: @ag-ui/client merges a call into
-// an earlier message with the same ID.
-func (s *server) trackCalls(ctx context.Context, tr *translator, sess *session.Session) {
+// trackCalls gives the run of tr the wire IDs of the thread and of the
+// client's history, and stores its calls. Wire IDs are unique on the thread:
+// @ag-ui/client merges a call into an earlier message with the same ID.
+func (s *server) trackCalls(ctx context.Context, tr *translator, sess *session.Session, clientIDs []string) {
 	for _, r := range storedCalls(sess) {
 		tr.wireIDs[r.Wire] = true
 	}
 	for _, wire := range legacyWireIDs(sess) {
+		tr.wireIDs[wire] = true
+	}
+	for _, wire := range clientIDs {
 		tr.wireIDs[wire] = true
 	}
 	tr.saveCalls = s.callSaver(ctx, sess)

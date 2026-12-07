@@ -177,7 +177,7 @@ Notes:
   the resumed run. The other exception is a dispatched call to a
   [frontend tool](#frontend-tools): the client runs it.
 - A `toolCallId` names one call of the thread, threads from earlier versions
-  included. Models reuse IDs from one turn to the next (`call_0` for tool calls parsed from text): a reused ID gets a
+  included: a new call never takes an ID the client's history holds. Models reuse IDs from one turn to the next (`call_0` for tool calls parsed from text): a reused ID gets a
   suffix (`call_0-2`), since `@ag-ui/client` merges calls that share an ID.
 - `RUN_FINISHED` means the run completed normally, or paused on an interrupt
   when it carries `outcome: {"type": "interrupt"}`. A run that leaves calls to
