@@ -396,6 +396,32 @@ func TestOpenAIAliasProvider_EndToEndRequest(t *testing.T) {
 	}
 }
 
+// A keyless alias must not receive the OpenAI credential.
+func TestOpenAIAliasProvider_KeylessAliasDoesNotSendOpenAIKey(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-from-os-env")
+
+	auth := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	provider, err := fullTestRegistry().New(t.Context(),
+		&latest.ModelConfig{Provider: "ollama", Model: "llama3.2", BaseURL: server.URL},
+		environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-from-provider-chain"}))
+	require.NoError(t, err)
+
+	stream, err := provider.CreateChatCompletionStream(t.Context(),
+		[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
+	require.NoError(t, err)
+	defer stream.Close()
+	_, _ = stream.Recv()
+
+	assert.NotContains(t, <-auth, "sk-")
+}
+
 // TestOpenAIAliasProvider_LiveAPI performs a real request against each alias's
 // API. A provider's subtest is skipped unless its TokenEnvVar is set in the
 // environment and any liveOptInEnvVar is exactly "1", allowing an on-demand

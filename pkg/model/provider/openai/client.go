@@ -107,6 +107,9 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 			slog.DebugContext(ctx, "Custom provider with no token_key, sending requests without authentication",
 				"provider", cfg.Provider, "base_url", cfg.BaseURL)
 			clientOptions = append(clientOptions, option.WithAPIKey(""))
+		case isKeylessAlias(cfg):
+			// The empty API key disables the SDK's OPENAI_API_KEY fallback.
+			clientOptions = append(clientOptions, option.WithAPIKey(""))
 		default:
 			// No token_key configured: resolve OPENAI_API_KEY through the
 			// environment provider chain instead of letting the SDK read it
@@ -877,7 +880,7 @@ func (c *Client) buildWSHeaderFn() func(ctx context.Context) (http.Header, error
 		} else if c.ModelConfig.TokenKey != "" {
 			apiKey, _ = authTokenForTokenKey(ctx, &c.ModelConfig, c.Env)
 		}
-		if apiKey == "" {
+		if apiKey == "" && !isKeylessAlias(&c.ModelConfig) {
 			// Fall back to the standard OPENAI_API_KEY env var via the
 			// environment provider so that secret resolution is
 			// consistent with the HTTP client path.
@@ -896,6 +899,13 @@ func (c *Client) buildWSHeaderFn() func(ctx context.Context) (http.Header, error
 
 		return h, nil
 	}
+}
+
+// isKeylessAlias reports whether cfg names a built-in provider that declares no
+// credential (e.g. ollama), so the OpenAI key must not be sent to it.
+func isKeylessAlias(cfg *latest.ModelConfig) bool {
+	p, ok := catalog.Find(cfg.Provider)
+	return ok && len(p.TokenEnvVars) == 0
 }
 
 func authTokenForTokenKey(ctx context.Context, cfg *latest.ModelConfig, env environment.Provider) (string, string) {
