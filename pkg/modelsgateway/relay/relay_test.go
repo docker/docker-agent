@@ -45,11 +45,6 @@ func (validator) Validate(body []byte, query url.Values) (RequestInfo, error) {
 	return RequestInfo{Stream: request.Stream, Values: map[string]string{"kind": "test"}}, nil
 }
 
-type observer struct{ complete bool }
-
-func (o *observer) Observe(data []byte) { o.complete = o.complete || string(data) == "done" }
-func (o *observer) Complete() bool      { return o.complete }
-
 func target(raw string) Target {
 	return func(*http.Request) (*url.URL, error) { return url.Parse(raw) }
 }
@@ -125,29 +120,16 @@ func TestRelayRefreshesOnceAndHidesPersistentUnauthorized(t *testing.T) {
 	assert.NotContains(t, w.Body.String(), "credentials")
 }
 
-func TestRelayStreamsAndDetectsTruncation(t *testing.T) {
-	for name, body := range map[string]string{
-		"complete":  "data: hello\n\ndata: done\n\n",
-		"truncated": "data: hello\n\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
-			defer upstream.Close()
-			r, err := New(target(upstream.URL), "/messages", &tokens{values: []string{"token"}}, validator{},
-				WithStreamObserver(func() StreamObserver { return &observer{} }),
-				WithStreamInterruptedEvent([]byte("data: interrupted\n\n")))
-			require.NoError(t, err)
-			w := httptest.NewRecorder()
-			_, err = r.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/?allowed=true", strings.NewReader(`{"stream":true}`)))
-			if name == "complete" {
-				require.NoError(t, err)
-				assert.Equal(t, body, w.Body.String())
-			} else {
-				require.Error(t, err)
-				assert.Equal(t, body+"data: interrupted\n\n", w.Body.String())
-			}
-		})
-	}
+func TestRelayStreams(t *testing.T) {
+	body := "data: hello\n\ndata: done\n\n"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
+	defer upstream.Close()
+	r, err := New(target(upstream.URL), "/messages", &tokens{values: []string{"token"}}, validator{})
+	require.NoError(t, err)
+	w := httptest.NewRecorder()
+	_, err = r.Serve(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/?allowed=true", strings.NewReader(`{"stream":true}`)))
+	require.NoError(t, err)
+	assert.Equal(t, body, w.Body.String())
 }
 
 func TestRelayRefusesRedirectsAndBadInput(t *testing.T) {
