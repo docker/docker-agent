@@ -133,6 +133,8 @@ func TestIsTextFile_RuneSplitAtSniffBoundary(t *testing.T) {
 		{name: "4-byte rune across boundary", content: prefix[2:] + "🐳 and more text", want: true},
 		{name: "invalid byte at boundary", content: prefix + "\xff and more text", want: false},
 		{name: "file ending in a truncated rune", content: prefix + "\xc3", want: false},
+		{name: "invalid continuation past boundary", content: prefix + "\xc3\x00", want: false},
+		{name: "crossing rune truncated at EOF", content: prefix + "\xe2\x82", want: false},
 	}
 
 	for _, tt := range tests {
