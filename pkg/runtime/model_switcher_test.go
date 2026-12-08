@@ -512,6 +512,16 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		assert.Equal(t, "xhigh", root.Harness().Effort)
 	})
 
+	t.Run("antigravity supports effort switching", func(t *testing.T) {
+		t.Parallel()
+		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "antigravity", Effort: "high"})
+		assert.Equal(t, "high", r.agentThinkingLabel(t.Context(), root))
+
+		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
+		require.NoError(t, err)
+		assert.Equal(t, effort.XHigh, level)
+	})
+
 	t.Run("harness without an effort flag is unsupported", func(t *testing.T) {
 		t.Parallel()
 		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "codex"})

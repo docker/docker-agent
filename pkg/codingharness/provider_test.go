@@ -27,3 +27,14 @@ func TestNewProviderUsesConfiguredModel(t *testing.T) {
 	require.Contains(t, cmd, "--model 'claude-sonnet-5-5'")
 	require.Contains(t, cmd, "--effort high")
 }
+
+func TestNewProviderAntigravity(t *testing.T) {
+	t.Parallel()
+	p, err := NewProvider(&latest.HarnessConfig{Type: TypeAntigravity, Model: "gemini-4-hydrogen-high", Effort: "high"})
+	require.NoError(t, err)
+
+	cmd := p.PrintCommand("do it")
+	require.Contains(t, cmd, "agy ")
+	require.Contains(t, cmd, "--model 'gemini-4-hydrogen-high'")
+	require.Contains(t, cmd, "--effort 'high'")
+}
