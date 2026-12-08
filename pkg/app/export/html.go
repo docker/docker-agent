@@ -174,10 +174,7 @@ func sanitizeFilename(name string) string {
 		" ", "-",
 	)
 	name = replacer.Replace(name)
-	if len(name) > 50 {
-		name = name[:50]
-	}
-	return name
+	return chat.TruncateUTF8Bytes(name, 50)
 }
 
 // templateData holds all data needed for the main HTML template.

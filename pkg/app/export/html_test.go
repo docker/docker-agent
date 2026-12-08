@@ -1,8 +1,10 @@
 package export
 
 import (
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -91,4 +93,13 @@ func TestGenerateEscapesAssistantHTML(t *testing.T) {
 	assert.NotContains(t, out, "<script>alert('xss')</script>")
 	assert.NotContains(t, out, "alert('xss')")
 	assert.NotContains(t, out, `onerror="alert(1)"`)
+}
+
+func TestSanitizeFilenameKeepsValidUTF8(t *testing.T) {
+	t.Parallel()
+
+	got := sanitizeFilename(strings.Repeat("あ", 20))
+
+	assert.True(t, utf8.ValidString(got), "invalid UTF-8: %q", got)
+	assert.Equal(t, strings.Repeat("あ", 16), got)
 }
