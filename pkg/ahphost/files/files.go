@@ -25,10 +25,10 @@ func New(hub *protocol.Hub, trust FolderPolicy) *Files {
 }
 
 func (f *Files) Register(s *protocol.Server) {
-	protocol.Handle(s, "resourceList", protocol.Pure(resourceList))
-	protocol.Handle(s, "resourceResolve", protocol.Pure(resourceResolve))
-	protocol.Handle(s, "resourceRead", protocol.Pure(resourceRead))
-	protocol.Handle(s, "resourceRequest", protocol.Pure(f.resourceRequest))
+	protocol.HandleQuery(s, "resourceList", protocol.Pure(resourceList))
+	protocol.HandleQuery(s, "resourceResolve", protocol.Pure(resourceResolve))
+	protocol.HandleQuery(s, "resourceRead", protocol.Pure(resourceRead))
+	protocol.HandleQuery(s, "resourceRequest", protocol.Pure(f.resourceRequest))
 	protocol.Handle(s, "resourceWrite", protocol.Pure(f.resourceWrite))
 	protocol.Handle(s, "resourceMkdir", protocol.Pure(f.resourceMkdir))
 	protocol.Handle(s, "resourceDelete", protocol.Pure(f.resourceDelete))
