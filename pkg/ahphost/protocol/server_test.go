@@ -1,0 +1,256 @@
+package protocol_test
+
+import (
+	"context"
+	"errors"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/ahphost/internal/ahptest"
+	"github.com/docker/docker-agent/pkg/ahphost/protocol"
+)
+
+const (
+	leader   = "ahp-chat:/leader"
+	follower = "ahp-chat:/follower"
+	watched  = "ahp-chat:/watched"
+)
+
+// note is a channel of chat state.
+type note struct{ state *ahptypes.ChatState }
+
+func newNote(uri string) *note {
+	return &note{state: &ahptypes.ChatState{Resource: uri, Title: uri, Turns: []ahptypes.Turn{}}}
+}
+
+func (n *note) Snapshot() ahptypes.SnapshotState { return ahptypes.SnapshotState{Chat: n.state} }
+
+func (n *note) Reduce(action ahptypes.StateAction) ahp.ReduceOutcome {
+	return ahp.ApplyActionToChat(n.state, action)
+}
+
+// leadingNote has the follower's read state follow its own.
+type leadingNote struct{ *note }
+
+func (n leadingNote) Applied(tx *protocol.Tx, action ahptypes.StateAction) {
+	if a, ok := action.Value.(*ahptypes.ChatIsReadChangedAction); ok {
+		tx.Dispatch(follower, readAction(a.IsRead))
+	}
+}
+
+// releasableNote lives while it has subscribers.
+type releasableNote struct {
+	*note
+
+	released *atomic.Bool
+}
+
+func (n releasableNote) Release() { n.released.Store(true) }
+
+func readAction(read bool) ahptypes.StateAction {
+	return ahptypes.StateAction{Value: &ahptypes.ChatIsReadChangedAction{Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: read}}
+}
+
+// notes is a feature serving three notes: only ClientID marks them read.
+type notes struct {
+	marked   atomic.Int32
+	released atomic.Bool
+}
+
+func (f *notes) Register(s *protocol.Server) {
+	s.Hub().Do(func(tx *protocol.Tx) {
+		_ = tx.Add(leader, leadingNote{newNote(leader)})
+		_ = tx.Add(follower, newNote(follower))
+		_ = tx.Add(watched, releasableNote{newNote(watched), &f.released})
+	})
+	protocol.Handle(s, "whoami", func(ctx context.Context, _ ahptypes.ListSessionsParams) (string, error) {
+		return protocol.Caller(ctx), nil
+	})
+	protocol.OnAction(s, func(ctx context.Context, _ ahptypes.URI, _ *ahptypes.ChatIsReadChangedAction) protocol.Rule {
+		caller := protocol.Caller(ctx)
+		return protocol.Rule{
+			Validate: func(ch protocol.Channel) error {
+				if _, ok := ch.(protocol.Releaser); ok {
+					return errors.New("watched notes are read-only")
+				}
+				if caller != ahptest.ClientID {
+					return errors.New("only " + ahptest.ClientID + " marks notes")
+				}
+				return nil
+			},
+			Effect: func() { f.marked.Add(1) },
+		}
+	})
+	s.OnInitialize(func(r *ahptypes.InitializeResult) { r.DefaultDirectory = new("file:///notes") })
+}
+
+func serveNotes(t *testing.T) (*ahptest.Host, *notes) {
+	t.Helper()
+	f := &notes{}
+	return ahptest.Serve(t, f.Register), f
+}
+
+// next returns the next action envelope of sub.
+func next(t *testing.T, sub *ahp.Subscription) ahptypes.ActionEnvelope {
+	t.Helper()
+	for {
+		select {
+		case ev := <-sub.Events():
+			if a, ok := ev.(ahp.SubscriptionEventAction); ok {
+				return a.Envelope
+			}
+		case <-time.After(ahptest.WaitTimeout):
+			t.Fatal("no action")
+		}
+	}
+}
+
+func TestInitializeSnapshotsAndAddsWhatFeaturesFill(t *testing.T) {
+	h, _ := serveNotes(t)
+	_, result := h.Connect(t, ahptypes.RootResourceURI, leader)
+
+	assert.Equal(t, "1.0.0", result.ProtocolVersion)
+	assert.Equal(t, "test", result.ServerInfo.Name)
+	assert.Equal(t, "file:///notes", *result.DefaultDirectory)
+	require.Len(t, result.Snapshots, 2)
+	assert.NotNil(t, result.Snapshots[0].State.Root)
+	assert.Equal(t, leader, result.Snapshots[1].State.Chat.Resource)
+}
+
+// Over a raw connection: the SDK may drop a response that arrives along
+// with the connection's close.
+func TestInitializeRejectsUnsupportedVersion(t *testing.T) {
+	h, _ := serveNotes(t)
+	ws, resp, err := websocket.DefaultDialer.DialContext(t.Context(), h.URL, nil)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	defer ws.Close()
+
+	require.NoError(t, ws.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": ahptypes.InitializeParams{
+		Channel: ahptypes.RootResourceURI, ProtocolVersions: []string{"7.0.0"}, ClientId: ahptest.ClientID,
+	}}))
+	require.NoError(t, ws.SetReadDeadline(time.Now().Add(ahptest.WaitTimeout)))
+	var reply struct {
+		Error *ahptypes.JsonRpcError `json:"error"`
+	}
+	require.NoError(t, ws.ReadJSON(&reply))
+	require.NotNil(t, reply.Error)
+	assert.Equal(t, ahptypes.ErrorCodeUnsupportedProtocolVersion, reply.Error.Code)
+	assert.Contains(t, string(reply.Error.Data), "1.0.0")
+
+	_, _, err = ws.ReadMessage()
+	assert.Error(t, err, "the host closes the connection")
+}
+
+func TestCommandsRequireInitialize(t *testing.T) {
+	h, _ := serveNotes(t)
+	client := h.Dial(t)
+
+	require.NoError(t, client.Ping(t.Context()))
+	err := client.Request(t.Context(), "whoami", ahptypes.ListSessionsParams{Channel: ahptypes.RootResourceURI}, nil)
+	assert.Equal(t, ahptypes.ErrorCodeInvalidRequest, ahptest.RPCCode(t, err))
+}
+
+func TestCommandsKnowTheirCaller(t *testing.T) {
+	h, _ := serveNotes(t)
+	client, _ := h.Connect(t)
+
+	var caller string
+	require.NoError(t, client.Request(t.Context(), "whoami", ahptypes.ListSessionsParams{Channel: ahptypes.RootResourceURI}, &caller))
+	assert.Equal(t, ahptest.ClientID, caller)
+
+	err := client.Request(t.Context(), "nothing", ahptypes.ListSessionsParams{Channel: ahptypes.RootResourceURI}, nil)
+	assert.Equal(t, ahptypes.ErrorCodeMethodNotFound, ahptest.RPCCode(t, err))
+}
+
+func TestActionRulesValidateThenApply(t *testing.T) {
+	h, f := serveNotes(t)
+	client, _ := h.Connect(t)
+	_, sub, err := client.Subscribe(t.Context(), follower)
+	require.NoError(t, err)
+
+	assert.True(t, ahptest.Accepted(t, client, sub, follower, readAction(true).Value))
+	assert.Eventually(t, func() bool { return f.marked.Load() == 1 }, ahptest.WaitTimeout, ahptest.Tick, "the effect runs once applied")
+
+	ahptest.Dispatch(t, client, follower, &ahptypes.ChatDraftChangedAction{Type: ahptypes.ActionTypeChatDraftChanged})
+	env := next(t, sub)
+	require.NotNil(t, env.RejectionReason)
+	assert.Equal(t, "chat/draftChanged is not supported by this host", *env.RejectionReason)
+
+	other := h.Dial(t)
+	_, err = other.Initialize(t.Context(), "someone-else", []string{"1.0.0"}, []string{follower})
+	require.NoError(t, err)
+	assert.False(t, ahptest.Accepted(t, other, other.AttachSubscription(follower), follower, readAction(false).Value))
+
+	assert.Equal(t, int32(1), f.marked.Load(), "rejected actions have no effect")
+}
+
+func TestFollowersDispatchAfterTheCause(t *testing.T) {
+	h, _ := serveNotes(t)
+	client, _ := h.Connect(t)
+	_, leaderSub, err := client.Subscribe(t.Context(), leader)
+	require.NoError(t, err)
+	_, followerSub, err := client.Subscribe(t.Context(), follower)
+	require.NoError(t, err)
+
+	ahptest.Dispatch(t, client, leader, readAction(true).Value)
+
+	cause, effect := next(t, leaderSub), next(t, followerSub)
+	assert.NotNil(t, cause.Origin)
+	assert.Nil(t, effect.Origin, "the follower's action is the server's")
+	assert.Equal(t, cause.ServerSeq+1, effect.ServerSeq)
+}
+
+func TestReleasableChannelGoesWithItsLastSubscriber(t *testing.T) {
+	h, f := serveNotes(t)
+	first, _ := h.Connect(t, watched)
+	second, _ := h.Connect(t, watched)
+
+	require.NoError(t, first.Unsubscribe(t.Context(), watched))
+	// Handled in order: once answered, the unsubscribe was too.
+	require.NoError(t, first.Ping(t.Context()))
+	assert.False(t, f.released.Load(), "a subscriber remains")
+
+	require.NoError(t, second.Unsubscribe(t.Context(), watched))
+	assert.Eventually(t, f.released.Load, ahptest.WaitTimeout, ahptest.Tick)
+	err := first.Request(t.Context(), "subscribe", ahptypes.SubscribeParams{Channel: watched}, nil)
+	assert.Equal(t, ahptypes.ErrorCodeNotFound, ahptest.RPCCode(t, err))
+}
+
+func TestReconnectReplaysMissedActions(t *testing.T) {
+	h, _ := serveNotes(t)
+	client, init := h.Connect(t, leader, follower)
+	sub := client.AttachSubscription(leader)
+	for _, read := range []bool{true, false, true} {
+		require.True(t, ahptest.Accepted(t, client, sub, leader, readAction(read).Value))
+	}
+
+	result, err := h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{follower, "ahp-chat:/gone"})
+	require.NoError(t, err)
+	replay, ok := result.Value.(*ahptypes.ReconnectReplayResult)
+	require.True(t, ok, "got %T", result.Value)
+	assert.Equal(t, []string{"ahp-chat:/gone"}, replay.Missing)
+	require.Len(t, replay.Actions, 3, "only the follower's actions")
+	for _, env := range replay.Actions {
+		assert.Equal(t, follower, env.Channel)
+	}
+}
+
+func TestReconnectFallsBackToSnapshots(t *testing.T) {
+	h, _ := serveNotes(t)
+
+	// The client saw a sequence the host never handed out.
+	result, err := h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, 1<<40, []string{leader})
+	require.NoError(t, err)
+	snapshots, ok := result.Value.(*ahptypes.ReconnectSnapshotResult)
+	require.True(t, ok, "got %T", result.Value)
+	require.Len(t, snapshots.Snapshots, 1)
+	assert.Equal(t, leader, snapshots.Snapshots[0].Resource)
+}
