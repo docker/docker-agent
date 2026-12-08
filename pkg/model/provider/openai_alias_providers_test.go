@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -420,6 +421,45 @@ func TestOpenAIAliasProvider_KeylessAliasDoesNotSendOpenAIKey(t *testing.T) {
 	_, _ = stream.Recv()
 
 	assert.NotContains(t, <-auth, "sk-")
+}
+
+// Behind a models gateway only the gateway's own token may be sent. Without
+// one, the SDK must not fill in the OpenAI key from the OS environment.
+func TestOpenAIAliasProvider_KeylessAliasGatewayAuthorization(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-from-os-env")
+
+	for _, tc := range []struct {
+		name        string
+		dockerToken string
+		want        string
+	}{
+		{name: "no gateway token"},
+		{name: "docker token", dockerToken: "docker-jwt", want: "Bearer docker-jwt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth <- r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer server.Close()
+
+			provider, err := fullTestRegistry().New(t.Context(),
+				&latest.ModelConfig{Provider: "ollama", Model: "llama3.2"},
+				environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: tc.dockerToken}),
+				options.WithGateway(server.URL))
+			require.NoError(t, err)
+
+			stream, err := provider.CreateChatCompletionStream(t.Context(),
+				[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
+			require.NoError(t, err)
+			defer stream.Close()
+			_, _ = stream.Recv()
+
+			assert.Equal(t, tc.want, <-auth)
+		})
+	}
 }
 
 // TestOpenAIAliasProvider_LiveAPI performs a real request against each alias's

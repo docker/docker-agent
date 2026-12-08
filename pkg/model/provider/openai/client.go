@@ -171,7 +171,9 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 				option.WithHTTPClient(connection.HTTPClient),
 				option.WithMiddleware(oaistream.ErrorBodyMiddleware()),
 			}
-			if connection.AuthToken != "" {
+			// For a keyless alias, an empty token must still be set to disable
+			// the SDK's OPENAI_API_KEY fallback.
+			if connection.AuthToken != "" || isKeylessAlias(cfg) {
 				clientOptions = append(clientOptions, option.WithAPIKey(connection.AuthToken))
 			}
 			return new(openai.NewClient(clientOptions...)), nil
