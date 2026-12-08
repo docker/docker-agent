@@ -225,7 +225,7 @@ func TestHandleStream_FailedStreamRetractsToolCalls(t *testing.T) {
 	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
 	sess := session.New(session.WithUserMessage("go"))
 	evCh := make(chan Event, 64)
-	_, err := handleStream(t.Context(), nil, stream, a, nil, sess, NewChannelSink(evCh), testStreamIdleTimeout)
+	_, err := handleStream(t.Context(), nil, stream, a, nil, sess, NewChannelSink(evCh), nil, testStreamIdleTimeout)
 	require.Error(t, err)
 	close(evCh)
 
