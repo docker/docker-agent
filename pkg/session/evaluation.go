@@ -42,7 +42,7 @@ func cloneEvaluations(evaluations []*Evaluation) []*Evaluation {
 }
 
 // AddEvaluation appends an immutable record once, even when the runtime and
-// persistence observer share this session.
+// an in-memory store share this session.
 func (s *Session) AddEvaluation(e *Evaluation) {
 	if e == nil {
 		return

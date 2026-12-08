@@ -3,7 +3,6 @@ package root
 import (
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"strings"
 
@@ -28,7 +27,6 @@ type a2aFlags struct {
 	insecureNoAuth   bool
 	pushAllowPrivate bool
 	toolApproval     bool
-	stdout           io.Writer
 	runConfig        config.RuntimeConfig
 }
 
@@ -78,10 +76,7 @@ func (f *a2aFlags) runA2ACommand(cmd *cobra.Command, args []string) (commandErr 
 		return errors.New("non-loopback A2A listeners require --auth-token or --insecure-no-auth")
 	}
 
-	out := cli.NewPrinter(f.stdout)
-	if f.stdout == nil {
-		out = cli.NewPrinter(cmd.OutOrStdout())
-	}
+	out := cli.NewPrinter(cmd.OutOrStdout())
 	agentFilename := args[0]
 
 	ln, cleanup, err := newListener(ctx, f.listenAddr)

@@ -975,8 +975,8 @@ func (s *Session) MarshalJSON() ([]byte, error) {
 }
 
 // SetUsage records cumulative input/output token counts under s.mu.
-// The runtime stream goroutine and the persistence observer race on
-// these fields without it.
+// The runtime stream goroutine and store snapshots race on these fields
+// without it.
 func (s *Session) SetUsage(input, output int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1005,8 +1005,8 @@ func (s *Session) TokensAndCost() (inputTokens, outputTokens int64, cost float64
 // together with the session-level cost under s.mu. Granular store
 // updates (e.g. InMemorySessionStore.UpdateSessionTokens) and event
 // importers write these fields cross-goroutine with readers such as
-// the persistence observer's UpdateSession snapshot, which reads them
-// under the same lock.
+// the runtime's UpdateSession snapshot, which reads them under the same
+// lock.
 func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

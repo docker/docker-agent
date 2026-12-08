@@ -24,35 +24,31 @@ func TestPersistentMessageIDsSeparateStreamAttempts(t *testing.T) {
 	defer func() { require.NoError(t, store.Close()) }()
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
-	obs := newPersistenceObserver(store)
-	for _, event := range []Event{
-		userMessageEvent(chat.Message{Role: chat.MessageRoleUser, Content: "user", MessageID: "user-id"}, sess.ID, 0),
-		AgentChoice("root", sess.ID, "partial", "attempt-one"),
-		AgentChoiceReasoning("root", sess.ID, "think", "attempt-two"),
-		AgentChoice("root", sess.ID, "answer", "attempt-two"),
-		MessageAdded(sess.ID, session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "attempt-two", Content: "answer", ReasoningContent: "think"}), "root"),
-		AgentChoice("root", sess.ID, "unfinished", "attempt-three"),
-		MessageAdded(sess.ID, session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleTool, Content: "tool result"}), "root"),
-	} {
-		obs.OnEvent(t.Context(), sess, event)
-	}
+	r := &LocalRuntime{now: time.Now, sessionStore: store}
+	root := agent.New("root", "test")
+	draft := r.newAnswerDraft(sess, "root")
+	draft.begin("attempt-one")
+	draft.addContent(t.Context(), "partial")
+	draft.begin("attempt-two")
+	draft.addReasoning(t.Context(), "think")
+	draft.addContent(t.Context(), "answer")
+	r.addAgentMessage(t.Context(), sess, root, draft, &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "attempt-two", Content: "answer", ReasoningContent: "think"}, EventSinkFunc(func(Event) {}))
+	draft.begin("attempt-three")
+	draft.addContent(t.Context(), "unfinished")
 	saved, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	msgs := saved.GetAllMessages()
-	require.Len(t, msgs, 5)
-	assert.Equal(t, "user-id", msgs[0].Message.MessageID)
-	assert.Equal(t, "attempt-one", msgs[1].Message.MessageID)
-	assert.Equal(t, "partial", msgs[1].Message.Content)
-	assert.Equal(t, "attempt-two", msgs[2].Message.MessageID)
-	assert.Equal(t, "think", msgs[2].Message.ReasoningContent)
-	assert.Equal(t, "attempt-three", msgs[3].Message.MessageID)
-	assert.Equal(t, "unfinished", msgs[3].Message.Content)
-	assert.Equal(t, chat.MessageRoleTool, msgs[4].Message.Role)
+	require.Len(t, msgs, 3)
+	assert.Equal(t, "attempt-one", msgs[0].Message.MessageID)
+	assert.Equal(t, "partial", msgs[0].Message.Content)
+	assert.Equal(t, "attempt-two", msgs[1].Message.MessageID)
+	assert.Equal(t, "think", msgs[1].Message.ReasoningContent)
+	assert.Equal(t, "attempt-three", msgs[2].Message.MessageID)
+	assert.Equal(t, "unfinished", msgs[2].Message.Content)
 
-	a := agent.New("root", "test")
-	history := saved.GetMessages(a)
-	assert.Contains(t, history, msgs[1].Message, "a different message ID alone does not indicate a retry")
-	assert.Contains(t, history, msgs[3].Message, "an interrupted stream with no replacement remains available")
+	history := saved.GetMessages(root)
+	assert.Contains(t, history, msgs[0].Message, "a different message ID alone does not indicate a retry")
+	assert.Contains(t, history, msgs[2].Message, "an interrupted stream with no replacement remains available")
 }
 
 func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
@@ -158,30 +154,30 @@ func persistRetryHistory(t *testing.T, reply chat.Message) (*session.Session, se
 	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
 	live := session.New()
 	require.NoError(t, store.AddSession(ctx, live))
-	obs := newPersistenceObserver(store)
 	user := session.UserMessage("build it")
 	live.AddMessage(user)
 	_, err := store.AddMessage(ctx, live.ID, user)
 	require.NoError(t, err)
-	obs.OnEvent(ctx, live, AgentChoice("root", live.ID, "half an answer", "first"))
-	retryEvents := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(ctx, live, e) }), "first")
-	retryEvents.Emit(AgentChoiceReasoning("root", live.ID, "another attempt", "second"))
+	r := &LocalRuntime{sessionStore: store}
+	root := agent.New("root", "test")
+	draft := r.newAnswerDraft(live, root.Name())
+	draft.begin("first")
+	draft.addContent(ctx, "half an answer")
+	draft.retryOf = "first"
+	draft.begin("second")
+	draft.addReasoning(ctx, "another attempt")
 
 	reply.Role = chat.MessageRoleAssistant
 	reply.MessageID = "last"
 	reply.RetryOf = "first"
-	if reply.Content != "" {
-		retryEvents.Emit(AgentChoice("root", live.ID, reply.Content, reply.MessageID))
-	}
-	final := session.NewAgentMessage("root", &reply)
-	live.AddMessage(final)
-	obs.OnEvent(ctx, live, MessageAdded(live.ID, final, "root"))
+	draft.begin(reply.MessageID)
+	draft.addContent(ctx, reply.Content)
+	events := EventSinkFunc(func(Event) {})
+	r.addAgentMessage(ctx, live, root, draft, &reply, events)
 	for _, call := range reply.ToolCalls {
-		result := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleTool, ToolCallID: call.ID, Content: "found"})
-		live.AddMessage(result)
-		obs.OnEvent(ctx, live, MessageAdded(live.ID, result, "root"))
+		result := &chat.Message{Role: chat.MessageRoleTool, ToolCallID: call.ID, Content: "found"}
+		r.addAgentMessage(ctx, live, root, nil, result, events)
 	}
-	require.NoError(t, obs.Err())
 	return live, store
 }
 
@@ -193,7 +189,7 @@ func TestPersistentMessageIDsStreamEvents(t *testing.T) {
 	for range 2 {
 		var events []Event
 		stream := newStreamBuilder().AddReasoning("thinking").AddContent("hello ").AddContent("world").AddStopWithUsage(1, 1).Build()
-		result, err := handleStream(t.Context(), nil, stream, a, nil, sess, EventSinkFunc(func(e Event) { events = append(events, e) }), time.Second)
+		result, err := handleStream(t.Context(), nil, stream, a, nil, sess, EventSinkFunc(func(e Event) { events = append(events, e) }), nil, time.Second)
 		require.NoError(t, err)
 		require.NotEmpty(t, result.MessageID)
 		var count int
@@ -213,28 +209,6 @@ func TestPersistentMessageIDsStreamEvents(t *testing.T) {
 	assert.NotEqual(t, ids[0], ids[1])
 }
 
-func TestPersistentMessageIDsObserverStateIsRunLocal(t *testing.T) {
-	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
-	sess := session.New()
-	r := &LocalRuntime{observers: []func() EventObserver{func() EventObserver { return newPersistenceObserver(store) }}}
-	for _, content := range []string{"one", "two"} {
-		input := make(chan Event, 1)
-		input <- AgentChoice("root", sess.ID, content)
-		close(input)
-		for range r.observe(t.Context(), sess, input) {
-		}
-	}
-	saved, err := store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	msgs := saved.OwnMessages()
-	require.Len(t, msgs, 2)
-	assert.Equal(t, "one", msgs[0].Message.Content)
-	assert.Equal(t, "two", msgs[1].Message.Content)
-}
-
 func TestPersistentMessageIDsHarnessFinalization(t *testing.T) {
 	t.Parallel()
 	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
@@ -242,11 +216,12 @@ func TestPersistentMessageIDsHarnessFinalization(t *testing.T) {
 	defer func() { require.NoError(t, store.Close()) }()
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
-	obs := newPersistenceObserver(store)
-	obs.OnEvent(t.Context(), sess, AgentChoiceReasoning("root", sess.ID, "thought", "harness-id"))
-	obs.OnEvent(t.Context(), sess, AgentChoice("root", sess.ID, "answer", "harness-id"))
-	r := &LocalRuntime{now: time.Now}
-	r.recordHarnessAssistantMessage(sess, agent.New("root", "test"), "answer", "thought", "harness-id", "harness", nil, 0, EventSinkFunc(func(ev Event) { obs.OnEvent(t.Context(), sess, ev) }))
+	r := &LocalRuntime{now: time.Now, sessionStore: store}
+	draft := r.newAnswerDraft(sess, "root")
+	draft.begin("harness-id")
+	draft.addReasoning(t.Context(), "thought")
+	draft.addContent(t.Context(), "answer")
+	r.recordHarnessAssistantMessage(t.Context(), sess, agent.New("root", "test"), draft, "answer", "thought", "harness-id", "harness", nil, 0, EventSinkFunc(func(Event) {}))
 	saved, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	msgs := saved.OwnMessages()

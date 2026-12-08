@@ -479,13 +479,7 @@ func (d *planBrowserDialog) View() string {
 		if strings.TrimSpace(d.filterInput.Value()) != "" {
 			message = "No plans match the filter"
 		}
-		emptyLines := []string{"", styles.DialogContentStyle.
-			Italic(true).Align(lipgloss.Center).Width(contentWidth).
-			Render(message)}
-		for len(emptyLines) < visibleLines {
-			emptyLines = append(emptyLines, "")
-		}
-		scrollableContent = d.scrollview.ViewWithLines(emptyLines)
+		scrollableContent = d.scrollview.ViewWithLines(browserEmptyLines(message, contentWidth, visibleLines))
 	} else {
 		offset := d.scrollview.ScrollOffset()
 		end := min(offset+visibleLines, total)

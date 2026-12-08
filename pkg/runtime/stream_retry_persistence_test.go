@@ -170,24 +170,27 @@ func TestStreamRetryWaitsForOutputBeforeReplacingPartial(t *testing.T) {
 	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
 	sess := session.New()
 	require.NoError(t, store.AddSession(ctx, sess))
-	obs := newPersistenceObserver(store)
-	obs.OnEvent(ctx, sess, AgentChoice("root", sess.ID, "first partial", "first"))
-	retry := retryStreamEvents(EventSinkFunc(func(e Event) { obs.OnEvent(ctx, sess, e) }), "first")
+	r := &LocalRuntime{sessionStore: store}
+	draft := r.newAnswerDraft(sess, "root")
+	draft.begin("first")
+	draft.addContent(ctx, "first partial")
+	draft.retryOf = "first"
+	draft.begin("retry")
 
-	retry.Emit(AgentChoice("root", sess.ID, " \n ", "retry"))
+	draft.addContent(ctx, " \n ")
 	saved, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
 	require.Len(t, saved.GetAllMessages(), 1)
 	assert.Equal(t, "first partial", saved.GetLastAssistantMessageContent())
 
-	retry.Emit(AgentChoiceReasoning("root", sess.ID, "new reasoning", "retry"))
+	draft.addReasoning(ctx, "new reasoning")
 	saved, err = store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
 	visible := saved.OwnMessages()
 	require.Len(t, visible, 1)
 	assert.Equal(t, "new reasoning", visible[0].Message.ReasoningContent)
 
-	retry.Emit(AgentChoice("root", sess.ID, "replacement", "retry"))
+	draft.addContent(ctx, "replacement")
 	saved, err = store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
 	raw := saved.GetAllMessages()

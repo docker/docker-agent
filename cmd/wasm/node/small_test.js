@@ -7,7 +7,7 @@ const path = require("node:path");
 const { before, it } = require("node:test");
 const { bootDockerAgent } = require("./boot.js");
 
-// With either dependency optimization missing, the build exceeds 32 MiB.
+// Without the Anthropic or OpenAI SDK optimization, the build exceeds 32 MiB.
 const sizeBudget = 32 * 1024 * 1024;
 
 const yaml = `

@@ -135,6 +135,10 @@ func readThemeRefsFromFS(fsys fs.FS) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	return themeRefs(entries), nil
+}
+
+func themeRefs(entries []fs.DirEntry) []string {
 	var refs []string
 	for _, entry := range entries {
 		if entry.IsDir() {
@@ -147,7 +151,7 @@ func readThemeRefsFromFS(fsys fs.FS) ([]string, error) {
 			refs = append(refs, before)
 		}
 	}
-	return refs, nil
+	return refs
 }
 
 // readThemeData returns the raw YAML for ref from fsys, trying .yaml then .yml.
@@ -500,30 +504,14 @@ func GetPersistedThemeRef() string {
 // listThemeRefsFrom lists theme refs from a specific directory (for testing).
 // It only returns theme refs found in the directory, without adding any defaults.
 func listThemeRefsFrom(dir string) ([]string, error) {
-	var refs []string
-
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return refs, nil
+			return nil, nil
 		}
 		return nil, fmt.Errorf("reading themes directory: %w", err)
 	}
-
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		// Accept .yaml and .yml files
-		if before, ok := strings.CutSuffix(name, ".yaml"); ok {
-			refs = append(refs, before)
-		} else if before, ok := strings.CutSuffix(name, ".yml"); ok {
-			refs = append(refs, before)
-		}
-	}
-
-	return refs, nil
+	return themeRefs(entries), nil
 }
 
 // LoadTheme loads a theme by reference with mtime-aware caching.

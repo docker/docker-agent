@@ -84,7 +84,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 			return r.recall(ctx, QueuedMessage{Content: message})
 		},
 	}
-	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{events: events})
+	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events})
 	if accounting.used {
 		if breach := r.currentBudget().exceededFor(caller.Name()); breach != nil {
 			return true, breach.Message()
@@ -125,6 +125,7 @@ func (r *LocalRuntime) permissionCheckers(sess *session.Session) []toolexec.Name
 // runtime's EventSink; new dispatcher events grow this type in
 // lockstep with the [toolexec.Emitter] interface.
 type sinkEmitter struct {
+	r      *LocalRuntime
 	events EventSink
 }
 
@@ -148,8 +149,8 @@ func (e *sinkEmitter) EmitHookBlocked(toolCall tools.ToolCall, tool tools.Tool, 
 	e.events.Emit(HookBlocked(toolCall, tool, message, agentName))
 }
 
-func (e *sinkEmitter) EmitMessageAdded(sessionID string, msg *session.Message, agentName string) {
-	e.events.Emit(MessageAdded(sessionID, msg, agentName))
+func (e *sinkEmitter) AddMessage(ctx context.Context, sess *session.Session, msg *session.Message, agentName string) {
+	e.r.addMessage(ctx, sess, msg, agentName, e.events)
 }
 
 // hookDispatcher adapts the runtime's per-agent [hooks.Executor] machinery
@@ -173,12 +174,18 @@ func (h *hookDispatcher) NotifyApprovalDecision(ctx context.Context, sess *sessi
 	h.r.executeOnToolApprovalDecisionHooks(ctx, sess, a, tc, decision, source, safetyLabel)
 }
 
-// addAgentMessage records a chat message in the session and emits the
-// resulting MessageAdded event. Used for messages the runtime records
-// outside the dispatcher (assistant turns, stop messages, cached and harness
-// responses, structured-output results). The dispatcher emits its own variant
-// directly via the [toolexec.Emitter] interface.
-func addAgentMessage(sess *session.Session, a *agent.Agent, msg *chat.Message, events EventSink) {
+// addMessage appends msg to sess, stores it and emits MessageAdded.
+func (r *LocalRuntime) addMessage(ctx context.Context, sess *session.Session, msg *session.Message, agentName string, events EventSink) {
+	sess.AddMessage(msg)
+	r.storeMessage(ctx, sess, msg)
+	events.Emit(MessageAdded(sess.ID, msg, agentName))
+}
+
+// addAgentMessage records a chat message of a in the session, storing it in
+// place of the draft it streamed into, if any. Used for messages the runtime
+// records outside the dispatcher (assistant turns, stop messages, cached and
+// harness responses, structured-output results).
+func (r *LocalRuntime) addAgentMessage(ctx context.Context, sess *session.Session, a *agent.Agent, draft *answerDraft, msg *chat.Message, events EventSink) {
 	// Synthetic answers have no streaming phase; announce their text on the wire too.
 	synthetic := msg.Role == chat.MessageRoleAssistant && msg.MessageID == ""
 	if synthetic {
@@ -186,6 +193,7 @@ func addAgentMessage(sess *session.Session, a *agent.Agent, msg *chat.Message, e
 	}
 	agentMsg := session.NewAgentMessage(a.Name(), msg)
 	sess.AddMessage(agentMsg)
+	r.storeAnswer(ctx, sess, draft, agentMsg)
 	if synthetic && msg.Content != "" {
 		events.Emit(AgentChoice(a.Name(), sess.ID, chat.VisibleAssistantContent(msg.Content), msg.MessageID))
 	}

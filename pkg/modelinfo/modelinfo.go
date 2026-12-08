@@ -380,24 +380,11 @@ func geminiGeneration(modelID string) (major int, variant string, ok bool) {
 	}
 }
 
-// UsesThinkingLevel reports whether a Google Gemini model uses level-based
-// thinking configuration (`thinkingLevel`) rather than token-based budgets.
-//
-// Gemini 3+ models (including Gemini 4 Hydrogen, Neon, Carbon, Argon) always
-// reason and only accept ThinkingLevel; older Gemini 2.5 models accept the
-// legacy ThinkingBudget tokens.
+// UsesThinkingLevel reports whether a model is a Gemini 3+ model, which
+// configures thinking with levels (`thinkingLevel`) rather than token budgets.
 func UsesThinkingLevel(modelID string) bool {
 	_, _, ok := geminiGeneration(modelID)
 	return ok
-}
-
-// GeminiRejectsThinkingBudget reports whether a Google Gemini model rejects
-// the legacy token-based `thinkingBudget` parameter with HTTP 400.
-// Gemini 4+ models only accept `thinkingLevel`; Gemini 3 still accepted
-// `thinkingBudget` for backward compatibility.
-func GeminiRejectsThinkingBudget(modelID string) bool {
-	maj, _, ok := geminiGeneration(modelID)
-	return ok && maj >= 4
 }
 
 // HasGoogleQualifier reports whether modelID is explicitly vendor-qualified

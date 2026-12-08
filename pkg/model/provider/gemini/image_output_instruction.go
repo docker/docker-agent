@@ -1,14 +1,12 @@
 package gemini
 
-import "google.golang.org/genai"
-
-// imageOutputMediaFileInstruction is appended as a system instruction on
-// declared image-output chat requests (see wantsImageResponseModalities) so
-// generated images arrive with a machine-readable filename: the runtime
-// strips these exact marker lines from the reply and uses the paths to name
-// the materialized workspace files (pkg/runtime/generated_media_markers.go).
-// The single-image steering keeps one request yielding one predictably named
-// file; every blob the model actually returns is still persisted.
+// imageOutputMediaFileInstruction is appended to the system instruction of
+// image-output chat requests (see wantsImageOutput) so generated images arrive
+// with a machine-readable filename: the runtime strips these exact marker
+// lines from the reply and uses the paths to name the materialized workspace
+// files (pkg/runtime/generated_media_markers.go). The single-image steering
+// keeps one request yielding one predictably named file; every blob the model
+// actually returns is still persisted.
 const imageOutputMediaFileInstruction = `When you generate images, name each one with a marker line, placed alone on its own line, in this exact format:
 [media-file: relative/path.ext]
 Rules:
@@ -18,14 +16,11 @@ Rules:
 - Generate a single image unless the user explicitly asks for multiple images or variations.
 - Never emit a marker line for an image you did not generate.`
 
-// applyImageOutputMediaFileInstruction appends the marker-protocol
-// instruction to the request's system instruction, preserving any parts
-// already present. Callers gate it on wantsImageResponseModalities so only
-// declared image-output chat requests carry it.
-func applyImageOutputMediaFileInstruction(config *genai.GenerateContentConfig) {
-	if config.SystemInstruction == nil {
-		config.SystemInstruction = &genai.Content{}
+// appendImageOutputMediaFileInstruction appends the marker-protocol
+// instruction to a system instruction, preserving what is already there.
+func appendImageOutputMediaFileInstruction(systemInstruction *string) *string {
+	if systemInstruction == nil || *systemInstruction == "" {
+		return new(imageOutputMediaFileInstruction)
 	}
-	config.SystemInstruction.Parts = append(config.SystemInstruction.Parts,
-		genai.NewPartFromText(imageOutputMediaFileInstruction))
+	return new(*systemInstruction + "\n\n" + imageOutputMediaFileInstruction)
 }

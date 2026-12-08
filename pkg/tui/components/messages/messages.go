@@ -140,6 +140,8 @@ type Model interface {
 	// the given type. Read-only introspection for callers (e.g. tests) that
 	// need to observe real list state rather than trust a call was made.
 	MessageTypeCount(t types.MessageType) int
+	// Empty reports whether the list holds no messages, without rendering.
+	Empty() bool
 
 	FadeOutScrollbar() tea.Cmd
 	ScrollbarOpacity() float64
@@ -2495,6 +2497,8 @@ func (m *model) createMessageView(msg *types.Message) layout.Model {
 func (m *model) RemoveSpinner() {
 	m.removeSpinner()
 }
+
+func (m *model) Empty() bool { return len(m.messages) == 0 }
 
 // MessageTypeCount returns how many messages currently in the list have the
 // given type, by scanning the real message slice — never a call counter.

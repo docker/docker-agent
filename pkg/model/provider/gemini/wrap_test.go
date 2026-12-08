@@ -5,11 +5,15 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/portcullis"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
+	"google.golang.org/genai/interactions/models/components"
+	"google.golang.org/genai/interactions/models/interactions"
 
 	"github.com/docker/docker-agent/pkg/internal/portcullistest"
 	"github.com/docker/docker-agent/pkg/modelerrors"
@@ -327,4 +331,68 @@ func TestClassifyByMessage(t *testing.T) {
 			assert.Equal(t, tt.wantMatched, matched)
 		})
 	}
+}
+
+func interactionClientError(status int, message string, header http.Header) error {
+	return &apierrors.CreateInteractionClientError{
+		Error_:   interactions.Error{Message: &message},
+		HTTPMeta: components.HTTPMetadata{Response: &http.Response{StatusCode: status, Header: header}},
+	}
+}
+
+func TestWrapGeminiError_InteractionErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("400 is classified from the provider message", func(t *testing.T) {
+		t.Parallel()
+		wrapped := wrapGeminiError(interactionClientError(http.StatusBadRequest, "tool_choice is not supported", nil))
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, http.StatusBadRequest, statusErr.StatusCode)
+		var rejErr *APIRejectionError
+		require.ErrorAs(t, wrapped, &rejErr)
+		assert.Equal(t, RejectionIncompatibleToolConfig, rejErr.Category)
+		assert.Contains(t, wrapped.Error(), "tool_choice is not supported")
+	})
+
+	t.Run("429 carries Retry-After", func(t *testing.T) {
+		t.Parallel()
+		wrapped := wrapGeminiError(interactionClientError(http.StatusTooManyRequests, "quota exceeded", http.Header{"Retry-After": []string{"3"}}))
+
+		var statusErr *modelerrors.StatusError
+		require.ErrorAs(t, wrapped, &statusErr)
+		assert.Equal(t, 3*time.Second, statusErr.RetryAfter)
+		_, rateLimited, retryAfter := modelerrors.ClassifyModelError(wrapped)
+		assert.True(t, rateLimited)
+		assert.Equal(t, 3*time.Second, retryAfter)
+	})
+
+	t.Run("5xx and unparsable bodies keep their status", func(t *testing.T) {
+		t.Parallel()
+		message := "backend error"
+		for _, err := range []error{
+			&apierrors.CreateInteractionServerError{
+				Error_:   interactions.Error{Message: &message},
+				HTTPMeta: components.HTTPMetadata{Response: &http.Response{StatusCode: http.StatusServiceUnavailable}},
+			},
+			apierrors.NewAPIError("unknown content-type received: text/html", http.StatusBadGateway, "<html>", nil),
+		} {
+			var statusErr *modelerrors.StatusError
+			require.ErrorAs(t, wrapGeminiError(err), &statusErr)
+			assert.GreaterOrEqual(t, statusErr.StatusCode, 500)
+			retryable, _, _ := modelerrors.ClassifyModelError(wrapGeminiError(err))
+			assert.True(t, retryable)
+		}
+	})
+}
+
+func TestProviderFailure(t *testing.T) {
+	t.Parallel()
+	require.EqualError(t, streamEventError(nil), "gemini")
+	require.EqualError(t, interactionError(interactions.InteractionStatusCancelled, ""), "gemini: interaction cancelled")
+
+	err := interactionError(interactions.InteractionStatusFailed, "Malformed function call: lookup(q=")
+	require.ErrorIs(t, err, ErrInvalidFunctionCall)
+	assert.Contains(t, err.Error(), "lookup(q=")
 }

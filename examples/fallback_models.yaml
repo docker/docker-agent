@@ -40,7 +40,7 @@ agents:
 #     fallback:
 #       models:
 #         - fast_backup
-#         - google/gemini-2.5-flash
+#         - google/gemini-4-hydrogen
 #       retries: 3       # More retries for flaky networks
 #       cooldown: 5m     # Longer cooldown for persistent rate limits
 #       # Use retries: -1 to disable retries (try each model only once)

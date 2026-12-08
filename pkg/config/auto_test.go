@@ -157,6 +157,20 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "morse",
 		},
 		{
+			name: "uncensoredlabs api key present",
+			envVars: map[string]string{
+				"UNCENSOREDLABS_API_KEY": "test-key",
+			},
+			expectedProvider: "uncensoredlabs",
+		},
+		{
+			name: "infer api key present",
+			envVars: map[string]string{
+				"INFER_API_KEY": "test-key",
+			},
+			expectedProvider: "infer",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -472,6 +486,24 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "morse",
 			expectedModel:     "deepseek/deepseek-v4.1-flash",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "uncensoredlabs provider",
+			envVars: map[string]string{
+				"UNCENSOREDLABS_API_KEY": "test-key",
+			},
+			expectedProvider:  "uncensoredlabs",
+			expectedModel:     "deepseek-v4.1-flash-fast",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "infer provider",
+			envVars: map[string]string{
+				"INFER_API_KEY": "test-key",
+			},
+			expectedProvider:  "infer",
+			expectedModel:     "infer/claude-opus-5-5:low-cost",
 			expectedMaxTokens: 32000,
 		},
 		{

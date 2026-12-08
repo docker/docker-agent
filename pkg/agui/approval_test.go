@@ -252,7 +252,7 @@ func TestApproval_GrantNotStoredLeavesTheRunParked(t *testing.T) {
 	assert.Zero(t, executions.Load())
 	run, parked := server.srv.approvals.pending("thread-1")
 	require.True(t, parked)
-	assert.Equal(t, id, run.interruptID)
+	assert.Equal(t, []string{id}, run.interruptIDs())
 	assert.Empty(t, run.sess.Permissions)
 
 	store.fail.Store(false)
@@ -280,8 +280,8 @@ func TestApproval_EvictionDrainsRunsIndependently(t *testing.T) {
 			<-closeAll
 			close(events)
 		}()
-		run := &liveRun{events: events, cancel: canceled.Done, release: func() {}}
-		require.True(t, a.park(&parkedRun{liveRun: run, threadID: thread, interruptID: "interrupt-" + thread, expiresAt: time.Now()}))
+		run := &liveRun{events: events, cancel: canceled.Done, elicitations: newElicitations(), release: func() {}}
+		require.True(t, a.park(&parkedRun{liveRun: run, threadID: thread, approval: &pendingApproval{interruptID: "interrupt-" + thread}, expiresAt: time.Now()}))
 	}
 
 	evicted := make(chan struct{})

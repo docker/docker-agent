@@ -7,7 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/genai"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -36,7 +35,6 @@ func TestCheckImageOutputRequestCompatibility_GateConditions(t *testing.T) {
 		name            string
 		apiSurface      string
 		declared        *latest.OutputCapabilitiesConfig
-		builtInTools    []*genai.Tool
 		requestTools    int
 		structured      bool
 		generatingTitle bool
@@ -54,10 +52,6 @@ func TestCheckImageOutputRequestCompatibility_GateConditions(t *testing.T) {
 			name:       "gateway declared true + custom function tools: rejected",
 			apiSurface: apiSurfaceGateway, declared: declaredTrue, requestTools: 2,
 			wantReject: []imageOutputIncompatibility{imageOutputIncompatibleTools},
-		},
-		{
-			name:       "gateway declared true + built-in tool: allowed",
-			apiSurface: apiSurfaceGateway, declared: declaredTrue, builtInTools: []*genai.Tool{{GoogleSearch: &genai.GoogleSearch{}}},
 		},
 		{
 			name:       "gateway declared true + structured output: rejected",
@@ -79,25 +73,25 @@ func TestCheckImageOutputRequestCompatibility_GateConditions(t *testing.T) {
 				Config: base.Config{
 					ModelConfig: latest.ModelConfig{
 						Provider:           "google",
-						Model:              "gemini-2.5-flash-image",
+						Model:              "gemini-3.1-flash-image",
 						OutputCapabilities: tt.declared,
 					},
 				},
 				apiSurface: tt.apiSurface,
 			}
+			var opts []options.Opt
 			if tt.generatingTitle {
-				client.ModelOptions = options.Apply(options.WithGeneratingTitle())
+				opts = append(opts, options.WithGeneratingTitle())
 			}
 			if tt.compacting {
-				client.ModelOptions = options.Apply(options.WithCompacting())
+				opts = append(opts, options.WithCompacting())
 			}
-			config := &genai.GenerateContentConfig{}
 			if tt.structured {
-				config.ResponseMIMEType = "application/json"
+				opts = append(opts, options.WithStructuredOutput(&latest.StructuredOutput{Schema: map[string]any{"type": "object"}}))
 			}
-			_ = tt.builtInTools
+			client.ModelOptions = options.Apply(opts...)
 
-			err := client.checkImageOutputRequestCompatibility(t.Context(), tt.declared != nil && tt.declared.Image != nil && *tt.declared.Image, config, tt.requestTools)
+			err := client.checkImageOutputRequestCompatibility(t.Context(), tt.declared != nil && tt.declared.Image != nil && *tt.declared.Image, tt.requestTools > 0)
 
 			if len(tt.wantReject) == 0 {
 				assert.NoError(t, err)
@@ -186,7 +180,7 @@ func TestCheckImageOutputRequestCompatibility_ToolCallSupport(t *testing.T) {
 				ModelConfig:  latest.ModelConfig{Provider: "google", Model: tt.model},
 				ModelOptions: options.Apply(options.WithModelsDevStore(store)),
 			}}
-			err := client.checkImageOutputRequestCompatibility(t.Context(), true, &genai.GenerateContentConfig{}, 1)
+			err := client.checkImageOutputRequestCompatibility(t.Context(), true, true)
 
 			var incompatible *ImageOutputRequestIncompatibleError
 			require.ErrorAs(t, err, &incompatible)
@@ -248,7 +242,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_RejectsBeforeDispatch(t *te
 		t.Helper()
 		cfg := &latest.ModelConfig{
 			Provider:           "google",
-			Model:              "gemini-2.5-flash-image",
+			Model:              "gemini-3.1-flash-image",
 			OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
@@ -286,7 +280,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_RejectsBeforeDispatch(t *te
 		var counter geminiCountingTransport
 		cfg := &latest.ModelConfig{
 			Provider:           "google",
-			Model:              "gemini-2.5-flash-image",
+			Model:              "gemini-3.1-flash-image",
 			OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
@@ -342,7 +336,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_PreservesNormalBehavior(t *
 		var counter geminiCountingTransport
 		cfg := &latest.ModelConfig{
 			Provider:           "google",
-			Model:              "gemini-2.5-flash-image",
+			Model:              "gemini-3.1-flash-image",
 			OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
@@ -370,7 +364,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_PreservesNormalBehavior(t *
 		var counter geminiCountingTransport
 		cfg := &latest.ModelConfig{
 			Provider:           "google",
-			Model:              "gemini-2.5-flash",
+			Model:              "gemini-4-neon",
 			OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(false)},
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
@@ -398,7 +392,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_PreservesNormalBehavior(t *
 		var counter geminiCountingTransport
 		cfg := &latest.ModelConfig{
 			Provider: "google",
-			Model:    "gemini-2.5-flash",
+			Model:    "gemini-4-neon",
 		}
 		env := environment.NewMapEnvProvider(map[string]string{
 			environment.DockerDesktopTokenEnv: "test-dd-token",
@@ -423,7 +417,7 @@ func TestCreateChatCompletionStream_ImageOutputGuard_PreservesNormalBehavior(t *
 	t.Run("direct Gemini call with tools, resolved image output: rejected before dispatch", func(t *testing.T) {
 		t.Parallel()
 		var counter geminiCountingTransport
-		cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image", BaseURL: server.URL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
+		cfg := &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image", BaseURL: server.URL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
 		env := environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "test-key"})
 		client, err := NewClient(t.Context(), cfg, env, options.WithHTTPTransportWrapper(func(base http.RoundTripper) http.RoundTripper { counter.base = base; return &counter }))
 		require.NoError(t, err)

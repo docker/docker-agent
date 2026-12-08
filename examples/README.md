@@ -235,6 +235,8 @@ remote MCP endpoints.
 | [`hopbase.yaml`](hopbase.yaml) | HopBase multi-model gateway (`hopbase`). |
 | [`straitly.yaml`](straitly.yaml) | Straitly multi-model gateway (`straitly`). |
 | [`morse.yaml`](morse.yaml) | Morse open-weight model provider (`morse`). |
+| [`uncensoredlabs.yaml`](uncensoredlabs.yaml) | UncensoredLabs standard and abliterated model provider (`uncensoredlabs`). |
+| [`infer.yaml`](infer.yaml) | Infer multi-model API with per-model routes (`infer`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

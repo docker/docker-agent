@@ -3,7 +3,6 @@ package root
 import (
 	"errors"
 	"fmt"
-	"io"
 
 	"github.com/spf13/cobra"
 
@@ -25,7 +24,7 @@ type aguiFlags struct {
 	corsOrigin     string
 	insecureNoAuth bool
 	toolApproval   bool
-	stdout         io.Writer
+	elicitation    bool
 	runConfig      config.RuntimeConfig
 }
 
@@ -53,6 +52,7 @@ over Server-Sent Events, for any AG-UI client SDK to consume.`,
 	cmd.Flags().StringVar(&flags.corsOrigin, "cors-origin", "", "Allowed browser origin(s), comma-separated; empty disables CORS")
 	cmd.Flags().BoolVar(&flags.insecureNoAuth, "insecure-no-auth", false, "Allow unauthenticated non-loopback binding (insecure)")
 	cmd.Flags().BoolVar(&flags.toolApproval, "tool-approval", false, "Let clients approve or reject tool calls through AG-UI interrupts (default: deny)")
+	cmd.Flags().BoolVar(&flags.elicitation, "elicitation", false, "Let clients answer the agent's MCP elicitations through AG-UI interrupts (default: decline)")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
 
 	return cmd
@@ -77,10 +77,7 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 		return errors.New("non-loopback AG-UI listeners require --auth-token or --insecure-no-auth")
 	}
 
-	out := cli.NewPrinter(f.stdout)
-	if f.stdout == nil {
-		out = cli.NewPrinter(cmd.OutOrStdout())
-	}
+	out := cli.NewPrinter(cmd.OutOrStdout())
 
 	ln, cleanup, err := newListener(ctx, f.listenAddr)
 	if err != nil {
@@ -95,6 +92,7 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 		AuthToken:      f.authToken,
 		CORSOrigin:     f.corsOrigin,
 		ToolApproval:   f.toolApproval,
+		Elicitation:    f.elicitation,
 		OnSafetyPolicy: reportAGUISafety(out, f.toolApproval),
 	})
 }

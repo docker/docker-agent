@@ -19,8 +19,8 @@ type Event interface {
 }
 
 // SessionScoped is implemented by events that belong to a specific session.
-// The PersistenceObserver uses this to filter out sub-session events that
-// should not be persisted into the parent session's history.
+// Consumers use it to tell a session's own events from sub-session events
+// forwarded into its stream.
 type SessionScoped interface {
 	GetSessionID() string
 }
@@ -53,10 +53,6 @@ type UserMessageEvent struct {
 	MultiContent    []chat.MessagePart `json:"multi_content,omitempty"`
 	SessionID       string             `json:"session_id"`
 	SessionPosition int                `json:"session_position"` // Index in session.Messages, -1 if unknown
-
-	// stored is set when the message reached the session store before the
-	// event was emitted, so observers must not store it again.
-	stored bool
 }
 
 func UserMessage(message, sessionID string, multiContent []chat.MessagePart, sessionPos ...int) Event {
@@ -256,7 +252,6 @@ type AgentChoiceEvent struct {
 	Content   string `json:"content"`
 	SessionID string `json:"session_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
-	retryOf   string
 }
 
 func (e *AgentChoiceEvent) GetSessionID() string { return e.SessionID }
@@ -282,7 +277,6 @@ type AgentChoiceReasoningEvent struct {
 	Content   string `json:"content"`
 	SessionID string `json:"session_id,omitempty"`
 	MessageID string `json:"message_id,omitempty"`
-	retryOf   string
 }
 
 func (e *AgentChoiceReasoningEvent) GetSessionID() string { return e.SessionID }
@@ -358,18 +352,11 @@ type ErrorEvent struct {
 func (e *ErrorEvent) GetSessionID() string { return e.SessionID }
 
 func Error(msg string) Event {
-	return &ErrorEvent{
-		Type:  "error",
-		Error: msg,
-	}
+	return ErrorWithCodeForSession("", "", msg)
 }
 
 func ErrorWithCode(code, msg string) Event {
-	return &ErrorEvent{
-		Type:  "error",
-		Error: msg,
-		Code:  code,
-	}
+	return ErrorWithCodeForSession("", code, msg)
 }
 
 // ErrorForSession creates an error event tagged with the session ID that
@@ -377,11 +364,7 @@ func ErrorWithCode(code, msg string) Event {
 // available so that isRootEvent can distinguish root-session errors from
 // child-session errors forwarded by runForwarding.
 func ErrorForSession(sessionID, msg string) Event {
-	return &ErrorEvent{
-		Type:      "error",
-		SessionID: sessionID,
-		Error:     msg,
-	}
+	return ErrorWithCodeForSession(sessionID, "", msg)
 }
 
 // ErrorWithCodeForSession creates an error event with a code and session ID.
@@ -457,11 +440,7 @@ type WarningEvent struct {
 }
 
 func Warning(message, agentName string) Event {
-	return &WarningEvent{
-		Type:         "warning",
-		Message:      message,
-		AgentContext: newAgentContext(agentName),
-	}
+	return WarningForSession("", message, agentName)
 }
 
 // WarningForSession is a [Warning] tagged with the session it concerns, so a
@@ -552,9 +531,8 @@ func NewTokenUsageEvent(sessionID, agentName string, usage *Usage) Event {
 	}
 }
 
-// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so observers
-// that filter on it (e.g. PersistenceObserver) can drop sub-session
-// token-usage events.
+// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so consumers
+// can tell sub-session token-usage events apart.
 func (e *TokenUsageEvent) GetSessionID() string { return e.SessionID }
 
 // SessionUsage builds a Usage from the session's current token counts, the
@@ -640,11 +618,6 @@ type SessionSummaryEvent struct {
 	Cost           float64     `json:"cost,omitempty"`
 	Model          string      `json:"model,omitempty"`
 	Usage          *chat.Usage `json:"usage,omitempty"`
-
-	// persisted is set when the compaction path wrote this summary directly.
-	// The persistence observer uses it to avoid writing the same summary again
-	// on normal observed RunStream executions. It is intentionally not serialized.
-	persisted bool
 }
 
 // SessionSummary builds the event announcing an applied compaction summary.
@@ -1325,7 +1298,6 @@ func HookBlocked(toolCall tools.ToolCall, toolDefinition tools.Tool, message, ag
 }
 
 // MessageAddedEvent is emitted when a message is added to the session.
-// This event is used by the PersistenceObserver to persist messages.
 type MessageAddedEvent struct {
 	AgentContext
 
@@ -1353,7 +1325,6 @@ func MessageAdded(sessionID string, msg *session.Message, agentName string) Even
 }
 
 // SubSessionCompletedEvent is emitted when a sub-session completes and is added to parent.
-// This event is used by the PersistenceObserver to persist sub-sessions.
 type SubSessionCompletedEvent struct {
 	AgentContext
 

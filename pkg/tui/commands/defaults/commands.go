@@ -379,11 +379,6 @@ func builtInSessionCommands() []commands.Item {
 		},
 	}
 
-	// Add speak command on supported platforms (macOS only)
-	if speak := speakCommand(); speak != nil {
-		cmds = append(cmds, *speak)
-	}
-
 	return cmds
 }
 

@@ -26,7 +26,6 @@ func makeTestOpenAIError(t *testing.T, statusCode int, retryAfterValue string) *
 	resp := httptest.NewRecorder().Result()
 	resp.StatusCode = statusCode
 	resp.Header = header
-	// openai.Error.Error() dereferences Request, so we must provide a non-nil one.
 	req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://api.openai.com/v1/chat/completions", http.NoBody)
 	return &openaisdk.Error{
 		StatusCode: statusCode,
@@ -91,6 +90,23 @@ func TestWrapOpenAIError(t *testing.T) {
 		assert.False(t, retryable)
 		assert.True(t, rateLimited)
 		assert.Equal(t, 10*time.Second, retryAfter)
+	})
+
+	t.Run("X-Request-Id header is kept in the error message", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		apiErr.Response.Header.Set("X-Request-Id", "req_123")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request (Request-ID: req_123)", result.Error())
+	})
+
+	t.Run("no X-Request-Id header leaves the message unchanged", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request", result.Error())
 	})
 
 	t.Run("wrapped in fmt.Errorf still classified correctly", func(t *testing.T) {

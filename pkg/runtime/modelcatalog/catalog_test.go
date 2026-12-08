@@ -24,6 +24,14 @@ func (m *mockCatalogStore) GetDatabase(context.Context) (*modelsdev.Database, er
 	return m.db, nil
 }
 
+func (m *mockCatalogStore) GetModel(_ context.Context, id modelsdev.ID) (*modelsdev.Model, error) {
+	model, ok := m.db.Providers[id.Provider].Models[id.Model]
+	if !ok {
+		return nil, fmt.Errorf("model %q not found", id.String())
+	}
+	return &model, nil
+}
+
 func TestIsEmbeddingModel(t *testing.T) {
 	t.Parallel()
 
@@ -504,4 +512,48 @@ func TestBuildCatalogChoices_CanonicalProviders(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestCatalogMetadata_OmitsUnsupportedInputModalities verifies that the picker
+// does not advertise an input modality the provider's requests cannot carry:
+// Infer goes through Chat Completions, whose conversion drops video
+// attachments, so the video input listed by models.dev is left out for Infer
+// models while other providers keep it.
+func TestCatalogMetadata_OmitsUnsupportedInputModalities(t *testing.T) {
+	t.Parallel()
+
+	allInputs := []string{"text", "image", "video", "audio", "pdf"}
+	gemini := modelsdev.Model{
+		Name:       "Gemini 3.1 Pro Preview",
+		Modalities: modelsdev.Modalities{Input: allInputs, Output: []string{"text"}},
+	}
+	r := &Catalog{
+		Store: &mockCatalogStore{db: &modelsdev.Database{Providers: map[string]modelsdev.Provider{
+			"infer":  {Models: map[string]modelsdev.Model{"infer/gemini-3.1-pro-preview:official": gemini}},
+			"google": {Models: map[string]modelsdev.Model{"gemini-3.1-pro-preview": gemini}},
+		}}},
+		Config: &Config{
+			EnvProvider: environment.NewMapEnvProvider(map[string]string{
+				"INFER_API_KEY":  "test-key",
+				"GOOGLE_API_KEY": "test-key",
+			}),
+		},
+	}
+
+	inputs := make(map[string][]string)
+	for _, choice := range r.buildCatalogChoices(t.Context()) {
+		inputs[choice.Ref] = choice.InputModalities
+	}
+	require.Contains(t, inputs, "infer/infer/gemini-3.1-pro-preview:official")
+	require.Contains(t, inputs, "google/gemini-3.1-pro-preview")
+	assert.Equal(t, []string{"text", "image", "audio", "pdf"}, inputs["infer/infer/gemini-3.1-pro-preview:official"])
+	assert.Equal(t, allInputs, inputs["google/gemini-3.1-pro-preview"])
+
+	// A configured Infer model is filtered the same way.
+	configured := ModelChoice{Provider: "infer"}
+	r.populateCatalogMetadata(t.Context(), &configured, "infer", "infer/gemini-3.1-pro-preview:official")
+	assert.Equal(t, []string{"text", "image", "audio", "pdf"}, configured.InputModalities)
+
+	// The models.dev entry itself is left untouched.
+	assert.Equal(t, []string{"text", "image", "video", "audio", "pdf"}, gemini.Modalities.Input)
 }

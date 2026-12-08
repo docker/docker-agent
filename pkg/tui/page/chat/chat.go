@@ -275,6 +275,9 @@ type chatPage struct {
 	bannerInteractive bool
 	bannerFlock       tuibanner.Flock
 	bannerMotion      animation.Subscription
+	bannerSnowEnabled bool
+	bannerSnow        tuibanner.Snow
+	bannerSnowMotion  animation.Subscription
 
 	// Message queue for enqueuing messages while agent is working
 	messageQueue    []queuedMessage
@@ -436,6 +439,7 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 		showStartupBanner: true,
 		bannerTransition:  ar.Transition(),
 		bannerMotion:      ar.Subscribe(),
+		bannerSnowMotion:  ar.Subscribe(),
 		sidebarGrip:       resizegrip.NewReveal(ar),
 	}
 
@@ -488,6 +492,11 @@ func WithHideSidebar() PageOption {
 // WithBannerInteraction enables pointer-driven motion on the startup wordmark.
 func WithBannerInteraction(enabled bool) PageOption {
 	return func(p *chatPage) { p.bannerInteractive = enabled }
+}
+
+// WithBannerSnow lets snow fall around the startup wordmark.
+func WithBannerSnow(enabled bool) PageOption {
+	return func(p *chatPage) { p.bannerSnowEnabled = enabled }
 }
 
 // WithShowBanner controls whether the ASCII-art startup banner is drawn on
@@ -645,8 +654,12 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case animation.TickMsg:
+		before, after := msg.ElapsedBounds()
+		if p.bannerSnowMotion.IsActive() {
+			p.advanceSnow(after - before)
+			msg.MarkDirty()
+		}
 		if p.bannerMotion.IsActive() {
-			before, after := msg.ElapsedBounds()
 			active, changed := p.bannerFlock.Step(after-before, p.bannerProgress(), p.computeSidebarLayout().chatWidth)
 			if !active && !p.bannerTransition.Running() {
 				p.bannerMotion.Stop()

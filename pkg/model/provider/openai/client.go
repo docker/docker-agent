@@ -599,7 +599,7 @@ func injectDeferredToolLoads(input []responses.ResponseInputItemUnionParam, requ
 			continue
 		}
 
-		loaded := make([]responses.ToolUnionParam, 0, len(deferred))
+		loaded := make([]responses.ResponseToolSearchOutputItemParamToolUnion, 0, len(deferred))
 		names := make([]string, 0, len(deferred))
 		for _, tool := range deferred {
 			parameters, strict, err := ConvertParametersToSchema(tool.Parameters)
@@ -607,7 +607,7 @@ func injectDeferredToolLoads(input []responses.ResponseInputItemUnionParam, requ
 				return nil, err
 			}
 			tools.OrderedSchemaProperties(parameters)
-			loaded = append(loaded, responses.ToolUnionParam{OfFunction: &responses.FunctionToolParam{
+			loaded = append(loaded, responses.ResponseToolSearchOutputItemParamToolUnion{OfFunction: &responses.FunctionToolParam{
 				Name:         tool.Name,
 				Description:  param.NewOpt(tool.Description),
 				Parameters:   parameters,
@@ -968,17 +968,10 @@ func (c *Client) convertMessagesToResponseInput(ctx context.Context, messages []
 					case chat.MessagePartTypeImageURL:
 						// Note: superseded by MessagePartTypeDocument.
 						if part.ImageURL != nil {
-							detail := responses.ResponseInputImageContentDetailAuto
-							switch part.ImageURL.Detail {
-							case chat.ImageURLDetailHigh:
-								detail = responses.ResponseInputImageContentDetailHigh
-							case chat.ImageURLDetailLow:
-								detail = responses.ResponseInputImageContentDetailLow
-							}
 							contentParts = append(contentParts, responses.ResponseInputContentUnionParam{
 								OfInputImage: &responses.ResponseInputImageParam{
 									ImageURL: param.NewOpt(part.ImageURL.URL),
-									Detail:   responses.ResponseInputImageDetail(detail),
+									Detail:   responses.ResponseInputImageDetail(responseImageDetail(part.ImageURL.Detail)),
 								},
 							})
 						}

@@ -22,7 +22,9 @@ func BenchmarkFlock(b *testing.B) {
 				f.Point(float64(size.X/2+i%20-10), 2, i%14 == 0, 1, size.X)
 				_, changed := f.Step(time.Second/14, 1, size.X)
 				if changed {
-					_ = f.Composite(base, 1, size.X, origin, viewport, nil)
+					c := NewCanvas(base, viewport, nil)
+					f.Paint(c, 1, size.X, origin)
+					_ = c.Render()
 				}
 			}
 		})

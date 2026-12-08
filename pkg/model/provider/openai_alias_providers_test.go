@@ -149,6 +149,22 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_MORSE_LIVE_TEST",
 	},
 	{
+		provider:        "uncensoredlabs",
+		envVar:          "UNCENSOREDLABS_API_KEY",
+		testKey:         "test-uncensoredlabs-key",
+		model:           "deepseek-v4.1-flash-fast",
+		greeting:        "Hello from UncensoredLabs",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_UNCENSOREDLABS_LIVE_TEST",
+	},
+	{
+		provider:        "infer",
+		envVar:          "INFER_API_KEY",
+		testKey:         "test-infer-key",
+		model:           "infer/claude-opus-5-5:low-cost",
+		greeting:        "Hello from Infer",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFER_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",

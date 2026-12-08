@@ -24,6 +24,7 @@ type ModelOptions struct {
 	compacting           bool
 	textOnly             bool
 	noThinking           bool
+	auxiliaryNoThinking  bool
 	disableAutoPull      bool
 	maxTokens            int64
 	maxTokensInheritable bool
@@ -76,6 +77,12 @@ func (c *ModelOptions) MaxTokensInheritable() bool {
 
 func (c *ModelOptions) NoThinking() bool {
 	return c.noThinking
+}
+
+// AuxiliaryNoThinking reports whether a clone turned thinking off for a
+// one-shot request, unlike a configured thinking_budget none.
+func (c *ModelOptions) AuxiliaryNoThinking() bool {
+	return c.auxiliaryNoThinking
 }
 
 // DisableAutoPull reports whether providers must not download missing models
@@ -224,6 +231,14 @@ func WithNoThinking() Opt {
 	}
 }
 
+// WithAuxiliaryNoThinking turns thinking off for a clone's one-shot request.
+func WithAuxiliaryNoThinking() Opt {
+	return func(cfg *ModelOptions) {
+		cfg.noThinking = true
+		cfg.auxiliaryNoThinking = true
+	}
+}
+
 // WithDisableAutoPull prevents providers from downloading missing models
 // during client construction.
 func WithDisableAutoPull() Opt {
@@ -321,7 +336,11 @@ func FromModelOptions(m ModelOptions) []Opt {
 		out = append(out, WithCompacting())
 	}
 	if m.noThinking {
-		out = append(out, WithNoThinking())
+		if m.auxiliaryNoThinking {
+			out = append(out, WithAuxiliaryNoThinking())
+		} else {
+			out = append(out, WithNoThinking())
+		}
 	}
 	if m.disableAutoPull {
 		out = append(out, WithDisableAutoPull())

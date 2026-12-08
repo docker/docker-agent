@@ -264,6 +264,7 @@ type LocalRuntime struct {
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
 	directElicitation         tools.ElicitationHandler
+	foregroundElicitationOnly bool
 	startupInfoEmitted        atomic.Bool        // Track if startup info has been emitted to avoid unnecessary duplication
 	elicitation               elicitationBridge  // Owns the per-stream events channel for outbound elicitation requests
 	elicitationWaiters        elicitationWaiters // Routes elicitation responses to the request awaiting them, keyed by ID (#3584)
@@ -330,9 +331,8 @@ type LocalRuntime struct {
 
 	// observers receive every event the runtime produces, in
 	// registration order. Built up via [WithEventObserver] during
-	// construction; read-only afterwards. Always contains at least one
-	// entry: the auto-registered [PersistenceObserver] for the
-	// configured session store. See [EventObserver] for the contract.
+	// construction; read-only afterwards. See [EventObserver] for the
+	// contract.
 	observers []func() EventObserver
 
 	// steerQueue stores urgent mid-turn messages. The agent loop drains
@@ -488,6 +488,13 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
 	return func(r *LocalRuntime) { r.directElicitation = handler }
+}
+
+// WithForegroundElicitationOnly keeps background agents' requests away from
+// the elicitation sink: they are declined, with a note for the model, as when
+// no sink is registered.
+func WithForegroundElicitationOnly() Opt {
+	return func(r *LocalRuntime) { r.foregroundElicitationOnly = true }
 }
 
 // WithNonInteractive marks the runtime as headless (e.g., MCP serve mode).
@@ -718,18 +725,13 @@ func WithHooksRegistry(reg *hooks.Registry) Opt {
 }
 
 // New creates a runtime ready to drive an agent loop. It is a thin
-// alias for [NewLocalRuntime] returning the [Runtime] interface, kept
-// for source compatibility with callers written before persistence
-// became an [EventObserver]. Persistence is auto-registered against
-// the configured (or default in-memory) session store; pass
-// [WithSessionStore] to override and [WithEventObserver] to layer
-// additional observers (telemetry, audit, ...).
+// alias for [NewLocalRuntime] returning the [Runtime] interface.
 func New(ctx context.Context, agents *team.Team, opts ...Opt) (Runtime, error) {
 	return NewLocalRuntime(ctx, agents, opts...)
 }
 
-// NewLocalRuntime creates a LocalRuntime and auto-registers a
-// PersistenceObserver for the configured (default in-memory) session store.
+// NewLocalRuntime creates a LocalRuntime that persists its sessions to the
+// configured (default in-memory) session store.
 func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*LocalRuntime, error) {
 	defaultAgent, err := agents.DefaultAgent()
 	if err != nil {
@@ -890,15 +892,6 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	// the team are finalized. Read-only afterwards.
 	r.buildHooksExecutors()
 
-	// Auto-register the stock persistence observer against the
-	// (possibly user-supplied) session store. It runs first in the
-	// observer chain so any user-supplied observers see the same view
-	// of the session that future RunStream calls and store reads will.
-	if r.sessionStore != nil {
-		factory := func() EventObserver { return newPersistenceObserver(r.sessionStore) }
-		r.observers = append([]func() EventObserver{factory}, r.observers...)
-	}
-
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
 	return r, nil
@@ -965,16 +958,7 @@ func (r *LocalRuntime) AgentConfigInfo(ctx context.Context, name string) inspect
 // another (StartableToolSet, Multiplexer) are unwrapped so the inner
 // supervisor's state is visible.
 func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
-	a := r.CurrentAgent()
-	if a == nil {
-		return nil
-	}
-	toolSets := a.ToolSets()
-	statuses := make([]tools.ToolsetStatus, 0, len(toolSets))
-	for _, ts := range toolSets {
-		statuses = append(statuses, inspection.ToolsetStatus(ts))
-	}
-	return statuses
+	return agentToolsetStatuses(r.CurrentAgent())
 }
 
 // AgentToolsetStatuses returns one ToolsetStatus per toolset of the named
@@ -984,7 +968,14 @@ func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
 // Unknown agents yield nil, so callers degrade gracefully.
 func (r *LocalRuntime) AgentToolsetStatuses(name string) []tools.ToolsetStatus {
 	a, err := r.team.Agent(name)
-	if err != nil || a == nil {
+	if err != nil {
+		return nil
+	}
+	return agentToolsetStatuses(a)
+}
+
+func agentToolsetStatuses(a *agent.Agent) []tools.ToolsetStatus {
+	if a == nil {
 		return nil
 	}
 	toolSets := a.ToolSets()
@@ -1593,7 +1584,7 @@ func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, add
 	})
 	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
 	if err := r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
-		events.Emit(ErrorForSession(sess.ID, err.Error()))
+		r.emitError(ctx, sess, "", err.Error(), events)
 	}
 }
 
@@ -1644,6 +1635,7 @@ func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Sess
 	// cost increases by the summary generation cost.
 	modelID := r.getEffectiveModelID(ctx, a)
 	contextLimit := r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
+	r.storeUsage(ctx, sess)
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
 	return nil
 }

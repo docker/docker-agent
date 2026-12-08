@@ -438,7 +438,9 @@ func (r *Catalog) populateCatalogMetadata(ctx context.Context, choice *ModelChoi
 }
 
 // applyCatalogMetadata copies pricing/limit/modality information from a
-// models.dev Model entry onto a ModelChoice.
+// models.dev Model entry onto a ModelChoice. Input modalities that requests to
+// the choice's provider cannot carry are left out, so callers set
+// choice.Provider first.
 func applyCatalogMetadata(choice *ModelChoice, m *modelsdev.Model) {
 	if m == nil {
 		return
@@ -452,8 +454,20 @@ func applyCatalogMetadata(choice *ModelChoice, m *modelsdev.Model) {
 	}
 	choice.ContextLimit = m.Limit.Context
 	choice.OutputLimit = m.Limit.Output
-	choice.InputModalities = slices.Clone(m.Modalities.Input)
+	choice.InputModalities = deliverableInputModalities(choice.Provider, m.Modalities.Input)
 	choice.OutputModalities = slices.Clone(m.Modalities.Output)
+}
+
+// deliverableInputModalities returns a copy of the models.dev input modalities
+// without those the provider's catalog entry marks unsupported, so the picker
+// never advertises an attachment the request would drop.
+func deliverableInputModalities(providerID string, input []string) []string {
+	unsupported := catalog.Lookup(providerID).UnsupportedInputModalities
+	return slices.DeleteFunc(slices.Clone(input), func(modality string) bool {
+		return slices.ContainsFunc(unsupported, func(u string) bool {
+			return strings.EqualFold(u, modality)
+		})
+	})
 }
 
 // isEmbeddingModel returns true if the model is an embedding model

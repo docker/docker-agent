@@ -16,7 +16,7 @@ models:
     first_available: [list] # Optional: candidate model refs, tried in order by available credentials.
                             # Mutually exclusive with other model settings.
     provider: string # Required unless using first_available. One of: openai, anthropic, google, amazon-bedrock,
-                     # dmr, mistral, xai, nebius, nvidia, minimax, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse,
+                     # dmr, mistral, xai, nebius, nvidia, minimax, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs,
                      # azure, ollama, github-copilot, or a named provider defined
                      # under the top-level `providers:` section.
     model: string # Required: model identifier
@@ -87,7 +87,7 @@ runtime:
 models:
   slow:
     provider: google
-    model: gemini-2.5-flash
+    model: gemini-4-neon
     stream_idle_timeout: 20m
   local:
     provider: ollama
@@ -168,7 +168,7 @@ models:
 
   proxy-multimodal:
     provider: vision-proxy
-    model: gemini-2.5-pro
+    model: gemini-4-carbon
     capabilities:
       image: true
       pdf: true
@@ -220,7 +220,7 @@ Agent never infers this capability from the model name.
 models:
   gemini-image:
     provider: google
-    model: gemini-2.5-flash-image
+    model: gemini-3.1-flash-image
     output_capabilities:
       image: true # this model is declared able to generate image output
 ```
@@ -596,11 +596,7 @@ Use a string effort level. See [OpenAI thinking budgets](../../providers/openai/
 
 Use an integer token budget or an adaptive effort setting, depending on the model. See [Anthropic thinking budgets](../../providers/anthropic/index.md#thinking-budget) for accepted values, the `max_tokens` constraint, and model restrictions.
 
-### Google Gemini 2.5
-
-Use an integer token budget. See [Gemini thinking budgets](../../providers/google/index.md#thinking-budget) for defaults, limits, and dynamic thinking.
-
-### Google Gemini 3+
+### Google Gemini
 
 Use a string effort level. See [Gemini thinking budgets](../../providers/google/index.md#thinking-budget) for supported values and examples.
 

@@ -84,15 +84,19 @@ type streamResult struct {
 // passed to CreateChatCompletionStream so that Go's HTTP transport closes the
 // underlying TCP connection and unblocks the stream reader goroutine.
 //
+// draft, when non-nil, stores the answer as it streams, so a reload shows what
+// was shown; the caller stores the completed answer in its place.
+//
 // idleTimeout bounds the wait for the next SSE chunk; production callers pass
 // streamIdleTimeoutFor, tests pass a short value.
 //
-// handleStream is a pure stream-aggregation routine: it does not touch
-// runtime state and can be unit-tested by feeding a mock chat.MessageStream.
+// handleStream is a stream-aggregation routine: besides the draft it does not
+// touch runtime state and can be unit-tested by feeding a mock
+// chat.MessageStream.
 // It is intentionally a free function rather than a method on *LocalRuntime
 // so the dependency direction is explicit (the loop calls into the chunker,
 // never the reverse).
-func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, stream chat.MessageStream, a *agent.Agent, agentTools []tools.Tool, sess *session.Session, events EventSink, idleTimeout time.Duration) (streamResult, error) {
+func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, stream chat.MessageStream, a *agent.Agent, agentTools []tools.Tool, sess *session.Session, events EventSink, draft *answerDraft, idleTimeout time.Duration) (streamResult, error) {
 	// done is closed when handleStream exits (for any reason) so the reader
 	// goroutine below can detect it and stop trying to send on recvCh.
 	done := make(chan struct{})
@@ -133,6 +137,7 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	}
 
 	messageID := uuid.NewV4().String()
+	draft.begin(messageID)
 	var fullContent strings.Builder
 	var fullReasoningContent strings.Builder
 	var thinkingSignature string
@@ -172,23 +177,23 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 	// appendContent accumulates and emits assistant text that survived the
 	// marker filter, keeping the live event text and fullContent identical
-	// while gating raw <tool_call> XML out of the event stream.
+	// while gating raw <tool_call> XML out of the event stream and the draft.
 	appendContent := func(content string) {
 		if content == "" {
 			return
 		}
-		if !xmlToolCallGate {
-			tagIdx := strings.Index(content, "<tool_call>")
-			if tagIdx < 0 {
-				events.Emit(AgentChoice(a.Name(), sess.ID, content, messageID))
-			} else {
-				xmlToolCallGate = true
-				if tagIdx > 0 {
-					events.Emit(AgentChoice(a.Name(), sess.ID, content[:tagIdx], messageID))
-				}
-			}
-		}
 		fullContent.WriteString(content)
+		if xmlToolCallGate {
+			return
+		}
+		if tagIdx := strings.Index(content, "<tool_call>"); tagIdx >= 0 {
+			xmlToolCallGate = true
+			content = content[:tagIdx]
+		}
+		if content != "" {
+			draft.addContent(ctx, content)
+			events.Emit(AgentChoice(a.Name(), sess.ID, content, messageID))
+		}
 	}
 
 	// finishAssistantText flushes the marker filter's withheld tail and pairs
@@ -240,19 +245,19 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 mainLoop:
 	for {
+		// Bound each wait for the next chunk, not the time spent on the last
+		// one: storing it is not the model stalling.
+		if idleTimer != nil {
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(idleTimeout)
+		}
 		select {
 		case res := <-recvCh:
-			// Reset the idle timer on every received chunk.
-			if idleTimer != nil {
-				if !idleTimer.Stop() {
-					select {
-					case <-idleTimer.C:
-					default:
-					}
-				}
-				idleTimer.Reset(idleTimeout)
-			}
-
 			if errors.Is(res.err, io.EOF) {
 				break mainLoop
 			}
@@ -303,6 +308,7 @@ mainLoop:
 				toolCalls = nil
 				clear(toolCallIndex)
 				clear(emittedPartial)
+				draft.dropReasoning(ctx)
 				if fullReasoningContent.Len() > 0 {
 					events.Emit(AgentChoiceReasoningReset(a.Name(), sess.ID, messageID))
 				}
@@ -394,6 +400,7 @@ mainLoop:
 			// finish_reason, so accumulate it before the early return below.
 			if choice.Delta.ReasoningContent != "" {
 				responseStarted = true
+				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
 				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
 				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
 			}

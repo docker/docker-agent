@@ -442,7 +442,7 @@ func TestTranslator_InterruptAndResume(t *testing.T) {
 	paused := tr.paused()
 	require.Len(t, paused.pending, 1)
 	assert.Equal(t, "call-1", paused.pending[0].id)
-	out = append(out, tr.interrupt(types.Interrupt{ID: "interrupt-1", Reason: "tool_call", ToolCallID: "call-1"})...)
+	out = append(out, tr.interrupt([]types.Interrupt{{ID: "interrupt-1", Reason: "tool_call", ToolCallID: "call-1"}})...)
 	require.NoError(t, events.ValidateSequence(out))
 	assert.Nil(t, tr.translate(runtime.AgentChoice("helper", "session", "late", "msg-2")))
 
@@ -521,7 +521,7 @@ func TestTranslator_AbandonKeepsResultsOfCallsThatRan(t *testing.T) {
 	close(stream)
 	var released bool
 	run := &parkedRun{
-		liveRun: &liveRun{cancel: func() {}, events: stream, release: func() { released = true }},
+		liveRun: &liveRun{cancel: func() {}, events: stream, elicitations: newElicitations(), release: func() { released = true }},
 		pendingCalls: &pausedCalls{pending: []invocation{
 			{key: toolCallKey{"root", "call-1"}, id: "call-1", state: toolCallEnded},
 			{key: toolCallKey{"root", "call-2"}, id: "call-2", state: toolCallEnded},

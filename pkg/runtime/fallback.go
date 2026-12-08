@@ -271,6 +271,7 @@ func (e *fallbackExecutor) execute(
 	agentTools []tools.Tool,
 	sess *session.Session,
 	events EventSink,
+	draft *answerDraft,
 	retryOf string,
 	idleRetry *idleStreamRetryAllowance,
 	admitIdleRetry idleRetryAdmission,
@@ -297,8 +298,11 @@ func (e *fallbackExecutor) execute(
 
 	readAttempt := func(streamCtx context.Context, cancel context.CancelCauseFunc, stream chat.MessageStream, model provider.Provider, attemptTools []tools.Tool) (streamResult, error) {
 		defer cancel(nil)
+		if draft != nil {
+			draft.retryOf = retryOf
+		}
 		idleTimeout := streamIdleTimeoutFor(model, stream, a)
-		res, err := handleStream(streamCtx, cancel, stream, a, attemptTools, sess, retryStreamEvents(events, retryOf), idleTimeout)
+		res, err := handleStream(streamCtx, cancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
 		res.Serving = servingModelFrom(stream)
 		res.Dispatched = dispatchedModelFrom(stream)
 		res.RetryOf = retryOf
@@ -485,22 +489,6 @@ func (e *fallbackExecutor) execute(
 	fbSpan.RecordError(unknownErr, "")
 	fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
 	return streamResult{}, nil, unknownErr
-}
-
-// retryStreamEvents annotates only deltas from the model retry being read.
-func retryStreamEvents(events EventSink, retryOf string) EventSink {
-	if retryOf == "" {
-		return events
-	}
-	return EventSinkFunc(func(event Event) {
-		switch e := event.(type) {
-		case *AgentChoiceEvent:
-			e.retryOf = retryOf
-		case *AgentChoiceReasoningEvent:
-			e.retryOf = retryOf
-		}
-		events.Emit(event)
-	})
 }
 
 // retryDecision is the outcome of handleModelError.

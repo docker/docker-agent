@@ -166,9 +166,9 @@ models:
 Docker Agent recognizes these models (including Bedrock-style IDs) and transparently coerces a configured token budget or effort level to adaptive thinking, logging a warning — so `thinking_budget: 32768` on Opus 4.8 won't fail, but `adaptive` or `adaptive/<effort>` is the recommended configuration. On older models that still use token-based thinking (e.g. Haiku 4.5), `adaptive` is forwarded as-is and rejected by Bedrock — use a token count or effort level there instead.
 
 > [!NOTE]
-> **Temperature and top_p**
+> **Temperature, top_p and top_k**
 >
-> Bedrock Claude suppresses `temperature` and `top_p` while extended thinking is active — Anthropic requires `temperature=1.0` internally.
+> Bedrock Claude suppresses `temperature`, `top_p` and `top_k` while extended thinking is active — Anthropic requires `temperature=1.0` internally.
 
 ### Claude 5.x models
 

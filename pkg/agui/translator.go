@@ -69,6 +69,8 @@ type translator struct {
 	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
+	// warnings are sent once the run starts.
+	warnings []*runtime.WarningEvent
 
 	text      streamedMessage
 	reasoning streamedMessage
@@ -204,12 +206,19 @@ func (t *translator) wireID(agent, id string) string {
 	return id
 }
 
-// running reports whether a call still has a result to report: an
-// interrupt waits for it, or the client would see it one run late.
-func (t *translator) running() bool {
-	return slices.ContainsFunc(t.calls, func(call *invocation) bool {
-		return call.running && call.state != toolCallAnswered
-	})
+// unansweredCalls counts the calls that still have a result to report:
+// those that run, and those that have yet to.
+func (t *translator) unansweredCalls() (running, idle int) {
+	for _, call := range t.calls {
+		switch {
+		case call.state == toolCallAnswered:
+		case call.running:
+			running++
+		default:
+			idle++
+		}
+	}
+	return running, idle
 }
 
 // terminated reports whether RUN_FINISHED or RUN_ERROR was produced.
@@ -382,6 +391,9 @@ func (t *translator) start(out []events.Event) []events.Event {
 	}
 	t.started = true
 	out = append(out, events.NewRunStartedEvent(t.threadID, t.runID))
+	for _, w := range t.warnings {
+		out = append(out, events.NewCustomEvent(customEventPrefix+w.Type, events.WithValue(w)))
+	}
 	if t.abandoning {
 		for _, call := range t.calls {
 			out = t.answerToolCall(out, call, cmp.Or(call.result, abandonedToolResult))
@@ -407,13 +419,13 @@ func (t *translator) finish() []events.Event {
 
 // interrupt ends the run paused on in. Its pending tool calls are ended but
 // get no result: the resumed run sends them.
-func (t *translator) interrupt(in types.Interrupt) []events.Event {
+func (t *translator) interrupt(interrupts []types.Interrupt) []events.Event {
 	out := t.closeAll(t.start(nil))
 	if t.lastError != nil {
 		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
 	}
 	t.done = true
-	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome([]types.Interrupt{in})))
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome(interrupts)))
 }
 
 func (t *translator) fail(message, code string) []events.Event {
@@ -439,6 +451,10 @@ func (t *translator) closeAll(out []events.Event) []events.Event {
 		out = t.finishStep(out, t.steps[len(t.steps)-1])
 	}
 	return out
+}
+
+func (t *translator) warn(message string) {
+	t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: message, SessionID: t.sessionID})
 }
 
 func (t *translator) custom(name string, value any) []events.Event {

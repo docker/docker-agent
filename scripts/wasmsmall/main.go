@@ -17,6 +17,7 @@ type modulePatch struct {
 
 var patches = []modulePatch{
 	{"github.com/anthropics/anthropic-sdk-go", "v1.84.0", ".anthropic-sdk", makeUnionsLazy},
+	{"github.com/openai/openai-go/v3", "v3.111.0", ".openai-sdk", makeOpenAIRegistrationsLazy},
 	{"github.com/pb33f/ordered-map/v2", "v2.3.2", ".ordered-map", omitOrderedMapYAML},
 }
 

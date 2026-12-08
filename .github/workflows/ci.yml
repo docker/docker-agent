@@ -138,7 +138,7 @@ jobs:
       # Static security audit of workflows and composite actions; config in
       # .github/zizmor.yml. Findings at low severity and above fail the job.
       - name: zizmor
-        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
         with:
           advanced-security: false
           annotations: true
@@ -291,7 +291,7 @@ jobs:
       - name: Check licenses
         run: |
           go install github.com/google/go-licenses@v1.6.0
-          go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
+          go-licenses check . --allowed_licenses=Apache-2.0,MIT,BSD-3-Clause,BSD-2-Clause,ISC --ignore modernc.org/mathutil --ignore github.com/hashicorp/hcl/v2
 
   # setup-go saves only on main. Refresh the test caches when merge-queue
   # validation skips their jobs, without running tests again.
