@@ -158,7 +158,7 @@ func (r *LocalRuntime) executeTurnStartHooks(ctx context.Context, sess *session.
 }
 
 // Reason values reported in [hooks.Input.Reason] when [hooks.EventTurnEnd]
-// fires. The same values (including the exported trio below, plus
+// fires. The same values (including the exported ones below, plus
 // hook_blocked/loop_detected/budget_exceeded) are also reported verbatim in
 // [StreamStoppedEvent.Reason] — loop.go passes its turnEndReason*
 // classification straight through to StreamStopped. The runtime guarantees
@@ -178,6 +178,10 @@ const (
 	// still-"normal" exit to canceled when ctx is done; a cancelled model
 	// call may report "error" instead.
 	TurnEndReasonCanceled = "canceled"
+	// TurnEndReasonClientToolCalls — the model called client-executed
+	// tools ([session.Session.ClientTools]): the run stops, leaving their
+	// calls for the client application to answer in a later run.
+	TurnEndReasonClientToolCalls = "client_tool_calls"
 )
 
 // The remaining turnEndReason values below also end up in

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -192,6 +193,49 @@ func TestHandleStream_LengthDropsTruncatedToolCalls(t *testing.T) {
 		}
 	}
 	assert.True(t, retracted, "the truncated call must be announced as retracted")
+}
+
+// failingStream ends with err after its responses.
+type failingStream struct {
+	mockStream
+
+	err error
+}
+
+func (s *failingStream) Recv() (chat.MessageStreamResponse, error) {
+	r, err := s.mockStream.Recv()
+	if errors.Is(err, io.EOF) {
+		return r, s.err
+	}
+	return r, err
+}
+
+// A stream that fails withdraws the calls it announced: the retry or fallback
+// model streams its own, and may reuse their IDs for other tools.
+func TestHandleStream_FailedStreamRetractsToolCalls(t *testing.T) {
+	t.Parallel()
+
+	built := newStreamBuilder().
+		AddContent("let me check").
+		AddToolCallName("call_1", "pick_date").
+		AddToolCallArguments("call_1", `{"after":`).
+		Build()
+	stream := &failingStream{mockStream: *built, err: errors.New("connection reset")}
+
+	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+	sess := session.New(session.WithUserMessage("go"))
+	evCh := make(chan Event, 64)
+	_, err := handleStream(t.Context(), nil, stream, a, nil, sess, NewChannelSink(evCh), nil, testStreamIdleTimeout)
+	require.Error(t, err)
+	close(evCh)
+
+	var retracted [][]string
+	for _, ev := range drainEvents(evCh) {
+		if ev, ok := ev.(*ToolCallsRetractedEvent); ok {
+			retracted = append(retracted, ev.ToolCallIDs)
+		}
+	}
+	assert.Equal(t, [][]string{{"call_1"}}, retracted)
 }
 
 // TestHandleStream_LengthKeepsPartialText is the other half of the truncation

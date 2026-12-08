@@ -291,10 +291,11 @@ func (a *approvals) expiredID(threadID, id string) bool {
 	return ok && slices.Contains(e.ids, id)
 }
 
-// takeAbandoned removes the interrupts of threadID that entries abandon, if
-// they expired, and returns the calls they left unanswered and the entries
-// naming no interrupt the server knows.
-func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pausedCalls, []string) {
+// abandonedOf returns the calls the expired interrupts of threadID that
+// entries abandon left unanswered, and the entries naming no interrupt the
+// server knows. The interrupts stay until dropAbandoned: a request rejected
+// later leaves them for its retry.
+func (a *approvals) abandonedOf(threadID string, entries []resumeEntry) (pausedCalls, []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	e, ok := a.expired[threadID]
@@ -307,10 +308,24 @@ func (a *approvals) takeAbandoned(threadID string, entries []resumeEntry) (pause
 		}
 		unknown = append(unknown, entry.interruptID)
 	}
-	if len(unknown) < len(entries) {
-		delete(a.expired, threadID)
-	}
 	return pending, unknown
+}
+
+// dropAbandoned removes the expired interrupts of threadID that entries
+// abandon, once the request abandoning them is accepted.
+func (a *approvals) dropAbandoned(threadID string, entries []resumeEntry) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	e, ok := a.expired[threadID]
+	if !ok {
+		return
+	}
+	for _, entry := range entries {
+		if slices.Contains(e.ids, entry.interruptID) {
+			delete(a.expired, threadID)
+			return
+		}
+	}
 }
 
 // take removes run from the registry, if it is still parked and not past its

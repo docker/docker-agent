@@ -76,6 +76,9 @@ const (
 	// this guard the dispatcher would block on the Resume channel
 	// forever.
 	ApprovalSourceNonInteractiveDeny = "non_interactive_deny"
+	// ApprovalSourceClientExecuted is recorded when a call the safety mode
+	// asks about is handed to the client application that runs it.
+	ApprovalSourceClientExecuted = "client_executed"
 )
 
 // CallOutcome captures the verdicts of a single tool invocation as
@@ -363,7 +366,7 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	defer cancelBatch(nil)
 
 	var stopOnce sync.Once
-	outcomes := concurrent.MapSlice(calls, func(tc tools.ToolCall) CallOutcome {
+	run := func(tc tools.ToolCall) CallOutcome {
 		c := d.newCall(sess, em, a, tc, toolByName)
 		outcome := c.run(batchCtx)
 		switch {
@@ -373,7 +376,12 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 			stopOnce.Do(func() { cancelBatch(errBatchStoppedByHook) })
 		}
 		return outcome
-	})
+	}
+	// Client calls first: the client gets them, or their refusal, before an
+	// approval of the batch pauses the run.
+	client, server := splitClientCalls(calls, toolByName)
+	outcomes := concurrent.MapSlice(client, run)
+	outcomes = append(outcomes, concurrent.MapSlice(server, run)...)
 
 	for _, outcome := range outcomes {
 		if outcome.StopRun {
@@ -381,6 +389,17 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 		}
 	}
 	return false, ""
+}
+
+func splitClientCalls(calls []tools.ToolCall, toolByName map[string]tools.Tool) (client, server []tools.ToolCall) {
+	for _, tc := range calls {
+		if toolByName[tc.Function.Name].ClientExecuted {
+			client = append(client, tc)
+		} else {
+			server = append(server, tc)
+		}
+	}
+	return client, server
 }
 
 // newCall assembles a [call] for a single tool invocation, looking up the
@@ -564,7 +583,10 @@ func (c *call) process(ctx context.Context) CallOutcome {
 	// Pick the executor declared by the resolved tool definition. Names are
 	// model-facing identifiers and never grant access to host-owned handlers.
 	var runTool func() CallOutcome
-	if c.tool.RuntimeHandler != "" {
+	switch {
+	case c.tool.ClientExecuted:
+		runTool = c.deferToClient
+	case c.tool.RuntimeHandler != "":
 		handler, ok := c.d.Handlers[c.tool.RuntimeHandler]
 		if !ok {
 			msg := fmt.Sprintf("Runtime handler %q is unavailable.", c.tool.RuntimeHandler)
@@ -575,13 +597,12 @@ func (c *call) process(ctx context.Context) CallOutcome {
 		runTool = func() CallOutcome {
 			return c.runHandler(ctx, handler)
 		}
-	} else {
-		if c.tool.Handler == nil {
-			msg := fmt.Sprintf("Tool %q has no handler.", c.tool.Name)
-			c.errorResponse(ctx, msg)
-			span.SetStatus(codes.Error, msg)
-			return CallOutcome{}
-		}
+	case c.tool.Handler == nil:
+		msg := fmt.Sprintf("Tool %q has no handler.", c.tool.Name)
+		c.errorResponse(ctx, msg)
+		span.SetStatus(codes.Error, msg)
+		return CallOutcome{}
+	default:
 		runTool = func() CallOutcome {
 			return c.runToolset(ctx)
 		}
@@ -630,6 +651,11 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 
 	// Stage 1: custom rules + (mode × label) table.
 	decision := c.permissionDecision()
+	if c.tool.ClientExecuted && decision.Reason == ReasonMode {
+		// The mode weighs what the server runs; the client runs this call.
+		// Explicit rules and pre_tool_use hooks still apply.
+		decision.Outcome = OutcomeAsk
+	}
 
 	switch decision.Outcome {
 	case OutcomeAllow:
@@ -993,6 +1019,18 @@ func (c *call) confirmationMutex() *sync.Mutex {
 // preempting --yolo, and letting a policy-level permission_request
 // hook auto-allow the call would unwind that protection.
 func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutcome {
+	if c.tool.ClientExecuted {
+		// The client application runs the call: nobody is asked twice. A
+		// mandatory ask reaches here before the rules: an explicit deny still
+		// wins, the mode does not weigh it (see approveAndRun).
+		if decision := c.permissionDecision(); decision.Outcome == OutcomeDeny && decision.Reason == ReasonChecker {
+			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
+			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
+			return CallOutcome{}
+		}
+		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceClientExecuted)
+		return runTool()
+	}
 	var hookMeta map[string]string
 	if !c.mandatoryAsk() && (c.preYoloResult == nil || c.preYoloResult.Decision != hooks.DecisionAsk) {
 		outcome, handled, meta := c.runPermissionRequestHook(ctx, runTool)
@@ -1498,6 +1536,13 @@ func (c *call) postHook(ctx context.Context, res *tools.ToolCallResult) (stop bo
 		return false, ""
 	}
 	return true, result.Message
+}
+
+// deferToClient hands the call to the client application, which answers it
+// in a later run: no result is recorded.
+func (c *call) deferToClient() CallOutcome {
+	c.em.EmitToolCall(c.tc, c.tool, c.a.Name())
+	return CallOutcome{}
 }
 
 func (c *call) startOutOfBand() {
