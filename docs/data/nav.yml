@@ -263,6 +263,8 @@
       url: /providers/together/
     - title: UncensoredLabs
       url: /providers/uncensoredlabs/
+    - title: TrustedRouter
+      url: /providers/trustedrouter/
     - title: Vercel AI Gateway
       url: /providers/vercel/
     - title: "xAI (Grok)"
