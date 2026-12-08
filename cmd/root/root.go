@@ -61,6 +61,11 @@ func resolveDataDir(flagValue string) (string, error) {
 }
 
 func NewRootCmd() *cobra.Command {
+	cmd, _ := newRootCmd()
+	return cmd
+}
+
+func newRootCmd() (*cobra.Command, *rootFlags) {
 	var flags rootFlags
 
 	cmd := &cobra.Command{
@@ -207,19 +212,7 @@ We collect anonymous usage data to help improve docker agent. To disable:
 		newAskpassCmd(),
 	)
 
-	// Flush telemetry as soon as a command returns: main calls os.Exit right
-	// after, and in plugin mode a failing command exits inside plugin.Run, so
-	// neither PersistentPostRunE nor a defer in Execute would be enough.
-	visitAll(cmd, func(c *cobra.Command) {
-		if run := c.RunE; run != nil {
-			c.RunE = func(c *cobra.Command, args []string) error {
-				defer flags.flushOTel()
-				return run(c, args)
-			}
-		}
-	})
-
-	return cmd
+	return cmd, &flags
 }
 
 func (f *rootFlags) flushOTel() {
@@ -259,7 +252,7 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 		selfupdate.Run(ctx, stdin, stderr, reExecEnv...)
 	}
 
-	rootCmd := NewRootCmd()
+	rootCmd, flags := newRootCmd()
 	rootCmd.SetIn(stdin)
 	rootCmd.SetOut(stdout)
 	rootCmd.SetErr(stderr)
@@ -287,10 +280,19 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 	// framework and print docker usage to stdout — corrupting the password
 	// sudo reads. Force the standalone cobra path so the subcommand dispatches.
 	if runningStandalone || isAskpassInvocation(args) {
+		// main calls os.Exit right after, so flush telemetry before returning.
+		defer flags.flushOTel()
 		return rootCmd.Execute()
 	}
 
 	plugin.Run(func(dockerCLI command.Cli) *cobra.Command {
+		// plugin.Run exits the process on error, so flush from a cobra
+		// finalizer: it runs after the plugin's command instrumentation has
+		// recorded its metric, and also when a pre-run hook or the command
+		// fails. Registered before the plugin's own finalizer, which gives
+		// the providers a much shorter shutdown deadline.
+		cobra.OnFinalize(flags.flushOTel)
+
 		// Force to the name of the docker command
 		rootCmd.Use = "agent"
 
