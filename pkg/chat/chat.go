@@ -2,9 +2,9 @@ package chat
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -472,20 +472,21 @@ func isTextByContent(filePath string) bool {
 	}
 	defer f.Close()
 
-	buf := make([]byte, 8*1024)
-	n, _ := f.Read(buf)
-	if n == 0 {
-		// Empty files are treated as text
-		return true
-	}
-
+	// Read far enough past the sniffed block to complete a rune that starts
+	// inside it.
+	const sniffLen = 8 * 1024
+	buf := make([]byte, sniffLen+utf8.UTFMax-1)
+	n, _ := io.ReadFull(f, buf)
 	data := buf[:n]
 
-	// Check for null bytes (strong binary indicator)
-	if slices.Contains(data, 0) {
-		return false
+	// Empty files are treated as text.
+	for i := 0; i < min(n, sniffLen); {
+		r, size := utf8.DecodeRune(data[i:])
+		// Null bytes are a strong binary indicator
+		if r == 0 || (r == utf8.RuneError && size == 1) {
+			return false
+		}
+		i += size
 	}
-
-	// Check if the content is valid UTF-8
-	return utf8.Valid(data)
+	return true
 }
