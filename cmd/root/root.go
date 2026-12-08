@@ -33,6 +33,7 @@ import (
 
 type rootFlags struct {
 	enableOtel  bool
+	otelFlushes []func()
 	debugMode   bool
 	logFilePath string
 	logFile     io.Closer
@@ -127,9 +128,10 @@ We collect anonymous usage data to help improve docker agent. To disable:
 			telemetry.SetGlobalTelemetryDebugMode(flags.debugMode)
 
 			if flags.enableOtel {
-				if err := initOTelSDK(cmd.Context()); err != nil {
+				if flush, err := initOTelSDK(cmd.Context()); err != nil {
 					slog.Warn("Failed to initialize OpenTelemetry SDK", "error", err)
 				} else {
+					flags.otelFlushes = append(flags.otelFlushes, flush)
 					slog.Debug("OpenTelemetry SDK initialized successfully")
 				}
 			}
@@ -205,7 +207,26 @@ We collect anonymous usage data to help improve docker agent. To disable:
 		newAskpassCmd(),
 	)
 
+	// Flush telemetry as soon as a command returns: main calls os.Exit right
+	// after, and in plugin mode a failing command exits inside plugin.Run, so
+	// neither PersistentPostRunE nor a defer in Execute would be enough.
+	visitAll(cmd, func(c *cobra.Command) {
+		if run := c.RunE; run != nil {
+			c.RunE = func(c *cobra.Command, args []string) error {
+				defer flags.flushOTel()
+				return run(c, args)
+			}
+		}
+	})
+
 	return cmd
+}
+
+func (f *rootFlags) flushOTel() {
+	for _, flush := range f.otelFlushes {
+		flush()
+	}
+	f.otelFlushes = nil
 }
 
 func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
