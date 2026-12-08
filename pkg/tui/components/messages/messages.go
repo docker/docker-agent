@@ -495,6 +495,11 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) (model layout.Model, cmd
 		return m.handleScrollviewUpdate(msg)
 	}
 
+	m.updateScrollState()
+	if m.jumpToStickyUserMessage(msg.X, msg.Y) {
+		return m, nil
+	}
+
 	line, col := m.mouseToLineCol(msg.X, msg.Y)
 
 	msgIdx, localLine, interactionCmd := m.globalLineToMessageLine(line)
@@ -862,6 +867,7 @@ func (m *model) View() string {
 	// memoized line widths instead of re-measuring every visible line.
 	m.scrollview.SetContentWithTrailingSlack(m.renderedLines, m.totalHeight, m.bottomSlack)
 	m.scrollview.SetScrollOffset(m.scrollOffset)
+	m.scrollview.SetPinnedTop(m.stickyUserMessageRow(startLine))
 	// Segmented active lines are not in scrollview's flattened content buffer,
 	// so use its pre-sliced path. Selection/URL restyling already requires the
 	// same viewport-local width work.

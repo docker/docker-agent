@@ -33,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/components/contextbar"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
 	"github.com/docker/docker-agent/pkg/tui/components/editor/completions"
+	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
 	"github.com/docker/docker-agent/pkg/tui/components/spinner"
@@ -519,6 +520,7 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	// Initialize tab bar with configurable title length from user settings
 	userSettings := userconfig.Get()
 	scrollview.SetEdgeFadeEnabled(userSettings.GetFadeScrollEdges())
+	messagecomponents.SetStickyUserMessageEnabled(userSettings.GetStickyUserMessage())
 	tb := tabbar.New(ar, userSettings.GetTabTitleMaxLength())
 	tb.SetCanSpawn(spawner != nil)
 	tb.SetHideSingle(userSettings.GetHideSingleTab())
