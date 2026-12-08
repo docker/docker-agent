@@ -2,6 +2,7 @@ package chat
 
 import (
 	"image"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -73,7 +74,19 @@ func (p *chatPage) chatOrigin(sl sidebarLayout) image.Point {
 }
 
 func (p *chatPage) bannerOrigin(sl sidebarLayout) image.Point {
-	return p.chatOrigin(sl).Add(image.Pt(0, (sl.chatHeight-banner.Height)/2))
+	return p.chatOrigin(sl).Add(bannerOffset(sl))
+}
+
+// bannerOffset is the wordmark frame's top-left cell within the chat pane.
+func bannerOffset(sl sidebarLayout) image.Point {
+	return image.Pt(0, (sl.chatHeight-banner.Height)/2)
+}
+
+// advanceSnow lets snow settle on the wordmark as currently drawn.
+func (p *chatPage) advanceSnow(d time.Duration) {
+	sl := p.computeSidebarLayout()
+	p.bannerSnow.Advance(d, image.Pt(sl.chatWidth, sl.chatHeight),
+		p.bannerFlock.Dots(p.bannerProgress(), sl.chatWidth, bannerOffset(sl)))
 }
 
 // PointBanner observes viewport pointer input without capturing it.

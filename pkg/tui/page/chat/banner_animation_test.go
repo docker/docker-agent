@@ -233,6 +233,65 @@ func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
 	assert.EqualValues(t, 0, ar.ActiveCount())
 }
 
+func TestBannerSnowSettlesOnWordmark(t *testing.T) {
+	p, ar := bannerPage(t)
+	p.bannerSnowEnabled = true
+	cmd := SyncBannerSnow(p, true)
+	require.NotNil(t, cmd)
+	for range 14 * 30 {
+		tick, ok := ar.Accept(cmd().(animation.TickMsg))
+		require.True(t, ok)
+		_, _ = p.Update(tick)
+		cmd = ar.Continue()
+	}
+	frame := CompositeBanner(p, p.View(), 100, 20, 0, nil)
+	p.bannerSnowMotion.Stop()
+	plain := uv.NewStyledString(p.View()).Lines(ansi.GraphemeWidth)
+	snowy := uv.NewStyledString(frame).Lines(ansi.GraphemeWidth)
+	bits := func(cell *uv.Cell) byte {
+		r := []rune(cell.String())
+		if len(r) != 1 || r[0] < '⠀' || r[0] > '⣿' {
+			return 0
+		}
+		return byte(r[0] - '⠀')
+	}
+	dots := [2][4]byte{{1, 2, 4, 64}, {8, 16, 32, 128}}
+	// top is the highest wordmark dot in each dot column.
+	top := map[int]int{}
+	for y := range plain {
+		for x := range plain[y] {
+			for dx := range 2 {
+				for dy := range 4 {
+					if _, seen := top[x*2+dx]; !seen && bits(&plain[y][x])&dots[dx][dy] != 0 {
+						top[x*2+dx] = y*4 + dy
+					}
+				}
+			}
+		}
+	}
+	var capped bool
+	for y := range plain {
+		for x := range plain[y] {
+			glyph := bits(&plain[y][x])
+			if glyph == 0 {
+				continue
+			}
+			added := bits(&snowy[y][x]) &^ glyph
+			for dx := range 2 {
+				for dy := range 4 {
+					if added&dots[dx][dy] != 0 {
+						capped = true
+						if surface, ok := top[x*2+dx]; ok {
+							assert.Less(t, y*4+dy, surface, "snow inside the wordmark at cell %d,%d", x, y)
+						}
+					}
+				}
+			}
+		}
+	}
+	assert.True(t, capped, "snow rests on the wordmark's glyphs")
+}
+
 func TestBannerSnowStopsWhenCancelled(t *testing.T) {
 	p, ar := bannerPage(t)
 	p.bannerSnowEnabled = true
