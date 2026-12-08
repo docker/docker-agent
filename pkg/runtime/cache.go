@@ -111,7 +111,7 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 	events.Emit(AgentInfo(a.Name(), modelID, a.Description(), a.WelcomeMessage()))
 	messageID := uuid.NewV4().String()
 	events.Emit(AgentChoice(a.Name(), sess.ID, cached, messageID))
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		MessageID: messageID,
 		Role:      chat.MessageRoleAssistant,
 		Content:   cached,

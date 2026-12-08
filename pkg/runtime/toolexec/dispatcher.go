@@ -108,7 +108,8 @@ type Emitter interface {
 	EmitToolCallResponse(toolCallID string, tool tools.Tool, result *tools.ToolCallResult, output, agentName string)
 	EmitToolCallConfirmation(toolCall tools.ToolCall, tool tools.Tool, agentName string, metadata map[string]string)
 	EmitHookBlocked(toolCall tools.ToolCall, tool tools.Tool, message, agentName string)
-	EmitMessageAdded(sessionID string, msg *session.Message, agentName string)
+	// AddMessage appends msg to sess, stores it and announces it.
+	AddMessage(ctx context.Context, sess *session.Session, msg *session.Message, agentName string)
 }
 
 // HookDispatcher abstracts pre/post tool-use hook dispatch and the
@@ -1545,8 +1546,7 @@ func (c *call) errorResponse(ctx context.Context, errorMsg string) {
 func (c *call) addMessage(ctx context.Context, msg *chat.Message, res *tools.ToolCallResult) {
 	agentMsg := session.NewAgentMessage(c.a.Name(), msg)
 	record := func() {
-		c.sess.AddMessage(agentMsg)
-		c.em.EmitMessageAdded(c.sess.ID, agentMsg, c.a.Name())
+		c.em.AddMessage(ctx, c.sess, agentMsg, c.a.Name())
 	}
 	switch {
 	case c.d.Journal == nil:

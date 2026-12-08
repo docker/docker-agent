@@ -59,8 +59,8 @@ The runtime and session store then track these steps:
 | `tools` | Processes the recorded answer's tool calls using the tool-call journal. |
 | `answered` | Processes the saved answer: stop hooks, structured-output enforcement, handoffs or completion routing, and queued input. |
 
-After a step finishes, the runtime waits for the persistence observer to store
-its completed output, then saves the checkpoint. Tool calls also update a
+Each step stores its output as it goes. After the step finishes, the runtime
+saves the checkpoint. Tool calls also update a
 journal as they progress. On continuation, the store removes transcript entries
 after the checkpoint, so the conversation and recorded progress agree. Paid
 usage from side requests such as `/btw` is preserved rather than replayed.

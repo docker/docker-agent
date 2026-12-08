@@ -35,7 +35,7 @@ func TestServerFallbackResetsStreamedReasoning(t *testing.T) {
 			a := agent.New("root", "test")
 			sess := session.New()
 			var events []Event
-			result, err := handleStream(t.Context(), nil, b.Build(), a, nil, sess, EventSinkFunc(func(e Event) { events = append(events, e) }), time.Second)
+			result, err := handleStream(t.Context(), nil, b.Build(), a, nil, sess, EventSinkFunc(func(e Event) { events = append(events, e) }), nil, time.Second)
 			require.NoError(t, err)
 			require.Equal(t, "FALLBACK", result.ReasoningContent)
 			require.Equal(t, "kept text and answer", result.Content)
@@ -71,7 +71,7 @@ func TestServerFallbackWithoutReasoningDoesNotReset(t *testing.T) {
 	_, err := handleStream(t.Context(), nil, b.Build(), agent.New("root", "test"), []tools.Tool{}, session.New(), EventSinkFunc(func(e Event) {
 		_, reset := e.(*AgentChoiceReasoningResetEvent)
 		require.False(t, reset)
-	}), time.Second)
+	}), nil, time.Second)
 	require.NoError(t, err)
 }
 
@@ -81,13 +81,12 @@ func TestPersistenceReasoningResetBeforeCompletion(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, store.Close()) })
 	sess := session.New()
-	obs := newPersistenceObserver(store)
-	obs.OnRunStart(t.Context(), sess)
-	emit := func(e Event) { obs.OnEvent(t.Context(), sess, e) }
-	emit(AgentChoice("root", sess.ID, "kept", "answer"))
-	emit(AgentChoiceReasoning("root", sess.ID, "DECLINED", "answer"))
-	emit(AgentChoiceReasoningReset("root", "other-session", "answer"))
-	emit(AgentChoiceReasoningReset("root", sess.ID, "other-message"))
+	require.NoError(t, store.AddSession(t.Context(), sess))
+	r := &LocalRuntime{sessionStore: store}
+	draft := r.newAnswerDraft(sess, "root")
+	draft.begin("answer")
+	draft.addContent(t.Context(), "kept")
+	draft.addReasoning(t.Context(), "DECLINED")
 	load := func(reasoning string) {
 		t.Helper()
 		saved, err := store.GetSession(t.Context(), sess.ID)
@@ -99,10 +98,8 @@ func TestPersistenceReasoningResetBeforeCompletion(t *testing.T) {
 		require.Equal(t, reasoning, msg.ReasoningContent)
 	}
 	load("DECLINED")
-	emit(AgentChoiceReasoningReset("root", sess.ID, "answer"))
+	draft.dropReasoning(t.Context())
 	load("") // A reload or cancellation here must not expose declined reasoning.
-	emit(StreamStopped(sess.ID, "root", TurnEndReasonNormal))
-	load("")
-	emit(AgentChoiceReasoning("root", sess.ID, "FALLBACK", "answer"))
+	draft.addReasoning(t.Context(), "FALLBACK")
 	load("FALLBACK")
 }

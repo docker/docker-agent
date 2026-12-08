@@ -19,8 +19,8 @@ type Event interface {
 }
 
 // SessionScoped is implemented by events that belong to a specific session.
-// The PersistenceObserver uses this to filter out sub-session events that
-// should not be persisted into the parent session's history.
+// Consumers use it to tell a session's own events from sub-session events
+// forwarded into its stream.
 type SessionScoped interface {
 	GetSessionID() string
 }
@@ -53,10 +53,6 @@ type UserMessageEvent struct {
 	MultiContent    []chat.MessagePart `json:"multi_content,omitempty"`
 	SessionID       string             `json:"session_id"`
 	SessionPosition int                `json:"session_position"` // Index in session.Messages, -1 if unknown
-
-	// stored is set when the message reached the session store before the
-	// event was emitted, so observers must not store it again.
-	stored bool
 }
 
 func UserMessage(message, sessionID string, multiContent []chat.MessagePart, sessionPos ...int) Event {
@@ -535,9 +531,8 @@ func NewTokenUsageEvent(sessionID, agentName string, usage *Usage) Event {
 	}
 }
 
-// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so observers
-// that filter on it (e.g. PersistenceObserver) can drop sub-session
-// token-usage events.
+// GetSessionID makes TokenUsageEvent satisfy [SessionScoped] so consumers
+// can tell sub-session token-usage events apart.
 func (e *TokenUsageEvent) GetSessionID() string { return e.SessionID }
 
 // SessionUsage builds a Usage from the session's current token counts, the
@@ -623,11 +618,6 @@ type SessionSummaryEvent struct {
 	Cost           float64     `json:"cost,omitempty"`
 	Model          string      `json:"model,omitempty"`
 	Usage          *chat.Usage `json:"usage,omitempty"`
-
-	// persisted is set when the compaction path wrote this summary directly.
-	// The persistence observer uses it to avoid writing the same summary again
-	// on normal observed RunStream executions. It is intentionally not serialized.
-	persisted bool
 }
 
 // SessionSummary builds the event announcing an applied compaction summary.
@@ -1308,7 +1298,6 @@ func HookBlocked(toolCall tools.ToolCall, toolDefinition tools.Tool, message, ag
 }
 
 // MessageAddedEvent is emitted when a message is added to the session.
-// This event is used by the PersistenceObserver to persist messages.
 type MessageAddedEvent struct {
 	AgentContext
 
@@ -1336,7 +1325,6 @@ func MessageAdded(sessionID string, msg *session.Message, agentName string) Even
 }
 
 // SubSessionCompletedEvent is emitted when a sub-session completes and is added to parent.
-// This event is used by the PersistenceObserver to persist sub-sessions.
 type SubSessionCompletedEvent struct {
 	AgentContext
 

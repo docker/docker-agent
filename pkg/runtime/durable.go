@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
@@ -33,9 +34,8 @@ const checkpointVersion = 1
 // contract towards the session store:
 //
 //   - A run is on record from before it does anything slow until it is over.
-//     The record says where the run stands: after each of its steps the
-//     runtime waits until the store holds what the step produced, then saves
-//     the run's state with it.
+//     The record says where the run stands: after each of its steps, which
+//     store what they produce as they go, the runtime saves the run's state.
 //   - A run that cannot be recorded does not go on. Where a [LocalRuntime]
 //     logs a store error and carries on, a durable run stops, and its record
 //     stays where it last stood.
@@ -333,9 +333,10 @@ type checkpoint struct {
 type runRecord struct {
 	r    *LocalRuntime
 	sess *session.Session
-	// transcriptStored waits until the store holds everything the run
-	// emitted, and reports what kept it from doing so.
-	transcriptStored func(ctx context.Context) error
+	// lost is the first error that kept part of the run's transcript out of
+	// the store. It is not guarded by mu: transcript writes happen while mu
+	// is held.
+	lost atomic.Pointer[error]
 
 	// mu guards the fields below: the tool calls of a batch run in parallel
 	// and each of them is noted as it starts and as it finishes.
@@ -349,15 +350,14 @@ type runRecord struct {
 // newRunRecord returns the record this stream keeps of sess's run, or nil
 // when the runtime keeps none. resume is the checkpoint the run is taken up
 // from, if it is.
-func (r *LocalRuntime) newRunRecord(sess *session.Session, events chan<- Event, resume *checkpoint) *runRecord {
+func (r *LocalRuntime) newRunRecord(sess *session.Session, resume *checkpoint) *runRecord {
 	if r.runs == nil || sess.IsSubSession() {
 		return nil
 	}
 	rec := &runRecord{
-		r:                r,
-		sess:             sess,
-		transcriptStored: newObserverFlush(events).transcriptStored,
-		cp:               checkpoint{Version: checkpointVersion, Phase: phaseStarting},
+		r:    r,
+		sess: sess,
+		cp:   checkpoint{Version: checkpointVersion, Phase: phaseStarting},
 	}
 	if resume != nil {
 		rec.cp = *resume
@@ -383,7 +383,7 @@ func runRecordFrom(ctx context.Context) *runRecord {
 // what it starts from in the same write: the session, and the conversation
 // the store does not hold yet. The write is bounded but not cancelled with
 // the run: a run suspended as it starts is on record too.
-func (rec *runRecord) begin(ctx context.Context, prompt *UserMessageEvent) error {
+func (rec *runRecord) begin(ctx context.Context, input *session.Message) error {
 	if rec == nil {
 		return nil
 	}
@@ -394,17 +394,10 @@ func (rec *runRecord) begin(ctx context.Context, prompt *UserMessageEvent) error
 	if err != nil {
 		return rec.fail(ctx, err)
 	}
-	var input *session.Message
-	if prompt != nil {
-		input = prompt.sessionMessage()
-	}
 	writeCtx, cancel := rec.r.recordContext(ctx)
 	defer cancel()
 	if err := rec.r.runs.BeginRun(writeCtx, rec.sess, input, data); err != nil {
 		return rec.fail(ctx, err)
-	}
-	if prompt != nil {
-		prompt.stored = true
 	}
 	return nil
 }
@@ -432,8 +425,9 @@ func (rec *runRecord) commit(ctx context.Context, phase runPhase, ls *loopState,
 	return rec.save(ctx)
 }
 
-// save stores the checkpoint once the store holds the transcript it stands
-// for. A cancelled run saves nothing more: its record stays at its last step.
+// save stores the checkpoint, unless part of the transcript it stands for
+// never reached the store. A cancelled run saves nothing more: its record
+// stays at its last step.
 func (rec *runRecord) save(ctx context.Context) error {
 	if rec.failed != nil {
 		return rec.failed
@@ -441,7 +435,7 @@ func (rec *runRecord) save(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := rec.transcriptStored(ctx); err != nil {
+	if err := rec.transcriptLost(); err != nil {
 		return rec.fail(ctx, err)
 	}
 	data, err := rec.marshal()
@@ -497,6 +491,22 @@ func (rec *runRecord) fail(ctx context.Context, err error) error {
 		rec.failed = err
 	}
 	return err
+}
+
+// lose remembers that err kept part of the run's transcript out of the store.
+func (rec *runRecord) lose(err error) {
+	if rec != nil && err != nil {
+		rec.lost.CompareAndSwap(nil, &err)
+	}
+}
+
+// transcriptLost returns the first error that kept part of the run's
+// transcript out of the store, if one did.
+func (rec *runRecord) transcriptLost() error {
+	if lost := rec.lost.Load(); lost != nil {
+		return *lost
+	}
+	return nil
 }
 
 // failure returns why the record stopped following the run, if it did.
@@ -597,7 +607,7 @@ func (rec *runRecord) settle(ctx context.Context) error {
 	default:
 		// Until the store holds the run's last words, the record is what
 		// lets the run be found again.
-		if err = rec.transcriptStored(ctx); err == nil {
+		if err = rec.transcriptLost(); err == nil {
 			err = rec.r.runs.EndRun(ctx, rec.sess.ID)
 		}
 		return err
@@ -624,7 +634,7 @@ func (r *LocalRuntime) stopUnrecorded(ctx context.Context, sess *session.Session
 	}
 	msg := fmt.Sprintf("The run stopped because its progress could not be recorded: %v", err)
 	slog.ErrorContext(ctx, "Run record failed", "agent", a.Name(), "session_id", sess.ID, "error", err)
-	events.Emit(ErrorForSession(sess.ID, msg))
+	r.emitError(ctx, sess, "", msg, events)
 	r.notifyError(ctx, a, sess.ID, msg)
 	return turnEndReasonError
 }

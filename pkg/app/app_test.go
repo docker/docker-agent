@@ -1311,7 +1311,7 @@ func streamStoppedEvents(msgs []tea.Msg) []*runtime.StreamStoppedEvent {
 // runtime documents the channel close, not receipt of StreamStoppedEvent,
 // as the terminal signal, and drops the event under back-pressure
 // (LocalRuntime.finalizeEventChannel's non-blocking emit) — a fast local
-// model streaming faster than the persistence observer can keep up
+// model streaming faster than the consumer can keep up
 // reliably triggers this. Run/Retry/RunWithMessage all funnel through
 // forwardRunStreamEvents, so every case is driven across all three via
 // elicitationEntryPoints, mirroring TestElicitationDeliveryAcrossEntryPoints.

@@ -330,7 +330,7 @@ func TestRoutedIdleRetryServingModel(t *testing.T) {
 				executor.cooldowns = newCooldownManager(time.Now)
 				sink := &collectSink{}
 				result, used, err := executor.execute(t.Context(), a, model, nil, nil, session.New(), sink,
-					allowance, func() error { return nil })
+					nil, allowance, func() error { return nil })
 				require.NoError(t, err)
 				assert.Equal(t, model, used)
 				if tc.plain {

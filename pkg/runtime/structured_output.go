@@ -167,7 +167,7 @@ func (r *LocalRuntime) handleStructuredOutputCalls(
 	// Terminal: promote the validated JSON to a new final assistant message
 	// so GetLastAssistantMessageContent() and every consumer built on it
 	// (MCP, API, CLI) read the structured result.
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:      chat.MessageRoleAssistant,
 		Content:   result.Output,
 		CreatedAt: r.now().Format(time.RFC3339),
@@ -193,7 +193,7 @@ func (r *LocalRuntime) runStructuredOutputCall(
 	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, func(ctx context.Context) (*tools.ToolCallResult, error) {
 		return tool.Handler(ctx, tc, tools.NopRuntime{})
 	})
-	r.recordStructuredOutputResponse(sess, a, tc, tool, result, events)
+	r.recordStructuredOutputResponse(ctx, sess, a, tc, tool, result, events)
 	return result
 }
 
@@ -213,7 +213,7 @@ func (r *LocalRuntime) rejectStructuredOutputCall(
 	result := r.instrumentStructuredOutputCall(ctx, sess, a, tc, func(context.Context) (*tools.ToolCallResult, error) {
 		return tools.ResultError(rejectMsg), nil
 	})
-	r.recordStructuredOutputResponse(sess, a, tc, tool, result, events)
+	r.recordStructuredOutputResponse(ctx, sess, a, tc, tool, result, events)
 }
 
 // instrumentStructuredOutputCall wraps one intercepted output call with the
@@ -283,6 +283,7 @@ func (r *LocalRuntime) instrumentStructuredOutputCall(
 // session. It deliberately bypasses the dispatcher: the internal tool needs
 // no approval and must not reach the user's tool hooks.
 func (r *LocalRuntime) recordStructuredOutputResponse(
+	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
 	tc tools.ToolCall,
@@ -296,7 +297,7 @@ func (r *LocalRuntime) recordStructuredOutputResponse(
 	if strings.TrimSpace(content) == "" {
 		content = "(no output)"
 	}
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:       chat.MessageRoleTool,
 		Content:    content,
 		ToolCallID: tc.ID,
@@ -341,13 +342,13 @@ func (r *LocalRuntime) structuredOutputStop(
 	}
 	slog.WarnContext(ctx, "Structured output failed: reminders exhausted",
 		"agent", a.Name(), "session_id", sess.ID, "max", maxStructuredOutputReminders)
-	events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeStructuredOutputFailed, errMsg))
+	r.emitError(ctx, sess, ErrorCodeStructuredOutputFailed, errMsg, events)
 	r.notifyError(ctx, a, sess.ID, errMsg)
 	// The non-conforming plain-text answer is the last assistant message at
 	// this point; record an explicit termination message so
 	// GetLastAssistantMessageContent() — what parents, MCP, and the API read
 	// as the final answer — reports the failure instead of that text.
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		Role:      chat.MessageRoleAssistant,
 		Content:   errMsg,
 		CreatedAt: r.now().Format(time.RFC3339),

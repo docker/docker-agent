@@ -16,7 +16,7 @@ func TestSyntheticAssistantAnnouncesTextBeforeCanonicalMessage(t *testing.T) {
 	a := agent.New("root", "test")
 	var events []Event
 	msg := &chat.Message{Role: chat.MessageRoleAssistant, Content: "FINAL-ANSWER"}
-	addAgentMessage(sess, a, msg, EventSinkFunc(func(e Event) { events = append(events, e) }))
+	(&LocalRuntime{}).addAgentMessage(t.Context(), sess, a, nil, msg, EventSinkFunc(func(e Event) { events = append(events, e) }))
 	require.Len(t, events, 2)
 	choice := events[0].(*AgentChoiceEvent)
 	require.Equal(t, "FINAL-ANSWER", choice.Content)
@@ -30,7 +30,7 @@ func TestAlreadyStreamedAssistantDoesNotAnnounceTextTwice(t *testing.T) {
 	sess := session.New()
 	var events []Event
 	msg := &chat.Message{Role: chat.MessageRoleAssistant, MessageID: "streamed", Content: "FINAL-ANSWER"}
-	addAgentMessage(sess, agent.New("root", "test"), msg, EventSinkFunc(func(e Event) { events = append(events, e) }))
+	(&LocalRuntime{}).addAgentMessage(t.Context(), sess, agent.New("root", "test"), nil, msg, EventSinkFunc(func(e Event) { events = append(events, e) }))
 	require.Len(t, events, 1)
 	require.IsType(t, &MessageAddedEvent{}, events[0])
 }

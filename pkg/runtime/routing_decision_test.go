@@ -147,11 +147,8 @@ func TestRoutingDecision_PersistsAndReloadsWithoutTaskText(t *testing.T) {
 
 	f := newEvaluatorRoutingFixture(t, scriptedAnswer{result: choiceResult("complex", defaultProbabilities("complex", 0.9))})
 	sess := session.New(session.WithUserMessage("SECRET-TASK-TEXT"), session.WithNonInteractive(true))
-	observer := newPersistenceObserver(store)
-	observer.OnRunStart(t.Context(), sess)
-	for _, ev := range runRouted(t, f.rt, sess) {
-		observer.OnEvent(t.Context(), sess, ev)
-	}
+	f.rt.sessionStore = store
+	runRouted(t, f.rt, sess)
 
 	reloaded, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
@@ -160,12 +157,6 @@ func TestRoutingDecision_PersistsAndReloadsWithoutTaskText(t *testing.T) {
 	assert.True(t, want[0].CreatedAt.Equal(got[0].CreatedAt), "stored time must round-trip")
 	want[0].CreatedAt, got[0].CreatedAt = time.Time{}, time.Time{}
 	assert.Equal(t, want, got)
-
-	// A replayed event must not duplicate the stored decision.
-	observer.OnEvent(t.Context(), sess, &RoutingDecisionEvent{SessionID: sess.ID, Decision: routingDecisions(sess)[0]})
-	reloaded, err = store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	assert.Len(t, routingDecisions(reloaded), 1)
 
 	payload, err := json.Marshal(routingDecisions(reloaded))
 	require.NoError(t, err)

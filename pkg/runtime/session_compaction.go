@@ -120,7 +120,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		native, err := nativeCompactor(ctx, a)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
-			events.Emit(ErrorForSession(sess.ID, err.Error()))
+			r.emitError(ctx, sess, "", err.Error(), events)
 			outcome = CompactionOutcomeFailed
 			return nil
 		}
@@ -128,7 +128,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 			result, err = r.compactNatively(ctx, sess, a, native, additionalPrompt, events)
 		} else {
 			if limitErr != nil {
-				events.Emit(ErrorForSession(sess.ID, limitErr.Error()))
+				r.emitError(ctx, sess, "", limitErr.Error(), events)
 				outcome = CompactionOutcomeFailed
 				return nil
 			}
@@ -155,7 +155,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		}
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
-			events.Emit(ErrorForSession(sess.ID, err.Error()))
+			r.emitError(ctx, sess, "", err.Error(), events)
 			outcome = CompactionOutcomeFailed
 			return nil
 		}
@@ -179,9 +179,6 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	preInputTokens, preOutputTokens := sess.Usage()
 
 	// Apply and persist the summary as one intrinsic successful-compaction step.
-	// Manual Summarize calls do not pass through the RunStream observer chain,
-	// while normal observed runs do; marking the emitted event as persisted
-	// keeps the observer from appending a duplicate row.
 	item := session.Item{
 		Summary:        result.Summary,
 		FirstKeptEntry: result.FirstKeptEntry,
@@ -193,13 +190,9 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// Atomically persist the metadata and summary before mutating the live
 	// session. A failed write is a failed compaction: no success summary event
 	// is emitted and the in-memory continuation remains unchanged.
-	if err := flushObservers(ctx); err != nil {
-		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to flush events before session compaction: %v", err)))
-		return CompactionOutcomeFailed
-	}
 	if err := r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)
-		events.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Failed to persist session compaction: %v", err)))
+		r.emitError(ctx, sess, "", fmt.Sprintf("Failed to persist session compaction: %v", err), events)
 		return CompactionOutcomeFailed
 	}
 
@@ -207,11 +200,7 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 		r.toolDeferrals.Reset(sess.ID)
 	}
 	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(result.Summary))
-	summaryEvent := SessionSummary(sess.ID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result))
-	if e, ok := summaryEvent.(*SessionSummaryEvent); ok {
-		e.persisted = true
-	}
-	events.Emit(summaryEvent)
+	events.Emit(SessionSummary(sess.ID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
 
 	// after_compaction: observational. Fired only when a summary was
 	// actually applied to the session. The hook receives the
