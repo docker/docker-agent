@@ -547,6 +547,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			ls.ToolModelOverride = ""
 			ls.PrevTurnMadeToolCalls = false
 			ls.StructuredOutputReminders = 0
+			ls.RetryOf = ""
 			ls.PrevAgentName = a.Name()
 		}
 
@@ -644,6 +645,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			// Drain steer messages queued while idle or before the first model call
 			// (covers idle-window and first-turn-miss races).
 			if sr := r.drainAndEmitSteered(ctx, sess, a, sink); sr.drained {
+				ls.RetryOf = ""
 				if r.applySteering(ctx, sess, a, ls, sr, sink) {
 					return
 				}
@@ -726,6 +728,8 @@ type runState struct {
 	OverflowCompactions int    `json:"overflow_compactions,omitempty"`
 	ToolModelOverride   string `json:"tool_model_override,omitempty"`
 	PrevAgentName       string `json:"prev_agent_name,omitempty"`
+	// RetryOf survives an overflow compaction before the next model step.
+	RetryOf string `json:"retry_of,omitempty"`
 	// Context that session_start and user_prompt_submit hooks added to the
 	// run. It rides with every model call and never enters the transcript.
 	SessionStartMsgs       []chat.Message              `json:"session_start_msgs,omitempty"`
@@ -1036,7 +1040,8 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		return nil
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
-	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.idleRetry, admitIdleRetry)
+	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
+	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
 		endStreamSpan()
 		return nil, turnExit, turnEndReasonBudgetExceeded
@@ -1045,6 +1050,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
+			ls.RetryOf = res.RetryOf
 			return nil, turnContinue, turnEndReasonError
 		}
 		return nil, turnExit, turnEndReasonError
@@ -1414,7 +1420,7 @@ func shouldWarnOnCacheMiss(sess *session.Session, usage *MessageUsage) bool {
 // recordAssistantMessage adds the model's response to the session, storing it
 // in place of its streamed draft, and returns
 // per-message usage information for the token-usage event. Empty responses with
-// usage are kept for accounting; session prompt assembly filters them out.
+// usage or retry lineage are kept without adding an empty message to the prompt.
 // cost is the precomputed per-turn cost (see pricing.ComputeMessageCost); nil records
 // as 0, matching the previous "no pricing data" behaviour.
 func (r *LocalRuntime) recordAssistantMessage(
@@ -1429,7 +1435,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	events EventSink,
 ) *MessageUsage {
 	if strings.TrimSpace(res.Content) == "" && len(res.Calls) == 0 && len(res.Media) == 0 {
-		if res.Usage == nil {
+		if res.Usage == nil && res.RetryOf == "" {
 			slog.DebugContext(ctx, "Skipping empty assistant message without usage", "agent", a.Name())
 			return nil
 		}
@@ -1492,6 +1498,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 
 	assistantMessage := chat.Message{
 		MessageID:         res.MessageID,
+		RetryOf:           res.RetryOf,
 		Role:              chat.MessageRoleAssistant,
 		Content:           res.Content,
 		ReasoningContent:  res.ReasoningContent,

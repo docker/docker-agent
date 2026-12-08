@@ -1503,6 +1503,9 @@
             "$ref": "#/$defs/MessagePart"
           }
         },
+        "retry_of": {
+          "type": "string"
+        },
         "reasoning_content": {
           "type": "string"
         },

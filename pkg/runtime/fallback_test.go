@@ -682,7 +682,7 @@ func TestFallbackExecutor_IdleWithoutAdmissionUsesOrdinaryClassification(t *test
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, nil, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
 	)
 
 	require.Error(t, err)
@@ -724,7 +724,7 @@ func TestFallbackExecutor_IdleRetryIsAdditionalImmediateRequest(t *testing.T) {
 	sink := &collectSink{}
 	allowance := &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}
 	result, used, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, allowance,
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error { return nil },
 	)
 
@@ -759,7 +759,7 @@ func TestFallbackExecutor_DeniedIdleRetryPreservesAllowanceAndEmitsNothing(t *te
 	admissionErr := errors.New("not admitted")
 
 	_, _, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, allowance,
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error { return admissionErr },
 	)
 
@@ -792,7 +792,7 @@ func TestFallbackExecutor_CancellationBeforeIdleRetryAdmission(t *testing.T) {
 
 	_, _, err := executor.execute(
 		ctx, a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, nil, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
 		func() error {
 			admissionChecks++
 			return nil
@@ -816,7 +816,7 @@ func TestFallbackExecutor_CancellationAfterIdleRetryAdmission(t *testing.T) {
 	admissionChecks := 0
 
 	_, _, err := executor.execute(
-		ctx, a, modelProvider, nil, nil, session.New(), sink, nil, allowance,
+		ctx, a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error {
 			admissionChecks++
 			cancel()
@@ -843,7 +843,7 @@ func TestFallbackExecutor_IdleRetryStopsForBudget(t *testing.T) {
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, nil, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
 		func() error {
 			admissionChecks++
 			return admissionErr

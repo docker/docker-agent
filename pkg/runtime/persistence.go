@@ -88,6 +88,7 @@ type answerDraft struct {
 	// first chunk is stored.
 	messageID string
 	row       int64
+	retryOf   string
 	content   strings.Builder
 	reasoning strings.Builder
 }
@@ -142,9 +143,14 @@ func (d *answerDraft) save(ctx context.Context) {
 	msg := session.NewAgentMessage(d.agentName, &chat.Message{
 		Role:             chat.MessageRoleAssistant,
 		MessageID:        d.messageID,
+		RetryOf:          d.retryOf,
 		Content:          d.content.String(),
 		ReasoningContent: d.reasoning.String(),
 	})
+	// A retry can replace a saved attempt once it has output or completes.
+	if d.row == 0 && session.IsEmptyStreamRetry(&msg.Message) {
+		return
+	}
 	_ = d.r.writeStore(ctx, d.sess.ID, "streamed answer", func(ctx context.Context, store session.Store) error {
 		if d.row != 0 {
 			return store.UpdateMessage(ctx, d.sess.ID, d.row, msg)

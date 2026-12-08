@@ -104,7 +104,7 @@ func TestFallbackExecutor_UnconfiguredStreamRemainsCancelable(t *testing.T) {
 				defer cancel()
 				errCh := make(chan error, 1)
 				go func() {
-					_, _, err := executor.execute(ctx, a, primary, nil, nil, session.New(), &collectSink{}, nil, nil, nil)
+					_, _, err := executor.execute(ctx, a, primary, nil, nil, session.New(), &collectSink{}, nil, "", nil, nil)
 					errCh <- err
 				}()
 
@@ -211,7 +211,7 @@ func TestFallbackUsesItsOwnStreamTimeout(t *testing.T) {
 		e.cooldowns = newCooldownManager(time.Now)
 		result := make(chan error, 1)
 		go func() {
-			_, _, err := e.execute(t.Context(), a, primary, nil, nil, session.New(), &collectSink{}, nil, nil, nil)
+			_, _, err := e.execute(t.Context(), a, primary, nil, nil, session.New(), &collectSink{}, nil, "", nil, nil)
 			result <- err
 		}()
 		<-stream.recvStarted
@@ -249,7 +249,7 @@ func TestRoutedRetryRecomputesStreamTimeout(t *testing.T) {
 				e.cooldowns = newCooldownManager(time.Now)
 				result := make(chan error, 1)
 				go func() {
-					_, _, err := e.execute(t.Context(), a, p, nil, nil, session.New(), &collectSink{}, nil, allowance, func() error { return nil })
+					_, _, err := e.execute(t.Context(), a, p, nil, nil, session.New(), &collectSink{}, nil, "", allowance, func() error { return nil })
 					result <- err
 				}()
 				if !ordinary {

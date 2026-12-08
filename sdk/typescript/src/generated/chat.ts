@@ -17,6 +17,7 @@ export interface ChatMessage {
   role: MessageRole;
   content: string;
   multi_content?: MessagePart[];
+  retry_of?: string;
   reasoning_content?: string;
   thinking_signature?: string;
   thought_signature?: string;

@@ -272,6 +272,7 @@ func (e *fallbackExecutor) execute(
 	sess *session.Session,
 	events EventSink,
 	draft *answerDraft,
+	retryOf string,
 	idleRetry *idleStreamRetryAllowance,
 	admitIdleRetry idleRetryAdmission,
 ) (streamResult, provider.Provider, error) {
@@ -294,6 +295,22 @@ func (e *fallbackExecutor) execute(
 	// The loop announces the primary before dispatch.
 	announcedID := primaryModel.ID()
 	needsAnnouncement := false
+
+	readAttempt := func(streamCtx context.Context, cancel context.CancelCauseFunc, stream chat.MessageStream, model provider.Provider, attemptTools []tools.Tool) (streamResult, error) {
+		defer cancel(nil)
+		if draft != nil {
+			draft.retryOf = retryOf
+		}
+		idleTimeout := streamIdleTimeoutFor(model, stream, a)
+		res, err := handleStream(streamCtx, cancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
+		res.Serving = servingModelFrom(stream)
+		res.Dispatched = dispatchedModelFrom(stream)
+		res.RetryOf = retryOf
+		if err != nil && res.ResponseStarted && retryOf == "" {
+			retryOf = res.MessageID
+		}
+		return res, err
+	}
 
 	for chainIdx := startIndex; chainIdx < len(modelChain); chainIdx++ {
 		modelEntry := modelChain[chainIdx]
@@ -391,62 +408,49 @@ func (e *fallbackExecutor) execute(
 
 			announceServing(stream)
 
-			idleTimeout := streamIdleTimeoutFor(modelEntry.provider, stream, a)
-			res, err := handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
-			res.Serving = servingModelFrom(stream)
-			res.Dispatched = dispatchedModelFrom(stream)
-			streamCancel(nil) // always release the child context
+			res, err := readAttempt(streamCtx, streamCancel, stream, modelEntry.provider, attemptTools)
+			if err != nil && idleRetry.eligible(err, res) && admitIdleRetry != nil {
+				if ctx.Err() != nil {
+					fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
+					return streamResult{}, nil, ctx.Err()
+				}
+				if err := admitIdleRetry(); err != nil {
+					fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
+					return streamResult{}, nil, err
+				}
+				if ctx.Err() != nil {
+					fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
+					return streamResult{}, nil, ctx.Err()
+				}
+				idleRetry.consume()
+				modelID := modelEntry.provider.ID().String()
+				const retryLimit = 1
+				slog.WarnContext(ctx, "Delegated model stream idle before response; retrying immediately",
+					"agent", a.Name(),
+					"model", modelID,
+					"session_id", sess.ID,
+					"parent_session_id", idleRetry.parentSessionID,
+					"reason", "stream_idle_before_response",
+					"retry", retryLimit,
+					"limit", retryLimit,
+				)
+				events.Emit(Warning(
+					"Delegated model stream was idle before responding; retrying once.",
+					a.Name(),
+				))
+
+				streamCtx, streamCancel = context.WithCancelCause(ctx)
+				fbSpan.IncrementAttempt()
+				stream, err = modelEntry.provider.CreateChatCompletionStream(streamCtx, attemptMessages, attemptTools)
+				if err == nil {
+					announceServing(stream)
+					res, err = readAttempt(streamCtx, streamCancel, stream, modelEntry.provider, attemptTools)
+				} else {
+					streamCancel(nil)
+				}
+			}
 			if err != nil {
 				lastErr = err
-				if idleRetry.eligible(err, res) && admitIdleRetry != nil {
-					if ctx.Err() != nil {
-						fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
-						return streamResult{}, nil, ctx.Err()
-					}
-					if err := admitIdleRetry(); err != nil {
-						fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
-						return streamResult{}, nil, err
-					}
-					if ctx.Err() != nil {
-						fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
-						return streamResult{}, nil, ctx.Err()
-					}
-					idleRetry.consume()
-					modelID := modelEntry.provider.ID().String()
-					const retryLimit = 1
-					slog.WarnContext(ctx, "Delegated model stream idle before response; retrying immediately",
-						"agent", a.Name(),
-						"model", modelID,
-						"session_id", sess.ID,
-						"parent_session_id", idleRetry.parentSessionID,
-						"reason", "stream_idle_before_response",
-						"retry", retryLimit,
-						"limit", retryLimit,
-					)
-					events.Emit(Warning(
-						"Delegated model stream was idle before responding; retrying once.",
-						a.Name(),
-					))
-
-					streamCtx, streamCancel = context.WithCancelCause(ctx)
-					fbSpan.IncrementAttempt()
-					stream, err = modelEntry.provider.CreateChatCompletionStream(streamCtx, attemptMessages, attemptTools)
-					if err == nil {
-						announceServing(stream)
-						idleTimeout = streamIdleTimeoutFor(modelEntry.provider, stream, a)
-						res, err = handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
-						res.Serving = servingModelFrom(stream)
-						res.Dispatched = dispatchedModelFrom(stream)
-					}
-					streamCancel(nil)
-					if err == nil {
-						e.recordSuccess(a, modelEntry, primaryFailedWithNonRetryable)
-						fbSpan.SetFinalModel(finalModelFor(res.Serving, modelEntry.provider))
-						fbSpan.SetOutcome(genai.FallbackOutcomeSuccess)
-						return res, modelEntry.provider, nil
-					}
-					lastErr = err
-				}
 				decision, retErr := e.classifyAttemptError(ctx, err, a, modelEntry, attempt, hasFallbacks, &primaryFailedWithNonRetryable)
 				if retErr != nil {
 					fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
@@ -477,7 +481,7 @@ func (e *fallbackExecutor) execute(
 		fbSpan.RecordError(wrapped, "")
 		fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
 		if modelerrors.IsContextOverflowError(lastErr) {
-			return streamResult{}, nil, modelerrors.NewContextOverflowError(wrapped)
+			return streamResult{RetryOf: retryOf}, nil, modelerrors.NewContextOverflowError(wrapped)
 		}
 		return streamResult{}, nil, wrapped
 	}

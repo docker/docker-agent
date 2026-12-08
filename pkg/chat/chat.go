@@ -56,6 +56,9 @@ type Message struct {
 	Content      string        `json:"content"`
 	MultiContent []MessagePart `json:"multi_content,omitempty"`
 
+	// RetryOf identifies the first model attempt in the same retry sequence.
+	RetryOf string `json:"retry_of,omitempty"`
+
 	// ReasoningContent carries the reasoning text of a reasoning model. It is a
 	// generic internal field, not one wire field: it is filled from
 	// delta.reasoning_content / delta.reasoning on OpenAI-compatible streams
