@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/cache"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -118,7 +119,7 @@ func TestPromptInvalidResourcesUseSafePlaceholder(t *testing.T) {
 		assert.Less(t, len(msg.Message.Content), 200)
 		assert.Empty(t, msg.Message.MultiContent)
 	}
-	_, err := decodePromptData(strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+1))
+	_, err := attachment.DecodeBase64(strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+1))
 	require.Error(t, err)
 }
 
@@ -130,7 +131,7 @@ func TestPromptImageBoundsAndResize(t *testing.T) {
 	binary.BigEndian.PutUint32(data[16:20], 100_000)
 	binary.BigEndian.PutUint32(data[20:24], 100_000)
 	binary.BigEndian.PutUint32(data[29:33], crc32.ChecksumIEEE(data[12:29]))
-	_, _, err = promptDocument("image", "image/png", chat.DocumentSource{InlineData: data})
+	_, _, err = attachment.Document("image", "image/png", chat.DocumentSource{InlineData: data})
 	require.ErrorContains(t, err, "dimensions too large")
 	a := &Agent{}
 	msg := a.buildUserMessage(t.Context(), "unused", []acpsdk.ContentBlock{acpsdk.ImageBlock(testPNGBase64(t, 2100), "image/png")})
@@ -335,7 +336,7 @@ func TestPromptMediaMIMETextSurvivesRuntimeFiltering(t *testing.T) {
 
 func TestPromptParameterizedBinaryMIME(t *testing.T) {
 	t.Parallel()
-	doc, _, err := promptDocument("file.pdf", "Application/PDF; version=1.7", chat.DocumentSource{InlineData: []byte("%PDF-1.7")})
+	doc, _, err := attachment.Document("file.pdf", "Application/PDF; version=1.7", chat.DocumentSource{InlineData: []byte("%PDF-1.7")})
 	require.NoError(t, err)
 	assert.Equal(t, "application/pdf", doc.MimeType)
 }
