@@ -32,7 +32,8 @@ func (c *Client) buildChatRequest(ctx context.Context, messages []chat.Message, 
 	conv := convertMessages(ctx, messages, modelinfo.ResolveCaps(ctx, c.ModelOptions.ModelsDevStore(), c.ID(), c.CapsOverride()))
 	body := c.newInteraction(conv, config)
 	body.Stream = new(true)
-	body.Tools = c.builtInTools()
+	builtInTools := c.builtInTools()
+	body.Tools = builtInTools
 
 	if len(requestTools) > 0 {
 		functions, err := convertTools(requestTools)
@@ -40,7 +41,10 @@ func (c *Client) buildChatRequest(ctx context.Context, messages []chat.Message, 
 			return nil, err
 		}
 		body.Tools = append(body.Tools, functions...)
-		config.StreamFunctionCallArguments = new(true)
+		// Interactions API rejects stream_function_call_arguments unless all tools are functions.
+		if len(builtInTools) == 0 {
+			config.StreamFunctionCallArguments = new(true)
+		}
 	}
 
 	var formats []interactions.ResponseFormat

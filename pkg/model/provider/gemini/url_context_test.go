@@ -62,10 +62,12 @@ func TestURLContext(t *testing.T) {
 
 				bodies := captured.all()
 				require.Len(t, bodies, 1)
-				types := toolTypes(decodeInteractionRequest(t, bodies[0]))
+				req := decodeInteractionRequest(t, bodies[0])
+				types := toolTypes(req)
 				assert.Equal(t, tc.wantURL, slices.Contains(types, "url_context"))
 				assert.Equal(t, tc.wantSearch, slices.Contains(types, "google_search"))
 				assert.Equal(t, tc.custom, slices.Contains(types, "function"))
+				assert.NotContains(t, req.GenerationConfig, "stream_function_call_arguments")
 			})
 		}
 	}
