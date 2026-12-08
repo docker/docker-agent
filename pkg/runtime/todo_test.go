@@ -424,12 +424,6 @@ func TestCommandTodosUseTheSessionAgent(t *testing.T) {
 			require.True(t, sess.TryAgentHandoff("worker"))
 			return sess
 		},
-		"routed": func() *session.Session {
-			sess := session.New()
-			sess.SetRouted()
-			sess.SetRouteAgent("worker")
-			return sess
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -455,6 +449,56 @@ func TestCommandTodosUseTheSessionAgent(t *testing.T) {
 			require.NoError(t, rt.Close())
 		})
 	}
+}
+
+func TestRoutedFollowUpCommandUsesTheEntryAgent(t *testing.T) {
+	t.Parallel()
+	registry := hooks.NewRegistry()
+	// The first request goes to worker; the follow-up stays on root.
+	var requests atomic.Int32
+	require.NoError(t, registry.RegisterBuiltin("test_route_first", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+		if requests.Add(1) > 1 {
+			return nil, nil
+		}
+		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
+			Transition: &hooks.Transition{Action: hooks.TransitionActionRoute, Agent: "worker"},
+		}}, nil
+	}))
+	rootTodos, workerTodos := todo.New(), todo.New()
+	rootModel, workerModel := &scriptedProvider{reply: "root answer"}, &scriptedProvider{reply: "worker answer"}
+	root := agent.New("root", "test", agent.WithModel(rootModel), agent.WithToolSets(rootTodos),
+		agent.WithRouting(agent.Routing{AllowedAgents: []string{"worker"}}),
+		agent.WithHooks(&hooks.Config{BeforeAgentRun: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_route_first"}}}),
+		agent.WithCommands(types.Commands{
+			"add":   {Instruction: `!create_todo(description="root's command")`},
+			"todos": {Instruction: `!list_todos()`},
+		}))
+	worker := agent.New("worker", "test", agent.WithModel(workerModel), agent.WithToolSets(workerTodos),
+		agent.WithCommands(types.Commands{"add": {Instruction: `!create_todo(description="worker's command")`}}))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithCurrentAgent("root"),
+		WithSessionStore(session.NewInMemorySessionStore()), WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithHooksRegistry(registry))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("first request"), session.WithNonInteractive(true))
+	sess.ToolsApproved = true
+	runRouted(t, rt, sess)
+	require.Equal(t, "worker", sess.RouteAgent(), "the first request ends on worker")
+
+	_, _, ok := LookupSessionCommand(t.Context(), rt, sess, "/todos")
+	assert.True(t, ok, "root's own command is found")
+	cmd, _, ok := LookupSessionCommand(t.Context(), rt, sess, "/add")
+	require.True(t, ok)
+	assert.Contains(t, cmd.Instruction, "root's command")
+	sess.AddMessage(session.UserMessage(ResolveSessionCommand(t.Context(), rt, sess, "/add")))
+	runRouted(t, rt, sess)
+	assert.EqualValues(t, 1, rootModel.calls.Load(), "the follow-up stays on root")
+	assert.EqualValues(t, 1, workerModel.calls.Load())
+
+	res := dispatchTodo(t, rt, sess, root, rootTodos, todo.ToolNameListTodos, `{}`)
+	assert.Contains(t, res.Output, "root's command", "the command wrote root's list")
+	res = dispatchTodo(t, rt, sess, worker, workerTodos, todo.ToolNameListTodos, `{}`)
+	assert.JSONEq(t, `{"todos":[]}`, res.Output)
 }
 
 func TestCodeModeTodoWritesAreRedacted(t *testing.T) {

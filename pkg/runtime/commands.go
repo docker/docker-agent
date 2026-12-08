@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
@@ -102,15 +103,27 @@ type sessionCommandLookup interface {
 	SessionAgentCommands(ctx context.Context, sess *session.Session) types.Commands
 }
 
-// SessionAgentCommands returns the commands of the agent sess runs on.
+// SessionAgentCommands returns the commands of the agent sess's next request
+// starts on.
 func (r *LocalRuntime) SessionAgentCommands(_ context.Context, sess *session.Session) types.Commands {
-	return r.resolveSessionAgent(sess).Commands()
+	return r.requestAgent(sess).Commands()
 }
 
-// SessionAgentTools returns the tools of the agent sess runs on, bound to
-// sess: the todo tools a command runs read and write that agent's lists.
+// requestAgent returns the agent sess's next request starts on. A routed
+// session restarts each request at the entry agent, wherever its last one was
+// routed.
+func (r *LocalRuntime) requestAgent(sess *session.Session) *agent.Agent {
+	if sess.Routed() && sess.AgentName == "" {
+		return r.CurrentAgent()
+	}
+	return r.resolveSessionAgent(sess)
+}
+
+// SessionAgentTools returns the tools of the agent sess's next request starts
+// on, bound to sess: the todo tools a command runs read and write that agent's
+// lists.
 func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
-	a := r.resolveSessionAgent(sess)
+	a := r.requestAgent(sess)
 	agentTools, err := a.Tools(ctx)
 	if err != nil {
 		return agentTools, err
@@ -199,7 +212,8 @@ func LookupCommand(ctx context.Context, rt commandLookup, userInput string) (cmd
 
 // LookupSessionCommand is [LookupCommand] for input typed in sess. When rt
 // implements SessionAgentCommands, as [LocalRuntime] does, the command comes
-// from the agent sess runs on, which may not be the current agent.
+// from the agent sess's next request starts on, which may not be the current
+// agent.
 func LookupSessionCommand(ctx context.Context, rt commandLookup, sess *session.Session, userInput string) (cmd types.Command, rest string, ok bool) {
 	if !strings.HasPrefix(userInput, "/") {
 		return types.Command{}, "", false
@@ -241,8 +255,8 @@ func ResolveCommand(ctx context.Context, rt commandSource, userInput string) str
 
 // ResolveSessionCommand is [ResolveCommand] for a command typed in sess. When
 // rt implements SessionAgentCommands and SessionAgentTools, as [LocalRuntime]
-// does, the command and the tools it runs are those of the agent sess runs
-// on, and share sess's state with it, such as its todo lists.
+// does, the command and the tools it runs are those of the agent sess's next
+// request starts on, and share sess's state with it, such as its todo lists.
 func ResolveSessionCommand(ctx context.Context, rt commandSource, sess *session.Session, userInput string) string {
 	command, rest, ok := LookupSessionCommand(ctx, rt, sess, userInput)
 	if !ok {
