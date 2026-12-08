@@ -184,7 +184,8 @@ type Tool struct { //nolint:recvcheck // JSON marshaling needs a value receiver 
 	Delegation bool `json:"-"`
 	// ClientExecuted marks a tool the client application runs: the runtime
 	// asks no approval, records no result and ends the turn once the calls
-	// of its batch have run, leaving the client to answer.
+	// of its batch have run, leaving the client to answer. A Handler, when
+	// set, waits for the client's result instead, and the turn goes on.
 	ClientExecuted bool `json:"-"`
 	// AllowRepeatedCalls exempts successful calls from duplicate-loop detection.
 	AllowRepeatedCalls      bool `json:"-"`
