@@ -1,0 +1,477 @@
+package chats
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+	"uuid"
+
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
+
+	"github.com/docker/docker-agent/pkg/ahphost/protocol"
+	"github.com/docker/docker-agent/pkg/ahphost/translate"
+	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tools"
+)
+
+var (
+	errChatClosed    = errors.New("chat is closed")
+	errSteerHandedIn = errors.New("the agent has already read this message")
+)
+
+// chatRunner runs a chat's work against its agent. Turns, resumes and
+// truncations run in order on one worker, so a truncation lands between
+// the turns around it. Cancellations, confirmations, answers and steering
+// reach the running turn directly.
+//
+// It never calls the hub while holding mu: the hub calls into it, under
+// its own lock, to validate client actions.
+type chatRunner struct {
+	// ctx is the chat's lifetime, for what the runtime asks of it outside
+	// any turn.
+	ctx     context.Context //nolint:containedctx // the chat's lifetime
+	uri     ahptypes.URI
+	session ahptypes.URI
+	chat    Conversation
+	hub     *protocol.Hub
+	now     func() time.Time
+	// idle runs after each turn, to start the next queued message.
+	idle func()
+
+	wake chan struct{}
+	stop chan struct{}
+
+	mu sync.Mutex
+	// spans locate completed turns in the history.
+	spans map[string]turnSpan
+	// runs are the turns started and not yet finished, by ID.
+	runs   map[string]*turnRun
+	active *turnRun
+	// steers were handed to the running turn and not read yet, in order;
+	// held ones wait for a turn to run.
+	steers []steer
+	held   []steer
+	inputs map[string]*translate.Elicitation
+	// clientCalls carries clients' results to the calls of their tools.
+	clientCalls clientCalls
+	queue       []func()
+	closed      bool
+}
+
+type turnSpan struct{ start, end int }
+
+type steer struct {
+	id      string
+	message *session.Message
+}
+
+type turnRun struct {
+	id     string
+	ctx    context.Context //nolint:containedctx // the turn's own lifetime, cancelled with it
+	cancel context.CancelFunc
+	// pending is the tool call the turn waits on a confirmation for.
+	pending *pendingConfirmation
+	// streaming marks a turn whose message is in the history: what is
+	// steered to it comes after.
+	streaming bool
+}
+
+type pendingConfirmation struct {
+	toolCallID string
+	toolName   string
+}
+
+func newChatRunner(ctx context.Context, uri, sessionURI ahptypes.URI, chat Conversation, hub *protocol.Hub, now func() time.Time, idle func()) *chatRunner {
+	r := &chatRunner{
+		ctx: ctx, uri: uri, session: sessionURI, chat: chat, hub: hub, now: now, idle: idle,
+		wake: make(chan struct{}, 1), stop: make(chan struct{}),
+		spans: make(map[string]turnSpan), runs: make(map[string]*turnRun), inputs: make(map[string]*translate.Elicitation),
+	}
+	chat.OnElicitation(r.onElicitation)
+	go r.work()
+	return r
+}
+
+// work runs the queued work in order until the runner closes.
+func (r *chatRunner) work() {
+	defer close(r.stop)
+	for {
+		r.mu.Lock()
+		if len(r.queue) == 0 {
+			closed := r.closed
+			r.mu.Unlock()
+			if closed {
+				return
+			}
+			<-r.wake
+			continue
+		}
+		op := r.queue[0]
+		r.queue = r.queue[1:]
+		r.mu.Unlock()
+		op()
+	}
+}
+
+// enqueue adds work after what is already queued.
+func (r *chatRunner) enqueue(op func()) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return errChatClosed
+	}
+	r.queue = append(r.queue, op)
+	r.signal()
+	return nil
+}
+
+func (r *chatRunner) signal() {
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+}
+
+// start runs a turn with a new user message, on model when it is set.
+func (r *chatRunner) start(ctx context.Context, turnID string, prompt *session.Message, model string, startedAt time.Time) error {
+	run := r.newRun(ctx, turnID)
+	return r.enqueue(func() {
+		r.execute(run, startedAt, false, func(ctx context.Context) <-chan runtime.Event {
+			if model != "" {
+				if err := r.chat.SetModel(ctx, model); err != nil {
+					return failedTurn(fmt.Errorf("switch to model %s: %w", model, err))
+				}
+			}
+			return r.chat.Run(ctx, prompt)
+		})
+	})
+}
+
+// failedTurn is the stream of a turn that fails before it runs.
+func failedTurn(err error) <-chan runtime.Event {
+	events := make(chan runtime.Event, 1)
+	events <- runtime.Error(err.Error())
+	close(events)
+	return events
+}
+
+// resume runs a failed turn again, on the history as it is.
+func (r *chatRunner) resume(ctx context.Context, turnID string) error {
+	run := r.newRun(ctx, turnID)
+	return r.enqueue(func() {
+		r.execute(run, r.now(), true, r.chat.Continue)
+	})
+}
+
+// newRun registers a run of a turn the chat state has started. A cancel
+// or truncation applied before it was registered found no run to stop, so
+// the run then checks that its turn is still the active one.
+func (r *chatRunner) newRun(ctx context.Context, turnID string) *turnRun {
+	runCtx, cancel := context.WithCancel(ctx)
+	run := &turnRun{id: turnID, ctx: runCtx, cancel: cancel}
+	r.mu.Lock()
+	r.runs[turnID] = run
+	r.mu.Unlock()
+	if !r.turnActive(turnID) {
+		cancel()
+	}
+	return run
+}
+
+func (r *chatRunner) turnActive(turnID string) bool {
+	active := false
+	r.hub.Do(func(tx *protocol.Tx) {
+		if c := chatOf(tx, r.uri); c != nil {
+			active = c.state.ActiveTurn != nil && c.state.ActiveTurn.Id == turnID
+		}
+	})
+	return active
+}
+
+func (r *chatRunner) execute(run *turnRun, startedAt time.Time, resuming bool, stream func(context.Context) <-chan runtime.Event) {
+	defer run.cancel()
+	tr := translate.NewTurn(run.id, startedAt, r.now, resuming)
+
+	if run.ctx.Err() == nil {
+		start := r.chat.Position()
+		if span, ok := r.span(run.id); ok && resuming {
+			start = span.start
+		}
+		// Active before it streams: the agent may ask a question at once.
+		r.activate(run)
+		events := stream(run.ctx)
+		r.begin(run)
+		for event := range events {
+			r.observe(run, event)
+			for _, action := range tr.Translate(event) {
+				r.hub.Dispatch(r.uri, action)
+			}
+		}
+		r.mu.Lock()
+		r.spans[run.id] = turnSpan{start: start, end: r.chat.Position()}
+		r.mu.Unlock()
+	}
+	// A turn the client cancelled or truncated away has already ended:
+	// these are no-ops then.
+	for _, action := range tr.Finish(run.ctx.Err() != nil) {
+		r.hub.Dispatch(r.uri, action)
+	}
+	r.end(run)
+	if r.idle != nil {
+		r.idle()
+	}
+}
+
+// activate makes run the active turn, whose questions the chat shows.
+func (r *chatRunner) activate(run *turnRun) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.active = run
+}
+
+// begin hands the active turn the held steers. The user message is in
+// the history by now, so they follow it.
+func (r *chatRunner) begin(run *turnRun) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	run.streaming = true
+	held := r.held
+	r.held = nil
+	for i, s := range held {
+		if err := r.chat.Steer(run.ctx, s.id, s.message); err != nil {
+			r.held = append(r.held, held[i:]...)
+			return
+		}
+		r.steers = append(r.steers, s)
+	}
+}
+
+// end retires run. Steers it did not read wait for the next turn, and its
+// unanswered questions are declined.
+func (r *chatRunner) end(run *turnRun) {
+	r.mu.Lock()
+	delete(r.runs, run.id)
+	if r.active == run {
+		r.active = nil
+	}
+	var unread []steer
+	for _, s := range r.steers {
+		if r.chat.CancelSteer(context.WithoutCancel(run.ctx), s.id) {
+			unread = append(unread, s)
+		}
+	}
+	r.held = append(unread, r.held...)
+	r.steers = nil
+	inputs := r.inputs
+	r.inputs = make(map[string]*translate.Elicitation)
+	r.mu.Unlock()
+
+	for _, in := range inputs {
+		_ = r.chat.AnswerElicitation(context.WithoutCancel(run.ctx), in.ElicitationID, tools.ElicitationActionDecline, nil)
+	}
+}
+
+// observe handles the events that are not chat actions.
+func (r *chatRunner) observe(run *turnRun, event runtime.Event) {
+	switch e := event.(type) {
+	case *runtime.ToolCallConfirmationEvent:
+		// Before the call is published: the answer may come right after.
+		r.mu.Lock()
+		run.pending = &pendingConfirmation{toolCallID: e.ToolCall.ID, toolName: e.ToolCall.Function.Name}
+		r.mu.Unlock()
+	case *runtime.UserMessageEvent:
+		if id, ok := r.readSteer(e.Message); ok {
+			r.hub.Dispatch(r.uri, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
+				Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: id,
+			}})
+		}
+	case *runtime.SessionTitleEvent:
+		if e.Title != "" {
+			r.hub.Dispatch(r.session, ahptypes.StateAction{Value: &ahptypes.SessionTitleChangedAction{
+				Type: ahptypes.ActionTypeSessionTitleChanged, Title: e.Title,
+			}})
+		}
+	}
+}
+
+// readSteer matches a message the agent read to the oldest unread steer:
+// the runtime reads them in order.
+func (r *chatRunner) readSteer(text string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.steers) == 0 || strings.TrimSuffix(text, "\n") != r.steers[0].message.Message.Content {
+		return "", false
+	}
+	id := r.steers[0].id
+	r.steers = r.steers[1:]
+	return id, true
+}
+
+func (r *chatRunner) span(turnID string) (turnSpan, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	span, ok := r.spans[turnID]
+	return span, ok
+}
+
+// cancel stops a turn, running or waiting to run.
+func (r *chatRunner) cancel(turnID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[turnID]; run != nil {
+		run.cancel()
+	}
+}
+
+// truncate drops the history after turnID, or all of it. Every turn
+// started before is stopped: the truncation drops them.
+func (r *chatRunner) truncate(turnID *string) error {
+	r.mu.Lock()
+	for _, run := range r.runs {
+		run.cancel()
+	}
+	r.mu.Unlock()
+	return r.enqueue(func() {
+		position := 0
+		if turnID != nil {
+			span, ok := r.span(*turnID)
+			if !ok {
+				slog.Warn("Truncating an AHP chat at an unknown turn", "chat", r.uri, "turn_id", *turnID)
+				return
+			}
+			position = span.end
+		}
+		if err := r.chat.Truncate(position); err != nil {
+			slog.Error("Failed to truncate AHP chat", "chat", r.uri, "error", err)
+			return
+		}
+		r.forgetSpansAfter(position)
+	})
+}
+
+// forgetSpansAfter drops the spans of the turns a truncation cut.
+func (r *chatRunner) forgetSpansAfter(position int) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for id, span := range r.spans {
+		if span.end > position {
+			delete(r.spans, id)
+		}
+	}
+}
+
+// branchPoint is where a fork or side chat of turnID copies the history
+// up to: the end of a completed turn, or the current history of the
+// running one.
+func (r *chatRunner) branchPoint(turnID string) (int, bool) {
+	if span, ok := r.span(turnID); ok {
+		return span.end, true
+	}
+	r.mu.Lock()
+	running := r.active != nil && r.active.id == turnID
+	r.mu.Unlock()
+	if running {
+		return r.chat.Position(), true
+	}
+	return 0, false
+}
+
+// branch starts a conversation on this chat's history up to position.
+// Spans of the turns it keeps come along.
+func (r *chatRunner) branch(ctx context.Context, position int, note string) (Conversation, map[string]turnSpan, error) {
+	chat, err := r.chat.Branch(ctx, position, note)
+	if err != nil {
+		return nil, nil, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	spans := make(map[string]turnSpan)
+	for id, span := range r.spans {
+		if span.end <= position {
+			spans[id] = span
+		}
+	}
+	return chat, spans, nil
+}
+
+// confirm answers the confirmation the turn waits for.
+func (r *chatRunner) confirm(ctx context.Context, a *ahptypes.ChatToolCallConfirmedAction) bool {
+	r.mu.Lock()
+	run := r.active
+	if run == nil || run.id != a.TurnId || run.pending == nil || run.pending.toolCallID != a.ToolCallId {
+		r.mu.Unlock()
+		return false
+	}
+	pending := run.pending
+	run.pending = nil
+	r.mu.Unlock()
+
+	r.chat.Resume(ctx, translate.Resume(a, pending.toolName))
+	return true
+}
+
+// steer hands a message to the running turn, or holds it for the next one.
+func (r *chatRunner) steer(id string, message *session.Message) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	s := steer{id: id, message: message}
+	if r.active != nil && r.active.streaming {
+		if err := r.chat.Steer(r.active.ctx, id, message); err == nil {
+			r.steers = append(r.steers, s)
+			return
+		}
+	}
+	r.held = append(r.held, s)
+}
+
+// withdrawSteer takes back a steered message, which fails once the agent
+// has read it.
+func (r *chatRunner) withdrawSteer(id string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, s := range r.held {
+		if s.id == id {
+			r.held = append(r.held[:i:i], r.held[i+1:]...)
+			return nil
+		}
+	}
+	for i, s := range r.steers {
+		if s.id == id {
+			if !r.chat.CancelSteer(r.ctx, id) {
+				return errSteerHandedIn
+			}
+			r.steers = append(r.steers[:i:i], r.steers[i+1:]...)
+			return nil
+		}
+	}
+	// Never steered: queued, or already read.
+	return nil
+}
+
+// newTurnID names a turn the host starts.
+func newTurnID() string { return uuid.NewV4().String() }
+
+// close cancels every turn, waits for the worker, and releases the agent.
+func (r *chatRunner) close() {
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		<-r.stop
+		return
+	}
+	r.closed = true
+	for _, run := range r.runs {
+		run.cancel()
+	}
+	r.signal()
+	r.mu.Unlock()
+	<-r.stop
+	if err := r.chat.Close(context.WithoutCancel(r.ctx)); err != nil {
+		slog.Warn("Failed to close AHP chat runtime", "chat", r.uri, "error", err)
+	}
+}

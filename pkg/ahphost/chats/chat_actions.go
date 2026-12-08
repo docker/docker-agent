@@ -1,0 +1,315 @@
+package chats
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"maps"
+	"slices"
+
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
+
+	"github.com/docker/docker-agent/pkg/ahphost/protocol"
+)
+
+func (cs *Chats) registerChatActions(s *protocol.Server) {
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnStartedAction) protocol.Rule {
+		// Built before the hub lock: chat attachments read other chats.
+		prompt, promptErr := cs.prompt(a.Message)
+		model := modelID(a.Message)
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, owner *ahptypes.SessionState) error {
+				switch {
+				case promptErr != nil:
+					return promptErr
+				case model != "" && !cs.offersModel(owner.Provider, model):
+					return fmt.Errorf("agent %s has no model %s", owner.Provider, model)
+				case owner.Lifecycle != ahptypes.SessionLifecycleReady:
+					return errors.New("the session is not ready")
+				case chat.ActiveTurn != nil:
+					return errors.New("a turn is in progress")
+				case a.TurnId == "" || hasTurn(chat, a.TurnId):
+					return errors.New("the turn needs a new turnId")
+				case a.QueuedMessageId != nil:
+					return errors.New("the host starts queued messages itself")
+				}
+				return nil
+			}),
+			Effect: func() { cs.runTurn(ctx, channel, a.TurnId, prompt, model, cs.now()) },
+		}
+	})
+
+	protocol.OnAction(s, func(_ context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnCancelledAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				if chat.ActiveTurn == nil || chat.ActiveTurn.Id != a.TurnId {
+					return errors.New("no such active turn")
+				}
+				return nil
+			}),
+			Effect: cs.withRunner(channel, func(r *chatRunner) { r.cancel(a.TurnId) }),
+		}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnResumeAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				if !resumable(chat, a.TurnId) {
+					return errors.New("the turn is not the latest resumable failed turn")
+				}
+				return nil
+			}),
+			Effect: cs.withRunner(channel, func(r *chatRunner) {
+				if err := r.resume(ctx, a.TurnId); err != nil {
+					slog.WarnContext(ctx, "Failed to resume AHP turn", "chat", channel, "error", err)
+				}
+			}),
+		}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTruncatedAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				if a.TurnId != nil && !hasTurn(chat, *a.TurnId) {
+					return errors.New("no such completed turn")
+				}
+				return nil
+			}),
+			Effect: cs.withRunner(channel, func(r *chatRunner) {
+				if err := r.truncate(a.TurnId); err != nil {
+					slog.WarnContext(ctx, "Failed to truncate AHP chat", "chat", channel, "error", err)
+				}
+			}),
+		}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatToolCallConfirmedAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				if a.EditedToolInput != nil {
+					return errors.New("this host does not run edited tool input")
+				}
+				if !awaitsConfirmation(chat, a.TurnId, a.ToolCallId) {
+					return errors.New("the tool call is not pending confirmation")
+				}
+				return nil
+			}),
+			Effect: func() {
+				if r := cs.runner(channel); r == nil || !r.confirm(ctx, a) {
+					slog.WarnContext(ctx, "AHP tool confirmation reached no waiting call", "chat", channel, "tool_call_id", a.ToolCallId)
+				}
+			},
+		}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatToolCallCompleteAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onClientToolCall(protocol.Caller(ctx), a.TurnId, a.ToolCallId, "only the client that runs the tool completes it"),
+			Effect:   cs.withRunner(channel, func(r *chatRunner) { r.clientCalls.deliver(a.ToolCallId, toolResult(a.Result)) }),
+		}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, _ ahptypes.URI, a *ahptypes.ChatToolCallContentChangedAction) protocol.Rule {
+		return protocol.Rule{
+			Validate: onClientToolCall(protocol.Caller(ctx), a.TurnId, a.ToolCallId, "only the client that runs the tool reports its output"),
+		}
+	})
+
+	protocol.OnAction(s, func(context.Context, ahptypes.URI, *ahptypes.ChatToolCallResultConfirmedAction) protocol.Rule {
+		return protocol.Rule{Validate: onChat(func(*ahptypes.ChatState, *ahptypes.SessionState) error {
+			return errors.New("this host does not hold tool results for confirmation")
+		})}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatPendingMessageSetAction) protocol.Rule {
+		runner := cs.runner(channel)
+		// Built before the hub lock, as a turn's: a message with attachments
+		// the host cannot read is refused when sent.
+		prompt, promptErr := cs.prompt(a.Message)
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				if promptErr != nil {
+					return promptErr
+				}
+				if a.Id == "" {
+					return errors.New("a pending message needs an id")
+				}
+				if a.Kind != ahptypes.PendingMessageKindQueued && a.Kind != ahptypes.PendingMessageKindSteering {
+					return errors.New("unknown pending message kind")
+				}
+				// An edit replaces what was handed over, unless the agent read it.
+				if runner != nil && pendingMessage(chat, a.Id) != nil {
+					return runner.withdrawSteer(a.Id)
+				}
+				return nil
+			}),
+			Effect: func() {
+				if runner == nil {
+					return
+				}
+				if a.Kind == ahptypes.PendingMessageKindSteering {
+					runner.steer(a.Id, prompt)
+					return
+				}
+				cs.consumeQueued(ctx, channel)
+			},
+		}
+	})
+
+	protocol.OnAction(s, func(_ context.Context, channel ahptypes.URI, a *ahptypes.ChatPendingMessageRemovedAction) protocol.Rule {
+		runner := cs.runner(channel)
+		return protocol.Rule{Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+			m := pendingMessage(chat, a.Id)
+			if m == nil || pendingKind(*m) != a.Kind {
+				return errors.New("no such pending message")
+			}
+			if runner != nil && a.Kind == ahptypes.PendingMessageKindSteering {
+				return runner.withdrawSteer(a.Id)
+			}
+			return nil
+		})}
+	})
+
+	protocol.OnAction(s, func(_ context.Context, _ ahptypes.URI, a *ahptypes.ChatInputAnswerChangedAction) protocol.Rule {
+		return protocol.Rule{Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+			if openInput(chat, a.RequestId) == nil {
+				return errors.New("no such open input request")
+			}
+			return nil
+		})}
+	})
+
+	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatInputCompletedAction) protocol.Rule {
+		runner := cs.runner(channel)
+		var answers map[string]ahptypes.ChatInputAnswer
+		return protocol.Rule{
+			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+				request := openInput(chat, a.RequestId)
+				if request == nil || runner == nil {
+					return errors.New("no such open input request")
+				}
+				answers = mergeAnswers(request.Answers, a.Answers)
+				return runner.checkAnswer(a.RequestId, a.Response, answers)
+			}),
+			Effect: func() {
+				if err := runner.answer(ctx, a.RequestId, a.Response, answers); err != nil {
+					slog.WarnContext(ctx, "AHP answer reached no waiting question", "chat", channel, "request_id", a.RequestId, "error", err)
+				}
+			},
+		}
+	})
+
+	chatAction[*ahptypes.ChatQueuedMessagesReorderedAction](s)
+	chatAction[*ahptypes.ChatDraftChangedAction](s)
+	chatAction[*ahptypes.ChatIsReadChangedAction](s)
+	chatAction[*ahptypes.ChatIsArchivedChangedAction](s)
+}
+
+// chatAction accepts an action of type A on any chat.
+func chatAction[A any](s *protocol.Server) {
+	protocol.OnAction(s, func(context.Context, ahptypes.URI, A) protocol.Rule {
+		return protocol.Rule{Validate: onChat(func(*ahptypes.ChatState, *ahptypes.SessionState) error { return nil })}
+	})
+}
+
+// onClientToolCall accepts an action on a running call that clientID runs.
+func onClientToolCall(clientID, turnID, toolCallID, refusal string) func(protocol.Channel) error {
+	return onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
+		call, err := clientToolCall(chat, turnID, toolCallID)
+		if err != nil {
+			return err
+		}
+		if !runBy(call, clientID) {
+			return errors.New(refusal)
+		}
+		return nil
+	})
+}
+
+// withRunner runs effect on the chat's runner, if it still has one.
+func (cs *Chats) withRunner(chat ahptypes.URI, effect func(*chatRunner)) func() {
+	return func() {
+		if r := cs.runner(chat); r != nil {
+			effect(r)
+		}
+	}
+}
+
+// resumable reports whether turnID is the latest turn, failed with an
+// error part that may be resumed, and no turn runs.
+func resumable(chat *ahptypes.ChatState, turnID string) bool {
+	if chat.ActiveTurn != nil || len(chat.Turns) == 0 {
+		return false
+	}
+	last := chat.Turns[len(chat.Turns)-1]
+	if last.Id != turnID || last.State != ahptypes.TurnStateError {
+		return false
+	}
+	for _, part := range slices.Backward(last.ResponseParts) {
+		if e, ok := part.Value.(*ahptypes.ErrorResponsePart); ok {
+			return e.Resumable != nil && *e.Resumable
+		}
+	}
+	return false
+}
+
+func pendingMessage(chat *ahptypes.ChatState, id string) *ahptypes.PendingMessage {
+	for i := range chat.QueuedMessages {
+		if chat.QueuedMessages[i].Id == id {
+			return &chat.QueuedMessages[i]
+		}
+	}
+	return nil
+}
+
+// pendingKind is the kind of an entry: absent means queued.
+func pendingKind(m ahptypes.PendingMessage) ahptypes.PendingMessageKind {
+	if m.Kind == nil {
+		return ahptypes.PendingMessageKindQueued
+	}
+	return *m.Kind
+}
+
+func openInput(chat *ahptypes.ChatState, requestID string) *ahptypes.ChatInputRequest {
+	if chat.ActiveTurn == nil {
+		return nil
+	}
+	for _, part := range chat.ActiveTurn.ResponseParts {
+		if in, ok := part.Value.(*ahptypes.InputRequestResponsePart); ok && in.Response == nil && in.Request.Id == requestID {
+			return &in.Request
+		}
+	}
+	return nil
+}
+
+// mergeAnswers is what the reducer keeps: drafts, overridden by the final answers.
+func mergeAnswers(drafts, final map[string]ahptypes.ChatInputAnswer) map[string]ahptypes.ChatInputAnswer {
+	merged := make(map[string]ahptypes.ChatInputAnswer, len(drafts)+len(final))
+	maps.Copy(merged, drafts)
+	maps.Copy(merged, final)
+	return merged
+}
+
+func hasTurn(chat *ahptypes.ChatState, id string) bool {
+	for _, t := range chat.Turns {
+		if t.Id == id {
+			return true
+		}
+	}
+	return false
+}
+
+func awaitsConfirmation(chat *ahptypes.ChatState, turnID, toolCallID string) bool {
+	if chat.ActiveTurn == nil || chat.ActiveTurn.Id != turnID {
+		return false
+	}
+	for _, part := range chat.ActiveTurn.ResponseParts {
+		if tc, ok := part.Value.(*ahptypes.ToolCallResponsePart); ok {
+			if s, ok := tc.ToolCall.Value.(*ahptypes.ToolCallPendingConfirmationState); ok && s.ToolCallId == toolCallID {
+				return true
+			}
+		}
+	}
+	return false
+}

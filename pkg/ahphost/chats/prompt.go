@@ -1,0 +1,124 @@
+package chats
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
+
+	"github.com/docker/docker-agent/pkg/ahphost/internal/wire"
+	"github.com/docker/docker-agent/pkg/attachment"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
+)
+
+// prompt turns a message into the agent's user message: its text, then
+// what is attached to it.
+func (cs *Chats) prompt(m ahptypes.Message) (*session.Message, error) {
+	texts := []string{m.Text}
+	var docs []chat.MessagePart
+	for _, a := range m.Attachments {
+		switch v := a.Value.(type) {
+		case *ahptypes.SimpleMessageAttachment:
+			texts = append(texts, labelOr(v.ModelRepresentation, v.Label))
+		case *ahptypes.MessageEmbeddedResourceAttachment:
+			data, err := attachment.DecodeBase64(v.Data)
+			if err != nil {
+				return nil, fmt.Errorf("attachment %s: %w", v.Label, err)
+			}
+			doc, err := document(v.Label, v.ContentType, data, &texts)
+			if err != nil {
+				return nil, err
+			}
+			docs = append(docs, doc)
+		case *ahptypes.MessageResourceAttachment:
+			data, err := readAttachment(v.Uri)
+			if err != nil {
+				return nil, fmt.Errorf("attachment %s: %w", v.Label, err)
+			}
+			doc, err := document(labelOr(&v.Label, filepath.Base(v.Uri)), labelOr(v.ContentType, ""), data, &texts)
+			if err != nil {
+				return nil, err
+			}
+			docs = append(docs, doc)
+		case *ahptypes.MessageChatAttachment:
+			transcript, err := cs.store.transcript(v.Resource, v.EndTurn)
+			if err != nil {
+				return nil, fmt.Errorf("attachment %s: %w", v.Label, err)
+			}
+			texts = append(texts, fmt.Sprintf("<chat name=%q>\n%s</chat>", v.Label, transcript))
+		default:
+			return nil, errors.New("this host takes text, file, embedded and chat attachments")
+		}
+	}
+
+	content := strings.Join(slices.DeleteFunc(texts, func(s string) bool { return s == "" }), "\n\n")
+	if len(docs) == 0 {
+		return session.UserMessage(content), nil
+	}
+	parts := append([]chat.MessagePart{{Type: chat.MessagePartTypeText, Text: content}}, docs...)
+	return session.UserMessage(content, parts...), nil
+}
+
+// document validates attached content as a chat document; a note on what
+// was changed, such as a resized image, joins the texts.
+func document(name, contentType string, data []byte, texts *[]string) (chat.MessagePart, error) {
+	doc, note, err := attachment.Document(name, contentType, chat.DocumentSource{InlineData: data})
+	if err != nil {
+		return chat.MessagePart{}, fmt.Errorf("attachment %s: %w", name, err)
+	}
+	if note != "" {
+		*texts = append(*texts, note)
+	}
+	return chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: doc}, nil
+}
+
+// readAttachment reads an attached file of the host.
+func readAttachment(uri ahptypes.URI) ([]byte, error) {
+	path, err := wire.FilePath(uri)
+	if err != nil {
+		return nil, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, chat.MaxInlineBinarySize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > chat.MaxInlineBinarySize {
+		return nil, errors.New("file too large to attach")
+	}
+	return data, nil
+}
+
+func labelOr(value *string, fallback string) string {
+	if value != nil && *value != "" {
+		return *value
+	}
+	return fallback
+}
+
+// transcriptText renders completed turns as the conversation they hold.
+// Chat attachments inside stay references.
+func transcriptText(turns []ahptypes.Turn) string {
+	var b strings.Builder
+	for _, t := range turns {
+		fmt.Fprintf(&b, "User: %s\n", t.Message.Text)
+		var reply []string
+		for _, part := range t.ResponseParts {
+			if md, ok := part.Value.(*ahptypes.MarkdownResponsePart); ok {
+				reply = append(reply, md.Content)
+			}
+		}
+		fmt.Fprintf(&b, "Assistant: %s\n", strings.Join(reply, "\n"))
+	}
+	return b.String()
+}
