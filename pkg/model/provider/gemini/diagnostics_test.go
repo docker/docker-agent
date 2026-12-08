@@ -53,8 +53,38 @@ func TestNewRequestShape_ToolsAndBuiltIns(t *testing.T) {
 
 	assert.Equal(t, []string{"google_search", "google_maps"}, shape.BuiltInToolKinds)
 	assert.Equal(t, 2, shape.FunctionToolCount)
-	assert.True(t, shape.StreamFunctionCallArguments)
+	assert.False(t, shape.StreamFunctionCallArguments)
 	assert.Equal(t, apiSurfaceVertexAI, shape.APISurface)
+}
+
+func TestNewRequestShape_FunctionToolsOnly(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"})
+	client.apiSurface = apiSurfaceGeminiAPI
+
+	shape := shapeOf(t, client, []tools.Tool{
+		{Name: "read_file", Description: "reads a file", Parameters: map[string]any{"type": "object"}},
+	})
+
+	assert.Empty(t, shape.BuiltInToolKinds)
+	assert.Equal(t, 1, shape.FunctionToolCount)
+	assert.True(t, shape.StreamFunctionCallArguments)
+	assert.Equal(t, apiSurfaceGeminiAPI, shape.APISurface)
+}
+
+func TestNewRequestShape_BuiltInToolsOnly(t *testing.T) {
+	t.Parallel()
+	client := newTestClient(latest.ModelConfig{
+		Model:        "gemini-4-neon",
+		ProviderOpts: map[string]any{"google_search": true},
+	})
+	client.apiSurface = apiSurfaceGeminiAPI
+
+	shape := shapeOf(t, client, nil)
+
+	assert.Equal(t, []string{"google_search"}, shape.BuiltInToolKinds)
+	assert.Equal(t, 0, shape.FunctionToolCount)
+	assert.False(t, shape.StreamFunctionCallArguments)
 }
 
 func TestNewRequestShape_ImageOutput(t *testing.T) {

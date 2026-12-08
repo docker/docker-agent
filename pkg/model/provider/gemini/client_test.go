@@ -381,19 +381,98 @@ func TestBuildChatRequest(t *testing.T) {
 		"description": "Look things up",
 		"parameters":  map[string]any{"type": "object", "properties": map[string]any{"q": map[string]any{"type": "string"}}},
 	}, wire.Tools[1])
-	assert.Equal(t, true, wire.GenerationConfig["stream_function_call_arguments"])
+	assert.NotContains(t, wire.GenerationConfig, "stream_function_call_arguments")
 	assert.Equal(t, []map[string]any{{"type": "text", "mime_type": "application/json", "schema": schema}}, wire.ResponseFormat)
 	assert.Equal(t, 1, req.functionToolCount)
 }
 
-func TestBuildChatRequest_WithoutFunctionToolsDoesNotStreamArguments(t *testing.T) {
+func TestBuildChatRequest_StreamFunctionCallArguments(t *testing.T) {
 	t.Parallel()
-	req, err := newTestClient(latest.ModelConfig{Model: "gemini-4-neon"}).buildChatRequest(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
-	require.NoError(t, err)
-	wire := wireRequest(t, req.body)
-	assert.NotContains(t, wire.GenerationConfig, "stream_function_call_arguments")
-	assert.Empty(t, wire.Tools)
-	assert.Empty(t, wire.ResponseFormat)
+	requestTools := []tools.Tool{{Name: "lookup", Description: "Look things up", Parameters: map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"q": map[string]any{"type": "string"}},
+	}}}
+
+	for _, tc := range []struct {
+		name           string
+		opts           map[string]any
+		tools          []tools.Tool
+		wantToolTypes  []string
+		wantStreamArgs bool
+	}{
+		{
+			name: "no tools",
+		},
+		{
+			name:           "function tools only",
+			tools:          requestTools,
+			wantToolTypes:  []string{"function"},
+			wantStreamArgs: true,
+		},
+		{
+			name:           "function tools with disabled built-ins",
+			opts:           map[string]any{"google_search": false, "url_context": "true"},
+			tools:          requestTools,
+			wantToolTypes:  []string{"function"},
+			wantStreamArgs: true,
+		},
+		{
+			name:          "built-in tool only (google_search)",
+			opts:          map[string]any{"google_search": true},
+			wantToolTypes: []string{"google_search"},
+		},
+		{
+			name:          "built-in tools only (all)",
+			opts:          map[string]any{"google_search": true, "google_maps": true, "code_execution": true, "url_context": true},
+			wantToolTypes: []string{"google_search", "google_maps", "code_execution", "url_context"},
+		},
+		{
+			name:          "google_search + function tools",
+			opts:          map[string]any{"google_search": true},
+			tools:         requestTools,
+			wantToolTypes: []string{"google_search", "function"},
+		},
+		{
+			name:          "google_maps + function tools",
+			opts:          map[string]any{"google_maps": true},
+			tools:         requestTools,
+			wantToolTypes: []string{"google_maps", "function"},
+		},
+		{
+			name:          "code_execution + function tools",
+			opts:          map[string]any{"code_execution": true},
+			tools:         requestTools,
+			wantToolTypes: []string{"code_execution", "function"},
+		},
+		{
+			name:          "url_context + function tools",
+			opts:          map[string]any{"url_context": true},
+			tools:         requestTools,
+			wantToolTypes: []string{"url_context", "function"},
+		},
+		{
+			name:          "multiple built-ins + function tools",
+			opts:          map[string]any{"google_search": true, "url_context": true},
+			tools:         requestTools,
+			wantToolTypes: []string{"google_search", "url_context", "function"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := newTestClient(latest.ModelConfig{Model: "gemini-4-neon", ProviderOpts: tc.opts})
+			req, err := client.buildChatRequest(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, tc.tools)
+			require.NoError(t, err)
+			wire := wireRequest(t, req.body)
+
+			assert.Equal(t, tc.wantToolTypes, toolTypes(wire))
+			assert.Empty(t, wire.ResponseFormat)
+			if tc.wantStreamArgs {
+				assert.Equal(t, true, wire.GenerationConfig["stream_function_call_arguments"])
+			} else {
+				assert.NotContains(t, wire.GenerationConfig, "stream_function_call_arguments")
+			}
+		})
+	}
 }
 
 func TestBuildRerankRequest(t *testing.T) {

@@ -403,6 +403,42 @@ func TestStreamAdapter_IgnoresUnknownEventsAndServerSideSteps(t *testing.T) {
 	assert.Equal(t, chat.FinishReasonStop, lastFinish(responses))
 }
 
+func TestStreamAdapter_ServerSideStepsWithFullArgumentFunctionCall(t *testing.T) {
+	t.Parallel()
+	signature := []byte("grounded-signature")
+	adapter, _ := newTestAdapter(t, false,
+		interactionCreated(),
+		stepStart(0, map[string]any{"type": "thought", "signature": base64.StdEncoding.EncodeToString(signature)}),
+		stepStop(0),
+		stepStart(1, map[string]any{"type": "google_search_call", "id": "search-1"}),
+		stepStop(1),
+		stepStart(2, map[string]any{"type": "google_search_result", "call_id": "search-1"}),
+		stepStop(2),
+		functionCallStart(3, "native-1", "lookup", map[string]any{"city": "Paris", "nested": map[string]any{"units": "metric"}}),
+		stepStop(3),
+		interactionCompleted("requires_action", nil),
+	)
+
+	responses, err := collect(t, adapter)
+	require.NoError(t, err)
+	require.Len(t, responses, 4, "thought, call start, full arguments on stop, final")
+
+	assert.Equal(t, signature, responses[0].Choices[0].Delta.ThoughtSignature)
+	start := responses[1].Choices[0].Delta.ToolCalls
+	require.Len(t, start, 1)
+	assert.Equal(t, "native-1", start[0].ProviderID)
+	assert.Equal(t, "lookup", start[0].Function.Name)
+	assert.Empty(t, start[0].Function.Arguments)
+
+	argsDelta := responses[2].Choices[0].Delta.ToolCalls
+	require.Len(t, argsDelta, 1)
+	assert.Equal(t, start[0].ID, argsDelta[0].ID)
+	assert.JSONEq(t, `{"city":"Paris","nested":{"units":"metric"}}`, argsDelta[0].Function.Arguments)
+
+	assert.Equal(t, chat.FinishReasonToolCalls, lastFinish(responses))
+	assert.Empty(t, responses[3].Choices[0].Delta.ToolCalls, "full arguments sent on stop must not be sent twice")
+}
+
 func TestStreamAdapter_CloseBeforeRecvNeverSends(t *testing.T) {
 	t.Parallel()
 	adapter, opened := newTestAdapter(t, false, textResponseEvents("hi")...)
