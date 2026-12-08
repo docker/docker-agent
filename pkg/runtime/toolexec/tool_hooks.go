@@ -146,16 +146,16 @@ func (c *call) canceled(ctx context.Context) CallOutcome {
 
 func (c *call) blockToolHook(ctx context.Context, event hooks.EventType, source, reason string) {
 	message := fmt.Sprintf("The tool call was rejected by a %s hook.", event)
+	if c.hideInput {
+		// The reason may quote the hidden input: neither the log, the
+		// response transforms nor the caller get it.
+		reason = ""
+	}
 	if reason = strings.TrimSpace(reason); reason != "" {
 		message += " Reason: " + reason
 	}
 	slog.DebugContext(ctx, "Tool blocked by hook", "tool", c.tc.Function.Name, "event", event, "reason", reason, "session_id", c.sess.ID)
 	c.notifyApproval(ctx, ApprovalDecisionDeny, source)
-	reported := message
-	if c.hideInput {
-		// The reason may quote the input the event leaves out.
-		reported = fmt.Sprintf("The tool call was rejected by a %s hook.", event)
-	}
-	c.em.EmitHookBlocked(c.reportedCall(), c.tool, reported, c.a.Name())
+	c.em.EmitHookBlocked(c.reportedCall(), c.tool, message, c.a.Name())
 	c.errorResponse(ctx, message)
 }

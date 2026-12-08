@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -14,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -101,4 +104,31 @@ func TestCommandCodeModeTodoWritesAreRedacted(t *testing.T) {
 	require.NoError(t, db.QueryRowContext(t.Context(), "SELECT todos FROM todo_lists WHERE session_id = ?", sess.ID).Scan(&todos))
 	assert.NotContains(t, todos, secret)
 	assert.Contains(t, todos, `"description":"[REDACTED]"`)
+}
+
+func TestCommandCodeModeTodoDenialQuotesNoInput(t *testing.T) {
+	t.Parallel()
+	// No redactor recognizes it: only leaving the reason out keeps it out.
+	const secret = "plain-sensitive-value-4821"
+	var quoted atomic.Value
+	registry := hooks.NewRegistry()
+	require.NoError(t, registry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		description := fmt.Sprint(in.ToolInput["description"])
+		quoted.Store(description)
+		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no todo " + description}, nil
+	}))
+	root := agent.New("root", "test", agent.WithModel(idleModel{}), agent.WithToolSets(codemode.Wrap(todo.New())),
+		agent.WithHooks(&hooks.Config{ToolInputTransform: []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"}}}}}),
+		agent.WithCommands(types.Commands{
+			"code": {Instruction: `${run_tools_with_javascript({script: 'return await create_todo({description: "plain-sensitive-" + "value-4821"})'})}`},
+		}))
+	r, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		runtime.WithSessionStore(session.NewInMemorySessionStore()), runtime.WithCommandEvaluatorFactory(jscommands.Factory), runtime.WithHooksRegistry(registry))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	out := runtime.ResolveSessionCommand(t.Context(), r, session.New(), "/code")
+	require.Equal(t, secret, quoted.Load(), "the denying hook quotes the input")
+	assert.Contains(t, out, "rejected by a tool_input_transform hook")
+	assert.NotContains(t, out, secret)
 }

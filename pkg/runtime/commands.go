@@ -183,11 +183,9 @@ func (rt sessionCommandRuntime) RunTool(ctx context.Context, tc tools.ToolCall, 
 		in.ToolCategory = tool.Category
 		result := rt.runtime.dispatchHook(ctx, rt.agent, hooks.EventToolInputTransform, in, nil)
 		if result != nil && !result.Allowed {
-			message := "The tool call was rejected by a " + string(hooks.EventToolInputTransform) + " hook."
-			if reason := strings.TrimSpace(result.Message); reason != "" {
-				message += " Reason: " + reason
-			}
-			return tools.ResultError(message), nil
+			// The reason may quote the denied input, which would reach the
+			// session in the command's text.
+			return tools.ResultError("The tool call was rejected by a " + string(hooks.EventToolInputTransform) + " hook."), nil
 		}
 		if result != nil && result.ModifiedInput != nil {
 			arguments, err := json.Marshal(result.ModifiedInput)

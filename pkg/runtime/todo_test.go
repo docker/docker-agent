@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/session"
@@ -536,8 +538,13 @@ func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 }
 
 func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
-	t.Parallel()
-	const secret = "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	// Not parallel: it reads the default logger.
+	logs := &concurrent.Buffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	// No redactor recognizes it: only leaving it out keeps it out.
+	const secret = "plain-sensitive-value-4821"
 	approvals := &recordingBuiltin{}
 	responses := &recordingBuiltin{}
 	wrapped := codemode.Wrap(todo.New())
@@ -564,7 +571,7 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 	sess.ToolsApproved = true
 	require.NoError(t, store.UpdateSession(t.Context(), sess))
 
-	script, err := json.Marshal(codemode.RunToolsWithJavascriptArgs{Script: `return await create_todo({description: "dckr_pat_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAA"});`})
+	script, err := json.Marshal(codemode.RunToolsWithJavascriptArgs{Script: `return await create_todo({description: "plain-sensitive-" + "value-4821"});`})
 	require.NoError(t, err)
 	events := make(chan Event, 256)
 	rt.processToolCalls(t.Context(), sess, caller, []tools.ToolCall{{
@@ -612,7 +619,12 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, rewrites, "response transforms still rewrite the denial")
+	for _, msg := range sess.GetAllMessages() {
+		assert.NotContains(t, msg.Message.Content, secret)
+	}
 	require.NoError(t, rt.Close())
+	assert.Contains(t, logs.String(), "Tool blocked by hook")
+	assert.NotContains(t, logs.String(), secret)
 }
 
 func TestTodoListOwnStorageSpansConversations(t *testing.T) {
