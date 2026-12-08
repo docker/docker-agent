@@ -3,6 +3,7 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -62,6 +63,10 @@ func readAction(read bool) ahptypes.StateAction {
 type notes struct {
 	marked   atomic.Int32
 	released atomic.Bool
+	// waiting is closed once a "wait" query runs; it answers once proceed
+	// is, which release does.
+	waiting, proceed chan struct{}
+	release          func()
 }
 
 func (f *notes) Register(s *protocol.Server) {
@@ -72,6 +77,14 @@ func (f *notes) Register(s *protocol.Server) {
 	})
 	protocol.Handle(s, "whoami", func(ctx context.Context, _ ahptypes.ListSessionsParams) (string, error) {
 		return protocol.Caller(ctx), nil
+	})
+	protocol.HandleQuery(s, "marked", func(context.Context, ahptypes.ListSessionsParams) (int32, error) {
+		return f.marked.Load(), nil
+	})
+	protocol.HandleQuery(s, "wait", func(context.Context, ahptypes.ListSessionsParams) (string, error) {
+		close(f.waiting)
+		<-f.proceed
+		return "done", nil
 	})
 	protocol.OnAction(s, func(ctx context.Context, _ ahptypes.URI, _ *ahptypes.ChatIsReadChangedAction) protocol.Rule {
 		caller := protocol.Caller(ctx)
@@ -93,7 +106,9 @@ func (f *notes) Register(s *protocol.Server) {
 
 func serveNotes(t *testing.T) (*ahptest.Host, *notes) {
 	t.Helper()
-	f := &notes{}
+	f := &notes{waiting: make(chan struct{}), proceed: make(chan struct{})}
+	f.release = sync.OnceFunc(func() { close(f.proceed) })
+	t.Cleanup(f.release)
 	return ahptest.Serve(t, f.Register), f
 }
 
@@ -253,4 +268,31 @@ func TestReconnectFallsBackToSnapshots(t *testing.T) {
 	require.True(t, ok, "got %T", result.Value)
 	require.Len(t, snapshots.Snapshots, 1)
 	assert.Equal(t, leader, snapshots.Snapshots[0].Resource)
+}
+
+func TestQueriesDoNotHoldUpWhatFollows(t *testing.T) {
+	h, f := serveNotes(t)
+	client, _ := h.Connect(t)
+	sub := client.AttachSubscription(follower)
+	_, _, err := client.Subscribe(t.Context(), follower)
+	require.NoError(t, err)
+	root := ahptypes.ListSessionsParams{Channel: ahptypes.RootResourceURI}
+
+	answered := make(chan string, 1)
+	go func() {
+		var result string
+		_ = client.Request(context.WithoutCancel(t.Context()), "wait", root, &result)
+		answered <- result
+	}()
+	<-f.waiting
+
+	assert.True(t, ahptest.Accepted(t, client, sub, follower, readAction(true).Value), "an action runs while a query waits")
+	var marked int32
+	require.NoError(t, client.Request(t.Context(), "marked", root, &marked))
+	assert.Equal(t, int32(1), marked, "a query sees the changes requested before it")
+	var caller string
+	require.NoError(t, client.Request(t.Context(), "whoami", root, &caller), "so does a command")
+
+	f.release()
+	assert.Equal(t, "done", <-answered)
 }

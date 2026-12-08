@@ -17,16 +17,22 @@ const (
 	// connection is closed and the client recovers with reconnect.
 	outboundQueue = 4096
 	writeTimeout  = 30 * time.Second
+	// maxQueries bounds the queries of a connection running at once; past
+	// it, the connection reads no more until one ends.
+	maxQueries = 16
 )
 
-// conn is one client connection. Requests are handled in arrival order;
-// frames go out through a single writer.
+// conn is one client connection. Messages are handled in arrival order,
+// queries aside; frames go out through a single writer.
 type conn struct {
 	ws     *websocket.Conn
 	server *Server
 	out    chan []byte
 	done   chan struct{}
 	once   sync.Once
+	// queries holds a slot per running query.
+	queries chan struct{}
+	running sync.WaitGroup
 
 	// Owned by the read loop.
 	clientID    string
@@ -34,7 +40,10 @@ type conn struct {
 }
 
 func newConn(ws *websocket.Conn, server *Server) *conn {
-	return &conn{ws: ws, server: server, out: make(chan []byte, outboundQueue), done: make(chan struct{})}
+	return &conn{
+		ws: ws, server: server, out: make(chan []byte, outboundQueue), done: make(chan struct{}),
+		queries: make(chan struct{}, maxQueries),
+	}
 }
 
 func (c *conn) send(frame []byte) {
@@ -79,6 +88,7 @@ func (c *conn) replyError(id json.RawMessage, err error) {
 // serve runs the connection until the client leaves or ctx ends.
 func (c *conn) serve(ctx context.Context) {
 	defer c.server.hub.drop(c)
+	defer c.running.Wait()
 	defer c.close()
 	stop := context.AfterFunc(ctx, c.close)
 	defer stop()
@@ -107,6 +117,19 @@ func (c *conn) serve(ctx context.Context) {
 		}
 		// Responses to server requests: this host sends none.
 	}
+}
+
+// concurrently runs a query alongside what the connection reads next.
+func (c *conn) concurrently(query func()) {
+	select {
+	case c.queries <- struct{}{}:
+	case <-c.done:
+		return
+	}
+	c.running.Go(func() {
+		defer func() { <-c.queries }()
+		query()
+	})
 }
 
 func (c *conn) writeLoop() {

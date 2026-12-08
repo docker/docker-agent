@@ -110,9 +110,9 @@ func agentsOf(b Backend) []ahptypes.AgentInfo {
 }
 
 func (cs *Chats) Register(s *protocol.Server) {
-	protocol.Handle(s, "listSessions", protocol.Pure(cs.listSessions))
-	protocol.Handle(s, "resolveSessionConfig", protocol.Pure(cs.resolveSessionConfig))
-	protocol.Handle(s, "sessionConfigCompletions", protocol.Pure(cs.sessionConfigCompletions))
+	protocol.HandleQuery(s, "listSessions", protocol.Pure(cs.listSessions))
+	protocol.HandleQuery(s, "resolveSessionConfig", protocol.Pure(cs.resolveSessionConfig))
+	protocol.HandleQuery(s, "sessionConfigCompletions", protocol.Pure(cs.sessionConfigCompletions))
 	protocol.HandleCommand(s, "createSession", cs.createSession)
 	protocol.HandleCommand(s, "disposeSession", func(_ context.Context, p ahptypes.DisposeSessionParams) error {
 		return cs.disposeSession(p.Channel)
@@ -122,7 +122,7 @@ func (cs *Chats) Register(s *protocol.Server) {
 		return cs.disposeChat(p.Channel)
 	})
 	protocol.Handle(s, "moveChat", protocol.Pure(cs.moveChat))
-	protocol.Handle(s, "completions", protocol.Pure(cs.completions))
+	protocol.HandleQuery(s, "completions", protocol.Pure(cs.completions))
 	protocol.HandleCommand(s, "fetchTurns", func(context.Context, ahptypes.FetchTurnsParams) error {
 		// Snapshots hold every turn: no cursor is ever handed out.
 		return protocol.InvalidParams("unknown cursor")

@@ -34,12 +34,21 @@ func Reject(err error) Rule {
 	return Rule{Validate: func(Channel) error { return err }}
 }
 
-type method func(ctx context.Context, params json.RawMessage) (any, error)
+type method struct {
+	run func(ctx context.Context, params json.RawMessage) (any, error)
+	// query marks a read-only method, which may run alongside others.
+	query bool
+}
 
 type actionRule func(ctx context.Context, channel ahptypes.URI, action ahptypes.StateAction) Rule
 
 // Server serves the commands and actions features register on a hub.
 // Registration happens while the host is assembled, before it serves.
+//
+// A client's commands and actions run in the order they arrive, except
+// queries, which run concurrently: a slow read never holds up what comes
+// after it. A query sees every change requested before it, and may see
+// changes requested after it.
 type Server struct {
 	hub          *Hub
 	info         *ahptypes.Implementation
@@ -68,13 +77,18 @@ func (s *Server) Hub() *Hub { return s.hub }
 // Handle registers a command. ctx is the server's, which outlives the
 // request, and carries the Caller.
 func Handle[P, R any](s *Server, name string, run func(ctx context.Context, p P) (R, error)) {
-	s.register(name, func(ctx context.Context, raw json.RawMessage) (any, error) {
-		p, err := decodeParams[P](raw)
-		if err != nil {
-			return nil, err
-		}
-		return run(ctx, p)
-	})
+	s.register(name, method{run: decoded(run)})
+}
+
+// HandleQuery registers a command that changes nothing, so may run
+// concurrently with others. ctx is as in Handle.
+func HandleQuery[P, R any](s *Server, name string, run func(ctx context.Context, p P) (R, error)) {
+	s.register(name, method{run: decoded(run), query: true})
+}
+
+// HandleCommand registers a command whose result is null.
+func HandleCommand[P any](s *Server, name string, run func(ctx context.Context, p P) error) {
+	s.register(name, method{run: decoded(func(ctx context.Context, p P) (any, error) { return nil, run(ctx, p) })})
 }
 
 // Pure adapts a command that depends on its params only.
@@ -82,15 +96,14 @@ func Pure[P, R any](run func(P) (R, error)) func(context.Context, P) (R, error) 
 	return func(_ context.Context, p P) (R, error) { return run(p) }
 }
 
-// HandleCommand registers a command whose result is null.
-func HandleCommand[P any](s *Server, name string, run func(ctx context.Context, p P) error) {
-	s.register(name, func(ctx context.Context, raw json.RawMessage) (any, error) {
+func decoded[P, R any](run func(ctx context.Context, p P) (R, error)) func(context.Context, json.RawMessage) (any, error) {
+	return func(ctx context.Context, raw json.RawMessage) (any, error) {
 		p, err := decodeParams[P](raw)
 		if err != nil {
 			return nil, err
 		}
-		return nil, run(ctx, p)
-	})
+		return run(ctx, p)
+	}
 }
 
 func (s *Server) register(name string, m method) {
@@ -209,18 +222,26 @@ func (s *Server) handleRequest(ctx context.Context, c *conn, msg *rpcMessage) {
 		return
 	}
 
-	run := s.methods[msg.Method]
-	if run == nil {
+	m, ok := s.methods[msg.Method]
+	if !ok {
 		slog.WarnContext(ctx, "Unsupported AHP method", "method", msg.Method, "client_id", c.clientID)
 		c.replyError(msg.ID, Errorf(ahptypes.ErrorCodeMethodNotFound, "method %q is not supported by this host", msg.Method))
 		return
 	}
-	result, err := run(context.WithValue(ctx, callerKey{}, c.clientID), msg.Params)
-	if err != nil {
-		c.replyError(msg.ID, err)
+	ctx = context.WithValue(ctx, callerKey{}, c.clientID)
+	answer := func() {
+		result, err := m.run(ctx, msg.Params)
+		if err != nil {
+			c.replyError(msg.ID, err)
+			return
+		}
+		c.reply(msg.ID, result)
+	}
+	if m.query {
+		c.concurrently(answer)
 		return
 	}
-	c.reply(msg.ID, result)
+	answer()
 }
 
 func (s *Server) handleNotification(ctx context.Context, c *conn, msg *rpcMessage) {
