@@ -80,9 +80,11 @@ miss the outcome should fall back to `GetTask`.
 
 By default, a webhook may only reach public addresses. Connections to loopback,
 private (RFC 1918, IPv6 ULA), link-local (including cloud metadata endpoints
-such as `169.254.169.254`), shared (`100.64.0.0/10`), multicast and unspecified
-addresses are refused. The check runs on the resolved address of every
-connection, so DNS rebinding and redirects are covered too. For the same
+such as `169.254.169.254`), shared (`100.64.0.0/10`), multicast, unspecified,
+6to4 (`2002::/16`), NAT64 well-known (`64:ff9b::/96`), NAT64 local-use
+(`64:ff9b:1::/48`) and site-local (`fec0::/10`) addresses are refused.
+The check runs on the resolved address of every connection, so DNS rebinding
+and redirects are covered too. For the same
 reason, `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY` are ignored for webhooks:
 through a proxy, only the proxy's address could be checked.
 
