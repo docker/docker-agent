@@ -444,6 +444,34 @@ $ docker agent serve ag-ui agent.yaml --auth-token "$AG_UI_TOKEN" --cors-origin 
 
 See [AG-UI](../ag-ui/index.md) for the endpoint, the event mapping and the current limitations.
 
+### `docker agent serve ahp`
+
+Start an [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/) (AHP) server: JSON-RPC over WebSocket. Each agent of the team is an agent provider; clients create sessions and chats, stream turns and approve tool calls, and every connected client sees the same state.
+
+```bash
+$ docker agent serve ahp <config> [flags]
+```
+
+| Flag                   | Default          | Description                                                                         |
+| ---------------------- | ---------------- | ----------------------------------------------------------------------------------- |
+| `-a, --agent <name>`   | (all agents)     | Serve only this agent of the team.                                                  |
+| `-l, --listen <addr>`  | `127.0.0.1:8085` | Address to listen on.                                                               |
+| `--auth-token <token>` | (none)           | Bearer token the WebSocket upgrade request must carry (`Authorization: Bearer <token>`). |
+| `--insecure-no-auth`   | `false`          | Allow an unauthenticated non-loopback listener (unsafe).                            |
+| `--safety <policy>`    | `restricted`     | Tool safety policy. Calls the policy asks about wait for the client's approval; `restricted` denies them instead, so use `strict` or `balanced` to approve calls from the client. |
+
+All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
+
+```bash
+# Examples
+$ docker agent serve ahp agent.yaml
+$ docker agent serve ahp agent.yaml --safety balanced
+$ docker agent serve ahp ./team.yaml --agent reviewer
+$ docker agent serve ahp myorg/agent:tag --listen 0.0.0.0:9090 --auth-token "$AHP_TOKEN"
+```
+
+See [Agent Host Protocol](../ahp/index.md) for what the host supports.
+
 ### `docker agent serve acp`
 
 Start an ACP (Agent Client Protocol) server over stdio. This allows external clients to interact with your agents using the ACP protocol. If no config is specified, uses the `default` built-in agent (or your `default` alias, if configured).
