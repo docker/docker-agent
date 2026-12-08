@@ -61,8 +61,8 @@ func (t *terminalToolset) Instructions() string {
 - shell runs in the ACP client's terminal using %s, not the agent host's detected shell.
 - Client and agent must use the same platform and workspace paths. Host environment-info and hooks describe the agent host, not the client shell.
 - Each call uses a fresh shell. Only configured environment overrides are sent; the client owns its inherited environment.
-- Default timeout is 30s; set timeout for longer commands. Output retains at most the last 64 KiB.
-- Client failures never run the command locally. Script, Git, and post-edit hooks still execute locally.`, program)
+- Default timeout is %v; set timeout to override it (in seconds). Output retains at most the last 64 KiB.
+- Client failures never run the command locally. Script, Git, and post-edit hooks still execute locally.`, program, shell.DefaultTimeout)
 }
 
 func (t *terminalToolset) Tools(ctx context.Context) ([]tools.Tool, error) {
@@ -91,7 +91,7 @@ func (t *terminalToolset) run(ctx context.Context, args shell.RunShellArgs, _ to
 	if owner == nil {
 		return tools.ResultError("ACP terminal session owner not available"), nil
 	}
-	timeout := 30 * time.Second
+	timeout := shell.DefaultTimeout
 	if args.Timeout > 0 {
 		if int64(args.Timeout) > math.MaxInt64/int64(time.Second) {
 			return tools.ResultError("invalid terminal timeout"), nil

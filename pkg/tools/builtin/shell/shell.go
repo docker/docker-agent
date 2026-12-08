@@ -245,6 +245,8 @@ func toolsetEnv(ctx context.Context, toolset latest.Toolset, runConfig *config.R
 	return append(os.Environ(), env...), nil
 }
 
+const DefaultTimeout = 10 * time.Minute
+
 // New creates a new shell toolset.
 func New(env []string, runConfig *config.RuntimeConfig) *ToolSet {
 	shell, argsPrefix := shellpath.DetectShell()
@@ -253,7 +255,7 @@ func New(env []string, runConfig *config.RuntimeConfig) *ToolSet {
 		shell:           shell,
 		shellArgsPrefix: argsPrefix,
 		env:             env,
-		timeout:         30 * time.Second,
+		timeout:         DefaultTimeout,
 		workingDir:      runConfig.WorkingDir,
 	}
 
@@ -356,11 +358,11 @@ func (t *ToolSet) Instructions() string {
 
 - Commands are executed by %s on %s — write them in that shell's syntax
 - Each call runs in a fresh shell session — no state persists between calls
-- Default timeout: 30s. Set "timeout" for longer operations (builds, tests)
+- Default timeout: %v. Set "timeout" to override it (in seconds)
 - Use "cwd" parameter instead of cd within commands
 - Combine operations with pipes, redirections, and heredocs
 - Non-zero exit codes return error info with output; timed-out commands are terminated`,
-		shellpath.ShellBaseName(t.handler.shell), displayOS())
+		shellpath.ShellBaseName(t.handler.shell), displayOS(), DefaultTimeout)
 }
 
 func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
