@@ -84,3 +84,16 @@ func TestToolsetName_FallsBackToDescription(t *testing.T) {
 	stdio := NewToolsetCommand("", "python", nil, nil, "")
 	assert.Check(t, is.Equal(stdio.Name(), "mcp(stdio cmd=python)"))
 }
+
+func TestToolsetSourceIdentity_RemotePathsAndSecrets(t *testing.T) {
+	t.Parallel()
+
+	idA := buildRemoteIdentity("", "https://user:secret@example.com/mcp-a?api_key=xyz#frag", "sse")
+	idB := buildRemoteIdentity("", "https://example.com/mcp-b", "sse")
+	assert.Check(t, idA != idB)
+	assert.Check(t, is.Equal(idA, "mcp(remote url=https://example.com/mcp-a transport=sse)"))
+	assert.Check(t, is.Equal(idB, "mcp(remote url=https://example.com/mcp-b transport=sse)"))
+
+	unixID := buildRemoteIdentity("custom", "unix:///tmp/mcp.sock", "streamable")
+	assert.Check(t, is.Equal(unixID, "mcp(remote name=custom url=unix:///tmp/mcp.sock transport=streamable)"))
+}

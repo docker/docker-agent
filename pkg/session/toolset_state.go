@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"maps"
 	"strings"
@@ -106,6 +107,10 @@ func (s *Session) ReplaceToolsetAttributes(attrs map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	replaceToolsetAttributesLocked(s, attrs)
+}
+
+func replaceToolsetAttributesLocked(s *Session, attrs map[string]string) {
 	if s.Attributes == nil && len(attrs) == 0 {
 		return
 	}
@@ -124,6 +129,34 @@ func (s *Session) ReplaceToolsetAttributes(attrs map[string]string) {
 		}
 		s.Attributes[k] = v
 	}
+}
+
+// ToolsetStateSnapshot atomically returns s.Origin and a copy of all
+// runtime-managed toolset attributes on s.
+func (s *Session) ToolsetStateSnapshot() (origin string, attrs map[string]string) {
+	if s == nil {
+		return "", nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for k, v := range s.Attributes {
+		if !IsToolsetAttributeKey(k) {
+			continue
+		}
+		if attrs == nil {
+			attrs = make(map[string]string)
+		}
+		attrs[k] = v
+	}
+	return s.Origin, attrs
+}
+
+// ToolsetAttributeUpdater persists runtime-managed toolset attributes for a
+// session without overwriting unrelated metadata columns or host attributes.
+type ToolsetAttributeUpdater interface {
+	UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error
 }
 
 // reconcileBranchedToolsetAttributes adjusts toolset attributes on a newly

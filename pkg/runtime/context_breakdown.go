@@ -168,7 +168,9 @@ func (r *LocalRuntime) ContextBreakdown(ctx context.Context, sess *session.Sessi
 		}
 	}
 
-	agentTools, err := a.Tools(ctx)
+	agentTools, err := r.withSessionToolsetScope(ctx, sess, a, func(scopedCtx context.Context) ([]tools.Tool, error) {
+		return a.Tools(scopedCtx)
+	})
 	if err != nil {
 		slog.WarnContext(ctx, "Context breakdown: failed to list tools; tool definitions omitted",
 			"agent", a.Name(), "session_id", sess.ID, "error", err)

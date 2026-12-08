@@ -1308,7 +1308,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			return nil, err
 		}
 	}
-	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, messages); err != nil {
+	if err := sm.applyAgentSwitchCommands(ctx, runtime.ForSession(runtimeSession.runtime, sess), messages); err != nil {
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()

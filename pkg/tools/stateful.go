@@ -7,6 +7,7 @@ import (
 
 type (
 	stateScopeKey       struct{}
+	stateCallIDKey      struct{}
 	discoveryTimeoutKey struct{}
 )
 
@@ -23,6 +24,22 @@ func WithStateScope(ctx context.Context, scope string) context.Context {
 func StateScope(ctx context.Context) string {
 	scope, _ := ctx.Value(stateScopeKey{}).(string)
 	return scope
+}
+
+// WithStateCallID binds the active tool call identifier to ctx so Stateful
+// toolsets running under a durable journal can tie state mutations to the
+// call's recorded result.
+func WithStateCallID(ctx context.Context, callID string) context.Context {
+	if callID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stateCallIDKey{}, callID)
+}
+
+// StateCallID returns the tool call identifier bound to ctx, or "".
+func StateCallID(ctx context.Context) string {
+	callID, _ := ctx.Value(stateCallIDKey{}).(string)
+	return callID
 }
 
 // WithDiscoveryTimeout bounds lazy source discovery inside a single list call
@@ -50,4 +67,20 @@ type Stateful interface {
 	StateKey() string
 	SnapshotState(ctx context.Context) (string, error)
 	RestoreState(ctx context.Context, data string) error
+}
+
+// StateReleaser is an optional interface for Stateful toolsets that hold
+// per-session in-memory state keyed by [StateScope]. Runtimes invoke
+// ReleaseState once a session scope finishes running so short-lived sessions do
+// not accumulate entries on shared toolsets.
+type StateReleaser interface {
+	ReleaseState(ctx context.Context)
+}
+
+// CallStateCommitter is an optional interface for Stateful toolsets whose
+// in-memory mutations during a tool call must remain uncommitted in
+// SnapshotState until the enclosing durable call's result is recorded.
+type CallStateCommitter interface {
+	CommitCallState(ctx context.Context, callID string)
+	DiscardCallState(ctx context.Context, callID string)
 }

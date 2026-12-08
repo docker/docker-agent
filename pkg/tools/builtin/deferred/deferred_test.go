@@ -609,3 +609,156 @@ func TestDeferredToolset_RestoreSkipsIrrelevantSourcesAndBoundsStalled(t *testin
 	require.NoError(t, err)
 	assert.Contains(t, snapAfterTimeout, `"stalled_tool"`)
 }
+
+func TestDeferredToolset_ReleaseAndLookupMissDoNotLeakAcrossSessions(t *testing.T) {
+	t.Parallel()
+
+	dt := New()
+	dt.AddSource(&mockToolSet{toolList: []tools.Tool{
+		{Name: "tool_a", Description: "Tool A"},
+		{Name: "tool_b", Description: "Tool B"},
+	}}, true, nil)
+
+	overlapCtx := tools.WithStateScope(t.Context(), "session-overlap")
+	_, err := dt.handleAddTool(overlapCtx, AddToolArgs{Name: "tool_b"})
+	require.NoError(t, err)
+
+	// Short-lived sessions hitting a lookup miss must not allocate scope entries,
+	// and released completed sessions must not retain entries or disturb live sessions.
+	for i := range 20 {
+		shortCtx := tools.WithStateScope(t.Context(), "short-"+string(rune('a'+i)))
+		res, callErr := dt.handleAddTool(shortCtx, AddToolArgs{Name: "nonexistent"})
+		require.NoError(t, callErr)
+		assert.True(t, res.IsError)
+
+		dt.mu.RLock()
+		countAfterMiss := len(dt.states)
+		dt.mu.RUnlock()
+		assert.Equal(t, 1, countAfterMiss, "lookup miss must not insert a new scope state entry")
+
+		_, callErr = dt.handleAddTool(shortCtx, AddToolArgs{Name: "tool_a"})
+		require.NoError(t, callErr)
+		dt.ReleaseState(shortCtx)
+
+		dt.mu.RLock()
+		countAfterRelease := len(dt.states)
+		dt.mu.RUnlock()
+		assert.Equal(t, 1, countAfterRelease, "completed session state must be released")
+	}
+
+	listed, err := dt.Tools(overlapCtx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "tool_b"}, catalogNames(listed))
+
+	dt.ReleaseState(overlapCtx)
+	dt.mu.RLock()
+	remaining := len(dt.states)
+	dt.mu.RUnlock()
+	assert.Zero(t, remaining)
+}
+
+type identifiedMockToolSet struct {
+	*describedMockToolSet
+
+	identity string
+}
+
+func (s *identifiedMockToolSet) SourceIdentity() string { return s.identity }
+
+var _ tools.SourceIdentifier = (*identifiedMockToolSet)(nil)
+
+func TestDeferredToolset_ReorderedSameHostRemoteSourcesStayPinned(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	makePair := func() (srcA, srcB tools.ToolSet) {
+		a := &identifiedMockToolSet{
+			describedMockToolSet: &describedMockToolSet{
+				desc:        "mcp(remote host=example.com transport=sse)",
+				mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "shared_tool", Description: "from /mcp-a"}}},
+			},
+			identity: "mcp(remote url=https://example.com/mcp-a transport=sse)",
+		}
+		b := &identifiedMockToolSet{
+			describedMockToolSet: &describedMockToolSet{
+				desc:        "mcp(remote host=example.com transport=sse)",
+				mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "shared_tool", Description: "from /mcp-b"}}},
+			},
+			identity: "mcp(remote url=https://example.com/mcp-b transport=sse)",
+		}
+		return a, b
+	}
+
+	origA, origB := makePair()
+	dt1 := New()
+	dt1.AddSource(origA, true, nil)
+	dt1.AddSource(origB, true, nil)
+	_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+	require.NoError(t, err)
+	snap, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	// Reorder declarations so /mcp-b precedes /mcp-a on restore.
+	resumedA, resumedB := makePair()
+	dt2 := New()
+	dt2.AddSource(resumedB, true, nil)
+	dt2.AddSource(resumedA, true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+
+	listed, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	require.Len(t, listed, 3)
+	assert.Equal(t, "shared_tool", listed[2].Name)
+	assert.Equal(t, "from /mcp-a", listed[2].Description)
+}
+
+type lateMockToolSet struct {
+	release chan struct{}
+	calls   atomic.Int32
+	list    []tools.Tool
+}
+
+func (l *lateMockToolSet) Tools(context.Context) ([]tools.Tool, error) {
+	l.calls.Add(1)
+	<-l.release
+	return l.list, nil
+}
+
+func TestDeferredToolset_RepeatedListingsDeduplicateStalledProbe(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	release := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+
+	stalled := &lateMockToolSet{
+		release: release,
+		list:    []tools.Tool{{Name: "late_tool", Description: "Arrives late"}},
+	}
+
+	dt := New()
+	dt.SetDiscoveryTimeout(25 * time.Millisecond)
+	dt.AddSource(stalled, true, nil)
+	require.NoError(t, dt.RestoreState(ctx, `["late_tool"]`))
+
+	for range 4 {
+		listed, err := dt.Tools(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(listed))
+	}
+	assert.Equal(t, int32(1), stalled.calls.Load(), "repeated listings must not accumulate probes while the first probe is blocked")
+
+	// Unblock the single probe and confirm pending activations reconcile cleanly.
+	released = true
+	close(release)
+	require.Eventually(t, func() bool {
+		listed, err := dt.Tools(ctx)
+		return err == nil && len(listed) == 3 && listed[2].Name == "late_tool"
+	}, time.Second, 10*time.Millisecond)
+	assert.Equal(t, int32(1), stalled.calls.Load())
+}

@@ -21,6 +21,24 @@ type Describer interface {
 	Describe() string
 }
 
+// SourceIdentifier can be implemented by a ToolSet to provide a stable,
+// non-secret identity string for persisting activation source bindings across
+// restarts and configuration reordering.
+type SourceIdentifier interface {
+	SourceIdentity() string
+}
+
+// ToolSetSourceIdentity returns a stable, non-secret source identifier for ts
+// by walking wrappers via [As], falling back to [DescribeToolSet].
+func ToolSetSourceIdentity(ts ToolSet) string {
+	if id, ok := As[SourceIdentifier](ts); ok {
+		if s := id.SourceIdentity(); s != "" {
+			return s
+		}
+	}
+	return DescribeToolSet(ts)
+}
+
 // DescribeToolSet returns a short description for ts suitable for user-visible
 // messages. It walks the wrapper chain (e.g. through WithName /
 // StartableToolSet) so any inner Describer is reachable; falls back to

@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 
 	"github.com/docker/docker-agent/pkg/agent"
@@ -83,12 +84,132 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 	}
 
 	if changed && persist && !sess.IsSubSession() && r.sessionStore != nil {
-		if err := r.sessionStore.UpdateSession(context.WithoutCancel(ctx), sess); err != nil {
+		if err := r.persistToolsetAttributes(context.WithoutCancel(ctx), sess); err != nil {
 			slog.WarnContext(ctx, "Failed to persist toolset state",
 				"session_id", sess.ID, "agent", a.Name(), "error", err)
 		}
 	}
 	return changed
+}
+
+func (r *LocalRuntime) persistToolsetAttributes(ctx context.Context, sess *session.Session) error {
+	if r.sessionStore == nil || sess == nil || sess.IsSubSession() {
+		return nil
+	}
+	origin, attrs := sess.ToolsetStateSnapshot()
+	if updater, ok := r.sessionStore.(session.ToolsetAttributeUpdater); ok {
+		err := updater.UpdateToolsetAttributes(ctx, sess.ID, origin, attrs)
+		if !errors.Is(err, session.ErrNotFound) {
+			return err
+		}
+	} else {
+		fresh, err := r.sessionStore.GetSession(ctx, sess.ID)
+		if err == nil {
+			fresh.ReplaceToolsetAttributes(attrs)
+			return r.sessionStore.UpdateSession(ctx, fresh)
+		}
+		if !errors.Is(err, session.ErrNotFound) {
+			return err
+		}
+	}
+	return r.sessionStore.UpdateSession(ctx, sess)
+}
+
+func (r *LocalRuntime) commitToolsetCallState(ctx context.Context, sess *session.Session, a *agent.Agent, callID string) {
+	if sess == nil || a == nil || callID == "" {
+		return
+	}
+	statefuls := collectStatefulToolSets(a, sess.ExtraToolSets)
+	if len(statefuls) == 0 {
+		return
+	}
+	scopedCtx := tools.WithStateScope(ctx, sess.ID)
+	for _, s := range statefuls {
+		if c, ok := s.(tools.CallStateCommitter); ok {
+			c.CommitCallState(scopedCtx, callID)
+		}
+	}
+}
+
+func (r *LocalRuntime) discardToolsetCallState(ctx context.Context, sess *session.Session, a *agent.Agent, callID string) {
+	if sess == nil || a == nil || callID == "" {
+		return
+	}
+	statefuls := collectStatefulToolSets(a, sess.ExtraToolSets)
+	if len(statefuls) == 0 {
+		return
+	}
+	scopedCtx := tools.WithStateScope(ctx, sess.ID)
+	for _, s := range statefuls {
+		if c, ok := s.(tools.CallStateCommitter); ok {
+			c.DiscardCallState(scopedCtx, callID)
+		}
+	}
+}
+
+func (r *LocalRuntime) acquireSessionToolsetScope(sessID string) bool {
+	if sessID == "" {
+		return false
+	}
+	r.toolsetScopeMu.Lock()
+	defer r.toolsetScopeMu.Unlock()
+
+	if r.toolsetScopeRefs == nil {
+		r.toolsetScopeRefs = make(map[string]int)
+	}
+	r.toolsetScopeRefs[sessID]++
+	return r.toolsetScopeRefs[sessID] == 1
+}
+
+func (r *LocalRuntime) releaseSessionToolsetScope(ctx context.Context, sess *session.Session) {
+	if sess == nil || sess.ID == "" {
+		return
+	}
+
+	r.toolsetScopeMu.Lock()
+	count := r.toolsetScopeRefs[sess.ID]
+	if count > 1 {
+		r.toolsetScopeRefs[sess.ID] = count - 1
+		r.toolsetScopeMu.Unlock()
+		return
+	}
+	delete(r.toolsetScopeRefs, sess.ID)
+	r.toolsetScopeMu.Unlock()
+
+	r.releaseToolsetStateAcrossTeam(tools.WithStateScope(ctx, sess.ID), sess)
+}
+
+func (r *LocalRuntime) releaseToolsetStateAcrossTeam(scopedCtx context.Context, sess *session.Session) {
+	if tools.StateScope(scopedCtx) == "" {
+		return
+	}
+	seen := make(map[tools.StateReleaser]struct{})
+	releaseList := func(sets []tools.ToolSet) {
+		for _, root := range sets {
+			tools.Walk(root, func(ts tools.ToolSet) bool {
+				rel, ok := ts.(tools.StateReleaser)
+				if !ok {
+					return true
+				}
+				if _, exists := seen[rel]; exists {
+					return true
+				}
+				seen[rel] = struct{}{}
+				rel.ReleaseState(scopedCtx)
+				return true
+			})
+		}
+	}
+	if r.team != nil {
+		for _, name := range r.team.AgentNames() {
+			if a, err := r.team.Agent(name); err == nil && a != nil {
+				releaseList(a.ToolSets())
+			}
+		}
+	}
+	if sess != nil {
+		releaseList(sess.ExtraToolSets)
+	}
 }
 
 // RestoreSessionToolsetState restores persisted stateful toolset state from sess

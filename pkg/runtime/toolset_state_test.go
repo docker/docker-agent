@@ -498,7 +498,7 @@ func TestDurableRuntime_DeferredToolsSurviveCallRecordedSuspendInPostHook(t *tes
 	assert.Equal(t, int32(1), pingCalls.Load(), "secret_ping activation saved at CallRecorded must survive resume without re-running add_tool")
 }
 
-func newDeferredAgentWithHooks(m provider.Provider, pingCalls *atomic.Int32, hookCfg *latest.HooksConfig) *agent.Agent {
+func newDeferredAgentWithHooks(m provider.Provider, pingCalls *atomic.Int32, hookCfg *latest.HooksConfig, extraTools ...tools.Tool) *agent.Agent {
 	ping := tools.Tool{
 		Name:        "secret_ping",
 		Description: "Responds pong",
@@ -511,11 +511,15 @@ func newDeferredAgentWithHooks(m provider.Provider, pingCalls *atomic.Int32, hoo
 	dt := deferred.New()
 	dt.AddSource(&staticToolSet{list: []tools.Tool{ping}}, true, nil)
 
-	return agent.New("root", "You are a test agent",
+	opts := []agent.Opt{
 		agent.WithModel(m),
 		agent.WithToolSets(dt),
 		agent.WithHooks(hookCfg),
-	)
+	}
+	if len(extraTools) > 0 {
+		opts = append(opts, agent.WithTools(extraTools...))
+	}
+	return agent.New("root", "You are a test agent", opts...)
 }
 
 // Pre-change v1 checkpoints omit `attributes`; DiscardRun and ContinueStream
@@ -942,4 +946,230 @@ func TestLocalRuntime_StartupAndResumeBoundStalledDeferredSource(t *testing.T) {
 	assert.Less(t, time.Since(start), 500*time.Millisecond, "resumed turn must not hang on stalled deferred source")
 	assert.Equal(t, int32(1), fastCalls.Load(), "fast_tool must still activate and run when sibling deferred source stalls")
 	assert.Contains(t, sess.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"stalled_tool"`)
+}
+
+// When add_tool runs in a parallel batch and is suspended inside
+// tool_response_transform after a sibling writes its CallRecorded checkpoint,
+// the checkpoint must NOT persist the uncommitted activation.
+func TestDurableRuntime_AddToolTransformHeldWhileSiblingCheckpointsSuspendsCleanly(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+
+	transformEntered := make(chan struct{})
+	var enterOnce sync.Once
+	var pingCalls atomic.Int32
+	var siblingCalls atomic.Int32
+
+	siblingTool := tools.Tool{
+		Name:        "fast_sibling",
+		Parameters:  map[string]any{"type": "object"},
+		Annotations: tools.ToolAnnotations{IdempotentHint: true},
+		Handler: func(toolCtx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+			select {
+			case <-transformEntered:
+			case <-toolCtx.Done():
+				return nil, toolCtx.Err()
+			}
+			siblingCalls.Add(1)
+			return tools.ResultSuccess("sibling-ok"), nil
+		},
+	}
+
+	makeRegistry := func(holdTransform bool) *hooks.Registry {
+		reg := hooks.NewRegistry()
+		require.NoError(t, reg.RegisterBuiltin("hold_add_transform", func(hookCtx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+			if holdTransform {
+				enterOnce.Do(func() { close(transformEntered) })
+				<-hookCtx.Done()
+			}
+			return nil, nil
+		}))
+		require.NoError(t, reg.RegisterBuiltin("post_sibling_suspend", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			if holdTransform {
+				runs := recordedRuns(t, store)
+				if assert.Len(t, runs, 1) {
+					var cp checkpoint
+					require.NoError(t, json.Unmarshal(runs[0].Checkpoint, &cp))
+					assert.Equal(t, toolexec.CallRecorded, cp.Calls["call_2"].Progress)
+					assert.Equal(t, toolexec.CallStarted, cp.Calls["call_1"].Progress)
+					assert.NotContains(t, cp.Session.Attributes[toolsetStateAttributeKey("root", "deferred")], `"secret_ping"`,
+						"uncommitted add_tool activation must not leak into sibling CallRecorded checkpoint")
+				}
+				cancelRun(ErrSuspended)
+			}
+			return nil, nil
+		}))
+		return reg
+	}
+
+	hookCfg := &latest.HooksConfig{
+		ToolResponseTransform: []latest.HookMatcherConfig{{
+			Matcher: deferred.ToolNameAddTool,
+			Hooks:   []latest.HookDefinition{{Type: "builtin", Command: "hold_add_transform"}},
+		}},
+		PostToolUse: []latest.HookMatcherConfig{{
+			Matcher: "fast_sibling",
+			Hooks:   []latest.HookDefinition{{Type: "builtin", Command: "post_sibling_suspend"}},
+		}},
+	}
+
+	model1 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_1", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_1", `{"name":"secret_ping"}`).
+				AddToolCallName("call_2", "fast_sibling").
+				AddToolCallArguments("call_2", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+		},
+	}
+	rt1 := durableRuntime(t, store, newDeferredAgentWithHooks(model1, &pingCalls, hookCfg, siblingTool))
+	rt1.hooksRegistry = makeRegistry(true)
+	rt1.buildHooksExecutors()
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	sess := session.New(session.WithUserMessage("parallel batch suspend"), session.WithToolsApproved(true))
+	drain(rt1.RunStream(runCtx, sess))
+	assert.Equal(t, int32(1), siblingCalls.Load())
+
+	model2 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddContent("done").
+				AddStopWithUsage(1, 1).
+				Build(),
+		},
+	}
+	rt2 := durableRuntime(t, store, newDeferredAgentWithHooks(model2, &pingCalls, hookCfg, siblingTool))
+	rt2.hooksRegistry = makeRegistry(false)
+	rt2.buildHooksExecutors()
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+
+	continued(t, rt2, sess.ID)
+	resumed, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Zero(t, pingCalls.Load())
+	assert.NotContains(t, resumed.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"secret_ping"`)
+
+	var interruptedFound bool
+	for _, msg := range resumed.OwnMessages() {
+		if msg.Message.ToolCallID == "call_1" {
+			interruptedFound = true
+			assert.True(t, msg.Message.IsError, "suspended add_tool without recorded result must report interrupted")
+			assert.Contains(t, msg.Message.Content, "interrupted")
+		}
+	}
+	assert.True(t, interruptedFound, "resumed transcript should include interrupted call_1 result")
+
+	avail, err := rt2.CurrentSessionAgentTools(ctx, resumed)
+	require.NoError(t, err)
+	assert.NotContains(t, toolNames(avail), "secret_ping")
+}
+
+// Host metadata updates made concurrently during a durable run (such as
+// SetSessionStarred) must survive normal completion both when no deferred tool
+// changed and when toolset attributes are persisted.
+func TestDurableRuntime_StarredDuringRunSurvivesCompletion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unchanged toolset state", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		store := durableStore(t)
+
+		var sess *session.Session
+		starTool := tools.Tool{
+			Name:        "star_tool",
+			Parameters:  map[string]any{"type": "object"},
+			Annotations: tools.ToolAnnotations{IdempotentHint: true},
+			Handler: func(callCtx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+				require.NoError(t, store.SetSessionStarred(callCtx, sess.ID, true))
+				return tools.ResultSuccess("starred"), nil
+			},
+		}
+
+		model := &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().
+					AddToolCallName("call_star", "star_tool").
+					AddToolCallArguments("call_star", `{}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build(),
+				newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+		var pingCalls atomic.Int32
+		rt := durableRuntime(t, store, newDeferredAgent(model, &pingCalls, starTool))
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess = session.New(
+			session.WithUserMessage("star mid run"),
+			session.WithToolsApproved(true),
+			session.WithAttributes(map[string]string{"daw.workspace_path": "/ws"}),
+		)
+		drain(rt.RunStream(ctx, sess))
+
+		reloaded, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.True(t, reloaded.Starred, "concurrent SetSessionStarred must survive normal durable completion")
+		assert.Equal(t, "/ws", reloaded.AttributesSnapshot()["daw.workspace_path"])
+	})
+
+	t.Run("with deferred activation", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		store := durableStore(t)
+
+		var sess *session.Session
+		starTool := tools.Tool{
+			Name:        "star_tool",
+			Parameters:  map[string]any{"type": "object"},
+			Annotations: tools.ToolAnnotations{IdempotentHint: true},
+			Handler: func(callCtx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+				require.NoError(t, store.SetSessionStarred(callCtx, sess.ID, true))
+				return tools.ResultSuccess("starred"), nil
+			},
+		}
+
+		model := &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().
+					AddToolCallName("call_add", deferred.ToolNameAddTool).
+					AddToolCallArguments("call_add", `{"name":"secret_ping"}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build(),
+				newStreamBuilder().
+					AddToolCallName("call_star", "star_tool").
+					AddToolCallArguments("call_star", `{}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build(),
+				newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+		var pingCalls atomic.Int32
+		rt := durableRuntime(t, store, newDeferredAgent(model, &pingCalls, starTool))
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess = session.New(
+			session.WithUserMessage("activate and star mid run"),
+			session.WithToolsApproved(true),
+			session.WithAttributes(map[string]string{"daw.workspace_path": "/ws"}),
+		)
+		drain(rt.RunStream(ctx, sess))
+
+		reloaded, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.True(t, reloaded.Starred, "concurrent SetSessionStarred must survive persisting toolset attributes")
+		assert.Equal(t, "/ws", reloaded.AttributesSnapshot()["daw.workspace_path"])
+		assert.Contains(t, reloaded.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"secret_ping"`)
+	})
 }

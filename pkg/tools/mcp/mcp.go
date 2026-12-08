@@ -199,11 +199,12 @@ type mcpClient interface {
 // historical watchConnection / tryRestart / forceReconnectAndWait helpers
 // have been replaced by the supervisor's Start / RestartAndWait / Stop.
 type Toolset struct {
-	name         string
-	mcpClient    mcpClient
-	logID        string
-	description  string // user-visible description, set by constructors
-	instructions string
+	name           string
+	mcpClient      mcpClient
+	logID          string
+	description    string // user-visible description, set by constructors
+	sourceIdentity string // stable non-secret identity for state persistence
+	instructions   string
 
 	supervisor *lifecycle.Supervisor
 
@@ -242,8 +243,9 @@ func (ts *Toolset) invalidateCache() {
 const sessionMissingRetryTimeout = 35 * time.Second
 
 var (
-	_ tools.ToolSet   = (*Toolset)(nil)
-	_ tools.Describer = (*Toolset)(nil)
+	_ tools.ToolSet          = (*Toolset)(nil)
+	_ tools.Describer        = (*Toolset)(nil)
+	_ tools.SourceIdentifier = (*Toolset)(nil)
 )
 
 // Verify that Toolset implements optional capability interfaces
@@ -341,11 +343,12 @@ func newRemoteToolset(
 
 	desc := buildRemoteDescription(urlString, transport)
 	ts := &Toolset{
-		name:        name,
-		mcpClient:   newRemoteClient(urlString, transport, headers, tokenStore, oauthConfig, allowPrivateIPs, env),
-		logID:       sanitizeRemoteAddress(urlString),
-		description: desc,
-		callTimeout: firstOrZero(policy).CallTimeout,
+		name:           name,
+		mcpClient:      newRemoteClient(urlString, transport, headers, tokenStore, oauthConfig, allowPrivateIPs, env),
+		logID:          sanitizeRemoteAddress(urlString),
+		description:    desc,
+		sourceIdentity: buildRemoteIdentity(name, urlString, transport),
+		callTimeout:    firstOrZero(policy).CallTimeout,
 	}
 	ts.supervisor = newSupervisor(ts, remotePolicy(firstOrZero(policy)))
 	return ts
@@ -447,6 +450,15 @@ func (ts *Toolset) Describe() string {
 	return ts.description
 }
 
+// SourceIdentity returns a stable, non-secret identifier suitable for
+// persisted tool activation bindings across restarts and config reordering.
+func (ts *Toolset) SourceIdentity() string {
+	if ts.sourceIdentity != "" {
+		return ts.sourceIdentity
+	}
+	return ts.description
+}
+
 // Name returns the user-facing identifier for this MCP toolset.
 //
 // When the YAML provides a `name:` field it always wins (it's also the
@@ -535,6 +547,29 @@ func buildRemoteDescription(rawURL, transport string) string {
 		return "mcp(remote transport=" + transport + ")"
 	}
 	return "mcp(remote host=" + u.Host + " transport=" + transport + ")"
+}
+
+// buildRemoteIdentity constructs a stable, non-secret identity for a remote
+// MCP toolset that preserves URL path distinction (stripping userinfo, query
+// parameters, and fragments) so multiple unnamed servers on the same host remain
+// distinguishable across declaration reordering.
+func buildRemoteIdentity(name, rawURL, transport string) string {
+	endpoint := sanitizeURLForLog(rawURL)
+	if endpoint == "" {
+		if sockPath, ok := unixSocketPath(rawURL); ok {
+			endpoint = "unix://" + sockPath
+		}
+	}
+	if endpoint == "" {
+		if name == "" {
+			return ""
+		}
+		return fmt.Sprintf("mcp(remote name=%s transport=%s)", name, transport)
+	}
+	if name != "" {
+		return fmt.Sprintf("mcp(remote name=%s url=%s transport=%s)", name, endpoint, transport)
+	}
+	return fmt.Sprintf("mcp(remote url=%s transport=%s)", endpoint, transport)
 }
 
 // Start performs the initial connect via the supervisor. If the connect fails

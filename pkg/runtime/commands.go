@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -80,6 +81,52 @@ type commandTools interface {
 type commandSource interface {
 	commandLookup
 	commandTools
+}
+
+// SessionAgentToolsProvider is optionally implemented by runtimes that scope
+// toolsets per session. Callers with an active *session.Session (such as TUI
+// /tools and slash-command expansion) can obtain that session's activated tools
+// via [ForSession].
+type SessionAgentToolsProvider interface {
+	CurrentSessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error)
+}
+
+type sessionScopedRuntime struct {
+	Runtime
+
+	sess *session.Session
+}
+
+// ForSession returns a Runtime wrapper that scopes CurrentAgentTools to sess
+// while forwarding every other Runtime operation (including
+// CommandEvaluatorFactory) to rt.
+func ForSession(rt Runtime, sess *session.Session) Runtime {
+	if rt == nil || sess == nil || sess.ID == "" {
+		return rt
+	}
+	if _, ok := rt.(SessionAgentToolsProvider); !ok {
+		return rt
+	}
+	return &sessionScopedRuntime{
+		Runtime: rt,
+		sess:    sess,
+	}
+}
+
+func (s *sessionScopedRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
+	if sp, ok := s.Runtime.(SessionAgentToolsProvider); ok {
+		return sp.CurrentSessionAgentTools(ctx, s.sess)
+	}
+	return s.Runtime.CurrentAgentTools(ctx)
+}
+
+func (s *sessionScopedRuntime) CommandEvaluatorFactory() CommandEvaluatorFactory {
+	if p, ok := s.Runtime.(interface {
+		CommandEvaluatorFactory() CommandEvaluatorFactory
+	}); ok {
+		return p.CommandEvaluatorFactory()
+	}
+	return globalCommandFactory()
 }
 
 // LookupCommand parses userInput as a /command invocation and returns the
