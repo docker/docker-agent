@@ -12,7 +12,7 @@ const ToolNameShell = "shell"
 type RunShellArgs struct {
 	Cmd     string `json:"cmd" jsonschema:"Shell command"`
 	Cwd     string `json:"cwd,omitempty" jsonschema:"Working directory (default \".\")"`
-	Timeout int    `json:"timeout,omitempty" jsonschema:"Timeout in seconds (default 30)"`
+	Timeout int    `json:"timeout,omitempty" jsonschema:"Timeout in seconds (default 600)"`
 }
 
 // UnmarshalJSON accepts both the canonical "cmd" key and the common alias

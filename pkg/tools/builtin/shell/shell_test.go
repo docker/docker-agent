@@ -26,6 +26,7 @@ func TestNew(t *testing.T) {
 
 	assert.NotNil(t, tool)
 	assert.NotNil(t, tool.handler)
+	assert.Equal(t, 10*time.Minute, tool.handler.timeout)
 	assertPlatformDefaultShell(t, tool.handler, "/bin/bash")
 
 	t.Setenv("SHELL", "")
@@ -146,6 +147,7 @@ func TestShellTool_Instructions(t *testing.T) {
 	instructions := tool.Instructions()
 
 	assert.Contains(t, instructions, "Shell Tools")
+	assert.Contains(t, instructions, "Default timeout: 10m0s")
 	assert.Contains(t, instructions, shellpath.ShellBaseName(tool.handler.shell),
 		"instructions must name the resolved shell so the model uses its syntax")
 	assert.Contains(t, instructions, displayOS())
