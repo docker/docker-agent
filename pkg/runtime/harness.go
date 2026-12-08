@@ -24,7 +24,7 @@ import (
 
 func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) string {
 	if r.isolatedWorktree {
-		events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeModelError, "external harness agents do not support isolated background worktrees"))
+		r.emitError(ctx, sess, ErrorCodeModelError, "external harness agents do not support isolated background worktrees", events)
 		return turnEndReasonError
 	}
 	ctx, span := r.startSpan(ctx, "runtime.harness", trace.WithAttributes(traceAttributesForHarness(sess, a)...))
@@ -33,7 +33,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	provider, err := r.newHarnessProvider(a.Harness())
 	if err != nil {
 		msg := fmt.Sprintf("failed to configure harness: %v", err)
-		events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeModelError, msg))
+		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
 		r.notifyError(ctx, a, sess.ID, msg)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "harness configuration error")
@@ -77,13 +77,15 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	prompt := strings.TrimSpace(harnessPrompt(messages))
 	if prompt == "" {
 		msg := "cannot run external harness without a user prompt"
-		events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeModelError, msg))
+		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
 		r.notifyError(ctx, a, sess.ID, msg)
 		span.SetStatus(codes.Error, "harness prompt is empty")
 		endReason = turnEndReasonError
 		return endReason
 	}
 	messageID := uuid.NewV4().String()
+	draft := r.newAnswerDraft(sess, a.Name())
+	draft.begin(messageID)
 	var reasoning strings.Builder
 	var streamed strings.Builder
 	var finalResult string
@@ -150,10 +152,12 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 				return
 			}
 			streamed.WriteString(ev.Text)
+			draft.addContent(ctx, ev.Text)
 			events.Emit(AgentChoice(a.Name(), sess.ID, ev.Text, messageID))
 		case harness.EventReasoning:
 			if ev.Reasoning != "" {
 				reasoning.WriteString(ev.Reasoning)
+				draft.addReasoning(ctx, ev.Reasoning)
 				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, ev.Reasoning, messageID))
 			}
 		case harness.EventToolCallStart:
@@ -207,7 +211,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 		}
 		msg := fmt.Sprintf("harness %s failed: %v", provider.Name(), err)
 		completeRemainingToolCalls(tools.ResultError(msg))
-		events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeModelError, msg))
+		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
 		r.notifyError(ctx, a, sess.ID, msg)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "harness run error")
@@ -219,6 +223,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	content := strings.TrimSpace(streamed.String())
 	if content == "" && strings.TrimSpace(finalResult) != "" {
 		content = strings.TrimSpace(finalResult)
+		draft.addContent(ctx, content)
 		events.Emit(AgentChoice(a.Name(), sess.ID, content, messageID))
 	}
 
@@ -236,7 +241,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 		hookCost = &c
 	}
 	r.executeAfterLLMCallHooks(ctx, sess, a, modelID, content, usage, hookCost)
-	r.recordHarnessAssistantMessage(sess, a, content, reasoning.String(), messageID, modelID, usage, cost, events)
+	r.recordHarnessAssistantMessage(ctx, sess, a, draft, content, reasoning.String(), messageID, modelID, usage, cost, events)
 	r.executeStopHooks(ctx, sess, a, content, events)
 
 	span.SetAttributes(attribute.Int("content.length", len(content)))
@@ -389,7 +394,7 @@ func harnessUsage(u *harness.Usage) *chat.Usage {
 	}
 }
 
-func (r *LocalRuntime) recordHarnessAssistantMessage(sess *session.Session, a *agent.Agent, content, reasoning, messageID, modelID string, usage *chat.Usage, cost float64, events EventSink) {
+func (r *LocalRuntime) recordHarnessAssistantMessage(ctx context.Context, sess *session.Session, a *agent.Agent, draft *answerDraft, content, reasoning, messageID, modelID string, usage *chat.Usage, cost float64, events EventSink) {
 	if strings.TrimSpace(content) == "" && reasoning == "" && usage == nil {
 		return
 	}
@@ -405,7 +410,7 @@ func (r *LocalRuntime) recordHarnessAssistantMessage(sess *session.Session, a *a
 		Cost:             cost,
 		FinishReason:     chat.FinishReasonStop,
 	}
-	addAgentMessage(sess, a, &msg, events)
+	r.addAgentMessage(ctx, sess, a, draft, &msg, events)
 
 	if usage == nil {
 		return
@@ -420,6 +425,7 @@ func (r *LocalRuntime) recordHarnessAssistantMessage(sess *session.Session, a *a
 	}
 	usageEvent := SessionUsage(sess, 0, a.CompactionTrigger().EffectiveFraction(0))
 	usageEvent.LastMessage = msgUsage
+	r.storeUsage(ctx, sess)
 	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), usageEvent))
 	if shouldWarnOnCacheMiss(sess, msgUsage) {
 		events.Emit(Warning("This agent turn did not use the prompt cache.", a.Name()))

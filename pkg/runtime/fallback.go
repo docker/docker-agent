@@ -271,6 +271,7 @@ func (e *fallbackExecutor) execute(
 	agentTools []tools.Tool,
 	sess *session.Session,
 	events EventSink,
+	draft *answerDraft,
 	idleRetry *idleStreamRetryAllowance,
 	admitIdleRetry idleRetryAdmission,
 ) (streamResult, provider.Provider, error) {
@@ -391,7 +392,7 @@ func (e *fallbackExecutor) execute(
 			announceServing(stream)
 
 			idleTimeout := streamIdleTimeoutFor(modelEntry.provider, stream, a)
-			res, err := handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, idleTimeout)
+			res, err := handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
 			res.Serving = servingModelFrom(stream)
 			res.Dispatched = dispatchedModelFrom(stream)
 			streamCancel(nil) // always release the child context
@@ -433,7 +434,7 @@ func (e *fallbackExecutor) execute(
 					if err == nil {
 						announceServing(stream)
 						idleTimeout = streamIdleTimeoutFor(modelEntry.provider, stream, a)
-						res, err = handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, idleTimeout)
+						res, err = handleStream(streamCtx, streamCancel, stream, a, attemptTools, sess, events, draft, idleTimeout)
 						res.Serving = servingModelFrom(stream)
 						res.Dispatched = dispatchedModelFrom(stream)
 					}
