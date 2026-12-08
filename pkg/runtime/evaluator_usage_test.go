@@ -254,36 +254,6 @@ func TestEvaluatorUsageConcurrentSessions(t *testing.T) {
 	assert.Equal(t, int64(275), rt.currentBudget().trackers[runBudgetName].snapshot().Tokens)
 }
 
-func TestEvaluatorUsagePersistence(t *testing.T) {
-	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	sess := session.New()
-	sess.SetUsage(99, 5)
-	observer := newPersistenceObserver(store)
-	observer.OnRunStart(t.Context(), sess)
-	evaluation := &session.Evaluation{ID: "request", Evaluator: "safety", AgentName: "root", Model: "jev", Usage: &chat.Usage{InputTokens: 12}, Cost: new(0.25), CreatedAt: time.Now().Format(time.RFC3339)}
-	event := &EvaluationUsageEvent{Type: "evaluation_usage", SessionID: sess.ID, AgentContext: newAgentContext("root"), Evaluation: evaluation}
-	sess.AddEvaluation(evaluation)
-	observer.OnEvent(t.Context(), sess, event)
-	observer.OnEvent(t.Context(), sess, NewTokenUsageEvent(sess.ID, "root", SessionUsage(sess, 1000)))
-	reloaded, err := store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	require.Len(t, evaluationItems(reloaded), 1)
-	assert.Equal(t, evaluation, evaluationItems(reloaded)[0])
-	assert.InDelta(t, 0.25, reloaded.TotalCost(), 1e-12)
-	in, out := reloaded.Usage()
-	assert.Equal(t, int64(99), in)
-	assert.Equal(t, int64(5), out)
-	other := *event
-	other.SessionID = "child"
-	observer.OnEvent(t.Context(), sess, &other)
-	reloaded, err = store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	assert.Len(t, evaluationItems(reloaded), 1)
-}
-
 func TestEvaluatorAccountingPersistsAfterCancellation(t *testing.T) {
 	t.Parallel()
 	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
@@ -291,14 +261,16 @@ func TestEvaluatorAccountingPersistsAfterCancellation(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 	sess := session.New()
 	sess.SetUsage(12, 3)
-	observer := newPersistenceObserver(store)
-	observer.OnRunStart(t.Context(), sess)
+	require.NoError(t, store.UpdateSession(t.Context(), sess))
+	r := &LocalRuntime{sessionStore: store, now: time.Now}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	e := &session.Evaluation{ID: "request", Model: "jev", Cost: new(0.1)}
 	sess.AddEvaluation(e)
-	observer.OnEvent(ctx, sess, &EvaluationUsageEvent{SessionID: sess.ID, Evaluation: e})
-	observer.OnEvent(ctx, sess, NewTokenUsageEvent(sess.ID, "root", SessionUsage(sess, 1000)))
+	r.persist(ctx, sess, "evaluator usage", func(ctx context.Context, store session.Store) error {
+		return store.AddEvaluation(ctx, sess.ID, e)
+	})
+	r.storeUsage(ctx, sess)
 	got, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	require.Len(t, evaluationItems(got), 1)
@@ -336,10 +308,14 @@ func TestEvaluatorInvalidAccountingFailsClosed(t *testing.T) {
 				})
 				root, tm := evaluationTestAgent(client, "allow")
 				telemetry := &recordingTelemetry{}
-				rt, err := NewLocalRuntime(t.Context(), tm, WithTelemetry(telemetry), WithBudget(&latest.BudgetConfig{MaxCost: 10, MaxTokens: 100}))
+				store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = store.Close() })
+				rt, err := NewLocalRuntime(t.Context(), tm, WithTelemetry(telemetry), WithBudget(&latest.BudgetConfig{MaxCost: 10, MaxTokens: 100}), WithSessionStore(store))
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = rt.Close() })
 				sess := session.New(session.WithSafetyPolicy(session.SafetyPolicyAutonomous), session.WithNonInteractive(true))
+				require.NoError(t, store.UpdateSession(t.Context(), sess))
 				var executed bool
 				tool := recordingTool("the_tool", &executed)
 				calls := []tools.ToolCall{{ID: "call", Function: tools.FunctionCall{Name: "the_tool", Arguments: `{}`}}}
@@ -365,16 +341,10 @@ func TestEvaluatorInvalidAccountingFailsClosed(t *testing.T) {
 				}
 				_, err = json.Marshal(sess)
 				require.NoError(t, err)
-				store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = store.Close() })
-				observer := newPersistenceObserver(store)
-				observer.OnRunStart(t.Context(), sess)
 				var blocked bool
 				for _, event := range sink.events {
 					_, err = json.Marshal(event)
 					require.NoError(t, err, "accounting events must be JSON/SSE-safe")
-					observer.OnEvent(t.Context(), sess, event)
 					if e, ok := event.(*HookBlockedEvent); ok {
 						blocked = true
 						assert.Contains(t, e.Message, "invalid accounting")
@@ -404,10 +374,14 @@ func TestEvaluatorAccountsEveryRequest(t *testing.T) {
 				return &evaluator.Result{Type: "boolean", Probability: new(1.0), Usage: evaluator.Usage{InputTokens: 6, OutputTokens: 4}, Cost: new(0.12)}, nil
 			})
 			root, tm := evaluationTestAgent(client, "allow")
-			rt, err := NewLocalRuntime(t.Context(), tm, WithBudget(&latest.BudgetConfig{MaxCost: limit}), WithClock(func() time.Time { return budgetEpoch.Add(time.Duration(elapsed.Load())) }))
+			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+			rt, err := NewLocalRuntime(t.Context(), tm, WithBudget(&latest.BudgetConfig{MaxCost: limit}), WithClock(func() time.Time { return budgetEpoch.Add(time.Duration(elapsed.Load())) }), WithSessionStore(store))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = rt.Close() })
 			sess := session.New(session.WithSafetyPolicy(session.SafetyPolicyAutonomous), session.WithNonInteractive(true))
+			require.NoError(t, store.UpdateSession(t.Context(), sess))
 			var executed bool
 			tool := recordingTool("the_tool", &executed)
 			calls := []tools.ToolCall{{ID: "call", Function: tools.FunctionCall{Name: "the_tool", Arguments: `{}`}}}
@@ -423,14 +397,6 @@ func TestEvaluatorAccountsEveryRequest(t *testing.T) {
 			assert.InDelta(t, 0.12, snapshot.Cost, 1e-12)
 			assert.EqualValues(t, 10, snapshot.Tokens)
 			assert.Equal(t, 3*time.Second, snapshot.Elapsed)
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
-			observer := newPersistenceObserver(store)
-			observer.OnRunStart(t.Context(), sess)
-			for _, event := range sink.events {
-				observer.OnEvent(t.Context(), sess, event)
-			}
 			loaded, err := store.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			assert.Equal(t, records, evaluationItems(loaded))

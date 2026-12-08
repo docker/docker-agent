@@ -283,7 +283,7 @@ func TestHarnessSubSessionIDSurvivesReconstruction(t *testing.T) {
 	rt := newHarnessRuntimeWithStore(t, "codex", store)
 	sess := session.New(session.WithParentID(parent.ID), session.WithUserMessage("child task"))
 	collectRuntimeEvents(t, rt, sess)
-	newPersistenceObserver(store).OnEvent(t.Context(), parent, SubSessionCompleted(parent.ID, sess, "root"))
+	rt.storeSubSession(t.Context(), parent.ID, sess)
 
 	reconstructed, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)

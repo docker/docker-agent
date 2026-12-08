@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/url"
 	"os"
 	"slices"
@@ -121,6 +122,19 @@ func fallbackTargets(opts map[string]any) []string {
 	return spec.Models
 }
 
+// withoutRejectedSampling drops sampling a listed fallback rejects from a clone
+// that turned thinking off (a title, /btw). The config it copies never sent it.
+func withoutRejectedSampling(cfg *latest.ModelConfig, auxiliaryNoThinking bool) *latest.ModelConfig {
+	if !auxiliaryNoThinking || !slices.ContainsFunc(fallbackTargets(cfg.ProviderOpts), rejectsSampling) {
+		return cfg
+	}
+	stripped := *cfg
+	stripped.Temperature, stripped.TopP = nil, nil
+	stripped.ProviderOpts = maps.Clone(cfg.ProviderOpts)
+	delete(stripped.ProviderOpts, "top_k")
+	return &stripped
+}
+
 // validateFallbackSpec checks the rules the API enforces with a 400, so a bad
 // config fails at client construction.
 func validateFallbackSpec(cfg *latest.ModelConfig) error {
@@ -164,20 +178,20 @@ type requestShape struct {
 	sampling, topK, tokenThinking bool
 }
 
-// sentRequestShape mirrors the request builder: temperature and top_p only go
-// out with thinking off, top_k whenever set, and the thinking budget after
-// resolution, which turns an effort level into tokens on models without
-// adaptive thinking.
+// sentRequestShape mirrors the request builder: temperature, top_p and top_k
+// only go out with thinking off, and the thinking budget after resolution,
+// which turns an effort level into tokens on models without adaptive thinking.
 func sentRequestShape(cfg *latest.ModelConfig) requestShape {
 	c := &Client{Config: base.Config{ModelConfig: *cfg}}
 	budget := c.resolveThinkingBudget()
-	thinking := budget != nil && !budget.IsDisabled()
 	_, adaptive := anthropicThinkingEffort(budget)
+	// As in validThinkingTokens, a token budget below the minimum sends no thinking.
+	thinking := budget != nil && !budget.IsDisabled() && (adaptive || budget.Tokens >= minThinkingTokens)
 	_, topK := cfg.ProviderOpts["top_k"]
 	primaryRejects := rejectsSampling(cfg.Model)
 	return requestShape{
 		sampling:      !thinking && !primaryRejects && (cfg.Temperature != nil || cfg.TopP != nil),
-		topK:          topK && !primaryRejects,
+		topK:          topK && !thinking && !primaryRejects,
 		tokenThinking: thinking && !adaptive && budget.Tokens > 0,
 	}
 }

@@ -11,7 +11,7 @@ canonical: https://docs.docker.com/ai/docker-agent/tools/shell/
 
 The shell tool allows agents to execute arbitrary shell commands synchronously. Each call runs in a fresh, isolated shell session — no state persists between calls.
 
-Commands have a default 30-second timeout and require user confirmation unless `--yolo` is used. For servers, watchers, and other long-running commands, add the [`background_jobs`](../background-jobs/index.md) toolset alongside `shell`.
+Commands have a default 10-minute timeout and require user confirmation unless `--yolo` is used. For servers, watchers, and other long-running commands, add the [`background_jobs`](../background-jobs/index.md) toolset alongside `shell`.
 
 ### Shell interpreter detection
 

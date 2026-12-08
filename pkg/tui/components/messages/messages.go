@@ -140,6 +140,8 @@ type Model interface {
 	// the given type. Read-only introspection for callers (e.g. tests) that
 	// need to observe real list state rather than trust a call was made.
 	MessageTypeCount(t types.MessageType) int
+	// Empty reports whether the list holds no messages, without rendering.
+	Empty() bool
 
 	FadeOutScrollbar() tea.Cmd
 	ScrollbarOpacity() float64
@@ -491,6 +493,11 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) (model layout.Model, cmd
 	}
 	if m.isMouseOnScrollbar(msg.X, msg.Y) {
 		return m.handleScrollviewUpdate(msg)
+	}
+
+	m.updateScrollState()
+	if m.jumpToStickyUserMessage(msg.X, msg.Y) {
+		return m, nil
 	}
 
 	line, col := m.mouseToLineCol(msg.X, msg.Y)
@@ -860,6 +867,7 @@ func (m *model) View() string {
 	// memoized line widths instead of re-measuring every visible line.
 	m.scrollview.SetContentWithTrailingSlack(m.renderedLines, m.totalHeight, m.bottomSlack)
 	m.scrollview.SetScrollOffset(m.scrollOffset)
+	m.scrollview.SetPinnedTop(m.stickyUserMessageRow(startLine))
 	// Segmented active lines are not in scrollview's flattened content buffer,
 	// so use its pre-sliced path. Selection/URL restyling already requires the
 	// same viewport-local width work.
@@ -2495,6 +2503,8 @@ func (m *model) createMessageView(msg *types.Message) layout.Model {
 func (m *model) RemoveSpinner() {
 	m.removeSpinner()
 }
+
+func (m *model) Empty() bool { return len(m.messages) == 0 }
 
 // MessageTypeCount returns how many messages currently in the list have the
 // given type, by scanning the real message slice — never a call counter.

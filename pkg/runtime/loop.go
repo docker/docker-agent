@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"uuid"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -65,7 +64,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 		// reason).
 		message = "Agent terminated by a hook."
 	}
-	events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeHookBlocked, message))
+	r.emitError(ctx, sess, ErrorCodeHookBlocked, message, events)
 	r.notifyError(ctx, a, sess.ID, message)
 }
 
@@ -180,12 +179,15 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
 	// Persist the root before tools can append root-owned state.
+	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
+		return store.UpdateSession(ctx, sess)
+	})
 	out := r.observe(ctx, sess, events)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
 		}
-		r.runStreamLoop(withObserverFlush(ctx, events), sess, entry, resume, events)
+		r.runStreamLoop(ctx, sess, entry, resume, events)
 	}()
 	return out
 }
@@ -271,7 +273,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	var streamFinishReason chat.FinishReason
 	// rec is the record a durable runtime keeps of the run; it is nil, and
 	// does nothing, on any other.
-	rec := r.newRunRecord(sess, events, resume)
+	rec := r.newRunRecord(sess, resume)
 	ctx = withRunRecord(ctx, rec)
 	defer func() {
 		// A panic is a crash: the record stays, so the run is found again
@@ -334,16 +336,25 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			}
 		}
 	}
+	var input *session.Message
+	if promptEvent != nil {
+		input = promptEvent.sessionMessage()
+	}
 	if resume == nil {
-		if err := rec.begin(ctx, promptEvent); err != nil {
+		if err := rec.begin(ctx, input); err != nil {
 			streamReason = r.stopUnrecorded(ctx, sess, a, err, sink)
 			return
 		}
 	}
 	emitPrompt := func() {
-		if promptEvent != nil {
-			sink.Emit(promptEvent)
+		if promptEvent == nil {
+			return
 		}
+		// A durable run stored its prompt as it began.
+		if rec == nil {
+			r.storeMessage(ctx, sess, input)
+		}
+		sink.Emit(promptEvent)
 	}
 	var stop *routeStop
 	switch {
@@ -414,7 +425,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 
 	agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 	if err != nil {
-		sink.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err)))
+		r.emitError(ctx, sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sink)
 		return
 	}
 
@@ -532,7 +543,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			// A harness does its work outside the conversation: there
 			// would be no step to take the run up at. This holds for the
 			// agent a run starts with and for any it is handed to.
-			sink.Emit(ErrorForSession(sess.ID, fmt.Sprintf("Agent %q runs in an external harness, which a durable runtime cannot run.", a.Name())))
+			r.emitError(ctx, sess, "", fmt.Sprintf("Agent %q runs in an external harness, which a durable runtime cannot run.", a.Name()), sink)
 			streamReason = turnEndReasonError
 			return
 		}
@@ -543,6 +554,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			ls.ToolModelOverride = ""
 			ls.PrevTurnMadeToolCalls = false
 			ls.StructuredOutputReminders = 0
+			ls.RetryOf = ""
 			ls.PrevAgentName = a.Name()
 		}
 
@@ -555,7 +567,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 
 		agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 		if err != nil {
-			sink.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err)))
+			r.emitError(ctx, sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sink)
 			return
 		}
 
@@ -645,6 +657,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			// Drain steer messages queued while idle or before the first model call
 			// (covers idle-window and first-turn-miss races).
 			if sr := r.drainAndEmitSteered(ctx, sess, a, sink); sr.drained {
+				ls.RetryOf = ""
 				if r.applySteering(ctx, sess, a, ls, sr, sink) {
 					return
 				}
@@ -727,6 +740,8 @@ type runState struct {
 	OverflowCompactions int    `json:"overflow_compactions,omitempty"`
 	ToolModelOverride   string `json:"tool_model_override,omitempty"`
 	PrevAgentName       string `json:"prev_agent_name,omitempty"`
+	// RetryOf survives an overflow compaction before the next model step.
+	RetryOf string `json:"retry_of,omitempty"`
 	// Context that session_start and user_prompt_submit hooks added to the
 	// run. It rides with every model call and never enters the transcript.
 	SessionStartMsgs       []chat.Message              `json:"session_start_msgs,omitempty"`
@@ -1036,7 +1051,9 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		}
 		return nil
 	}
-	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, ls.idleRetry, admitIdleRetry)
+	draft := r.newAnswerDraft(sess, a.Name())
+	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
+	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
 		endStreamSpan()
 		return nil, turnExit, turnEndReasonBudgetExceeded
@@ -1045,6 +1062,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
+			ls.RetryOf = res.RetryOf
 			return nil, turnContinue, turnEndReasonError
 		}
 		return nil, turnExit, turnEndReasonError
@@ -1141,12 +1159,13 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		events.Emit(Warning(warning, a.Name()))
 	}
 
-	msgUsage := r.recordAssistantMessage(ctx, sess, a, res, agentTools, modelID.String(), msgCost, events)
+	msgUsage := r.recordAssistantMessage(ctx, sess, a, draft, res, agentTools, modelID.String(), msgCost, events)
 
 	usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.LastMessage = msgUsage
 	usageEvent := NewTokenUsageEvent(sess.ID, a.Name(), usage).(*TokenUsageEvent)
 	usageEvent.AssistantMessageEmpty = strings.TrimSpace(res.Content) == "" && len(res.Calls) == 0
+	r.storeUsage(ctx, sess)
 	events.Emit(usageEvent)
 	if res.ProviderState != nil && res.ProviderState.CacheDiagnostics != nil {
 		d := res.ProviderState.CacheDiagnostics
@@ -1240,7 +1259,7 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 			attribute.Int("cagent.loop.consecutive_calls", consecutive),
 		)
 		sessionSpan.SetStatus(codes.Error, errMsg)
-		events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeLoopDetected, errMsg))
+		r.emitError(ctx, sess, ErrorCodeLoopDetected, errMsg, events)
 		r.notifyError(ctx, a, sess.ID, errMsg)
 		ls.resetToolCallCount()
 		return turnExit, turnEndReasonLoopDetected, true
@@ -1336,10 +1355,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// mid-stream interruption. Each follow-up gets a full
 	// undivided agent turn.
 	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
-		userMsg := session.UserMessage(followUp.Content, followUp.MultiContent...)
-		userMsg.Message.MessageID = uuid.NewV4().String()
-		pos := sess.AddMessage(userMsg)
-		events.Emit(userMessageEvent(userMsg.Message, sess.ID, pos))
+		r.addUserMessage(ctx, sess, followUp, events)
 		stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(ctx, sess, a, followUp.Content, events)
 		if stop {
 			slog.WarnContext(ctx, "user_followup_submit hook signalled run termination",
@@ -1416,15 +1432,17 @@ func shouldWarnOnCacheMiss(sess *session.Session, usage *MessageUsage) bool {
 	return false
 }
 
-// recordAssistantMessage adds the model's response to the session and returns
+// recordAssistantMessage adds the model's response to the session, storing it
+// in place of its streamed draft, and returns
 // per-message usage information for the token-usage event. Empty responses with
-// usage are kept for accounting; session prompt assembly filters them out.
+// usage or retry lineage are kept without adding an empty message to the prompt.
 // cost is the precomputed per-turn cost (see pricing.ComputeMessageCost); nil records
 // as 0, matching the previous "no pricing data" behaviour.
 func (r *LocalRuntime) recordAssistantMessage(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
+	draft *answerDraft,
 	res streamResult,
 	agentTools []tools.Tool,
 	modelID string,
@@ -1432,7 +1450,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	events EventSink,
 ) *MessageUsage {
 	if strings.TrimSpace(res.Content) == "" && len(res.Calls) == 0 && len(res.Media) == 0 {
-		if res.Usage == nil {
+		if res.Usage == nil && res.RetryOf == "" {
 			slog.DebugContext(ctx, "Skipping empty assistant message without usage", "agent", a.Name())
 			return nil
 		}
@@ -1495,6 +1513,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 
 	assistantMessage := chat.Message{
 		MessageID:         res.MessageID,
+		RetryOf:           res.RetryOf,
 		Role:              chat.MessageRoleAssistant,
 		Content:           res.Content,
 		ReasoningContent:  res.ReasoningContent,
@@ -1527,7 +1546,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// Sealed after name sanitization and media so the hash reflects what is persisted.
 	assistantMessage.AttachProviderState(res.ProviderState)
 
-	addAgentMessage(sess, a, &assistantMessage, events)
+	r.addAgentMessage(ctx, sess, a, draft, &assistantMessage, events)
 	slog.DebugContext(ctx, "Added assistant message to session", "agent", a.Name(), "total_messages", sess.AllMessageCount())
 
 	// Build per-message usage for the event.

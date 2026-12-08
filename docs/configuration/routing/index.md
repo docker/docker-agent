@@ -146,7 +146,7 @@ models:
         examples:
           - "First request pattern"
           - "Another request type"
-      - model: google/gemini-2.5-flash
+      - model: google/gemini-4-hydrogen
         examples:
           - "Different request pattern"
           - "Alternative query style"

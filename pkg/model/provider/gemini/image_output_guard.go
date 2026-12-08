@@ -5,8 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"google.golang.org/genai"
-
 	"github.com/docker/docker-agent/pkg/modelinfo"
 )
 
@@ -23,7 +21,7 @@ const (
 // ImageOutputRequestIncompatibleError is returned before any provider
 // dispatch when a request to an image-output-capable model
 // (output_capabilities.image: true) combines custom function tools (with
-// their required ToolConfig) or structured output. Gemini server-side built-in
+// streamed arguments) or structured output. Gemini server-side built-in
 // tools remain allowed. Title generation and compaction are always text-only
 // and bypass this guard.
 type ImageOutputRequestIncompatibleError struct {
@@ -56,16 +54,16 @@ func (e *ImageOutputRequestIncompatibleError) Error() string {
 // checkImageOutputRequestCompatibility rejects, before any provider dispatch,
 // an incompatible request when image output is enabled by configuration or the
 // models.dev catalogue.
-func (c *Client) checkImageOutputRequestCompatibility(ctx context.Context, imageOutputEnabled bool, config *genai.GenerateContentConfig, requestTools int) error {
-	if !imageOutputEnabled || c.ModelOptions.GeneratingTitle() || c.ModelOptions.Compacting() || c.ModelOptions.TextOnly() {
+func (c *Client) checkImageOutputRequestCompatibility(ctx context.Context, imageOutputEnabled, hasFunctionTools bool) error {
+	if !c.wantsImageOutput(imageOutputEnabled) {
 		return nil
 	}
 
 	var incompatibilities []imageOutputIncompatibility
-	if requestTools > 0 {
+	if hasFunctionTools {
 		incompatibilities = append(incompatibilities, imageOutputIncompatibleTools)
 	}
-	if config.ResponseMIMEType != "" || config.ResponseJsonSchema != nil {
+	if c.ModelOptions.StructuredOutput() != nil {
 		incompatibilities = append(incompatibilities, imageOutputIncompatibleStructuredOutput)
 	}
 	if len(incompatibilities) == 0 {
@@ -76,4 +74,11 @@ func (c *Client) checkImageOutputRequestCompatibility(ctx context.Context, image
 		incompatible.ToolCallSupport = c.ToolCallSupport(ctx)
 	}
 	return incompatible
+}
+
+// wantsImageOutput reports whether this chat request should ask Gemini for
+// text and image output. Title generation, compaction and text-only side
+// requests never do.
+func (c *Client) wantsImageOutput(imageOutputEnabled bool) bool {
+	return imageOutputEnabled && !c.ModelOptions.GeneratingTitle() && !c.ModelOptions.Compacting() && !c.ModelOptions.TextOnly()
 }

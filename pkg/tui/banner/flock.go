@@ -1,8 +1,12 @@
 package banner
 
 import (
+	"image"
+	"iter"
 	"math"
 	"time"
+
+	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
 const influenceRadius = 24.0
@@ -24,19 +28,8 @@ func (f *Flock) init() {
 	if f.dots != nil {
 		return
 	}
-	for y, line := range Lines {
-		for x, r := range []rune(line) {
-			if r < '⠀' || r > '⣿' {
-				continue
-			}
-			for dx := range 2 {
-				for dy := range 4 {
-					if byte(r-'⠀')&brailleBits[dx][dy] != 0 {
-						f.dots = append(f.dots, particle{homeX: x*2 + dx, homeY: y*4 + dy})
-					}
-				}
-			}
-		}
+	for _, home := range wordmarkDots() {
+		f.dots = append(f.dots, particle{homeX: home.X, homeY: home.Y})
 	}
 }
 
@@ -134,3 +127,53 @@ func (f *Flock) Step(elapsed time.Duration, progress float64, width int) (active
 
 // Displaced reports whether the flock owns a frame, including a resting hover.
 func (f *Flock) Displaced() bool { return len(f.dots) != 0 }
+
+// Near reports whether the pointer is within the influence radius of a dot.
+func (f *Flock) Near(x, y, progress float64, width int) bool {
+	for _, p := range f.dots {
+		px, py, _ := dustPosition(p.homeX, p.homeY, width, progress)
+		if px >= 0 && math.Hypot(float64(px)+p.x-x*2, float64(py)+p.y-y*4) < influenceRadius {
+			return true
+		}
+	}
+	return false
+}
+
+// Dots yields the settled wordmark dots, displacement included, in dot
+// coordinates with the wordmark frame's top-left cell at origin. Dust still
+// in flight is not solid.
+func (f *Flock) Dots(progress float64, paneWidth int, origin image.Point) iter.Seq[image.Point] {
+	base := image.Pt(origin.X*2, origin.Y*4)
+	return func(yield func(image.Point) bool) {
+		if f.dots == nil {
+			for _, home := range wordmarkDots() {
+				if x, y, settled := dustPosition(home.X, home.Y, paneWidth, progress); settled && !yield(base.Add(image.Pt(x, y))) {
+					return
+				}
+			}
+			return
+		}
+		for _, p := range f.dots {
+			if x, y, settled := f.position(p, progress, paneWidth); settled && !yield(base.Add(image.Pt(x, y))) {
+				return
+			}
+		}
+	}
+}
+
+func (f *Flock) position(p particle, progress float64, paneWidth int) (x, y int, settled bool) {
+	x, y, settled = dustPosition(p.homeX, p.homeY, paneWidth, progress)
+	return x + int(math.Round(p.x)), y + int(math.Round(p.y)), settled
+}
+
+// Paint draws the displaced wordmark with its top-left cell at origin.
+func (f *Flock) Paint(c *Canvas, progress float64, paneWidth int, origin image.Point) {
+	colors := rowColors(styles.Background)
+	for _, p := range f.dots {
+		if x, _, _ := dustPosition(p.homeX, p.homeY, paneWidth, progress); x < 0 {
+			continue
+		}
+		x, y, _ := f.position(p, progress, paneWidth)
+		c.Dot(x+origin.X*2, y+origin.Y*4, colors[p.homeY/4])
+	}
+}

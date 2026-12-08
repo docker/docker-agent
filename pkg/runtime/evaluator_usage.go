@@ -112,6 +112,9 @@ func (ac *evaluatorAccounting) record(ctx context.Context, name string, record e
 		evaluation.Usage = &chat.Usage{InputTokens: record.Usage.InputTokens, OutputTokens: record.Usage.OutputTokens}
 	}
 	ac.sess.AddEvaluation(evaluation)
+	ac.r.persist(ctx, ac.sess, "evaluator usage", func(ctx context.Context, store session.Store) error {
+		return store.AddEvaluation(ctx, ac.sess.ID, evaluation)
+	})
 	ac.events.Emit(&EvaluationUsageEvent{
 		Type: "evaluation_usage", SessionID: ac.sess.ID, Evaluation: evaluation,
 		AgentContext: newAgentContext(ac.a.Name()),
@@ -130,6 +133,7 @@ func (ac *evaluatorAccounting) record(ctx context.Context, name string, record e
 	contextLimit := ac.r.contextLimitForAgentModel(ctx, ac.a, ac.r.getEffectiveModelID(ctx, ac.a))
 	usage := SessionUsage(ac.sess, contextLimit, ac.a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.SnapshotOnly = true
+	ac.r.storeUsage(ctx, ac.sess)
 	ac.events.Emit(NewTokenUsageEvent(ac.sess.ID, ac.a.Name(), usage))
 	return valid
 }

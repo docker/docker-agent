@@ -312,7 +312,7 @@ func (r *LocalRuntime) runLiveCompactionRequest(ctx context.Context, sess *sessi
 		req.events.Emit(event)
 	})
 	if err := r.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink); err != nil {
-		sink.Emit(ErrorForSession(sess.ID, err.Error()))
+		r.emitError(ctx, sess, "", err.Error(), sink)
 	}
 	if !completed {
 		req.events.Emit(SessionCompactionCompleted(sess.ID, CompactionOutcomeSkipped, r.sessionAgentName(sess)))

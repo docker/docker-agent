@@ -224,9 +224,77 @@ func TestBlocksPrivateTargets(t *testing.T) {
 		"http://192.168.1.1/hook",
 		"http://100.100.100.200/hook",
 		"http://[::ffff:10.0.0.1]/hook",
+		"http://[2002:a9fe:a9fe::]:9/hook",
 	} {
 		err := s.deliver(t.Context(), &delivery{config: a2a.PushConfig{URL: target}, body: []byte("{}")})
 		require.ErrorIs(t, err, errBlockedTarget, target)
+	}
+}
+
+func TestIsBlockedIP(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		ip      string
+		blocked bool
+	}{
+		// Public controls
+		{"8.8.8.8", false},
+		{"1.1.1.1", false},
+		{"2001:4860:4860::8888", false},
+
+		// Existing blocked ranges
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"10.0.0.1", true},
+		{"172.16.0.1", true},
+		{"192.168.0.1", true},
+		{"169.254.169.254", true},
+		{"fe80::1", true},
+		{"fe80::1%eth0", true},
+		{"224.0.0.1", true},
+		{"0.0.0.0", true},
+		{"::", true},
+
+		// CGNAT RFC 6598 (100.64.0.0/10)
+		{"100.64.0.1", true},
+		{"100.127.255.254", true},
+		{"100.63.255.255", false},
+		{"100.128.0.1", false},
+
+		// IPv4-mapped form
+		{"::ffff:10.0.0.1", true},
+		{"::ffff:8.8.8.8", false},
+
+		// 6to4 (RFC 3056, 2002::/16)
+		{"2002:a9fe:a9fe::", true},
+		{"2002:0a00:0001::", true},
+		{"2002::1", true},
+		{"2001::1", false},
+		{"2003::1", false},
+
+		// NAT64 well-known (RFC 6052, 64:ff9b::/96)
+		{"64:ff9b::a9fe:a9fe", true},
+		{"64:ff9b::a00:1", true},
+		{"64:ff9c::1", false},
+
+		// NAT64 local-use (RFC 8215, 64:ff9b:1::/48)
+		{"64:ff9b:1::1", true},
+		{"64:ff9b:1:abcd::", true},
+		{"64:ff9b:2::1", false},
+
+		// Site-local (RFC 3879, fec0::/10)
+		{"fec0::1", true},
+		{"feff::1", true},
+		{"febf::1", true}, // below fec0::/10 and within link-local fe80::/10
+	}
+	for _, tt := range tests {
+		t.Run(tt.ip, func(t *testing.T) {
+			t.Parallel()
+			ip, err := netip.ParseAddr(tt.ip)
+			require.NoError(t, err, "failed to parse IP %q", tt.ip)
+			assert.Equal(t, tt.blocked, isBlockedIP(ip))
+		})
 	}
 }
 

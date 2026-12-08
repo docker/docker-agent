@@ -442,10 +442,11 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	}
 
 	// Persist the sub-session unconditionally — even on error, the partial
-	// transcript is the most valuable artifact for debugging. The persistence
-	// pipeline relies on SubSessionCompleted to write the sub-session's
-	// messages to the store; without this emission they are silently dropped.
+	// transcript is the most valuable artifact for debugging.
 	parent.AddLiveSubSession(s)
+	if !parent.IsSubSession() {
+		r.storeSubSession(ctx, parent.ID, s)
+	}
 	evts.Emit(SubSessionCompleted(parent.ID, s, callerAgent.Name()))
 
 	if subSessionErr == nil && ctx.Err() != nil {
@@ -581,16 +582,10 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Sessio
 	// paths.
 	parent.AddLiveSubSession(s)
 
-	// Mirror runForwarding's persistence, but write to the store directly
-	// instead of emitting SubSessionCompleted: runCollecting runs on a
-	// detached background goroutine, so routing through the shared observer
-	// chain would race the parent's live RunStream (the PersistenceObserver
-	// keeps unsynchronised streaming state). Without this the background
-	// sub-session never reaches the store — its tokens and cost are recorded
-	// as $0 and escape any spend accounting that reads the store. usageCtx is
-	// already detached, so a cancelled/stopped task still persists its
-	// transcript.
-	r.persistBackgroundSubSession(usageCtx, parent.ID, s)
+	// Without this the background sub-session never reaches the store — its
+	// tokens and cost are recorded as $0 and escape any spend accounting that
+	// reads the store.
+	r.storeSubSession(usageCtx, parent.ID, s)
 
 	if errMsg != "" {
 		return &agenttool.RunResult{ErrMsg: errMsg}
@@ -642,22 +637,6 @@ func backgroundAuthRequiredNote(child *agent.Agent) string {
 			"approve the OAuth prompt), then retry this task.",
 		strings.Join(needAuth, ", "),
 	)
-}
-
-// persistBackgroundSubSession writes a completed background sub-session to the
-// session store, linking it under parentID. It is the runCollecting analogue
-// of the SubSessionCompletedEvent that runForwarding emits: background tasks
-// have no live EventSink, so the persistence observer never sees them. Errors
-// are logged rather than surfaced — a failed persist must not change the tool
-// result the caller returns to the model.
-func (r *LocalRuntime) persistBackgroundSubSession(ctx context.Context, parentID string, sub *session.Session) {
-	if r.sessionStore == nil {
-		return
-	}
-	if err := r.sessionStore.AddSubSession(ctx, parentID, sub); err != nil {
-		slog.WarnContext(ctx, "Failed to persist background sub-session",
-			"parent_id", parentID, "sub_session_id", sub.ID, "error", err)
-	}
 }
 
 // SubAgentNames implements agenttool.SessionSubAgentResolver, which

@@ -62,7 +62,7 @@ func TestFallbackSpanServingModel(t *testing.T) {
 			executor := newFallbackExecutor()
 			executor.cooldowns = newCooldownManager(time.Now)
 			_, used, err := executor.execute(t.Context(), a, model, nil, nil, session.New(), &collectSink{},
-				allowance, func() error { return nil })
+				nil, "", allowance, func() error { return nil })
 			require.NoError(t, err)
 			assert.Same(t, model, used)
 			assert.Equal(t, wantAttempts, model.calls)

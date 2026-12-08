@@ -23,11 +23,11 @@ func TestNewClient_VertexAIWithoutTokenSourceFailsClosed(t *testing.T) {
 	}{
 		{
 			name: "project and location",
-			cfg:  &latest.ModelConfig{Provider: "google", Model: "gemini-2.0-flash", ProviderOpts: map[string]any{"project": "test-project", "location": "us-central1"}},
+			cfg:  &latest.ModelConfig{Provider: "google", Model: "gemini-3.8-flash", ProviderOpts: map[string]any{"project": "test-project", "location": "us-central1"}},
 		},
 		{
 			name: "GOOGLE_GENAI_USE_VERTEXAI",
-			cfg:  &latest.ModelConfig{Provider: "google", Model: "gemini-2.0-flash"},
+			cfg:  &latest.ModelConfig{Provider: "google", Model: "gemini-3.8-flash"},
 			env:  map[string]string{"GOOGLE_GENAI_USE_VERTEXAI": "1", "GOOGLE_CLOUD_PROJECT": "test-project", "GOOGLE_CLOUD_LOCATION": "us-central1"},
 		},
 	}

@@ -22,6 +22,13 @@ func WrapOpenAIError(err error) error {
 	if !ok {
 		return err
 	}
+	// Same "(Request-ID: ...)" form as the Anthropic SDK, so the ID survives
+	// into the summarized error and can be matched with server-side logs.
+	if apiErr.Response != nil {
+		if id := apiErr.Response.Header.Get("X-Request-Id"); id != "" {
+			err = fmt.Errorf("%w (Request-ID: %s)", err, id)
+		}
+	}
 	// The SDK no longer includes the response body in Error().
 	if raw := apiErr.RawJSON(); raw != "" {
 		err = fmt.Errorf("%w %s", err, portcullis.Redact(raw))

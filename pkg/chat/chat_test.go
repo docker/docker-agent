@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -114,6 +115,34 @@ func TestIsTextFile_KnownBinaryExtensions(t *testing.T) {
 			t.Parallel()
 			// These files don't exist, so byte-sniffing can't run either
 			assert.False(t, IsTextFile(f), "expected %s to not be detected as text", f)
+		})
+	}
+}
+
+func TestIsTextFile_RuneSplitAtSniffBoundary(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	prefix := strings.Repeat("a", 8*1024-1)
+
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "2-byte rune across boundary", content: prefix + "ñ and more text", want: true},
+		{name: "4-byte rune across boundary", content: prefix[2:] + "🐳 and more text", want: true},
+		{name: "invalid byte at boundary", content: prefix + "\xff and more text", want: false},
+		{name: "file ending in a truncated rune", content: prefix + "\xc3", want: false},
+		{name: "invalid continuation past boundary", content: prefix + "\xc3\x00", want: false},
+		{name: "crossing rune truncated at EOF", content: prefix + "\xe2\x82", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			file := filepath.Join(tmpDir, strings.ReplaceAll(tt.name, " ", "_")+".custom")
+			require.NoError(t, os.WriteFile(file, []byte(tt.content), 0o644))
+			assert.Equal(t, tt.want, IsTextFile(file))
 		})
 	}
 }

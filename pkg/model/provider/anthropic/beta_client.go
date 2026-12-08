@@ -126,7 +126,7 @@ func (c *Client) createBetaStream(
 		"message_count", len(params.Messages))
 
 	// Forward top_k from provider_opts (Anthropic natively supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !rejectsSampling(c.ModelConfig.Model) {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !thinkingEnabled && !rejectsSampling(c.ModelConfig.Model) {
 		params.TopK = param.NewOpt(topK)
 		slog.DebugContext(ctx, "Anthropic Beta provider_opts: set top_k", "value", topK)
 	}

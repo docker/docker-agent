@@ -922,6 +922,29 @@ func TestBuildInferenceConfig_SetsTempTopPWhenThinkingNotConfigured(t *testing.T
 	assert.InDelta(t, 0.9, *cfg.TopP, 0.01)
 }
 
+func TestBuildAdditionalModelRequestFields_TopKOnlyWithThinkingOff(t *testing.T) {
+	t.Parallel()
+
+	for name, budget := range map[string]*latest.ThinkingBudget{
+		"thinking off": nil,
+		"thinking on":  {Tokens: 16384},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := bedrockThinkingClient("global.anthropic.claude-sonnet-4-6", budget)
+			client.ModelConfig.ProviderOpts = map[string]any{"top_k": 5}
+
+			fields := decodeRequestFields(t, client.buildAdditionalModelRequestFields())
+			if budget == nil {
+				assert.InDelta(t, 5, fields["top_k"], 0)
+			} else {
+				assert.Contains(t, fields, "thinking")
+				assert.NotContains(t, fields, "top_k")
+			}
+		})
+	}
+}
+
 func TestBuildInferenceConfig_SetsTempTopPWhenThinkingBudgetInvalid(t *testing.T) {
 	t.Parallel()
 

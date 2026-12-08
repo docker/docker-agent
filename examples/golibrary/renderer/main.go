@@ -145,7 +145,7 @@ func run(ctx context.Context) error {
 
 	llm, err := gemini.NewClient(ctx, &latest.ModelConfig{
 		Provider: "google",
-		Model:    "gemini-2.5-flash",
+		Model:    "gemini-4-hydrogen",
 	}, environment.NewDefaultProvider())
 	if err != nil {
 		return err

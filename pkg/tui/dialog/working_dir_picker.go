@@ -15,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/fsx"
 	"github.com/docker/docker-agent/pkg/tui/components/scrollview"
+	"github.com/docker/docker-agent/pkg/tui/components/toolcommon"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
@@ -49,12 +50,9 @@ type dirEntry struct {
 	kind dirEntryKind
 }
 
-// truncatePath shortens a path to fit within maxLen, prefixing with "…" when truncated.
-func truncatePath(path string, maxLen int) string {
-	if len(path) <= maxLen {
-		return path
-	}
-	return "…" + path[len(path)-(maxLen-1):]
+// truncatePath shortens a path to fit within maxWidth display columns, prefixing with "…" when truncated.
+func truncatePath(path string, maxWidth int) string {
+	return toolcommon.TruncateTextLeft(pathEscaper.Replace(path), maxWidth)
 }
 
 const (

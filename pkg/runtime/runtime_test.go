@@ -2936,9 +2936,8 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	// unconditionally so the TUI's streamDepth counter stays balanced and
 	// the user sees the error context.
 	//
-	// SubSessionCompletedEvent must fire: the persistence pipeline
-	// (PersistenceObserver) writes the sub-session to the store on this
-	// event; without it the store never learns the sub-session existed.
+	// SubSessionCompletedEvent must fire so consumers learn the sub-session
+	// completed.
 	close(evts)
 	var sawSubSessionCompleted, sawErrorEvent bool
 	for ev := range evts {
@@ -2952,7 +2951,7 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	assert.True(t, sawErrorEvent,
 		"ErrorEvent must be forwarded to the parent sink to keep TUI streamDepth balanced")
 	assert.True(t, sawSubSessionCompleted,
-		"SubSessionCompletedEvent must fire on the error path so observers persist the sub-session")
+		"SubSessionCompletedEvent must fire on the error path")
 }
 
 // TestDenyOverridesYoloMode verifies that Deny permissions take precedence over the yolo flag.

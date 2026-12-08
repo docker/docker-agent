@@ -1164,6 +1164,16 @@ func rebuildStyles() {
 		Background(BackgroundAlt).
 		Bold(true)
 
+	StickyUserMessageStyle = BaseStyle.
+		Foreground(TextSecondary).
+		Background(BackgroundAlt).
+		Italic(true)
+
+	StickyUserMessageMarkerStyle = BaseStyle.
+		Foreground(Accent).
+		Background(BackgroundAlt).
+		Bold(true)
+
 	AssistantMessageStyle = BaseMessageStyle.Padding(0, 1)
 
 	WelcomeMessageStyle = BaseMessageStyle.

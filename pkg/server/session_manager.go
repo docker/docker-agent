@@ -1442,8 +1442,8 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 		return ErrSessionNotRunning
 	}
 
-	// Mirror + persist mid-turn session mutations synchronously —
-	// PersistenceObserver only persists on OnRunStart. Legacy verbs
+	// Mirror + persist mid-turn session mutations synchronously — the
+	// runtime only stores session metadata when a run starts. Legacy verbs
 	// (approve-session, approve-safe, approve-safer) are normalized
 	// so old clients keep working.
 	resumeType := runtime.NormalizeResumeType(runtime.ResumeType(confirmation))

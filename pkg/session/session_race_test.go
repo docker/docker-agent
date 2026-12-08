@@ -212,7 +212,7 @@ func TestSetTitleAndSetTokensAndCost(t *testing.T) {
 // TestSetTitleSetTokensAndCostConcurrent pins the data-race fix for the
 // session's scalar metadata: Title, InputTokens/OutputTokens, and Cost used
 // to be written directly cross-goroutine (e.g. the server's title updates
-// racing the persistence observer's UpdateSession snapshot). SetTitle and
+// racing the runtime's UpdateSession snapshot). SetTitle and
 // SetTokensAndCost must take s.mu so writers cannot race each other or the
 // locked readers (TitleSnapshot, Usage, TokensAndCost). Run with -race.
 //

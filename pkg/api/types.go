@@ -255,8 +255,8 @@ type AddSummaryRequest struct {
 	// Tokens is the legacy wire name for FirstKeptEntry, kept so older
 	// clients keep working. Deprecated: use FirstKeptEntry.
 	Tokens int `json:"tokens,omitempty"`
-	// FirstKeptEntry is the index of the first message kept verbatim
-	// during the compaction this summary came from.
+	// FirstKeptEntry is the index in [session.ConversationItems] of the first
+	// message kept verbatim during the compaction this summary came from.
 	FirstKeptEntry int         `json:"first_kept_entry,omitempty"`
 	Cost           float64     `json:"cost,omitempty"`
 	Model          string      `json:"model,omitempty"`

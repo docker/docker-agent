@@ -8,58 +8,92 @@ import (
 
 	"github.com/docker/portcullis"
 	"google.golang.org/genai"
+	"google.golang.org/genai/interactions/models/apierrors"
+	"google.golang.org/genai/interactions/models/interactions"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/modelerrors"
 )
 
-// wrapGeminiError wraps a Gemini SDK error in a *modelerrors.StatusError
-// to carry HTTP status code metadata for the retry loop, and — for HTTP 400
-// rejections — decorates it with a bounded [RequestRejectionCategory] and an
-// action-oriented [APIRejectionError] message that also preserves a bounded,
-// sanitized rendering of the SDK's own Message (see [sanitizeAPIErrorMessage]).
-// The category is derived only from keyword matching against that same
-// Message field; Details (the raw response body) is never inspected or
-// surfaced.
-//
-// Gemini's *genai.APIError does not expose *http.Response, so no Retry-After
-// header extraction is possible; the RetryAfter field will be zero.
-// Non-Gemini errors (e.g. io.EOF, network errors) pass through unchanged.
+// ErrInvalidFunctionCall is returned when Gemini fails to produce a valid
+// function call.
+var ErrInvalidFunctionCall = modelerrors.ErrInvalidFunctionCall
+
+// apiError is the part of an SDK HTTP error the retry loop and rejection
+// classification need. message is the provider's own error message, never
+// the raw response body.
+type apiError struct {
+	status   int
+	message  string
+	response *http.Response
+}
+
+// asAPIError extracts an HTTP error from the Interactions SDK, or from the
+// GenAI SDK used for embeddings.
+func asAPIError(err error) (apiError, bool) {
+	if e, ok := errors.AsType[*apierrors.CreateInteractionClientError](err); ok {
+		return interactionAPIError(e.Error_, e.HTTPMeta.Response), true
+	}
+	if e, ok := errors.AsType[*apierrors.CreateInteractionServerError](err); ok {
+		return interactionAPIError(e.Error_, e.HTTPMeta.Response), true
+	}
+	if e, ok := errors.AsType[*apierrors.APIError](err); ok {
+		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse}, true
+	}
+	if e, ok := errors.AsType[*apierrors.ResponseValidationError](err); ok {
+		return apiError{status: e.StatusCode, message: e.Message, response: e.RawResponse}, true
+	}
+	// The GenAI SDK returns APIError by value.
+	if e, ok := errors.AsType[genai.APIError](err); ok {
+		return apiError{status: e.Code, message: e.Message}, true
+	}
+	return apiError{}, false
+}
+
+func interactionAPIError(body interactions.Error, response *http.Response) apiError {
+	e := apiError{response: response}
+	if response != nil {
+		e.status = response.StatusCode
+	}
+	if body.Message != nil {
+		e.message = *body.Message
+	}
+	return e
+}
+
+// wrapGeminiError wraps an SDK HTTP error in a *modelerrors.StatusError so
+// the retry loop sees the status code and Retry-After header. HTTP 400
+// rejections are decorated with a bounded [RequestRejectionCategory] derived
+// only from the provider's message. Other errors pass through unchanged.
 func wrapGeminiError(err error) error {
 	if err == nil {
 		return nil
 	}
-	// google.golang.org/genai's newAPIError returns APIError by value (see
-	// its `func (e APIError) Error() string`), never a pointer, so the type
-	// parameter here must match a value type. Asserting *genai.APIError
-	// would silently never match, letting every Gemini error through
-	// unclassified and unwrapped (no StatusCode, no category).
-	apiErr, ok := errors.AsType[genai.APIError](err)
+	apiErr, ok := asAPIError(err)
 	if !ok {
 		return err
 	}
 
 	wrapped := err
-	if apiErr.Code == http.StatusBadRequest {
-		category, _ := classifyByMessage(apiErr.Message)
-		wrapped = &APIRejectionError{APIError: apiErr, Category: category}
+	if apiErr.status == http.StatusBadRequest {
+		category, _ := classifyByMessage(apiErr.message)
+		wrapped = &APIRejectionError{Category: category, Message: apiErr.message, err: err}
 	}
-
-	// Pass nil for resp — Gemini doesn't expose *http.Response.
-	return modelerrors.WrapHTTPError(apiErr.Code, nil, wrapped)
+	return modelerrors.WrapHTTPError(apiErr.status, apiErr.response, wrapped)
 }
 
-// APIRejectionError adds a fixed category hint and a bounded, sanitized SDK
-// message. Message may contain a raw response body in SDK fallback paths;
-// Details is not inspected or surfaced. Retaining message context supports
-// phrase-based overflow/retry classification and useful authentication errors.
+// APIRejectionError adds a fixed category hint and a bounded, sanitized
+// provider message to an HTTP 400. Retaining message context supports
+// phrase-based overflow/retry classification.
 type APIRejectionError struct {
-	genai.APIError
-
 	Category RequestRejectionCategory
+	// Message is the provider's raw error message.
+	Message string
+
+	err error
 }
 
-func (e *APIRejectionError) Unwrap() error { return e.APIError }
+func (e *APIRejectionError) Unwrap() error { return e.err }
 
 func (e *APIRejectionError) Error() string {
 	msg := fmt.Sprintf("provider rejected the request (%s): %s", e.Category, categoryHint(e.Category))
@@ -69,27 +103,81 @@ func (e *APIRejectionError) Error() string {
 	return msg
 }
 
+// streamErrorStatuses maps google.rpc status names found in mid-stream error
+// codes to HTTP statuses, so the runtime retries them like HTTP errors.
+var streamErrorStatuses = []struct {
+	code   string
+	status int
+}{
+	{"RESOURCE_EXHAUSTED", http.StatusTooManyRequests},
+	{"UNAVAILABLE", http.StatusServiceUnavailable},
+	{"DEADLINE_EXCEEDED", http.StatusGatewayTimeout},
+	{"INTERNAL", http.StatusInternalServerError},
+}
+
+// streamEventError converts an error event received mid-stream.
+func streamEventError(e *interactions.Error) error {
+	var code, message string
+	if e != nil && e.Code != nil {
+		code = *e.Code
+	}
+	if e != nil && e.Message != nil {
+		message = *e.Message
+	}
+	var parts []string
+	for _, part := range []string{code, message} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	err := providerFailure("gemini", strings.Join(parts, ": "))
+	if errors.Is(err, ErrInvalidFunctionCall) {
+		return err
+	}
+	normalized := strings.ToUpper(strings.ReplaceAll(code, "-", "_"))
+	for _, s := range streamErrorStatuses {
+		if strings.Contains(normalized, s.code) {
+			return modelerrors.WrapHTTPError(s.status, nil, err)
+		}
+	}
+	return err
+}
+
+// interactionError reports an interaction that ended without completing.
+func interactionError(status interactions.InteractionStatus, detail string) error {
+	return providerFailure(fmt.Sprintf("gemini: interaction %s", status), detail)
+}
+
+// invalidFunctionCallMarkers identify Gemini's malformed or unexpected tool
+// call failures, which the runtime retries.
+var invalidFunctionCallMarkers = []string{
+	"malformed_function_call", "malformed function call",
+	"unexpected_tool_call", "unexpected tool call",
+}
+
+func providerFailure(prefix, message string) error {
+	lower := strings.ToLower(message)
+	for _, marker := range invalidFunctionCallMarkers {
+		if strings.Contains(lower, marker) {
+			return fmt.Errorf("%s: %w: %s", prefix, ErrInvalidFunctionCall, message)
+		}
+	}
+	if message == "" {
+		return errors.New(prefix)
+	}
+	return fmt.Errorf("%s: %s", prefix, message)
+}
+
 // maxSanitizedAPIErrorMessageBytes bounds the provider message preserved in
-// [APIRejectionError.Error], independent of the unrelated field-length bound
-// pkg/chat applies to display-name-shaped fields: this is free-form
-// provider text, and downstream substring classification (e.g.
-// modelerrors' "input token count" / "number of function response parts"
-// patterns) needs enough of it intact to keep matching, while still staying
-// well short of a provider's full, unbounded response body.
+// [APIRejectionError.Error]: enough for downstream substring classification
+// (e.g. "input token count"), well short of an unbounded response body.
 const maxSanitizedAPIErrorMessageBytes = 300
 
-// sanitizeAPIErrorMessage returns a bounded, single-line, secret-redacted,
-// JSON-envelope-neutralized rendering of message — intended to be called
-// with a Gemini [genai.APIError]'s own Message field, never Details (the
-// raw response body). Control characters and newlines are collapsed to
-// single spaces, '{' and '}' are rewritten to '(' and ')' so a
-// JSON-object-shaped envelope embedded in Message (e.g. a proxy forwarding
-// an upstream body verbatim) can't later be re-parsed by
-// modelerrors.StatusError.Error (see parseProviderError in pkg/modelerrors)
-// and have its own fields substituted for this package's category/hint,
-// [portcullis.Redact] scrubs any recognizable credential/secret span, and
-// the result is truncated to [maxSanitizedAPIErrorMessageBytes] via
-// [chat.TruncateUTF8Bytes]. An empty message returns "".
+// sanitizeAPIErrorMessage returns a bounded, single-line, secret-redacted
+// rendering of a provider message. Braces are rewritten to parentheses so a
+// JSON envelope embedded in the message (e.g. a proxy forwarding an upstream
+// body) can't be re-parsed by modelerrors.StatusError.Error and override this
+// package's category and hint.
 func sanitizeAPIErrorMessage(message string) string {
 	if message == "" {
 		return ""

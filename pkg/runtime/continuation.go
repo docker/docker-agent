@@ -11,11 +11,13 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 )
 
-// appendSteerAndEmit adds a steer message to the session and emits the corresponding event.
-func (r *LocalRuntime) appendSteerAndEmit(sess *session.Session, sm QueuedMessage, events EventSink) {
-	msg := session.UserMessage(sm.Content, sm.MultiContent...)
+// addUserMessage appends a user message to sess, stores it and emits
+// UserMessage.
+func (r *LocalRuntime) addUserMessage(ctx context.Context, sess *session.Session, qm QueuedMessage, events EventSink) {
+	msg := session.UserMessage(qm.Content, qm.MultiContent...)
 	msg.Message.MessageID = uuid.NewV4().String()
 	pos := sess.AddMessage(msg)
+	r.storeMessage(ctx, sess, msg)
 	events.Emit(userMessageEvent(msg.Message, sess.ID, pos))
 }
 
@@ -70,7 +72,7 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 		if i < len(steered)-1 {
 			sm = appendNewlineToQueuedMessage(sm)
 		}
-		r.appendSteerAndEmit(sess, sm, events)
+		r.addUserMessage(ctx, sess, sm, events)
 	}
 	stop, stopMsg, ctxMsgs := r.executeUserSteeringMessagesSubmitHooks(ctx, sess, a, contents, events)
 	return steerResult{

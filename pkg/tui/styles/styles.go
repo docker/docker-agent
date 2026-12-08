@@ -219,6 +219,12 @@ var (
 	ErrorMessageStyle        lipgloss.Style
 	SelectedMessageStyle     lipgloss.Style
 	SelectedUserMessageStyle lipgloss.Style
+
+	// StickyUserMessageStyle styles the floating header that pins the current
+	// turn's user message while it is scrolled out of view.
+	StickyUserMessageStyle lipgloss.Style
+	// StickyUserMessageMarkerStyle styles the leading marker of that header.
+	StickyUserMessageMarkerStyle lipgloss.Style
 )
 
 // Dialog Styles

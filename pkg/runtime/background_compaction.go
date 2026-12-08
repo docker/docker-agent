@@ -91,8 +91,8 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 	}
 	outcome := CompactionOutcomeSkipped
 	// A manual/overflow compaction or history edit supersedes this snapshot.
-	items := sess.MessagesSnapshot()
-	original := b.snapshot.Messages
+	items := session.ConversationItems(sess.MessagesSnapshot())
+	original := session.ConversationItems(b.snapshot.Messages)
 	valid := len(items) >= len(original) && r.resolveSessionAgent(sess) == b.agent
 	if valid {
 		before, err1 := json.Marshal(original)
@@ -122,6 +122,7 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 		b.applied = outcome == CompactionOutcomeApplied
 		modelID := r.getEffectiveModelID(ctx, b.agent)
 		limit := r.effectiveContextLimit(ctx, b.agent, r.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
+		r.storeUsage(ctx, sess)
 		events.Emit(NewTokenUsageEvent(sess.ID, b.agent.Name(), SessionUsage(sess, limit, b.agent.CompactionTrigger().EffectiveFraction(limit))))
 	}
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, b.agent.Name()))
