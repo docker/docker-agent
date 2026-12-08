@@ -54,25 +54,12 @@ func renderParticles(progress float64, paneWidth int) []string {
 	for y := range cells {
 		cells[y] = make([]byte, paneWidth)
 	}
-	for y, line := range Lines {
-		for x, r := range []rune(line) {
-			if r < '⠀' || r > '⣿' {
-				continue
-			}
-			bits := byte(r - '⠀')
-			for dx := range 2 {
-				for dy := range 4 {
-					if bits&brailleBits[dx][dy] == 0 {
-						continue
-					}
-					px, py, _ := dustPosition(x*2+dx, y*4+dy, paneWidth, progress)
-					if px < 0 || px >= paneWidth*2 || py < 0 || py >= Height*4 {
-						continue
-					}
-					cells[py/4][px/2] |= brailleBits[px%2][py%4]
-				}
-			}
+	for _, dot := range wordmarkDots() {
+		px, py, _ := dustPosition(dot.X, dot.Y, paneWidth, progress)
+		if px < 0 || px >= paneWidth*2 || py < 0 || py >= Height*4 {
+			continue
 		}
+		cells[py/4][px/2] |= brailleBits[px%2][py%4]
 	}
 	lines := make([]string, Height)
 	for y, row := range cells {

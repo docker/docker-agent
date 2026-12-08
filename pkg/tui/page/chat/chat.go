@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"image"
 	"log/slog"
 	"slices"
 	"strings"
@@ -657,8 +656,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case animation.TickMsg:
 		before, after := msg.ElapsedBounds()
 		if p.bannerSnowMotion.IsActive() {
-			sl := p.computeSidebarLayout()
-			p.bannerSnow.Advance(after-before, image.Pt(sl.chatWidth, sl.chatHeight))
+			p.advanceSnow(after - before)
 			msg.MarkDirty()
 		}
 		if p.bannerMotion.IsActive() {
