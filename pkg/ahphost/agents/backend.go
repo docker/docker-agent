@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -188,6 +189,8 @@ func (b *Backend) chatOn(ctx context.Context, loaded *teamloader.LoadResult, pro
 		runtime.WithNamedBudgets(loaded.Budgets, loaded.AgentBudgets),
 		// Background agents' questions are declined: no turn shows them.
 		runtime.WithForegroundElicitationOnly(),
+		// The client runs its tools and asks its own user about them.
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
 		// Same tracer scope as the CLI, or runtime spans are no-ops.
 		runtime.WithTracer(otel.Tracer(version.AppName)),
 	)
