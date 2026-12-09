@@ -127,6 +127,11 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 
 	r.telemetry.RecordSessionEnd(ctx)
 
+	// End the stream's span (runtime.session) before closing the channel:
+	// consumers return as soon as it closes, and the process may then shut
+	// telemetry down and exit.
+	trace.SpanFromContext(ctx).End()
+
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
 
@@ -247,7 +252,6 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		)
 	}
 	ctx, sessionSpan := r.startSpan(ctx, "runtime.session", trace.WithAttributes(sessionAttrs...))
-	defer sessionSpan.End()
 
 	// Swap in this stream's events channel for elicitation and save the
 	// previous one so it can be restored on teardown. This allows nested
@@ -283,7 +287,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
-		r.finalizeEventChannel(ctx, sess, streamReason, streamFinishReason, prevElicitationCh, events)
+		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
 		}

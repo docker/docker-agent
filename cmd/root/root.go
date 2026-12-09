@@ -33,6 +33,7 @@ import (
 
 type rootFlags struct {
 	enableOtel  bool
+	otelFlushes []func()
 	debugMode   bool
 	logFilePath string
 	logFile     io.Closer
@@ -60,6 +61,11 @@ func resolveDataDir(flagValue string) (string, error) {
 }
 
 func NewRootCmd() *cobra.Command {
+	cmd, _ := newRootCmd()
+	return cmd
+}
+
+func newRootCmd() (*cobra.Command, *rootFlags) {
 	var flags rootFlags
 
 	cmd := &cobra.Command{
@@ -127,9 +133,10 @@ We collect anonymous usage data to help improve docker agent. To disable:
 			telemetry.SetGlobalTelemetryDebugMode(flags.debugMode)
 
 			if flags.enableOtel {
-				if err := initOTelSDK(cmd.Context()); err != nil {
+				if flush, err := initOTelSDK(cmd.Context()); err != nil {
 					slog.Warn("Failed to initialize OpenTelemetry SDK", "error", err)
 				} else {
+					flags.otelFlushes = append(flags.otelFlushes, flush)
 					slog.Debug("OpenTelemetry SDK initialized successfully")
 				}
 			}
@@ -205,7 +212,14 @@ We collect anonymous usage data to help improve docker agent. To disable:
 		newAskpassCmd(),
 	)
 
-	return cmd
+	return cmd, &flags
+}
+
+func (f *rootFlags) flushOTel() {
+	for _, flush := range f.otelFlushes {
+		flush()
+	}
+	f.otelFlushes = nil
 }
 
 func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, args ...string) error {
@@ -238,7 +252,7 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 		selfupdate.Run(ctx, stdin, stderr, reExecEnv...)
 	}
 
-	rootCmd := NewRootCmd()
+	rootCmd, flags := newRootCmd()
 	rootCmd.SetIn(stdin)
 	rootCmd.SetOut(stdout)
 	rootCmd.SetErr(stderr)
@@ -266,10 +280,19 @@ func Execute(ctx context.Context, stdin io.Reader, stdout, stderr io.Writer, arg
 	// framework and print docker usage to stdout — corrupting the password
 	// sudo reads. Force the standalone cobra path so the subcommand dispatches.
 	if runningStandalone || isAskpassInvocation(args) {
+		// main calls os.Exit right after, so flush telemetry before returning.
+		defer flags.flushOTel()
 		return rootCmd.Execute()
 	}
 
 	plugin.Run(func(dockerCLI command.Cli) *cobra.Command {
+		// plugin.Run exits the process on error, so flush from a cobra
+		// finalizer: it runs after the plugin's command instrumentation has
+		// recorded its metric, and also when a pre-run hook or the command
+		// fails. Registered before the plugin's own finalizer, which gives
+		// the providers a much shorter shutdown deadline.
+		cobra.OnFinalize(flags.flushOTel)
+
 		// Force to the name of the docker command
 		rootCmd.Use = "agent"
 

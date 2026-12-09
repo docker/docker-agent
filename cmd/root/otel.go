@@ -32,25 +32,27 @@ import (
 
 const AppName = version.AppName
 
-// initOTelSDK initializes OpenTelemetry SDK with OTLP exporter
-func initOTelSDK(ctx context.Context) (err error) {
+// initOTelSDK initializes OpenTelemetry SDK with OTLP exporter. The returned
+// function flushes and shuts down the providers; it must run before the process
+// exits, otherwise whatever is still buffered is lost.
+func initOTelSDK(ctx context.Context) (flush func(), err error) {
 	res, err := newOTelResource()
 	if err != nil {
-		return fmt.Errorf("failed to create resource: %w", err)
+		return nil, fmt.Errorf("failed to create resource: %w", err)
 	}
 
 	endpoint := os.Getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
 
 	tp, err := newTracerProvider(ctx, res, endpoint)
 	if err != nil {
-		return fmt.Errorf("failed to create tracer provider: %w", err)
+		return nil, fmt.Errorf("failed to create tracer provider: %w", err)
 	}
 	otel.SetTracerProvider(tp)
 
 	mp, err := newMeterProvider(ctx, res, endpoint)
 	if err != nil {
 		_ = shutdownTracerProvider(ctx, tp)
-		return fmt.Errorf("failed to create meter provider: %w", err)
+		return nil, fmt.Errorf("failed to create meter provider: %w", err)
 	}
 	otel.SetMeterProvider(mp)
 
@@ -63,7 +65,7 @@ func initOTelSDK(ctx context.Context) (err error) {
 		defer cancel()
 		_ = mp.Shutdown(shutdownCtx)
 		_ = shutdownTracerProvider(ctx, tp)
-		return fmt.Errorf("failed to create logger provider: %w", err)
+		return nil, fmt.Errorf("failed to create logger provider: %w", err)
 	}
 	otel.SetLoggerProvider(lp)
 
@@ -85,16 +87,15 @@ func initOTelSDK(ctx context.Context) (err error) {
 		return otelhttp.NewTransport(rt)
 	})
 
-	go func() {
-		<-ctx.Done()
+	return func() {
 		// Flush in dependency order: logs and metrics first (they may
 		// reference active spans), then traces. Each provider gets its
 		// own 5s budget so a slow exporter can't starve the others —
 		// sharing a single timeout meant a stuck logs endpoint silently
 		// dropped buffered metrics and spans.
 		shutdown := func(fn func(context.Context) error) {
-			// ctx is already cancelled here (we waited on ctx.Done()), so
-			// detach from its cancellation while keeping its trace context.
+			// ctx may already be cancelled (e.g. Ctrl+C), so detach from
+			// its cancellation while keeping its trace context.
 			c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_ = fn(c)
@@ -102,9 +103,7 @@ func initOTelSDK(ctx context.Context) (err error) {
 		shutdown(lp.Shutdown)
 		shutdown(mp.Shutdown)
 		shutdown(tp.Shutdown)
-	}()
-
-	return nil
+	}, nil
 }
 
 // newTracerProvider builds the SDK tracer provider with an OTLP/HTTP
