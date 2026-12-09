@@ -205,6 +205,229 @@ jobs:
           Add-MpPreference -ExclusionPath $paths
           Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
 
+      # Throwaway experiment (do not merge): paired A/B probe comparing
+      # inherited TMP/TEMP against runner.temp\tmp for file-backed SQLite tests.
+      - name: Record Windows storage and temp layout
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $probeDir = Join-Path $env:RUNNER_TEMP 'probe'
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+
+          $layout = & {
+            Write-Output "TMP=$env:TMP"
+            Write-Output "TEMP=$env:TEMP"
+            Write-Output "GetTempPath=$([IO.Path]::GetTempPath())"
+            Write-Output "ENV_GOTMPDIR=$env:GOTMPDIR"
+            Write-Output "GO_ENV_GOTMPDIR=$(go env GOTMPDIR)"
+            Write-Output "RUNNER_TEMP=$env:RUNNER_TEMP"
+
+            Write-Output '--- Get-Volume ---'
+            try {
+              Get-Volume -DriveLetter C,D | Format-Table -AutoSize | Out-String
+            } catch {
+              Write-Output "Get-Volume failed: $_"
+            }
+
+            Write-Output '--- Get-Partition ---'
+            try {
+              Get-Partition -DriveLetter C,D | Select-Object DriveLetter, DiskNumber | Format-Table -AutoSize | Out-String
+            } catch {
+              Write-Output "Get-Partition failed: $_"
+            }
+
+            Write-Output '--- Get-PhysicalDisk ---'
+            try {
+              Get-PhysicalDisk | Select-Object DeviceId, FriendlyName, MediaType, BusType, Size | Format-Table -AutoSize | Out-String
+            } catch {
+              Write-Output "Get-PhysicalDisk failed: $_"
+            }
+
+            Write-Output '--- Defender ExclusionPath ---'
+            try {
+              (Get-MpPreference).ExclusionPath | Out-String
+            } catch {
+              Write-Output "Get-MpPreference failed: $_"
+            }
+
+            Write-Output '--- Defender RealTimeProtectionEnabled ---'
+            try {
+              $status = Get-MpComputerStatus
+              Write-Output "RealTimeProtectionEnabled=$($status.RealTimeProtectionEnabled)"
+            } catch {
+              Write-Output "Get-MpComputerStatus failed: $_"
+            }
+          } | Out-String
+
+          Write-Output $layout
+          Set-Content -Path (Join-Path $probeDir 'layout.txt') -Value $layout -Encoding utf8NoBOM
+
+      - name: Probe Windows temp-directory performance
+        id: probe
+        continue-on-error: true
+        shell: pwsh
+        env:
+          PROBE_RUN_ID: ${{ github.run_id }}
+          PROBE_RUN_ATTEMPT: ${{ github.run_attempt }}
+          PROBE_SHA: ${{ github.sha }}
+          PROBE_RUNNER_NAME: ${{ runner.name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $probeDir = Join-Path $env:RUNNER_TEMP 'probe'
+          $altTmp = Join-Path $env:RUNNER_TEMP 'tmp'
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $altTmp | Out-Null
+
+          $metaFile = Join-Path $probeDir 'meta.txt'
+          @(
+            "run_id=$env:PROBE_RUN_ID"
+            "run_attempt=$env:PROBE_RUN_ATTEMPT"
+            "sha=$env:PROBE_SHA"
+            "runner_name=$env:PROBE_RUNNER_NAME"
+            "started_utc=$([DateTime]::UtcNow.ToString('o'))"
+          ) | Set-Content -Path $metaFile -Encoding utf8NoBOM
+
+          # Resolve test2json directly instead of invoking `go tool test2json`:
+          # cmd/go exports GOENV's GOTMPDIR into `go tool` children, which would
+          # force testing.T.TempDir() to runner.temp\go-tmp in both arms.
+          $test2json = (& go tool -n test2json | Select-Object -Last 1).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path $test2json)) {
+            throw "Failed to resolve test2json binary (exit=$LASTEXITCODE, path=$test2json)"
+          }
+
+          $builds = @(
+            @{ Dir = './pkg/session'; Bin = Join-Path $probeDir 'session.test.exe' },
+            @{ Dir = './pkg/session/sqlitestore'; Bin = Join-Path $probeDir 'sqlitestore.test.exe' },
+            @{ Dir = './pkg/memory/database/sqlite'; Bin = Join-Path $probeDir 'memory-sqlite.test.exe' }
+          )
+
+          foreach ($b in $builds) {
+            Write-Output "Building $($b.Dir) -> $($b.Bin)"
+            & go test '-c' '-o' $b.Bin $b.Dir
+            if ($LASTEXITCODE -ne 0) {
+              throw "go test -c failed for $($b.Dir) with exit code $LASTEXITCODE"
+            }
+          }
+
+          # Run the in-memory control in its own invocation so parallel file-backed
+          # siblings cannot perturb its scheduling or test2json report flush timing.
+          $targets = @(
+            @{
+              Name  = 'session-file'
+              Pkg   = 'github.com/docker/docker-agent/pkg/session'
+              Bin   = Join-Path $probeDir 'session.test.exe'
+              Regex = '^TestThinkScratchpadSQLite.*$'
+            },
+            @{
+              Name  = 'session-control'
+              Pkg   = 'github.com/docker/docker-agent/pkg/session'
+              Bin   = Join-Path $probeDir 'session.test.exe'
+              Regex = '^TestStoreEvaluationImportNestedItems$'
+            },
+            @{
+              Name  = 'sqlitestore'
+              Pkg   = 'github.com/docker/docker-agent/pkg/session/sqlitestore'
+              Bin   = Join-Path $probeDir 'sqlitestore.test.exe'
+              Regex = '^TestNew_(RejectsNewerDatabase|TransientErrorPreservesDB|MigrationFailureRecovery)$'
+            },
+            @{
+              Name  = 'memory-sqlite'
+              Pkg   = 'github.com/docker/docker-agent/pkg/memory/database/sqlite'
+              Bin   = Join-Path $probeDir 'memory-sqlite.test.exe'
+              Regex = '^Test(AddMemory|AddMemoryWithCategory|GetMemories|DeleteMemory|SearchMemories|UpdateMemory|MigrationAddsCategory|MemoryDatabaseUsesWALAndBusyTimeout|DatabaseWithMultipleInstances|ConcurrentAddsPreserveAllRows|ConcurrentReadsDuringWrites|WriteCreatesPersistentLockFile)$'
+            }
+          )
+
+          $origTmp = $env:TMP
+          $origTemp = $env:TEMP
+          $origGoTmpDir = $env:GOTMPDIR
+          $order = @('A', 'B', 'B', 'A', 'A', 'B', 'B', 'A', 'A', 'B', 'B', 'A')
+          $resultsFile = Join-Path $probeDir 'results.tsv'
+          Set-Content -Path $resultsFile -Value "round`tarm`ttarget`tpkg`ttmp`ttemp`texit_code`telapsed_ms" -Encoding utf8NoBOM
+          $failed = $false
+
+          try {
+            Remove-Item Env:GOTMPDIR -ErrorAction SilentlyContinue
+
+            for ($i = 0; $i -lt $order.Count; $i++) {
+              $round = $i + 1
+              $arm = $order[$i]
+              if ($arm -eq 'A') {
+                $env:TMP = $origTmp
+                $env:TEMP = $origTemp
+              } else {
+                $env:TMP = $altTmp
+                $env:TEMP = $altTmp
+              }
+
+              $outFile = Join-Path $probeDir ('{0}-{1:D2}.json' -f $arm, $round)
+              Remove-Item -Force -ErrorAction SilentlyContinue $outFile
+
+              foreach ($t in $targets) {
+                Write-Output ("Round {0:D2}/12 arm={1} target={2} TMP={3}" -f $round, $arm, $t.Name, $env:TMP)
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                & $test2json '-p' $t.Pkg '-t' $t.Bin '-test.run' $t.Regex '-test.count=5' '-test.v' |
+                  Add-Content -Path $outFile -Encoding utf8NoBOM
+                $rc = $LASTEXITCODE
+                $sw.Stop()
+                Add-Content -Path $resultsFile -Value ("{0:D2}`t{1}`t{2}`t{3}`t{4}`t{5}`t{6}`t{7:F3}" -f $round, $arm, $t.Name, $t.Pkg, $env:TMP, $env:TEMP, $rc, $sw.Elapsed.TotalMilliseconds) -Encoding utf8NoBOM
+                if ($rc -ne 0) {
+                  Write-Warning ("Probe failure: round={0:D2} arm={1} target={2} exit_code={3}" -f $round, $arm, $t.Name, $rc)
+                  $failed = $true
+                }
+              }
+
+              # Confirm on the first A and B rounds that testing.T.TempDir()
+              # actually resolved under the arm's expected temp root.
+              if ($round -le 2) {
+                $expectedRoot = $(if ($env:TMP) { $env:TMP } else { $env:TEMP }).TrimEnd('\', '/')
+                $matchLine = Select-String -Path $outFile -SimpleMatch 'Backing up database from=' | Select-Object -First 1
+                if ($null -eq $matchLine) {
+                  throw "Temp-root verification failed: no 'Backing up database from=' line found in $outFile"
+                }
+                $evt = $matchLine.Line | ConvertFrom-Json
+                if ($evt.Output -notmatch 'from="([^"]+)"|from=(\S+)') {
+                  throw "Temp-root verification failed: could not parse path from '$($evt.Output)'"
+                }
+                $observedPath = if ($Matches[1]) { $Matches[1] -replace '\\\\', '\' } else { $Matches[2] }
+                Write-Output ("Verified round {0:D2} arm={1} observed t.TempDir() path: {2}" -f $round, $arm, $observedPath)
+                Add-Content -Path $metaFile -Value ("arm_{0}_observed_path={1}" -f $arm, $observedPath) -Encoding utf8NoBOM
+                if (-not $observedPath.StartsWith($expectedRoot + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                  throw "Temp-root mismatch in arm ${arm}: observed '$observedPath', expected prefix '$expectedRoot\'"
+                }
+                if ($arm -eq 'A' -and $observedPath.StartsWith($altTmp.TrimEnd('\', '/') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+                  throw "Arm A unexpectedly used Arm B temp root '$altTmp': observed '$observedPath'"
+                }
+              }
+            }
+          } finally {
+            $env:TMP = $origTmp
+            $env:TEMP = $origTemp
+            if ($null -ne $origGoTmpDir -and $origGoTmpDir -ne '') {
+              $env:GOTMPDIR = $origGoTmpDir
+            } else {
+              Remove-Item Env:GOTMPDIR -ErrorAction SilentlyContinue
+            }
+            Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $probeDir '*.test.exe')
+          }
+
+          if ($failed) {
+            Write-Output '::error::One or more probe rounds exited non-zero; see windows-temp-probe artifact.'
+            exit 1
+          }
+
+      - name: Upload temp probe results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-temp-probe
+          path: ${{ runner.temp }}/probe
+          retention-days: 14
+          if-no-files-found: ignore
+
       - name: Test
         run: task test-ci
 
@@ -216,6 +439,13 @@ jobs:
           path: ${{ runner.temp }}/go-test.json
           retention-days: 14
           if-no-files-found: ignore
+
+      - name: Fail job if temp probe failed
+        if: always() && steps.probe.outcome == 'failure'
+        shell: pwsh
+        run: |
+          Write-Output '::error::Temp probe step failed; see Probe Windows temp-directory performance and windows-temp-probe artifact.'
+          exit 1
 
   # Compile-only checks kept out of `test-linux` so they run alongside it.
   cross-compile:
