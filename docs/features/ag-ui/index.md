@@ -649,11 +649,12 @@ example.
 
 The model gets the parts in order, as documents of the prompt:
 
-- **Images** must be decodable, with a MIME type of the `image/` family, and
-  at most 16 million pixels. Large images are resized and transcoded, and the
+- **Images** must be decodable, with a MIME type of the `image/` family other
+  than a text one such as `image/svg+xml`, and at most 16 million pixels. Large images are resized and transcoded, and the
   model is told the new dimensions.
 - **Audio** needs a MIME type of the `audio/` family. A note tells the model
-  that the audio is not a transcript, since some providers drop it.
+  that the audio is not a transcript, since some providers drop it. A
+  `document` part with an `audio/` MIME type is handled the same way.
 - **Video** needs a MIME type of the `video/` family.
 - **Documents** of a text type (`text/*`, JSON, XML) must be UTF-8, at most
   5 MiB, and reach the model as text. Other types, such as PDF, are sent as
@@ -663,11 +664,14 @@ A model that does not accept a media kind (see the `capabilities` of the
 [model configuration](../../configuration/models/index.md#attachment-capability-overrides)) does not get those
 parts; the run goes on with the rest. A message without any text gets the
 marker `[Attachment: <type> <index>]` for each part it uses, so it is never
-empty once its parts are dropped.
+empty once its parts are dropped. When several new user messages are merged
+into one prompt, `<index>` counts the parts of the whole prompt, so two
+messages never share a marker.
 
 **A part the server cannot use does not fail the run**, as AG-UI requires: a
-URL or `file` source, an image that cannot be decoded or is too large, text
-that is not UTF-8, a MIME type that does not match the part type. The model
+URL or `file` source, a `data` source or `data:` URI that is not valid or
+decodes to more than 20 MiB, an image that cannot be decoded or is too large,
+text that is not UTF-8, a MIME type that does not match the part type. The model
 gets the placeholder `[Attachment: <type> <index> (content unavailable)]`
 instead, and the run starts with a `docker-agent.warning` custom event that
 names the message and part (`messages[0].content[2]: image part skipped: URL
@@ -681,9 +685,7 @@ Rejected with `400 Bad Request`, before anything is stored:
 - a media part without a `source` object, with a `source.type` other than
   `data`, `url` or `file`, or without a string `source.value`;
 - a `mimeType` that is not a string or not a MIME type, or a `data` source
-  without one;
-- a `data` source, or a `data:` URI, that is not valid or decodes to more than
-  20 MiB;
+  without one (a `null` `mimeType` counts as absent);
 - more than 32 media parts with a `data` source or a `data:` URI in what the
   request adds to the thread: its new user messages, and its results for the
   thread's pending frontend calls. Messages and results the thread already
@@ -692,10 +694,11 @@ Rejected with `400 Bad Request`, before anything is stored:
 The `id` and `metadata` of a part, and fields the server does not know, are
 ignored.
 
-`user_prompt_submit` hooks get the text of the prompt: the text parts, with
-the placeholders of skipped parts, the markers of media-only messages and the
-notes added for the model. They
-don't see the bytes of the attachments.
+`user_prompt_submit` hooks get the text of the prompt: the text parts, the
+content of text documents (`text/*`, JSON, XML), the placeholders of skipped
+parts, the markers of media-only messages and the notes added for the model.
+They don't see the bytes of binary attachments. The results of frontend
+tools are not prompts: the hooks don't see them.
 
 The whole request is bounded by `--max-request-size` (32 MiB by default),
 history included. AG-UI clients resend the whole conversation with every run,

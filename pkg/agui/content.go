@@ -110,7 +110,8 @@ func decodePart(item any) (contentPart, error) {
 		return contentPart{}, errors.New("source.value must be a string")
 	}
 	part := contentPart{kind: kind}
-	if raw, present := source["mimeType"]; present {
+	// null is how some clients write an absent optional field.
+	if raw := source["mimeType"]; raw != nil {
 		mimeType, ok := raw.(string)
 		if !ok {
 			return contentPart{}, errors.New("source.mimeType must be a string")
@@ -128,7 +129,8 @@ func decodePart(item any) (contentPart, error) {
 		}
 		data, err := promptattach.DecodeBase64(value)
 		if err != nil {
-			return contentPart{}, fmt.Errorf("source.value: %w", err)
+			part.skip = skipReason(err)
+			return part, nil
 		}
 		part.data = data
 	case sourceURL:
@@ -138,7 +140,8 @@ func decodePart(item any) (contentPart, error) {
 		}
 		mimeType, data, err := promptattach.DecodeDataURI(value)
 		if err != nil {
-			return contentPart{}, fmt.Errorf("source.value: %w", err)
+			part.skip = skipReason(err)
+			return part, nil
 		}
 		if part.mimeType == "" {
 			part.mimeType = mimeType
@@ -166,22 +169,27 @@ func hasContent(parts []contentPart) bool {
 // attachments is the content of messages, as stored: the text the hooks see,
 // and the parts the model gets when a media part is used.
 type attachments struct {
+	// texts is the text of each message the hooks see, text documents
+	// included: they are user text too.
 	texts []string
 	parts []chat.MessagePart
 	used  bool
 	// warnings name the skipped parts, never their content.
 	warnings []string
+	// offset numbers the parts of merged messages as one prompt.
+	offset int
 }
 
 // add materializes the parts of the message at index msgIndex of the input.
 // It returns the text of the message: text parts, placeholders and notes.
 func (a *attachments) add(msgIndex int, parts []contentPart) string {
-	var texts []string
+	var texts, hookTexts []string
 	appendText := func(text string) {
 		if text == "" {
 			return
 		}
 		texts = append(texts, text)
+		hookTexts = append(hookTexts, text)
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeText, Text: text})
 	}
 	var markers []string
@@ -190,17 +198,22 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 			appendText(p.text)
 			continue
 		}
+		n := a.offset + i
 		doc, note, reason := materialize(p)
 		if reason != "" {
-			appendText(fmt.Sprintf("[Attachment: %s %d (content unavailable)]", p.kind, i))
+			appendText(fmt.Sprintf("[Attachment: %s %d (content unavailable)]", p.kind, n))
 			a.warnings = append(a.warnings, fmt.Sprintf("messages[%d].content[%d]: %s part skipped: %s", msgIndex, i, p.kind, reason))
 			continue
 		}
 		a.used = true
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: doc})
+		if doc.Source.InlineText != "" {
+			hookTexts = append(hookTexts, doc.Source.InlineText)
+		}
 		appendText(note)
-		markers = append(markers, fmt.Sprintf("[Attachment: %s %d]", p.kind, i))
+		markers = append(markers, fmt.Sprintf("[Attachment: %s %d]", p.kind, n))
 	}
+	a.offset += len(parts)
 	// A media-only message keeps some text: once the model's modalities strip
 	// its parts, an empty message is refused, and replayed on every turn.
 	if strings.TrimSpace(strings.Join(texts, "")) == "" {
@@ -208,9 +221,8 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 			appendText(marker)
 		}
 	}
-	text := strings.Join(texts, "\n")
-	a.texts = append(a.texts, text)
-	return text
+	a.texts = append(a.texts, strings.Join(hookTexts, "\n"))
+	return strings.Join(texts, "\n")
 }
 
 // multiContent returns the parts to store, or nil when the messages are text
@@ -228,10 +240,18 @@ func materialize(p contentPart) (*chat.Document, string, string) {
 		return nil, "", p.skip
 	}
 	mediaType, _, _ := mime.ParseMediaType(p.mimeType)
-	switch p.kind {
+	kind := p.kind
+	if kind == types.InputContentTypeDocument && strings.HasPrefix(mediaType, "audio/") {
+		kind = types.InputContentTypeAudio
+	}
+	switch kind {
 	case types.InputContentTypeImage, types.InputContentTypeVideo:
-		if !strings.HasPrefix(mediaType, p.kind+"/") {
+		if !strings.HasPrefix(mediaType, kind+"/") {
 			return nil, "", "the MIME type does not match the part type"
+		}
+		// An SVG image is XML: it would reach the model as text.
+		if promptattach.IsText(mediaType) {
+			return nil, "", "the " + kind + " format is not supported"
 		}
 	case types.InputContentTypeAudio:
 		canonical, ok := promptattach.AudioMIME(p.mimeType)
@@ -263,6 +283,8 @@ func skipReason(err error) string {
 		return "the content is too large"
 	case errors.Is(err, promptattach.ErrInvalidMIMEType):
 		return "the MIME type is invalid"
+	case errors.Is(err, promptattach.ErrInvalidEncoding):
+		return "the data is not valid base64 or a valid data URI"
 	}
 	return "the content cannot be used"
 }

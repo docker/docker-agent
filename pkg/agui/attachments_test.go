@@ -150,11 +150,12 @@ func TestAttachments_MediaKinds(t *testing.T) {
 		part map[string]any
 		want []string
 	}{
-		"pdf":           {dataPart("document", "application/pdf", []byte("%PDF-1.4\n%%EOF")), []string{"text:Read", "document:application/pdf"}},
-		"text document": {dataPart("document", "text/markdown", []byte("# Title")), []string{"text:Read", "document:text/markdown:# Title"}},
-		"json document": {dataPart("document", "application/json", []byte(`{"a":1}`)), []string{"text:Read", `document:application/json:{"a":1}`}},
-		"audio":         {dataPart("audio", "audio/wav", []byte("RIFF....WAVE")), []string{"text:Read", "document:audio/wav", "text:" + promptattach.AudioNote}},
-		"video":         {dataPart("video", "video/mp4", []byte("....ftypmp42")), []string{"text:Read", "document:video/mp4"}},
+		"pdf":            {dataPart("document", "application/pdf", []byte("%PDF-1.4\n%%EOF")), []string{"text:Read", "document:application/pdf"}},
+		"text document":  {dataPart("document", "text/markdown", []byte("# Title")), []string{"text:Read", "document:text/markdown:# Title"}},
+		"json document":  {dataPart("document", "application/json", []byte(`{"a":1}`)), []string{"text:Read", `document:application/json:{"a":1}`}},
+		"audio":          {dataPart("audio", "audio/wav", []byte("RIFF....WAVE")), []string{"text:Read", "document:audio/wav", "text:" + promptattach.AudioNote}},
+		"audio document": {dataPart("document", "audio/wav", []byte("RIFF....WAVE")), []string{"text:Read", "document:audio/wav", "text:" + promptattach.AudioNote}},
+		"video":          {dataPart("video", "video/mp4", []byte("....ftypmp42")), []string{"text:Read", "document:video/mp4"}},
 		"image data URI": {
 			sourcePart("image", "url", "data:image/png;base64,"+b64(pngImage(t))),
 			[]string{"text:Read", "document:image/png"},
@@ -191,6 +192,54 @@ func TestAttachments_BatchKeepsTheOrder(t *testing.T) {
 	assert.Equal(t, []string{"user: first\n\nsecond"}, prov.conversation(0))
 }
 
+// Placeholders and markers number the parts of merged messages as one prompt.
+func TestAttachments_BatchNumbersPartsAcrossMessages(t *testing.T) {
+	t.Parallel()
+
+	prov := multimodal(text("Both seen"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	second := userWith(dataPart("image", "image/png", pngImage(t)), sourcePart("image", "url", "https://example.com/a.png"))
+	second["id"] = "u2"
+	_, events, _ := server.post(t, partsInput("run-1", userWith(dataPart("image", "image/png", pngImage(t))), second))
+	assert.Equal(t, []string{"messages[1].content[1]: image part skipped: URL sources are not fetched"}, warningsOf(events))
+	assert.Equal(t, [][]string{{
+		"document:image/png", "text:[Attachment: image 0]",
+		"document:image/png", "text:[Attachment: image 2 (content unavailable)]",
+	}}, prov.parts(0, chat.MessageRoleUser))
+}
+
+// A text document is user text: the prompt hooks see it.
+func TestAttachments_HooksSeeTextDocuments(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, runtimeOpts := blockForbidden(t, &seen)
+	prov := multimodal(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = runtimeOpts
+
+	for name, part := range map[string]map[string]any{
+		"data":         dataPart("document", "text/plain", []byte("this is forbidden")),
+		"data-uri":     sourcePart("document", "url", "data:,this%20is%20forbidden"),
+		"json":         dataPart("document", "application/json", []byte(`{"say":"forbidden"}`)),
+		"only-content": dataPart("document", "text/markdown", []byte("# forbidden")),
+	} {
+		msg := userWith(textPart("see attached"), part)
+		if name == "only-content" {
+			msg = userWith(part)
+		}
+		msg["id"] = "u-" + name
+		lines := server.run(t, inputWith("thread-"+name, "run-1", []any{}, nil, msg))
+		assert.Contains(t, lines[len(lines)-1], "RUN_ERROR", name)
+	}
+	assert.Zero(t, prov.callCount())
+	require.Len(t, seen, 4)
+	for _, prompt := range seen {
+		assert.Contains(t, prompt, "forbidden")
+	}
+}
+
 // A part the server cannot use never fails the run: the model gets a
 // placeholder, the client a warning, and neither ever sees the source.
 func TestAttachments_UnusablePartsAreSkipped(t *testing.T) {
@@ -202,14 +251,30 @@ func TestAttachments_UnusablePartsAreSkipped(t *testing.T) {
 		part   map[string]any
 		reason string
 	}{
-		"http URL":          {sourcePart("image", "url", secretURL), "URL sources are not fetched"},
-		"file handle":       {sourcePart("document", "file", handle), "file sources are not resolved"},
-		"undecodable":       {dataPart("image", "image/png", []byte("not an image")), "the image cannot be decoded"},
-		"too many pixels":   {dataPart("image", "image/png", hugePNG(t)), "the image has too many pixels"},
-		"invalid text":      {dataPart("document", "text/plain", []byte{0xff, 0xfe}), "the text is not valid UTF-8 or is too large"},
-		"mismatched MIME":   {dataPart("image", "application/pdf", []byte("%PDF-1.4")), "the MIME type does not match the part type"},
-		"unsupported audio": {dataPart("audio", "video/mp4", []byte("....")), "the audio MIME type is not supported"},
-		"empty audio":       {dataPart("audio", "audio/wav", nil), "the audio is empty"},
+		"http URL":             {sourcePart("image", "url", secretURL), "URL sources are not fetched"},
+		"file handle":          {sourcePart("document", "file", handle), "file sources are not resolved"},
+		"undecodable":          {dataPart("image", "image/png", []byte("not an image")), "the image cannot be decoded"},
+		"too many pixels":      {dataPart("image", "image/png", hugePNG(t)), "the image has too many pixels"},
+		"invalid text":         {dataPart("document", "text/plain", []byte{0xff, 0xfe}), "the text is not valid UTF-8 or is too large"},
+		"mismatched MIME":      {dataPart("image", "application/pdf", []byte("%PDF-1.4")), "the MIME type does not match the part type"},
+		"unsupported audio":    {dataPart("audio", "video/mp4", []byte("....")), "the audio MIME type is not supported"},
+		"empty audio":          {dataPart("audio", "audio/wav", nil), "the audio is empty"},
+		"empty audio document": {dataPart("document", "audio/wav", nil), "the audio is empty"},
+		"SVG image":            {dataPart("image", "image/svg+xml", []byte("<svg/>")), "the image format is not supported"},
+		"URL with null MIME": {
+			map[string]any{"type": "image", "source": map[string]any{"type": "url", "value": secretURL, "mimeType": nil}},
+			"URL sources are not fetched",
+		},
+		"bad base64": {
+			map[string]any{"type": "image", "source": map[string]any{"type": "data", "value": "@@placeholder-secret@@", "mimeType": "image/png"}},
+			"the data is not valid base64 or a valid data URI",
+		},
+		"bad data URI":           {sourcePart("image", "url", "data:image/png;base64,@@placeholder-secret@@"), "the data is not valid base64 or a valid data URI"},
+		"data URI without comma": {sourcePart("image", "url", "data:image/png;placeholder-secret"), "the data is not valid base64 or a valid data URI"},
+		"oversized data": {
+			map[string]any{"type": "video", "source": map[string]any{"type": "data", "value": strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+4), "mimeType": "video/mp4"}},
+			"the content is too large",
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -441,6 +506,19 @@ func TestAttachments_RequestSizeLimit(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
 }
 
+// A library caller's non-positive limit means the default one.
+func TestAttachments_NonPositiveRequestSizeLimit(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("ok"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{MaxRequestBytes: -1})
+
+	status, _, _ := server.post(t, userInput("thread-1", "run-1", "u1:"+strings.Repeat("x", int(defaultMaxRequestBytes))))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, status)
+	lines := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+}
+
 // Rejected parts leave the thread as it was: a valid retry still works.
 func TestAttachments_InvalidPartChangesNothing(t *testing.T) {
 	t.Parallel()
@@ -448,11 +526,9 @@ func TestAttachments_InvalidPartChangesNothing(t *testing.T) {
 	prov := multimodal(text("ok"))
 	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
 
-	tooBig := strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+4)
 	for name, part := range map[string]map[string]any{
-		"oversized data": {"type": "image", "source": map[string]any{"type": "data", "value": tooBig, "mimeType": "image/png"}},
-		"bad data URI":   sourcePart("image", "url", "data:image/png;base64,@@"),
-		"retired binary": {"type": "binary", "mimeType": "image/png", "data": b64(pngImage(t))},
+		"data with null MIME": {"type": "image", "source": map[string]any{"type": "data", "value": b64(pngImage(t)), "mimeType": nil}},
+		"retired binary":      {"type": "binary", "mimeType": "image/png", "data": b64(pngImage(t))},
 	} {
 		status, _, body := server.post(t, partsInput("run-1", userWith(part)))
 		assert.Equal(t, http.StatusBadRequest, status, name)

@@ -46,11 +46,11 @@ func TestDecodeDataURIRejects(t *testing.T) {
 		uri  string
 		want error
 	}{
-		"not a data URI":     {"https://example.com/a.png?token=secret", nil},
-		"no comma":           {"data:image/png;base64", nil},
+		"not a data URI":     {"https://example.com/a.png?token=secret", ErrInvalidEncoding},
+		"no comma":           {"data:image/png;base64", ErrInvalidEncoding},
 		"bad MIME":           {"data:image/;base64,aGVsbG8=", ErrInvalidMIMEType},
-		"bad base64":         {"data:image/png;base64,@@secret@@", nil},
-		"bad percent escape": {"data:text/plain,%zz-secret", nil},
+		"bad base64":         {"data:image/png;base64,@@secret@@", ErrInvalidEncoding},
+		"bad percent escape": {"data:text/plain,%zz-secret", ErrInvalidEncoding},
 		"too large base64":   {tooBig, ErrTooLarge},
 		"too large text":     {"data:," + strings.Repeat("x", chat.MaxInlineBinarySize+1), ErrTooLarge},
 	} {
@@ -58,10 +58,7 @@ func TestDecodeDataURIRejects(t *testing.T) {
 			t.Parallel()
 
 			_, _, err := DecodeDataURI(tc.uri)
-			require.Error(t, err)
-			if tc.want != nil {
-				require.ErrorIs(t, err, tc.want)
-			}
+			require.ErrorIs(t, err, tc.want)
 			assert.NotContains(t, err.Error(), "secret")
 		})
 	}

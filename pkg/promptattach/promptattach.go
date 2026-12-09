@@ -30,7 +30,13 @@ var (
 	ErrUndecodable     = errors.New("image cannot be decoded")
 	ErrTooManyPixels   = errors.New("image dimensions too large")
 	ErrInvalidMIMEType = errors.New("invalid MIME type")
+	ErrInvalidEncoding = errors.New("invalid attachment data")
 )
+
+// IsText reports whether a media type is sent to the model as text.
+func IsText(mediaType string) bool {
+	return strings.HasPrefix(mediaType, "text/") || mediaType == "application/json" || mediaType == "application/xml" || strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")
+}
 
 // DecodeBase64 decodes standard base64 of at most chat.MaxInlineBinarySize
 // decoded bytes.
@@ -40,7 +46,7 @@ func DecodeBase64(encoded string) ([]byte, error) {
 		if errors.Is(err, chat.ErrInlineDataTooLarge) {
 			return nil, ErrTooLarge
 		}
-		return nil, errors.New("invalid attachment data")
+		return nil, ErrInvalidEncoding
 	}
 	return data, nil
 }
@@ -63,7 +69,7 @@ func Document(name, mimeType string, source chat.DocumentSource) (*chat.Document
 	if len(source.InlineData) > chat.MaxInlineBinarySize {
 		return nil, "", ErrTooLarge
 	}
-	if source.InlineData != nil && (strings.HasPrefix(mediaType, "text/") || mediaType == "application/json" || mediaType == "application/xml" || strings.HasSuffix(mediaType, "+json") || strings.HasSuffix(mediaType, "+xml")) {
+	if source.InlineData != nil && IsText(mediaType) {
 		if !utf8.Valid(source.InlineData) {
 			return nil, "", ErrInvalidText
 		}
@@ -117,11 +123,11 @@ func AudioMIME(value string) (string, bool) {
 func DecodeDataURI(uri string) (mimeType string, data []byte, err error) {
 	rest, ok := cutPrefixFold(uri, "data:")
 	if !ok {
-		return "", nil, errors.New("not a data URI")
+		return "", nil, fmt.Errorf("%w: not a data URI", ErrInvalidEncoding)
 	}
 	header, payload, ok := strings.Cut(rest, ",")
 	if !ok {
-		return "", nil, errors.New("data URI has no comma")
+		return "", nil, fmt.Errorf("%w: data URI has no comma", ErrInvalidEncoding)
 	}
 	mediaType, isBase64 := header, false
 	if i := strings.LastIndexByte(header, ';'); i >= 0 && strings.EqualFold(strings.TrimSpace(header[i+1:]), "base64") {
@@ -142,7 +148,7 @@ func DecodeDataURI(uri string) (mimeType string, data []byte, err error) {
 	}
 	decoded, err := url.PathUnescape(payload)
 	if err != nil {
-		return "", nil, errors.New("invalid percent-encoding in data URI")
+		return "", nil, fmt.Errorf("%w: invalid percent-encoding in data URI", ErrInvalidEncoding)
 	}
 	if len(decoded) > chat.MaxInlineBinarySize {
 		return "", nil, ErrTooLarge

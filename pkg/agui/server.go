@@ -3,7 +3,6 @@
 package agui
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -87,7 +86,7 @@ type RunOptions struct {
 	// Elicitation lets the client answer the elicitations of the thread's
 	// tools, through an interrupt; otherwise they are declined.
 	Elicitation bool
-	// MaxRequestBytes bounds a request body; zero means 32 MiB.
+	// MaxRequestBytes bounds a request body; zero or less means 32 MiB.
 	MaxRequestBytes int64
 }
 
@@ -208,7 +207,11 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 		e.Use(echo.WrapMiddleware(httpsec.BearerAuth(options.AuthToken)))
 	}
 	e.Use(echolog.RedactedRequestLogger())
-	e.Use(middleware.BodyLimit(strconv.FormatInt(cmp.Or(options.MaxRequestBytes, defaultMaxRequestBytes), 10)))
+	limit := options.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
+	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
 
 	e.POST(Path, s.handleRun, requireJSON)
 
