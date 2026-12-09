@@ -471,13 +471,11 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 // Unlike runForwarding it does not emit AgentSwitching/AgentInfo events:
 // callers like background agents PinAgent the child session so the
 // runtime never mutates the shared currentAgent state.
-func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
+func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
 	ctx = withBackgroundAgent(ctx)
 	var s *session.Session
 	defer func() {
-		if cfg.workspace != nil {
-			closeWorktreeRuntime(ctx, cfg.workspace.runtime)
-		}
+		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)
 		if s != nil {
 			r.emitBackgroundEvent(context.WithoutCancel(ctx), BackgroundAgentStatus(s.ID, cfg.AgentName, false))
 		}
@@ -491,10 +489,6 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Sessio
 	callerAgent := r.resolveSessionAgent(parent)
 	if callerAgent == nil {
 		return &agenttool.RunResult{ErrMsg: "no agent resolved for the parent session"}
-	}
-	executionRuntime := r
-	if cfg.workspace != nil {
-		executionRuntime = cfg.workspace.runtime
 	}
 	child, err := executionRuntime.team.Agent(cfg.AgentName)
 	if err != nil {
@@ -605,7 +599,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, parent *session.Sessio
 	// Mid-call elicitations that were auto-declined because this background
 	// session had no UI to answer them (see elicitationHandler) are recorded
 	// against this sub-session's ID; surface them the same way (#3584).
-	for _, note := range executionRuntime.elicitationDeclines.drain(s.ID) {
+	for _, note := range r.declineNotes().drain(s.ID) {
 		result = joinPrompts(note, result)
 	}
 	return &agenttool.RunResult{Result: result}
@@ -703,14 +697,17 @@ func (r *LocalRuntime) RunAgent(ctx context.Context, params agenttool.RunParams)
 		PinAgent:          true,
 		DelegationLineage: childLineage,
 	}
+	var executionRuntime *LocalRuntime
+	var err error
 	if params.Worktree {
-		workspace, err := r.prepareBackgroundWorktree(ctx, params)
-		if err != nil {
-			return &agenttool.RunResult{ErrMsg: err.Error()}
-		}
-		cfg.workspace = workspace
+		cfg.workspace, executionRuntime, err = r.prepareBackgroundWorktree(ctx, params)
+	} else {
+		executionRuntime, err = r.deriveBackground(ctx, r.team, params.AgentName, withParentBackgroundTasks())
 	}
-	return r.runCollecting(ctx, params.ParentSession, cfg, params.OnContent)
+	if err != nil {
+		return &agenttool.RunResult{ErrMsg: err.Error()}
+	}
+	return r.runCollecting(ctx, executionRuntime, params.ParentSession, cfg, params.OnContent)
 }
 
 func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, evts EventSink, a *agent.Agent) (*tools.ToolCallResult, error) {

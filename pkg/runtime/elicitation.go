@@ -483,6 +483,16 @@ func (r *LocalRuntime) backgroundElicitationUnanswerable(ctx context.Context) bo
 	return background && r.foregroundElicitationOnly
 }
 
+// declineNotes are where the notes of a runtime's declined elicitations are
+// kept: with the runtime that started its background tasks, which reports
+// them.
+func (r *LocalRuntime) declineNotes() *elicitationDeclineNotes {
+	if r.parent != nil {
+		return r.parent.declineNotes()
+	}
+	return &r.elicitationDeclines
+}
+
 // elicitationDeclineNotes accumulates model-readable notes for elicitations
 // that were auto-declined because a background session had no UI available
 // to answer them (see elicitationHandler). runCollecting drains these after
@@ -563,29 +573,28 @@ func (r *LocalRuntime) elicitationHandler(ctx context.Context, req *mcp.ElicitPa
 // requestElicitation emits spec as an ElicitationRequest event and waits for
 // the embedder's response, correlated by elicitation ID.
 func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationSpec) (tools.ElicitationResult, error) {
+	if spec.sessionID == "" {
+		spec.sessionID = genai.ConversationIDFromContext(ctx)
+	}
+	if spec.agentName == "" {
+		spec.agentName = r.currentAgentName()
+	}
+	sessionID, agentName := spec.sessionID, spec.agentName
+
 	// In non-interactive mode (e.g., MCP serve), there is no user to respond
 	// to elicitation requests. Decline immediately instead of blocking forever.
 	if r.nonInteractive {
 		slog.DebugContext(ctx, "Declining elicitation in non-interactive mode", "message", spec.message)
-		if r.isolatedWorktree {
-			sessionID := spec.sessionID
-			if sessionID == "" {
-				sessionID = genai.ConversationIDFromContext(ctx)
-			}
-			r.elicitationDeclines.record(sessionID, backgroundElicitationDeclinedNote(spec.message))
+		if r.parent != nil {
+			r.declineNotes().record(sessionID, backgroundElicitationDeclinedNote(spec.message))
 		}
 		return tools.ElicitationResult{
 			Action: tools.ElicitationActionDecline,
 		}, nil
 	}
-
-	sessionID := spec.sessionID
-	if sessionID == "" {
-		sessionID = genai.ConversationIDFromContext(ctx)
-	}
-	agentName := spec.agentName
-	if agentName == "" {
-		agentName = r.currentAgentName()
+	// A background task asks the user as the runtime that started it does.
+	if r.parent != nil {
+		return r.parent.requestElicitation(ctx, spec)
 	}
 
 	// A background session (run_background_agent) marks its context so
@@ -599,7 +608,7 @@ func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationS
 	// note instead of parking a goroutine forever (#3584).
 	if r.backgroundElicitationUnanswerable(ctx) {
 		slog.WarnContext(ctx, "Declining elicitation: background session has no UI to answer it", "message", spec.message)
-		r.elicitationDeclines.record(sessionID, backgroundElicitationDeclinedNote(spec.message))
+		r.declineNotes().record(sessionID, backgroundElicitationDeclinedNote(spec.message))
 		return tools.ElicitationResult{
 			Action: tools.ElicitationActionDecline,
 		}, nil
