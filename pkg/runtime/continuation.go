@@ -68,7 +68,7 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 	messageCountBefore := sess.OwnMessageCount()
 	contents := make([]string, 0, len(steered))
 	for i, sm := range steered {
-		contents = append(contents, sm.Content)
+		contents = append(contents, promptText(sm.Content, sm.MultiContent))
 		if i < len(steered)-1 {
 			sm = appendNewlineToQueuedMessage(sm)
 		}

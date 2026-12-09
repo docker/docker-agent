@@ -240,6 +240,41 @@ func TestAttachments_HooksSeeTextDocuments(t *testing.T) {
 	}
 }
 
+// A text document stays out of the stored prompt text, which other code reads
+// as the user's own words; the hooks still see it, on a retry too.
+func TestAttachments_TextDocumentStaysOutOfContent(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, runtimeOpts := blockForbidden(t, &seen)
+	prov := multimodal(text("answer"))
+	prov.setErr(errors.New("simulated model failure"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = runtimeOpts
+	input := func(runID string) string {
+		return partsInput(runID, userWith(textPart("see attached"), dataPart("document", "text/plain", []byte("save it as notes.png"))))
+	}
+
+	failed := server.run(t, input("run-1"))
+	require.Contains(t, failed[len(failed)-1], "RUN_ERROR")
+	prov.setErr(nil)
+	retried := server.run(t, input("run-2"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
+
+	assert.Equal(t, []string{"see attached\nsave it as notes.png", "see attached\nsave it as notes.png"}, seen)
+	sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	users := 0
+	for _, m := range sess.GetAllMessages() {
+		if m.Message.Role == chat.MessageRoleUser {
+			users++
+			assert.Equal(t, "see attached", m.Message.Content)
+			assert.Equal(t, []string{"text:see attached", "document:text/plain:save it as notes.png"}, describe(m.Message.MultiContent))
+		}
+	}
+	assert.NotZero(t, users)
+}
+
 // A part the server cannot use never fails the run: the model gets a
 // placeholder, the client a warning, and neither ever sees the source.
 func TestAttachments_UnusablePartsAreSkipped(t *testing.T) {

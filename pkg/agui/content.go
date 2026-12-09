@@ -166,11 +166,11 @@ func hasContent(parts []contentPart) bool {
 	return false
 }
 
-// attachments is the content of messages, as stored: the text the hooks see,
-// and the parts the model gets when a media part is used.
+// attachments is the content of messages, as stored: their text, and the
+// parts the model gets when a media part is used. The runtime gives the hooks
+// the text of both, text documents included.
 type attachments struct {
-	// texts is the text of each message the hooks see, text documents
-	// included: they are user text too.
+	// texts is the text of each message: text parts, placeholders and notes.
 	texts []string
 	parts []chat.MessagePart
 	used  bool
@@ -183,13 +183,12 @@ type attachments struct {
 // add materializes the parts of the message at index msgIndex of the input.
 // It returns the text of the message: text parts, placeholders and notes.
 func (a *attachments) add(msgIndex int, parts []contentPart) string {
-	var texts, hookTexts []string
+	var texts []string
 	appendText := func(text string) {
 		if text == "" {
 			return
 		}
 		texts = append(texts, text)
-		hookTexts = append(hookTexts, text)
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeText, Text: text})
 	}
 	var markers []string
@@ -207,9 +206,6 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 		}
 		a.used = true
 		a.parts = append(a.parts, chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: doc})
-		if doc.Source.InlineText != "" {
-			hookTexts = append(hookTexts, doc.Source.InlineText)
-		}
 		appendText(note)
 		markers = append(markers, fmt.Sprintf("[Attachment: %s %d]", p.kind, n))
 	}
@@ -221,8 +217,9 @@ func (a *attachments) add(msgIndex int, parts []contentPart) string {
 			appendText(marker)
 		}
 	}
-	a.texts = append(a.texts, strings.Join(hookTexts, "\n"))
-	return strings.Join(texts, "\n")
+	text := strings.Join(texts, "\n")
+	a.texts = append(a.texts, text)
+	return text
 }
 
 // multiContent returns the parts to store, or nil when the messages are text

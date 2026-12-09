@@ -688,6 +688,27 @@ func (r *LocalRuntime) executeAfterCompactionHooks(
 	}, events)
 }
 
+// promptText returns the user text of a message as the model reads it: a
+// message with parts reaches it through them only, text documents included.
+func promptText(content string, parts []chat.MessagePart) string {
+	if len(parts) == 0 {
+		return content
+	}
+	var texts []string
+	if !slices.ContainsFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText }) && content != "" {
+		texts = append(texts, content)
+	}
+	for _, p := range parts {
+		switch {
+		case p.Type == chat.MessagePartTypeText:
+			texts = append(texts, p.Text)
+		case p.Type == chat.MessagePartTypeDocument && p.Document != nil && p.Document.Source.InlineText != "":
+			texts = append(texts, p.Document.Source.InlineText)
+		}
+	}
+	return strings.Join(texts, "\n")
+}
+
 // executeUserPromptSubmitHooks fires user_prompt_submit once per user
 // message, after the prompt has been added to the session and before
 // the first model call of the turn. A terminating verdict
