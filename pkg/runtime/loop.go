@@ -334,6 +334,10 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	var input *session.Message
 	if promptEvent != nil {
 		input = promptEvent.sessionMessage()
+		// Keep the in-memory prompt's creation time so stored and live transcripts agree.
+		if prompt.CreatedAt != "" {
+			input.Message.CreatedAt = prompt.CreatedAt
+		}
 	}
 	if resume == nil {
 		if err := rec.begin(ctx, input); err != nil {
