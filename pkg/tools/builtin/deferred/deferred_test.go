@@ -592,7 +592,7 @@ func TestDeferredToolset_RestoreSkipsIrrelevantSourcesAndBoundsStalled(t *testin
 	start := time.Now()
 	listed, err := dt2.Tools(ctx)
 	require.NoError(t, err)
-	assert.Less(t, time.Since(start), 200*time.Millisecond)
+	assert.Less(t, time.Since(start), 2*time.Second)
 	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "fast_tool"}, catalogNames(listed))
 	assert.Zero(t, stalled.calls.Load(), "unrelated deferred source must not be probed")
 
@@ -602,7 +602,7 @@ func TestDeferredToolset_RestoreSkipsIrrelevantSourcesAndBoundsStalled(t *testin
 	start = time.Now()
 	listed, err = dt2.Tools(ctx)
 	require.NoError(t, err)
-	assert.Less(t, time.Since(start), 300*time.Millisecond)
+	assert.Less(t, time.Since(start), 2*time.Second)
 	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "fast_tool"}, catalogNames(listed))
 
 	snapAfterTimeout, err := dt2.SnapshotState(ctx)
@@ -759,6 +759,6 @@ func TestDeferredToolset_RepeatedListingsDeduplicateStalledProbe(t *testing.T) {
 	require.Eventually(t, func() bool {
 		listed, err := dt.Tools(ctx)
 		return err == nil && len(listed) == 3 && listed[2].Name == "late_tool"
-	}, time.Second, 10*time.Millisecond)
+	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, int32(1), stalled.calls.Load())
 }

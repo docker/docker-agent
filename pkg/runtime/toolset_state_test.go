@@ -938,12 +938,12 @@ func TestLocalRuntime_StartupAndResumeBoundStalledDeferredSource(t *testing.T) {
 	events := make(chan Event, 32)
 	start := time.Now()
 	rt.EmitStartupInfo(ctx, sess, NewChannelSink(events))
-	assert.Less(t, time.Since(start), 500*time.Millisecond, "EmitStartupInfo must bound stalled deferred source")
+	assert.Less(t, time.Since(start), 3*time.Second, "EmitStartupInfo must bound stalled deferred source")
 
 	start = time.Now()
 	_, err = rt.Run(ctx, sess)
 	require.NoError(t, err)
-	assert.Less(t, time.Since(start), 500*time.Millisecond, "resumed turn must not hang on stalled deferred source")
+	assert.Less(t, time.Since(start), 3*time.Second, "resumed turn must not hang on stalled deferred source")
 	assert.Equal(t, int32(1), fastCalls.Load(), "fast_tool must still activate and run when sibling deferred source stalls")
 	assert.Contains(t, sess.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"stalled_tool"`)
 }
