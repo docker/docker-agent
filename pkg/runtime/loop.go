@@ -182,14 +182,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 		return store.UpdateSession(ctx, sess)
 	})
-	out := r.observe(ctx, sess, events)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
 		}
 		r.runStreamLoop(ctx, sess, entry, resume, events)
 	}()
-	return out
+	return events
 }
 
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
@@ -263,9 +262,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// Register the cleanup defer immediately after the swap so every exit
 	// path finalizes, including the early returns below (tool setup
 	// failure, a user_prompt_submit hook signalling termination). Without
-	// this, those early returns leak the events channel: observe's
-	// forwarder goroutine never exits, a `for range RunStream(...)`
-	// consumer hangs forever, and the elicitation bridge is left pointing
+	// this, those early returns leak the events channel: a
+	// `for range RunStream(...)` consumer hangs forever, and the elicitation bridge is left pointing
 	// at this dead stream's channel.
 	var streamReason string
 	var streamFinishReason chat.FinishReason
