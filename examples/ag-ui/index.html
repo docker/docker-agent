@@ -61,6 +61,9 @@
   #attached { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
   #attached:not(:empty) { padding-top: 8px; border-top: 1px solid var(--line); background: var(--panel); }
   #attached button { font-size: 12px; padding: 2px 8px; }
+  #state { margin: 8px 16px; height: 140px; resize: vertical; font: 12px/1.45 var(--mono); }
+  #state.changed { outline: 2px solid var(--accent); }
+  #state.invalid { outline: 2px solid var(--error); }
   #log { font: 11px/1.45 var(--mono); padding: 8px 16px; }
   #log div { padding: 2px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   #log .type { color: var(--accent); font-weight: 600; }
@@ -84,7 +87,7 @@
   <section>
     <h2>Conversation</h2>
     <div id="chat">
-      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet, or, with frontend tools on, “Book me a table for dinner” to have the agent ask through the page.</p>
+      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet, or, with frontend tools on, “Book me a table for dinner” to have the agent ask through the page. With a server started with <code>--shared-state</code>, the agent reads and changes the shared state on the right: try “Plan a weekend in Lyon in the shared state”.</p>
     </div>
     <div id="attached"></div>
     <form id="composer">
@@ -97,6 +100,8 @@
     </form>
   </section>
   <section>
+    <h2>Shared state <span>sent with each run</span></h2>
+    <textarea id="state" spellcheck="false" aria-label="Shared state (JSON)"></textarea>
     <h2>AG-UI events <button type="button" id="clear-log">Clear</button></h2>
     <div id="log"></div>
   </section>
@@ -123,6 +128,27 @@ $("thread").value = stored("thread", crypto.randomUUID());
 store("thread", $("thread").value);
 
 $("offer-tools").checked = stored("tools", "true") === "true";
+$("state").value = stored("state", "{}");
+
+// The state the application shares with the agent. The server keeps no copy:
+// every run sends it, and the client's reducer applies the changes streamed.
+function showState(state, changed = true) {
+  $("state").value = JSON.stringify(state, null, 2);
+  $("state").classList.remove("invalid");
+  $("state").classList.toggle("changed", changed);
+  store("state", $("state").value);
+}
+
+function readState() {
+  try {
+    const state = JSON.parse($("state").value.trim() || "{}");
+    $("state").classList.remove("invalid");
+    return state;
+  } catch {
+    $("state").classList.add("invalid");
+    return undefined;
+  }
+}
 
 // Frontend tools: the agent calls them, the page runs them and sends the
 // result in the next run. Each one returns its answer, or waits for the user.
@@ -261,6 +287,10 @@ function renderer() {
         call.card.append(el("pre", "result", event.content));
         break;
       }
+      case "STATE_SNAPSHOT":
+      case "STATE_DELTA":
+        addToChat(el("div", "step", "shared state updated"));
+        break;
       case "STEP_STARTED":
         addToChat(el("div", "step", `→ ${event.stepName} takes over`));
         break;
@@ -287,6 +317,12 @@ async function run() {
   const url = $("endpoint").value.trim();
   const threadId = $("thread").value.trim();
   const token = $("token").value;
+  const state = readState();
+  if (state === undefined) {
+    addToChat(el("div", "error", "The shared state is not valid JSON: fix it, then retry."));
+    $("retry").disabled = false;
+    return;
+  }
   store("endpoint", url);
   store("thread", threadId);
 
@@ -295,6 +331,7 @@ async function run() {
     threadId,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     initialMessages: messages,
+    initialState: state,
   });
 
   const runId = crypto.randomUUID();
@@ -307,6 +344,7 @@ async function run() {
   const render = renderer();
   try {
     await agent.runAgent({ runId, tools: offeredTools() }, {
+      onStateChanged: ({ state }) => showState(state),
       onEvent: ({ event }) => {
         if (event.type === "RUN_ERROR") outcome = event.code ?? "failed";
         if (event.type === "RUN_FINISHED") pending = event.outcome?.pendingToolCallIds ?? [];
@@ -474,12 +512,18 @@ $("new-thread").addEventListener("click", () => {
   closeWidgets();
   waiting = null;
   messages = [];
+  showState({}, false);
   $("chat").replaceChildren();
   $("retry").disabled = true;
   setStatus("idle");
 });
 
 $("offer-tools").addEventListener("change", () => store("tools", $("offer-tools").checked));
+
+$("state").addEventListener("input", () => {
+  $("state").classList.remove("changed");
+  if (readState() !== undefined) store("state", $("state").value);
+});
 
 $("clear-log").addEventListener("click", () => $("log").replaceChildren());
 </script>

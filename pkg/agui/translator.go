@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"uuid"
 
@@ -98,6 +99,9 @@ type translator struct {
 	// later run maps the wire IDs the client answers. Nil stores nothing.
 	saveCalls func([]callRecord) error
 	saved     bool
+
+	// state streams the shared state's changes; nil streams none.
+	state *sharedState
 }
 
 // callRecord is a tool call a run streamed, as the thread stores it.
@@ -407,6 +411,12 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if call == nil {
 			out, call = t.startToolCall(out, e.AgentName, id, e.ToolDefinition.Name)
 		}
+		out = t.endToolCall(out, call)
+		// A change streams before the result of the call that made it, after
+		// those applied before it.
+		if seq, ok := t.changeOf(id); ok {
+			out = t.flushState(out, seq)
+		}
 		out = t.answerToolCall(out, call, cmp.Or(e.Response, emptyToolResult))
 
 	case *runtime.AgentSwitchingEvent:
@@ -497,7 +507,7 @@ func (t *translator) start(out []events.Event) []events.Event {
 }
 
 func (t *translator) finish() []events.Event {
-	out := t.closeMessages(t.start(nil))
+	out := t.flushState(t.closeMessages(t.start(nil)), math.MaxInt)
 	// A successful run leaves no call for the client to answer but its own.
 	var pending []string
 	for _, call := range t.calls {
@@ -542,7 +552,7 @@ func (t *translator) save() error {
 // interrupt ends the run paused on in. Its pending tool calls are ended but
 // get no result: the resumed run sends them.
 func (t *translator) interrupt(interrupts []types.Interrupt) []events.Event {
-	out := t.closeAll(t.start(nil))
+	out := t.flushState(t.closeAll(t.start(nil)), math.MaxInt)
 	if err := t.save(); err != nil {
 		// The answers to its frontend calls could not be mapped after a restart.
 		slog.Warn("Failed to store the AG-UI tool calls of an interrupted run", "thread_id", t.threadID, "error", err)
@@ -559,7 +569,7 @@ func (t *translator) fail(message, code string) []events.Event {
 	if err := t.save(); err != nil {
 		slog.Warn("Failed to store the AG-UI tool calls of a failed run", "thread_id", t.threadID, "error", err)
 	}
-	out := t.closeAll(t.start(nil))
+	out := t.flushState(t.closeAll(t.start(nil)), math.MaxInt)
 	t.done = true
 	return append(out, events.NewRunErrorEvent(message, events.WithErrorCode(code), events.WithRunID(t.runID)))
 }
@@ -581,6 +591,22 @@ func (t *translator) closeAll(out []events.Event) []events.Event {
 		out = t.finishStep(out, t.steps[len(t.steps)-1])
 	}
 	return out
+}
+
+// changeOf returns the pending state change of the call id, if any.
+func (t *translator) changeOf(id string) (int, bool) {
+	if t.state == nil {
+		return 0, false
+	}
+	return t.state.changeOf(id)
+}
+
+// flushState streams the state changes up to the change upTo, in order.
+func (t *translator) flushState(out []events.Event, upTo int) []events.Event {
+	if t.state == nil {
+		return out
+	}
+	return append(out, stateEvents(t.state.take(upTo))...)
 }
 
 func (t *translator) warn(message string) {

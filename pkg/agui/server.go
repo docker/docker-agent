@@ -32,6 +32,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -88,6 +89,9 @@ type RunOptions struct {
 	Elicitation bool
 	// MaxRequestBytes bounds a request body; zero or less means 32 MiB.
 	MaxRequestBytes int64
+	// SharedState gives the thread's agents the client's state and tools to
+	// change it; otherwise the state is ignored, with a warning.
+	SharedState bool
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
@@ -145,6 +149,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -162,6 +167,7 @@ type server struct {
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
 	approvals    *approvals
+	sharedState  bool
 	drainTimeout time.Duration
 	// runtimeOpts adds options to the runtime of each run.
 	runtimeOpts func() []runtime.Opt
@@ -367,7 +373,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	if abandoning && len(in.newMessages) == 0 && len(in.toolResults) == 0 {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
-		writeAbandoned(c, in, sessionID, abandoned)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	}
 	sess, answered, err := s.resolveSession(ctx, sessionID, in)
@@ -376,7 +382,7 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusConflict, err.Error())
 	case errors.Is(err, errNoNewMessage) && abandoning:
 		s.approvals.dropAbandoned(in.threadID, in.resume)
-		writeAbandoned(c, in, sessionID, abandoned)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	case errors.Is(err, errNoNewMessage):
 		return writeError(c, http.StatusBadRequest, err.Error())
@@ -389,6 +395,11 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
+	var state *sharedState
+	if s.sharedState {
+		state = newSharedState(in.state)
+		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
+	}
 	gate := &pauseGate{sessionID: sess.ID}
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.runAgent(answered)),
@@ -399,6 +410,9 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+	}
+	if state != nil {
+		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
@@ -411,16 +425,26 @@ func (s *server) handleRun(c echo.Context) error {
 
 	owned = false
 	run := s.startRun(ctx, rt, sess, release)
-	run.gate = gate
+	run.gate, run.state = gate, state
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
+	s.withState(tr, run.state, in)
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
+}
+
+// withState gives tr the run's shared state to stream, or warns that the
+// server ignores the state the client sent.
+func (s *server) withState(tr *translator, state *sharedState, in *runInput) {
+	tr.state = state
+	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
+		tr.warn(stateDisabledWarning)
+	}
 }
 
 // runAgent returns the agent a run starts with: the entry agent, or the agent
@@ -523,12 +547,22 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
+	// The input is the baseline of the resumed run: the application may have
+	// changed the state while the run was paused.
+	dropped := 0
+	if run.state != nil {
+		dropped = run.state.reset(in.state)
+	}
 	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
 		resumed = run.approval.toolCallID
 	}
 	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.withState(tr, run.state, in)
+	if dropped > 0 {
+		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
+	}
 	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
@@ -1008,8 +1042,9 @@ func openStream(c echo.Context) *echo.Response {
 
 // writeAbandoned answers the calls an abandoned interrupt left pending, in a
 // run with nothing else to do.
-func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
+func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
+	s.withState(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 

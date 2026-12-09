@@ -22,9 +22,10 @@ TypeScript, Python, Go and more. You don't write protocol code.
 > **Early AG-UI support**
 >
 > This release covers a streaming chat with [attachments](#attachments),
-> [frontend tools](#frontend-tools) and, through interrupts, tool approval
-> (`--tool-approval`) and MCP elicitation (`--elicitation`). Shared state is
-> not implemented yet. See [Current limitations](#current-limitations).
+> [frontend tools](#frontend-tools), [shared state](#shared-state)
+> (`--shared-state`) and, through interrupts, tool approval
+> (`--tool-approval`) and MCP elicitation (`--elicitation`). See
+> [Current limitations](#current-limitations).
 
 ## Usage
 
@@ -161,6 +162,7 @@ tightened to the server's policy, never relaxed.
 | Tool call being streamed by the model   | `TOOL_CALL_START` / `TOOL_CALL_ARGS`                          |
 | Tool call dispatched / tool result      | `TOOL_CALL_END` / `TOOL_CALL_RESULT`                          |
 | Hand-over to a sub-agent and back       | `STEP_STARTED` / `STEP_FINISHED` (`stepName` is the agent name) |
+| Change of the [shared state](#shared-state) | `STATE_SNAPSHOT` / `STATE_DELTA`, before the `TOOL_CALL_RESULT` of the call that made it |
 | Token usage, warning, session title, model fallback | `CUSTOM`                                          |
 
 Notes:
@@ -213,14 +215,16 @@ nothing: the same `threadId` still accepts a valid request.
 | `runId`          | Required, at most 256 bytes.                                               |
 | `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty content: a string, or a list of AG-UI 1.0 content parts (`text`, `image`, `audio`, `video`, `document`) with some text or at least one media part. Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and content of the same form; `error`, when set, must be a string. See [Attachments](#attachments) for the rules on parts. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
 | `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
-| `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
+| `state`          | Any JSON value, at most 256 KiB once encoded; absent or `null` means `{}`. Read only with `--shared-state` (see [Shared state](#shared-state)); otherwise a non-empty `state` is ignored, and the run starts with a `docker-agent.warning`: `shared state is disabled on this server; the state was not given to the agent`. |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
-`state` is rejected rather than silently ignored, so a client finds out
-immediately that a feature it relies on is missing. So is `resume`
-when the server runs with neither `--tool-approval` nor `--elicitation`. A request with `resume` does
-not need to end with a user message.
+`resume` is rejected rather than silently ignored when the server runs with
+neither `--tool-approval` nor `--elicitation`, so a client finds out
+immediately that a feature it relies on is missing. `state` is not:
+`@ag-ui/client` sends it on every run, so rejecting it would lock out an
+application that sets any state. A request with `resume` does not need to end
+with a user message.
 
 Other responses:
 
@@ -299,6 +303,13 @@ The policy applies to the tools the server runs. Calls to
 asked for approval, but permission deny rules and `pre_tool_use` hooks apply
 to them under every policy. They are decided before the other calls of their
 batch, so a refusal streams before an approval of the batch pauses the run.
+
+The [shared state](#shared-state) tools are marked read-only: they change only
+the run's copy of the state, and touch no file, store or network. Every policy
+but `strict` runs them without asking; `strict` asks, so they need
+`--tool-approval` there. Permission deny rules and `pre_tool_use` hooks apply
+to them as to any tool: a refused call changes nothing and gets an error
+`TOOL_CALL_RESULT`.
 
 ## Tool approval (interrupts)
 
@@ -620,6 +631,99 @@ run lists it in `pendingToolCallIds`. A cancelling request that is rejected
 leaves the interrupt as it was, so its corrected retry still reports the
 calls the interrupt left without a result.
 
+## Shared state
+
+With `--shared-state`, the application and the agent share a JSON value, such
+as a plan, a form or a document being built: the application sends it in the
+`state` of `RunAgentInput`, the agent reads it and changes it, and the server
+streams each change.
+
+```bash
+$ docker agent serve ag-ui ./agent.yaml --shared-state
+```
+
+- **What the agent sees.** Every model call of the thread's agents gets the
+  current state as a system message after its instructions, introduced as
+  application data, not instructions. The message is built for the call: it
+  is not stored in the session. Its value is the one the run holds at that
+  call, so the call after a change sees the new value.
+- **How the agent changes it.** Two built-in tools are offered:
+  - `set_shared_state` with `{"state": <any JSON value>}` replaces the state
+    (`null` means `{}`);
+  - `update_shared_state` with `{"patch": [<RFC 6902 operations>]}` patches it.
+    The operations apply in order, all or none, with strict RFC 6902
+    semantics: no negative array index or leading zero, no `remove` of a
+    missing path, no implicit parent on `add`, and a `test` compares numbers as
+    JavaScript does. Tokens `@ag-ui/client` refuses (`__proto__`,
+    `constructor/prototype`) are refused, and so is a `move` into its own
+    child or a `remove` of the whole state.
+- **What the client gets.** A change streams before the `TOOL_CALL_RESULT` of
+  the call that made it, and after the changes applied before it:
+  `set_shared_state` as a `STATE_SNAPSHOT`, `update_shared_state` as a
+  `STATE_DELTA` that holds exactly the operations applied, in order:
+
+  ```json
+  {"type": "STATE_DELTA", "delta": [{"op": "add", "path": "/plan/steps/-", "value": {"title": "Draft", "done": false}}]}
+  ```
+
+  A patch with an operation the AG-UI Go SDK cannot carry (a `null` `value`,
+  the root pointer `""`) streams as a `STATE_SNAPSHOT` of the result instead.
+  Numbers and key order are kept as they came: the state is held as raw JSON.
+- **One state call per turn.** The calls of one turn run in parallel, so
+  their order is not the one the model wrote. When a turn has several calls
+  to the state tools, none of them changes the state: each gets a tool error
+  that asks the model for a single call, with every operation in one patch.
+- **A patch that does not apply** (missing path, failed `test`, index out of
+  range) is a tool error with the reason, for the model to fix. The reason
+  names the operation, never a value or a token of its path. The state is
+  unchanged and nothing streams. Malformed arguments (unknown `op`, missing
+  `value` or `from`, invalid JSON pointer, a `null` operation, more than 256
+  operations) are tool errors too: the model sent them, not the client.
+- **Bounds.** The state is at most 256 KiB once encoded, in the input and
+  after every change: a change that would grow it past that is refused, and
+  an input past it gets `400 Bad Request`.
+- **Baseline.** The server keeps no state between runs: the input is the
+  only baseline, as the AG-UI specification says. `@ag-ui/client` sends its
+  `agent.state` on every run, so the next run starts from what the previous
+  one streamed, or from what the application set with `setState`. A client
+  that does not track state (the Go SDK client, `curl`) starts every run from
+  `{}`. A server restart loses nothing.
+- **Interrupts.** A run paused on an [interrupt](#tool-approval-interrupts)
+  keeps its state. The `state` of the resume replaces it, since the
+  application may have changed it meanwhile, after the same validation as a
+  new run. As for a new run, a resume without `state` starts from `{}`: a
+  client that resumes must send the state back. A change a call made while
+  the run was paused, which the client has not seen, applies again on top of
+  that state before it streams. One that no longer applies is dropped: the
+  resumed run starts with a `docker-agent.warning`, and the state message
+  tells the model which calls lost their change.
+- **Who gets it.** The entry agent and the agents the session moves to
+  through `handoffs`, `force_handoff` or `routing`, as for
+  [frontend tools](#frontend-tools). Sub-agents reached through
+  `transfer_task` and background agents neither see the state nor get the
+  tools.
+- **Names.** With `--shared-state`, a frontend tool named `set_shared_state`
+  or `update_shared_state` is rejected with `400 Bad Request`. An agent tool
+  with one of these names is a configuration error: every run is refused with
+  `500` and an error naming the agent and the tool, before anything changes.
+  The check covers the toolsets started when the request arrives, as for
+  frontend tools. When a toolset's catalog cannot be listed, a request
+  without frontend tools goes on without the check, as the runtime goes on
+  without that toolset.
+- **Hooks.** The state is application data, not what the user writes:
+  `user_prompt_submit` hooks don't receive it. The state message is added
+  after the `before_llm_call` hooks have run. Calls to the state tools go
+  through `pre_tool_use`, `post_tool_use` and the other tool hooks, with their
+  arguments.
+- **Logs.** State and patch values are never logged. A refused patch logs the
+  index and `op` of the operation that failed, at debug level. The request
+  dumps of the model providers (`--debug`) replace the state message's value
+  and the arguments of the state tools' calls with `[redacted]`.
+- **Security.** State events are writes into the application's state: the
+  application must validate what it reads from it, as the AG-UI specification
+  requires. The agent's instructions should describe the shape of the state,
+  and not ask the agent to put secrets in it: the client sees every value.
+
 ## Attachments
 
 User messages, and the results of [frontend tools](#frontend-tools), may carry
@@ -725,8 +829,12 @@ refused request must carry them again.
   agents don't get them, and a call is answered by the next run only.
 - **Tool call records grow with the thread.** The thread keeps the wire ID of
   every call it streamed, so that IDs stay unique; they are never pruned.
-- **No shared state.** `STATE_SNAPSHOT` and `STATE_DELTA` are never sent, and a
-  non-empty `state` is rejected.
+- **Shared state is for the thread's agent.** Sub-agents and background
+  agents neither see the state nor change it. The state has no schema: the
+  agent's instructions describe its shape. State is not streamed from tool
+  arguments as the model writes them (predictive state updates).
+- **`context` is ignored.** The entries of `RunAgentInput.context` are
+  accepted but not shown to the model.
 - **Dropped modalities are not reported.** A media part the model does not
   support is dropped with a debug log line, without a `docker-agent.warning`.
 - **Inline attachments only.** URL (other than `data:`) and `file` sources are

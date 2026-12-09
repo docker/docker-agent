@@ -2,8 +2,8 @@
 
 A one-file web page that chats with a Docker Agent agent through the
 [AG-UI protocol](https://docs.ag-ui.com), to try `docker agent serve ag-ui`
-without writing a client. The conversation is on the left, the raw AG-UI
-events on the right.
+without writing a client. The conversation is on the left; the shared state
+and the raw AG-UI events are on the right.
 
 The page uses the official TypeScript client (`@ag-ui/client`, loaded from
 [esm.sh](https://esm.sh), so it needs Internet access): the same client checks
@@ -12,8 +12,9 @@ the event sequence the server sends.
 ## Files
 
 - `index.html`: the page. No build step, no dependency to install.
-- `replay/`: scripted replays of frontend tool runs and attachments through
-  the same client, see [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
+- `replay/`: scripted replays of frontend tool runs, attachments and shared
+  state through the same client, see
+  [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
 - `agent.yaml`: the agent served to the page. It is not in the repository
   (`agent.yaml` files are git-ignored): create it as shown below.
 
@@ -104,6 +105,8 @@ requests.
 | Stop the server, restart it, send a message | The thread survives the restart. |
 | Start the server with a wrong API key, send a message | The run ends with `RUN_ERROR` and its `code`. Fix the key, restart, press **Retry**: the same prompt is submitted again. |
 | Start the server with `--auth-token secret` | Requests fail with `401` until the token is typed in the page. |
+| Start the server with `--shared-state`, then "Plan a weekend in Lyon in the shared state" | The agent calls `set_shared_state` or `update_shared_state`: a `STATE_SNAPSHOT` or `STATE_DELTA` comes before the call's result, and the **Shared state** panel shows the new value. Edit the JSON yourself, then ask "What is in the plan?": every run sends the state, and the agent sees your edit. |
+| Set a shared state on a server started without `--shared-state` | The run goes on with a `docker-agent.warning`: the state was not given to the agent. |
 
 **Retry** sends the same messages again. The server accepts it when the last
 run stored no output, and answers `400` (`no new user message for this thread`)
@@ -131,6 +134,22 @@ Each one exits non-zero on the first failed assertion.
   for the URL (the server never fetches URLs), and that a second run, which
   sends the whole history again, gets no warning: the server stores a
   message's attachments once and reuses them.
+- `state.mjs` runs a server started with `--shared-state`. It checks that the
+  client's reducer applies every `STATE_DELTA` and `STATE_SNAPSHOT` without a
+  warning and ends up with the state the server holds, snapshot fallbacks
+  included, and that a second run carries the state the application changed
+  with `setState`.
+- `patch-cases.mjs` applies the JSON Patch cases of
+  `pkg/jsonpatch/testdata/cases.json` as the client's reducer does
+  (`fast-json-patch`), and prints what the client ends up with. Its output is
+  committed as `pkg/jsonpatch/testdata/client.json`: `TestClientAgreement`
+  checks that every patch the server applies gives the client the same state.
+  Regenerate it after adding cases:
+
+  ```console
+  $ cd examples/ag-ui/replay
+  $ node patch-cases.mjs ../../../pkg/jsonpatch/testdata/cases.json > ../../../pkg/jsonpatch/testdata/client.json
+  ```
 
 They are run by hand, not in CI:
 
@@ -139,9 +158,10 @@ $ npm ci --prefix examples/ag-ui/replay
 $ AGUI_TS_REPLAY=1 go test -run TestTSReplay ./pkg/agui/
 ```
 
-`TestTSReplay` and `TestTSReplayAttachments` (`pkg/agui/ts_replay_test.go`)
-start the server, run the scripts with `node` and check what the model got:
-the image as a document of the prompt, before and after the second run.
+`TestTSReplay`, `TestTSReplayAttachments` and `TestTSReplayState`
+(`pkg/agui/ts_replay_test.go`) start the server, run the scripts with `node`
+and check what the model got: the image as a document of the prompt, before
+and after the second run, and the state the client sent and ended up with.
 
 ## Without a browser
 

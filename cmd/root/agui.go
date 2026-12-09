@@ -25,6 +25,7 @@ type aguiFlags struct {
 	insecureNoAuth bool
 	toolApproval   bool
 	elicitation    bool
+	sharedState    bool
 	maxRequestSize int64
 	runConfig      config.RuntimeConfig
 }
@@ -54,6 +55,7 @@ over Server-Sent Events, for any AG-UI client SDK to consume.`,
 	cmd.Flags().BoolVar(&flags.insecureNoAuth, "insecure-no-auth", false, "Allow unauthenticated non-loopback binding (insecure)")
 	cmd.Flags().BoolVar(&flags.toolApproval, "tool-approval", false, "Let clients approve or reject tool calls through AG-UI interrupts (default: deny)")
 	cmd.Flags().BoolVar(&flags.elicitation, "elicitation", false, "Let clients answer the agent's MCP elicitations through AG-UI interrupts (default: decline)")
+	cmd.Flags().BoolVar(&flags.sharedState, "shared-state", false, "Give the agent the client's shared state, and tools to change it (default: the state is ignored)")
 	cmd.Flags().Int64Var(&flags.maxRequestSize, "max-request-size", 32<<20, "Maximum request body size in bytes; larger requests are rejected with HTTP 413")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
 
@@ -99,18 +101,22 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 		ToolApproval:    f.toolApproval,
 		Elicitation:     f.elicitation,
 		MaxRequestBytes: f.maxRequestSize,
-		OnSafetyPolicy:  reportAGUISafety(out, f.toolApproval),
+		SharedState:     f.sharedState,
+		OnSafetyPolicy:  reportAGUISafety(out, f.toolApproval, f.sharedState),
 	})
 }
 
-func reportAGUISafety(out *cli.Printer, toolApproval bool) func(servesafety.Resolved) {
+func reportAGUISafety(out *cli.Printer, toolApproval, sharedState bool) func(servesafety.Resolved) {
 	return func(resolved servesafety.Resolved) {
 		out.Printf("Tool safety policy: %s (source: %s)\n", resolved.Policy, resolved.Source)
-		if !toolApproval {
-			return
+		if toolApproval {
+			if warning := toolApprovalWarning(resolved.Policy); warning != "" {
+				out.Println(warning)
+			}
 		}
-		if warning := toolApprovalWarning(resolved.Policy); warning != "" {
-			out.Println(warning)
+		// Strict asks about every call, read-only ones included.
+		if sharedState && !toolApproval && resolved.Policy == session.SafetyPolicyStrict {
+			out.Println("Warning: --shared-state has no effect with the strict safety policy without --tool-approval: every state change asks for approval, and is denied. Add --tool-approval, or use --safety balanced.")
 		}
 	}
 }
