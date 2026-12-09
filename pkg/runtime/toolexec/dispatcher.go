@@ -76,9 +76,6 @@ const (
 	// this guard the dispatcher would block on the Resume channel
 	// forever.
 	ApprovalSourceNonInteractiveDeny = "non_interactive_deny"
-	// ApprovalSourceClientExecuted is recorded when a call the safety mode
-	// asks about is handed to the client application that runs it.
-	ApprovalSourceClientExecuted = "client_executed"
 )
 
 // CallOutcome captures the verdicts of a single tool invocation as
@@ -656,11 +653,6 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 	// Stage 1: custom rules + (mode × label) table, then the runtime
 	// user's approval.
 	decision := c.decision(ctx)
-	if c.tool.ClientExecuted && decision.Reason == ReasonMode {
-		// The mode weighs what the server runs; the client runs this call.
-		// Explicit rules and pre_tool_use hooks still apply.
-		decision.Outcome = OutcomeAsk
-	}
 
 	switch decision.Outcome {
 	case OutcomeAllow:
@@ -1036,18 +1028,6 @@ func (c *call) confirmationMutex() *sync.Mutex {
 // preempting --yolo, and letting a policy-level permission_request
 // hook auto-allow the call would unwind that protection.
 func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutcome {
-	if c.tool.ClientExecuted {
-		// The client application runs the call: nobody is asked twice. A
-		// mandatory ask reaches here before the rules: an explicit deny still
-		// wins, the mode does not weigh it (see approveAndRun).
-		if decision := c.permissionDecision(); decision.Outcome == OutcomeDeny && decision.Reason == ReasonChecker {
-			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
-			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
-			return CallOutcome{}
-		}
-		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceClientExecuted)
-		return runTool()
-	}
 	// The runtime user's approval may answer instead. A mandatory ask
 	// reaches here before the rules: they come with the request.
 	if answer, ok := c.d.Approval.answer(ctx, c.approvalRequest(c.permissionDecision())); ok {

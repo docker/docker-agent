@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -23,6 +24,33 @@ const (
 
 	unansweredToolResult = "the application did not answer this tool call"
 )
+
+// approvalSourceClientExecuted is recorded when a frontend call is handed
+// to the client application that runs it.
+const approvalSourceClientExecuted = "client_executed"
+
+// frontendToolApproval approves the calls of frontend tools, which the
+// client application runs. The safety mode weighs what the server runs:
+// it does not decide these calls, which the pre_tool_use hooks still see.
+// Nobody is asked about them here either, as the client asks its user.
+// Explicit permission rules still apply.
+var frontendToolApproval = toolexec.Approval{
+	Decide: func(_ context.Context, req toolexec.ApprovalRequest) toolexec.PermissionDecision {
+		if req.Tool.ClientExecuted && req.Decision.Reason == toolexec.ReasonMode {
+			req.Decision.Outcome = toolexec.OutcomeAsk
+		}
+		return req.Decision
+	},
+	Answer: func(_ context.Context, req toolexec.ApprovalRequest) (toolexec.PermissionDecision, bool) {
+		switch {
+		case !req.Tool.ClientExecuted:
+			return toolexec.PermissionDecision{}, false
+		case req.Decision.Outcome == toolexec.OutcomeDeny && req.Decision.Reason == toolexec.ReasonChecker:
+			return req.Decision, true
+		}
+		return toolexec.PermissionDecision{Outcome: toolexec.OutcomeAllow, Reason: toolexec.ReasonApprover, Source: approvalSourceClientExecuted}, true
+	},
+}
 
 // errStoreAnswers is a failure to store tool results: the run does not start.
 var errStoreAnswers = errors.New("failed to store the tool results")
