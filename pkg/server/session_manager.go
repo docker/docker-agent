@@ -109,6 +109,9 @@ type SessionManager struct {
 
 	// beforeRunModelSwitch is a test seam for the RunSession lock boundary.
 	beforeRunModelSwitch func()
+	// afterStoreDelete is a test seam for the gap between the store delete and
+	// the manager teardown in DeleteSession.
+	afterStoreDelete func()
 
 	// beforePersistActiveSession is a test seam for the persistence lock boundary.
 	beforePersistActiveSession func()
@@ -532,6 +535,13 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 		return &RuntimeAttachment{sm: sm, sessionID: sessionID, rs: rs}
 	}
 	rs.modelSwitch.Lock()
+	if replaced {
+		// Ask for commits before rs is published: a write on prev may release
+		// modelSwitch at any point from here on.
+		prev.handoffMu.Lock()
+		prev.handoffWaiting = true
+		prev.handoffMu.Unlock()
+	}
 	sm.runtimeSessions.Store(sessionID, rs)
 	sm.registerRecallHandler(sessionID, rt)
 
@@ -549,9 +559,10 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 		}
 		prev.handoffMu.Lock()
 		if prev.modelSwitch.TryLock() {
+			// Free now, but a write may have committed since prev was marked.
+			waitModelSwitch = len(prev.handoffCommits) > 0
 			prev.modelSwitch.Unlock()
 		} else {
-			prev.handoffWaiting = true
 			waitModelSwitch = true
 		}
 		prev.handoffMu.Unlock()
@@ -775,7 +786,10 @@ func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
 	defer rs.modelSwitch.Unlock()
 	sm.mux.Lock()
 	defer sm.mux.Unlock()
-	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs {
+	// A DeleteSession in flight owns the teardown: the entry has to stay
+	// visible so a same-ID reattach learns the outcome. A failed delete calls
+	// finishDetach again.
+	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs && rs.deleteInFlight == 0 {
 		sm.runtimeSessions.Delete(sessionID)
 	}
 }
@@ -1315,10 +1329,14 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 			}
 		}
 		sm.mux.Unlock()
+		sm.finishDetach(sess.ID, sessionRuntime)
 		return err
 	}
 	sessionRuntime.deleted.Store(true)
 	sessionRuntime.modelSwitch.Unlock()
+	if sm.afterStoreDelete != nil {
+		sm.afterStoreDelete()
+	}
 
 	sm.mux.Lock()
 	defer sm.mux.Unlock()
@@ -1531,7 +1549,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	if modelOverride != "" {
 		overrideAgent = runtimeSession.runtime.CurrentAgentName(ctx)
 	}
-	undoModelOverride, err := sm.applyRunModelOverride(ctx, runtimeSession, modelOverride)
+	undoModelOverride, err := sm.applyRunModelOverride(ctx, runtimeSession, overrideAgent, modelOverride)
 	if err != nil {
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
@@ -2352,7 +2370,7 @@ func (sm *SessionManager) resolveSource(agentFilename string) (config.Source, er
 // applyRunModelOverride applies modelRef to the runtime and live session.
 // The caller holds modelSwitch and persists the resulting session snapshot.
 // The returned undo restores both runtime and complete model state.
-func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeRuntimes, modelRef string) (undo func(context.Context), err error) {
+func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeRuntimes, agentName, modelRef string) (undo func(context.Context), err error) {
 	noop := func(context.Context) {}
 	if modelRef == "" {
 		return noop, nil
@@ -2361,7 +2379,6 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 		return noop, ErrModelSwitchingNotSupported
 	}
 
-	agentName := rs.runtime.CurrentAgentName(ctx)
 	sess := rs.session
 	var previousOverrides map[string]string
 	var previousCustomModels []string

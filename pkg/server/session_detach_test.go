@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -606,4 +608,127 @@ func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
 	inject(ctx, "hi")
 	assert.Equal(t, []string{"replacement"}, delivered)
 	replacement.Detach()
+}
+
+// hookRecallRuntime runs onAttach while AttachRuntime is publishing it.
+type hookRecallRuntime struct {
+	*modelSwitchingRuntime
+
+	onAttach func()
+}
+
+func (r *hookRecallRuntime) SetRecallHandler(handler runtime.RecallHandler) {
+	if handler != nil {
+		r.onAttach()
+	}
+}
+
+// TestDetachRuntime_ReattachKeepsWriteFinishingDuringAttach checks that a write
+// on the detached attachment which finishes after the replacement is published,
+// but before AttachRuntime returns, is not dropped from the handoff.
+func TestDetachRuntime_ReattachKeepsWriteFinishingDuringAttach(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, newModelSwitchingRuntime(nil), sess)
+
+	modelWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-5")
+		modelWrite <- err
+	}()
+	<-store.entered
+	attachment.Detach()
+
+	rt := &hookRecallRuntime{modelSwitchingRuntime: newModelSwitchingRuntime(nil)}
+	rt.onAttach = func() {
+		close(store.release)
+		assert.NoError(t, <-modelWrite)
+	}
+	replacement := sm.AttachRuntime(ctx, sess.ID, rt, sess.Clone())
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	override, ok := stored.AgentModelOverride("root")
+	assert.True(t, ok, "the committed model override must survive the handoff")
+	assert.Equal(t, "openai/gpt-5", override)
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted checks the DELETE, detach,
+// reattach order inside the gap between the store delete and the teardown.
+func TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	sm.afterStoreDelete = func() {
+		attachment.Detach()
+		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+		assert.ErrorIs(t, sm.UpdateSessionTitle(ctx, sess.ID, "resurrected"), ErrSessionNotRunning)
+		replacement.Detach()
+	}
+	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+
+	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
+	assert.False(t, stillRegistered)
+	_, err := store.GetSession(ctx, sess.ID)
+	require.Error(t, err, "the deleted session row must stay deleted")
+}
+
+// switchingAgentRuntime reports a different current agent after the first read,
+// like a selection change in the attached TUI during run setup.
+type switchingAgentRuntime struct {
+	*modelSwitchingRuntime
+
+	reads atomic.Int32
+}
+
+func (r *switchingAgentRuntime) CurrentAgentName(context.Context) string {
+	if r.reads.Add(1) == 1 {
+		return "root"
+	}
+	return "other"
+}
+
+// TestRunSession_ModelOverrideUsesOneAgent checks that the agent a run applies
+// its model override to is the one a same-ID handoff replays it onto.
+func TestRunSession_ModelOverrideUsesOneAgent(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &switchingAgentRuntime{modelSwitchingRuntime: newModelSwitchingRuntime(nil)}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	events, err := sm.RunSession(ctx, sess.ID, "agent", "root", []api.Message{{Content: "hi"}}, "openai/new")
+	require.NoError(t, err)
+	for range events {
+	}
+
+	override, ok := sess.AgentModelOverride("root")
+	assert.True(t, ok, "the override must be applied to the agent captured for the run")
+	assert.Equal(t, "openai/new", override)
+	_, ok = sess.AgentModelOverride("other")
+	assert.False(t, ok)
+
+	attachment.Detach()
 }
