@@ -210,3 +210,26 @@ func TestKittySequenceChunksLargePayload(t *testing.T) {
 	assert.Contains(t, seq, "\x1b_Gm=0;")
 	assert.Contains(t, seq, encoded[:100])
 }
+
+func TestFromBase64RejectsMalformedAndEmpty(t *testing.T) {
+	t.Parallel()
+	_, ok := FromBase64("x", "image/png", "")
+	assert.False(t, ok)
+
+	_, ok = FromBase64("x", "image/png", "not-base64!!!")
+	assert.False(t, ok)
+}
+
+func TestFromBase64RejectsOversizePayload(t *testing.T) {
+	t.Parallel()
+	encoded := strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+1)
+	_, ok := FromBase64("x", "image/png", encoded)
+	assert.False(t, ok)
+}
+
+func TestFromBase64RejectsWellFormedOversizePayload(t *testing.T) {
+	t.Parallel()
+	encoded := strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize+3))
+	_, ok := FromBase64("x", "image/png", encoded)
+	assert.False(t, ok)
+}
