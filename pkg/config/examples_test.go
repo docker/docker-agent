@@ -52,6 +52,9 @@ func collectExamples(t *testing.T) []string {
 		if err != nil {
 			return err
 		}
+		if d.IsDir() && d.Name() == "node_modules" {
+			return filepath.SkipDir
+		}
 		if !d.IsDir() {
 			ext := filepath.Ext(path)
 			if ext == ".yaml" || ext == ".hcl" {

@@ -49,6 +49,9 @@
   .tool b { font-family: var(--mono); }
   .tool pre { margin: 4px 0 0; font: 11px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
   .tool .result { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 4px; }
+  .ask { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--tool); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; }
+  .ask.done { border-color: var(--line); color: var(--muted); }
+  label.inline { flex-direction: row; align-items: center; gap: 4px; align-self: center; font-size: 12px; }
   .step { align-self: center; font-size: 11px; color: var(--muted); }
   .error { align-self: stretch; background: var(--error-bg); color: var(--error); border-radius: 8px; padding: 8px 12px; }
   .error code { font-family: var(--mono); font-weight: 600; }
@@ -68,13 +71,14 @@
   <label>Bearer token (optional) <input id="token" type="password" autocomplete="off"></label>
   <label>Thread <input id="thread" spellcheck="false"></label>
   <button id="new-thread" type="button">New thread</button>
+  <label class="inline" title="Offer the page's tools (pick_date, confirm, get_browser_context) to the agent"><input id="offer-tools" type="checkbox"> Frontend tools</label>
   <span id="status">idle</span>
 </header>
 <main>
   <section>
     <h2>Conversation</h2>
     <div id="chat">
-      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet.</p>
+      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet, or, with frontend tools on, “Book me a table for dinner” to have the agent ask through the page.</p>
     </div>
     <form id="composer">
       <textarea id="prompt" placeholder="Message the agent — Enter to send, Shift+Enter for a new line" autofocus></textarea>
@@ -108,6 +112,70 @@ const store = (key, value) => localStorage.setItem("ag-ui-demo." + key, value);
 $("endpoint").value = stored("endpoint", "http://127.0.0.1:8084/ag-ui");
 $("thread").value = stored("thread", crypto.randomUUID());
 store("thread", $("thread").value);
+
+$("offer-tools").checked = stored("tools", "true") === "true";
+
+// Frontend tools: the agent calls them, the page runs them and sends the
+// result in the next run. Each one returns its answer, or waits for the user.
+const frontendTools = {
+  pick_date: {
+    description: "Ask the user to pick a date in the page. Returns the date as YYYY-MM-DD.",
+    parameters: { type: "object", properties: { question: { type: "string", description: "What the date is for" } }, required: ["question"] },
+    ask: (args, answer) => {
+      const date = el("input");
+      date.type = "date";
+      const ok = el("button", "primary", "Send date");
+      ok.type = "button";
+      ok.onclick = () => date.value && answer(date.value);
+      return [args.question ?? "Pick a date", date, ok];
+    },
+  },
+  confirm: {
+    description: "Ask the user to confirm an action in the page. Returns \"yes\" or \"no\".",
+    parameters: { type: "object", properties: { message: { type: "string", description: "What to confirm" } }, required: ["message"] },
+    ask: (args, answer) => {
+      const yes = el("button", "primary", "Yes");
+      const no = el("button", "", "No");
+      yes.type = no.type = "button";
+      yes.onclick = () => answer("yes");
+      no.onclick = () => answer("no");
+      return [args.message ?? "Confirm?", yes, no];
+    },
+  },
+  get_browser_context: {
+    description: "Returns the user's time zone, language and local time, from the browser.",
+    parameters: { type: "object", properties: {} },
+    run: () => JSON.stringify({
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      language: navigator.language,
+      localTime: new Date().toString(),
+    }),
+  },
+};
+
+function offeredTools() {
+  if (!$("offer-tools").checked) return [];
+  return Object.entries(frontendTools).map(([name, { description, parameters }]) => ({ name, description, parameters }));
+}
+
+// The calls waiting for the user: a new message sends the answers already
+// given, and the server gives the others an error result.
+let waiting = null;
+
+function addResults({ ids, results }) {
+  // A result follows its call's message, before any later message.
+  for (const id of ids.filter((id) => results.has(id))) {
+    const at = messages.findIndex((m) => m.toolCalls?.some((c) => c.id === id));
+    messages.splice(at + 1, 0, { id: crypto.randomUUID(), role: "tool", toolCallId: id, content: results.get(id) });
+  }
+}
+
+function closeWidgets() {
+  for (const widget of waiting?.widgets ?? []) {
+    widget.classList.add("done");
+    widget.querySelectorAll("button, input").forEach((n) => { n.disabled = true; });
+  }
+}
 
 // What the client believes the history is. The server only reads the user
 // messages that end it, and keeps its own copy of everything else.
@@ -179,8 +247,9 @@ function renderer() {
         toolCalls.get(event.toolCallId)?.args.append(event.delta);
         break;
       case "TOOL_CALL_RESULT": {
-        const call = toolCalls.get(event.toolCallId);
-        if (call) call.card.append(el("pre", "result", event.content));
+        // A call of an earlier run: a frontend call the page left unanswered.
+        const call = toolCalls.get(event.toolCallId) ?? { card: addToChat(el("div", "tool", `Result of ${event.toolCallId}`)) };
+        call.card.append(el("pre", "result", event.content));
         break;
       }
       case "STEP_STARTED":
@@ -220,11 +289,13 @@ async function run() {
   setStatus("running…", "running");
 
   let outcome = "finished";
+  let pending = [];
   const render = renderer();
   try {
-    await agent.runAgent({ runId }, {
+    await agent.runAgent({ runId, tools: offeredTools() }, {
       onEvent: ({ event }) => {
         if (event.type === "RUN_ERROR") outcome = event.code ?? "failed";
+        if (event.type === "RUN_FINISHED") pending = event.outcome?.pendingToolCallIds ?? [];
         render(event);
       },
     });
@@ -242,6 +313,49 @@ async function run() {
   setRunning(false);
   setStatus(outcome, outcome === "finished" ? "" : "failed");
   $("retry").disabled = outcome === "finished";
+  if (outcome === "finished" && pending.length > 0) answerCalls(pending);
+}
+
+// Runs the pending frontend calls, then sends every result in one run.
+function answerCalls(ids) {
+  const calls = new Map(messages.flatMap((m) => m.toolCalls ?? []).map((c) => [c.id, c]));
+  const current = { ids, results: new Map(), widgets: [] };
+  const { results } = current;
+  waiting = current;
+  const send = () => {
+    if (waiting !== current || results.size < ids.length) return;
+    waiting = null;
+    addResults(current);
+    run();
+  };
+  setStatus(`waiting for ${ids.length} answer(s)`, "running");
+  for (const id of ids) {
+    const call = calls.get(id);
+    const tool = frontendTools[call?.function.name];
+    let args = {};
+    try { args = JSON.parse(call?.function.arguments || "{}"); } catch {}
+    const answer = (content) => {
+      if (results.has(id)) return;
+      results.set(id, content);
+      logLine("", "answer", `${id}: ${content}`);
+      if (results.size < ids.length) setStatus(`waiting for ${ids.length - results.size} answer(s)`, "running");
+      send();
+    };
+    if (!tool) {
+      answer(JSON.stringify({ error: `unknown tool ${call?.function.name}` }));
+    } else if (tool.run) {
+      answer(tool.run(args));
+    } else {
+      const widget = addToChat(el("div", "ask"));
+      widget.append(...tool.ask(args, (content) => {
+        widget.classList.add("done");
+        widget.querySelectorAll("button, input").forEach((n) => { n.disabled = true; });
+        widget.append(` → ${content}`);
+        answer(content);
+      }));
+      current.widgets.push(widget);
+    }
+  }
 }
 
 $("composer").addEventListener("submit", (event) => {
@@ -249,6 +363,11 @@ $("composer").addEventListener("submit", (event) => {
   const text = $("prompt").value.trim();
   if (!text || running) return;
   $("prompt").value = "";
+  if (waiting) {
+    closeWidgets();
+    addResults(waiting);
+    waiting = null;
+  }
   messages = [...messages, { id: crypto.randomUUID(), role: "user", content: text }];
   addToChat(el("div", "msg user", text));
   run();
@@ -272,11 +391,15 @@ $("new-thread").addEventListener("click", () => {
   if (running) return;
   $("thread").value = crypto.randomUUID();
   store("thread", $("thread").value);
+  closeWidgets();
+  waiting = null;
   messages = [];
   $("chat").replaceChildren();
   $("retry").disabled = true;
   setStatus("idle");
 });
+
+$("offer-tools").addEventListener("change", () => store("tools", $("offer-tools").checked));
 
 $("clear-log").addEventListener("click", () => $("log").replaceChildren());
 </script>

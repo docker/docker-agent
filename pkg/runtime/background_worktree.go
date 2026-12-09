@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"slices"
 	"time"
 	"uuid"
 
@@ -131,7 +130,6 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 		}
 		return fail(err)
 	}
-	isolated.observers = slices.Clone(r.observers)
 	isolated.isolatedWorktree = true
 	isolated.liveSessionParent = r
 	isolated.OnBackgroundEventWithContext(r.emitBackgroundEvent)

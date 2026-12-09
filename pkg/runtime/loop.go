@@ -127,6 +127,11 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 
 	r.telemetry.RecordSessionEnd(ctx)
 
+	// End the stream's span (runtime.session) before closing the channel:
+	// consumers return as soon as it closes, and the process may then shut
+	// telemetry down and exit.
+	trace.SpanFromContext(ctx).End()
+
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
 
@@ -182,14 +187,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 		return store.UpdateSession(ctx, sess)
 	})
-	out := r.observe(ctx, sess, events)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
 		}
 		r.runStreamLoop(ctx, sess, entry, resume, events)
 	}()
-	return out
+	return events
 }
 
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
@@ -250,7 +254,6 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		)
 	}
 	ctx, sessionSpan := r.startSpan(ctx, "runtime.session", trace.WithAttributes(sessionAttrs...))
-	defer sessionSpan.End()
 
 	// Swap in this stream's events channel for elicitation and save the
 	// previous one so it can be restored on teardown. This allows nested
@@ -265,9 +268,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// Register the cleanup defer immediately after the swap so every exit
 	// path finalizes, including the early returns below (tool setup
 	// failure, a user_prompt_submit hook signalling termination). Without
-	// this, those early returns leak the events channel: observe's
-	// forwarder goroutine never exits, a `for range RunStream(...)`
-	// consumer hangs forever, and the elicitation bridge is left pointing
+	// this, those early returns leak the events channel: a
+	// `for range RunStream(...)` consumer hangs forever, and the elicitation bridge is left pointing
 	// at this dead stream's channel.
 	var streamReason string
 	var streamFinishReason chat.FinishReason
@@ -288,7 +290,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			}
 		}
 		r.releaseSessionToolsetScope(ctx, sess)
-		r.finalizeEventChannel(ctx, sess, streamReason, streamFinishReason, prevElicitationCh, events)
+		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
 		}
@@ -318,7 +320,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// pick the agent that actually runs, before anything is prepared for it.
 	var route *routeState
 	if starting {
-		route = r.beginRouting(sess)
+		route = r.startRouting(ctx, sess)
 	} else {
 		route = resume.State.Route
 	}
@@ -1277,6 +1279,11 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		return turnExit, turnEndReasonHookBlocked, true
 	}
 
+	// Before the steered messages: the client answers its calls first.
+	if awaitsClient(sess, dispatchCalls, agentTools, messageCountBeforeTools) {
+		return turnExit, TurnEndReasonClientToolCalls, true
+	}
+
 	// Record completed tool work for the next turn's empty-reply warning.
 	ls.PrevTurnMadeToolCalls = len(answer.Calls) > 0
 
@@ -1293,6 +1300,34 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 	}
 
 	return turnContinue, "", false
+}
+
+// awaitsClient reports whether a call of the batch to a client-executed tool
+// has no result yet: the client application answers it in a later run. The
+// result may also come while the batch runs, e.g. with a tool approval.
+func awaitsClient(sess *session.Session, calls []tools.ToolCall, agentTools []tools.Tool, since int) bool {
+	client := make(map[string]bool)
+	for _, t := range agentTools {
+		if t.ClientExecuted {
+			client[t.Name] = true
+		}
+	}
+	if len(client) == 0 {
+		return false
+	}
+	answered := make(map[string]bool)
+	own := sess.OwnMessages()
+	for _, m := range own[min(since, len(own)):] {
+		if m.Message.Role == chat.MessageRoleTool {
+			answered[m.Message.ToolCallID] = true
+		}
+	}
+	for _, tc := range calls {
+		if client[tc.Function.Name] && !answered[tc.ID] {
+			return true
+		}
+	}
+	return false
 }
 
 // afterAnswer runs what follows an answer the model stopped on: structured
@@ -1464,8 +1499,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// in conversation history.
 	calls := res.Calls
 	for i, tc := range calls {
-		if !validToolNameRe.MatchString(tc.Function.Name) {
-			safe := sanitizeToolCallName(tc.Function.Name)
+		if safe := canonicalToolName(tc.Function.Name); safe != tc.Function.Name {
 			slog.WarnContext(ctx, "Sanitizing malformed tool call name",
 				"agent", a.Name(),
 				"original", tc.Function.Name,
@@ -1590,6 +1624,14 @@ func sanitizeToolCallName(name string) string {
 	return name
 }
 
+// canonicalToolName is the name a call is recorded and dispatched under.
+func canonicalToolName(name string) string {
+	if validToolNameRe.MatchString(name) {
+		return name
+	}
+	return sanitizeToolCallName(name)
+}
+
 // usageHasTokens reports whether any billable tokens were recorded for a turn.
 // Used to suppress the missing-price warning for empty/no-op turns.
 func usageHasTokens(usage *chat.Usage) bool {
@@ -1627,6 +1669,7 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 		// collision with the reserved internal tool or an uncompilable schema
 		// must fail the turn loudly, not mask one of the two tools.
 		agentTools, err = appendStructuredOutputTool(agentTools, sess, a)
+		agentTools = appendClientTools(agentTools, sess.ClientTools)
 	}
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to get agent tools", "agent", a.Name(), "error", err)
@@ -1638,6 +1681,29 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 
 	slog.DebugContext(ctx, "Retrieved agent tools", "agent", a.Name(), "tool_count", len(agentTools))
 	return agentTools, nil
+}
+
+// appendClientTools offers the session's client-executed tools. A tool of
+// the agent keeps its name: a client tool never shadows it.
+func appendClientTools(agentTools, client []tools.Tool) []tools.Tool {
+	if len(client) == 0 {
+		return agentTools
+	}
+	taken := make(map[string]bool, len(agentTools))
+	for _, t := range agentTools {
+		taken[t.Name] = true
+	}
+	for _, t := range client {
+		if taken[t.Name] {
+			continue
+		}
+		t.ClientExecuted = true
+		if t.Parameters == nil {
+			t.Parameters = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		agentTools = append(agentTools, t)
+	}
+	return agentTools
 }
 
 // configureToolsetHandlers installs stable request-scoped dispatchers.

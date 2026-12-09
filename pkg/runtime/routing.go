@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -104,6 +105,59 @@ func (r *LocalRuntime) beginRouting(sess *session.Session) *routeState {
 	return newRouteState(sess)
 }
 
+// routeAttribute keeps the routing activation of a session that offers
+// client-executed tools: the run that continues the turn with their answers
+// takes it up instead of starting a new invocation.
+const routeAttribute = "runtime.route"
+
+// savedRoute is a routing activation as a later run takes it up.
+type savedRoute struct {
+	Route *routeState `json:"route"`
+	// Agent is the session's route agent, "" at the entry agent.
+	Agent string `json:"agent,omitempty"`
+}
+
+// startRouting returns the routing state a starting run begins with: the
+// saved activation for a run that continues the turn, otherwise a new
+// invocation, which drops any saved one.
+func (r *LocalRuntime) startRouting(ctx context.Context, sess *session.Session) *routeState {
+	raw, saved := sess.AttributesSnapshot()[routeAttribute]
+	if saved && sess.ContinuesTurn {
+		var s savedRoute
+		if err := json.Unmarshal([]byte(raw), &s); err == nil && s.Route != nil {
+			sess.SetRouted()
+			sess.SetRouteAgent(s.Agent)
+			return s.Route
+		}
+		slog.WarnContext(ctx, "Ignoring unreadable routing activation", "session_id", sess.ID)
+	}
+	if saved {
+		sess.DeleteAttribute(routeAttribute)
+		r.persistRoute(ctx, sess)
+	}
+	return r.beginRouting(sess)
+}
+
+// saveRoute keeps the activation of a session whose turn may end on calls the
+// client answers in a later run, as soon as it changes.
+func (r *LocalRuntime) saveRoute(ctx context.Context, sess *session.Session, route *routeState) {
+	if route == nil || len(sess.ClientTools) == 0 || sess.IsSubSession() {
+		return
+	}
+	raw, err := json.Marshal(savedRoute{Route: route, Agent: sess.RouteAgent()})
+	if err != nil || sess.AttributesSnapshot()[routeAttribute] == string(raw) {
+		return
+	}
+	sess.SetAttribute(routeAttribute, string(raw))
+	r.persistRoute(ctx, sess)
+}
+
+func (r *LocalRuntime) persistRoute(ctx context.Context, sess *session.Session) {
+	if err := r.sessionStore.UpdateSession(context.WithoutCancel(ctx), sess); err != nil {
+		slog.WarnContext(ctx, "Failed to persist the routing activation", "session_id", sess.ID, "error", err)
+	}
+}
+
 // restartRouting starts a new invocation at the entry agent for input that
 // arrived while the previous one was running.
 func (r *LocalRuntime) restartRouting(sess *session.Session, ls *loopState) {
@@ -141,11 +195,12 @@ func (r *LocalRuntime) activateAgent(ctx context.Context, sess *session.Session,
 			return a, stop
 		}
 		if next == nil {
-			return a, nil
+			break
 		}
 		r.applyRoute(ctx, sess, a, next, route, string(hooks.EventBeforeAgentRun), result, events)
 		a = next
 	}
+	r.saveRoute(ctx, sess, route)
 	return a, nil
 }
 

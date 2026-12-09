@@ -331,12 +331,6 @@ type LocalRuntime struct {
 	// stays out of LocalRuntime. See [fallbackExecutor].
 	fallback *fallbackExecutor
 
-	// observers receive every event the runtime produces, in
-	// registration order. Built up via [WithEventObserver] during
-	// construction; read-only afterwards. See [EventObserver] for the
-	// contract.
-	observers []func() EventObserver
-
 	// steerQueue stores urgent mid-turn messages. The agent loop drains
 	// ALL pending messages after tool execution, before the stop check.
 	steerQueue MessageQueue

@@ -207,7 +207,7 @@ var harnessEffortLevels = []effort.Level{effort.Low, effort.Medium, effort.High,
 // harnessThinkingLevels returns the levels a harness agent's effort can take
 // and its current one, "" while the CLI picks it.
 func harnessThinkingLevels(cfg *latest.HarnessConfig) ([]effort.Level, effort.Level, error) {
-	if cfg.Type != "claude-code" && cfg.Type != "command-code" {
+	if cfg.Type != "claude-code" && cfg.Type != "command-code" && cfg.Type != "antigravity" {
 		return nil, "", fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
 	}
 	return slices.Clone(harnessEffortLevels), effort.Level(cfg.Effort), nil

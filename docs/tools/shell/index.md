@@ -118,7 +118,7 @@ The shell toolset exposes one tool:
 | --------- | ------- | -------- | ------------------------------------------------------------------------- |
 | `cmd`     | string  | ✓        | The shell command to execute.                                             |
 | `cwd`     | string  | ✗        | Working directory to run the command in (default: `.`).                   |
-| `timeout` | integer | ✗        | Per-call execution timeout in seconds (default: `30`).                    |
+| `timeout` | integer | ✗        | Per-call execution timeout in seconds (default: `600`, i.e. 10 minutes). |
 
 > [!WARNING]
 > **Safety**
