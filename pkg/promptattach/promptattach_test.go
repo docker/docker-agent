@@ -23,6 +23,8 @@ func TestDecodeDataURI(t *testing.T) {
 		"case-insensitive":   {"DATA:image/png;BASE64,aGVsbG8=", "image/png", "hello"},
 		"parameters":         {"data:text/plain;charset=utf-8;base64,aGVsbG8=", "text/plain;charset=utf-8", "hello"},
 		"percent-encoded":    {"data:text/plain,hello%20world", "text/plain", "hello world"},
+		"escaped padding":    {"data:text/plain;base64,SGVsbG8%3D", "text/plain", "Hello"},
+		"escaped base64":     {"data:image/png;base64,aGVs%62G8%3d", "image/png", "hello"},
 		"default media":      {"data:,hi", "text/plain", "hi"},
 		"default with param": {"data:;charset=utf-8,hi", "text/plain;charset=utf-8", "hi"},
 		"empty":              {"data:,", "text/plain", ""},
@@ -52,6 +54,8 @@ func TestDecodeDataURIRejects(t *testing.T) {
 		"bad base64":         {"data:image/png;base64,@@secret@@", ErrInvalidEncoding},
 		"bad percent escape": {"data:text/plain,%zz-secret", ErrInvalidEncoding},
 		"too large base64":   {tooBig, ErrTooLarge},
+		"too large escaped":  {"data:image/png;base64," + strings.Repeat("%41", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+4), ErrTooLarge},
+		"bad escape base64":  {"data:image/png;base64,%zz-secret", ErrInvalidEncoding},
 		"too large text":     {"data:," + strings.Repeat("x", chat.MaxInlineBinarySize+1), ErrTooLarge},
 	} {
 		t.Run(name, func(t *testing.T) {

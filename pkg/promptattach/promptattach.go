@@ -4,6 +4,7 @@ package promptattach
 
 import (
 	"bytes"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -139,16 +140,22 @@ func DecodeDataURI(uri string) (mimeType string, data []byte, err error) {
 	if _, _, err := mime.ParseMediaType(mediaType); err != nil {
 		return "", nil, ErrInvalidMIMEType
 	}
+	// The payload is URL-encoded even when base64 (e.g. %3D padding); an
+	// escape takes 3 bytes.
+	limit := chat.MaxInlineBinarySize
 	if isBase64 {
-		data, err = DecodeBase64(payload)
-		return mediaType, data, err
+		limit = base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)
 	}
-	if len(payload) > 3*chat.MaxInlineBinarySize {
+	if len(payload) > 3*limit {
 		return "", nil, ErrTooLarge
 	}
 	decoded, err := url.PathUnescape(payload)
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: invalid percent-encoding in data URI", ErrInvalidEncoding)
+	}
+	if isBase64 {
+		data, err = DecodeBase64(decoded)
+		return mediaType, data, err
 	}
 	if len(decoded) > chat.MaxInlineBinarySize {
 		return "", nil, ErrTooLarge
