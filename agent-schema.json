@@ -1116,7 +1116,8 @@
             "codex",
             "pi",
             "opencode",
-            "command-code"
+            "command-code",
+            "antigravity"
           ],
           "examples": [
             "claude-code",

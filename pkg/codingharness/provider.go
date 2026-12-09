@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	baseharness "github.com/rumpl/harness"
+	"github.com/rumpl/harness/antigravity"
 	"github.com/rumpl/harness/claudecode"
 	"github.com/rumpl/harness/codex"
 	"github.com/rumpl/harness/commandcode"
@@ -20,6 +21,7 @@ const (
 	TypePi          = "pi"
 	TypeOpenCode    = "opencode"
 	TypeCommandCode = "command-code"
+	TypeAntigravity = "antigravity"
 )
 
 func NewProvider(cfg *latest.HarnessConfig) (baseharness.Provider, error) {
@@ -38,6 +40,8 @@ func NewProvider(cfg *latest.HarnessConfig) (baseharness.Provider, error) {
 		return newOpenCodeProvider(cfg), nil
 	case TypeCommandCode:
 		return newCommandCodeProvider(cfg), nil
+	case TypeAntigravity:
+		return newAntigravityProvider(cfg), nil
 	default:
 		return nil, fmt.Errorf("unsupported harness type %q", cfg.Type)
 	}
@@ -57,6 +61,14 @@ func newCommandCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {
 		opts = append(opts, commandcode.WithEffort(cfg.Effort))
 	}
 	return commandcode.New(cfg.Model, opts...)
+}
+
+func newAntigravityProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []antigravity.Option
+	if cfg.Effort != "" {
+		opts = append(opts, antigravity.WithEffort(antigravity.Effort(cfg.Effort)))
+	}
+	return antigravity.New(cfg.Model, opts...)
 }
 
 func newOpenCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {
