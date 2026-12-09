@@ -160,6 +160,22 @@ func statusText(task *a2a.Task) string {
 	return text.String()
 }
 
+// waitSettled waits for every in-flight pause handoff on reg to end so a
+// subsequent eviction applies immediately instead of deferring to Cleanup.
+func waitSettled(t *testing.T, reg *approvalRegistry) {
+	t.Helper()
+	reg.mu.Lock()
+	settled := reg.settled
+	reg.mu.Unlock()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	select {
+	case <-settled:
+	case <-ctx.Done():
+		t.Fatalf("pause handoff did not settle: %v", ctx.Err())
+	}
+}
+
 // An approval the janitor evicts fails its task right away: polling clients and
 // webhooks learn it without having to reply first.
 func TestServer_ToolApproval_ExpiredApprovalFailsTask(t *testing.T) {
@@ -172,6 +188,7 @@ func TestServer_ToolApproval_ExpiredApprovalFailsTask(t *testing.T) {
 
 	task, callID, received := pausedTaskWithWebhook(t, client)
 	callsBefore := provider.calls()
+	waitSettled(t, reg)
 	reg.evictExpired(time.Now().Add(2 * defaultApprovalTTL))
 
 	got, err := client.GetTask(t.Context(), &a2a.GetTaskRequest{ID: task.ID})
