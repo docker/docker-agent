@@ -32,6 +32,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
@@ -305,6 +306,10 @@ type LocalRuntime struct {
 	// snapshot via [builtins.SnapshotController]) without the runtime
 	// hard-coding their wiring. Set via [WithAutoInjector].
 	autoInjectors []builtins.AutoInjector
+
+	// toolApproval is the embedder's addition to tool call approval. Set
+	// via [WithToolApproval].
+	toolApproval toolexec.Approval
 
 	// hooksExecByAgent holds the per-agent [hooks.Executor], keyed by
 	// agent name. Built once in [LocalRuntime.buildHooksExecutors]
@@ -715,6 +720,15 @@ func WithHooksRegistry(reg *hooks.Registry) Opt {
 		if reg != nil {
 			r.hooksRegistry = reg
 		}
+	}
+}
+
+// WithToolApproval adds an embedder's rules to how tool calls are
+// approved, such as for tools that its client application runs: see
+// [toolexec.Approval].
+func WithToolApproval(approval toolexec.Approval) Opt {
+	return func(r *LocalRuntime) {
+		r.toolApproval = approval
 	}
 }
 
