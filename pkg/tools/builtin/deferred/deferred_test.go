@@ -762,3 +762,126 @@ func TestDeferredToolset_RepeatedListingsDeduplicateStalledProbe(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, int32(1), stalled.calls.Load())
 }
+
+func TestDeferredToolset_ParallelSameNameCommitsOnFirstSuccess(t *testing.T) {
+	t.Parallel()
+	baseCtx := tools.WithStateScope(t.Context(), "sess-parallel")
+
+	t.Run("second already-active call commits first while first is still discarded later", func(t *testing.T) {
+		t.Parallel()
+		dt := New()
+		dt.AddSource(&mockToolSet{toolList: []tools.Tool{{Name: "secret_tool", Description: "secret"}}}, true, nil)
+
+		ctxA := tools.WithStateCallID(baseCtx, "call-a")
+		ctxB := tools.WithStateCallID(baseCtx, "call-b")
+
+		resA, err := dt.handleAddTool(ctxA, AddToolArgs{Name: "secret_tool"})
+		require.NoError(t, err)
+		assert.False(t, resA.IsError)
+
+		resB, err := dt.handleAddTool(ctxB, AddToolArgs{Name: "secret_tool"})
+		require.NoError(t, err)
+		assert.Contains(t, resB.Output, "already active")
+
+		snapBefore, err := dt.SnapshotState(baseCtx)
+		require.NoError(t, err)
+		assert.Empty(t, snapBefore, "neither parallel call has recorded yet")
+
+		// B records first while A is still pending in tool_response_transform.
+		dt.CommitCallState(baseCtx, "call-b")
+		snapAfterB, err := dt.SnapshotState(baseCtx)
+		require.NoError(t, err)
+		assert.Contains(t, snapAfterB, `"secret_tool"`)
+
+		// Suspending after B leaves A interrupted and discarded later.
+		dt.DiscardCallState(baseCtx, "call-a")
+		snapAfterDiscardA, err := dt.SnapshotState(baseCtx)
+		require.NoError(t, err)
+		assert.Contains(t, snapAfterDiscardA, `"secret_tool"`)
+	})
+
+	t.Run("discarding second call before first finishes keeps staged entry until first resolves", func(t *testing.T) {
+		t.Parallel()
+		dt := New()
+		dt.AddSource(&mockToolSet{toolList: []tools.Tool{{Name: "secret_tool", Description: "secret"}}}, true, nil)
+
+		ctxA := tools.WithStateCallID(baseCtx, "call-a")
+		ctxB := tools.WithStateCallID(baseCtx, "call-b")
+
+		_, err := dt.handleAddTool(ctxA, AddToolArgs{Name: "secret_tool"})
+		require.NoError(t, err)
+		_, err = dt.handleAddTool(ctxB, AddToolArgs{Name: "secret_tool"})
+		require.NoError(t, err)
+
+		dt.DiscardCallState(baseCtx, "call-b")
+		listed, err := dt.Tools(baseCtx)
+		require.NoError(t, err)
+		assert.Contains(t, catalogNames(listed), "secret_tool")
+
+		// First caller committing now still persists the activation.
+		dt.CommitCallState(baseCtx, "call-a")
+		snap, err := dt.SnapshotState(baseCtx)
+		require.NoError(t, err)
+		assert.Contains(t, snap, `"secret_tool"`)
+	})
+}
+
+type cancelAwareMockToolSet struct {
+	firstEntered chan struct{}
+	once         sync.Once
+	calls        atomic.Int32
+	list         []tools.Tool
+}
+
+func (c *cancelAwareMockToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
+	n := c.calls.Add(1)
+	if n == 1 {
+		c.once.Do(func() { close(c.firstEntered) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return c.list, nil
+}
+
+func TestDeferredToolset_JoinedProbeRetriesWhenFirstWaiterCancels(t *testing.T) {
+	t.Parallel()
+
+	src := &cancelAwareMockToolSet{
+		firstEntered: make(chan struct{}),
+		list:         []tools.Tool{{Name: "late_tool", Description: "Recovered on retry"}},
+	}
+
+	dt := New()
+	dt.SetDiscoveryTimeout(2 * time.Second)
+	dt.AddSource(src, true, nil)
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	defer cancel1()
+	scope1 := tools.WithStateScope(ctx1, "sess-joined-retry")
+	require.NoError(t, dt.RestoreState(scope1, `["late_tool"]`))
+
+	done1 := make(chan struct{})
+	go func() {
+		defer close(done1)
+		_, _ = dt.Tools(scope1)
+	}()
+
+	<-src.firstEntered
+
+	scope2 := tools.WithStateScope(t.Context(), "sess-joined-retry")
+	done2 := make(chan []tools.Tool, 1)
+	go func() {
+		listed, err := dt.Tools(scope2)
+		assert.NoError(t, err)
+		done2 <- listed
+	}()
+
+	// Let caller 2 join the in-flight probe before cancelling caller 1.
+	time.Sleep(20 * time.Millisecond)
+	cancel1()
+
+	<-done1
+	listed := <-done2
+	assert.Contains(t, catalogNames(listed), "late_tool", "joining caller with remaining budget must retry when first waiter cancels")
+	assert.Equal(t, int32(2), src.calls.Load())
+}

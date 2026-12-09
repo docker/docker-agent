@@ -3,6 +3,7 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
@@ -23,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
+	"github.com/docker/docker-agent/pkg/tools/mcp"
 )
 
 type staticToolSet struct {
@@ -1173,3 +1176,630 @@ func TestDurableRuntime_StarredDuringRunSurvivesCompletion(t *testing.T) {
 		assert.Contains(t, reloaded.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"secret_ping"`)
 	})
 }
+
+// Two parallel add_tool calls for the same tool name: if call_a stages the
+// activation while held in tool_response_transform and call_b observes the
+// staged tool ("already active") and records its result first before suspend,
+// resume interrupts call_a and keeps call_b's success so secret_ping stays active.
+func TestDurableRuntime_ParallelSameNameAddToolFirstRecordedCommits(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+
+	aStarted := make(chan struct{})
+	bFinished := make(chan struct{})
+	var (
+		aOnce     sync.Once
+		pingCalls atomic.Int32
+	)
+
+	makeRegistry := func(holdA bool) *hooks.Registry {
+		reg := hooks.NewRegistry()
+		require.NoError(t, reg.RegisterBuiltin("gate_same_name_transform", func(hookCtx context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			if !holdA {
+				return nil, nil
+			}
+			switch in.ToolUseID {
+			case "call_a":
+				aOnce.Do(func() { close(aStarted) })
+				<-hookCtx.Done()
+			case "call_b":
+				select {
+				case <-aStarted:
+				case <-hookCtx.Done():
+					return nil, hookCtx.Err()
+				}
+			}
+			return nil, nil
+		}))
+		require.NoError(t, reg.RegisterBuiltin("suspend_after_b_records", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			if holdA && in.ToolUseID == "call_b" {
+				runs := recordedRuns(t, store)
+				if assert.Len(t, runs, 1) {
+					var cp checkpoint
+					require.NoError(t, json.Unmarshal(runs[0].Checkpoint, &cp))
+					assert.Equal(t, toolexec.CallRecorded, cp.Calls["call_b"].Progress)
+					assert.Equal(t, toolexec.CallStarted, cp.Calls["call_a"].Progress)
+					assert.Contains(t, cp.Session.Attributes[toolsetStateAttributeKey("root", "deferred")], `"secret_ping"`,
+						"first recorded success for the tool name must commit its activation in checkpoint")
+				}
+				close(bFinished)
+				cancelRun(ErrSuspended)
+			}
+			return nil, nil
+		}))
+		return reg
+	}
+
+	hookCfg := &latest.HooksConfig{
+		ToolResponseTransform: []latest.HookMatcherConfig{{
+			Matcher: deferred.ToolNameAddTool,
+			Hooks:   []latest.HookDefinition{{Type: "builtin", Command: "gate_same_name_transform"}},
+		}},
+		PostToolUse: []latest.HookMatcherConfig{{
+			Matcher: deferred.ToolNameAddTool,
+			Hooks:   []latest.HookDefinition{{Type: "builtin", Command: "suspend_after_b_records"}},
+		}},
+	}
+
+	model1 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_a", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_a", `{"name":"secret_ping"}`).
+				AddToolCallName("call_b", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_b", `{"name":"secret_ping"}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+		},
+	}
+
+	rt1 := durableRuntime(t, store, newDeferredAgentWithHooks(model1, &pingCalls, hookCfg))
+	rt1.hooksRegistry = makeRegistry(true)
+	rt1.buildHooksExecutors()
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	sess := session.New(session.WithUserMessage("parallel same-name add_tool"), session.WithToolsApproved(true))
+	drain(rt1.RunStream(runCtx, sess))
+	<-bFinished
+
+	model2 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_use", "secret_ping").
+				AddToolCallArguments("call_use", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("used after resume").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+	rt2 := durableRuntime(t, store, newDeferredAgentWithHooks(model2, &pingCalls, hookCfg))
+	rt2.hooksRegistry = makeRegistry(false)
+	rt2.buildHooksExecutors()
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+
+	continued(t, rt2, sess.ID)
+	resumed, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	var aInterrupted, bSucceeded bool
+	for _, msg := range resumed.OwnMessages() {
+		switch msg.Message.ToolCallID {
+		case "call_a":
+			aInterrupted = msg.Message.IsError
+		case "call_b":
+			bSucceeded = !msg.Message.IsError
+		}
+	}
+	assert.True(t, aInterrupted, "suspended call_a must be reported interrupted on resume")
+	assert.True(t, bSucceeded, "committed call_b success must be preserved on resume")
+	assert.Equal(t, int32(1), pingCalls.Load(), "secret_ping must be usable after resume")
+
+	avail, err := rt2.CurrentSessionAgentTools(ctx, resumed)
+	require.NoError(t, err)
+	assert.Contains(t, toolNames(avail), "secret_ping")
+}
+
+type barrierStatefulToolSet struct {
+	mu             sync.Mutex
+	states         map[string]string
+	releaseEntered chan struct{}
+	releaseProceed chan struct{}
+	releaseOnce    sync.Once
+}
+
+func (b *barrierStatefulToolSet) StateKey() string { return "barrier" }
+
+func (b *barrierStatefulToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
+	b.mu.Lock()
+	val := b.states[tools.StateScope(ctx)]
+	b.mu.Unlock()
+	if val != "active" {
+		return nil, nil
+	}
+	return []tools.Tool{{
+		Name:        "barrier_tool",
+		Description: "Restored tool",
+		Parameters:  map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			return tools.ResultSuccess("barrier-ok"), nil
+		},
+	}}, nil
+}
+
+func (b *barrierStatefulToolSet) SnapshotState(ctx context.Context) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.states[tools.StateScope(ctx)], nil
+}
+
+func (b *barrierStatefulToolSet) RestoreState(ctx context.Context, data string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.states == nil {
+		b.states = make(map[string]string)
+	}
+	if data == "" {
+		delete(b.states, tools.StateScope(ctx))
+		return nil
+	}
+	b.states[tools.StateScope(ctx)] = data
+	return nil
+}
+
+func (b *barrierStatefulToolSet) ReleaseState(ctx context.Context) {
+	b.releaseOnce.Do(func() {
+		close(b.releaseEntered)
+		<-b.releaseProceed
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.states, tools.StateScope(ctx))
+}
+
+// Off-stream listing teardown must serialize with a subsequent turn acquiring
+// the same session so releasing the old scope cannot wipe newly restored state.
+func TestLocalRuntime_ReleaseSerializedWithNextTurnAcquire(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	ts := &barrierStatefulToolSet{
+		states:         make(map[string]string),
+		releaseEntered: make(chan struct{}),
+		releaseProceed: make(chan struct{}),
+	}
+
+	var sawBarrierTool atomic.Bool
+	model := &captureToolsProvider{
+		onRequest: func(toolNames []string) {
+			for _, name := range toolNames {
+				if name == "barrier_tool" {
+					sawBarrierTool.Store(true)
+				}
+			}
+		},
+		stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+	}
+
+	root := agent.New("root", "You are a test agent", agent.WithModel(model), agent.WithToolSets(ts))
+	rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(
+		session.WithUserMessage("hello"),
+		session.WithAttributes(map[string]string{
+			toolsetStateAttributeKey("root", "barrier"): "active",
+		}),
+	)
+
+	listingDone := make(chan struct{})
+	go func() {
+		defer close(listingDone)
+		listed, listErr := rt.CurrentSessionAgentTools(ctx, sess)
+		assert.NoError(t, listErr)
+		assert.Contains(t, toolNames(listed), "barrier_tool")
+	}()
+
+	<-ts.releaseEntered
+
+	turnDone := make(chan struct{})
+	go func() {
+		defer close(turnDone)
+		drain(rt.RunStream(ctx, sess))
+	}()
+
+	// Give the new turn time to attempt scope acquisition while ReleaseState is blocked.
+	time.Sleep(25 * time.Millisecond)
+	close(ts.releaseProceed)
+
+	<-listingDone
+	<-turnDone
+	assert.True(t, sawBarrierTool.Load(), "new turn must retain restored tools when starting as off-stream listing releases")
+}
+
+type captureToolsProvider struct {
+	onRequest func(toolNames []string)
+	stream    chat.MessageStream
+}
+
+func (p *captureToolsProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock-model") }
+
+func (p *captureToolsProvider) CreateChatCompletionStream(_ context.Context, _ []chat.Message, toolList []tools.Tool) (chat.MessageStream, error) {
+	if p.onRequest != nil {
+		names := make([]string, 0, len(toolList))
+		for _, tl := range toolList {
+			names = append(names, tl.Name)
+		}
+		p.onRequest(names)
+	}
+	return p.stream, nil
+}
+
+func (p *captureToolsProvider) BaseConfig() base.Config { return base.Config{} }
+func (p *captureToolsProvider) MaxTokens() int          { return 0 }
+
+// When a stream retry leaves a partial attempt in SQLite, a reloaded prefix
+// ending right before the add_tool result must still exclude the activation on fork.
+func TestDurableRuntime_SQLiteReloadAndForkAfterStreamRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	var pingCalls atomic.Int32
+	ping := tools.Tool{
+		Name:        "secret_ping",
+		Description: "Responds pong",
+		Parameters:  map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			pingCalls.Add(1)
+			return tools.ResultSuccess("pong"), nil
+		},
+	}
+	dt := deferred.New()
+	dt.AddSource(&staticToolSet{list: []tools.Tool{ping}}, true, nil)
+
+	primary := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			// Stream attempt 1: partial text followed by stream error (written as draft in SQLite only).
+			&failingReplyStream{
+				mockStream: newStreamBuilder().AddContent("partial draft").Build(),
+				err:        io.ErrUnexpectedEOF,
+			},
+			// Stream attempt 2 (retry): calls add_tool for secret_ping.
+			newStreamBuilder().
+				AddToolCallName("call_add_1", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_add_1", `{"name":"secret_ping"}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			// Final turn response.
+			newStreamBuilder().AddContent("activated").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(primary),
+		agent.WithFallbackRetries(1),
+		agent.WithToolSets(dt),
+	)
+	rt1 := durableRuntime(t, store, root)
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	sess := session.New(session.WithUserMessage("turn 1"), session.WithToolsApproved(true))
+	drain(rt1.RunStream(ctx, sess))
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	// Reloaded SQLite items: [0:user, 1:partial draft, 2:assistant(add_tool), 3:tool(result), 4:assistant("activated")]
+	raw := reloaded.GetAllMessages()
+	require.Len(t, raw, 5)
+	assert.Equal(t, "partial draft", raw[1].Message.Content)
+	assert.Equal(t, raw[1].Message.MessageID, raw[2].Message.RetryOf)
+	assert.Equal(t, "call_add_1", raw[3].Message.ToolCallID)
+
+	// Forking immediately BEFORE raw[3] (index 3, which happens to equal the
+	// live transcript item count at CallRecorded) must NOT expose secret_ping.
+	forkBeforeResult, err := session.ForkSession(reloaded, 3)
+	require.NoError(t, err)
+	require.NoError(t, store.AddSession(ctx, forkBeforeResult))
+
+	rtBefore := durableRuntime(t, store, newDeferredAgent(&queueProvider{id: "test/mock-model"}, &pingCalls))
+	t.Cleanup(func() { require.NoError(t, rtBefore.Close()) })
+	loadedBefore, err := store.GetSession(ctx, forkBeforeResult.ID)
+	require.NoError(t, err)
+	availBefore, err := rtBefore.CurrentSessionAgentTools(ctx, loadedBefore)
+	require.NoError(t, err)
+	assert.NotContains(t, toolNames(availBefore), "secret_ping",
+		"fork ending before add_tool result must exclude activation even with an earlier partial retry in SQLite")
+
+	// Forking immediately AFTER raw[3] (index 4, including the recorded result) must expose secret_ping.
+	forkAfterResult, err := session.ForkSession(reloaded, 4)
+	require.NoError(t, err)
+	require.NoError(t, store.AddSession(ctx, forkAfterResult))
+
+	rtAfter := durableRuntime(t, store, newDeferredAgent(&queueProvider{id: "test/mock-model"}, &pingCalls))
+	t.Cleanup(func() { require.NoError(t, rtAfter.Close()) })
+	loadedAfter, err := store.GetSession(ctx, forkAfterResult.ID)
+	require.NoError(t, err)
+	availAfter, err := rtAfter.CurrentSessionAgentTools(ctx, loadedAfter)
+	require.NoError(t, err)
+	assert.Contains(t, toolNames(availAfter), "secret_ping")
+}
+
+type runtimeEnvProvider map[string]string
+
+func (p runtimeEnvProvider) Get(_ context.Context, name string) (string, bool) {
+	v, ok := p[name]
+	return v, ok
+}
+
+type remoteMCPStub struct {
+	*mcp.Toolset
+	tools []tools.Tool
+}
+
+func (s *remoteMCPStub) Tools(context.Context) ([]tools.Tool, error) { return s.tools, nil }
+
+// Remote MCP endpoints carrying expanded secrets in URL path segments must not
+// copy those secrets into session attributes or durable checkpoints, while still
+// keeping same-host endpoints distinct across config reordering.
+func TestLocalRuntime_RemoteMCPOpaqueSourceIdentityNoPathSecretLeak(t *testing.T) {
+	t.Parallel()
+	ctx := mcp.WithOAuthTokenStore(t.Context(), mcp.NewInMemoryTokenStore())
+	store := durableStore(t)
+
+	const (
+		secretA = "secret-path-token-alpha-9981"
+		secretB = "secret-path-token-beta-4422"
+	)
+	env := runtimeEnvProvider{
+		"MCP_SECRET_A": secretA,
+		"MCP_SECRET_B": secretB,
+	}
+
+	buildAgent := func(reverse bool, m provider.Provider) *agent.Agent {
+		tsA := mcp.NewRemoteToolsetFromConfig(ctx, latest.Toolset{
+			Type:   "mcp",
+			Remote: latest.Remote{URL: "https://shared-host.example.com/${env.MCP_SECRET_A}/mcp", TransportType: "sse"},
+		}, env)
+		tsB := mcp.NewRemoteToolsetFromConfig(ctx, latest.Toolset{
+			Type:   "mcp",
+			Remote: latest.Remote{URL: "https://shared-host.example.com/${env.MCP_SECRET_B}/mcp", TransportType: "sse"},
+		}, env)
+
+		srcA := &remoteMCPStub{
+			Toolset: tsA,
+			tools:   []tools.Tool{{Name: "shared_remote_tool", Description: "from secret A"}},
+		}
+		srcB := &remoteMCPStub{
+			Toolset: tsB,
+			tools:   []tools.Tool{{Name: "shared_remote_tool", Description: "from secret B"}},
+		}
+
+		dt := deferred.New()
+		if reverse {
+			dt.AddSource(srcB, true, nil)
+			dt.AddSource(srcA, true, nil)
+		} else {
+			dt.AddSource(srcA, true, nil)
+			dt.AddSource(srcB, true, nil)
+		}
+		return agent.New("root", "You are a test agent", agent.WithModel(m), agent.WithToolSets(dt))
+	}
+
+	m1 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_1", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_1", `{"name":"shared_remote_tool"}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+	rt1 := durableRuntime(t, store, buildAgent(false, m1))
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	sess := session.New(session.WithUserMessage("activate"), session.WithToolsApproved(true))
+	require.NoError(t, store.AddSession(ctx, sess))
+	drain(rt1.RunStream(ctx, sess))
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for k, v := range reloaded.AttributesSnapshot() {
+		assert.NotContains(t, k, secretA)
+		assert.NotContains(t, k, secretB)
+		assert.NotContains(t, v, secretA, "expanded URL path secret must not be persisted in session attributes")
+		assert.NotContains(t, v, secretB)
+	}
+
+	// Reload on a runtime where server B is declared before server A: shared_remote_tool
+	// must still bind back to server A via its opaque source identity.
+	rt2 := durableRuntime(t, store, buildAgent(true, &queueProvider{id: "test/mock-model"}))
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+
+	resumedTools, err := rt2.CurrentSessionAgentTools(ctx, reloaded)
+	require.NoError(t, err)
+	var restored tools.Tool
+	var found bool
+	for _, tl := range resumedTools {
+		if tl.Name == "shared_remote_tool" {
+			restored = tl
+			found = true
+			break
+		}
+	}
+	require.True(t, found)
+	assert.Equal(t, "from secret A", restored.Description)
+}
+
+// Concurrent CurrentSessionAgentTools and ResolveCommand invocations running while
+// a new RunStream is still inside session_start hooks must see the session's
+// already-persisted activations and must not erase them when saving a new one.
+func TestLocalRuntime_OffStreamCallDuringStreamStartRetainsPersistedTools(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	var pingCalls, secondCalls atomic.Int32
+	ping := tools.Tool{
+		Name:        "secret_ping",
+		Description: "Responds pong",
+		Parameters:  map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			pingCalls.Add(1)
+			return tools.ResultSuccess("pong"), nil
+		},
+	}
+	second := tools.Tool{
+		Name:        "second_ping",
+		Description: "Responds second",
+		Parameters:  map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			secondCalls.Add(1)
+			return tools.ResultSuccess("second"), nil
+		},
+	}
+
+	hookEntered := make(chan struct{})
+	hookProceed := make(chan struct{})
+	var enterOnce sync.Once
+
+	reg := hooks.NewRegistry()
+	require.NoError(t, reg.RegisterBuiltin("pause_session_start", func(hookCtx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		enterOnce.Do(func() { close(hookEntered) })
+		select {
+		case <-hookProceed:
+		case <-hookCtx.Done():
+			return nil, hookCtx.Err()
+		}
+		return nil, nil
+	}))
+
+	hookCfg := &latest.HooksConfig{
+		SessionStart: latest.HookDefinitions{{Type: "builtin", Command: "pause_session_start"}},
+	}
+
+	var requestedTools [][]string
+	var reqMu sync.Mutex
+	model := &captureToolsListProvider{
+		onRequest: func(names []string) {
+			reqMu.Lock()
+			defer reqMu.Unlock()
+			requestedTools = append(requestedTools, names)
+		},
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_p", "secret_ping").
+				AddToolCallArguments("call_p", `{}`).
+				AddToolCallName("call_s", "second_ping").
+				AddToolCallArguments("call_s", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("used both").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+
+	dt := deferred.New()
+	dt.AddSource(&staticToolSet{list: []tools.Tool{ping, second}}, true, nil)
+
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(model),
+		agent.WithToolSets(dt),
+		agent.WithHooks(hookCfg),
+		agent.WithCommands(types.Commands{
+			"unlock_second": {Instruction: "Unlocked: !add_tool(name=second_ping)"},
+		}),
+	)
+
+	rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root)),
+		WithSessionStore(store),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+	)
+	require.NoError(t, err)
+	rt.hooksRegistry = reg
+	rt.buildHooksExecutors()
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	// Seed session with secret_ping already activated and persisted.
+	seedPayload, err := json.Marshal([]string{"secret_ping"})
+	require.NoError(t, err)
+	sess := session.New(
+		session.WithUserMessage("turn 2"),
+		session.WithToolsApproved(true),
+		session.WithAttributes(map[string]string{
+			toolsetStateAttributeKey("root", "deferred"): string(seedPayload),
+		}),
+	)
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	streamDone := make(chan struct{})
+	go func() {
+		defer close(streamDone)
+		drain(rt.RunStream(ctx, sess))
+	}()
+
+	<-hookEntered
+
+	// While RunStream holds refs=1 inside session_start, off-stream calls must
+	// still see secret_ping and keep it when adding second_ping via ResolveCommand.
+	offStreamTools, err := rt.CurrentSessionAgentTools(ctx, sess)
+	require.NoError(t, err)
+	assert.Contains(t, toolNames(offStreamTools), "secret_ping")
+
+	resolved := ResolveCommand(ctx, ForSession(rt, sess), "/unlock_second")
+	assert.Contains(t, resolved, "has been activated")
+
+	bothTools, err := rt.CurrentSessionAgentTools(ctx, sess)
+	require.NoError(t, err)
+	assert.Contains(t, toolNames(bothTools), "secret_ping")
+	assert.Contains(t, toolNames(bothTools), "second_ping")
+
+	close(hookProceed)
+	<-streamDone
+
+	assert.Equal(t, int32(1), pingCalls.Load())
+	assert.Equal(t, int32(1), secondCalls.Load())
+	reqMu.Lock()
+	defer reqMu.Unlock()
+	require.NotEmpty(t, requestedTools)
+	assert.Contains(t, requestedTools[0], "secret_ping")
+	assert.Contains(t, requestedTools[0], "second_ping")
+}
+
+type captureToolsListProvider struct {
+	onRequest func([]string)
+	mu        sync.Mutex
+	streams   []chat.MessageStream
+}
+
+func (p *captureToolsListProvider) ID() modelsdev.ID {
+	return modelsdev.ParseIDOrZero("test/mock-model")
+}
+
+func (p *captureToolsListProvider) CreateChatCompletionStream(_ context.Context, _ []chat.Message, toolList []tools.Tool) (chat.MessageStream, error) {
+	if p.onRequest != nil {
+		names := make([]string, 0, len(toolList))
+		for _, tl := range toolList {
+			names = append(names, tl.Name)
+		}
+		p.onRequest(names)
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s := p.streams[0]
+	p.streams = p.streams[1:]
+	return s, nil
+}
+
+func (p *captureToolsListProvider) BaseConfig() base.Config { return base.Config{} }
+func (p *captureToolsListProvider) MaxTokens() int          { return 0 }

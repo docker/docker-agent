@@ -1,10 +1,14 @@
 package mcp
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	"gotest.tools/v3/assert"
 	is "gotest.tools/v3/assert/cmp"
+
+	"github.com/docker/docker-agent/pkg/config/latest"
 )
 
 func TestToolsetDescribe_Stdio(t *testing.T) {
@@ -85,15 +89,62 @@ func TestToolsetName_FallsBackToDescription(t *testing.T) {
 	assert.Check(t, is.Equal(stdio.Name(), "mcp(stdio cmd=python)"))
 }
 
+type testEnvProvider map[string]string
+
+func (p testEnvProvider) Get(_ context.Context, name string) (string, bool) {
+	v, ok := p[name]
+	return v, ok
+}
+
 func TestToolsetSourceIdentity_RemotePathsAndSecrets(t *testing.T) {
 	t.Parallel()
 
 	idA := buildRemoteIdentity("", "https://user:secret@example.com/mcp-a?api_key=xyz#frag", "sse")
 	idB := buildRemoteIdentity("", "https://example.com/mcp-b", "sse")
 	assert.Check(t, idA != idB)
-	assert.Check(t, is.Equal(idA, "mcp(remote url=https://example.com/mcp-a transport=sse)"))
-	assert.Check(t, is.Equal(idB, "mcp(remote url=https://example.com/mcp-b transport=sse)"))
+	assert.Check(t, strings.HasPrefix(idA, "mcp(remote digest="))
+	assert.Check(t, !strings.Contains(idA, "secret"))
+	assert.Check(t, !strings.Contains(idA, "xyz"))
+	assert.Check(t, !strings.Contains(idA, "mcp-a"))
+	assert.Check(t, !strings.Contains(idB, "mcp-b"))
 
-	unixID := buildRemoteIdentity("custom", "unix:///tmp/mcp.sock", "streamable")
-	assert.Check(t, is.Equal(unixID, "mcp(remote name=custom url=unix:///tmp/mcp.sock transport=streamable)"))
+	unixID := buildRemoteIdentity("custom", "unix:///tmp/secret-path/mcp.sock", "streamable")
+	assert.Check(t, strings.HasPrefix(unixID, "mcp(remote name=custom digest="))
+	assert.Check(t, !strings.Contains(unixID, "secret-path"))
+
+	ctx := WithOAuthTokenStore(t.Context(), NewInMemoryTokenStore())
+	env := testEnvProvider{
+		"PATH_TOKEN_A": "super-secret-path-token-alpha",
+		"PATH_TOKEN_B": "super-secret-path-token-beta",
+	}
+	tsA := NewRemoteToolsetFromConfig(ctx, latest.Toolset{
+		Type:   "mcp",
+		Remote: latest.Remote{URL: "https://mcp.example.com/${env.PATH_TOKEN_A}/sse", TransportType: "sse"},
+	}, env)
+	tsB := NewRemoteToolsetFromConfig(ctx, latest.Toolset{
+		Type:   "mcp",
+		Remote: latest.Remote{URL: "https://mcp.example.com/${env.PATH_TOKEN_B}/sse", TransportType: "sse"},
+	}, env)
+
+	assert.Check(t, tsA.SourceIdentity() != "")
+	assert.Check(t, tsA.SourceIdentity() != tsB.SourceIdentity())
+	assert.Check(t, !strings.Contains(tsA.SourceIdentity(), "super-secret-path-token-alpha"))
+	assert.Check(t, !strings.Contains(tsB.SourceIdentity(), "super-secret-path-token-beta"))
+}
+
+func TestToolsetSourceIdentity_StdioArgsAndSecrets(t *testing.T) {
+	t.Parallel()
+
+	tsA := NewToolsetCommand("", "npx", []string{"-y", "@org/mcp-a", "--token=secret-stdio-1"}, nil, "/ws-a")
+	tsB := NewToolsetCommand("", "npx", []string{"-y", "@org/mcp-b", "--token=secret-stdio-2"}, nil, "/ws-a")
+	tsOtherCwd := NewToolsetCommand("", "npx", []string{"-y", "@org/mcp-a", "--token=secret-stdio-1"}, nil, "/ws-b")
+
+	// Descriptions stay coarse ("mcp(stdio cmd=npx args_len=3)"), whereas
+	// SourceIdentity must distinguish args and cwd without leaking secrets.
+	assert.Check(t, is.Equal(tsA.Describe(), tsB.Describe()))
+	assert.Check(t, tsA.SourceIdentity() != tsB.SourceIdentity())
+	assert.Check(t, tsA.SourceIdentity() != tsOtherCwd.SourceIdentity())
+	assert.Check(t, !strings.Contains(tsA.SourceIdentity(), "secret-stdio-1"))
+	assert.Check(t, !strings.Contains(tsB.SourceIdentity(), "secret-stdio-2"))
+	assert.Check(t, !strings.Contains(tsA.SourceIdentity(), "@org/mcp-a"))
 }

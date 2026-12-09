@@ -18,10 +18,16 @@ const (
 	ToolsetHistoryAttributePrefix = "docker-agent.toolset-history."
 )
 
-// ToolsetHistoryEntry records a toolset state snapshot as of transcript length At.
+// ToolsetHistoryEntry records a toolset state snapshot as of conversation
+// position At and, when available, the message/tool-call anchor shared across
+// live sessions and SQLite reloads.
 type ToolsetHistoryEntry struct {
-	At    int    `json:"at"`
-	State string `json:"state"`
+	At           int    `json:"at"`
+	AnchorMsgID  string `json:"anchor_msg_id,omitempty"`
+	AnchorCallID string `json:"anchor_call_id,omitempty"`
+	AnchorOccur  int    `json:"anchor_occur,omitempty"`
+	AfterAnchor  int    `json:"after_anchor,omitempty"`
+	State        string `json:"state"`
 }
 
 // ToolsetAttributeKey returns the Session.Attributes key for an agent toolset state.
@@ -74,7 +80,9 @@ func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
 		s.Attributes[key] = snapshot
 	}
 
-	at := len(s.Messages)
+	convItems := ConversationItems(s.Messages)
+	at := len(convItems)
+	anchorMsgID, anchorCallID, anchorOccur, afterAnchor := findHistoryAnchor(convItems)
 	var entries []ToolsetHistoryEntry
 	if raw := s.Attributes[histKey]; raw != "" {
 		_ = json.Unmarshal([]byte(raw), &entries)
@@ -89,12 +97,72 @@ func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
 			kept = append(kept, entry)
 		}
 	}
-	entries = append(kept, ToolsetHistoryEntry{At: at, State: snapshot})
+	entries = append(kept, ToolsetHistoryEntry{
+		At:           at,
+		AnchorMsgID:  anchorMsgID,
+		AnchorCallID: anchorCallID,
+		AnchorOccur:  anchorOccur,
+		AfterAnchor:  afterAnchor,
+		State:        snapshot,
+	})
 
 	if encoded, err := json.Marshal(entries); err == nil {
 		s.Attributes[histKey] = string(encoded)
 	}
 	return true
+}
+
+func findHistoryAnchor(convItems []Item) (msgID, callID string, occur, afterAnchor int) {
+	for i := len(convItems) - 1; i >= 0; i-- {
+		item := convItems[i]
+		if !item.IsMessage() || item.Message == nil {
+			continue
+		}
+		msg := &item.Message.Message
+		if msg.ToolCallID == "" && msg.MessageID == "" {
+			continue
+		}
+		msgID = msg.MessageID
+		callID = msg.ToolCallID
+		afterAnchor = len(convItems) - 1 - i
+		for j := 0; j <= i; j++ {
+			cand := convItems[j]
+			if !cand.IsMessage() || cand.Message == nil {
+				continue
+			}
+			cmsg := &cand.Message.Message
+			if cmsg.ToolCallID == callID && cmsg.MessageID == msgID {
+				occur++
+			}
+		}
+		return msgID, callID, occur, afterAnchor
+	}
+	return "", "", 0, 0
+}
+
+func historyEntryApplies(entry ToolsetHistoryEntry, keptConv []Item) bool {
+	if entry.AnchorMsgID == "" && entry.AnchorCallID == "" {
+		return entry.At <= len(keptConv)
+	}
+	wantOccur := entry.AnchorOccur
+	if wantOccur <= 0 {
+		wantOccur = 1
+	}
+	occur := 0
+	for i, item := range keptConv {
+		if !item.IsMessage() || item.Message == nil {
+			continue
+		}
+		msg := &item.Message.Message
+		if msg.ToolCallID != entry.AnchorCallID || msg.MessageID != entry.AnchorMsgID {
+			continue
+		}
+		occur++
+		if occur == wantOccur {
+			return len(keptConv)-1-i >= entry.AfterAnchor
+		}
+	}
+	return false
 }
 
 // ReplaceToolsetAttributes updates only runtime-managed toolset attributes on s,
@@ -160,11 +228,12 @@ type ToolsetAttributeUpdater interface {
 }
 
 // reconcileBranchedToolsetAttributes adjusts toolset attributes on a newly
-// branched/forked session to match branchAtPosition.
-func reconcileBranchedToolsetAttributes(branched *Session, branchAtPosition int) {
+// branched/forked session to match keptItems.
+func reconcileBranchedToolsetAttributes(branched *Session, keptItems []Item) {
 	if branched == nil || len(branched.Attributes) == 0 {
 		return
 	}
+	keptConv := ConversationItems(keptItems)
 
 	// Work on a snapshot of keys while mutating branched.Attributes.
 	keys := make([]string, 0, len(branched.Attributes))
@@ -183,7 +252,7 @@ func reconcileBranchedToolsetAttributes(branched *Session, branchAtPosition int)
 
 		var kept []ToolsetHistoryEntry
 		for _, entry := range entries {
-			if entry.At <= branchAtPosition {
+			if historyEntryApplies(entry, keptConv) {
 				kept = append(kept, entry)
 			}
 		}

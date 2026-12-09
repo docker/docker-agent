@@ -4,11 +4,18 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"sync"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
+
+type sessionToolsetScope struct {
+	mu      sync.Mutex
+	refs    int
+	retired bool
+}
 
 func toolsetStateAttributeKey(agentName, stateKey string) string {
 	return session.ToolsetAttributeKey(agentName, stateKey)
@@ -147,36 +154,72 @@ func (r *LocalRuntime) discardToolsetCallState(ctx context.Context, sess *sessio
 	}
 }
 
-func (r *LocalRuntime) acquireSessionToolsetScope(sessID string) bool {
-	if sessID == "" {
+func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, restoreFirst func(scopedCtx context.Context)) bool {
+	if sess == nil || sess.ID == "" {
 		return false
 	}
-	r.toolsetScopeMu.Lock()
-	defer r.toolsetScopeMu.Unlock()
+	sessID := sess.ID
+	for {
+		r.toolsetScopeMu.Lock()
+		if r.toolsetScopes == nil {
+			r.toolsetScopes = make(map[string]*sessionToolsetScope)
+		}
+		entry, ok := r.toolsetScopes[sessID]
+		if !ok {
+			entry = &sessionToolsetScope{}
+			r.toolsetScopes[sessID] = entry
+		}
+		r.toolsetScopeMu.Unlock()
 
-	if r.toolsetScopeRefs == nil {
-		r.toolsetScopeRefs = make(map[string]int)
+		entry.mu.Lock()
+		if entry.retired {
+			entry.mu.Unlock()
+			continue
+		}
+		entry.refs++
+		first := entry.refs == 1
+		if first && restoreFirst != nil {
+			restoreFirst(tools.WithStateScope(ctx, sessID))
+		}
+		entry.mu.Unlock()
+		return first
 	}
-	r.toolsetScopeRefs[sessID]++
-	return r.toolsetScopeRefs[sessID] == 1
 }
 
 func (r *LocalRuntime) releaseSessionToolsetScope(ctx context.Context, sess *session.Session) {
 	if sess == nil || sess.ID == "" {
 		return
 	}
+	sessID := sess.ID
 
 	r.toolsetScopeMu.Lock()
-	count := r.toolsetScopeRefs[sess.ID]
-	if count > 1 {
-		r.toolsetScopeRefs[sess.ID] = count - 1
-		r.toolsetScopeMu.Unlock()
+	entry := r.toolsetScopes[sessID]
+	r.toolsetScopeMu.Unlock()
+	if entry == nil {
 		return
 	}
-	delete(r.toolsetScopeRefs, sess.ID)
-	r.toolsetScopeMu.Unlock()
 
-	r.releaseToolsetStateAcrossTeam(tools.WithStateScope(ctx, sess.ID), sess)
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.retired || entry.refs <= 0 {
+		return
+	}
+	entry.refs--
+	if entry.refs > 0 {
+		return
+	}
+
+	r.releaseToolsetStateAcrossTeam(tools.WithStateScope(ctx, sessID), sess)
+	entry.retired = true
+	r.retireSessionToolsetScope(sessID, entry)
+}
+
+func (r *LocalRuntime) retireSessionToolsetScope(sessID string, entry *sessionToolsetScope) {
+	r.toolsetScopeMu.Lock()
+	defer r.toolsetScopeMu.Unlock()
+	if r.toolsetScopes[sessID] == entry {
+		delete(r.toolsetScopes, sessID)
+	}
 }
 
 func (r *LocalRuntime) releaseToolsetStateAcrossTeam(scopedCtx context.Context, sess *session.Session) {

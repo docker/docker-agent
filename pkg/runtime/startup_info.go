@@ -156,15 +156,13 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// the TUI is not yet ready to render. The actual prompt happens on
 	// the first RunStream when the user is interacting with the agent.
 	nonInteractiveCtx := tools.WithoutInteractivePrompts(ctx)
-	firstScope := false
+	nonInteractiveCtx = tools.WithDiscoveryTimeout(nonInteractiveCtx, r.toolListTimeout)
 	if sess != nil && sess.ID != "" {
 		nonInteractiveCtx = tools.WithStateScope(nonInteractiveCtx, sess.ID)
-		firstScope = r.acquireSessionToolsetScope(sess.ID)
+		r.acquireSessionToolsetScope(nonInteractiveCtx, sess, func(restoreCtx context.Context) {
+			r.RestoreSessionToolsetState(restoreCtx, sess)
+		})
 		defer r.releaseSessionToolsetScope(nonInteractiveCtx, sess)
-	}
-	nonInteractiveCtx = tools.WithDiscoveryTimeout(nonInteractiveCtx, r.toolListTimeout)
-	if firstScope {
-		r.RestoreSessionToolsetState(nonInteractiveCtx, sess)
 	}
 	r.emitToolsProgressively(nonInteractiveCtx, a, send)
 

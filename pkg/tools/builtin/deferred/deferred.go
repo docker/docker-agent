@@ -55,6 +55,7 @@ var (
 
 type sourceProbe struct {
 	done chan struct{}
+	err  error
 }
 
 type deferredSource struct {
@@ -79,7 +80,7 @@ type activationState struct {
 	activatedTools   map[string]tools.Tool
 	activatedBy      map[string]string
 	pendingRestore   map[string]string
-	uncommittedCalls map[string]string
+	uncommittedCalls map[string]map[string]struct{}
 }
 
 func newActivationState() *activationState {
@@ -87,12 +88,27 @@ func newActivationState() *activationState {
 		activatedTools:   make(map[string]tools.Tool),
 		activatedBy:      make(map[string]string),
 		pendingRestore:   make(map[string]string),
-		uncommittedCalls: make(map[string]string),
+		uncommittedCalls: make(map[string]map[string]struct{}),
 	}
 }
 
 func (s *activationState) isEmpty() bool {
-	return len(s.activatedTools) == 0 && len(s.pendingRestore) == 0
+	return len(s.activatedTools) == 0 && len(s.pendingRestore) == 0 && len(s.uncommittedCalls) == 0
+}
+
+func (s *activationState) addUncommittedCall(name, callID string) {
+	if callID == "" {
+		return
+	}
+	if s.uncommittedCalls == nil {
+		s.uncommittedCalls = make(map[string]map[string]struct{})
+	}
+	callers := s.uncommittedCalls[name]
+	if callers == nil {
+		callers = make(map[string]struct{})
+		s.uncommittedCalls[name] = callers
+	}
+	callers[callID] = struct{}{}
 }
 
 type persistedActivation struct {
@@ -165,7 +181,7 @@ func (d *ToolSet) SnapshotState(ctx context.Context) (string, error) {
 	byName := make(map[string]string, len(state.activatedTools)+len(state.pendingRestore))
 	maps.Copy(byName, state.pendingRestore)
 	for name := range state.activatedTools {
-		if state.uncommittedCalls[name] != "" {
+		if len(state.uncommittedCalls[name]) > 0 {
 			continue
 		}
 		byName[name] = state.activatedBy[name]
@@ -395,34 +411,43 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 	var wg sync.WaitGroup
 	for _, source := range targets {
 		wg.Go(func() {
-			probe, listed := d.startOrJoinProbe(probeCtx, source)
-			if listed {
-				return
-			}
-			select {
-			case <-probe.done:
-			case <-probeCtx.Done():
+			for range 2 {
+				probe, listed, joined := d.startOrJoinProbe(probeCtx, source)
+				if listed {
+					return
+				}
+				select {
+				case <-probe.done:
+					if !joined || probeCtx.Err() != nil {
+						return
+					}
+					if !errors.Is(probe.err, context.Canceled) && !errors.Is(probe.err, context.DeadlineExceeded) {
+						return
+					}
+				case <-probeCtx.Done():
+					return
+				}
 			}
 		})
 	}
 	wg.Wait()
 }
 
-func (d *ToolSet) startOrJoinProbe(probeCtx context.Context, source *deferredSource) (*sourceProbe, bool) {
+func (d *ToolSet) startOrJoinProbe(probeCtx context.Context, source *deferredSource) (probe *sourceProbe, listed, joined bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	if source.listed {
-		return nil, true
+		return nil, true, false
 	}
 	if source.probing != nil {
-		return source.probing, false
+		return source.probing, false, true
 	}
 
-	probe := &sourceProbe{done: make(chan struct{})}
+	probe = &sourceProbe{done: make(chan struct{})}
 	source.probing = probe
 	go d.runSourceProbe(probeCtx, source, probe)
-	return probe, false
+	return probe, false, false
 }
 
 func (d *ToolSet) runSourceProbe(probeCtx context.Context, source *deferredSource, probe *sourceProbe) {
@@ -454,6 +479,7 @@ func (d *ToolSet) finishSourceProbe(source *deferredSource, probe *sourceProbe, 
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	probe.err = err
 	if err == nil && !source.listed {
 		source.snapshot = snapshot
 		source.listed = true
@@ -595,8 +621,8 @@ func (d *ToolSet) CommitCallState(ctx context.Context, callID string) {
 	if state == nil || len(state.uncommittedCalls) == 0 {
 		return
 	}
-	for name, cid := range state.uncommittedCalls {
-		if cid == callID {
+	for name, callers := range state.uncommittedCalls {
+		if _, ok := callers[callID]; ok {
 			delete(state.uncommittedCalls, name)
 		}
 	}
@@ -616,8 +642,12 @@ func (d *ToolSet) DiscardCallState(ctx context.Context, callID string) {
 	if state == nil || len(state.uncommittedCalls) == 0 {
 		return
 	}
-	for name, cid := range state.uncommittedCalls {
-		if cid == callID {
+	for name, callers := range state.uncommittedCalls {
+		if _, ok := callers[callID]; !ok {
+			continue
+		}
+		delete(callers, callID)
+		if len(callers) == 0 {
 			delete(state.uncommittedCalls, name)
 			delete(state.activatedTools, name)
 			delete(state.activatedBy, name)
@@ -632,8 +662,8 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 	d.snapshotSources(ctx, nil)
 
 	// Decide and apply under one lock so concurrent add_tool calls for the
-	// same name report exactly one activation without allocating scope state
-	// on a lookup miss.
+	// same name report consistently without allocating scope state on a lookup
+	// miss, and the first recorded success commits the activation.
 	callID := tools.StateCallID(ctx)
 	d.mu.Lock()
 	state := d.stateLocked(ctx)
@@ -646,16 +676,18 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 		if outcome != outcomeNotFound {
 			delete(state.pendingRestore, args.Name)
 		}
-		if outcome == outcomeActivated && callID != "" {
-			state.uncommittedCalls[args.Name] = callID
+		if callID == "" {
+			if outcome == outcomeAlreadyActive {
+				delete(state.uncommittedCalls, args.Name)
+			}
+		} else if outcome == outcomeActivated || (outcome == outcomeAlreadyActive && len(state.uncommittedCalls[args.Name]) > 0) {
+			state.addUncommittedCall(args.Name, callID)
 		}
 	} else if sourceID, found, ok := d.findDeferredToolLocked(args.Name, ""); ok {
 		state = d.ensureStateLocked(ctx)
 		state.activatedTools[args.Name] = found
 		state.activatedBy[args.Name] = sourceID
-		if callID != "" {
-			state.uncommittedCalls[args.Name] = callID
-		}
+		state.addUncommittedCall(args.Name, callID)
 		outcome = outcomeActivated
 		tool = found
 	} else {

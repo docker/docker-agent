@@ -279,9 +279,9 @@ type LocalRuntime struct {
 	sessionStore         session.Store
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
-	runs             session.RunStore
-	toolsetScopeMu   sync.Mutex
-	toolsetScopeRefs map[string]int
+	runs           session.RunStore
+	toolsetScopeMu sync.Mutex
+	toolsetScopes  map[string]*sessionToolsetScope
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -945,14 +945,37 @@ func (r *LocalRuntime) withSessionToolsetScope(ctx context.Context, sess *sessio
 		return fn(ctx)
 	}
 	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
-	first := r.acquireSessionToolsetScope(sess.ID)
-	defer r.releaseSessionToolsetScope(scopedCtx, sess)
-	if first && a != nil {
-		if _, attrs := sess.ToolsetStateSnapshot(); len(attrs) > 0 {
-			r.restoreAgentToolsetState(scopedCtx, sess, a)
+	r.acquireSessionToolsetScope(scopedCtx, sess, func(restoreCtx context.Context) {
+		if a != nil {
+			if _, attrs := sess.ToolsetStateSnapshot(); len(attrs) > 0 {
+				r.restoreAgentToolsetState(restoreCtx, sess, a)
+			}
 		}
-	}
+	})
+	defer r.releaseSessionToolsetScope(scopedCtx, sess)
 	return fn(scopedCtx)
+}
+
+func (r *LocalRuntime) withSessionCommandScope(ctx context.Context, sess *session.Session, fn func(scopedCtx context.Context) string) string {
+	if sess == nil || sess.ID == "" {
+		return fn(ctx)
+	}
+	a := r.CurrentAgent()
+	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
+	r.acquireSessionToolsetScope(scopedCtx, sess, func(restoreCtx context.Context) {
+		if a != nil {
+			if _, attrs := sess.ToolsetStateSnapshot(); len(attrs) > 0 {
+				r.restoreAgentToolsetState(restoreCtx, sess, a)
+			}
+		}
+	})
+	defer r.releaseSessionToolsetScope(scopedCtx, sess)
+
+	resolved := fn(scopedCtx)
+	if a != nil {
+		r.saveAgentToolsetState(scopedCtx, sess, a, true)
+	}
+	return resolved
 }
 
 // CurrentSessionAgentTools returns the active agent's tools scoped to sess,

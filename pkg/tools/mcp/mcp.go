@@ -3,7 +3,10 @@ package mcp
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -268,11 +271,12 @@ func NewToolsetCommand(name, command string, args, env []string, cwd string, pol
 
 	desc := buildStdioDescription(command, args)
 	ts := &Toolset{
-		name:        name,
-		mcpClient:   newStdioCmdClient(command, args, env, cwd),
-		logID:       command,
-		description: desc,
-		callTimeout: firstOrZero(policy).CallTimeout,
+		name:           name,
+		mcpClient:      newStdioCmdClient(command, args, env, cwd),
+		logID:          command,
+		description:    desc,
+		sourceIdentity: buildStdioIdentity(name, command, args, cwd),
+		callTimeout:    firstOrZero(policy).CallTimeout,
 	}
 	ts.supervisor = newSupervisor(ts, firstOrZero(policy))
 	return ts
@@ -284,11 +288,12 @@ func NewSessionToolsetCommand(name, command string, args, env []string, cwd stri
 	client := newStdioCmdClient(command, slices.Clone(args), slices.Clone(env), cwd)
 	client.sessionOwned = true
 	ts := &Toolset{
-		name:         name,
-		mcpClient:    client,
-		logID:        command,
-		description:  buildStdioDescription(command, args),
-		sessionOwned: true,
+		name:           name,
+		mcpClient:      client,
+		logID:          command,
+		description:    buildStdioDescription(command, args),
+		sourceIdentity: buildStdioIdentity(name, command, args, cwd),
+		sessionOwned:   true,
 	}
 	ts.supervisor = newSupervisor(ts, lifecycle.Policy{Restart: lifecycle.RestartNever})
 	return ts
@@ -539,6 +544,29 @@ func buildStdioDescription(command string, args []string) string {
 	return fmt.Sprintf("mcp(stdio cmd=%s args_len=%d)", command, len(args))
 }
 
+func buildStdioIdentity(name, command string, args []string, cwd string) string {
+	h := sha256.New()
+	writeField := func(s string) {
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeField(command)
+	var countBuf [8]byte
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(args)))
+	_, _ = h.Write(countBuf[:])
+	for _, arg := range args {
+		writeField(arg)
+	}
+	writeField(cwd)
+	digest := hex.EncodeToString(h.Sum(nil))
+	if name != "" {
+		return fmt.Sprintf("mcp(stdio name=%s digest=%s)", name, digest)
+	}
+	return fmt.Sprintf("mcp(stdio digest=%s)", digest)
+}
+
 // buildRemoteDescription produces a user-visible description for a remote MCP toolset,
 // exposing only the host (and port when present) from the URL.
 func buildRemoteDescription(rawURL, transport string) string {
@@ -549,27 +577,23 @@ func buildRemoteDescription(rawURL, transport string) string {
 	return "mcp(remote host=" + u.Host + " transport=" + transport + ")"
 }
 
-// buildRemoteIdentity constructs a stable, non-secret identity for a remote
-// MCP toolset that preserves URL path distinction (stripping userinfo, query
-// parameters, and fragments) so multiple unnamed servers on the same host remain
-// distinguishable across declaration reordering.
+// buildRemoteIdentity constructs a stable, opaque identity for a remote
+// MCP toolset so persisted state distinguishes endpoints on the same host
+// across declaration reordering without copying expanded URL paths,
+// credentials, or query strings.
 func buildRemoteIdentity(name, rawURL, transport string) string {
-	endpoint := sanitizeURLForLog(rawURL)
-	if endpoint == "" {
-		if sockPath, ok := unixSocketPath(rawURL); ok {
-			endpoint = "unix://" + sockPath
-		}
-	}
-	if endpoint == "" {
+	if rawURL == "" {
 		if name == "" {
 			return ""
 		}
 		return fmt.Sprintf("mcp(remote name=%s transport=%s)", name, transport)
 	}
+	sum := sha256.Sum256([]byte(rawURL))
+	digest := hex.EncodeToString(sum[:])
 	if name != "" {
-		return fmt.Sprintf("mcp(remote name=%s url=%s transport=%s)", name, endpoint, transport)
+		return fmt.Sprintf("mcp(remote name=%s digest=%s transport=%s)", name, digest, transport)
 	}
-	return fmt.Sprintf("mcp(remote url=%s transport=%s)", endpoint, transport)
+	return fmt.Sprintf("mcp(remote digest=%s transport=%s)", digest, transport)
 }
 
 // Start performs the initial connect via the supervisor. If the connect fails

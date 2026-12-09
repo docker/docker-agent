@@ -4,6 +4,8 @@ package a2a
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"iter"
@@ -75,9 +77,10 @@ func WithExpander(expander headerExpander) Option {
 
 // Verify interface compliance
 var (
-	_ tools.ToolSet      = (*Toolset)(nil)
-	_ tools.Startable    = (*Toolset)(nil)
-	_ tools.Instructable = (*Toolset)(nil)
+	_ tools.ToolSet          = (*Toolset)(nil)
+	_ tools.Startable        = (*Toolset)(nil)
+	_ tools.Instructable     = (*Toolset)(nil)
+	_ tools.SourceIdentifier = (*Toolset)(nil)
 )
 
 // CreateToolSet is used by the tools registry.
@@ -122,6 +125,16 @@ func sanitizeURLForLog(rawURL string) string {
 	u.Fragment = ""
 	u.RawFragment = ""
 	return u.String()
+}
+
+// SourceIdentity returns a stable, opaque identifier for deferred toolset persistence.
+func (t *Toolset) SourceIdentity() string {
+	sum := sha256.Sum256([]byte(t.url))
+	digest := hex.EncodeToString(sum[:])
+	if t.name != "" {
+		return fmt.Sprintf("a2a(name=%s digest=%s)", t.name, digest)
+	}
+	return fmt.Sprintf("a2a(digest=%s)", digest)
 }
 
 // Instructions returns instructions for using the A2A toolset.
