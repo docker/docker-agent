@@ -8,9 +8,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/team"
 )
 
 func TestStoreUsageKeepsSubSessionCostAfterCompaction(t *testing.T) {
@@ -65,4 +67,121 @@ func TestEmitErrorPersistsErrorItem(t *testing.T) {
 	require.NotNil(t, errItem, "the error must survive a reload")
 	assert.Equal(t, "model stream failed", errItem.Message)
 	assert.Equal(t, ErrorCodeModelError, errItem.Code)
+}
+
+func TestRunStreamPersistsPromptCreatedAt(t *testing.T) {
+	t.Parallel()
+
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
+	}}
+	root := agent.New("root", "test", agent.WithModel(model))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+	fixed := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	sess := session.New()
+	sess.AddMessage(session.UserMessageAt(fixed, "prompt"))
+
+	requireNoErrorEvents(t, drainRunStream(t, rt, sess))
+
+	reloaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	msgs := reloaded.GetAllMessages()
+	require.Len(t, msgs, 2)
+	assert.Equal(t, "2020-01-02T03:04:05Z", msgs[0].Message.CreatedAt)
+	assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+}
+
+func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty CreatedAt gets fallback timestamp", func(t *testing.T) {
+		t.Parallel()
+
+		store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+		model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+			newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
+		}}
+		root := agent.New("root", "test", agent.WithModel(model))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+		sess := session.New()
+		sess.AddMessage(&session.Message{Message: chat.Message{
+			Role:    chat.MessageRoleUser,
+			Content: "unstamped",
+		}})
+
+		requireNoErrorEvents(t, drainRunStream(t, rt, sess))
+
+		reloaded, err := store.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		msgs := reloaded.GetAllMessages()
+		require.Len(t, msgs, 2)
+		_, parseErr := time.Parse(time.RFC3339, msgs[0].Message.CreatedAt)
+		assert.NoError(t, parseErr, "expected valid RFC3339 fallback timestamp")
+	})
+
+	t.Run("request-assembly marks do not leak into storage", func(t *testing.T) {
+		t.Parallel()
+
+		store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+		model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+			newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
+		}}
+		root := agent.New("root", "test", agent.WithModel(model))
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+		sess := session.New()
+		// Bypass AddMessage (which strips these marks) so the prompt itself carries them.
+		sess.Messages = append(sess.Messages, session.NewMessageItem(&session.Message{
+			Message: chat.Message{
+				Role:         chat.MessageRoleUser,
+				Content:      "prompt",
+				CreatedAt:    "2020-01-02T03:04:05Z",
+				CacheControl: true,
+				TurnScoped:   true,
+			},
+		}))
+
+		requireNoErrorEvents(t, drainRunStream(t, rt, sess))
+
+		reloaded, err := store.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		msgs := reloaded.GetAllMessages()
+		require.Len(t, msgs, 2)
+		assert.Equal(t, "2020-01-02T03:04:05Z", msgs[0].Message.CreatedAt)
+		assert.False(t, msgs[0].Message.CacheControl)
+		assert.False(t, msgs[0].Message.TurnScoped)
+	})
+}
+
+func TestDurableRunStreamPersistsPromptCreatedAt(t *testing.T) {
+	t.Parallel()
+
+	store := durableStore(t)
+	root := rootAgent(&transcriptProvider{})
+	rt := durableRuntime(t, store, root)
+	t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+	// Turn 1 persists the initial snapshot; turn 2 exercises BeginRun's input path.
+	sess := session.New(session.WithUserMessage("first prompt"))
+	requireNoErrorEvents(t, drain(rt.RunStream(t.Context(), sess)))
+
+	fixed := time.Date(2020, 1, 2, 3, 4, 5, 0, time.UTC)
+	sess.AddMessage(session.UserMessageAt(fixed, "second prompt"))
+	requireNoErrorEvents(t, drain(rt.RunStream(t.Context(), sess)))
+
+	reloaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	msgs := reloaded.GetAllMessages()
+	require.Len(t, msgs, 4)
+	assert.Equal(t, "2020-01-02T03:04:05Z", msgs[2].Message.CreatedAt)
+	assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
 }
