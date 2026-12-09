@@ -13,7 +13,7 @@ import (
 func (e *Executor) runPipeline(ctx context.Context, event EventType, hooks []Hook, input Input, inputJSON []byte) *Result {
 	results := make([]hookResult, 0, len(hooks))
 	for _, hook := range hooks {
-		results = append(results, e.runHook(ctx, event, hook, inputJSON))
+		results = append(results, e.runHook(ctx, event, hook, inputJSON, input.ToolInputHidden))
 		r := &results[len(results)-1]
 		if r.err != nil || r.ExitCode != 0 || r.Output == nil || r.Output.HookSpecificOutput == nil {
 			continue

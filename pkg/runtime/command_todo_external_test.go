@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
@@ -108,6 +110,25 @@ func TestCommandCodeModeTodoWritesAreRedacted(t *testing.T) {
 
 func TestCommandCodeModeTodoDenialQuotesNoInput(t *testing.T) {
 	t.Parallel()
+	commandCodeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"})
+}
+
+// A transform can fail with an error that quotes the input.
+func TestCommandCodeModeTodoHookFailureLogsNoInput(t *testing.T) {
+	// Not parallel: it reads the default logger.
+	logs := &concurrent.Buffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	secret := commandCodeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeBuiltin, Command: "test_fail_todo", OnError: string(hooks.ErrorPolicyBlock)})
+	assert.Contains(t, logs.String(), "Hook failed; blocking event")
+	assert.NotContains(t, logs.String(), secret)
+}
+
+// commandCodeModeTodoDenial checks that a command whose nested todo call the
+// deny hook rejects does not quote its input. It returns that input.
+func commandCodeModeTodoDenial(t *testing.T, deny hooks.Hook) string {
+	t.Helper()
 	// No redactor recognizes it: only leaving the reason out keeps it out.
 	const secret = "plain-sensitive-value-4821"
 	var quoted atomic.Value
@@ -117,8 +138,13 @@ func TestCommandCodeModeTodoDenialQuotesNoInput(t *testing.T) {
 		quoted.Store(description)
 		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no todo " + description}, nil
 	}))
+	require.NoError(t, registry.RegisterBuiltin("test_fail_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		description := fmt.Sprint(in.ToolInput["description"])
+		quoted.Store(description)
+		return nil, fmt.Errorf("invalid description %q", description)
+	}))
 	root := agent.New("root", "test", agent.WithModel(idleModel{}), agent.WithToolSets(codemode.Wrap(todo.New())),
-		agent.WithHooks(&hooks.Config{ToolInputTransform: []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"}}}}}),
+		agent.WithHooks(&hooks.Config{ToolInputTransform: []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{deny}}}}),
 		agent.WithCommands(types.Commands{
 			"code": {Instruction: `${run_tools_with_javascript({script: 'return await create_todo({description: "plain-sensitive-" + "value-4821"})'})}`},
 		}))
@@ -131,4 +157,5 @@ func TestCommandCodeModeTodoDenialQuotesNoInput(t *testing.T) {
 	require.Equal(t, secret, quoted.Load(), "the denying hook quotes the input")
 	assert.Contains(t, out, "rejected by a tool_input_transform hook")
 	assert.NotContains(t, out, secret)
+	return secret
 }

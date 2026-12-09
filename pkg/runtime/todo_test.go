@@ -539,6 +539,19 @@ func TestCodeModeTodoWritesAreRedacted(t *testing.T) {
 
 func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 	// Not parallel: it reads the default logger.
+	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"}, "Tool blocked by hook")
+}
+
+// A transform can fail with an error that quotes the input.
+func TestCodeModeTodoHookFailureReportsNoInput(t *testing.T) {
+	// Not parallel: it reads the default logger.
+	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeBuiltin, Command: "test_fail_todo", OnError: string(hooks.ErrorPolicyBlock)}, "Hook failed; blocking event")
+}
+
+// codeModeTodoDenial checks that no consumer of a nested todo call denied by
+// the deny hook gets its input, and that the log holds the logged line.
+func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
+	t.Helper()
 	logs := &concurrent.Buffer{}
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
@@ -550,7 +563,7 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 	wrapped := codemode.Wrap(todo.New())
 	caller := agent.New("root", "test", agent.WithModel(&mockProvider{stream: &mockStream{}}), agent.WithRedactSecrets(true), agent.WithToolSets(wrapped),
 		agent.WithHooks(&hooks.Config{
-			ToolInputTransform:     []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_deny_todo"}}}},
+			ToolInputTransform:     []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{deny}}},
 			ToolResponseTransform:  []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_response"}}}},
 			OnToolApprovalDecision: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_approval"}},
 		}))
@@ -561,6 +574,11 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 		description := fmt.Sprint(in.ToolInput["description"])
 		quoted.Store(description)
 		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no todo " + description, SystemMessage: "denied " + description}, nil
+	}))
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_fail_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		description := fmt.Sprint(in.ToolInput["description"])
+		quoted.Store(description)
+		return nil, fmt.Errorf("invalid description %q", description)
 	}))
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_approval", approvals.hook))
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_response", responses.hook))
@@ -624,6 +642,7 @@ func TestCodeModeTodoDenialReportsNoInput(t *testing.T) {
 	}
 	require.NoError(t, rt.Close())
 	assert.Contains(t, logs.String(), "Tool blocked by hook")
+	assert.Contains(t, logs.String(), logged)
 	assert.NotContains(t, logs.String(), secret)
 }
 

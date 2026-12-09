@@ -181,6 +181,7 @@ func (rt sessionCommandRuntime) RunTool(ctx context.Context, tc tools.ToolCall, 
 	if tool.Category == "todo" {
 		in := toolexec.NewHooksInput(rt.sess, tc)
 		in.ToolCategory = tool.Category
+		in.ToolInputHidden = true
 		result := rt.runtime.dispatchHook(ctx, rt.agent, hooks.EventToolInputTransform, in, nil)
 		if result != nil && !result.Allowed {
 			// The reason may quote the denied input, which would reach the

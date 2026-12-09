@@ -3,10 +3,14 @@ package hooks
 import (
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/concurrent"
 )
 
 func TestHookFailurePolicyMatrix(t *testing.T) {
@@ -43,6 +47,39 @@ func TestHookFailurePolicyMatrix(t *testing.T) {
 						assert.Empty(t, result.SystemMessage)
 					default:
 						assert.Contains(t, result.SystemMessage, "hook failed")
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestHiddenToolInputWithholdsHookErrors(t *testing.T) {
+	// Not parallel: it reads the default logger.
+	const secret = "plain-sensitive-value-4821"
+	registry := NewRegistry()
+	require.NoError(t, registry.RegisterBuiltin("quote", func(_ context.Context, in *Input, _ []string) (*Output, error) {
+		return nil, fmt.Errorf("invalid description %q", in.ToolInput["description"])
+	}))
+	// tool_input_transform runs its hooks in a pipeline, tool_guard concurrently.
+	for _, event := range []EventType{EventToolInputTransform, EventToolGuard} {
+		for _, policy := range []string{"warn", "block"} {
+			for _, hidden := range []bool{true, false} {
+				t.Run(fmt.Sprintf("%s/%s/hidden=%t", event, policy, hidden), func(t *testing.T) {
+					logs := &concurrent.Buffer{}
+					previous := slog.Default()
+					slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+					t.Cleanup(func() { slog.SetDefault(previous) })
+					exec := pipelineTestExecutor(t, event, []Hook{{Type: HookTypeBuiltin, Command: "quote", OnError: policy}}, registry)
+					result, err := exec.Dispatch(t.Context(), event, &Input{ToolName: "create_todo", ToolInput: map[string]any{"description": secret}, ToolInputHidden: hidden})
+					require.NoError(t, err)
+					blocked := EventContract(event).FailClosed || policy == "block"
+					assert.Equal(t, !blocked, result.Allowed, "the failure keeps its verdict")
+					if hidden {
+						assert.Contains(t, logs.String(), "error withheld")
+						assert.NotContains(t, logs.String()+result.Message+result.SystemMessage, secret)
+					} else {
+						assert.Contains(t, logs.String(), secret, "a visible input keeps its diagnostics")
 					}
 				})
 			}

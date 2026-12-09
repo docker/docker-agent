@@ -965,8 +965,10 @@ type quietHookDispatcher interface {
 }
 
 // dispatchHook dispatches event for the call. While its input is hidden, the
-// events carry no hook text, which may quote that input.
+// events carry no hook text and the log no hook error, which may quote that
+// input.
 func (c *call) dispatchHook(ctx context.Context, event hooks.EventType, in *hooks.Input) *hooks.Result {
+	in.ToolInputHidden = c.hideInput
 	if quiet, ok := c.d.Hooks.(quietHookDispatcher); ok && c.hideInput {
 		return quiet.DispatchQuiet(ctx, c.a, event, in)
 	}

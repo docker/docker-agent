@@ -215,7 +215,7 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 		final = e.runPipeline(ctx, event, hooks, *input, inputJSON)
 	} else {
 		results := concurrent.MapSlice(hooks, func(hook Hook) hookResult {
-			return e.runHook(ctx, event, hook, inputJSON)
+			return e.runHook(ctx, event, hook, inputJSON, input.ToolInputHidden)
 		})
 		final = aggregate(results, event)
 	}
@@ -331,7 +331,7 @@ type hookResult struct {
 // runHook resolves the hook's [HookType] in the registry, applies its
 // timeout, and returns the structured outcome. JSON-on-stdout is parsed
 // into [Output] when the handler didn't already provide one.
-func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inputJSON []byte) (result hookResult) {
+func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inputJSON []byte, inputHidden bool) (result hookResult) {
 	contentGuard := event == EventSkillContentGuard || event == EventPromptFileGuard
 	if contentGuard {
 		defer func() {
@@ -342,6 +342,13 @@ func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inpu
 			}
 			if result.Output != nil {
 				result.Output = &Output{Continue: result.Output.Continue, Decision: result.Output.Decision}
+			}
+		}()
+	}
+	if inputHidden {
+		defer func() {
+			if result.err != nil {
+				result.err = errors.New("error withheld: it may quote the hidden tool input")
 			}
 		}()
 	}
