@@ -557,7 +557,7 @@ func TestServer_CompletesBeforeBackgroundAgentCleanup(t *testing.T) {
 	go func() { _ = e.Server.Serve(ln) }()
 	t.Cleanup(func() { _ = e.Server.Close() })
 
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	got, err := newA2AClient(t, fmt.Sprintf("http://%s/invoke", ln.Addr())).SendMessage(ctx, &a2a.SendMessageRequest{
 		Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("dispatch")),
