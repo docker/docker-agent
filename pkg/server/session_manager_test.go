@@ -1245,6 +1245,38 @@ func TestUpdateSessionPermissionsConcurrentReads(t *testing.T) {
 	}
 }
 
+
+func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	// Append an ID-less message via SessionManager.AddMessage (like POST /api/sessions/:id/messages)
+	idLess := session.UserMessage("second")
+	idLess.Message.MessageID = ""
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, idLess))
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	for _, history := range []*session.Session{sess, reloaded} {
+		messages := history.GetAllMessages()
+		require.Len(t, messages, 2)
+		assert.Equal(t, "first", messages[0].Message.Content)
+		assert.Equal(t, "second", messages[1].Message.Content)
+		assert.NotEmpty(t, messages[1].Message.MessageID)
+		assert.Equal(t, messages[0].Message.MessageID, sess.GetAllMessages()[0].Message.MessageID)
+	}
+}
+
 func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
 	t.Parallel()
 

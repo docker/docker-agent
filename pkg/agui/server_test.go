@@ -491,6 +491,29 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
 }
 
+
+func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	// Simulate an interleaved sub-session or background worker row landing after rejection.
+	sess, err := server.srv.store.GetSession(t.Context(), "thread-1")
+	require.NoError(t, err)
+	sess.AddMessage(session.ImplicitUserMessage("background task"))
+	require.NoError(t, server.srv.store.UpdateSession(t.Context(), sess))
+
+	server.run(t, userInput("thread-1", "run-2", "u1:fine"))
+	assert.Equal(t, []string{"background task", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
 func TestRun_AcceptedRetryRemainsInFollowUpHistory(t *testing.T) {
 	t.Parallel()
 

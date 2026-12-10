@@ -776,10 +776,10 @@ func hideRejectedPrompts(sess *session.Session) {
 			continue
 		}
 		blocked := false
+		accepted := false
 		for _, next := range sess.Messages[i+1:] {
-			// Output after a rejection belongs to an accepted retry of this prompt.
-			if next.IsSubSession() || (next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant) {
-				blocked = false
+			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
+				accepted = true
 				break
 			}
 			if next.IsMessage() {
@@ -789,7 +789,7 @@ func hideRejectedPrompts(sess *session.Session) {
 				blocked = true
 			}
 		}
-		if blocked {
+		if blocked && !accepted {
 			sess.Messages[i].Message = nil
 		}
 	}
