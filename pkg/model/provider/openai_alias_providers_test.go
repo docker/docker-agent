@@ -175,6 +175,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
 	},
 	{
+		provider:        "bf16",
+		envVar:          "BF16_API_KEY",
+		testKey:         "test-bf16-key",
+		model:           "deepseek/deepseek-v4.1-flash-uncensored-fast",
+		greeting:        "Hello from BF16",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",
