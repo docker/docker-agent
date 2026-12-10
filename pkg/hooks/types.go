@@ -370,7 +370,8 @@ type Input struct {
 	ToolInput    map[string]any `json:"tool_input,omitempty"`
 	// ToolInputHidden marks a ToolInput its caller reports to nobody: a
 	// failed hook's error, which may quote it, is replaced with a generic one
-	// before it is logged. Not sent to hooks.
+	// before it is logged, and the hook span carries no hook text. Not sent
+	// to hooks.
 	ToolInputHidden bool `json:"-"`
 
 	// SafetyPolicy mirrors the session's effective safety mode

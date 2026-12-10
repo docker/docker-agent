@@ -206,7 +206,7 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 			final.ExitCode = -1
 			final.Message = err.Error()
 		}
-		annotateHookSpan(span, event, final)
+		annotateHookSpan(span, event, final, input.ToolInputHidden)
 		return final, nil
 	}
 
@@ -219,7 +219,7 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 		})
 		final = aggregate(results, event)
 	}
-	annotateHookSpan(span, event, final)
+	annotateHookSpan(span, event, final, input.ToolInputHidden)
 	return final, nil
 }
 
@@ -230,8 +230,9 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 // allowed one. The verdict booleans and short reason are unconditional
 // (they're decisions, not content); free-text fields that may contain
 // PII or LLM output (Message, AdditionalContext, SystemMessage,
-// Summary) are gated on the GenAI content-capture opt-in.
-func annotateHookSpan(span trace.Span, event EventType, r *Result) {
+// Summary) are gated on the GenAI content-capture opt-in. Hook text is
+// left out for a hidden tool input, which it may quote.
+func annotateHookSpan(span trace.Span, event EventType, r *Result, inputHidden bool) {
 	if span == nil || r == nil {
 		return
 	}
@@ -242,7 +243,7 @@ func annotateHookSpan(span trace.Span, event EventType, r *Result) {
 	if r.Decision != "" {
 		attrs = append(attrs, attribute.String("cagent.hook.decision", string(r.Decision)))
 	}
-	if r.DecisionReason != "" {
+	if r.DecisionReason != "" && !inputHidden {
 		attrs = append(attrs, attribute.String("cagent.hook.decision_reason", r.DecisionReason))
 	}
 	if EventContract(event).PermissionApproval {
@@ -257,7 +258,7 @@ func annotateHookSpan(span trace.Span, event EventType, r *Result) {
 	if r.Transition != nil {
 		attrs = append(attrs, attribute.String("cagent.hook.transition_agent", r.Transition.Agent))
 	}
-	if genai.IsContentCaptureEnabled() {
+	if genai.IsContentCaptureEnabled() && !inputHidden {
 		if r.Message != "" {
 			attrs = append(attrs, attribute.String("cagent.hook.message", r.Message))
 		}

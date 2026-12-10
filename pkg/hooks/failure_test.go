@@ -5,12 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 )
 
 func TestHookFailurePolicyMatrix(t *testing.T) {
@@ -83,6 +88,55 @@ func TestHiddenToolInputWithholdsHookErrors(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+func TestHiddenToolInputKeepsHookTextOffTheSpan(t *testing.T) {
+	// Not parallel: it sets the environment and the global tracer.
+	t.Setenv(genai.EnvCaptureMessageContent, "true")
+	spans := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, tp.Shutdown(context.WithoutCancel(t.Context())))
+	})
+	const secret = "plain-sensitive-value-4821"
+	registry := NewRegistry()
+	require.NoError(t, registry.RegisterBuiltin("deny", func(_ context.Context, in *Input, _ []string) (*Output, error) {
+		description := fmt.Sprint(in.ToolInput["description"])
+		return &Output{
+			Decision:           DecisionBlockValue,
+			Reason:             "no todo " + description,
+			SystemMessage:      "denied " + description,
+			HookSpecificOutput: &HookSpecificOutput{PermissionDecision: DecisionDeny, PermissionDecisionReason: "deny " + description},
+		}, nil
+	}))
+	for _, event := range []EventType{EventToolInputTransform, EventToolGuard} {
+		for _, hidden := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/hidden=%t", event, hidden), func(t *testing.T) {
+				spans.Reset()
+				exec := pipelineTestExecutor(t, event, []Hook{{Type: HookTypeBuiltin, Command: "deny"}}, registry)
+				result, err := exec.Dispatch(t.Context(), event, &Input{ToolName: "create_todo", ToolInput: map[string]any{"description": secret}, ToolInputHidden: hidden})
+				require.NoError(t, err)
+				assert.False(t, result.Allowed)
+				recorded := spans.GetSpans()
+				require.Len(t, recorded, 1)
+				var text strings.Builder
+				for _, attr := range recorded[0].Attributes {
+					if attr.Key == "cagent.hook.allowed" {
+						assert.False(t, attr.Value.AsBool(), "the span keeps the verdict")
+					}
+					text.WriteString(attr.Value.String() + "\n")
+				}
+				if hidden {
+					assert.NotContains(t, text.String(), secret)
+				} else {
+					assert.Contains(t, text.String(), secret, "a visible input keeps the hook text")
+				}
+			})
 		}
 	}
 }

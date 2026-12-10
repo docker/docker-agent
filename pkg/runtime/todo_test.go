@@ -7,11 +7,15 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -21,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 	"github.com/docker/docker-agent/pkg/tools/codemode"
@@ -556,6 +561,15 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
+	t.Setenv(genai.EnvCaptureMessageContent, "true")
+	spans := tracetest.NewInMemoryExporter()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSyncer(spans))
+	previousTracer := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousTracer)
+		require.NoError(t, tp.Shutdown(context.WithoutCancel(t.Context())))
+	})
 	// No redactor recognizes it: only leaving it out keeps it out.
 	const secret = "plain-sensitive-value-4821"
 	approvals := &recordingBuiltin{}
@@ -568,7 +582,9 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 			OnToolApprovalDecision: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_approval"}},
 		}))
 	store := session.NewInMemorySessionStore()
-	rt := thinkRuntime(t, team.New(team.WithAgents(caller)), store, "root")
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(caller)), WithCurrentAgent("root"), WithSessionStore(store),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tp.Tracer("test")))
+	require.NoError(t, err)
 	var quoted atomic.Value
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		description := fmt.Sprint(in.ToolInput["description"])
@@ -640,6 +656,26 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 	for _, msg := range sess.GetAllMessages() {
 		assert.NotContains(t, msg.Message.Content, secret)
 	}
+	var traced strings.Builder
+	spanDenials := 0
+	for _, span := range spans.GetSpans() {
+		traced.WriteString(span.Name + " " + span.Status.Description + "\n")
+		for _, attr := range span.Attributes {
+			traced.WriteString(attr.Value.String() + "\n")
+			if span.Name == "hook."+string(hooks.EventToolInputTransform) && attr.Key == "cagent.hook.allowed" && !attr.Value.AsBool() {
+				spanDenials++
+			}
+		}
+		for _, event := range span.Events {
+			traced.WriteString(event.Name + "\n")
+			for _, attr := range event.Attributes {
+				traced.WriteString(attr.Value.String() + "\n")
+			}
+		}
+	}
+	assert.Contains(t, traced.String(), "plain-sensitive-", "content capture records the script")
+	assert.NotContains(t, traced.String(), secret)
+	assert.Equal(t, 1, spanDenials, "the hook span keeps the denial")
 	require.NoError(t, rt.Close())
 	assert.Contains(t, logs.String(), "Tool blocked by hook")
 	assert.Contains(t, logs.String(), logged)
