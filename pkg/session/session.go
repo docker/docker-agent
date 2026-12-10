@@ -627,9 +627,7 @@ func ImplicitUserMessage(content string) *Message {
 // ImplicitUserMessageAt is like ImplicitUserMessage but stamps the message with
 // an explicit creation time, letting callers (and tests) avoid the wall clock.
 func ImplicitUserMessageAt(createdAt time.Time, content string) *Message {
-	msg := UserMessageAt(createdAt, content)
-	msg.Implicit = true
-	return msg
+	return newUserMessageAt(createdAt, content, true, nil)
 }
 
 func UserMessage(content string, multiContent ...chat.MessagePart) *Message {
@@ -639,9 +637,19 @@ func UserMessage(content string, multiContent ...chat.MessagePart) *Message {
 // UserMessageAt is like UserMessage but stamps the message with an explicit
 // creation time, letting callers (and tests) avoid the wall clock.
 func UserMessageAt(createdAt time.Time, content string, multiContent ...chat.MessagePart) *Message {
+	return newUserMessageAt(createdAt, content, false, multiContent)
+}
+
+func newUserMessageAt(createdAt time.Time, content string, implicit bool, multiContent []chat.MessagePart) *Message {
+	var id string
+	if !implicit {
+		id = uuid.NewV4().String()
+	}
 	return &Message{
+		Implicit: implicit,
 		Message: chat.Message{
 			Role:         chat.MessageRoleUser,
+			MessageID:    id,
 			Content:      content,
 			MultiContent: multiContent,
 			CreatedAt:    createdAt.Format(time.RFC3339),
@@ -958,6 +966,10 @@ func cloneSchemaValue(v any) any {
 func (s *Session) AddMessage(msg *Message) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addMessageLocked(msg)
+}
+
+func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
 		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
@@ -1775,7 +1787,13 @@ func (s *Session) VisibleExchanges() []chat.Message {
 // tool result, a summary, a note the runtime left) has no prompt: it is run
 // again without new input. The usage of a side request is no part of the
 // conversation, and can land behind a prompt before its run starts.
-func (s *Session) Prompt() (prompt chat.Message, position int, ok bool) {
+func (s *Session) Prompt() (chat.Message, int, bool) {
+	item, position, ok := s.PromptItem()
+	return item.Message, position, ok
+}
+
+// PromptItem returns the prompt with its database identity, if it was loaded from a store.
+func (s *Session) PromptItem() (Message, int, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for position, item := range slices.Backward(s.Messages) {
@@ -1785,9 +1803,9 @@ func (s *Session) Prompt() (prompt chat.Message, position int, ok bool) {
 		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Role != chat.MessageRoleUser {
 			break
 		}
-		return item.Message.Message, position, true
+		return *item.Message, position, true
 	}
-	return chat.Message{}, -1, false
+	return Message{}, -1, false
 }
 
 // NewestRequest splits the visible conversation at the newest user request.

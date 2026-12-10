@@ -327,20 +327,19 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// announced it already.
 	var prompt chat.Message
 	var promptEvent *UserMessageEvent
+	var input *session.Message
 	if starting && sess.SendUserMessage {
-		if msg, position, ok := sess.Prompt(); ok {
-			prompt = msg
+		if item, position, ok := sess.PromptItem(); ok {
+			prompt = item.Message
 			if resume == nil {
 				promptEvent = userMessageEvent(prompt, sess.ID, position).(*UserMessageEvent)
+				input = promptEvent.sessionMessage()
+				// Older transcripts only have the database row ID.
+				input.ID = item.ID
+				if prompt.CreatedAt != "" {
+					input.Message.CreatedAt = prompt.CreatedAt
+				}
 			}
-		}
-	}
-	var input *session.Message
-	if promptEvent != nil {
-		input = promptEvent.sessionMessage()
-		// Keep the in-memory prompt's creation time so stored and live transcripts agree.
-		if prompt.CreatedAt != "" {
-			input.Message.CreatedAt = prompt.CreatedAt
 		}
 	}
 	if resume == nil {
