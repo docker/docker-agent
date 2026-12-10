@@ -238,6 +238,7 @@ remote MCP endpoints.
 | [`uncensoredlabs.yaml`](uncensoredlabs.yaml) | UncensoredLabs standard and abliterated model provider (`uncensoredlabs`). |
 | [`infer.yaml`](infer.yaml) | Infer multi-model API with per-model routes (`infer`). |
 | [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
+| [`atlara.yaml`](atlara.yaml) | Atlara local-first OpenAI-compatible API (`atlara`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

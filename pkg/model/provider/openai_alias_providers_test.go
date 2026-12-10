@@ -175,6 +175,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
 	},
 	{
+		provider:        "atlara",
+		envVar:          "ATLARA_API_KEY",
+		testKey:         "test-atlara-key",
+		model:           "DeepSeek-V4.1-Flash",
+		greeting:        "Hello from Atlara",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_ATLARA_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",
