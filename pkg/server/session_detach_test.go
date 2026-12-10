@@ -680,7 +680,7 @@ func TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted(t *testing.T) {
 	sm.afterStoreDelete = func() {
 		attachment.Detach()
 		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
-		assert.ErrorIs(t, sm.UpdateSessionTitle(ctx, sess.ID, "resurrected"), ErrSessionNotRunning)
+		require.ErrorIs(t, sm.UpdateSessionTitle(ctx, sess.ID, "resurrected"), ErrSessionNotRunning)
 		replacement.Detach()
 	}
 	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
