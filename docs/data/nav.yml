@@ -187,6 +187,8 @@
       url: /providers/bedrock/
     - title: Baseten
       url: /providers/baseten/
+    - title: BF16
+      url: /providers/bf16/
     - title: Cerebras
       url: /providers/cerebras/
     - title: Cloudflare AI Gateway
