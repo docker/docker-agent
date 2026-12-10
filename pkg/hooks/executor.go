@@ -183,6 +183,10 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 		span.SetAttributes(attribute.String("gen_ai.tool.name", input.ToolName))
 	}
 	defer span.End()
+	if input.ToolInputHidden {
+		// A model hook's prompt can quote the input.
+		ctx = genai.WithoutContentCapture(ctx)
+	}
 
 	input.HookEventName = publicEvent
 	if input.Cwd == "" {

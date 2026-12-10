@@ -20,8 +20,13 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -553,6 +558,32 @@ func TestCodeModeTodoHookFailureReportsNoInput(t *testing.T) {
 	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeBuiltin, Command: "test_fail_todo", OnError: string(hooks.ErrorPolicyBlock)}, "Hook failed; blocking event")
 }
 
+// A model hook's prompt and reply can quote the input, and its LLM call is traced.
+func TestCodeModeTodoModelDenialReportsNoInput(t *testing.T) {
+	// Not parallel: it reads the default logger.
+	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeModel, Model: "openai/judge", Prompt: "Review {{ .ToolInput | toJSON }}", Schema: hooks.ShapeGuardDecision}, "Tool blocked by hook")
+}
+
+// quotingJudge denies with a reason quoting the prompt it was sent.
+type quotingJudge struct {
+	mockProvider
+
+	cfg   latest.ModelConfig
+	heard func(prompt string)
+}
+
+func (j *quotingJudge) BaseConfig() base.Config { return base.Config{ModelConfig: j.cfg} }
+
+func (j *quotingJudge) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+	prompt := messages[len(messages)-1].Content
+	j.heard(prompt)
+	reply, err := json.Marshal(map[string]string{"decision": "deny", "reason": "no todo " + prompt})
+	if err != nil {
+		return nil, err
+	}
+	return newStreamBuilder().AddContent(string(reply)).Build(), nil
+}
+
 // codeModeTodoDenial checks that no consumer of a nested todo call denied by
 // the deny hook gets its input, and that the log holds the logged line.
 func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
@@ -581,11 +612,18 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 			ToolResponseTransform:  []hooks.MatcherConfig{{Matcher: "create_todo", Hooks: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_response"}}}},
 			OnToolApprovalDecision: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_record_tool_approval"}},
 		}))
+	var quoted atomic.Value
+	judges := provider.NewRegistry(map[string]provider.Factory{"openai": func(_ context.Context, cfg *latest.ModelConfig, _ environment.Provider, _ ...options.Opt) (provider.Provider, error) {
+		return &quotingJudge{cfg: *cfg, heard: func(prompt string) {
+			if strings.Contains(prompt, secret) {
+				quoted.Store(secret)
+			}
+		}}, nil
+	}})
 	store := session.NewInMemorySessionStore()
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(caller)), WithCurrentAgent("root"), WithSessionStore(store),
-		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tp.Tracer("test")))
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tp.Tracer("test")), WithProviderRegistry(judges))
 	require.NoError(t, err)
-	var quoted atomic.Value
 	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		description := fmt.Sprint(in.ToolInput["description"])
 		quoted.Store(description)
@@ -674,6 +712,9 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 		}
 	}
 	assert.Contains(t, traced.String(), "plain-sensitive-", "content capture records the script")
+	if deny.Type == hooks.HookTypeModel {
+		assert.Contains(t, traced.String(), "chat judge", "the judge's call is traced")
+	}
 	assert.NotContains(t, traced.String(), secret)
 	assert.Equal(t, 1, spanDenials, "the hook span keeps the denial")
 	require.NoError(t, rt.Close())
