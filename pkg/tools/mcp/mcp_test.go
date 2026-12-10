@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -358,7 +359,7 @@ func TestCallToolPreservesLargeIntegers(t *testing.T) {
 		Name:        "lookup",
 		InputSchema: map[string]any{"type": "object"},
 	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		capturedRaw = append(json.RawMessage(nil), req.Params.Arguments...)
+		capturedRaw = slices.Clone(req.Params.Arguments)
 		return &mcp.CallToolResult{
 			Content: []mcp.Content{&mcp.TextContent{Text: "ok"}},
 		}, nil
