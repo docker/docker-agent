@@ -1,7 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -10,9 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider/providers"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 )
@@ -285,18 +292,69 @@ func TestPromptText(t *testing.T) {
 
 	image := chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: &chat.Document{MimeType: "image/png", Source: chat.DocumentSource{InlineData: []byte{1}}}}
 	for name, tc := range map[string]struct {
-		content string
-		parts   []chat.MessagePart
-		want    string
+		content  string
+		parts    []chat.MessagePart
+		want     string
+		attached bool
 	}{
-		"content only":           {"hi", nil, "hi"},
-		"parts in order":         {"ignored", append(textWithDocument("a", "b"), chat.MessagePart{Type: chat.MessagePartTypeText, Text: "c"}), "a\nb\nc"},
-		"binary document":        {"hi", []chat.MessagePart{{Type: chat.MessagePartTypeText, Text: "hi"}, image}, "hi"},
-		"documents without text": {"hi", textWithDocument("", "doc")[1:], "hi\ndoc"},
+		"content only":           {"hi", nil, "hi", false},
+		"parts in order":         {"ignored", append(textWithDocument("a", "b"), chat.MessagePart{Type: chat.MessagePartTypeText, Text: "c"}), "a\nb\nc", true},
+		"binary document":        {"hi", []chat.MessagePart{{Type: chat.MessagePartTypeText, Text: "hi"}, image}, "hi", false},
+		"documents without text": {"hi", textWithDocument("", "doc")[1:], "hi\ndoc", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tc.want, promptText(tc.content, tc.parts))
+			got, attached := promptText(tc.content, tc.parts)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.attached, attached)
 		})
+	}
+}
+
+// A model hook rendering a prompt with a text document keeps the document out
+// of the provider's request debug log; the hook model still gets it.
+func TestUserPromptSubmitModelHookDebugLogOmitsDocuments(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	const secret = "placeholder-secret-document"
+	for _, model := range []string{"gpt-4o", "gpt-5"} {
+		log.Reset()
+		var sent atomic.Value
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			sent.Store(string(body))
+			http.Error(w, "rejected", http.StatusBadRequest)
+		}))
+		t.Setenv("OPENAI_BASE_URL", server.URL)
+		t.Setenv("OPENAI_API_KEY", "test")
+
+		prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(3, 2).Build()}
+		root := agent.New("root", "test agent",
+			agent.WithModel(prov),
+			agent.WithHooks(&latest.HooksConfig{UserPromptSubmit: []latest.HookDefinition{{
+				Type: hooks.HookTypeModel, Model: "openai/" + model, Prompt: "Judge: {{ .Prompt }}", OnError: "ignore",
+			}}}),
+		)
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithProviderRegistry(providers.NewDefaultRegistry()),
+		)
+		require.NoError(t, err)
+
+		sess := session.New()
+		sess.Title = "Unit Test"
+		sess.AddMessage(session.UserMessage("see attached", textWithDocument("see attached", secret)...))
+		for range rt.RunStream(t.Context(), sess) {
+		}
+		server.Close()
+
+		got, _ := sent.Load().(string)
+		assert.Contains(t, got, "Judge: see attached\\n"+secret, model)
+		assert.NotContains(t, log.String(), secret, model)
+		assert.Contains(t, log.String(), attachment.Redacted, model)
 	}
 }

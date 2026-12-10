@@ -440,7 +440,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		emitPrompt()
 	}
 	if prompt.Role == chat.MessageRoleUser {
-		stop, msg, ctxMsgs := r.executeUserPromptSubmitHooks(ctx, sess, a, promptText(prompt.Content, prompt.MultiContent), sink)
+		text, attached := promptText(prompt.Content, prompt.MultiContent)
+		stop, msg, ctxMsgs := r.executeUserPromptSubmitHooks(promptHookContext(ctx, attached), sess, a, text, sink)
 		if stop {
 			slog.WarnContext(ctx, "user_prompt_submit hook signalled run termination",
 				"agent", a.Name(), "session_id", sess.ID, "reason", msg)
@@ -1380,7 +1381,8 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// undivided agent turn.
 	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
 		r.addUserMessage(ctx, sess, followUp, events)
-		stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(ctx, sess, a, promptText(followUp.Content, followUp.MultiContent), events)
+		text, attached := promptText(followUp.Content, followUp.MultiContent)
+		stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(promptHookContext(ctx, attached), sess, a, text, events)
 		if stop {
 			slog.WarnContext(ctx, "user_followup_submit hook signalled run termination",
 				"agent", a.Name(), "session_id", sess.ID, "reason", msg)

@@ -548,7 +548,7 @@ func (c *Client) CreateChatCompletionStream(
 
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
 		if requestJSON, err := json.Marshal(params); err == nil {
-			slog.DebugContext(ctx, "OpenAI chat completion request", "request", string(attachment.RedactPayloads(requestJSON)))
+			slog.DebugContext(ctx, "OpenAI chat completion request", "request", string(attachment.RedactRequest(ctx, requestJSON)))
 		} else {
 			slog.ErrorContext(ctx, "Failed to marshal OpenAI request to JSON", "error", err)
 		}
@@ -808,7 +808,7 @@ func (c *Client) CreateResponseStream(
 	// or attachment content.
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
 		if requestJSON, err := json.Marshal(params); err == nil {
-			slog.DebugContext(ctx, "OpenAI responses request", "request", redactEncryptedContent(attachment.RedactPayloads(requestJSON)))
+			slog.DebugContext(ctx, "OpenAI responses request", "request", redactEncryptedContent(attachment.RedactRequest(ctx, requestJSON)))
 		} else {
 			slog.ErrorContext(ctx, "Failed to marshal OpenAI responses request to JSON", "error", err)
 		}

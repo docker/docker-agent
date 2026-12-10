@@ -67,14 +67,17 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 	}
 	messageCountBefore := sess.OwnMessageCount()
 	contents := make([]string, 0, len(steered))
+	var attached bool
 	for i, sm := range steered {
-		contents = append(contents, promptText(sm.Content, sm.MultiContent))
+		text, hasDocument := promptText(sm.Content, sm.MultiContent)
+		contents = append(contents, text)
+		attached = attached || hasDocument
 		if i < len(steered)-1 {
 			sm = appendNewlineToQueuedMessage(sm)
 		}
 		r.addUserMessage(ctx, sess, sm, events)
 	}
-	stop, stopMsg, ctxMsgs := r.executeUserSteeringMessagesSubmitHooks(ctx, sess, a, contents, events)
+	stop, stopMsg, ctxMsgs := r.executeUserSteeringMessagesSubmitHooks(promptHookContext(ctx, attached), sess, a, contents, events)
 	return steerResult{
 		drained:            true,
 		messageCountBefore: messageCountBefore,

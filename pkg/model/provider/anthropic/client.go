@@ -355,7 +355,7 @@ func (c *Client) CreateChatCompletionStream(
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to marshal Anthropic request", "error", err)
 		}
-		slog.DebugContext(ctx, "Request", "request", string(attachment.RedactPayloads(b)))
+		slog.DebugContext(ctx, "Request", "request", string(attachment.RedactRequest(ctx, b)))
 	}
 
 	// Add fine-grained tool streaming beta header; the standard Messages API

@@ -34,3 +34,11 @@ func quote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestRedactRequest(t *testing.T) {
+	t.Parallel()
+
+	request := []byte(`{"messages":[{"content":"secret notes","url":"data:,x"}]}`)
+	assert.JSONEq(t, `{"messages":[{"content":"secret notes","url":"data:,[redacted]"}]}`, string(RedactRequest(t.Context(), request)))
+	assert.Equal(t, Redacted, string(RedactRequest(WithPlainText(t.Context()), request)))
+}

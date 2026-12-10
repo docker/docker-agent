@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
@@ -690,9 +691,10 @@ func (r *LocalRuntime) executeAfterCompactionHooks(
 
 // promptText returns the user text of a message as the model reads it: a
 // message with parts reaches it through them only, text documents included.
-func promptText(content string, parts []chat.MessagePart) string {
+// attached reports whether it holds document text.
+func promptText(content string, parts []chat.MessagePart) (text string, attached bool) {
 	if len(parts) == 0 {
-		return content
+		return content, false
 	}
 	var texts []string
 	if !slices.ContainsFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText }) && content != "" {
@@ -704,9 +706,19 @@ func promptText(content string, parts []chat.MessagePart) string {
 			texts = append(texts, p.Text)
 		case p.Type == chat.MessagePartTypeDocument && p.Document != nil && p.Document.Source.InlineText != "":
 			texts = append(texts, p.Document.Source.InlineText)
+			attached = true
 		}
 	}
-	return strings.Join(texts, "\n")
+	return strings.Join(texts, "\n"), attached
+}
+
+// promptHookContext marks ctx when the hook input holds document text, so a
+// model hook rendering it keeps it out of the provider's request log.
+func promptHookContext(ctx context.Context, attached bool) context.Context {
+	if attached {
+		return attachment.WithPlainText(ctx)
+	}
+	return ctx
 }
 
 // executeUserPromptSubmitHooks fires user_prompt_submit once per user

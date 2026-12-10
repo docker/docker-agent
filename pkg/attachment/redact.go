@@ -2,6 +2,7 @@ package attachment
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -12,6 +13,24 @@ const Redacted = "[redacted]"
 
 // envelopeOpenRe matches the opening line of a TXTEnvelope.
 var envelopeOpenRe = regexp.MustCompile(`<(document-[^\s<>/]+)>\n`)
+
+type plainTextKey struct{}
+
+// WithPlainText marks ctx for model requests that may carry attachment text
+// outside any envelope, such as a model hook's rendered prompt.
+func WithPlainText(ctx context.Context) context.Context {
+	return context.WithValue(ctx, plainTextKey{}, true)
+}
+
+// RedactRequest returns a provider request, as JSON, for logging: with its
+// attachment payloads redacted, or omitted whole when ctx is marked by
+// [WithPlainText].
+func RedactRequest(ctx context.Context, data []byte) []byte {
+	if marked, _ := ctx.Value(plainTextKey{}).(bool); marked {
+		return []byte(Redacted)
+	}
+	return RedactPayloads(data)
+}
 
 // RedactPayloads returns a provider request, as JSON, with the content of its
 // attachments replaced, for logging: data URIs, base64 sources, input audio
