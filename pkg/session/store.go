@@ -109,7 +109,7 @@ type Store interface {
 	// === Granular item operations ===
 
 	// AddMessage adds a message to a session at the next position.
-	// Returns its item ID; an already-stored user message is not appended again.
+	// Returns the ID of the created message item.
 	AddMessage(ctx context.Context, sessionID string, msg *Message) (int64, error)
 
 	// UpdateMessage updates a message belonging to sessionID by its ID.
@@ -382,6 +382,14 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 // AddMessage adds a message to a session at the next position.
 // Returns the ID of the created message (for in-memory, this is a simple counter).
 func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, false)
+}
+
+func (s *InMemorySessionStore) AddRunPrompt(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, true)
+}
+
+func (s *InMemorySessionStore) addMessage(sessionID string, msg *Message, runPrompt bool) (int64, error) {
 	if sessionID == "" {
 		return 0, ErrEmptyID
 	}
@@ -395,7 +403,7 @@ func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, m
 	stored := cloneMessage(msg)
 	session.mu.Lock()
 	defer session.mu.Unlock()
-	if promptID, rowID := stored.userMessageKey(); promptID != "" || rowID != 0 {
+	if promptID, rowID := stored.userMessageKey(); runPrompt && (promptID != "" || rowID != 0) {
 		for _, item := range slices.Backward(session.Messages) {
 			if item.Message != nil {
 				storedPrompt, storedRow := item.Message.userMessageKey()
@@ -769,8 +777,14 @@ func (s *SQLiteSessionStore) AddSession(ctx context.Context, session *Session) e
 		return err
 	}
 
-	// Insert all messages into session_items
-	for position, item := range session.Messages {
+	// Imported sessions can contain prompts that never passed through AddMessage.
+	session.mu.Lock()
+	for i := range session.Messages {
+		item := &session.Messages[i]
+		item.Message = item.Message.withPromptID()
+	}
+	session.mu.Unlock()
+	for position, item := range session.MessagesSnapshot() {
 		if err := s.addItemTx(ctx, tx, session.ID, position, item); err != nil {
 			return fmt.Errorf("adding item at position %d: %w", position, err)
 		}
@@ -1350,10 +1364,6 @@ func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, m
 		return 0, fmt.Errorf("marshaling message: %w", err)
 	}
 
-	if promptID, rowID := msg.userMessageKey(); promptID != "" || rowID != 0 {
-		return s.addUserMessage(ctx, sessionID, promptID, rowID, string(msgJSON), msg.AgentName)
-	}
-
 	// Insert a new message at the next position
 	result, err := s.db.ExecContext(ctx,
 		`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
@@ -1370,6 +1380,22 @@ func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, m
 
 	slog.DebugContext(ctx, "[STORE] AddMessage", "session_id", sessionID, "message_id", id, "role", msg.Message.Role, "agent", msg.AgentName)
 	return id, nil
+}
+
+// AddRunPrompt records the initial prompt only once across repeated runs.
+func (s *SQLiteSessionStore) AddRunPrompt(ctx context.Context, sessionID string, msg *Message) (int64, error) {
+	if sessionID == "" {
+		return 0, ErrEmptyID
+	}
+	promptID, rowID := msg.userMessageKey()
+	if promptID == "" && rowID == 0 {
+		return s.AddMessage(ctx, sessionID, msg)
+	}
+	data, err := json.Marshal(msg.Message)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling prompt: %w", err)
+	}
+	return s.addUserMessage(ctx, sessionID, promptID, rowID, string(data), msg.AgentName)
 }
 
 // Check and insert in one statement so writers cannot append the same prompt twice.

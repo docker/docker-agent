@@ -152,9 +152,22 @@ func TestRunStream_PersistsEachPromptOnce(t *testing.T) {
 			require.NoError(t, store.AddSession(ctx, prestored))
 			run(prestored, 1)
 
+			// Run the same imported object the host saved, without reloading it.
+			rawPrompt := func() *session.Message {
+				return &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "build it"}}
+			}
+			imported := session.New()
+			imported.Messages = []session.Item{session.NewMessageItem(rawPrompt())}
+			require.NoError(t, store.AddSession(ctx, imported))
+			run(imported, 1)
+			imported.AddMessage(rawPrompt())
+			run(imported, 2)
+
+			// Old database rows still have only a row ID.
 			legacy := session.New()
-			legacy.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "build it"}})
 			require.NoError(t, store.AddSession(ctx, legacy))
+			_, err = store.AddMessage(ctx, legacy.ID, rawPrompt())
+			require.NoError(t, err)
 			loaded, err := store.GetSession(ctx, legacy.ID)
 			require.NoError(t, err)
 			prompts := loaded.GetAllMessages()

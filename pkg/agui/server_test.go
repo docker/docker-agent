@@ -431,13 +431,19 @@ func TestRun_ThreadKeepsServerSideHistory(t *testing.T) {
 func blockForbidden(t *testing.T, seen *[]string) (dagent.Opt, func() []runtime.Opt) {
 	t.Helper()
 
+	return blockPromptWhen(t, seen, func(prompt string) bool { return strings.Contains(prompt, "forbidden") })
+}
+
+func blockPromptWhen(t *testing.T, seen *[]string, reject func(string) bool) (dagent.Opt, func() []runtime.Opt) {
+	t.Helper()
+
 	const name = "test-block-forbidden"
 	var mu sync.Mutex
 	hook := func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		*seen = append(*seen, in.Prompt)
-		if strings.Contains(in.Prompt, "forbidden") {
+		if reject(in.Prompt) {
 			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
 		}
 		return nil, nil
@@ -481,8 +487,26 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
 	require.Equal(t, 1, prov.callCount())
 	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
-	// The thread keeps them.
-	assert.Equal(t, []string{"user: forbidden", "user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+	// The thread keeps the rejected prompt once, even though the hook ran twice.
+	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_AcceptedRetryRemainsInFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"), text("again"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Equal(t, []string{"user: Hi", "assistant: answer"}, server.transcript(t))
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "assistant: answer", "user: More"}, prov.conversation(1))
 }
 
 func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
@@ -501,8 +525,8 @@ func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
 	prov.setErr(nil)
 	retried := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
-	// The thread keeps both submissions; the hooks saw each of them.
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: recovered"}, server.transcript(t))
+	// The thread keeps one prompt; the hooks still saw both submissions.
+	assert.Equal(t, []string{"user: Hi", "assistant: recovered"}, server.transcript(t))
 	assert.Equal(t, []string{"Hi", "Hi"}, seen)
 
 	// The message is known: it is not submitted a third time.
@@ -524,11 +548,11 @@ func TestRun_RetryOfUnansweredPrompt(t *testing.T) {
 	server := startServer(t, singleAgentTeam(script(text("hello"), text("again"))), store, RunOptions{})
 
 	server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello"}, server.transcript(t))
 
 	// The next message is announced and stored as usual.
 	server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:More"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
 }
 
 func TestRun_ThreadSurvivesRestart(t *testing.T) {

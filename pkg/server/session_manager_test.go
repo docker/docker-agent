@@ -1245,6 +1245,33 @@ func TestUpdateSessionPermissionsConcurrentReads(t *testing.T) {
 	}
 }
 
+func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	second := session.UserMessage("second")
+	second.Message.MessageID = sess.GetAllMessages()[0].Message.MessageID
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, history := range []*session.Session{sess, reloaded} {
+		messages := history.GetAllMessages()
+		require.Len(t, messages, 2)
+		assert.Equal(t, "first", messages[0].Message.Content)
+		assert.Equal(t, "second", messages[1].Message.Content)
+		assert.Equal(t, second.Message.MessageID, messages[1].Message.MessageID)
+	}
+}
+
 // TestAddMessage_SQLitePersistedToolResultCappedOnReload pins the read-time
 // backstop for the generic API path: SessionManager.AddMessage persists a
 // tool result through the store without Session.AddMessage's ingest-time

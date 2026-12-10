@@ -775,14 +775,22 @@ func hideRejectedPrompts(sess *session.Session) {
 		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
+		blocked := false
 		for _, next := range sess.Messages[i+1:] {
-			if next.IsMessage() || next.IsSubSession() {
+			// Output after a rejection belongs to an accepted retry of this prompt.
+			if next.IsSubSession() || (next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant) {
+				blocked = false
+				break
+			}
+			if next.IsMessage() {
 				break
 			}
 			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
-				sess.Messages[i].Message = nil
-				break
+				blocked = true
 			}
+		}
+		if blocked {
+			sess.Messages[i].Message = nil
 		}
 	}
 }

@@ -969,8 +969,20 @@ func (s *Session) AddMessage(msg *Message) int {
 	return s.addMessageLocked(msg)
 }
 
+// withPromptID gives a new explicit prompt a stable identity while preserving
+// the row identity of messages loaded from older transcripts.
+func (m *Message) withPromptID() *Message {
+	if m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser || m.Message.MessageID != "" || m.ID != 0 {
+		return m
+	}
+	copy := *m
+	copy.Message.MessageID = uuid.NewV4().String()
+	return &copy
+}
+
 func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
+		msg = msg.withPromptID()
 		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
 		// chat.Message.CacheControl and TurnScoped); one slipping in here

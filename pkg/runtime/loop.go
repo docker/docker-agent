@@ -354,7 +354,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 		// A durable run stored its prompt as it began.
 		if rec == nil {
-			r.storeMessage(ctx, sess, input)
+			r.persist(ctx, sess, "run prompt", func(ctx context.Context, store session.Store) error {
+				if prompts, ok := store.(interface {
+					AddRunPrompt(context.Context, string, *session.Message) (int64, error)
+				}); ok {
+					_, err := prompts.AddRunPrompt(ctx, sess.ID, input)
+					return err
+				}
+				_, err := store.AddMessage(ctx, sess.ID, input)
+				return err
+			})
 		}
 		sink.Emit(promptEvent)
 	}
