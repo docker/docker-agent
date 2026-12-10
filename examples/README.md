@@ -135,6 +135,7 @@ remote MCP endpoints.
 | File | What it shows |
 |------|---------------|
 | [`apify.yaml`](apify.yaml) | Single MCP server (`docker:apify`). |
+| [`firecrawl.yaml`](firecrawl.yaml) | Live web search and scraping via the Docker MCP catalog (`docker:firecrawl`). |
 | [`airbnb.yaml`](airbnb.yaml) | Airbnb search via the openbnb MCP server. |
 | [`moby.yaml`](moby.yaml) | Project expert backed by `gitmcp.io/moby/moby`. |
 | [`couchbase_agent.yaml`](couchbase_agent.yaml) | Database commands through the Couchbase MCP server. |
