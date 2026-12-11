@@ -237,6 +237,15 @@
     ]
   },
   {
+    "name": "atlara",
+    "api_type": "openai",
+    "base_url": "https://api.atlara.ai/v1",
+    "default_model": "DeepSeek-V4.1-Flash",
+    "token_env_vars": [
+      "ATLARA_API_KEY"
+    ]
+  },
+  {
     "name": "baseten",
     "merge_consecutive_messages": true,
     "api_type": "openai",
