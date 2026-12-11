@@ -60,7 +60,7 @@ func TestSecretsEngineLegacyFallback(t *testing.T) {
 					}
 					client, err := secretsengine.New(opts...)
 					require.NoError(t, err)
-					engine := &secretsEngine{client: client.HubAuth()}
+					engine := &secretsEngine{client: client.HubAuth(), engine: client}
 					old := defaultSecretsEngine
 					defaultSecretsEngine = func() *secretsEngine { return engine }
 					t.Cleanup(func() {

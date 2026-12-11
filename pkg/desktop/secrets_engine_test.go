@@ -9,11 +9,14 @@ import (
 	"errors"
 	"log/slog"
 	"sync"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	secretsengine "github.com/docker/secrets-engine/client"
 	"github.com/docker/secrets-engine/client/dockerhub"
+	"github.com/docker/secrets-engine/client/realms"
 	"github.com/docker/secrets-engine/secrets"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -74,6 +77,17 @@ func TestGetTokenFromSecretsEngine(t *testing.T) {
 		token, source := GetTokenWithSource(t.Context())
 		assert.Equal(t, fromDesktop, token)
 		assert.Equal(t, SourceDesktop, source)
+	})
+
+	t.Run("a denied authorization falls back to Docker Desktop", func(t *testing.T) {
+		fromDesktop := makeToken(t, time.Now().Add(time.Hour))
+		installFakeBackend(t, &fakeBackend{token: fromDesktop})
+		installFakeEngine(t, &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour)), denied: true})
+
+		token, source := GetTokenWithSource(t.Context())
+		assert.Equal(t, fromDesktop, token)
+		assert.Equal(t, SourceDesktop, source)
+		require.ErrorIs(t, SecretsEngineError(), secrets.ErrAccessDenied)
 	})
 
 	t.Run("an expiring engine token falls back to Docker Desktop", func(t *testing.T) {
@@ -404,6 +418,181 @@ func TestSecretsEngineCallerDeadline(t *testing.T) {
 	})
 }
 
+func TestSecretsEngineAuthorization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("authorizes once, before reading sessions", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(100*time.Hour))}
+			engine := newTestEngine(t, fake)
+
+			for range 3 {
+				_, err := engine.fetch(t.Context())
+				require.NoError(t, err)
+				time.Sleep(time.Hour) //nolint:forbidigo // Fake time: a decision without expiry still holds.
+			}
+
+			pings, authorizations := fake.calls()
+			assert.Equal(t, 1, pings)
+			assert.Equal(t, 1, authorizations)
+			assert.False(t, fake.readBeforeAuthorize)
+			require.Len(t, fake.patterns, 1)
+			assert.Equal(t, "docker/auth/**", fake.patterns[0].String())
+			for _, realm := range []secrets.Pattern{
+				realms.DockerHubAuthentication,
+				realms.DockerHubAuthenticationMetadata,
+				realms.DockerHubStagingAuthentication,
+				realms.DockerHubStagingAuthenticationMetadata,
+			} {
+				assert.True(t, fake.patterns[0].Contains(realm), "docker/auth/** must cover %s", realm)
+			}
+		})
+	})
+
+	t.Run("authorizes again once the decision expires", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(100*time.Hour)), authExpiry: time.Now().Add(time.Minute)}
+			engine := newTestEngine(t, fake)
+
+			_, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			time.Sleep(30 * time.Second) //nolint:forbidigo // Fake time: the decision still holds.
+			_, err = engine.fetch(t.Context())
+			require.NoError(t, err)
+			_, authorizations := fake.calls()
+			assert.Equal(t, 1, authorizations)
+
+			time.Sleep(31 * time.Second) //nolint:forbidigo // Fake time: the decision has expired.
+			_, err = engine.fetch(t.Context())
+			require.NoError(t, err)
+			pings, authorizations := fake.calls()
+			assert.Equal(t, 2, authorizations)
+			assert.Equal(t, 2, pings)
+		})
+	})
+
+	t.Run("an engine that does not answer is not asked for authorization", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name string
+			fake *fakeEngine
+			is   error
+		}{
+			{
+				name: "not running",
+				fake: &fakeEngine{pingErr: sdkDialError(secretsengine.ReasonNotRunning, syscall.ENOENT)},
+				is:   secretsengine.ErrSecretsEngineNotRunning,
+			},
+			{
+				name: "no answer",
+				fake: &fakeEngine{pingBlock: true},
+				is:   secretsengine.ErrSecretsEngineTimeout,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					engine := newTestEngine(t, tt.fake)
+
+					start := time.Now()
+					_, err := engine.fetch(t.Context())
+					require.ErrorIs(t, err, tt.is)
+					if tt.fake.pingBlock {
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+						require.ErrorContains(t, err, "engine.sock")
+						assert.Equal(t, secretsEnginePingBudget, time.Since(start))
+						assert.LessOrEqual(t, tt.fake.pingBudget, secretsEnginePingBudget)
+					}
+
+					pings, authorizations := tt.fake.calls()
+					assert.Equal(t, 1, pings)
+					assert.Zero(t, authorizations)
+					assert.Zero(t, tt.fake.lookupCount())
+
+					_, err = engine.fetch(t.Context())
+					require.ErrorIs(t, err, errSecretsEngineCoolingDown)
+				})
+			})
+		}
+	})
+
+	t.Run("a refused authorization cools down and is asked again", func(t *testing.T) {
+		t.Parallel()
+		for _, tt := range []struct {
+			name string
+			fake *fakeEngine
+			is   error
+		}{
+			{name: "denied", fake: &fakeEngine{denied: true}, is: secrets.ErrAccessDenied},
+			{name: "access denied error", fake: &fakeEngine{authorizeErr: secrets.ErrAccessDenied}, is: secrets.ErrAccessDenied},
+			{name: "prompt not answered", fake: &fakeEngine{authorizeBlock: true}, is: errSecretsEngineSlow},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					engine := newTestEngine(t, tt.fake)
+
+					_, err := engine.fetch(t.Context())
+					require.ErrorIs(t, err, tt.is)
+					engine.wait()
+					if tt.fake.authorizeBlock {
+						require.ErrorIs(t, engine.lastError(), context.DeadlineExceeded)
+						assert.Greater(t, tt.fake.authorizeBudget, secretsEngineBudget)
+					}
+					assert.Zero(t, tt.fake.lookupCount(), "the session is not read without authorization")
+
+					_, err = engine.fetch(t.Context())
+					require.ErrorIs(t, err, errSecretsEngineCoolingDown)
+					pings, authorizations := tt.fake.calls()
+					assert.Equal(t, 1, pings)
+					assert.Equal(t, 1, authorizations)
+
+					endCooldown(engine)
+					_, _ = engine.fetch(t.Context())
+					engine.wait()
+					pings, authorizations = tt.fake.calls()
+					assert.Equal(t, 2, pings)
+					assert.Equal(t, 2, authorizations, "a refusal is not remembered")
+				})
+			})
+		}
+	})
+
+	t.Run("callers do not wait for a pending prompt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(100*time.Hour)), authorizeDelay: 30 * time.Second}
+			engine := newTestEngine(t, fake)
+
+			start := time.Now()
+			_, err := engine.fetch(t.Context())
+			require.ErrorIs(t, err, errSecretsEngineSlow)
+			assert.Equal(t, secretsEngineBudget, time.Since(start))
+
+			start = time.Now()
+			_, err = engine.fetch(t.Context())
+			require.ErrorIs(t, err, errSecretsEngineSlow)
+			assert.Zero(t, time.Since(start))
+			require.ErrorIs(t, engine.lastError(), errSecretsEngineSlow)
+			_, authorizations := fake.calls()
+			assert.Equal(t, 1, authorizations, "one prompt at a time")
+
+			engine.wait()
+			require.NoError(t, engine.lastError())
+
+			start = time.Now()
+			session, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			assert.NotEmpty(t, session.AccessToken)
+			assert.Zero(t, time.Since(start))
+			_, authorizations = fake.calls()
+			assert.Equal(t, 1, authorizations, "the answer to the prompt is remembered")
+		})
+	})
+}
+
 func TestSecretsEngineConcurrentLookups(t *testing.T) {
 	t.Parallel()
 
@@ -498,7 +687,12 @@ func TestSecretsEngineDiagnosticsPreserveLegacyAccount(t *testing.T) {
 func newTestEngine(t *testing.T, fake *fakeEngine) *secretsEngine {
 	t.Helper()
 
-	engine := &secretsEngine{client: dockerhub.New(fake), logger: slog.New(slog.DiscardHandler)}
+	engine := &secretsEngine{
+		client:     dockerhub.New(fake),
+		engine:     fake,
+		socketPath: "engine.sock",
+		logger:     slog.New(slog.DiscardHandler),
+	}
 	t.Cleanup(engine.wait)
 	return engine
 }
@@ -535,6 +729,74 @@ type fakeEngine struct {
 	block     bool
 	delay     time.Duration
 	lookups   int
+
+	pingErr        error
+	pingBlock      bool
+	denied         bool
+	authorizeErr   error
+	authorizeBlock bool
+	authorizeDelay time.Duration
+	authExpiry     time.Time
+
+	pings               int
+	authorizations      int
+	pingBudget          time.Duration
+	authorizeBudget     time.Duration
+	patterns            []secrets.Pattern
+	readBeforeAuthorize bool
+}
+
+func budget(ctx context.Context) time.Duration {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return 0
+	}
+	return time.Until(deadline)
+}
+
+func (e *fakeEngine) calls() (pings, authorizations int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pings, e.authorizations
+}
+
+func (e *fakeEngine) Version(ctx context.Context) (secretsengine.DaemonVersion, error) {
+	e.mu.Lock()
+	e.pings++
+	e.pingBudget = budget(ctx)
+	err, block := e.pingErr, e.pingBlock
+	e.mu.Unlock()
+
+	if block {
+		<-ctx.Done()
+		return secretsengine.DaemonVersion{}, ctx.Err()
+	}
+	return secretsengine.DaemonVersion{}, err
+}
+
+func (e *fakeEngine) Authorize(ctx context.Context, patterns ...secrets.Pattern) (secretsengine.AuthorizeResponse, error) {
+	e.mu.Lock()
+	e.authorizations++
+	e.authorizeBudget = budget(ctx)
+	e.patterns = append(e.patterns, patterns...)
+	err, block, delay, denied, expiry := e.authorizeErr, e.authorizeBlock, e.authorizeDelay, e.denied, e.authExpiry
+	e.mu.Unlock()
+
+	if block {
+		<-ctx.Done()
+		return secretsengine.AuthorizeResponse{}, ctx.Err()
+	}
+	if delay > 0 {
+		select {
+		case <-time.After(delay):
+		case <-ctx.Done():
+			return secretsengine.AuthorizeResponse{}, ctx.Err()
+		}
+	}
+	if err != nil {
+		return secretsengine.AuthorizeResponse{}, err
+	}
+	return secretsengine.AuthorizeResponse{Allow: !denied, Expiry: expiry}, nil
 }
 
 // claims are what the engine stores alongside the token: its account, and the token's expiry unless overridden.
@@ -577,6 +839,9 @@ func (e *fakeEngine) lookupCount() int {
 func (e *fakeEngine) GetSecrets(ctx context.Context, pattern secrets.Pattern) ([]secrets.Envelope, error) {
 	e.mu.Lock()
 	e.lookups++
+	if e.authorizations == 0 {
+		e.readBeforeAuthorize = true
+	}
 	token, err, block, delay := e.token, e.err, e.block, e.delay
 	claims := e.claims(token)
 	e.mu.Unlock()
