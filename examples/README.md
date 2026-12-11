@@ -240,6 +240,7 @@ remote MCP endpoints.
 | [`infer.yaml`](infer.yaml) | Infer multi-model API with per-model routes (`infer`). |
 | [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
 | [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
+| [`atlara.yaml`](atlara.yaml) | Atlara local-first OpenAI-compatible API (`atlara`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

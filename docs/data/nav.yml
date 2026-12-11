@@ -181,6 +181,8 @@
       url: /providers/anthropic/
     - title: API Route
       url: /providers/api-route/
+    - title: Atlara
+      url: /providers/atlara/
     - title: Atlas Cloud
       url: /providers/atlascloud/
     - title: AWS Bedrock
