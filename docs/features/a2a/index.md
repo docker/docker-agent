@@ -105,7 +105,10 @@ server (mode `0700` on Unix, an owner-only ACL on Windows). Each session
 database has its own directory, so servers using different `--session-db`
 files never share tasks. A server holds an exclusive lock on that directory
 while it runs: a second `serve a2a` with the same `--session-db` fails to
-start instead of failing the first server's running tasks.
+start instead of failing the first server's running tasks. The `a2a.lock` file
+is a persistent sentinel that must not be deleted; if it is missing while no
+server is running, recreate it as an empty file (mode `0600` on Unix) or remove
+the store directory to reinitialize.
 
 A task still submitted or working when the server stops cannot finish. On the
 next start it is marked failed, and its webhooks are sent that final status on
