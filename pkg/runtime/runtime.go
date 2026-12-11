@@ -279,7 +279,9 @@ type LocalRuntime struct {
 	sessionStore         session.Store
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
-	runs session.RunStore
+	runs           session.RunStore
+	toolsetScopeMu sync.Mutex
+	toolsetScopes  map[string]*sessionToolsetScope
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -936,6 +938,39 @@ func (r *LocalRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, err
 		return agentTools, err
 	}
 	return bindSkillRuntime(agentTools, skillRuntime{runtime: r, agent: a}), nil
+}
+
+func (r *LocalRuntime) withSessionToolsetScope(ctx context.Context, sess *session.Session, a *agent.Agent, fn func(scopedCtx context.Context) ([]tools.Tool, error)) ([]tools.Tool, error) {
+	if sess == nil || sess.ID == "" {
+		return fn(ctx)
+	}
+	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
+	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a})
+	defer r.releaseSessionToolsetScope(scopedCtx, sess)
+	return fn(scopedCtx)
+}
+
+func (r *LocalRuntime) withSessionCommandScope(ctx context.Context, sess *session.Session, fn func(scopedCtx context.Context) string) string {
+	if sess == nil || sess.ID == "" {
+		return fn(ctx)
+	}
+	a := r.CurrentAgent()
+	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
+	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a})
+	defer r.releaseSessionToolsetScope(scopedCtx, sess)
+
+	resolved := fn(scopedCtx)
+	if a != nil {
+		r.saveAgentToolsetState(scopedCtx, sess, a, true)
+	}
+	return resolved
+}
+
+// CurrentSessionAgentTools returns the active agent's tools scoped to sess,
+// hydrating persisted toolset state when no stream holds the scope and
+// releasing temporary scope state on return.
+func (r *LocalRuntime) CurrentSessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
+	return r.withSessionToolsetScope(ctx, sess, r.CurrentAgent(), r.CurrentAgentTools)
 }
 
 // AgentConfigInfo inspects an agent without starting tools or drivers.

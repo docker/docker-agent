@@ -109,7 +109,7 @@ func Run(ctx context.Context, out *Printer, cfg Config, rt runtime.Runtime, sess
 			return nil
 		}
 
-		userMsg, attachedPath, err := PrepareUserMessage(ctx, rt, userInput, cfg.AttachmentPath)
+		userMsg, attachedPath, err := PrepareUserMessage(ctx, runtime.ForSession(rt, sess), userInput, cfg.AttachmentPath)
 		if err != nil {
 			return fmt.Errorf("failed to prepare message: %w", err)
 		}

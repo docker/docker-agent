@@ -1629,7 +1629,7 @@ func (c *call) journalStart(ctx context.Context, exec func(ctx context.Context) 
 		c.note(err)
 		return nil, 0, fmt.Errorf("the tool was not run: %w", err)
 	}
-	return exec(ctx)
+	return exec(tools.WithStateCallID(ctx, c.tc.ID))
 }
 
 // startSpan wraps Tracer.Start; a nil tracer is a no-op so callers don't

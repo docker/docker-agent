@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	goa2a "github.com/a2aproject/a2a-go/a2a"
@@ -146,4 +147,17 @@ func (testEmptyA2AHandler) Execute(ctx context.Context, reqCtx *a2asrv.RequestCo
 
 func (testEmptyA2AHandler) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error {
 	return nil
+}
+
+func TestToolset_SourceIdentityOpaqueAndDistinct(t *testing.T) {
+	t.Parallel()
+
+	tsA := NewToolset("", "https://a2a.example.com/secret-token-a/agent", nil)
+	tsB := NewToolset("", "https://a2a.example.com/secret-token-b/agent", nil)
+	if tsA.SourceIdentity() == "" || tsA.SourceIdentity() == tsB.SourceIdentity() {
+		t.Fatalf("expected distinct non-empty source identities, got %q and %q", tsA.SourceIdentity(), tsB.SourceIdentity())
+	}
+	if strings.Contains(tsA.SourceIdentity(), "secret-token-a") || strings.Contains(tsB.SourceIdentity(), "secret-token-b") {
+		t.Fatalf("source identity leaked secret URL segment: %q / %q", tsA.SourceIdentity(), tsB.SourceIdentity())
+	}
 }

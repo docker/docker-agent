@@ -379,6 +379,27 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 	return nil
 }
 
+// UpdateToolsetAttributes updates only runtime-managed toolset attributes on
+// an existing in-memory session without overwriting unrelated fields.
+func (s *InMemorySessionStore) UpdateToolsetAttributes(_ context.Context, sessionID, origin string, attrs map[string]string) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+	existing, exists := s.sessions.Load(sessionID)
+	if !exists {
+		return ErrNotFound
+	}
+
+	existing.mu.Lock()
+	defer existing.mu.Unlock()
+
+	if existing.Origin != origin {
+		return fmt.Errorf("update session %q: %w", sessionID, ErrOriginMismatch)
+	}
+	replaceToolsetAttributesLocked(existing, attrs)
+	return nil
+}
+
 // AddMessage adds a message to a session at the next position.
 // Returns the ID of the created message (for in-memory, this is a simple counter).
 func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, msg *Message) (int64, error) {
@@ -1289,6 +1310,65 @@ func (s *SQLiteSessionStore) SetSessionStarred(ctx context.Context, id string, s
 	}
 
 	return nil
+}
+
+// UpdateToolsetAttributes persists only runtime-managed toolset attributes in
+// SQLite without overwriting unrelated columns such as starred, title, or host
+// attributes.
+func (s *SQLiteSessionStore) UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error {
+	if sessionID == "" {
+		return ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedOrigin string
+	var rawAttrs sql.NullString
+	err = tx.QueryRowContext(ctx, "SELECT origin, attributes FROM sessions WHERE id = ?", sessionID).Scan(&storedOrigin, &rawAttrs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if storedOrigin != origin {
+		return fmt.Errorf("update session %q: %w", sessionID, ErrOriginMismatch)
+	}
+
+	merged := make(map[string]string)
+	if rawAttrs.Valid && rawAttrs.String != "" && rawAttrs.String != "{}" {
+		if err := json.Unmarshal([]byte(rawAttrs.String), &merged); err != nil {
+			return fmt.Errorf("decoding session %q attributes: %w", sessionID, err)
+		}
+	}
+	for k := range merged {
+		if IsToolsetAttributeKey(k) {
+			delete(merged, k)
+		}
+	}
+	for k, v := range attrs {
+		if IsToolsetAttributeKey(k) {
+			merged[k] = v
+		}
+	}
+
+	encoded := "{}"
+	if len(merged) > 0 {
+		bytes, err := json.Marshal(merged)
+		if err != nil {
+			return err
+		}
+		encoded = string(bytes)
+	}
+
+	if _, err := tx.ExecContext(ctx, "UPDATE sessions SET attributes = ? WHERE id = ? AND origin = ?", encoded, sessionID, origin); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // closeDrainTimeout bounds how long Close waits for in-use connections.

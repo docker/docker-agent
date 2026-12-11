@@ -47,6 +47,7 @@ func branchSessionWithTitle(parent *Session, branchAtPosition int, titleFn func(
 
 	branched := New()
 	copySessionMetadata(branched, parent, titleFn(parent.TitleSnapshot()))
+	reconcileBranchedToolsetAttributes(branched, items[:branchAtPosition])
 
 	branched.Messages = make([]Item, 0, branchAtPosition)
 	for i := range branchAtPosition {

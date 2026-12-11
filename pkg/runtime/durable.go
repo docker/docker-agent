@@ -169,8 +169,21 @@ func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why 
 // endRun stores sess, which stands at its run's last finished step, and
 // drops the run's record. The record goes last: until the store holds the
 // session, the record is all that says where it stood.
-func (r *DurableRuntime) endRun(ctx context.Context, sess *session.Session) error {
+func (r *LocalRuntime) endRun(ctx context.Context, sess *session.Session) error {
 	if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+		return fmt.Errorf("storing session %q: %w", sess.ID, err)
+	}
+	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
+		return fmt.Errorf("dropping the run record of session %q: %w", sess.ID, err)
+	}
+	return nil
+}
+
+// endRunToolsetAttributes persists only runtime-managed toolset attributes
+// (without overwriting unrelated session columns such as Starred) before
+// dropping the run record.
+func (r *LocalRuntime) endRunToolsetAttributes(ctx context.Context, sess *session.Session) error {
+	if err := r.persistToolsetAttributes(ctx, sess); err != nil {
 		return fmt.Errorf("storing session %q: %w", sess.ID, err)
 	}
 	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
@@ -232,6 +245,22 @@ type sessionState struct {
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
+	Attributes         map[string]string                `json:"attributes,omitempty"`
+	HasToolsetState    bool                             `json:"has_toolset_state,omitempty"`
+}
+
+func toolsetAttributesOf(attrs map[string]string) map[string]string {
+	var filtered map[string]string
+	for k, v := range attrs {
+		if !session.IsToolsetAttributeKey(k) {
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string]string)
+		}
+		filtered[k] = v
+	}
+	return filtered
 }
 
 func sessionStateOf(sess *session.Session) sessionState {
@@ -239,6 +268,8 @@ func sessionStateOf(sess *session.Session) sessionState {
 		InstructionContext: sess.InstructionContextSnapshot(),
 		SafetyPolicy:       sess.GetSafetyPolicy(),
 		Permissions:        sess.ClonePermissions(),
+		Attributes:         toolsetAttributesOf(sess.AttributesSnapshot()),
+		HasToolsetState:    true,
 	}
 	state.InputTokens, state.OutputTokens = sess.Usage()
 	return state
@@ -249,6 +280,10 @@ func (state sessionState) restore(sess *session.Session) {
 	sess.SetUsage(state.InputTokens, state.OutputTokens)
 	sess.SetSafetyPolicy(state.SafetyPolicy)
 	sess.SetPermissions(state.Permissions)
+	toolsetAttrs := toolsetAttributesOf(state.Attributes)
+	if state.HasToolsetState || len(toolsetAttrs) > 0 {
+		sess.ReplaceToolsetAttributes(toolsetAttrs)
+	}
 }
 
 // agentState is what puts a conversation with an agent: the runtime's current
@@ -355,7 +390,8 @@ type runRecord struct {
 	cp checkpoint
 	// failed is why the record stopped following the run. From then on
 	// nothing more is saved, and the run stops.
-	failed error
+	failed       error
+	toolsetDirty bool
 }
 
 // newRunRecord returns the record this stream keeps of sess's run, or nil
@@ -372,6 +408,7 @@ func (r *LocalRuntime) newRunRecord(sess *session.Session, resume *checkpoint) *
 	}
 	if resume != nil {
 		rec.cp = *resume
+		rec.toolsetDirty = resume.Session.HasToolsetState || len(toolsetAttributesOf(resume.Session.Attributes)) > 0
 	}
 	return rec
 }
@@ -557,6 +594,29 @@ func (rec *runRecord) CallStarted(ctx context.Context, callID string, call tools
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallStarted, Call: &call})
 }
 
+func (rec *runRecord) commitToolsetCallLocked(ctx context.Context, callID string) {
+	if rec.r == nil || rec.sess == nil || callID == "" {
+		return
+	}
+	rec.r.commitToolsetCallState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), callID)
+}
+
+func (rec *runRecord) discardToolsetCallLocked(ctx context.Context, callID string) {
+	if rec.r == nil || rec.sess == nil || callID == "" {
+		return
+	}
+	rec.r.discardToolsetCallState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), callID)
+}
+
+func (rec *runRecord) saveToolsetStateLocked(ctx context.Context) {
+	if rec.r == nil || rec.sess == nil {
+		return
+	}
+	if rec.r.saveAgentToolsetState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), false) {
+		rec.toolsetDirty = true
+	}
+}
+
 // CallRecorded implements [toolexec.Journal]. The record is locked while the
 // result goes to the session, so every checkpoint holds the results of
 // exactly the calls it says have theirs.
@@ -564,6 +624,10 @@ func (rec *runRecord) CallRecorded(ctx context.Context, callID string, result *t
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	record()
+	if rec.failed == nil && ctx.Err() == nil {
+		rec.commitToolsetCallLocked(ctx, callID)
+		rec.saveToolsetStateLocked(ctx)
+	}
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{
 		Progress: toolexec.CallRecorded,
 		Call:     rec.cp.Calls[callID].Call,
@@ -577,6 +641,12 @@ func (rec *runRecord) CallFinished(ctx context.Context, callID string, outcome t
 	defer rec.mu.Unlock()
 	if record != nil {
 		record()
+	}
+	if rec.failed != nil || ctx.Err() != nil || outcome.Canceled {
+		rec.discardToolsetCallLocked(ctx, callID)
+	} else {
+		rec.commitToolsetCallLocked(ctx, callID)
+		rec.saveToolsetStateLocked(ctx)
 	}
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallFinished, Outcome: outcome})
 }
@@ -614,12 +684,26 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		return nil
 	case cancelled:
 		// A run its host cancelled is over, whatever of it reached the store.
-		err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+		rec.mu.Lock()
+		dirty := rec.toolsetDirty
+		rec.mu.Unlock()
+		if dirty {
+			err = rec.r.endRunToolsetAttributes(ctx, rec.sess)
+		} else {
+			err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+		}
 	default:
 		// Until the store holds the run's last words, the record is what
 		// lets the run be found again.
 		if err = rec.transcriptLost(); err == nil {
-			err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+			rec.mu.Lock()
+			dirty := rec.toolsetDirty
+			rec.mu.Unlock()
+			if dirty {
+				err = rec.r.endRunToolsetAttributes(ctx, rec.sess)
+			} else {
+				err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+			}
 		}
 		return err
 	}
