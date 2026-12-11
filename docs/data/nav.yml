@@ -235,6 +235,8 @@
       url: /providers/nativ/
     - title: Nebius
       url: /providers/nebius/
+    - title: Nodecode
+      url: /providers/nodecode/
     - title: NVIDIA
       url: /providers/nvidia/
     - title: Obscurify.ai

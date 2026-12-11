@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  nodecode_model:
+    provider: nodecode
+    model: nodecode-cyber-v1
+
+agents:
+  root:
+    model: nodecode_model
+    description: Assistant using Nodecode Cyber v1
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

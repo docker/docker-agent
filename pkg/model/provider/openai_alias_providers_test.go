@@ -183,6 +183,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
 	},
 	{
+		provider:        "nodecode",
+		envVar:          "NODECODE_API_KEY",
+		testKey:         "test-nodecode-key",
+		model:           "nodecode-cyber-v1",
+		greeting:        "Hello from Nodecode",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",
