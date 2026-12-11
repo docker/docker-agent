@@ -22,3 +22,29 @@ func TestAgentHandoffsOptInAndClone(t *testing.T) {
 	assert.True(t, clone.TryAgentHandoff("third"))
 	assert.Equal(t, "other", fork.HandoffAgent())
 }
+
+func TestSessionRouteAgentStateIncrementsGeneration(t *testing.T) {
+	t.Parallel()
+
+	sess := New()
+	agent, gen0 := sess.RouteAgentState()
+	assert.Empty(t, agent)
+	assert.Zero(t, gen0)
+
+	sess.SetRouteAgent("specialist")
+	agent, gen1 := sess.RouteAgentState()
+	assert.Equal(t, "specialist", agent)
+	assert.Greater(t, gen1, gen0)
+
+	// Re-setting the same name or clearing still advances generation so callers
+	// can detect intervening transitions (e.g. specialist -> analyst -> specialist).
+	sess.SetRouteAgent("specialist")
+	agent, gen2 := sess.RouteAgentState()
+	assert.Equal(t, "specialist", agent)
+	assert.Greater(t, gen2, gen1)
+
+	sess.SetRouteAgent("")
+	agent, gen3 := sess.RouteAgentState()
+	assert.Empty(t, agent)
+	assert.Greater(t, gen3, gen2)
+}

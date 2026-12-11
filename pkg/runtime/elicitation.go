@@ -469,6 +469,11 @@ func withBackgroundAgent(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundAgentKey{}, true)
 }
 
+func isBackgroundAgent(ctx context.Context) bool {
+	background, _ := ctx.Value(backgroundAgentKey{}).(bool)
+	return background
+}
+
 // backgroundElicitationUnanswerable reports whether nobody can answer an
 // elicitation raised on ctx: a non-interactive context with no sink, or a
 // background agent whose sink takes only the foreground.

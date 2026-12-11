@@ -447,6 +447,94 @@ func TestHarnessAgentTurnUsesEffortOverride(t *testing.T) {
 	assert.NotContains(t, string(args), "--effort\nlow\n")
 }
 
+func TestAntigravityHarnessEffortSwitchNormalizesModel(t *testing.T) {
+	if stdruntime.GOOS == "windows" {
+		t.Skip("shell script shim test")
+	}
+
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "agy.args")
+	failModels := filepath.Join(dir, "fail.models")
+	script := `#!/bin/sh
+if [ "$1" = "models" ]; then
+  if [ -f ` + failModels + ` ]; then
+    echo "offline" >&2
+    exit 1
+  fi
+  printf 'gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)\n'
+  printf 'gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n'
+  printf 'gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n'
+  exit 0
+fi
+model=""
+effort=""
+prev=""
+for arg in "$@"; do
+  case "$prev" in
+    --model) model="$arg" ;;
+    --effort) effort="$arg" ;;
+  esac
+  prev="$arg"
+done
+if [ "$model" = "gemini-4-hydrogen-high" ] && [ -n "$effort" ] && [ "$effort" != "high" ]; then
+  echo "error: --model $model conflicts with --effort=$effort" >&2
+  exit 1
+fi
+printf '%s\n' "$@" > ` + argsLog + `
+printf '{"event":"init","conversation_id":"agy-conv-1"}\n'
+printf '{"event":"result","result":{"conversation_id":"agy-conv-1","status":"SUCCESS","response":"ok"}}\n'
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agy"), []byte(script), 0o755))
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	root := agent.New("root", "", agent.WithHarness(&latest.HarnessConfig{
+		Type:  "antigravity",
+		Model: "gemini-4-hydrogen-high",
+	}))
+	rt, err := NewLocalRuntime(
+		t.Context(),
+		team.New(team.WithAgents(root)),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+		WithModelSwitcherConfig(&modelcatalog.Config{}),
+	)
+	require.NoError(t, err)
+
+	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, rt.CurrentAgentThinkingLevels(t.Context()))
+	assert.Equal(t, "high", rt.agentThinkingLabel(t.Context(), root))
+
+	sess := session.New(session.WithUserMessage("first turn"))
+	collectRuntimeEvents(t, rt, sess)
+
+	turn1Args, err := os.ReadFile(argsLog)
+	require.NoError(t, err)
+	assert.Contains(t, string(turn1Args), "--model\ngemini-4-hydrogen-high\n")
+	assert.NotContains(t, string(turn1Args), "--effort\n")
+
+	// Switching effort wraps high -> low and rejects unsupported tiers.
+	next, err := rt.CycleAgentThinkingLevel(t.Context(), "root")
+	require.NoError(t, err)
+	assert.Equal(t, effort.Low, next)
+	_, err = rt.SetAgentThinkingLevel(t.Context(), "root", effort.XHigh)
+	require.ErrorContains(t, err, "not supported")
+
+	// Force a cache miss + failed `agy models` refresh before the resumed turn:
+	// the validated normalized model recorded during the effort switch must
+	// still prevent a conflicting `--model gemini-4-hydrogen-high --effort low`.
+	require.NoError(t, os.WriteFile(failModels, []byte("1"), 0o600))
+	t.Setenv("GEMINI_API_KEY", "force-cache-miss-after-switch")
+
+	sess.AddMessage(session.UserMessage("second turn"))
+	collectRuntimeEvents(t, rt, sess)
+
+	turn2Args, err := os.ReadFile(argsLog)
+	require.NoError(t, err)
+	assert.Contains(t, string(turn2Args), "--model\ngemini-4-hydrogen\n")
+	assert.NotContains(t, string(turn2Args), "gemini-4-hydrogen-high")
+	assert.Contains(t, string(turn2Args), "--effort\nlow\n")
+	assert.Contains(t, string(turn2Args), "--resume\nagy-conv-1\n")
+}
+
 func newHarnessRuntime(t *testing.T, harnessType string) *LocalRuntime {
 	t.Helper()
 	return newHarnessRuntimeWithStore(t, harnessType, session.NewInMemorySessionStore())

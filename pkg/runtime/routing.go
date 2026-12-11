@@ -101,7 +101,7 @@ func (r *LocalRuntime) beginRouting(sess *session.Session) *routeState {
 		return nil
 	}
 	sess.SetRouted()
-	sess.SetRouteAgent("")
+	r.agents.setRouteAgent(sess, "")
 	return newRouteState(sess)
 }
 
@@ -126,7 +126,7 @@ func (r *LocalRuntime) startRouting(ctx context.Context, sess *session.Session) 
 		var s savedRoute
 		if err := json.Unmarshal([]byte(raw), &s); err == nil && s.Route != nil {
 			sess.SetRouted()
-			sess.SetRouteAgent(s.Agent)
+			r.agents.setRouteAgent(sess, s.Agent)
 			return s.Route
 		}
 		slog.WarnContext(ctx, "Ignoring unreadable routing activation", "session_id", sess.ID)
@@ -164,7 +164,7 @@ func (r *LocalRuntime) restartRouting(sess *session.Session, ls *loopState) {
 	if ls.Route == nil {
 		return
 	}
-	sess.SetRouteAgent("")
+	r.agents.setRouteAgent(sess, "")
 	ls.Route = newRouteState(sess)
 }
 
@@ -373,7 +373,7 @@ func (r *LocalRuntime) switchSessionAgent(ctx context.Context, sess *session.Ses
 	defer r.transferEmitMu.Unlock()
 	switch {
 	case sess.Routed():
-		sess.SetRouteAgent(name)
+		r.agents.setRouteAgent(sess, name)
 	case r.agents.handoffSession(sess, name), sess.AgentName != "":
 		return
 	default:

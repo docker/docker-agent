@@ -7,6 +7,7 @@ import (
 	neturl "net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -18,12 +19,15 @@ import (
 	"github.com/docker/docker-agent/pkg/browser"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/evaluation"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tui/commands"
+	"github.com/docker/docker-agent/pkg/tui/components/completion"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -385,13 +389,15 @@ func copyToClipboard(text, successMsg string) tea.Cmd {
 // --- Agent management ---
 
 func (m *appModel) handleSwitchAgent(agentName string) (tea.Model, tea.Cmd) {
-	if agentName == m.activeTab.sessionState.CurrentAgentName() {
+	if agentName == m.activeTab.sessionState.CurrentAgentName() && agentName == m.currentThinkingAgentName() {
 		return m, nil
 	}
 
-	if err := m.application.SwitchAgent(agentName); err != nil {
+	routeAgent, routeGen, linearized, err := m.application.SwitchAgentWithRoute(agentName)
+	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Failed to switch to agent '%s': %v", agentName, err))
 	}
+	m.recordManualAgentSwitch(m.activeTab, m.application, agentName, routeAgent, routeGen, linearized)
 	m.activeTab.sessionState.SetCurrentAgentName(agentName)
 	cmd := m.updateChatCmd(messages.SessionToggleChangedMsg{})
 	return m, cmd
@@ -725,69 +731,461 @@ func (m *appModel) handleModelPickerRefreshed(msg modelPickerRefreshResult) (tea
 	)
 }
 
+type thinkingTarget struct {
+	tabID       string
+	origin      chat.Page
+	application *app.App
+	agentName   string
+}
+
+type thinkingLevelActionResult struct {
+	target thinkingTarget
+	notice tea.Msg
+}
+
+type effortPickerLoadResult struct {
+	target     thinkingTarget
+	thinking   string
+	current    effort.Level
+	hasCurrent bool
+	levels     []effort.Level
+}
+
+type effortCompletionLoadResult struct {
+	target    thinkingTarget
+	editorRef editor.Editor
+	value     string
+	hasLevels bool
+}
+
+func (m *appModel) activeTabID() string {
+	if m.supervisor == nil {
+		return ""
+	}
+	return m.supervisor.ActiveID()
+}
+
+// currentThinkingAgentName returns the authoritative active agent name for
+// thinking-effort actions on the active tab.
+func (m *appModel) currentThinkingAgentName() string {
+	return m.thinkingAgentNameFor(m.activeTab, m.application)
+}
+
+func (m *appModel) recordManualAgentSwitch(tab *tabModel, application *app.App, agentName, routeAgent string, routeGen uint64, linearized bool) {
+	if tab == nil {
+		return
+	}
+	if application == nil {
+		tab.deferredManualAgent = ""
+		tab.deferredTransferAgent = ""
+		tab.routeOverrideAgent = ""
+		tab.routeOverrideGen = 0
+		return
+	}
+
+	if _, _, _, known := application.TransferAgentState(); known {
+		// Runtime tracks deferred manual switches atomically on its router.
+		tab.deferredManualAgent = ""
+		tab.deferredTransferAgent = ""
+	} else {
+		// Fallback for runtimes that do not expose TransferAgentState.
+		var current string
+		if application.SupportsModelSwitching() {
+			current = application.CurrentAgentName(m.ctx())
+		}
+		if len(tab.activeTransfers) > 0 || (current != "" && current != agentName) {
+			tab.deferredManualAgent = agentName
+			if current != "" && current != agentName {
+				tab.deferredTransferAgent = current
+			} else {
+				tab.deferredTransferAgent = ""
+			}
+		} else {
+			tab.deferredManualAgent = ""
+			tab.deferredTransferAgent = ""
+		}
+	}
+
+	// Preserve an accepted manual selection over a session-local hook route only
+	// until a later SetRouteAgent advances routeGen past the revision observed
+	// at acceptance. Linearized runtimes observe routeAgent/routeGen atomically
+	// with router acceptance; fallback runtimes verify no SetRouteAgent
+	// intervened since pre-switch sampling.
+	if routeAgent != "" {
+		if linearized {
+			tab.routeOverrideAgent = agentName
+			tab.routeOverrideGen = routeGen
+			return
+		}
+		if sess := application.Session(); sess != nil {
+			if curAgent, curGen := sess.RouteAgentState(); curAgent != "" && curGen == routeGen {
+				tab.routeOverrideAgent = agentName
+				tab.routeOverrideGen = routeGen
+				return
+			}
+		}
+	}
+	tab.routeOverrideAgent = ""
+	tab.routeOverrideGen = 0
+}
+
+func (m *appModel) thinkingAgentNameFor(tab *tabModel, application *app.App) string {
+	var (
+		transferActive bool
+		deferredManual string
+		sharedCurrent  string
+		transferKnown  bool
+	)
+	if application != nil {
+		transferActive, deferredManual, sharedCurrent, transferKnown = application.TransferAgentState()
+	}
+	if transferKnown {
+		// An accepted manual switch deferred during a foreground transfer takes
+		// precedence until all foreground transfers unwind into the shared router.
+		if deferredManual != "" {
+			return deferredManual
+		}
+	} else {
+		// Fallback for runtimes that do not expose TransferAgentState.
+		if tab != nil && tab.deferredManualAgent != "" {
+			if len(tab.activeTransfers) > 0 {
+				return tab.deferredManualAgent
+			}
+			if tab.deferredTransferAgent != "" && application != nil && application.SupportsModelSwitching() &&
+				application.CurrentAgentName(m.ctx()) == tab.deferredTransferAgent {
+				return tab.deferredManualAgent
+			}
+		}
+		transferActive = tab != nil && tab.hasActivatedTransfer()
+	}
+
+	// When no foreground transfer is active, session-local hook routing owns the
+	// active agent unless an accepted manual switch superseded that route
+	// generation and no subsequent route or handoff updated RouteAgent.
+	if application != nil && !transferActive {
+		if sess := application.Session(); sess != nil {
+			if routeAgent, routeGen := sess.RouteAgentState(); routeAgent != "" {
+				if tab != nil && tab.routeOverrideAgent != "" && tab.routeOverrideGen == routeGen {
+					return tab.routeOverrideAgent
+				}
+				return routeAgent
+			}
+		}
+	}
+	if transferKnown && sharedCurrent != "" {
+		return sharedCurrent
+	}
+	if application != nil && application.SupportsModelSwitching() {
+		if name := application.CurrentAgentName(m.ctx()); name != "" {
+			return name
+		}
+	}
+	if tab != nil && tab.sessionState != nil {
+		if name := tab.sessionState.CurrentAgentName(); name != "" {
+			return name
+		}
+		if name := tab.sessionState.GetCurrentAgent().Name; name != "" {
+			return name
+		}
+	}
+	return ""
+}
+
+func (m *appModel) bindEffortCompletion(categories []commands.Category, a *app.App) []commands.Category {
+	if a == nil {
+		return categories
+	}
+	out := slices.Clone(categories)
+	for i := range out {
+		for j := range out[i].Commands {
+			if out[i].Commands[j].ID != "session.effort" {
+				continue
+			}
+			items := slices.Clone(out[i].Commands)
+			items[j].CompleteArgument = func() []commands.ArgumentCandidate {
+				return m.effortCompletionCandidatesFor(a)
+			}
+			out[i].Commands = items
+			return out
+		}
+	}
+	return out
+}
+
+func (m *appModel) effortCompletionCandidatesFor(a *app.App) []commands.ArgumentCandidate {
+	if a == nil {
+		return nil
+	}
+	var tab *tabModel
+	if a == m.application {
+		tab = m.activeTab
+	}
+	agentName := m.thinkingAgentNameFor(tab, a)
+	levels := a.AgentThinkingLevels(harness.WithNonBlockingDiscovery(m.ctx()), agentName)
+	candidates := make([]commands.ArgumentCandidate, 0, len(levels))
+	for _, level := range levels {
+		candidates = append(candidates, commands.ArgumentCandidate{Label: string(level)})
+	}
+	return candidates
+}
+
+// thinkingAgentDetails resolves the roster entry for agentName so pickers and
+// completions inspect the authoritative selected agent even if a trailing
+// stream event overwrote sessionState.CurrentAgentName.
+func (m *appModel) thinkingAgentDetails(agentName string) runtime.AgentDetails {
+	if m.activeTab == nil || m.activeTab.sessionState == nil {
+		return runtime.AgentDetails{}
+	}
+	if agentName == "" {
+		return m.activeTab.sessionState.GetCurrentAgent()
+	}
+	for _, agent := range m.activeTab.sessionState.AvailableAgents() {
+		if agent.Name == agentName {
+			return agent
+		}
+	}
+	return runtime.AgentDetails{}
+}
+
+func (m *appModel) currentThinkingTarget(agentName string) thinkingTarget {
+	var origin chat.Page
+	if m.activeTab != nil {
+		origin = m.activeTab.chatPage
+	}
+	return thinkingTarget{
+		tabID:       m.activeTabID(),
+		origin:      origin,
+		application: m.application,
+		agentName:   agentName,
+	}
+}
+
+func (m *appModel) matchesThinkingTarget(target thinkingTarget) bool {
+	if m.activeTab == nil || m.application != target.application || m.activeTab.chatPage != target.origin {
+		return false
+	}
+	if target.tabID != "" && m.tabs[target.tabID] != m.activeTab {
+		return false
+	}
+	if target.agentName != "" && m.currentThinkingAgentName() != target.agentName {
+		return false
+	}
+	return true
+}
+
+func (m *appModel) handleThinkingLevelActionResult(msg thinkingLevelActionResult) (tea.Model, tea.Cmd) {
+	if msg.notice == nil || !m.matchesThinkingTarget(msg.target) {
+		return m, nil
+	}
+	return m.Update(msg.notice)
+}
+
+func (m *appModel) handleEffortPickerLoaded(msg effortPickerLoadResult) (tea.Model, tea.Cmd) {
+	if !m.matchesThinkingTarget(msg.target) || m.dialogMgr.Open() {
+		return m, nil
+	}
+	if len(msg.levels) == 0 {
+		return m.Update(notification.InfoCmd("Current model does not support thinking levels")())
+	}
+	current := msg.current
+	if !msg.hasCurrent {
+		parsed, ok := effort.Parse(msg.thinking)
+		if ok {
+			current = parsed
+		} else if msg.thinking == "off" {
+			current = effort.None
+		}
+	}
+	return m.Update(dialog.OpenDialogMsg{
+		Model: dialog.NewEffortPickerDialogWithTarget(msg.levels, current, msg.target),
+	})
+}
+
+func (m *appModel) openArgumentCompletionNow(ed editor.Editor) (bool, tea.Cmd) {
+	starter, ok := ed.(interface {
+		StartArgumentCompletionMsgs() (completion.OpenMsg, completion.QueryMsg, bool)
+	})
+	if !ok {
+		if cmd := ed.TryStartArgumentCompletion(); cmd != nil {
+			return true, cmd
+		}
+		return false, nil
+	}
+	openMsg, queryMsg, started := starter.StartArgumentCompletionMsgs()
+	if !started {
+		return false, nil
+	}
+	// Open and filter the popup synchronously while target, editor, and input
+	// are verified so no unscoped OpenMsg/QueryMsg can land after a switch or edit.
+	_ = m.updateCompletionsCmd(openMsg)
+	queryCmd := m.updateCompletionsCmd(queryMsg)
+	if queryCmd != nil {
+		if selMsg := queryCmd(); selMsg != nil {
+			if _, ok := selMsg.(completion.SelectionChangedMsg); ok {
+				return true, m.updateEditorCmd(selMsg)
+			}
+		}
+	}
+	return true, nil
+}
+
+func (m *appModel) tryStartAsyncHarnessEffortCompletion() (bool, tea.Cmd) {
+	if m.application == nil || !m.application.SupportsModelSwitching() ||
+		m.activeTab == nil || m.activeTab.sessionState == nil || m.activeTab.editor == nil ||
+		m.disabledCommands["/effort"] {
+		return false, nil
+	}
+	val := m.activeTab.editor.Value()
+	if !strings.HasPrefix(val, "/effort ") {
+		return false, nil
+	}
+	agentName := m.currentThinkingAgentName()
+	agent := m.thinkingAgentDetails(agentName)
+	if caps := agent.ExecutionCapabilities; caps == nil || caps.Mode != inspection.ExecutionModeHarness {
+		return false, nil
+	}
+	// Only defer Tab when a cold harness discovery is actually in progress.
+	// Harnesses that definitively have no effort tiers (or a warm negative
+	// cache) fall through immediately so Tab keeps its normal behavior.
+	probeCtx := harness.WithNonBlockingDiscovery(m.ctx())
+	if levels := m.application.AgentThinkingLevels(probeCtx, agentName); len(levels) > 0 {
+		return m.openArgumentCompletionNow(m.activeTab.editor)
+	}
+	if !harness.DiscoveryPending(probeCtx) {
+		return false, nil
+	}
+	target := m.currentThinkingTarget(agentName)
+	editorRef := m.activeTab.editor
+	ctx := m.ctx()
+	return true, func() tea.Msg {
+		levels := target.application.AgentThinkingLevels(ctx, target.agentName)
+		return effortCompletionLoadResult{
+			target:    target,
+			editorRef: editorRef,
+			value:     val,
+			hasLevels: len(levels) > 0,
+		}
+	}
+}
+
+func (m *appModel) handleEffortCompletionLoaded(msg effortCompletionLoadResult) (tea.Model, tea.Cmd) {
+	if !m.matchesThinkingTarget(msg.target) ||
+		m.activeTab.editor != msg.editorRef ||
+		m.focusedPanel != PanelEditor ||
+		m.dialogMgr.Open() ||
+		m.completions.Open() ||
+		m.activeTab.editor.Value() != msg.value {
+		return m, nil
+	}
+	if msg.hasLevels {
+		if opened, cmd := m.openArgumentCompletionNow(m.activeTab.editor); opened {
+			return m, cmd
+		}
+	}
+	return m.fallbackEditorTab()
+}
+
 // handleCycleThinkingLevel advances the current agent's thinking-effort level
-// (shift+tab). On success the new level is reflected in the sidebar via the
-// re-emitted agent info; only failures surface a notification.
+// (shift+tab). Runs in a tea.Cmd so harnesses that discover capabilities from
+// an external CLI never block the TUI update loop. On success the new level is
+// reflected in the sidebar via the re-emitted agent info; only failures surface
+// a notification.
 func (m *appModel) handleCycleThinkingLevel() (tea.Model, tea.Cmd) {
 	if !m.application.SupportsModelSwitching() {
 		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
 	}
-	if _, err := m.application.CycleAgentThinkingLevel(m.ctx()); err != nil {
-		if errors.Is(err, runtime.ErrUnsupported) {
-			return m, notification.InfoCmd("Current model does not support thinking levels")
+	target := m.currentThinkingTarget(m.currentThinkingAgentName())
+	ctx := m.ctx()
+	return m, func() tea.Msg {
+		if _, err := target.application.CycleAgentThinkingLevelFor(ctx, target.agentName); err != nil {
+			var notice tea.Msg
+			if errors.Is(err, runtime.ErrUnsupported) {
+				notice = notification.InfoCmd("Current model does not support thinking levels")()
+			} else {
+				notice = notification.ErrorCmd(fmt.Sprintf("Failed to change thinking level: %v", err))()
+			}
+			return thinkingLevelActionResult{target: target, notice: notice}
 		}
-		return m, notification.ErrorCmd(fmt.Sprintf("Failed to change thinking level: %v", err))
+		return nil
 	}
-	return m, nil
 }
 
 // handleSetThinkingLevel applies the /effort command: it sets the current
 // model's reasoning-effort level to the requested value. An empty level
 // opens the effort picker dialog; unsupported levels surface the model's
 // supported list via the runtime error.
-func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
+func (m *appModel) handleSetThinkingLevel(msg messages.SetThinkingLevelMsg) (tea.Model, tea.Cmd) {
+	if msg.Target != nil {
+		target, ok := msg.Target.(thinkingTarget)
+		if !ok || !m.matchesThinkingTarget(target) {
+			return m, nil
+		}
+	}
 	if !m.application.SupportsModelSwitching() {
 		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
 	}
-	if level == "" {
+	if msg.Level == "" {
 		return m.openEffortPicker()
 	}
-	parsed, ok := effort.Parse(level)
+	parsed, ok := effort.Parse(msg.Level)
 	if !ok {
-		return m, notification.ErrorCmd(fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level))
+		return m, notification.ErrorCmd(fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", msg.Level))
 	}
-	applied, err := m.application.SetAgentThinkingLevel(m.ctx(), parsed)
-	if err != nil {
-		if errors.Is(err, runtime.ErrUnsupported) {
-			return m, notification.InfoCmd("Current model does not support thinking levels")
+	target := m.currentThinkingTarget(m.currentThinkingAgentName())
+	ctx := m.ctx()
+	return m, func() tea.Msg {
+		applied, err := target.application.SetAgentThinkingLevelFor(ctx, target.agentName, parsed)
+		var notice tea.Msg
+		switch {
+		case err == nil:
+			notice = notification.SuccessCmd("Reasoning effort set to " + applied.String())()
+		case errors.Is(err, runtime.ErrUnsupported):
+			notice = notification.InfoCmd("Current model does not support thinking levels")()
+		default:
+			notice = notification.ErrorCmd(fmt.Sprintf("Failed to set thinking level: %v", err))()
 		}
-		return m, notification.ErrorCmd(fmt.Sprintf("Failed to set thinking level: %v", err))
+		return thinkingLevelActionResult{target: target, notice: notice}
 	}
-	return m, notification.SuccessCmd("Reasoning effort set to " + applied.String())
 }
 
 // openEffortPicker opens the effort picker dialog listing the thinking-effort
 // levels supported by the current agent's model (/effort without arguments).
-// The sidebar's thinking label doubles as the support signal: it is empty
-// exactly when the runtime reports no selectable thinking configuration.
+// Native models use the sidebar's thinking label as the support signal; harness
+// agents query the runtime asynchronously scoped to the originating tab, page,
+// and agent so stale responses never open in another tab or stay stuck behind
+// an earlier blank label.
 func (m *appModel) openEffortPicker() (tea.Model, tea.Cmd) {
-	agent := m.activeTab.sessionState.GetCurrentAgent()
+	agentName := m.currentThinkingAgentName()
+	agent := m.thinkingAgentDetails(agentName)
+	target := m.currentThinkingTarget(agentName)
+	if caps := agent.ExecutionCapabilities; caps != nil && caps.Mode == inspection.ExecutionModeHarness {
+		thinking := agent.Thinking
+		ctx := m.ctx()
+		return m, func() tea.Msg {
+			levels, current, hasCurrent := target.application.AgentThinkingState(ctx, target.agentName)
+			return effortPickerLoadResult{
+				target:     target,
+				thinking:   thinking,
+				current:    current,
+				hasCurrent: hasCurrent,
+				levels:     levels,
+			}
+		}
+	}
 	if agent.Thinking == "" {
 		return m, notification.InfoCmd("Current model does not support thinking levels")
 	}
 	levels := modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
-	if caps := agent.ExecutionCapabilities; caps != nil && caps.Mode == inspection.ExecutionModeHarness {
-		// A harness has no provider/model to derive levels from; the runtime
-		// resolves its CLI's effort levels locally.
-		levels = m.application.CurrentAgentThinkingLevels(m.ctx())
+	if len(levels) == 0 {
+		return m, notification.InfoCmd("Current model does not support thinking levels")
 	}
 	// "off" maps onto none; adaptive/token labels leave no level marked current.
 	current, ok := effort.Parse(agent.Thinking)
 	if !ok && agent.Thinking == "off" {
 		current = effort.None
 	}
-	return m, core.CmdHandler(dialog.OpenDialogMsg{
-		Model: dialog.NewEffortPickerDialog(levels, current),
+	return m.Update(dialog.OpenDialogMsg{
+		Model: dialog.NewEffortPickerDialogWithTarget(levels, current, target),
 	})
 }
 

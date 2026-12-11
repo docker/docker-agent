@@ -44,7 +44,7 @@ func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent,
 	if !send(info) {
 		return false
 	}
-	return send(TeamInfo(r.agentDetailsFromTeam(ctx), r.currentAgentName()))
+	return send(r.teamInfoEvent(ctx, r.currentAgentName()))
 }
 
 func (r *LocalRuntime) contextLimitForAgentModel(ctx context.Context, a *agent.Agent, modelID modelsdev.ID) int64 {

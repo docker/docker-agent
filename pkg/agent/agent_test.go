@@ -392,11 +392,19 @@ func TestSetHarnessEffort(t *testing.T) {
 
 	a.SetHarnessEffort("max")
 	assert.Equal(t, latest.HarnessConfig{Type: "claude-code", Model: "opus", Effort: "max"}, *a.Harness())
+	assert.Equal(t, latest.HarnessConfig{Type: "claude-code", Model: "opus", Effort: "max"}, *a.HarnessForExecution())
 	assert.Equal(t, "low", configured.Effort, "the configured harness is left untouched")
+
+	a.SetHarnessEffortWithModel("medium", "normalized-model")
+	assert.Equal(t, latest.HarnessConfig{Type: "claude-code", Model: "opus", Effort: "medium"}, *a.Harness(),
+		"Harness preserves the configured model identity for stable labels and session keys")
+	assert.Equal(t, latest.HarnessConfig{Type: "claude-code", Model: "normalized-model", Effort: "medium"}, *a.HarnessForExecution(),
+		"HarnessForExecution applies the validated execution model alongside effort")
 
 	native := New("native", "test")
 	native.SetHarnessEffort("max")
 	assert.Nil(t, native.Harness(), "an effort override does not make an agent harness-backed")
+	assert.Nil(t, native.HarnessForExecution())
 }
 
 func TestSetModelOverride_ReturnsSnapshotOfStoredValue(t *testing.T) {

@@ -312,7 +312,7 @@ func (r *DurableRuntime) restoreAgent(ctx context.Context, sess *session.Session
 	}
 	if state.Routed {
 		sess.SetRouted()
-		sess.SetRouteAgent(state.Route)
+		r.agents.setRouteAgent(sess, state.Route)
 	}
 	return nil
 }

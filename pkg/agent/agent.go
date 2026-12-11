@@ -61,7 +61,7 @@ type Agent struct {
 	tools                     []tools.Tool
 	commands                  types.Commands
 	harness                   *latest.HarnessConfig
-	harnessEffort             atomic.Pointer[string] // Optional harness effort override set at runtime
+	harnessOverride           atomic.Pointer[harnessOverride] // Optional harness effort/model override set at runtime
 	hooks                     *latest.HooksConfig
 	evaluators                map[string]evaluator.Evaluator
 	cache                     *cache.Cache
@@ -417,15 +417,40 @@ func (a *Agent) Commands() types.Commands {
 	return a.commands
 }
 
+type harnessOverride struct {
+	effort string
+	model  string
+}
+
 // Harness returns the external coding harness configuration for this agent,
-// with the runtime effort override applied.
+// with the runtime effort override applied. The configured model identity is
+// preserved so session labels and harness resume keys remain stable across
+// effort switches; use [Agent.HarnessForExecution] when building the CLI command.
 func (a *Agent) Harness() *latest.HarnessConfig {
 	if a.harness == nil {
 		return nil
 	}
-	if effort := a.harnessEffort.Load(); effort != nil {
+	if ov := a.harnessOverride.Load(); ov != nil {
 		cfg := *a.harness
-		cfg.Effort = *effort
+		cfg.Effort = ov.effort
+		return &cfg
+	}
+	return a.harness
+}
+
+// HarnessForExecution returns the harness configuration to pass to the driver
+// when executing a turn, applying both the runtime effort override and any
+// validated normalized model recorded when that effort was selected.
+func (a *Agent) HarnessForExecution() *latest.HarnessConfig {
+	if a.harness == nil {
+		return nil
+	}
+	if ov := a.harnessOverride.Load(); ov != nil {
+		cfg := *a.harness
+		cfg.Effort = ov.effort
+		if ov.model != "" {
+			cfg.Model = ov.model
+		}
 		return &cfg
 	}
 	return a.harness
@@ -434,7 +459,13 @@ func (a *Agent) Harness() *latest.HarnessConfig {
 // SetHarnessEffort overrides the configured harness effort, as
 // SetModelOverride does for a model's thinking level.
 func (a *Agent) SetHarnessEffort(effort string) {
-	a.harnessEffort.Store(&effort)
+	a.harnessOverride.Store(&harnessOverride{effort: effort})
+}
+
+// SetHarnessEffortWithModel overrides the configured harness effort and pins
+// the validated model identifier to use alongside it on subsequent turns.
+func (a *Agent) SetHarnessEffortWithModel(effort, model string) {
+	a.harnessOverride.Store(&harnessOverride{effort: effort, model: model})
 }
 
 func (a *Agent) HasHarness() bool {

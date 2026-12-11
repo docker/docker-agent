@@ -8,7 +8,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,12 +20,15 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
 	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
@@ -696,4 +701,112 @@ func TestBackgroundWorktreeWarningsAreNotStreamed(t *testing.T) {
 	assert.Equal(t, []string{".worktreeinclude: skipped a file protected by .agentsignore"}, wt.Warnings)
 	assert.Empty(t, output.String())
 	assert.NoFileExists(t, filepath.Join(wt.Dir, "private.env"))
+}
+
+func TestBackgroundWorktreeColdHarnessDoesNotLeakTeamInfoToParent(t *testing.T) {
+	t.Parallel()
+	dir := worktreeRepo(t)
+
+	var warmed atomic.Bool
+	release := make(chan struct{})
+	close(release) // completes immediately if anything erroneously schedules a refresh
+
+	factory := func(*latest.HarnessConfig) (harness.Provider, error) {
+		return nonBlockingAwareEffortResolver{
+			name:    "antigravity",
+			levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+			current: effort.High,
+			warmed:  &warmed,
+			release: release,
+		}, nil
+	}
+
+	newWorkerModel := func() provider.Provider {
+		return &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+	}
+	root := agent.New("root", "native root",
+		agent.WithModel(newWorkerModel()),
+		agent.WithWorkingDirFactory(func(context.Context, string) (*agent.Agent, error) {
+			return agent.New("root", "native root", agent.WithModel(newWorkerModel())), nil
+		}),
+	)
+	worker := agent.New("worker", "native worker",
+		agent.WithModel(newWorkerModel()),
+		agent.WithWorkingDirFactory(func(context.Context, string) (*agent.Agent, error) {
+			return agent.New("worker", "native worker", agent.WithModel(newWorkerModel())), nil
+		}),
+	)
+	agyCfg := &latest.HarnessConfig{
+		Type:  "antigravity",
+		Model: "gemini-4-hydrogen-high",
+	}
+	agy := agent.New("agy", "Antigravity member",
+		agent.WithHarness(agyCfg),
+		agent.WithWorkingDirFactory(func(context.Context, string) (*agent.Agent, error) {
+			cfgCopy := *agyCfg
+			return agent.New("agy", "Antigravity member", agent.WithHarness(&cfgCopy)), nil
+		}),
+	)
+	tm := team.New(team.WithAgents(root, worker, agy))
+
+	rt, err := NewLocalRuntime(
+		t.Context(),
+		tm,
+		WithSessionCompaction(false),
+		WithModelSwitcherConfig(&modelcatalog.Config{}),
+		WithHarnessFactory(factory),
+		WithWorkingDir(dir),
+	)
+	require.NoError(t, err)
+	rt.worktreeRoot = t.TempDir()
+	t.Cleanup(func() { _ = rt.Close() })
+
+	leakedTeamInfo := make(chan *TeamInfoEvent, 4)
+	rt.OnBackgroundEventWithContext(func(_ context.Context, ev Event) {
+		if teamEv, ok := ev.(*TeamInfoEvent); ok {
+			leakedTeamInfo <- teamEv
+		}
+	})
+
+	parentSess := session.New(session.WithWorkingDir(dir))
+	workspace, err := rt.prepareBackgroundWorktree(t.Context(), agenttool.RunParams{
+		AgentName:     "worker",
+		ParentSession: parentSess,
+	})
+	require.NoError(t, err)
+	wt, child := workspace.tree, workspace.runtime
+	t.Cleanup(func() {
+		closeWorktreeRuntime(context.WithoutCancel(t.Context()), child)
+		require.NoError(t, wt.Remove(context.WithoutCancel(t.Context())))
+	})
+
+	// Run a native task inside the isolated worktree while the cloned Antigravity
+	// member's catalog is cold; the child runtime must not schedule or bridge any
+	// TeamInfoEvent onto the parent runtime's background feed.
+	subSess := newSubSession(parentSess, SubSessionConfig{
+		AgentName: "worker",
+		Task:      "do work",
+		workspace: workspace,
+	}, child.CurrentAgent())
+	for range child.RunStream(withBackgroundAgent(t.Context()), subSess) {
+	}
+
+	// Defense-in-depth: even a direct child emitBackgroundEvent(TeamInfo) must
+	// be dropped at the worktree bridge.
+	child.emitBackgroundEvent(t.Context(), TeamInfo([]AgentDetails{{Name: "agy", Thinking: "high"}}, ""))
+
+	// Non-worktree background sub-sessions on the parent runtime also must not
+	// schedule a foreground display refresh.
+	rt.EmitAgentInfo(withBackgroundAgent(t.Context()), EventSinkFunc(func(Event) {}))
+
+	select {
+	case ev := <-leakedTeamInfo:
+		t.Fatalf("isolated worktree or background task leaked TeamInfoEvent to parent feed: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
 }

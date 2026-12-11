@@ -29,6 +29,7 @@ type effortPickerDialog struct {
 	levels   []effort.Level
 	current  effort.Level
 	selected int
+	target   any
 }
 
 // NewEffortPickerDialog creates an effort picker over the given supported
@@ -36,7 +37,13 @@ type effortPickerDialog struct {
 // level when the active configuration doesn't map onto a listed level
 // (adaptive or token-based budgets).
 func NewEffortPickerDialog(levels []effort.Level, current effort.Level) Dialog {
-	d := &effortPickerDialog{levels: levels, current: current}
+	return NewEffortPickerDialogWithTarget(levels, current, nil)
+}
+
+// NewEffortPickerDialogWithTarget creates an effort picker whose selection
+// carries target so stale selections after a tab or session switch are ignored.
+func NewEffortPickerDialogWithTarget(levels []effort.Level, current effort.Level, target any) Dialog {
+	d := &effortPickerDialog{levels: levels, current: current, target: target}
 	for i, l := range levels {
 		if l == current {
 			d.selected = i
@@ -103,7 +110,10 @@ func (d *effortPickerDialog) handleSelection() tea.Cmd {
 	}
 	return tea.Sequence(
 		closeDialogCmd(),
-		core.CmdHandler(messages.SetThinkingLevelMsg{Level: d.levels[d.selected].String()}),
+		core.CmdHandler(messages.SetThinkingLevelMsg{
+			Level:  d.levels[d.selected].String(),
+			Target: d.target,
+		}),
 	)
 }
 

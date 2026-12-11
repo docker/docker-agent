@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,7 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -21,6 +26,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
@@ -33,14 +39,15 @@ import (
 // so the mock runtime stays small and focused on the runtime.Runtime
 // surface.
 type mockRuntime struct {
-	store session.Store
+	store       session.Store
+	setAgentErr error
 }
 
 func (m *mockRuntime) CurrentAgentInfo(ctx context.Context) runtime.CurrentAgentInfo {
 	return runtime.CurrentAgentInfo{}
 }
 func (m *mockRuntime) CurrentAgentName(context.Context) string              { return "mock" }
-func (m *mockRuntime) SetCurrentAgent(_ context.Context, name string) error { return nil }
+func (m *mockRuntime) SetCurrentAgent(_ context.Context, name string) error { return m.setAgentErr }
 func (m *mockRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
@@ -906,11 +913,65 @@ func (m *liveSessionsMockRuntime) CompactLiveSession(_ context.Context, sessionI
 type thinkingLevelsMockRuntime struct {
 	mockRuntime
 
-	levels []effort.Level
+	currentAgent      string
+	activeTransfer    bool
+	deferredManual    string
+	levels            []effort.Level
+	levelsByAgent     map[string][]effort.Level
+	lastCycleAgent    string
+	lastSetAgent      string
+	lastSetLevel      effort.Level
+	lastLevelsQueried string
+}
+
+func (m *thinkingLevelsMockRuntime) TransferAgentState() (bool, string, string) {
+	current := m.currentAgent
+	if current == "" {
+		current = "mock"
+	}
+	return m.activeTransfer, m.deferredManual, current
+}
+
+func (m *thinkingLevelsMockRuntime) SetCurrentAgentForSession(_ context.Context, sess *session.Session, name string) (string, uint64, error) {
+	if m.setAgentErr != nil {
+		return "", 0, m.setAgentErr
+	}
+	m.currentAgent = name
+	if sess == nil {
+		return "", 0, nil
+	}
+	routeAgent, routeGen := sess.RouteAgentState()
+	return routeAgent, routeGen, nil
+}
+
+func (m *thinkingLevelsMockRuntime) CurrentAgentName(context.Context) string {
+	if m.currentAgent != "" {
+		return m.currentAgent
+	}
+	return "mock"
 }
 
 func (m *thinkingLevelsMockRuntime) CurrentAgentThinkingLevels(context.Context) []effort.Level {
 	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) AgentThinkingLevels(_ context.Context, agentName string) []effort.Level {
+	m.lastLevelsQueried = agentName
+	if m.levelsByAgent != nil {
+		return m.levelsByAgent[agentName]
+	}
+	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) CycleAgentThinkingLevel(_ context.Context, agentName string) (effort.Level, error) {
+	m.lastCycleAgent = agentName
+	return effort.High, nil
+}
+
+func (m *thinkingLevelsMockRuntime) SetAgentThinkingLevel(_ context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	m.lastSetAgent = agentName
+	m.lastSetLevel = level
+	return level, nil
 }
 
 func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
@@ -919,15 +980,765 @@ func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
 	app := New(t.Context(), &mockRuntime{}, session.New())
 	assert.Nil(t, app.CurrentAgentThinkingLevels(t.Context()),
 		"runtimes without a thinking-levels resolution degrade to no /effort candidates")
+	assert.Nil(t, app.AgentThinkingLevels(t.Context(), "coder"))
 }
 
 func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T) {
 	t.Parallel()
 
-	rt := &thinkingLevelsMockRuntime{levels: []effort.Level{effort.Low, effort.Medium, effort.High}}
+	rt := &thinkingLevelsMockRuntime{
+		currentAgent: "reviewer",
+		levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+		levelsByAgent: map[string][]effort.Level{
+			"coder":    {effort.Low, effort.High},
+			"reviewer": {effort.Low, effort.Medium, effort.High},
+		},
+	}
 	app := New(t.Context(), rt, session.New())
 
+	assert.Equal(t, "reviewer", app.CurrentAgentName(t.Context()))
 	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, app.CurrentAgentThinkingLevels(t.Context()))
+	assert.Equal(t, []effort.Level{effort.Low, effort.High}, app.AgentThinkingLevels(t.Context(), "coder"))
+	assert.Equal(t, "coder", rt.lastLevelsQueried)
+}
+
+func TestApp_ThinkingLevelFor_TargetsNamedAgentInsteadOfCurrent(t *testing.T) {
+	t.Parallel()
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "reviewer"}
+	app := New(t.Context(), rt, session.New())
+
+	applied, err := app.SetAgentThinkingLevelFor(t.Context(), "coder", effort.High)
+	require.NoError(t, err)
+	assert.Equal(t, effort.High, applied)
+	assert.Equal(t, "coder", rt.lastSetAgent)
+	assert.Equal(t, effort.High, rt.lastSetLevel)
+
+	cycled, err := app.CycleAgentThinkingLevelFor(t.Context(), "coder")
+	require.NoError(t, err)
+	assert.Equal(t, effort.High, cycled)
+	assert.Equal(t, "coder", rt.lastCycleAgent)
+
+	// Empty agent name falls back to the runtime's current agent.
+	_, err = app.SetAgentThinkingLevelFor(t.Context(), "", effort.Low)
+	require.NoError(t, err)
+	assert.Equal(t, "reviewer", rt.lastSetAgent)
+
+	_, err = app.CycleAgentThinkingLevelFor(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, "reviewer", rt.lastCycleAgent)
+}
+
+type thinkingStateMockRuntime struct {
+	thinkingLevelsMockRuntime
+
+	currentByAgent map[string]effort.Level
+}
+
+func (m *thinkingStateMockRuntime) AgentThinkingState(ctx context.Context, agentName string) ([]effort.Level, effort.Level) {
+	levels := m.AgentThinkingLevels(ctx, agentName)
+	return levels, m.currentByAgent[agentName]
+}
+
+func TestApp_AgentThinkingState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("passes through resolved levels and current effort when runtime supports it", func(t *testing.T) {
+		t.Parallel()
+		rt := &thinkingStateMockRuntime{
+			thinkingLevelsMockRuntime: thinkingLevelsMockRuntime{
+				currentAgent: "reviewer",
+				levelsByAgent: map[string][]effort.Level{
+					"coder": {effort.Low, effort.Medium, effort.High},
+				},
+			},
+			currentByAgent: map[string]effort.Level{
+				"coder": effort.High,
+			},
+		}
+		app := New(t.Context(), rt, session.New())
+
+		levels, current, ok := app.AgentThinkingState(t.Context(), "coder")
+		assert.True(t, ok)
+		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, levels)
+		assert.Equal(t, effort.High, current)
+	})
+
+	t.Run("falls back to AgentThinkingLevels with ok=false when runtime lacks AgentThinkingState", func(t *testing.T) {
+		t.Parallel()
+		rt := &thinkingLevelsMockRuntime{
+			currentAgent: "coder",
+			levelsByAgent: map[string][]effort.Level{
+				"coder": {effort.Low, effort.High},
+			},
+		}
+		app := New(t.Context(), rt, session.New())
+
+		levels, current, ok := app.AgentThinkingState(t.Context(), "coder")
+		assert.False(t, ok)
+		assert.Equal(t, []effort.Level{effort.Low, effort.High}, levels)
+		assert.Empty(t, current)
+	})
+}
+
+type blockingAppEffortResolver struct {
+	warmed  *atomic.Bool
+	release <-chan struct{}
+	levels  []effort.Level
+	current effort.Level
+}
+
+func (blockingAppEffortResolver) Name() string { return "antigravity" }
+
+func (blockingAppEffortResolver) Run(context.Context, string, func(harness.Event)) error { return nil }
+
+func (blockingAppEffortResolver) Resume(context.Context, string, string, func(harness.Event)) error {
+	return nil
+}
+
+func (p blockingAppEffortResolver) SupportedEffortLevels(ctx context.Context) (harness.EffortCapabilities, error) {
+	if !p.warmed.Load() {
+		if harness.NonBlockingDiscovery(ctx) {
+			harness.MarkDiscoveryPending(ctx)
+			return harness.EffortCapabilities{}, errors.New("pending")
+		}
+		select {
+		case <-p.release:
+		case <-ctx.Done():
+			return harness.EffortCapabilities{}, ctx.Err()
+		}
+		p.warmed.Store(true)
+	}
+	return harness.EffortCapabilities{
+		Levels:  slices.Clone(p.levels),
+		Current: p.current,
+	}, nil
+}
+
+func TestApp_StartupEffortDiscoveryPublishesScopedRefreshWithoutExtraCommand(t *testing.T) {
+	t.Parallel()
+
+	newHarnessApp := func(t *testing.T, release <-chan struct{}) *App {
+		t.Helper()
+		var warmed atomic.Bool
+		agy := agent.New("coder", "Antigravity coder", agent.WithHarness(&latest.HarnessConfig{
+			Type:  "antigravity",
+			Model: "gemini-4-hydrogen-high",
+		}))
+		rt, err := runtime.NewLocalRuntime(
+			t.Context(),
+			team.New(team.WithAgents(agy)),
+			runtime.WithSessionCompaction(false),
+			runtime.WithModelSwitcherConfig(&modelcatalog.Config{}),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) {
+				return blockingAppEffortResolver{
+					warmed:  &warmed,
+					release: release,
+					levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+					current: effort.High,
+				}, nil
+			}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rt.Close() })
+		return New(t.Context(), rt, session.New())
+	}
+
+	t.Run("publishes resolved thinking label once cold startup discovery completes", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		a := newHarnessApp(t, release)
+		teamEvents := make(chan *runtime.TeamInfoEvent, 4)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		// Wait until subscriber is registered before Start so initial startup event is captured.
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		a.Start(ownerCtx)
+
+		// Initial TeamInfo arrives immediately while discovery is still blocked.
+		var first *runtime.TeamInfoEvent
+		select {
+		case first = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for non-blocking initial TeamInfoEvent")
+		}
+		require.Len(t, first.AvailableAgents, 1)
+		assert.Empty(t, first.AvailableAgents[0].Thinking)
+		assert.Equal(t, "coder", first.CurrentAgent)
+
+		// Releasing discovery automatically publishes a display-only TeamInfo refresh.
+		close(release)
+		var refreshed *runtime.TeamInfoEvent
+		select {
+		case refreshed = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for deferred TeamInfo effort display refresh")
+		}
+		require.Len(t, refreshed.AvailableAgents, 1)
+		assert.Equal(t, "high", refreshed.AvailableAgents[0].Thinking)
+		assert.Empty(t, refreshed.CurrentAgent)
+	})
+
+	t.Run("retiring conversation discards stale deferred effort display refresh", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		a := newHarnessApp(t, release)
+		teamEvents := make(chan *runtime.TeamInfoEvent, 4)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		a.Start(ownerCtx)
+
+		select {
+		case <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial TeamInfoEvent")
+		}
+
+		// Retire the conversation before discovery completes; the late refresh
+		// carries the retired eventGeneration and must be discarded.
+		a.RetireEvents()
+		close(release)
+
+		select {
+		case ev := <-teamEvents:
+			t.Fatalf("retired generation must not deliver stale TeamInfoEvent: %+v", ev)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+
+	t.Run("replacing session while discovery is pending delivers refresh to new generation", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		a := newHarnessApp(t, release)
+		teamEvents := make(chan *runtime.TeamInfoEvent, 4)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		a.Start(ownerCtx)
+
+		select {
+		case <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for initial TeamInfoEvent")
+		}
+
+		// Retire the old conversation and start a fresh session before discovery completes.
+		a.RetireEvents()
+		a.NewSession()
+
+		// Initial TeamInfo for the replacement session arrives while discovery is still blocked.
+		var secondInitial *runtime.TeamInfoEvent
+		select {
+		case secondInitial = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for replacement session initial TeamInfoEvent")
+		}
+		require.Len(t, secondInitial.AvailableAgents, 1)
+		assert.Empty(t, secondInitial.AvailableAgents[0].Thinking)
+
+		// Releasing discovery must publish the display refresh under the new generation.
+		close(release)
+		var refreshed *runtime.TeamInfoEvent
+		select {
+		case refreshed = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for replacement session TeamInfo effort display refresh")
+		}
+		require.Len(t, refreshed.AvailableAgents, 1)
+		assert.Equal(t, "high", refreshed.AvailableAgents[0].Thinking)
+		assert.Empty(t, refreshed.CurrentAgent)
+	})
+
+	t.Run("late cold roster arriving after fast refresh never overwrites resolved thinking label", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		close(release) // discovery completes immediately on blocking call
+		var warmed atomic.Bool
+		agy := agent.New("coder", "Antigravity coder", agent.WithHarness(&latest.HarnessConfig{
+			Type:  "antigravity",
+			Model: "gemini-4-hydrogen-high",
+		}))
+		rt, err := runtime.NewLocalRuntime(
+			t.Context(),
+			team.New(team.WithAgents(agy)),
+			runtime.WithSessionCompaction(false),
+			runtime.WithModelSwitcherConfig(&modelcatalog.Config{}),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) {
+				return blockingAppEffortResolver{
+					warmed:  &warmed,
+					release: release,
+					levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+					current: effort.High,
+				}, nil
+			}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rt.Close() })
+
+		a := New(t.Context(), rt, session.New())
+		teamEvents := make(chan *runtime.TeamInfoEvent, 4)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		// Capture the cold TeamInfoEvent from EmitAgentInfo without forwarding it
+		// yet so the background refresh reaches App's fan-out first.
+		bgDelivered := make(chan struct{}, 1)
+		rt.OnBackgroundEventWithContext(func(origin context.Context, event runtime.Event) {
+			a.sendEvent(context.WithoutCancel(origin), event)
+			if _, ok := event.(*runtime.TeamInfoEvent); ok {
+				select {
+				case bgDelivered <- struct{}{}:
+				default:
+				}
+			}
+		})
+
+		genCtx := a.eventContext(ownerCtx)
+		var coldTeam *runtime.TeamInfoEvent
+		rt.EmitAgentInfo(genCtx, runtime.EventSinkFunc(func(ev runtime.Event) {
+			if teamEv, ok := ev.(*runtime.TeamInfoEvent); ok {
+				coldTeam = teamEv
+			}
+		}))
+		require.NotNil(t, coldTeam)
+		require.Len(t, coldTeam.AvailableAgents, 1)
+		assert.Empty(t, coldTeam.AvailableAgents[0].Thinking)
+
+		// Wait until the fast background refresh has been delivered first.
+		select {
+		case <-bgDelivered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for fast background refresh")
+		}
+		var first *runtime.TeamInfoEvent
+		select {
+		case first = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for subscriber to receive fast refresh")
+		}
+		require.Len(t, first.AvailableAgents, 1)
+		assert.Equal(t, "high", first.AvailableAgents[0].Thinking)
+
+		// Now forward the older cold roster; App must keep the resolved "high" label
+		// while preserving CurrentAgent from the startup/agent-info event.
+		a.sendEvent(genCtx, coldTeam)
+		var second *runtime.TeamInfoEvent
+		select {
+		case second = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for late startup TeamInfoEvent")
+		}
+		require.Len(t, second.AvailableAgents, 1)
+		assert.Equal(t, "coder", second.CurrentAgent)
+		assert.Equal(t, "high", second.AvailableAgents[0].Thinking,
+			"late cold roster must not overwrite resolved effort label")
+	})
+
+	t.Run("retired conversation scheduling after replacement does not cancel replacement refresh", func(t *testing.T) {
+		t.Parallel()
+
+		release := make(chan struct{})
+		var warmed atomic.Bool
+		agy := agent.New("coder", "Antigravity coder", agent.WithHarness(&latest.HarnessConfig{
+			Type:  "antigravity",
+			Model: "gemini-4-hydrogen-high",
+		}))
+		rt, err := runtime.NewLocalRuntime(
+			t.Context(),
+			team.New(team.WithAgents(agy)),
+			runtime.WithSessionCompaction(false),
+			runtime.WithModelSwitcherConfig(&modelcatalog.Config{}),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) {
+				return blockingAppEffortResolver{
+					warmed:  &warmed,
+					release: release,
+					levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+					current: effort.High,
+				}, nil
+			}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rt.Close() })
+
+		a := New(t.Context(), rt, session.New())
+		teamEvents := make(chan *runtime.TeamInfoEvent, 4)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		rt.OnBackgroundEventWithContext(func(origin context.Context, event runtime.Event) {
+			a.sendEvent(context.WithoutCancel(origin), event)
+		})
+
+		// Capture generation 1 context, then retire to generation 2 before either
+		// snapshot schedules its refresh.
+		retiredCtx := a.eventContext(ownerCtx)
+		a.RetireEvents()
+		currentCtx := a.eventContext(ownerCtx)
+
+		// Replacement conversation schedules first, then the late retired snapshot
+		// schedules second. The retired snapshot must not cancel the replacement's refresh.
+		rt.EmitAgentInfo(currentCtx, runtime.EventSinkFunc(func(runtime.Event) {}))
+		rt.EmitAgentInfo(retiredCtx, runtime.EventSinkFunc(func(runtime.Event) {}))
+
+		close(release)
+		var refreshed *runtime.TeamInfoEvent
+		select {
+		case refreshed = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for replacement generation effort display refresh")
+		}
+		require.Len(t, refreshed.AvailableAgents, 1)
+		assert.Equal(t, "high", refreshed.AvailableAgents[0].Thinking)
+		assert.Empty(t, refreshed.CurrentAgent)
+	})
+
+	t.Run("delayed refresh paused mid-capture cannot roll back a newer /effort update", func(t *testing.T) {
+		t.Parallel()
+
+		discoveryRelease := make(chan struct{})
+		close(discoveryRelease)
+		warmProbeEntered := make(chan struct{})
+		warmProbeRelease := make(chan struct{})
+		refreshDeliveryEntered := make(chan struct{}, 1)
+		refreshDeliveryRelease := make(chan struct{})
+
+		var warmed atomic.Bool
+		var pausedWarmProbe atomic.Bool
+
+		agy := agent.New("coder", "Antigravity coder", agent.WithHarness(&latest.HarnessConfig{
+			Type:  "antigravity",
+			Model: "gemini-4-hydrogen-high",
+		}))
+		rt, err := runtime.NewLocalRuntime(
+			t.Context(),
+			team.New(team.WithAgents(agy)),
+			runtime.WithSessionCompaction(false),
+			runtime.WithModelSwitcherConfig(&modelcatalog.Config{}),
+			runtime.WithHarnessFactory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+				current := effort.High
+				if cfg != nil && cfg.Effort != "" {
+					current = effort.Level(cfg.Effort)
+				}
+				return &pausingAppEffortResolver{
+					warmed:           &warmed,
+					discoveryRelease: discoveryRelease,
+					levels:           []effort.Level{effort.Low, effort.Medium, effort.High},
+					current:          current,
+					onWarmNonBlock: func() {
+						if pausedWarmProbe.CompareAndSwap(false, true) {
+							close(warmProbeEntered)
+							<-warmProbeRelease
+						}
+					},
+				}, nil
+			}),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = rt.Close() })
+
+		a := New(t.Context(), rt, session.New())
+		teamEvents := make(chan *runtime.TeamInfoEvent, 8)
+
+		ownerCtx, cancelOwner := context.WithCancel(t.Context())
+		defer cancelOwner()
+
+		subDone := make(chan struct{})
+		go func() {
+			defer close(subDone)
+			a.SubscribeWith(ownerCtx, func(msg tea.Msg) {
+				if ev, ok := msg.(*runtime.TeamInfoEvent); ok {
+					teamEvents <- ev
+				}
+			})
+		}()
+		t.Cleanup(func() {
+			cancelOwner()
+			<-subDone
+		})
+
+		require.Eventually(t, func() bool {
+			a.subsMu.Lock()
+			defer a.subsMu.Unlock()
+			return len(a.subs) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		rt.OnBackgroundEventWithContext(func(origin context.Context, event runtime.Event) {
+			if _, ok := event.(*runtime.TeamInfoEvent); ok {
+				select {
+				case refreshDeliveryEntered <- struct{}{}:
+				default:
+				}
+				<-refreshDeliveryRelease
+			}
+			a.sendEvent(context.WithoutCancel(origin), event)
+		})
+
+		// Cold EmitAgentInfo schedules the background refresh; wait until the
+		// refresh worker has read the old "high" effort and paused mid-capture.
+		genCtx := a.eventContext(ownerCtx)
+		rt.EmitAgentInfo(genCtx, runtime.EventSinkFunc(func(runtime.Event) {}))
+		select {
+		case <-warmProbeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for refresh worker to read old effort")
+		}
+
+		// Concurrently run /effort low while the refresh worker is paused mid-capture.
+		setDone := make(chan error, 1)
+		go func() {
+			_, setErr := a.SetAgentThinkingLevelFor(genCtx, "coder", effort.Low)
+			setDone <- setErr
+		}()
+
+		// Release the mid-capture pause: the refresh worker finishes stamping
+		// its older "high" roster, pauses before sendEvent, and /effort low's
+		// refreshAgentInfo captures and delivers the newer "low" roster first.
+		close(warmProbeRelease)
+		select {
+		case err := <-setDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SetAgentThinkingLevelFor")
+		}
+
+		var postChange *runtime.TeamInfoEvent
+		select {
+		case postChange = <-teamEvents:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for post-change TeamInfoEvent")
+		}
+		require.Len(t, postChange.AvailableAgents, 1)
+		assert.Equal(t, "low", postChange.AvailableAgents[0].Thinking)
+
+		// Now release the delayed "high" refresh into App; it carries an older
+		// roster version than the /effort low roster and must be dropped.
+		select {
+		case <-refreshDeliveryEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for delayed refresh callback")
+		}
+		close(refreshDeliveryRelease)
+
+		select {
+		case stale := <-teamEvents:
+			t.Fatalf("stale delayed refresh rolled back /effort low: %+v", stale)
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+}
+
+type pausingAppEffortResolver struct {
+	warmed           *atomic.Bool
+	discoveryRelease <-chan struct{}
+	levels           []effort.Level
+	current          effort.Level
+	onWarmNonBlock   func()
+}
+
+func (*pausingAppEffortResolver) Name() string { return "antigravity" }
+
+func (*pausingAppEffortResolver) Run(context.Context, string, func(harness.Event)) error { return nil }
+
+func (*pausingAppEffortResolver) Resume(context.Context, string, string, func(harness.Event)) error {
+	return nil
+}
+
+func (p *pausingAppEffortResolver) SupportedEffortLevels(ctx context.Context) (harness.EffortCapabilities, error) {
+	if !p.warmed.Load() {
+		if harness.NonBlockingDiscovery(ctx) {
+			harness.MarkDiscoveryPending(ctx)
+			return harness.EffortCapabilities{}, errors.New("pending")
+		}
+		select {
+		case <-p.discoveryRelease:
+		case <-ctx.Done():
+			return harness.EffortCapabilities{}, ctx.Err()
+		}
+		p.warmed.Store(true)
+	} else if harness.NonBlockingDiscovery(ctx) && p.onWarmNonBlock != nil {
+		p.onWarmNonBlock()
+	}
+	return harness.EffortCapabilities{
+		Levels:  slices.Clone(p.levels),
+		Current: p.current,
+	}, nil
+}
+
+func TestApp_TransferAgentState(t *testing.T) {
+	t.Parallel()
+
+	unsupported := New(t.Context(), &mockRuntime{}, session.New())
+	active, deferred, current, known := unsupported.TransferAgentState()
+	assert.False(t, active)
+	assert.Empty(t, deferred)
+	assert.Empty(t, current)
+	assert.False(t, known)
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "worker"}
+	supported := New(t.Context(), rt, session.New())
+	active, deferred, current, known = supported.TransferAgentState()
+	assert.False(t, active)
+	assert.Empty(t, deferred)
+	assert.Equal(t, "worker", current)
+	assert.True(t, known)
+
+	rt.activeTransfer = true
+	rt.deferredManual = "reviewer"
+	active, deferred, current, known = supported.TransferAgentState()
+	assert.True(t, active)
+	assert.Equal(t, "reviewer", deferred)
+	assert.Equal(t, "worker", current)
+	assert.True(t, known)
+}
+
+func TestApp_SwitchAgentWithRoute(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New()
+	sess.SetRouted()
+	sess.SetRouteAgent("specialist")
+	_, wantGen := sess.RouteAgentState()
+
+	unsupported := New(t.Context(), &mockRuntime{}, sess)
+	routeAgent, routeGen, linearized, err := unsupported.SwitchAgentWithRoute("reviewer")
+	require.NoError(t, err)
+	assert.Equal(t, "specialist", routeAgent)
+	assert.Equal(t, wantGen, routeGen)
+	assert.False(t, linearized)
+
+	unsupportedErr := New(t.Context(), &mockRuntime{setAgentErr: errors.New("unknown agent")}, sess)
+	routeAgent, routeGen, linearized, err = unsupportedErr.SwitchAgentWithRoute("missing")
+	require.Error(t, err)
+	assert.Empty(t, routeAgent)
+	assert.Zero(t, routeGen)
+	assert.False(t, linearized)
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "root"}
+	supported := New(t.Context(), rt, sess)
+	routeAgent, routeGen, linearized, err = supported.SwitchAgentWithRoute("reviewer")
+	require.NoError(t, err)
+	assert.Equal(t, "specialist", routeAgent)
+	assert.Equal(t, wantGen, routeGen)
+	assert.True(t, linearized)
+	assert.Equal(t, "reviewer", rt.currentAgent)
+
+	rt.setAgentErr = errors.New("unknown agent")
+	routeAgent, routeGen, linearized, err = supported.SwitchAgentWithRoute("missing")
+	require.Error(t, err)
+	assert.Empty(t, routeAgent)
+	assert.Zero(t, routeGen)
+	assert.True(t, linearized)
+	assert.Equal(t, "reviewer", rt.currentAgent)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {

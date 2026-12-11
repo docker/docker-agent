@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"cmp"
 	"log/slog"
 	"slices"
 	"sync"
@@ -23,11 +22,15 @@ type activeTransfer struct {
 type agentRouter struct {
 	team *team.Team
 
-	mu           sync.Mutex
-	current      atomic.Pointer[string]
-	nextTransfer uint64
-	transferBase string
-	transfers    []activeTransfer
+	mu                   sync.Mutex
+	current              atomic.Pointer[string]
+	nextTransfer         uint64
+	manualSeq            uint64
+	currentManualSeq     uint64
+	transferBase         string
+	transferBaseSeq      uint64
+	transferBaseDeferred bool
+	transfers            []activeTransfer
 }
 
 // newAgentRouter builds an agentRouter with team t and an initial current
@@ -49,22 +52,74 @@ func (r *agentRouter) Name() string {
 // Set updates the shared current agent, or defers the change to transferBase
 // while foreground transfers are active.
 func (r *agentRouter) Set(name string) {
+	r.set(name, false)
+}
+
+func (r *agentRouter) manualSequence() uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.manualSeq
+}
+
+func (r *agentRouter) set(name string, manual bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.setLocked(name, manual)
+}
+
+func (r *agentRouter) setLocked(name string, manual bool) {
+	var seq uint64
+	if manual {
+		r.manualSeq++
+		seq = r.manualSeq
+	}
 	if len(r.transfers) > 0 {
 		r.transferBase = name
+		r.transferBaseSeq = seq
+		r.transferBaseDeferred = manual
 		return
 	}
 	r.current.Store(&name)
+	r.currentManualSeq = seq
+}
+
+// setRouteAgent updates sess's session-local routed agent under r.mu so
+// route-revision transitions linearize with SetValidatedForSession without
+// requiring transferEmitMu on TUI calls.
+func (r *agentRouter) setRouteAgent(sess *session.Session, name string) {
+	if sess == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	sess.SetRouteAgent(name)
 }
 
 // pushTransfer records an active foreground transfer and switches current to target.
 func (r *agentRouter) pushTransfer(sessionID, target string) uint64 {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.pushTransferLocked(sessionID, target, r.manualSeq)
+}
+
+// pushTransferAfter records an active foreground transfer announced at
+// announcedManualSeq, preserving any manual switch accepted during entry hooks
+// before pushTransfer ran as a deferred manual selection.
+func (r *agentRouter) pushTransferAfter(sessionID, target string, announcedManualSeq uint64) uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.pushTransferLocked(sessionID, target, announcedManualSeq)
+}
+
+func (r *agentRouter) pushTransferLocked(sessionID, target string, announcedManualSeq uint64) uint64 {
 	if len(r.transfers) == 0 {
 		r.transferBase = r.Name()
+		r.transferBaseSeq = r.currentManualSeq
+		r.transferBaseDeferred = r.currentManualSeq > announcedManualSeq
+	} else if r.transferBaseSeq > announcedManualSeq {
+		r.transferBaseDeferred = true
 	}
+	r.currentManualSeq = 0
 	r.nextTransfer++
 	id := r.nextTransfer
 	r.transfers = append(r.transfers, activeTransfer{
@@ -93,10 +148,34 @@ func (r *agentRouter) popTransfer(id uint64, fallback string) (string, bool) {
 		r.current.Store(&next)
 		return next, true
 	}
-	base := cmp.Or(r.transferBase, fallback)
+	base := r.transferBase
+	baseSeq := r.transferBaseSeq
+	if base == "" {
+		base = fallback
+		baseSeq = 0
+	}
 	r.transferBase = ""
+	r.transferBaseSeq = 0
+	r.transferBaseDeferred = false
+	r.currentManualSeq = baseSeq
 	r.current.Store(&base)
 	return base, false
+}
+
+// transferSnapshot atomically reports whether any foreground transfer is
+// active, any explicit manual switch deferred onto transferBase during the
+// active transfer stack, and the shared current agent name.
+func (r *agentRouter) transferSnapshot() (active bool, deferredManual, current string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	current = r.Name()
+	if len(r.transfers) == 0 {
+		return false, "", current
+	}
+	if r.transferBaseDeferred {
+		return true, r.transferBase, current
+	}
+	return true, "", current
 }
 
 // transferring reports whether any foreground transfer is active.
@@ -145,12 +224,26 @@ func (r *agentRouter) handoffSession(sess *session.Session, target string) bool 
 // current agent. Returns the team's lookup error unchanged so callers
 // (e.g. the TUI's switch-agent flow) can propagate the same message.
 func (r *agentRouter) SetValidated(name string) error {
+	_, _, err := r.SetValidatedForSession(nil, name)
+	return err
+}
+
+// SetValidatedForSession validates and accepts name on the router while
+// atomically observing sess's RouteAgentState under r.mu so ordinary routed
+// handoffs before acceptance are captured and ones after acceptance advance
+// past the returned generation.
+func (r *agentRouter) SetValidatedForSession(sess *session.Session, name string) (routeAgent string, routeGen uint64, err error) {
 	if _, err := r.team.Agent(name); err != nil {
-		return err
+		return "", 0, err
 	}
-	r.Set(name)
+	r.mu.Lock()
+	r.setLocked(name, true)
+	if sess != nil {
+		routeAgent, routeGen = sess.RouteAgentState()
+	}
+	r.mu.Unlock()
 	slog.Debug("Switched current agent", "agent", name)
-	return nil
+	return routeAgent, routeGen, nil
 }
 
 // Current returns the current agent. The returned agent is non-nil

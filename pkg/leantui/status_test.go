@@ -6,10 +6,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tui/service"
 )
 
 func TestAgentInfoContextLimitShownBeforeUsage(t *testing.T) {
@@ -193,4 +195,30 @@ func TestSessionCompactionDrivesGaugeState(t *testing.T) {
 	out = ui.RenderContext(m.status)
 	assert.NotContains(t, out, "compacting…")
 	assert.Contains(t, out, "90%")
+}
+
+func TestDisplayOnlyTeamInfoRefreshPreservesAgentAndUpdatesThinking(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	sess := session.New()
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, sess)
+	m.sessionState = service.NewSessionState(sess)
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{{
+		Name:     "coder",
+		Model:    "antigravity/gemini-4-hydrogen-high",
+		Thinking: "",
+	}}, "coder"))
+	assert.Equal(t, "coder", m.sessionState.CurrentAgentName())
+	assert.Equal(t, "coder", m.status.Agent)
+	assert.Empty(t, m.status.Thinking)
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{{
+		Name:     "coder",
+		Model:    "antigravity/gemini-4-hydrogen-high",
+		Thinking: "high",
+	}}, ""))
+	assert.Equal(t, "coder", m.sessionState.CurrentAgentName())
+	assert.Equal(t, "coder", m.status.Agent)
+	assert.Equal(t, "high", m.status.Thinking)
 }

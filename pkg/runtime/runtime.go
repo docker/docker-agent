@@ -252,8 +252,8 @@ type LocalRuntime struct {
 	team          *team.Team
 	agents        *agentRouter
 	// transferEmitMu serializes transfer stack transitions and handoffs with their
-	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
-	// never held across hooks).
+	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu -> sess.mu;
+	// never held across hooks or TUI calls).
 	transferEmitMu            sync.Mutex
 	resumeChan                chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
 	tracer                    trace.Tracer
@@ -448,6 +448,27 @@ type LocalRuntime struct {
 	// pauseCh is non-nil and open while /pause has paused the run loop;
 	// nil otherwise. See TogglePause and waitIfPaused.
 	pauseCh chan struct{}
+
+	// thinkingMu serializes concurrent thinking-level updates (native and
+	// harness) so rapid Shift+Tab or /effort commands step sequentially instead
+	// of snapshotting the same starting level.
+	thinkingMu sync.Mutex
+
+	// teamRosterMu serializes roster capture with teamInfoSeq allocation so
+	// every TeamInfoEvent version reflects the exact state-read order and a
+	// delayed refresh can never stamp an older roster as newer than a later
+	// /effort or /model update.
+	teamRosterMu sync.Mutex
+	teamInfoSeq  uint64
+
+	// effortDisplayRefreshMu guards the single background waiter that refreshes
+	// team effort labels after cold/expired display lookups and Close cancels it.
+	effortDisplayRefreshMu      sync.Mutex
+	effortDisplayRefreshActive  bool
+	effortDisplayRefreshCancel  context.CancelFunc
+	effortDisplayRefreshPending []*latest.HarnessConfig
+	effortDisplayRefreshOrigins []context.Context
+	effortDisplayRefreshClosed  bool
 }
 
 type Opt func(*LocalRuntime)
@@ -922,6 +943,22 @@ func (r *LocalRuntime) SetCurrentAgent(_ context.Context, agentName string) erro
 	return r.agents.SetValidated(agentName)
 }
 
+// SetCurrentAgentForSession validates and accepts agentName on the router while
+// atomically observing sess's route-agent state at the acceptance point.
+func (r *LocalRuntime) SetCurrentAgentForSession(_ context.Context, sess *session.Session, agentName string) (routeAgent string, routeGen uint64, err error) {
+	return r.agents.SetValidatedForSession(sess, agentName)
+}
+
+// TransferAgentState atomically reports whether a foreground transfer currently
+// owns the shared current-agent slot, any explicit manual switch deferred onto
+// transferBase during the active transfer stack, and the shared current agent.
+func (r *LocalRuntime) TransferAgentState() (active bool, deferredManual, current string) {
+	if r.agents == nil {
+		return false, "", ""
+	}
+	return r.agents.transferSnapshot()
+}
+
 func (r *LocalRuntime) CurrentAgentCommands(context.Context) types.Commands {
 	return r.CurrentAgent().Commands()
 }
@@ -1205,12 +1242,51 @@ func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) 
 	return getAgentModelID(ctx, a)
 }
 
+// captureVersionedTeamRoster snapshots team agent details and allocates a
+// monotonic roster version under teamRosterMu so state reads and version
+// assignment happen atomically.
+func (r *LocalRuntime) captureVersionedTeamRoster(ctx context.Context, forceVersion bool) ([]AgentDetails, []*latest.HarnessConfig, uint64) {
+	r.teamRosterMu.Lock()
+	defer r.teamRosterMu.Unlock()
+	details, pendingHarnesses := r.collectAgentDetailsFromTeam(ctx)
+	var version uint64
+	if forceVersion || len(pendingHarnesses) > 0 || r.teamInfoSeq > 0 {
+		r.teamInfoSeq++
+		version = r.teamInfoSeq
+	}
+	return details, pendingHarnesses, version
+}
+
+// teamInfoEvent builds a versioned TeamInfoEvent and schedules an async
+// display refresh if any harness reported pending capability discovery.
+// The rosterVersion is assigned atomically with the roster read before
+// scheduling so the refresh always carries a strictly newer version than the
+// cold snapshot that triggered it.
+func (r *LocalRuntime) teamInfoEvent(ctx context.Context, currentAgent string) *TeamInfoEvent {
+	details, pendingHarnesses, version := r.captureVersionedTeamRoster(ctx, false)
+	ev := TeamInfo(details, currentAgent).(*TeamInfoEvent)
+	ev.rosterVersion = version
+	if len(pendingHarnesses) > 0 {
+		r.scheduleHarnessEffortDisplayRefresh(ctx, pendingHarnesses)
+	}
+	return ev
+}
+
 // agentDetailsFromTeam converts team agent info to AgentDetails for events.
 // It accounts for active fallback cooldowns, returning the effective model
 // instead of the configured model when a fallback is in effect.
 func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails {
+	details, pendingHarnesses, _ := r.captureVersionedTeamRoster(ctx, false)
+	if len(pendingHarnesses) > 0 {
+		r.scheduleHarnessEffortDisplayRefresh(ctx, pendingHarnesses)
+	}
+	return details
+}
+
+func (r *LocalRuntime) collectAgentDetailsFromTeam(ctx context.Context) ([]AgentDetails, []*latest.HarnessConfig) {
 	agentsInfo := r.team.AgentsInfo(ctx)
 	details := make([]AgentDetails, len(agentsInfo))
+	var pendingHarnesses []*latest.HarnessConfig
 	for i, info := range agentsInfo {
 		providerName := info.Provider
 		modelName := info.Model
@@ -1230,7 +1306,15 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 					modelName = fb.Model
 				}
 			}
-			thinking = r.agentThinkingLabel(ctx, a)
+			if a.HasHarness() {
+				probeCtx := harness.WithNonBlockingDiscovery(ctx)
+				thinking = r.harnessThinkingLabel(probeCtx, a.Harness())
+				if harness.DiscoveryPending(probeCtx) {
+					pendingHarnesses = append(pendingHarnesses, a.Harness())
+				}
+			} else {
+				thinking = r.agentThinkingLabel(ctx, a)
+			}
 		}
 
 		details[i] = AgentDetails{
@@ -1243,7 +1327,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 			ExecutionCapabilities: capabilities,
 		}
 	}
-	return details
+	return details, pendingHarnesses
 }
 
 // agentThinkingLabel returns a short, user-facing label for the effective
@@ -1254,7 +1338,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 // display. A harness agent shows its effort, "adaptive" while its CLI picks it.
 func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
 	if a.HasHarness() {
-		return harnessThinkingLabel(a.Harness())
+		return r.harnessThinkingLabel(ctx, a.Harness())
 	}
 	models := a.EffectiveModels()
 	if len(models) == 0 {
@@ -1291,6 +1375,7 @@ func (r *LocalRuntime) SessionStore() session.Store {
 // Embedders that own the store are responsible for closing it once
 // when their process is shutting down.
 func (r *LocalRuntime) Close() error {
+	r.stopEffortDisplayRefresh()
 	r.bgAgents.StopAll()
 	r.OnToolsChanged(nil)
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))

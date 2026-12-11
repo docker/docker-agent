@@ -30,8 +30,8 @@ func (a *Agent) ForWorkingDir(ctx context.Context, dir string) (*Agent, error) {
 		models := slices.Clone(*overrides)
 		rebuilt.modelOverrides.Store(&models)
 	}
-	if effort := a.harnessEffort.Load(); effort != nil {
-		rebuilt.SetHarnessEffort(*effort)
+	if ov := a.harnessOverride.Load(); ov != nil {
+		rebuilt.SetHarnessEffortWithModel(ov.effort, ov.model)
 	}
 	return rebuilt, nil
 }

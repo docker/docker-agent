@@ -132,7 +132,14 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 	}
 	isolated.isolatedWorktree = true
 	isolated.liveSessionParent = r
-	isolated.OnBackgroundEventWithContext(r.emitBackgroundEvent)
+	isolated.OnBackgroundEventWithContext(func(origin context.Context, event Event) {
+		// Isolated worktree runtimes hold a cloned team with an independent
+		// roster version sequence; never let child team rosters enter the parent feed.
+		if _, isTeamInfo := event.(*TeamInfoEvent); isTeamInfo {
+			return
+		}
+		r.emitBackgroundEvent(origin, event)
+	})
 	workspace := &backgroundWorktree{tree: wt, runtime: isolated, instructions: instructions}
 	isolated.worktreePrompt = workspace.prompt()
 	return workspace, nil

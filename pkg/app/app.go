@@ -182,25 +182,6 @@ func (a *App) Start(ctx context.Context) {
 			context.AfterFunc(ctx, a.stopEvents)
 		}
 
-		// Emit startup info (agent, team, tools) through the events channel.
-		// This runs in the background so the TUI can start immediately while
-		// slow operations (like MCP tool loading) complete asynchronously.
-		// Snapshot the session on this goroutine: ReplaceSession may swap
-		// a.session concurrently, and it re-emits startup info for the new
-		// session itself.
-		sess := a.session
-		startupCtx := a.eventContext(ctx)
-		go func() {
-			startupEvents := make(chan runtime.Event, 10)
-			go func() {
-				defer close(startupEvents)
-				a.runtime.EmitStartupInfo(ctx, sess, runtime.NewChannelSink(startupEvents))
-			}()
-			for event := range startupEvents {
-				a.sendEvent(startupCtx, event)
-			}
-		}()
-
 		// Subscribe to tool list changes so the sidebar updates immediately
 		// when an MCP server adds or removes tools (outside of a RunStream).
 		a.runtime.OnToolsChanged(func(event runtime.Event) {
@@ -208,8 +189,9 @@ func (a *App) Start(ctx context.Context) {
 		})
 
 		// Forward events surfaced from detached background work (token usage
-		// from background agent tasks) so the sidebar and agent inspector can
-		// account for background agents' context usage.
+		// from background agent tasks, deferred harness capability refreshes)
+		// so the sidebar and agent inspector stay current. Register before
+		// EmitStartupInfo so deferred startup refreshes never race registration.
 		backgroundCtx := ctx
 		if _, ok := a.runtime.(interface{ RetireBackgroundEvents() }); ok {
 			backgroundCtx = a.eventContext(ctx)
@@ -226,6 +208,25 @@ func (a *App) Start(ctx context.Context) {
 		} else {
 			a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.sendEvent(backgroundCtx, event) })
 		}
+
+		// Emit startup info (agent, team, tools) through the events channel.
+		// This runs in the background so the TUI can start immediately while
+		// slow operations (like MCP tool loading) complete asynchronously.
+		// Snapshot the session on this goroutine: ReplaceSession may swap
+		// a.session concurrently, and it re-emits startup info for the new
+		// session itself.
+		sess := a.session
+		startupCtx := a.eventContext(ctx)
+		go func() {
+			startupEvents := make(chan runtime.Event, 10)
+			go func() {
+				defer close(startupEvents)
+				a.runtime.EmitStartupInfo(startupCtx, sess, runtime.NewChannelSink(startupEvents))
+			}()
+			for event := range startupEvents {
+				a.sendEvent(startupCtx, event)
+			}
+		}()
 
 		// Forward elicitation requests raised anywhere in the runtime —
 		// including background-job (run_background_agent) sub-sessions whose
@@ -346,6 +347,45 @@ type agentThinkingLevelsProvider interface {
 	CurrentAgentThinkingLevels(ctx context.Context) []effort.Level
 }
 
+type agentThinkingLevelsForProvider interface {
+	AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level
+}
+
+type agentThinkingStateProvider interface {
+	AgentThinkingState(ctx context.Context, agentName string) ([]effort.Level, effort.Level)
+}
+
+type transferAgentStateProvider interface {
+	TransferAgentState() (active bool, deferredManual, current string)
+}
+
+type sessionAgentSwitcher interface {
+	SetCurrentAgentForSession(ctx context.Context, sess *session.Session, agentName string) (routeAgent string, routeGen uint64, err error)
+}
+
+var (
+	_ agentThinkingStateProvider = (*runtime.LocalRuntime)(nil)
+	_ transferAgentStateProvider = (*runtime.LocalRuntime)(nil)
+	_ sessionAgentSwitcher       = (*runtime.LocalRuntime)(nil)
+)
+
+// CurrentAgentName returns the name of the currently active agent.
+func (a *App) CurrentAgentName(ctx context.Context) string {
+	return a.runtime.CurrentAgentName(ctx)
+}
+
+// TransferAgentState atomically reports whether the runtime has an active
+// foreground transfer, any manual switch deferred into that transfer stack,
+// and the shared current agent name. The final return value is false when the
+// runtime does not expose transfer state (e.g. remote runtimes).
+func (a *App) TransferAgentState() (active bool, deferredManual, current string, known bool) {
+	if p, ok := a.runtime.(transferAgentStateProvider); ok {
+		active, deferredManual, current = p.TransferAgentState()
+		return active, deferredManual, current, true
+	}
+	return false, "", "", false
+}
+
 // CurrentAgentThinkingLevels returns the thinking-effort levels supported by
 // the current agent's active model, or nil when the runtime cannot resolve
 // this (remote runtime, unresolvable agent/model, or a model that does not
@@ -356,6 +396,30 @@ func (a *App) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
 		return nil
 	}
 	return p.CurrentAgentThinkingLevels(ctx)
+}
+
+// AgentThinkingLevels returns the thinking-effort levels supported by the
+// named agent's active model, falling back to the current agent when
+// agentName is empty or the runtime only exposes CurrentAgentThinkingLevels.
+func (a *App) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+	if agentName != "" {
+		if p, ok := a.runtime.(agentThinkingLevelsForProvider); ok {
+			return p.AgentThinkingLevels(ctx, agentName)
+		}
+	}
+	return a.CurrentAgentThinkingLevels(ctx)
+}
+
+// AgentThinkingState returns the thinking-effort levels supported by the named
+// agent's active model together with its resolved current effort level.
+// The final return value is false when the runtime does not expose resolved
+// current state and the caller fell back to AgentThinkingLevels.
+func (a *App) AgentThinkingState(ctx context.Context, agentName string) ([]effort.Level, effort.Level, bool) {
+	if p, ok := a.runtime.(agentThinkingStateProvider); ok {
+		levels, current := p.AgentThinkingState(ctx, agentName)
+		return levels, current, true
+	}
+	return a.AgentThinkingLevels(ctx, agentName), "", false
 }
 
 // CurrentAgentCommands returns the commands for the active agent
@@ -1208,6 +1272,11 @@ func (a *App) removeSubscriber(sub *eventSubscriber) {
 func (a *App) startFanOut() {
 	throttled := a.throttleEvents(a.ctx(), a.events)
 	go func() {
+		var (
+			latestRosterGen     uint64
+			latestRosterVersion uint64
+			latestRoster        []runtime.AgentDetails
+		)
 		for msg := range throttled {
 			generation := a.eventGeneration.Load()
 			if stamped, ok := msg.(generationEvent); ok {
@@ -1216,6 +1285,26 @@ func (a *App) startFanOut() {
 					continue
 				}
 				msg = stamped.inner
+			}
+			if generation != latestRosterGen {
+				latestRosterGen = generation
+				latestRosterVersion = 0
+				latestRoster = nil
+			}
+			if teamEv, ok := msg.(*runtime.TeamInfoEvent); ok {
+				if ver := teamEv.RosterVersion(); ver > 0 {
+					switch {
+					case ver > latestRosterVersion:
+						latestRosterVersion = ver
+						latestRoster = teamEv.AvailableAgents
+					case teamEv.CurrentAgent == "":
+						continue
+					case ver < latestRosterVersion:
+						cloned := *teamEv
+						cloned.AvailableAgents = slices.Clone(latestRoster)
+						msg = &cloned
+					}
+				}
 			}
 			a.subsMu.Lock()
 			subs := slices.Clone(a.subs)
@@ -1687,6 +1776,23 @@ func (a *App) SwitchAgent(agentName string) error {
 	return a.runtime.SetCurrentAgent(a.ctx(), agentName)
 }
 
+// SwitchAgentWithRoute switches the active agent and reports the session's
+// route-agent state observed at acceptance. When linearized is true, the
+// runtime observed routeAgent/routeGen atomically with router acceptance.
+func (a *App) SwitchAgentWithRoute(agentName string) (routeAgent string, routeGen uint64, linearized bool, err error) {
+	if switcher, ok := a.runtime.(sessionAgentSwitcher); ok {
+		routeAgent, routeGen, err = switcher.SetCurrentAgentForSession(a.ctx(), a.session, agentName)
+		return routeAgent, routeGen, true, err
+	}
+	if a.session != nil {
+		routeAgent, routeGen = a.session.RouteAgentState()
+	}
+	if switchErr := a.runtime.SetCurrentAgent(a.ctx(), agentName); switchErr != nil {
+		return "", 0, false, switchErr
+	}
+	return routeAgent, routeGen, false, nil
+}
+
 // SetCurrentAgentModel sets the model for the current agent and persists
 // the override in the session. Returns an error if model switching is not
 // supported by the runtime (e.g., remote runtimes).
@@ -1730,7 +1836,15 @@ func (a *App) SetCurrentAgentModel(ctx context.Context, modelRef string) error {
 // as a model override). Returns an error wrapping [runtime.ErrUnsupported]
 // when the runtime or model cannot cycle thinking levels.
 func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error) {
-	agentName := a.runtime.CurrentAgentName(ctx)
+	return a.CycleAgentThinkingLevelFor(ctx, a.runtime.CurrentAgentName(ctx))
+}
+
+// CycleAgentThinkingLevelFor advances the named agent's thinking-effort level.
+// An empty agentName falls back to the runtime's current agent.
+func (a *App) CycleAgentThinkingLevelFor(ctx context.Context, agentName string) (effort.Level, error) {
+	if agentName == "" {
+		agentName = a.runtime.CurrentAgentName(ctx)
+	}
 	level, err := a.runtime.CycleAgentThinkingLevel(ctx, agentName)
 	if err != nil {
 		return "", err
@@ -1748,7 +1862,15 @@ func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error)
 // only. Returns an error wrapping [runtime.ErrUnsupported] when the runtime
 // or model cannot switch thinking levels.
 func (a *App) SetAgentThinkingLevel(ctx context.Context, level effort.Level) (effort.Level, error) {
-	agentName := a.runtime.CurrentAgentName(ctx)
+	return a.SetAgentThinkingLevelFor(ctx, a.runtime.CurrentAgentName(ctx), level)
+}
+
+// SetAgentThinkingLevelFor sets the named agent's thinking-effort level.
+// An empty agentName falls back to the runtime's current agent.
+func (a *App) SetAgentThinkingLevelFor(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	if agentName == "" {
+		agentName = a.runtime.CurrentAgentName(ctx)
+	}
 	applied, err := a.runtime.SetAgentThinkingLevel(ctx, agentName, level)
 	if err != nil {
 		return "", err
@@ -1760,6 +1882,7 @@ func (a *App) SetAgentThinkingLevel(ctx context.Context, level effort.Level) (ef
 // refreshAgentInfo pushes fresh agent and team info through the events channel
 // without re-running the heavier startup steps (tool discovery, token usage).
 func (a *App) refreshAgentInfo(ctx context.Context) {
+	ctx = a.ensureEventContext(ctx)
 	a.pumpToEvents(ctx, func(sink runtime.EventSink) {
 		a.runtime.EmitAgentInfo(ctx, sink)
 	})
