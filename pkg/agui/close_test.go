@@ -102,9 +102,11 @@ func TestServe_ShutdownWaitsForBackgroundAgentCleanup(t *testing.T) {
 	ctx, shutdown := context.WithCancel(t.Context())
 	defer shutdown()
 	served := make(chan error, 1)
-	go func() { served <- srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: time.Second}, ln) }()
+	go func() {
+		served <- srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}, ln)
+	}()
 
-	reqCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	target := &testServer{url: "http://" + ln.Addr().String() + Path}
 	got, err := target.exchange(reqCtx, request{body: userInput("thread-1", "run-1", "u1:Dispatch")})

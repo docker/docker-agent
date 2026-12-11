@@ -158,6 +158,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_UNCENSOREDLABS_LIVE_TEST",
 	},
 	{
+		provider:        "lunomi",
+		envVar:          "LUNOMI_API_KEY",
+		testKey:         "test-lunomi-key",
+		model:           "deepseek-v4.1-flash-uncensored",
+		greeting:        "Hello from Lunomi",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",

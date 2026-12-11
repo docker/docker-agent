@@ -2,7 +2,7 @@ package chat
 
 import (
 	"cmp"
-	"encoding/base64"
+	"errors"
 	"log/slog"
 
 	"github.com/docker/docker-agent/pkg/tools"
@@ -48,9 +48,13 @@ func ToolDocumentPart(content tools.DocumentContent) (MessagePart, bool) {
 			doc.MimeType = "text/plain"
 		}
 	case content.Data != "":
-		data, err := base64.StdEncoding.DecodeString(content.Data)
+		data, err := DecodeBase64Bounded(content.Data, MaxInlineBinarySize)
 		if err != nil {
-			slog.Warn("Dropping tool document with invalid base64 payload", "name", content.Name, "mime", content.MimeType, "error", err)
+			if errors.Is(err, ErrInlineDataTooLarge) {
+				slog.Warn("Dropping tool document with oversized base64 payload", "name", content.Name, "mime", content.MimeType, "encodedBytes", len(content.Data), "limit", MaxInlineBinarySize)
+			} else {
+				slog.Warn("Dropping tool document with invalid base64 payload", "name", content.Name, "mime", content.MimeType, "error", err)
+			}
 			return MessagePart{}, false
 		}
 		doc.Size = int64(len(data))

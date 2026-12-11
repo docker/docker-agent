@@ -3,7 +3,6 @@ package acp
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"image"
@@ -218,11 +217,11 @@ func stringOrDefault(s *string, def string) string {
 const maxPromptImagePixels = 16_000_000
 
 func decodePromptData(encoded string) ([]byte, error) {
-	if len(encoded) > base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize) {
-		return nil, errors.New("attachment too large")
-	}
-	data, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil || len(data) > chat.MaxInlineBinarySize {
+	data, err := chat.DecodeBase64Bounded(encoded, chat.MaxInlineBinarySize)
+	if err != nil {
+		if errors.Is(err, chat.ErrInlineDataTooLarge) {
+			return nil, errors.New("attachment too large")
+		}
 		return nil, errors.New("invalid attachment data")
 	}
 	return data, nil
