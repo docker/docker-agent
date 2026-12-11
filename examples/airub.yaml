@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  airub_model:
+    provider: airub
+    model: grok-4.7
+    context_window: 500000
+
+agents:
+  root:
+    model: airub_model
+    description: Assistant using airub
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

@@ -215,6 +215,15 @@
     ]
   },
   {
+    "name": "airub",
+    "api_type": "openai",
+    "base_url": "https://api.airub.ru/v1",
+    "default_model": "claude-sonnet-5-5",
+    "token_env_vars": [
+      "AIRUB_API_KEY"
+    ]
+  },
+  {
     "name": "infer",
     "api_type": "openai",
     "base_url": "https://infer.flow7.org/v1",

@@ -249,6 +249,7 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"morse, no base_url", &latest.ModelConfig{Provider: "morse", Model: "deepseek/deepseek-v4.1-flash"}, false},
 		{"uncensoredlabs, no base_url", &latest.ModelConfig{Provider: "uncensoredlabs", Model: "deepseek-v4.1-flash-fast"}, false},
 		{"lunomi, no base_url", &latest.ModelConfig{Provider: "lunomi", Model: "deepseek-v4.1-flash-uncensored"}, false},
+		{"airub, no base_url", &latest.ModelConfig{Provider: "airub", Model: "claude-sonnet-5-5"}, false},
 		{"infer, no base_url", &latest.ModelConfig{Provider: "infer", Model: "infer/claude-opus-5-5:low-cost"}, false},
 		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
 		{"ovhcloud", &latest.ModelConfig{Provider: "ovhcloud", Model: "Qwen3.5-397B-A17B"}, true},
