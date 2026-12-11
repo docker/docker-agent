@@ -279,6 +279,39 @@ $ docker agent serve ag-ui ./agent.yaml --auth-token "$AG_UI_TOKEN" \
     --cors-origin http://localhost:3000
 ```
 
+## Forwarding request headers to toolsets
+
+Toolset `headers` (remote MCP, `api`, `openapi`) may use `${headers.NAME}`
+placeholders, as under `docker agent serve api`. Each one is filled with the
+`NAME` header of the request that started the run, so an application can
+relay a per-person credential, such as an access token issued for the MCP
+server:
+
+```yaml
+toolsets:
+  - type: mcp
+    remote:
+      url: https://tools.example.com/mcp
+      transport_type: streamable
+      headers:
+        Authorization: Bearer ${headers.X-Forwarded-Access-Token}
+```
+
+```
+POST /ag-ui
+Authorization: Bearer <serve token>
+X-Forwarded-Access-Token: <person's token>
+```
+
+- Nothing is forwarded unless a toolset names the header in a placeholder.
+  The value is sent only to the toolset's own origin.
+- With `--auth-token`, the `Authorization` header holds the server's token:
+  don't forward it with `${headers.Authorization}`.
+- A run resumed after an [interrupt](#tool-approval-interrupts) keeps the
+  headers of the request that started it, not those of the resume.
+- Browsers send only the headers CORS allows (see above): forwarding another
+  header takes a server-side client.
+
 ## Tool safety
 
 AG-UI threads default to the `restricted` tool safety policy. Precedence is the

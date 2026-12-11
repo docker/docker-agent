@@ -75,7 +75,7 @@ When Docker Desktop is running, eligible OAuth discovery, registration, token ex
 > Header values in `remote.headers` support `${env.VAR}` and `${headers.NAME}` placeholders. Both are resolved on every outbound HTTP request (not just once at initialization), so short-lived credentials and forwarded caller headers always reflect the latest values:
 >
 > - `${env.VAR}` — reads the named environment variable. Useful for credentials stored in a secret manager that rotates them in-process.
-> - `${headers.NAME}` — forwards the named header from the caller's incoming HTTP request. Only meaningful when Docker Agent is running as an API server (`docker agent serve api`) and a client passes authentication headers that the upstream MCP server also accepts.
+> - `${headers.NAME}` — forwards the named header from the caller's incoming HTTP request. Only meaningful when Docker Agent is serving HTTP requests (`docker agent serve api` or [`docker agent serve ag-ui`](../ag-ui/index.md#forwarding-request-headers-to-toolsets)) and a client passes authentication headers that the upstream MCP server also accepts.
 
 > [!NOTE]
 > **Automatic reconnection after idle timeouts**

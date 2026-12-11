@@ -42,6 +42,7 @@ import (
 	"github.com/docker/docker-agent/pkg/teamloader"
 	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/upstream"
 	"github.com/docker/docker-agent/pkg/version"
 )
 
@@ -205,6 +206,8 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 	}
 	e.Use(echolog.RedactedRequestLogger())
 	e.Use(middleware.BodyLimit(strconv.Itoa(maxRequestBytes)))
+	// Toolsets resolve ${headers.NAME} from the run's context.
+	e.Use(echo.WrapMiddleware(upstream.Handler))
 
 	e.POST(Path, s.handleRun, requireJSON)
 
