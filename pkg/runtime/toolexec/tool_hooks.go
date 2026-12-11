@@ -105,7 +105,7 @@ func (c *call) recheckRewrittenInput(ctx context.Context, runTool func() CallOut
 	if outcome, handled := c.consultMandatoryHooks(ctx); handled {
 		return outcome, true
 	}
-	decision := c.permissionDecision()
+	decision := c.decision(ctx)
 	if decision.Outcome == OutcomeDeny {
 		c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
 		c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))

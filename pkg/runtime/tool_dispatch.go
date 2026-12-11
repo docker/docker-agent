@@ -80,6 +80,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		Permissions:         r.permissionCheckers,
 		Handlers:            handlers,
 		Journal:             journal,
+		Approval:            r.toolApproval,
 		Recall: func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
 			return r.recall(ctx, QueuedMessage{Content: message})
 		},

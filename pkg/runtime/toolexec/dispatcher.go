@@ -76,9 +76,6 @@ const (
 	// this guard the dispatcher would block on the Resume channel
 	// forever.
 	ApprovalSourceNonInteractiveDeny = "non_interactive_deny"
-	// ApprovalSourceClientExecuted is recorded when a call the safety mode
-	// asks about is handed to the client application that runs it.
-	ApprovalSourceClientExecuted = "client_executed"
 )
 
 // CallOutcome captures the verdicts of a single tool invocation as
@@ -244,6 +241,10 @@ type Dispatcher struct {
 	// cut off can be processed again without running a tool twice. May be
 	// nil: every call then runs.
 	Journal Journal
+
+	// Approval adds the runtime user's rules to the approval of calls.
+	// The zero value adds none.
+	Approval Approval
 
 	confirmationMu         *sync.Mutex
 	fallbackConfirmationMu sync.Mutex
@@ -649,13 +650,9 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 		return outcome
 	}
 
-	// Stage 1: custom rules + (mode × label) table.
-	decision := c.permissionDecision()
-	if c.tool.ClientExecuted && decision.Reason == ReasonMode {
-		// The mode weighs what the server runs; the client runs this call.
-		// Explicit rules and pre_tool_use hooks still apply.
-		decision.Outcome = OutcomeAsk
-	}
+	// Stage 1: custom rules + (mode × label) table, then the runtime
+	// user's approval.
+	decision := c.decision(ctx)
 
 	switch decision.Outcome {
 	case OutcomeAllow:
@@ -700,6 +697,16 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 		return runTool()
 	}
 	return c.askUser(ctx, runTool)
+}
+
+// decision is what the permission rules and the safety mode decide for
+// the call, as the runtime user's approval amends it.
+func (c *call) decision(ctx context.Context) PermissionDecision {
+	return c.d.Approval.decide(ctx, c.approvalRequest(c.permissionDecision()))
+}
+
+func (c *call) approvalRequest(d PermissionDecision) ApprovalRequest {
+	return ApprovalRequest{Session: c.sess, Tool: c.tool, Call: c.tc, Decision: d}
 }
 
 func (c *call) permissionDecision() PermissionDecision {
@@ -942,6 +949,8 @@ func (c *call) logAllow(d PermissionDecision) {
 		slog.Debug("Tool auto-approved by safety mode", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
 	case ReasonChecker:
 		slog.Debug("Tool auto-approved by permissions", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
+	case ReasonApprover:
+		slog.Debug("Tool auto-approved by the runtime's approval", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
 	}
 }
 
@@ -949,7 +958,7 @@ func (c *call) logAllow(d PermissionDecision) {
 // onto the corresponding ApprovalSource* constant. Mode decisions
 // already carry the constant in Source.
 func allowSourceForDecision(d PermissionDecision) string {
-	if d.Reason == ReasonMode {
+	if d.Reason == ReasonMode || d.Reason == ReasonApprover {
 		return d.Source
 	}
 	return allowSourceForChecker(d.Source)
@@ -983,7 +992,7 @@ func denySourceForChecker(checkerSource string) string {
 // path: mode decisions (only Restricted denies) already carry the
 // ApprovalSource* constant in Source.
 func denySourceForDecision(d PermissionDecision) string {
-	if d.Reason == ReasonMode {
+	if d.Reason == ReasonMode || d.Reason == ReasonApprover {
 		return d.Source
 	}
 	return denySourceForChecker(d.Source)
@@ -1019,17 +1028,16 @@ func (c *call) confirmationMutex() *sync.Mutex {
 // preempting --yolo, and letting a policy-level permission_request
 // hook auto-allow the call would unwind that protection.
 func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutcome {
-	if c.tool.ClientExecuted {
-		// The client application runs the call: nobody is asked twice. A
-		// mandatory ask reaches here before the rules: an explicit deny still
-		// wins, the mode does not weigh it (see approveAndRun).
-		if decision := c.permissionDecision(); decision.Outcome == OutcomeDeny && decision.Reason == ReasonChecker {
-			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
-			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
-			return CallOutcome{}
+	// The runtime user's approval may answer instead. A mandatory ask
+	// reaches here before the rules: they come with the request.
+	if answer, ok := c.d.Approval.answer(ctx, c.approvalRequest(c.permissionDecision())); ok {
+		if answer.Outcome == OutcomeAllow {
+			c.notifyApproval(ctx, ApprovalDecisionAllow, allowSourceForDecision(answer))
+			return runTool()
 		}
-		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceClientExecuted)
-		return runTool()
+		c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(answer))
+		c.errorResponse(ctx, denyErrorMessage(answer, c.tc.Function.Name))
+		return CallOutcome{}
 	}
 	var hookMeta map[string]string
 	if !c.mandatoryAsk() && (c.preYoloResult == nil || c.preYoloResult.Decision != hooks.DecisionAsk) {

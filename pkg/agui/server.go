@@ -392,6 +392,7 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(frontendToolApproval),
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)

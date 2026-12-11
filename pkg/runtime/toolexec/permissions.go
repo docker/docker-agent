@@ -33,6 +33,9 @@ const (
 	// ReasonMode: no custom rule matched; the session's safety mode
 	// was applied against the call's safety label.
 	ReasonMode
+	// ReasonApprover: the runtime user's [Approval] decided the call.
+	// PermissionDecision.Source names what decided it.
+	ReasonApprover
 )
 
 // Tier identifies which layer a permission checker belongs to. Session
