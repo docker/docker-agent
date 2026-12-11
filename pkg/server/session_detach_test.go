@@ -2,13 +2,16 @@ package server
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -300,4 +303,644 @@ func TestDetachRuntime_ReattachContinuesSSECursor(t *testing.T) {
 	}))
 	require.Equal(t, []uint64{cursor + 1}, seqs)
 	second.Detach()
+}
+
+// gatedUpdateStore holds the first UpdateSession open until release is closed;
+// later writes go straight through.
+type gatedUpdateStore struct {
+	session.Store
+
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedUpdateStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+	}
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+// TestDetachRuntime_WaitsForInFlightMetadataWrite checks that a detach does not
+// make the session look inactive while a metadata write that started before it
+// is still persisting: a later update would then take the stored-session path
+// and be overwritten by the in-flight one.
+func TestDetachRuntime_WaitsForInFlightMetadataWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	updated := make(chan error, 1)
+	go func() { updated <- sm.UpdateSessionTitle(ctx, sess.ID, "old") }()
+	<-store.entered
+
+	detached := make(chan struct{})
+	go func() {
+		attachment.Detach()
+		close(detached)
+	}()
+
+	assert.Never(t, func() bool {
+		_, ok := sm.runtimeSessions.Load(sess.ID)
+		return !ok
+	}, 100*time.Millisecond, 10*time.Millisecond, "the session must stay registered until the write is persisted")
+
+	close(store.release)
+	require.NoError(t, <-updated)
+	<-detached
+	require.Eventually(t, func() bool {
+		_, ok := sm.runtimeSessions.Load(sess.ID)
+		return !ok
+	}, 10*time.Second, time.Millisecond, "the teardown must finish once the write is persisted")
+}
+
+// TestDetachRuntime_ReattachWaitsForInFlightMetadataWrite checks that a same-ID
+// reattachment does not let a newer write persist before a write that started
+// on the detached attachment: the older write would then overwrite it.
+func TestDetachRuntime_ReattachWaitsForInFlightMetadataWrite(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	oldWrite := make(chan error, 1)
+	go func() { oldWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "old") }()
+	<-store.entered
+
+	attachment.Detach()
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+
+	newWrite := make(chan error, 1)
+	go func() { newWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "new") }()
+	assert.Never(t, func() bool { return len(newWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"a write on the replacement must wait for the detached attachment's write")
+
+	// Other session IDs are not held behind the drain.
+	other := session.New()
+	require.NoError(t, store.AddSession(ctx, other))
+	otherAttachment := sm.AttachRuntime(ctx, other.ID, &fakeRuntime{}, other)
+	require.NoError(t, sm.UpdateSessionTitle(ctx, other.ID, "other"))
+	otherAttachment.Detach()
+
+	close(store.release)
+	require.NoError(t, <-oldWrite)
+	require.NoError(t, <-newWrite)
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "new", stored.Title, "the newer title must survive")
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachPreservesDrainedMetadataFields checks that a
+// replacement whose session was cloned while an in-flight write on the old
+// attachment was still persisting inherits the drained write's committed
+// fields before persisting its own update on a different field.
+func TestDetachRuntime_ReattachPreservesDrainedMetadataFields(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	sess.Title = "initial"
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	oldRT := newModelSwitchingRuntime(nil)
+	attachment := sm.AttachRuntime(ctx, sess.ID, oldRT, sess)
+
+	modelWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-5")
+		modelWrite <- err
+	}()
+	<-store.entered
+
+	attachment.Detach()
+	replacementSess := sess.Clone()
+	replacement := sm.AttachRuntime(ctx, sess.ID, newModelSwitchingRuntime(nil), replacementSess)
+
+	titleWrite := make(chan error, 1)
+	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "renamed") }()
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"the replacement write must wait for the drained model write")
+
+	close(store.release)
+	require.NoError(t, <-modelWrite)
+	require.NoError(t, <-titleWrite)
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", stored.Title, "the replacement's title update must survive")
+	override, ok := stored.AgentModelOverride("root")
+	assert.True(t, ok, "the drained model override must survive in the store")
+	assert.Equal(t, "openai/gpt-5", override)
+	liveOverride, liveOK := replacementSess.AgentModelOverride("root")
+	assert.True(t, liveOK, "the replacement's live session must also carry the drained override")
+	assert.Equal(t, "openai/gpt-5", liveOverride)
+
+	replacement.Detach()
+}
+
+// gatedDeleteStore holds the first DeleteSession open until release is closed.
+type gatedDeleteStore struct {
+	session.Store
+
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (s *gatedDeleteStore) DeleteSession(ctx context.Context, id string) error {
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+		if s.err != nil {
+			return s.err
+		}
+	}
+	return s.Store.DeleteSession(ctx, id)
+}
+
+// TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate checks that a
+// same-ID reattach racing an in-flight DeleteSession carries the deletion
+// result through the handoff: once DELETE removes the row, queued updates on
+// the replacement are rejected and the row stays deleted.
+func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedDeleteStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	sess.Title = "original"
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- sm.DeleteSession(ctx, sess.ID) }()
+	<-store.entered
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+
+	titleWrite := make(chan error, 1)
+	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "resurrected") }()
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"a write on the replacement must wait for the in-flight delete")
+
+	close(store.release)
+	require.NoError(t, <-deleted)
+	require.ErrorIs(t, <-titleWrite, ErrSessionNotRunning, "a successful delete must reject queued updates on the replacement")
+
+	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
+	assert.False(t, stillRegistered, "a deleted session's replacement must not stay registered")
+	_, err := store.GetSession(ctx, sess.ID)
+	require.Error(t, err, "the deleted session row must stay deleted")
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachDuringFailedDeleteAllowsQueuedUpdate checks that
+// when a racing DeleteSession fails to delete the store row, a same-ID
+// replacement still becomes writable and commits queued updates.
+func TestDetachRuntime_ReattachDuringFailedDeleteAllowsQueuedUpdate(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	deleteErr := errors.New("store delete failed")
+	store := &gatedDeleteStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		err:     deleteErr,
+	}
+	sess := session.New()
+	sess.Title = "original"
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	deleted := make(chan error, 1)
+	go func() { deleted <- sm.DeleteSession(ctx, sess.ID) }()
+	<-store.entered
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+
+	titleWrite := make(chan error, 1)
+	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "kept") }()
+	assert.Never(t, func() bool { return len(titleWrite) > 0 }, 100*time.Millisecond, 10*time.Millisecond)
+
+	close(store.release)
+	require.ErrorIs(t, <-deleted, deleteErr)
+	require.NoError(t, <-titleWrite)
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "kept", stored.Title)
+
+	replacement.Detach()
+}
+
+// TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment checks that a late
+// registration from a detached view is dropped, and that a stale attachment
+// cannot overwrite the registrations of a same-ID replacement.
+func TestRuntimeAttachment_RegistrationsAreScopedToTheAttachment(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sm, sess := newDetachTestManager(t)
+
+	old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	old.Detach()
+	old.RegisterEventSource(blockUntilCancelled)
+	old.RegisterFollowUpInjector(func(context.Context, string) {})
+	assert.False(t, sm.HasEventSource(sess.ID), "a detached attachment must not register an event source")
+	_, ok := sm.followUpInjectors.Load(sess.ID)
+	assert.False(t, ok, "a detached attachment must not register a follow-up injector")
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	var delivered []string
+	replacement.RegisterEventSource(blockUntilCancelled)
+	replacement.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "replacement") })
+	want, ok := sm.eventLogs.Load(sess.ID)
+	require.True(t, ok)
+
+	old.RegisterEventSource(blockUntilCancelled)
+	old.RegisterFollowUpInjector(func(context.Context, string) { delivered = append(delivered, "old") })
+
+	got, ok := sm.eventLogs.Load(sess.ID)
+	require.True(t, ok)
+	assert.Same(t, want, got, "a stale attachment must not replace the event source")
+	inject, ok := sm.followUpInjectors.Load(sess.ID)
+	require.True(t, ok)
+	inject(ctx, "hi")
+	assert.Equal(t, []string{"replacement"}, delivered)
+	replacement.Detach()
+}
+
+// hookRecallRuntime runs onAttach while AttachRuntime is publishing it.
+type hookRecallRuntime struct {
+	*modelSwitchingRuntime
+
+	onAttach func()
+}
+
+func (r *hookRecallRuntime) SetRecallHandler(handler runtime.RecallHandler) {
+	if handler != nil {
+		r.onAttach()
+	}
+}
+
+// TestDetachRuntime_ReattachKeepsWriteFinishingDuringAttach checks that a write
+// on the detached attachment which finishes after the replacement is published,
+// but before AttachRuntime returns, is not dropped from the handoff.
+func TestDetachRuntime_ReattachKeepsWriteFinishingDuringAttach(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, newModelSwitchingRuntime(nil), sess)
+
+	modelWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-5")
+		modelWrite <- err
+	}()
+	<-store.entered
+	attachment.Detach()
+
+	rt := &hookRecallRuntime{modelSwitchingRuntime: newModelSwitchingRuntime(nil)}
+	rt.onAttach = func() {
+		close(store.release)
+		assert.NoError(t, <-modelWrite)
+	}
+	replacement := sm.AttachRuntime(ctx, sess.ID, rt, sess.Clone())
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	override, ok := stored.AgentModelOverride("root")
+	assert.True(t, ok, "the committed model override must survive the handoff")
+	assert.Equal(t, "openai/gpt-5", override)
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted checks the DELETE, detach,
+// reattach order inside the gap between the store delete and the teardown.
+func TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	sm.afterStoreDelete = func() {
+		attachment.Detach()
+		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+		require.ErrorIs(t, sm.UpdateSessionTitle(ctx, sess.ID, "resurrected"), ErrSessionNotRunning)
+		replacement.Detach()
+	}
+	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+
+	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
+	assert.False(t, stillRegistered)
+	_, err := store.GetSession(ctx, sess.ID)
+	require.Error(t, err, "the deleted session row must stay deleted")
+}
+
+// switchingAgentRuntime reports a different current agent after the first read,
+// like a selection change in the attached TUI during run setup.
+type switchingAgentRuntime struct {
+	*modelSwitchingRuntime
+
+	reads atomic.Int32
+}
+
+func (r *switchingAgentRuntime) CurrentAgentName(context.Context) string {
+	if r.reads.Add(1) == 1 {
+		return "root"
+	}
+	return "other"
+}
+
+// TestRunSession_ModelOverrideUsesOneAgent checks that the agent a run applies
+// its model override to is the one a same-ID handoff replays it onto.
+func TestRunSession_ModelOverrideUsesOneAgent(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &switchingAgentRuntime{modelSwitchingRuntime: newModelSwitchingRuntime(nil)}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	events, err := sm.RunSession(ctx, sess.ID, "agent", "root", []api.Message{{Content: "hi"}}, "openai/new")
+	require.NoError(t, err)
+	for range events {
+	}
+
+	override, ok := sess.AgentModelOverride("root")
+	assert.True(t, ok, "the override must be applied to the agent captured for the run")
+	assert.Equal(t, "openai/new", override)
+	_, ok = sess.AgentModelOverride("other")
+	assert.False(t, ok)
+
+	attachment.Detach()
+}
+
+// TestDetachRuntime_FailedDeleteRetryRemovesAttachment checks that a failed
+// DELETE's finishDetach still removes the closed attachment when it runs
+// while the detach drain holds streaming across the deleteInFlight gap.
+func TestDetachRuntime_FailedDeleteRetryRemovesAttachment(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	rs := attachment.rs
+
+	sm.mux.Lock()
+	rs.closing.Store(true)
+	rs.deleteInFlight = 1
+	sm.mux.Unlock()
+
+	sm.onDetachDeleteSkip = func() {
+		sm.mux.Lock()
+		rs.deleteInFlight = 0
+		sm.mux.Unlock()
+		// The drain still holds streaming, so this retry loses TryLock.
+		sm.finishDetach(sess.ID, rs)
+	}
+	sm.finishDetach(sess.ID, rs)
+
+	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
+	assert.False(t, stillRegistered, "a failed delete must not leave the closed attachment registered")
+}
+
+// TestDetachRuntime_ReattachKeepsWriteFinishedBeforeAttach checks that a model
+// write which commits after the replacement is cloned, but before AttachRuntime
+// sets handoffWaiting, is still on the session the next rename persists.
+func TestDetachRuntime_ReattachKeepsWriteFinishedBeforeAttach(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	oldRT := newModelSwitchingRuntime(nil)
+	attachment := sm.AttachRuntime(ctx, sess.ID, oldRT, sess)
+	// Hold the stream guard so Detach cannot drop the entry before reattach.
+	attachment.Lock()
+
+	modelWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-5")
+		modelWrite <- err
+	}()
+	<-store.entered
+
+	attachment.Detach()
+	clone := sess.Clone()
+	close(store.release)
+	require.NoError(t, <-modelWrite)
+
+	newRT := newModelSwitchingRuntime(nil)
+	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, clone)
+	attachment.Unlock()
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	override, ok := stored.AgentModelOverride("root")
+	assert.True(t, ok, "a model write that finished before attach must survive the rename")
+	assert.Equal(t, "openai/gpt-5", override)
+	got, has := newRT.agentModel("root")
+	assert.True(t, has, "the replacement runtime must run with the inherited override")
+	assert.Equal(t, "openai/gpt-5", got)
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachClearsInheritedRuntimeModel checks that a clear
+// committed before attach is applied to the replacement runtime, not only the
+// session clone.
+func TestDetachRuntime_ReattachClearsInheritedRuntimeModel(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	sess.SetAgentModelOverride("root", "openai/gpt-5")
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	oldRT := newModelSwitchingRuntime(nil)
+	require.NoError(t, oldRT.SetAgentModel(ctx, "root", "openai/gpt-5"))
+	attachment := sm.AttachRuntime(ctx, sess.ID, oldRT, sess)
+	attachment.Lock()
+
+	clearWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "")
+		clearWrite <- err
+	}()
+	<-store.entered
+
+	attachment.Detach()
+	clone := sess.Clone()
+	newRT := newModelSwitchingRuntime(nil)
+	require.NoError(t, newRT.SetAgentModel(ctx, "root", "openai/gpt-5"))
+	close(store.release)
+	require.NoError(t, <-clearWrite)
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, clone)
+	attachment.Unlock()
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+
+	_, ok := clone.AgentModelOverride("root")
+	assert.False(t, ok, "the cleared override must not stay on the replacement session")
+	_, has := newRT.agentModel("root")
+	assert.False(t, has, "the replacement runtime must not keep the cleared model")
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_ReattachKeepsUsageAcrossRename checks that token counts and
+// cost committed by an end-of-turn save survive a replacement that was loaded
+// from the store while that save was still in flight.
+func TestDetachRuntime_ReattachKeepsUsageAcrossRename(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	sess.SetTokensAndCost(1, 1, 0.1)
+	require.NoError(t, store.AddSession(ctx, sess))
+	require.NoError(t, store.Store.UpdateSession(ctx, sess))
+	sess.SetTokensAndCost(10, 20, 0.5)
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	persisted := make(chan error, 1)
+	go func() {
+		persisted <- sm.persistActiveSession(ctx, sess.ID, attachment.rs, sess)
+	}()
+	<-store.entered
+
+	attachment.Detach()
+	loaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), loaded.InputTokens)
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, loaded)
+	close(store.release)
+	require.NoError(t, <-persisted)
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "renamed", stored.Title)
+	assert.Equal(t, int64(10), stored.InputTokens, "the rename must not restore the pre-save token count")
+	assert.Equal(t, int64(20), stored.OutputTokens)
+	assert.InDelta(t, 0.5, stored.Cost, 1e-9)
+
+	replacement.Detach()
+}
+
+// TestFinishDetach_CoalescesModelSwitchDrains checks that probes taken while a
+// metadata write holds modelSwitch share one drain goroutine.
+func TestFinishDetach_CoalescesModelSwitchDrains(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	var drains atomic.Int32
+	sm.onDetachDrain = func() { drains.Add(1) }
+
+	updated := make(chan error, 1)
+	go func() { updated <- sm.UpdateSessionTitle(ctx, sess.ID, "held") }()
+	<-store.entered
+
+	attachment.Detach()
+	for range 20 {
+		sm.finishDetach(sess.ID, attachment.rs)
+	}
+	assert.Equal(t, int32(1), drains.Load(), "idle probes must not queue one drain goroutine each")
+
+	close(store.release)
+	require.NoError(t, <-updated)
+	require.Eventually(t, func() bool {
+		_, ok := sm.runtimeSessions.Load(sess.ID)
+		return !ok
+	}, 10*time.Second, time.Millisecond, "the single drain must still remove the attachment")
 }
