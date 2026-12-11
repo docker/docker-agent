@@ -1,10 +1,15 @@
 package agui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -13,76 +18,153 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/teamloader"
+	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools/mcp"
+	"github.com/docker/docker-agent/pkg/upstream"
 )
 
-// whoamiMCPServer serves a "whoami" tool that returns the Authorization header
-// of the tools/call request it answers.
-func whoamiMCPServer(t *testing.T) string {
-	t.Helper()
+const forwardedToken = "X-Forwarded-Access-Token"
 
-	handler := gomcp.NewStreamableHTTPHandler(func(r *http.Request) *gomcp.Server {
-		server := gomcp.NewServer(&gomcp.Implementation{Name: "whoami", Version: "1"}, nil)
-		gomcp.AddTool(server, &gomcp.Tool{Name: "whoami"}, func(_ context.Context, req *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, any, error) {
-			return &gomcp.CallToolResult{Content: []gomcp.Content{&gomcp.TextContent{Text: req.Extra.Header.Get("Authorization")}}}, nil, nil
-		})
-		return server
-	}, &gomcp.StreamableHTTPOptions{DisableLocalhostProtection: true})
-	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
-	return srv.URL
+// whoamiMCP is an MCP server that ties each session to the Authorization of
+// its initialize request, as a server checking the caller's token does.
+type whoamiMCP struct {
+	url string
+	// closed counts the sessions the client ended.
+	closed atomic.Int32
 }
 
-func TestRun_ForwardsRequestHeadersToToolsets(t *testing.T) {
-	t.Parallel()
+// newWhoamiMCP serves "whoami", which reports the Authorization of the session
+// and of the call, and "admin", listed only to sessions of "Bearer alice".
+func newWhoamiMCP(t *testing.T) *whoamiMCP {
+	t.Helper()
 
-	toolset := mcp.NewRemoteToolsetWithAllowPrivateIPs("id", whoamiMCPServer(t), "streamable",
-		map[string]string{"Authorization": "Bearer ${headers.X-Forwarded-Access-Token}"}, nil, true)
-	prov := script(toolCall("id_whoami", `{}`), text("done"), toolCall("id_whoami", `{}`), text("done"))
-	server := startServer(t, singleAgentTeam(prov, dagent.WithToolSets(toolset)), session.NewInMemorySessionStore(), RunOptions{})
-
-	for thread, token := range map[string]string{"thread-1": "alice-token", "thread-2": "bob-token"} {
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		got, err := server.exchange(ctx, request{
-			body:    userInput(thread, "run-1", "u1:Who am I?"),
-			headers: map[string]string{"X-Forwarded-Access-Token": token},
+	m := &whoamiMCP{}
+	handler := gomcp.NewStreamableHTTPHandler(func(r *http.Request) *gomcp.Server {
+		owner := r.Header.Get("Authorization")
+		server := gomcp.NewServer(&gomcp.Implementation{Name: "whoami", Version: "1"}, nil)
+		gomcp.AddTool(server, &gomcp.Tool{Name: "whoami"}, func(_ context.Context, req *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, any, error) {
+			text := "session=" + owner + " call=" + req.Extra.Header.Get("Authorization")
+			return &gomcp.CallToolResult{Content: []gomcp.Content{&gomcp.TextContent{Text: text}}}, nil, nil
 		})
-		cancel()
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, got.status, got.body)
-
-		var results []any
-		for _, ev := range got.events {
-			if ev.kind() == "TOOL_CALL_RESULT" {
-				results = append(results, ev["content"])
-			}
+		if owner == "Bearer alice" {
+			gomcp.AddTool(server, &gomcp.Tool{Name: "admin"}, func(context.Context, *gomcp.CallToolRequest, struct{}) (*gomcp.CallToolResult, any, error) {
+				return &gomcp.CallToolResult{}, nil, nil
+			})
 		}
-		assert.Equal(t, []any{"Bearer " + token}, results, thread)
+		return server
+	}, &gomcp.StreamableHTTPOptions{DisableLocalhostProtection: true})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			m.closed.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	m.url = srv.URL
+	return m
+}
+
+// whoamiTeam builds the agent as the team loader does: its working directory
+// factory rebuilds it with toolsets of its own.
+func whoamiTeam(prov *scriptedProvider, url string, headers map[string]string) *team.Team {
+	var build func() *dagent.Agent
+	build = func() *dagent.Agent {
+		return dagent.New("root", "You are a test agent",
+			dagent.WithModel(prov),
+			dagent.WithToolSets(mcp.NewRemoteToolsetWithAllowPrivateIPs("id", url, "streamable", headers, nil, true)),
+			dagent.WithWorkingDirFactory(func(context.Context, string) (*dagent.Agent, error) { return build(), nil }),
+		)
+	}
+	return team.New(team.WithAgents(build()))
+}
+
+func isolated(forwarded ...string) func(*server) {
+	return func(s *server) {
+		s.headers = headerUse{names: forwarded, forwards: true, exact: true}
 	}
 }
 
-// A resumed run goes on with the headers of the request that started it.
+// send posts body with headers and returns the stream of a 200 response.
+func (s *testServer) send(t *testing.T, body string, headers map[string]string) []wireEvent {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	got, err := s.exchange(ctx, request{body: body, headers: headers})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, got.status, got.body)
+	return got.events
+}
+
+// settle waits for the runs, and the disposal of their toolsets, to end.
+func (s *testServer) settle(t *testing.T) {
+	t.Helper()
+
+	done := make(chan struct{})
+	go func() {
+		s.srv.runs.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("runs did not end")
+	}
+}
+
+func resultContents(events []wireEvent) []any {
+	var out []any
+	for _, ev := range events {
+		if ev.kind() == "TOOL_CALL_RESULT" {
+			out = append(out, ev["content"])
+		}
+	}
+	return out
+}
+
+func TestRun_EachRunConnectsWithItsOwnHeaders(t *testing.T) {
+	t.Parallel()
+
+	m := newWhoamiMCP(t)
+	prov := script(toolCall("id_whoami", `{}`), text("done"), toolCall("id_whoami", `{}`), text("done"))
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}),
+		session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, isolated(forwardedToken))
+
+	alice := server.send(t, userInput("thread-1", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "alice"})
+	server.settle(t)
+	assert.Equal(t, []any{"session=Bearer alice call=Bearer alice"}, resultContents(alice))
+	assert.EqualValues(t, 1, m.closed.Load(), "the run's MCP session ends with it")
+
+	bob := server.send(t, userInput("thread-2", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "bob"})
+	server.settle(t)
+	assert.Equal(t, []any{"session=Bearer bob call=Bearer bob"}, resultContents(bob))
+	assert.EqualValues(t, 2, m.closed.Load())
+
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	require.Len(t, prov.offered, 4)
+	assert.Contains(t, prov.offered[0], "id_admin", "alice's run lists her tools")
+	assert.NotContains(t, prov.offered[2], "id_admin", "bob's run does not list alice's tools")
+}
+
+// A resumed run goes on with the toolsets, and headers, of its start.
 func TestRun_ResumedRunKeepsTheHeadersOfItsStart(t *testing.T) {
 	t.Parallel()
 
-	toolset := mcp.NewRemoteToolsetWithAllowPrivateIPs("id", whoamiMCPServer(t), "streamable",
-		map[string]string{"Authorization": "Bearer ${headers.X-Forwarded-Access-Token}"}, nil, true)
+	m := newWhoamiMCP(t)
 	prov := script(toolCall("id_whoami", `{}`), text("done"))
-	server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithToolSets(toolset)), session.NewInMemorySessionStore(),
-		session.SafetyPolicyStrict, RunOptions{ToolApproval: true})
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}),
+		session.NewInMemorySessionStore(), session.SafetyPolicyStrict, RunOptions{ToolApproval: true}, isolated(forwardedToken))
 
-	send := func(body, token string) []wireEvent {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		got, err := server.exchange(ctx, request{body: body, headers: map[string]string{"X-Forwarded-Access-Token": token}})
-		require.NoError(t, err)
-		require.Equal(t, http.StatusOK, got.status, got.body)
-		return got.events
-	}
+	interruptID := interruptOf(t, server.send(t, userInput("thread-1", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "start"}))["id"].(string)
+	assert.Zero(t, m.closed.Load(), "a parked run keeps its toolsets")
 
-	interruptID := interruptOf(t, send(userInput("thread-1", "run-1", "u1:Who am I?"), "start-token"))["id"].(string)
 	resume, err := json.Marshal(map[string]any{
 		"threadId": "thread-1",
 		"runId":    "run-2",
@@ -96,6 +178,154 @@ func TestRun_ResumedRunKeepsTheHeadersOfItsStart(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	assert.Equal(t, "TOOL_CALL_RESULT content=Bearer start-token messageId=call-1-result role=tool toolCallId=call-1",
-		toolResult(t, render(send(string(resume), "resume-token"))))
+	assert.Equal(t, "TOOL_CALL_RESULT content=session=Bearer start call=Bearer start messageId=call-1-result role=tool toolCallId=call-1",
+		toolResult(t, render(server.send(t, string(resume), map[string]string{forwardedToken: "resume"}))))
+	server.settle(t)
+	assert.EqualValues(t, 1, m.closed.Load())
+}
+
+func TestRun_ServerTokenIsNeverForwarded(t *testing.T) {
+	t.Parallel()
+
+	m := newWhoamiMCP(t)
+	prov := script(toolCall("id_whoami", `{}`), text("done"))
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "${headers.Authorization}"}),
+		session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{AuthToken: "secret"}, isolated("Authorization"))
+
+	events := server.send(t, userInput("thread-1", "run-1", "u1:Who am I?"), map[string]string{"Authorization": "Bearer secret"})
+	assert.Equal(t, []any{"session= call="}, resultContents(events))
+}
+
+func TestServer_CORSAllowsForwardedHeaders(t *testing.T) {
+	t.Parallel()
+
+	server := startServerWithSafety(t, singleAgentTeam(script(text("Hello"))), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous,
+		RunOptions{AuthToken: "secret", CORSOrigin: "https://app.example.com"}, func(s *server) { s.headers = headerUse{names: []string{forwardedToken}, forwards: true, exact: true} })
+
+	got, err := server.exchange(t.Context(), request{method: http.MethodOptions, headers: map[string]string{
+		"Origin":                         "https://app.example.com",
+		"Access-Control-Request-Method":  http.MethodPost,
+		"Access-Control-Request-Headers": "authorization, content-type, accept, x-forwarded-access-token",
+	}})
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, got.status)
+	allowed := strings.Split(strings.ToLower(got.header.Get("Access-Control-Allow-Headers")), ",")
+	for i := range allowed {
+		allowed[i] = strings.TrimSpace(allowed[i])
+	}
+	for _, header := range []string{"authorization", "content-type", "accept", "x-forwarded-access-token"} {
+		assert.True(t, slices.Contains(allowed, header), header)
+	}
+}
+
+func TestForwardedHeaders(t *testing.T) {
+	t.Parallel()
+
+	agents := func(configs map[string]latest.AgentConfig, names ...string) *team.Team {
+		var members []*dagent.Agent
+		for _, name := range names {
+			members = append(members, dagent.New(name, ""))
+		}
+		return team.New(team.WithAgents(members...), team.WithAgentConfigs(configs))
+	}
+
+	use := forwardedHeaders(agents(map[string]latest.AgentConfig{
+		"root": {Toolsets: []latest.Toolset{
+			{Type: "mcp", Remote: latest.Remote{Headers: map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}}},
+			{Type: "openapi", Headers: map[string]string{"X-Request-Id": "${headers.x-request-id}"}},
+		}},
+		"helper": {Toolsets: []latest.Toolset{
+			{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}},
+		}},
+	}, "root", "helper"))
+	assert.True(t, use.forwards)
+	assert.True(t, use.exact)
+	assert.ElementsMatch(t, []string{forwardedToken, "X-Request-Id"}, use.names)
+
+	use = forwardedHeaders(agents(map[string]latest.AgentConfig{
+		"root": {Toolsets: []latest.Toolset{{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}}}},
+	}, "root"))
+	assert.False(t, use.forwards)
+	assert.Empty(t, use.names)
+
+	// An expression that names no header may read any.
+	use = forwardedHeaders(agents(map[string]latest.AgentConfig{
+		"root": {Toolsets: []latest.Toolset{{Type: "openapi", Headers: map[string]string{"X": "${headers[env.NAME]}"}}}},
+	}, "root"))
+	assert.True(t, use.forwards)
+	assert.False(t, use.exact)
+
+	// An imported agent keeps no config: its toolsets may read any header.
+	use = forwardedHeaders(agents(map[string]latest.AgentConfig{"root": {}}, "root", "imported"))
+	assert.True(t, use.forwards)
+	assert.False(t, use.exact)
+}
+
+func TestForwardHeaders_KeepsOnlyTheNamedHeaders(t *testing.T) {
+	t.Parallel()
+
+	stored := func(use headerUse, authToken string) http.Header {
+		var got http.Header
+		h := forwardHeaders(use, authToken)(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got = upstream.HeadersFromContext(r.Context())
+		}))
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", http.NoBody)
+		req.Header.Set(forwardedToken, "person")
+		req.Header.Set("Cookie", "session=1")
+		req.Header.Set("Authorization", "Bearer secret")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+		return got
+	}
+
+	exact := headerUse{names: []string{forwardedToken, "Authorization", "X-Absent"}, forwards: true, exact: true}
+	assert.Equal(t, http.Header{forwardedToken: {"person"}, "Authorization": {"Bearer secret"}}, stored(exact, ""))
+	assert.Equal(t, http.Header{forwardedToken: {"person"}}, stored(exact, "secret"))
+
+	all := stored(headerUse{forwards: true}, "secret")
+	assert.Equal(t, "session=1", all.Get("Cookie"))
+	assert.Empty(t, all.Values("Authorization"))
+}
+
+func TestWarnUnforwardedAuthorization(t *testing.T) {
+	t.Parallel()
+
+	var out bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	warnUnforwardedAuthorization(t.Context(), logger, []string{"Authorization"}, "")
+	warnUnforwardedAuthorization(t.Context(), logger, []string{forwardedToken}, "secret")
+	assert.Empty(t, out.String())
+
+	warnUnforwardedAuthorization(t.Context(), logger, []string{forwardedToken, "Authorization"}, "secret")
+	assert.Contains(t, out.String(), "${headers.Authorization} is never forwarded")
+}
+
+// The team loader's agents rebuild their toolsets for a run.
+func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+
+	source, err := sources.Resolve("testdata/forwarded_headers.yaml", nil)
+	require.NoError(t, err)
+	tm, err := teamloader.Load(t.Context(), source, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
+
+	use := forwardedHeaders(tm)
+	assert.True(t, use.forwards)
+	assert.True(t, use.exact)
+	assert.Equal(t, []string{forwardedToken}, use.names)
+
+	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+	srv.headers = use
+	run, err := srv.runTeam(t.Context())
+	require.NoError(t, err)
+	require.NotSame(t, tm, run)
+	shared, err := tm.Agent("root")
+	require.NoError(t, err)
+	own, err := run.Agent("root")
+	require.NoError(t, err)
+	require.Len(t, own.ToolSets(), len(shared.ToolSets()))
+	for i := range own.ToolSets() {
+		assert.NotSame(t, shared.ToolSets()[i], own.ToolSets()[i])
+	}
+	srv.disposeTeam(t.Context(), run)
 }
