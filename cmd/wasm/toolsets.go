@@ -43,7 +43,7 @@ func browserToolsets(documents map[string][]byte) teamloader.ToolsetRegistry {
 }
 
 func browserToolsetCreators(documents map[string][]byte) map[string]teamloader.ToolsetCreator {
-	sharedTodos := sync.OnceValue(func() *todo.ToolSet { return todo.New() })
+	sharedTodos := sync.OnceValue(todo.NewShared)
 	plans := sync.OnceValue(func() tools.ToolSet {
 		// Plans live in memory and there are no files to move them through.
 		return teamloader.WithToolsExcludeFilter(

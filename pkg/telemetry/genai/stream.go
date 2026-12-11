@@ -45,7 +45,7 @@ func WrapStream(span *ChatSpan, stream chat.MessageStream) chat.MessageStream {
 	return &instrumentedStream{
 		span:    span,
 		inner:   stream,
-		capture: IsContentCaptureEnabled(),
+		capture: span.capturesContent(),
 	}
 }
 

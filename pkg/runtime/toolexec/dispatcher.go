@@ -28,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 // Verdicts and sources surfaced via [HookDispatcher.NotifyApprovalDecision].
@@ -240,6 +241,10 @@ type Dispatcher struct {
 	// AppendThought binds internal scratchpad mutation to this batch's caller.
 	AppendThought func(ctx context.Context, owner any, thought string) ([]string, error)
 
+	// TodoLists binds the todo lists of this batch's conversation to its
+	// caller. May be nil: todo toolsets then keep their own lists.
+	TodoLists todo.ConversationLists
+
 	// Journal keeps track of how far each call gets, so a batch that was
 	// cut off can be processed again without running a tool twice. May be
 	// nil: every call then runs.
@@ -247,6 +252,8 @@ type Dispatcher struct {
 
 	confirmationMu         *sync.Mutex
 	fallbackConfirmationMu sync.Mutex
+	// todoOrder keeps todo results in the order their lists changed.
+	todoOrder sync.Mutex
 }
 
 // CallProgress is how far a tool call had got when its batch was last processed.
@@ -369,6 +376,7 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	run := func(tc tools.ToolCall) CallOutcome {
 		c := d.newCall(sess, em, a, tc, toolByName)
 		outcome := c.run(batchCtx)
+		c.releaseTodoOrder()
 		switch {
 		case outcome.Canceled:
 			stopOnce.Do(func() { cancelBatch(errBatchCanceledByUser) })
@@ -442,6 +450,7 @@ type call struct {
 	outOfBand bool           // true for nested actions not recorded in the model conversation
 	started   bool           // whether an out-of-band ToolCall event was emitted
 	prompted  bool           // whether an out-of-band confirmation was emitted
+	hideInput bool           // whether events, approval hooks and response transforms see the call without its arguments
 	lastError string         // latest synthesized error response
 
 	// pre_tool_use preempt-yolo lane result cache. The first
@@ -472,6 +481,12 @@ type call struct {
 	record func()
 	// journalErr is why the journal could not keep track of the call.
 	journalErr error
+
+	// todoOrderMu guards the call's hold on Dispatcher.todoOrder: a tool's
+	// background work may still use the call's runtime once it is recorded.
+	todoOrderMu   sync.Mutex
+	todoOrderHeld bool
+	todoOrderDone bool
 }
 
 // safetyLabel labels the call for the (mode × label) table: command
@@ -931,7 +946,33 @@ func (c *call) notifyApproval(ctx context.Context, decision, source string) {
 	if c.d.Hooks == nil {
 		return
 	}
-	c.d.Hooks.NotifyApprovalDecision(ctx, c.sess, c.a, c.tc, decision, source, string(c.safetyLabel().Class))
+	c.d.Hooks.NotifyApprovalDecision(ctx, c.sess, c.a, c.reportedCall(), decision, source, string(c.safetyLabel().Class))
+}
+
+// reportedCall is the call as events, approval hooks and response transforms see it.
+func (c *call) reportedCall() tools.ToolCall {
+	tc := c.tc
+	if c.hideInput {
+		tc.Function.Arguments = "{}"
+	}
+	return tc
+}
+
+// quietHookDispatcher is implemented by dispatchers whose events can leave
+// out what the hooks said.
+type quietHookDispatcher interface {
+	DispatchQuiet(ctx context.Context, a *agent.Agent, event hooks.EventType, in *hooks.Input) *hooks.Result
+}
+
+// dispatchHook dispatches event for the call. While its input is hidden, the
+// events carry no hook text and the log no hook error, which may quote that
+// input.
+func (c *call) dispatchHook(ctx context.Context, event hooks.EventType, in *hooks.Input) *hooks.Result {
+	in.ToolInputHidden = c.hideInput
+	if quiet, ok := c.d.Hooks.(quietHookDispatcher); ok && c.hideInput {
+		return quiet.DispatchQuiet(ctx, c.a, event, in)
+	}
+	return c.d.Hooks.Dispatch(ctx, c.a, event, in)
 }
 
 // logAllow emits the auto-approval debug log appropriate to the reason
@@ -1285,8 +1326,18 @@ func (r callRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.
 		d: r.c.d, sess: r.c.sess, em: r.c.em, a: r.c.a,
 		tc: tc, tool: tool, available: true, outOfBand: true,
 	}
-	c.em.EmitToolCall(tc, tool, c.a.Name())
-	result, err := tool.Handler(ctx, tc, callRuntime{c})
+	// The session store keeps what a todo call writes: transform its input as
+	// the agent's, so redact_secrets scrubs a value the script computed. No
+	// event has carried that input yet: a denial reports the call without it.
+	if tool.Category == "todo" {
+		c.hideInput = true
+		if _, blocked := c.transformToolInput(ctx); blocked {
+			return tools.ResultError(c.lastError), nil
+		}
+		c.hideInput = false
+	}
+	c.em.EmitToolCall(c.tc, tool, c.a.Name())
+	result, err := tool.Handler(ctx, c.tc, callRuntime{c})
 	response := tools.ToolCallResult{}
 	if err != nil {
 		response = *tools.ResultError(err.Error())
@@ -1294,7 +1345,7 @@ func (r callRuntime) RunTool(ctx context.Context, tc tools.ToolCall, tool tools.
 		response = *result
 	}
 	response.Output, response.Meta, response.Documents = c.transformToolResult(ctx, response.Output, response.IsError, response.Meta, response.Documents)
-	c.em.EmitToolCallResponse(tc.ID, tool, &response, response.Output, c.a.Name())
+	c.em.EmitToolCallResponse(c.tc.ID, tool, &response, response.Output, c.a.Name())
 	return result, err
 }
 
@@ -1303,6 +1354,44 @@ func (r callRuntime) AppendThought(ctx context.Context, owner any, thought strin
 		return nil, errors.New("think scratchpad unavailable in this runtime")
 	}
 	return r.c.d.AppendThought(ctx, owner, thought)
+}
+
+func (r callRuntime) UpdateTodoList(ctx context.Context, owner any, update func(todo.List) (todo.List, error)) (todo.List, error) {
+	if r.c.d.TodoLists == nil {
+		return todo.List{}, errors.New("todo lists unavailable in this runtime")
+	}
+	r.c.holdTodoOrder()
+	return r.c.d.TodoLists.UpdateTodoList(ctx, owner, update)
+}
+
+func (r callRuntime) ReadTodoList(ctx context.Context, owner any) (todo.List, error) {
+	if r.c.d.TodoLists == nil {
+		return todo.List{}, errors.New("todo lists unavailable in this runtime")
+	}
+	r.c.holdTodoOrder()
+	return r.c.d.TodoLists.ReadTodoList(ctx, owner)
+}
+
+// holdTodoOrder keeps the batch's other calls off the todo lists until this
+// call's result is recorded. A nested call records none.
+func (c *call) holdTodoOrder() {
+	c.todoOrderMu.Lock()
+	defer c.todoOrderMu.Unlock()
+	if c.outOfBand || c.todoOrderHeld || c.todoOrderDone {
+		return
+	}
+	c.d.todoOrder.Lock()
+	c.todoOrderHeld = true
+}
+
+func (c *call) releaseTodoOrder() {
+	c.todoOrderMu.Lock()
+	defer c.todoOrderMu.Unlock()
+	if c.todoOrderHeld {
+		c.d.todoOrder.Unlock()
+		c.todoOrderHeld = false
+	}
+	c.todoOrderDone = true
 }
 
 func (r callRuntime) Recall(ctx context.Context, message string) error {
@@ -1341,6 +1430,8 @@ func (r callRuntime) Supports(capability tools.Capability) bool {
 		return true
 	case tools.CapabilityRecall:
 		return r.c.d.Recall != nil
+	case tools.CapabilityTodoLists:
+		return r.c.d.TodoLists != nil
 	}
 	return false
 }
@@ -1451,10 +1542,10 @@ func (c *call) transformToolResult(ctx context.Context, payload string, isError 
 	if c.d.Hooks == nil {
 		return payload, meta, documents
 	}
-	in := NewPostToolHooksInput(c.sess, c.tc, &tools.ToolCallResult{Output: payload, IsError: isError, Meta: meta})
+	in := NewPostToolHooksInput(c.sess, c.reportedCall(), &tools.ToolCallResult{Output: payload, IsError: isError, Meta: meta})
 	in.ToolCategory = c.tool.Category
 	in.ToolDocuments = documents
-	result := c.d.Hooks.Dispatch(ctx, c.a, hooks.EventToolResponseTransform, in)
+	result := c.dispatchHook(ctx, hooks.EventToolResponseTransform, in)
 	// A canceled hook can discard its rewrite; never fall back to the untransformed payload.
 	if ctx.Err() != nil {
 		return c.cancellationMessage(ctx), nil, nil
@@ -1592,6 +1683,7 @@ func (c *call) addMessage(ctx context.Context, msg *chat.Message, res *tools.Too
 	agentMsg := session.NewAgentMessage(c.a.Name(), msg)
 	record := func() {
 		c.em.AddMessage(ctx, c.sess, agentMsg, c.a.Name())
+		c.releaseTodoOrder()
 	}
 	switch {
 	case c.d.Journal == nil:

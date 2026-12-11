@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 var (
@@ -161,6 +162,9 @@ type InMemorySessionStore struct {
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
+	todoListMu       sync.Mutex
+	todoLists        map[string]map[TodoListKey]todo.List
+	todoListOwners   map[string]string
 	messageID        atomic.Int64 // counter for message IDs, incremented via Add(1)
 }
 
@@ -275,6 +279,8 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	s.scratchpadMu.Lock()
 	defer s.scratchpadMu.Unlock()
+	s.todoListMu.Lock()
+	defer s.todoListMu.Unlock()
 	pending := []string{id}
 	seen := make(map[string]struct{})
 	for len(pending) > 0 {
@@ -307,6 +313,7 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 			delete(s.scratchpadOwners, sessionID)
 		}
 	}
+	s.deleteTodoListsLocked(seen)
 	return nil
 }
 
@@ -1147,6 +1154,9 @@ func deleteSessionTreeTx(ctx context.Context, tx *sql.Tx, id string) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM think_scratchpad WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM todo_lists WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
 		return err
 	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)

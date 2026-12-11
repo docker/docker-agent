@@ -183,6 +183,10 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 		span.SetAttributes(attribute.String("gen_ai.tool.name", input.ToolName))
 	}
 	defer span.End()
+	if input.ToolInputHidden {
+		// A model hook's prompt can quote the input.
+		ctx = genai.WithoutContentCapture(ctx)
+	}
 
 	input.HookEventName = publicEvent
 	if input.Cwd == "" {
@@ -206,7 +210,7 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 			final.ExitCode = -1
 			final.Message = err.Error()
 		}
-		annotateHookSpan(span, event, final)
+		annotateHookSpan(span, event, final, input.ToolInputHidden)
 		return final, nil
 	}
 
@@ -215,11 +219,11 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 		final = e.runPipeline(ctx, event, hooks, *input, inputJSON)
 	} else {
 		results := concurrent.MapSlice(hooks, func(hook Hook) hookResult {
-			return e.runHook(ctx, event, hook, inputJSON)
+			return e.runHook(ctx, event, hook, inputJSON, input.ToolInputHidden)
 		})
 		final = aggregate(results, event)
 	}
-	annotateHookSpan(span, event, final)
+	annotateHookSpan(span, event, final, input.ToolInputHidden)
 	return final, nil
 }
 
@@ -230,8 +234,9 @@ func (e *Executor) Dispatch(ctx context.Context, event EventType, input *Input) 
 // allowed one. The verdict booleans and short reason are unconditional
 // (they're decisions, not content); free-text fields that may contain
 // PII or LLM output (Message, AdditionalContext, SystemMessage,
-// Summary) are gated on the GenAI content-capture opt-in.
-func annotateHookSpan(span trace.Span, event EventType, r *Result) {
+// Summary) are gated on the GenAI content-capture opt-in. Hook text is
+// left out for a hidden tool input, which it may quote.
+func annotateHookSpan(span trace.Span, event EventType, r *Result, inputHidden bool) {
 	if span == nil || r == nil {
 		return
 	}
@@ -242,7 +247,7 @@ func annotateHookSpan(span trace.Span, event EventType, r *Result) {
 	if r.Decision != "" {
 		attrs = append(attrs, attribute.String("cagent.hook.decision", string(r.Decision)))
 	}
-	if r.DecisionReason != "" {
+	if r.DecisionReason != "" && !inputHidden {
 		attrs = append(attrs, attribute.String("cagent.hook.decision_reason", r.DecisionReason))
 	}
 	if EventContract(event).PermissionApproval {
@@ -257,7 +262,7 @@ func annotateHookSpan(span trace.Span, event EventType, r *Result) {
 	if r.Transition != nil {
 		attrs = append(attrs, attribute.String("cagent.hook.transition_agent", r.Transition.Agent))
 	}
-	if genai.IsContentCaptureEnabled() {
+	if genai.IsContentCaptureEnabled() && !inputHidden {
 		if r.Message != "" {
 			attrs = append(attrs, attribute.String("cagent.hook.message", r.Message))
 		}
@@ -331,7 +336,7 @@ type hookResult struct {
 // runHook resolves the hook's [HookType] in the registry, applies its
 // timeout, and returns the structured outcome. JSON-on-stdout is parsed
 // into [Output] when the handler didn't already provide one.
-func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inputJSON []byte) (result hookResult) {
+func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inputJSON []byte, inputHidden bool) (result hookResult) {
 	contentGuard := event == EventSkillContentGuard || event == EventPromptFileGuard
 	if contentGuard {
 		defer func() {
@@ -342,6 +347,13 @@ func (e *Executor) runHook(ctx context.Context, event EventType, hook Hook, inpu
 			}
 			if result.Output != nil {
 				result.Output = &Output{Continue: result.Output.Continue, Decision: result.Output.Decision}
+			}
+		}()
+	}
+	if inputHidden {
+		defer func() {
+			if result.err != nil {
+				result.err = errors.New("error withheld: it may quote the hidden tool input")
 			}
 		}()
 	}
