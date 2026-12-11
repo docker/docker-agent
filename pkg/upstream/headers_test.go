@@ -312,3 +312,34 @@ func TestNewHeaderTransport_RejectsHTTPSDowngradeRedirect(t *testing.T) {
 	require.ErrorContains(t, err, "refusing HTTPS downgrade redirect")
 	assert.Empty(t, capture.seen)
 }
+
+func TestHasPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	for value, want := range map[string]bool{
+		"Bearer ${headers.Authorization}":      true,
+		`${ headers["X-Token"] }`:              true,
+		"${headers.A || env.B}":                true,
+		"${env.TOKEN}":                         false,
+		"headers.Authorization":                false,
+		"Bearer static":                        false,
+		"${env.HEADERS}":                       false,
+		"${request_headers.X}":                 false,
+		"${env.A} and ${headers.X-Request-Id}": true,
+	} {
+		assert.Equal(t, want, HasPlaceholder(value), value)
+	}
+}
+
+func TestPlaceholderNames(t *testing.T) {
+	t.Parallel()
+
+	names := PlaceholderNames(map[string]string{
+		"Authorization": "Bearer ${headers.x-forwarded-access-token}",
+		"X-Bracket":     `${headers["b-c"]}`,
+		"X-Env":         "${env.TOKEN}",
+		"X-Again":       "${headers.X-Forwarded-Access-Token}",
+	})
+	assert.ElementsMatch(t, []string{"X-Forwarded-Access-Token", "B-C"}, names)
+	assert.Empty(t, PlaceholderNames(map[string]string{"X": "static"}))
+}

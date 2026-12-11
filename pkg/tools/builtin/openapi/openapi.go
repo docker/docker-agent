@@ -140,10 +140,9 @@ func (t *ToolSet) fetchSpec(ctx context.Context) (*v3.Document, error) {
 	}
 
 	req.Header.Set("Accept", "application/json")
-	setHeaders(req, t.headers)
+	useragent.SetIdentity(req)
 
-	client := httpclient.ClientForAllowPrivateIPs(t.timeout, t.allowPrivateIPs)
-	resp, err := client.Do(req)
+	resp, err := headerClient(t.timeout, t.allowPrivateIPs, t.specURL, t.headers).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -450,15 +449,16 @@ func sanitizeToolName(name string) string {
 	return name
 }
 
-// setHeaders sets identity headers (User-Agent, X-Docker-Agent-Version,
-// X-Docker-Desktop-Version) plus any operator-supplied custom headers on
-// an HTTP request. Header values may contain ${headers.NAME} placeholders
-// that are resolved from upstream headers stored in the request context.
-func setHeaders(req *http.Request, headers map[string]string) {
-	useragent.SetIdentity(req)
-	for k, v := range upstream.ResolveHeaders(req.Context(), headers) {
-		req.Header.Set(k, v)
+// headerClient returns a client that sends the operator-supplied headers to
+// the origin of rawURL only: a redirect elsewhere does not get them. Header
+// values may contain ${headers.NAME} placeholders, resolved from the upstream
+// headers stored in the request context.
+func headerClient(timeout time.Duration, allowPrivateIPs bool, rawURL string, headers map[string]string) *http.Client {
+	client := httpclient.ClientForAllowPrivateIPs(timeout, allowPrivateIPs)
+	if len(headers) > 0 {
+		client.Transport = upstream.NewHeaderTransportForOrigin(client.Transport, rawURL, headers)
 	}
+	return client
 }
 
 // openAPIHandler executes HTTP requests for an OpenAPI operation.
@@ -507,11 +507,9 @@ func (h *openAPIHandler) callTool(ctx context.Context, params openAPICallArgs) (
 	if expander == nil {
 		expander = (*js.Expander)(nil)
 	}
-	headers := expander.ExpandMap(ctx, h.headers)
-	setHeaders(req, headers)
+	useragent.SetIdentity(req)
 
-	client := httpclient.ClientForAllowPrivateIPs(h.timeout, h.allowPrivateIPs)
-	resp, err := client.Do(req)
+	resp, err := headerClient(h.timeout, h.allowPrivateIPs, fullURL, expander.ExpandMap(ctx, h.headers)).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}

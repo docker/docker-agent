@@ -4,16 +4,13 @@ package upstream
 
 import (
 	"context"
-	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
-	"sync"
 
 	"github.com/docker/docker-agent/pkg/js"
+	"github.com/docker/docker-agent/pkg/upstream/headertransport"
 )
 
 type contextKey struct{}
@@ -44,7 +41,7 @@ func Handler(next http.Handler) http.Handler {
 // request's context, so implementations can consult dynamic sources (e.g.
 // upstream headers stored in the context, or environment providers backed
 // by rotating credentials) without going stale on long-lived connections.
-type HeaderResolver func(ctx context.Context, headers map[string]string) map[string]string
+type HeaderResolver = headertransport.Resolver
 
 // NewHeaderTransport wraps an http.RoundTripper to set custom headers. The
 // first request pins the origin; redirects to another origin do not receive
@@ -76,76 +73,13 @@ func newHeaderTransport(base http.RoundTripper, origin string, headers map[strin
 	if resolve == nil {
 		resolve = ResolveHeaders
 	}
-	return &headerTransport{base: base, origin: parseOrigin(origin), headers: headers, resolve: resolve}
-}
-
-type headerTransport struct {
-	base       http.RoundTripper
-	originOnce sync.Once
-	origin     string
-	headers    map[string]string
-	resolve    HeaderResolver
-}
-
-func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Response != nil && req.Response.Request.URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("refusing HTTPS downgrade redirect to %q", req.URL.Redacted())
-	}
-
-	t.originOnce.Do(func() {
-		if t.origin == "" {
-			t.origin = requestOrigin(req)
-		}
-	})
-
-	req = req.Clone(req.Context())
-	if requestOrigin(req) == t.origin {
-		for key, value := range t.resolve(req.Context(), t.headers) {
-			req.Header.Set(key, value)
-		}
-	}
-	return t.base.RoundTrip(req)
+	return headertransport.New(base, origin, headers, resolve)
 }
 
 // SameOrigin reports whether target has the same scheme, host, and effective
 // port as rawURL.
 func SameOrigin(rawURL string, target *url.URL) bool {
-	return parseOrigin(rawURL) != "" && parseOrigin(rawURL) == origin(target)
-}
-
-func parseOrigin(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return origin(u)
-}
-
-func requestOrigin(req *http.Request) string {
-	if req == nil {
-		return ""
-	}
-	return origin(req.URL)
-}
-
-func origin(u *url.URL) string {
-	if u == nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.Unmap().String()
-	}
-
-	port := u.Port()
-	if port != "" && (scheme != "http" || port != "80") && (scheme != "https" || port != "443") {
-		host = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	return scheme + "://" + host
+	return headertransport.SameOrigin(rawURL, target)
 }
 
 // ResolveHeaders resolves ${headers.NAME} placeholders in header values
@@ -169,6 +103,32 @@ func ResolveHeaders(ctx context.Context, headers map[string]string) map[string]s
 	}
 
 	return js.ExpandMapFunc(headers, "headers", upstream.Get, rewriteBracketNotation)
+}
+
+// anyHeaderPlaceholderRe matches an expression that may read a request header.
+var anyHeaderPlaceholderRe = regexp.MustCompile(`\$\{[^}]*\bheaders\b`)
+
+// HasPlaceholder reports whether value may read a request header, whatever
+// the expression around it.
+func HasPlaceholder(value string) bool {
+	return anyHeaderPlaceholderRe.MatchString(value)
+}
+
+// PlaceholderNames returns the canonical names of the request headers the
+// placeholders of values read, as resolution reads them.
+func PlaceholderNames(values map[string]string) []string {
+	seen := make(map[string]bool)
+	var names []string
+	// A non-empty value lets conditional expressions read their other operands.
+	js.ExpandMapFunc(values, "headers", func(name string) string {
+		name = http.CanonicalHeaderKey(name)
+		if !seen[name] {
+			seen[name] = true
+			names = append(names, name)
+		}
+		return "x"
+	}, rewriteBracketNotation)
+	return names
 }
 
 // headerPlaceholderRe matches ${headers.NAME} and captures the header

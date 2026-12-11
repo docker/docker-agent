@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/js"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/upstream"
 	"github.com/docker/docker-agent/pkg/useragent"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -336,4 +338,73 @@ func TestAPITool_ErrorStatusCode(t *testing.T) {
 	assert.True(t, result.IsError)
 	assert.Contains(t, result.Output, "API request failed with status 500")
 	assert.Contains(t, result.Output, "internal server error")
+}
+
+// headerSink records the headers of the requests it receives.
+type headerSink struct {
+	mu   sync.Mutex
+	seen []http.Header
+}
+
+func (s *headerSink) record(r *http.Request) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen = append(s.seen, r.Header.Clone())
+}
+
+func (s *headerSink) values(name string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []string
+	for _, h := range s.seen {
+		out = append(out, h.Get(name))
+	}
+	return out
+}
+
+// A redirect to another origin must not carry the configured headers, a
+// forwarded credential least of all.
+func TestAPITool_HeadersStayOnTheEndpointOrigin(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		method string
+		status int
+	}{{http.MethodGet, http.StatusFound}, {http.MethodPost, http.StatusTemporaryRedirect}} {
+		t.Run(tc.method, func(t *testing.T) {
+			t.Parallel()
+
+			var elsewhere, origin headerSink
+			other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				elsewhere.record(r)
+				_, _ = w.Write([]byte(`{}`))
+			}))
+			t.Cleanup(other.Close)
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				origin.record(r)
+				http.Redirect(w, r, other.URL+"/landing", tc.status)
+			}))
+			t.Cleanup(endpoint.Close)
+
+			tool := New(latest.APIToolConfig{
+				Method:   tc.method,
+				Endpoint: endpoint.URL,
+				Headers: map[string]string{
+					"X-Api-Key":     "${headers.X-Forwarded-Access-Token}",
+					"Authorization": "Bearer static",
+				},
+			}, testExpander(), WithAllowPrivateIPs(true), WithHeaderResolver(upstream.ResolveHeaders))
+
+			forwarded := http.Header{}
+			forwarded.Set("X-Forwarded-Access-Token", "person-token")
+			_, err := tool.callTool(upstream.WithHeaders(t.Context(), forwarded), tools.ToolCall{Function: tools.FunctionCall{Arguments: `{}`}}, tools.NopRuntime{})
+			require.NoError(t, err)
+
+			assert.Equal(t, []string{"person-token"}, origin.values("X-Api-Key"))
+			assert.Equal(t, []string{"Bearer static"}, origin.values("Authorization"))
+			assert.Equal(t, []string{""}, elsewhere.values("X-Api-Key"))
+			assert.Equal(t, []string{""}, elsewhere.values("Authorization"))
+			assert.Equal(t, []string{useragent.Header}, elsewhere.values("User-Agent"))
+		})
+	}
 }

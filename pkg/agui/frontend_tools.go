@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -278,11 +279,11 @@ func (s *server) storeAnswers(ctx context.Context, sess *session.Session, thread
 // runs in the thread's session: the entry agent and every agent it may hand
 // the session to.
 // Catalog tools count whether or not a model of the agent can search them.
-func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
+func (s *server) checkToolNames(ctx context.Context, tm *team.Team, frontend []tools.Tool) (int, error) {
 	if len(frontend) == 0 {
 		return 0, nil
 	}
-	entry, err := s.team.AgentOrDefault(s.agentName)
+	entry, err := tm.AgentOrDefault(s.agentName)
 	if err != nil {
 		return http.StatusInternalServerError, err
 	}
@@ -302,7 +303,7 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 				taken[t.Name] = a.Name()
 			}
 		}
-		for _, h := range s.routeTargets(a) {
+		for _, h := range routeTargets(tm, a) {
 			if !seen[h] {
 				seen[h] = true
 				queue = append(queue, h)
@@ -319,7 +320,7 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 
 // routeTargets returns the agents a may switch the thread's session to:
 // handoffs, its forced handoff and its routing targets.
-func (s *server) routeTargets(a *agent.Agent) []*agent.Agent {
+func routeTargets(tm *team.Team, a *agent.Agent) []*agent.Agent {
 	targets := slices.Clone(a.Handoffs())
 	if f := a.ForceHandoff(); f != nil {
 		targets = append(targets, f)
@@ -329,7 +330,7 @@ func (s *server) routeTargets(a *agent.Agent) []*agent.Agent {
 		if name == "" {
 			continue
 		}
-		if t, err := s.team.Agent(name); err == nil {
+		if t, err := tm.Agent(name); err == nil {
 			targets = append(targets, t)
 		}
 	}

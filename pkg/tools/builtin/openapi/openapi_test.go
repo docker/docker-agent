@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/js"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/upstream"
 	"github.com/docker/docker-agent/pkg/useragent"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -716,4 +718,58 @@ type testEnvProvider map[string]string
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
 	val, found := (*p)[name]
 	return val, found
+}
+
+// Neither the spec fetch nor a call carries the configured headers to the
+// origin a redirect leads to.
+func TestOpenAPITool_HeadersStayOnTheRequestOrigin(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	got := map[string][]string{}
+	record := func(where string, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got[where] = append(got[where], r.Header.Get("X-Api-Key"))
+	}
+
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("elsewhere "+r.URL.Path, r)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(elsewhere.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("api", r)
+		http.Redirect(w, r, elsewhere.URL+"/data", http.StatusFound)
+	}))
+	t.Cleanup(api.Close)
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Test", "version": "1.0.0" },
+		"servers": [{"url": "` + api.URL + `"}],
+		"paths": {"/data": {"get": {"operationId": "getData", "responses": {"200": {"description": "ok"}}}}}
+	}`
+	specMirror := serveSpec(t, spec)
+	specServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		record("spec", r)
+		http.Redirect(w, r, specMirror.URL+"/openapi.json", http.StatusFound)
+	}))
+	t.Cleanup(specServer.Close)
+
+	forwarded := http.Header{}
+	forwarded.Set("X-Forwarded-Access-Token", "person-token")
+	ctx := upstream.WithHeaders(t.Context(), forwarded)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", map[string]string{"X-Api-Key": "${headers.X-Forwarded-Access-Token}"}).Tools(ctx)
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+	_, err = toolsList[0].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{}`}}, tools.NopRuntime{})
+	require.NoError(t, err)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, map[string][]string{
+		"spec":            {"person-token"},
+		"api":             {"person-token"},
+		"elsewhere /data": {""},
+	}, got)
 }
