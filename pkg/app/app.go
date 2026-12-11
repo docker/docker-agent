@@ -346,6 +346,40 @@ type agentThinkingLevelsProvider interface {
 	CurrentAgentThinkingLevels(ctx context.Context) []effort.Level
 }
 
+type agentThinkingLevelsForProvider interface {
+	AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level
+}
+
+type transferAgentStateProvider interface {
+	TransferAgentState() (active bool, deferredManual, current string)
+}
+
+type sessionAgentSwitcher interface {
+	SetCurrentAgentForSession(ctx context.Context, sess *session.Session, agentName string) (routeAgent string, routeGen uint64, err error)
+}
+
+var (
+	_ transferAgentStateProvider = (*runtime.LocalRuntime)(nil)
+	_ sessionAgentSwitcher       = (*runtime.LocalRuntime)(nil)
+)
+
+// CurrentAgentName returns the name of the currently active agent.
+func (a *App) CurrentAgentName(ctx context.Context) string {
+	return a.runtime.CurrentAgentName(ctx)
+}
+
+// TransferAgentState atomically reports whether the runtime has an active
+// foreground transfer, any manual switch deferred into that transfer stack,
+// and the shared current agent name. The final return value is false when the
+// runtime does not expose transfer state (e.g. remote runtimes).
+func (a *App) TransferAgentState() (active bool, deferredManual, current string, known bool) {
+	if p, ok := a.runtime.(transferAgentStateProvider); ok {
+		active, deferredManual, current = p.TransferAgentState()
+		return active, deferredManual, current, true
+	}
+	return false, "", "", false
+}
+
 // CurrentAgentThinkingLevels returns the thinking-effort levels supported by
 // the current agent's active model, or nil when the runtime cannot resolve
 // this (remote runtime, unresolvable agent/model, or a model that does not
@@ -356,6 +390,18 @@ func (a *App) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
 		return nil
 	}
 	return p.CurrentAgentThinkingLevels(ctx)
+}
+
+// AgentThinkingLevels returns the thinking-effort levels supported by the
+// named agent's active model, falling back to the current agent when
+// agentName is empty or the runtime only exposes CurrentAgentThinkingLevels.
+func (a *App) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+	if agentName != "" {
+		if p, ok := a.runtime.(agentThinkingLevelsForProvider); ok {
+			return p.AgentThinkingLevels(ctx, agentName)
+		}
+	}
+	return a.CurrentAgentThinkingLevels(ctx)
 }
 
 // CurrentAgentCommands returns the commands for the active agent
@@ -1687,6 +1733,23 @@ func (a *App) SwitchAgent(agentName string) error {
 	return a.runtime.SetCurrentAgent(a.ctx(), agentName)
 }
 
+// SwitchAgentWithRoute switches the active agent and reports the session's
+// route-agent state observed at acceptance. When linearized is true, the
+// runtime observed routeAgent/routeGen atomically with router acceptance.
+func (a *App) SwitchAgentWithRoute(agentName string) (routeAgent string, routeGen uint64, linearized bool, err error) {
+	if switcher, ok := a.runtime.(sessionAgentSwitcher); ok {
+		routeAgent, routeGen, err = switcher.SetCurrentAgentForSession(a.ctx(), a.session, agentName)
+		return routeAgent, routeGen, true, err
+	}
+	if a.session != nil {
+		routeAgent, routeGen = a.session.RouteAgentState()
+	}
+	if switchErr := a.runtime.SetCurrentAgent(a.ctx(), agentName); switchErr != nil {
+		return "", 0, false, switchErr
+	}
+	return routeAgent, routeGen, false, nil
+}
+
 // SetCurrentAgentModel sets the model for the current agent and persists
 // the override in the session. Returns an error if model switching is not
 // supported by the runtime (e.g., remote runtimes).
@@ -1730,7 +1793,15 @@ func (a *App) SetCurrentAgentModel(ctx context.Context, modelRef string) error {
 // as a model override). Returns an error wrapping [runtime.ErrUnsupported]
 // when the runtime or model cannot cycle thinking levels.
 func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error) {
-	agentName := a.runtime.CurrentAgentName(ctx)
+	return a.CycleAgentThinkingLevelFor(ctx, a.runtime.CurrentAgentName(ctx))
+}
+
+// CycleAgentThinkingLevelFor advances the named agent's thinking-effort level.
+// An empty agentName falls back to the runtime's current agent.
+func (a *App) CycleAgentThinkingLevelFor(ctx context.Context, agentName string) (effort.Level, error) {
+	if agentName == "" {
+		agentName = a.runtime.CurrentAgentName(ctx)
+	}
 	level, err := a.runtime.CycleAgentThinkingLevel(ctx, agentName)
 	if err != nil {
 		return "", err
@@ -1748,7 +1819,15 @@ func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error)
 // only. Returns an error wrapping [runtime.ErrUnsupported] when the runtime
 // or model cannot switch thinking levels.
 func (a *App) SetAgentThinkingLevel(ctx context.Context, level effort.Level) (effort.Level, error) {
-	agentName := a.runtime.CurrentAgentName(ctx)
+	return a.SetAgentThinkingLevelFor(ctx, a.runtime.CurrentAgentName(ctx), level)
+}
+
+// SetAgentThinkingLevelFor sets the named agent's thinking-effort level.
+// An empty agentName falls back to the runtime's current agent.
+func (a *App) SetAgentThinkingLevelFor(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	if agentName == "" {
+		agentName = a.runtime.CurrentAgentName(ctx)
+	}
 	applied, err := a.runtime.SetAgentThinkingLevel(ctx, agentName, level)
 	if err != nil {
 		return "", err

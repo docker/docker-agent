@@ -312,6 +312,11 @@ type appModel struct {
 	// buildCommandCategories is a function that returns the list of command categories.
 	buildCommandCategories func(context.Context, tea.Model) []commands.Category
 
+	// commandCategoriesApp overrides the app used by the default command
+	// category builder while constructing components for a specific tab before
+	// m.application switches to it (or for background restored tabs).
+	commandCategoriesApp *app.App
+
 	appName    string
 	appVersion string
 
@@ -552,8 +557,16 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		cancelThemes:  cancelThemes,
 		themeChanges:  make(chan messages.ThemeFileChangedMsg),
 		toolRenderers: tooldefaults.NewRegistry(),
-		buildCommandCategories: func(ctx context.Context, _ tea.Model) []commands.Category {
-			return commanddefaults.BuildCommandCategories(ctx, initialApp)
+		buildCommandCategories: func(ctx context.Context, model tea.Model) []commands.Category {
+			targetApp := initialApp
+			if am, ok := model.(*appModel); ok && am != nil {
+				if am.commandCategoriesApp != nil {
+					targetApp = am.commandCategoriesApp
+				} else if am.application != nil {
+					targetApp = am.application
+				}
+			}
+			return commanddefaults.BuildCommandCategories(ctx, targetApp)
 		},
 		supervisor:                    sv,
 		tabBar:                        tb,
@@ -586,11 +599,11 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	}
 
 	// Create initial editor (after options are applied so command builder is set)
-	initialEditor := editor.New(historyStore, m.editorOpts()...)
+	initialEditor := editor.New(historyStore, m.editorOptsFor(initialApp)...)
 	initialTab.editor = initialEditor
 
 	// Create initial chat page (after options are applied so leanMode is set)
-	initialChatPage := chat.New(m.ar, m.ctx(), initialApp, initialSessionState, append(m.chatPageOpts(), m.runLifecycleOption(initialTab))...)
+	initialChatPage := chat.New(m.ar, m.ctx(), initialApp, initialSessionState, append(m.chatPageOptsFor(initialApp), m.runLifecycleOption(initialTab))...)
 	initialChatPage.SetRoutingID(sessID)
 	initialTab.chatPage = initialChatPage
 
@@ -721,7 +734,15 @@ func (m *appModel) reapplyKeyboardEnhancements() {
 }
 
 func (m *appModel) commandCategories() []commands.Category {
+	return m.commandCategoriesFor(m.application)
+}
+
+func (m *appModel) commandCategoriesFor(a *app.App) []commands.Category {
+	prev := m.commandCategoriesApp
+	m.commandCategoriesApp = a
+	defer func() { m.commandCategoriesApp = prev }()
 	categories := m.buildCommandCategories(m.ctx(), m)
+	categories = m.bindEffortCompletion(categories, a)
 	if len(m.disabledCommands) == 0 {
 		return categories
 	}
@@ -746,9 +767,13 @@ func (m *appModel) commandCategories() []commands.Category {
 // chatPageOpts returns the chat.PageOption slice derived from the current
 // appModel configuration (e.g. lean mode).
 func (m *appModel) chatPageOpts() []chat.PageOption {
+	return m.chatPageOptsFor(m.application)
+}
+
+func (m *appModel) chatPageOptsFor(a *app.App) []chat.PageOption {
 	opts := []chat.PageOption{
 		chat.WithToolRenderers(m.toolRenderers),
-		chat.WithCommandParser(commands.NewParser(m.commandCategories()...)),
+		chat.WithCommandParser(commands.NewParser(m.commandCategoriesFor(a)...)),
 		chat.WithLayoutSettings(m.layoutSettings),
 		chat.WithSendMode(m.sendMode),
 		chat.WithInterruptMode(m.interruptMode),
@@ -766,16 +791,16 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 	return opts
 }
 
-// editorOpts returns the editor.Option slice derived from the current appModel.
-func (m *appModel) editorOpts() []editor.Option {
+// editorOptsFor returns the editor.Option slice bound to a.
+func (m *appModel) editorOptsFor(a *app.App) []editor.Option {
 	opts := []editor.Option{
 		editor.WithAnimationRuntime(m.ar),
 		editor.WithCompletions(
-			completions.NewCommandCompletion(m.commandCategories()),
+			completions.NewCommandCompletion(m.commandCategoriesFor(a)),
 			completions.NewFileCompletion(m.ctx()),
 		),
 	}
-	if m.application.IsReadOnly() {
+	if a != nil && a.IsReadOnly() {
 		opts = append(opts, editor.WithReadOnly())
 	}
 	return opts
@@ -787,17 +812,18 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	m.resetResizeGrips()
 	m.cancelSidebarPlanEdit()
 	tab := m.ensureTab(tabID)
+	tab.resetAgentRoutingState()
 	if tab.chatPage != nil {
 		m.retireAttention(tab)
 		chat.Cleanup(tab.chatPage)
 	}
 	ss := service.NewSessionState(sess)
 	ss.SetCurrentAgentName(sess.AgentName)
-	opts := append(m.chatPageOpts(), m.runLifecycleOption(tab))
+	opts := append(m.chatPageOptsFor(a), m.runLifecycleOption(tab))
 	cp := chat.New(m.ar, m.ctx(), a, ss, opts...)
 	cp.Update(m.planSidebarData)
 	cp.SetRoutingID(tabID)
-	ed := editor.New(m.history, m.editorOpts()...)
+	ed := editor.New(m.history, m.editorOptsFor(a)...)
 
 	tab.chatPage = cp
 	tab.sessionState = ss
@@ -1681,7 +1707,16 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleChangeModel(msg.ModelRef)
 
 	case messages.SetThinkingLevelMsg:
-		return m.handleSetThinkingLevel(msg.Level)
+		return m.handleSetThinkingLevel(msg)
+
+	case thinkingLevelActionResult:
+		return m.handleThinkingLevelActionResult(msg)
+
+	case effortPickerLoadResult:
+		return m.handleEffortPickerLoaded(msg)
+
+	case effortCompletionLoadResult:
+		return m.handleEffortCompletionLoaded(msg)
 
 	// --- Theme picker ---
 
@@ -2720,16 +2755,10 @@ func (m *appModel) switchFocus() (tea.Model, tea.Cmd) {
 		if cmd := m.activeTab.editor.TryStartArgumentCompletion(); cmd != nil {
 			return m, cmd
 		}
-		// Otherwise, accept a pending suggestion if there is one.
-		if suggestionCmd := m.activeTab.editor.AcceptSuggestion(); suggestionCmd != nil {
-			return m, tea.Batch(suggestionCmd, m.syncComposerHeight())
-		}
-		if bar := m.attachmentBar(); bar != nil && bar.CanExpand() {
-			cmd := m.setPanelFocus(PanelAttachments)
+		if cmd := m.tryStartAsyncHarnessEffortCompletion(); cmd != nil {
 			return m, cmd
 		}
-		cmd := m.setPanelFocus(PanelContent)
-		return m, cmd
+		return m.fallbackEditorTab()
 	case PanelAttachments:
 		cmd := m.setPanelFocus(PanelContent)
 		return m, cmd
@@ -2738,6 +2767,21 @@ func (m *appModel) switchFocus() (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 	return m, nil
+}
+
+// fallbackEditorTab runs the normal Tab action after argument completion has
+// been ruled out: accept a pending ghost suggestion, or move focus out of the
+// editor.
+func (m *appModel) fallbackEditorTab() (tea.Model, tea.Cmd) {
+	if suggestionCmd := m.activeTab.editor.AcceptSuggestion(); suggestionCmd != nil {
+		return m, tea.Batch(suggestionCmd, m.syncComposerHeight())
+	}
+	if bar := m.attachmentBar(); bar != nil && bar.CanExpand() {
+		cmd := m.setPanelFocus(PanelAttachments)
+		return m, cmd
+	}
+	cmd := m.setPanelFocus(PanelContent)
+	return m, cmd
 }
 
 func (m *appModel) canReuseUsageView(msg tea.Msg) bool {

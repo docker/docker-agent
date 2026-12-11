@@ -334,11 +334,12 @@ func mergeExcludedTools(parent, child []string) []string {
 // Use as `defer r.swapCurrentAgent(ctx, parent, childSessionID, from, to, evts)()` so the
 // swap takes effect immediately and the restore runs at function exit.
 func (r *LocalRuntime) swapCurrentAgent(ctx context.Context, parent *session.Session, childSessionID string, from, to *agent.Agent, evts EventSink) func() {
+	announcedManualSeq := r.agents.manualSequence()
 	evts.Emit(AgentSwitching(true, from.Name(), to.Name()))
 	r.executeOnAgentSwitchHooks(ctx, from, parent.ID, from.Name(), to.Name(), agentSwitchKindTransferTask)
 	r.transferEmitMu.Lock()
 	defer r.transferEmitMu.Unlock()
-	token := r.agents.pushTransfer(childSessionID, to.Name())
+	token := r.agents.pushTransferAfter(childSessionID, to.Name(), announcedManualSeq)
 	evts.Emit(AgentInfo(to.Name(), agentModelLabel(ctx, to), to.Description(), to.WelcomeMessage()))
 	return func() {
 		r.executeOnAgentSwitchHooks(ctx, from, parent.ID, to.Name(), from.Name(), agentSwitchKindTransferTaskReturn)

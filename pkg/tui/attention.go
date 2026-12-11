@@ -23,7 +23,11 @@ func isTabStateEvent(msg tea.Msg) bool {
 
 // applyTabEvent runs only in Update, where visibility and event order are authoritative.
 func (m *appModel) applyTabEvent(tab *tabModel, msg tea.Msg) tea.Cmd {
-	if tab == nil || tab.state == nil || !isTabStateEvent(msg) {
+	if tab == nil || !isTabStateEvent(msg) {
+		return nil
+	}
+	tab.applyAgentRoutingEvent(m.tabRootSessionID(tab), msg)
+	if tab.state == nil {
 		return nil
 	}
 	if m.programStatus != nil {
@@ -49,6 +53,19 @@ func (m *appModel) applyTabEvent(tab *tabModel, msg tea.Msg) tea.Cmd {
 		cmds = append(cmds, core.CmdHandler(messages.BellMsg{}))
 	}
 	return tea.Batch(cmds...)
+}
+
+func (m *appModel) tabRootSessionID(tab *tabModel) string {
+	if tab == nil {
+		return ""
+	}
+	if tab == m.activeTab && m.application != nil && m.application.Session() != nil {
+		return m.application.Session().ID
+	}
+	if tab.state != nil {
+		return tab.state.SessionID()
+	}
+	return ""
 }
 
 func (m *appModel) refreshTabs() tea.Cmd {

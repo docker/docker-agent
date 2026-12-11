@@ -11,6 +11,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelinfo"
@@ -126,7 +127,11 @@ func (r *LocalRuntime) resolveAgentThinkingLevels(ctx context.Context, agentName
 		return nil, "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		return harnessThinkingLevels(a.Harness())
+		caps, err := r.harnessThinkingLevels(ctx, a.Harness())
+		if err != nil {
+			return nil, "", err
+		}
+		return caps.Levels, caps.Current, nil
 	}
 
 	return r.resolveThinkingLevelsForModels(ctx, a.EffectiveModels())
@@ -140,7 +145,16 @@ func (r *LocalRuntime) resolveAgentThinkingLevels(ctx context.Context, agentName
 // vocabulary, because SetAgentThinkingLevel hard-rejects any level outside
 // it.
 func (r *LocalRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
-	supported, _, err := r.resolveAgentThinkingLevels(ctx, r.currentAgentName())
+	return r.AgentThinkingLevels(ctx, r.currentAgentName())
+}
+
+// AgentThinkingLevels returns the thinking-effort levels supported by the
+// named agent's active model. An empty agentName resolves the current agent.
+func (r *LocalRuntime) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+	if agentName == "" {
+		agentName = r.currentAgentName()
+	}
+	supported, _, err := r.resolveAgentThinkingLevels(ctx, agentName)
 	if err != nil {
 		return nil
 	}
@@ -168,7 +182,7 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 		return "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		return applyHarnessThinkingLevel(ctx, a, pick)
+		return r.applyHarnessThinkingLevel(ctx, a, pick)
 	}
 
 	models := a.EffectiveModels()
@@ -204,42 +218,77 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 // harnessEffortLevels are the harness.effort values config validation accepts.
 var harnessEffortLevels = []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh, effort.Max}
 
-// harnessThinkingLevels returns the levels a harness agent's effort can take
-// and its current one, "" while the CLI picks it.
-func harnessThinkingLevels(cfg *latest.HarnessConfig) ([]effort.Level, effort.Level, error) {
-	if cfg.Type != "claude-code" && cfg.Type != "command-code" && cfg.Type != "antigravity" {
-		return nil, "", fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+// harnessThinkingLevels returns the levels a harness agent's effort can take,
+// its current one ("" while the CLI picks it), and any normalized execution
+// model required alongside an explicit effort. Antigravity resolves model- and
+// account-specific levels via its [harness.EffortResolver] provider;
+// claude-code and command-code use the static CLI effort vocabulary.
+// Other harness types return ErrUnsupported without invoking the harness
+// factory, keeping read-only inspection lazy.
+func (r *LocalRuntime) harnessThinkingLevels(ctx context.Context, cfg *latest.HarnessConfig) (harness.EffortCapabilities, error) {
+	switch cfg.Type {
+	case "claude-code", "command-code":
+		return harness.EffortCapabilities{
+			Levels:  slices.Clone(harnessEffortLevels),
+			Current: effort.Level(cfg.Effort),
+		}, nil
+	case "antigravity":
+		if p, err := r.newHarnessProvider(cfg); err == nil {
+			if resolver, ok := p.(harness.EffortResolver); ok {
+				caps, err := resolver.SupportedEffortLevels(ctx)
+				if err != nil || len(caps.Levels) == 0 {
+					return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+				}
+				return caps, nil
+			}
+		}
+		return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+	default:
+		return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
 	}
-	return slices.Clone(harnessEffortLevels), effort.Level(cfg.Effort), nil
 }
 
 // harnessThinkingLabel is agentThinkingLabel for a harness agent.
-func harnessThinkingLabel(cfg *latest.HarnessConfig) string {
-	_, current, err := harnessThinkingLevels(cfg)
+func (r *LocalRuntime) harnessThinkingLabel(ctx context.Context, cfg *latest.HarnessConfig) string {
+	caps, err := r.harnessThinkingLevels(ctx, cfg)
 	switch {
 	case err != nil:
 		return ""
-	case current == "":
+	case caps.Current == "":
 		return "adaptive"
 	default:
-		return string(current)
+		return string(caps.Current)
 	}
 }
 
 // applyHarnessThinkingLevel is applyAgentThinkingLevel for a harness agent:
-// its next turns pass the picked level to the CLI.
-func applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
-	supported, current, err := harnessThinkingLevels(a.Harness())
+// its next turns pass the picked level (and any validated normalized model) to
+// the CLI. Serialized by thinkingMu so rapid Shift+Tab commands during a cold
+// capability lookup advance sequentially instead of collapsing onto the same
+// starting tier.
+func (r *LocalRuntime) applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
+	r.thinkingMu.Lock()
+	defer r.thinkingMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	caps, err := r.harnessThinkingLevels(ctx, a.Harness())
 	if err != nil {
 		return "", err
 	}
 
-	next, err := pick(supported, current)
+	next, err := pick(caps.Levels, caps.Current)
 	if err != nil {
 		return "", err
 	}
 
-	a.SetHarnessEffort(string(next))
+	if caps.Model != "" {
+		a.SetHarnessEffortWithModel(string(next), caps.Model)
+	} else {
+		a.SetHarnessEffort(string(next))
+	}
 	slog.InfoContext(ctx, "Set agent thinking level", "agent", a.Name(), "level", next)
 	return next, nil
 }

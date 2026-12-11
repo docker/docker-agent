@@ -33,14 +33,15 @@ import (
 // so the mock runtime stays small and focused on the runtime.Runtime
 // surface.
 type mockRuntime struct {
-	store session.Store
+	store       session.Store
+	setAgentErr error
 }
 
 func (m *mockRuntime) CurrentAgentInfo(ctx context.Context) runtime.CurrentAgentInfo {
 	return runtime.CurrentAgentInfo{}
 }
 func (m *mockRuntime) CurrentAgentName(context.Context) string              { return "mock" }
-func (m *mockRuntime) SetCurrentAgent(_ context.Context, name string) error { return nil }
+func (m *mockRuntime) SetCurrentAgent(_ context.Context, name string) error { return m.setAgentErr }
 func (m *mockRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
@@ -906,11 +907,65 @@ func (m *liveSessionsMockRuntime) CompactLiveSession(_ context.Context, sessionI
 type thinkingLevelsMockRuntime struct {
 	mockRuntime
 
-	levels []effort.Level
+	currentAgent      string
+	activeTransfer    bool
+	deferredManual    string
+	levels            []effort.Level
+	levelsByAgent     map[string][]effort.Level
+	lastCycleAgent    string
+	lastSetAgent      string
+	lastSetLevel      effort.Level
+	lastLevelsQueried string
+}
+
+func (m *thinkingLevelsMockRuntime) TransferAgentState() (bool, string, string) {
+	current := m.currentAgent
+	if current == "" {
+		current = "mock"
+	}
+	return m.activeTransfer, m.deferredManual, current
+}
+
+func (m *thinkingLevelsMockRuntime) SetCurrentAgentForSession(_ context.Context, sess *session.Session, name string) (string, uint64, error) {
+	if m.setAgentErr != nil {
+		return "", 0, m.setAgentErr
+	}
+	m.currentAgent = name
+	if sess == nil {
+		return "", 0, nil
+	}
+	routeAgent, routeGen := sess.RouteAgentState()
+	return routeAgent, routeGen, nil
+}
+
+func (m *thinkingLevelsMockRuntime) CurrentAgentName(context.Context) string {
+	if m.currentAgent != "" {
+		return m.currentAgent
+	}
+	return "mock"
 }
 
 func (m *thinkingLevelsMockRuntime) CurrentAgentThinkingLevels(context.Context) []effort.Level {
 	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) AgentThinkingLevels(_ context.Context, agentName string) []effort.Level {
+	m.lastLevelsQueried = agentName
+	if m.levelsByAgent != nil {
+		return m.levelsByAgent[agentName]
+	}
+	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) CycleAgentThinkingLevel(_ context.Context, agentName string) (effort.Level, error) {
+	m.lastCycleAgent = agentName
+	return effort.High, nil
+}
+
+func (m *thinkingLevelsMockRuntime) SetAgentThinkingLevel(_ context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	m.lastSetAgent = agentName
+	m.lastSetLevel = level
+	return level, nil
 }
 
 func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
@@ -919,15 +974,120 @@ func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
 	app := New(t.Context(), &mockRuntime{}, session.New())
 	assert.Nil(t, app.CurrentAgentThinkingLevels(t.Context()),
 		"runtimes without a thinking-levels resolution degrade to no /effort candidates")
+	assert.Nil(t, app.AgentThinkingLevels(t.Context(), "coder"))
 }
 
 func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T) {
 	t.Parallel()
 
-	rt := &thinkingLevelsMockRuntime{levels: []effort.Level{effort.Low, effort.Medium, effort.High}}
+	rt := &thinkingLevelsMockRuntime{
+		currentAgent: "reviewer",
+		levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+		levelsByAgent: map[string][]effort.Level{
+			"coder":    {effort.Low, effort.High},
+			"reviewer": {effort.Low, effort.Medium, effort.High},
+		},
+	}
 	app := New(t.Context(), rt, session.New())
 
+	assert.Equal(t, "reviewer", app.CurrentAgentName(t.Context()))
 	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, app.CurrentAgentThinkingLevels(t.Context()))
+	assert.Equal(t, []effort.Level{effort.Low, effort.High}, app.AgentThinkingLevels(t.Context(), "coder"))
+	assert.Equal(t, "coder", rt.lastLevelsQueried)
+}
+
+func TestApp_ThinkingLevelFor_TargetsNamedAgentInsteadOfCurrent(t *testing.T) {
+	t.Parallel()
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "reviewer"}
+	app := New(t.Context(), rt, session.New())
+
+	applied, err := app.SetAgentThinkingLevelFor(t.Context(), "coder", effort.High)
+	require.NoError(t, err)
+	assert.Equal(t, effort.High, applied)
+	assert.Equal(t, "coder", rt.lastSetAgent)
+	assert.Equal(t, effort.High, rt.lastSetLevel)
+
+	cycled, err := app.CycleAgentThinkingLevelFor(t.Context(), "coder")
+	require.NoError(t, err)
+	assert.Equal(t, effort.High, cycled)
+	assert.Equal(t, "coder", rt.lastCycleAgent)
+
+	// Empty agent name falls back to the runtime's current agent.
+	_, err = app.SetAgentThinkingLevelFor(t.Context(), "", effort.Low)
+	require.NoError(t, err)
+	assert.Equal(t, "reviewer", rt.lastSetAgent)
+
+	_, err = app.CycleAgentThinkingLevelFor(t.Context(), "")
+	require.NoError(t, err)
+	assert.Equal(t, "reviewer", rt.lastCycleAgent)
+}
+
+func TestApp_TransferAgentState(t *testing.T) {
+	t.Parallel()
+
+	unsupported := New(t.Context(), &mockRuntime{}, session.New())
+	active, deferred, current, known := unsupported.TransferAgentState()
+	assert.False(t, active)
+	assert.Empty(t, deferred)
+	assert.Empty(t, current)
+	assert.False(t, known)
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "worker"}
+	supported := New(t.Context(), rt, session.New())
+	active, deferred, current, known = supported.TransferAgentState()
+	assert.False(t, active)
+	assert.Empty(t, deferred)
+	assert.Equal(t, "worker", current)
+	assert.True(t, known)
+
+	rt.activeTransfer = true
+	rt.deferredManual = "reviewer"
+	active, deferred, current, known = supported.TransferAgentState()
+	assert.True(t, active)
+	assert.Equal(t, "reviewer", deferred)
+	assert.Equal(t, "worker", current)
+	assert.True(t, known)
+}
+
+func TestApp_SwitchAgentWithRoute(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New()
+	sess.SetRouted()
+	sess.SetRouteAgent("specialist")
+	_, wantGen := sess.RouteAgentState()
+
+	unsupported := New(t.Context(), &mockRuntime{}, sess)
+	routeAgent, routeGen, linearized, err := unsupported.SwitchAgentWithRoute("reviewer")
+	require.NoError(t, err)
+	assert.Equal(t, "specialist", routeAgent)
+	assert.Equal(t, wantGen, routeGen)
+	assert.False(t, linearized)
+
+	unsupportedErr := New(t.Context(), &mockRuntime{setAgentErr: errors.New("unknown agent")}, sess)
+	routeAgent, routeGen, linearized, err = unsupportedErr.SwitchAgentWithRoute("missing")
+	require.Error(t, err)
+	assert.Empty(t, routeAgent)
+	assert.Zero(t, routeGen)
+	assert.False(t, linearized)
+
+	rt := &thinkingLevelsMockRuntime{currentAgent: "root"}
+	supported := New(t.Context(), rt, sess)
+	routeAgent, routeGen, linearized, err = supported.SwitchAgentWithRoute("reviewer")
+	require.NoError(t, err)
+	assert.Equal(t, "specialist", routeAgent)
+	assert.Equal(t, wantGen, routeGen)
+	assert.True(t, linearized)
+	assert.Equal(t, "reviewer", rt.currentAgent)
+
+	rt.setAgentErr = errors.New("unknown agent")
+	routeAgent, routeGen, linearized, err = supported.SwitchAgentWithRoute("missing")
+	require.Error(t, err)
+	assert.Empty(t, routeAgent)
+	assert.Zero(t, routeGen)
+	assert.True(t, linearized)
+	assert.Equal(t, "reviewer", rt.currentAgent)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {

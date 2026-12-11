@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"log/slog"
+	"slices"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
+	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/page/chat"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/service/supervisor"
@@ -18,6 +20,12 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/service/tuistate"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
+
+type transferHop struct {
+	from      string
+	to        string
+	activated bool
+}
 
 // tabModel owns the UI state keyed by a runtime tab ID, not the session-store ID.
 // A restored tab can exist before its editor and chat page are initialized.
@@ -28,6 +36,20 @@ type tabModel struct {
 	editor        editor.Editor
 	sessionState  *service.SessionState
 
+	// deferredManualAgent and deferredTransferAgent back the fallback path for
+	// runtimes that do not expose TransferAgentState.
+	deferredManualAgent   string
+	deferredTransferAgent string
+	// routeOverrideAgent preserves an accepted handleSwitchAgent selection over
+	// a stale session-local RouteAgent only while the session's route generation
+	// still matches routeOverrideGen (invalidated by any SetRouteAgent update).
+	routeOverrideAgent string
+	routeOverrideGen   uint64
+	// activeTransfers tracks in-flight foreground transfer_task hops; activated
+	// flips once AgentInfo(to) confirms pushTransfer ran (AgentSwitching(true)
+	// arrives before on_agent_switch hooks and pushTransfer).
+	activeTransfers []transferHop
+
 	// Non-nil until the saved conversation is loaded on first activation.
 	pendingRestore          *string
 	pendingUsage            *runtime.TokenUsageEvent
@@ -35,6 +57,94 @@ type tabModel struct {
 	needsInit               bool
 	// Keys are runtime event pointers; retain every prompt's unfinished input.
 	attentionDialogs map[tea.Msg]dialog.Dialog
+}
+
+func (t *tabModel) resetAgentRoutingState() {
+	if t == nil {
+		return
+	}
+	t.deferredManualAgent = ""
+	t.deferredTransferAgent = ""
+	t.routeOverrideAgent = ""
+	t.routeOverrideGen = 0
+	t.activeTransfers = nil
+}
+
+func (t *tabModel) hasActivatedTransfer() bool {
+	if t == nil {
+		return false
+	}
+	for _, hop := range t.activeTransfers {
+		if hop.activated {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *tabModel) applyAgentRoutingEvent(rootSessionID string, msg tea.Msg) {
+	if t == nil {
+		return
+	}
+	switch ev := msg.(type) {
+	case *runtime.StreamStartedEvent:
+		if (rootSessionID == "" || ev.SessionID == rootSessionID) &&
+			t.deferredManualAgent != "" && ev.AgentName == t.deferredManualAgent {
+			t.deferredManualAgent = ""
+			t.deferredTransferAgent = ""
+		}
+	case *runtime.StreamStoppedEvent:
+		if rootSessionID == "" || ev.SessionID == rootSessionID {
+			t.activeTransfers = nil
+			t.deferredManualAgent = ""
+			t.deferredTransferAgent = ""
+		}
+	case messages.StreamCancelledMsg:
+		t.activeTransfers = nil
+		t.deferredManualAgent = ""
+		t.deferredTransferAgent = ""
+	case *runtime.AgentInfoEvent:
+		for i, hop := range slices.Backward(t.activeTransfers) {
+			if !hop.activated && hop.to == ev.AgentName {
+				t.activeTransfers[i].activated = true
+				break
+			}
+		}
+	case *runtime.AgentSwitchingEvent:
+		if ev.Switching {
+			if t.deferredManualAgent != "" && ev.FromAgent == t.deferredManualAgent &&
+				(t.deferredTransferAgent == "" || ev.ToAgent != t.deferredTransferAgent) {
+				t.deferredManualAgent = ""
+				t.deferredTransferAgent = ""
+			}
+			t.activeTransfers = append(t.activeTransfers, transferHop{
+				from: ev.FromAgent,
+				to:   ev.ToAgent,
+			})
+		} else {
+			t.popTransferHop(ev.ToAgent, ev.FromAgent)
+			if len(t.activeTransfers) == 0 &&
+				(t.deferredTransferAgent == "" || ev.FromAgent == t.deferredTransferAgent) {
+				t.deferredManualAgent = ""
+				t.deferredTransferAgent = ""
+			}
+		}
+	}
+}
+
+func (t *tabModel) popTransferHop(from, to string) {
+	for i, hop := range slices.Backward(t.activeTransfers) {
+		if hop.activated && hop.from == from && hop.to == to {
+			t.activeTransfers = slices.Delete(t.activeTransfers, i, i+1)
+			return
+		}
+	}
+	for i, hop := range slices.Backward(t.activeTransfers) {
+		if hop.from == from && hop.to == to {
+			t.activeTransfers = slices.Delete(t.activeTransfers, i, i+1)
+			return
+		}
+	}
 }
 
 func (m *appModel) ensureTab(tabID string) *tabModel {
@@ -104,11 +214,11 @@ func (m *appModel) restoreInstanceTabs(ctx context.Context, sv *supervisor.Super
 		tm := m.ensureTab(tab.Session.ID)
 		ss := service.NewSessionState(tab.Session)
 		ss.SetCurrentAgentName(tab.Session.AgentName)
-		cp := chat.New(m.ar, m.ctx(), tab.App, ss, append(m.chatPageOpts(), m.runLifecycleOption(tm))...)
+		cp := chat.New(m.ar, m.ctx(), tab.App, ss, append(m.chatPageOptsFor(tab.App), m.runLifecycleOption(tm))...)
 		cp.SetRoutingID(tab.Session.ID)
 		tm.sessionState = ss
 		tm.chatPage = cp
-		tm.editor = editor.New(m.history, m.editorOpts()...)
+		tm.editor = editor.New(m.history, m.editorOptsFor(tab.App)...)
 		tm.needsInit = true
 
 		id := sv.AddSession(ctx, tab.App, tab.Session, tab.WorkingDir, tab.Cleanup)

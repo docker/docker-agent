@@ -252,8 +252,8 @@ type LocalRuntime struct {
 	team          *team.Team
 	agents        *agentRouter
 	// transferEmitMu serializes transfer stack transitions and handoffs with their
-	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
-	// never held across hooks).
+	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu -> sess.mu;
+	// never held across hooks or TUI calls).
 	transferEmitMu            sync.Mutex
 	resumeChan                chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
 	tracer                    trace.Tracer
@@ -448,6 +448,11 @@ type LocalRuntime struct {
 	// pauseCh is non-nil and open while /pause has paused the run loop;
 	// nil otherwise. See TogglePause and waitIfPaused.
 	pauseCh chan struct{}
+
+	// thinkingMu serializes concurrent harness thinking-level updates so rapid
+	// Shift+Tab presses during an async capability lookup step sequentially
+	// instead of reading the same starting level.
+	thinkingMu sync.Mutex
 }
 
 type Opt func(*LocalRuntime)
@@ -922,6 +927,22 @@ func (r *LocalRuntime) SetCurrentAgent(_ context.Context, agentName string) erro
 	return r.agents.SetValidated(agentName)
 }
 
+// SetCurrentAgentForSession validates and accepts agentName on the router while
+// atomically observing sess's route-agent state at the acceptance point.
+func (r *LocalRuntime) SetCurrentAgentForSession(_ context.Context, sess *session.Session, agentName string) (routeAgent string, routeGen uint64, err error) {
+	return r.agents.SetValidatedForSession(sess, agentName)
+}
+
+// TransferAgentState atomically reports whether a foreground transfer currently
+// owns the shared current-agent slot, any explicit manual switch deferred onto
+// transferBase during the active transfer stack, and the shared current agent.
+func (r *LocalRuntime) TransferAgentState() (active bool, deferredManual, current string) {
+	if r.agents == nil {
+		return false, "", ""
+	}
+	return r.agents.transferSnapshot()
+}
+
 func (r *LocalRuntime) CurrentAgentCommands(context.Context) types.Commands {
 	return r.CurrentAgent().Commands()
 }
@@ -1254,7 +1275,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 // display. A harness agent shows its effort, "adaptive" while its CLI picks it.
 func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
 	if a.HasHarness() {
-		return harnessThinkingLabel(a.Harness())
+		return r.harnessThinkingLabel(ctx, a.Harness())
 	}
 	models := a.EffectiveModels()
 	if len(models) == 0 {

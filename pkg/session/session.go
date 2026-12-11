@@ -483,6 +483,7 @@ type Session struct {
 	// shared runtime agent, so the shared entry agent survives every request.
 	routed     bool
 	routeAgent string
+	routeGen   uint64
 
 	// ParentID indicates this is a sub-session created by task transfer.
 	// Sub-sessions are not persisted as standalone entries; they are embedded
@@ -1849,11 +1850,20 @@ func (s *Session) RouteAgent() string {
 	return s.routeAgent
 }
 
+// RouteAgentState atomically returns the session-local routed agent and a
+// monotonic generation counter incremented on every SetRouteAgent call.
+func (s *Session) RouteAgentState() (string, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.routeAgent, s.routeGen
+}
+
 // SetRouteAgent selects the session-local active agent; "" returns to the entry agent.
 func (s *Session) SetRouteAgent(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routeAgent = name
+	s.routeGen++
 }
 
 // WithAgentName pins this session to a specific agent. When set, RunStream

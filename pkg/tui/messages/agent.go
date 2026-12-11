@@ -36,6 +36,10 @@ type (
 	ChangeModelMsg struct{ ModelRef string }
 
 	// SetThinkingLevelMsg sets the reasoning-effort level of the current
-	// agent's model (/effort command). An empty Level shows usage.
-	SetThinkingLevelMsg struct{ Level string }
+	// agent's model (/effort command). An empty Level opens the picker.
+	// Target, when non-nil, scopes a picker selection to its originating tab/session.
+	SetThinkingLevelMsg struct {
+		Level  string
+		Target any
+	}
 )
