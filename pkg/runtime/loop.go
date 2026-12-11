@@ -203,9 +203,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
-	firstScope := r.acquireSessionToolsetScope(ctx, sess, func(restoreCtx context.Context) {
-		r.RestoreSessionToolsetState(restoreCtx, sess)
-	})
+	r.acquireSessionToolsetScope(ctx, sess, r.teamAgents())
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
@@ -423,16 +421,6 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 	}
 
-	restoredAgents := make(map[string]struct{})
-	if firstScope {
-		for _, name := range r.team.AgentNames() {
-			restoredAgents[name] = struct{}{}
-		}
-	} else {
-		r.restoreAgentToolsetState(ctx, sess, a)
-		restoredAgents[a.Name()] = struct{}{}
-	}
-
 	agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 	if err != nil {
 		r.emitError(ctx, sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sink)
@@ -570,10 +558,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 
 		r.emitAgentWarnings(a, sink)
 
-		if _, ok := restoredAgents[a.Name()]; !ok {
-			r.restoreAgentToolsetState(ctx, sess, a)
-			restoredAgents[a.Name()] = struct{}{}
-		}
+		r.hydrateSessionAgent(ctx, sess, a)
 
 		agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 		if err != nil {

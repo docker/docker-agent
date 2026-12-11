@@ -159,9 +159,7 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	nonInteractiveCtx = tools.WithDiscoveryTimeout(nonInteractiveCtx, r.toolListTimeout)
 	if sess != nil && sess.ID != "" {
 		nonInteractiveCtx = tools.WithStateScope(nonInteractiveCtx, sess.ID)
-		r.acquireSessionToolsetScope(nonInteractiveCtx, sess, func(restoreCtx context.Context) {
-			r.RestoreSessionToolsetState(restoreCtx, sess)
-		})
+		r.acquireSessionToolsetScope(nonInteractiveCtx, sess, r.teamAgents())
 		defer r.releaseSessionToolsetScope(nonInteractiveCtx, sess)
 	}
 	r.emitToolsProgressively(nonInteractiveCtx, a, send)

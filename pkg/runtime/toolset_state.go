@@ -15,6 +15,13 @@ type sessionToolsetScope struct {
 	mu      sync.Mutex
 	refs    int
 	retired bool
+	// hydrated holds the agents whose persisted state was restored into this
+	// live scope. Each agent is restored once, before its first holder uses
+	// it: restoring again would replace activations made since. Guarded by mu.
+	hydrated map[string]struct{}
+	// saveMu serializes snapshotting and publishing toolset state so a save
+	// that snapshots earlier cannot overwrite a later one.
+	saveMu sync.Mutex
 }
 
 func toolsetStateAttributeKey(agentName, stateKey string) string {
@@ -74,6 +81,13 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 	statefuls := collectStatefulToolSets(a, sess.ExtraToolSets)
 	if len(statefuls) == 0 {
 		return false
+	}
+
+	// Take the snapshot under the lock so whichever save publishes last also
+	// snapshotted last and carries every activation made before it.
+	if entry := r.liveToolsetScope(sess.ID); entry != nil {
+		entry.saveMu.Lock()
+		defer entry.saveMu.Unlock()
 	}
 
 	scopedCtx := tools.WithStateScope(ctx, sess.ID)
@@ -154,9 +168,71 @@ func (r *LocalRuntime) discardToolsetCallState(ctx context.Context, sess *sessio
 	}
 }
 
-func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, restoreFirst func(scopedCtx context.Context)) bool {
+// liveToolsetScope returns the live scope entry for sessID, or nil when no
+// caller holds the session's toolset scope.
+func (r *LocalRuntime) liveToolsetScope(sessID string) *sessionToolsetScope {
+	r.toolsetScopeMu.Lock()
+	defer r.toolsetScopeMu.Unlock()
+	return r.toolsetScopes[sessID]
+}
+
+// hydrateLocked restores the persisted state of each agent not yet restored
+// into the live scope. entry.mu must be held.
+func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent) {
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		if _, ok := entry.hydrated[a.Name()]; ok {
+			continue
+		}
+		r.restoreAgentToolsetState(ctx, sess, a)
+		if entry.hydrated == nil {
+			entry.hydrated = make(map[string]struct{})
+		}
+		entry.hydrated[a.Name()] = struct{}{}
+	}
+}
+
+// hydrateSessionAgent restores a's persisted state into the session's live
+// scope unless a holder already did. Without a live scope it restores directly.
+func (r *LocalRuntime) hydrateSessionAgent(ctx context.Context, sess *session.Session, a *agent.Agent) {
+	if sess == nil || a == nil {
+		return
+	}
+	entry := r.liveToolsetScope(sess.ID)
+	if entry == nil {
+		r.restoreAgentToolsetState(ctx, sess, a)
+		return
+	}
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.retired {
+		return
+	}
+	r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, []*agent.Agent{a})
+}
+
+// teamAgents returns every agent of the runtime's team.
+func (r *LocalRuntime) teamAgents() []*agent.Agent {
+	if r.team == nil {
+		return nil
+	}
+	var agents []*agent.Agent
+	for _, name := range r.team.AgentNames() {
+		if a, err := r.team.Agent(name); err == nil && a != nil {
+			agents = append(agents, a)
+		}
+	}
+	return agents
+}
+
+// acquireSessionToolsetScope takes a reference on the session's live toolset
+// scope and, before returning, restores the persisted state of each of agents
+// that no earlier holder restored.
+func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, agents []*agent.Agent) {
 	if sess == nil || sess.ID == "" {
-		return false
+		return
 	}
 	sessID := sess.ID
 	for {
@@ -177,12 +253,9 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 			continue
 		}
 		entry.refs++
-		first := entry.refs == 1
-		if first && restoreFirst != nil {
-			restoreFirst(tools.WithStateScope(ctx, sessID))
-		}
+		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents)
 		entry.mu.Unlock()
-		return first
+		return
 	}
 }
 

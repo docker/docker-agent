@@ -945,13 +945,7 @@ func (r *LocalRuntime) withSessionToolsetScope(ctx context.Context, sess *sessio
 		return fn(ctx)
 	}
 	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
-	r.acquireSessionToolsetScope(scopedCtx, sess, func(restoreCtx context.Context) {
-		if a != nil {
-			if _, attrs := sess.ToolsetStateSnapshot(); len(attrs) > 0 {
-				r.restoreAgentToolsetState(restoreCtx, sess, a)
-			}
-		}
-	})
+	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a})
 	defer r.releaseSessionToolsetScope(scopedCtx, sess)
 	return fn(scopedCtx)
 }
@@ -962,13 +956,7 @@ func (r *LocalRuntime) withSessionCommandScope(ctx context.Context, sess *sessio
 	}
 	a := r.CurrentAgent()
 	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
-	r.acquireSessionToolsetScope(scopedCtx, sess, func(restoreCtx context.Context) {
-		if a != nil {
-			if _, attrs := sess.ToolsetStateSnapshot(); len(attrs) > 0 {
-				r.restoreAgentToolsetState(restoreCtx, sess, a)
-			}
-		}
-	})
+	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a})
 	defer r.releaseSessionToolsetScope(scopedCtx, sess)
 
 	resolved := fn(scopedCtx)
