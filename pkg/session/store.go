@@ -382,6 +382,14 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 // AddMessage adds a message to a session at the next position.
 // Returns the ID of the created message (for in-memory, this is a simple counter).
 func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, false)
+}
+
+func (s *InMemorySessionStore) AddRunPrompt(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, true)
+}
+
+func (s *InMemorySessionStore) addMessage(sessionID string, msg *Message, runPrompt bool) (int64, error) {
 	if sessionID == "" {
 		return 0, ErrEmptyID
 	}
@@ -393,9 +401,21 @@ func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, m
 	// concurrently by another goroutine (snapshotItems → cloneMessage),
 	// and writing msg.ID directly races with those reads.
 	stored := cloneMessage(msg)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if promptID, rowID := stored.userMessageKey(); runPrompt && (promptID != "" || rowID != 0) {
+		for _, item := range slices.Backward(session.Messages) {
+			if item.Message != nil {
+				storedPrompt, storedRow := item.Message.userMessageKey()
+				if (promptID != "" && promptID == storedPrompt) || (rowID != 0 && rowID == storedRow) {
+					return item.Message.ID, nil
+				}
+			}
+		}
+	}
 	id := s.messageID.Add(1)
 	stored.ID = id
-	session.AddMessage(stored)
+	session.addMessageLocked(stored)
 	return id, nil
 }
 
@@ -757,8 +777,14 @@ func (s *SQLiteSessionStore) AddSession(ctx context.Context, session *Session) e
 		return err
 	}
 
-	// Insert all messages into session_items
-	for position, item := range session.Messages {
+	// Imported sessions can contain prompts that never passed through AddMessage.
+	session.mu.Lock()
+	for i := range session.Messages {
+		item := &session.Messages[i]
+		item.Message = item.Message.withPromptID()
+	}
+	session.mu.Unlock()
+	for position, item := range session.MessagesSnapshot() {
 		if err := s.addItemTx(ctx, tx, session.ID, position, item); err != nil {
 			return fmt.Errorf("adding item at position %d: %w", position, err)
 		}
@@ -862,6 +888,7 @@ func (s *SQLiteSessionStore) GetSession(ctx context.Context, id string) (*Sessio
 
 // sessionItemRow holds the raw data from a session_items row
 type sessionItemRow struct {
+	id             int64
 	position       int
 	itemType       string
 	agentName      sql.NullString
@@ -880,7 +907,7 @@ type sessionItemRow struct {
 // resolving sub-sessions (q is s.db in both cases today).
 func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, '')
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, '')
 		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
 	if err != nil {
 		return nil, err
@@ -892,7 +919,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 	var rawRows []sessionItemRow
 	for rows.Next() {
 		var row sessionItemRow
-		if err := rows.Scan(&row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON); err != nil {
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, row)
@@ -914,13 +941,11 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 			if err := json.Unmarshal([]byte(row.messageJSON.String), &chatMsg); err != nil {
 				return nil, fmt.Errorf("unmarshaling message at position %d: %w", row.position, err)
 			}
-			items = append(items, Item{
-				Message: &Message{
-					AgentName: row.agentName.String,
-					Message:   chatMsg,
-					Implicit:  row.implicit,
-				},
-			})
+			msg := &Message{AgentName: row.agentName.String, Message: chatMsg, Implicit: row.implicit}
+			if !row.implicit && chatMsg.Role == chat.MessageRoleUser && chatMsg.MessageID == "" {
+				msg.ID = row.id
+			}
+			items = append(items, NewMessageItem(msg))
 
 		case "subsession":
 			// Skip if subsession_id is NULL (can happen if the sub-session was deleted
@@ -1310,8 +1335,25 @@ func (s *SQLiteSessionStore) Close() error {
 	return err
 }
 
-// AddMessage adds a message to a session at the next position.
-// Returns the ID of the created message item.
+// Only explicit user messages are idempotent. Assistant stream attempts and
+// other internal messages have their own persistence rules.
+func (m *Message) userMessageKey() (promptID string, rowID int64) {
+	if m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		return "", 0
+	}
+	if m.Message.MessageID != "" {
+		return m.Message.MessageID, 0
+	}
+	return "", m.ID
+}
+
+const storedUserMessage = `SELECT id FROM session_items
+	WHERE session_id = ? AND item_type = 'message' AND NOT COALESCE(implicit, 0)
+	AND json_extract(message_json, '$.role') = 'user'
+	AND (id = ? OR NULLIF(json_extract(message_json, '$.message_id'), '') = ?)
+	ORDER BY position DESC LIMIT 1`
+
+// AddMessage adds a message to a session at the next position and returns its item ID.
 func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, msg *Message) (int64, error) {
 	if sessionID == "" {
 		return 0, ErrEmptyID
@@ -1337,6 +1379,39 @@ func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, m
 	}
 
 	slog.DebugContext(ctx, "[STORE] AddMessage", "session_id", sessionID, "message_id", id, "role", msg.Message.Role, "agent", msg.AgentName)
+	return id, nil
+}
+
+// AddRunPrompt records the initial prompt only once across repeated runs.
+func (s *SQLiteSessionStore) AddRunPrompt(ctx context.Context, sessionID string, msg *Message) (int64, error) {
+	if sessionID == "" {
+		return 0, ErrEmptyID
+	}
+	promptID, rowID := msg.userMessageKey()
+	if promptID == "" && rowID == 0 {
+		return s.AddMessage(ctx, sessionID, msg)
+	}
+	data, err := json.Marshal(msg.Message)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling prompt: %w", err)
+	}
+	return s.addUserMessage(ctx, sessionID, promptID, rowID, string(data), msg.AgentName)
+}
+
+// Check and insert in one statement so writers cannot append the same prompt twice.
+func (s *SQLiteSessionStore) addUserMessage(ctx context.Context, sessionID, promptID string, rowID int64, messageJSON, agentName string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'message', ?, ?, 0
+		 WHERE NOT EXISTS (`+storedUserMessage+`) RETURNING id`,
+		sessionID, sessionID, agentName, messageJSON, sessionID, rowID, promptID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, storedUserMessage, sessionID, rowID, promptID).Scan(&id)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("storing user message: %w", err)
+	}
 	return id, nil
 }
 

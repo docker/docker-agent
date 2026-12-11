@@ -2252,14 +2252,16 @@ func (sm *SessionManager) AddMessage(ctx context.Context, sessionID string, msg 
 		}
 	}()
 
-	_, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
+	rowID, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
 	if err != nil {
 		return err
 	}
 
-	// If the session is actively running, update the in-memory session
 	if ok && rt.session != nil {
-		rt.session.AddMessage(msg)
+		// A prompt without a client ID is identified by its stored row on retry.
+		live := *msg
+		live.ID = rowID
+		rt.session.AddMessage(&live)
 	}
 
 	return nil

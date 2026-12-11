@@ -327,20 +327,19 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// announced it already.
 	var prompt chat.Message
 	var promptEvent *UserMessageEvent
+	var input *session.Message
 	if starting && sess.SendUserMessage {
-		if msg, position, ok := sess.Prompt(); ok {
-			prompt = msg
+		if item, position, ok := sess.PromptItem(); ok {
+			prompt = item.Message
 			if resume == nil {
 				promptEvent = userMessageEvent(prompt, sess.ID, position).(*UserMessageEvent)
+				input = promptEvent.sessionMessage()
+				// Older transcripts only have the database row ID.
+				input.ID = item.ID
+				if prompt.CreatedAt != "" {
+					input.Message.CreatedAt = prompt.CreatedAt
+				}
 			}
-		}
-	}
-	var input *session.Message
-	if promptEvent != nil {
-		input = promptEvent.sessionMessage()
-		// Keep the in-memory prompt's creation time so stored and live transcripts agree.
-		if prompt.CreatedAt != "" {
-			input.Message.CreatedAt = prompt.CreatedAt
 		}
 	}
 	if resume == nil {
@@ -355,7 +354,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 		// A durable run stored its prompt as it began.
 		if rec == nil {
-			r.storeMessage(ctx, sess, input)
+			r.persist(ctx, sess, "run prompt", func(ctx context.Context, store session.Store) error {
+				if prompts, ok := store.(interface {
+					AddRunPrompt(context.Context, string, *session.Message) (int64, error)
+				}); ok {
+					_, err := prompts.AddRunPrompt(ctx, sess.ID, input)
+					return err
+				}
+				_, err := store.AddMessage(ctx, sess.ID, input)
+				return err
+			})
 		}
 		sink.Emit(promptEvent)
 	}

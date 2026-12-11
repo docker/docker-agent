@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -88,4 +89,92 @@ func TestRunStream_AnnouncesAPromptASideRequestLandedBehind(t *testing.T) {
 	require.Len(t, announced, 1)
 	assert.Equal(t, "build it", announced[0].Message)
 	assert.Equal(t, 0, announced[0].SessionPosition)
+}
+
+// A retry still announces the prompt to clients, but it is not new input.
+func TestRunStream_PersistsEachPromptOnce(t *testing.T) {
+	t.Parallel()
+	for _, durable := range []bool{false, true} {
+		name := "local"
+		if durable {
+			name = "durable"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "session.db"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = store.Close() })
+
+			prov := &countingProvider{id: "test/failing", failCount: 100, err: errors.New("400 bad request")}
+			root := agent.New("root", "test agent", agent.WithModel(prov), agent.WithFallbackRetries(-1))
+			agents := team.New(team.WithAgents(root))
+			opts := []Opt{WithSessionStore(store), WithSessionCompaction(false), WithModelStore(mockModelStore{})}
+			var rt Runtime
+			if durable {
+				rt, err = NewDurableRuntime(ctx, agents, opts...)
+			} else {
+				rt, err = NewLocalRuntime(ctx, agents, opts...)
+			}
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = rt.Close() })
+
+			run := func(sess *session.Session, want int) {
+				t.Helper()
+				var announced int
+				for event := range rt.RunStream(ctx, sess) {
+					if _, ok := event.(*UserMessageEvent); ok {
+						announced++
+					}
+				}
+				assert.Equal(t, 1, announced)
+				stored, err := store.GetSession(ctx, sess.ID)
+				require.NoError(t, err)
+				var prompts []string
+				for _, msg := range stored.GetAllMessages() {
+					if msg.Message.Role == chat.MessageRoleUser {
+						prompts = append(prompts, msg.Message.Content)
+					}
+				}
+				assert.Len(t, prompts, want)
+				for _, prompt := range prompts {
+					assert.Equal(t, "build it", prompt)
+				}
+			}
+
+			fresh := session.New(session.WithUserMessage("build it"))
+			run(fresh, 1)
+			run(fresh, 1)
+			fresh.AddMessage(session.UserMessage("build it"))
+			run(fresh, 2)
+
+			prestored := session.New(session.WithUserMessage("build it"))
+			require.NoError(t, store.AddSession(ctx, prestored))
+			run(prestored, 1)
+
+			// Run the same imported object the host saved, without reloading it.
+			rawPrompt := func() *session.Message {
+				return &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "build it"}}
+			}
+			imported := session.New()
+			imported.Messages = []session.Item{session.NewMessageItem(rawPrompt())}
+			require.NoError(t, store.AddSession(ctx, imported))
+			run(imported, 1)
+			imported.AddMessage(rawPrompt())
+			run(imported, 2)
+
+			// Old database rows still have only a row ID.
+			legacy := session.New()
+			require.NoError(t, store.AddSession(ctx, legacy))
+			_, err = store.AddMessage(ctx, legacy.ID, rawPrompt())
+			require.NoError(t, err)
+			loaded, err := store.GetSession(ctx, legacy.ID)
+			require.NoError(t, err)
+			prompts := loaded.GetAllMessages()
+			require.Len(t, prompts, 1)
+			prompt := prompts[0]
+			require.Empty(t, prompt.Message.MessageID)
+			run(loaded, 1)
+		})
+	}
 }
