@@ -56,6 +56,9 @@ var (
 type sourceProbe struct {
 	done chan struct{}
 	err  error
+	// joiners counts callers that joined this probe instead of starting
+	// their own; guarded by ToolSet.mu.
+	joiners int
 }
 
 type deferredSource struct {
@@ -441,6 +444,7 @@ func (d *ToolSet) startOrJoinProbe(probeCtx context.Context, source *deferredSou
 		return nil, true, false
 	}
 	if source.probing != nil {
+		source.probing.joiners++
 		return source.probing, false, true
 	}
 

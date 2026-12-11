@@ -1415,7 +1415,7 @@ func TestLocalRuntime_ReleaseSerializedWithNextTurnAcquire(t *testing.T) {
 	}()
 
 	// Give the new turn time to attempt scope acquisition while ReleaseState is blocked.
-	time.Sleep(25 * time.Millisecond)
+	time.Sleep(25 * time.Millisecond) //nolint:forbidigo // no observable point: the turn blocks on the scope mutex; the fix passes at any timing
 	close(ts.releaseProceed)
 
 	<-listingDone
@@ -1542,6 +1542,7 @@ func (p runtimeEnvProvider) Get(_ context.Context, name string) (string, bool) {
 
 type remoteMCPStub struct {
 	*mcp.Toolset
+
 	tools []tools.Tool
 }
 

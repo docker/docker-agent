@@ -843,6 +843,17 @@ func (c *cancelAwareMockToolSet) Tools(ctx context.Context) ([]tools.Tool, error
 	return c.list, nil
 }
 
+// inFlightProbeJoiners reports how many callers joined the first source's
+// in-flight probe, or -1 when no probe is running.
+func inFlightProbeJoiners(d *ToolSet) int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if len(d.sources) == 0 || d.sources[0].probing == nil {
+		return -1
+	}
+	return d.sources[0].probing.joiners
+}
+
 func TestDeferredToolset_JoinedProbeRetriesWhenFirstWaiterCancels(t *testing.T) {
 	t.Parallel()
 
@@ -876,8 +887,9 @@ func TestDeferredToolset_JoinedProbeRetriesWhenFirstWaiterCancels(t *testing.T) 
 		done2 <- listed
 	}()
 
-	// Let caller 2 join the in-flight probe before cancelling caller 1.
-	time.Sleep(20 * time.Millisecond)
+	// Cancel caller 1 only once caller 2 has joined its in-flight probe, so
+	// caller 2 can recover late_tool only by retrying.
+	require.Eventually(t, func() bool { return inFlightProbeJoiners(dt) == 1 }, 2*time.Second, time.Millisecond)
 	cancel1()
 
 	<-done1

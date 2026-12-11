@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"maps"
+	"slices"
 	"strings"
 )
 
@@ -113,8 +114,7 @@ func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
 }
 
 func findHistoryAnchor(convItems []Item) (msgID, callID string, occur, afterAnchor int) {
-	for i := len(convItems) - 1; i >= 0; i-- {
-		item := convItems[i]
+	for i, item := range slices.Backward(convItems) {
 		if !item.IsMessage() || item.Message == nil {
 			continue
 		}
