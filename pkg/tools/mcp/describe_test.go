@@ -148,3 +148,42 @@ func TestToolsetSourceIdentity_StdioArgsAndSecrets(t *testing.T) {
 	assert.Check(t, !strings.Contains(tsB.SourceIdentity(), "secret-stdio-2"))
 	assert.Check(t, !strings.Contains(tsA.SourceIdentity(), "@org/mcp-a"))
 }
+
+func TestToolsetSourceIdentity_GatewayRefs(t *testing.T) {
+	t.Parallel()
+
+	newGateway := func(name, ref string) *GatewayToolset {
+		gt, err := NewGatewayToolset(t.Context(), name, ref, nil, nil, nil, "")
+		assert.NilError(t, err)
+		return gt
+	}
+
+	github := newGateway("", "github-official")
+	notion := newGateway("", "notion")
+	assert.Check(t, is.Equal(github.SourceIdentity(), "mcp(ref=github-official)"))
+	assert.Check(t, github.SourceIdentity() != notion.SourceIdentity())
+	assert.Check(t, is.Equal(github.SourceIdentity(), newGateway("", "github-official").SourceIdentity()))
+	assert.Check(t, is.Equal(newGateway("gh", "github-official").SourceIdentity(), "mcp(ref=github-official name=gh)"))
+}
+
+func TestToolsetSourceIdentity_RemoteStableAcrossCredentialRotation(t *testing.T) {
+	t.Parallel()
+
+	ctx := WithOAuthTokenStore(t.Context(), NewInMemoryTokenStore())
+	remote := func(url string, env testEnvProvider) *Toolset {
+		return NewRemoteToolsetFromConfig(ctx, latest.Toolset{
+			Type:   "mcp",
+			Remote: latest.Remote{URL: url, TransportType: "sse"},
+		}, env)
+	}
+
+	const url = "https://mcp.example.com/sse?key=${env.API_KEY}"
+	before := remote(url, testEnvProvider{"API_KEY": "rotating-key-one"})
+	after := remote(url, testEnvProvider{"API_KEY": "rotating-key-two"})
+	assert.Check(t, is.Equal(before.SourceIdentity(), after.SourceIdentity()))
+	assert.Check(t, !strings.Contains(before.SourceIdentity(), "rotating-key-one"))
+	assert.Check(t, !strings.Contains(before.SourceIdentity(), "API_KEY"))
+
+	otherPath := remote("https://mcp.example.com/other?key=${env.API_KEY}", testEnvProvider{"API_KEY": "rotating-key-one"})
+	assert.Check(t, before.SourceIdentity() != otherPath.SourceIdentity())
+}

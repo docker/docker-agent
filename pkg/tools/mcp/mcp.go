@@ -169,6 +169,10 @@ func remoteToolsetFromConfig(ctx context.Context, toolset latest.Toolset, envPro
 		lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle),
 	)
 	ts.SetStandaloneSSE(toolset.Remote.StandaloneSSE)
+	// Identify the server by its configured URL template, not the expanded
+	// URL: rotating a ${env.X} credential must not unbind saved activations,
+	// while distinct configured endpoints keep distinct identities.
+	ts.sourceIdentity = buildRemoteIdentity(toolset.Name, toolset.Remote.URL, toolset.Remote.TransportType)
 	return ts
 }
 
@@ -575,6 +579,16 @@ func buildRemoteDescription(rawURL, transport string) string {
 		return "mcp(remote transport=" + transport + ")"
 	}
 	return "mcp(remote host=" + u.Host + " transport=" + transport + ")"
+}
+
+// buildGatewayIdentity identifies a catalog (ref: docker:...) toolset by its
+// server ref, which is stable across declaration reordering and carries no
+// secrets.
+func buildGatewayIdentity(name, mcpServerName string) string {
+	if name != "" {
+		return fmt.Sprintf("mcp(ref=%s name=%s)", mcpServerName, name)
+	}
+	return "mcp(ref=" + mcpServerName + ")"
 }
 
 // buildRemoteIdentity constructs a stable, opaque identity for a remote
