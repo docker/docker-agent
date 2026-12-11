@@ -66,6 +66,10 @@ type activeRuntimes struct {
 	deleteDone     chan struct{}
 	awaitingDelete <-chan struct{}
 	replacedBy     *activeRuntimes
+
+	// drainPending limits a blocked modelSwitch to one finishDetach waiter.
+	// Idle list/status probes otherwise queue a goroutine per poll.
+	drainPending atomic.Bool
 }
 
 // unlockModelSwitch releases modelSwitch and, if a same-ID replacement is
@@ -112,6 +116,13 @@ type SessionManager struct {
 	// afterStoreDelete is a test seam for the gap between the store delete and
 	// the manager teardown in DeleteSession.
 	afterStoreDelete func()
+
+	// onDetachDeleteSkip runs while finishDetach still holds streaming, after
+	// it left a closing attachment registered because a delete is in flight.
+	// Tests retry finishDetach in that window. Nil outside tests.
+	onDetachDeleteSkip func()
+	// onDetachDrain runs when a modelSwitch drain goroutine is spawned.
+	onDetachDrain func()
 
 	// beforePersistActiveSession is a test seam for the persistence lock boundary.
 	beforePersistActiveSession func()
@@ -524,7 +535,8 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 	// finishes: if the previous attachment committed metadata, those fields are
 	// applied to this session before replacement writes persist; if it was
 	// deleted, this replacement is torn down and queued writes are rejected.
-	// Only this session ID waits, and AttachRuntime itself does not block.
+	// Only this session ID waits. An in-flight write is drained in the
+	// background; a write that already finished is inherited before return.
 	sm.mux.Lock()
 	prev, replaced := sm.runtimeSessions.Load(sessionID)
 	if replaced && prev.deleted.Load() {
@@ -546,34 +558,49 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 	sm.registerRecallHandler(sessionID, rt)
 
 	var deleteWait <-chan struct{}
-	var waitModelSwitch bool
+	var inheritedBefore map[string]string
+	inheritNow := false
+	waitAsync := false
 	if replaced {
 		if prev.deleteDone != nil {
 			deleteWait = prev.deleteDone
 		} else if prev.awaitingDelete != nil {
 			deleteWait = prev.awaitingDelete
 		}
-		if deleteWait != nil {
+		switch {
+		case deleteWait != nil:
 			prev.replacedBy = rs
 			rs.awaitingDelete = deleteWait
+			waitAsync = true
+		case prev.modelSwitch.TryLock():
+			if prev.deleted.Load() || rs.deleted.Load() {
+				prev.modelSwitch.Unlock()
+				sm.clearDeletedReplacementLocked(sessionID, rs)
+			} else {
+				// The lock is free, so a write that committed before
+				// handoffWaiting is already on prev.session. Inherit it
+				// before returning: an idle replacement must detach inline.
+				inheritedBefore = sm.snapshotHandoff(prev, rs)
+				prev.modelSwitch.Unlock()
+				inheritNow = true
+			}
+		default:
+			waitAsync = true
 		}
-		prev.handoffMu.Lock()
-		if prev.modelSwitch.TryLock() {
-			// Free now, but a write may have committed since prev was marked.
-			waitModelSwitch = len(prev.handoffCommits) > 0
-			prev.modelSwitch.Unlock()
-		} else {
-			waitModelSwitch = true
-		}
-		prev.handoffMu.Unlock()
 	}
 
-	if deleteWait == nil && !waitModelSwitch {
+	if !inheritNow && !waitAsync {
 		rs.modelSwitch.Unlock()
-	} else {
-		go sm.drainReplacedAttachment(sessionID, prev, rs, deleteWait, waitModelSwitch)
 	}
 	sm.mux.Unlock()
+	if inheritNow {
+		// Model apply can do provider work; do it without sm.mux, but before
+		// return so a run cannot observe the previous provider.
+		sm.applyInheritedModels(context.WithoutCancel(ctx), sessionID, rs, inheritedBefore)
+		rs.unlockModelSwitch()
+	} else if waitAsync {
+		go sm.drainReplacedAttachment(context.WithoutCancel(ctx), sessionID, prev, rs, deleteWait)
+	}
 	sm.markReady()
 	return &RuntimeAttachment{sm: sm, sessionID: sessionID, rs: rs}
 }
@@ -581,10 +608,11 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 // drainReplacedAttachment waits for any in-flight DeleteSession or metadata
 // write on prev before releasing rs.modelSwitch. If prev was deleted, rs is
 // torn down so queued writes fail with ErrSessionNotRunning instead of
-// upserting the deleted row back. Otherwise, committed metadata mutations from
-// prev are applied to rs.session and forwarded in case another replacement is
-// already chained behind rs.
-func (sm *SessionManager) drainReplacedAttachment(sessionID string, prev, rs *activeRuntimes, deleteWait <-chan struct{}, waitModelSwitch bool) {
+// upserting the deleted row back. Otherwise the replacement inherits prev's
+// committed metadata, including a write that finished before handoffWaiting
+// was set and so never landed in handoffCommits, and applies the resulting
+// model to the replacement runtime before a run can start.
+func (sm *SessionManager) drainReplacedAttachment(ctx context.Context, sessionID string, prev, rs *activeRuntimes, deleteWait <-chan struct{}) {
 	if deleteWait != nil {
 		<-deleteWait
 		if prev.deleted.Load() || rs.deleted.Load() {
@@ -594,29 +622,78 @@ func (sm *SessionManager) drainReplacedAttachment(sessionID string, prev, rs *ac
 		}
 	}
 
-	var commits []func(*session.Session)
-	if waitModelSwitch {
-		prev.modelSwitch.Lock()
-		prev.handoffMu.Lock()
-		commits = prev.handoffCommits
-		prev.handoffCommits = nil
-		prev.handoffMu.Unlock()
-		prevDeleted := prev.deleted.Load()
-		prev.modelSwitch.Unlock()
+	sm.handoffReplacement(ctx, sessionID, prev, rs)
+	rs.unlockModelSwitch()
+}
 
-		if prevDeleted || rs.deleted.Load() {
-			sm.tearDownDeletedReplacement(sessionID, rs)
-			rs.unlockModelSwitch()
-			return
-		}
+// handoffReplacement copies prev's committed metadata onto the replacement and
+// applies the resulting model overrides to its runtime. Caller holds rs.modelSwitch.
+func (sm *SessionManager) handoffReplacement(ctx context.Context, sessionID string, prev, rs *activeRuntimes) {
+	if prev == nil || rs == nil {
+		return
 	}
+	prev.modelSwitch.Lock()
+	if prev.deleted.Load() || rs.deleted.Load() {
+		prev.modelSwitch.Unlock()
+		sm.tearDownDeletedReplacement(sessionID, rs)
+		return
+	}
+	before := sm.snapshotHandoff(prev, rs)
+	prev.modelSwitch.Unlock()
+	sm.applyInheritedModels(ctx, sessionID, rs, before)
+}
 
-	if len(commits) > 0 && rs.session != nil && rs.session != prev.session {
-		for _, apply := range commits {
+// snapshotHandoff moves prev's committed metadata onto rs. Caller holds prev.modelSwitch.
+func (sm *SessionManager) snapshotHandoff(prev, rs *activeRuntimes) map[string]string {
+	prev.handoffMu.Lock()
+	commits := prev.handoffCommits
+	prev.handoffCommits = nil
+	prev.handoffMu.Unlock()
+
+	var before map[string]string
+	if rs.session == nil || prev.session == nil {
+		return nil
+	}
+	before, _ = rs.session.ModelStateSnapshot()
+	if rs.session == prev.session {
+		return before
+	}
+	// A write that committed before handoffWaiting was set never landed in
+	// commits, but it is already on prev.session. Copy that snapshot, then
+	// overlay recorded commits so a chained replacement still sees them.
+	rs.session.InheritPersistedMetadata(prev.session)
+	for _, apply := range commits {
+		if apply != nil {
 			apply(rs.session)
 		}
 	}
-	rs.unlockModelSwitch(commits...)
+	return before
+}
+
+// applyInheritedModels pushes the replacement session's model onto its runtime
+// before a run can observe the previous provider. Clears drop overrides the
+// stale clone still had. Failures are logged: a stored override that no longer
+// resolves must not wedge the handoff.
+func (sm *SessionManager) applyInheritedModels(ctx context.Context, sessionID string, rs *activeRuntimes, before map[string]string) {
+	if rs == nil || rs.runtime == nil || rs.session == nil || !rs.runtime.SupportsModelSwitching() {
+		return
+	}
+	after, _ := rs.session.ModelStateSnapshot()
+	for agent, model := range after {
+		if err := rs.runtime.SetAgentModel(ctx, agent, model); err != nil {
+			slog.WarnContext(ctx, "Failed to apply inherited model override",
+				"session_id", sessionID, "agent", agent, "model", model, "error", err)
+		}
+	}
+	for agent := range before {
+		if _, ok := after[agent]; ok {
+			continue
+		}
+		if err := rs.runtime.SetAgentModel(ctx, agent, ""); err != nil {
+			slog.WarnContext(ctx, "Failed to clear inherited model override",
+				"session_id", sessionID, "agent", agent, "error", err)
+		}
+	}
 }
 
 func (sm *SessionManager) tearDownDeletedReplacement(sessionID string, rs *activeRuntimes) {
@@ -759,6 +836,13 @@ func (a *RuntimeAttachment) ownsSessionLocked() bool {
 // same guard for a moment, so a detach that lands during one of those probes
 // must be finished by the probe's release.
 func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
+	sm.finishDetachPass(sessionID, rs, true)
+}
+
+// finishDetachPass is finishDetach. retryAfterDeleteSkip is set on the first
+// pass only: a failed DELETE can call back while this pass still holds
+// streaming, lose TryLock, and never retry on its own.
+func (sm *SessionManager) finishDetachPass(sessionID string, rs *activeRuntimes, retryAfterDeleteSkip bool) {
 	if !rs.closing.Load() {
 		return
 	}
@@ -775,22 +859,44 @@ func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
 	// it afterwards and its release calls finishDetach again.
 	if !rs.modelSwitch.TryLock() {
 		rs.streaming.Unlock()
+		// One waiter per attachment. Each idle probe used to queue another
+		// goroutine blocked on the same modelSwitch.
+		if !rs.drainPending.CompareAndSwap(false, true) {
+			return
+		}
+		if sm.onDetachDrain != nil {
+			sm.onDetachDrain()
+		}
 		go func() {
 			rs.modelSwitch.Lock()
 			rs.modelSwitch.Unlock() //nolint:gocritic,staticcheck // empty critical section: drain only
+			rs.drainPending.Store(false)
 			sm.finishDetach(sessionID, rs)
 		}()
 		return
 	}
-	defer rs.streaming.Unlock()
-	defer rs.modelSwitch.Unlock()
-	sm.mux.Lock()
-	defer sm.mux.Unlock()
+
 	// A DeleteSession in flight owns the teardown: the entry has to stay
 	// visible so a same-ID reattach learns the outcome. A failed delete calls
-	// finishDetach again.
-	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs && rs.deleteInFlight == 0 {
-		sm.runtimeSessions.Delete(sessionID)
+	// finishDetach again. If that retry arrives before streaming is released,
+	// its TryLock fails; this pass tries once more after the unlock.
+	skippedForDelete := false
+	sm.mux.Lock()
+	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs {
+		if rs.deleteInFlight == 0 {
+			sm.runtimeSessions.Delete(sessionID)
+		} else {
+			skippedForDelete = true
+		}
+	}
+	sm.mux.Unlock()
+	rs.modelSwitch.Unlock()
+	if skippedForDelete && retryAfterDeleteSkip && sm.onDetachDeleteSkip != nil {
+		sm.onDetachDeleteSkip()
+	}
+	rs.streaming.Unlock()
+	if skippedForDelete && retryAfterDeleteSkip {
+		sm.finishDetachPass(sessionID, rs, false)
 	}
 }
 

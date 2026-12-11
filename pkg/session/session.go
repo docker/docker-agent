@@ -993,6 +993,61 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 	s.Cost = cost
 }
 
+// InheritPersistedMetadata copies the metadata UpdateSession writes from src
+// onto s. A same-ID replacement cloned before those writes committed must not
+// persist its stale snapshot over them. Messages and identity stay put.
+func (s *Session) InheritPersistedMetadata(src *Session) {
+	if s == nil || src == nil || s == src {
+		return
+	}
+
+	src.mu.RLock()
+	title := src.Title
+	toolsApproved := src.ToolsApproved
+	safety := src.SafetyPolicy
+	prior := src.PriorSafetyPolicy
+	hideToolResults := src.HideToolResults
+	workingDir := src.WorkingDir
+	sendUserMessage := src.SendUserMessage
+	maxIterations := src.MaxIterations
+	starred := src.Starred
+	inputTokens := src.InputTokens
+	outputTokens := src.OutputTokens
+	cost := src.persistenceCostLocked()
+	perms := src.Permissions.Clone()
+	attrs := maps.Clone(src.Attributes)
+	overrides := cloneStringMap(src.AgentModelOverrides)
+	customModels := slices.Clone(src.CustomModelsUsed)
+	evals := cloneEvalCriteria(src.Evals)
+	attached := slices.Clone(src.AttachedFiles)
+	instruction := cloneInstructionContext(src.InstructionContext)
+	parentID := src.ParentID
+	src.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Title = title
+	s.ToolsApproved = toolsApproved
+	s.SafetyPolicy = safety
+	s.PriorSafetyPolicy = prior
+	s.HideToolResults = hideToolResults
+	s.WorkingDir = workingDir
+	s.SendUserMessage = sendUserMessage
+	s.MaxIterations = maxIterations
+	s.Starred = starred
+	s.InputTokens = inputTokens
+	s.OutputTokens = outputTokens
+	s.Cost = cost
+	s.Permissions = perms
+	s.Attributes = attrs
+	s.AgentModelOverrides = overrides
+	s.CustomModelsUsed = customModels
+	s.Evals = evals
+	s.AttachedFiles = attached
+	s.InstructionContext = instruction
+	s.ParentID = parentID
+}
+
 // SyncCost records the session's total cost, sub-sessions included, in the
 // session-level field under s.mu and returns it, so that rows written from
 // this session carry the same cost the store was last told.
