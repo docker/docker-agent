@@ -33,6 +33,12 @@ func (r *LocalRuntime) isPaused() bool {
 
 // waitIfPaused blocks until the runtime is resumed or ctx is cancelled.
 func (r *LocalRuntime) waitIfPaused(ctx context.Context) error {
+	// A background task pauses with the runtime that started it.
+	if r.parent != nil {
+		if err := r.parent.waitIfPaused(ctx); err != nil {
+			return err
+		}
+	}
 	r.pauseMu.Lock()
 	ch := r.pauseCh
 	r.pauseMu.Unlock()
