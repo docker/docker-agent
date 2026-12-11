@@ -42,7 +42,6 @@ import (
 	"github.com/docker/docker-agent/pkg/teamloader"
 	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/upstream"
 	"github.com/docker/docker-agent/pkg/version"
 )
 
@@ -141,6 +140,8 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	}
 
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
+	srv.headers = forwardedHeaders(t)
+	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	handler, err := srv.handler(options, ln.Addr())
@@ -156,6 +157,10 @@ type server struct {
 	store      session.Store
 	safety     servesafety.Resolved
 	workingDir string
+	// headers is what the toolsets read of a request's headers. When they
+	// read some, each run gets toolsets of its own: a shared toolset would
+	// keep the first caller's headers on its connection and cache.
+	headers headerUse
 
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
@@ -194,7 +199,7 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 	e.HidePort = true
 
 	if options.CORSOrigin != "" {
-		cfg, err := corsMiddlewareConfig(options.CORSOrigin)
+		cfg, err := corsMiddlewareConfig(options.CORSOrigin, s.headers.names)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CORS origin: %w", err)
 		}
@@ -207,7 +212,7 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 	e.Use(echolog.RedactedRequestLogger())
 	e.Use(middleware.BodyLimit(strconv.Itoa(maxRequestBytes)))
 	// Toolsets resolve ${headers.NAME} from the run's context.
-	e.Use(echo.WrapMiddleware(upstream.Handler))
+	e.Use(echo.WrapMiddleware(forwardHeaders(s.headers, options.AuthToken)))
 
 	e.POST(Path, s.handleRun, requireJSON)
 
@@ -268,7 +273,7 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	return nil
 }
 
-func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
+func corsMiddlewareConfig(spec string, forwarded []string) (middleware.CORSConfig, error) {
 	origins, err := httpsec.ParseOrigins(spec)
 	if err != nil {
 		return middleware.CORSConfig{}, err
@@ -276,7 +281,7 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 	cfg := middleware.CORSConfig{
 		AllowOrigins: origins.Literals(),
 		AllowMethods: []string{http.MethodPost, http.MethodOptions},
-		AllowHeaders: []string{"Authorization", "Content-Type", "Accept"},
+		AllowHeaders: corsHeaders(forwarded),
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {
@@ -301,7 +306,19 @@ func (s *server) handleRun(c echo.Context) error {
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
-	if status, err := s.checkToolNames(c.Request().Context(), in.tools); err != nil {
+	tm, err := s.runTeam(c.Request().Context())
+	if err != nil {
+		slog.ErrorContext(c.Request().Context(), "Failed to build the toolsets of the run", "error", err)
+		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
+	}
+	// The run disposes of its team when it ends.
+	teamOwned := true
+	defer func() {
+		if teamOwned {
+			s.disposeTeam(c.Request().Context(), tm)
+		}
+	}()
+	if status, err := s.checkToolNames(c.Request().Context(), tm, in.tools); err != nil {
 		return writeError(c, status, err.Error())
 	}
 
@@ -338,7 +355,7 @@ func (s *server) handleRun(c echo.Context) error {
 		once.Do(func() {
 			// Only once the run has ended: a parked run still needs its runtime.
 			if rt != nil {
-				s.closeRuntime(ctx, rt, in.threadID)
+				s.closeRuntime(ctx, rt, tm, in.threadID)
 			}
 			s.active.Delete(sessionID)
 			s.runs.Done()
@@ -399,13 +416,14 @@ func (s *server) handleRun(c echo.Context) error {
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
 	}
-	rt, err = runtime.New(ctx, s.team, opts...)
+	rt, err = runtime.New(ctx, tm, opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create runtime", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
 	owned = false
+	teamOwned = false
 	run := s.startRun(ctx, rt, sess, release)
 	run.gate = gate
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
@@ -577,14 +595,35 @@ func writeResumeError(c echo.Context, err error) error {
 }
 
 // closeRuntime stops the run's background agents, which ignore the request's
-// cancellation. It runs off the response path, and shutdown waits for it.
-func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID string) {
+// cancellation, then disposes of its team. It runs off the response path, and
+// shutdown waits for it.
+func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, tm *team.Team, threadID string) {
 	ctx = context.WithoutCancel(ctx)
 	s.runs.Go(func() {
 		if err := rt.Close(); err != nil {
 			slog.WarnContext(ctx, "Failed to close AG-UI runtime", "thread_id", threadID, "error", err)
 		}
+		s.disposeTeam(ctx, tm)
 	})
+}
+
+// runTeam returns the team a request runs: the server's, or a copy with
+// toolsets of its own when they read the request's headers.
+func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
+	if !s.headers.forwards {
+		return s.team, nil
+	}
+	return s.team.ForWorkingDir(ctx, s.workingDir)
+}
+
+// disposeTeam releases the toolsets of a team runTeam copied.
+func (s *server) disposeTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	if err := tm.Dispose(context.WithoutCancel(ctx)); err != nil {
+		slog.WarnContext(ctx, "Failed to dispose of the toolsets of an AG-UI run", "error", err)
+	}
 }
 
 // resolveSession returns the session of the thread, ending on the prompt of

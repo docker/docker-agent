@@ -270,7 +270,8 @@ Two checks protect a server from web pages the user visits:
 
 Browser access is off by default. Enable it with `--cors-origin`; it accepts
 comma-separated literal origins or `~`-prefixed regular expressions. Allowed
-origins may send the `Authorization`, `Content-Type` and `Accept` headers.
+origins may send the `Authorization`, `Content-Type` and `Accept` headers, and
+those [forwarded to toolsets](#forwarding-request-headers-to-toolsets).
 Preflight requests are answered without credentials. On a loopback listener
 without `--auth-token`, any page served from an allowed origin can start runs.
 
@@ -303,14 +304,28 @@ Authorization: Bearer <serve token>
 X-Forwarded-Access-Token: <person's token>
 ```
 
-- Nothing is forwarded unless a toolset names the header in a placeholder.
-  The value is sent only to the toolset's own origin.
-- With `--auth-token`, the `Authorization` header holds the server's token:
-  don't forward it with `${headers.Authorization}`.
+- Only the headers that placeholders name reach the toolsets. An imported
+  agent, or an expression that names no header (`${headers[env.NAME]}`),
+  makes every request header available to them.
+- A toolset sends the value to the origin of its own URL only: a redirect to
+  another origin, or from `https` to `http`, does not get it.
+- When a toolset reads a request header, each run gets toolsets of its own,
+  connected with the headers of its request and closed when the run ends. A
+  shared toolset would keep the first caller's credential on its connection
+  and in its tool list. Local MCP servers of the same agents then restart on
+  every run too.
 - A run resumed after an [interrupt](#tool-approval-interrupts) keeps the
-  headers of the request that started it, not those of the resume.
-- Browsers send only the headers CORS allows (see above): forwarding another
-  header takes a server-side client.
+  toolsets, and headers, of the request that started it.
+- With `--auth-token`, `Authorization` holds the server's own token: it is
+  never forwarded, and the server warns at startup when a placeholder names
+  it. Send the credential in another header.
+- `--cors-origin` also allows the headers that placeholders name.
+- Docker Agent relays the value as is: it does not check whom a token was
+  issued for. The MCP server must validate the token's issuer and audience,
+  as the MCP authorization spec requires, and refuse a token minted for
+  another server.
+- Header values are not logged: the request log records no headers, and the
+  toolsets log header names only.
 
 ## Tool safety
 

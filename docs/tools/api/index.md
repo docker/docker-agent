@@ -62,7 +62,7 @@ The `api` toolset accepts the following toolset-level fields in addition to the 
 | `instruction`   | string | ✗        | Description shown to the agent                   |
 | `args`          | object | ✗        | Parameter definitions (JSON Schema properties)   |
 | `required`      | array  | ✗        | List of required parameter names                 |
-| `headers`       | object | ✗        | HTTP headers to include. Values support `${env.VAR}` and `${headers.NAME}` placeholders (the latter forwards a header from the caller's incoming request, useful when docker agent is itself exposed as an HTTP server). |
+| `headers`       | object | ✗        | HTTP headers to include. Values support `${env.VAR}` and `${headers.NAME}` placeholders (the latter forwards a header from the caller's incoming request, useful when docker agent is itself exposed as an HTTP server). Headers are sent to the endpoint's origin only: a redirect to another origin, or from `https` to `http`, does not get them, and a downgrade redirect is refused. |
 | `output_schema` | object | ✗        | JSON Schema for the response. Used by MCP / Code Mode consumers; tool responses are still returned to the model as raw strings.                                                                                          |
 
 ## HTTP Methods
