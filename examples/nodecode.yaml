@@ -12,6 +12,8 @@ agents:
     instruction: |
       You are a helpful assistant.
     toolsets:
+      # File access is limited to the directory the agent runs in.
       - type: filesystem
-      - type: shell
+        allow_list:
+          - "."
       - type: think

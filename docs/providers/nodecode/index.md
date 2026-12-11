@@ -108,6 +108,12 @@ agents:
       Inspect code for vulnerabilities and suggest concrete fixes.
     toolsets:
       - type: filesystem
-      - type: shell
+        allow_list:
+          - "."
       - type: think
 ```
+
+The `allow_list` keeps file access inside the directory you start the agent
+from, so run it from the project you want reviewed. The example has no `shell`
+toolset, so the model cannot reach anything outside that directory. See
+[Path access control](../../tools/filesystem/index.md#path-access-control).
