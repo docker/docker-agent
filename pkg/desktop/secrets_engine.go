@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
@@ -18,8 +19,14 @@ import (
 )
 
 const (
-	// secretsEngineBudget bounds a session lookup: the SDK has no default timeout.
+	// secretsEngineBudget bounds a session read and how long callers wait for a lookup: the SDK has no default timeout.
 	secretsEngineBudget = 5 * time.Second
+
+	// secretsEnginePingBudget bounds the liveness check made before asking for authorization.
+	secretsEnginePingBudget = time.Second
+
+	// secretsEngineAuthorizeBudget leaves the user time to answer Docker Desktop's prompt.
+	secretsEngineAuthorizeBudget = time.Minute
 
 	// secretsEngineCooldown is how long a failing engine is skipped.
 	secretsEngineCooldown = 30 * time.Second
@@ -30,6 +37,9 @@ var (
 	errSecretsEngineSlow        = errors.New("secrets engine did not answer in time")
 )
 
+// dockerAuthRealm covers the Docker Hub sessions and their profiles, on production and staging.
+var dockerAuthRealm = secretsengine.MustParsePattern("docker/auth/**")
+
 const secretsEngineFailureMsg = "Could not read the Docker Hub session from the secrets engine"
 
 // defaultSecretsEngine is the engine [GetTokenWithSource] reads, created on first use.
@@ -37,7 +47,8 @@ var defaultSecretsEngine = sync.OnceValue(newSecretsEngine)
 
 // newSecretsEngine connects to Docker Desktop's secrets engine, reading staging sessions on staging.
 func newSecretsEngine() *secretsEngine {
-	client, err := secretsengine.New(secretsengine.WithSocketPath(clientconfig.DesktopSocketPath()))
+	socketPath := clientconfig.DesktopSocketPath()
+	client, err := secretsengine.New(secretsengine.WithSocketPath(socketPath))
 	if err != nil {
 		return &secretsEngine{clientErr: err}
 	}
@@ -45,14 +56,26 @@ func newSecretsEngine() *secretsEngine {
 	if hubauth.Staging() {
 		opts = append(opts, dockerhub.Staging())
 	}
-	return &secretsEngine{client: client.HubAuth(opts...)}
+	return &secretsEngine{client: client.HubAuth(opts...), engine: client, socketPath: socketPath}
+}
+
+// engineAPI is the part of the secrets engine that gates access to sessions.
+type engineAPI interface {
+	Authorize(ctx context.Context, patterns ...secretsengine.Pattern) (secretsengine.AuthorizeResponse, error)
+	Version(ctx context.Context) (secretsengine.DaemonVersion, error)
 }
 
 // secretsEngine reads Docker Hub sessions from the secrets engine, sharing lookups and cooling down after failures.
 type secretsEngine struct {
-	client    dockerhub.ClientAuth
-	clientErr error
-	logger    *slog.Logger // nil logs to slog.Default()
+	client     dockerhub.ClientAuth
+	engine     engineAPI
+	socketPath string
+	clientErr  error
+	logger     *slog.Logger // nil logs to slog.Default()
+
+	// Only run touches these, and runs never overlap.
+	authorized      bool
+	authorizedUntil time.Time // zero means the decision never expires
 
 	mu          sync.Mutex
 	nextAttempt time.Time            // earliest time the engine may be asked again
@@ -63,9 +86,10 @@ type secretsEngine struct {
 
 // secretsEngineLookup is one session lookup shared by concurrent callers.
 type secretsEngineLookup struct {
-	done    chan struct{} // closed once session and err are set
-	session dockerhub.UserSession
-	err     error
+	done     chan struct{} // closed once session and err are set
+	deadline time.Time     // callers stop waiting here, the lookup may go on
+	session  dockerhub.UserSession
+	err      error
 }
 
 // secretsEngineToken returns a usable token from the secrets engine and its account, and caches both.
@@ -113,14 +137,14 @@ func SecretsEngineError() error {
 	return defaultSecretsEngine().lastError()
 }
 
-// fetch waits at most half of ctx's remaining time for the shared lookup.
+// fetch waits at most half of ctx's remaining time for the shared lookup, and never past its deadline.
 func (e *secretsEngine) fetch(ctx context.Context) (dockerhub.UserSession, error) {
 	lookup, err := e.join(ctx)
 	if err != nil {
 		return dockerhub.UserSession{}, err
 	}
 
-	wait, cancel := context.WithTimeout(ctx, secretsEngineWait(ctx))
+	wait, cancel := context.WithTimeout(ctx, secretsEngineWait(ctx, lookup))
 	defer cancel()
 
 	select {
@@ -134,9 +158,9 @@ func (e *secretsEngine) fetch(ctx context.Context) (dockerhub.UserSession, error
 	}
 }
 
-// secretsEngineWait is how long ctx's caller may wait for the engine.
-func secretsEngineWait(ctx context.Context) time.Duration {
-	wait := secretsEngineBudget
+// secretsEngineWait is how long ctx's caller may wait for the lookup.
+func secretsEngineWait(ctx context.Context, lookup *secretsEngineLookup) time.Duration {
+	wait := time.Until(lookup.deadline)
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline)/2)
 	}
@@ -155,7 +179,7 @@ func (e *secretsEngine) join(ctx context.Context) (*secretsEngineLookup, error) 
 		return nil, errSecretsEngineCoolingDown
 	}
 
-	lookup := &secretsEngineLookup{done: make(chan struct{})}
+	lookup := &secretsEngineLookup{done: make(chan struct{}), deadline: time.Now().Add(secretsEngineBudget)}
 	e.inflight = lookup
 	go e.run(context.WithoutCancel(ctx), lookup)
 	return lookup, nil
@@ -207,6 +231,10 @@ func (e *secretsEngine) session(ctx context.Context) (dockerhub.UserSession, err
 		return dockerhub.UserSession{}, e.clientErr
 	}
 
+	if err := e.authorize(ctx); err != nil {
+		return dockerhub.UserSession{}, err
+	}
+
 	ctx, cancel := context.WithTimeout(ctx, secretsEngineBudget)
 	defer cancel()
 
@@ -221,6 +249,46 @@ func (e *secretsEngine) session(ctx context.Context) (dockerhub.UserSession, err
 	default:
 		return dockerhub.UserSession{}, err
 	}
+}
+
+// authorize asks the engine for access to the Docker sessions unless a decision still holds.
+func (e *secretsEngine) authorize(ctx context.Context) error {
+	if e.authorized && (e.authorizedUntil.IsZero() || time.Now().Before(e.authorizedUntil)) {
+		return nil
+	}
+	e.authorized, e.authorizedUntil = false, time.Time{}
+
+	if err := e.ping(ctx); err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, secretsEngineAuthorizeBudget)
+	defer cancel()
+
+	resp, err := e.engine.Authorize(ctx, dockerAuthRealm)
+	if err == nil && !resp.Allow {
+		err = secretsengine.ErrAccessDenied
+	}
+	if err != nil {
+		return fmt.Errorf("authorizing access to the Docker Hub session: %w", err)
+	}
+	e.authorized, e.authorizedUntil = true, resp.Expiry
+	return nil
+}
+
+// ping fails fast on an engine that doesn't answer, so the prompt isn't waited on for nothing.
+func (e *secretsEngine) ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, secretsEnginePingBudget)
+	defer cancel()
+
+	_, err := e.engine.Version(ctx)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*secretsengine.ConnectError](err); !ok && errors.Is(err, context.DeadlineExceeded) {
+		return &secretsengine.ConnectError{Reason: secretsengine.ReasonTimeout, SocketPath: e.socketPath, Err: err}
+	}
+	return err
 }
 
 // logError warns once per run of failures, except for a missing engine.
