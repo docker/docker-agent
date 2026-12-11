@@ -129,6 +129,7 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	}()
 
 	var idleTimer *time.Timer
+	var idleDeadline time.Time
 	var idleC <-chan time.Time
 	if idleTimeout != latest.DisabledStreamIdleTimeout {
 		idleTimer = time.NewTimer(idleTimeout)
@@ -138,6 +139,8 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 	messageID := uuid.NewV4().String()
 	draft.begin(messageID)
+	draft.startCheckpointing()
+	defer draft.stopCheckpointing(ctx)
 	var fullContent strings.Builder
 	var fullReasoningContent strings.Builder
 	var thinkingSignature string
@@ -257,21 +260,18 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		sess.SetUsage(input, messageUsage.OutputTokens)
 	}
 
+	resetIdle := true
 mainLoop:
 	for {
 		// Bound each wait for the next chunk, not the time spent on the last
 		// one: storing it is not the model stalling.
-		if idleTimer != nil {
-			if !idleTimer.Stop() {
-				select {
-				case <-idleTimer.C:
-				default:
-				}
-			}
+		if idleTimer != nil && resetIdle {
+			idleDeadline = time.Now().Add(idleTimeout)
 			idleTimer.Reset(idleTimeout)
 		}
 		select {
 		case res := <-recvCh:
+			resetIdle = true
 			if errors.Is(res.err, io.EOF) {
 				break mainLoop
 			}
@@ -499,6 +499,19 @@ mainLoop:
 			if choice.FinishReason != "" {
 				providerFinishReason = choice.FinishReason
 			}
+
+		case <-draft.checkpointC():
+			if idleTimer == nil {
+				draft.flushCheckpoint(ctx)
+			} else {
+				// Preserve the remaining provider wait, excluding time in the store.
+				remaining := time.Until(idleDeadline)
+				idleTimer.Stop()
+				draft.flushCheckpoint(ctx)
+				idleDeadline = time.Now().Add(remaining)
+				idleTimer.Reset(remaining)
+			}
+			resetIdle = false
 
 		case <-ctx.Done():
 			// Context cancelled (SIGTERM, Ctrl+C, or the caller cancelling the
