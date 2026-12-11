@@ -21,6 +21,8 @@ func TestStoreFilesAreOwnerOnly(t *testing.T) {
 	require.NoError(t, os.Chmod(dir, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, dbFile), nil, 0o644))
 	require.NoError(t, os.Chmod(filepath.Join(dir, dbFile), 0o644))
+	// An initialized store includes the persistent lock sentinel.
+	require.NoError(t, os.WriteFile(filepath.Join(dir, lockFile), nil, 0o600))
 
 	s, err := New(ctx, dir)
 	require.NoError(t, err)
@@ -56,6 +58,12 @@ func TestNewRejectsSymlinkedDir(t *testing.T) {
 
 	_, err := New(t.Context(), link)
 	require.Error(t, err)
+
+	entries, err := os.ReadDir(target)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+	require.NoFileExists(t, filepath.Join(target, lockFile))
+	require.NoFileExists(t, filepath.Join(target, dbFile))
 }
 
 func journalWAL() bool {

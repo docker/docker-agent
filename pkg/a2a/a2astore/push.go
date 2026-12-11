@@ -72,16 +72,84 @@ func DirFor(sessionDB string) string {
 // push-config and task tables exist. The database holds webhook callback
 // tokens and credentials in plaintext, so dir is made private to the current
 // user before SQLite creates or opens any file in it. Only one Store may be
-// open per dir: New fails with ErrInUse while another one holds it. The caller
-// owns the returned Store and must call Close.
+// open per dir: New fails with ErrInUse while another one holds it, or with
+// ErrLockReplaced if an initialized store's lock sentinel is missing or replaced.
+// The caller owns the returned Store and must call Close.
 func New(ctx context.Context, dir string) (*Store, error) {
+	dbExisted, err := storeDBExists(filepath.Join(dir, dbFile))
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect a2a store: %w", err)
+	}
+	return openStore(ctx, dir, dbExisted)
+}
+
+func storeDBExists(path string) (bool, error) {
+	_, err := os.Lstat(path)
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
+}
+
+func openStore(ctx context.Context, dir string, dbExisted bool) (*Store, error) {
 	path := filepath.Join(dir, dbFile)
-	if err := preparePrivate(dir, path); err != nil {
+	if err := preparePrivateDir(dir); err != nil {
 		return nil, fmt.Errorf("failed to secure a2a store directory: %w", err)
 	}
-	lock, err := acquireLock(dir)
+
+	var (
+		lock    *os.File
+		created bool
+		err     error
+	)
+	if !dbExisted {
+		dbExistsNow, err := storeDBExists(path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to inspect a2a store: %w", err)
+		}
+		if dbExistsNow {
+			return nil, fmt.Errorf("%w: %s", ErrLockReplaced, dir)
+		}
+		lock, created, err = createLockSentinel(dir)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create a2a store lock sentinel: %w", err)
+		}
+	}
+	if lock == nil {
+		lock, err = acquireLock(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	dbExistsNow, err := storeDBExists(path)
 	if err != nil {
-		return nil, err
+		_ = lock.Close()
+		return nil, fmt.Errorf("failed to inspect a2a store: %w", err)
+	}
+	if !dbExisted && dbExistsNow {
+		if created {
+			err = discardLockSentinel(dir, lock)
+		}
+		closeErr := lock.Close()
+		return nil, errors.Join(fmt.Errorf("%w: %s", ErrLockReplaced, dir), err, closeErr)
+	}
+
+	if created {
+		// Unix keeps the locked candidate fd. Windows swaps it for a deny-delete
+		// lifetime handle now, after stale-DB discard and before DB creation.
+		lock, err = adoptLockHandle(filepath.Join(dir, lockFile), lock)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if err := preparePrivateFiles(path); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("failed to secure a2a store directory: %w", err)
 	}
 	db, err := sqliteutil.OpenDB(ctx, path)
 	if err != nil {
