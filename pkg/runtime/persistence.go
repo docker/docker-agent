@@ -71,9 +71,9 @@ func (r *LocalRuntime) storeSubSession(ctx context.Context, parentID string, sub
 }
 
 // answerDraft is the stored copy of an answer while it streams: one row,
-// added with the first chunk, updated with every chunk after it, and replaced
-// by the recorded message once the answer completes. A reload or a crash mid
-// answer shows what had streamed; an answer cut off stays as far as it got.
+// added with the first chunk, checkpointed during provider streams, and replaced
+// by the recorded message once the answer completes. A crash can lose chunks
+// since the last checkpoint; a stream that exits flushes pending output.
 // The live session does not hold it: the model is not shown an answer it
 // never finished.
 //
@@ -91,6 +91,69 @@ type answerDraft struct {
 	retryOf   string
 	content   strings.Builder
 	reasoning strings.Builder
+
+	// The provider stream loop owns the timer and all draft state.
+	checkpoint       *time.Timer
+	pendingBytes     int
+	checkpointFailed bool
+}
+
+const (
+	answerCheckpointInterval = 250 * time.Millisecond
+	answerCheckpointBytes    = 16 * 1024
+)
+
+func (d *answerDraft) startCheckpointing() {
+	if d != nil {
+		d.checkpoint = time.NewTimer(answerCheckpointInterval)
+		d.checkpoint.Stop()
+	}
+}
+
+func (d *answerDraft) checkpointC() <-chan time.Time {
+	if d == nil || d.checkpoint == nil || d.pendingBytes == 0 {
+		return nil
+	}
+	return d.checkpoint.C
+}
+
+func (d *answerDraft) stopCheckpointing(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	if d.pendingBytes != 0 {
+		_ = d.save(ctx)
+	}
+	d.checkpoint.Stop()
+	d.checkpoint = nil
+	d.pendingBytes = 0
+	d.checkpointFailed = false
+}
+
+func (d *answerDraft) flushCheckpoint(ctx context.Context) {
+	if err := d.save(ctx); err != nil {
+		d.checkpointFailed = true
+		d.checkpoint.Reset(answerCheckpointInterval)
+		return
+	}
+	d.checkpoint.Stop()
+	d.pendingBytes = 0
+	d.checkpointFailed = false
+}
+
+func (d *answerDraft) changed(ctx context.Context, added int) {
+	if d.checkpoint == nil {
+		_ = d.save(ctx)
+		return
+	}
+	firstPending := d.pendingBytes == 0
+	d.pendingBytes += added
+	switch {
+	case !d.checkpointFailed && (d.row == 0 || d.pendingBytes >= answerCheckpointBytes):
+		d.flushCheckpoint(ctx)
+	case firstPending:
+		d.checkpoint.Reset(answerCheckpointInterval)
+	}
 }
 
 func (r *LocalRuntime) newAnswerDraft(sess *session.Session, agentName string) *answerDraft {
@@ -116,7 +179,7 @@ func (d *answerDraft) addContent(ctx context.Context, text string) {
 		return
 	}
 	d.content.WriteString(text)
-	d.save(ctx)
+	d.changed(ctx, len(text))
 }
 
 func (d *answerDraft) addReasoning(ctx context.Context, text string) {
@@ -124,7 +187,7 @@ func (d *answerDraft) addReasoning(ctx context.Context, text string) {
 		return
 	}
 	d.reasoning.WriteString(text)
-	d.save(ctx)
+	d.changed(ctx, len(text))
 }
 
 // dropReasoning forgets the reasoning streamed so far, which the model that
@@ -134,12 +197,16 @@ func (d *answerDraft) dropReasoning(ctx context.Context) {
 		return
 	}
 	d.reasoning.Reset()
-	d.save(ctx)
+	// A fallback must withdraw already persisted reasoning immediately.
+	if d.checkpoint == nil {
+		_ = d.save(ctx)
+		return
+	}
+	d.pendingBytes = max(1, d.pendingBytes)
+	d.flushCheckpoint(ctx)
 }
 
-// save stores the draft. Losing a chunk loses nothing for good: the next one,
-// or the recorded answer, stores it all again.
-func (d *answerDraft) save(ctx context.Context) {
+func (d *answerDraft) save(ctx context.Context) error {
 	msg := session.NewAgentMessage(d.agentName, &chat.Message{
 		Role:             chat.MessageRoleAssistant,
 		MessageID:        d.messageID,
@@ -149,14 +216,16 @@ func (d *answerDraft) save(ctx context.Context) {
 	})
 	// A retry can replace a saved attempt once it has output or completes.
 	if d.row == 0 && session.IsEmptyStreamRetry(&msg.Message) {
-		return
+		return nil
 	}
-	_ = d.r.writeStore(ctx, d.sess.ID, "streamed answer", func(ctx context.Context, store session.Store) error {
+	return d.r.writeStore(ctx, d.sess.ID, "streamed answer", func(ctx context.Context, store session.Store) error {
 		if d.row != 0 {
 			return store.UpdateMessage(ctx, d.sess.ID, d.row, msg)
 		}
 		row, err := store.AddMessage(ctx, d.sess.ID, msg)
-		d.row = row
+		if err == nil {
+			d.row = row
+		}
 		return err
 	})
 }
