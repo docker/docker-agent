@@ -390,7 +390,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	}
 
 	// Emit team information
-	sink.Emit(TeamInfo(r.agentDetailsFromTeam(ctx), a.Name()))
+	sink.Emit(r.teamInfoEvent(ctx, a.Name()))
 
 	// Surface the run budget from the first frame, before any model call,
 	// so the configured ceilings are visible immediately rather than only

@@ -1440,7 +1440,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case *runtime.TeamInfoEvent:
 		m.activeTab.sessionState.SetAvailableAgents(msg.AvailableAgents)
-		m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		if msg.CurrentAgent != "" {
+			m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		}
 		return m.forwardChat(msg)
 
 	case *runtime.AgentInfoEvent:
@@ -2752,10 +2754,10 @@ func (m *appModel) switchFocus() (tea.Model, tea.Cmd) {
 		// left over from history (e.g. a previous "/toolset-restart <toolset>")
 		// never gets silently accepted in place of opening a fresh, current
 		// candidate popup - see regression test for the bug this guards against.
-		if cmd := m.activeTab.editor.TryStartArgumentCompletion(); cmd != nil {
+		if opened, cmd := m.openArgumentCompletionNow(m.activeTab.editor); opened {
 			return m, cmd
 		}
-		if cmd := m.tryStartAsyncHarnessEffortCompletion(); cmd != nil {
+		if handled, cmd := m.tryStartAsyncHarnessEffortCompletion(); handled {
 			return m, cmd
 		}
 		return m.fallbackEditorTab()

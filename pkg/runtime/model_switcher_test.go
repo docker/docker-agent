@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -482,6 +484,82 @@ func TestCurrentAgentThinkingLevels(t *testing.T) {
 		assert.Contains(t, r.AgentThinkingLevels(t.Context(), "coder"), effort.Max)
 		assert.Equal(t, r.CurrentAgentThinkingLevels(t.Context()), r.AgentThinkingLevels(t.Context(), ""))
 	})
+
+	t.Run("concurrent rapid native Shift+Tab presses serialize instead of losing a cycle", func(t *testing.T) {
+		t.Parallel()
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		secondEnteredFactory := make(chan struct{})
+		var calls atomic.Int32
+		factory := func(ctx context.Context, cfg *latest.ModelConfig, _ environment.Provider, _ ...options.Opt) (provider.Provider, error) {
+			switch calls.Add(1) {
+			case 1:
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			case 2:
+				close(secondEnteredFactory)
+			}
+			return newConfigProvider(*cfg), nil
+		}
+		reg := provider.NewRegistry(map[string]provider.Factory{"openai": factory})
+
+		root := agent.New("root", "test", agent.WithModel(newConfigProvider(latest.ModelConfig{
+			Provider:       "openai",
+			Model:          "gpt-5",
+			ThinkingBudget: &latest.ThinkingBudget{Effort: "low"},
+		})))
+		tm := team.New(team.WithAgents(root))
+		r := &LocalRuntime{
+			team:   tm,
+			agents: newAgentRouter(tm, "root"),
+			modelSwitcherCfg: &modelcatalog.Config{
+				ProviderRegistry: reg,
+				EnvProvider:      environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
+			},
+		}
+
+		type res struct {
+			level effort.Level
+			err   error
+		}
+		ch1 := make(chan res, 1)
+		ch2 := make(chan res, 1)
+		go func() {
+			lvl, err := r.CycleAgentThinkingLevel(t.Context(), "root")
+			ch1 <- res{lvl, err}
+		}()
+		<-started
+
+		// Prove thinkingMu is held across the native snapshot-to-write interval
+		// and blocks a competing Shift+Tab before release.
+		if r.thinkingMu.TryLock() {
+			r.thinkingMu.Unlock()
+			t.Fatal("thinkingMu must remain locked while native effort update is in progress")
+		}
+		go func() {
+			lvl, err := r.CycleAgentThinkingLevel(t.Context(), "root")
+			ch2 <- res{lvl, err}
+		}()
+		select {
+		case <-secondEnteredFactory:
+			t.Fatal("second native CycleAgentThinkingLevel entered provider creation concurrently with first")
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		close(release)
+		r1 := <-ch1
+		r2 := <-ch2
+		require.NoError(t, r1.err)
+		require.NoError(t, r2.err)
+		assert.Equal(t, effort.Medium, r1.level)
+		assert.Equal(t, effort.High, r2.level)
+		assert.Equal(t, "high", r.agentThinkingLabel(t.Context(), root))
+	})
 }
 
 type stubEffortResolverProvider struct {
@@ -533,6 +611,50 @@ func (p blockingEffortResolverProvider) SupportedEffortLevels(ctx context.Contex
 		}
 	}
 	return p.stubEffortResolverProvider.SupportedEffortLevels(ctx)
+}
+
+type nonBlockingAwareEffortResolver struct {
+	name    string
+	levels  []effort.Level
+	current effort.Level
+	warmed  *atomic.Bool
+	release <-chan struct{}
+	onCall  func(nonBlocking bool)
+}
+
+func (p nonBlockingAwareEffortResolver) Name() string { return p.name }
+
+func (p nonBlockingAwareEffortResolver) Run(context.Context, string, func(harness.Event)) error {
+	return nil
+}
+
+func (p nonBlockingAwareEffortResolver) Resume(context.Context, string, string, func(harness.Event)) error {
+	return nil
+}
+
+func (p nonBlockingAwareEffortResolver) SupportedEffortLevels(ctx context.Context) (harness.EffortCapabilities, error) {
+	nonBlocking := harness.NonBlockingDiscovery(ctx)
+	if p.onCall != nil {
+		p.onCall(nonBlocking)
+	}
+	if !p.warmed.Load() {
+		if nonBlocking {
+			harness.MarkDiscoveryPending(ctx)
+			return harness.EffortCapabilities{}, errors.New("pending")
+		}
+		if p.release != nil {
+			select {
+			case <-p.release:
+			case <-ctx.Done():
+				return harness.EffortCapabilities{}, ctx.Err()
+			}
+		}
+		p.warmed.Store(true)
+	}
+	return harness.EffortCapabilities{
+		Levels:  slices.Clone(p.levels),
+		Current: p.current,
+	}, nil
 }
 
 func newHarnessThinkingRuntime(cfg *latest.HarnessConfig, opts ...Opt) (*LocalRuntime, *agent.Agent) {
@@ -613,6 +735,9 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		)
 
 		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, r.CurrentAgentThinkingLevels(t.Context()))
+		levels, current := r.AgentThinkingState(t.Context(), "root")
+		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, levels)
+		assert.Equal(t, effort.High, current)
 		assert.Equal(t, "high", r.agentThinkingLabel(t.Context(), root))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
@@ -725,6 +850,92 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 				_, err = r.SetAgentThinkingLevel(t.Context(), "root", effort.High)
 				require.ErrorIs(t, err, ErrUnsupported)
 			})
+		}
+	})
+
+	t.Run("display-only agentDetailsFromTeam is non-blocking and publishes refresh when discovery completes", func(t *testing.T) {
+		t.Parallel()
+
+		var warmed atomic.Bool
+		var sawNonBlocking atomic.Bool
+		release := make(chan struct{})
+		factory := func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			return nonBlockingAwareEffortResolver{
+				name:    "antigravity",
+				levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+				current: effort.High,
+				warmed:  &warmed,
+				release: release,
+				onCall: func(nonBlocking bool) {
+					if nonBlocking {
+						sawNonBlocking.Store(true)
+					}
+				},
+			}, nil
+		}
+		native := agent.New("root", "native", agent.WithModel(newConfigProvider(latest.ModelConfig{
+			Provider:       "openai",
+			Model:          "gpt-5",
+			ThinkingBudget: &latest.ThinkingBudget{Effort: "medium"},
+		})))
+		unusedAgy := agent.New("agy", "unused", agent.WithHarness(&latest.HarnessConfig{
+			Type:  "antigravity",
+			Model: "gemini-4-hydrogen-high",
+		}))
+		tm := team.New(team.WithAgents(native, unusedAgy))
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = r.Close() })
+
+		refreshed := make(chan *TeamInfoEvent, 1)
+		r.OnBackgroundEventWithContext(func(_ context.Context, ev Event) {
+			if teamEv, ok := ev.(*TeamInfoEvent); ok {
+				select {
+				case refreshed <- teamEv:
+				default:
+				}
+			}
+		})
+
+		// Cold display-only lookup must return immediately without waiting on release.
+		details := r.agentDetailsFromTeam(t.Context())
+		assert.True(t, sawNonBlocking.Load(), "harnessThinkingLabel must pass NonBlockingDiscovery")
+		byName := make(map[string]AgentDetails, len(details))
+		for _, d := range details {
+			byName[d.Name] = d
+		}
+		assert.Equal(t, "medium", byName["root"].Thinking)
+		assert.Empty(t, byName["agy"].Thinking, "cold non-blocking lookup omits label until discovery completes")
+
+		// No refresh should be published while discovery is still blocked.
+		select {
+		case ev := <-refreshed:
+			t.Fatalf("unexpected TeamInfo refresh before discovery completed: %+v", ev)
+		case <-time.After(25 * time.Millisecond):
+		}
+
+		// Releasing discovery publishes a display-only TeamInfo refresh without
+		// needing another command or turn, and leaves CurrentAgent empty so it
+		// does not overwrite active tab/route selection.
+		close(release)
+		select {
+		case ev := <-refreshed:
+			assert.Empty(t, ev.CurrentAgent, "background effort display refresh must not clobber CurrentAgent")
+			refreshedByName := make(map[string]AgentDetails, len(ev.AvailableAgents))
+			for _, d := range ev.AvailableAgents {
+				refreshedByName[d.Name] = d
+			}
+			assert.Equal(t, "medium", refreshedByName["root"].Thinking)
+			assert.Equal(t, "high", refreshedByName["agy"].Thinking)
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background TeamInfo effort display refresh")
 		}
 	})
 

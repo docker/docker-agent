@@ -27,6 +27,7 @@ import (
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/commands"
+	"github.com/docker/docker-agent/pkg/tui/components/completion"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -743,9 +744,11 @@ type thinkingLevelActionResult struct {
 }
 
 type effortPickerLoadResult struct {
-	target   thinkingTarget
-	thinking string
-	levels   []effort.Level
+	target     thinkingTarget
+	thinking   string
+	current    effort.Level
+	hasCurrent bool
+	levels     []effort.Level
 }
 
 type effortCompletionLoadResult struct {
@@ -892,8 +895,7 @@ func (m *appModel) bindEffortCompletion(categories []commands.Category, a *app.A
 	if a == nil {
 		return categories
 	}
-	out := make([]commands.Category, len(categories))
-	copy(out, categories)
+	out := slices.Clone(categories)
 	for i := range out {
 		for j := range out[i].Commands {
 			if out[i].Commands[j].ID != "session.effort" {
@@ -985,44 +987,77 @@ func (m *appModel) handleEffortPickerLoaded(msg effortPickerLoadResult) (tea.Mod
 	if len(msg.levels) == 0 {
 		return m.Update(notification.InfoCmd("Current model does not support thinking levels")())
 	}
-	current, ok := effort.Parse(msg.thinking)
-	if !ok && msg.thinking == "off" {
-		current = effort.None
+	current := msg.current
+	if !msg.hasCurrent {
+		parsed, ok := effort.Parse(msg.thinking)
+		if ok {
+			current = parsed
+		} else if msg.thinking == "off" {
+			current = effort.None
+		}
 	}
 	return m.Update(dialog.OpenDialogMsg{
 		Model: dialog.NewEffortPickerDialogWithTarget(msg.levels, current, msg.target),
 	})
 }
 
-func (m *appModel) tryStartAsyncHarnessEffortCompletion() tea.Cmd {
+func (m *appModel) openArgumentCompletionNow(ed editor.Editor) (bool, tea.Cmd) {
+	starter, ok := ed.(interface {
+		StartArgumentCompletionMsgs() (completion.OpenMsg, completion.QueryMsg, bool)
+	})
+	if !ok {
+		if cmd := ed.TryStartArgumentCompletion(); cmd != nil {
+			return true, cmd
+		}
+		return false, nil
+	}
+	openMsg, queryMsg, started := starter.StartArgumentCompletionMsgs()
+	if !started {
+		return false, nil
+	}
+	// Open and filter the popup synchronously while target, editor, and input
+	// are verified so no unscoped OpenMsg/QueryMsg can land after a switch or edit.
+	_ = m.updateCompletionsCmd(openMsg)
+	queryCmd := m.updateCompletionsCmd(queryMsg)
+	if queryCmd != nil {
+		if selMsg := queryCmd(); selMsg != nil {
+			if _, ok := selMsg.(completion.SelectionChangedMsg); ok {
+				return true, m.updateEditorCmd(selMsg)
+			}
+		}
+	}
+	return true, nil
+}
+
+func (m *appModel) tryStartAsyncHarnessEffortCompletion() (bool, tea.Cmd) {
 	if m.application == nil || !m.application.SupportsModelSwitching() ||
 		m.activeTab == nil || m.activeTab.sessionState == nil || m.activeTab.editor == nil ||
 		m.disabledCommands["/effort"] {
-		return nil
+		return false, nil
 	}
 	val := m.activeTab.editor.Value()
 	if !strings.HasPrefix(val, "/effort ") {
-		return nil
+		return false, nil
 	}
 	agentName := m.currentThinkingAgentName()
 	agent := m.thinkingAgentDetails(agentName)
 	if caps := agent.ExecutionCapabilities; caps == nil || caps.Mode != inspection.ExecutionModeHarness {
-		return nil
+		return false, nil
 	}
 	// Only defer Tab when a cold harness discovery is actually in progress.
 	// Harnesses that definitively have no effort tiers (or a warm negative
 	// cache) fall through immediately so Tab keeps its normal behavior.
 	probeCtx := harness.WithNonBlockingDiscovery(m.ctx())
 	if levels := m.application.AgentThinkingLevels(probeCtx, agentName); len(levels) > 0 {
-		return m.activeTab.editor.TryStartArgumentCompletion()
+		return m.openArgumentCompletionNow(m.activeTab.editor)
 	}
 	if !harness.DiscoveryPending(probeCtx) {
-		return nil
+		return false, nil
 	}
 	target := m.currentThinkingTarget(agentName)
 	editorRef := m.activeTab.editor
 	ctx := m.ctx()
-	return func() tea.Msg {
+	return true, func() tea.Msg {
 		levels := target.application.AgentThinkingLevels(ctx, target.agentName)
 		return effortCompletionLoadResult{
 			target:    target,
@@ -1038,11 +1073,12 @@ func (m *appModel) handleEffortCompletionLoaded(msg effortCompletionLoadResult) 
 		m.activeTab.editor != msg.editorRef ||
 		m.focusedPanel != PanelEditor ||
 		m.dialogMgr.Open() ||
+		m.completions.Open() ||
 		m.activeTab.editor.Value() != msg.value {
 		return m, nil
 	}
 	if msg.hasLevels {
-		if cmd := m.activeTab.editor.TryStartArgumentCompletion(); cmd != nil {
+		if opened, cmd := m.openArgumentCompletionNow(m.activeTab.editor); opened {
 			return m, cmd
 		}
 	}
@@ -1126,11 +1162,13 @@ func (m *appModel) openEffortPicker() (tea.Model, tea.Cmd) {
 		thinking := agent.Thinking
 		ctx := m.ctx()
 		return m, func() tea.Msg {
-			levels := target.application.AgentThinkingLevels(ctx, target.agentName)
+			levels, current, hasCurrent := target.application.AgentThinkingState(ctx, target.agentName)
 			return effortPickerLoadResult{
-				target:   target,
-				thinking: thinking,
-				levels:   levels,
+				target:     target,
+				thinking:   thinking,
+				current:    current,
+				hasCurrent: hasCurrent,
+				levels:     levels,
 			}
 		}
 	}

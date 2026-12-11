@@ -332,8 +332,8 @@ func (c *antigravityCatalogCache) load(ctx context.Context) (*antigravityCatalog
 
 func (c *antigravityCatalogCache) invalidate() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	clear(c.entries)
-	c.mu.Unlock()
 }
 
 func (c *antigravityCatalogCache) fetch(baseCtx context.Context, key, binPath string, flight *antigravityInflight) {
@@ -355,6 +355,7 @@ func (c *antigravityCatalogCache) fetch(baseCtx context.Context, key, binPath st
 	expiresAt := c.now().Add(ttl)
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.entries[key] = &antigravityCacheEntry{
 		catalog:   cat,
 		err:       err,
@@ -364,7 +365,6 @@ func (c *antigravityCatalogCache) fetch(baseCtx context.Context, key, binPath st
 	flight.catalog = cat
 	flight.err = err
 	close(flight.done)
-	c.mu.Unlock()
 }
 
 type antigravityHarnessProvider struct {

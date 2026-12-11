@@ -1116,6 +1116,21 @@ type TeamInfoEvent struct {
 	Type            string         `json:"type"`
 	AvailableAgents []AgentDetails `json:"available_agents"`
 	CurrentAgent    string         `json:"current_agent"`
+
+	// rosterVersion is a runtime-local monotonic sequence number stamped when
+	// AvailableAgents is captured so out-of-order deliveries (e.g. a cold
+	// startup roster arriving after an async effort-discovery refresh) never
+	// overwrite newer roster metadata.
+	rosterVersion uint64
+}
+
+// RosterVersion returns the monotonic runtime-local sequence number for this
+// roster snapshot, or 0 for unversioned/synthetic events.
+func (e *TeamInfoEvent) RosterVersion() uint64 {
+	if e == nil {
+		return 0
+	}
+	return e.rosterVersion
 }
 
 func TeamInfo(availableAgents []AgentDetails, currentAgent string) Event {

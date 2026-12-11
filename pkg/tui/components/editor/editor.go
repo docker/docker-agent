@@ -1199,15 +1199,16 @@ func (e *editor) openCompletion(c completions.Completion, items []completion.Ite
 	})
 }
 
-// TryStartArgumentCompletion implements [Editor]. See the interface doc for
-// the full contract.
-func (e *editor) TryStartArgumentCompletion() tea.Cmd {
+// StartArgumentCompletionMsgs activates argument completion for the current
+// editor input and returns the OpenMsg and QueryMsg needed to populate the
+// completion popup synchronously without queuing unscoped messages.
+func (e *editor) StartArgumentCompletionMsgs() (completion.OpenMsg, completion.QueryMsg, bool) {
 	value := e.textarea.Value()
 	// Require a space so a command name that's still being typed (and whose
 	// name-completion popup narrows it) never gets reinterpreted as an
 	// argument-completion trigger.
 	if !strings.Contains(value, " ") {
-		return nil
+		return completion.OpenMsg{}, completion.QueryMsg{}, false
 	}
 
 	for _, c := range e.completions {
@@ -1223,16 +1224,33 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 
 		slashCommand, query, _ := strings.Cut(value, " ")
 		e.argumentPrefix = slashCommand + " "
+		e.currentCompletion = c
 
-		// Sequenced (not batched) so the popup opens with the full item set
-		// before the query narrows it, regardless of scheduling order.
-		return tea.Sequence(
-			e.openCompletion(c, items),
-			core.CmdHandler(completion.QueryMsg{Query: query}),
-		)
+		return completion.OpenMsg{
+				Items:     items,
+				MatchMode: c.MatchMode(),
+			},
+			completion.QueryMsg{Query: query},
+			true
 	}
 
-	return nil
+	return completion.OpenMsg{}, completion.QueryMsg{}, false
+}
+
+// TryStartArgumentCompletion implements [Editor]. See the interface doc for
+// the full contract.
+func (e *editor) TryStartArgumentCompletion() tea.Cmd {
+	openMsg, queryMsg, ok := e.StartArgumentCompletionMsgs()
+	if !ok {
+		return nil
+	}
+
+	// Sequenced (not batched) so the popup opens with the full item set
+	// before the query narrows it, regardless of scheduling order.
+	return tea.Sequence(
+		core.CmdHandler(openMsg),
+		core.CmdHandler(queryMsg),
+	)
 }
 
 // startInitialFileLoad starts a shallow file scan for immediate display.

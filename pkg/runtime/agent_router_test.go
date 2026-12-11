@@ -538,8 +538,8 @@ func TestLocalRuntimeProductionOrdering_ManualSwitchDuringEntryHookBeforePushTra
 		var events []Event
 		sink := EventSinkFunc(func(ev Event) {
 			mu.Lock()
+			defer mu.Unlock()
 			events = append(events, ev)
-			mu.Unlock()
 		})
 
 		sess := session.New()
@@ -784,11 +784,11 @@ func TestLocalRuntimeProductionOrdering_RoutedHandoffLinearizedWithManualSwitch(
 				<-handoffDone
 
 				emitMu.Lock()
+				defer emitMu.Unlock()
 				require.Len(t, emitted, 1)
 				info, ok := emitted[0].(*AgentInfoEvent)
 				require.True(t, ok)
 				assert.Equal(t, "analyst", info.AgentName)
-				emitMu.Unlock()
 			})
 		}
 	})

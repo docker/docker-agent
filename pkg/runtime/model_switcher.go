@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -148,16 +149,24 @@ func (r *LocalRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.
 	return r.AgentThinkingLevels(ctx, r.currentAgentName())
 }
 
-// AgentThinkingLevels returns the thinking-effort levels supported by the
-// named agent's active model. An empty agentName resolves the current agent.
-func (r *LocalRuntime) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+// AgentThinkingState returns the thinking-effort levels supported by the
+// named agent's active model together with its resolved active level ("" when
+// unset/adaptive for a harness). An empty agentName resolves the current agent.
+func (r *LocalRuntime) AgentThinkingState(ctx context.Context, agentName string) ([]effort.Level, effort.Level) {
 	if agentName == "" {
 		agentName = r.currentAgentName()
 	}
-	supported, _, err := r.resolveAgentThinkingLevels(ctx, agentName)
+	supported, current, err := r.resolveAgentThinkingLevels(ctx, agentName)
 	if err != nil {
-		return nil
+		return nil, ""
 	}
+	return supported, current
+}
+
+// AgentThinkingLevels returns the thinking-effort levels supported by the
+// named agent's active model. An empty agentName resolves the current agent.
+func (r *LocalRuntime) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+	supported, _ := r.AgentThinkingState(ctx, agentName)
 	return supported
 }
 
@@ -165,6 +174,9 @@ func (r *LocalRuntime) AgentThinkingLevels(ctx context.Context, agentName string
 // choose the target level among the model's supported ones, re-creates the
 // effective provider(s) with that level, and installs them as a runtime
 // override. A harness agent gets a harness effort override instead.
+//
+// Serialized by thinkingMu so rapid concurrent Shift+Tab or /effort commands
+// advance sequentially instead of snapshotting the same starting level.
 //
 // It snapshots EffectiveModels exactly once and reuses that same snapshot
 // for both capability resolution and provider recreation. Taking a second,
@@ -175,6 +187,13 @@ func (r *LocalRuntime) AgentThinkingLevels(ctx context.Context, agentName string
 func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName string, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
 	if r.modelSwitcherCfg == nil {
 		return "", ErrUnsupported
+	}
+
+	r.thinkingMu.Lock()
+	defer r.thinkingMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 
 	a, err := r.team.Agent(agentName)
@@ -248,8 +267,19 @@ func (r *LocalRuntime) harnessThinkingLevels(ctx context.Context, cfg *latest.Ha
 	}
 }
 
+// effortDisplayRefreshTimeout bounds how long a detached display-refresh
+// waiter stays alive waiting for pending harness capability discovery.
+const effortDisplayRefreshTimeout = 10 * time.Second
+
 // harnessThinkingLabel is agentThinkingLabel for a harness agent.
+// Requests non-blocking discovery so display-only team snapshots
+// (EmitStartupInfo, RunStream) never block on a cold or expired external CLI
+// catalog; warm caches still render immediately and explicit effort actions
+// still wait for discovery.
 func (r *LocalRuntime) harnessThinkingLabel(ctx context.Context, cfg *latest.HarnessConfig) string {
+	if !harness.NonBlockingDiscovery(ctx) {
+		ctx = harness.WithNonBlockingDiscovery(ctx)
+	}
 	caps, err := r.harnessThinkingLevels(ctx, cfg)
 	switch {
 	case err != nil:
@@ -261,19 +291,103 @@ func (r *LocalRuntime) harnessThinkingLabel(ctx context.Context, cfg *latest.Har
 	}
 }
 
+// scheduleHarnessEffortDisplayRefresh waits in the background for pending
+// harness capability discoveries (triggered by a non-blocking team snapshot)
+// and publishes a display-only TeamInfo refresh once capabilities resolve so
+// the sidebar effort gauge populates without requiring another command or turn.
+//
+// All callers share a single waiter and record their originating contexts
+// rather than canceling each other, so a late snapshot from a retired
+// conversation can never cancel the current conversation's refresh.
+func (r *LocalRuntime) scheduleHarnessEffortDisplayRefresh(originCtx context.Context, pending []*latest.HarnessConfig) {
+	if len(pending) == 0 || originCtx.Err() != nil || r.isolatedWorktree || isBackgroundAgent(originCtx) {
+		return
+	}
+	r.effortDisplayRefreshMu.Lock()
+	if r.effortDisplayRefreshClosed {
+		r.effortDisplayRefreshMu.Unlock()
+		return
+	}
+	r.effortDisplayRefreshPending = append(r.effortDisplayRefreshPending, pending...)
+	r.effortDisplayRefreshOrigins = append(r.effortDisplayRefreshOrigins, originCtx)
+	if r.effortDisplayRefreshActive {
+		r.effortDisplayRefreshMu.Unlock()
+		return
+	}
+	r.effortDisplayRefreshActive = true
+	refreshCtx, cancel := context.WithTimeout(context.Background(), effortDisplayRefreshTimeout)
+	r.effortDisplayRefreshCancel = cancel
+	r.effortDisplayRefreshMu.Unlock()
+
+	go func() {
+		defer cancel()
+
+		var resolved bool
+		for {
+			r.effortDisplayRefreshMu.Lock()
+			batch := r.effortDisplayRefreshPending
+			r.effortDisplayRefreshPending = nil
+			r.effortDisplayRefreshMu.Unlock()
+
+			for _, cfg := range batch {
+				if refreshCtx.Err() != nil {
+					break
+				}
+				if caps, err := r.harnessThinkingLevels(refreshCtx, cfg); err == nil && len(caps.Levels) > 0 {
+					resolved = true
+				}
+			}
+
+			r.effortDisplayRefreshMu.Lock()
+			if len(r.effortDisplayRefreshPending) > 0 && refreshCtx.Err() == nil && !r.effortDisplayRefreshClosed {
+				r.effortDisplayRefreshMu.Unlock()
+				continue
+			}
+			origins := r.effortDisplayRefreshOrigins
+			r.effortDisplayRefreshOrigins = nil
+			r.effortDisplayRefreshPending = nil
+			r.effortDisplayRefreshActive = false
+			r.effortDisplayRefreshCancel = nil
+			closed := r.effortDisplayRefreshClosed
+			r.effortDisplayRefreshMu.Unlock()
+
+			if closed || !resolved || refreshCtx.Err() != nil {
+				return
+			}
+			details, _, seq := r.captureVersionedTeamRoster(refreshCtx, true)
+			if refreshCtx.Err() != nil {
+				return
+			}
+			for _, origin := range origins {
+				// Empty CurrentAgent preserves active tab/route selection while
+				// refreshing AvailableAgents and the sidebar effort gauge.
+				ev := TeamInfo(slices.Clone(details), "").(*TeamInfoEvent)
+				ev.rosterVersion = seq
+				r.emitBackgroundEvent(origin, ev)
+			}
+			return
+		}
+	}()
+}
+
+func (r *LocalRuntime) stopEffortDisplayRefresh() {
+	r.effortDisplayRefreshMu.Lock()
+	cancel := r.effortDisplayRefreshCancel
+	r.effortDisplayRefreshClosed = true
+	r.effortDisplayRefreshActive = false
+	r.effortDisplayRefreshCancel = nil
+	r.effortDisplayRefreshPending = nil
+	r.effortDisplayRefreshOrigins = nil
+	r.effortDisplayRefreshMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // applyHarnessThinkingLevel is applyAgentThinkingLevel for a harness agent:
 // its next turns pass the picked level (and any validated normalized model) to
-// the CLI. Serialized by thinkingMu so rapid Shift+Tab commands during a cold
-// capability lookup advance sequentially instead of collapsing onto the same
-// starting tier.
+// the CLI. Caller holds r.thinkingMu.
 func (r *LocalRuntime) applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
-	r.thinkingMu.Lock()
-	defer r.thinkingMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-
 	caps, err := r.harnessThinkingLevels(ctx, a.Harness())
 	if err != nil {
 		return "", err

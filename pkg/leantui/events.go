@@ -279,12 +279,20 @@ func (m *model) finishBusy(ctx context.Context) bool {
 }
 
 func (m *model) applyTeamInfo(ctx context.Context, e *runtime.TeamInfoEvent) {
+	currentAgent := e.CurrentAgent
 	if m.sessionState != nil {
 		m.sessionState.SetAvailableAgents(e.AvailableAgents)
-		m.sessionState.SetCurrentAgentName(e.CurrentAgent)
+		if currentAgent != "" {
+			m.sessionState.SetCurrentAgentName(currentAgent)
+		} else {
+			currentAgent = m.sessionState.CurrentAgentName()
+		}
+	}
+	if currentAgent == "" {
+		currentAgent = m.status.Agent
 	}
 	for _, a := range e.AvailableAgents {
-		if a.Name != e.CurrentAgent {
+		if a.Name != currentAgent {
 			continue
 		}
 		m.status.Agent = a.Name

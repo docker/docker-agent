@@ -3,11 +3,13 @@ package tui
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -45,6 +47,8 @@ type harnessThinkingTestRuntime struct {
 	toolsetStatuses       []tools.ToolsetStatus
 	levels                []effort.Level
 	levelsByAgent         map[string][]effort.Level
+	currentEffort         effort.Level
+	currentEffortByAgent  map[string]effort.Level
 	started               chan struct{}
 	release               chan struct{}
 	warmed                atomic.Bool
@@ -275,6 +279,15 @@ func (r *harnessThinkingTestRuntime) CurrentAgentThinkingLevels(ctx context.Cont
 	return r.AgentThinkingLevels(ctx, r.CurrentAgentName(ctx))
 }
 
+func (r *harnessThinkingTestRuntime) currentEffortForAgent(agentName string) effort.Level {
+	if r.currentEffortByAgent != nil {
+		if cur, ok := r.currentEffortByAgent[agentName]; ok {
+			return cur
+		}
+	}
+	return r.currentEffort
+}
+
 func (r *harnessThinkingTestRuntime) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
 	if r.coldNonBlock && harness.NonBlockingDiscovery(ctx) && !r.warmed.Load() {
 		harness.MarkDiscoveryPending(ctx)
@@ -284,6 +297,10 @@ func (r *harnessThinkingTestRuntime) AgentThinkingLevels(ctx context.Context, ag
 	r.warmed.Store(true)
 	r.lastLevelsAgent.Store(agentName)
 	return r.levelsForAgent(agentName)
+}
+
+func (r *harnessThinkingTestRuntime) AgentThinkingState(ctx context.Context, agentName string) ([]effort.Level, effort.Level) {
+	return r.AgentThinkingLevels(ctx, agentName), r.currentEffortForAgent(agentName)
 }
 
 func (r *harnessThinkingTestRuntime) CycleAgentThinkingLevel(ctx context.Context, agentName string) (effort.Level, error) {
@@ -329,15 +346,17 @@ func TestOpenEffortPickerDoesNotOpenEmptyDialogForHarness(t *testing.T) {
 func TestOpenEffortPickerRecoversFromStaleBlankHarnessLabel(t *testing.T) {
 	t.Parallel()
 
+	rt := &harnessThinkingTestRuntime{
+		currentAgent:  "coder",
+		levels:        []effort.Level{effort.Low, effort.Medium, effort.High},
+		currentEffort: effort.High,
+	}
 	m := newTabLifecycleModel(t)
-	m.application = app.New(t.Context(), &harnessThinkingTestRuntime{
-		currentAgent: "coder",
-		levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
-	}, session.New())
+	m.application = app.New(t.Context(), rt, session.New())
 	m.activeTab.sessionState.SetAvailableAgents([]runtime.AgentDetails{{
 		Name:     "coder",
 		Model:    "antigravity/gemini-4-hydrogen-high",
-		Thinking: "", // stale blank label after an earlier failed discovery
+		Thinking: "", // stale blank label after an earlier cold/failed discovery
 		ExecutionCapabilities: &inspection.ExecutionCapabilities{
 			Mode: inspection.ExecutionModeHarness,
 		},
@@ -347,7 +366,151 @@ func TestOpenEffortPickerRecoversFromStaleBlankHarnessLabel(t *testing.T) {
 	_, cmd := m.openEffortPicker()
 	require.NotNil(t, cmd)
 	_, _ = m.Update(cmd())
-	assert.True(t, m.dialogMgr.Open(), "bare /effort must recover and open the picker once harness discovery succeeds")
+	require.True(t, m.dialogMgr.Open(), "bare /effort must recover and open the picker once harness discovery succeeds")
+
+	// Pressing Enter immediately must confirm the newly resolved current effort
+	// ("high") rather than unintentionally changing to the first option ("low").
+	_, selectCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	require.NotNil(t, selectCmd)
+	for _, msg := range collectMsgs(selectCmd) {
+		_, next := m.Update(msg)
+		if next != nil {
+			_, _ = m.Update(next())
+		}
+	}
+	assert.Equal(t, effort.High, rt.lastSetLevel.Load(), "picker must initialize selection from resolved current effort")
+}
+
+func TestDisplayOnlyTeamInfoRefreshUpdatesThinkingWithoutClearingCurrentAgent(t *testing.T) {
+	t.Parallel()
+
+	m := newTabLifecycleModel(t)
+	m.activeTab.sessionState.SetAvailableAgents([]runtime.AgentDetails{{
+		Name:     "coder",
+		Model:    "antigravity/gemini-4-hydrogen-high",
+		Thinking: "",
+		ExecutionCapabilities: &inspection.ExecutionCapabilities{
+			Mode: inspection.ExecutionModeHarness,
+		},
+	}})
+	m.activeTab.sessionState.SetCurrentAgentName("coder")
+
+	_, _ = m.Update(runtime.TeamInfo([]runtime.AgentDetails{{
+		Name:     "coder",
+		Model:    "antigravity/gemini-4-hydrogen-high",
+		Thinking: "high",
+		ExecutionCapabilities: &inspection.ExecutionCapabilities{
+			Mode: inspection.ExecutionModeHarness,
+		},
+	}}, ""))
+
+	assert.Equal(t, "coder", m.activeTab.sessionState.CurrentAgentName(),
+		"display-only TeamInfo refresh with empty CurrentAgent must preserve active agent name")
+	assert.Equal(t, "high", m.activeTab.sessionState.GetCurrentAgent().Thinking,
+		"display-only TeamInfo refresh must populate the resolved thinking label")
+}
+
+// levelsOnlyHarnessRuntime wraps harnessThinkingTestRuntime and intentionally
+// omits AgentThinkingState to exercise the sidebar-label fallback path.
+type levelsOnlyHarnessRuntime struct {
+	stubRuntime
+
+	inner *harnessThinkingTestRuntime
+}
+
+func (levelsOnlyHarnessRuntime) SupportsModelSwitching() bool { return true }
+
+func (r levelsOnlyHarnessRuntime) CurrentAgentName(ctx context.Context) string {
+	return r.inner.CurrentAgentName(ctx)
+}
+
+func (r levelsOnlyHarnessRuntime) AgentThinkingLevels(ctx context.Context, agentName string) []effort.Level {
+	return r.inner.AgentThinkingLevels(ctx, agentName)
+}
+
+func (r levelsOnlyHarnessRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
+	return r.inner.CurrentAgentThinkingLevels(ctx)
+}
+
+func (r levelsOnlyHarnessRuntime) SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {
+	return r.inner.SetAgentThinkingLevel(ctx, agentName, level)
+}
+
+func TestOpenEffortPickerResolvedCurrentLevelVsSidebarFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("resolved adaptive effort overrides stale sidebar label", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &harnessThinkingTestRuntime{
+			currentAgent:  "coder",
+			levels:        []effort.Level{effort.Low, effort.Medium, effort.High},
+			currentEffort: "", // adaptive / unset
+		}
+		m := newTabLifecycleModel(t)
+		m.application = app.New(t.Context(), rt, session.New())
+		m.activeTab.sessionState.SetAvailableAgents([]runtime.AgentDetails{{
+			Name:     "coder",
+			Model:    "claude-code",
+			Thinking: "high", // stale sidebar label
+			ExecutionCapabilities: &inspection.ExecutionCapabilities{
+				Mode: inspection.ExecutionModeHarness,
+			},
+		}})
+		m.activeTab.sessionState.SetCurrentAgentName("coder")
+
+		_, cmd := m.openEffortPicker()
+		require.NotNil(t, cmd)
+		_, _ = m.Update(cmd())
+		require.True(t, m.dialogMgr.Open())
+
+		_, selectCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		require.NotNil(t, selectCmd)
+		for _, msg := range collectMsgs(selectCmd) {
+			_, next := m.Update(msg)
+			if next != nil {
+				_, _ = m.Update(next())
+			}
+		}
+		assert.Equal(t, effort.Low, rt.lastSetLevel.Load(),
+			"resolved adaptive state must not fall back to stale sidebar thinking label")
+	})
+
+	t.Run("fallback runtime without AgentThinkingState initializes picker from sidebar label", func(t *testing.T) {
+		t.Parallel()
+
+		inner := &harnessThinkingTestRuntime{
+			currentAgent: "coder",
+			levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+		}
+		rt := levelsOnlyHarnessRuntime{inner: inner}
+		m := newTabLifecycleModel(t)
+		m.application = app.New(t.Context(), rt, session.New())
+		m.activeTab.sessionState.SetAvailableAgents([]runtime.AgentDetails{{
+			Name:     "coder",
+			Model:    "antigravity/gemini-4-hydrogen-high",
+			Thinking: "high",
+			ExecutionCapabilities: &inspection.ExecutionCapabilities{
+				Mode: inspection.ExecutionModeHarness,
+			},
+		}})
+		m.activeTab.sessionState.SetCurrentAgentName("coder")
+
+		_, cmd := m.openEffortPicker()
+		require.NotNil(t, cmd)
+		_, _ = m.Update(cmd())
+		require.True(t, m.dialogMgr.Open())
+
+		_, selectCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		require.NotNil(t, selectCmd)
+		for _, msg := range collectMsgs(selectCmd) {
+			_, next := m.Update(msg)
+			if next != nil {
+				_, _ = m.Update(next())
+			}
+		}
+		assert.Equal(t, effort.High, inner.lastSetLevel.Load())
+	})
 }
 
 func TestHarnessEffortActionsDoNotBlockTUIUpdateLoop(t *testing.T) {
@@ -511,6 +674,30 @@ func firstCompletionOpenMsg(msgs []tea.Msg) (completion.OpenMsg, bool) {
 	return completion.OpenMsg{}, false
 }
 
+func openCompletionLabels(m *appModel) []string {
+	if !m.completions.Open() {
+		return nil
+	}
+	var labels []string
+	for line := range strings.SplitSeq(ansi.Strip(m.completions.View()), "\n") {
+		trimmed := strings.TrimSpace(strings.Trim(line, "│╭╮╰╯─ "))
+		if trimmed != "" {
+			labels = append(labels, trimmed)
+		}
+	}
+	return labels
+}
+
+func assertNoUnscopedCompletionMsgs(t *testing.T, cmd tea.Cmd) {
+	t.Helper()
+	for _, msg := range collectMsgs(cmd) {
+		switch msg.(type) {
+		case completion.OpenMsg, completion.QueryMsg:
+			assert.Failf(t, "unexpected unscoped completion message", "received %T", msg)
+		}
+	}
+}
+
 func TestTabEffortCompletionOpensPopupAfterAsyncDiscovery(t *testing.T) {
 	t.Parallel()
 
@@ -564,9 +751,35 @@ func TestTabEffortCompletionOpensPopupAfterAsyncDiscovery(t *testing.T) {
 
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		_, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		assert.True(t, opened, "completing async discovery must open the effort completion popup")
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open(), "completing async discovery must open the effort completion popup synchronously")
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
+	})
+
+	t.Run("filters candidates synchronously when input already carries an argument prefix", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &harnessThinkingTestRuntime{
+			levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+			started:      make(chan struct{}),
+			release:      make(chan struct{}),
+			coldNonBlock: true,
+		}
+		m := newCompletionModel(t, rt)
+		m.activeTab.editor.SetValue("/effort hi")
+
+		_, cmd := m.switchFocus()
+		require.NotNil(t, cmd)
+
+		resultCh := make(chan tea.Msg, 1)
+		go func() { resultCh <- cmd() }()
+		<-rt.started
+
+		close(rt.release)
+		_, popupCmd := m.Update(<-resultCh)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open())
+		assert.Equal(t, []string{"high"}, openCompletionLabels(m))
 	})
 
 	t.Run("discards completion when input changed while discovery was pending", func(t *testing.T) {
@@ -590,9 +803,70 @@ func TestTabEffortCompletionOpensPopupAfterAsyncDiscovery(t *testing.T) {
 		m.activeTab.editor.SetValue("different prompt")
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		_, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		assert.False(t, opened, "stale completion must not open after editor text changed")
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		assert.False(t, m.completions.Open(), "stale completion must not open after editor text changed")
 		assert.Equal(t, PanelEditor, m.focusedPanel, "stale completion must not steal focus after text changed")
+	})
+
+	t.Run("second Tab after cache warms opens synchronously without unscoped completion messages", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &harnessThinkingTestRuntime{
+			levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+			started:      make(chan struct{}),
+			release:      make(chan struct{}),
+			coldNonBlock: true,
+		}
+		m := newCompletionModel(t, rt)
+
+		// First Tab triggers cold async discovery.
+		_, cmd := m.switchFocus()
+		require.NotNil(t, cmd)
+
+		resultCh := make(chan tea.Msg, 1)
+		go func() { resultCh <- cmd() }()
+		<-rt.started
+
+		// Catalog warms before the first Tab's load result is processed.
+		close(rt.release)
+		firstResult := <-resultCh
+
+		// Second Tab hits the warm cache and must open synchronously without
+		// queuing unscoped OpenMsg/QueryMsg messages.
+		_, secondCmd := m.switchFocus()
+		assertNoUnscopedCompletionMsgs(t, secondCmd)
+		require.True(t, m.completions.Open(), "warm second Tab must open completion popup synchronously")
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
+
+		// Delivering the first Tab's load result afterward is a clean no-op.
+		_, lateCmd := m.Update(firstResult)
+		assertNoUnscopedCompletionMsgs(t, lateCmd)
+		assert.True(t, m.completions.Open())
+	})
+
+	t.Run("discards completion when tab switches while discovery is pending", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &harnessThinkingTestRuntime{
+			levels:       []effort.Level{effort.Low, effort.Medium, effort.High},
+			started:      make(chan struct{}),
+			release:      make(chan struct{}),
+			coldNonBlock: true,
+		}
+		m := newCompletionModel(t, rt)
+
+		_, cmd := m.switchFocus()
+		require.NotNil(t, cmd)
+
+		resultCh := make(chan tea.Msg, 1)
+		go func() { resultCh <- cmd() }()
+		<-rt.started
+
+		_, _ = m.handleSpawnSession("/second")
+		close(rt.release)
+		_, popupCmd := m.Update(<-resultCh)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		assert.False(t, m.completions.Open(), "stale completion from tab 1 must not open after switching to tab 2")
 	})
 
 	t.Run("Tab falls through immediately when harness definitively has no effort tiers", func(t *testing.T) {
@@ -689,15 +963,9 @@ func TestMultiTabEffortCompletionUsesActiveTabNotInitialApp(t *testing.T) {
 	close(tab2RT.release)
 
 	_, popupCmd := m.Update(<-resultCh)
-	require.NotNil(t, popupCmd)
-	openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-	require.True(t, opened, "tab 2 async completion must open the popup")
-
-	labels := make([]string, 0, len(openMsg.Items))
-	for _, item := range openMsg.Items {
-		labels = append(labels, item.Label)
-	}
-	assert.Equal(t, []string{"low", "medium", "high"}, labels,
+	assertNoUnscopedCompletionMsgs(t, popupCmd)
+	require.True(t, m.completions.Open(), "tab 2 async completion must open the popup")
+	assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m),
 		"tab 2 must complete with tab 2's effort levels, not initialApp's")
 }
 
@@ -1024,16 +1292,10 @@ func TestEffortActionsAfterAgentSwitchAndTrailingOutgoingStreamEvent(t *testing.
 
 		_, _ = m.Update(runtime.AgentChoice("coder", sessID, "late chunk"))
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened, "effort completion popup must open for reviewer despite trailing coder events")
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open(), "effort completion popup must open for reviewer despite trailing coder events")
 		assert.Equal(t, "reviewer", rt.lastLevelsAgent.Load())
-
-		labels := make([]string, 0, len(openMsg.Items))
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 	})
 }
 
@@ -1137,15 +1399,10 @@ func TestEffortActionsAfterManualSelectionDuringForegroundTransfer(t *testing.T)
 
 		_, _ = m.Update(runtime.AgentChoice("worker", "child-sess", "more output"))
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened, "effort completion must open for manually selected reviewer during transfer")
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open(), "effort completion must open for manually selected reviewer during transfer")
 		assert.Equal(t, "reviewer", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		// /effort high must mutate reviewer and still display its notice after trailing worker output.
 		_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
@@ -1293,15 +1550,10 @@ func TestEffortActionsAfterManualSelectionDuringForegroundTransfer(t *testing.T)
 		<-rt.started
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open())
 		assert.Equal(t, "analyst", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		// /effort high, Shift+Tab, and bare /effort picker must all target analyst.
 		_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
@@ -1446,15 +1698,10 @@ func TestEffortActionsAfterManualSelectionDuringForegroundTransfer(t *testing.T)
 		<-rt.started
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open())
 		assert.Equal(t, "reviewer", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		// TUI drains Transfer 2's queued entry events; reviewer stays active throughout.
 		_, _ = m.Update(runtime.AgentSwitching(true, "coder", "analyst"))
@@ -1619,15 +1866,10 @@ func TestEffortActionsAfterManualSelectionDuringForegroundTransfer(t *testing.T)
 		<-rt.started
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open())
 		assert.Equal(t, "reviewer", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
 		require.NotNil(t, setCmd)
@@ -1772,15 +2014,10 @@ func TestEffortActionsDuringSessionLocalHookRouting(t *testing.T) {
 		close(rt.release)
 
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened, "effort completion must open for routed specialist")
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open(), "effort completion must open for routed specialist")
 		assert.Equal(t, "specialist", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		// /effort high must mutate specialist and still display notice even if refreshAgentInfo emits root.
 		_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
@@ -2063,15 +2300,10 @@ func TestEffortActionsDuringSessionLocalHookRouting(t *testing.T) {
 		<-rt.started
 		close(rt.release)
 		_, popupCmd := m.Update(<-resultCh)
-		require.NotNil(t, popupCmd)
-		openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-		require.True(t, opened)
+		assertNoUnscopedCompletionMsgs(t, popupCmd)
+		require.True(t, m.completions.Open())
 		assert.Equal(t, "analyst", rt.lastLevelsAgent.Load())
-		var labels []string
-		for _, item := range openMsg.Items {
-			labels = append(labels, item.Label)
-		}
-		assert.Equal(t, []string{"low", "medium", "high"}, labels)
+		assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 		_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
 		require.NotNil(t, setCmd)
@@ -2261,15 +2493,10 @@ func TestEffortActionsDuringSessionLocalHookRouting(t *testing.T) {
 				<-rt.started
 				close(rt.release)
 				_, popupCmd := m.Update(<-resultCh)
-				require.NotNil(t, popupCmd)
-				openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-				require.True(t, opened)
+				assertNoUnscopedCompletionMsgs(t, popupCmd)
+				require.True(t, m.completions.Open())
 				assert.Equal(t, "reviewer", rt.lastLevelsAgent.Load())
-				var labels []string
-				for _, item := range openMsg.Items {
-					labels = append(labels, item.Label)
-				}
-				assert.Equal(t, []string{"low", "medium"}, labels)
+				assert.Equal(t, []string{"low", "medium"}, openCompletionLabels(m))
 
 				_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "medium"})
 				require.NotNil(t, setCmd)
@@ -2370,15 +2597,10 @@ func TestEffortActionsDuringSessionLocalHookRouting(t *testing.T) {
 				<-inner.started
 				close(inner.release)
 				_, popupCmd := m.Update(<-resultCh)
-				require.NotNil(t, popupCmd)
-				openMsg, opened := firstCompletionOpenMsg(collectMsgs(popupCmd))
-				require.True(t, opened)
+				assertNoUnscopedCompletionMsgs(t, popupCmd)
+				require.True(t, m.completions.Open())
 				assert.Equal(t, "analyst", inner.lastLevelsAgent.Load())
-				var labels []string
-				for _, item := range openMsg.Items {
-					labels = append(labels, item.Label)
-				}
-				assert.Equal(t, []string{"low", "medium", "high"}, labels)
+				assert.Equal(t, []string{"low", "medium", "high"}, openCompletionLabels(m))
 
 				_, setCmd := m.Update(messages.SetThinkingLevelMsg{Level: "high"})
 				require.NotNil(t, setCmd)
@@ -2543,14 +2765,9 @@ func TestMultiTabNonEffortCommandCategoriesBindToTabApp(t *testing.T) {
 	// 1. /toolset-restart argument completion on tab 2 must reflect tab 2's toolsets.
 	m.activeTab.editor.SetValue("/toolset-restart ")
 	_, cmd := m.switchFocus()
-	require.NotNil(t, cmd)
-	openMsg, opened := firstCompletionOpenMsg(collectMsgs(cmd))
-	require.True(t, opened, "expected /toolset-restart completion popup on tab 2")
-	toolsetLabels := make([]string, 0, len(openMsg.Items))
-	for _, item := range openMsg.Items {
-		toolsetLabels = append(toolsetLabels, item.Label)
-	}
-	assert.Equal(t, []string{"tab2-mcp"}, toolsetLabels, "tab 2 /toolset-restart must bind to tab 2's app")
+	assertNoUnscopedCompletionMsgs(t, cmd)
+	require.True(t, m.completions.Open(), "expected /toolset-restart completion popup on tab 2")
+	assert.Equal(t, []string{"tab2-mcp  MCP · ready"}, openCompletionLabels(m), "tab 2 /toolset-restart must bind to tab 2's app")
 
 	// 2. Slash-command completion on tab 2 must expose tab2cmd, not tab1cmd.
 	tab2Cats := m.commandCategories()
@@ -2599,14 +2816,9 @@ func TestMultiTabNonEffortCommandCategoriesBindToTabApp(t *testing.T) {
 	m.focusedPanel = PanelEditor
 	m.activeTab.editor.SetValue("/toolset-restart ")
 	_, tab1Cmd := m.switchFocus()
-	require.NotNil(t, tab1Cmd)
-	tab1OpenMsg, tab1Opened := firstCompletionOpenMsg(collectMsgs(tab1Cmd))
-	require.True(t, tab1Opened)
-	tab1Labels := make([]string, 0, len(tab1OpenMsg.Items))
-	for _, item := range tab1OpenMsg.Items {
-		tab1Labels = append(tab1Labels, item.Label)
-	}
-	assert.Equal(t, []string{"tab1-mcp"}, tab1Labels, "tab 1 /toolset-restart must remain bound to tab 1's app")
+	assertNoUnscopedCompletionMsgs(t, tab1Cmd)
+	require.True(t, m.completions.Open())
+	assert.Equal(t, []string{"tab1-mcp  MCP · ready"}, openCompletionLabels(m), "tab 1 /toolset-restart must remain bound to tab 1's app")
 }
 
 func TestRestoreInstanceTabsBindsCommandCategoriesToEachTabApp(t *testing.T) {
@@ -2655,12 +2867,7 @@ func TestRestoreInstanceTabsBindsCommandCategoriesToEachTabApp(t *testing.T) {
 	m.focusedPanel = PanelEditor
 	m.activeTab.editor.SetValue("/toolset-restart ")
 	_, cmd := m.switchFocus()
-	require.NotNil(t, cmd)
-	openMsg, opened := firstCompletionOpenMsg(collectMsgs(cmd))
-	require.True(t, opened)
-	labels := make([]string, 0, len(openMsg.Items))
-	for _, item := range openMsg.Items {
-		labels = append(labels, item.Label)
-	}
-	assert.Equal(t, []string{"restored-mcp"}, labels, "restored tab must bind command categories to its own app, not initialApp")
+	assertNoUnscopedCompletionMsgs(t, cmd)
+	require.True(t, m.completions.Open())
+	assert.Equal(t, []string{"restored-mcp  MCP · ready"}, openCompletionLabels(m), "restored tab must bind command categories to its own app, not initialApp")
 }
