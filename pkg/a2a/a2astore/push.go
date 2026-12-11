@@ -72,10 +72,21 @@ func DirFor(sessionDB string) string {
 // push-config and task tables exist. The database holds webhook callback
 // tokens and credentials in plaintext, so dir is made private to the current
 // user before SQLite creates or opens any file in it. Only one Store may be
-// open per dir: New fails with ErrInUse while another one holds it. The caller
-// owns the returned Store and must call Close.
+// open per dir: New fails with ErrInUse while another one holds it, or with
+// ErrLockReplaced if an initialized store's lock sentinel is missing or replaced.
+// The caller owns the returned Store and must call Close.
 func New(ctx context.Context, dir string) (*Store, error) {
 	path := filepath.Join(dir, dbFile)
+	_, err := os.Lstat(path)
+	dbExisted := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("failed to inspect a2a store: %w", err)
+	}
+	if !dbExisted {
+		if err := createLockSentinel(dir); err != nil {
+			return nil, fmt.Errorf("failed to create a2a store lock sentinel: %w", err)
+		}
+	}
 	if err := preparePrivate(dir, path); err != nil {
 		return nil, fmt.Errorf("failed to secure a2a store directory: %w", err)
 	}
