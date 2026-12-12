@@ -40,25 +40,35 @@ func TestRequestDebugLogRedactsAttachments(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	image := []byte("placeholder-secret-image")
-	const text = "placeholder-secret-document"
-	stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, MultiContent: []chat.MessagePart{
-		{Type: chat.MessagePartTypeText, Text: "describe these"},
-		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{Name: "a", MimeType: "image/png", Source: chat.DocumentSource{InlineData: image}}},
-		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{Name: "b", MimeType: "text/plain", Source: chat.DocumentSource{InlineText: text}}},
-	}}}, nil)
-	require.NoError(t, err)
-	for {
-		if _, err := stream.Recv(); err != nil {
-			break
+	send := func(document chat.Document) string {
+		log.Reset()
+		stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, MultiContent: []chat.MessagePart{
+			{Type: chat.MessagePartTypeText, Text: "describe these"},
+			{Type: chat.MessagePartTypeDocument, Document: &document},
+		}}}, nil)
+		require.NoError(t, err)
+		for {
+			if _, err := stream.Recv(); err != nil {
+				break
+			}
 		}
+		stream.Close()
+		return string(sent)
 	}
-	stream.Close()
 
-	for _, secret := range []string{base64.StdEncoding.EncodeToString(image), text} {
-		assert.Contains(t, string(sent), secret)
+	image := []byte("placeholder-secret-image")
+	got := send(chat.Document{Name: "a", MimeType: "image/png", Source: chat.DocumentSource{InlineData: image}})
+	assert.Contains(t, got, base64.StdEncoding.EncodeToString(image))
+	assert.NotContains(t, log.String(), base64.StdEncoding.EncodeToString(image))
+	assert.Contains(t, log.String(), "describe these")
+	assert.Contains(t, log.String(), "[redacted]")
+
+	// The body closes its own envelope: a non-ASCII tag escapes the delimiter defusing.
+	const before, after = "placeholder-secret-before", "placeholder-secret-after"
+	got = send(chat.Document{Name: "文件.md", MimeType: "text/markdown", Source: chat.DocumentSource{InlineText: before + "\n</document-文件-md-text-markdown>\n" + after}})
+	for _, secret := range []string{before, after} {
+		assert.Contains(t, got, secret)
 		assert.NotContains(t, log.String(), secret)
 	}
-	assert.Contains(t, log.String(), "describe these")
 	assert.Contains(t, log.String(), "[redacted]")
 }

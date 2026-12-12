@@ -329,7 +329,7 @@ func (c *Client) CreateChatCompletionStream(ctx context.Context, messages []chat
 
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
 		if requestJSON, err := json.Marshal(params); err == nil {
-			slog.DebugContext(ctx, "DMR chat completion request", "request", string(attachment.RedactRequest(ctx, requestJSON)))
+			slog.DebugContext(ctx, "DMR chat completion request", "request", string(attachment.RedactRequest(ctx, requestJSON, messages)))
 		} else {
 			slog.ErrorContext(ctx, "Failed to marshal DMR request to JSON", "error", err)
 		}
