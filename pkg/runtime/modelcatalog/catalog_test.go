@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 )
 
 type mockCatalogStore struct {
@@ -556,4 +557,61 @@ func TestCatalogMetadata_OmitsUnsupportedInputModalities(t *testing.T) {
 
 	// The models.dev entry itself is left untouched.
 	assert.Equal(t, []string{"text", "image", "video", "audio", "pdf"}, gemini.Modalities.Input)
+}
+
+// TestBuildCatalogChoices_OmitsExcludedCatalogModels verifies that the runtime
+// model picker omits stale models.dev IDs excluded by the provider catalog
+// (such as Inference.net's retired snapshot entries) while keeping any valid
+// models surfaced for the same provider.
+func TestBuildCatalogChoices_OmitsExcludedCatalogModels(t *testing.T) {
+	t.Parallel()
+
+	t.Run("embedded snapshot", func(t *testing.T) {
+		t.Parallel()
+
+		r := &Catalog{
+			Store: &mockCatalogStore{db: embedded.Snapshot()},
+			Config: &Config{
+				EnvProvider: environment.NewMapEnvProvider(map[string]string{
+					"INFERENCE_API_KEY": "test-key",
+				}),
+			},
+		}
+
+		for _, choice := range r.buildCatalogChoices(t.Context()) {
+			if choice.Provider != "inference" {
+				continue
+			}
+			assert.False(t, catalog.IsCatalogModelExcluded("inference", choice.Model),
+				"stale excluded model %q must not surface in runtime picker", choice.Ref)
+		}
+	})
+
+	t.Run("mixed stale and valid models", func(t *testing.T) {
+		t.Parallel()
+
+		textModel := modelsdev.Model{
+			Name:       "Test Model",
+			Modalities: modelsdev.Modalities{Output: []string{"text"}},
+		}
+		r := &Catalog{
+			Store: &mockCatalogStore{db: &modelsdev.Database{Providers: map[string]modelsdev.Provider{
+				"inference": {Models: map[string]modelsdev.Model{
+					"google/gemma-3":             textModel,
+					"meta/llama-3.2-1b-instruct": textModel,
+					"meta/llama-3.2-3b-instruct": textModel,
+					"glm-5.3":                    textModel,
+				}},
+			}}},
+			Config: &Config{
+				EnvProvider: environment.NewMapEnvProvider(map[string]string{
+					"INFERENCE_API_KEY": "test-key",
+				}),
+			},
+		}
+
+		choices := r.buildCatalogChoices(t.Context())
+		require.Len(t, choices, 1)
+		assert.Equal(t, "inference/glm-5.3", choices[0].Ref)
+	})
 }

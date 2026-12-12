@@ -217,6 +217,8 @@
       url: /providers/huggingface/
     - title: Infer
       url: /providers/infer/
+    - title: Inference.net
+      url: /providers/inference/
     - title: Local Models
       url: /providers/local/
     - title: Lunaroute

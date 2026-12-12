@@ -183,6 +183,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
 	},
 	{
+		provider:        "inference",
+		envVar:          "INFERENCE_API_KEY",
+		testKey:         "test-inference-key",
+		model:           "glm-5.3",
+		greeting:        "Hello from Inference.net",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFERENCE_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",

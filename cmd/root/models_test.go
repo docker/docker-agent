@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 )
 
 // catalogOnlyModel is a text model present only in the in-memory test catalog
@@ -1032,4 +1033,153 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestModelsListCommand_InferenceFiltersStaleCatalogModels is a regression test
+// for stale Inference.net IDs in models.dev that return 404 model_not_found from
+// Inference.net's API. Both filtered and unfiltered listings must omit those
+// stale IDs; explicit --provider inference falls back to live /v1/models
+// discovery when models.dev has no usable entries left.
+func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		assert.Equal(t, http.MethodGet, r.Method)
+		assert.Equal(t, "/v1/models", r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"glm-5.3"},{"id":"deepseek-v4.1-flash"},{"id":"moonshotai/kimi-k3.1-pro"}]}`))
+	}))
+	defer server.Close()
+
+	alias := catalog.Providers["inference"]
+	defer func() { catalog.Providers["inference"] = alias }()
+	localAlias := alias
+	localAlias.BaseURL = server.URL + "/v1"
+	catalog.Providers["inference"] = localAlias
+
+	staleIDs := []string{
+		"google/gemma-3",
+		"meta/llama-3.2-1b-instruct",
+		"meta/llama-3.2-3b-instruct",
+	}
+
+	t.Run("embedded snapshot filtered with key uses live discovery", func(t *testing.T) {
+		requests.Store(0)
+		var buf bytes.Buffer
+		cmd := newModelsCmd(
+			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
+			withCatalog(embedded.Snapshot()),
+		)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs([]string{"--provider", "inference", "--format", "json"})
+		require.NoError(t, cmd.Execute())
+
+		assert.Equal(t, int32(1), requests.Load())
+
+		var rows []modelRow
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
+		gotModels := make([]string, 0, len(rows))
+		for _, row := range rows {
+			assert.Equal(t, "inference", row.Provider)
+			gotModels = append(gotModels, row.Model)
+		}
+		assert.Contains(t, gotModels, "glm-5.3")
+		assert.Contains(t, gotModels, "deepseek-v4.1-flash")
+		assert.Contains(t, gotModels, "moonshotai/kimi-k3.1-pro")
+		for _, stale := range staleIDs {
+			assert.NotContains(t, gotModels, stale)
+		}
+	})
+
+	t.Run("embedded snapshot unfiltered omits stale models without live fetch", func(t *testing.T) {
+		requests.Store(0)
+		var buf bytes.Buffer
+		cmd := newModelsCmd(
+			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
+			withCatalog(embedded.Snapshot()),
+		)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs([]string{"--format", "json"})
+		require.NoError(t, cmd.Execute())
+
+		assert.Zero(t, requests.Load())
+
+		var rows []modelRow
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
+		var gotInference []string
+		for _, row := range rows {
+			if row.Provider == "inference" {
+				gotInference = append(gotInference, row.Model)
+			}
+		}
+		assert.Equal(t, []string{"glm-5.3"}, gotInference)
+	})
+
+	t.Run("models.dev entry with valid model skips live fetch and still omits stale IDs", func(t *testing.T) {
+		requests.Store(0)
+		var buf bytes.Buffer
+		cmd := newModelsCmd(
+			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
+			withCatalog(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
+				"inference": {Models: map[string]modelsdev.Model{
+					"google/gemma-3":             {Name: "Google Gemma 3", Modalities: modelsdev.Modalities{Output: []string{"text"}}},
+					"meta/llama-3.2-1b-instruct": {Name: "Llama 3.2 1B", Modalities: modelsdev.Modalities{Output: []string{"text"}}},
+					"deepseek-v4.1-flash":        {Name: "DeepSeek V4.1 Flash", Modalities: modelsdev.Modalities{Output: []string{"text"}}},
+				}},
+			}}),
+		)
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs([]string{"--provider", "inference", "--format", "json"})
+		require.NoError(t, cmd.Execute())
+
+		assert.Zero(t, requests.Load())
+
+		var rows []modelRow
+		require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
+		gotModels := make([]string, 0, len(rows))
+		for _, row := range rows {
+			assert.Equal(t, "inference", row.Provider)
+			gotModels = append(gotModels, row.Model)
+		}
+		assert.ElementsMatch(t, []string{"glm-5.3", "deepseek-v4.1-flash"}, gotModels)
+	})
+
+	t.Run("custom provider named inference skips built-in live discovery", func(t *testing.T) {
+		customServer, _ := newCustomProviderServer(t, []string{"local-custom-model"})
+
+		for _, customName := range []string{"inference", "Inference"} {
+			for _, filter := range []string{"inference", "Inference"} {
+				t.Run(customName+"/"+filter, func(t *testing.T) {
+					requests.Store(0)
+					var buf bytes.Buffer
+					cmd := newModelsCmd(
+						withTestConfig(map[string]string{}),
+						withCatalog(embedded.Snapshot()),
+						withProviders(map[string]latest.ProviderConfig{
+							customName: {BaseURL: customServer.URL},
+						}),
+					)
+					cmd.SetOut(&buf)
+					cmd.SetErr(&buf)
+					cmd.SetArgs([]string{"--provider", filter, "--format", "json"})
+					require.NoError(t, cmd.Execute())
+
+					assert.Zero(t, requests.Load(), "built-in Inference.net discovery must be skipped when a custom provider matches")
+
+					var rows []modelRow
+					require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
+					gotModels := make([]string, 0, len(rows))
+					for _, row := range rows {
+						gotModels = append(gotModels, row.Model)
+					}
+					assert.Contains(t, gotModels, "local-custom-model")
+					assert.NotContains(t, gotModels, "deepseek-v4.1-flash")
+					assert.NotContains(t, gotModels, "moonshotai/kimi-k3.1-pro")
+				})
+			}
+		}
+	})
 }
