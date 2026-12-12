@@ -84,6 +84,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | Infer          | [`infer`](../infer/index.md) | `INFER_API_KEY`                     |
 | TrustedRouter  | [`trustedrouter`](../trustedrouter/index.md) | `TRUSTEDROUTER_API_KEY`        |
 | Lunomi         | [`lunomi`](../lunomi/index.md) | `LUNOMI_API_KEY`                    |
+| Inference.net  | [`inference`](../inference/index.md) | `INFERENCE_API_KEY`            |
 | Azure OpenAI   | `azure`          | `AZURE_API_KEY` + `base_url` (override the key with `token_key`) |
 | [Ollama](../local/index.md) | `ollama` | None (local; optional `base_url`) |
 | GitHub Copilot | `github-copilot` | `GITHUB_TOKEN` or `GH_TOKEN` (PAT with `copilot` scope) |

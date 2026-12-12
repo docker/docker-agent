@@ -237,6 +237,20 @@
     ]
   },
   {
+    "name": "inference",
+    "api_type": "openai",
+    "base_url": "https://api.inference.net/v1",
+    "default_model": "glm-5.3",
+    "token_env_vars": [
+      "INFERENCE_API_KEY"
+    ],
+    "excluded_catalog_models": [
+      "google/gemma-3",
+      "meta/llama-3.2-1b-instruct",
+      "meta/llama-3.2-3b-instruct"
+    ]
+  },
+  {
     "name": "baseten",
     "merge_consecutive_messages": true,
     "api_type": "openai",
