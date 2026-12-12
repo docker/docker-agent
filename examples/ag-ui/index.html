@@ -55,6 +55,12 @@
   .step { align-self: center; font-size: 11px; color: var(--muted); }
   .error { align-self: stretch; background: var(--error-bg); color: var(--error); border-radius: 8px; padding: 8px 12px; }
   .error code { font-family: var(--mono); font-weight: 600; }
+  .warning { align-self: stretch; border: 1px solid var(--accent); color: var(--muted); border-radius: 8px; padding: 6px 12px; font-size: 12px; }
+  .msg.user img { display: block; max-width: 180px; max-height: 180px; margin-top: 6px; border-radius: 6px; }
+  .msg.user .file { font-size: 12px; margin-top: 4px; }
+  #attached { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
+  #attached:not(:empty) { padding-top: 8px; border-top: 1px solid var(--line); background: var(--panel); }
+  #attached button { font-size: 12px; padding: 2px 8px; }
   #log { font: 11px/1.45 var(--mono); padding: 8px 16px; }
   #log div { padding: 2px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   #log .type { color: var(--accent); font-weight: 600; }
@@ -80,7 +86,10 @@
     <div id="chat">
       <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet, or, with frontend tools on, “Book me a table for dinner” to have the agent ask through the page.</p>
     </div>
+    <div id="attached"></div>
     <form id="composer">
+      <input id="files" type="file" multiple hidden accept="image/*,audio/*,video/*,application/pdf,text/*,application/json">
+      <button type="button" id="attach" title="Attach images, audio, video or documents">Attach</button>
       <textarea id="prompt" placeholder="Message the agent — Enter to send, Shift+Enter for a new line" autofocus></textarea>
       <button class="primary" id="send">Send</button>
       <button type="button" id="retry" title="Send the same messages again" disabled>Retry</button>
@@ -258,6 +267,11 @@ function renderer() {
       case "STEP_FINISHED":
         addToChat(el("div", "step", `← ${event.stepName} is done`));
         break;
+      case "CUSTOM":
+        // A part the server could not use (a URL, an undecodable image...)
+        // does not fail the run: it comes back as a warning.
+        if (event.name === "docker-agent.warning") addToChat(el("div", "warning", `Warning: ${event.value?.message}`));
+        break;
       case "RUN_ERROR": {
         const banner = addToChat(el("div", "error"));
         banner.append("Run failed (", el("code", "", event.code ?? "no code"), "): " + event.message);
@@ -309,7 +323,7 @@ async function run() {
   }
   // Keep what the client rebuilt, as a real application would. After a
   // failure the history still ends on the user message, so Retry can resend it.
-  if (outcome === "finished") messages = agent.messages;
+  if (outcome === "finished") messages = withoutMedia(agent.messages);
   setRunning(false);
   setStatus(outcome, outcome === "finished" ? "" : "failed");
   $("retry").disabled = outcome === "finished";
@@ -358,18 +372,84 @@ function answerCalls(ids) {
   }
 }
 
-$("composer").addEventListener("submit", (event) => {
+// Attachments travel inline, as AG-UI 1.0 content parts with a base64 "data"
+// source. The page sends its history with every run, but the server reads
+// only the new messages: once a run has finished, the thread holds the
+// attachments, and the page keeps a text stub, so the history stays under
+// the server's request size limit.
+let attached = [];
+
+const withoutMedia = (history) => history.map((m) => Array.isArray(m.content) && m.content.some((p) => p.type !== "text")
+  ? { ...m, content: m.content.map((p) => p.type === "text" ? p : { type: "text", text: `[Attachment: ${p.type}]` }) }
+  : m);
+
+const partType = (mimeType) => ["image", "audio", "video"].find((kind) => mimeType.startsWith(kind + "/")) ?? "document";
+
+const base64Of = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(file);
+});
+
+function showAttached() {
+  $("attached").replaceChildren(...attached.map((file, i) => {
+    const chip = el("button", "", `${file.name} ✕`);
+    chip.type = "button";
+    chip.title = "Remove";
+    chip.addEventListener("click", () => { attached.splice(i, 1); showAttached(); });
+    return chip;
+  }));
+}
+
+$("attach").addEventListener("click", () => $("files").click());
+$("files").addEventListener("change", () => {
+  attached.push(...$("files").files);
+  $("files").value = "";
+  showAttached();
+});
+
+async function contentOf(text, files) {
+  if (files.length === 0) return text;
+  const parts = await Promise.all(files.map(async (file) => ({
+    type: partType(file.type),
+    source: { type: "data", value: await base64Of(file), mimeType: file.type || "application/octet-stream" },
+  })));
+  return text ? [{ type: "text", text }, ...parts] : parts;
+}
+
+$("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = $("prompt").value.trim();
-  if (!text || running) return;
+  const files = attached;
+  if ((!text && files.length === 0) || running) return;
+  setRunning(true);
   $("prompt").value = "";
+  attached = [];
+  showAttached();
   if (waiting) {
     closeWidgets();
     addResults(waiting);
     waiting = null;
   }
-  messages = [...messages, { id: crypto.randomUUID(), role: "user", content: text }];
-  addToChat(el("div", "msg user", text));
+  let content;
+  try {
+    content = await contentOf(text, files);
+  } catch (error) {
+    setRunning(false);
+    addToChat(el("div", "error", `Cannot read the attachments: ${error?.message ?? error}`));
+    return;
+  }
+  messages = [...messages, { id: crypto.randomUUID(), role: "user", content }];
+  const bubble = addToChat(el("div", "msg user", text));
+  for (const file of files) {
+    if (file.type.startsWith("image/")) {
+      bubble.append(Object.assign(el("img"), { src: URL.createObjectURL(file), alt: file.name }));
+    } else {
+      bubble.append(el("div", "file", `📎 ${file.name}`));
+    }
+  }
+  setRunning(false);
   run();
 });
 

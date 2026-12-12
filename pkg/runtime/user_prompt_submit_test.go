@@ -1,7 +1,12 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -10,9 +15,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider/providers"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 )
@@ -111,7 +118,7 @@ func TestUserSteeringMessagesSubmitFiresOnDrain(t *testing.T) {
 	// Enqueue before RunStream so the messages are drained at the
 	// idle/first-turn drain site at the top of the run loop.
 	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "steer one"}))
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "steer two"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "steer two", MultiContent: textWithDocument("steer two", "doc two")}))
 
 	sess := session.New()
 	sess.Title = "Unit Test"
@@ -122,7 +129,7 @@ func TestUserSteeringMessagesSubmitFiresOnDrain(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load(),
 		"user_steering_messages_submit must fire once for the drained batch")
 	got, _ := seen.Load().([]string)
-	assert.Equal(t, []string{"steer one", "steer two"}, got,
+	assert.Equal(t, []string{"steer one", "steer two\ndoc two"}, got,
 		"hook must receive the drained messages via Input.SteeringMessages, in order")
 }
 
@@ -226,7 +233,7 @@ func TestUserFollowupSubmitFiresOnDequeue(t *testing.T) {
 
 	// Enqueue before RunStream so the follow-up is dequeued when the
 	// first turn stops.
-	require.NoError(t, rt.FollowUp(t.Context(), QueuedMessage{Content: "please also do this"}))
+	require.NoError(t, rt.FollowUp(t.Context(), QueuedMessage{Content: "please also do this", MultiContent: textWithDocument("please also do this", "doc")}))
 
 	sess := session.New(session.WithUserMessage("hi"))
 	sess.Title = "Unit Test"
@@ -237,6 +244,117 @@ func TestUserFollowupSubmitFiresOnDequeue(t *testing.T) {
 	assert.Equal(t, int32(1), calls.Load(),
 		"user_followup_submit must fire once for the dequeued follow-up")
 	got, _ := seen.Load().(string)
-	assert.Equal(t, "please also do this", got,
+	assert.Equal(t, "please also do this\ndoc", got,
 		"hook must receive the follow-up text via Input.Prompt")
+}
+
+func textWithDocument(text, doc string) []chat.MessagePart {
+	return []chat.MessagePart{
+		{Type: chat.MessagePartTypeText, Text: text},
+		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{Name: "a.txt", MimeType: "text/plain", Source: chat.DocumentSource{InlineText: doc}}},
+	}
+}
+
+// The prompt hooks see what the model reads: a message's parts, text
+// documents included, rather than its Content.
+func TestUserPromptSubmitSeesTextDocuments(t *testing.T) {
+	t.Parallel()
+
+	const name = "test-user-prompt-submit-seen"
+	var seen atomic.Value
+	prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(3, 2).Build()}
+	root := agent.New("root", "test agent",
+		agent.WithModel(prov),
+		agent.WithHooks(&latest.HooksConfig{UserPromptSubmit: []latest.HookDefinition{{Type: "builtin", Command: name}}}),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+	)
+	require.NoError(t, err)
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(name, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+		seen.Store(in.Prompt)
+		return nil, nil
+	}))
+
+	sess := session.New()
+	sess.Title = "Unit Test"
+	sess.AddMessage(session.UserMessage("see attached", textWithDocument("see attached", "the document")...))
+	for range rt.RunStream(t.Context(), sess) {
+	}
+
+	got, _ := seen.Load().(string)
+	assert.Equal(t, "see attached\nthe document", got)
+}
+
+func TestPromptText(t *testing.T) {
+	t.Parallel()
+
+	image := chat.MessagePart{Type: chat.MessagePartTypeDocument, Document: &chat.Document{MimeType: "image/png", Source: chat.DocumentSource{InlineData: []byte{1}}}}
+	for name, tc := range map[string]struct {
+		content  string
+		parts    []chat.MessagePart
+		want     string
+		attached bool
+	}{
+		"content only":           {"hi", nil, "hi", false},
+		"parts in order":         {"ignored", append(textWithDocument("a", "b"), chat.MessagePart{Type: chat.MessagePartTypeText, Text: "c"}), "a\nb\nc", true},
+		"binary document":        {"hi", []chat.MessagePart{{Type: chat.MessagePartTypeText, Text: "hi"}, image}, "hi", false},
+		"documents without text": {"hi", textWithDocument("", "doc")[1:], "hi\ndoc", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got, attached := promptText(tc.content, tc.parts)
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.attached, attached)
+		})
+	}
+}
+
+// A model hook rendering a prompt with a text document keeps the document out
+// of the provider's request debug log; the hook model still gets it.
+func TestUserPromptSubmitModelHookDebugLogOmitsDocuments(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	const secret = "placeholder-secret-document"
+	for _, model := range []string{"gpt-4o", "gpt-5"} {
+		log.Reset()
+		var sent atomic.Value
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			sent.Store(string(body))
+			http.Error(w, "rejected", http.StatusBadRequest)
+		}))
+		t.Setenv("OPENAI_BASE_URL", server.URL)
+		t.Setenv("OPENAI_API_KEY", "test")
+
+		prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(3, 2).Build()}
+		root := agent.New("root", "test agent",
+			agent.WithModel(prov),
+			agent.WithHooks(&latest.HooksConfig{UserPromptSubmit: []latest.HookDefinition{{
+				Type: hooks.HookTypeModel, Model: "openai/" + model, Prompt: "Judge: {{ .Prompt }}", OnError: "ignore",
+			}}}),
+		)
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithProviderRegistry(providers.NewDefaultRegistry()),
+		)
+		require.NoError(t, err)
+
+		sess := session.New()
+		sess.Title = "Unit Test"
+		sess.AddMessage(session.UserMessage("see attached", textWithDocument("see attached", secret)...))
+		for range rt.RunStream(t.Context(), sess) {
+		}
+		server.Close()
+
+		got, _ := sent.Load().(string)
+		assert.Contains(t, got, "Judge: see attached\\n"+secret, model)
+		assert.NotContains(t, log.String(), secret, model)
+		assert.Contains(t, log.String(), attachment.Redacted, model)
+	}
 }

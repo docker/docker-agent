@@ -27,10 +27,12 @@ var knownRoles = []types.Role{
 	types.RoleTool, types.RoleActivity, types.RoleReasoning,
 }
 
-// userMessage is a user message of the request, reduced to its text.
+// userMessage is a user message of the request.
 type userMessage struct {
-	id   string
-	text string
+	id string
+	// index is the position of the message in the input.
+	index int
+	parts []contentPart
 }
 
 // resumeEntry is a validated answer to an interrupt: cancelled, a tool
@@ -51,8 +53,12 @@ type resumeEntry struct {
 type toolMessage struct {
 	// toolCallID is the wire ID of the call.
 	toolCallID string
-	content    string
-	isError    bool
+	// index is the position of the message in the input.
+	index   int
+	parts   []contentPart
+	isError bool
+	// errorText is the error the client reported.
+	errorText string
 }
 
 // runInput is a validated RunAgentInput.
@@ -167,11 +173,14 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 			return nil, fmt.Errorf("messages[%d]: duplicate id %q", i, m.ID)
 		}
 		seen[m.ID] = true
-		text, err := userText(m.Content)
+		parts, err := decodeContent(m.Content)
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		messages = append(messages, userMessage{id: m.ID, text: text})
+		if !hasContent(parts) {
+			return nil, fmt.Errorf("messages[%d]: user message content is empty", i)
+		}
+		messages = append(messages, userMessage{id: m.ID, index: i, parts: parts})
 	}
 
 	toolResults, err := decodeToolMessages(in.Messages, results)
@@ -200,18 +209,11 @@ func decodeToolMessages(msgs []types.Message, indexes []int) ([]toolMessage, err
 			return nil, fmt.Errorf("messages[%d]: duplicate result for tool call %q", i, m.ToolCallID)
 		}
 		seen[m.ToolCallID] = true
-		text, err := contentText(m.Content)
+		parts, err := decodeContent(m.Content)
 		if err != nil {
 			return nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		result := toolMessage{toolCallID: m.ToolCallID, content: text, isError: m.Error != ""}
-		if result.isError {
-			result.content = strings.TrimSpace(text + "\n\n" + "Error: " + m.Error)
-		}
-		if strings.TrimSpace(result.content) == "" {
-			result.content = emptyToolResult
-		}
-		out = append(out, result)
+		out = append(out, toolMessage{toolCallID: m.ToolCallID, index: i, parts: parts, isError: m.Error != "", errorText: m.Error})
 	}
 	return out, nil
 }
@@ -410,45 +412,4 @@ func isEmptyValue(v any) bool {
 		return value == ""
 	}
 	return false
-}
-
-// userText extracts the text of a user message, which must not be empty.
-func userText(content any) (string, error) {
-	text, err := contentText(content)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(text) == "" {
-		return "", errors.New("user message content is empty")
-	}
-	return text, nil
-}
-
-// contentText extracts the text of a message. Content is either a string or
-// a list of parts; only text parts are supported.
-func contentText(content any) (string, error) {
-	switch value := content.(type) {
-	case string:
-		return value, nil
-	case []any:
-		var parts []string
-		for i, item := range value {
-			part, ok := item.(map[string]any)
-			if !ok {
-				return "", fmt.Errorf("content[%d] is not an object", i)
-			}
-			if kind, _ := part["type"].(string); kind != types.InputContentTypeText {
-				return "", fmt.Errorf("content[%d]: only text content is supported", i)
-			}
-			partText, ok := part["text"].(string)
-			if !ok {
-				return "", fmt.Errorf("content[%d]: text must be a string", i)
-			}
-			parts = append(parts, partText)
-		}
-		return strings.Join(parts, "\n"), nil
-	case nil:
-		return "", nil
-	}
-	return "", errors.New("content must be a string or a list of text parts")
 }

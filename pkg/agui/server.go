@@ -55,8 +55,9 @@ const (
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
 
-	// maxRequestBytes bounds a RunAgentInput: clients resend their history.
-	maxRequestBytes = 8 << 20
+	// defaultMaxRequestBytes bounds a RunAgentInput, history included; the
+	// attachments of messages the thread holds need not be resent.
+	defaultMaxRequestBytes int64 = 32 << 20
 
 	// runDrainTimeout bounds how long shutdown waits for canceled runs.
 	runDrainTimeout = 10 * time.Second
@@ -85,6 +86,8 @@ type RunOptions struct {
 	// Elicitation lets the client answer the elicitations of the thread's
 	// tools, through an interrupt; otherwise they are declined.
 	Elicitation bool
+	// MaxRequestBytes bounds a request body; zero or less means 32 MiB.
+	MaxRequestBytes int64
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
@@ -204,7 +207,11 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 		e.Use(echo.WrapMiddleware(httpsec.BearerAuth(options.AuthToken)))
 	}
 	e.Use(echolog.RedactedRequestLogger())
-	e.Use(middleware.BodyLimit(strconv.Itoa(maxRequestBytes)))
+	limit := options.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
+	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
 
 	e.POST(Path, s.handleRun, requireJSON)
 
@@ -463,6 +470,9 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if err := s.checkNoNewMessage(ctx, in); err != nil {
 		return false, writeResumeError(c, err)
 	}
+	if err := checkMedia(run.sess, in); err != nil {
+		return false, writeError(c, http.StatusBadRequest, err.Error())
+	}
 	// The parked session recorded the calls of its run when it paused.
 	answered, err := matchToolResults(run.sess, in.toolResults)
 	if err != nil {
@@ -560,7 +570,12 @@ func (s *server) checkNoNewMessage(ctx context.Context, in *runInput) error {
 		slog.ErrorContext(ctx, "Failed to load AG-UI session", "thread_id", in.threadID, "error", err)
 		return &resumeError{status: http.StatusInternalServerError, message: "failed to load the thread"}
 	}
-	if _, err := nextPrompt(stored.Clone(), in.newMessages); !errors.Is(err, errNoNewMessage) {
+	sess := stored.Clone()
+	// Checked first: nextPrompt would materialize the new messages.
+	if len(freshMessages(sess, in.newMessages)) > 0 {
+		return badResume("messages: a resume cannot send a new user message")
+	}
+	if _, _, err := nextPrompt(sess, in.newMessages); !errors.Is(err, errNoNewMessage) {
 		return badResume("messages: a resume cannot send a new user message")
 	}
 	return nil
@@ -603,11 +618,14 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
 		sess := stored.Clone()
+		if err := checkMedia(sess, in); err != nil {
+			return nil, nil, &inputError{err}
+		}
 		answered, err := matchToolResults(sess, in.toolResults)
 		if err != nil {
 			return nil, nil, &inputError{err}
 		}
-		prompt, err := nextPrompt(sess, in.newMessages)
+		prompt, warnings, err := nextPrompt(sess, in.newMessages)
 		switch {
 		case err == nil:
 		case !errors.Is(err, errNoNewMessage):
@@ -628,6 +646,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 			answered.agent = turnAgent(sess)
 			sess.ContinuesTurn = true
 		}
+		answered.warnings = append(answered.warnings, warnings...)
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
@@ -665,6 +684,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	if len(in.newMessages) == 0 {
 		return nil, nil, errNoNewMessage
 	}
+	if err := checkMedia(nil, in); err != nil {
+		return nil, nil, &inputError{err}
+	}
 	sess := session.New(append(limits,
 		session.WithID(sessionID),
 		session.WithOrigin(sessionOrigin),
@@ -676,8 +698,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	sess.ClientTools = in.tools
 	markRecorded(sess)
 	rememberBatch(sess, in.newMessages)
-	sess.AddMessage(promptOf(in.newMessages))
-	return sess, &answers{}, nil
+	prompt, warnings := promptOf(in.newMessages)
+	sess.AddMessage(prompt)
+	return sess, &answers{warnings: warnings}, nil
 }
 
 // inputError is input the thread's state refuses.
@@ -692,10 +715,38 @@ func endsOnToolResult(sess *session.Session) bool {
 	return len(msgs) > 0 && msgs[len(msgs)-1].Message.Role == chat.MessageRoleTool
 }
 
-// nextPrompt returns the prompt of a run on a stored thread. The runtime
-// announces and stores it, and submits it to the user_prompt_submit hooks:
-// every user text reaches the model through a prompt.
-func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, error) {
+// nextPrompt returns the prompt of a run on a stored thread, and warnings
+// about the parts it skips. The runtime announces and stores it, and submits
+// it to the user_prompt_submit hooks: every user text reaches the model
+// through a prompt.
+func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, []string, error) {
+	if fresh := freshMessages(sess, trailing); len(fresh) > 0 {
+		rememberBatch(sess, fresh)
+		prompt, warnings := promptOf(fresh)
+		return prompt, warnings, nil
+	}
+
+	// A retry resends a prompt whose run stored no output: submit it again,
+	// attachments included.
+	for _, item := range slices.Backward(sess.Messages) {
+		switch {
+		case item.IsSubSession():
+			return nil, nil, errNoNewMessage
+		case item.IsMessage():
+			m := item.Message
+			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
+				return nil, nil, errNoNewMessage
+			}
+			prompt := session.UserMessage(m.Message.Content, slices.Clone(m.Message.MultiContent)...)
+			prompt.Message.MessageID = m.Message.MessageID
+			return prompt, nil, nil
+		}
+	}
+	return nil, nil, errNoNewMessage
+}
+
+// freshMessages returns the trailing user messages the thread does not hold.
+func freshMessages(sess *session.Session, trailing []userMessage) []userMessage {
 	batches := storedBatches(sess)
 	known := make(map[string]bool)
 	for _, m := range sess.GetAllMessages() {
@@ -713,25 +764,32 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			fresh = trailing[i+1:]
 		}
 	}
-	if len(fresh) > 0 {
-		rememberBatch(sess, fresh)
-		return promptOf(fresh), nil
-	}
+	return fresh
+}
 
-	// A retry resends a prompt whose run stored no output: submit it again.
-	for _, item := range slices.Backward(sess.Messages) {
-		switch {
-		case item.IsSubSession():
-			return nil, errNoNewMessage
-		case item.IsMessage():
-			m := item.Message
-			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
-				return nil, errNoNewMessage
-			}
-			return promptOf([]userMessage{{id: m.Message.MessageID, text: m.Message.Content}}), nil
+// checkMedia bounds the media parts a request adds to the thread, before any
+// is materialized. History is not counted: clients resend it as it was. A
+// nil sess is a new thread.
+func checkMedia(sess *session.Session, in *runInput) error {
+	fresh := in.newMessages
+	var pending []pendingCall
+	if sess != nil {
+		fresh = freshMessages(sess, in.newMessages)
+		pending, _, _ = pendingFrontendCalls(sess)
+	}
+	n := 0
+	for _, m := range fresh {
+		n += countMedia(m.parts)
+	}
+	for _, m := range in.toolResults {
+		if slices.ContainsFunc(pending, func(p pendingCall) bool { return p.wire == m.toolCallID }) {
+			n += countMedia(m.parts)
 		}
 	}
-	return nil, errNoNewMessage
+	if n > maxMediaParts {
+		return fmt.Errorf("messages: at most %d media parts are accepted per request", maxMediaParts)
+	}
+	return nil
 }
 
 // storedBatches returns the batches of the thread: an ID counts only once
@@ -787,16 +845,18 @@ func hideRejectedPrompts(sess *session.Session) {
 	}
 }
 
-// promptOf merges user messages into one prompt, so the hooks see all of it.
-func promptOf(messages []userMessage) *session.Message {
-	texts := make([]string, len(messages))
-	for i, m := range messages {
-		texts[i] = m.text
+// promptOf merges user messages into one prompt, so the hooks see all of its
+// text. Their parts keep the wire order. It returns warnings about the parts
+// it skips.
+func promptOf(messages []userMessage) (*session.Message, []string) {
+	var a attachments
+	for _, m := range messages {
+		a.add(m.index, m.parts)
 	}
-	prompt := session.UserMessage(strings.Join(texts, "\n\n"))
+	prompt := session.UserMessage(strings.Join(a.texts, "\n\n"), a.multiContent()...)
 	// Keeps the client ID so a resent message is recognised.
 	prompt.Message.MessageID = messages[len(messages)-1].id
-	return prompt
+	return prompt, a.warnings
 }
 
 type runner interface {
