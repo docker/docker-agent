@@ -221,6 +221,8 @@
       url: /providers/local/
     - title: Lunaroute
       url: /providers/lunaroute/
+    - title: Lunomi
+      url: /providers/lunomi/
     - title: MiniMax
       url: /providers/minimax/
     - title: Mistral

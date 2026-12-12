@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  lunomi_model:
+    provider: lunomi
+    model: deepseek-v4.1-flash-uncensored
+    context_window: 1048576
+
+agents:
+  root:
+    model: lunomi_model
+    description: Assistant using Lunomi
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
