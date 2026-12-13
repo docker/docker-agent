@@ -29,6 +29,7 @@ import (
 	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/teamloader/toolsets"
 	"github.com/docker/docker-agent/pkg/tools"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/upstream"
 )
@@ -399,31 +400,63 @@ func TestWarnUnforwardedAuthorization(t *testing.T) {
 func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "DUMMY")
 
-	source, err := sources.Resolve("testdata/forwarded_headers.yaml", nil)
-	require.NoError(t, err)
-	tm, err := teamloader.Load(t.Context(), source, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
+	// The only placeholder is in the agent's toolset, or in a fork skill's.
+	for _, file := range []string{"forwarded_headers.yaml", "forwarded_headers_fork_skill.yaml"} {
+		t.Run(file, func(t *testing.T) {
+			source, err := sources.Resolve("testdata/"+file, nil)
+			require.NoError(t, err)
+			tm, err := teamloader.Load(t.Context(), source, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
 
-	use := forwardedHeaders(tm)
-	assert.True(t, use.forwards)
-	assert.True(t, use.exact)
-	assert.Equal(t, []string{forwardedToken}, use.names)
+			use := forwardedHeaders(tm)
+			assert.True(t, use.forwards)
+			assert.True(t, use.exact)
+			assert.Equal(t, []string{forwardedToken}, use.names)
 
-	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
-	srv.headers = use
-	run, err := srv.runTeam(t.Context())
-	require.NoError(t, err)
-	require.NotSame(t, tm, run)
-	shared, err := tm.Agent("root")
-	require.NoError(t, err)
-	own, err := run.Agent("root")
-	require.NoError(t, err)
-	require.Len(t, own.ToolSets(), len(shared.ToolSets()))
-	for i := range own.ToolSets() {
-		assert.NotSame(t, shared.ToolSets()[i], own.ToolSets()[i])
+			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+			srv.headers = use
+			run, err := srv.runTeam(t.Context())
+			require.NoError(t, err)
+			require.NotSame(t, tm, run)
+			t.Cleanup(func() { srv.disposeTeam(context.WithoutCancel(t.Context()), run) })
+			shared, err := tm.Agent("root")
+			require.NoError(t, err)
+			own, err := run.Agent("root")
+			require.NoError(t, err)
+			require.NotEmpty(t, own.ToolSets())
+			require.Len(t, own.ToolSets(), len(shared.ToolSets()))
+			for i := range own.ToolSets() {
+				assert.NotSame(t, shared.ToolSets()[i], own.ToolSets()[i])
+			}
+			if sharedFork := forkToolSets(t, shared); len(sharedFork) > 0 {
+				ownFork := forkToolSets(t, own)
+				require.Len(t, ownFork, len(sharedFork))
+				for i := range ownFork {
+					assert.NotSame(t, sharedFork[i], ownFork[i])
+				}
+			} else {
+				assert.NotContains(t, file, "fork", "the fork skill loads its toolset")
+			}
+		})
 	}
-	srv.disposeTeam(t.Context(), run)
+}
+
+// forkToolSets returns the toolsets the fork skill "lookup" of a loads.
+func forkToolSets(t *testing.T, a *dagent.Agent) []tools.ToolSet {
+	t.Helper()
+
+	for _, ts := range a.ToolSets() {
+		skillSet, ok := tools.As[*skillstool.ToolSet](ts)
+		if !ok {
+			continue
+		}
+		prepared, errResult, err := skillSet.PrepareForkSubSession(t.Context(), skillstool.RunSkillArgs{Name: "lookup", Task: "go"}, tools.NopRuntime{})
+		require.NoError(t, err)
+		require.Nil(t, errResult)
+		return prepared.ToolSets
+	}
+	return nil
 }
 
 // unavailableToolsets fails to create the toolsets of type "broken".

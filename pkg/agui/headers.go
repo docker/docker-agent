@@ -32,8 +32,13 @@ func forwardedHeaders(t *team.Team) headerUse {
 			use.forwards, use.exact = true, false
 			continue
 		}
-		for i := range cfg.Toolsets {
-			for _, headers := range toolsetHeaders(&cfg.Toolsets[i]) {
+		toolsets := cfg.Toolsets
+		// Fork skills load toolsets the agent's config does not list.
+		if a, err := t.Agent(name); err == nil {
+			toolsets = slices.Concat(toolsets, a.SkillToolsetConfigs())
+		}
+		for i := range toolsets {
+			for _, headers := range toolsetHeaders(&toolsets[i]) {
 				for k, v := range headers {
 					if !upstream.HasPlaceholder(v) {
 						continue

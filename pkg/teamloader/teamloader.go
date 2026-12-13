@@ -902,6 +902,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		return nil, nil, fmt.Errorf("workspace tool creation failed: %s", strings.Join(warnings, "; "))
 	}
 	var skillSet *skillstool.ToolSet
+	var skillToolsets []latest.Toolset
 	// A build without skill loading rejects skills before reaching tool creation.
 	if skillLoadingEnabled && agentConfig.Skills.Enabled() {
 		skillDir := runConfig.WorkingDir
@@ -931,6 +932,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 			if len(forkToolSets) > 0 {
 				skillSet.SetForkToolSets(forkToolSets)
 			}
+			skillToolsets = forkSkillToolsetConfigs(cfg, loadedSkills)
 			warnings = append(warnings, forkWarnings...)
 			agentTools = append(agentTools, skillSet)
 		}
@@ -950,7 +952,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		}
 	}
 
-	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...))
+	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...), agent.WithSkillToolsetConfigs(skillToolsets))
 	return toolOpts, warnings, nil
 }
 
@@ -1099,6 +1101,23 @@ func overrideWithInlineSkills(loaded, inline []skills.Skill) []skills.Skill {
 		merged = append(merged, s)
 	}
 	return append(merged, inline...)
+}
+
+// forkSkillToolsetConfigs returns the configs of the toolsets forkSkillToolSets
+// builds, for callers that inspect what an agent's toolsets are configured with.
+func forkSkillToolsetConfigs(cfg *latest.Config, loadedSkills []skills.Skill) []latest.Toolset {
+	var configs []latest.Toolset
+	for i := range loadedSkills {
+		if !loadedSkills[i].IsFork() {
+			continue
+		}
+		for _, ref := range loadedSkills[i].Toolsets {
+			if toolset, ok := cfg.Toolsets[ref]; ok {
+				configs = append(configs, toolset)
+			}
+		}
+	}
+	return configs
 }
 
 // forkSkillToolSets builds, for each fork skill that declares toolsets, the
