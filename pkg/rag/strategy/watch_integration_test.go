@@ -25,7 +25,7 @@ func TestStrategiesWatchFiles(t *testing.T) {
 			require.NoError(t, err)
 			path := filepath.Join(dir, "document.txt")
 			require.NoError(t, os.WriteFile(path, []byte("original document content"), 0o600))
-			ctx, cancel := context.WithCancel(t.Context())
+			ctx, cancel := context.WithCancel(WithWatchDebounce(t.Context(), 25*time.Millisecond))
 			done := make(chan error, 1)
 			var loop func() error
 			var metadata func() (*database.FileMetadata, error)
@@ -59,8 +59,8 @@ func TestStrategiesWatchFiles(t *testing.T) {
 
 			require.Eventually(t, func() bool {
 				// WatchFiles intentionally has no readiness contract. Retry after
-				// a full debounce window if the first write preceded attachment.
-				if time.Since(lastWrite) > 3*time.Second {
+				// the debounce window if the first write preceded attachment.
+				if time.Since(lastWrite) > 75*time.Millisecond {
 					require.NoError(t, os.WriteFile(path, []byte("updated document content"), 0o600))
 					lastWrite = time.Now()
 				}
@@ -76,7 +76,7 @@ func TestWatchFileChangesReconcilesCreatedDirectory(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	watcher := fakeFileWatcher()
-	ctx, cancel := context.WithCancel(t.Context())
+	ctx, cancel := context.WithCancel(WithWatchDebounce(t.Context(), 25*time.Millisecond))
 	defer cancel()
 	entered, release := make(chan struct{}), make(chan struct{})
 	found := make(chan []string, 1)
