@@ -176,27 +176,27 @@ func extractGoFunctions(fset *token.FileSet, file *ast.File, content []byte) []p
 
 	prevDeclEnd := 0
 	if file.Name != nil {
-		prevDeclEnd = fset.Position(file.Name.End()).Offset
+		prevDeclEnd = fset.PositionFor(file.Name.End(), false).Offset
 	}
 
 	var result []parsedFunction
 	commentIdx := 0
 	for _, decl := range file.Decls {
-		declStart := fset.Position(decl.Pos()).Offset
-		declEnd := fset.Position(decl.End()).Offset
+		declStart := fset.PositionFor(decl.Pos(), false).Offset
+		declEnd := fset.PositionFor(decl.End(), false).Offset
 
 		if fn, ok := decl.(*ast.FuncDecl); ok {
-			for commentIdx < len(allComments) && fset.Position(allComments[commentIdx].End()).Offset <= prevDeclEnd {
+			for commentIdx < len(allComments) && fset.PositionFor(allComments[commentIdx].End(), false).Offset <= prevDeclEnd {
 				commentIdx++
 			}
 			var preceding []*ast.Comment
 			scan := commentIdx
 			for scan < len(allComments) {
-				cEnd := fset.Position(allComments[scan].End()).Offset
+				cEnd := fset.PositionFor(allComments[scan].End(), false).Offset
 				if cEnd > declStart {
 					break
 				}
-				if fset.Position(allComments[scan].Pos()).Offset >= prevDeclEnd {
+				if fset.PositionFor(allComments[scan].Pos(), false).Offset >= prevDeclEnd {
 					preceding = append(preceding, allComments[scan])
 				}
 				scan++
@@ -204,16 +204,16 @@ func extractGoFunctions(fset *token.FileSet, file *ast.File, content []byte) []p
 			commentIdx = scan
 
 			startByte := findPrecedingCommentStart(fset, preceding, declStart, content)
-			endLine := fset.Position(fn.End()).Line
+			endLine := fset.PositionFor(fn.End(), false).Line
 			if fn.End() > fn.Pos() {
-				endLine = fset.Position(fn.End() - 1).Line
+				endLine = fset.PositionFor(fn.End()-1, false).Line
 			}
 			result = append(result, parsedFunction{
 				decl:      fn,
 				startByte: startByte,
 				funcStart: declStart,
 				funcEnd:   declEnd,
-				startLine: fset.Position(fn.Pos()).Line,
+				startLine: fset.PositionFor(fn.Pos(), false).Line,
 				endLine:   endLine,
 			})
 		}
@@ -230,8 +230,8 @@ func findPrecedingCommentStart(fset *token.FileSet, comments []*ast.Comment, fun
 	startByte := funcStart
 	nextStart := funcStart
 	for _, c := range slices.Backward(comments) {
-		cStart := fset.Position(c.Pos()).Offset
-		cEnd := fset.Position(c.End()).Offset
+		cStart := fset.PositionFor(c.Pos(), false).Offset
+		cEnd := fset.PositionFor(c.End(), false).Offset
 		if cEnd > nextStart || cEnd > len(content) {
 			break
 		}
@@ -310,8 +310,8 @@ func buildFunctionMetadata(fset *token.FileSet, fn parsedFunction, content []byt
 	receiver := ""
 	if fn.decl.Recv != nil {
 		kind = "method"
-		rStart := fset.Position(fn.decl.Recv.Pos()).Offset
-		rEnd := fset.Position(fn.decl.Recv.End()).Offset
+		rStart := fset.PositionFor(fn.decl.Recv.Pos(), false).Offset
+		rEnd := fset.PositionFor(fn.decl.Recv.End(), false).Offset
 		if rStart >= 0 && rEnd <= len(content) && rEnd > rStart {
 			receiver = strings.TrimSpace(string(content[rStart:rEnd]))
 		}

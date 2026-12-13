@@ -797,6 +797,82 @@ func TestParseOpenAPISpec_CircularRefAndInvalid(t *testing.T) {
 	assert.Contains(t, err.Error(), "missing openapi version field")
 }
 
+func TestParseOpenAPISpec_RejectsSwagger2AndUnsupportedVersions(t *testing.T) {
+	t.Parallel()
+
+	swaggerSpec := `{
+		"swagger": "2.0",
+		"info": {"title": "Legacy", "version": "1.0.0"},
+		"host": "api.example.com",
+		"basePath": "/v1",
+		"paths": {"/pets": {"get": {"operationId": "listPets", "responses": {"200": {"description": "ok"}}}}}
+	}`
+	_, err := parseOpenAPISpec([]byte(swaggerSpec))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Swagger 2.0 is not supported")
+
+	specServer := serveSpec(t, swaggerSpec)
+	_, err = newOpenAPIToolForTest(specServer.URL+"/swagger.json", nil).Tools(t.Context())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "Swagger 2.0 is not supported")
+
+	for _, tt := range []struct {
+		name string
+		spec string
+	}{
+		{"openapi 2.0", `{"openapi": "2.0", "paths": {}}`},
+		{"openapi 4.0.0", `{"openapi": "4.0.0", "paths": {}}`},
+		{"non-string version", `{"openapi": 3, "paths": {}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := parseOpenAPISpec([]byte(tt.spec))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "unsupported openapi version")
+		})
+	}
+}
+
+func TestParseOpenAPISpec_PercentEncodedPointers(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.0.3",
+		"info": {"title": "Encoded Pointers", "version": "1.0.0"},
+		"paths": {
+			"/pets": {
+				"get": {
+					"operationId": "getPets",
+					"parameters": [
+						{"name": "slash_path", "in": "query", "schema": {"$ref": "#/components%2Fschemas%2FPet"}},
+						{"name": "leading_slash", "in": "query", "schema": {"$ref": "#%2Fcomponents%2Fschemas%2FPet"}},
+						{"name": "tilde_space", "in": "query", "schema": {"$ref": "#/components%2Fschemas%2FMy%7E1Pet%7E01%20V2"}}
+					]
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Pet": {"type": "integer", "description": "Pet ID"},
+				"My/Pet~1 V2": {"type": "boolean", "description": "Special key"}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	params := doc.Paths[0].Operations[0].Operation.Parameters
+	require.Len(t, params, 3)
+	assert.Equal(t, "integer", params[0].Schema["type"])
+	assert.Equal(t, "Pet ID", params[0].Schema["description"])
+	assert.Equal(t, "integer", params[1].Schema["type"])
+	assert.Equal(t, "boolean", params[2].Schema["type"])
+	assert.Equal(t, "Special key", params[2].Schema["description"])
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

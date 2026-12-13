@@ -373,3 +373,17 @@ func C() int {
 	assert.Contains(t, chunks[0].Content, "// C is small.")
 	assert.Contains(t, chunks[0].Content, "func C() int {")
 }
+
+func TestTreeSitterPreProcessor_LineDirectiveUsesPhysicalLines(t *testing.T) {
+	t.Parallel()
+	processor := NewDocumentProcessor(1000, 0, false)
+
+	content := []byte("package main\n\n//line original.go:1000\nfunc Physical() int {\n\treturn 42\n}\n")
+
+	chunks, err := processor.Process(t.Context(), "generated.go", content)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+
+	assert.Equal(t, "4", chunks[0].Metadata["start_line"])
+	assert.Equal(t, "6", chunks[0].Metadata["end_line"])
+}

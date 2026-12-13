@@ -15,9 +15,9 @@ fi
 
 changed_files=""
 if [ -n "$base" ]; then
-  changed_files="$(git diff --name-only --diff-filter=ACMRTUXB "$base" -- '*.go' || true)"
+  changed_files="$(git diff --name-only --no-renames "$base" -- '*.go' || true)"
 fi
-working_files="$(git diff --name-only --diff-filter=ACMRTUXB HEAD -- '*.go' 2>/dev/null || true)"
+working_files="$(git diff --name-only --no-renames HEAD -- '*.go' 2>/dev/null || true)"
 untracked_files="$(git ls-files --others --exclude-standard -- '*.go' 2>/dev/null || true)"
 
 all_files="$(printf '%s\n%s\n%s\n' "$changed_files" "$working_files" "$untracked_files" | awk 'NF && !seen[$0]++')"
@@ -26,7 +26,6 @@ pkgs=()
 seen_dirs=""
 while IFS= read -r file; do
   [ -n "$file" ] || continue
-  [ -f "$file" ] || continue
   dir="$(dirname "$file")"
   case "$dir" in
     pkg/config/v[0-9]*) continue ;;
@@ -40,6 +39,8 @@ while IFS= read -r file; do
     *"|$pkg|"*) continue ;;
   esac
   seen_dirs="${seen_dirs}|$pkg|"
+  [ -d "$dir" ] || continue
+  compgen -G "$dir/*.go" >/dev/null || continue
   pkgs+=("$pkg")
 done <<< "$all_files"
 
@@ -63,9 +64,11 @@ for pkg in "${pkgs[@]}"; do
   if [ "$pkg" = "./cmd/wasm" ]; then
     wasm_changed=1
   fi
-  if go list "$pkg" >/dev/null 2>&1; then
-    native_pkgs+=("$pkg")
-  fi
+  list_err="$(go list -e -f '{{if .Error}}{{.Error.Err}}{{end}}' "$pkg" 2>&1 || true)"
+  case "$list_err" in
+    *"build constraints exclude all Go files"*) continue ;;
+  esac
+  native_pkgs+=("$pkg")
 done
 
 if [ "${#native_pkgs[@]}" -gt 0 ]; then

@@ -80,10 +80,17 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 	if !ok || len(root) == 0 {
 		return nil, errors.New("failed to parse OpenAPI spec: expected object root")
 	}
-	if _, hasOpenAPI := mapLookupString(root, "openapi"); !hasOpenAPI {
-		if _, hasSwagger := mapLookupString(root, "swagger"); !hasSwagger {
-			return nil, errors.New("failed to parse OpenAPI spec: missing openapi version field")
+	rawVersion, hasOpenAPI := mapLookup(root, "openapi")
+	if !hasOpenAPI {
+		if _, hasSwagger := mapLookup(root, "swagger"); hasSwagger {
+			return nil, errors.New("failed to parse OpenAPI spec: Swagger 2.0 is not supported (expected OpenAPI 3.x)")
 		}
+		return nil, errors.New("failed to parse OpenAPI spec: missing openapi version field")
+	}
+	version, ok := rawVersion.(string)
+	version = strings.TrimSpace(version)
+	if !ok || !strings.HasPrefix(version, "3.") {
+		return nil, fmt.Errorf("failed to parse OpenAPI spec: unsupported openapi version %q (expected 3.x)", rawVersion)
 	}
 
 	r := &specResolver{root: root}
@@ -291,22 +298,43 @@ func (r *specResolver) schemaToProperty(raw any) map[string]any {
 	return prop
 }
 
+var jsonPointerUnescape = strings.NewReplacer("~1", "/", "~0", "~")
+
+func parseLocalJSONPointer(ref string) (string, bool) {
+	frag, ok := strings.CutPrefix(ref, "#")
+	if !ok {
+		return "", false
+	}
+	ptr, err := url.PathUnescape(frag)
+	if err != nil {
+		return "", false
+	}
+	if ptr != "" && !strings.HasPrefix(ptr, "/") {
+		return "", false
+	}
+	return ptr, true
+}
+
 func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.MapSlice {
 	m, ok := asMapSlice(val)
 	if !ok {
 		return nil
 	}
 	ref, ok := mapLookupString(m, "$ref")
-	if !ok || !strings.HasPrefix(ref, "#/") {
+	if !ok {
 		return m
 	}
-	if visited[ref] {
+	ptr, ok := parseLocalJSONPointer(ref)
+	if !ok {
 		return nil
 	}
-	visited[ref] = true
-	defer delete(visited, ref)
+	if visited[ptr] {
+		return nil
+	}
+	visited[ptr] = true
+	defer delete(visited, ptr)
 
-	target := r.resolvePointer(ref)
+	target := r.resolvePointer(ptr)
 	resolved := r.resolveMapping(target, visited)
 	if resolved == nil {
 		return nil
@@ -326,17 +354,14 @@ func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.Map
 	return merged
 }
 
-func (r *specResolver) resolvePointer(ref string) any {
-	ptr := strings.TrimPrefix(ref, "#/")
+func (r *specResolver) resolvePointer(ptr string) any {
 	if ptr == "" {
 		return r.root
 	}
+	ptr = strings.TrimPrefix(ptr, "/")
 	var cur any = r.root
 	for segment := range strings.SplitSeq(ptr, "/") {
-		if unescaped, err := url.PathUnescape(segment); err == nil {
-			segment = unescaped
-		}
-		segment = strings.NewReplacer("~1", "/", "~0", "~").Replace(segment)
+		segment = jsonPointerUnescape.Replace(segment)
 
 		switch node := cur.(type) {
 		case yaml.MapSlice:
