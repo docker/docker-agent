@@ -334,6 +334,8 @@ func initTemplateRepo(ctx context.Context) (string, error) {
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test User"},
 		{"config", "commit.gpgsign", "false"},
+		{"config", "gc.auto", "0"},
+		{"config", "maintenance.auto", "false"},
 	} {
 		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
@@ -344,7 +346,7 @@ func initTemplateRepo(ctx context.Context) (string, error) {
 	}
 	for _, args := range [][]string{
 		{"add", "."},
-		{"commit", "-m", "init"},
+		{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "init"},
 	} {
 		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
