@@ -74,11 +74,11 @@ func GetTokenWithSource(ctx context.Context) (string, Source) {
 		return token, source
 	}
 
+	start := time.Now()
 	if token, _, ok := secretsEngineToken(ctx); ok {
 		return token, SourceSecretsEngine
 	}
 
-	start := time.Now()
 	token, source, found := fallbackToken(ctx)
 	if !found {
 		// A prompt answered after the fast lookup gave up is still worth the wait when nothing else works.
