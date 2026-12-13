@@ -1696,6 +1696,77 @@ func TestParseOpenAPISpec_LargeEnumAndPropertyMerge(t *testing.T) {
 	assert.Equal(t, "p1998", op.RequestBody.Properties[1998].Name)
 }
 
+func TestParseOpenAPISpec_PathItemRefWithLocalSiblings(t *testing.T) {
+	t.Parallel()
+
+	for _, oasVersion := range []string{"3.0.3", "3.1.0"} {
+		t.Run("openapi "+oasVersion, func(t *testing.T) {
+			t.Parallel()
+
+			spec := `{
+				"openapi": "` + oasVersion + `",
+				"info": {"title": "PathItem Ref Siblings", "version": "1.0.0"},
+				"paths": {
+					"/items/{id}": {
+						"$ref": "#/components/pathItems/SharedItem",
+						"parameters": [
+							{"name": "filter", "in": "query", "schema": {"type": "string"}}
+						],
+						"post": {
+							"operationId": "createItem",
+							"requestBody": {
+								"content": {
+									"application/json": {
+										"schema": {
+											"type": "object",
+											"properties": {"name": {"type": "string"}}
+										}
+									}
+								}
+							}
+						}
+					}
+				},
+				"components": {
+					"pathItems": {
+						"SharedItem": {
+							"parameters": [
+								{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+							],
+							"get": {
+								"operationId": "getItem",
+								"responses": {"200": {"description": "ok"}}
+							}
+						}
+					}
+				}
+			}`
+
+			doc, err := parseOpenAPISpec([]byte(spec))
+			require.NoError(t, err)
+			require.Len(t, doc.Paths, 1)
+			assert.Equal(t, "/items/{id}", doc.Paths[0].Path)
+
+			ops := doc.Paths[0].Operations
+			require.Len(t, ops, 2)
+			assert.Equal(t, http.MethodGet, ops[0].Method)
+			assert.Equal(t, "getItem", ops[0].Operation.OperationID)
+			require.Len(t, ops[0].Operation.Parameters, 2)
+			assert.Equal(t, "id", ops[0].Operation.Parameters[0].Name)
+			assert.Equal(t, "filter", ops[0].Operation.Parameters[1].Name)
+
+			assert.Equal(t, http.MethodPost, ops[1].Method)
+			assert.Equal(t, "createItem", ops[1].Operation.OperationID)
+			require.Len(t, ops[1].Operation.Parameters, 2)
+			assert.Equal(t, "id", ops[1].Operation.Parameters[0].Name)
+			assert.Equal(t, "filter", ops[1].Operation.Parameters[1].Name)
+			require.NotNil(t, ops[1].Operation.RequestBody)
+			require.Len(t, ops[1].Operation.RequestBody.Properties, 1)
+			assert.Equal(t, "name", ops[1].Operation.RequestBody.Properties[0].Name)
+		})
+	}
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

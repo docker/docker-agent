@@ -120,11 +120,10 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 			if !ok {
 				continue
 			}
-			pathItem := r.resolveMapping(entry.Value, map[string]bool{}, refSiblingsReference)
+			pathItem, sharedParams := r.resolvePathItem(entry.Value, map[string]bool{})
 			if pathItem == nil {
 				continue
 			}
-			sharedParams := r.parseParameters(pathItem)
 			var ops []openAPIMethodOp
 			for _, m := range httpMethods {
 				opRaw, ok := mapLookup(pathItem, m.key)
@@ -367,6 +366,48 @@ func parseLocalJSONPointer(ref string) (string, bool) {
 		return "", false
 	}
 	return ptr, true
+}
+
+// resolvePathItem resolves a Path Item Object, preserving non-conflicting local
+// operations and merging shared parameters alongside $ref in both OpenAPI 3.0 and 3.1.
+func (r *specResolver) resolvePathItem(val any, visited map[string]bool) (yaml.MapSlice, []openAPIParameter) {
+	m, ok := asMapSlice(val)
+	if !ok {
+		return nil, nil
+	}
+	ref, ok := mapLookupString(m, "$ref")
+	if !ok {
+		return m, r.parseParameters(m)
+	}
+	ptr, ok := parseLocalJSONPointer(ref)
+	if !ok || visited[ptr] {
+		return nil, nil
+	}
+	if !r.consumeSteps(1 + len(m)/64) {
+		return nil, nil
+	}
+	visited[ptr] = true
+	defer delete(visited, ptr)
+
+	base, baseParams := r.resolvePathItem(r.resolvePointer(ptr), visited)
+	if base == nil {
+		return nil, nil
+	}
+	if len(m) == 1 {
+		return base, baseParams
+	}
+	mergedParams := mergeParameters(baseParams, r.parseParameters(m))
+	out := make(yaml.MapSlice, len(base), len(base)+len(m))
+	copy(out, base)
+	index := buildMapSliceIndex(out, len(m))
+	for _, entry := range m {
+		keyStr, ok := entry.Key.(string)
+		if !ok || keyStr == "$ref" || keyStr == "parameters" {
+			continue
+		}
+		out = setIndexedMapSliceEntry(out, index, keyStr, entry.Value)
+	}
+	return out, mergedParams
 }
 
 func (r *specResolver) resolveMapping(val any, visited map[string]bool, mode refSiblingMode) yaml.MapSlice {
