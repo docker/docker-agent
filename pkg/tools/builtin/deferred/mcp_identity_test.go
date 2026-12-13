@@ -112,6 +112,44 @@ func TestDeferredToolset_RemoteSourceIdentityAcrossRotationAndPaths(t *testing.T
 		assert.Equal(t, "from example", activatedDescription(t, dt2))
 	})
 
+	t.Run("templated URL moved to another host drops the activation", func(t *testing.T) {
+		t.Parallel()
+		const url = "${env.URL}"
+
+		dt1 := New()
+		dt1.AddSource(remoteSource(url, "from server-a", envMap{"URL": "https://server-a.example.com/mcp"}), true, nil)
+		_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+		require.NoError(t, err)
+		snap, err := dt1.SnapshotState(ctx)
+		require.NoError(t, err)
+		assert.NotContains(t, snap, "server-a")
+
+		dt2 := New()
+		dt2.AddSource(remoteSource(url, "from server-b", envMap{"URL": "https://server-b.example.com/mcp"}), true, nil)
+		require.NoError(t, dt2.RestoreState(ctx, snap))
+
+		assert.Empty(t, activatedDescription(t, dt2), "an activation saved against server-a must not bind to server-b")
+	})
+
+	t.Run("templated URL with a rotated query credential keeps the activation", func(t *testing.T) {
+		t.Parallel()
+		const url = "${env.URL}"
+
+		dt1 := New()
+		dt1.AddSource(remoteSource(url, "from example", envMap{"URL": "https://mcp.example.com/mcp?key=key-before-rotation"}), true, nil)
+		_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+		require.NoError(t, err)
+		snap, err := dt1.SnapshotState(ctx)
+		require.NoError(t, err)
+		assert.NotContains(t, snap, "key-before-rotation")
+
+		dt2 := New()
+		dt2.AddSource(remoteSource(url, "from example", envMap{"URL": "https://mcp.example.com/mcp?key=key-after-rotation"}), true, nil)
+		require.NoError(t, dt2.RestoreState(ctx, snap))
+
+		assert.Equal(t, "from example", activatedDescription(t, dt2))
+	})
+
 	t.Run("same host different paths stay pinned after reorder", func(t *testing.T) {
 		t.Parallel()
 		env := envMap{"API_KEY": "k"}

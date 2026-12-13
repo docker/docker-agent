@@ -169,10 +169,11 @@ func remoteToolsetFromConfig(ctx context.Context, toolset latest.Toolset, envPro
 		lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle),
 	)
 	ts.SetStandaloneSSE(toolset.Remote.StandaloneSSE)
-	// Identify the server by its configured URL template, not the expanded
-	// URL: rotating a ${env.X} credential must not unbind saved activations,
-	// while distinct configured endpoints keep distinct identities.
-	ts.sourceIdentity = buildRemoteIdentity(toolset.Name, toolset.Remote.URL, toolset.Remote.TransportType)
+	// Identify the server by its configured URL template and by the endpoint
+	// the template resolves to: rotating a ${env.X} credential in the query
+	// must not unbind saved activations, while a ${env.URL} that now points at
+	// another server must.
+	ts.sourceIdentity = buildRemoteIdentity(toolset.Name, toolset.Remote.URL+"\x00"+remoteEndpoint(remoteURL), toolset.Remote.TransportType)
 	return ts
 }
 
@@ -589,6 +590,18 @@ func buildGatewayIdentity(name, mcpServerName string) string {
 		return fmt.Sprintf("mcp(ref=%s name=%s)", mcpServerName, name)
 	}
 	return "mcp(ref=" + mcpServerName + ")"
+}
+
+// remoteEndpoint returns the part of a resolved remote URL that names the
+// server: scheme, host and path. Userinfo, query and fragment are dropped, as
+// they commonly carry credentials that rotate. An unparsable URL is returned
+// whole; the caller only ever hashes it.
+func remoteEndpoint(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.EscapedPath()
 }
 
 // buildRemoteIdentity constructs a stable, opaque identity for a remote
