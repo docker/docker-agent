@@ -631,6 +631,32 @@ func TestGetTokenAwaitsPendingAuthorization(t *testing.T) {
 		})
 	})
 
+	t.Run("a later failing lookup does not hide a session found since the call started", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fromEngine := makeToken(t, time.Now().Add(time.Hour))
+			fake := &fakeEngine{token: fromEngine}
+			engine := newTestEngine(t, fake)
+			since := time.Now()
+
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			engine.wait()
+
+			fake.setErr(secrets.ErrAccessDenied)
+			endCooldown(engine)
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, err = engine.fetch(t.Context())
+			require.ErrorIs(t, err, secrets.ErrAccessDenied)
+			engine.wait()
+
+			session, ok, err := engine.awaitPending(t.Context(), since)
+			require.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, fromEngine, session.AccessToken)
+		})
+	})
+
 	t.Run("a lookup that ended before the call is not reused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fake := &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour))}
