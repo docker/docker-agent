@@ -19,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/promptattach"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -33,11 +34,11 @@ func TestPromptAudioPreservesBytesMIMEAndOrder(t *testing.T) {
 	a := &Agent{}
 	msg := a.buildUserMessage(t.Context(), "unused", []acpsdk.ContentBlock{acpsdk.TextBlock("before"), block, textResource("file:///notes.txt", "text/plain", "middle"), block, acpsdk.TextBlock("after")})
 	require.Len(t, msg.Message.MultiContent, 7)
-	assert.Equal(t, "before"+promptAudioNote+promptAudioNote+"after", msg.Message.Content)
+	assert.Equal(t, "before"+promptattach.AudioNote+promptattach.AudioNote+"after", msg.Message.Content)
 	for _, i := range []int{1, 4} {
 		assert.Equal(t, chat.MessagePartTypeDocument, msg.Message.MultiContent[i].Type)
 		assert.Equal(t, chat.Document{Name: "audio", MimeType: "audio/pcm; rate=24000", Size: 5, Source: chat.DocumentSource{InlineData: data}}, *msg.Message.MultiContent[i].Document)
-		assert.Equal(t, promptAudioNote, msg.Message.MultiContent[i+1].Text)
+		assert.Equal(t, promptattach.AudioNote, msg.Message.MultiContent[i+1].Text)
 	}
 	assert.NotSame(t, msg.Message.MultiContent[1].Document, msg.Message.MultiContent[4].Document)
 	assert.Equal(t, "middle", msg.Message.MultiContent[3].Document.Source.InlineText)
@@ -99,7 +100,7 @@ func TestPromptAudioProviderFilteringPersistenceAndCache(t *testing.T) {
 			prov := &audioTestProvider{contentTestProvider: contentTestProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "audio")}}, audio: supported}
 			c, err := cache.New(cache.Config{Enabled: true})
 			require.NoError(t, err)
-			c.Store(promptAudioNote, "cached text-only answer")
+			c.Store(promptattach.AudioNote, "cached text-only answer")
 			root := agent.New("root", "test", agent.WithModel(prov), agent.WithCache(c))
 			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
 			require.NoError(t, err)
@@ -136,7 +137,7 @@ func TestPromptAudioProviderFilteringPersistenceAndCache(t *testing.T) {
 				if msg.Role != chat.MessageRoleUser {
 					continue
 				}
-				assert.Contains(t, msg.Content, promptAudioNote)
+				assert.Contains(t, msg.Content, promptattach.AudioNote)
 				for _, part := range msg.MultiContent {
 					if part.Document != nil {
 						providerAudio++
@@ -148,7 +149,7 @@ func TestPromptAudioProviderFilteringPersistenceAndCache(t *testing.T) {
 			} else {
 				assert.Zero(t, providerAudio)
 			}
-			text, found := c.Lookup(promptAudioNote)
+			text, found := c.Lookup(promptattach.AudioNote)
 			require.True(t, found)
 			assert.Equal(t, "cached text-only answer", text)
 		})
@@ -182,7 +183,7 @@ func TestAudioCapabilityAndColdLoadReplay(t *testing.T) {
 	require.NotNil(t, updates[0].UserMessageChunk.Content.Audio)
 	assert.Equal(t, payload, updates[0].UserMessageChunk.Content.Audio.Data)
 	assert.Equal(t, "audio/pcm; rate=24000", updates[0].UserMessageChunk.Content.Audio.MimeType)
-	assert.Equal(t, promptAudioNote, updates[1].UserMessageChunk.Content.Text.Text)
+	assert.Equal(t, promptattach.AudioNote, updates[1].UserMessageChunk.Content.Text.Text)
 	assert.Contains(t, updates[2].UserMessageChunk.Content.Text.Text, "explicit text remains text")
 }
 

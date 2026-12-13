@@ -77,3 +77,15 @@ func TestAGUIWarnsWhenToolApprovalHasNoEffect(t *testing.T) {
 		}
 	}
 }
+
+func TestAGUIRejectsNonPositiveMaxRequestSize(t *testing.T) {
+	t.Parallel()
+
+	for _, value := range []string{"0", "-1"} {
+		cmd := newAGUICmd()
+		cmd.SetArgs([]string{"agent.yaml", "--max-request-size=" + value})
+		err := cmd.ExecuteContext(t.Context())
+		require.Error(t, err, value)
+		assert.Contains(t, err.Error(), "--max-request-size must be positive", value)
+	}
+}

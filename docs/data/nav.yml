@@ -177,6 +177,8 @@
   items:
     - title: Overview
       url: /providers/overview/
+    - title: airub
+      url: /providers/airub/
     - title: Anthropic
       url: /providers/anthropic/
     - title: API Route
@@ -221,6 +223,8 @@
       url: /providers/local/
     - title: Lunaroute
       url: /providers/lunaroute/
+    - title: Lunomi
+      url: /providers/lunomi/
     - title: MiniMax
       url: /providers/minimax/
     - title: Mistral

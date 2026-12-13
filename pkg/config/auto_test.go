@@ -178,6 +178,20 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "trustedrouter",
 		},
 		{
+			name: "lunomi api key present",
+			envVars: map[string]string{
+				"LUNOMI_API_KEY": "test-key",
+			},
+			expectedProvider: "lunomi",
+		},
+		{
+			name: "airub api key present",
+			envVars: map[string]string{
+				"AIRUB_API_KEY": "test-key",
+			},
+			expectedProvider: "airub",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -511,6 +525,24 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "uncensoredlabs",
 			expectedModel:     "deepseek-v4.1-flash-fast",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "lunomi provider",
+			envVars: map[string]string{
+				"LUNOMI_API_KEY": "test-key",
+			},
+			expectedProvider:  "lunomi",
+			expectedModel:     "deepseek-v4.1-flash-uncensored",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "airub provider",
+			envVars: map[string]string{
+				"AIRUB_API_KEY": "test-key",
+			},
+			expectedProvider:  "airub",
+			expectedModel:     "claude-sonnet-5-5",
 			expectedMaxTokens: 32000,
 		},
 		{

@@ -3,6 +3,85 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.171.0] - 2026-12-10
+
+This release adds new built-in providers (Infer and TrustedRouter), frontend tool support for AG-UI, and switches the Gemini provider to the Interactions API, alongside numerous bug fixes and TUI improvements.
+
+## What's New
+
+- Adds [Infer](https://infer.flow7.org) as a built-in provider in the catalog (`api_type: openai`, base URL `https://infer.flow7.org/v1`)
+- Adds [TrustedRouter](https://trustedrouter.com) as a built-in OpenAI-compatible catalog provider
+- Adds frontend tool support for `serve ag-ui`, allowing tools defined in `RunAgentInput.tools` to be offered to the thread's agent
+- Switches the Gemini provider to the Interactions API, enabling streaming of function call arguments as Gemini generates them
+- Adds mouse parallax to the TUI banner snow animation, with nearer flakes shifting more and easing back when the pointer leaves
+- Adds snow settling on the banner wordmark, building a snowcap that reacts to wordmark changes
+- Pins the current user message to the top of the chat while scrolling through a long agent turn
+- Adds `antigravity` harness type to the coding harness
+
+## Bug Fixes
+
+- Fixes superseded stream attempts being replayed in resumed prompts after a restart; only the final successful attempt is now used as the previous reply
+- Fixes retry lineage not being persisted with the replacement stream
+- Fixes empty stream retries not being persisted on success
+- Fixes partial replies being lost after an interrupted retry
+- Fixes the prompt's creation time not being preserved when persisting it
+- Fixes path truncation in dialogs cutting in the middle of multi-byte characters (e.g. CJK, accented letters), causing invalid UTF-8 display
+- Fixes tabs not being escaped before measuring a path for truncation
+- Fixes YAML integer `provider_opts` values (e.g. `top_k`, `seed`) being silently dropped due to `uint64` type mismatch
+- Fixes stale model picker refresh requests unconditionally closing unrelated dialogs
+- Fixes valid UTF-8 files being classified as binary when the 8KB content-sniff boundary splits a multi-byte character
+- Fixes the whole rune crossing the sniff boundary not being validated correctly
+- Fixes export default filename being truncated at a byte offset, producing invalid UTF-8 for non-ASCII titles
+- Fixes `OPENAI_API_KEY` being sent to keyless providers such as Ollama (both HTTP and WebSocket paths)
+- Fixes `OPENAI_API_KEY` being sent to the gateway for keyless providers
+- Fixes Gemini's Interactions API rejecting requests when built-in tools and custom functions are combined (`stream_function_call_arguments` is now omitted for mixed-tool requests)
+- Fixes A2A push notification IP guard missing several IPv6 prefixes (6to4, NAT64, deprecated site-local) compared to the shared SSRF policy
+- Fixes telemetry not being flushed before the process exits, causing buffered data to be lost
+- Fixes multiple AG-UI frontend tool edge cases: input hardening, resume ordering, deny rules, argument streaming after hook rewrites, name validation against routing targets, expired interrupt handling, suffixed tool call IDs, continued turns, retry with partial tool results, classification under dispatched name, wire ID reservation, routing activation on answer, pending state set only once dispatched, unstored results from earlier versions, call retraction before stream retry, and client history ID reservation
+- Increases the default shell timeout from 30 seconds to 10 minutes
+
+## Technical Changes
+
+- Removes the TUI dictation (`/speak`) feature and all related audio capture and transcription code
+- Removes the persistence observer from the runtime; session changes are now stored directly at each call site
+- Removes unused runtime and gateway stream observer hooks
+- Refreshes the embedded models.dev catalog snapshot (+342 added, -121 removed, ~617 updated)
+### Pull Requests
+
+- [#5101](https://github.com/docker/docker-agent/pull/5101) - fix(runtime): skip superseded stream attempts in resumed prompts
+- [#5117](https://github.com/docker/docker-agent/pull/5117) - feat: add Infer to the built-in provider catalog
+- [#5118](https://github.com/docker/docker-agent/pull/5118) - fix(tui): truncate paths in dialogs by display width
+- [#5119](https://github.com/docker/docker-agent/pull/5119) - feat(ag-ui): support frontend tools
+- [#5120](https://github.com/docker/docker-agent/pull/5120) - fix(provider): honor YAML integer provider_opts
+- [#5122](https://github.com/docker/docker-agent/pull/5122) - feat(ag-ui): support frontend tools
+- [#5126](https://github.com/docker/docker-agent/pull/5126) - docs: update CHANGELOG.md for v1.170.1
+- [#5127](https://github.com/docker/docker-agent/pull/5127) - chore(deps): bump direct Go dependencies
+- [#5130](https://github.com/docker/docker-agent/pull/5130) - feat: add TrustedRouter as a built-in OpenAI-compatible provider
+- [#5131](https://github.com/docker/docker-agent/pull/5131) - feat(tui): add mouse parallax to banner snow animation
+- [#5132](https://github.com/docker/docker-agent/pull/5132) - feat(gemini): switch the Gemini provider to the Interactions API
+- [#5134](https://github.com/docker/docker-agent/pull/5134) - docs: auto-update for merged PRs (2026-12-06)
+- [#5136](https://github.com/docker/docker-agent/pull/5136) - refactor(tui): remove dictation (/speak) feature
+- [#5137](https://github.com/docker/docker-agent/pull/5137) - build(deps): bump the actions group across 2 directories with 6 updates
+- [#5138](https://github.com/docker/docker-agent/pull/5138) - chore: refresh models.dev snapshot (+342 -121 ~617)
+- [#5140](https://github.com/docker/docker-agent/pull/5140) - fix(tui): ignore stale model picker refresh requests
+- [#5141](https://github.com/docker/docker-agent/pull/5141) - fix(chat): do not treat text as binary when the 8KB sniff splits a rune
+- [#5142](https://github.com/docker/docker-agent/pull/5142) - feat(tui): pin the current user message while scrolling
+- [#5143](https://github.com/docker/docker-agent/pull/5143) - refactor(runtime): remove the persistence observer
+- [#5144](https://github.com/docker/docker-agent/pull/5144) - fix(a2a): align push notification IP guard with shared SSRF policy
+- [#5145](https://github.com/docker/docker-agent/pull/5145) - fix(openai): do not send OPENAI_API_KEY to keyless providers such as ollama
+- [#5147](https://github.com/docker/docker-agent/pull/5147) - fix(gemini): disable stream_function_call_arguments when built-in tools are enabled
+- [#5148](https://github.com/docker/docker-agent/pull/5148) - chore(deps): update Go dependencies
+- [#5150](https://github.com/docker/docker-agent/pull/5150) - feat(tui): let snow settle on the banner wordmark and keep the drift alive
+- [#5151](https://github.com/docker/docker-agent/pull/5151) - fix(otel): flush telemetry before the process exits
+- [#5152](https://github.com/docker/docker-agent/pull/5152) - fix: increase default shell timeout to 10 minutes
+- [#5153](https://github.com/docker/docker-agent/pull/5153) - fix(export): keep default filename valid UTF-8 when truncating the title
+- [#5154](https://github.com/docker/docker-agent/pull/5154) - refactor: remove unused runtime and gateway stream observers
+- [#5157](https://github.com/docker/docker-agent/pull/5157) - feat(codingharness): add antigravity harness type
+- [#5160](https://github.com/docker/docker-agent/pull/5160) - docs: auto-update for merged PRs (2026-12-09)
+- [#5166](https://github.com/docker/docker-agent/pull/5166) - fix(runtime): keep the prompt's creation time when persisting it
+- [#5167](https://github.com/docker/docker-agent/pull/5167) - test(a2a,agui): stabilize request timeout and approval handoff tests
+
+
 ## [v1.170.1] - 2026-12-04
 
 This release adds a festive snow animation to the startup banner during December and fixes OpenAI error messages to include the request ID for easier debugging.
@@ -7991,3 +8070,5 @@ This release improves the terminal user interface with better error handling and
 [v1.170.0]: https://github.com/docker/docker-agent/releases/tag/v1.170.0
 
 [v1.170.1]: https://github.com/docker/docker-agent/releases/tag/v1.170.1
+
+[v1.171.0]: https://github.com/docker/docker-agent/releases/tag/v1.171.0

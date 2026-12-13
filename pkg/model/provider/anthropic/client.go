@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
@@ -354,7 +355,7 @@ func (c *Client) CreateChatCompletionStream(
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to marshal Anthropic request", "error", err)
 		}
-		slog.DebugContext(ctx, "Request", "request", string(b))
+		slog.DebugContext(ctx, "Request", "request", string(attachment.RedactRequest(ctx, b, messages)))
 	}
 
 	// Add fine-grained tool streaming beta header; the standard Messages API
