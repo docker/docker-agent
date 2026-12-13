@@ -387,7 +387,7 @@ toolsets:
         Authorization: Bearer ${headers.X-Forwarded-Access-Token}
 ```
 
-```
+```text
 POST /ag-ui
 Authorization: Bearer <serve token>
 X-Forwarded-Access-Token: <person's token>
@@ -418,6 +418,15 @@ X-Forwarded-Access-Token: <person's token>
   another server.
 - Header values are not logged: the request log records no headers, and the
   toolsets log header names only.
+
+> [!WARNING]
+> **Multi-user deployments.** `--auth-token` authenticates the calling
+> application, not the person, and a thread is not bound to the credential
+> that was forwarded when it started. Any caller the server accepts can add a
+> turn to a thread whose `threadId` it knows, or resume its interrupted run,
+> which goes on with the credential of the request that started it. The
+> application must check that the person owns the thread before it sends a
+> new turn or a resume.
 
 ## Tool safety
 
