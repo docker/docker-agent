@@ -22,6 +22,7 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -64,6 +65,8 @@ type scriptedProvider struct {
 	// cuts ends the n-th scripted stream with an error.
 	cuts   map[int]error
 	served int
+	// caps are the declared input capabilities; nil means text only.
+	caps *latest.CapabilitiesConfig
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
@@ -94,8 +97,10 @@ func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, message
 	return &mockStream{responses: next, err: p.cuts[p.served-1]}, nil
 }
 
-func (p *scriptedProvider) BaseConfig() base.Config { return base.Config{} }
-func (p *scriptedProvider) MaxTokens() int          { return 0 }
+func (p *scriptedProvider) BaseConfig() base.Config {
+	return base.Config{ModelConfig: latest.ModelConfig{Capabilities: p.caps}}
+}
+func (p *scriptedProvider) MaxTokens() int { return 0 }
 
 func (p *scriptedProvider) setErr(err error) {
 	p.mu.Lock()
