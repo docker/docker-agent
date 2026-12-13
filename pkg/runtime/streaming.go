@@ -260,6 +260,22 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		sess.SetUsage(input, messageUsage.OutputTokens)
 	}
 
+	failIdleStream := func() (streamResult, error) {
+		slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
+			"agent", a.Name(),
+			"session_id", sess.ID,
+			"idle_timeout", idleTimeout,
+		)
+		// Cancel the HTTP request context so Go's transport closes the
+		// underlying TCP connection and unblocks the reader goroutine.
+		if cancelStream != nil {
+			cancelStream(errStreamIdle)
+		}
+		retractStreamed()
+		return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
+			idleTimeout, errStreamIdle)
+	}
+
 	resetIdle := true
 mainLoop:
 	for {
@@ -506,6 +522,10 @@ mainLoop:
 			} else {
 				// Preserve the remaining provider wait, excluding time in the store.
 				remaining := time.Until(idleDeadline)
+				if remaining <= 0 {
+					// Both timers may be ready; do not revive an expired stream.
+					return failIdleStream()
+				}
 				idleTimer.Stop()
 				draft.flushCheckpoint(ctx)
 				idleDeadline = time.Now().Add(remaining)
@@ -519,19 +539,7 @@ mainLoop:
 			return failedResult(), ctx.Err()
 
 		case <-idleC:
-			slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
-				"agent", a.Name(),
-				"session_id", sess.ID,
-				"idle_timeout", idleTimeout,
-			)
-			// Cancel the HTTP request context so Go's transport closes the
-			// underlying TCP connection and unblocks the reader goroutine.
-			if cancelStream != nil {
-				cancelStream(errStreamIdle)
-			}
-			retractStreamed()
-			return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
-				idleTimeout, errStreamIdle)
+			return failIdleStream()
 		}
 	}
 

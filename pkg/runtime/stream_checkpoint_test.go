@@ -300,3 +300,51 @@ func TestHandleStreamExcludesCheckpointTimeFromIdleTimeout(t *testing.T) {
 		assert.Equal(t, "first second third", result.Content)
 	})
 }
+
+func TestHandleStreamIdleTimeoutWinsDueCheckpoint(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		providerCtx, cancelStream := context.WithCancelCause(t.Context())
+		defer cancelStream(nil)
+
+		const storeLatency = 2 * answerCheckpointInterval
+		start := time.Now()
+		updates := 0
+		stream := &delayedAnswerChunk{
+			mockStream: newStreamBuilder().AddContent("first").AddContent(" second").
+				AddStopWithUsage(1, 1).Build(),
+			// The finish is delivered during the slow write, after the shared
+			// deadline. The fake stream can deliver even after cancellation,
+			// like a chunk already on its way from the provider.
+			beforeFinal: 2 * answerCheckpointInterval,
+			closed:      make(chan struct{}),
+		}
+		store := &checkpointTestStore{
+			Store: session.NewInMemorySessionStore(),
+			beforeUpdate: func() error {
+				updates++
+				assert.Equal(t, answerCheckpointInterval, time.Since(start))
+				assert.ErrorIs(t, context.Cause(providerCtx), errStreamIdle,
+					"cancel the provider before persisting the pending answer")
+				synctest.Sleep(storeLatency)
+				synctest.Wait()
+				assert.Equal(t, 3, stream.mockStream.idx, "the late terminal chunk arrived during the write")
+				return nil
+			},
+		}
+		r := &LocalRuntime{sessionStore: store}
+		sess := session.New()
+		require.NoError(t, store.AddSession(t.Context(), sess))
+		root := agent.New("root", "test")
+		result, err := handleStream(t.Context(), cancelStream, stream, root, nil, sess, EventSinkFunc(func(Event) {}),
+			r.newAnswerDraft(sess, root.Name()), answerCheckpointInterval)
+		require.ErrorIs(t, err, errStreamIdle)
+		assert.True(t, result.ResponseStarted)
+		assert.Equal(t, 1, updates, "the pending tail is flushed exactly once")
+
+		saved, err := store.GetSession(t.Context(), sess.ID)
+		require.NoError(t, err)
+		msgs := saved.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.Equal(t, "first second", msgs[0].Message.Content)
+	})
+}
