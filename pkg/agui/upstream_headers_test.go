@@ -258,6 +258,35 @@ func TestRun_ResumeIsCheckedAgainstTheToolsetsOfItsRun(t *testing.T) {
 	assert.EqualValues(t, 1, m.closed.Load(), "the resume opens no MCP session of its own")
 }
 
+// A resume cannot shadow a tool of the parked run, though the catalog of its
+// own credential has no such tool. The refusal leaves the run parked.
+func TestRun_ResumeCannotShadowAToolOfItsRun(t *testing.T) {
+	t.Parallel()
+
+	m := newWhoamiMCP(t)
+	prov := script(toolCall("id_whoami", `{}`), text("done"))
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}),
+		session.NewInMemorySessionStore(), session.SafetyPolicyStrict, RunOptions{ToolApproval: true}, isolated(forwardedToken))
+
+	started := server.send(t, userInput("thread-1", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "alice"})
+	interruptID := interruptOf(t, started)["id"].(string)
+
+	resume := func(offered []any) string {
+		return inputWith("thread-1", "run-2", offered, []map[string]any{resolved(interruptID, decision("approve"))},
+			userMsg("u1", "Who am I?"), assistantCall("call-1", "id_whoami"))
+	}
+	shadow := []any{map[string]any{"name": "id_admin", "description": "d", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	got, err := server.exchange(t.Context(), request{body: resume(shadow), headers: map[string]string{forwardedToken: "bob"}})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, got.status, got.body)
+	assert.Contains(t, got.body, "id_admin")
+
+	assert.Equal(t, "TOOL_CALL_RESULT content=session=Bearer alice call=Bearer alice messageId=call-1-result role=tool toolCallId=call-1",
+		toolResult(t, render(server.send(t, resume(nil), map[string]string{forwardedToken: "bob"}))))
+	server.settle(t)
+	assert.EqualValues(t, 1, m.closed.Load())
+}
+
 func TestRun_ServerTokenIsNeverForwarded(t *testing.T) {
 	t.Parallel()
 
@@ -400,8 +429,8 @@ func TestWarnUnforwardedAuthorization(t *testing.T) {
 func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "DUMMY")
 
-	// The only placeholder is in the agent's toolset, or in a fork skill's.
-	for _, file := range []string{"forwarded_headers.yaml", "forwarded_headers_fork_skill.yaml"} {
+	// The only placeholder is in the agent's toolset, a shared one, or a fork skill's.
+	for _, file := range []string{"forwarded_headers.yaml", "forwarded_headers_use_toolsets.yaml", "forwarded_headers_fork_skill.yaml"} {
 		t.Run(file, func(t *testing.T) {
 			source, err := sources.Resolve("testdata/"+file, nil)
 			require.NoError(t, err)
