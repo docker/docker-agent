@@ -118,6 +118,7 @@ func (p *assessment) answerResult(answer *typesafeAnswer, record evaluator.Usage
 		return nil, err
 	}
 	result.Probabilities = probabilities
+	result.ProbabilityTolerance = p.sumTolerance
 	switch p.resultType {
 	case "choice":
 		if answer.Choice == nil {
@@ -156,7 +157,7 @@ func (p *assessment) probabilities(values map[string]*float64) (map[string]float
 		probabilities[key] = *probability
 		sum += *probability
 	}
-	if math.Abs(sum-1) > p.sumTolerance {
+	if !evaluator.ProbabilitySumWithin(sum, p.sumTolerance) {
 		return nil, errors.New("evaluator answer probabilities do not sum to one")
 	}
 	return probabilities, nil

@@ -165,6 +165,19 @@ func TestGoogleDocumentedAnswers(t *testing.T) {
 	require.NoError(t, err)
 	_, err = client.Evaluate(t.Context(), "state")
 	require.NoError(t, err, "a 0.994 sum is within the Gemini tolerance")
+
+	for _, answer := range []string{
+		`{"type":"choice","choice":"safe","probabilities":{"safe":0.99,"unsafe":0.004}}`,
+		`{"type":"choice","choice":"safe","probabilities":{"safe":0.99,"unsafe":0.03}}`,
+		`{"type":"choice","choice":"safe","probabilities":{"safe":0.96,"unsafe":0.02}}`,
+	} {
+		server := googleServer(t, http.StatusOK, googleAnswers(answer), nil)
+		client, err := New(t.Context(), googleConfig("choice", server.URL), mapEnv(map[string]string{"GOOGLE_API_KEY": "key"}))
+		require.NoError(t, err)
+		result, err := client.Evaluate(t.Context(), "state")
+		require.NoError(t, err, answer)
+		assert.InDelta(t, googleSumTolerance, result.ProbabilityTolerance, 0)
+	}
 }
 
 func TestGoogleRejectsInvalidResponses(t *testing.T) {

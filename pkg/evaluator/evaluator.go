@@ -1,7 +1,10 @@
 // Package evaluator provides typed assessments without applying decision policies.
 package evaluator
 
-import "context"
+import (
+	"context"
+	"math"
+)
 
 // Evaluator assesses a string, JSON object, or JSON array.
 type Evaluator interface {
@@ -20,6 +23,13 @@ type Result struct {
 	Usage         Usage              `json:"usage"`
 	// Cost is the estimated USD charge; nil means usage or pricing is unknown.
 	Cost *float64 `json:"cost,omitempty"`
+	// ProbabilityTolerance is the provider's accepted deviation of the probability sum from one.
+	ProbabilityTolerance float64 `json:"-"`
+}
+
+// ProbabilitySumWithin reports whether sum is one within tolerance, absorbing float rounding at the boundary.
+func ProbabilitySumWithin(sum, tolerance float64) bool {
+	return math.Abs(sum-1) <= tolerance+1e-9
 }
 
 // Usage records the tokens consumed by an evaluation.
