@@ -148,6 +148,30 @@ func TestGoogleEvaluatorCredentialsMatchGoogleModels(t *testing.T) {
 	}
 }
 
+func TestGoogleEvaluatorPreflightRejectsBlankKeys(t *testing.T) {
+	t.Parallel()
+	cfg := &latest.Config{
+		Evaluators: map[string]latest.EvaluatorConfig{"risk": {Provider: "google", Model: "gemini-decision-1", Type: "boolean", Instructions: "Assess risk"}},
+		Agents:     latest.Agents{{Name: "root", Model: "openai/gpt-5-mini"}},
+	}
+	MergeAgentHooks(cfg, &latest.HooksConfig{ToolGuard: latest.HookMatcherConfigs{{Hooks: latest.HookDefinitions{{
+		Type: "evaluator", Evaluator: "risk", EvaluatorPolicy: &latest.EvaluatorPolicy{
+			Decisions: map[string]string{"true": "ask"}, MinProbability: 0.9, Fallback: "ask",
+		},
+	}}}}})
+	require.NoError(t, cfg.Validate())
+
+	for _, env := range []map[string]string{
+		{"GOOGLE_API_KEY": " "},
+		{"GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "\t"},
+	} {
+		err := CheckRequiredEnvVars(t.Context(), cfg, "", environment.NewMapEnvProvider(mapsMerge(env, "OPENAI_API_KEY")))
+		var missing *environment.RequiredEnvError
+		require.ErrorAs(t, err, &missing, env)
+		assert.Equal(t, []string{"GOOGLE_API_KEY"}, missing.Missing)
+	}
+}
+
 func mapsMerge(env map[string]string, extra string) map[string]string {
 	merged := map[string]string{extra: "test"}
 	maps.Copy(merged, env)

@@ -830,6 +830,17 @@ agents:
 		require.Error(t, err)
 		assert.Contains(t, output, "GOOGLE_API_KEY")
 	})
+	t.Run("blank keys are missing", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "}, nil, nil))
+		require.Error(t, err)
+		assert.Contains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("blank google key falls back to gemini", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.NoError(t, err, output)
+	})
 	t.Run("invalid option key", func(t *testing.T) {
 		t.Parallel()
 		output, err := executeDoctor(t, []string{"--json", write(t, `{" safe": "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))

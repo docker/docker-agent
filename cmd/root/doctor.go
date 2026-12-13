@@ -409,7 +409,7 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(requiredBy)) {
 		requirement := doctorEnvRequirement{EnvVar: name, RequiredBy: strings.Join(requiredBy[name], ", ")}
-		if source, foundAs, ok := findSource(ctx, sources, name); ok {
+		if source, foundAs, ok := findSourceValue(ctx, sources, name, slices.Contains(requiredBy[name], "evaluators")); ok {
 			requirement.Found = true
 			requirement.Source = source
 			if foundAs != name {
@@ -538,9 +538,14 @@ func providerCredentialHint(provider, envVar string) string {
 // are skipped so a source that merely defines the variable (e.g. an env file
 // with `KEY=`) is not reported as supplying a credential.
 func findSource(ctx context.Context, sources []environment.Source, name string) (source, foundAs string, found bool) {
+	return findSourceValue(ctx, sources, name, false)
+}
+
+// findSourceValue optionally ignores whitespace-only values, which evaluators reject at runtime.
+func findSourceValue(ctx context.Context, sources []environment.Source, name string, ignoreBlank bool) (source, foundAs string, found bool) {
 	for _, candidate := range environment.LookupNames(name) {
 		for _, s := range sources {
-			if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
+			if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" && (!ignoreBlank || strings.TrimSpace(value) != "") {
 				return s.Name, candidate, true
 			}
 		}

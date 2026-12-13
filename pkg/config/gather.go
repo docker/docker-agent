@@ -26,8 +26,10 @@ func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway
 
 	// The gateway supplies evaluator credentials unless explicitly bypassed.
 	opts := append([]options.Opt{options.WithGateway(modelsGateway)}, evaluatorOpts...)
+	evaluatorEnv := map[string]bool{}
 	for _, name := range RequiredEvaluatorEnvVars(ctx, cfg, env, opts...) {
 		requiredEnv[name] = true
+		evaluatorEnv[name] = true
 	}
 
 	// Tools
@@ -44,7 +46,8 @@ func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway
 	}
 
 	for _, e := range sortedKeys(requiredEnv) {
-		if v, _ := env.Get(ctx, e); v == "" {
+		// Evaluators reject whitespace-only credentials at runtime.
+		if v, _ := env.Get(ctx, e); v == "" || (evaluatorEnv[e] && strings.TrimSpace(v) == "") {
 			missing = append(missing, e)
 			missingModelCreds = missingModelCreds || modelEnv[e]
 		}
