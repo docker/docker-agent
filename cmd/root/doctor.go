@@ -541,13 +541,29 @@ func findSource(ctx context.Context, sources []environment.Source, name string) 
 	return findSourceValue(ctx, sources, name, false)
 }
 
-// findSourceValue optionally ignores whitespace-only values, which evaluators reject at runtime.
-func findSourceValue(ctx context.Context, sources []environment.Source, name string, ignoreBlank bool) (source, foundAs string, found bool) {
-	for _, candidate := range environment.LookupNames(name) {
-		for _, s := range sources {
-			if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" && (!ignoreBlank || strings.TrimSpace(value) != "") {
-				return s.Name, candidate, true
+// findSourceValue optionally applies the evaluator rule: the value the runtime
+// resolves must be non-blank, so a blank value in a higher-priority source
+// shadows a valid one in a lower-priority source.
+func findSourceValue(ctx context.Context, sources []environment.Source, name string, requireUsable bool) (source, foundAs string, found bool) {
+	names := environment.LookupNames(name)
+	if !requireUsable {
+		for _, candidate := range names {
+			for _, s := range sources {
+				if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
+					return s.Name, candidate, true
+				}
 			}
+		}
+		return "", "", false
+	}
+	// Mirrors environment.PrefixedProvider: non-empty overrides win, then the first source defining the name.
+	for _, candidate := range names {
+		for _, s := range sources {
+			value, ok := s.Provider.Get(ctx, candidate)
+			if !ok || (value == "" && candidate != name) {
+				continue
+			}
+			return s.Name, candidate, strings.TrimSpace(value) != ""
 		}
 	}
 	return "", "", false

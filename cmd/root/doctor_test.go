@@ -841,6 +841,25 @@ agents:
 		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "test"}, nil, nil))
 		require.NoError(t, err, output)
 	})
+	t.Run("blank value shadows a lower-priority source", func(t *testing.T) {
+		t.Parallel()
+		for name, osEnv := range map[string]map[string]string{
+			"blank variable": {"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "},
+			"blank override": {"OPENAI_API_KEY": "test", "DOCKER_AGENT_ENV_GOOGLE_API_KEY": " "},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				osProvider := environment.NewMapEnvProvider(osEnv)
+				fileProvider := environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "from-file"})
+				output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(nil, nil, nil), func(f *doctorFlags) {
+					f.runConfig.EnvProviderForTests = environment.NewPrefixedProvider(osProvider, fileProvider)
+					f.sourcesForTests = []environment.Source{{Name: "environment", Provider: osProvider}, {Name: "env-file", Provider: fileProvider}}
+				})
+				require.Error(t, err)
+				assert.Contains(t, output, "GOOGLE_API_KEY")
+			})
+		}
+	})
 	t.Run("invalid option key", func(t *testing.T) {
 		t.Parallel()
 		output, err := executeDoctor(t, []string{"--json", write(t, `{" safe": "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))
