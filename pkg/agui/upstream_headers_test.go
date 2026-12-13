@@ -234,6 +234,29 @@ func TestRun_ResumedRunKeepsTheHeadersOfItsStart(t *testing.T) {
 	assert.EqualValues(t, 1, m.closed.Load())
 }
 
+// The frontend tools of a resume are checked against the toolsets of the
+// parked run, whatever catalog the credential of the resume would list.
+func TestRun_ResumeIsCheckedAgainstTheToolsetsOfItsRun(t *testing.T) {
+	t.Parallel()
+
+	m := newWhoamiMCP(t)
+	prov := script(toolCall("id_whoami", `{}`), text("done"))
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}),
+		session.NewInMemorySessionStore(), session.SafetyPolicyStrict, RunOptions{ToolApproval: true}, isolated(forwardedToken))
+
+	// Bob's catalog has no admin tool, so the frontend may offer one.
+	offered := []any{map[string]any{"name": "id_admin", "description": "d", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	started := server.send(t, inputWith("thread-1", "run-1", offered, nil, userMsg("u1", "Who am I?")), map[string]string{forwardedToken: "bob"})
+	interruptID := interruptOf(t, started)["id"].(string)
+
+	resume := inputWith("thread-1", "run-2", offered, []map[string]any{resolved(interruptID, decision("approve"))},
+		userMsg("u1", "Who am I?"), assistantCall("call-1", "id_whoami"))
+	assert.Equal(t, "TOOL_CALL_RESULT content=session=Bearer bob call=Bearer bob messageId=call-1-result role=tool toolCallId=call-1",
+		toolResult(t, render(server.send(t, resume, map[string]string{forwardedToken: "alice"}))))
+	server.settle(t)
+	assert.EqualValues(t, 1, m.closed.Load(), "the resume opens no MCP session of its own")
+}
+
 func TestRun_ServerTokenIsNeverForwarded(t *testing.T) {
 	t.Parallel()
 

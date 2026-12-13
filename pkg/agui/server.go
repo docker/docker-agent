@@ -309,22 +309,6 @@ func (s *server) handleRun(c echo.Context) error {
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
-	tm, err := s.runTeam(c.Request().Context())
-	if err != nil {
-		slog.ErrorContext(c.Request().Context(), "Failed to build the toolsets of the run", "error", err)
-		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
-	}
-	// The run disposes of its team when it ends.
-	teamOwned := true
-	defer func() {
-		if teamOwned {
-			s.disposeTeam(c.Request().Context(), tm)
-		}
-	}()
-	if status, err := s.checkToolNames(c.Request().Context(), tm, in.tools); err != nil {
-		return writeError(c, status, err.Error())
-	}
-
 	if !s.beginRun() {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
 	}
@@ -337,6 +321,25 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		// The interrupt is gone and the client abandons it: a new run.
 		abandoning = true
+	}
+
+	// Only a new run gets a team: a resumed one keeps its own.
+	tm, err := s.runTeam(c.Request().Context())
+	if err != nil {
+		s.runs.Done()
+		slog.ErrorContext(c.Request().Context(), "Failed to build the toolsets of the run", "error", err)
+		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
+	}
+	// The run disposes of its team when it ends.
+	teamOwned := true
+	defer func() {
+		if teamOwned {
+			s.disposeTeam(c.Request().Context(), tm)
+		}
+	}()
+	if status, err := s.checkToolNames(c.Request().Context(), tm, in.tools); err != nil {
+		s.runs.Done()
+		return writeError(c, status, err.Error())
 	}
 
 	sessionID := sessionIDFor(in.threadID)
@@ -450,6 +453,7 @@ func (s *server) handleRun(c echo.Context) error {
 	owned = false
 	teamOwned = false
 	run := s.startRun(ctx, rt, sess, release)
+	run.team = tm
 	run.gate, run.state, run.context = gate, state, appContext
 	s.stream(c, run, tr, in)
 	return nil
@@ -508,6 +512,10 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	}
 	if !parked {
 		return s.noPendingInterrupt(c, in)
+	}
+	// Against the toolsets the run goes on with, listed as its start saw them.
+	if status, err := s.checkToolNames(run.ctx, run.team, in.tools); err != nil {
+		return false, writeError(c, status, err.Error())
 	}
 	if err := checkResume(run, in.resume); err != nil {
 		return false, writeResumeError(c, err)
