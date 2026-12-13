@@ -334,12 +334,36 @@ func TestHasPlaceholder(t *testing.T) {
 func TestPlaceholderNames(t *testing.T) {
 	t.Parallel()
 
-	names := PlaceholderNames(map[string]string{
+	names, exact := PlaceholderNames(map[string]string{
 		"Authorization": "Bearer ${headers.x-forwarded-access-token}",
 		"X-Bracket":     `${headers["b-c"]}`,
 		"X-Env":         "${env.TOKEN}",
 		"X-Again":       "${headers.X-Forwarded-Access-Token}",
+		"X-Word":        `${headers['x-headers']}`,
 	})
-	assert.ElementsMatch(t, []string{"X-Forwarded-Access-Token", "B-C"}, names)
-	assert.Empty(t, PlaceholderNames(map[string]string{"X": "static"}))
+	assert.ElementsMatch(t, []string{"X-Forwarded-Access-Token", "B-C", "X-Headers"}, names)
+	assert.True(t, exact)
+
+	names, exact = PlaceholderNames(map[string]string{"X": "static"})
+	assert.Empty(t, names)
+	assert.True(t, exact)
+
+	// Every operand is named, whichever one evaluation would stop at.
+	names, exact = PlaceholderNames(map[string]string{"X": `${headers["X-Primary"] || headers["X-Backup"]}`})
+	assert.ElementsMatch(t, []string{"X-Primary", "X-Backup"}, names)
+	assert.True(t, exact)
+	names, exact = PlaceholderNames(map[string]string{"X": `${headers["a"] ? headers["b"] : headers["c"]}`})
+	assert.ElementsMatch(t, []string{"A", "B", "C"}, names)
+	assert.True(t, exact)
+
+	// A header read by a computed name, or through an alias, may be any.
+	for _, value := range []string{
+		"${headers[env.NAME]}",
+		`${headers["X-Primary"] || headers[env.NAME]}`,
+		`${(h => h["X-Token"])(headers)}`,
+		"${Object.values(headers)}",
+	} {
+		_, exact = PlaceholderNames(map[string]string{"X": value})
+		assert.False(t, exact, value)
+	}
 }

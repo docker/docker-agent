@@ -3,10 +3,12 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/js"
@@ -114,21 +116,30 @@ func HasPlaceholder(value string) bool {
 	return anyHeaderPlaceholderRe.MatchString(value)
 }
 
-// PlaceholderNames returns the canonical names of the request headers the
-// placeholders of values read, as resolution reads them.
-func PlaceholderNames(values map[string]string) []string {
-	seen := make(map[string]bool)
-	var names []string
-	// A non-empty value lets conditional expressions read their other operands.
-	js.ExpandMapFunc(values, "headers", func(name string) string {
-		name = http.CanonicalHeaderKey(name)
-		if !seen[name] {
-			seen[name] = true
-			names = append(names, name)
+// headerAccessRe matches a header read by a literal name.
+var headerAccessRe = regexp.MustCompile(`\bheaders(?:\.([A-Za-z_$][\w$]*)|\[\s*(?:"([^"\\]*)"|'([^'\\]*)')\s*\])`)
+
+var headersWordRe = regexp.MustCompile(`\bheaders\b`)
+
+// PlaceholderNames returns the canonical names of the request headers that
+// values read by a literal name. exact is false when they may read others,
+// as ${headers[env.NAME]} does. Names are read from the text, not by
+// evaluating it: evaluation skips the operands a short circuit leaves out.
+func PlaceholderNames(values map[string]string) (names []string, exact bool) {
+	exact = true
+	for _, v := range values {
+		v = rewriteBracketNotation(v)
+		for _, m := range headerAccessRe.FindAllStringSubmatch(v, -1) {
+			name := http.CanonicalHeaderKey(cmp.Or(m[1], m[2], m[3]))
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
 		}
-		return "x"
-	}, rewriteBracketNotation)
-	return names
+		if headersWordRe.MatchString(headerAccessRe.ReplaceAllString(v, "")) {
+			exact = false
+		}
+	}
+	return names, exact
 }
 
 // headerPlaceholderRe matches ${headers.NAME} and captures the header

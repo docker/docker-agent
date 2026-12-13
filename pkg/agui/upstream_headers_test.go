@@ -359,6 +359,29 @@ func TestForwardHeaders_KeepsOnlyTheNamedHeaders(t *testing.T) {
 	assert.Empty(t, all.Values("Authorization"))
 }
 
+// A header named behind a short circuit is kept: the request may carry it alone.
+func TestForwardHeaders_KeepsTheHeadersOfEveryBranch(t *testing.T) {
+	t.Parallel()
+
+	configured := map[string]string{"Authorization": `${headers["X-Primary"] || headers["X-Backup"]}`}
+	use := forwardedHeaders(team.New(
+		team.WithAgents(dagent.New("root", "")),
+		team.WithAgentConfigs(map[string]latest.AgentConfig{"root": {Toolsets: []latest.Toolset{{Type: "mcp", Remote: latest.Remote{Headers: configured}}}}}),
+	))
+	require.True(t, use.exact)
+	assert.ElementsMatch(t, []string{"X-Primary", "X-Backup"}, use.names)
+
+	var resolved map[string]string
+	h := forwardHeaders(use, "")(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		resolved = upstream.ResolveHeaders(r.Context(), configured)
+	}))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", http.NoBody)
+	req.Header.Set("X-Backup", "backup")
+	req.Header.Set("Cookie", "session=1")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	assert.Equal(t, map[string]string{"Authorization": "backup"}, resolved)
+}
+
 func TestWarnUnforwardedAuthorization(t *testing.T) {
 	t.Parallel()
 

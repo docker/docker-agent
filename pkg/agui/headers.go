@@ -39,8 +39,8 @@ func forwardedHeaders(t *team.Team) headerUse {
 						continue
 					}
 					use.forwards = true
-					found := upstream.PlaceholderNames(map[string]string{k: v})
-					if len(found) == 0 {
+					found, exact := upstream.PlaceholderNames(map[string]string{k: v})
+					if !exact {
 						use.exact = false
 					}
 					for _, h := range found {
