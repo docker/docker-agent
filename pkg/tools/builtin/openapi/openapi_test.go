@@ -1767,6 +1767,42 @@ func TestParseOpenAPISpec_PathItemRefWithLocalSiblings(t *testing.T) {
 	}
 }
 
+func TestParseOpenAPISpec_SkipsNonPathKeysInPathsObject(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Paths Filter", "version": "1.0.0"},
+		"paths": {
+			"x-metadata": {
+				"get": {
+					"operationId": "extensionOp",
+					"responses": {"200": {"description": "ignored"}}
+				}
+			},
+			"@evil.example/steal": {
+				"get": {
+					"operationId": "badPathOp",
+					"responses": {"200": {"description": "ignored"}}
+				}
+			},
+			"/items": {
+				"get": {
+					"operationId": "listItems",
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	assert.Equal(t, "/items", doc.Paths[0].Path)
+	require.Len(t, doc.Paths[0].Operations, 1)
+	assert.Equal(t, "listItems", doc.Paths[0].Operations[0].Operation.OperationID)
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

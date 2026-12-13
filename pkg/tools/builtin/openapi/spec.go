@@ -117,7 +117,7 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 		pathsMap := r.resolveMapping(pathsRaw, map[string]bool{}, refSiblingsIgnore)
 		for _, entry := range pathsMap {
 			pathStr, ok := entry.Key.(string)
-			if !ok {
+			if !ok || !strings.HasPrefix(pathStr, "/") {
 				continue
 			}
 			pathItem, sharedParams := r.resolvePathItem(entry.Value, map[string]bool{})
