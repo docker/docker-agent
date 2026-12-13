@@ -262,7 +262,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		} else if callID, ok := a.itemCallIDMap[event.ItemID]; ok {
 			args := cmp.Or(event.Delta, event.Arguments)
 
-			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args), "delta_preview", args[:min(len(args), 20)])
+			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args))
 
 			if args != "" {
 				a.itemHasArgs[event.ItemID] = true
