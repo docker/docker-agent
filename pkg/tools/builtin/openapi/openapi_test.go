@@ -1061,6 +1061,91 @@ func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
 	assert.Equal(t, []any{2}, op.RequestBody.Properties[0].Schema["enum"])
 }
 
+func TestParseOpenAPISpec_OverlappingPropertyRefs(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Overlapping Property Refs", "version": "1.0.0"},
+		"paths": {
+			"/items": {
+				"post": {
+					"operationId": "createItem",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BaseBody",
+									"properties": {
+										"mode": {"$ref": "#/components/schemas/ModeB"},
+										"tag": {"$ref": "#/components/schemas/TagSub"}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"/nodes": {
+				"post": {
+					"operationId": "createNode",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/Node",
+									"properties": {
+										"child": {"description": "nested"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"ModeA": {"type": "string", "enum": ["a", "b"]},
+				"ModeB": {"type": "string", "enum": ["b", "c"]},
+				"TagSub": {"type": "string", "enum": ["y", "z"]},
+				"BaseBody": {
+					"type": "object",
+					"properties": {
+						"mode": {"$ref": "#/components/schemas/ModeA"},
+						"tag": {"type": "string", "enum": ["x", "y"]}
+					}
+				},
+				"Node": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Node"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 2)
+
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	require.Len(t, body.Properties, 2)
+	assert.Equal(t, "mode", body.Properties[0].Name)
+	assert.Equal(t, "string", body.Properties[0].Schema["type"])
+	assert.Equal(t, []any{"b"}, body.Properties[0].Schema["enum"])
+	assert.Equal(t, "tag", body.Properties[1].Name)
+	assert.Equal(t, []any{"y"}, body.Properties[1].Schema["enum"])
+
+	nodeBody := doc.Paths[1].Operations[0].Operation.RequestBody
+	require.NotNil(t, nodeBody)
+	require.Len(t, nodeBody.Properties, 1)
+	assert.Equal(t, "child", nodeBody.Properties[0].Name)
+	assert.Equal(t, "nested", nodeBody.Properties[0].Schema["description"])
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

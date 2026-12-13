@@ -345,15 +345,7 @@ func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.Map
 	if len(m) == 1 {
 		return resolved
 	}
-	merged := make(yaml.MapSlice, len(resolved), len(resolved)+len(m)-1)
-	copy(merged, resolved)
-	for _, entry := range m {
-		if key, ok := entry.Key.(string); ok && key == "$ref" {
-			continue
-		}
-		merged = mergeRefSibling(merged, entry.Key, entry.Value)
-	}
-	return merged
+	return r.mergeSchemaSlices(resolved, m, visited)
 }
 
 func (r *specResolver) resolvePointer(ptr string) any {
@@ -475,7 +467,7 @@ func setMapSliceEntry(ms yaml.MapSlice, key, val any) yaml.MapSlice {
 	return append(ms, yaml.MapItem{Key: key, Value: val})
 }
 
-func mergeRefSibling(ms yaml.MapSlice, key, val any) yaml.MapSlice {
+func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, key, val any, visited map[string]bool) yaml.MapSlice {
 	keyStr, ok := key.(string)
 	if !ok {
 		return setMapSliceEntry(ms, key, val)
@@ -499,9 +491,9 @@ func mergeRefSibling(ms yaml.MapSlice, key, val any) yaml.MapSlice {
 			}
 		}
 	case "properties":
-		if a, okA := asMapSlice(prev); okA {
-			if b, okB := asMapSlice(val); okB {
-				return setMapSliceEntry(ms, key, mergePropertiesMapSlice(a, b))
+		if a := r.resolveMapping(prev, visited); a != nil {
+			if b := r.resolveMapping(val, visited); b != nil {
+				return setMapSliceEntry(ms, key, r.mergePropertiesMapSlice(a, b, visited))
 			}
 		}
 	case "type":
@@ -619,18 +611,23 @@ func unionAnyStrings(a, b []any) []any {
 	return out
 }
 
-func mergePropertiesMapSlice(a, b yaml.MapSlice) yaml.MapSlice {
+func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[string]bool) yaml.MapSlice {
 	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
 	copy(merged, a)
 	for _, entry := range b {
 		if keyStr, ok := entry.Key.(string); ok {
 			if prev, exists := mapLookup(merged, keyStr); exists {
-				if prevSlice, okA := asMapSlice(prev); okA {
-					if nextSlice, okB := asMapSlice(entry.Value); okB {
-						merged = setMapSliceEntry(merged, entry.Key, mergeSchemaSlices(prevSlice, nextSlice))
-						continue
-					}
+				prevResolved := r.resolveMapping(prev, visited)
+				nextResolved := r.resolveMapping(entry.Value, visited)
+				switch {
+				case prevResolved != nil && nextResolved != nil:
+					merged = setMapSliceEntry(merged, entry.Key, r.mergeSchemaSlices(prevResolved, nextResolved, visited))
+				case prevResolved != nil:
+					merged = setMapSliceEntry(merged, entry.Key, prevResolved)
+				case nextResolved != nil:
+					merged = setMapSliceEntry(merged, entry.Key, nextResolved)
 				}
+				continue
 			}
 		}
 		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
@@ -638,11 +635,14 @@ func mergePropertiesMapSlice(a, b yaml.MapSlice) yaml.MapSlice {
 	return merged
 }
 
-func mergeSchemaSlices(base, overlay yaml.MapSlice) yaml.MapSlice {
+func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited map[string]bool) yaml.MapSlice {
 	out := make(yaml.MapSlice, len(base), len(base)+len(overlay))
 	copy(out, base)
 	for _, entry := range overlay {
-		out = mergeRefSibling(out, entry.Key, entry.Value)
+		if keyStr, ok := entry.Key.(string); ok && keyStr == "$ref" {
+			continue
+		}
+		out = r.mergeRefSibling(out, entry.Key, entry.Value, visited)
 	}
 	return out
 }
