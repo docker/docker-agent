@@ -40,8 +40,9 @@ func TestGenerateOnceHonorsRoutedTokenCap(t *testing.T) {
 			models := map[string]latest.ModelConfig{"target": {Provider: "custom", Model: "gpt-5.6", MaxTokens: new(int64(8192))}}
 			p, err := registry.NewWithModels(t.Context(), cfg, models, environment.NewMapEnvProvider(map[string]string{"KEY": "fake"}), options.WithMaxTokens(4096), options.WithProviders(map[string]latest.ProviderConfig{"custom": {BaseURL: server.URL, TokenKey: "KEY", APIType: "openai_chatcompletions", MaxTokens: new(int64(16384)), ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}}}))
 			require.NoError(t, err)
-			title, err := generateOnce(t.Context(), p, []chat.Message{{Role: chat.MessageRoleUser, Content: message}})
+			title, calls, err := generateOnce(t.Context(), p, []chat.Message{{Role: chat.MessageRoleUser, Content: message}})
 			require.NoError(t, err)
+			assert.Equal(t, 1, calls)
 			assert.Equal(t, "Title", title)
 			assert.InDelta(t, float64(256), payload["max_completion_tokens"], 0)
 			assert.Equal(t, "none", payload["reasoning_effort"])

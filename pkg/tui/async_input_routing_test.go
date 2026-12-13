@@ -3,11 +3,13 @@ package tui
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -41,6 +43,125 @@ func (r *asyncQueueRuntime) RunStream(_ context.Context, sess *session.Session) 
 	ch := make(chan runtime.Event)
 	close(ch)
 	return ch
+}
+
+type failingTitlePersistRuntime struct {
+	stubRuntime
+
+	started chan struct{}
+	release chan struct{}
+	err     error
+}
+
+func (r *failingTitlePersistRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
+	close(r.started)
+	<-r.release
+	return r.err
+}
+
+func TestFailedTitlePersistRollsBackOriginTabAfterTabSwitch(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m := newTabLifecycleModel(t)
+		rt := &failingTitlePersistRuntime{
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+			err:     errors.New("persist failed"),
+		}
+		sess := session.New(session.WithWorkingDir("/initial"))
+		a := app.New(t.Context(), rt, sess)
+		tabID := m.supervisor.ActiveID()
+		m.supervisor.ReplaceRunnerApp(t.Context(), tabID, a, "/initial", nil)
+		m.application = a
+		m.bindTabSession(tabID, sess.ID)
+		m.initSessionComponents(tabID, a, sess)
+		m.handleWindowResize(140, 40)
+		origin := m.activeTab
+
+		// Seed automatic v1 title on the origin tab.
+		_, _ = m.Update(messages.RoutedMsg{
+			SessionID: tabID,
+			Inner:     runtime.SessionTitleVersioned(sess.ID, "Auto Origin V1", 1, session.TitleSourceAuto),
+		})
+		require.Contains(t, origin.chatPage.View(), "Auto Origin V1")
+
+		// Double-click the rendered sidebar title to start inline editing.
+		titleX, titleY := -1, -1
+		for y, line := range strings.Split(ansi.Strip(origin.chatPage.View()), "\n") {
+			if x := strings.Index(line, "Auto Origin V1"); x >= 0 {
+				titleX, titleY = x+1, y
+				break
+			}
+		}
+		require.GreaterOrEqual(t, titleX, 0, "sidebar title must be rendered in chatPage view")
+		click := tea.MouseClickMsg{X: titleX, Y: titleY, Button: tea.MouseLeft}
+		_, _ = origin.chatPage.Update(click)
+		_, _ = origin.chatPage.Update(click)
+		for _, r := range " - Unsaved" {
+			_, _ = origin.chatPage.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		_, enterCmd := origin.chatPage.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+		require.NotNil(t, enterCmd)
+		require.Contains(t, origin.chatPage.View(), "Auto Origin V1 - Unsaved")
+
+		// Run the batch command asynchronously so UpdateSessionTitle blocks on rt.release.
+		done := make(chan tea.Msg, 4)
+		var runCmd func(tea.Cmd)
+		runCmd = func(c tea.Cmd) {
+			if c == nil {
+				return
+			}
+			msg := c()
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					go runCmd(sub)
+				}
+				return
+			}
+			if msg != nil {
+				done <- msg
+			}
+		}
+		go runCmd(enterCmd)
+
+		select {
+		case <-rt.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("UpdateSessionTitle never started")
+		}
+
+		// Switch to a different tab BEFORE the failing save returns.
+		_, _ = m.handleSpawnSession("/other")
+		require.NotEqual(t, tabID, m.supervisor.ActiveID())
+
+		// Release the failing save and deliver its routed result through root Update.
+		close(rt.release)
+		var routedResult tea.Msg
+		deadline := time.After(5 * time.Second)
+		for routedResult == nil {
+			select {
+			case msg := <-done:
+				if _, ok := msg.(messages.RoutedMsg); ok {
+					routedResult = msg
+				}
+			case <-deadline:
+				t.Fatal("timed out waiting for routed titlePersistFailedMsg")
+			}
+		}
+
+		_, _ = m.Update(routedResult)
+
+		// Origin tab's sidebar must have rolled back to "Auto Origin V1" and unpinned manual.
+		assert.Contains(t, origin.chatPage.View(), "Auto Origin V1")
+		assert.NotContains(t, origin.chatPage.View(), "Auto Origin V1 - Unsaved")
+
+		// Subsequent valid automatic refinement v2 delivered to the origin tab must be accepted.
+		_, _ = m.Update(messages.RoutedMsg{
+			SessionID: tabID,
+			Inner:     runtime.SessionTitleVersioned(sess.ID, "Refined Origin V2", 2, session.TitleSourceAuto),
+		})
+		assert.Contains(t, origin.chatPage.View(), "Refined Origin V2")
+	})
 }
 
 func TestAsyncInputResultStaysOnOriginTab(t *testing.T) {

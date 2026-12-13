@@ -975,6 +975,12 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.SessionTitleEvent:
+			if strings.TrimSpace(e.Title) == "" {
+				continue
+			}
+			if acpSess.sess != nil && !acpSess.sess.SyncRemoteTitleEvent(e.Title, e.Version, e.Source) {
+				continue
+			}
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",

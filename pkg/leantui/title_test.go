@@ -167,3 +167,21 @@ func TestAppRunGeneratesSessionTitleForLeanTUI(t *testing.T) {
 		}
 	}
 }
+
+func TestLeanTUI_ManualTitleNotOverwrittenByDelayedAutoTitle(t *testing.T) {
+	t.Parallel()
+
+	m := bareModel(24)
+	var titles []string
+	m.setWindowTitle = func(title string) { titles = append(titles, title) }
+
+	m.handleEvent(t.Context(), runtime.SessionTitleVersioned("root", "Manual Lean Title", 2, session.TitleSourceManual))
+	assert.Equal(t, "Manual Lean Title", m.sessionState.SessionTitle())
+
+	// Delayed v1 auto-title and legacy unversioned title must be ignored.
+	m.handleEvent(t.Context(), runtime.SessionTitleVersioned("root", "Delayed Auto", 1, session.TitleSourceAuto))
+	m.handleEvent(t.Context(), runtime.SessionTitle("root", "Legacy Delayed"))
+
+	assert.Equal(t, "Manual Lean Title", m.sessionState.SessionTitle())
+	assert.Equal(t, []string{"docker agent: Manual Lean Title"}, titles)
+}

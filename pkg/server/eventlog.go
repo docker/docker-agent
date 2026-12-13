@@ -148,6 +148,29 @@ func (l *eventLog) lastSeq() uint64 {
 	return l.seq
 }
 
+// hasNonMatchingEventSince reports whether any event after since fails match,
+// or whether events after since are unavailable (evicted, gapped, or reset).
+func (l *eventLog) hasNonMatchingEventSince(since uint64, match func(any) bool) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seq == since {
+		return false
+	}
+	if since > l.seq {
+		return true
+	}
+	backlog := l.backlogLocked(&since)
+	if len(backlog) == 0 || l.gapped(since, l.seq, backlog) {
+		return true
+	}
+	for _, ev := range backlog {
+		if !match(ev.event) {
+			return true
+		}
+	}
+	return false
+}
+
 // stream delivers events to send until ctx is cancelled or the log is closed.
 //
 // When since is non-nil, buffered events with a sequence number greater than

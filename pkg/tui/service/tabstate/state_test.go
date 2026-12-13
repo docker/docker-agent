@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
 )
 
 func TestAttentionQueue(t *testing.T) {
@@ -128,6 +129,12 @@ func TestTitleAndUnrelatedEvents(t *testing.T) {
 	assert.False(t, bell)
 	title, _, _ = state.Snapshot()
 	assert.Equal(t, "generated", title)
+	// Empty title events (spinner clear on failed regeneration) must not wipe an existing title.
+	changed, bell = state.Apply(&runtime.SessionTitleEvent{Title: ""}, true)
+	assert.False(t, changed)
+	assert.False(t, bell)
+	title, _, _ = state.Snapshot()
+	assert.Equal(t, "generated", title)
 	changed, bell = state.Apply(struct{}{}, false)
 	assert.False(t, changed)
 	assert.False(t, bell)
@@ -160,4 +167,43 @@ func TestRecoveryPreservesDetachedRequests(t *testing.T) {
 	state.Apply(runtime.SessionRecovered("root"), false)
 	require.Same(t, detached, state.Consume())
 	require.False(t, state.RetiresAttention(runtime.SessionRecovered("root"), detached))
+}
+
+func TestSessionTitleSupersession(t *testing.T) {
+	t.Parallel()
+
+	state := New("root", "")
+
+	// Manual title v2 arrives.
+	changed, _ := state.Apply(runtime.SessionTitleVersioned("root", "Manual V2", 2, session.TitleSourceManual), true)
+	require.True(t, changed)
+	title, _, _ := state.Snapshot()
+	assert.Equal(t, "Manual V2", title)
+
+	// Delayed auto title v1 (and even higher-version auto or unversioned legacy) must be ignored.
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("root", "Delayed Auto V1", 1, session.TitleSourceAuto), true)
+	assert.False(t, changed)
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("root", "Stale Auto V9", 9, session.TitleSourceAuto), true)
+	assert.False(t, changed)
+	changed, _ = state.Apply(runtime.SessionTitle("root", "Legacy Unversioned"), true)
+	assert.False(t, changed)
+	// Sub-session title event must also be ignored.
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("child", "Child Title", 5, session.TitleSourceManual), true)
+	assert.False(t, changed)
+
+	title, _, _ = state.Snapshot()
+	assert.Equal(t, "Manual V2", title)
+
+	// Newer manual v3 succeeds.
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("root", "Manual V3", 3, session.TitleSourceManual), true)
+	require.True(t, changed)
+	title, _, _ = state.Snapshot()
+	assert.Equal(t, "Manual V3", title)
+
+	// Replacing session resets title order so the new conversation accepts v1 auto.
+	state.ReplaceSession("new-root")
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("new-root", "Fresh Auto V1", 1, session.TitleSourceAuto), true)
+	require.True(t, changed)
+	title, _, _ = state.Snapshot()
+	assert.Equal(t, "Fresh Auto V1", title)
 }

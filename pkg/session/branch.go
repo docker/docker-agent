@@ -46,7 +46,8 @@ func branchSessionWithTitle(parent *Session, branchAtPosition int, titleFn func(
 	}
 
 	branched := New()
-	copySessionMetadata(branched, parent, titleFn(parent.TitleSnapshot()))
+	parentTitle := parent.TitleState()
+	copySessionMetadata(branched, parent, titleFn(parentTitle.Title), parentTitle)
 
 	branched.Messages = make([]Item, 0, branchAtPosition)
 	for i := range branchAtPosition {
@@ -82,6 +83,11 @@ func (s *Session) Clone() *Session {
 		Origin:                  s.Origin,
 		InputID:                 s.InputID,
 		Title:                   s.Title,
+		titleSource:             normalizeTitleSource(s.Title, s.titleSource),
+		titleVersion:            s.titleVersion,
+		titleAutoAttempts:       s.titleAutoAttempts,
+		titleAutoModelCalls:     s.titleAutoModelCalls,
+		titleRefined:            s.titleRefined,
 		Evals:                   cloneEvalCriteria(s.Evals),
 		EvalResult:              cloneEvalResult(s.EvalResult),
 		CreatedAt:               s.CreatedAt,
@@ -201,7 +207,8 @@ func cloneSubSession(src *Session) (*Session, error) {
 	}
 
 	cloned := New()
-	copySessionMetadata(cloned, src, src.TitleSnapshot())
+	srcTitle := src.TitleState()
+	copySessionMetadata(cloned, src, srcTitle.Title, srcTitle)
 	cloned.CreatedAt = src.CreatedAt
 
 	// Snapshot under src.mu: a sub-session created by a background agent
@@ -221,7 +228,7 @@ func cloneSubSession(src *Session) (*Session, error) {
 	return cloned, nil
 }
 
-func copySessionMetadata(dst, src *Session, title string) {
+func copySessionMetadata(dst, src *Session, title string, parentTitle TitleState) {
 	if src == nil || dst == nil {
 		return
 	}
@@ -230,7 +237,7 @@ func copySessionMetadata(dst, src *Session, title string) {
 	// session, not a pinned sub-session, so transient delegation state must
 	// not carry over. Clone() keeps them because it reproduces the session
 	// verbatim.
-	dst.SetTitle(title)
+	dst.SetDerivedTitle(title, parentTitle)
 	dst.ToolsApproved = src.ToolsApproved
 	dst.SafetyPolicy = src.SafetyPolicy
 	dst.PriorSafetyPolicy = src.PriorSafetyPolicy

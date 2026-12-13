@@ -479,13 +479,13 @@ Docker Agent automatically saves your sessions. Use `/sessions` to browse past c
 
 ### Session Title Editing
 
-Customize session titles to make them more meaningful and easier to find. By default, Docker Agent auto-generates titles based on your first message, but you can override or regenerate them at any time.
+Customize session titles to make them more meaningful and easier to find. By default, Docker Agent auto-generates a title on your first message and may refine an automatically generated title once after 3 user turns (bounded to 3 total automatic attempts and 6 actual model calls across fallbacks, including failures). You can set a title at any time in local or remote sessions, and regenerate a title with AI in local sessions.
 
 **Using the `/title` command:**
 
 ```bash
-/title                     # Regenerate title using AI (based on recent messages)
-/title My Custom Title     # Set a specific title
+/title                     # Regenerate title using AI (local sessions only; bounded summary of user messages)
+/title My Custom Title     # Set a specific title (local and remote sessions)
 ```
 
 **Using the sidebar:**
@@ -495,7 +495,7 @@ Customize session titles to make them more meaningful and easier to find. By def
 3. Press <kbd>Enter</kbd> to save, or <kbd>Escape</kbd> to cancel
 
 > [!NOTE]
-> Manually set titles are preserved and won’t be overwritten by auto-generation. Title changes are persisted immediately to the session.
+> Manually set or regenerated titles are preserved and won’t be overwritten by automatic generation or refinement, including in-flight background jobs. Title changes are persisted immediately to the session.
 
 ## Keyboard Shortcuts
 

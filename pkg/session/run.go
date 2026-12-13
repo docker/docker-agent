@@ -67,7 +67,8 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.updateSessionTx(ctx, tx, sess); err != nil {
+	persistedTitle, hasPersistedTitle, err := s.updateSessionTx(ctx, tx, sess)
+	if err != nil {
 		return fmt.Errorf("storing session: %w", err)
 	}
 	var stored, conversation int
@@ -101,7 +102,13 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 		sess.ID, string(checkpoint), sess.ID); err != nil {
 		return fmt.Errorf("recording run: %w", err)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if hasPersistedTitle {
+		sess.reconcileCommittedTitle(persistedTitle)
+	}
+	return nil
 }
 
 func (s *SQLiteSessionStore) SaveRun(ctx context.Context, sessionID string, checkpoint []byte) error {

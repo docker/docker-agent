@@ -85,8 +85,15 @@ func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 	return "", nil
 }
 
-func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
-	sess.Title = title
+func (m *mockRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
+	if m.store != nil {
+		if tsStore, ok := m.store.(session.TitleStateStore); ok {
+			return tsStore.SaveManualTitle(ctx, sess, title)
+		}
+		sess.SetTitle(title)
+		return m.store.UpdateSession(ctx, sess)
+	}
+	sess.SetTitle(title)
 	return nil
 }
 func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
@@ -560,7 +567,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		assert.Contains(t, err.Error(), "no active session")
 	})
 
-	t.Run("returns ErrTitleGenerating when generation in progress", func(t *testing.T) {
+	t.Run("supersedes in-flight generation instead of blocking manual edit", func(t *testing.T) {
 		t.Parallel()
 
 		rt := &mockRuntime{}
@@ -575,11 +582,12 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		// Simulate title generation in progress
 		app.titleGenerating.Store(true)
 
-		err := app.UpdateSessionTitle(ctx, "New Title")
-		require.ErrorIs(t, err, ErrTitleGenerating)
+		err := app.UpdateSessionTitle(ctx, "Manual Title")
+		require.NoError(t, err)
 
-		// Title should not be updated
-		assert.Empty(t, sess.Title)
+		assert.False(t, app.IsTitleGenerating())
+		assert.Equal(t, "Manual Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
 	})
 }
 

@@ -527,6 +527,8 @@ export interface SessionTitleEvent {
   type: 'session_title';
   session_id: string;
   title: string;
+  version?: number;
+  source?: string;
 }
 
 /** Go: pkg/runtime/event.go ShellOutputEvent */

@@ -281,7 +281,7 @@ func (c *Client) CreateChatCompletionStream(
 		!c.ModelConfig.TaskBudget.IsZero() || c.thinkingBindingBehavior() != "" ||
 		c.progressUpdatesEnabled() ||
 		cacheDiagnosticsEnabled(c.ModelConfig.ProviderOpts) || cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) || c.hasNativeCompaction(messages) ||
-		fallbacksEnabled(c.ModelConfig.ProviderOpts) ||
+		c.serverSideFallbacksEnabled() ||
 		fastModeEnabled(c.ModelConfig.ProviderOpts) {
 		return c.createBetaStream(ctx, client, messages, requestTools, maxTokens)
 	}

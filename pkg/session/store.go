@@ -158,6 +158,7 @@ type InMemorySessionStore struct {
 	sessions         *concurrent.Map[string, *Session]
 	generatedFiles   *concurrent.Map[string, GeneratedFile] // keyed by generatedFileKey
 	generatedBlobs   *concurrent.Map[string, []byte]        // keyed by generatedFileKey
+	metaMu           sync.Mutex                             // serializes metadata/title state merges against concurrent writers
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
@@ -323,10 +324,16 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 	// goroutine updating token counts via SetUsage).
 	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
+	incomingTitle := session.titleStateLocked()
 	newSession := &Session{
 		ID:                  session.ID,
 		Origin:              session.Origin,
-		Title:               session.Title,
+		Title:               incomingTitle.Title,
+		titleSource:         incomingTitle.Source,
+		titleVersion:        incomingTitle.Version,
+		titleAutoAttempts:   incomingTitle.AutoAttempts,
+		titleAutoModelCalls: incomingTitle.AutoModelCalls,
+		titleRefined:        incomingTitle.Refined,
 		Evals:               session.Evals,
 		CreatedAt:           session.CreatedAt,
 		ToolsApproved:       session.ToolsApproved,
@@ -349,19 +356,40 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 	}
 	session.mu.RUnlock()
 
-	// Preserve existing messages and reject origin changes if session already exists.
+	var (
+		reconcileTitle    TitleState
+		hasReconcileTitle bool
+	)
+	s.metaMu.Lock()
+	// Preserve existing messages, enforce monotonic/manual-winning title state,
+	// and reject origin changes if session already exists.
 	if existing, exists := s.sessions.Load(session.ID); exists {
 		existing.mu.RLock()
 		if existing.Origin != newSession.Origin {
 			existing.mu.RUnlock()
+			s.metaMu.Unlock()
 			return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 		}
+		existingTitle := existing.titleStateLocked()
 		newSession.Messages = make([]Item, len(existing.Messages))
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
+
+		mergedTitle := mergeTitleState(existingTitle, incomingTitle)
+		newSession.setTitleStateLocked(mergedTitle)
+		if mergedTitle.Version > incomingTitle.Version ||
+			(mergedTitle.Version == incomingTitle.Version && mergedTitle.Source == TitleSourceManual && incomingTitle.Source != TitleSourceManual) {
+			reconcileTitle = mergedTitle
+			hasReconcileTitle = true
+		}
 	}
 
 	s.sessions.Store(session.ID, newSession)
+	s.metaMu.Unlock()
+
+	if hasReconcileTitle {
+		session.reconcileCommittedTitle(reconcileTitle)
+	}
 	return nil
 }
 
@@ -447,11 +475,17 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
+	titleState := session.titleStateLocked()
 	resultingCost := session.totalCostLocked() + item.Cost
 	return &Session{
 		ID:                  session.ID,
 		Origin:              session.Origin,
-		Title:               session.Title,
+		Title:               titleState.Title,
+		titleSource:         titleState.Source,
+		titleVersion:        titleState.Version,
+		titleAutoAttempts:   titleState.AutoAttempts,
+		titleAutoModelCalls: titleState.AutoModelCalls,
+		titleRefined:        titleState.Refined,
 		CreatedAt:           session.CreatedAt,
 		ToolsApproved:       session.ToolsApproved,
 		SafetyPolicy:        session.SafetyPolicy,
@@ -561,12 +595,31 @@ type querier interface {
 // SQLiteSessionStore implements Store using SQLite
 type SQLiteSessionStore struct {
 	db *sql.DB
+
+	// Optional test seams invoked after SQLite commits and before updating the
+	// in-memory Session.
+	beforeApplyManualTitle func()
+	beforeApplyAutoTitle   func()
+	beforeApplyManualRegen func()
 }
 
 // sessionSelectColumns is the canonical SELECT list for the sessions table.
 // The column order matches what scanSession expects; all read paths use this
 // constant so that adding a column requires updating exactly one place.
-const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
+const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
+
+// titleIncomingWinsSQL mirrors mergeTitleState for SQLite ON CONFLICT upserts:
+// manual titles always beat non-manual titles, higher versions beat lower
+// versions within the same provenance class, and stale snapshots never clobber
+// newer or manual titles.
+const titleIncomingWinsSQL = `(
+	(excluded.title_source = 'manual' AND NOT (sessions.title_source = 'manual' OR (sessions.title_source = '' AND TRIM(sessions.title) != '')))
+	OR (excluded.title_source = 'manual' AND (sessions.title_source = 'manual' OR (sessions.title_source = '' AND TRIM(sessions.title) != '')) AND excluded.title_version > sessions.title_version)
+	OR (excluded.title_source != 'manual' AND NOT (sessions.title_source = 'manual' OR (sessions.title_source = '' AND TRIM(sessions.title) != '')) AND (
+		excluded.title_version > sessions.title_version
+		OR (excluded.title_version = sessions.title_version AND sessions.title_source = '' AND TRIM(sessions.title) = '' AND excluded.title_source = 'auto')
+	))
+)`
 
 // sessionPersistedFields holds the encoded form of a Session's JSON-bearing
 // columns plus the SQL representation of parent_id (nil for the empty
@@ -677,12 +730,306 @@ func (s *InMemorySessionStore) UpdateSessionTitle(_ context.Context, sessionID, 
 	if sessionID == "" {
 		return ErrEmptyID
 	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
 	session, exists := s.sessions.Load(sessionID)
 	if !exists {
 		return ErrNotFound
 	}
 	session.SetTitle(title)
 	return nil
+}
+
+// ClaimAutoTitleAttempt atomically checks eligibility against stored state
+// (inserting the session row with the durable reservation if it has not been
+// persisted yet), syncs newer stored state onto sess, increments
+// title_auto_attempts, and reserves up to candidateCount remaining calls from
+// MaxAutoTitleModelCalls.
+func (s *InMemorySessionStore) ClaimAutoTitleAttempt(_ context.Context, sess *Session, userTurns int, supportsRefinement bool, candidateCount int) (TitleAttemptClaim, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleAttemptClaim{}, false, ErrEmptyID
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	stored, exists := s.sessions.Load(sess.ID)
+	if !exists {
+		localState := sess.TitleState()
+		if !localState.CanStartAutoAttempt(userTurns, supportsRefinement) {
+			return TitleAttemptClaim{}, false, nil
+		}
+		kind := TitleAttemptInitial
+		if localState.Source == TitleSourceAuto {
+			kind = TitleAttemptRefinement
+		}
+		remaining := MaxAutoTitleModelCalls - localState.AutoModelCalls
+		reserved := min(remaining, max(1, candidateCount))
+		attemptNumber := localState.AutoAttempts + 1
+
+		reservedState := localState
+		reservedState.AutoAttempts = attemptNumber
+		reservedState.AutoModelCalls = localState.AutoModelCalls + reserved
+		newSession := snapshotSessionMetadata(sess, reservedState)
+		s.sessions.Store(sess.ID, newSession)
+
+		sess.syncFromStoreState(localState, attemptNumber)
+		return TitleAttemptClaim{
+			Kind:            kind,
+			ExpectedVersion: localState.Version,
+			AttemptNumber:   attemptNumber,
+			BaseModelCalls:  localState.AutoModelCalls,
+			ReservedCalls:   reserved,
+			MaxModelCalls:   reserved,
+			CurrentTitle:    localState.Title,
+			StoreClaimed:    true,
+		}, true, nil
+	}
+	storedState := stored.TitleState()
+	localState := sess.TitleState()
+	merged := mergeTitleState(storedState, localState)
+	if !merged.CanStartAutoAttempt(userTurns, supportsRefinement) {
+		if stored != sess {
+			sess.syncFromStoreState(storedState, storedState.AutoAttempts)
+		}
+		return TitleAttemptClaim{}, false, nil
+	}
+
+	kind := TitleAttemptInitial
+	if merged.Source == TitleSourceAuto {
+		kind = TitleAttemptRefinement
+	}
+	remaining := MaxAutoTitleModelCalls - merged.AutoModelCalls
+	reserved := min(remaining, max(1, candidateCount))
+	attemptNumber := merged.AutoAttempts + 1
+
+	stored.mu.Lock()
+	stored.titleAutoAttempts = attemptNumber
+	stored.titleAutoModelCalls = merged.AutoModelCalls + reserved
+	stored.mu.Unlock()
+
+	if stored != sess {
+		sess.syncFromStoreState(merged, attemptNumber)
+	}
+
+	return TitleAttemptClaim{
+		Kind:            kind,
+		ExpectedVersion: merged.Version,
+		AttemptNumber:   attemptNumber,
+		BaseModelCalls:  merged.AutoModelCalls,
+		ReservedCalls:   reserved,
+		MaxModelCalls:   reserved,
+		CurrentTitle:    merged.Title,
+		StoreClaimed:    true,
+	}, true, nil
+}
+
+// SettleAutoTitleAttempt adjusts a previously claimed reservation to the
+// actual number of model/completer calls executed and syncs sess.
+func (s *InMemorySessionStore) SettleAutoTitleAttempt(_ context.Context, sess *Session, claim TitleAttemptClaim, actualModelCalls int) error {
+	if sess == nil || sess.ID == "" {
+		return ErrEmptyID
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	stored, exists := s.sessions.Load(sess.ID)
+	if !exists {
+		return ErrNotFound
+	}
+	stored.mu.Lock()
+	if claim.AttemptNumber > stored.titleAutoAttempts {
+		stored.titleAutoAttempts = claim.AttemptNumber
+	}
+	if claim.StoreClaimed {
+		delta := max(0, actualModelCalls) - claim.ReservedCalls
+		stored.titleAutoModelCalls = max(0, stored.titleAutoModelCalls+delta)
+	} else if total := claim.BaseModelCalls + max(0, actualModelCalls); total > stored.titleAutoModelCalls {
+		stored.titleAutoModelCalls = total
+	}
+	settled := stored.titleAutoModelCalls
+	stored.mu.Unlock()
+
+	if !claim.StoreClaimed {
+		sess.releaseReservedModelCalls(claim.ReservedCalls)
+	}
+	if stored != sess {
+		sess.setAutoModelCalls(settled)
+	}
+	return nil
+}
+
+// CommitAutoTitle conditionally commits an automatic title result if the
+// stored session has not been frozen as manual and still matches expectedVersion,
+// settling the reserved model calls in the same critical section.
+func (s *InMemorySessionStore) CommitAutoTitle(_ context.Context, sess *Session, claim TitleAttemptClaim, title string, changed bool, actualModelCalls int) (TitleState, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	stored, exists := s.sessions.Load(sess.ID)
+	if !exists {
+		return TitleState{}, false, ErrNotFound
+	}
+
+	stored.mu.Lock()
+	if claim.AttemptNumber > stored.titleAutoAttempts {
+		stored.titleAutoAttempts = claim.AttemptNumber
+	}
+	if claim.StoreClaimed {
+		delta := max(0, actualModelCalls) - claim.ReservedCalls
+		stored.titleAutoModelCalls = max(0, stored.titleAutoModelCalls+delta)
+	} else if total := claim.BaseModelCalls + max(0, actualModelCalls); total > stored.titleAutoModelCalls {
+		stored.titleAutoModelCalls = total
+	}
+	settledCalls := stored.titleAutoModelCalls
+	storedState := stored.titleStateLocked()
+
+	canApply := claim.canCommit(title, changed) &&
+		storedState.Source != TitleSourceManual &&
+		storedState.Version == claim.ExpectedVersion
+	if canApply && stored != sess {
+		liveState := sess.TitleState()
+		if liveState.Source == TitleSourceManual || liveState.Version != claim.ExpectedVersion {
+			canApply = false
+		}
+	}
+
+	applied := false
+	if canApply {
+		switch claim.Kind {
+		case TitleAttemptInitial:
+			if storedState.Source == TitleSourceUnset {
+				stored.Title = title
+				stored.titleSource = TitleSourceAuto
+				stored.titleRefined = false
+				stored.titleVersion++
+				applied = true
+			}
+		case TitleAttemptRefinement:
+			if storedState.Source == TitleSourceAuto && !storedState.Refined {
+				if changed {
+					stored.Title = title
+				}
+				stored.titleRefined = true
+				stored.titleVersion++
+				applied = true
+			}
+		}
+	}
+	finalState := stored.titleStateLocked()
+	stored.mu.Unlock()
+
+	if stored != sess {
+		if applied {
+			finalState, applied = sess.applyStoreCommittedAutoTitle(claim, title, changed, finalState.Version, settledCalls)
+		} else {
+			if !claim.StoreClaimed {
+				sess.releaseReservedModelCalls(claim.ReservedCalls)
+			}
+			sess.setAutoModelCalls(settledCalls)
+		}
+	} else if !claim.StoreClaimed {
+		sess.releaseReservedModelCalls(claim.ReservedCalls)
+	}
+	return finalState, applied, nil
+}
+
+// SaveManualTitle persists an explicit manual title edit, inserting the
+// session if needed and bumping title_version strictly above any stored version.
+func (s *InMemorySessionStore) SaveManualTitle(ctx context.Context, sess *Session, title string) error {
+	if sess == nil || sess.ID == "" {
+		return ErrEmptyID
+	}
+	sess.mu.RLock()
+	incomingState := sess.titleStateLocked()
+	origin := sess.Origin
+	sess.mu.RUnlock()
+
+	s.metaMu.Lock()
+	if existing, exists := s.sessions.Load(sess.ID); exists {
+		existing.mu.RLock()
+		existingOrigin := existing.Origin
+		existingVersion := existing.titleVersion
+		existing.mu.RUnlock()
+		if existingOrigin != origin {
+			s.metaMu.Unlock()
+			return fmt.Errorf("update session %q: %w", sess.ID, ErrOriginMismatch)
+		}
+		newVersion := max(existingVersion, incomingState.Version) + 1
+		existing.applyCommittedManualTitle(title, newVersion)
+		if existing != sess {
+			sess.applyCommittedManualTitle(title, newVersion)
+		}
+		s.metaMu.Unlock()
+		return nil
+	}
+	s.metaMu.Unlock()
+
+	sess.SetTitle(title)
+	return s.UpdateSession(ctx, sess)
+}
+
+// CommitManualRegeneratedTitle conditionally commits a manually requested
+// title regeneration as manual if the stored session still matches expectedVersion.
+func (s *InMemorySessionStore) CommitManualRegeneratedTitle(_ context.Context, sess *Session, expectedVersion int64, title string) (TitleState, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	if strings.TrimSpace(title) == "" {
+		return sess.TitleState(), false, nil
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	stored, exists := s.sessions.Load(sess.ID)
+	if !exists {
+		return TitleState{}, false, ErrNotFound
+	}
+	if stored == sess {
+		st, applied := sess.ApplyManualRegeneratedTitle(expectedVersion, title)
+		return st, applied, nil
+	}
+	if sess.TitleState().Version != expectedVersion {
+		return sess.TitleState(), false, nil
+	}
+	storedState, applied := stored.ApplyManualRegeneratedTitle(expectedVersion, title)
+	if !applied {
+		return sess.TitleState(), false, nil
+	}
+	st, applied := sess.applyStoreCommittedManualRegeneratedTitle(expectedVersion, title, storedState.Version)
+	return st, applied, nil
+}
+
+func snapshotSessionMetadata(sess *Session, titleState TitleState) *Session {
+	sess.mu.RLock()
+	defer sess.mu.RUnlock()
+	return &Session{
+		ID:                  sess.ID,
+		Origin:              sess.Origin,
+		Title:               titleState.Title,
+		titleSource:         titleState.Source,
+		titleVersion:        titleState.Version,
+		titleAutoAttempts:   titleState.AutoAttempts,
+		titleAutoModelCalls: titleState.AutoModelCalls,
+		titleRefined:        titleState.Refined,
+		Evals:               sess.Evals,
+		CreatedAt:           sess.CreatedAt,
+		ToolsApproved:       sess.ToolsApproved,
+		SafetyPolicy:        sess.SafetyPolicy,
+		HideToolResults:     sess.HideToolResults,
+		WorkingDir:          sess.WorkingDir,
+		SendUserMessage:     sess.SendUserMessage,
+		MaxIterations:       sess.MaxIterations,
+		Starred:             sess.Starred,
+		InputTokens:         sess.InputTokens,
+		OutputTokens:        sess.OutputTokens,
+		Cost:                sess.persistenceCostLocked(),
+		Permissions:         sess.Permissions.Clone(),
+		Attributes:          maps.Clone(sess.Attributes),
+		AgentModelOverrides: cloneStringMap(sess.AgentModelOverrides),
+		CustomModelsUsed:    slices.Clone(sess.CustomModelsUsed),
+		InstructionContext:  cloneInstructionContext(sess.InstructionContext),
+		AttachedFiles:       slices.Clone(sess.AttachedFiles),
+		ParentID:            sess.ParentID,
+	}
 }
 
 // Close is a no-op for in-memory stores.
@@ -777,6 +1124,7 @@ func scanSession(scanner interface {
 ) (*Session, error) {
 	var (
 		sess                    Session
+		titleSource             string
 		safetyPolicy            sql.NullString
 		workingDir              sql.NullString
 		permissionsJSON         sql.NullString
@@ -791,13 +1139,16 @@ func scanSession(scanner interface {
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
+		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleAutoModelCalls, &sess.titleRefined,
+		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
 		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -1179,23 +1530,36 @@ func (s *SQLiteSessionStore) UpdateSession(ctx context.Context, session *Session
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.updateSessionTx(ctx, tx, session); err != nil {
+	persistedTitle, hasPersistedTitle, err := s.updateSessionTx(ctx, tx, session)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if hasPersistedTitle {
+		session.reconcileCommittedTitle(persistedTitle)
+	}
+	return nil
 }
 
-func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
+func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) (TitleState, bool, error) {
 	// Snapshot the persisted fields under session.mu so the reads below
 	// don't race with concurrent writers on the runtime stream goroutine
 	// (SetUsage / ApplyCompaction update InputTokens/OutputTokens while a
 	// stream is running). Mirrors InMemorySessionStore.UpdateSession.
 	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
+	titleState := session.titleStateLocked()
 	snapshot := &Session{
 		ID:                  session.ID,
 		Origin:              session.Origin,
-		Title:               session.Title,
+		Title:               titleState.Title,
+		titleSource:         titleState.Source,
+		titleVersion:        titleState.Version,
+		titleAutoAttempts:   titleState.AutoAttempts,
+		titleAutoModelCalls: titleState.AutoModelCalls,
+		titleRefined:        titleState.Refined,
 		CreatedAt:           session.CreatedAt,
 		ToolsApproved:       session.ToolsApproved,
 		SafetyPolicy:        session.SafetyPolicy,
@@ -1218,18 +1582,24 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 
 	fields, err := sessionPersistedFieldsOf(snapshot)
 	if err != nil {
-		return err
+		return TitleState{}, false, err
 	}
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred,
+			permissions, agent_model_overrides, custom_models_used, thinking, parent_id,
+			instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
-		   title = excluded.title,
+		   title = CASE WHEN `+titleIncomingWinsSQL+` THEN excluded.title ELSE sessions.title END,
+		   title_source = CASE WHEN `+titleIncomingWinsSQL+` THEN excluded.title_source ELSE CASE WHEN sessions.title_source = '' AND TRIM(sessions.title) != '' THEN 'manual' ELSE sessions.title_source END END,
+		   title_version = CASE WHEN `+titleIncomingWinsSQL+` THEN CASE WHEN excluded.title_version > sessions.title_version THEN excluded.title_version ELSE sessions.title_version + 1 END ELSE sessions.title_version END,
+		   title_auto_attempts = MAX(sessions.title_auto_attempts, excluded.title_auto_attempts),
+		   title_refined = CASE WHEN `+titleIncomingWinsSQL+` THEN excluded.title_refined ELSE sessions.title_refined END,
 		   tools_approved = excluded.tools_approved,
 		   safety_policy = excluded.safety_policy,
 		   input_tokens = excluded.input_tokens,
@@ -1248,24 +1618,39 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleAutoModelCalls, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
-		return err
+		return TitleState{}, false, err
 	}
 	rowsAffected, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return TitleState{}, false, err
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+		return TitleState{}, false, fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 	}
+
+	var (
+		persistedTitle  TitleState
+		persistedSource string
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT title, title_source, title_version, title_refined
+		 FROM sessions
+		 WHERE id = ?`,
+		snapshot.ID,
+	).Scan(&persistedTitle.Title, &persistedSource, &persistedTitle.Version, &persistedTitle.Refined); err != nil {
+		return TitleState{}, false, err
+	}
+	persistedTitle.Source = normalizeTitleSource(persistedTitle.Title, TitleSource(persistedSource))
 
 	// Note: Messages are NOT persisted here. They are persisted via events
 	// (UserMessageEvent, MessageAddedEvent, etc.) to avoid duplication.
 
-	return nil
+	return persistedTitle, true, nil
 }
 
 // SetSessionStarred sets the starred status of a session.
@@ -1436,7 +1821,7 @@ func (s *SQLiteSessionStore) saveSubSessionTx(ctx context.Context, tx *sql.Tx, p
 		if err := s.validateSubSessionItems(ctx, tx, subSession); err != nil {
 			return err
 		}
-		if err := s.updateSessionTx(ctx, tx, subSession); err != nil {
+		if _, _, err := s.updateSessionTx(ctx, tx, subSession); err != nil {
 			return err
 		}
 		// Metadata writes and compaction may have persisted only part of this history.
@@ -1505,17 +1890,21 @@ func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, sessi
 	}
 	session.mu.RLock()
 	cost := session.persistenceCostLocked()
+	titleState := session.titleStateLocked()
 	session.mu.RUnlock()
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred,
+			permissions, agent_model_overrides, custom_models_used, thinking, parent_id,
+			instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, session.Origin, session.ToolsApproved, string(session.SafetyPolicy), session.InputTokens, session.OutputTokens,
-		session.Title, cost, session.SendUserMessage, session.MaxIterations,
+		titleState.Title, string(titleState.Source), titleState.Version, titleState.AutoAttempts, titleState.AutoModelCalls, titleState.Refined,
+		cost, session.SendUserMessage, session.MaxIterations,
 		session.WorkingDir, session.CreatedAt.Format(time.RFC3339), session.Starred,
 		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.CustomModelsUsedJSON, false,
 		fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1644,17 +2033,20 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred,
+			permissions, agent_model_overrides, custom_models_used, thinking, parent_id,
+			instruction_context, attributes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleAutoModelCalls, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
@@ -1776,13 +2168,562 @@ func (s *SQLiteSessionStore) UpdateSessionTokens(ctx context.Context, sessionID 
 	return err
 }
 
-// UpdateSessionTitle updates only the title.
+// UpdateSessionTitle updates only the title as a manual/frozen title.
 func (s *SQLiteSessionStore) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
 	if sessionID == "" {
 		return ErrEmptyID
 	}
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE sessions SET title = ? WHERE id = ?",
-		title, sessionID)
+		`UPDATE sessions
+		 SET title = ?,
+		     title_source = ?,
+		     title_version = title_version + 1
+		 WHERE id = ?`,
+		title, string(TitleSourceManual), sessionID)
 	return err
+}
+
+// ClaimAutoTitleAttempt atomically checks eligibility against SQLite (inserting
+// the session row with the durable reservation if it has not been persisted
+// yet), syncs newer stored state onto sess, increments title_auto_attempts, and
+// reserves up to candidateCount remaining calls from MaxAutoTitleModelCalls so
+// independently loaded handles or processes cannot overspend the session's
+// automatic title budget.
+func (s *SQLiteSessionStore) ClaimAutoTitleAttempt(ctx context.Context, sess *Session, userTurns int, supportsRefinement bool, candidateCount int) (TitleAttemptClaim, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleAttemptClaim{}, false, ErrEmptyID
+	}
+
+	const maxCASRetries = 5
+	for range maxCASRetries {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return TitleAttemptClaim{}, false, err
+		}
+
+		var (
+			storedTitle  string
+			storedSource string
+			stored       TitleState
+		)
+		err = tx.QueryRowContext(ctx,
+			`SELECT title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined
+			 FROM sessions
+			 WHERE id = ?`,
+			sess.ID,
+		).Scan(&storedTitle, &storedSource, &stored.Version, &stored.AutoAttempts, &stored.AutoModelCalls, &stored.Refined)
+		if errors.Is(err, sql.ErrNoRows) {
+			localState := sess.TitleState()
+			if !localState.CanStartAutoAttempt(userTurns, supportsRefinement) {
+				_ = tx.Rollback()
+				return TitleAttemptClaim{}, false, nil
+			}
+			kind := TitleAttemptInitial
+			if localState.Source == TitleSourceAuto {
+				kind = TitleAttemptRefinement
+			}
+			remaining := MaxAutoTitleModelCalls - localState.AutoModelCalls
+			reserved := min(remaining, max(1, candidateCount))
+			attemptNumber := localState.AutoAttempts + 1
+			reservedState := localState
+			reservedState.AutoAttempts = attemptNumber
+			reservedState.AutoModelCalls = localState.AutoModelCalls + reserved
+
+			snapshot := snapshotSessionMetadata(sess, reservedState)
+			fields, fieldErr := sessionPersistedFieldsOf(snapshot)
+			if fieldErr != nil {
+				_ = tx.Rollback()
+				return TitleAttemptClaim{}, false, fieldErr
+			}
+
+			res, insErr := tx.ExecContext(ctx,
+				`INSERT INTO sessions (
+					id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+					title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined,
+					cost, send_user_message, max_iterations, working_dir, created_at, starred,
+					permissions, agent_model_overrides, custom_models_used, thinking, parent_id,
+					instruction_context, attributes
+				)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO NOTHING`,
+				snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
+				snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleAutoModelCalls, snapshot.titleRefined,
+				snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+				snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
+				fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON,
+			)
+			if insErr != nil {
+				_ = tx.Rollback()
+				return TitleAttemptClaim{}, false, insErr
+			}
+			rowsAffected, raErr := res.RowsAffected()
+			if raErr != nil {
+				_ = tx.Rollback()
+				return TitleAttemptClaim{}, false, raErr
+			}
+			if rowsAffected == 0 {
+				_ = tx.Rollback()
+				continue
+			}
+			if commitErr := tx.Commit(); commitErr != nil {
+				return TitleAttemptClaim{}, false, commitErr
+			}
+
+			sess.syncFromStoreState(localState, attemptNumber)
+			return TitleAttemptClaim{
+				Kind:            kind,
+				ExpectedVersion: localState.Version,
+				AttemptNumber:   attemptNumber,
+				BaseModelCalls:  localState.AutoModelCalls,
+				ReservedCalls:   reserved,
+				MaxModelCalls:   reserved,
+				CurrentTitle:    localState.Title,
+				StoreClaimed:    true,
+			}, true, nil
+		}
+		if err != nil {
+			_ = tx.Rollback()
+			return TitleAttemptClaim{}, false, err
+		}
+		stored.Title = storedTitle
+		stored.Source = normalizeTitleSource(storedTitle, TitleSource(storedSource))
+
+		merged := mergeTitleState(stored, sess.TitleState())
+		if !merged.CanStartAutoAttempt(userTurns, supportsRefinement) {
+			_ = tx.Rollback()
+			sess.syncFromStoreState(stored, stored.AutoAttempts)
+			return TitleAttemptClaim{}, false, nil
+		}
+
+		kind := TitleAttemptInitial
+		if merged.Source == TitleSourceAuto {
+			kind = TitleAttemptRefinement
+		}
+		remaining := MaxAutoTitleModelCalls - stored.AutoModelCalls
+		reserved := min(remaining, max(1, candidateCount))
+		attemptNumber := merged.AutoAttempts + 1
+		newModelCalls := stored.AutoModelCalls + reserved
+
+		res, err := tx.ExecContext(ctx,
+			`UPDATE sessions
+			 SET title_auto_attempts = ?,
+			     title_auto_model_calls = ?
+			 WHERE id = ?
+			   AND title_version = ?
+			   AND title_auto_attempts = ?
+			   AND title_auto_model_calls = ?
+			   AND title_source != 'manual'
+			   AND NOT (title_source = '' AND TRIM(title) != '')`,
+			attemptNumber, newModelCalls,
+			sess.ID,
+			stored.Version, stored.AutoAttempts, stored.AutoModelCalls,
+		)
+		if err != nil {
+			_ = tx.Rollback()
+			return TitleAttemptClaim{}, false, err
+		}
+		rowsAffected, err := res.RowsAffected()
+		if err != nil {
+			_ = tx.Rollback()
+			return TitleAttemptClaim{}, false, err
+		}
+		if rowsAffected == 0 {
+			_ = tx.Rollback()
+			continue
+		}
+
+		if err := tx.Commit(); err != nil {
+			return TitleAttemptClaim{}, false, err
+		}
+
+		sess.syncFromStoreState(stored, attemptNumber)
+		return TitleAttemptClaim{
+			Kind:            kind,
+			ExpectedVersion: stored.Version,
+			AttemptNumber:   attemptNumber,
+			BaseModelCalls:  stored.AutoModelCalls,
+			ReservedCalls:   reserved,
+			MaxModelCalls:   reserved,
+			CurrentTitle:    stored.Title,
+			StoreClaimed:    true,
+		}, true, nil
+	}
+	return TitleAttemptClaim{}, false, nil
+}
+
+// SettleAutoTitleAttempt adjusts a previously claimed reservation in SQLite to
+// the actual number of model/completer calls executed and syncs sess.
+func (s *SQLiteSessionStore) SettleAutoTitleAttempt(ctx context.Context, sess *Session, claim TitleAttemptClaim, actualModelCalls int) error {
+	if sess == nil || sess.ID == "" {
+		return ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var res sql.Result
+	if claim.StoreClaimed {
+		delta := max(0, actualModelCalls) - claim.ReservedCalls
+		res, err = tx.ExecContext(ctx,
+			`UPDATE sessions
+			 SET title_auto_attempts = MAX(title_auto_attempts, ?),
+			     title_auto_model_calls = MAX(0, title_auto_model_calls + ?)
+			 WHERE id = ?`,
+			claim.AttemptNumber, delta, sess.ID,
+		)
+	} else {
+		total := claim.BaseModelCalls + max(0, actualModelCalls)
+		res, err = tx.ExecContext(ctx,
+			`UPDATE sessions
+			 SET title_auto_attempts = MAX(title_auto_attempts, ?),
+			     title_auto_model_calls = MAX(title_auto_model_calls, ?)
+			 WHERE id = ?`,
+			claim.AttemptNumber, total, sess.ID,
+		)
+	}
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return ErrNotFound
+	}
+
+	var settledCalls int
+	if err := tx.QueryRowContext(ctx, "SELECT title_auto_model_calls FROM sessions WHERE id = ?", sess.ID).Scan(&settledCalls); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !claim.StoreClaimed {
+		sess.releaseReservedModelCalls(claim.ReservedCalls)
+	}
+	sess.setAutoModelCalls(settledCalls)
+	return nil
+}
+
+// CommitAutoTitle conditionally persists an automatic title result if and only
+// if the stored session is not manual and still matches claim.ExpectedVersion,
+// settling the claim's reserved model calls to actualModelCalls in the same
+// transaction. Even if rejected by a concurrent manual edit, actualModelCalls
+// is settled when the session row exists.
+func (s *SQLiteSessionStore) CommitAutoTitle(ctx context.Context, sess *Session, claim TitleAttemptClaim, title string, changed bool, actualModelCalls int) (TitleState, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	canApply := claim.canCommit(title, changed)
+	if canApply {
+		state := sess.TitleState()
+		if state.Source == TitleSourceManual || state.Version != claim.ExpectedVersion {
+			canApply = false
+		}
+	}
+
+	delta := max(0, actualModelCalls) - claim.ReservedCalls
+	fallbackTotal := claim.BaseModelCalls + max(0, actualModelCalls)
+
+	var rowsAffected int64
+	if canApply {
+		applyTitle := claim.Kind == TitleAttemptInitial || (claim.Kind == TitleAttemptRefinement && changed)
+		markRefined := claim.Kind == TitleAttemptRefinement
+
+		var result sql.Result
+		if claim.StoreClaimed {
+			result, err = tx.ExecContext(ctx,
+				`UPDATE sessions
+				 SET title = CASE WHEN ? THEN ? ELSE title END,
+				     title_source = ?,
+				     title_refined = CASE WHEN ? THEN 1 ELSE title_refined END,
+				     title_version = title_version + 1,
+				     title_auto_attempts = MAX(title_auto_attempts, ?),
+				     title_auto_model_calls = MAX(0, title_auto_model_calls + ?)
+				 WHERE id = ?
+				   AND title_version = ?
+				   AND title_source != 'manual'
+				   AND NOT (title_source = '' AND TRIM(title) != '')
+				   AND (
+				     (? = ? AND title_source = '' AND TRIM(title) = '')
+				     OR
+				     (? = ? AND title_source = 'auto' AND title_refined = 0)
+				   )`,
+				applyTitle, title,
+				string(TitleSourceAuto),
+				markRefined,
+				claim.AttemptNumber,
+				delta,
+				sess.ID,
+				claim.ExpectedVersion,
+				int(claim.Kind), int(TitleAttemptInitial),
+				int(claim.Kind), int(TitleAttemptRefinement),
+			)
+		} else {
+			result, err = tx.ExecContext(ctx,
+				`UPDATE sessions
+				 SET title = CASE WHEN ? THEN ? ELSE title END,
+				     title_source = ?,
+				     title_refined = CASE WHEN ? THEN 1 ELSE title_refined END,
+				     title_version = title_version + 1,
+				     title_auto_attempts = MAX(title_auto_attempts, ?),
+				     title_auto_model_calls = MAX(title_auto_model_calls, ?)
+				 WHERE id = ?
+				   AND title_version = ?
+				   AND title_source != 'manual'
+				   AND NOT (title_source = '' AND TRIM(title) != '')
+				   AND (
+				     (? = ? AND title_source = '' AND TRIM(title) = '')
+				     OR
+				     (? = ? AND title_source = 'auto' AND title_refined = 0)
+				   )`,
+				applyTitle, title,
+				string(TitleSourceAuto),
+				markRefined,
+				claim.AttemptNumber,
+				fallbackTotal,
+				sess.ID,
+				claim.ExpectedVersion,
+				int(claim.Kind), int(TitleAttemptInitial),
+				int(claim.Kind), int(TitleAttemptRefinement),
+			)
+		}
+		if err != nil {
+			return TitleState{}, false, err
+		}
+		rowsAffected, err = result.RowsAffected()
+		if err != nil {
+			return TitleState{}, false, err
+		}
+	}
+
+	if rowsAffected == 0 {
+		// Settle attempts/model calls even when the title update itself was
+		// skipped or superseded, and detect missing rows in the same statement.
+		var res sql.Result
+		if claim.StoreClaimed {
+			res, err = tx.ExecContext(ctx,
+				`UPDATE sessions
+				 SET title_auto_attempts = MAX(title_auto_attempts, ?),
+				     title_auto_model_calls = MAX(0, title_auto_model_calls + ?)
+				 WHERE id = ?`,
+				claim.AttemptNumber, delta, sess.ID,
+			)
+		} else {
+			res, err = tx.ExecContext(ctx,
+				`UPDATE sessions
+				 SET title_auto_attempts = MAX(title_auto_attempts, ?),
+				     title_auto_model_calls = MAX(title_auto_model_calls, ?)
+				 WHERE id = ?`,
+				claim.AttemptNumber, fallbackTotal, sess.ID,
+			)
+		}
+		if err != nil {
+			return TitleState{}, false, err
+		}
+		updated, err := res.RowsAffected()
+		if err != nil {
+			return TitleState{}, false, err
+		}
+		if updated == 0 {
+			return TitleState{}, false, ErrNotFound
+		}
+		var settledCalls int
+		if err := tx.QueryRowContext(ctx, "SELECT title_auto_model_calls FROM sessions WHERE id = ?", sess.ID).Scan(&settledCalls); err != nil {
+			return TitleState{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return TitleState{}, false, err
+		}
+		if !claim.StoreClaimed {
+			sess.releaseReservedModelCalls(claim.ReservedCalls)
+		}
+		sess.setAutoModelCalls(settledCalls)
+		return sess.TitleState(), false, nil
+	}
+
+	var (
+		persistedVersion int64
+		settledCalls     int
+	)
+	if err := tx.QueryRowContext(ctx, "SELECT title_version, title_auto_model_calls FROM sessions WHERE id = ?", sess.ID).Scan(&persistedVersion, &settledCalls); err != nil {
+		return TitleState{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TitleState{}, false, err
+	}
+	if s.beforeApplyAutoTitle != nil {
+		s.beforeApplyAutoTitle()
+	}
+
+	state, applied := sess.applyStoreCommittedAutoTitle(claim, title, changed, persistedVersion, settledCalls)
+	return state, applied, nil
+}
+
+// SaveManualTitle persists an explicit manual title edit, inserting the
+// session row if needed and bumping title_version strictly above any stored
+// version so user edits always win over background or external writes without
+// clobbering concurrent non-title fields.
+func (s *SQLiteSessionStore) SaveManualTitle(ctx context.Context, sess *Session, title string) error {
+	if sess == nil || sess.ID == "" {
+		return ErrEmptyID
+	}
+
+	sess.mu.RLock()
+	titleState := sess.titleStateLocked()
+	snapshot := &Session{
+		ID:                  sess.ID,
+		Origin:              sess.Origin,
+		Title:               title,
+		titleSource:         TitleSourceManual,
+		titleVersion:        titleState.Version + 1,
+		titleAutoAttempts:   titleState.AutoAttempts,
+		titleAutoModelCalls: titleState.AutoModelCalls,
+		titleRefined:        titleState.Refined,
+		CreatedAt:           sess.CreatedAt,
+		ToolsApproved:       sess.ToolsApproved,
+		SafetyPolicy:        sess.SafetyPolicy,
+		HideToolResults:     sess.HideToolResults,
+		WorkingDir:          sess.WorkingDir,
+		SendUserMessage:     sess.SendUserMessage,
+		MaxIterations:       sess.MaxIterations,
+		Starred:             sess.Starred,
+		InputTokens:         sess.InputTokens,
+		OutputTokens:        sess.OutputTokens,
+		Cost:                sess.persistenceCostLocked(),
+		Permissions:         sess.Permissions.Clone(),
+		Attributes:          maps.Clone(sess.Attributes),
+		AgentModelOverrides: cloneStringMap(sess.AgentModelOverrides),
+		CustomModelsUsed:    slices.Clone(sess.CustomModelsUsed),
+		InstructionContext:  cloneInstructionContext(sess.InstructionContext),
+		ParentID:            sess.ParentID,
+	}
+	sess.mu.RUnlock()
+
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx,
+		`INSERT INTO sessions (
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_auto_model_calls, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred,
+			permissions, agent_model_overrides, custom_models_used, thinking, parent_id,
+			instruction_context, attributes
+		)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+		   title = excluded.title,
+		   title_source = 'manual',
+		   title_version = CASE WHEN excluded.title_version > sessions.title_version THEN excluded.title_version ELSE sessions.title_version + 1 END
+		 WHERE sessions.origin = excluded.origin`,
+		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleAutoModelCalls, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
+		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON,
+	)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("update session %q: %w", sess.ID, ErrOriginMismatch)
+	}
+
+	var persistedVersion int64
+	if err := tx.QueryRowContext(ctx, "SELECT title_version FROM sessions WHERE id = ?", sess.ID).Scan(&persistedVersion); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if s.beforeApplyManualTitle != nil {
+		s.beforeApplyManualTitle()
+	}
+	sess.applyCommittedManualTitle(title, persistedVersion)
+	return nil
+}
+
+// CommitManualRegeneratedTitle conditionally persists a manually requested
+// regeneration as manual if and only if the stored session still matches
+// expectedVersion.
+func (s *SQLiteSessionStore) CommitManualRegeneratedTitle(ctx context.Context, sess *Session, expectedVersion int64, title string) (TitleState, bool, error) {
+	if sess == nil || sess.ID == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	if strings.TrimSpace(title) == "" {
+		return sess.TitleState(), false, nil
+	}
+	if sess.TitleState().Version != expectedVersion {
+		return sess.TitleState(), false, nil
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	result, err := tx.ExecContext(ctx,
+		`UPDATE sessions
+		 SET title = ?,
+		     title_source = ?,
+		     title_version = title_version + 1
+		 WHERE id = ?
+		   AND title_version = ?`,
+		title, string(TitleSourceManual), sess.ID, expectedVersion,
+	)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if rowsAffected == 0 {
+		var exists int
+		err := tx.QueryRowContext(ctx, "SELECT 1 FROM sessions WHERE id = ?", sess.ID).Scan(&exists)
+		if errors.Is(err, sql.ErrNoRows) {
+			return TitleState{}, false, ErrNotFound
+		}
+		if err != nil {
+			return TitleState{}, false, err
+		}
+		return sess.TitleState(), false, nil
+	}
+	var persistedVersion int64
+	if err := tx.QueryRowContext(ctx, "SELECT title_version FROM sessions WHERE id = ?", sess.ID).Scan(&persistedVersion); err != nil {
+		return TitleState{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TitleState{}, false, err
+	}
+	if s.beforeApplyManualRegen != nil {
+		s.beforeApplyManualRegen()
+	}
+	st, applied := sess.applyStoreCommittedManualRegeneratedTitle(expectedVersion, title, persistedVersion)
+	return st, applied, nil
 }

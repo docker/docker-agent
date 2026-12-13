@@ -317,6 +317,17 @@ type Session struct {
 	// mu: shared-session callers must go through SetTitle/TitleSnapshot.
 	Title string `json:"title"`
 
+	// Title provenance and automatic-generation state. Protected by mu and
+	// persisted in session stores, omitted from JSON wire payloads.
+	// titleReservedModelCalls tracks ephemeral in-memory reservations for
+	// unpersisted sessions and is never persisted as actual usage.
+	titleSource             TitleSource
+	titleVersion            int64
+	titleAutoAttempts       int
+	titleAutoModelCalls     int
+	titleReservedModelCalls int
+	titleRefined            bool
+
 	// Evals contains evaluation criteria for this session (used by eval framework)
 	Evals *EvalCriteria `json:"evals,omitempty"`
 
@@ -1035,14 +1046,15 @@ func (s *Session) SyncCost() float64 {
 	return s.Cost
 }
 
-// SetTitle updates the session title under s.mu. Title writers (title
-// generation, HTTP title updates, granular store updates) run on
-// different goroutines than readers like the UpdateSession snapshot,
-// so direct field writes would race.
+// SetTitle updates the session title manually under s.mu, marking it as
+// user-configured/frozen and bumping the title version so in-flight or future
+// automatic title jobs cannot overwrite it.
 func (s *Session) SetTitle(title string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Title = title
+	s.titleSource = TitleSourceManual
+	s.titleVersion++
 }
 
 // TitleSnapshot returns the session title under s.mu, the read-side
@@ -1659,6 +1671,9 @@ func WithWorkingDir(workingDir string) Opt {
 
 func WithTitle(title string) Opt {
 	return func(s *Session) {
+		if strings.TrimSpace(title) == "" {
+			return
+		}
 		s.SetTitle(title)
 	}
 }

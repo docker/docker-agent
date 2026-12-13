@@ -53,6 +53,7 @@ type SessionState struct {
 	yoloMode        bool
 	hideToolResults bool
 	sessionTitle    string
+	titleOrder      session.TitleOrder
 
 	previousMessage  *types.Message
 	currentAgentName string
@@ -95,7 +96,15 @@ func NewSessionState(s *session.Session) *SessionState {
 	if s != nil {
 		state.yoloMode = s.IsToolsApproved()
 		state.hideToolResults = s.HideToolResults
-		state.sessionTitle = s.Title
+		st := s.TitleState()
+		state.sessionTitle = st.Title
+		if st.Title != "" {
+			state.titleOrder = session.TitleOrder{
+				Version: st.Version,
+				Source:  st.Source,
+				Title:   st.Title,
+			}
+		}
 	}
 	return state
 }
@@ -165,6 +174,22 @@ func (s *SessionState) SessionTitle() string {
 
 func (s *SessionState) SetSessionTitle(sessionTitle string) {
 	s.sessionTitle = sessionTitle
+	if sessionTitle == "" {
+		s.titleOrder = session.TitleOrder{}
+	}
+}
+
+// ApplyTitleEvent applies an incoming SessionTitleEvent if it is not
+// superseded by a newer or manual title already observed on this session.
+func (s *SessionState) ApplyTitleEvent(ev *runtime.SessionTitleEvent) bool {
+	if s == nil || ev == nil || ev.Title == "" {
+		return false
+	}
+	if !s.titleOrder.Accept(ev.Title, ev.Version, ev.Source) {
+		return false
+	}
+	s.sessionTitle = ev.Title
+	return true
 }
 
 func (s *SessionState) AvailableAgents() []runtime.AgentDetails {

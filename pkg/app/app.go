@@ -44,6 +44,25 @@ type titleGenerator interface {
 	Generate(ctx context.Context, sessionID string, userMessages []string) (string, error)
 }
 
+type boundedTitleGenerator interface {
+	GenerateWithBudget(ctx context.Context, sessionID string, userMessages []string, maxModelCalls int) (sessiontitle.GenerateResult, error)
+}
+
+type titleCandidateCounter interface {
+	CandidateCount() int
+	ModelCount() int
+}
+
+type titleRefiner interface {
+	SupportsRefinement() bool
+	Refine(ctx context.Context, sessionID string, req sessiontitle.RefineRequest) (sessiontitle.RefineResult, error)
+}
+
+type titleJob struct {
+	cancel      context.CancelFunc
+	showSpinner bool
+}
+
 type App struct {
 	operation atomic.Uint64
 	ctx       func() context.Context
@@ -61,8 +80,14 @@ type App struct {
 	currentAgentModel      string                      // Tracks the current agent's model ID from AgentInfoEvent
 	exitAfterFirstResponse bool                        // Exit TUI after first assistant response completes
 	readOnly               bool                        // When true, no new messages can be sent to the LLM
-	titleGenerating        atomic.Bool                 // True when title generation is in progress
-	titleGen               titleGenerator              // Title generator for local runtime (nil for remote)
+	titleMu                 sync.Mutex                  // Protects activeTitleSession, activeTitleSessionID, titleInFlight, and coordinates titleGenerating
+	titleEventMu            sync.Mutex                  // Serializes title-event publication against concurrent manual edits
+	activeTitleSession      *session.Session            // Active session for background title goroutines
+	activeTitleSessionID    string                      // ID of the active session for background title goroutines
+	titleInFlight           map[string]*titleJob        // Active title jobs keyed by session ID
+	titleGenerating         atomic.Bool                 // True when title generation is in progress for the active session
+	titleGen                titleGenerator              // Title generator for local runtime (nil for remote)
+	beforePublishTitleEvent func()                      // Optional test seam invoked between auto-title commit and UI publication
 	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
 	streamGuard            sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
 
@@ -168,6 +193,7 @@ func New(ctx context.Context, rt runtime.Runtime, sess *session.Session, opts ..
 	for _, opt := range opts {
 		opt(app)
 	}
+	app.setActiveTitleSession(sess)
 
 	return app
 }
@@ -221,10 +247,10 @@ func (a *App) Start(ctx context.Context) {
 				if origin == nil {
 					origin = ctx
 				}
-				a.sendEvent(context.WithoutCancel(origin), event)
+				a.forwardBackgroundEvent(context.WithoutCancel(origin), event)
 			})
 		} else {
-			a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.sendEvent(backgroundCtx, event) })
+			a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.forwardBackgroundEvent(backgroundCtx, event) })
 		}
 
 		// Forward elicitation requests raised anywhere in the runtime —
@@ -604,12 +630,6 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	a.cancel = cancel
 	sess := a.session
 
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
-		a.titleGenerating.Store(true)
-		go a.generateTitle(ctx, sess, []string{message})
-	}
-
 	go func() {
 		release := a.acquireStreamGuard()
 		defer release()
@@ -623,6 +643,7 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 		} else {
 			sess.AddMessage(session.UserMessage(message))
 		}
+		a.maybeStartAutoTitle(ctx, sess)
 		a.forwardRunStreamEvents(ctx, sess, a.runtime.RunStream(ctx, sess), nil)
 	}()
 }
@@ -906,11 +927,23 @@ func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session,
 		}
 
 		// Clear titleGenerating flag when title is generated (from server for remote runtime)
-		if _, ok := event.(*runtime.SessionTitleEvent); ok {
+		// and suppress delayed/replayed remote title events superseded by a newer or manual title.
+		if te, ok := event.(*runtime.SessionTitleEvent); ok && a.titleGen == nil && isRootSessionEvent(event, sess.ID) {
 			a.titleGenerating.Store(false)
+			a.forwardRemoteTitleEvent(ctx, sess, te)
+			continue
 		}
 
 		a.sendEvent(ctx, event)
+
+		// The sidebar shows "Generating title…" on StreamStarted whenever no
+		// title has been generated yet. When local automatic title attempts
+		// are exhausted (or no title job is running for an untitled session),
+		// emit an empty completion right after StreamStarted so the spinner
+		// does not stay stuck permanently.
+		if _, ok := event.(*runtime.StreamStartedEvent); ok && a.titleGen != nil && isRootSessionEvent(event, sess.ID) && !a.IsTitleGenerating() && sess.TitleSnapshot() == "" {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
 	}
 
 	if !sawRootStop {
@@ -1031,22 +1064,6 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	a.cancel = cancel
 	sess := a.session
 
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
-		a.titleGenerating.Store(true)
-		// Extract text content from the message for title generation
-		userMessage := msg.Message.Content
-		if userMessage == "" && len(msg.Message.MultiContent) > 0 {
-			for _, part := range msg.Message.MultiContent {
-				if part.Type == chat.MessagePartTypeText {
-					userMessage = part.Text
-					break
-				}
-			}
-		}
-		go a.generateTitle(ctx, sess, []string{userMessage})
-	}
-
 	go func() {
 		release := a.acquireStreamGuard()
 		defer release()
@@ -1055,6 +1072,7 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 		}
 
 		sess.AddMessage(msg)
+		a.maybeStartAutoTitle(ctx, sess)
 		a.forwardRunStreamEvents(ctx, sess, a.runtime.RunStream(ctx, sess), nil)
 	}()
 }
@@ -1420,6 +1438,7 @@ func (a *App) NewSession() {
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
 	a.session = sess
+	a.setActiveTitleSession(sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -1892,6 +1911,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel = nil
 	}
 	a.session = sess
+	a.setActiveTitleSession(sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -2035,28 +2055,38 @@ func (a *App) ExportHTML(ctx context.Context, filename string) (string, error) {
 	return export.SessionToFile(a.session, agentInfo.Description, filename)
 }
 
-// ErrTitleGenerating is returned when attempting to set a title while generation is in progress.
+// ErrTitleGenerating is returned when attempting to regenerate a title while generation is in progress.
 var ErrTitleGenerating = errors.New("title generation in progress, please wait")
 
-// UpdateSessionTitle updates the current session's title and persists it.
-// It works with both local and remote runtimes.
+// UpdateSessionTitle updates the current session's title manually and persists it.
+// Manual edits always win over in-flight automatic or manual title jobs, cancelling
+// any background generation for this session and freezing the title against future
+// automatic overwrites. It works with both local and remote runtimes.
 func (a *App) UpdateSessionTitle(ctx context.Context, title string) error {
 	if a.session == nil {
 		return errors.New("no active session")
 	}
+	sess := a.session
+	before := sess.TitleState()
 
-	// Prevent manual title edits while generation is in progress
-	if a.titleGenerating.Load() {
-		return ErrTitleGenerating
-	}
+	// Cancel and invalidate any in-flight title job for this session.
+	a.cancelTitleJob(sess.ID)
 
-	// Persist the title through the runtime
-	if err := a.runtime.UpdateSessionTitle(ctx, a.session, title); err != nil {
+	// Persist the title through the runtime (which marks it manual and bumps
+	// its title version).
+	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
 		return fmt.Errorf("failed to update session title: %w", err)
 	}
+	// Fallback only for bare runtimes/mocks that assign sess.Title without
+	// advancing titleVersion; never overwrite a newer concurrent manual commit.
+	after := sess.TitleState()
+	if after.Version == before.Version && (after.Source != session.TitleSourceManual || after.Title != title) {
+		sess.SetTitle(title)
+		after = sess.TitleState()
+	}
 
-	// Emit a SessionTitleEvent to update the UI consistently
-	a.sendEvent(ctx, runtime.SessionTitle(a.session.ID, title))
+	// Emit a SessionTitleEvent ordered with any in-flight background commit.
+	a.publishTitleEvent(ctx, sess, after.Version, after.Title, true)
 	return nil
 }
 
@@ -2065,74 +2095,475 @@ func (a *App) IsTitleGenerating() bool {
 	return a.titleGenerating.Load()
 }
 
-// generateTitle generates a title using the local title generator.
-// This method always clears the titleGenerating flag when done (success or failure).
-// It should be called in a goroutine.
+func (a *App) setActiveTitleSession(sess *session.Session) {
+	a.titleMu.Lock()
+	defer a.titleMu.Unlock()
+	a.activeTitleSession = sess
+	if sess == nil {
+		a.activeTitleSessionID = ""
+		a.titleGenerating.Store(false)
+		return
+	}
+	a.activeTitleSessionID = sess.ID
+	job := a.titleInFlight[sess.ID]
+	a.titleGenerating.Store(job != nil && job.showSpinner)
+}
+
+func (a *App) currentTitleSession() *session.Session {
+	a.titleMu.Lock()
+	sess := a.activeTitleSession
+	a.titleMu.Unlock()
+	if sess != nil {
+		return sess
+	}
+	return a.session
+}
+
+func (a *App) startTitleJob(parentCtx context.Context, sessionID string, showSpinner, cancelBackground bool) (context.Context, *titleJob, bool) {
+	a.titleMu.Lock()
+	var prevCancel context.CancelFunc
+	if a.titleInFlight != nil {
+		if existing := a.titleInFlight[sessionID]; existing != nil {
+			if !cancelBackground || existing.showSpinner {
+				a.titleMu.Unlock()
+				return nil, nil, false
+			}
+			prevCancel = existing.cancel
+			delete(a.titleInFlight, sessionID)
+		}
+	}
+	isActive := a.activeTitleSessionID == sessionID || a.activeTitleSessionID == ""
+	if showSpinner && isActive && a.titleGenerating.Load() {
+		a.titleMu.Unlock()
+		return nil, nil, false
+	}
+	if a.titleInFlight == nil {
+		a.titleInFlight = make(map[string]*titleJob)
+	}
+	jobCtx, cancel := context.WithCancel(parentCtx)
+	job := &titleJob{cancel: cancel, showSpinner: showSpinner}
+	a.titleInFlight[sessionID] = job
+	if showSpinner && isActive {
+		a.titleGenerating.Store(true)
+	}
+	a.titleMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	return jobCtx, job, true
+}
+
+func (a *App) finishTitleJob(sessionID string, job *titleJob) {
+	if job != nil && job.cancel != nil {
+		job.cancel()
+	}
+	a.titleMu.Lock()
+	defer a.titleMu.Unlock()
+	if a.titleInFlight != nil && a.titleInFlight[sessionID] == job {
+		delete(a.titleInFlight, sessionID)
+		if a.activeTitleSessionID == sessionID || a.activeTitleSessionID == "" {
+			a.titleGenerating.Store(false)
+		}
+	}
+}
+
+func (a *App) cancelTitleJob(sessionID string) {
+	a.titleMu.Lock()
+	var job *titleJob
+	if a.titleInFlight != nil {
+		job = a.titleInFlight[sessionID]
+		delete(a.titleInFlight, sessionID)
+	}
+	if a.activeTitleSessionID == sessionID || a.activeTitleSessionID == "" {
+		a.titleGenerating.Store(false)
+	}
+	a.titleMu.Unlock()
+
+	if job != nil && job.cancel != nil {
+		job.cancel()
+	}
+}
+
+func (a *App) publishTitleEvent(ctx context.Context, sess *session.Session, expectedVersion int64, title string, isManual bool) {
+	if !isManual && a.beforePublishTitleEvent != nil {
+		a.beforePublishTitleEvent()
+	}
+	a.titleEventMu.Lock()
+	defer a.titleEventMu.Unlock()
+	source := session.TitleSourceAuto
+	if !isManual {
+		if ctx.Err() != nil {
+			return
+		}
+		st := sess.TitleState()
+		if st.Source == session.TitleSourceManual || st.Version != expectedVersion {
+			return
+		}
+	} else {
+		source = session.TitleSourceManual
+		if st := sess.TitleState(); st.Version != expectedVersion {
+			return
+		}
+	}
+	a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, title, expectedVersion, source))
+}
+
+func (a *App) forwardBackgroundEvent(ctx context.Context, event runtime.Event) {
+	if te, ok := event.(*runtime.SessionTitleEvent); ok && a.titleGen == nil {
+		sess := a.currentTitleSession()
+		if sess != nil && isRootSessionEvent(event, sess.ID) {
+			a.titleGenerating.Store(false)
+			a.forwardRemoteTitleEvent(ctx, sess, te)
+			return
+		}
+	}
+	a.sendEvent(ctx, event)
+}
+
+func (a *App) forwardRemoteTitleEvent(ctx context.Context, sess *session.Session, te *runtime.SessionTitleEvent) {
+	a.titleEventMu.Lock()
+	defer a.titleEventMu.Unlock()
+	if !sess.SyncRemoteTitleEvent(te.Title, te.Version, te.Source) {
+		return
+	}
+	a.sendEvent(ctx, te)
+}
+
+func (a *App) supportsTitleRefinement() bool {
+	refiner, ok := a.titleGen.(titleRefiner)
+	return ok && refiner.SupportsRefinement()
+}
+
+func (a *App) titleCandidateCount(source session.TitleSource) int {
+	counter, ok := a.titleGen.(titleCandidateCounter)
+	if !ok {
+		return 1
+	}
+	if source == session.TitleSourceAuto {
+		return max(1, counter.ModelCount())
+	}
+	return max(1, counter.CandidateCount())
+}
+
+func (a *App) claimAutoTitleAttempt(ctx context.Context, sess *session.Session, userTurns int, supportsRefinement bool, candidateCount int) (session.TitleAttemptClaim, bool) {
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if tsStore, ok := store.(session.TitleStateStore); ok {
+				claim, claimed, err := tsStore.ClaimAutoTitleAttempt(ctx, sess, userTurns, supportsRefinement, candidateCount)
+				if err == nil {
+					return claim, claimed
+				}
+				slog.DebugContext(ctx, "Failed to claim automatic title attempt", "session_id", sess.ID, "error", err)
+				return session.TitleAttemptClaim{}, false
+			}
+		}
+	}
+	return sess.ClaimAutoTitleAttempt(userTurns, supportsRefinement, candidateCount)
+}
+
+func (a *App) settleAutoTitleAttempt(ctx context.Context, sess *session.Session, claim session.TitleAttemptClaim, actualModelCalls int) {
+	settleCtx := context.WithoutCancel(ctx)
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if tsStore, ok := store.(session.TitleStateStore); ok {
+				err := tsStore.SettleAutoTitleAttempt(settleCtx, sess, claim, actualModelCalls)
+				if err == nil {
+					return
+				}
+				if claim.StoreClaimed {
+					if !errors.Is(err, session.ErrNotFound) {
+						slog.DebugContext(settleCtx, "Failed to settle automatic title model calls", "session_id", sess.ID, "model_calls", actualModelCalls, "error", err)
+					}
+					return
+				}
+				if !errors.Is(err, session.ErrNotFound) {
+					slog.DebugContext(settleCtx, "Failed to settle automatic title model calls", "session_id", sess.ID, "model_calls", actualModelCalls, "error", err)
+					sess.SettleAutoTitleAttempt(claim, actualModelCalls)
+					return
+				}
+			}
+		}
+	}
+	sess.SettleAutoTitleAttempt(claim, actualModelCalls)
+}
+
+func (a *App) commitAutoTitle(ctx context.Context, sess *session.Session, claim session.TitleAttemptClaim, title string, changed bool, modelCalls int) (session.TitleState, bool) {
+	// If the job was canceled before commit (e.g. concurrent manual edit),
+	// never apply the title, but still settle the completed model calls.
+	if ctx.Err() != nil {
+		a.settleAutoTitleAttempt(ctx, sess, claim, modelCalls)
+		return sess.TitleState(), false
+	}
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if tsStore, ok := store.(session.TitleStateStore); ok {
+				state, applied, err := tsStore.CommitAutoTitle(ctx, sess, claim, title, changed, modelCalls)
+				if err == nil {
+					return state, applied
+				}
+				if errors.Is(err, session.ErrNotFound) && claim.StoreClaimed {
+					// Session was deleted after the durable claim; do not resurrect it.
+					return sess.TitleState(), false
+				}
+				if !errors.Is(err, session.ErrNotFound) {
+					slog.ErrorContext(ctx, "Failed to persist automatic session title", "session_id", sess.ID, "model_calls", modelCalls, "error", err)
+					a.settleAutoTitleAttempt(ctx, sess, claim, modelCalls)
+					return sess.TitleState(), false
+				}
+			}
+		}
+	}
+	state, applied := sess.ApplyAutoTitle(claim, title, changed, modelCalls)
+	if !applied {
+		return state, false
+	}
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if err := store.UpdateSession(ctx, sess); err != nil {
+				slog.ErrorContext(ctx, "Failed to persist automatic session title", "session_id", sess.ID, "model_calls", modelCalls, "error", err)
+			}
+		}
+	}
+	return state, true
+}
+
+func (a *App) commitManualRegeneratedTitle(ctx context.Context, sess *session.Session, expectedVersion int64, title string) (session.TitleState, bool) {
+	if ctx.Err() != nil {
+		return sess.TitleState(), false
+	}
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if tsStore, ok := store.(session.TitleStateStore); ok {
+				state, applied, err := tsStore.CommitManualRegeneratedTitle(ctx, sess, expectedVersion, title)
+				if err == nil {
+					return state, applied
+				}
+				if !errors.Is(err, session.ErrNotFound) {
+					slog.ErrorContext(ctx, "Failed to persist regenerated title", "session_id", sess.ID, "error", err)
+					return sess.TitleState(), false
+				}
+			}
+		}
+	}
+	state, applied := sess.ApplyManualRegeneratedTitle(expectedVersion, title)
+	if !applied {
+		return state, false
+	}
+	if a.runtime != nil {
+		if store := a.runtime.SessionStore(); store != nil {
+			if err := store.UpdateSession(ctx, sess); err != nil {
+				slog.ErrorContext(ctx, "Failed to persist regenerated title", "session_id", sess.ID, "error", err)
+			}
+		}
+	}
+	return state, true
+}
+
+func (a *App) generateInitialTitle(ctx context.Context, sessionID string, userMessages []string, maxModelCalls int) (sessiontitle.GenerateResult, error) {
+	if bounded, ok := a.titleGen.(boundedTitleGenerator); ok {
+		return bounded.GenerateWithBudget(ctx, sessionID, userMessages, maxModelCalls)
+	}
+	title, err := a.titleGen.Generate(ctx, sessionID, userMessages)
+	calls := 0
+	if len(userMessages) > 0 {
+		calls = 1
+	}
+	return sessiontitle.GenerateResult{Title: title, ModelCalls: calls}, err
+}
+
+// maybeStartAutoTitle triggers either initial automatic title generation or
+// bounded automatic refinement for sess if eligible and no title job is already
+// in flight for this session.
+func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
+	if a.titleGen == nil || sess == nil {
+		return
+	}
+
+	conversation, userTurns := sess.TitleConversationMessages()
+	if userTurns == 0 {
+		return
+	}
+
+	supportsRefinement := a.supportsTitleRefinement()
+	state := sess.TitleState()
+	if !state.CanStartAutoAttempt(userTurns, supportsRefinement) {
+		return
+	}
+
+	showSpinner := state.Source == session.TitleSourceUnset
+	jobCtx, job, ok := a.startTitleJob(ctx, sess.ID, showSpinner, false)
+	if !ok {
+		return
+	}
+
+	claim, claimed := a.claimAutoTitleAttempt(ctx, sess, userTurns, supportsRefinement, a.titleCandidateCount(state.Source))
+	if !claimed {
+		a.finishTitleJob(sess.ID, job)
+		return
+	}
+
+	go a.runAutoTitleJob(jobCtx, sess, job, claim, conversation)
+}
+
+// runAutoTitleJob executes a claimed automatic initial or refinement job and
+// commits the result conditionally so manual edits always win.
+func (a *App) runAutoTitleJob(ctx context.Context, sess *session.Session, job *titleJob, claim session.TitleAttemptClaim, conversation []chat.Message) {
+	defer a.finishTitleJob(sess.ID, job)
+
+	switch claim.Kind {
+	case session.TitleAttemptInitial:
+		userMessages := sessiontitle.BuildInitialMessages(conversation)
+		res, err := a.generateInitialTitle(ctx, sess.ID, userMessages, claim.MaxModelCalls)
+		if err != nil {
+			a.settleAutoTitleAttempt(ctx, sess, claim, res.ModelCalls)
+			if !errors.Is(err, context.Canceled) {
+				slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "model_calls", res.ModelCalls, "error", err)
+			}
+			a.emitSpinnerClearIfUnchanged(ctx, sess, claim.ExpectedVersion)
+			return
+		}
+		if res.Title == "" {
+			a.settleAutoTitleAttempt(ctx, sess, claim, res.ModelCalls)
+			a.emitSpinnerClearIfUnchanged(ctx, sess, claim.ExpectedVersion)
+			return
+		}
+		state, applied := a.commitAutoTitle(ctx, sess, claim, res.Title, true, res.ModelCalls)
+		if !applied {
+			return
+		}
+		a.publishTitleEvent(ctx, sess, state.Version, res.Title, false)
+
+	case session.TitleAttemptRefinement:
+		refiner, ok := a.titleGen.(titleRefiner)
+		if !ok || !refiner.SupportsRefinement() {
+			a.settleAutoTitleAttempt(ctx, sess, claim, 0)
+			return
+		}
+		req := sessiontitle.BuildRefineRequest(claim.CurrentTitle, conversation)
+		req.MaxModelCalls = claim.MaxModelCalls
+		res, err := refiner.Refine(ctx, sess.ID, req)
+		if err != nil {
+			a.settleAutoTitleAttempt(ctx, sess, claim, res.ModelCalls)
+			if !errors.Is(err, context.Canceled) {
+				slog.DebugContext(ctx, "Failed to refine session title", "session_id", sess.ID, "model_calls", res.ModelCalls, "error", err)
+			}
+			// Never emit an empty SessionTitleEvent for a failed refinement.
+			return
+		}
+		state, applied := a.commitAutoTitle(ctx, sess, claim, res.Title, res.Changed, res.ModelCalls)
+		if !applied {
+			return
+		}
+		if res.Changed && res.Title != "" {
+			a.publishTitleEvent(ctx, sess, state.Version, res.Title, false)
+		}
+	}
+}
+
+func (a *App) emitSpinnerClearIfUnchanged(ctx context.Context, sess *session.Session, expectedVersion int64) {
+	state := sess.TitleState()
+	if state.Source == session.TitleSourceManual || state.Version != expectedVersion {
+		return
+	}
+	a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+}
+
+// generateTitle runs an initial automatic title generation for sess using the
+// provided user messages. Used directly by session-lifecycle tests.
 func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMessages []string) {
-	// Always clear the flag when done, whether success or failure
-	defer a.titleGenerating.Store(false)
-
-	if a.titleGen == nil {
-		slog.DebugContext(ctx, "No title generator available, skipping title generation")
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+	if a.titleGen == nil || sess == nil {
+		if sess != nil {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
 		return
 	}
 
-	title, err := a.titleGen.Generate(ctx, sess.ID, userMessages)
+	jobCtx, job, ok := a.startTitleJob(ctx, sess.ID, true, false)
+	if !ok {
+		return
+	}
+	claim, claimed := a.claimAutoTitleAttempt(ctx, sess, len(userMessages), a.supportsTitleRefinement(), a.titleCandidateCount(sess.TitleState().Source))
+	if !claimed {
+		a.finishTitleJob(sess.ID, job)
+		return
+	}
+
+	conversation := make([]chat.Message, 0, len(userMessages))
+	for _, msg := range userMessages {
+		conversation = append(conversation, chat.Message{Role: chat.MessageRoleUser, Content: msg})
+	}
+	a.runAutoTitleJob(jobCtx, sess, job, claim, conversation)
+}
+
+// runManualRegenerateTitleJob handles explicit user-triggered /title
+// regeneration. The resulting title is marked manual so later automatic
+// refinement cannot overwrite it, and a concurrent manual edit supersedes it.
+func (a *App) runManualRegenerateTitleJob(ctx context.Context, sess *session.Session, job *titleJob, expectedVersion int64, userMessages []string) {
+	defer a.finishTitleJob(sess.ID, job)
+
+	res, err := a.generateInitialTitle(ctx, sess.ID, userMessages, 0)
 	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		if !errors.Is(err, context.Canceled) {
+			slog.ErrorContext(ctx, "Failed to regenerate session title", "session_id", sess.ID, "model_calls", res.ModelCalls, "error", err)
+		}
+		if ctx.Err() == nil && sess.TitleState().Version == expectedVersion {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
+		return
+	}
+	if res.Title == "" {
+		if ctx.Err() == nil && sess.TitleState().Version == expectedVersion {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
 		return
 	}
 
-	if title == "" {
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+	state, applied := a.commitManualRegeneratedTitle(ctx, sess, expectedVersion, res.Title)
+	if !applied {
+		// If rejected by an external store edit (not local cancellation),
+		// send an empty completion so the sidebar clears its spinner without
+		// changing the displayed title.
+		if ctx.Err() == nil {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
 		return
 	}
-
-	// Persist the title
-	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
-		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
-	}
-
-	// Emit the title event to update the UI
-	a.sendEvent(ctx, runtime.SessionTitle(sess.ID, title))
+	a.publishTitleEvent(ctx, sess, state.Version, res.Title, true)
 }
 
 // RegenerateSessionTitle triggers AI-based title regeneration for the current session.
-// Returns ErrTitleGenerating if a title generation is already in progress.
+// Returns ErrTitleGenerating if a visible title generation is already in progress;
+// any silent background refinement is superseded by the explicit user request.
 func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 	ctx = a.eventContext(ctx)
 	if a.session == nil {
 		return errors.New("no active session")
 	}
+	sess := a.session
 
-	// Check if title generation is already in progress
-	if a.titleGenerating.Load() {
+	// Check if visible title generation is already in progress
+	if a.IsTitleGenerating() {
 		return ErrTitleGenerating
 	}
 
 	// For local runtime with title generator, use it directly
 	if a.titleGen != nil {
-		a.titleGenerating.Store(true)
-
-		// Collect user messages for title generation
-		var userMessages []string
-		for _, msg := range a.session.GetAllMessages() {
-			if msg.Message.Role == chat.MessageRoleUser {
-				userMessages = append(userMessages, msg.Message.Content)
-			}
+		jobCtx, job, ok := a.startTitleJob(ctx, sess.ID, true, true)
+		if !ok {
+			return ErrTitleGenerating
 		}
 
-		go a.generateTitle(ctx, a.session, userMessages)
+		expectedVersion := sess.TitleState().Version
+		conversation, _ := sess.TitleConversationMessages()
+		userMessages := sessiontitle.BuildInitialMessages(conversation)
+
+		go a.runManualRegenerateTitleJob(jobCtx, sess, job, expectedVersion, userMessages)
 		return nil
 	}
 
 	// For remote runtime, title regeneration is not yet supported
 	// (the server would need to implement this)
-	slog.DebugContext(ctx, "Title regeneration not available for remote runtime", "session_id", a.session.ID)
+	slog.DebugContext(ctx, "Title regeneration not available for remote runtime", "session_id", sess.ID)
 	return errors.New("title regeneration not available")
 }

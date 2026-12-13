@@ -348,6 +348,8 @@ func TestServer_UpdateSessionTitle(t *testing.T) {
 
 	assert.Equal(t, createdSession.ID, titleResp.ID)
 	assert.Equal(t, newTitle, titleResp.Title)
+	assert.Equal(t, int64(1), titleResp.TitleVersion)
+	assert.Equal(t, session.TitleSourceManual, titleResp.TitleSource)
 
 	// Verify the session was updated in the store
 	getResp := httpGET(t, ctx, lnPath, "/api/sessions/"+createdSession.ID)

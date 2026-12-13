@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/service"
@@ -389,4 +390,105 @@ func TestSidebar_WorkingDirectory(t *testing.T) {
 	m.workingDirectory = "~/projects/myapp"
 
 	assert.Equal(t, "~/projects/myapp", sb.WorkingDirectory())
+}
+
+func TestSidebar_ManualTitleNotOverwrittenByDelayedAutoTitle(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New(session.WithID("root"))
+	sessionState := service.NewSessionState(sess)
+	sb := New(animation.NewRuntime(), t.Context(), sessionState)
+	m := sb.(*model)
+
+	// Manual title v2 arrives first.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Manual Sidebar Title", 2, session.TitleSourceManual))
+	assert.Equal(t, "Manual Sidebar Title", m.sessionTitle)
+
+	// Delayed auto title v1 arrives afterward and must be ignored.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Delayed Auto Title", 1, session.TitleSourceAuto))
+	assert.Equal(t, "Manual Sidebar Title", m.sessionTitle)
+
+	// Inline title edit also protects against delayed auto-title while PATCH is in flight.
+	m.BeginTitleEdit()
+	m.titleInput.SetValue("Inline Edited Title")
+	committed := m.CommitTitleEdit()
+	assert.Equal(t, "Inline Edited Title", committed)
+
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Delayed Auto After Inline", 5, session.TitleSourceAuto))
+	assert.Equal(t, "Inline Edited Title", m.sessionTitle)
+
+	// Confirmed manual v3 updates normally.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Confirmed Manual V3", 3, session.TitleSourceManual))
+	assert.Equal(t, "Confirmed Manual V3", m.sessionTitle)
+}
+
+func TestSidebar_FailedInlineEditRollsBackPinAndAcceptsNextAutoTitle(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New(session.WithID("root"))
+	sessionState := service.NewSessionState(sess)
+	sb := New(animation.NewRuntime(), t.Context(), sessionState)
+	m := sb.(*model)
+
+	// Start with an automatic v1 title.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Auto V1", 1, session.TitleSourceAuto))
+	assert.Equal(t, "Auto V1", m.sessionTitle)
+
+	// User starts and commits an optimistic inline edit.
+	m.BeginTitleEdit()
+	m.titleInput.SetValue("Optimistic Failed Edit")
+	assert.Equal(t, "Optimistic Failed Edit", m.CommitTitleEdit())
+	editID := sb.PendingTitleEditID()
+	assert.NotZero(t, editID)
+	assert.Equal(t, "Optimistic Failed Edit", m.sessionTitle)
+
+	// While persistence is in flight, a stale auto-title cannot overwrite the edit.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "In-Flight Auto", 1, session.TitleSourceAuto))
+	assert.Equal(t, "Optimistic Failed Edit", m.sessionTitle)
+
+	// Persistence fails -> roll back the optimistic title and manual pin.
+	sb.RollbackTitleEdit(editID)
+	assert.Equal(t, "Auto V1", m.sessionTitle)
+
+	// Subsequent valid automatic refinement v2 is now accepted.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Refined Auto V2", 2, session.TitleSourceAuto))
+	assert.Equal(t, "Refined Auto V2", m.sessionTitle)
+}
+
+func TestSidebar_OverlappingFailedInlineEditsRestoreConfirmedAutoTitle(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New(session.WithID("root"))
+	sessionState := service.NewSessionState(sess)
+	sb := New(animation.NewRuntime(), t.Context(), sessionState)
+	m := sb.(*model)
+
+	// Start with confirmed automatic title v1.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Auto V1", 1, session.TitleSourceAuto))
+	assert.Equal(t, "Auto V1", m.sessionTitle)
+
+	// Commit edit A, then before A resolves commit edit B.
+	m.BeginTitleEdit()
+	m.titleInput.SetValue("Unsaved Edit A")
+	assert.Equal(t, "Unsaved Edit A", m.CommitTitleEdit())
+	idA := sb.PendingTitleEditID()
+
+	m.BeginTitleEdit()
+	m.titleInput.SetValue("Unsaved Edit B")
+	assert.Equal(t, "Unsaved Edit B", m.CommitTitleEdit())
+	idB := sb.PendingTitleEditID()
+	assert.Greater(t, idB, idA)
+
+	// Edit A fails first: ignored because edit B is still the latest pending attempt.
+	sb.RollbackTitleEdit(idA)
+	assert.Equal(t, "Unsaved Edit B", m.sessionTitle)
+
+	// Edit B fails: must restore confirmed "Auto V1" (not unsaved A) and unpin manual.
+	sb.RollbackTitleEdit(idB)
+	assert.Equal(t, "Auto V1", m.sessionTitle)
+	assert.Zero(t, sb.PendingTitleEditID())
+
+	// Next valid automatic refinement v2 must be accepted.
+	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Refined Auto V2", 2, session.TitleSourceAuto))
+	assert.Equal(t, "Refined Auto V2", m.sessionTitle)
 }

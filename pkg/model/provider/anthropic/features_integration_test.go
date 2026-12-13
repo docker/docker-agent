@@ -542,6 +542,26 @@ func TestStrictTools_WireFormat(t *testing.T) {
 	}
 }
 
+func TestTitleGenerationDisablesServerSideFallbacks(t *testing.T) {
+	t.Parallel()
+
+	srv := newScriptedServer(t, textReply("msg_1", "Concise Title"))
+	client := newScriptedClient(srv, latest.ModelConfig{
+		Provider: "anthropic",
+		Model:    "claude-sonnet-4-6",
+		ProviderOpts: map[string]any{
+			"fallbacks": []any{"claude-haiku-4-5", "claude-opus-4-6"},
+			// Keep another beta feature enabled to verify beta_client also strips fallbacks.
+			"interleaved_thinking": true,
+		},
+	}, options.WithGeneratingTitle(), options.WithNoThinking())
+	chatTurn(t, client, []chat.Message{user("hello")}, nil)
+
+	req := srv.request(t, 0)
+	assert.NotContains(t, req.betas, serverSideFallbackBeta, "title generation must not enable server-side fallbacks beta")
+	assert.NotContains(t, req.body, "fallbacks", "title generation must not send server-side fallback chains")
+}
+
 func TestStrictTools_NamedToolFailsRequest(t *testing.T) {
 	t.Parallel()
 	srv := newScriptedServer(t, textReply("msg_1", "ok"))

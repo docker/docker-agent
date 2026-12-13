@@ -3,11 +3,18 @@ package sessiontitle
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -93,7 +100,7 @@ func TestGenerateOnceUsesTitleHeadroomAndClearsStructuredOutput(t *testing.T) {
 			return clone, nil
 		}}
 	}}
-	_, err := generateOnce(t.Context(), baseProvider, buildPrompt([]string{"hello"}))
+	_, _, err := generateOnce(t.Context(), baseProvider, buildPrompt([]string{"hello"}))
 	require.NoError(t, err)
 	assert.Zero(t, baseProvider.calls)
 	assert.Equal(t, 1, clone.calls)
@@ -377,4 +384,311 @@ func TestGeneratorCloneFailuresExhaustCandidates(t *testing.T) {
 	require.ErrorContains(t, err, "all 2 title model(s) failed")
 	assert.Zero(t, missing.calls)
 	assert.Zero(t, broken.calls)
+}
+
+func TestGenerator_Generate_BoundsPromptSizeAndMessageCount(t *testing.T) {
+	t.Parallel()
+
+	var captured []chat.Message
+	p := &mockProvider{
+		id: modelsdev.NewID("test", "bounded"),
+		createFn: func() (chat.MessageStream, error) {
+			return streamWithContent("Bounded Title"), nil
+		},
+	}
+	captureProvider := &capturingProvider{
+		mockProvider: p,
+		onCall: func(msgs []chat.Message) {
+			captured = msgs
+		},
+	}
+
+	// 10 very long messages with multi-byte UTF-8 runes.
+	longMsgs := make([]string, 10)
+	longMsgs[0] = "ORIGINAL_ANCHOR_" + strings.Repeat("界", 2000)
+	for i := 1; i < len(longMsgs); i++ {
+		longMsgs[i] = fmt.Sprintf("MSG_%d_%s", i, strings.Repeat("x", 2000))
+	}
+
+	gen := New(captureProvider)
+	title, err := gen.Generate(t.Context(), "sess-bound", longMsgs)
+	require.NoError(t, err)
+	assert.Equal(t, "Bounded Title", title)
+	require.Len(t, captured, 2)
+
+	prompt := captured[1].Content
+	assert.Contains(t, prompt, "ORIGINAL_ANCHOR_")
+	assert.Contains(t, prompt, "MSG_9_")
+	assert.NotContains(t, prompt, "MSG_3_")
+	// Total prompt should stay well bounded despite 20,000+ input runes.
+	assert.Less(t, len([]rune(prompt)), maxInitialTotalRunes+500)
+	assert.True(t, utf8.ValidString(prompt))
+}
+
+func TestBuildRefineRequest_IncludesAnchorAndRecentUserAssistantExcludesTools(t *testing.T) {
+	t.Parallel()
+
+	history := []chat.Message{
+		{Role: chat.MessageRoleSystem, Content: "SECRET SYSTEM PROMPT"},
+		{Role: chat.MessageRoleUser, Content: "Initial request: migrate database " + strings.Repeat("a", 800)},
+		{
+			Role:             chat.MessageRoleAssistant,
+			Content:          "I will inspect the schema first.",
+			ReasoningContent: "HIDDEN REASONING",
+			ToolCalls:        []tools.ToolCall{{ID: "tc1", Function: tools.FunctionCall{Name: "shell", Arguments: `{"cmd":"ls"}`}}},
+			ToolDefinitions:  []tools.Tool{{Name: "shell", Description: "TOOL_SCHEMA_SHOULD_NOT_APPEAR"}},
+		},
+		{Role: chat.MessageRoleTool, Content: "HUGE_TOOL_OUTPUT_SHOULD_NOT_APPEAR " + strings.Repeat("t", 5000)},
+		{Role: chat.MessageRoleAssistant, Content: "", ToolCalls: []tools.ToolCall{{ID: "tc2"}}}, // tool-only turn
+		{Role: chat.MessageRoleUser, Content: "Actually focus on SQLite migration 033."},
+		{Role: chat.MessageRoleAssistant, Content: "Updated migration 033 for title provenance."},
+		{Role: chat.MessageRoleUser, Content: "Add out-of-order persistence tests too."},
+	}
+
+	req := BuildRefineRequest("Migrate database", history)
+	assert.Equal(t, "Migrate database", req.CurrentTitle)
+	assert.True(t, strings.HasPrefix(req.OriginalPrompt, "Initial request: migrate database"))
+	assert.LessOrEqual(t, utf8.RuneCountInString(req.OriginalPrompt), maxRefineAnchorRunes)
+
+	// Recent messages should include user & assistant visible text, exclude
+	// system/tool/tool-only turns, and not duplicate the original anchor.
+	require.Len(t, req.RecentMessages, 4)
+	assert.Equal(t, chat.MessageRoleAssistant, req.RecentMessages[0].Role)
+	assert.Equal(t, "I will inspect the schema first.", req.RecentMessages[0].Text)
+	assert.Equal(t, chat.MessageRoleUser, req.RecentMessages[1].Role)
+	assert.Equal(t, "Actually focus on SQLite migration 033.", req.RecentMessages[1].Text)
+	assert.Equal(t, chat.MessageRoleAssistant, req.RecentMessages[2].Role)
+	assert.Equal(t, "Updated migration 033 for title provenance.", req.RecentMessages[2].Text)
+	assert.Equal(t, chat.MessageRoleUser, req.RecentMessages[3].Role)
+	assert.Equal(t, "Add out-of-order persistence tests too.", req.RecentMessages[3].Text)
+
+	prompt := buildRefineUserPrompt(req.CurrentTitle, req.OriginalPrompt, req.RecentMessages)
+	assert.NotContains(t, prompt, "SECRET SYSTEM PROMPT")
+	assert.NotContains(t, prompt, "HIDDEN REASONING")
+	assert.NotContains(t, prompt, "TOOL_SCHEMA_SHOULD_NOT_APPEAR")
+	assert.NotContains(t, prompt, "HUGE_TOOL_OUTPUT_SHOULD_NOT_APPEAR")
+	assert.Contains(t, prompt, "Current title: Migrate database")
+	assert.Contains(t, prompt, "Original request:")
+	assert.Contains(t, prompt, "Assistant: Updated migration 033 for title provenance.")
+	assert.Contains(t, prompt, "KEEP")
+}
+
+func TestGenerator_Refine_KeepVsChangeAndFallback(t *testing.T) {
+	t.Parallel()
+
+	req := RefineRequest{
+		CurrentTitle:   "Database migration",
+		OriginalPrompt: "Help with database migration",
+		RecentMessages: []ConversationMessage{
+			{Role: chat.MessageRoleAssistant, Text: "Which database?"},
+			{Role: chat.MessageRoleUser, Text: "SQLite session title provenance."},
+		},
+	}
+
+	for _, keepAnswer := range []string{"KEEP", "keep", "  \"KEEP.\" \nignored", "Database migration"} {
+		t.Run("keep_"+keepAnswer, func(t *testing.T) {
+			t.Parallel()
+			p := &mockProvider{
+				id:       modelsdev.NewID("test", "keep"),
+				createFn: func() (chat.MessageStream, error) { return streamWithContent(keepAnswer), nil },
+			}
+			res, err := New(p).Refine(t.Context(), "sess-1", req)
+			require.NoError(t, err)
+			assert.False(t, res.Changed)
+			assert.Equal(t, "Database migration", res.Title)
+			assert.Equal(t, 1, p.calls)
+		})
+	}
+
+	t.Run("change_with_fallback", func(t *testing.T) {
+		t.Parallel()
+		primary := &mockProvider{
+			id:       modelsdev.NewID("primary", "fail"),
+			createFn: func() (chat.MessageStream, error) { return nil, errors.New("rate limited") },
+		}
+		fallback := &mockProvider{
+			id:       modelsdev.NewID("fallback", "ok"),
+			createFn: func() (chat.MessageStream, error) { return streamWithContent("SQLite Title Provenance Migration"), nil },
+		}
+		gen := New(primary, fallback)
+		assert.True(t, gen.SupportsRefinement())
+		assert.Equal(t, 2, gen.ModelCount())
+		assert.Equal(t, 2, gen.CandidateCount())
+
+		res, err := gen.Refine(t.Context(), "sess-1", req)
+		require.NoError(t, err)
+		assert.True(t, res.Changed)
+		assert.Equal(t, "SQLite Title Provenance Migration", res.Title)
+		assert.Equal(t, 2, res.ModelCalls)
+		assert.Equal(t, 1, primary.calls)
+		assert.Equal(t, 1, fallback.calls)
+	})
+}
+
+func TestGenerator_Refine_SkipsExternalHarnessCompleters(t *testing.T) {
+	t.Parallel()
+
+	c := &mockCompleter{name: "claude-code", answer: "Should not be called"}
+	gen := NewFromCompleters(c)
+	require.NotNil(t, gen)
+	assert.False(t, gen.SupportsRefinement())
+	assert.Zero(t, gen.ModelCount())
+	assert.Equal(t, 1, gen.CandidateCount())
+
+	res, err := gen.Refine(t.Context(), "sess-1", RefineRequest{
+		CurrentTitle:   "Initial",
+		OriginalPrompt: "Do X",
+		RecentMessages: []ConversationMessage{{Role: chat.MessageRoleUser, Text: "Now do Y"}},
+	})
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+	assert.Empty(t, res.Title)
+	assert.Zero(t, res.ModelCalls)
+	assert.Zero(t, c.calls, "external harness completers must never be called for refinement")
+}
+
+func TestGenerator_BoundsAndReportsActualModelCallsIncludingFallbacks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("GenerateWithBudget stops at budget and reports actual calls on error", func(t *testing.T) {
+		t.Parallel()
+		m1 := &mockProvider{id: modelsdev.NewID("p", "m1"), createFn: func() (chat.MessageStream, error) { return nil, errors.New("boom 1") }}
+		m2 := &mockProvider{id: modelsdev.NewID("p", "m2"), createFn: func() (chat.MessageStream, error) { return nil, errors.New("boom 2") }}
+		m3 := &mockProvider{id: modelsdev.NewID("p", "m3"), createFn: func() (chat.MessageStream, error) { return streamWithContent("Unreached"), nil }}
+
+		res, err := New(m1, m2, m3).GenerateWithBudget(t.Context(), "sess-budget", []string{"hello"}, 2)
+		require.Error(t, err)
+		assert.Empty(t, res.Title)
+		assert.Equal(t, 2, res.ModelCalls)
+		assert.Contains(t, err.Error(), "budget (2) exhausted")
+		assert.Equal(t, 1, m1.calls)
+		assert.Equal(t, 1, m2.calls)
+		assert.Zero(t, m3.calls, "third fallback must not be called once budget is exhausted")
+	})
+
+	t.Run("GenerateWithBudget reports fallback calls on success and skips clone failures in model call count", func(t *testing.T) {
+		t.Parallel()
+		brokenClone := &mockProvider{
+			id:        modelsdev.NewID("p", "clone-fail"),
+			baseCfgFn: func() base.Config { return base.Config{} }, // ErrNoRebuilder before provider call
+		}
+		failingCall := &mockProvider{
+			id:       modelsdev.NewID("p", "call-fail"),
+			createFn: func() (chat.MessageStream, error) { return nil, errors.New("rate limit") },
+		}
+		working := &mockProvider{
+			id:       modelsdev.NewID("p", "working"),
+			createFn: func() (chat.MessageStream, error) { return streamWithContent("Recovered"), nil },
+		}
+
+		res, err := New(brokenClone, failingCall, working).GenerateWithBudget(t.Context(), "sess-fallback", []string{"hello"}, 2)
+		require.NoError(t, err)
+		assert.Equal(t, "Recovered", res.Title)
+		assert.Equal(t, 2, res.ModelCalls, "only actual provider invocations count toward model calls")
+		assert.Zero(t, brokenClone.calls)
+		assert.Equal(t, 1, failingCall.calls)
+		assert.Equal(t, 1, working.calls)
+	})
+
+	t.Run("Refine bounds fallback calls and reports actual count on error", func(t *testing.T) {
+		t.Parallel()
+		m1 := &mockProvider{id: modelsdev.NewID("p", "r1"), createFn: func() (chat.MessageStream, error) { return nil, errors.New("fail 1") }}
+		m2 := &mockProvider{id: modelsdev.NewID("p", "r2"), createFn: func() (chat.MessageStream, error) { return streamWithContent("Too Late"), nil }}
+
+		res, err := New(m1, m2).Refine(t.Context(), "sess-refine-budget", RefineRequest{
+			CurrentTitle:   "Old",
+			OriginalPrompt: "Start",
+			RecentMessages: []ConversationMessage{{Role: chat.MessageRoleUser, Text: "Update"}},
+			MaxModelCalls:  1,
+		})
+		require.Error(t, err)
+		assert.Equal(t, 1, res.ModelCalls)
+		assert.Contains(t, err.Error(), "budget (1) exhausted")
+		assert.Equal(t, 1, m1.calls)
+		assert.Zero(t, m2.calls)
+	})
+
+	t.Run("UsageAttempts from server-side fallback hops count toward reported calls and budget", func(t *testing.T) {
+		t.Parallel()
+		serverFallbackStream := &mockStream{
+			responses: []chat.MessageStreamResponse{
+				{
+					Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: "\n"}}},
+					UsageAttempts: []chat.UsageAttempt{
+						{Model: "claude-opus"},
+						{Model: "claude-sonnet"},
+					},
+				},
+			},
+			errAt: -1,
+		}
+		m1 := &mockProvider{
+			id:       modelsdev.NewID("anthropic", "opus"),
+			createFn: func() (chat.MessageStream, error) { return serverFallbackStream, nil },
+		}
+		m2 := &mockProvider{
+			id:       modelsdev.NewID("anthropic", "backup"),
+			createFn: func() (chat.MessageStream, error) { return streamWithContent("Should Not Reach"), nil },
+		}
+
+		res, err := New(m1, m2).GenerateWithBudget(t.Context(), "sess-hops", []string{"hello"}, 2)
+		require.Error(t, err)
+		assert.Equal(t, 2, res.ModelCalls)
+		assert.Contains(t, err.Error(), "budget (2) exhausted")
+		assert.Equal(t, 1, m1.calls)
+		assert.Zero(t, m2.calls, "server-side hops exhausting budget must prevent falling back to next candidate")
+	})
+}
+
+func TestGenerator_SpanReportsActualModelCalls(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	prev := otel.GetTracerProvider()
+	otel.SetTracerProvider(tp)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prev)
+		_ = tp.Shutdown(context.WithoutCancel(t.Context()))
+	})
+
+	pFail := &mockProvider{id: modelsdev.NewID("p", "fail"), createFn: func() (chat.MessageStream, error) { return nil, errors.New("err") }}
+	pOk := &mockProvider{id: modelsdev.NewID("p", "ok"), createFn: func() (chat.MessageStream, error) { return streamWithContent("Span Title"), nil }}
+
+	res, err := New(pFail, pOk).GenerateWithBudget(t.Context(), "sess-span", []string{"hello"}, 4)
+	require.NoError(t, err)
+	assert.Equal(t, 2, res.ModelCalls)
+
+	refRes, err := New(pFail, pOk).Refine(t.Context(), "sess-span", RefineRequest{
+		CurrentTitle:   "Span Title",
+		OriginalPrompt: "hello",
+		RecentMessages: []ConversationMessage{{Role: chat.MessageRoleUser, Text: "follow up"}},
+		MaxModelCalls:  3,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 2, refRes.ModelCalls)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	assert.Equal(t, "sessiontitle.generate", spans[0].Name())
+	assert.Contains(t, spans[0].Attributes(), attribute.Int("cagent.sessiontitle.model_calls", 2))
+	assert.Contains(t, spans[0].Attributes(), attribute.Int("cagent.sessiontitle.max_model_calls", 4))
+	assert.Equal(t, "sessiontitle.refine", spans[1].Name())
+	assert.Contains(t, spans[1].Attributes(), attribute.Int("cagent.sessiontitle.model_calls", 2))
+	assert.Contains(t, spans[1].Attributes(), attribute.Int("cagent.sessiontitle.max_model_calls", 3))
+}
+
+type capturingProvider struct {
+	*mockProvider
+
+	onCall func([]chat.Message)
+}
+
+func (p *capturingProvider) CreateChatCompletionStream(ctx context.Context, msgs []chat.Message, ts []tools.Tool) (chat.MessageStream, error) {
+	if p.onCall != nil {
+		p.onCall(msgs)
+	}
+	return p.mockProvider.CreateChatCompletionStream(ctx, msgs, ts)
+}
+
+func (p *capturingProvider) BaseConfig() base.Config {
+	return base.Config{RebuildProvider: func(context.Context, *latest.ModelConfig, ...options.Opt) (provider.Provider, error) { return p, nil }}
 }

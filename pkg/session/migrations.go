@@ -515,6 +515,19 @@ func getAllMigrations() []Migration {
 			`,
 			DownSQL: `DROP TABLE IF EXISTS session_runs`,
 		},
+		{
+			ID:          33,
+			Name:        "033_add_session_title_metadata",
+			Description: "Persist session title provenance, version, automatic attempt/model-call counts, and refinement state",
+			UpSQL: `
+				ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT '';
+				ALTER TABLE sessions ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_auto_attempts INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_auto_model_calls INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_refined BOOLEAN NOT NULL DEFAULT 0;
+				UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '';
+			`,
+		},
 	}
 }
 
