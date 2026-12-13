@@ -177,6 +177,8 @@
   items:
     - title: Overview
       url: /providers/overview/
+    - title: airub
+      url: /providers/airub/
     - title: Anthropic
       url: /providers/anthropic/
     - title: API Route

@@ -166,6 +166,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
 	},
 	{
+		provider:        "airub",
+		envVar:          "AIRUB_API_KEY",
+		testKey:         "test-airub-key",
+		model:           "claude-sonnet-5-5",
+		greeting:        "Hello from airub",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",
