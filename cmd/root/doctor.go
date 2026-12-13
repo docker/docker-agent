@@ -395,7 +395,7 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 		requiredBy[name] = append(requiredBy[name], "models")
 	}
 	evaluatorOpts := append([]options.Opt{options.WithGateway(f.runConfig.ModelsGateway)}, f.runConfig.EvaluatorOptions...)
-	for _, name := range config.RequiredEvaluatorEnvVars(cfg, evaluatorOpts...) {
+	for _, name := range config.RequiredEvaluatorEnvVars(ctx, cfg, env, evaluatorOpts...) {
 		requiredBy[name] = append(requiredBy[name], "evaluators")
 	}
 	toolVars, toolErr := config.GatherEnvVarsForTools(ctx, cfg)

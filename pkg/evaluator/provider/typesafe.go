@@ -13,6 +13,8 @@ const (
 	maxResponseBytes = 1 << 20
 	// The API may round each probability and the weighted score independently.
 	roundingTolerance = 1e-3
+	// Documented Gemini examples sum to 0.999 and 1.01, so probabilities are rounded more coarsely.
+	googleSumTolerance = 0.02
 )
 
 type typesafe struct {
@@ -26,6 +28,7 @@ type assessment struct {
 	resultType      string
 	questionType    string
 	probabilityKeys []string
+	sumTolerance    float64
 }
 
 type typesafeQuestion struct {
@@ -44,6 +47,10 @@ type typesafeResponse struct {
 	Model   json.RawMessage `json:"model"`
 	Answers json.RawMessage `json:"answers"`
 	Usage   json.RawMessage `json:"usage"`
+
+	PromptFeedback *struct {
+		BlockReason string `json:"block_reason"`
+	} `json:"prompt_feedback"`
 }
 
 type typesafeAnswer struct {
@@ -149,7 +156,7 @@ func (p *assessment) probabilities(values map[string]*float64) (map[string]float
 		probabilities[key] = *probability
 		sum += *probability
 	}
-	if math.Abs(sum-1) > roundingTolerance {
+	if math.Abs(sum-1) > p.sumTolerance {
 		return nil, errors.New("evaluator answer probabilities do not sum to one")
 	}
 	return probabilities, nil

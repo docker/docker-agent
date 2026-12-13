@@ -21,13 +21,17 @@ import (
 
 func TestEvaluateGateway(t *testing.T) {
 	t.Parallel()
-	for _, backend := range []string{"typesafe", "openai"} {
+	for _, backend := range []string{"typesafe", "openai", "google"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Parallel()
 			path, forward, body, model := "/v1/systemone", defaultBaseURL, responseBody(`{"type":"noul","noul":0.9}`), "jev-test"
-			if backend == "openai" {
+			switch backend {
+			case "openai":
 				path, forward, model = "/v1/decisions", openAIBaseURL, "gpt-6-luna"
 				body = openAIResponse(`{"type":"predicate","name":"evaluation","probability":0.9}`)
+			case "google":
+				path, forward, model = "/v1beta/decisions", googleBaseURL, "gemini-decision-1"
+				body = googleAnswers(`{"type":"noul","noul":0.9}`)
 			}
 			var calls atomic.Int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -36,6 +40,8 @@ func TestEvaluateGateway(t *testing.T) {
 				assert.Equal(t, "paid", r.URL.Query().Get("tier"))
 				assert.Equal(t, "Bearer "+r.Header.Get("X-Cagent-Session-Id"), r.Header.Get("Authorization"))
 				assert.NotEmpty(t, r.Header.Get("X-Cagent-Id"))
+				assert.Equal(t, "1", r.Header.Get("X-Cagent-Evaluator"))
+				assert.Empty(t, r.Header.Get("X-Goog-Api-Key"))
 				assert.Equal(t, forward, r.Header.Get("X-Cagent-Forward"))
 				assert.Equal(t, backend, r.Header.Get("X-Cagent-Provider"))
 				assert.Equal(t, model, r.Header.Get("X-Cagent-Model"))

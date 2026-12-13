@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"maps"
 	"os"
 	"testing"
 
@@ -24,14 +25,14 @@ func TestEvaluatorCredentialsRespectModelsGateway(t *testing.T) {
 		},
 		Agents: latest.Agents{{Name: "root", Model: "openai/gpt-5-mini"}},
 	}
-	assert.Empty(t, RequiredEvaluatorEnvVars(cfg))
+	assert.Empty(t, RequiredEvaluatorEnvVars(t.Context(), cfg, environment.NewNoEnvProvider()))
 	MergeAgentHooks(cfg, &latest.HooksConfig{ToolGuard: latest.HookMatcherConfigs{{Hooks: latest.HookDefinitions{{
 		Type: "evaluator", Evaluator: "risk", EvaluatorPolicy: &latest.EvaluatorPolicy{
 			Decisions: map[string]string{"true": "ask"}, MinProbability: 0.9, Fallback: "ask",
 		},
 	}}}}})
 	require.NoError(t, cfg.Validate())
-	assert.Equal(t, []string{"CORP_KEY"}, RequiredEvaluatorEnvVars(cfg))
+	assert.Equal(t, []string{"CORP_KEY"}, RequiredEvaluatorEnvVars(t.Context(), cfg, environment.NewNoEnvProvider()))
 	for _, gateway := range []string{"", "https://gateway.example.com"} {
 		err := CheckRequiredEnvVars(t.Context(), cfg, gateway, environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"}))
 		if gateway == "" {
@@ -41,7 +42,7 @@ func TestEvaluatorCredentialsRespectModelsGateway(t *testing.T) {
 			assert.False(t, missing.MissingModelCredentials)
 		} else {
 			require.NoError(t, err)
-			assert.Empty(t, RequiredEvaluatorEnvVars(cfg, options.WithGateway(gateway)))
+			assert.Empty(t, RequiredEvaluatorEnvVars(t.Context(), cfg, environment.NewNoEnvProvider(), options.WithGateway(gateway)))
 		}
 		require.NoError(t, CheckRequiredEnvVars(t.Context(), cfg, gateway, environment.NewMapEnvProvider(map[string]string{
 			"OPENAI_API_KEY": "test", "CORP_KEY": "test",
@@ -50,10 +51,10 @@ func TestEvaluatorCredentialsRespectModelsGateway(t *testing.T) {
 	def := cfg.Evaluators["risk"]
 	def.TokenKey = "OVERRIDE_KEY"
 	cfg.Evaluators["risk"] = def
-	assert.Equal(t, []string{"OVERRIDE_KEY"}, RequiredEvaluatorEnvVars(cfg))
+	assert.Equal(t, []string{"OVERRIDE_KEY"}, RequiredEvaluatorEnvVars(t.Context(), cfg, environment.NewNoEnvProvider()))
 	def.BypassModelsGateway = true
 	cfg.Evaluators["risk"] = def
-	assert.Equal(t, []string{"OVERRIDE_KEY"}, RequiredEvaluatorEnvVars(cfg, options.WithGateway("https://gateway.example.com")))
+	assert.Equal(t, []string{"OVERRIDE_KEY"}, RequiredEvaluatorEnvVars(t.Context(), cfg, environment.NewNoEnvProvider(), options.WithGateway("https://gateway.example.com")))
 	require.ErrorContains(t, CheckRequiredEnvVars(t.Context(), cfg, "https://gateway.example.com", environment.NewNoEnvProvider()), "OVERRIDE_KEY")
 }
 
@@ -99,4 +100,55 @@ func TestEvaluatorSchemaRejectsInvalidDefinitions(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, result.Valid(), definition)
 	}
+}
+
+func TestGoogleEvaluatorCredentialsMatchGoogleModels(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		name     string
+		tokenKey string
+		env      map[string]string
+		want     []string
+	}{
+		{name: "nothing set", want: []string{"GOOGLE_API_KEY"}},
+		{name: "google key", env: map[string]string{"GOOGLE_API_KEY": "x"}, want: []string{"GOOGLE_API_KEY"}},
+		{name: "gemini key", env: map[string]string{"GEMINI_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
+		{name: "explicit gemini key", tokenKey: "GEMINI_API_KEY", env: map[string]string{"GOOGLE_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
+		{name: "explicit google key accepts gemini", tokenKey: "GOOGLE_API_KEY", env: map[string]string{"GEMINI_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &latest.Config{
+				Evaluators: map[string]latest.EvaluatorConfig{"risk": {Provider: "google", Model: "gemini-decision-1", Type: "boolean", Instructions: "Assess risk", TokenKey: tt.tokenKey}},
+				Agents:     latest.Agents{{Name: "root", Model: "openai/gpt-5-mini"}},
+			}
+			MergeAgentHooks(cfg, &latest.HooksConfig{ToolGuard: latest.HookMatcherConfigs{{Hooks: latest.HookDefinitions{{
+				Type: "evaluator", Evaluator: "risk", EvaluatorPolicy: &latest.EvaluatorPolicy{
+					Decisions: map[string]string{"true": "ask"}, MinProbability: 0.9, Fallback: "ask",
+				},
+			}}}}})
+			require.NoError(t, cfg.Validate())
+			env := environment.NewMapEnvProvider(tt.env)
+			assert.Equal(t, tt.want, RequiredEvaluatorEnvVars(t.Context(), cfg, env))
+			assert.Empty(t, RequiredEvaluatorEnvVars(t.Context(), cfg, env, options.WithGateway("https://gateway.example.com")))
+
+			err := CheckRequiredEnvVars(t.Context(), cfg, "", environment.NewMapEnvProvider(mapsMerge(tt.env, "OPENAI_API_KEY")))
+			switch {
+			case len(tt.env) == 0:
+				var missing *environment.RequiredEnvError
+				require.ErrorAs(t, err, &missing)
+				assert.Equal(t, []string{"GOOGLE_API_KEY"}, missing.Missing)
+			case tt.tokenKey == "GEMINI_API_KEY":
+				require.ErrorContains(t, err, "GEMINI_API_KEY")
+			default:
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func mapsMerge(env map[string]string, extra string) map[string]string {
+	merged := map[string]string{extra: "test"}
+	maps.Copy(merged, env)
+	return merged
 }

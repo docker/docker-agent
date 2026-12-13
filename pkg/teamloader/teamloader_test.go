@@ -176,7 +176,7 @@ func gatherExampleEnvVars(t *testing.T, examples []string) map[string]bool {
 		for _, env := range config.GatherEnvVarsForModels(ctx, cfg, environment.NewOsEnvProvider()) {
 			envs[env] = true
 		}
-		for _, env := range config.RequiredEvaluatorEnvVars(cfg) {
+		for _, env := range config.RequiredEvaluatorEnvVars(ctx, cfg, environment.NewOsEnvProvider()) {
 			envs[env] = true
 		}
 		toolEnvs, _ := config.GatherEnvVarsForTools(ctx, cfg)

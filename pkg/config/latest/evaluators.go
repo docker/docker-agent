@@ -7,6 +7,8 @@ import (
 	"math"
 	"net/url"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // EvaluatorConfig defines a reusable assessment, independent of its consumers' policies.
@@ -102,10 +104,35 @@ func (e EvaluatorConfig) Resolve(providers map[string]ProviderConfig) (Evaluator
 		e.TokenKey = cmp.Or(e.TokenKey, "TYPESAFE_API_KEY")
 	case "openai":
 		e.TokenKey = cmp.Or(e.TokenKey, "OPENAI_API_KEY")
+	case "google":
+		e.TokenKey = cmp.Or(e.TokenKey, "GOOGLE_API_KEY")
 	default:
 		return e, fmt.Errorf("unsupported evaluator provider %q", e.Provider)
 	}
-	return e, e.Validate()
+	if err := e.Validate(); err != nil {
+		return e, err
+	}
+	if e.Provider == "google" {
+		for choice := range e.Choices {
+			if !validGoogleOptionKey(choice) {
+				return e, fmt.Errorf("choice name %q is not a valid Gemini option key", choice)
+			}
+		}
+	}
+	return e, nil
+}
+
+// validGoogleOptionKey applies the Decisions API option-key rules (the 512-byte cap is implied by 128 runes) so bad keys fail at load, not as a runtime 400.
+func validGoogleOptionKey(key string) bool {
+	if utf8.RuneCountInString(key) > 128 || strings.TrimSpace(key) != key {
+		return false
+	}
+	for _, r := range key {
+		if unicode.IsControl(r) || (r > unicode.MaxASCII && unicode.IsSpace(r)) {
+			return false
+		}
+	}
+	return true
 }
 
 // EvaluatorPolicy maps categorical assessments to tool-guard decisions.
