@@ -12,8 +12,8 @@ the event sequence the server sends.
 ## Files
 
 - `index.html`: the page. No build step, no dependency to install.
-- `replay/`: a scripted replay of frontend tool runs through the same
-  client, see [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
+- `replay/`: scripted replays of frontend tool runs and attachments through
+  the same client, see [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
 - `agent.yaml`: the agent served to the page. It is not in the repository
   (`agent.yaml` files are git-ignored): create it as shown below.
 
@@ -94,6 +94,8 @@ requests.
 | Ask something that needs several steps | A collapsed **Reasoning** block (`REASONING_*`) and a `think` tool call (`TOOL_CALL_*`). |
 | "Write a haiku about containers" | A `transfer_task` tool call, then `STEP_STARTED` / `STEP_FINISHED` around the poet's answer. |
 | With **Frontend tools** checked, "Book me a table for dinner" | The page offers `pick_date`, `confirm` and `get_browser_context` in `tools`. The run ends with `RUN_FINISHED` and `pendingToolCallIds`: the page answers `get_browser_context` itself, shows a date picker and Yes/No buttons, then sends the results in the next run, which the agent continues. |
+| **Attach** an image and ask "What is in this picture?" | The image is sent inline, as an AG-UI 1.0 `image` part with a base64 `data` source. The model must accept images (`claude-haiku-5-5` does). PDFs, text files, audio and video go the same way, as `document`, `audio` and `video` parts. |
+| Attach a file the model can't use, such as a `.bin` file or a corrupted `.png` | The run goes on: the model gets a placeholder, and the page shows the `docker-agent.warning` the server sends (`CUSTOM` event). |
 | Ignore the date picker and send a new message | The server gives the call the error result `the application did not answer this tool call` (`TOOL_CALL_RESULT` at the start of the run). |
 | Ask for a long text, then **Stop** | The client closes the connection, which cancels the run on the server. |
 | Reload the page and ask "what did I say before?" | The thread ID is kept, and the conversation is stored on the server: the agent remembers. |
@@ -117,20 +119,29 @@ Frontend tools go to the root agent only: the poet, reached through
 
 ## Replay through `@ag-ui/client`
 
-`replay/replay.mjs` replays frontend tool runs through `@ag-ui/client`,
-pinned to 1.0.5 with a lockfile, against a test server whose model is
-scripted: no API key needed. It checks what the client derives from the
-stream (pending calls, the call ID reused over rounds and turns, the final
-text, a refused history-only run) and exits non-zero on the first failed
-assertion. It is run by hand, not in CI:
+The scripts in `replay/` run through `@ag-ui/client`, pinned to 1.0.5 with a
+lockfile, against a test server whose model is scripted: no API key needed.
+Each one exits non-zero on the first failed assertion.
+
+- `replay.mjs` replays frontend tool runs. It checks what the client derives
+  from the stream: pending calls, the call ID reused over rounds and turns,
+  the final text, a refused history-only run.
+- `attachments.mjs` sends a prompt with a text part, an inline image and an
+  image URL, built with `agent.addMessage`. It checks the answer, the warning
+  for the URL (the server never fetches URLs), and that a second run, which
+  sends the whole history again, gets no warning: the server stores a
+  message's attachments once and reuses them.
+
+They are run by hand, not in CI:
 
 ```console
 $ npm ci --prefix examples/ag-ui/replay
 $ AGUI_TS_REPLAY=1 go test -run TestTSReplay ./pkg/agui/
 ```
 
-`TestTSReplay` (`pkg/agui/ts_replay_test.go`) starts the server, runs the
-script with `node` and checks the results the model got.
+`TestTSReplay` and `TestTSReplayAttachments` (`pkg/agui/ts_replay_test.go`)
+start the server, run the scripts with `node` and check what the model got:
+the image as a document of the prompt, before and after the second run.
 
 ## Without a browser
 

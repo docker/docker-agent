@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -139,6 +140,8 @@ type answers struct {
 	// restream lists the calls of the turn whose stored result the client
 	// may not have: an earlier attempt stored it, then failed.
 	restream []pendingCall
+	// warnings name the content parts of the input the run skips.
+	warnings []string
 }
 
 // matchToolResults maps the tool messages of the input to the frontend calls
@@ -179,7 +182,11 @@ func matchToolResults(sess *session.Session, results []toolMessage) (*answers, e
 			continue
 		}
 		out.answered = append(out.answered, p.wire)
-		clientResults = append(clientResults, frontendResult(p.agent, p.id, m.content, m.isError))
+		content, multi, warnings := m.materialize()
+		out.warnings = append(out.warnings, warnings...)
+		result := frontendResult(p.agent, p.id, content, m.isError)
+		result.Message.MultiContent = multi
+		clientResults = append(clientResults, result)
 	}
 	out.results = append(out.results, clientResults...)
 	for _, p := range done {
@@ -198,6 +205,30 @@ func turnAgent(sess *session.Session) string {
 		}
 	}
 	return ""
+}
+
+// materialize returns the result the message gives its call: its text, and
+// the parts the model gets when a media part is used.
+func (m toolMessage) materialize() (string, []chat.MessagePart, []string) {
+	var a attachments
+	text := a.add(m.index, m.parts)
+	if m.isError {
+		text = strings.TrimSpace(text + "\n\n" + "Error: " + m.errorText)
+	}
+	if !a.used {
+		if strings.TrimSpace(text) == "" {
+			text = emptyToolResult
+		}
+		return text, nil, a.warnings
+	}
+	// Text first, as chat.BuildToolResultMultiContent lays tool results out.
+	multi := []chat.MessagePart{{Type: chat.MessagePartTypeText, Text: text}}
+	for _, part := range a.parts {
+		if part.Type == chat.MessagePartTypeDocument {
+			multi = append(multi, part)
+		}
+	}
+	return text, multi, a.warnings
 }
 
 func frontendResult(agentName, callID, content string, isError bool) *session.Message {

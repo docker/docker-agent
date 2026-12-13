@@ -25,6 +25,7 @@ type aguiFlags struct {
 	insecureNoAuth bool
 	toolApproval   bool
 	elicitation    bool
+	maxRequestSize int64
 	runConfig      config.RuntimeConfig
 }
 
@@ -53,6 +54,7 @@ over Server-Sent Events, for any AG-UI client SDK to consume.`,
 	cmd.Flags().BoolVar(&flags.insecureNoAuth, "insecure-no-auth", false, "Allow unauthenticated non-loopback binding (insecure)")
 	cmd.Flags().BoolVar(&flags.toolApproval, "tool-approval", false, "Let clients approve or reject tool calls through AG-UI interrupts (default: deny)")
 	cmd.Flags().BoolVar(&flags.elicitation, "elicitation", false, "Let clients answer the agent's MCP elicitations through AG-UI interrupts (default: decline)")
+	cmd.Flags().Int64Var(&flags.maxRequestSize, "max-request-size", 32<<20, "Maximum request body size in bytes; larger requests are rejected with HTTP 413")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
 
 	return cmd
@@ -67,6 +69,9 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 
 	if err := validateSafetyFlag(f.safety); err != nil {
 		return err
+	}
+	if f.maxRequestSize <= 0 {
+		return errors.New("--max-request-size must be positive")
 	}
 	if f.corsOrigin != "" {
 		if _, err := httpsec.ParseOrigins(f.corsOrigin); err != nil {
@@ -88,12 +93,13 @@ func (f *aguiFlags) runAGUICommand(cmd *cobra.Command, args []string) (commandEr
 	out.Println("Listening on", ln.Addr().String())
 	out.Println("AG-UI endpoint: http://" + ln.Addr().String() + agui.Path)
 	return agui.Run(ctx, args[0], f.agentName, sessionDBPath(f.sessionDB), &f.runConfig, ln, agui.RunOptions{
-		CLISafety:      session.SafetyPolicy(f.safety),
-		AuthToken:      f.authToken,
-		CORSOrigin:     f.corsOrigin,
-		ToolApproval:   f.toolApproval,
-		Elicitation:    f.elicitation,
-		OnSafetyPolicy: reportAGUISafety(out, f.toolApproval),
+		CLISafety:       session.SafetyPolicy(f.safety),
+		AuthToken:       f.authToken,
+		CORSOrigin:      f.corsOrigin,
+		ToolApproval:    f.toolApproval,
+		Elicitation:     f.elicitation,
+		MaxRequestBytes: f.maxRequestSize,
+		OnSafetyPolicy:  reportAGUISafety(out, f.toolApproval),
 	})
 }
 

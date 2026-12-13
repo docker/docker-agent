@@ -21,6 +21,8 @@ Added dates record inclusion in this list, not the project's creation date.
 | --- | --- | --- | --- | --- |
 | [Atelier](https://github.com/rumpl/daw) | An extensible coding studio built on Docker Agent, with project workspaces, plugins, and agents that run locally or in Docker Sandboxes. | [rumpl](https://github.com/rumpl) | English | 2026-10-16 |
 | [measix-tuck](https://github.com/topabomb/measix-tuck) | A self-hosted browser workbench using the official Docker Agent runtime, with responsive conversation and task views, workspace files, and versioned deliverables. | [topabomb](https://github.com/topabomb) | Chinese | 2026-10-16 |
+| [Agent Chat](https://la-fabrique.github.io/agent-chat/) | A self-hosted, open-source chat for a company's AI agents: any agent that serves AG-UI joins without custom code, with OpenID Connect sign-in, streaming, and conversation history. Its demo agent is Docker Agent. | [la-fabrique](https://github.com/la-fabrique) | English | 2026-12-12 |
+| [Agent Factory](https://la-fabrique.github.io/agent-factory/) | A self-hosted, open-source AI agent builder: business experts describe the agent they need by chatting, and the factory builds it as a Docker Agent YAML file, checks it, and publishes it to the company chat. | [la-fabrique](https://github.com/la-fabrique) | English | 2026-12-12 |
 
 License note for measix-tuck: **No project license declared.**
 

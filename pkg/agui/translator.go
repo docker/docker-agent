@@ -201,6 +201,9 @@ func newAbandonTranslator(sessionID, threadID, runID string, paused pausedCalls)
 // stored streams the answers stored before the run: the client's need no
 // result, the calls it left get theirs.
 func (t *translator) stored(a *answers) {
+	for _, w := range a.warnings {
+		t.warn(w)
+	}
 	for _, wire := range a.answered {
 		if idx := slices.IndexFunc(t.calls, func(c *invocation) bool { return c.id == wire }); idx >= 0 {
 			t.calls[idx].state = toolCallAnswered

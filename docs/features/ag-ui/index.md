@@ -21,10 +21,10 @@ TypeScript, Python, Go and more. You don't write protocol code.
 > [!WARNING]
 > **Early AG-UI support**
 >
-> This release covers a streaming chat, [frontend tools](#frontend-tools) and,
-> through interrupts, tool approval (`--tool-approval`) and MCP elicitation
-> (`--elicitation`). Shared state and attachments are not implemented yet. See
-> [Current limitations](#current-limitations).
+> This release covers a streaming chat with [attachments](#attachments),
+> [frontend tools](#frontend-tools) and, through interrupts, tool approval
+> (`--tool-approval`) and MCP elicitation (`--elicitation`). Shared state is
+> not implemented yet. See [Current limitations](#current-limitations).
 
 ## Usage
 
@@ -125,7 +125,9 @@ Each AG-UI thread is a Docker Agent session.
   The thread remembers the `id` of each of them (session attribute
   `ag-ui.batches`), so any of them resent later is history.
 - A prompt a hook blocked stays in the thread but never reaches the model:
-  later runs leave it out of the history they send.
+  later runs leave it out of the history they send, attachments included.
+- [Attachments](#attachments) are stored with the prompt. A message resent as
+  history is not read again: its attachments are the stored ones.
 - A run needs something to answer: a request without a new user message or
   frontend tool result is rejected with `400 Bad Request`
   (`no new user message for this thread`). The
@@ -209,7 +211,7 @@ nothing: the same `threadId` still accepts a valid request.
 | ---------------- | ------------------------------------------------------------------------- |
 | `threadId`       | Required, at most 256 bytes. Starts with a letter or digit and contains only letters, digits, `.`, `_` and `-` (a UUID qualifies). |
 | `runId`          | Required, at most 256 bytes.                                               |
-| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty text content (a string, or a list of `text` parts). Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and text content; `error`, when set, must be a string. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
+| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty content: a string, or a list of AG-UI 1.0 content parts (`text`, `image`, `audio`, `video`, `document`) with some text or at least one media part. Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and content of the same form; `error`, when set, must be a string. See [Attachments](#attachments) for the rules on parts. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
 | `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
 | `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
@@ -227,7 +229,7 @@ Other responses:
 | `401`  | `--auth-token` is set and the bearer token is missing or wrong.                    |
 | `403`  | No `--auth-token`, loopback listener, and the `Host` header is not a loopback name. |
 | `409`  | The thread has a run in progress or paused on an interrupt, its session ID is taken by another kind of session, or a `resume` resolves an interrupt that is no longer pending (already resolved, or lost in a restart). |
-| `413`  | The request body is larger than 8 MiB.                                             |
+| `413`  | The request body is larger than `--max-request-size` (32 MiB by default).          |
 | `415`  | `Content-Type` is not `application/json`.                                          |
 | `503`  | The server is shutting down.                                                       |
 
@@ -561,7 +563,9 @@ in the next run.
 - **The result.** The next run sends the result as a `tool` message whose
   `toolCallId` is the call's, after the assistant message of the call (the
   reference client inserts it there, before the messages of later calls). Set `error` to report
-  a failed call: the model sees the content followed by the error. The run
+  a failed call: the model sees the content followed by the error. The
+  content may carry media parts, as a user message does (see
+  [Attachments](#attachments)). The run
   needs no new user message, and the agent that made the call continues the
   turn, also after a handoff or a route: its routing invocation goes on, so
   `before_agent_run` does not fire again. A new user message starts at the
@@ -616,6 +620,96 @@ run lists it in `pendingToolCallIds`. A cancelling request that is rejected
 leaves the interrupt as it was, so its corrected retry still reports the
 calls the interrupt left without a result.
 
+## Attachments
+
+User messages, and the results of [frontend tools](#frontend-tools), may carry
+media as AG-UI 1.0 content parts: `image`, `audio`, `video` and `document`,
+next to `text` parts. Each media part has a `source`:
+
+| `source.type` | What the server does                                                                                 |
+| ------------- | ---------------------------------------------------------------------------------------------------- |
+| `data`        | Decodes `value`, standard base64 of at most 20 MiB. `mimeType` is required.                          |
+| `url`         | Decodes a `data:` URI (base64 or percent-encoded, RFC 2397) under the same bound. Any other URL is never fetched: the part is skipped. |
+| `file`        | Never resolved, fetched or logged: the part is skipped.                                             |
+
+```json
+{
+  "id": "msg-1",
+  "role": "user",
+  "content": [
+    {"type": "text", "text": "What is in this picture?"},
+    {"type": "image", "source": {"type": "data", "value": "iVBORw0KGgo...", "mimeType": "image/png"}}
+  ]
+}
+```
+
+With `@ag-ui/client`, pass the same parts as the `content` of
+`agent.addMessage`. `examples/ag-ui/replay/attachments.mjs` is a complete
+example.
+
+The model gets the parts in order, as documents of the prompt:
+
+- **Images** must be decodable, with a MIME type of the `image/` family other
+  than a text one such as `image/svg+xml`, and at most 16 million pixels. Large images are resized and transcoded, and the
+  model is told the new dimensions.
+- **Audio** needs a MIME type of the `audio/` family. A note tells the model
+  that the audio is not a transcript, since some providers drop it. A
+  `document` part with an `audio/` MIME type is handled the same way.
+- **Video** needs a MIME type of the `video/` family.
+- **Documents** of a text type (`text/*`, JSON, XML) must be UTF-8, at most
+  5 MiB, and reach the model as text. Other types, such as PDF, are sent as
+  binary.
+
+A model that does not accept a media kind (see the `capabilities` of the
+[model configuration](../../configuration/models/index.md#attachment-capability-overrides)) does not get those
+parts; the run goes on with the rest. A message without any text gets the
+marker `[Attachment: <type> <index>]` for each part it uses, so it is never
+empty once its parts are dropped. When several new user messages are merged
+into one prompt, `<index>` counts the parts of the whole prompt, so two
+messages never share a marker.
+
+**A part the server cannot use does not fail the run**, as AG-UI requires: a
+URL or `file` source, a `data` source or `data:` URI that is not valid or
+decodes to more than 20 MiB, an image that cannot be decoded or is too large,
+text that is not UTF-8, a MIME type that does not match the part type. The model
+gets the placeholder `[Attachment: <type> <index> (content unavailable)]`
+instead, and the run starts with a `docker-agent.warning` custom event that
+names the message and part (`messages[0].content[2]: image part skipped: URL
+sources are not fetched`), never its source.
+
+Rejected with `400 Bad Request`, before anything is stored:
+
+- a part that is not an object, or whose `type` is not one of `text`, `image`,
+  `audio`, `video`, `document`;
+- the `binary` part of earlier AG-UI versions, retired in 1.0;
+- a media part without a `source` object, with a `source.type` other than
+  `data`, `url` or `file`, or without a string `source.value`;
+- a `mimeType` that is not a string or not a MIME type, or a `data` source
+  without one (a `null` `mimeType` counts as absent);
+- more than 32 media parts with a `data` source or a `data:` URI in what the
+  request adds to the thread: its new user messages, and its results for the
+  thread's pending frontend calls. Messages and results the thread already
+  holds, resent as history, are not counted.
+
+The `id` and `metadata` of a part, and fields the server does not know, are
+ignored.
+
+`user_prompt_submit` hooks get the text of the prompt: the text parts, the
+content of text documents (`text/*`, JSON, XML), the placeholders of skipped
+parts, the markers of media-only messages and the notes added for the model.
+They don't see the bytes of binary attachments. The results of frontend
+tools are not prompts: the hooks don't see them.
+
+The whole request is bounded by `--max-request-size` (32 MiB by default),
+history included. AG-UI clients resend the whole conversation with every run,
+so a conversation with large attachments soon reaches the limit, and every
+later request gets `413`. The server never reads a message the thread already
+holds: once a run with a message has finished, replace the media parts of that
+message with a short text part, such as `[Attachment: image]`, in the history
+the client keeps. `examples/ag-ui/index.html` does so. Keep them until then:
+a message the thread does not hold yet is read in full, and a retry of a
+refused request must carry them again.
+
 ## Current limitations
 
 - **Interrupts don't survive a restart.** Paused runs are held in memory.
@@ -633,7 +727,10 @@ calls the interrupt left without a result.
   every call it streamed, so that IDs stay unique; they are never pruned.
 - **No shared state.** `STATE_SNAPSHOT` and `STATE_DELTA` are never sent, and a
   non-empty `state` is rejected.
-- **Text only.** Images and other attachments in user messages are rejected.
+- **Dropped modalities are not reported.** A media part the model does not
+  support is dropped with a debug log line, without a `docker-agent.warning`.
+- **Inline attachments only.** URL (other than `data:`) and `file` sources are
+  never fetched: their parts are skipped.
 - **One entry agent per server.** Use `--agent` to choose it; sub-agents are
   reached through delegation.
 

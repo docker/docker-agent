@@ -20,6 +20,7 @@ import (
 	"github.com/openai/openai-go/v3/responses"
 	"github.com/openai/openai-go/v3/shared"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
@@ -545,11 +546,12 @@ func (c *Client) CreateChatCompletionStream(
 		return nil, err
 	}
 
-	// Log the request in JSON format for debugging
-	if requestJSON, err := json.Marshal(params); err == nil {
-		slog.DebugContext(ctx, "OpenAI chat completion request", "request", string(requestJSON))
-	} else {
-		slog.ErrorContext(ctx, "Failed to marshal OpenAI request to JSON", "error", err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		if requestJSON, err := json.Marshal(params); err == nil {
+			slog.DebugContext(ctx, "OpenAI chat completion request", "request", string(attachment.RedactRequest(ctx, requestJSON, messages)))
+		} else {
+			slog.ErrorContext(ctx, "Failed to marshal OpenAI request to JSON", "error", err)
+		}
 	}
 
 	client, err := c.clientFn(ctx)
@@ -802,11 +804,14 @@ func (c *Client) CreateResponseStream(
 		applyChatGPTResponsesPolicy(ctx, &params)
 	}
 
-	// Keep prompt and tool diagnostics without logging opaque reasoning blobs.
-	if requestJSON, err := json.Marshal(params); err == nil {
-		slog.DebugContext(ctx, "OpenAI responses request", "request", redactEncryptedContent(requestJSON))
-	} else {
-		slog.ErrorContext(ctx, "Failed to marshal OpenAI responses request to JSON", "error", err)
+	// Keep prompt and tool diagnostics without logging opaque reasoning blobs
+	// or attachment content.
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		if requestJSON, err := json.Marshal(params); err == nil {
+			slog.DebugContext(ctx, "OpenAI responses request", "request", redactEncryptedContent(attachment.RedactRequest(ctx, requestJSON, messages)))
+		} else {
+			slog.ErrorContext(ctx, "Failed to marshal OpenAI responses request to JSON", "error", err)
+		}
 	}
 
 	// Choose transport: WebSocket or SSE (default).
