@@ -163,7 +163,14 @@ type specResolver struct {
 }
 
 func (r *specResolver) consumeStep() bool {
-	r.steps++
+	return r.consumeSteps(1)
+}
+
+func (r *specResolver) consumeSteps(n int) bool {
+	if n < 1 {
+		n = 1
+	}
+	r.steps += n
 	if r.steps > maxResolveSteps {
 		r.budgetExceeded = true
 		return false
@@ -519,39 +526,54 @@ func mapLookupBool(ms yaml.MapSlice, key string) (bool, bool) {
 	return b, ok
 }
 
-func setMapSliceEntry(ms yaml.MapSlice, key, val any) yaml.MapSlice {
-	if keyStr, ok := key.(string); ok {
-		for i, item := range ms {
-			if existing, ok := item.Key.(string); ok && existing == keyStr {
-				ms[i].Value = val
-				return ms
+func buildMapSliceIndex(ms yaml.MapSlice, extraCap int) map[string]int {
+	index := make(map[string]int, len(ms)+extraCap)
+	for i, item := range ms {
+		if k, ok := item.Key.(string); ok {
+			if _, exists := index[k]; !exists {
+				index[k] = i
 			}
 		}
+	}
+	return index
+}
+
+func setIndexedMapSliceEntry(ms yaml.MapSlice, index map[string]int, key, val any) yaml.MapSlice {
+	if keyStr, ok := key.(string); ok {
+		if idx, exists := index[keyStr]; exists {
+			ms[idx].Value = val
+			return ms
+		}
+		index[keyStr] = len(ms)
 	}
 	return append(ms, yaml.MapItem{Key: key, Value: val})
 }
 
-func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, key, val any, visited map[string]bool) (yaml.MapSlice, bool) {
+func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, index map[string]int, key, val any, visited map[string]bool) (yaml.MapSlice, bool) {
 	keyStr, ok := key.(string)
 	if !ok {
-		return setMapSliceEntry(ms, key, val), false
-	}
-	prev, exists := mapLookup(ms, keyStr)
-	if !exists {
 		return append(ms, yaml.MapItem{Key: key, Value: val}), false
 	}
+	idx, exists := index[keyStr]
+	if !exists {
+		index[keyStr] = len(ms)
+		return append(ms, yaml.MapItem{Key: key, Value: val}), false
+	}
+	prev := ms[idx].Value
 
 	switch keyStr {
 	case "enum":
 		if a, okA := prev.([]any); okA {
 			if b, okB := val.([]any); okB {
-				return setMapSliceEntry(ms, key, intersectEnums(a, b)), false
+				ms[idx].Value = r.intersectEnums(a, b)
+				return ms, false
 			}
 		}
 	case "required":
 		if a, okA := prev.([]any); okA {
 			if b, okB := val.([]any); okB {
-				return setMapSliceEntry(ms, key, unionAnyStrings(a, b)), false
+				ms[idx].Value = unionAnyStrings(a, b)
+				return ms, false
 			}
 		}
 	case "properties":
@@ -561,83 +583,118 @@ func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, key, val any, visited m
 			undo := markVisited(visited, aRefs, bRefs)
 			defer undo()
 			props, propsTrunc := r.mergePropertiesMapSlice(a, b, visited)
-			return setMapSliceEntry(ms, key, props), aTrunc || bTrunc || propsTrunc
+			ms[idx].Value = props
+			return ms, aTrunc || bTrunc || propsTrunc
 		}
 		return ms, aTrunc || bTrunc
 	case "type":
 		combined, valid, disjoint := intersectSchemaTypes(prev, val)
 		if valid {
-			return setMapSliceEntry(ms, key, combined), false
+			ms[idx].Value = combined
+			return ms, false
 		}
 		if disjoint {
-			return setMapSliceEntry(ms, "enum", []any{}), false
+			return setIndexedMapSliceEntry(ms, index, "enum", []any{}), false
 		}
 		return ms, false
 	}
-	return setMapSliceEntry(ms, key, val), false
+	ms[idx].Value = val
+	return ms, false
 }
 
-func intersectEnums(a, b []any) []any {
-	normB := make([]any, len(b))
-	for i, item := range b {
-		normB[i] = normalizeYAMLValue(item)
-	}
+func (r *specResolver) intersectEnums(a, b []any) []any {
 	out := make([]any, 0)
-	var seen []any
+	if !r.consumeSteps(1 + (len(a)+len(b))/64) {
+		return out
+	}
+	inB := make(map[string]struct{}, len(b))
+	for _, item := range b {
+		if k, ok := canonicalJSONKey(normalizeYAMLValue(item)); ok {
+			inB[k] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(a))
 	for _, item := range a {
-		na := normalizeYAMLValue(item)
-		if !slices.ContainsFunc(normB, func(cand any) bool { return jsonValuesEqual(na, cand) }) {
+		k, ok := canonicalJSONKey(normalizeYAMLValue(item))
+		if !ok {
 			continue
 		}
-		if slices.ContainsFunc(seen, func(prev any) bool { return jsonValuesEqual(na, prev) }) {
+		if _, match := inB[k]; !match {
 			continue
 		}
-		seen = append(seen, na)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
 		out = append(out, item)
 	}
 	return out
 }
 
-func jsonValuesEqual(a, b any) bool {
-	if ra, okA := jsonNumberRat(a); okA {
-		rb, okB := jsonNumberRat(b)
-		return okB && ra.Cmp(rb) == 0
+func canonicalJSONKey(v any) (string, bool) {
+	var b strings.Builder
+	if !writeCanonicalJSONKey(&b, v) {
+		return "", false
 	}
-	if _, okB := jsonNumberRat(b); okB {
-		return false
+	return b.String(), true
+}
+
+func writeCanonicalJSONKey(b *strings.Builder, v any) bool {
+	if rat, ok := jsonNumberRat(v); ok {
+		b.WriteByte('N')
+		b.WriteString(rat.RatString())
+		b.WriteByte(';')
+		return true
 	}
 
-	switch va := a.(type) {
+	switch val := v.(type) {
 	case nil:
-		return b == nil
+		b.WriteString("Z;")
+		return true
 	case bool:
-		vb, ok := b.(bool)
-		return ok && va == vb
-	case string:
-		vb, ok := b.(string)
-		return ok && va == vb
-	case []any:
-		vb, ok := b.([]any)
-		if !ok || len(va) != len(vb) {
-			return false
-		}
-		for i := range va {
-			if !jsonValuesEqual(va[i], vb[i]) {
-				return false
-			}
+		if val {
+			b.WriteString("T;")
+		} else {
+			b.WriteString("F;")
 		}
 		return true
-	case map[string]any:
-		vb, ok := b.(map[string]any)
-		if !ok || len(va) != len(vb) {
-			return false
-		}
-		for k, elemA := range va {
-			elemB, exists := vb[k]
-			if !exists || !jsonValuesEqual(elemA, elemB) {
+	case string:
+		b.WriteByte('S')
+		b.WriteString(strconv.Itoa(len(val)))
+		b.WriteByte(':')
+		b.WriteString(val)
+		b.WriteByte(';')
+		return true
+	case []any:
+		b.WriteByte('A')
+		b.WriteString(strconv.Itoa(len(val)))
+		b.WriteByte('[')
+		for _, elem := range val {
+			if !writeCanonicalJSONKey(b, elem) {
 				return false
 			}
 		}
+		b.WriteByte(']')
+		return true
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		b.WriteByte('O')
+		b.WriteString(strconv.Itoa(len(keys)))
+		b.WriteByte('{')
+		for _, k := range keys {
+			b.WriteString(strconv.Itoa(len(k)))
+			b.WriteByte(':')
+			b.WriteString(k)
+			b.WriteByte('=')
+			if !writeCanonicalJSONKey(b, val[k]) {
+				return false
+			}
+		}
+		b.WriteByte('}')
 		return true
 	default:
 		return false
@@ -680,8 +737,12 @@ func unionAnyStrings(a, b []any) []any {
 }
 
 func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[string]bool) (yaml.MapSlice, bool) {
+	if !r.consumeSteps(1 + len(b)/64) {
+		return a, false
+	}
 	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
 	copy(merged, a)
+	index := buildMapSliceIndex(merged, len(b))
 	truncated := false
 	for _, entry := range b {
 		if r.budgetExceeded {
@@ -689,19 +750,21 @@ func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[s
 		}
 		keyStr, ok := entry.Key.(string)
 		if !ok {
-			merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+			merged = append(merged, entry)
 			continue
 		}
-		prev, exists := mapLookup(merged, keyStr)
+		idx, exists := index[keyStr]
 		if !exists {
-			merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+			index[keyStr] = len(merged)
+			merged = append(merged, entry)
 			continue
 		}
+		prev := merged[idx].Value
 		prevPtr, okP := pureLocalRefPtr(prev)
 		nextPtr, okN := pureLocalRefPtr(entry.Value)
 		if okP && okN && !visited[prevPtr] && !visited[nextPtr] {
 			if cached, hit := r.mergedPairs[[2]string{prevPtr, nextPtr}]; hit {
-				merged = setMapSliceEntry(merged, entry.Key, cached)
+				merged[idx].Value = cached
 				continue
 			}
 		}
@@ -715,11 +778,11 @@ func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[s
 			if okP && okN && !subTrunc && !r.budgetExceeded {
 				r.mergedPairs[[2]string{prevPtr, nextPtr}] = combined
 			}
-			merged = setMapSliceEntry(merged, entry.Key, combined)
+			merged[idx].Value = combined
 		case prevResolved != nil:
-			merged = setMapSliceEntry(merged, entry.Key, prevResolved)
+			merged[idx].Value = prevResolved
 		case nextResolved != nil:
-			merged = setMapSliceEntry(merged, entry.Key, nextResolved)
+			merged[idx].Value = nextResolved
 		}
 		if subTrunc {
 			truncated = true
@@ -740,6 +803,7 @@ func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited ma
 	}
 	out := make(yaml.MapSlice, len(base), len(base)+len(overlay))
 	copy(out, base)
+	index := buildMapSliceIndex(out, len(overlay))
 	truncated := false
 	for _, entry := range overlay {
 		if r.budgetExceeded {
@@ -749,7 +813,7 @@ func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited ma
 			continue
 		}
 		var subTrunc bool
-		out, subTrunc = r.mergeRefSibling(out, entry.Key, entry.Value, visited)
+		out, subTrunc = r.mergeRefSibling(out, index, entry.Key, entry.Value, visited)
 		if subTrunc {
 			truncated = true
 		}

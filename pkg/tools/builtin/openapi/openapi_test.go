@@ -1358,6 +1358,86 @@ func TestParseOpenAPISpec_ResolutionBudgetExceeded(t *testing.T) {
 	assert.Contains(t, err.Error(), "complexity limit")
 }
 
+func TestParseOpenAPISpec_LargeEnumAndPropertyMerge(t *testing.T) {
+	t.Parallel()
+
+	var enumA, enumB strings.Builder
+	for i := range 2000 {
+		if i > 0 {
+			enumA.WriteByte(',')
+			enumB.WriteByte(',')
+		}
+		fmt.Fprintf(&enumA, "%d", i)
+		if i == 0 {
+			enumB.WriteString("1999.0")
+		} else {
+			fmt.Fprintf(&enumB, "%d", i+10000)
+		}
+	}
+
+	var propsBase, propsOverlay strings.Builder
+	for i := range 1000 {
+		if i > 0 {
+			propsBase.WriteByte(',')
+		}
+		fmt.Fprintf(&propsBase, `"p%d":{"type":"string"}`, i)
+	}
+	propsOverlay.WriteString(`"p0":{"enum":["ok"]}`)
+	for i := 1000; i < 1999; i++ {
+		fmt.Fprintf(&propsOverlay, `,"p%d":{"type":"integer"}`, i)
+	}
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/large": {
+				"post": {
+					"operationId": "largeMerge",
+					"parameters": [
+						{
+							"name": "choice",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/EnumA",
+								"enum": [` + enumB.String() + `]
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PropsBase",
+									"properties": {` + propsOverlay.String() + `}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"EnumA": {"type": "number", "enum": [` + enumA.String() + `]},
+				"PropsBase": {"type": "object", "properties": {` + propsBase.String() + `}}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, []any{1999}, op.Parameters[0].Schema["enum"])
+
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1999)
+	assert.Equal(t, "p0", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, []any{"ok"}, op.RequestBody.Properties[0].Schema["enum"])
+	assert.Equal(t, "p1998", op.RequestBody.Properties[1998].Name)
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
