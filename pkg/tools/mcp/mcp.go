@@ -133,7 +133,12 @@ func createToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 		env = mergeChildEnv(env)
 		env = prependBinDirToEnv(env)
 
-		return NewToolsetCommand(toolset.Name, resolvedCommand, toolset.Args, env, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle)), nil
+		ts := NewToolsetCommand(toolset.Name, resolvedCommand, toolset.Args, env, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle))
+		// Identify the server by its configured command, not the path it
+		// resolved to: the same server resolves to the auto-install bin
+		// directory on one run and to its bare name on another.
+		ts.sourceIdentity = buildStdioIdentity(toolset.Name, toolset.Command, toolset.Args, cwd)
+		return ts, nil
 
 	case toolset.Remote.URL != "":
 		return remoteToolsetFromConfig(ctx, toolset, envProvider), nil
