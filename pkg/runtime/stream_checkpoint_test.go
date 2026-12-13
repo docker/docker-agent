@@ -21,6 +21,7 @@ import (
 
 type countingAnswerStore struct {
 	session.Store
+
 	writes int
 }
 
@@ -72,6 +73,7 @@ func TestRunStreamCoalescesAnswerWrites(t *testing.T) {
 
 type answerThenStall struct {
 	*mockStream
+
 	stalled *stalledStream
 }
 
@@ -169,6 +171,7 @@ func TestHandleStreamFlushesPendingAnswerOnInterruption(t *testing.T) {
 
 type checkpointTestStore struct {
 	session.Store
+
 	beforeAdd    func() error
 	beforeUpdate func() error
 }
@@ -253,6 +256,7 @@ func TestHandleStreamRetriesFailedAnswerCheckpoint(t *testing.T) {
 
 type delayedAnswerChunk struct {
 	*mockStream
+
 	beforeFinal time.Duration
 	closed      chan struct{}
 	chunks      int
@@ -323,11 +327,11 @@ func TestHandleStreamIdleTimeoutWinsDueCheckpoint(t *testing.T) {
 			beforeUpdate: func() error {
 				updates++
 				assert.Equal(t, answerCheckpointInterval, time.Since(start))
-				assert.ErrorIs(t, context.Cause(providerCtx), errStreamIdle,
+				require.ErrorIs(t, context.Cause(providerCtx), errStreamIdle,
 					"cancel the provider before persisting the pending answer")
 				synctest.Sleep(storeLatency)
 				synctest.Wait()
-				assert.Equal(t, 3, stream.mockStream.idx, "the late terminal chunk arrived during the write")
+				assert.Equal(t, 3, stream.idx, "the late terminal chunk arrived during the write")
 				return nil
 			},
 		}
