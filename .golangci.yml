@@ -165,6 +165,8 @@ linters:
         - stringscut
   exclusions:
     generated: lax
+    paths:
+      - ^pkg/config/v\d+/
     presets:
       - comments
       - std-error-handling
@@ -190,21 +192,15 @@ linters:
       - path: pkg/worktree/namesgenerator/
         linters:
           - nolintlint
-      # Frozen versioned config types: recvcheck changed behaviour in
-      # golangci-lint v2.13.1 — some previously-suppressed violations are no
-      # longer caught (leaving stale //nolint:recvcheck directives that trigger
-      # nolintlint) while new violations are reported in the same files.
-      # These files are frozen (see AGENTS.md) and must not be modified.
-      - path: pkg/config/v\d+/
-        linters:
-          - recvcheck
-          - nolintlint
       - path: pkg/config/latest/types\.go
         linters:
           - recvcheck
 issues:
   max-same-issues: 3
 formatters:
+  exclusions:
+    paths:
+      - ^pkg/config/v\d+/
   enable:
     - gci
     - gofmt
