@@ -105,18 +105,13 @@ jobs:
           cache-name: test-linux
           save: 'false'
           task: 'false'
+          build-cache: 'false'
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.14.0
-
-      # The rest of `task lint`: project cops and go.mod tidiness.
-      - name: Project cops
-        run: go run ./lint .
-
-      - name: go mod tidy
-        run: go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum are not tidy' && exit 1)
+          skip-save-cache: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Shell scripts
         run: |
@@ -150,6 +145,28 @@ jobs:
 
       - name: Workflow invariants
         run: ./scripts/workflow-lint.sh
+
+  lint-cops:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
+        with:
+          cache-name: test-linux
+          save: 'false'
+          task: 'false'
+
+      - name: Project cops
+        run: go run ./lint .
+
+      - name: go mod tidy
+        run: go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum are not tidy' && exit 1)
 
   test-linux:
     needs: changes
@@ -195,17 +212,12 @@ jobs:
 
       - uses: $/.github/actions/setup-go
 
-      # Real-time scanning of every compiled object and test binary is the
-      # dominant I/O cost on hosted Windows runners.
-      - name: Exclude build paths from Defender
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (go env GOROOT), (go env GOPATH), (go env GOCACHE), (go env GOMODCACHE))
-          Add-MpPreference -ExclusionPath $paths
-          Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
+      - name: Test (OS-sensitive packages on PR)
+        if: github.event_name == 'pull_request'
+        run: task test-windows-pr
 
-      - name: Test
+      - name: Test (full suite)
+        if: github.event_name != 'pull_request'
         run: task test-ci
 
       - name: Upload test report
@@ -232,6 +244,9 @@ jobs:
 
       - name: Plan storage build tags
         run: task check-plan-cross
+
+      - name: Optional build-tag variants
+        run: task check-tag-variants
 
       - name: WASM runtime, tools and providers
         run: task test-wasm-js
@@ -287,6 +302,7 @@ jobs:
           cache-name: test-linux
           save: 'false'
           task: 'false'
+          build-cache: 'false'
 
       - name: Check licenses
         run: |
@@ -318,14 +334,6 @@ jobs:
           cache-name: ${{ matrix.cache-name }}
           task: 'false'
 
-      - if: runner.os == 'Windows'
-        name: Exclude build paths from Defender
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (go env GOROOT), (go env GOPATH), (go env GOCACHE), (go env GOMODCACHE))
-          Add-MpPreference -ExclusionPath $paths
-
       - name: Compile packages
         run: go build ./...
 
@@ -333,7 +341,7 @@ jobs:
         shell: bash
         env:
           TEST_OUTPUT: ${{ runner.os == 'Windows' && 'NUL' || '/dev/null' }}
-        run: go test -c -o "$TEST_OUTPUT" ./...
+        run: go test -ldflags="-w" -c -o "$TEST_OUTPUT" ./...
 
   # Race detector on main only: it is several times slower than `task test`
   # and must not sit on the PR critical path. Not needed by `gate`.
@@ -347,6 +355,9 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/setup-go
+        with:
+          save: 'false'
+          build-cache: 'false'
 
       - name: Test with the race detector
         run: task test-race-ci
@@ -538,7 +549,7 @@ jobs:
   # Single required status check; see the header comment.
   gate:
     if: always()
-    needs: [ changes, lint, test-linux, test-windows, cross-compile, typescript, licenses, image ]
+    needs: [ changes, lint, lint-cops, test-linux, test-windows, cross-compile, typescript, licenses, image ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
