@@ -491,6 +491,64 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
 }
 
+func TestRun_BeforeModelDenialStaysOutOfFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	const name = "test-deny-first-model-call"
+	registry := hooks.NewRegistry()
+	var mu sync.Mutex
+	calls := 0
+	require.NoError(t, registry.RegisterBuiltin(name, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+	config := &latest.HooksConfig{BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: name}}}
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithHooks(config)), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	denied := server.run(t, userInput("thread-1", "run-1", "u1:denied"))
+	require.Contains(t, denied[len(denied)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Zero(t, prov.callCount())
+
+	allowed := server.run(t, userInput("thread-1", "run-2", "u1:denied", "u2:allowed"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: allowed"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: denied", "user: allowed", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_RetryKeepsLegacyProviderFailureInHistory(t *testing.T) {
+	t.Parallel()
+
+	store := sqliteStore(t)
+	legacy := session.New(session.WithID(sessionIDFor("thread-1")), session.WithOrigin(sessionOrigin))
+	first := session.UserMessage("first")
+	first.Message.MessageID = "u1"
+	legacy.AddMessage(first)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeModelError, Message: "fixture provider failure"})
+	second := session.UserMessage("second")
+	second.Message.MessageID = "u2"
+	legacy.AddMessage(second)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeHookBlocked, Message: "fixture hook denial"})
+	require.NoError(t, store.AddSession(t.Context(), legacy))
+
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+	retry := server.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retry[len(retry)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: first", "user: second"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: first", "user: second", "assistant: answer"}, server.transcript(t))
+}
+
 func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
 	t.Parallel()
 

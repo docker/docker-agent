@@ -50,7 +50,7 @@ const (
 	Path = "/ag-ui"
 
 	// sessionOrigin marks the sessions this server may resume.
-	sessionOrigin = "ag-ui"
+	sessionOrigin = session.OriginAGUI
 	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
@@ -650,8 +650,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
+		// Associate stored hook errors with their prompts before moving a retry.
+		hideRejectedPrompts(sess, prompt)
 		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
-		hideRejectedPrompts(sess)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -826,9 +827,10 @@ func rememberBatch(sess *session.Session, messages []userMessage) {
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
 // history. Only this run's copy changes: the store keeps them.
-func hideRejectedPrompts(sess *session.Session) {
+func hideRejectedPrompts(sess *session.Session, retry *session.Message) {
 	for i, item := range sess.Messages {
-		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		m := item.Message
+		if m == nil || m == retry || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
 		blocked := false

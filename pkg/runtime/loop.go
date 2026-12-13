@@ -456,10 +456,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			r.emitHookDrivenShutdown(ctx, a, sess, msg, sink)
 			return
 		}
-		if sess.MarkPromptAccepted(input) {
-			r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
-				return store.UpdateSession(ctx, sess)
-			})
+		if sess.Origin == session.OriginAGUI {
+			ls.pendingPromptAcceptance = input
 		}
 		ls.UserPromptMsgs = ctxMsgs
 	}
@@ -782,6 +780,8 @@ type loopState struct {
 	finishReason chat.FinishReason
 	// idleRetry is shared by every turn and fallback attempt in this child run.
 	idleRetry *idleStreamRetryAllowance
+	// Only the first model admission may mark this run's prompt accepted.
+	pendingPromptAcceptance *session.Message
 }
 
 // recordToolCalls counts a batch of tool calls and reports whether the model
@@ -1060,6 +1060,16 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		return nil
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
+	// A prompt may pass submission hooks but be denied before the model call.
+	// Record acceptance here so a provider failure still preserves its history.
+	if pending := ls.pendingPromptAcceptance; pending != nil && ctx.Err() == nil {
+		ls.pendingPromptAcceptance = nil
+		if sess.MarkPromptAccepted(pending) {
+			r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
+				return store.UpdateSession(ctx, sess)
+			})
+		}
+	}
 	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
 	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {

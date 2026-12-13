@@ -33,7 +33,10 @@ const (
 	// that exceeds MaxToolResultTokens.
 	toolResultTruncationMarker = "\n[...tool result truncated: middle omitted...]\n"
 
-	acceptedPromptAttributePrefix = "runtime.accepted_prompt."
+	acceptedPromptAttributePrefix = "runtime.model_admitted_prompt."
+
+	// OriginAGUI identifies sessions whose model history filters rejected prompts.
+	OriginAGUI = "ag-ui"
 )
 
 // SafetyPolicy is the per-session safety mode. The runtime routes
@@ -996,7 +999,7 @@ func promptIdentity(m *Message) string {
 	return ""
 }
 
-// MarkPromptAccepted records that a user prompt passed user_prompt_submit.
+// MarkPromptAccepted records that the runtime admitted a user prompt to the model.
 // The marker survives a provider failure, so later runs do not confuse an
 // older hook_blocked error with the outcome of the accepted retry.
 func (s *Session) MarkPromptAccepted(msg *Message) bool {
@@ -1017,8 +1020,8 @@ func (s *Session) MarkPromptAccepted(msg *Message) bool {
 	return true
 }
 
-// PromptAccepted reports whether a user prompt previously passed
-// user_prompt_submit. Message IDs are preferred, with legacy row IDs kept as
+// PromptAccepted reports whether a user prompt was previously admitted to the
+// model. Message IDs are preferred, with legacy row IDs kept as
 // a fallback for old transcripts.
 func (s *Session) PromptAccepted(msg *Message) bool {
 	id := promptIdentity(msg)
