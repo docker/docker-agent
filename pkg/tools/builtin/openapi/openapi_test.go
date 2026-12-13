@@ -944,6 +944,123 @@ func TestParseOpenAPISpec_RefSiblingConjunction(t *testing.T) {
 	assert.Equal(t, "extra", op.RequestBody.Properties[1].Name)
 }
 
+func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Sibling Edge Cases", "version": "1.0.0"},
+		"paths": {
+			"/edge": {
+				"post": {
+					"operationId": "edgeOp",
+					"parameters": [
+						{
+							"name": "empty_enum",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/OnlyA",
+								"enum": ["b"]
+							}
+						},
+						{
+							"name": "numeric_enum",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumEnum",
+								"enum": [1.0, {"v": [2.0]}]
+							}
+						},
+						{
+							"name": "narrow_to_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumberOrNull",
+								"type": ["integer", "string"]
+							}
+						},
+						{
+							"name": "int_with_number",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/IntOnly",
+								"type": "number"
+							}
+						},
+						{
+							"name": "disjoint_types",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/OnlyString",
+								"type": "integer"
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BodyWithCount",
+									"properties": {
+										"count": {"enum": [2.0, 3]}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"OnlyA": {"type": "string", "enum": ["a"]},
+				"NumEnum": {"type": "number", "enum": [1, {"v": [2]}, 3]},
+				"NumberOrNull": {"type": ["number", "null"]},
+				"IntOnly": {"type": "integer"},
+				"OnlyString": {"type": "string"},
+				"BodyWithCount": {
+					"type": "object",
+					"properties": {
+						"count": {"type": "integer", "enum": [1, 2]}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 5)
+
+	// Disjoint enum intersection preserves an explicit empty enum slice.
+	enumEmpty, ok := op.Parameters[0].Schema["enum"]
+	require.True(t, ok)
+	assert.Equal(t, []any{}, enumEmpty)
+
+	// Numeric equality matches 1 == 1.0 and {"v":[2]} == {"v":[2.0]}.
+	assert.Equal(t, []any{1, map[string]any{"v": []any{2}}}, op.Parameters[1].Schema["enum"])
+
+	// Number & integer subtypes narrow to integer in both directions.
+	assert.Equal(t, "integer", op.Parameters[2].Schema["type"])
+	assert.Equal(t, "integer", op.Parameters[3].Schema["type"])
+
+	// Disjoint types mark the schema unsatisfiable via an empty enum.
+	disjointEnum, ok := op.Parameters[4].Schema["enum"]
+	require.True(t, ok)
+	assert.Equal(t, []any{}, disjointEnum)
+
+	// Overlapping properties merge constraints instead of overwriting.
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1)
+	assert.Equal(t, "count", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "integer", op.RequestBody.Properties[0].Schema["type"])
+	assert.Equal(t, []any{2}, op.RequestBody.Properties[0].Schema["enum"])
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

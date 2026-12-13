@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/http"
 	"net/url"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -286,7 +286,7 @@ func (r *specResolver) schemaToProperty(raw any) map[string]any {
 		prop["description"] = desc
 	}
 	if enumRaw, ok := mapLookup(s, "enum"); ok {
-		if enumSlice, ok := enumRaw.([]any); ok && len(enumSlice) > 0 {
+		if enumSlice, ok := enumRaw.([]any); ok {
 			vals := make([]any, 0, len(enumSlice))
 			for _, item := range enumSlice {
 				vals = append(vals, normalizeYAMLValue(item))
@@ -505,8 +505,12 @@ func mergeRefSibling(ms yaml.MapSlice, key, val any) yaml.MapSlice {
 			}
 		}
 	case "type":
-		if combined, ok := intersectSchemaTypes(prev, val); ok {
+		combined, valid, disjoint := intersectSchemaTypes(prev, val)
+		if valid {
 			return setMapSliceEntry(ms, key, combined)
+		}
+		if disjoint {
+			return setMapSliceEntry(ms, "enum", []any{})
 		}
 		return ms
 	}
@@ -518,20 +522,84 @@ func intersectEnums(a, b []any) []any {
 	for i, item := range b {
 		normB[i] = normalizeYAMLValue(item)
 	}
-	var out []any
+	out := make([]any, 0)
 	var seen []any
 	for _, item := range a {
 		na := normalizeYAMLValue(item)
-		if !slices.ContainsFunc(normB, func(cand any) bool { return reflect.DeepEqual(na, cand) }) {
+		if !slices.ContainsFunc(normB, func(cand any) bool { return jsonValuesEqual(na, cand) }) {
 			continue
 		}
-		if slices.ContainsFunc(seen, func(prev any) bool { return reflect.DeepEqual(na, prev) }) {
+		if slices.ContainsFunc(seen, func(prev any) bool { return jsonValuesEqual(na, prev) }) {
 			continue
 		}
 		seen = append(seen, na)
 		out = append(out, item)
 	}
 	return out
+}
+
+func jsonValuesEqual(a, b any) bool {
+	if ra, okA := jsonNumberRat(a); okA {
+		rb, okB := jsonNumberRat(b)
+		return okB && ra.Cmp(rb) == 0
+	}
+	if _, okB := jsonNumberRat(b); okB {
+		return false
+	}
+
+	switch va := a.(type) {
+	case nil:
+		return b == nil
+	case bool:
+		vb, ok := b.(bool)
+		return ok && va == vb
+	case string:
+		vb, ok := b.(string)
+		return ok && va == vb
+	case []any:
+		vb, ok := b.([]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for i := range va {
+			if !jsonValuesEqual(va[i], vb[i]) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		vb, ok := b.(map[string]any)
+		if !ok || len(va) != len(vb) {
+			return false
+		}
+		for k, elemA := range va {
+			elemB, exists := vb[k]
+			if !exists || !jsonValuesEqual(elemA, elemB) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func jsonNumberRat(v any) (*big.Rat, bool) {
+	switch n := v.(type) {
+	case int:
+		return new(big.Rat).SetInt64(int64(n)), true
+	case int64:
+		return new(big.Rat).SetInt64(n), true
+	case uint64:
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(n)), true
+	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			return nil, false
+		}
+		return new(big.Rat).SetFloat64(n), true
+	default:
+		return nil, false
+	}
 }
 
 func unionAnyStrings(a, b []any) []any {
@@ -555,16 +623,35 @@ func mergePropertiesMapSlice(a, b yaml.MapSlice) yaml.MapSlice {
 	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
 	copy(merged, a)
 	for _, entry := range b {
+		if keyStr, ok := entry.Key.(string); ok {
+			if prev, exists := mapLookup(merged, keyStr); exists {
+				if prevSlice, okA := asMapSlice(prev); okA {
+					if nextSlice, okB := asMapSlice(entry.Value); okB {
+						merged = setMapSliceEntry(merged, entry.Key, mergeSchemaSlices(prevSlice, nextSlice))
+						continue
+					}
+				}
+			}
+		}
 		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
 	}
 	return merged
 }
 
-func intersectSchemaTypes(prev, next any) (any, bool) {
+func mergeSchemaSlices(base, overlay yaml.MapSlice) yaml.MapSlice {
+	out := make(yaml.MapSlice, len(base), len(base)+len(overlay))
+	copy(out, base)
+	for _, entry := range overlay {
+		out = mergeRefSibling(out, entry.Key, entry.Value)
+	}
+	return out
+}
+
+func intersectSchemaTypes(prev, next any) (combined any, valid, disjoint bool) {
 	a := schemaTypeList(prev)
 	b := schemaTypeList(next)
 	if len(a) == 0 || len(b) == 0 {
-		return nil, false
+		return nil, false, false
 	}
 	var out []string
 	for _, t := range a {
@@ -572,17 +659,23 @@ func intersectSchemaTypes(prev, next any) (any, bool) {
 			out = append(out, t)
 		}
 	}
+	if !slices.Contains(out, "number") &&
+		((slices.Contains(a, "integer") && slices.Contains(b, "number")) ||
+			(slices.Contains(a, "number") && slices.Contains(b, "integer"))) &&
+		!slices.Contains(out, "integer") {
+		out = append(out, "integer")
+	}
 	if len(out) == 0 {
-		return nil, false
+		return nil, false, true
 	}
 	if len(out) == 1 {
-		return out[0], true
+		return out[0], true, false
 	}
 	res := make([]any, len(out))
 	for i, t := range out {
 		res[i] = t
 	}
-	return res, true
+	return res, true, false
 }
 
 func schemaTypeList(raw any) []string {
