@@ -79,6 +79,8 @@ type runInput struct {
 	callIDs []string
 	// state is the shared state the run starts from: {} when absent or null.
 	state any
+	// stateSize is the size of state, encoded.
+	stateSize int
 }
 
 // decodeRunInput reads and validates a RunAgentInput.
@@ -119,7 +121,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, err := decodeState(raw)
+	state, stateSize, err := decodeState(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -195,33 +197,30 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	return &runInput{
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
-		callIDs: callIDs, state: state,
+		callIDs: callIDs, state: state, stateSize: stateSize,
 	}, nil
 }
 
-// decodeState reads the state of a RunAgentInput as raw JSON: key order and
-// numbers stay as the client sent them.
-func decodeState(raw json.RawMessage) (any, error) {
+// decodeState reads the state of a RunAgentInput as raw JSON, with its encoded
+// size: key order and numbers stay as the client sent them.
+func decodeState(raw json.RawMessage) (any, int, error) {
 	var body struct {
 		State json.RawMessage `json:"state"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, fmt.Errorf("state: %w", err)
+		return nil, 0, fmt.Errorf("state: %w", err)
 	}
-	if len(body.State) == 0 {
-		return jsonpatch.NewObject(), nil
-	}
-	state, err := jsonpatch.Decode(body.State)
-	if err != nil {
-		return nil, fmt.Errorf("state: %w", err)
+	var state any
+	if len(body.State) > 0 {
+		var err error
+		if state, err = jsonpatch.Decode(body.State); err != nil {
+			return nil, 0, fmt.Errorf("state: %w", err)
+		}
 	}
 	if state == nil {
-		return jsonpatch.NewObject(), nil
+		state = jsonpatch.NewObject()
 	}
-	if len(jsonpatch.Encode(state)) > maxStateBytes {
-		return nil, fmt.Errorf("state: the state is larger than %d bytes", maxStateBytes)
-	}
-	return state, nil
+	return state, len(jsonpatch.Encode(state)), nil
 }
 
 // decodeToolMessages validates the tool messages at indexes. Clients place a

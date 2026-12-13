@@ -66,8 +66,10 @@ type sharedState struct {
 	seq   int
 	// pending are the changes not streamed yet, in the order they applied.
 	pending []stateChange
+	// sent are the streamed changes whose write is not confirmed yet, in order.
+	sent []stateChange
 	// dropped are the calls whose change no longer applied on the state of
-	// a resume: the model is told.
+	// the last resume: the model is told until it changes the state again.
 	dropped []string
 }
 
@@ -77,14 +79,15 @@ func newSharedState(value any) *sharedState {
 }
 
 // reset makes value the baseline of a resumed run. The changes the client
-// has not seen, made while the run was paused, apply again on top of it, in
-// order; it returns how many no longer apply and are dropped.
+// has not seen, made while the run was paused or never written to its stream,
+// apply again on top of it, in order; it returns how many no longer apply and
+// are dropped.
 func (s *sharedState) reset(value any) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.value = value
-	pending := s.pending
-	s.pending = nil
+	pending := slices.Concat(s.sent, s.pending)
+	s.sent, s.pending, s.dropped = nil, nil, nil
 	dropped := 0
 	for _, c := range pending {
 		if err := s.applyLocked(c); err != nil {
@@ -126,7 +129,17 @@ func (s *sharedState) take(upTo int) []stateChange {
 	}
 	out := s.pending[:n:n]
 	s.pending = s.pending[n:]
+	s.sent = append(s.sent, out...)
 	return out
+}
+
+// delivered confirms the write of the oldest change taken.
+func (s *sharedState) delivered() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.sent) > 0 {
+		s.sent = s.sent[1:]
+	}
 }
 
 // set replaces the state for the call callID.
@@ -144,7 +157,12 @@ func (s *sharedState) record(c stateChange) error {
 	defer s.mu.Unlock()
 	s.seq++
 	c.seq = s.seq
-	return s.applyLocked(c)
+	if err := s.applyLocked(c); err != nil {
+		return err
+	}
+	// The model acted on the notice.
+	s.dropped = nil
+	return nil
 }
 
 // applyLocked applies c to the state and queues it for the client.

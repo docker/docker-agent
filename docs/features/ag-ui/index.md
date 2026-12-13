@@ -215,7 +215,7 @@ nothing: the same `threadId` still accepts a valid request.
 | `runId`          | Required, at most 256 bytes.                                               |
 | `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty content: a string, or a list of AG-UI 1.0 content parts (`text`, `image`, `audio`, `video`, `document`) with some text or at least one media part. Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and content of the same form; `error`, when set, must be a string. See [Attachments](#attachments) for the rules on parts. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
 | `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
-| `state`          | Any JSON value, at most 256 KiB once encoded; absent or `null` means `{}`. Read only with `--shared-state` (see [Shared state](#shared-state)); otherwise a non-empty `state` is ignored, and the run starts with a `docker-agent.warning`: `shared state is disabled on this server; the state was not given to the agent`. |
+| `state`          | Any JSON value; absent or `null` means `{}`. Read only with `--shared-state` (see [Shared state](#shared-state)), which accepts at most 256 KiB once encoded; otherwise a non-empty `state` of any size is ignored, and the run starts with a `docker-agent.warning`: `shared state is disabled on this server; the state was not given to the agent`. |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
 | `context`, `forwardedProps` | Accepted and ignored.                                           |
 
@@ -681,7 +681,8 @@ $ docker agent serve ag-ui ./agent.yaml --shared-state
   operations) are tool errors too: the model sent them, not the client.
 - **Bounds.** The state is at most 256 KiB once encoded, in the input and
   after every change: a change that would grow it past that is refused, and
-  an input past it gets `400 Bad Request`.
+  an input past it gets `400 Bad Request`. Without `--shared-state` the
+  bound does not apply: the state is ignored whatever its size.
 - **Baseline.** The server keeps no state between runs: the input is the
   only baseline, as the AG-UI specification says. `@ag-ui/client` sends its
   `agent.state` on every run, so the next run starts from what the previous
@@ -692,11 +693,13 @@ $ docker agent serve ag-ui ./agent.yaml --shared-state
   keeps its state. The `state` of the resume replaces it, since the
   application may have changed it meanwhile, after the same validation as a
   new run. As for a new run, a resume without `state` starts from `{}`: a
-  client that resumes must send the state back. A change a call made while
-  the run was paused, which the client has not seen, applies again on top of
-  that state before it streams. One that no longer applies is dropped: the
-  resumed run starts with a `docker-agent.warning`, and the state message
-  tells the model which calls lost their change.
+  client that resumes must send the state back. A change the client has not
+  seen, made by a call while the run was paused or lost with the connection
+  as the run paused, applies again on top of that state before it streams.
+  One that no longer applies is dropped: the resumed run starts with a
+  `docker-agent.warning`, and the state message tells the model which calls
+  lost their change, until the model changes the state again or the run
+  pauses again.
 - **Who gets it.** The entry agent and the agents the session moves to
   through `handoffs`, `force_handoff` or `routing`, as for
   [frontend tools](#frontend-tools). Sub-agents reached through

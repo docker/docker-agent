@@ -288,6 +288,25 @@ func TestState_NumbersAndKeyOrderRoundTrip(t *testing.T) {
 	assert.Equal(t, `{"z":1,"big":12345678901234567891,"a":1.50,"c":9007199254740993}`, prov.stateShown(t, 1))
 }
 
+// An input past the bound is refused before anything changes.
+func TestState_OversizeInputIsRefused(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hi"))
+	server := stateServer(t, prov)
+
+	status, _, body := server.post(t, stateInput("run-1", `{"big":"`+strings.Repeat("x", maxStateBytes)+`"}`, userMsg("u1", "Hi")))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "state: the state is larger than 262144 bytes")
+	sessions, err := server.store.GetSessions(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, sessions)
+	assert.Zero(t, prov.callCount())
+
+	lines := server.run(t, stateInput("run-2", `{}`, userMsg("u1", "Hi")))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+}
+
 func TestState_DisabledIgnoresStateWithAWarning(t *testing.T) {
 	t.Parallel()
 
@@ -307,6 +326,20 @@ func TestState_DisabledIgnoresStateWithAWarning(t *testing.T) {
 	status, evts, body = server.post(t, stateInput("run-2", `{}`, userMsg("u1", "Hi"), map[string]any{"id": "a1", "role": "assistant", "content": "Hi"}, userMsg("u2", "Again")))
 	require.Equal(t, http.StatusOK, status, body)
 	assert.Empty(t, warningsOf(evts))
+}
+
+// The bound is the feature's: without it, a state past it is ignored like any
+// other.
+func TestState_DisabledAcceptsAnOversizeState(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hi"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, evts, body := server.post(t, stateInput("run-1", `{"big":"`+strings.Repeat("x", maxStateBytes)+`"}`, userMsg("u1", "Hi")))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []string{stateDisabledWarning}, warningsOf(evts))
+	assert.Equal(t, "RUN_FINISHED", evts[len(evts)-1].kind())
 }
 
 // The XML fallback reuses call_0 in every turn: each change still streams
@@ -406,6 +439,7 @@ func TestSharedState_ResetRebasesUnstreamedChanges(t *testing.T) {
 	first, ok := state.changeOf("c1")
 	require.True(t, ok)
 	assert.Len(t, state.take(first), 1)
+	state.delivered()
 	_, ok = state.changeOf("c1")
 	assert.False(t, ok, "streamed")
 
@@ -431,6 +465,92 @@ func TestSharedState_ResetRebasesUnstreamedChanges(t *testing.T) {
 	msgs, err := state.transform("s1")(t.Context(), &hooks.Input{SessionID: "s1"}, []chat.Message{{Role: chat.MessageRoleUser, Content: "go"}})
 	require.NoError(t, err)
 	assert.Contains(t, msgs[0].Content, "these calls no longer applied and were dropped, although their result said they succeeded: c2.")
+}
+
+// A change taken for a stream that was not written, as when the client leaves
+// while the run pauses, streams again on the resume; a written one does not.
+func TestSharedState_UnwrittenChangesStreamAgain(t *testing.T) {
+	t.Parallel()
+
+	deltas := func(evts []events.Event) int {
+		n := 0
+		for _, ev := range evts {
+			if ev.Type() == events.EventTypeStateDelta {
+				n++
+			}
+		}
+		return n
+	}
+	for name, written := range map[string]bool{"lost": false, "written": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			state := newSharedState(mustState(t, `{"z":0}`))
+			require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
+			tr := newTranslator("s1", "thread-1", "run-1")
+			tr.state = state
+			evts := tr.interrupt(nil)
+			require.Equal(t, 1, deltas(evts))
+			client, rebased := `{"z":0,"user":"edit"}`, `{"z":0,"user":"edit","a":1}`
+			if written {
+				for _, ev := range evts {
+					tr.delivered(ev)
+				}
+				client, rebased = `{"z":0,"a":1,"user":"edit"}`, `{"z":0,"a":1,"user":"edit"}`
+			}
+
+			assert.Zero(t, state.reset(mustState(t, client)))
+			sameJSON(t, rebased, string(state.encoded()))
+			resumed := newTranslator("s1", "thread-1", "run-2")
+			resumed.state = state
+			want := 1
+			if written {
+				want = 0
+			}
+			assert.Equal(t, want, deltas(resumed.interrupt(nil)))
+		})
+	}
+}
+
+// The notice of a dropped change ends once the model changed the state
+// again, or with the next resume: two pauses, different inputs.
+func TestSharedState_DroppedNoticeEnds(t *testing.T) {
+	t.Parallel()
+
+	const notice = "no longer applied and were dropped"
+	shown := func(state *sharedState) string {
+		msgs, err := state.transform("s1")(t.Context(), &hooks.Input{SessionID: "s1"}, []chat.Message{{Role: chat.MessageRoleUser, Content: "go"}})
+		require.NoError(t, err)
+		return msgs[0].Content
+	}
+	remove := mustOps(t, `[{"op":"remove","path":"/list/1"}]`)
+
+	state := newSharedState(mustState(t, `{"list":[1,2]}`))
+	require.NoError(t, state.patch("c2", remove))
+	require.Equal(t, 1, state.reset(mustState(t, `{"list":[7]}`)))
+	assert.Contains(t, shown(state), "succeeded: c2.")
+	assert.Contains(t, shown(state), "succeeded: c2.", "until the model acts on it")
+
+	// A refused change leaves the notice; the model redoing it ends it.
+	require.Error(t, state.patch("c4", remove))
+	assert.Contains(t, shown(state), notice)
+	require.NoError(t, state.patch("c5", mustOps(t, `[{"op":"remove","path":"/list/0"}]`)))
+	assert.NotContains(t, shown(state), notice)
+
+	// Second pause: its drop names its own call only.
+	require.NoError(t, state.patch("c6", mustOps(t, `[{"op":"add","path":"/list/-","value":1}]`)))
+	require.NoError(t, state.patch("c7", mustOps(t, `[{"op":"add","path":"/list/-","value":2}]`)))
+	assert.Len(t, state.take(math.MaxInt), 3)
+	state.delivered()
+	state.delivered()
+	state.delivered()
+	require.NoError(t, state.patch("c8", remove))
+	require.Equal(t, 1, state.reset(mustState(t, `{"list":[]}`)))
+	assert.Contains(t, shown(state), "succeeded: c8.")
+
+	// Third pause, nothing dropped: no notice left.
+	require.Zero(t, state.reset(mustState(t, `{"list":[]}`)))
+	assert.NotContains(t, shown(state), notice)
 }
 
 func mustOps(t *testing.T, raw string) []jsonpatch.Operation {

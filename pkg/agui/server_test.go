@@ -686,7 +686,6 @@ func TestRun_RejectsInvalidInput(t *testing.T) {
 		"mistyped tool error":      {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":"ok","error":true}]}`, "invalid RunAgentInput"},
 		"retired tool result part": {`{"threadId":"t","runId":"r","messages":[{"id":"r1","role":"tool","toolCallId":"c1","content":[{"type":"binary","mimeType":"image/png","data":"AAAA"}]}]}`, `messages[0]: content[0]: the \"binary\" part is retired`},
 		"mistyped tools":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"tools":"confirm"}`, "invalid RunAgentInput"},
-		"oversize state":           {`{"threadId":"t","runId":"r","messages":[` + user + `],"state":{"text":"` + strings.Repeat("x", maxStateBytes) + `"}}`, "state: the state is larger than 262144 bytes"},
 		"resume without approval":  {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[{"interruptId":"i","status":"resolved","payload":{"decision":"approve"}}]}`, "tool approval is disabled"},
 		"mistyped resume":          {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":"approve"}`, "invalid RunAgentInput"},
 		"null resume entry":        {`{"threadId":"t","runId":"r","messages":[` + user + `],"resume":[null]}`, "resume[0].interruptId is required"},

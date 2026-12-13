@@ -308,6 +308,10 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
+	// A server that ignores the state accepts any: the client sends it anyway.
+	if s.sharedState && in.stateSize > maxStateBytes {
+		return writeError(c, http.StatusBadRequest, fmt.Sprintf("state: the state is larger than %d bytes", maxStateBytes))
+	}
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
@@ -923,16 +927,20 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Not a write failure: the client is still there.
 			if err := ev.Validate(); err != nil {
 				slog.ErrorContext(reqCtx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				tr.delivered(ev)
 				continue
 			}
-			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
-				slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
-				writable = false
-				// The client is gone: stop the run, keep draining it. A parked
-				// run waits for a resume, which may come from another client.
-				if !parked {
-					run.cancel()
-				}
+			err := writer.WriteEvent(writeCtx, w, ev)
+			if err == nil {
+				tr.delivered(ev)
+				continue
+			}
+			slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+			writable = false
+			// The client is gone: stop the run, keep draining it. A parked
+			// run waits for a resume, which may come from another client.
+			if !parked {
+				run.cancel()
 			}
 		}
 	}

@@ -609,6 +609,17 @@ func (t *translator) flushState(out []events.Event, upTo int) []events.Event {
 	return append(out, stateEvents(t.state.take(upTo))...)
 }
 
+// delivered tells the state that ev, if it is one of its changes, was written:
+// a change that was not is streamed again by the resume of a paused run.
+func (t *translator) delivered(ev events.Event) {
+	if t.state == nil {
+		return
+	}
+	if kind := ev.Type(); kind == events.EventTypeStateDelta || kind == events.EventTypeStateSnapshot {
+		t.state.delivered()
+	}
+}
+
 func (t *translator) warn(message string) {
 	t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: message, SessionID: t.sessionID})
 }
