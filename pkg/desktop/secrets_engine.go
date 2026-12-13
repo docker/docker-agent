@@ -103,13 +103,20 @@ type secretsEngineLookup struct {
 // awaitSecretsEngineToken is [secretsEngineToken] for callers with nothing else to offer: it outwaits a
 // lookup still pending, such as a Docker Desktop prompt the user has not answered yet.
 func awaitSecretsEngineToken(ctx context.Context) (string, DockerHubInfo, bool) {
-	defaultSecretsEngine().awaitPending(ctx)
+	if session, ok, err := defaultSecretsEngine().awaitPending(ctx); ok {
+		return usableSecretsEngineToken(ctx, session, err)
+	}
 	return secretsEngineToken(ctx)
 }
 
 // secretsEngineToken returns a usable token from the secrets engine and its account, and caches both.
 func secretsEngineToken(ctx context.Context) (string, DockerHubInfo, bool) {
 	session, err := defaultSecretsEngine().fetch(ctx)
+	return usableSecretsEngineToken(ctx, session, err)
+}
+
+// usableSecretsEngineToken validates a looked-up session and caches its token and account.
+func usableSecretsEngineToken(ctx context.Context, session dockerhub.UserSession, err error) (string, DockerHubInfo, bool) {
 	token, claims := session.AccessToken, session.Claims
 	switch {
 	case err != nil:
@@ -230,17 +237,19 @@ func (e *secretsEngine) wait() {
 	}
 }
 
-// awaitPending blocks until the running lookup, if any, ends or ctx is done.
-func (e *secretsEngine) awaitPending(ctx context.Context) {
+// awaitPending returns the outcome of the running lookup once it ends, or ok=false when none runs or ctx is done first.
+func (e *secretsEngine) awaitPending(ctx context.Context) (dockerhub.UserSession, bool, error) {
 	e.mu.Lock()
 	lookup := e.inflight
 	e.mu.Unlock()
 	if lookup == nil {
-		return
+		return dockerhub.UserSession{}, false, nil
 	}
 	select {
 	case <-lookup.done:
+		return lookup.session, true, lookup.err
 	case <-ctx.Done():
+		return dockerhub.UserSession{}, false, nil
 	}
 }
 

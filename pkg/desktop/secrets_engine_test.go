@@ -600,12 +600,14 @@ func TestGetTokenAwaitsPendingAuthorization(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fromEngine := makeToken(t, time.Now().Add(time.Hour))
 		installFakeBackend(t, &fakeBackend{})
-		installFakeEngine(t, &fakeEngine{token: fromEngine, authorizeDelay: 20 * time.Second})
+		fake := &fakeEngine{token: fromEngine, authorizeDelay: 20 * time.Second}
+		installFakeEngine(t, fake)
 
 		start := time.Now()
 		token, source := GetTokenWithSource(t.Context())
 		assert.Equal(t, fromEngine, token)
 		assert.Equal(t, SourceSecretsEngine, source)
+		assert.Equal(t, 2, fake.lookupCount(), "the awaited lookup is used, not read again")
 		assert.Equal(t, 20*time.Second, time.Since(start), "the approval arrives after the five second fast path")
 	})
 
