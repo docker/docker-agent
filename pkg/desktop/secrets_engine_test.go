@@ -611,6 +611,40 @@ func TestGetTokenAwaitsPendingAuthorization(t *testing.T) {
 		assert.Equal(t, 20*time.Second, time.Since(start), "the approval arrives after the five second fast path")
 	})
 
+	t.Run("a prompt answered while the fallbacks run is used", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fromEngine := makeToken(t, time.Now().Add(time.Hour))
+			installFakeBackend(t, &fakeBackend{})
+			mintToken = func(context.Context) (string, error) {
+				time.Sleep(10 * time.Second) //nolint:forbidigo // Fake time: the fallbacks outlast the prompt.
+				return "", errors.New("no stored credentials")
+			}
+			fake := &fakeEngine{token: fromEngine, authorizeDelay: 7 * time.Second}
+			installFakeEngine(t, fake)
+
+			start := time.Now()
+			token, source := GetTokenWithSource(t.Context())
+			assert.Equal(t, fromEngine, token)
+			assert.Equal(t, SourceSecretsEngine, source)
+			assert.Equal(t, secretsEngineBudget+10*time.Second, time.Since(start))
+			assert.Equal(t, 2, fake.lookupCount(), "the finished lookup is used, not read again")
+		})
+	})
+
+	t.Run("a lookup that ended before the call is not reused", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour))}
+			engine := newTestEngine(t, fake)
+			_, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			engine.wait()
+
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, ok, _ := engine.awaitPending(t.Context(), time.Now())
+			assert.False(t, ok)
+		})
+	})
+
 	t.Run("a fallback token is not delayed by a pending prompt", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fromDesktop := makeToken(t, time.Now().Add(time.Hour))

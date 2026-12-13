@@ -78,10 +78,11 @@ func GetTokenWithSource(ctx context.Context) (string, Source) {
 		return token, SourceSecretsEngine
 	}
 
+	start := time.Now()
 	token, source, found := fallbackToken(ctx)
 	if !found {
 		// A prompt answered after the fast lookup gave up is still worth the wait when nothing else works.
-		if engineToken, _, ok := awaitSecretsEngineToken(ctx); ok {
+		if engineToken, _, ok := awaitSecretsEngineToken(ctx, start); ok {
 			return engineToken, SourceSecretsEngine
 		}
 	}

@@ -89,6 +89,7 @@ type secretsEngine struct {
 	nextAttempt time.Time            // earliest time the engine may be asked again
 	reported    bool                 // the current run of failures was logged as a warning
 	inflight    *secretsEngineLookup // the lookup callers share, nil when none runs
+	last        *secretsEngineLookup // the lookup that ended last, nil before the first
 	lastErr     error                // why the last lookup failed, nil when it didn't
 }
 
@@ -96,14 +97,16 @@ type secretsEngine struct {
 type secretsEngineLookup struct {
 	done     chan struct{} // closed once session and err are set
 	deadline time.Time     // callers stop waiting here, the lookup may go on
+	finished time.Time
 	session  dockerhub.UserSession
 	err      error
 }
 
 // awaitSecretsEngineToken is [secretsEngineToken] for callers with nothing else to offer: it outwaits a
-// lookup still pending, such as a Docker Desktop prompt the user has not answered yet.
-func awaitSecretsEngineToken(ctx context.Context) (string, DockerHubInfo, bool) {
-	if session, ok, err := defaultSecretsEngine().awaitPending(ctx); ok {
+// lookup still pending, such as a Docker Desktop prompt the user has not answered yet, and uses one that
+// ended since the caller started.
+func awaitSecretsEngineToken(ctx context.Context, since time.Time) (string, DockerHubInfo, bool) {
+	if session, ok, err := defaultSecretsEngine().awaitPending(ctx, since); ok {
 		return usableSecretsEngineToken(ctx, session, err)
 	}
 	return secretsEngineToken(ctx)
@@ -223,7 +226,8 @@ func (e *secretsEngine) run(ctx context.Context, lookup *secretsEngineLookup) {
 	}
 	e.lastErr = err
 	e.inflight = nil
-	lookup.session, lookup.err = session, err
+	lookup.session, lookup.err, lookup.finished = session, err, time.Now()
+	e.last = lookup
 	close(lookup.done)
 }
 
@@ -237,10 +241,14 @@ func (e *secretsEngine) wait() {
 	}
 }
 
-// awaitPending returns the outcome of the running lookup once it ends, or ok=false when none runs or ctx is done first.
-func (e *secretsEngine) awaitPending(ctx context.Context) (dockerhub.UserSession, bool, error) {
+// awaitPending returns the outcome of the running lookup once it ends, or of one that ended since the given time.
+// It reports false when there is none, or when ctx is done first.
+func (e *secretsEngine) awaitPending(ctx context.Context, since time.Time) (dockerhub.UserSession, bool, error) {
 	e.mu.Lock()
 	lookup := e.inflight
+	if lookup == nil && e.last != nil && !e.last.finished.Before(since) {
+		lookup = e.last
+	}
 	e.mu.Unlock()
 	if lookup == nil {
 		return dockerhub.UserSession{}, false, nil
