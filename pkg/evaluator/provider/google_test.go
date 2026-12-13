@@ -275,6 +275,10 @@ func TestReportedGoogleUsage(t *testing.T) {
 		{`{"total_input_tokens":1,"total_thought_tokens":-1}`, nil, true},
 		{`{"total_input_tokens":9223372036854775807,"total_output_tokens":1}`, nil, true},
 		{`{"total_input_tokens":1.5}`, nil, true},
+		{`{"total_output_tokens":-1}`, nil, true},
+		{`{"total_input_tokens":null,"total_thought_tokens":-1}`, nil, true},
+		{`{"total_output_tokens":9223372036854775807,"total_thought_tokens":1}`, nil, true},
+		{`{"total_output_tokens":2}`, nil, false},
 	} {
 		usage, err := reportedGoogleUsage(json.RawMessage(tt.raw))
 		if tt.invalid {

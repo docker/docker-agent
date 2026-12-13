@@ -113,6 +113,7 @@ func TestGoogleEvaluatorCredentialsMatchGoogleModels(t *testing.T) {
 		{name: "nothing set", want: []string{"GOOGLE_API_KEY"}},
 		{name: "google key", env: map[string]string{"GOOGLE_API_KEY": "x"}, want: []string{"GOOGLE_API_KEY"}},
 		{name: "gemini key", env: map[string]string{"GEMINI_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
+		{name: "blank google falls back to gemini", env: map[string]string{"GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
 		{name: "explicit gemini key", tokenKey: "GEMINI_API_KEY", env: map[string]string{"GOOGLE_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
 		{name: "explicit google key accepts gemini", tokenKey: "GOOGLE_API_KEY", env: map[string]string{"GEMINI_API_KEY": "x"}, want: []string{"GEMINI_API_KEY"}},
 	} {

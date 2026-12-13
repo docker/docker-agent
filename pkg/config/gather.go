@@ -275,7 +275,7 @@ func addEnvVarsForAPI(ctx context.Context, providerType string, model *latest.Mo
 // effectiveTokenKey returns the first of the provider's token variables that is set, or key when none is.
 func effectiveTokenKey(ctx context.Context, env environment.Provider, provider, key string) string {
 	for _, candidate := range catalog.TokenKeys(provider, key) {
-		if value, _ := env.Get(ctx, candidate); value != "" {
+		if value, _ := env.Get(ctx, candidate); strings.TrimSpace(value) != "" {
 			return candidate
 		}
 	}

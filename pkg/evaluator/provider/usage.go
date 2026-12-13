@@ -66,12 +66,16 @@ func reportedGoogleUsage(raw json.RawMessage) (*evaluator.Usage, error) {
 	if err := json.Unmarshal(raw, &usage); err != nil {
 		return nil, errors.New("evaluator response has invalid token usage")
 	}
-	if usage == nil || usage.InputTokens == nil {
+	if usage == nil {
 		return nil, nil
 	}
-	if *usage.InputTokens < 0 || usage.OutputTokens < 0 || usage.ThoughtTokens < 0 ||
-		usage.OutputTokens > math.MaxInt64-usage.ThoughtTokens ||
-		*usage.InputTokens > math.MaxInt64-usage.OutputTokens-usage.ThoughtTokens {
+	if usage.OutputTokens < 0 || usage.ThoughtTokens < 0 || usage.OutputTokens > math.MaxInt64-usage.ThoughtTokens {
+		return nil, errors.New("evaluator response has invalid token usage")
+	}
+	if usage.InputTokens == nil {
+		return nil, nil
+	}
+	if *usage.InputTokens < 0 || *usage.InputTokens > math.MaxInt64-usage.OutputTokens-usage.ThoughtTokens {
 		return nil, errors.New("evaluator response has invalid token usage")
 	}
 	return &evaluator.Usage{InputTokens: *usage.InputTokens, OutputTokens: usage.OutputTokens + usage.ThoughtTokens}, nil
