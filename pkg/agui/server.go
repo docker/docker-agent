@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
@@ -667,7 +668,8 @@ func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
 	if !s.headers.forwards {
 		return s.team, nil
 	}
-	return s.team.ForWorkingDir(ctx, s.workingDir)
+	// As at startup, a toolset that cannot be created is skipped.
+	return s.team.ForWorkingDir(agent.WithBestEffortTools(ctx), s.workingDir)
 }
 
 // disposeTeam releases the toolsets of a team runTeam copied.

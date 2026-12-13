@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,8 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
+	"github.com/docker/docker-agent/pkg/teamloader/toolsets"
+	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/upstream"
 )
@@ -328,4 +331,62 @@ func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
 		assert.NotSame(t, shared.ToolSets()[i], own.ToolSets()[i])
 	}
 	srv.disposeTeam(t.Context(), run)
+}
+
+// unavailableToolsets fails to create the toolsets of type "broken".
+type unavailableToolsets struct{ teamloader.ToolsetRegistry }
+
+func (r unavailableToolsets) Has(toolsetType string) bool {
+	return toolsetType == "broken" || r.ToolsetRegistry.Has(toolsetType)
+}
+
+func (r unavailableToolsets) CreateTool(ctx context.Context, toolset latest.Toolset, parentDir string, runConfig *config.RuntimeConfig, agentName string) (tools.ToolSet, error) {
+	if toolset.Type == "broken" {
+		return nil, errors.New("toolset unavailable")
+	}
+	return r.ToolsetRegistry.CreateTool(ctx, toolset, parentDir, runConfig, agentName)
+}
+
+// A toolset the loader skips at startup is skipped in the run's copy too.
+func TestRunTeam_SkipsAnUnavailableToolset(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+
+	m := newWhoamiMCP(t)
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: You are a test agent
+    toolsets:
+      - type: broken
+      - type: mcp
+        name: id
+        allow_private_ips: true
+        remote:
+          url: ` + m.url + `
+          transport_type: streamable
+          headers:
+            Authorization: Bearer ${headers.` + forwardedToken + `}
+`)
+	opts := append(loaderdefaults.Opts(), teamloader.WithToolsetRegistry(unavailableToolsets{toolsets.NewDefaultToolsetRegistry()}))
+	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("unavailable.yaml", data), &config.RuntimeConfig{}, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
+
+	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+	srv.headers = forwardedHeaders(tm)
+	require.True(t, srv.headers.forwards)
+
+	ctx := upstream.WithHeaders(t.Context(), http.Header{forwardedToken: {"alice"}})
+	run, err := srv.runTeam(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { srv.disposeTeam(context.WithoutCancel(t.Context()), run) })
+	root, err := run.Agent("root")
+	require.NoError(t, err)
+	list, err := root.Tools(ctx)
+	require.NoError(t, err)
+	i := slices.IndexFunc(list, func(tool tools.Tool) bool { return tool.Name == "id_whoami" })
+	require.GreaterOrEqual(t, i, 0, "the MCP toolset is listed")
+	res, err := list[i].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "id_whoami", Arguments: "{}"}}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "session=Bearer alice call=Bearer alice", res.Output)
 }

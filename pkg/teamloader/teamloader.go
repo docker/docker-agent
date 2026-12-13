@@ -580,7 +580,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			workspaceConfig := runConfig.Clone()
 			workspaceConfig.WorkingDir = dir
 			workspaceExpander := loadOpts.newExpander(workspaceConfig.EnvProvider())
-			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, true)
+			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, !agent.BestEffortTools(ctx))
 			if err != nil {
 				return nil, err
 			}
