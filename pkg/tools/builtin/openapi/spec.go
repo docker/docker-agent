@@ -96,15 +96,16 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 	}
 
 	r := &specResolver{
-		root:        root,
-		mergedPairs: make(map[[2]string]yaml.MapSlice),
+		root:             root,
+		allowRefSiblings: isOpenAPI31OrLater(version),
+		mergedPairs:      make(map[[2]string]yaml.MapSlice),
 	}
 	doc := &openAPIDocument{}
 
 	if serversRaw, ok := mapLookup(root, "servers"); ok {
 		if servers, ok := serversRaw.([]any); ok {
 			for _, item := range servers {
-				m := r.resolveMapping(item, map[string]bool{})
+				m := r.resolveMapping(item, map[string]bool{}, refSiblingsIgnore)
 				if u, ok := mapLookupString(m, "url"); ok {
 					doc.Servers = append(doc.Servers, openAPIServer{URL: u})
 				}
@@ -113,13 +114,13 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 	}
 
 	if pathsRaw, ok := mapLookup(root, "paths"); ok {
-		pathsMap := r.resolveMapping(pathsRaw, map[string]bool{})
+		pathsMap := r.resolveMapping(pathsRaw, map[string]bool{}, refSiblingsIgnore)
 		for _, entry := range pathsMap {
 			pathStr, ok := entry.Key.(string)
 			if !ok {
 				continue
 			}
-			pathItem := r.resolveMapping(entry.Value, map[string]bool{})
+			pathItem := r.resolveMapping(entry.Value, map[string]bool{}, refSiblingsReference)
 			if pathItem == nil {
 				continue
 			}
@@ -130,7 +131,7 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 				if !ok {
 					continue
 				}
-				opMap := r.resolveMapping(opRaw, map[string]bool{})
+				opMap := r.resolveMapping(opRaw, map[string]bool{}, refSiblingsIgnore)
 				if opMap == nil {
 					continue
 				}
@@ -155,11 +156,31 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 
 const maxResolveSteps = 10000
 
+type refSiblingMode uint8
+
+const (
+	refSiblingsIgnore refSiblingMode = iota
+	refSiblingsReference
+	refSiblingsSchema
+)
+
+func isOpenAPI31OrLater(version string) bool {
+	rest, ok := strings.CutPrefix(version, "3.")
+	if !ok {
+		return false
+	}
+	minorPart, _, _ := strings.Cut(rest, ".")
+	minorPart, _, _ = strings.Cut(minorPart, "-")
+	minor, err := strconv.Atoi(minorPart)
+	return err == nil && minor >= 1
+}
+
 type specResolver struct {
-	root           yaml.MapSlice
-	steps          int
-	budgetExceeded bool
-	mergedPairs    map[[2]string]yaml.MapSlice
+	root             yaml.MapSlice
+	steps            int
+	budgetExceeded   bool
+	allowRefSiblings bool
+	mergedPairs      map[[2]string]yaml.MapSlice
 }
 
 func (r *specResolver) consumeStep() bool {
@@ -200,7 +221,7 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 
 	params := make([]openAPIParameter, 0, len(list))
 	for _, item := range list {
-		pm := r.resolveMapping(item, map[string]bool{})
+		pm := r.resolveMapping(item, map[string]bool{}, refSiblingsReference)
 		if pm == nil {
 			continue
 		}
@@ -254,27 +275,27 @@ func (r *specResolver) parseRequestBody(opMap yaml.MapSlice) *openAPIRequestBody
 	if !ok {
 		return nil
 	}
-	rbMap := r.resolveMapping(rbRaw, map[string]bool{})
+	rbMap := r.resolveMapping(rbRaw, map[string]bool{}, refSiblingsReference)
 	contentRaw, ok := mapLookup(rbMap, "content")
 	if !ok {
 		return nil
 	}
-	contentMap := r.resolveMapping(contentRaw, map[string]bool{})
+	contentMap := r.resolveMapping(contentRaw, map[string]bool{}, refSiblingsIgnore)
 	jsonRaw, ok := mapLookup(contentMap, "application/json")
 	if !ok {
 		return nil
 	}
-	jsonMap := r.resolveMapping(jsonRaw, map[string]bool{})
+	jsonMap := r.resolveMapping(jsonRaw, map[string]bool{}, refSiblingsIgnore)
 	schemaRaw, ok := mapLookup(jsonMap, "schema")
 	if !ok {
 		return nil
 	}
-	schemaMap := r.resolveMapping(schemaRaw, map[string]bool{})
+	schemaMap := r.resolveMapping(schemaRaw, map[string]bool{}, refSiblingsSchema)
 	propsRaw, ok := mapLookup(schemaMap, "properties")
 	if !ok {
 		return nil
 	}
-	propsMap := r.resolveMapping(propsRaw, map[string]bool{})
+	propsMap := r.resolveMapping(propsRaw, map[string]bool{}, refSiblingsIgnore)
 	if propsMap == nil {
 		return nil
 	}
@@ -305,7 +326,7 @@ func (r *specResolver) parseRequestBody(opMap yaml.MapSlice) *openAPIRequestBody
 }
 
 func (r *specResolver) schemaToProperty(raw any) map[string]any {
-	s := r.resolveMapping(raw, map[string]bool{})
+	s := r.resolveMapping(raw, map[string]bool{}, refSiblingsSchema)
 	if s == nil {
 		return map[string]any{"type": "string"}
 	}
@@ -348,12 +369,12 @@ func parseLocalJSONPointer(ref string) (string, bool) {
 	return ptr, true
 }
 
-func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.MapSlice {
-	resolved, _, _ := r.resolveMappingTracked(val, visited)
+func (r *specResolver) resolveMapping(val any, visited map[string]bool, mode refSiblingMode) yaml.MapSlice {
+	resolved, _, _ := r.resolveMappingTracked(val, visited, mode)
 	return resolved
 }
 
-func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool) (resolved yaml.MapSlice, refs []string, truncated bool) {
+func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool, mode refSiblingMode) (resolved yaml.MapSlice, refs []string, truncated bool) {
 	m, ok := asMapSlice(val)
 	if !ok {
 		return nil, nil, false
@@ -367,6 +388,9 @@ func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool) (
 		return nil, nil, false
 	}
 	if visited[ptr] {
+		if mode == refSiblingsSchema {
+			return r.resolveShallowSchema(val), nil, true
+		}
 		return nil, nil, true
 	}
 	if !r.consumeStep() {
@@ -376,17 +400,93 @@ func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool) (
 	defer delete(visited, ptr)
 
 	target := r.resolvePointer(ptr)
-	res, targetRefs, targetTrunc := r.resolveMappingTracked(target, visited)
+	res, targetRefs, targetTrunc := r.resolveMappingTracked(target, visited, mode)
 	if res == nil {
 		return nil, nil, targetTrunc
 	}
 	mergedRefs := append([]string{ptr}, targetRefs...)
-	// Combine OpenAPI 3.1 siblings of $ref as a conjunction with the target.
-	if len(m) == 1 {
+	if !r.allowRefSiblings || len(m) == 1 || mode == refSiblingsIgnore {
 		return res, mergedRefs, targetTrunc
 	}
+	if mode == refSiblingsReference {
+		return applyReferenceObjectSiblings(res, m), mergedRefs, targetTrunc
+	}
+	// Combine OpenAPI 3.1 siblings of $ref as a conjunction with the target.
 	merged, mergeTrunc := r.mergeSchemaSlices(res, m, visited)
 	return merged, mergedRefs, targetTrunc || mergeTrunc
+}
+
+func applyReferenceObjectSiblings(target, refObj yaml.MapSlice) yaml.MapSlice {
+	var out yaml.MapSlice
+	var index map[string]int
+	for _, entry := range refObj {
+		keyStr, ok := entry.Key.(string)
+		if !ok || (keyStr != "summary" && keyStr != "description") {
+			continue
+		}
+		if _, ok := entry.Value.(string); !ok {
+			continue
+		}
+		if out == nil {
+			out = make(yaml.MapSlice, len(target), len(target)+2)
+			copy(out, target)
+			index = buildMapSliceIndex(out, 2)
+		}
+		out = setIndexedMapSliceEntry(out, index, keyStr, entry.Value)
+	}
+	if out == nil {
+		return target
+	}
+	return out
+}
+
+func (r *specResolver) resolveShallowSchema(val any) yaml.MapSlice {
+	return r.resolveShallowSchemaWithSeen(val, map[string]bool{})
+}
+
+func (r *specResolver) resolveShallowSchemaWithSeen(val any, seen map[string]bool) yaml.MapSlice {
+	m, ok := asMapSlice(val)
+	if !ok {
+		return nil
+	}
+	ref, ok := mapLookupString(m, "$ref")
+	if !ok {
+		return stripSchemaRecursionKeys(m)
+	}
+	ptr, ok := parseLocalJSONPointer(ref)
+	if !ok || seen[ptr] {
+		return nil
+	}
+	if !r.consumeStep() {
+		return nil
+	}
+	seen[ptr] = true
+	defer delete(seen, ptr)
+
+	res := r.resolveShallowSchemaWithSeen(r.resolvePointer(ptr), seen)
+	if res == nil {
+		return nil
+	}
+	if !r.allowRefSiblings || len(m) == 1 {
+		return res
+	}
+	siblings := stripSchemaRecursionKeys(m)
+	if len(siblings) == 0 {
+		return res
+	}
+	merged, _ := r.mergeSchemaSlices(res, siblings, seen)
+	return merged
+}
+
+func stripSchemaRecursionKeys(m yaml.MapSlice) yaml.MapSlice {
+	out := make(yaml.MapSlice, 0, len(m))
+	for _, item := range m {
+		if k, ok := item.Key.(string); ok && (k == "$ref" || k == "properties") {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 func pureLocalRefPtr(val any) (string, bool) {
@@ -453,10 +553,16 @@ func schemaTypeFromMap(m yaml.MapSlice) string {
 	if !ok {
 		return "string"
 	}
-	if types := schemaTypeList(raw); len(types) > 0 {
-		return types[0]
+	types := schemaTypeList(raw)
+	if len(types) == 0 {
+		return "string"
 	}
-	return "string"
+	for _, t := range types {
+		if t != "null" {
+			return t
+		}
+	}
+	return types[0]
 }
 
 func normalizeYAMLValue(val any) any {
@@ -577,8 +683,8 @@ func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, index map[string]int, k
 			}
 		}
 	case "properties":
-		a, aRefs, aTrunc := r.resolveMappingTracked(prev, visited)
-		b, bRefs, bTrunc := r.resolveMappingTracked(val, visited)
+		a, aRefs, aTrunc := r.resolveMappingTracked(prev, visited, refSiblingsIgnore)
+		b, bRefs, bTrunc := r.resolveMappingTracked(val, visited, refSiblingsIgnore)
 		if a != nil && b != nil {
 			undo := markVisited(visited, aRefs, bRefs)
 			defer undo()
@@ -768,8 +874,8 @@ func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[s
 				continue
 			}
 		}
-		prevResolved, prevRefs, prevTrunc := r.resolveMappingTracked(prev, visited)
-		nextResolved, nextRefs, nextTrunc := r.resolveMappingTracked(entry.Value, visited)
+		prevResolved, prevRefs, prevTrunc := r.resolveMappingTracked(prev, visited, refSiblingsSchema)
+		nextResolved, nextRefs, nextTrunc := r.resolveMappingTracked(entry.Value, visited, refSiblingsSchema)
 		subTrunc := prevTrunc || nextTrunc
 		switch {
 		case prevResolved != nil && nextResolved != nil:
@@ -828,16 +934,20 @@ func intersectSchemaTypes(prev, next any) (combined any, valid, disjoint bool) {
 		return nil, false, false
 	}
 	var out []string
+	bothNumber := slices.Contains(a, "number") && slices.Contains(b, "number")
 	for _, t := range a {
-		if slices.Contains(b, t) && !slices.Contains(out, t) {
-			out = append(out, t)
+		if slices.Contains(b, t) {
+			if !slices.Contains(out, t) {
+				out = append(out, t)
+			}
+			continue
 		}
-	}
-	if !slices.Contains(out, "number") &&
-		((slices.Contains(a, "integer") && slices.Contains(b, "number")) ||
-			(slices.Contains(a, "number") && slices.Contains(b, "integer"))) &&
-		!slices.Contains(out, "integer") {
-		out = append(out, "integer")
+		if !bothNumber &&
+			((t == "number" && slices.Contains(b, "integer")) ||
+				(t == "integer" && slices.Contains(b, "number"))) &&
+			!slices.Contains(out, "integer") {
+			out = append(out, "integer")
+		}
 	}
 	if len(out) == 0 {
 		return nil, false, true

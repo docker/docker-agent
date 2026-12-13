@@ -996,6 +996,29 @@ func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
 								"$ref": "#/components/schemas/OnlyString",
 								"type": "integer"
 							}
+						},
+						{
+							"name": "nullable_number_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NumberOrNull",
+								"type": ["integer", "null"]
+							}
+						},
+						{
+							"name": "null_first_number_int",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/NullOrNumber",
+								"type": ["null", "integer"]
+							}
+						},
+						{
+							"name": "direct_null_first",
+							"in": "query",
+							"schema": {
+								"type": ["null", "string"]
+							}
 						}
 					],
 					"requestBody": {
@@ -1018,6 +1041,7 @@ func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
 				"OnlyA": {"type": "string", "enum": ["a"]},
 				"NumEnum": {"type": "number", "enum": [1, {"v": [2]}, 3]},
 				"NumberOrNull": {"type": ["number", "null"]},
+				"NullOrNumber": {"type": ["null", "number"]},
 				"IntOnly": {"type": "integer"},
 				"OnlyString": {"type": "string"},
 				"BodyWithCount": {
@@ -1036,7 +1060,7 @@ func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
 	require.Len(t, doc.Paths[0].Operations, 1)
 
 	op := doc.Paths[0].Operations[0].Operation
-	require.Len(t, op.Parameters, 5)
+	require.Len(t, op.Parameters, 8)
 
 	// Disjoint enum intersection preserves an explicit empty enum slice.
 	enumEmpty, ok := op.Parameters[0].Schema["enum"]
@@ -1054,6 +1078,11 @@ func TestParseOpenAPISpec_RefSiblingEdgeCases(t *testing.T) {
 	disjointEnum, ok := op.Parameters[4].Schema["enum"]
 	require.True(t, ok)
 	assert.Equal(t, []any{}, disjointEnum)
+
+	// Nullable unions collapse to the non-null intersected type regardless of null position.
+	assert.Equal(t, "integer", op.Parameters[5].Schema["type"])
+	assert.Equal(t, "integer", op.Parameters[6].Schema["type"])
+	assert.Equal(t, "string", op.Parameters[7].Schema["type"])
 
 	// Overlapping properties merge constraints instead of overwriting.
 	require.NotNil(t, op.RequestBody)
@@ -1145,7 +1174,236 @@ func TestParseOpenAPISpec_OverlappingPropertyRefs(t *testing.T) {
 	require.NotNil(t, nodeBody)
 	require.Len(t, nodeBody.Properties, 1)
 	assert.Equal(t, "child", nodeBody.Properties[0].Name)
+	assert.Equal(t, "object", nodeBody.Properties[0].Schema["type"])
 	assert.Equal(t, "nested", nodeBody.Properties[0].Schema["description"])
+}
+
+func TestParseOpenAPISpec_RefSiblingVersionAndObjectRules(t *testing.T) {
+	t.Parallel()
+
+	t.Run("openapi 3.0 ignores ref siblings", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.0.3",
+			"info": {"title": "OAS 3.0 Refs", "version": "1.0.0"},
+			"paths": {
+				"/items": {
+					"post": {
+						"operationId": "createItem",
+						"parameters": [
+							{
+								"$ref": "#/components/parameters/SharedParam",
+								"description": "ignored",
+								"required": true,
+								"name": "other"
+							},
+							{
+								"name": "mode",
+								"in": "query",
+								"schema": {
+									"$ref": "#/components/schemas/Mode",
+									"enum": ["b"],
+									"description": "ignored"
+								}
+							}
+						],
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {
+										"$ref": "#/components/schemas/BaseBody",
+										"required": ["extra"],
+										"properties": {
+											"extra": {"type": "integer"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"parameters": {
+					"SharedParam": {
+						"name": "q",
+						"in": "query",
+						"description": "shared",
+						"required": false,
+						"schema": {"type": "string"}
+					}
+				},
+				"schemas": {
+					"Mode": {
+						"type": "string",
+						"enum": ["a", "b"],
+						"description": "base"
+					},
+					"BaseBody": {
+						"type": "object",
+						"required": ["id"],
+						"properties": {
+							"id": {"type": "string"}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		op := doc.Paths[0].Operations[0].Operation
+		require.Len(t, op.Parameters, 2)
+
+		assert.Equal(t, "q", op.Parameters[0].Name)
+		assert.Equal(t, "shared", op.Parameters[0].Description)
+		assert.False(t, op.Parameters[0].Required)
+
+		assert.Equal(t, []any{"a", "b"}, op.Parameters[1].Schema["enum"])
+		assert.Equal(t, "base", op.Parameters[1].Schema["description"])
+
+		require.NotNil(t, op.RequestBody)
+		assert.Equal(t, []string{"id"}, op.RequestBody.Required)
+		require.Len(t, op.RequestBody.Properties, 1)
+		assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	})
+
+	t.Run("openapi 3.1 non-schema reference objects only override summary and description", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "OAS 3.1 Reference Objects", "version": "1.0.0"},
+			"paths": {
+				"/items": {
+					"post": {
+						"operationId": "createItem",
+						"parameters": [
+							{
+								"$ref": "#/components/parameters/SharedParam",
+								"description": "custom",
+								"summary": "ignored",
+								"name": "other",
+								"in": "path",
+								"required": true,
+								"schema": {"type": "integer"}
+							}
+						],
+						"requestBody": {
+							"$ref": "#/components/requestBodies/SharedBody",
+							"content": {
+								"application/json": {
+									"schema": {
+										"type": "object",
+										"properties": {
+											"injected": {"type": "string"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"parameters": {
+					"SharedParam": {
+						"name": "q",
+						"in": "query",
+						"description": "shared",
+						"required": false,
+						"schema": {"type": "string"}
+					}
+				},
+				"requestBodies": {
+					"SharedBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"type": "object",
+									"properties": {
+										"id": {"type": "string"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		op := doc.Paths[0].Operations[0].Operation
+		require.Len(t, op.Parameters, 1)
+
+		assert.Equal(t, "q", op.Parameters[0].Name)
+		assert.Equal(t, "query", op.Parameters[0].In)
+		assert.Equal(t, "custom", op.Parameters[0].Description)
+		assert.False(t, op.Parameters[0].Required)
+		assert.Equal(t, "string", op.Parameters[0].Schema["type"])
+
+		require.NotNil(t, op.RequestBody)
+		require.Len(t, op.RequestBody.Properties, 1)
+		assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	})
+
+	t.Run("recursive property truncation preserves type and enforces incompatible constraints", func(t *testing.T) {
+		t.Parallel()
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Recursive Truncation", "version": "1.0.0"},
+			"paths": {
+				"/nodes": {
+					"post": {
+						"operationId": "createNode",
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {
+										"$ref": "#/components/schemas/NodeAlias",
+										"properties": {
+											"child": {"description": "nested"},
+											"bad": {"type": "string", "description": "wrong"}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {
+				"schemas": {
+					"NodeAlias": {"$ref": "#/components/schemas/Node"},
+					"Node": {
+						"type": "object",
+						"properties": {
+							"child": {"$ref": "#/components/schemas/NodeAlias"},
+							"bad": {"$ref": "#/components/schemas/NodeAlias"}
+						}
+					}
+				}
+			}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		body := doc.Paths[0].Operations[0].Operation.RequestBody
+		require.NotNil(t, body)
+		require.Len(t, body.Properties, 2)
+
+		assert.Equal(t, "child", body.Properties[0].Name)
+		assert.Equal(t, "object", body.Properties[0].Schema["type"])
+		assert.Equal(t, "nested", body.Properties[0].Schema["description"])
+
+		assert.Equal(t, "bad", body.Properties[1].Name)
+		badEnum, ok := body.Properties[1].Schema["enum"]
+		require.True(t, ok)
+		assert.Equal(t, []any{}, badEnum)
+	})
 }
 
 func TestParseOpenAPISpec_NestedRecursivePropertyRefs(t *testing.T) {
