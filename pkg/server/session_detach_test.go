@@ -752,17 +752,20 @@ func TestDetachRuntime_FailedDeleteRetryRemovesAttachment(t *testing.T) {
 	rs.deleteInFlight = 1
 	sm.mux.Unlock()
 
+	retried := false
 	sm.onDetachDeleteSkip = func() {
+		retried = true
 		sm.mux.Lock()
 		rs.deleteInFlight = 0
 		sm.mux.Unlock()
-		// The drain still holds streaming, so this retry loses TryLock.
+		// The failed delete's callback: it runs once, so it must be able to
+		// finish the teardown on its own.
 		sm.finishDetach(sess.ID, rs)
+		_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
+		assert.False(t, stillRegistered, "a failed delete must not leave the closed attachment registered")
 	}
 	sm.finishDetach(sess.ID, rs)
-
-	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
-	assert.False(t, stillRegistered, "a failed delete must not leave the closed attachment registered")
+	assert.True(t, retried)
 }
 
 // TestDetachRuntime_ReattachKeepsWriteFinishedBeforeAttach checks that a model
@@ -943,4 +946,140 @@ func TestFinishDetach_CoalescesModelSwitchDrains(t *testing.T) {
 		_, ok := sm.runtimeSessions.Load(sess.ID)
 		return !ok
 	}, 10*time.Second, time.Millisecond, "the single drain must still remove the attachment")
+}
+
+// TestDetachRuntime_ReattachLockWaitsForHandoff checks that a direct run, which
+// only takes the attachment's stream guard, cannot start its first turn before
+// the replacement runtime has the inherited model.
+func TestDetachRuntime_ReattachLockWaitsForHandoff(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	attachment := sm.AttachRuntime(ctx, sess.ID, newModelSwitchingRuntime(nil), sess)
+	attachment.Lock()
+
+	modelWrite := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-5")
+		modelWrite <- err
+	}()
+	<-store.entered
+
+	attachment.Detach()
+	newRT := newModelSwitchingRuntime(nil)
+	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, sess.Clone())
+
+	firstTurnModel := make(chan string, 1)
+	go func() {
+		replacement.Lock()
+		defer replacement.Unlock()
+		model, _ := newRT.agentModel("root")
+		firstTurnModel <- model
+	}()
+	select {
+	case model := <-firstTurnModel:
+		t.Fatalf("the run started before the handoff finished, with model %q", model)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(store.release)
+	require.NoError(t, <-modelWrite)
+	assert.Equal(t, "openai/gpt-5", <-firstTurnModel)
+
+	attachment.Unlock()
+	replacement.Detach()
+}
+
+// gatedFailingStore holds the first UpdateSession open until release is closed
+// and then fails it; later writes go straight through.
+type gatedFailingStore struct {
+	session.Store
+
+	once    sync.Once
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *gatedFailingStore) UpdateSession(ctx context.Context, sess *session.Session) error {
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+		return errors.New("synthetic store failure")
+	}
+	return s.Store.UpdateSession(ctx, sess)
+}
+
+// TestDetachRuntime_ReattachDropsRejectedMutations checks that a metadata write
+// which fails while a same-ID replacement is waiting for it is not carried over,
+// neither to the replacement's session nor to the store by its next write.
+func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
+	t.Parallel()
+
+	for name, mutate := range map[string]func(context.Context, *SessionManager, string) error{
+		"permissions": func(ctx context.Context, sm *SessionManager, id string) error {
+			return sm.UpdateSessionPermissions(ctx, id, &session.PermissionsConfig{Allow: []string{"shell"}})
+		},
+		"safety policy": func(ctx context.Context, sm *SessionManager, id string) error {
+			return sm.SetSessionSafetyPolicy(ctx, id, session.SafetyPolicyAutonomous)
+		},
+		"title": func(ctx context.Context, sm *SessionManager, id string) error {
+			return sm.UpdateSessionTitle(ctx, id, "rejected")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := &gatedFailingStore{
+				Store:   session.NewInMemorySessionStore(),
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+			attachment.Lock()
+
+			write := make(chan error, 1)
+			go func() { write <- mutate(ctx, sm, sess.ID) }()
+			<-store.entered
+
+			attachment.Detach()
+			clone := sess.Clone()
+			replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
+			close(store.release)
+			require.Error(t, <-write)
+
+			// Lock returns once the handoff has finished.
+			replacement.Lock()
+			replacement.Unlock()
+			attachment.Unlock()
+
+			assertUntouched := func(s *session.Session) {
+				assert.Nil(t, s.Permissions)
+				assert.Empty(t, s.GetSafetyPolicy())
+				assert.False(t, s.ToolsApproved)
+			}
+			assertUntouched(clone)
+			assert.NotEqual(t, "rejected", clone.TitleSnapshot())
+
+			require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+			stored, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			assertUntouched(stored)
+
+			replacement.Detach()
+		})
+	}
 }

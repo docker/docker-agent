@@ -70,6 +70,11 @@ type activeRuntimes struct {
 	// drainPending limits a blocked modelSwitch to one finishDetach waiter.
 	// Idle list/status probes otherwise queue a goroutine per poll.
 	drainPending atomic.Bool
+
+	// handoffDone is closed once an asynchronous same-ID handoff has finished.
+	// Nil when AttachRuntime completed the handoff before returning. Set
+	// before AttachRuntime returns and never reassigned.
+	handoffDone chan struct{}
 }
 
 // unlockModelSwitch releases modelSwitch and, if a same-ID replacement is
@@ -77,6 +82,7 @@ type activeRuntimes struct {
 // replacement's session inherits them before its own writes persist.
 func (rs *activeRuntimes) unlockModelSwitch(commits ...func(*session.Session)) {
 	rs.handoffMu.Lock()
+	defer rs.handoffMu.Unlock()
 	if rs.handoffWaiting {
 		for _, fn := range commits {
 			if fn != nil {
@@ -85,7 +91,6 @@ func (rs *activeRuntimes) unlockModelSwitch(commits ...func(*session.Session)) {
 		}
 	}
 	rs.modelSwitch.Unlock()
-	rs.handoffMu.Unlock()
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
@@ -117,9 +122,9 @@ type SessionManager struct {
 	// the manager teardown in DeleteSession.
 	afterStoreDelete func()
 
-	// onDetachDeleteSkip runs while finishDetach still holds streaming, after
-	// it left a closing attachment registered because a delete is in flight.
-	// Tests retry finishDetach in that window. Nil outside tests.
+	// onDetachDeleteSkip runs right after finishDetach left a closing
+	// attachment registered because a delete is in flight: the earliest point
+	// that delete can complete. Test seam.
 	onDetachDeleteSkip func()
 	// onDetachDrain runs when a modelSwitch drain goroutine is spawned.
 	onDetachDrain func()
@@ -599,6 +604,7 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 		sm.applyInheritedModels(context.WithoutCancel(ctx), sessionID, rs, inheritedBefore)
 		rs.unlockModelSwitch()
 	} else if waitAsync {
+		rs.handoffDone = make(chan struct{})
 		go sm.drainReplacedAttachment(context.WithoutCancel(ctx), sessionID, prev, rs, deleteWait)
 	}
 	sm.markReady()
@@ -613,6 +619,7 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 // was set and so never landed in handoffCommits, and applies the resulting
 // model to the replacement runtime before a run can start.
 func (sm *SessionManager) drainReplacedAttachment(ctx context.Context, sessionID string, prev, rs *activeRuntimes, deleteWait <-chan struct{}) {
+	defer close(rs.handoffDone)
 	if deleteWait != nil {
 		<-deleteWait
 		if prev.deleted.Load() || rs.deleted.Load() {
@@ -733,7 +740,16 @@ type RuntimeAttachment struct {
 }
 
 // Lock implements [sync.Locker] on the attachment's stream guard.
-func (a *RuntimeAttachment) Lock() { a.rs.streaming.Lock() }
+//
+// On a same-ID replacement it first waits for the handoff from the previous
+// attachment, so a direct run cannot start on the model that attachment was
+// still changing.
+func (a *RuntimeAttachment) Lock() {
+	if a.rs.handoffDone != nil {
+		<-a.rs.handoffDone
+	}
+	a.rs.streaming.Lock()
+}
 
 // Unlock releases the attachment's stream guard. When the attachment was
 // detached while its stream was still running, this is where the manager can
@@ -836,13 +852,6 @@ func (a *RuntimeAttachment) ownsSessionLocked() bool {
 // same guard for a moment, so a detach that lands during one of those probes
 // must be finished by the probe's release.
 func (sm *SessionManager) finishDetach(sessionID string, rs *activeRuntimes) {
-	sm.finishDetachPass(sessionID, rs, true)
-}
-
-// finishDetachPass is finishDetach. retryAfterDeleteSkip is set on the first
-// pass only: a failed DELETE can call back while this pass still holds
-// streaming, lose TryLock, and never retry on its own.
-func (sm *SessionManager) finishDetachPass(sessionID string, rs *activeRuntimes, retryAfterDeleteSkip bool) {
 	if !rs.closing.Load() {
 		return
 	}
@@ -878,8 +887,9 @@ func (sm *SessionManager) finishDetachPass(sessionID string, rs *activeRuntimes,
 
 	// A DeleteSession in flight owns the teardown: the entry has to stay
 	// visible so a same-ID reattach learns the outcome. A failed delete calls
-	// finishDetach again. If that retry arrives before streaming is released,
-	// its TryLock fails; this pass tries once more after the unlock.
+	// finishDetach again after clearing deleteInFlight under sm.mux. Both
+	// guards are released before sm.mux so that call cannot find them still
+	// held by this one, whenever the delete completes.
 	skippedForDelete := false
 	sm.mux.Lock()
 	if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == rs {
@@ -889,14 +899,11 @@ func (sm *SessionManager) finishDetachPass(sessionID string, rs *activeRuntimes,
 			skippedForDelete = true
 		}
 	}
-	sm.mux.Unlock()
 	rs.modelSwitch.Unlock()
-	if skippedForDelete && retryAfterDeleteSkip && sm.onDetachDeleteSkip != nil {
-		sm.onDetachDeleteSkip()
-	}
 	rs.streaming.Unlock()
-	if skippedForDelete && retryAfterDeleteSkip {
-		sm.finishDetachPass(sessionID, rs, false)
+	sm.mux.Unlock()
+	if skippedForDelete && sm.onDetachDeleteSkip != nil {
+		sm.onDetachDeleteSkip()
 	}
 }
 
@@ -2073,9 +2080,13 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
+		var oldPolicy, oldPrior session.SafetyPolicy
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			oldPolicy, oldPrior = sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			sess.SetSafetyPolicy(policy)
-		}, nil, func() func(*session.Session) {
+		}, func() {
+			sess.RestoreSafetyState(oldPolicy, oldPrior)
+		}, func() func(*session.Session) {
 			return func(s *session.Session) { s.SetSafetyPolicy(policy) }
 		})
 	}
@@ -2096,9 +2107,13 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
+		var oldPerms *session.PermissionsConfig
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			oldPerms = sess.ClonePermissions()
 			sess.SetPermissions(perms)
-		}, nil, func() func(*session.Session) {
+		}, func() {
+			sess.SetPermissions(oldPerms)
+		}, func() func(*session.Session) {
 			cloned := perms.Clone()
 			return func(s *session.Session) { s.SetPermissions(cloned) }
 		})
@@ -2154,9 +2169,13 @@ func (sm *SessionManager) UpdateSessionTitle(ctx context.Context, sessionID, tit
 		sess := rt.session
 		sm.mux.Unlock()
 		slog.DebugContext(ctx, "Updated title for active session", "session_id", sessionID, "title", title)
+		var oldTitle string
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			oldTitle = sess.TitleSnapshot()
 			sess.SetTitle(title)
-		}, nil, func() func(*session.Session) {
+		}, func() {
+			sess.SetTitle(oldTitle)
+		}, func() func(*session.Session) {
 			return func(s *session.Session) { s.SetTitle(title) }
 		})
 	}
@@ -2192,9 +2211,13 @@ func (sm *SessionManager) generateTitle(ctx context.Context, sess *session.Sessi
 
 	// Persist only while this exact live session remains active.
 	rs, ok := sm.runtimeSessions.Load(sess.ID)
+	var oldTitle string
 	if !ok || sm.updateActiveSession(ctx, sess.ID, rs, sess, func() {
+		oldTitle = sess.TitleSnapshot()
 		sess.SetTitle(title)
-	}, nil, func() func(*session.Session) {
+	}, func() {
+		sess.SetTitle(oldTitle)
+	}, func() func(*session.Session) {
 		return func(s *session.Session) { s.SetTitle(title) }
 	}) != nil {
 		return
