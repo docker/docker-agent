@@ -3,13 +3,13 @@ package openapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -671,44 +671,130 @@ func TestOpenAPITool_EnumAndDefaultValueTypes(t *testing.T) {
 	}
 }
 
-type stubNodeDecoder struct {
-	value any
-	err   error
-}
-
-func (d stubNodeDecoder) Decode(target any) error {
-	*target.(*any) = d.value
-	return d.err
-}
-
-func TestYAMLNodeToValue(t *testing.T) {
+func TestNormalizeYAMLValue(t *testing.T) {
 	t.Parallel()
 
 	for _, tt := range []struct {
-		name  string
-		value any
+		name string
+		in   any
+		want any
 	}{
-		{"string", "active"},
-		{"integer", 25},
-		{"float", 1.5},
-		{"boolean", false},
-		{"null", nil},
-		{"sequence", []any{1, "two", nil}},
-		{"mapping", map[string]any{"enabled": true}},
+		{"string", "active", "active"},
+		{"uint64 to int", uint64(25), 25},
+		{"int64 to int", int64(-3), -3},
+		{"float", 1.5, 1.5},
+		{"boolean", false, false},
+		{"null", nil, nil},
+		{"sequence", []any{uint64(1), "two", nil}, []any{1, "two", nil}},
+		{"ordered map", yaml.MapSlice{{Key: "enabled", Value: true}, {Key: "count", Value: uint64(2)}}, map[string]any{"enabled": true, "count": 2}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.value, yamlNodeToValue(stubNodeDecoder{value: tt.value}, "fallback"))
+			assert.Equal(t, tt.want, normalizeYAMLValue(tt.in))
 		})
 	}
 }
 
-func TestYAMLNodeToValue_DecodeError(t *testing.T) {
+func TestParseOpenAPISpec_YAMLAndRefs(t *testing.T) {
 	t.Parallel()
 
-	decoder := stubNodeDecoder{value: "partial", err: errors.New("decode failed")}
-	assert.Equal(t, "raw value", yamlNodeToValue(decoder, "raw value"))
-	assert.Empty(t, yamlNodeToValue(decoder, ""))
+	yamlSpec := `
+openapi: "3.1.0"
+info:
+  title: Ref API
+  version: "1.0.0"
+servers:
+  - url: https://api.example.com/v1
+paths:
+  /items/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ItemID"
+    post:
+      operationId: updateItem
+      requestBody:
+        $ref: "#/components/requestBodies/ItemUpdate"
+      responses:
+        "200":
+          description: ok
+components:
+  parameters:
+    ItemID:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: [string, "null"]
+  requestBodies:
+    ItemUpdate:
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/UpdatePayload"
+  schemas:
+    UpdatePayload:
+      type: object
+      required: [count]
+      properties:
+        count:
+          $ref: "#/components/schemas/Count"
+    Count:
+      type: [integer, "null"]
+      default: 10
+`
+	doc, err := parseOpenAPISpec([]byte(yamlSpec))
+	require.NoError(t, err)
+	require.Len(t, doc.Servers, 1)
+	assert.Equal(t, "https://api.example.com/v1", doc.Servers[0].URL)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	assert.Equal(t, "updateItem", op.OperationID)
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, "id", op.Parameters[0].Name)
+	assert.True(t, op.Parameters[0].Required)
+	assert.Equal(t, "string", op.Parameters[0].Schema["type"])
+
+	require.NotNil(t, op.RequestBody)
+	require.Len(t, op.RequestBody.Properties, 1)
+	assert.Equal(t, "count", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "integer", op.RequestBody.Properties[0].Schema["type"])
+	assert.Equal(t, 10, op.RequestBody.Properties[0].Schema["default"])
+	assert.Equal(t, []string{"count"}, op.RequestBody.Required)
+}
+
+func TestParseOpenAPISpec_CircularRefAndInvalid(t *testing.T) {
+	t.Parallel()
+
+	circularSpec := `{
+		"openapi": "3.0.0",
+		"paths": {
+			"/loop": {
+				"get": {
+					"operationId": "loop",
+					"parameters": [{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/A"}}]
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"A": {"$ref": "#/components/schemas/B"},
+				"B": {"$ref": "#/components/schemas/A"}
+			}
+		}
+	}`
+	doc, err := parseOpenAPISpec([]byte(circularSpec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths[0].Operations[0].Operation.Parameters, 1)
+	assert.Equal(t, "string", doc.Paths[0].Operations[0].Operation.Parameters[0].Schema["type"])
+
+	_, err = parseOpenAPISpec([]byte(`not: [valid`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "failed to parse OpenAPI spec")
+
+	_, err = parseOpenAPISpec([]byte(`{"info": {"title": "no version"}}`))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "missing openapi version field")
 }
 
 type testEnvProvider map[string]string

@@ -1,60 +1,46 @@
-//go:build cgo
-
 package treesitter
 
 import (
 	"bytes"
 	"context"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
 
-	sitter "github.com/smacker/go-tree-sitter"
-	"github.com/smacker/go-tree-sitter/golang"
-
 	"github.com/docker/docker-agent/pkg/rag/chunk"
 )
 
-// DocumentProcessor uses tree-sitter to build syntax trees for source
-// files and produce semantically aligned chunks (e.g., whole functions) while
-// still respecting a maximum chunk size where possible.
-//
-// NOTE: To keep the initial implementation minimal, this currently supports
-// Go source files via the golang grammar. The design is intentionally generic
-// so we can add more languages incrementally.
-//
-// The processor is thread-safe: it creates a new parser for each Process()
-// call since the underlying tree-sitter C library is not thread-safe.
+// DocumentProcessor uses Go's AST parser to extract top-level functions and
+// methods as semantically aligned chunks while respecting the chunk size budget.
 type DocumentProcessor struct {
 	chunkSize    int
 	chunkOverlap int
-	langByExt    map[string]*sitter.Language
-	functionNode map[string]func(*sitter.Node) bool
 	textFallback *chunk.TextDocumentProcessor
 }
 
-// NewDocumentProcessor creates a new document processor instance with a
-// language mapping that can be expanded over time. Falls back to text chunking
-// for unsupported file types.
+// NewDocumentProcessor creates a new AST-aware document processor for Go files,
+// falling back to text chunking for unsupported file types.
 func NewDocumentProcessor(chunkSize, chunkOverlap int, respectWordBoundaries bool) *DocumentProcessor {
-	// Currently only Go is wired; more languages can be added later.
-	langByExt := map[string]*sitter.Language{
-		".go": golang.GetLanguage(),
-	}
-
-	functionNode := map[string]func(*sitter.Node) bool{
-		".go": isGoFunctionLike,
-	}
-
 	return &DocumentProcessor{
 		chunkSize:    chunkSize,
 		chunkOverlap: chunkOverlap,
-		langByExt:    langByExt,
-		functionNode: functionNode,
 		textFallback: chunk.NewTextDocumentProcessor(chunkSize, chunkOverlap, respectWordBoundaries),
 	}
+}
+
+type parsedFunction struct {
+	decl      *ast.FuncDecl
+	startByte int
+	funcStart int
+	funcEnd   int
+	startLine int
+	endLine   int
 }
 
 // Process implements chunk.DocumentProcessor.
@@ -66,78 +52,41 @@ func (p *DocumentProcessor) Process(ctx context.Context, path string, content []
 		"chunk_overlap", p.chunkOverlap)
 
 	ext := strings.ToLower(filepath.Ext(path))
-	lang, ok := p.langByExt[ext]
-	if !ok {
+	if ext != ".go" {
 		slog.DebugContext(ctx, "[TreeSitter] Unsupported file extension, falling back to text chunking",
 			"path", path,
 			"extension", ext)
 		return p.textFallback.Process(ctx, path, content)
 	}
 
-	slog.DebugContext(ctx, "[TreeSitter] Language detected",
-		"path", path,
-		"extension", ext)
-
-	// Create a new parser for each call to ensure thread-safety
-	parser := sitter.NewParser()
-	parser.SetLanguage(lang)
-
-	slog.DebugContext(ctx, "[TreeSitter] Parsing source code with tree-sitter",
-		"path", path)
-
-	// Use ParseCtx instead of deprecated Parse
-	tree, err := parser.ParseCtx(ctx, nil, content)
-	if err != nil || tree == nil || tree.RootNode() == nil {
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, path, content, parser.ParseComments)
+	if err != nil || file == nil {
 		slog.DebugContext(ctx, "[TreeSitter] Parsing failed, falling back to text chunking",
 			"path", path,
 			"error", err)
 		return p.textFallback.Process(ctx, path, content)
 	}
 
-	slog.DebugContext(ctx, "[TreeSitter] Successfully parsed source code",
-		"path", path)
-
-	root := tree.RootNode()
-	packageName := extractPackageName(root, content)
-	fnFilter, ok := p.functionNode[ext]
-	if !ok {
-		slog.DebugContext(ctx, "[TreeSitter] No function filter defined for extension, falling back to text chunking",
-			"path", path,
-			"extension", ext)
-		return p.textFallback.Process(ctx, path, content)
-	}
-
-	// Extract function-like nodes.
-	var funcNodes []*sitter.Node
-	var walk func(*sitter.Node)
-	walk = func(n *sitter.Node) {
-		if fnFilter(n) {
-			funcNodes = append(funcNodes, n)
-			return
-		}
-		for i := range int(n.ChildCount()) {
-			child := n.Child(i)
-			if child == nil {
-				continue
-			}
-			walk(child)
-		}
-	}
-	walk(root)
-
+	funcDecls := extractGoFunctions(fset, file, content)
 	slog.DebugContext(ctx, "[TreeSitter] Extracted function nodes from syntax tree",
 		"path", path,
-		"function_count", len(funcNodes))
+		"function_count", len(funcDecls))
 
-	// If we didn't find any function-like nodes, fall back to text chunking.
-	if len(funcNodes) == 0 {
+	if len(funcDecls) == 0 {
 		slog.DebugContext(ctx, "[TreeSitter] No function nodes found, falling back to text chunking",
 			"path", path)
 		return p.textFallback.Process(ctx, path, content)
 	}
 
-	// Group functions into chunks under the size budget where possible, without
-	// ever splitting a single function across chunks.
+	packageName := ""
+	if file.Name != nil {
+		packageName = file.Name.Name
+	}
+	if packageName == "" {
+		packageName = scanPackageName(content)
+	}
+
 	text := string(content)
 	var chunksOut []chunk.Chunk
 	index := 0
@@ -161,101 +110,51 @@ func (p *DocumentProcessor) Process(ctx context.Context, path string, content []
 			Content:  c,
 			Metadata: buildChunkMetadata(chunkFunctions),
 		})
-		slog.DebugContext(ctx, "[TreeSitter] Created code-aware chunk",
-			"chunk_index", index,
-			"chunk_content", c)
 		index++
 		buf.Reset()
 		currentLen = 0
 		chunkFunctions = nil
 	}
 
-	for funcIdx, fn := range funcNodes {
-		// Find any comments that precede this function
-		start := int(findPrecedingComments(fn, content))
-		end := int(fn.EndByte())
-		if start < 0 || end <= start || end > len(text) {
-			slog.DebugContext(ctx, "[TreeSitter] Skipping function node with invalid byte range",
-				"path", path,
-				"function_index", funcIdx,
-				"start_byte", start,
-				"end_byte", end)
+	for _, fn := range funcDecls {
+		if fn.startByte < 0 || fn.funcEnd <= fn.startByte || fn.funcEnd > len(text) {
 			continue
 		}
 
-		fnText := strings.TrimSpace(text[start:end])
+		fnText := strings.TrimSpace(text[fn.startByte:fn.funcEnd])
 		if fnText == "" {
-			slog.DebugContext(ctx, "[TreeSitter] Skipping empty function node",
-				"path", path,
-				"function_index", funcIdx)
 			continue
 		}
 
 		fnLen := utf8.RuneCountInString(fnText)
-		fnType := fn.Type()
-
 		docText := ""
-		funcStart := int(fn.StartByte())
-		if start >= 0 && funcStart <= len(content) && start < funcStart {
-			docText = string(content[start:funcStart])
+		if fn.startByte < fn.funcStart && fn.funcStart <= len(content) {
+			docText = string(content[fn.startByte:fn.funcStart])
 		}
 
-		slog.DebugContext(ctx, "[TreeSitter] Processing function node",
-			"path", path,
-			"function_index", funcIdx,
-			"function_type", fnType,
-			"function_length", fnLen,
-			"current_chunk_length", currentLen,
-			"chunk_size_limit", p.chunkSize)
-
-		// If the function alone is larger than chunkSize, emit it as its own
-		// chunk to avoid splitting function bodies.
+		// Keep oversized functions intact in a dedicated chunk.
 		if p.chunkSize > 0 && fnLen > p.chunkSize {
-			slog.DebugContext(ctx, "[TreeSitter] Function exceeds chunk size, creating dedicated chunk",
-				"path", path,
-				"function_index", funcIdx,
-				"function_length", fnLen,
-				"chunk_size_limit", p.chunkSize,
-				"chunk_index", index)
 			flush()
-			meta := buildFunctionMetadata(fn, content, packageName, docText)
+			meta := buildFunctionMetadata(fset, fn, content, packageName, docText)
 			chunksOut = append(chunksOut, chunk.Chunk{
 				Index:    index,
 				Content:  fnText,
 				Metadata: buildChunkMetadata([]functionMetadata{meta}),
 			})
-			slog.DebugContext(ctx, "[TreeSitter] Created code-aware chunk for large function",
-				"chunk_index", index,
-				"chunk_content", fnText)
 			index++
 			continue
 		}
 
-		// If adding this function would exceed the budget, flush and start new.
 		if p.chunkSize > 0 && currentLen > 0 && currentLen+fnLen > p.chunkSize {
-			slog.DebugContext(ctx, "[TreeSitter] Adding function would exceed chunk size, flushing current chunk",
-				"path", path,
-				"function_index", funcIdx,
-				"current_chunk_length", currentLen,
-				"function_length", fnLen,
-				"total_would_be", currentLen+fnLen,
-				"chunk_size_limit", p.chunkSize,
-				"chunk_index", index)
 			flush()
 		}
-
-		slog.DebugContext(ctx, "[TreeSitter] Adding function to current chunk",
-			"path", path,
-			"function_index", funcIdx,
-			"function_length", fnLen,
-			"new_chunk_length", currentLen+fnLen)
 
 		if buf.Len() > 0 {
 			buf.WriteString("\n\n")
 		}
 		buf.WriteString(fnText)
 		currentLen += fnLen
-		chunkFunctions = append(chunkFunctions, buildFunctionMetadata(fn, content, packageName, docText))
+		chunkFunctions = append(chunkFunctions, buildFunctionMetadata(fset, fn, content, packageName, docText))
 	}
 
 	flush()
@@ -266,122 +165,83 @@ func (p *DocumentProcessor) Process(ctx context.Context, path string, content []
 		return p.textFallback.Process(ctx, path, content)
 	}
 
-	// Calculate statistics
-	totalChars := 0
-	minChunkSize := int(^uint(0) >> 1) // max int
-	maxChunkSize := 0
-	for _, c := range chunksOut {
-		chunkLen := utf8.RuneCountInString(c.Content)
-		totalChars += chunkLen
-		if chunkLen < minChunkSize {
-			minChunkSize = chunkLen
-		}
-		if chunkLen > maxChunkSize {
-			maxChunkSize = chunkLen
-		}
-	}
-	avgChunkSize := 0
-	if len(chunksOut) > 0 {
-		avgChunkSize = totalChars / len(chunksOut)
-	}
-
-	slog.DebugContext(ctx, "[TreeSitter] Successfully chunked file using syntax tree",
-		"path", path,
-		"total_functions", len(funcNodes),
-		"total_chunks", len(chunksOut),
-		"avg_chunk_size", avgChunkSize,
-		"min_chunk_size", minChunkSize,
-		"max_chunk_size", maxChunkSize,
-		"total_content_size", totalChars)
-
 	return chunksOut, nil
 }
 
-// isGoFunctionLike returns true for nodes that represent top-level functions
-// or methods in Go. The exact node types are determined by the golang grammar.
-func isGoFunctionLike(n *sitter.Node) bool {
-	switch n.Type() {
-	case "function_declaration", "method_declaration":
-		return true
-	default:
-		return false
+func extractGoFunctions(fset *token.FileSet, file *ast.File, content []byte) []parsedFunction {
+	var allComments []*ast.Comment
+	for _, group := range file.Comments {
+		allComments = append(allComments, group.List...)
 	}
+
+	prevDeclEnd := 0
+	if file.Name != nil {
+		prevDeclEnd = fset.Position(file.Name.End()).Offset
+	}
+
+	var result []parsedFunction
+	commentIdx := 0
+	for _, decl := range file.Decls {
+		declStart := fset.Position(decl.Pos()).Offset
+		declEnd := fset.Position(decl.End()).Offset
+
+		if fn, ok := decl.(*ast.FuncDecl); ok {
+			for commentIdx < len(allComments) && fset.Position(allComments[commentIdx].End()).Offset <= prevDeclEnd {
+				commentIdx++
+			}
+			var preceding []*ast.Comment
+			scan := commentIdx
+			for scan < len(allComments) {
+				cEnd := fset.Position(allComments[scan].End()).Offset
+				if cEnd > declStart {
+					break
+				}
+				if fset.Position(allComments[scan].Pos()).Offset >= prevDeclEnd {
+					preceding = append(preceding, allComments[scan])
+				}
+				scan++
+			}
+			commentIdx = scan
+
+			startByte := findPrecedingCommentStart(fset, preceding, declStart, content)
+			endLine := fset.Position(fn.End()).Line
+			if fn.End() > fn.Pos() {
+				endLine = fset.Position(fn.End() - 1).Line
+			}
+			result = append(result, parsedFunction{
+				decl:      fn,
+				startByte: startByte,
+				funcStart: declStart,
+				funcEnd:   declEnd,
+				startLine: fset.Position(fn.Pos()).Line,
+				endLine:   endLine,
+			})
+		}
+
+		if declEnd > prevDeclEnd {
+			prevDeclEnd = declEnd
+		}
+	}
+
+	return result
 }
 
-// findPrecedingComments finds all comment nodes that immediately precede a function
-// in the source code. This includes godoc-style comments and any other comments
-// that are part of the function's documentation.
-func findPrecedingComments(fn *sitter.Node, content []byte) (startByte uint32) {
-	startByte = fn.StartByte()
-	parent := fn.Parent()
-	if parent == nil {
-		return startByte
-	}
-
-	// Find the index of our function node among its siblings
-	fnIndex := -1
-	for i := range int(parent.ChildCount()) {
-		if parent.Child(i) == fn {
-			fnIndex = i
+func findPrecedingCommentStart(fset *token.FileSet, comments []*ast.Comment, funcStart int, content []byte) int {
+	startByte := funcStart
+	nextStart := funcStart
+	for _, c := range slices.Backward(comments) {
+		cStart := fset.Position(c.Pos()).Offset
+		cEnd := fset.Position(c.End()).Offset
+		if cEnd > nextStart || cEnd > len(content) {
 			break
 		}
-	}
-
-	if fnIndex <= 0 {
-		// No siblings before this function
-		return startByte
-	}
-
-	// Walk backwards through siblings to find comments
-	var commentNodes []*sitter.Node
-	for i := fnIndex - 1; i >= 0; i-- {
-		sibling := parent.Child(i)
-		if sibling == nil {
+		// Match godoc adjacency: more than one blank line (>2 newlines) detaches the comment.
+		if bytes.Count(content[cEnd:nextStart], []byte{'\n'}) > 2 {
 			break
 		}
-
-		// Check if this is a comment node
-		if sibling.Type() == "comment" {
-			commentNodes = append([]*sitter.Node{sibling}, commentNodes...)
-			continue
-		}
-
-		// If we hit a non-comment node that's not just whitespace, stop
-		// Check if the node is empty or only contains whitespace
-		nodeStart := int(sibling.StartByte())
-		nodeEnd := int(sibling.EndByte())
-		if nodeStart >= 0 && nodeEnd <= len(content) && nodeEnd > nodeStart {
-			nodeText := strings.TrimSpace(string(content[nodeStart:nodeEnd]))
-			if nodeText != "" {
-				// Hit a non-comment, non-whitespace node
-				break
-			}
-		}
+		startByte = cStart
+		nextStart = cStart
 	}
-
-	// If we found comments, use the start of the first one
-	if len(commentNodes) > 0 {
-		// Check if there are blank lines between comments and function
-		// We want to include comments that are directly adjacent to the function
-		lastComment := commentNodes[len(commentNodes)-1]
-		commentEnd := int(lastComment.EndByte())
-		functionStart := int(fn.StartByte())
-
-		if commentEnd < functionStart && functionStart <= len(content) {
-			// Check the gap between comment and function
-			gap := string(content[commentEnd:functionStart])
-			// Count newlines in the gap
-			newlines := strings.Count(gap, "\n")
-			// If there's more than one blank line, don't include comments
-			// (1 newline = same line, 2 newlines = one blank line)
-			if newlines > 2 {
-				return startByte
-			}
-		}
-
-		return commentNodes[0].StartByte()
-	}
-
 	return startByte
 }
 
@@ -445,43 +305,50 @@ func buildChunkMetadata(functions []functionMetadata) map[string]string {
 	return meta
 }
 
-func buildFunctionMetadata(fn *sitter.Node, content []byte, pkgName, docText string) functionMetadata {
-	meta := functionMetadata{
-		Name:      strings.TrimSpace(nodeText(content, fn.ChildByFieldName("name"))),
-		Kind:      mapFunctionKind(fn.Type()),
-		Receiver:  strings.TrimSpace(nodeText(content, fn.ChildByFieldName("receiver"))),
-		Signature: buildGoSignature(content, fn),
+func buildFunctionMetadata(fset *token.FileSet, fn parsedFunction, content []byte, pkgName, docText string) functionMetadata {
+	kind := "function"
+	receiver := ""
+	if fn.decl.Recv != nil {
+		kind = "method"
+		rStart := fset.Position(fn.decl.Recv.Pos()).Offset
+		rEnd := fset.Position(fn.decl.Recv.End()).Offset
+		if rStart >= 0 && rEnd <= len(content) && rEnd > rStart {
+			receiver = strings.TrimSpace(string(content[rStart:rEnd]))
+		}
+	}
+
+	name := ""
+	if fn.decl.Name != nil {
+		name = fn.decl.Name.Name
+	}
+
+	return functionMetadata{
+		Name:      name,
+		Kind:      kind,
+		Receiver:  receiver,
+		Signature: buildGoSignature(content, fn.funcStart, fn.funcEnd),
 		Doc:       truncateMetadataValue(strings.TrimSpace(docText), 400),
 		Package:   pkgName,
-		StartLine: int(fn.StartPoint().Row) + 1,
-		EndLine:   int(fn.EndPoint().Row) + 1,
+		StartLine: fn.startLine,
+		EndLine:   fn.endLine,
 	}
-
-	return meta
 }
 
-func mapFunctionKind(nodeType string) string {
-	if nodeType == "method_declaration" {
-		return "method"
-	}
-	return "function"
-}
-
-func buildGoSignature(content []byte, fn *sitter.Node) string {
-	if fn == nil {
+func buildGoSignature(content []byte, startByte, endByte int) string {
+	if startByte < 0 || endByte <= startByte || endByte > len(content) {
 		return ""
 	}
 
-	text := strings.TrimSpace(string(content[fn.StartByte():fn.EndByte()]))
+	text := strings.TrimSpace(string(content[startByte:endByte]))
 	if text == "" {
 		return ""
 	}
 
-	if braceIdx := strings.Index(text, "{"); braceIdx != -1 {
-		text = strings.TrimSpace(text[:braceIdx])
+	if sig, _, ok := strings.Cut(text, "{"); ok {
+		text = strings.TrimSpace(sig)
 	}
-	if newlineIdx := strings.Index(text, "\n"); newlineIdx != -1 {
-		text = strings.TrimSpace(text[:newlineIdx])
+	if firstLine, _, ok := strings.Cut(text, "\n"); ok {
+		text = strings.TrimSpace(firstLine)
 	}
 
 	return truncateMetadataValue(text, 240)
@@ -498,31 +365,8 @@ func truncateMetadataValue(value string, limit int) string {
 	return string(runes[:limit]) + "…"
 }
 
-func extractPackageName(root *sitter.Node, content []byte) string {
-	if root == nil {
-		return ""
-	}
-
-	for i := range int(root.ChildCount()) {
-		child := root.Child(i)
-		if child == nil {
-			continue
-		}
-		if child.Type() != "package_clause" {
-			continue
-		}
-		if name := child.ChildByFieldName("name"); name != nil {
-			return strings.TrimSpace(nodeText(content, name))
-		}
-	}
-
-	return scanPackageName(content)
-}
-
 // scanPackageName returns the package name found by scanning content line by
-// line, or "" when there is no package clause. It works on byte offsets so a
-// line of any length is examined whole: a reader buffer boundary can neither
-// hide a clause behind leading whitespace nor truncate the identifier.
+// line, or "" when there is no package clause.
 func scanPackageName(content []byte) string {
 	for len(content) > 0 {
 		line := content
@@ -536,16 +380,4 @@ func scanPackageName(content []byte) string {
 		}
 	}
 	return ""
-}
-
-func nodeText(content []byte, node *sitter.Node) string {
-	if node == nil {
-		return ""
-	}
-	start := node.StartByte()
-	end := node.EndByte()
-	if end <= start || int(end) > len(content) {
-		return ""
-	}
-	return string(content[start:end])
 }

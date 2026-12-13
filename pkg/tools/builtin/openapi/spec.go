@@ -1,0 +1,458 @@
+package openapi
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/goccy/go-yaml"
+)
+
+type openAPIDocument struct {
+	Servers []openAPIServer
+	Paths   []openAPIPathItem
+}
+
+type openAPIServer struct {
+	URL string
+}
+
+type openAPIPathItem struct {
+	Path       string
+	Operations []openAPIMethodOp
+}
+
+type openAPIMethodOp struct {
+	Method    string
+	Operation *openAPIOperation
+}
+
+type openAPIOperation struct {
+	OperationID string
+	Summary     string
+	Description string
+	Parameters  []openAPIParameter
+	RequestBody *openAPIRequestBody
+}
+
+type openAPIParameter struct {
+	Name        string
+	In          string
+	Description string
+	Required    bool
+	Schema      map[string]any
+}
+
+type openAPIRequestBody struct {
+	Properties []openAPIProperty
+	Required   []string
+}
+
+type openAPIProperty struct {
+	Name   string
+	Schema map[string]any
+}
+
+var httpMethods = []struct {
+	key    string
+	method string
+}{
+	{"get", http.MethodGet},
+	{"post", http.MethodPost},
+	{"put", http.MethodPut},
+	{"patch", http.MethodPatch},
+	{"delete", http.MethodDelete},
+	{"head", http.MethodHead},
+	{"options", http.MethodOptions},
+}
+
+func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
+	var raw any
+	if err := yaml.UnmarshalWithOptions(body, &raw, yaml.UseOrderedMap()); err != nil {
+		return nil, fmt.Errorf("failed to parse OpenAPI spec: %w", err)
+	}
+
+	root, ok := asMapSlice(raw)
+	if !ok || len(root) == 0 {
+		return nil, errors.New("failed to parse OpenAPI spec: expected object root")
+	}
+	if _, hasOpenAPI := mapLookupString(root, "openapi"); !hasOpenAPI {
+		if _, hasSwagger := mapLookupString(root, "swagger"); !hasSwagger {
+			return nil, errors.New("failed to parse OpenAPI spec: missing openapi version field")
+		}
+	}
+
+	r := &specResolver{root: root}
+	doc := &openAPIDocument{}
+
+	if serversRaw, ok := mapLookup(root, "servers"); ok {
+		if servers, ok := serversRaw.([]any); ok {
+			for _, item := range servers {
+				m := r.resolveMapping(item, map[string]bool{})
+				if u, ok := mapLookupString(m, "url"); ok {
+					doc.Servers = append(doc.Servers, openAPIServer{URL: u})
+				}
+			}
+		}
+	}
+
+	if pathsRaw, ok := mapLookup(root, "paths"); ok {
+		pathsMap := r.resolveMapping(pathsRaw, map[string]bool{})
+		for _, entry := range pathsMap {
+			pathStr, ok := entry.Key.(string)
+			if !ok {
+				continue
+			}
+			pathItem := r.resolveMapping(entry.Value, map[string]bool{})
+			if pathItem == nil {
+				continue
+			}
+			sharedParams := r.parseParameters(pathItem)
+			var ops []openAPIMethodOp
+			for _, m := range httpMethods {
+				opRaw, ok := mapLookup(pathItem, m.key)
+				if !ok {
+					continue
+				}
+				opMap := r.resolveMapping(opRaw, map[string]bool{})
+				if opMap == nil {
+					continue
+				}
+				ops = append(ops, openAPIMethodOp{
+					Method:    m.method,
+					Operation: r.parseOperation(opMap, sharedParams),
+				})
+			}
+			doc.Paths = append(doc.Paths, openAPIPathItem{
+				Path:       pathStr,
+				Operations: ops,
+			})
+		}
+	}
+
+	return doc, nil
+}
+
+type specResolver struct {
+	root yaml.MapSlice
+}
+
+func (r *specResolver) parseOperation(opMap yaml.MapSlice, sharedParams []openAPIParameter) *openAPIOperation {
+	op := &openAPIOperation{}
+	op.OperationID, _ = mapLookupString(opMap, "operationId")
+	op.Summary, _ = mapLookupString(opMap, "summary")
+	op.Description, _ = mapLookupString(opMap, "description")
+	op.Parameters = mergeParameters(sharedParams, r.parseParameters(opMap))
+	op.RequestBody = r.parseRequestBody(opMap)
+	return op
+}
+
+func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParameter {
+	raw, ok := mapLookup(container, "parameters")
+	if !ok {
+		return nil
+	}
+	list, ok := raw.([]any)
+	if !ok {
+		return nil
+	}
+
+	params := make([]openAPIParameter, 0, len(list))
+	for _, item := range list {
+		pm := r.resolveMapping(item, map[string]bool{})
+		if pm == nil {
+			continue
+		}
+		name, _ := mapLookupString(pm, "name")
+		in, _ := mapLookupString(pm, "in")
+		desc, _ := mapLookupString(pm, "description")
+		req, _ := mapLookupBool(pm, "required")
+		var schema map[string]any
+		if sRaw, ok := mapLookup(pm, "schema"); ok {
+			schema = r.schemaToProperty(sRaw)
+		} else {
+			schema = map[string]any{"type": "string"}
+		}
+		params = append(params, openAPIParameter{
+			Name:        name,
+			In:          in,
+			Description: desc,
+			Required:    req,
+			Schema:      schema,
+		})
+	}
+	return params
+}
+
+func mergeParameters(shared, op []openAPIParameter) []openAPIParameter {
+	if len(shared) == 0 {
+		return op
+	}
+	if len(op) == 0 {
+		return shared
+	}
+	type paramKey struct{ name, in string }
+	overridden := make(map[paramKey]bool, len(op))
+	for _, p := range op {
+		overridden[paramKey{p.Name, p.In}] = true
+	}
+	merged := make([]openAPIParameter, 0, len(shared)+len(op))
+	for _, p := range shared {
+		if !overridden[paramKey{p.Name, p.In}] {
+			merged = append(merged, p)
+		}
+	}
+	return append(merged, op...)
+}
+
+func (r *specResolver) parseRequestBody(opMap yaml.MapSlice) *openAPIRequestBody {
+	rbRaw, ok := mapLookup(opMap, "requestBody")
+	if !ok {
+		return nil
+	}
+	rbMap := r.resolveMapping(rbRaw, map[string]bool{})
+	contentRaw, ok := mapLookup(rbMap, "content")
+	if !ok {
+		return nil
+	}
+	contentMap := r.resolveMapping(contentRaw, map[string]bool{})
+	jsonRaw, ok := mapLookup(contentMap, "application/json")
+	if !ok {
+		return nil
+	}
+	jsonMap := r.resolveMapping(jsonRaw, map[string]bool{})
+	schemaRaw, ok := mapLookup(jsonMap, "schema")
+	if !ok {
+		return nil
+	}
+	schemaMap := r.resolveMapping(schemaRaw, map[string]bool{})
+	propsRaw, ok := mapLookup(schemaMap, "properties")
+	if !ok {
+		return nil
+	}
+	propsMap := r.resolveMapping(propsRaw, map[string]bool{})
+	if propsMap == nil {
+		return nil
+	}
+
+	rb := &openAPIRequestBody{
+		Properties: make([]openAPIProperty, 0, len(propsMap)),
+	}
+	for _, entry := range propsMap {
+		propName, ok := entry.Key.(string)
+		if !ok {
+			continue
+		}
+		rb.Properties = append(rb.Properties, openAPIProperty{
+			Name:   propName,
+			Schema: r.schemaToProperty(entry.Value),
+		})
+	}
+	if reqRaw, ok := mapLookup(schemaMap, "required"); ok {
+		if reqList, ok := reqRaw.([]any); ok {
+			for _, item := range reqList {
+				if s, ok := item.(string); ok {
+					rb.Required = append(rb.Required, s)
+				}
+			}
+		}
+	}
+	return rb
+}
+
+func (r *specResolver) schemaToProperty(raw any) map[string]any {
+	s := r.resolveMapping(raw, map[string]bool{})
+	if s == nil {
+		return map[string]any{"type": "string"}
+	}
+
+	prop := map[string]any{
+		"type": schemaTypeFromMap(s),
+	}
+	if desc, ok := mapLookupString(s, "description"); ok && desc != "" {
+		prop["description"] = desc
+	}
+	if enumRaw, ok := mapLookup(s, "enum"); ok {
+		if enumSlice, ok := enumRaw.([]any); ok && len(enumSlice) > 0 {
+			vals := make([]any, 0, len(enumSlice))
+			for _, item := range enumSlice {
+				vals = append(vals, normalizeYAMLValue(item))
+			}
+			prop["enum"] = vals
+		}
+	}
+	if defRaw, ok := mapLookup(s, "default"); ok {
+		prop["default"] = normalizeYAMLValue(defRaw)
+	}
+	return prop
+}
+
+func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.MapSlice {
+	m, ok := asMapSlice(val)
+	if !ok {
+		return nil
+	}
+	ref, ok := mapLookupString(m, "$ref")
+	if !ok || !strings.HasPrefix(ref, "#/") {
+		return m
+	}
+	if visited[ref] {
+		return nil
+	}
+	visited[ref] = true
+	defer delete(visited, ref)
+
+	target := r.resolvePointer(ref)
+	resolved := r.resolveMapping(target, visited)
+	if resolved == nil {
+		return nil
+	}
+	// Preserve sibling overrides (OpenAPI 3.1) when present next to $ref.
+	if len(m) == 1 {
+		return resolved
+	}
+	merged := make(yaml.MapSlice, len(resolved), len(resolved)+len(m)-1)
+	copy(merged, resolved)
+	for _, entry := range m {
+		if key, ok := entry.Key.(string); ok && key == "$ref" {
+			continue
+		}
+		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+	}
+	return merged
+}
+
+func (r *specResolver) resolvePointer(ref string) any {
+	ptr := strings.TrimPrefix(ref, "#/")
+	if ptr == "" {
+		return r.root
+	}
+	var cur any = r.root
+	for segment := range strings.SplitSeq(ptr, "/") {
+		if unescaped, err := url.PathUnescape(segment); err == nil {
+			segment = unescaped
+		}
+		segment = strings.NewReplacer("~1", "/", "~0", "~").Replace(segment)
+
+		switch node := cur.(type) {
+		case yaml.MapSlice:
+			val, ok := mapLookup(node, segment)
+			if !ok {
+				return nil
+			}
+			cur = val
+		case []any:
+			idx, err := strconv.Atoi(segment)
+			if err != nil || idx < 0 || idx >= len(node) {
+				return nil
+			}
+			cur = node[idx]
+		default:
+			return nil
+		}
+	}
+	return cur
+}
+
+func schemaTypeFromMap(m yaml.MapSlice) string {
+	raw, ok := mapLookup(m, "type")
+	if !ok {
+		return "string"
+	}
+	switch v := raw.(type) {
+	case string:
+		if v != "" {
+			return v
+		}
+	case []any:
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				return s
+			}
+		}
+	}
+	return "string"
+}
+
+func normalizeYAMLValue(val any) any {
+	switch v := val.(type) {
+	case yaml.MapSlice:
+		out := make(map[string]any, len(v))
+		for _, item := range v {
+			out[fmt.Sprint(item.Key)] = normalizeYAMLValue(item.Value)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, item := range v {
+			out[k] = normalizeYAMLValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = normalizeYAMLValue(item)
+		}
+		return out
+	case uint64:
+		if v <= math.MaxInt {
+			return int(v)
+		}
+		return v
+	case int64:
+		if v >= math.MinInt && v <= math.MaxInt {
+			return int(v)
+		}
+		return v
+	default:
+		return val
+	}
+}
+
+func asMapSlice(val any) (yaml.MapSlice, bool) {
+	ms, ok := val.(yaml.MapSlice)
+	return ms, ok
+}
+
+func mapLookup(ms yaml.MapSlice, key string) (any, bool) {
+	for _, item := range ms {
+		if k, ok := item.Key.(string); ok && k == key {
+			return item.Value, true
+		}
+	}
+	return nil, false
+}
+
+func mapLookupString(ms yaml.MapSlice, key string) (string, bool) {
+	v, ok := mapLookup(ms, key)
+	if !ok {
+		return "", false
+	}
+	s, ok := v.(string)
+	return s, ok
+}
+
+func mapLookupBool(ms yaml.MapSlice, key string) (bool, bool) {
+	v, ok := mapLookup(ms, key)
+	if !ok {
+		return false, false
+	}
+	b, ok := v.(bool)
+	return b, ok
+}
+
+func setMapSliceEntry(ms yaml.MapSlice, key, val any) yaml.MapSlice {
+	if keyStr, ok := key.(string); ok {
+		for i, item := range ms {
+			if existing, ok := item.Key.(string); ok && existing == keyStr {
+				ms[i].Value = val
+				return ms
+			}
+		}
+	}
+	return append(ms, yaml.MapItem{Key: key, Value: val})
+}
