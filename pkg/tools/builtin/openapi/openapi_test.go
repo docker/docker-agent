@@ -1146,6 +1146,66 @@ func TestParseOpenAPISpec_OverlappingPropertyRefs(t *testing.T) {
 	assert.Equal(t, "nested", nodeBody.Properties[0].Schema["description"])
 }
 
+func TestParseOpenAPISpec_NestedRecursivePropertyRefs(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Nested Recursive Refs", "version": "1.0.0"},
+		"paths": {
+			"/pair": {
+				"post": {
+					"operationId": "createPair",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/PairBase",
+									"properties": {
+										"node": {"$ref": "#/components/schemas/Right"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Left": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Left"}
+					}
+				},
+				"Right": {
+					"type": "object",
+					"properties": {
+						"child": {"$ref": "#/components/schemas/Right"}
+					}
+				},
+				"PairBase": {
+					"type": "object",
+					"properties": {
+						"node": {"$ref": "#/components/schemas/Left"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	require.Len(t, body.Properties, 1)
+	assert.Equal(t, "node", body.Properties[0].Name)
+	assert.Equal(t, "object", body.Properties[0].Schema["type"])
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
