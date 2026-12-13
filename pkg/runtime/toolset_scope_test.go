@@ -13,9 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
 )
 
 // setStatefulToolSet keeps a set of activated tool names per state scope.
@@ -234,4 +236,95 @@ func TestLocalRuntime_ConcurrentCommandSavesKeepEveryActivation(t *testing.T) {
 	saved := savedSet(t, store, sess.ID)
 	assert.Contains(t, saved, `"a"`)
 	assert.Contains(t, saved, `"b"`)
+}
+
+// A tool listing that loaded the session row before a suspended durable run is
+// continued must not keep the continuation from restoring the activation its
+// checkpoint holds: the row has not seen it yet.
+func TestDurableRuntime_ContinueStreamWhileStaleListingHoldsScope(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	var pingCalls atomic.Int32
+	running := make(chan struct{})
+	pauseTool := tools.Tool{
+		Name:        "pause_here",
+		Parameters:  map[string]any{"type": "object"},
+		Annotations: tools.ToolAnnotations{IdempotentHint: true},
+		Handler: func(toolCtx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+			close(running)
+			<-toolCtx.Done()
+			return nil, toolCtx.Err()
+		},
+	}
+	model1 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_1", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_1", `{"name":"secret_ping"}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().
+				AddToolCallName("call_2", "pause_here").
+				AddToolCallArguments("call_2", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+		},
+	}
+	rt1 := durableRuntime(t, store, newDeferredAgent(model1, &pingCalls, pauseTool))
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	sess := session.New(session.WithUserMessage("activate and pause"), session.WithToolsApproved(true))
+	for ev := range rt1.RunStream(runCtx, sess) {
+		if tcEv, ok := ev.(*ToolCallEvent); ok && tcEv.ToolCall.Function.Name == "pause_here" {
+			<-running
+			cancelRun(ErrSuspended)
+		}
+	}
+
+	// The suspended run keeps the activation in its checkpoint; the row has not seen it.
+	staleRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.NotContains(t, staleRow.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], "secret_ping")
+
+	resumePauseTool := pauseTool
+	resumePauseTool.Handler = func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("resumed"), nil
+	}
+	model2 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_3", "secret_ping").
+				AddToolCallArguments("call_3", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+	root2 := newDeferredAgent(model2, &pingCalls, resumePauseTool)
+	rt2 := durableRuntime(t, store, root2)
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+
+	// A tool listing loads the stale row and holds the scope through the continuation.
+	listingHeld, listingRelease, listingDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(listingDone)
+		_, _ = rt2.withSessionToolsetScope(ctx, staleRow, root2, func(context.Context) ([]tools.Tool, error) {
+			close(listingHeld)
+			<-listingRelease
+			return nil, nil
+		})
+	}()
+	<-listingHeld
+
+	continued(t, rt2, sess.ID)
+	close(listingRelease)
+	<-listingDone
+
+	assert.Equal(t, int32(1), pingCalls.Load(), "the continued turn must run the tool its checkpoint activated")
 }

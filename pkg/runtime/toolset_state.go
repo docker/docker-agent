@@ -177,13 +177,14 @@ func (r *LocalRuntime) liveToolsetScope(sessID string) *sessionToolsetScope {
 }
 
 // hydrateLocked restores the persisted state of each agent not yet restored
-// into the live scope. entry.mu must be held.
-func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent) {
+// into the live scope, or of every agent when authoritative. entry.mu must be
+// held.
+func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent, authoritative bool) {
 	for _, a := range agents {
 		if a == nil {
 			continue
 		}
-		if _, ok := entry.hydrated[a.Name()]; ok {
+		if _, ok := entry.hydrated[a.Name()]; ok && !authoritative {
 			continue
 		}
 		r.restoreAgentToolsetState(ctx, sess, a)
@@ -210,7 +211,7 @@ func (r *LocalRuntime) hydrateSessionAgent(ctx context.Context, sess *session.Se
 	if entry.retired {
 		return
 	}
-	r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, []*agent.Agent{a})
+	r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, []*agent.Agent{a}, false)
 }
 
 // teamAgents returns every agent of the runtime's team.
@@ -230,7 +231,12 @@ func (r *LocalRuntime) teamAgents() []*agent.Agent {
 // acquireSessionToolsetScope takes a reference on the session's live toolset
 // scope and, before returning, restores the persisted state of each of agents
 // that no earlier holder restored.
-func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, agents []*agent.Agent) {
+//
+// When authoritative, sess's state replaces what the scope holds for agents
+// even if an earlier holder restored them. A continued durable run passes
+// true: its checkpoint can carry activations newer than the session row an
+// earlier holder, such as a tool listing, loaded.
+func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, agents []*agent.Agent, authoritative bool) {
 	if sess == nil || sess.ID == "" {
 		return
 	}
@@ -253,7 +259,7 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 			continue
 		}
 		entry.refs++
-		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents)
+		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents, authoritative)
 		entry.mu.Unlock()
 		return
 	}

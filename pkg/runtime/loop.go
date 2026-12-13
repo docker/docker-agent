@@ -203,7 +203,9 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
-	r.acquireSessionToolsetScope(ctx, sess, r.teamAgents())
+	// A continued run's checkpoint is authoritative over state an earlier
+	// holder loaded from the session row.
+	r.acquireSessionToolsetScope(ctx, sess, r.teamAgents(), resume != nil)
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
