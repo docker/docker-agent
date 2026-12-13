@@ -657,6 +657,56 @@ func TestGetTokenAwaitsPendingAuthorization(t *testing.T) {
 		})
 	})
 
+	t.Run("a sign-out seen by a later lookup is not hidden by an older session", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour))}
+			engine := newTestEngine(t, fake)
+			since := time.Now()
+
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			engine.wait()
+
+			fake.setToken("")
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, err = engine.fetch(t.Context())
+			require.NoError(t, err)
+			engine.wait()
+
+			session, ok, err := engine.awaitPending(t.Context(), since)
+			require.NoError(t, err)
+			assert.True(t, ok)
+			assert.Empty(t, session.AccessToken)
+		})
+	})
+
+	t.Run("an unusable session found since the call started does not stop the wait for a pending lookup", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := &fakeEngine{token: makeToken(t, time.Now().Add(-time.Hour))}
+			engine := newTestEngine(t, fake)
+			since := time.Now()
+
+			time.Sleep(time.Second) //nolint:forbidigo // Fake time.
+			_, err := engine.fetch(t.Context())
+			require.NoError(t, err)
+			engine.wait()
+
+			fromEngine := makeToken(t, time.Now().Add(time.Hour))
+			fake.setToken(fromEngine)
+			fake.setDelay(2 * time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			_, err = engine.fetch(ctx)
+			require.ErrorIs(t, err, errSecretsEngineSlow)
+
+			session, ok, err := engine.awaitPending(t.Context(), since)
+			require.NoError(t, err)
+			assert.True(t, ok)
+			assert.Equal(t, fromEngine, session.AccessToken)
+		})
+	})
+
 	t.Run("a lookup that ended before the call is not reused", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			fake := &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour))}
@@ -942,6 +992,12 @@ func (e *fakeEngine) setToken(token string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.token = token
+}
+
+func (e *fakeEngine) setDelay(delay time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.delay = delay
 }
 
 func (e *fakeEngine) setErr(err error) {

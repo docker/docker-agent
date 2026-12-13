@@ -90,7 +90,7 @@ type secretsEngine struct {
 	reported    bool                 // the current run of failures was logged as a warning
 	inflight    *secretsEngineLookup // the lookup callers share, nil when none runs
 	last        *secretsEngineLookup // the lookup that ended last, nil before the first
-	lastFound   *secretsEngineLookup // the lookup that ended last with a session, nil before the first
+	lastFound   *secretsEngineLookup // the latest successful lookup, if its session is usable
 	lastErr     error                // why the last lookup failed, nil when it didn't
 }
 
@@ -229,8 +229,12 @@ func (e *secretsEngine) run(ctx context.Context, lookup *secretsEngineLookup) {
 	e.inflight = nil
 	lookup.session, lookup.err, lookup.finished = session, err, time.Now()
 	e.last = lookup
-	if err == nil && session.AccessToken != "" {
+	switch {
+	case err != nil: // a failed read says nothing about the session
+	case sessionUsable(session):
 		e.lastFound = lookup
+	default:
+		e.lastFound = nil
 	}
 	close(lookup.done)
 }
@@ -245,13 +249,21 @@ func (e *secretsEngine) wait() {
 	}
 }
 
-// awaitPending returns the outcome of a lookup, once it ends: one that found a session since the given time,
+// sessionUsable reports whether a session carries a token worth serving.
+func sessionUsable(session dockerhub.UserSession) bool {
+	claims := session.Claims
+	return session.AccessToken != "" && claims.Username != "" &&
+		claims.ExpiresAt != nil && !hubauth.ExpiringAt(claims.ExpiresAt.Time) &&
+		!wasRejected(session.AccessToken)
+}
+
+// awaitPending returns the outcome of a lookup, once it ends: one that found a usable session since the given time,
 // else the running one, else one that ended since. It reports false when there is none, or when ctx is done first.
 func (e *secretsEngine) awaitPending(ctx context.Context, since time.Time) (dockerhub.UserSession, bool, error) {
 	e.mu.Lock()
 	lookup := e.inflight
 	switch {
-	case e.lastFound != nil && !e.lastFound.finished.Before(since):
+	case e.lastFound != nil && !e.lastFound.finished.Before(since) && sessionUsable(e.lastFound.session):
 		lookup = e.lastFound
 	case lookup == nil && e.last != nil && !e.last.finished.Before(since):
 		lookup = e.last
