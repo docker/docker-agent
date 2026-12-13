@@ -95,7 +95,10 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 		return nil, fmt.Errorf("failed to parse OpenAPI spec: unsupported openapi version %q (expected 3.x)", rawVersion)
 	}
 
-	r := &specResolver{root: root}
+	r := &specResolver{
+		root:        root,
+		mergedPairs: make(map[[2]string]yaml.MapSlice),
+	}
 	doc := &openAPIDocument{}
 
 	if serversRaw, ok := mapLookup(root, "servers"); ok {
@@ -143,11 +146,29 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 		}
 	}
 
+	if r.budgetExceeded {
+		return nil, errors.New("failed to parse OpenAPI spec: reference resolution exceeded complexity limit")
+	}
+
 	return doc, nil
 }
 
+const maxResolveSteps = 10000
+
 type specResolver struct {
-	root yaml.MapSlice
+	root           yaml.MapSlice
+	steps          int
+	budgetExceeded bool
+	mergedPairs    map[[2]string]yaml.MapSlice
+}
+
+func (r *specResolver) consumeStep() bool {
+	r.steps++
+	if r.steps > maxResolveSteps {
+		r.budgetExceeded = true
+		return false
+	}
+	return true
 }
 
 func (r *specResolver) parseOperation(opMap yaml.MapSlice, sharedParams []openAPIParameter) *openAPIOperation {
@@ -178,6 +199,9 @@ func (r *specResolver) parseParameters(container yaml.MapSlice) []openAPIParamet
 		}
 		name, _ := mapLookupString(pm, "name")
 		in, _ := mapLookupString(pm, "in")
+		if name == "" || (in != "path" && in != "query") {
+			continue
+		}
 		desc, _ := mapLookupString(pm, "description")
 		req, _ := mapLookupBool(pm, "required")
 		var schema map[string]any
@@ -318,37 +342,56 @@ func parseLocalJSONPointer(ref string) (string, bool) {
 }
 
 func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.MapSlice {
-	resolved, _ := r.resolveMappingTracked(val, visited)
+	resolved, _, _ := r.resolveMappingTracked(val, visited)
 	return resolved
 }
 
-func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool) (yaml.MapSlice, []string) {
+func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool) (resolved yaml.MapSlice, refs []string, truncated bool) {
 	m, ok := asMapSlice(val)
 	if !ok {
-		return nil, nil
+		return nil, nil, false
 	}
 	ref, ok := mapLookupString(m, "$ref")
 	if !ok {
-		return m, nil
+		return m, nil, false
 	}
 	ptr, ok := parseLocalJSONPointer(ref)
-	if !ok || visited[ptr] {
-		return nil, nil
+	if !ok {
+		return nil, nil, false
+	}
+	if visited[ptr] {
+		return nil, nil, true
+	}
+	if !r.consumeStep() {
+		return nil, nil, false
 	}
 	visited[ptr] = true
 	defer delete(visited, ptr)
 
 	target := r.resolvePointer(ptr)
-	resolved, targetRefs := r.resolveMappingTracked(target, visited)
-	if resolved == nil {
-		return nil, nil
+	res, targetRefs, targetTrunc := r.resolveMappingTracked(target, visited)
+	if res == nil {
+		return nil, nil, targetTrunc
 	}
-	refs := append([]string{ptr}, targetRefs...)
+	mergedRefs := append([]string{ptr}, targetRefs...)
 	// Combine OpenAPI 3.1 siblings of $ref as a conjunction with the target.
 	if len(m) == 1 {
-		return resolved, refs
+		return res, mergedRefs, targetTrunc
 	}
-	return r.mergeSchemaSlices(resolved, m, visited), refs
+	merged, mergeTrunc := r.mergeSchemaSlices(res, m, visited)
+	return merged, mergedRefs, targetTrunc || mergeTrunc
+}
+
+func pureLocalRefPtr(val any) (string, bool) {
+	m, ok := asMapSlice(val)
+	if !ok || len(m) != 1 {
+		return "", false
+	}
+	ref, ok := mapLookupString(m, "$ref")
+	if !ok {
+		return "", false
+	}
+	return parseLocalJSONPointer(ref)
 }
 
 func markVisited(visited map[string]bool, refSets ...[]string) func() {
@@ -488,48 +531,50 @@ func setMapSliceEntry(ms yaml.MapSlice, key, val any) yaml.MapSlice {
 	return append(ms, yaml.MapItem{Key: key, Value: val})
 }
 
-func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, key, val any, visited map[string]bool) yaml.MapSlice {
+func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, key, val any, visited map[string]bool) (yaml.MapSlice, bool) {
 	keyStr, ok := key.(string)
 	if !ok {
-		return setMapSliceEntry(ms, key, val)
+		return setMapSliceEntry(ms, key, val), false
 	}
 	prev, exists := mapLookup(ms, keyStr)
 	if !exists {
-		return append(ms, yaml.MapItem{Key: key, Value: val})
+		return append(ms, yaml.MapItem{Key: key, Value: val}), false
 	}
 
 	switch keyStr {
 	case "enum":
 		if a, okA := prev.([]any); okA {
 			if b, okB := val.([]any); okB {
-				return setMapSliceEntry(ms, key, intersectEnums(a, b))
+				return setMapSliceEntry(ms, key, intersectEnums(a, b)), false
 			}
 		}
 	case "required":
 		if a, okA := prev.([]any); okA {
 			if b, okB := val.([]any); okB {
-				return setMapSliceEntry(ms, key, unionAnyStrings(a, b))
+				return setMapSliceEntry(ms, key, unionAnyStrings(a, b)), false
 			}
 		}
 	case "properties":
-		if a, aRefs := r.resolveMappingTracked(prev, visited); a != nil {
-			if b, bRefs := r.resolveMappingTracked(val, visited); b != nil {
-				undo := markVisited(visited, aRefs, bRefs)
-				defer undo()
-				return setMapSliceEntry(ms, key, r.mergePropertiesMapSlice(a, b, visited))
-			}
+		a, aRefs, aTrunc := r.resolveMappingTracked(prev, visited)
+		b, bRefs, bTrunc := r.resolveMappingTracked(val, visited)
+		if a != nil && b != nil {
+			undo := markVisited(visited, aRefs, bRefs)
+			defer undo()
+			props, propsTrunc := r.mergePropertiesMapSlice(a, b, visited)
+			return setMapSliceEntry(ms, key, props), aTrunc || bTrunc || propsTrunc
 		}
+		return ms, aTrunc || bTrunc
 	case "type":
 		combined, valid, disjoint := intersectSchemaTypes(prev, val)
 		if valid {
-			return setMapSliceEntry(ms, key, combined)
+			return setMapSliceEntry(ms, key, combined), false
 		}
 		if disjoint {
-			return setMapSliceEntry(ms, "enum", []any{})
+			return setMapSliceEntry(ms, "enum", []any{}), false
 		}
-		return ms
+		return ms, false
 	}
-	return setMapSliceEntry(ms, key, val)
+	return setMapSliceEntry(ms, key, val), false
 }
 
 func intersectEnums(a, b []any) []any {
@@ -634,46 +679,82 @@ func unionAnyStrings(a, b []any) []any {
 	return out
 }
 
-func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[string]bool) yaml.MapSlice {
+func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[string]bool) (yaml.MapSlice, bool) {
 	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
 	copy(merged, a)
+	truncated := false
 	for _, entry := range b {
-		if keyStr, ok := entry.Key.(string); ok {
-			if prev, exists := mapLookup(merged, keyStr); exists {
-				prevResolved, prevRefs := r.resolveMappingTracked(prev, visited)
-				nextResolved, nextRefs := r.resolveMappingTracked(entry.Value, visited)
-				switch {
-				case prevResolved != nil && nextResolved != nil:
-					merged = setMapSliceEntry(merged, entry.Key, r.mergeResolvedSchemas(prevResolved, nextResolved, prevRefs, nextRefs, visited))
-				case prevResolved != nil:
-					merged = setMapSliceEntry(merged, entry.Key, prevResolved)
-				case nextResolved != nil:
-					merged = setMapSliceEntry(merged, entry.Key, nextResolved)
-				}
+		if r.budgetExceeded {
+			return merged, truncated
+		}
+		keyStr, ok := entry.Key.(string)
+		if !ok {
+			merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+			continue
+		}
+		prev, exists := mapLookup(merged, keyStr)
+		if !exists {
+			merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+			continue
+		}
+		prevPtr, okP := pureLocalRefPtr(prev)
+		nextPtr, okN := pureLocalRefPtr(entry.Value)
+		if okP && okN && !visited[prevPtr] && !visited[nextPtr] {
+			if cached, hit := r.mergedPairs[[2]string{prevPtr, nextPtr}]; hit {
+				merged = setMapSliceEntry(merged, entry.Key, cached)
 				continue
 			}
 		}
-		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+		prevResolved, prevRefs, prevTrunc := r.resolveMappingTracked(prev, visited)
+		nextResolved, nextRefs, nextTrunc := r.resolveMappingTracked(entry.Value, visited)
+		subTrunc := prevTrunc || nextTrunc
+		switch {
+		case prevResolved != nil && nextResolved != nil:
+			combined, mergeTrunc := r.mergeResolvedSchemas(prevResolved, nextResolved, prevRefs, nextRefs, visited)
+			subTrunc = subTrunc || mergeTrunc
+			if okP && okN && !subTrunc && !r.budgetExceeded {
+				r.mergedPairs[[2]string{prevPtr, nextPtr}] = combined
+			}
+			merged = setMapSliceEntry(merged, entry.Key, combined)
+		case prevResolved != nil:
+			merged = setMapSliceEntry(merged, entry.Key, prevResolved)
+		case nextResolved != nil:
+			merged = setMapSliceEntry(merged, entry.Key, nextResolved)
+		}
+		if subTrunc {
+			truncated = true
+		}
 	}
-	return merged
+	return merged, truncated
 }
 
-func (r *specResolver) mergeResolvedSchemas(a, b yaml.MapSlice, aRefs, bRefs []string, visited map[string]bool) yaml.MapSlice {
+func (r *specResolver) mergeResolvedSchemas(a, b yaml.MapSlice, aRefs, bRefs []string, visited map[string]bool) (yaml.MapSlice, bool) {
 	undo := markVisited(visited, aRefs, bRefs)
 	defer undo()
 	return r.mergeSchemaSlices(a, b, visited)
 }
 
-func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited map[string]bool) yaml.MapSlice {
+func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited map[string]bool) (yaml.MapSlice, bool) {
+	if !r.consumeStep() {
+		return base, false
+	}
 	out := make(yaml.MapSlice, len(base), len(base)+len(overlay))
 	copy(out, base)
+	truncated := false
 	for _, entry := range overlay {
+		if r.budgetExceeded {
+			break
+		}
 		if keyStr, ok := entry.Key.(string); ok && keyStr == "$ref" {
 			continue
 		}
-		out = r.mergeRefSibling(out, entry.Key, entry.Value, visited)
+		var subTrunc bool
+		out, subTrunc = r.mergeRefSibling(out, entry.Key, entry.Value, visited)
+		if subTrunc {
+			truncated = true
+		}
 	}
-	return out
+	return out, truncated
 }
 
 func intersectSchemaTypes(prev, next any) (combined any, valid, disjoint bool) {

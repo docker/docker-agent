@@ -3,9 +3,11 @@ package openapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -1204,6 +1206,156 @@ func TestParseOpenAPISpec_NestedRecursivePropertyRefs(t *testing.T) {
 	require.Len(t, body.Properties, 1)
 	assert.Equal(t, "node", body.Properties[0].Name)
 	assert.Equal(t, "object", body.Properties[0].Schema["type"])
+}
+
+func TestParseOpenAPISpec_ExcludesHeaderAndCookieParameters(t *testing.T) {
+	t.Parallel()
+
+	var receivedURL string
+	var receivedHeaders http.Header
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedURL = r.URL.String()
+		receivedHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := `{
+		"openapi": "3.0.3",
+		"info": {"title": "Locations", "version": "1.0.0"},
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/items/{id}": {
+				"parameters": [
+					{"name": "X-API-Key", "in": "header", "required": true, "schema": {"type": "string"}},
+					{"name": "session", "in": "cookie", "required": true, "schema": {"type": "string"}},
+					{"name": "id", "in": "path", "required": true, "schema": {"type": "string"}}
+				],
+				"get": {
+					"operationId": "getItem",
+					"parameters": [
+						{"name": "X-Trace", "in": "header", "schema": {"type": "string"}},
+						{"name": "verbose", "in": "query", "schema": {"type": "boolean"}}
+					],
+					"responses": {"200": {"description": "ok"}}
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	schema := toolsList[0].Parameters.(map[string]any)
+	props := schema["properties"].(map[string]any)
+	assert.Contains(t, props, "id")
+	assert.Contains(t, props, "verbose")
+	assert.NotContains(t, props, "X-API-Key")
+	assert.NotContains(t, props, "session")
+	assert.NotContains(t, props, "X-Trace")
+	assert.Equal(t, []string{"id"}, schema["required"])
+
+	res := callTool(t, toolsList[0], `{"id":"42","verbose":true}`)
+	assert.False(t, res.IsError)
+	assert.Equal(t, "/items/42?verbose=true", receivedURL)
+	assert.Empty(t, receivedHeaders.Get("X-API-Key"))
+}
+
+func TestParseOpenAPISpec_DiamondRefMemoization(t *testing.T) {
+	t.Parallel()
+
+	var schemas strings.Builder
+	for i := range 29 {
+		fmt.Fprintf(&schemas,
+			`"L%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/L%d"},"b":{"$ref":"#/components/schemas/L%d"}}},`,
+			i, i+1, i+1)
+		fmt.Fprintf(&schemas,
+			`"R%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/R%d"},"b":{"$ref":"#/components/schemas/R%d"}}},`,
+			i, i+1, i+1)
+	}
+	schemas.WriteString(`"L29":{"type":"object","properties":{"leaf":{"type":"string"}}},`)
+	schemas.WriteString(`"R29":{"type":"object","properties":{"leaf":{"type":"string"}}}`)
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/diamond": {
+				"post": {
+					"operationId": "diamond",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/L0",
+									"properties": {
+										"a": {"$ref": "#/components/schemas/R1"},
+										"b": {"$ref": "#/components/schemas/R1"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {"schemas": {` + schemas.String() + `}}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	body := doc.Paths[0].Operations[0].Operation.RequestBody
+	require.NotNil(t, body)
+	assert.Len(t, body.Properties, 2)
+}
+
+func TestParseOpenAPISpec_ResolutionBudgetExceeded(t *testing.T) {
+	t.Parallel()
+
+	// Use inline sibling descriptions so overlapping merges bypass pair caching.
+	var schemas strings.Builder
+	for i := range 14 {
+		fmt.Fprintf(&schemas,
+			`"L%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/L%d","description":"l"},"b":{"$ref":"#/components/schemas/L%d","description":"l"}}},`,
+			i, i+1, i+1)
+		fmt.Fprintf(&schemas,
+			`"R%d":{"type":"object","properties":{"a":{"$ref":"#/components/schemas/R%d","description":"r"},"b":{"$ref":"#/components/schemas/R%d","description":"r"}}},`,
+			i, i+1, i+1)
+	}
+	schemas.WriteString(`"L14":{"type":"object","properties":{"leaf":{"type":"string"}}},`)
+	schemas.WriteString(`"R14":{"type":"object","properties":{"leaf":{"type":"string"}}}`)
+
+	spec := `{
+		"openapi": "3.1.0",
+		"paths": {
+			"/blowup": {
+				"post": {
+					"operationId": "blowup",
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/L0",
+									"properties": {
+										"a": {"$ref": "#/components/schemas/R1","description":"r"},
+										"b": {"$ref": "#/components/schemas/R1","description":"r"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {"schemas": {` + schemas.String() + `}}
+	}`
+
+	_, err := parseOpenAPISpec([]byte(spec))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "complexity limit")
 }
 
 type testEnvProvider map[string]string
