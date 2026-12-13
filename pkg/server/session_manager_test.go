@@ -38,6 +38,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -1245,7 +1246,6 @@ func TestUpdateSessionPermissionsConcurrentReads(t *testing.T) {
 	}
 }
 
-
 func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *testing.T) {
 	t.Parallel()
 
@@ -1256,24 +1256,40 @@ func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *te
 
 	sess := session.New(session.WithUserMessage("first"))
 	require.NoError(t, store.AddSession(ctx, sess))
-	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
-	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
 
-	// Append an ID-less message via SessionManager.AddMessage (like POST /api/sessions/:id/messages)
-	idLess := session.UserMessage("second")
-	idLess.Message.MessageID = ""
-	require.NoError(t, sm.AddMessage(ctx, sess.ID, idLess))
+	model := &fixedModel{reply: "answer"}
+	root := agent.New("root", "test agent", agent.WithModel(model))
+	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root)),
+		runtime.WithSessionCompaction(false), runtime.WithModelStore(noPricing{}), runtime.WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	second := &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "second"}}
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+
+	events, err := sm.RunSession(ctx, sess.ID, "agent", "root", nil, "")
+	require.NoError(t, err)
+	var announced []string
+	for event := range events {
+		if prompt, ok := event.(*runtime.UserMessageEvent); ok {
+			announced = append(announced, prompt.Message)
+		}
+	}
+	require.Equal(t, []string{"second"}, announced)
+	require.Equal(t, int32(1), model.calls.Load())
 
 	reloaded, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
-
 	for _, history := range []*session.Session{sess, reloaded} {
-		messages := history.GetAllMessages()
-		require.Len(t, messages, 2)
-		assert.Equal(t, "first", messages[0].Message.Content)
-		assert.Equal(t, "second", messages[1].Message.Content)
-		assert.NotEmpty(t, messages[1].Message.MessageID)
-		assert.Equal(t, messages[0].Message.MessageID, sess.GetAllMessages()[0].Message.MessageID)
+		var prompts []string
+		for _, msg := range history.GetAllMessages() {
+			if msg.Message.Role == chat.MessageRoleUser {
+				prompts = append(prompts, msg.Message.Content)
+			}
+		}
+		assert.Equal(t, []string{"first", "second"}, prompts)
 	}
 }
 

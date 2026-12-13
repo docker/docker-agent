@@ -491,7 +491,6 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
 }
 
-
 func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
 	t.Parallel()
 
@@ -504,14 +503,14 @@ func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
 	first := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
 	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
 
-	// Simulate an interleaved sub-session or background worker row landing after rejection.
-	sess, err := server.srv.store.GetSession(t.Context(), "thread-1")
-	require.NoError(t, err)
-	sess.AddMessage(session.ImplicitUserMessage("background task"))
-	require.NoError(t, server.srv.store.UpdateSession(t.Context(), sess))
+	// A worker from an earlier run finishes after the hook rejects this turn.
+	child := session.New(session.WithUserMessage("background task"))
+	require.NoError(t, server.store.AddSubSession(t.Context(), sessionIDFor("thread-1"), child))
 
-	server.run(t, userInput("thread-1", "run-2", "u1:fine"))
-	assert.Equal(t, []string{"background task", "user: fine", "assistant: answer"}, server.transcript(t))
+	server.run(t, userInput("thread-1", "run-2", "u1:forbidden", "u2:fine"))
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: forbidden", "user: background task", "user: fine", "assistant: answer"}, server.transcript(t))
 }
 
 func TestRun_AcceptedRetryRemainsInFollowUpHistory(t *testing.T) {

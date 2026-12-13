@@ -975,16 +975,14 @@ func (m *Message) withPromptID() *Message {
 	if m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser || m.Message.MessageID != "" || m.ID != 0 {
 		return m
 	}
-	copy := *m
-	copy.Message.MessageID = uuid.NewV4().String()
-	return &copy
+	cloned := *m
+	cloned.Message.MessageID = uuid.NewV4().String()
+	return &cloned
 }
 
 func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
-		if msg.Implicit || msg.Message.Role != chat.MessageRoleUser || msg.Message.MessageID == "" {
-			msg = msg.withPromptID()
-		}
+		msg = msg.withPromptID()
 		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
 		// chat.Message.CacheControl and TurnScoped); one slipping in here

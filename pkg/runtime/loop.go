@@ -356,7 +356,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		if rec == nil {
 			r.persist(ctx, sess, "run prompt", func(ctx context.Context, store session.Store) error {
 				if prompts, ok := store.(interface {
-					AddRunPrompt(context.Context, string, *session.Message) (int64, error)
+					AddRunPrompt(ctx context.Context, sessionID string, msg *session.Message) (int64, error)
 				}); ok {
 					_, err := prompts.AddRunPrompt(ctx, sess.ID, input)
 					return err
