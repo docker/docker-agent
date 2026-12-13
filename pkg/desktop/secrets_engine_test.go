@@ -418,6 +418,18 @@ func TestSecretsEngineCallerDeadline(t *testing.T) {
 	})
 }
 
+func TestAuthRealms(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, []secrets.Pattern{realms.DockerHubAuthentication, realms.DockerHubAuthenticationMetadata}, authRealms(false))
+	assert.Equal(t, []secrets.Pattern{realms.DockerHubStagingAuthentication, realms.DockerHubStagingAuthenticationMetadata}, authRealms(true))
+	for _, pattern := range append(authRealms(false), authRealms(true)...) {
+		for _, registry := range []secrets.Pattern{realms.DockerRegistryAuthentication, realms.DockerRegistryStagingAuthentication} {
+			assert.False(t, pattern.Contains(registry), "%s must not reach registry credentials", pattern)
+		}
+	}
+}
+
 func TestSecretsEngineAuthorization(t *testing.T) {
 	t.Parallel()
 
@@ -437,16 +449,7 @@ func TestSecretsEngineAuthorization(t *testing.T) {
 			assert.Equal(t, 1, pings)
 			assert.Equal(t, 1, authorizations)
 			assert.False(t, fake.readBeforeAuthorize)
-			require.Len(t, fake.patterns, 1)
-			assert.Equal(t, "docker/auth/**", fake.patterns[0].String())
-			for _, realm := range []secrets.Pattern{
-				realms.DockerHubAuthentication,
-				realms.DockerHubAuthenticationMetadata,
-				realms.DockerHubStagingAuthentication,
-				realms.DockerHubStagingAuthenticationMetadata,
-			} {
-				assert.True(t, fake.patterns[0].Contains(realm), "docker/auth/** must cover %s", realm)
-			}
+			assert.Equal(t, authRealms(false), fake.patterns)
 		})
 	})
 
@@ -593,6 +596,60 @@ func TestSecretsEngineAuthorization(t *testing.T) {
 	})
 }
 
+func TestGetTokenAwaitsPendingAuthorization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fromEngine := makeToken(t, time.Now().Add(time.Hour))
+		installFakeBackend(t, &fakeBackend{})
+		installFakeEngine(t, &fakeEngine{token: fromEngine, authorizeDelay: 20 * time.Second})
+
+		start := time.Now()
+		token, source := GetTokenWithSource(t.Context())
+		assert.Equal(t, fromEngine, token)
+		assert.Equal(t, SourceSecretsEngine, source)
+		assert.Equal(t, 20*time.Second, time.Since(start), "the approval arrives after the five second fast path")
+	})
+
+	t.Run("a fallback token is not delayed by a pending prompt", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fromDesktop := makeToken(t, time.Now().Add(time.Hour))
+			installFakeBackend(t, &fakeBackend{token: fromDesktop})
+			installFakeEngine(t, &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour)), authorizeDelay: 20 * time.Second})
+
+			start := time.Now()
+			token, source := GetTokenWithSource(t.Context())
+			assert.Equal(t, fromDesktop, token)
+			assert.Equal(t, SourceDesktop, source)
+			assert.Equal(t, secretsEngineBudget, time.Since(start))
+		})
+	})
+
+	t.Run("a denied prompt ends the wait without a token", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			installFakeBackend(t, &fakeBackend{})
+			installFakeEngine(t, &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour)), authorizeDelay: 20 * time.Second, denied: true})
+
+			token, source := GetTokenWithSource(t.Context())
+			assert.Empty(t, token)
+			assert.Equal(t, SourceNone, source)
+		})
+	})
+
+	t.Run("the caller's own deadline bounds the wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			installFakeBackend(t, &fakeBackend{})
+			installFakeEngine(t, &fakeEngine{token: makeToken(t, time.Now().Add(time.Hour)), authorizeDelay: 50 * time.Second})
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			start := time.Now()
+			token, source := GetTokenWithSource(ctx)
+			assert.Empty(t, token)
+			assert.Equal(t, SourceNone, source)
+			assert.Equal(t, 10*time.Second, time.Since(start))
+		})
+	})
+}
+
 func TestSecretsEngineConcurrentLookups(t *testing.T) {
 	t.Parallel()
 
@@ -688,10 +745,11 @@ func newTestEngine(t *testing.T, fake *fakeEngine) *secretsEngine {
 	t.Helper()
 
 	engine := &secretsEngine{
-		client:     dockerhub.New(fake),
-		engine:     fake,
-		socketPath: "engine.sock",
-		logger:     slog.New(slog.DiscardHandler),
+		client:       dockerhub.New(fake),
+		engine:       fake,
+		socketPath:   "engine.sock",
+		authPatterns: authRealms(false),
+		logger:       slog.New(slog.DiscardHandler),
 	}
 	t.Cleanup(engine.wait)
 	return engine

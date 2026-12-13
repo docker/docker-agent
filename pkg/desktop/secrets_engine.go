@@ -14,6 +14,7 @@ import (
 	secretsengine "github.com/docker/secrets-engine/client"
 	clientconfig "github.com/docker/secrets-engine/client/config"
 	"github.com/docker/secrets-engine/client/dockerhub"
+	"github.com/docker/secrets-engine/client/realms"
 
 	"github.com/docker/docker-agent/pkg/hubauth"
 )
@@ -37,8 +38,13 @@ var (
 	errSecretsEngineSlow        = errors.New("secrets engine did not answer in time")
 )
 
-// dockerAuthRealm covers the Docker Hub sessions and their profiles, on production and staging.
-var dockerAuthRealm = secretsengine.MustParsePattern("docker/auth/**")
+// authRealms are the entries [dockerhub.ClientAuth] reads: Hub sessions and their profiles.
+func authRealms(staging bool) []secretsengine.Pattern {
+	if staging {
+		return []secretsengine.Pattern{realms.DockerHubStagingAuthentication, realms.DockerHubStagingAuthenticationMetadata}
+	}
+	return []secretsengine.Pattern{realms.DockerHubAuthentication, realms.DockerHubAuthenticationMetadata}
+}
 
 const secretsEngineFailureMsg = "Could not read the Docker Hub session from the secrets engine"
 
@@ -52,11 +58,12 @@ func newSecretsEngine() *secretsEngine {
 	if err != nil {
 		return &secretsEngine{clientErr: err}
 	}
+	staging := hubauth.Staging()
 	var opts []dockerhub.Option
-	if hubauth.Staging() {
+	if staging {
 		opts = append(opts, dockerhub.Staging())
 	}
-	return &secretsEngine{client: client.HubAuth(opts...), engine: client, socketPath: socketPath}
+	return &secretsEngine{client: client.HubAuth(opts...), engine: client, socketPath: socketPath, authPatterns: authRealms(staging)}
 }
 
 // engineAPI is the part of the secrets engine that gates access to sessions.
@@ -67,11 +74,12 @@ type engineAPI interface {
 
 // secretsEngine reads Docker Hub sessions from the secrets engine, sharing lookups and cooling down after failures.
 type secretsEngine struct {
-	client     dockerhub.ClientAuth
-	engine     engineAPI
-	socketPath string
-	clientErr  error
-	logger     *slog.Logger // nil logs to slog.Default()
+	client       dockerhub.ClientAuth
+	engine       engineAPI
+	socketPath   string
+	authPatterns []secretsengine.Pattern
+	clientErr    error
+	logger       *slog.Logger // nil logs to slog.Default()
 
 	// Only run touches these, and runs never overlap.
 	authorized      bool
@@ -90,6 +98,13 @@ type secretsEngineLookup struct {
 	deadline time.Time     // callers stop waiting here, the lookup may go on
 	session  dockerhub.UserSession
 	err      error
+}
+
+// awaitSecretsEngineToken is [secretsEngineToken] for callers with nothing else to offer: it outwaits a
+// lookup still pending, such as a Docker Desktop prompt the user has not answered yet.
+func awaitSecretsEngineToken(ctx context.Context) (string, DockerHubInfo, bool) {
+	defaultSecretsEngine().awaitPending(ctx)
+	return secretsEngineToken(ctx)
 }
 
 // secretsEngineToken returns a usable token from the secrets engine and its account, and caches both.
@@ -215,6 +230,20 @@ func (e *secretsEngine) wait() {
 	}
 }
 
+// awaitPending blocks until the running lookup, if any, ends or ctx is done.
+func (e *secretsEngine) awaitPending(ctx context.Context) {
+	e.mu.Lock()
+	lookup := e.inflight
+	e.mu.Unlock()
+	if lookup == nil {
+		return
+	}
+	select {
+	case <-lookup.done:
+	case <-ctx.Done():
+	}
+}
+
 // lastError reports failures without waiting for a lookup the caller already stopped waiting for.
 func (e *secretsEngine) lastError() error {
 	e.mu.Lock()
@@ -265,7 +294,7 @@ func (e *secretsEngine) authorize(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, secretsEngineAuthorizeBudget)
 	defer cancel()
 
-	resp, err := e.engine.Authorize(ctx, dockerAuthRealm)
+	resp, err := e.engine.Authorize(ctx, e.authPatterns...)
 	if err == nil && !resp.Allow {
 		err = secretsengine.ErrAccessDenied
 	}
