@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/api"
+	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -26,6 +27,32 @@ type recallRuntime struct {
 }
 
 func (r *recallRuntime) SetRecallHandler(handler runtime.RecallHandler) { r.handler = handler }
+
+// waitForHandoff acquires and immediately releases the attachment's stream
+// guard via defer so callers can synchronize on same-ID handoff completion.
+func waitForHandoff(a *RuntimeAttachment) {
+	a.Lock()
+	defer a.Unlock()
+}
+
+// runStreamRecordingRuntime records RunStream invocations and mimics
+// PersistenceObserver.OnRunStart by upserting the session when a turn starts.
+type runStreamRecordingRuntime struct {
+	*fakeRuntime
+
+	store session.Store
+	calls atomic.Int32
+}
+
+func (r *runStreamRecordingRuntime) RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event {
+	r.calls.Add(1)
+	if r.store != nil {
+		_ = r.store.UpdateSession(ctx, sess)
+	}
+	ch := make(chan runtime.Event)
+	close(ch)
+	return ch
+}
 
 func newDetachTestManager(t *testing.T) (*SessionManager, *session.Session) {
 	t.Helper()
@@ -513,7 +540,13 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 	go func() { deleted <- sm.DeleteSession(ctx, sess.ID) }()
 	<-store.entered
 
-	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+	replacementSess := sess.Clone()
+	replacementRT := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store}
+	replacement := sm.AttachRuntime(ctx, sess.ID, replacementRT, replacementSess)
+	directApp := app.New(ctx, replacementRT, replacementSess, app.WithStreamGuard(replacement))
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	directApp.Run(runCtx, runCancel, "should not resurrect", nil)
 
 	titleWrite := make(chan error, 1)
 	go func() { titleWrite <- sm.UpdateSessionTitle(ctx, sess.ID, "resurrected") }()
@@ -523,6 +556,13 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 	close(store.release)
 	require.NoError(t, <-deleted)
 	require.ErrorIs(t, <-titleWrite, ErrSessionNotRunning, "a successful delete must reject queued updates on the replacement")
+
+	// Wait for the handoff to finish and verify the queued direct turn never
+	// added a message, never started RunStream, and never resurrected the row.
+	waitForHandoff(replacement)
+	assert.Never(t, func() bool { return replacementRT.calls.Load() > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"a queued direct turn must not start after DELETE succeeds")
+	assert.Empty(t, replacementSess.Messages, "a queued direct turn must not add messages to a deleted attachment")
 
 	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
 	assert.False(t, stillRegistered, "a deleted session's replacement must not stay registered")
@@ -1062,8 +1102,7 @@ func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
 			require.Error(t, <-write)
 
 			// Lock returns once the handoff has finished.
-			replacement.Lock()
-			replacement.Unlock()
+			waitForHandoff(replacement)
 			attachment.Unlock()
 
 			assertUntouched := func(s *session.Session) {
@@ -1073,6 +1112,66 @@ func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
 			}
 			assertUntouched(clone)
 			assert.NotEqual(t, "rejected", clone.TitleSnapshot())
+
+			require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+			stored, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			assertUntouched(stored)
+
+			replacement.Detach()
+		})
+	}
+}
+
+// TestDetachRuntime_ReattachIgnoresFailedResumeApproval checks that when
+// ResumeSession's store persistence fails for approve-autonomous or
+// approve-tool, the current tool decision still resumes without leaking the
+// unpersisted approval onto a same-ID replacement or a later rename.
+func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
+	t.Parallel()
+
+	for name, resume := range map[string]func(context.Context, *SessionManager, string) error{
+		"approve-autonomous": func(ctx context.Context, sm *SessionManager, id string) error {
+			return sm.ResumeSession(ctx, id, string(runtime.ResumeTypeApproveAutonomous), "", "")
+		},
+		"approve-tool": func(ctx context.Context, sm *SessionManager, id string) error {
+			return sm.ResumeSession(ctx, id, string(runtime.ResumeTypeApproveTool), "", "shell")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := &gatedFailingStore{
+				Store:   session.NewInMemorySessionStore(),
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+			attachment.Lock()
+
+			resumed := make(chan error, 1)
+			go func() { resumed <- resume(ctx, sm, sess.ID) }()
+			<-store.entered
+
+			attachment.Detach()
+			clone := sess.Clone()
+			replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
+			close(store.release)
+			require.NoError(t, <-resumed)
+
+			waitForHandoff(replacement)
+			attachment.Unlock()
+
+			assertUntouched := func(s *session.Session) {
+				assert.Nil(t, s.Permissions)
+				assert.Empty(t, s.GetSafetyPolicy())
+				assert.False(t, s.ToolsApproved)
+			}
+			assertUntouched(clone)
 
 			require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
 			stored, err := store.GetSession(ctx, sess.ID)

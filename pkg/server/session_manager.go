@@ -751,6 +751,12 @@ func (a *RuntimeAttachment) Lock() {
 	a.rs.streaming.Lock()
 }
 
+// Deleted reports whether the attachment was torn down by a session deletion
+// (directly or inherited from a replaced attachment's in-flight DeleteSession).
+func (a *RuntimeAttachment) Deleted() bool {
+	return a.rs.deleted.Load()
+}
+
 // Unlock releases the attachment's stream guard. When the attachment was
 // detached while its stream was still running, this is where the manager can
 // finally drop the registration: the #3590 busy guard is no longer needed once
@@ -1823,24 +1829,36 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 	// so old clients keep working.
 	resumeType := runtime.NormalizeResumeType(runtime.ResumeType(confirmation))
 	if rt.session != nil {
-		var applyCommit func(*session.Session)
+		var (
+			rollback    func()
+			applyCommit func(*session.Session)
+		)
 		switch resumeType {
 		case runtime.ResumeTypeApproveBalanced:
+			oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
 			rt.session.SetSafetyPolicy(session.SafetyPolicyBalanced)
+			rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
 			applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyBalanced) }
 		case runtime.ResumeTypeApproveAutonomous:
+			oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
 			rt.session.SetSafetyPolicy(session.SafetyPolicyAutonomous)
+			rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
 			applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyAutonomous) }
 		case runtime.ResumeTypeApproveTool:
 			// Skip when toolName is empty — the dispatcher's own
 			// fallback (pending tool call name) isn't reachable here.
 			if toolName != "" {
+				oldPerms := rt.session.ClonePermissions()
 				rt.session.AppendPermissionAllow(toolName)
+				rollback = func() { rt.session.SetPermissions(oldPerms) }
 				applyCommit = func(s *session.Session) { s.AppendPermissionAllow(toolName) }
 			}
 		}
 		if applyCommit != nil {
 			if err := sm.sessionStore.UpdateSession(ctx, rt.session); err != nil {
+				if rollback != nil {
+					rollback()
+				}
 				slog.WarnContext(ctx, "failed to persist mid-turn session state",
 					"session_id", sessionID, "confirmation", confirmation, "err", err)
 			} else {

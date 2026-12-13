@@ -611,7 +611,10 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	}
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuard()
+		if !ok {
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -959,20 +962,31 @@ func (a *App) synthesizeStreamStopped(ctx context.Context, sessionID, agentName 
 	a.sendEvent(context.WithoutCancel(ctx), runtime.StreamStopped(sessionID, agentName, reason))
 }
 
+// deletableStreamGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment so direct runs abort when the attachment was torn
+// down by a session deletion (including one inherited from a handoff).
+type deletableStreamGuard interface {
+	Deleted() bool
+}
+
 // acquireStreamGuard locks a.streamGuard (set via WithStreamGuard) and
-// returns the matching release func, or a no-op release when no guard is
-// attached (a bare App with no SessionManager to race against). Callers must
-// hold the lock for the entire direct RunStream call — acquire it before
-// mutating the session and defer the release only after the stream ends —
-// mirroring the order SessionManager.RunSession already uses so a concurrent
-// AddMessage/UpdateMessage/RunSession sees this stream as busy the same way
-// (#3590).
-func (a *App) acquireStreamGuard() func() {
+// returns the matching release func and whether the run may proceed, or a
+// no-op release and true when no guard is attached (a bare App with no
+// SessionManager to race against). Callers must hold the lock for the entire
+// direct RunStream call — acquire it before mutating the session and defer the
+// release only after the stream ends — mirroring the order
+// SessionManager.RunSession already uses so a concurrent AddMessage/
+// UpdateMessage/RunSession sees this stream as busy the same way (#3590).
+func (a *App) acquireStreamGuard() (func(), bool) {
 	if a.streamGuard == nil {
-		return func() {}
+		return func() {}, true
 	}
 	a.streamGuard.Lock()
-	return a.streamGuard.Unlock
+	if g, ok := a.streamGuard.(deletableStreamGuard); ok && g.Deleted() {
+		a.streamGuard.Unlock()
+		return func() {}, false
+	}
+	return a.streamGuard.Unlock, true
 }
 
 // processInlineAttachment handles content that is already in memory (e.g. pasted
@@ -1002,7 +1016,10 @@ func (a *App) Retry(ctx context.Context, cancel context.CancelFunc) {
 	sess := a.session
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuard()
+		if !ok {
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -1048,7 +1065,10 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	}
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuard()
+		if !ok {
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return

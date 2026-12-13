@@ -215,7 +215,8 @@ func TestApp_AcquireStreamGuard_NoopWhenUnset(t *testing.T) {
 	t.Parallel()
 
 	app := &App{}
-	release := app.acquireStreamGuard()
+	release, ok := app.acquireStreamGuard()
+	require.True(t, ok)
 	require.NotPanics(t, release)
 }
 
