@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -32,4 +33,25 @@ func TestTSReplay(t *testing.T) {
 	require.NoError(t, err, string(out))
 	assert.Equal(t, []string{"c1: 2026-12-25", "c1: 2026-12-26"}, prov.toolResults(2))
 	assert.Contains(t, prov.toolResults(4), "c1: 2026-12-27")
+}
+
+// TestTSReplayAttachments sends attachments through @ag-ui/client; see
+// examples/ag-ui/README.md.
+func TestTSReplayAttachments(t *testing.T) {
+	if os.Getenv("AGUI_TS_REPLAY") == "" {
+		t.Skip("set AGUI_TS_REPLAY=1 to replay through @ag-ui/client")
+	}
+	node, err := exec.LookPath("node")
+	require.NoError(t, err)
+
+	prov := multimodal(text("A red dot"), text("You're welcome"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, filepath.Join("..", "..", "examples", "ag-ui", "replay", "attachments.mjs"), server.url).CombinedOutput()
+	require.NoError(t, err, string(out))
+	prompt := []string{"text:What is this?", "document:image/png", "text:[Attachment: image 2 (content unavailable)]"}
+	assert.Equal(t, [][]string{prompt}, prov.parts(0, chat.MessageRoleUser))
+	assert.Equal(t, [][]string{prompt, nil}, prov.parts(1, chat.MessageRoleUser))
 }
