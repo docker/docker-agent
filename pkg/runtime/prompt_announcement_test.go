@@ -148,6 +148,12 @@ func TestRunStream_PersistsEachPromptOnce(t *testing.T) {
 			fresh.AddMessage(session.UserMessage("build it"))
 			run(fresh, 2)
 
+			withMessages := session.New(session.WithMessages([]session.Item{
+				session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "build it"}}),
+			}))
+			run(withMessages, 1)
+			run(withMessages, 1)
+
 			prestored := session.New(session.WithUserMessage("build it"))
 			require.NoError(t, store.AddSession(ctx, prestored))
 			run(prestored, 1)

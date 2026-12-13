@@ -550,11 +550,34 @@ func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
 	// The thread keeps one prompt; the hooks still saw both submissions.
 	assert.Equal(t, []string{"user: Hi", "assistant: recovered"}, server.transcript(t))
 	assert.Equal(t, []string{"Hi", "Hi"}, seen)
+	assert.Equal(t, []string{"user: Hi"}, prov.conversation(1))
 
 	// The message is known: it is not submitted a third time.
 	status, _, body := server.post(t, userInput("thread-1", "run-3", "u1:Hi"))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, "no new user message")
+}
+
+func TestRun_AcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	prov.setErr(errors.New("simulated model failure"))
+	accepted := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Contains(t, accepted[len(accepted)-1], "RUN_ERROR")
+
+	prov.setErr(nil)
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "user: More"}, prov.conversation(1))
 }
 
 // A run cut off before any answer leaves a thread that ends on its prompt.

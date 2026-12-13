@@ -455,6 +455,11 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			r.emitHookDrivenShutdown(ctx, a, sess, msg, sink)
 			return
 		}
+		if sess.MarkPromptAccepted(input) {
+			r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
+				return store.UpdateSession(ctx, sess)
+			})
+		}
 		ls.UserPromptMsgs = ctxMsgs
 	}
 

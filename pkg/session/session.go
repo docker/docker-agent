@@ -10,6 +10,7 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,8 @@ const (
 	// toolResultTruncationMarker replaces the removed middle of a tool result
 	// that exceeds MaxToolResultTokens.
 	toolResultTruncationMarker = "\n[...tool result truncated: middle omitted...]\n"
+
+	acceptedPromptAttributePrefix = "runtime.accepted_prompt."
 )
 
 // SafetyPolicy is the per-session safety mode. The runtime routes
@@ -980,6 +983,62 @@ func (m *Message) withPromptID() *Message {
 	return &cloned
 }
 
+func promptIdentity(m *Message) string {
+	if m == nil {
+		return ""
+	}
+	if m.Message.MessageID != "" {
+		return "message:" + m.Message.MessageID
+	}
+	if m.ID != 0 {
+		return "row:" + strconv.FormatInt(m.ID, 10)
+	}
+	return ""
+}
+
+// MarkPromptAccepted records that a user prompt passed user_prompt_submit.
+// The marker survives a provider failure, so later runs do not confuse an
+// older hook_blocked error with the outcome of the accepted retry.
+func (s *Session) MarkPromptAccepted(msg *Message) bool {
+	id := promptIdentity(msg)
+	if id == "" {
+		return false
+	}
+	key := acceptedPromptAttributePrefix + id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Attributes != nil && s.Attributes[key] == "true" {
+		return false
+	}
+	if s.Attributes == nil {
+		s.Attributes = make(map[string]string)
+	}
+	s.Attributes[key] = "true"
+	return true
+}
+
+// PromptAccepted reports whether a user prompt previously passed
+// user_prompt_submit. Message IDs are preferred, with legacy row IDs kept as
+// a fallback for old transcripts.
+func (s *Session) PromptAccepted(msg *Message) bool {
+	id := promptIdentity(msg)
+	if id == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Attributes[acceptedPromptAttributePrefix+id] == "true"
+}
+
+func (s *Session) normalizePromptIDs() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.Messages {
+		item := &s.Messages[i]
+		item.Message = item.Message.withPromptID()
+	}
+}
+
 func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
 		msg = msg.withPromptID()
@@ -1806,8 +1865,8 @@ func (s *Session) Prompt() (chat.Message, int, bool) {
 
 // PromptItem returns the prompt with its database identity, if it was loaded from a store.
 func (s *Session) PromptItem() (Message, int, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for position, item := range slices.Backward(s.Messages) {
 		if item.AuxiliaryUsage != nil {
 			continue
@@ -1815,7 +1874,9 @@ func (s *Session) PromptItem() (Message, int, bool) {
 		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Role != chat.MessageRoleUser {
 			break
 		}
-		return *item.Message, position, true
+		normalized := item.Message.withPromptID()
+		s.Messages[position].Message = normalized
+		return *normalized, position, true
 	}
 	return Message{}, -1, false
 }

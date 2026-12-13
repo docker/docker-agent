@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"testing"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
@@ -74,6 +75,18 @@ func TestNewSQLiteSessionStoreFromDB_RoundTripWithMessages(t *testing.T) {
 	require.Len(t, got.Messages, 2)
 	assert.Equal(t, "hello", got.Messages[0].Message.Message.Content)
 	assert.Equal(t, "world", got.Messages[1].Message.Message.Content)
+}
+
+func TestInMemoryAddSessionNormalizesImportedPromptIdentity(t *testing.T) {
+	t.Parallel()
+
+	store := NewInMemorySessionStore()
+	sess := New(WithMessages([]Item{NewMessageItem(&Message{
+		Message: chat.Message{Role: chat.MessageRoleUser, Content: "hello"},
+	})}))
+	require.Empty(t, sess.Messages[0].Message.Message.MessageID)
+	require.NoError(t, store.AddSession(t.Context(), sess))
+	require.NotEmpty(t, sess.Messages[0].Message.Message.MessageID)
 }
 
 // TestSessionOriginCannotChange verifies both stores reject an upsert that

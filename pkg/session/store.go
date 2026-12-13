@@ -176,6 +176,7 @@ func (s *InMemorySessionStore) AddSession(_ context.Context, session *Session) e
 	if session.ID == "" {
 		return ErrEmptyID
 	}
+	session.normalizePromptIDs()
 	if _, loaded := s.sessions.LoadOrStore(session.ID, session); loaded {
 		return fmt.Errorf("add session %q: %w", session.ID, ErrAlreadyExists)
 	}
@@ -778,12 +779,7 @@ func (s *SQLiteSessionStore) AddSession(ctx context.Context, session *Session) e
 	}
 
 	// Imported sessions can contain prompts that never passed through AddMessage.
-	session.mu.Lock()
-	for i := range session.Messages {
-		item := &session.Messages[i]
-		item.Message = item.Message.withPromptID()
-	}
-	session.mu.Unlock()
+	session.normalizePromptIDs()
 	for position, item := range session.MessagesSnapshot() {
 		if err := s.addItemTx(ctx, tx, session.ID, position, item); err != nil {
 			return fmt.Errorf("adding item at position %d: %w", position, err)

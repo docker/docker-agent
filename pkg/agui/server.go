@@ -631,6 +631,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
+		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
 		hideRejectedPrompts(sess)
 
 		// Limits follow the current agent config, not the stored session.
@@ -642,7 +643,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
 		sess.ClientTools = in.tools
-		if prompt != nil {
+		if prompt != nil && !reusedPrompt {
 			sess.AddMessage(prompt)
 		}
 		return sess, answered, nil
@@ -728,7 +729,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
 				return nil, errNoNewMessage
 			}
-			return promptOf([]userMessage{{id: m.Message.MessageID, text: m.Message.Content}}), nil
+			return m, nil
 		}
 	}
 	return nil, errNoNewMessage
@@ -776,7 +777,7 @@ func hideRejectedPrompts(sess *session.Session) {
 			continue
 		}
 		blocked := false
-		accepted := false
+		accepted := sess.PromptAccepted(m)
 		for _, next := range sess.Messages[i+1:] {
 			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
 				accepted = true
@@ -793,6 +794,20 @@ func hideRejectedPrompts(sess *session.Session) {
 			sess.Messages[i].Message = nil
 		}
 	}
+}
+
+// movePromptToEnd reuses the prompt already present in a private session clone
+// for a retry. Moving it behind the failed run's error makes it the live turn
+// without adding a second copy to the model conversation.
+func movePromptToEnd(sess *session.Session, prompt *session.Message) bool {
+	for i, item := range sess.Messages {
+		if item.Message != prompt {
+			continue
+		}
+		sess.Messages = append(slices.Delete(sess.Messages, i, i+1), item)
+		return true
+	}
+	return false
 }
 
 // promptOf merges user messages into one prompt, so the hooks see all of it.
