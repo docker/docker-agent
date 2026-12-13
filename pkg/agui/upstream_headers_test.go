@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/cache"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/sources"
@@ -75,14 +76,14 @@ func newWhoamiMCP(t *testing.T) *whoamiMCP {
 
 // whoamiTeam builds the agent as the team loader does: its working directory
 // factory rebuilds it with toolsets of its own.
-func whoamiTeam(prov *scriptedProvider, url string, headers map[string]string) *team.Team {
+func whoamiTeam(prov *scriptedProvider, url string, headers map[string]string, opts ...dagent.Opt) *team.Team {
 	var build func() *dagent.Agent
 	build = func() *dagent.Agent {
-		return dagent.New("root", "You are a test agent",
+		return dagent.New("root", "You are a test agent", append(slices.Clone(opts),
 			dagent.WithModel(prov),
 			dagent.WithToolSets(mcp.NewRemoteToolsetWithAllowPrivateIPs("id", url, "streamable", headers, nil, true)),
 			dagent.WithWorkingDirFactory(func(context.Context, string) (*dagent.Agent, error) { return build(), nil }),
-		)
+		)...)
 	}
 	return team.New(team.WithAgents(build()))
 }
@@ -154,6 +155,52 @@ func TestRun_EachRunConnectsWithItsOwnHeaders(t *testing.T) {
 	require.Len(t, prov.offered, 4)
 	assert.Contains(t, prov.offered[0], "id_admin", "alice's run lists her tools")
 	assert.NotContains(t, prov.offered[2], "id_admin", "bob's run does not list alice's tools")
+}
+
+// The response cache keys on the question alone: a run that forwards headers
+// neither reads nor feeds it.
+func TestRun_CallersDoNotShareTheResponseCache(t *testing.T) {
+	t.Parallel()
+
+	m := newWhoamiMCP(t)
+	responses, err := cache.New(cache.Config{Enabled: true})
+	require.NoError(t, err)
+	prov := script(toolCall("id_whoami", `{}`), text("You are alice"), toolCall("id_whoami", `{}`), text("You are bob"))
+	tm := whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}, dagent.WithCache(responses))
+	server := startServerWithSafety(t, tm, session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, isolated(forwardedToken))
+
+	alice := server.send(t, userInput("thread-1", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "alice"})
+	server.settle(t)
+	assert.Equal(t, []any{"session=Bearer alice call=Bearer alice"}, resultContents(alice))
+
+	bob := server.send(t, userInput("thread-2", "run-1", "u1:Who am I?"), map[string]string{forwardedToken: "bob"})
+	server.settle(t)
+	assert.Equal(t, []any{"session=Bearer bob call=Bearer bob"}, resultContents(bob))
+	assert.NotContains(t, strings.Join(render(bob), "\n"), "alice")
+
+	_, stored := responses.Lookup("Who am I?")
+	assert.False(t, stored, "the reply is not cached")
+	prov.mu.Lock()
+	defer prov.mu.Unlock()
+	assert.Len(t, prov.calls, 4, "bob's run calls the model")
+}
+
+func TestWarnIgnoredCache(t *testing.T) {
+	t.Parallel()
+
+	responses, err := cache.New(cache.Config{Enabled: true})
+	require.NoError(t, err)
+	helper := dagent.New("helper", "", dagent.WithCache(responses))
+	tm := team.New(team.WithAgents(dagent.New("root", "", dagent.WithSubAgents(helper))))
+
+	var out bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&out, nil))
+	warnIgnoredCache(t.Context(), logger, tm, headerUse{})
+	assert.Empty(t, out.String())
+
+	warnIgnoredCache(t.Context(), logger, tm, headerUse{forwards: true})
+	assert.Contains(t, out.String(), "the response cache is disabled")
+	assert.Contains(t, out.String(), "agent=helper")
 }
 
 // A resumed run goes on with the toolsets, and headers, of its start.

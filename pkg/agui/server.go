@@ -129,6 +129,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
 	srv.headers = forwardedHeaders(loaded.Team)
 	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
+	warnIgnoredCache(ctx, slog.Default(), loaded.Team, srv.headers)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
@@ -669,7 +670,15 @@ func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
 		return s.team, nil
 	}
 	// As at startup, a toolset that cannot be created is skipped.
-	return s.team.ForWorkingDir(agent.WithBestEffortTools(ctx), s.workingDir)
+	tm, err := s.team.ForWorkingDir(agent.WithBestEffortTools(ctx), s.workingDir)
+	if err != nil {
+		return nil, err
+	}
+	// The response cache keys on the question, not on who asks it.
+	for _, a := range teamAgents(tm) {
+		agent.WithCache(nil)(a)
+	}
+	return tm, nil
 }
 
 // disposeTeam releases the toolsets of a team runTeam copied.

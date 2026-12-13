@@ -403,6 +403,9 @@ X-Forwarded-Access-Token: <person's token>
   shared toolset would keep the first caller's credential on its connection
   and in its tool list. Local MCP servers of the same agents then restart on
   every run too.
+- The response cache (`cache.enabled`) of these agents is off: it keys on the
+  question alone, so one caller's reply could be replayed to another. The
+  server warns at startup.
 - A run resumed after an [interrupt](#tool-approval-interrupts) keeps the
   toolsets, and headers, of the request that started it.
 - With `--auth-token`, `Authorization` holds the server's own token: it is

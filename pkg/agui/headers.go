@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/upstream"
@@ -86,6 +87,43 @@ func warnUnforwardedAuthorization(ctx context.Context, logger *slog.Logger, name
 	if authToken != "" && slices.Contains(names, "Authorization") {
 		logger.WarnContext(ctx, "AG-UI: --auth-token is set, so ${headers.Authorization} is never forwarded to toolsets; send the credential in another header")
 	}
+}
+
+// warnIgnoredCache tells the operator that the response cache is off while
+// toolsets read request headers: a cached reply could reach another caller.
+func warnIgnoredCache(ctx context.Context, logger *slog.Logger, t *team.Team, use headerUse) {
+	if !use.forwards {
+		return
+	}
+	for _, a := range teamAgents(t) {
+		if a.Cache() != nil {
+			logger.WarnContext(ctx, "AG-UI: the response cache is disabled because toolsets read request headers", "agent", a.Name())
+		}
+	}
+}
+
+// teamAgents returns the agents of t and every agent they link to.
+func teamAgents(t *team.Team) []*agent.Agent {
+	var queue, all []*agent.Agent
+	for _, name := range t.AgentNames() {
+		if a, err := t.Agent(name); err == nil {
+			queue = append(queue, a)
+		}
+	}
+	seen := make(map[*agent.Agent]bool)
+	for len(queue) > 0 {
+		a := queue[0]
+		queue = queue[1:]
+		if a == nil || seen[a] {
+			continue
+		}
+		seen[a] = true
+		all = append(all, a)
+		queue = append(queue, a.SubAgents()...)
+		queue = append(queue, a.Handoffs()...)
+		queue = append(queue, a.ForceHandoff())
+	}
+	return all
 }
 
 // corsHeaders are the headers allowed origins may send: the protocol's and
