@@ -186,13 +186,13 @@ func extractGoFunctions(fset *token.FileSet, file *ast.File, content []byte) []p
 		declEnd := fset.PositionFor(decl.End(), false).Offset
 
 		if fn, ok := decl.(*ast.FuncDecl); ok {
-			for commentIdx < len(allComments) && fset.PositionFor(allComments[commentIdx].End(), false).Offset <= prevDeclEnd {
+			for commentIdx < len(allComments) && commentEndOffset(fset, allComments[commentIdx], content) <= prevDeclEnd {
 				commentIdx++
 			}
 			var preceding []*ast.Comment
 			scan := commentIdx
 			for scan < len(allComments) {
-				cEnd := fset.PositionFor(allComments[scan].End(), false).Offset
+				cEnd := commentEndOffset(fset, allComments[scan], content)
 				if cEnd > declStart {
 					break
 				}
@@ -231,7 +231,7 @@ func findPrecedingCommentStart(fset *token.FileSet, comments []*ast.Comment, fun
 	nextStart := funcStart
 	for _, c := range slices.Backward(comments) {
 		cStart := fset.PositionFor(c.Pos(), false).Offset
-		cEnd := fset.PositionFor(c.End(), false).Offset
+		cEnd := commentEndOffset(fset, c, content)
 		if cEnd > nextStart || cEnd > len(content) {
 			break
 		}
@@ -243,6 +243,26 @@ func findPrecedingCommentStart(fset *token.FileSet, comments []*ast.Comment, fun
 		nextStart = cStart
 	}
 	return startByte
+}
+
+// commentEndOffset returns the physical end byte offset of c in content.
+// ast.Comment.End() uses len(c.Text) after go/scanner strips '\r', which
+// undercounts CRLF multi-line block comments.
+func commentEndOffset(fset *token.FileSet, c *ast.Comment, content []byte) int {
+	cStart := fset.PositionFor(c.Pos(), false).Offset
+	if cStart >= 0 && cStart < len(content) {
+		if strings.HasPrefix(c.Text, "/*") && cStart+2 <= len(content) {
+			if idx := bytes.Index(content[cStart+2:], []byte("*/")); idx >= 0 {
+				return cStart + 2 + idx + 2
+			}
+		} else if strings.HasPrefix(c.Text, "//") {
+			if idx := bytes.IndexByte(content[cStart:], '\n'); idx >= 0 {
+				return cStart + idx
+			}
+			return len(content)
+		}
+	}
+	return fset.PositionFor(c.End(), false).Offset
 }
 
 type functionMetadata struct {

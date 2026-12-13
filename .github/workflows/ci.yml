@@ -148,7 +148,7 @@ jobs:
 
   lint-cops:
     needs: changes
-    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    if: needs.changes.outputs.tested != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

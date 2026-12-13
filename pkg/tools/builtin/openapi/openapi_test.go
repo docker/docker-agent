@@ -873,6 +873,77 @@ func TestParseOpenAPISpec_PercentEncodedPointers(t *testing.T) {
 	assert.Equal(t, "Special key", params[2].Schema["description"])
 }
 
+func TestParseOpenAPISpec_RefSiblingConjunction(t *testing.T) {
+	t.Parallel()
+
+	spec := `{
+		"openapi": "3.1.0",
+		"info": {"title": "Sibling Conjunction", "version": "1.0.0"},
+		"paths": {
+			"/items": {
+				"post": {
+					"operationId": "createItem",
+					"parameters": [
+						{
+							"name": "mode",
+							"in": "query",
+							"schema": {
+								"$ref": "#/components/schemas/Mode",
+								"enum": ["b", "c"],
+								"description": "narrowed"
+							}
+						}
+					],
+					"requestBody": {
+						"content": {
+							"application/json": {
+								"schema": {
+									"$ref": "#/components/schemas/BaseBody",
+									"required": ["extra"],
+									"properties": {
+										"extra": {"type": "integer"}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		"components": {
+			"schemas": {
+				"Mode": {
+					"type": "string",
+					"enum": ["a", "b"]
+				},
+				"BaseBody": {
+					"type": "object",
+					"required": ["id"],
+					"properties": {
+						"id": {"type": "string"}
+					}
+				}
+			}
+		}
+	}`
+
+	doc, err := parseOpenAPISpec([]byte(spec))
+	require.NoError(t, err)
+	require.Len(t, doc.Paths, 1)
+	require.Len(t, doc.Paths[0].Operations, 1)
+
+	op := doc.Paths[0].Operations[0].Operation
+	require.Len(t, op.Parameters, 1)
+	assert.Equal(t, []any{"b"}, op.Parameters[0].Schema["enum"])
+	assert.Equal(t, "narrowed", op.Parameters[0].Schema["description"])
+
+	require.NotNil(t, op.RequestBody)
+	assert.Equal(t, []string{"id", "extra"}, op.RequestBody.Required)
+	require.Len(t, op.RequestBody.Properties, 2)
+	assert.Equal(t, "id", op.RequestBody.Properties[0].Name)
+	assert.Equal(t, "extra", op.RequestBody.Properties[1].Name)
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {

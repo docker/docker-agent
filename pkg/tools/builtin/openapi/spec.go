@@ -6,6 +6,8 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -339,7 +341,7 @@ func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.Map
 	if resolved == nil {
 		return nil
 	}
-	// Preserve sibling overrides (OpenAPI 3.1) when present next to $ref.
+	// Combine OpenAPI 3.1 siblings of $ref as a conjunction with the target.
 	if len(m) == 1 {
 		return resolved
 	}
@@ -349,7 +351,7 @@ func (r *specResolver) resolveMapping(val any, visited map[string]bool) yaml.Map
 		if key, ok := entry.Key.(string); ok && key == "$ref" {
 			continue
 		}
-		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+		merged = mergeRefSibling(merged, entry.Key, entry.Value)
 	}
 	return merged
 }
@@ -388,17 +390,8 @@ func schemaTypeFromMap(m yaml.MapSlice) string {
 	if !ok {
 		return "string"
 	}
-	switch v := raw.(type) {
-	case string:
-		if v != "" {
-			return v
-		}
-	case []any:
-		for _, item := range v {
-			if s, ok := item.(string); ok && s != "" {
-				return s
-			}
-		}
+	if types := schemaTypeList(raw); len(types) > 0 {
+		return types[0]
 	}
 	return "string"
 }
@@ -480,4 +473,132 @@ func setMapSliceEntry(ms yaml.MapSlice, key, val any) yaml.MapSlice {
 		}
 	}
 	return append(ms, yaml.MapItem{Key: key, Value: val})
+}
+
+func mergeRefSibling(ms yaml.MapSlice, key, val any) yaml.MapSlice {
+	keyStr, ok := key.(string)
+	if !ok {
+		return setMapSliceEntry(ms, key, val)
+	}
+	prev, exists := mapLookup(ms, keyStr)
+	if !exists {
+		return append(ms, yaml.MapItem{Key: key, Value: val})
+	}
+
+	switch keyStr {
+	case "enum":
+		if a, okA := prev.([]any); okA {
+			if b, okB := val.([]any); okB {
+				return setMapSliceEntry(ms, key, intersectEnums(a, b))
+			}
+		}
+	case "required":
+		if a, okA := prev.([]any); okA {
+			if b, okB := val.([]any); okB {
+				return setMapSliceEntry(ms, key, unionAnyStrings(a, b))
+			}
+		}
+	case "properties":
+		if a, okA := asMapSlice(prev); okA {
+			if b, okB := asMapSlice(val); okB {
+				return setMapSliceEntry(ms, key, mergePropertiesMapSlice(a, b))
+			}
+		}
+	case "type":
+		if combined, ok := intersectSchemaTypes(prev, val); ok {
+			return setMapSliceEntry(ms, key, combined)
+		}
+		return ms
+	}
+	return setMapSliceEntry(ms, key, val)
+}
+
+func intersectEnums(a, b []any) []any {
+	normB := make([]any, len(b))
+	for i, item := range b {
+		normB[i] = normalizeYAMLValue(item)
+	}
+	var out []any
+	var seen []any
+	for _, item := range a {
+		na := normalizeYAMLValue(item)
+		if !slices.ContainsFunc(normB, func(cand any) bool { return reflect.DeepEqual(na, cand) }) {
+			continue
+		}
+		if slices.ContainsFunc(seen, func(prev any) bool { return reflect.DeepEqual(na, prev) }) {
+			continue
+		}
+		seen = append(seen, na)
+		out = append(out, item)
+	}
+	return out
+}
+
+func unionAnyStrings(a, b []any) []any {
+	out := make([]any, 0, len(a)+len(b))
+	seen := make(map[string]bool, len(a)+len(b))
+	for _, list := range [][]any{a, b} {
+		for _, item := range list {
+			if s, ok := item.(string); ok {
+				if seen[s] {
+					continue
+				}
+				seen[s] = true
+			}
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func mergePropertiesMapSlice(a, b yaml.MapSlice) yaml.MapSlice {
+	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
+	copy(merged, a)
+	for _, entry := range b {
+		merged = setMapSliceEntry(merged, entry.Key, entry.Value)
+	}
+	return merged
+}
+
+func intersectSchemaTypes(prev, next any) (any, bool) {
+	a := schemaTypeList(prev)
+	b := schemaTypeList(next)
+	if len(a) == 0 || len(b) == 0 {
+		return nil, false
+	}
+	var out []string
+	for _, t := range a {
+		if slices.Contains(b, t) && !slices.Contains(out, t) {
+			out = append(out, t)
+		}
+	}
+	if len(out) == 0 {
+		return nil, false
+	}
+	if len(out) == 1 {
+		return out[0], true
+	}
+	res := make([]any, len(out))
+	for i, t := range out {
+		res[i] = t
+	}
+	return res, true
+}
+
+func schemaTypeList(raw any) []string {
+	switch v := raw.(type) {
+	case string:
+		if v != "" {
+			return []string{v}
+		}
+	case []any:
+		var out []string
+		for _, item := range v {
+			if s, ok := item.(string); ok && s != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
 }

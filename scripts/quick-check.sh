@@ -15,9 +15,12 @@ fi
 
 changed_files=""
 if [ -n "$base" ]; then
-  changed_files="$(git diff --name-only --no-renames "$base" -- '*.go' || true)"
+  changed_files="$(git diff --name-only --no-renames "$base" -- '*.go')"
 fi
-working_files="$(git diff --name-only --no-renames HEAD -- '*.go' 2>/dev/null || true)"
+working_files=""
+if git rev-parse --verify HEAD >/dev/null 2>&1; then
+  working_files="$(git diff --name-only --no-renames HEAD -- '*.go')"
+fi
 untracked_files="$(git ls-files --others --exclude-standard -- '*.go' 2>/dev/null || true)"
 
 all_files="$(printf '%s\n%s\n%s\n' "$changed_files" "$working_files" "$untracked_files" | awk 'NF && !seen[$0]++')"
