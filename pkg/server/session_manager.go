@@ -59,17 +59,22 @@ type activeRuntimes struct {
 }
 
 type queuedAutoTitle struct {
-	title   string
-	version int64
+	title        string
+	version      int64
+	clearSpinner bool
 }
 
 // runTitleDelivery routes a committed auto-title either onto the active turn's
-// SSE stream or, once that stream closes, onto the session-lifetime event log
-// without duplicating delivery.
+// SSE stream or, once that stream closes without confirmed delivery, onto the
+// session-lifetime event log without duplicating delivery.
 type runTitleDelivery struct {
-	mu           sync.Mutex
-	streamActive bool
-	ch           chan queuedAutoTitle
+	mu                   sync.Mutex
+	streamActive         bool
+	ch                   chan queuedAutoTitle
+	pending              *queuedAutoTitle
+	delivered            bool
+	flushed              bool
+	sawRootStreamStarted bool
 }
 
 func newRunTitleDelivery() *runTitleDelivery {
@@ -87,6 +92,8 @@ func (d *runTitleDelivery) trySendInTurn(item queuedAutoTitle) bool {
 	}
 	select {
 	case d.ch <- item:
+		copied := item
+		d.pending = &copied
 		return true
 	default:
 		return false
@@ -100,6 +107,43 @@ func (d *runTitleDelivery) closeStream() {
 		close(d.ch)
 	}
 	d.mu.Unlock()
+}
+
+func (d *runTitleDelivery) markRootStreamStarted() {
+	d.mu.Lock()
+	d.sawRootStreamStarted = true
+	d.mu.Unlock()
+}
+
+func (d *runTitleDelivery) markDelivered(te *runtime.SessionTitleEvent) {
+	if te == nil {
+		return
+	}
+	d.mu.Lock()
+	if d.pending != nil {
+		if d.pending.clearSpinner {
+			if te.Title == "" {
+				d.delivered = true
+			}
+		} else if te.Title == d.pending.title && te.Version == d.pending.version {
+			d.delivered = true
+		}
+	}
+	d.mu.Unlock()
+}
+
+func (d *runTitleDelivery) takeUndelivered() (item queuedAutoTitle, rootStarted, ok bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.streamActive {
+		d.streamActive = false
+		close(d.ch)
+	}
+	if d.flushed || d.delivered || d.pending == nil {
+		return queuedAutoTitle{}, false, false
+	}
+	d.flushed = true
+	return *d.pending, d.sawRootStreamStarted, true
 }
 
 func (rs *activeRuntimes) titleSignal() <-chan struct{} {
@@ -118,6 +162,12 @@ func (rs *activeRuntimes) notifyTitleChanged() {
 		rs.titleChanged = nil
 	}
 	rs.titleMu.Unlock()
+}
+
+func (rs *activeRuntimes) isTitleJobRunning() bool {
+	rs.titleMu.Lock()
+	defer rs.titleMu.Unlock()
+	return rs.titleInFlight
 }
 
 func (rs *activeRuntimes) startTitleJob(parentCtx context.Context) (context.Context, uint64, bool) {
@@ -199,12 +249,14 @@ type SessionManager struct {
 	mux sync.Mutex
 
 	// eventLogsMu serialises event-log lifecycle transitions: on-demand
-	// creation (ensureEventLog), source attachment (RegisterEventSource) and
-	// teardown (dropEventLog), together with deletedEventLogs. Reads of
-	// eventLogs stay lock-free. It is a leaf lock: sm.mux may be held when
-	// acquiring it (DeleteSession/BatchDeleteSessions), never the reverse —
-	// ensureEventLog runs on runtime goroutines (elicitation sink callbacks)
-	// and must not need sm.mux.
+	// creation (ensureEventLog), source attachment (RegisterEventSource), and
+	// teardown (dropEventLog/detachEventLog), together with deletedEventLogs
+	// and eventLogLastSeq. Streaming/existence reads of eventLogs stay
+	// lock-free, while cursor and gap checks coordinate under eventLogsMu. It
+	// is a leaf lock: sm.mux may be held when acquiring it
+	// (DeleteSession/BatchDeleteSessions), never the reverse — ensureEventLog
+	// runs on runtime goroutines (elicitation sink callbacks) and must not
+	// need sm.mux.
 	eventLogsMu sync.Mutex
 
 	// deletedEventLogs tombstones the IDs of deleted sessions so a stale
@@ -517,19 +569,26 @@ type elicitationSinkMirror interface {
 
 // LastEventSeq returns the most recent event sequence number for sessionID,
 // so a snapshot can advertise the exact point from which a client should tail.
-// Returns 0 and false when no event log exists.
+// When no live event log exists, ok is false and the returned sequence number
+// is the last sequence retained across a prior detach (or 0 if none).
 func (sm *SessionManager) LastEventSeq(sessionID string) (uint64, bool) {
-	pe, ok := sm.eventLogs.Load(sessionID)
-	if !ok {
-		return 0, false
+	sm.eventLogsMu.Lock()
+	defer sm.eventLogsMu.Unlock()
+	if pe, ok := sm.eventLogs.Load(sessionID); ok {
+		return pe.log.lastSeq(), true
 	}
-	return pe.log.lastSeq(), true
+	return sm.eventLogLastSeq[sessionID], false
 }
 
 func (sm *SessionManager) hasNonTitleEventSince(sessionID string, since uint64) bool {
+	sm.eventLogsMu.Lock()
+	defer sm.eventLogsMu.Unlock()
 	pe, ok := sm.eventLogs.Load(sessionID)
 	if !ok {
-		return since != 0
+		if _, deleted := sm.deletedEventLogs[sessionID]; deleted {
+			return true
+		}
+		return sm.eventLogLastSeq[sessionID] != since
 	}
 	return pe.log.hasNonMatchingEventSince(since, func(ev any) bool {
 		_, ok := ev.(*runtime.SessionTitleEvent)
@@ -1414,6 +1473,17 @@ var (
 // recorded so a bad ref does not leave an orphaned user message in the
 // history.
 func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string) (<-chan runtime.Event, error) {
+	streamChan, _, _, err := sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false)
+	return streamChan, err
+}
+
+func (sm *SessionManager) runSession(
+	ctx context.Context,
+	sessionID, agentFilename, currentAgent string,
+	messages []api.Message,
+	modelOverride string,
+	externalAck bool,
+) (<-chan runtime.Event, func(runtime.Event), func(), error) {
 	sm.mux.Lock()
 	runtimeSession, exists := sm.runtimeSessions.Load(sessionID)
 
@@ -1428,7 +1498,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
-			return nil, err
+			return nil, nil, nil, err
 		}
 
 		var rt runtime.Runtime
@@ -1437,7 +1507,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
-			return nil, err
+			return nil, nil, nil, err
 		}
 		runtimeSession = &activeRuntimes{
 			runtime:  rt,
@@ -1456,7 +1526,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			// turn on a session that is being detached.
 			sm.mux.Unlock()
 			cancel()
-			return nil, ErrSessionNotRunning
+			return nil, nil, nil, ErrSessionNotRunning
 		}
 		titleGen = runtimeSession.titleGen
 	}
@@ -1468,7 +1538,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	if !runtimeSession.streaming.TryLock() {
 		sm.mux.Unlock()
 		cancel()
-		return nil, ErrSessionBusy
+		return nil, nil, nil, ErrSessionBusy
 	}
 	// Track the current stream's cancel so DeleteSession aborts it — but only
 	// for server-owned entries. Attached runtimes (done != nil) keep their
@@ -1490,7 +1560,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	if !sm.runtimeActive(sessionID, runtimeSession) {
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
-		return nil, ErrSessionNotRunning
+		return nil, nil, nil, ErrSessionNotRunning
 	}
 
 	if exists {
@@ -1505,7 +1575,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	if err != nil {
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	if modelOverride != "" {
@@ -1513,14 +1583,14 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			undoModelOverride(context.WithoutCancel(ctx))
 			runtimeSession.unlockStream(sm, sessionID)
 			cancel()
-			return nil, err
+			return nil, nil, nil, err
 		}
 	}
 	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, messages); err != nil {
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Now that we hold the streaming lock, it is safe to mutate the session.
@@ -1532,7 +1602,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
-		return nil, err
+		return nil, nil, nil, err
 	}
 
 	// Update the session pointer so the runtime sees the latest messages.
@@ -1547,11 +1617,12 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	titleToEmit := titleState.Title
 
 	var (
-		hasAutoTitleJob bool
-		titleJobCtx     context.Context
-		titleJobID      uint64
-		titleClaim      session.TitleAttemptClaim
-		titleConv       []chat.Message
+		hasAutoTitleJob       bool
+		titleJobAlreadyActive bool
+		titleJobCtx           context.Context
+		titleJobID            uint64
+		titleClaim            session.TitleAttemptClaim
+		titleConv             []chat.Message
 	)
 	if titleGen != nil {
 		conv, userTurns := sess.TitleConversationMessages()
@@ -1571,7 +1642,47 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 				} else {
 					runtimeSession.finishTitleJob(jobID)
 				}
+			} else {
+				titleJobAlreadyActive = true
 			}
+		}
+		// Refresh after claiming in case ClaimAutoTitleAttempt synced a newer
+		// persisted title from the store.
+		titleState = sess.TitleState()
+		titleToEmit = titleState.Title
+	}
+
+	var titleDelivery *runTitleDelivery
+	if hasAutoTitleJob {
+		titleDelivery = newRunTitleDelivery()
+	}
+	flushUndelivered := func() {
+		if titleDelivery == nil {
+			return
+		}
+		item, rootStarted, ok := titleDelivery.takeUndelivered()
+		if !ok {
+			return
+		}
+		if item.clearSpinner {
+			if rootStarted {
+				sm.appendSpinnerClearIfUnchanged(sessionID, runtimeSession, sess, item.version)
+			}
+		} else {
+			sm.appendAutoTitleIfCurrent(sessionID, runtimeSession, sess, item)
+		}
+	}
+	ackEvent := func(event runtime.Event) {
+		if titleDelivery == nil {
+			return
+		}
+		switch ev := event.(type) {
+		case *runtime.StreamStartedEvent:
+			if ev.SessionID == "" || ev.SessionID == sessionID {
+				titleDelivery.markRootStreamStarted()
+			}
+		case *runtime.SessionTitleEvent:
+			titleDelivery.markDelivered(ev)
 		}
 	}
 
@@ -1586,22 +1697,64 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		defer runtimeSession.unlockStream(sm, sessionID)
 
 		var (
-			titleDelivery *runTitleDelivery
-			titleEvents   <-chan queuedAutoTitle
+			titleEvents                   <-chan queuedAutoTitle
+			sawRootStreamStarted          bool
+			pendingSpinnerClear           bool
+			pendingSpinnerClearVersion    int64
+			hasPendingSpinnerClearVersion bool
 		)
-		if hasAutoTitleJob {
-			titleDelivery = newRunTitleDelivery()
-			defer titleDelivery.closeStream()
+		if titleGen != nil && titleToEmit == "" && !hasAutoTitleJob && !titleJobAlreadyActive {
+			pendingSpinnerClear = true
+		}
+		if titleDelivery != nil {
 			titleEvents = titleDelivery.ch
+			defer func() {
+				if externalAck {
+					titleDelivery.closeStream()
+				} else {
+					flushUndelivered()
+				}
+			}()
 			go func() {
 				sm.runAutoTitle(titleJobCtx, runtimeSession, titleJobID, sess, titleGen, titleClaim, titleConv, titleDelivery)
 			}()
+		}
+		handleTitleItem := func(item queuedAutoTitle) bool {
+			if item.clearSpinner {
+				if !sawRootStreamStarted {
+					pendingSpinnerClear = true
+					pendingSpinnerClearVersion = item.version
+					hasPendingSpinnerClearVersion = true
+					return true
+				}
+				ok, sent := sendTitleClearStreamEvent(streamCtx, runtimeSession, sess, streamChan, item.version, true)
+				if !ok {
+					return false
+				}
+				if sent && !externalAck && titleDelivery != nil {
+					titleDelivery.markDelivered(&runtime.SessionTitleEvent{SessionID: sess.ID})
+				}
+				return true
+			}
+			ok, sent := sendTitleStreamEvent(streamCtx, runtimeSession, sess, streamChan, item.version, item.title, true)
+			if !ok {
+				return false
+			}
+			if sent && !externalAck && titleDelivery != nil {
+				titleDelivery.markDelivered(&runtime.SessionTitleEvent{
+					SessionID: sess.ID,
+					Title:     item.title,
+					Version:   item.version,
+					Source:    session.TitleSourceAuto,
+				})
+			}
+			return true
 		}
 		if titleToEmit != "" {
 			// Re-emit the existing title so late-joining SSE consumers
 			// and boards can pick it up without an extra API call, while
 			// respecting any concurrent manual PATCH if delivery blocks.
-			if !sendTitleStreamEvent(streamCtx, runtimeSession, sess, streamChan, titleState.Version, titleToEmit, false) {
+			if ok, _ := sendTitleStreamEvent(streamCtx, runtimeSession, sess, streamChan, titleState.Version, titleToEmit, false); !ok {
 				return
 			}
 		}
@@ -1617,7 +1770,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			select {
 			case item, ok := <-titleEvents:
 				titleEvents = nil
-				if ok && !sendTitleStreamEvent(streamCtx, runtimeSession, sess, streamChan, item.version, item.title, true) {
+				if ok && !handleTitleItem(item) {
 					return
 				}
 			case event, ok := <-stream:
@@ -1628,6 +1781,26 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
+				if ev, isStarted := event.(*runtime.StreamStartedEvent); isStarted && !sawRootStreamStarted && (ev.SessionID == "" || ev.SessionID == sessionID) {
+					sawRootStreamStarted = true
+					if !externalAck && titleDelivery != nil {
+						titleDelivery.markRootStreamStarted()
+					}
+					if pendingSpinnerClear {
+						pendingSpinnerClear = false
+						ok, sent := sendTitleClearStreamEvent(streamCtx, runtimeSession, sess, streamChan, pendingSpinnerClearVersion, hasPendingSpinnerClearVersion)
+						if !ok {
+							return
+						}
+						if sent && !externalAck && titleDelivery != nil && hasPendingSpinnerClearVersion {
+							titleDelivery.markDelivered(&runtime.SessionTitleEvent{SessionID: sess.ID})
+						}
+					} else if !hasAutoTitleJob && titleGen != nil && titleToEmit == "" && !runtimeSession.isTitleJobRunning() {
+						if ok, _ := sendTitleClearStreamEvent(streamCtx, runtimeSession, sess, streamChan, 0, false); !ok {
+							return
+						}
+					}
+				}
 			}
 		}
 
@@ -1637,10 +1810,8 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		if titleDelivery != nil {
 			titleDelivery.closeStream()
 			if titleEvents != nil {
-				if item, ok := <-titleEvents; ok {
-					if !sendTitleStreamEvent(streamCtx, runtimeSession, sess, streamChan, item.version, item.title, true) {
-						return
-					}
+				if item, ok := <-titleEvents; ok && !handleTitleItem(item) {
+					return
 				}
 			}
 		}
@@ -1650,7 +1821,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		}
 	}()
 
-	return streamChan, nil
+	return streamChan, ackEvent, flushUndelivered, nil
 }
 
 func sendStreamEvent(ctx context.Context, events chan<- runtime.Event, event runtime.Event) bool {
@@ -1673,30 +1844,109 @@ func sendTitleStreamEvent(
 	expectedVersion int64,
 	title string,
 	isAuto bool,
-) bool {
+) (ok, sent bool) {
 	for {
 		sig := rs.titleSignal()
 		st := sess.TitleState()
 		var ev runtime.Event
 		if isAuto {
 			if st.Source == session.TitleSourceManual || st.Version != expectedVersion || st.Title != title {
-				return true
+				return true, false
 			}
 			ev = runtime.SessionTitleVersioned(sess.ID, title, expectedVersion, session.TitleSourceAuto)
 		} else {
 			if st.Title == "" {
-				return true
+				return true, false
 			}
 			ev = runtime.SessionTitleVersioned(sess.ID, st.Title, st.Version, st.Source)
 		}
 		select {
 		case events <- ev:
-			return true
+			return true, true
 		case <-sig:
 			continue
 		case <-ctx.Done():
-			return false
+			return false, false
 		}
+	}
+}
+
+// sendTitleClearStreamEvent emits an empty SessionTitleEvent onto the turn's
+// stream channel so remote clients clear their title-generating indicator when
+// an untitled session will not produce a title during this turn.
+func sendTitleClearStreamEvent(
+	ctx context.Context,
+	rs *activeRuntimes,
+	sess *session.Session,
+	events chan<- runtime.Event,
+	expectedVersion int64,
+	checkVersion bool,
+) (ok, sent bool) {
+	for {
+		sig := rs.titleSignal()
+		st := sess.TitleState()
+		if st.Title != "" || st.Source == session.TitleSourceManual || (checkVersion && st.Version != expectedVersion) {
+			return true, false
+		}
+		select {
+		case events <- runtime.SessionTitle(sess.ID, ""):
+			return true, true
+		case <-sig:
+			continue
+		case <-ctx.Done():
+			return false, false
+		}
+	}
+}
+
+func (sm *SessionManager) appendAutoTitleIfCurrent(sessionID string, rs *activeRuntimes, sess *session.Session, item queuedAutoTitle) {
+	rs.modelSwitch.Lock()
+	defer rs.modelSwitch.Unlock()
+	if !sm.runtimeActive(sessionID, rs) || rs.session != sess {
+		return
+	}
+	st := sess.TitleState()
+	if st.Source != session.TitleSourceAuto || st.Version != item.version || st.Title != item.title {
+		return
+	}
+	sm.appendSessionEvent(sessionID, runtime.SessionTitleVersioned(sessionID, item.title, item.version, session.TitleSourceAuto))
+}
+
+func (sm *SessionManager) appendSpinnerClearIfUnchanged(sessionID string, rs *activeRuntimes, sess *session.Session, expectedVersion int64) {
+	rs.modelSwitch.Lock()
+	defer rs.modelSwitch.Unlock()
+	if !sm.runtimeActive(sessionID, rs) || rs.session != sess {
+		return
+	}
+	st := sess.TitleState()
+	if st.Title != "" || st.Source == session.TitleSourceManual || st.Version != expectedVersion {
+		return
+	}
+	sm.appendSessionEvent(sessionID, runtime.SessionTitle(sessionID, ""))
+}
+
+func (sm *SessionManager) emitInitialTitleClear(
+	ctx context.Context,
+	rs *activeRuntimes,
+	sess *session.Session,
+	expectedVersion int64,
+	delivery *runTitleDelivery,
+) {
+	if ctx.Err() != nil {
+		return
+	}
+	rs.modelSwitch.Lock()
+	defer rs.modelSwitch.Unlock()
+	if ctx.Err() != nil || !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
+		return
+	}
+	st := sess.TitleState()
+	if st.Title != "" || st.Source == session.TitleSourceManual || st.Version != expectedVersion {
+		return
+	}
+	item := queuedAutoTitle{version: expectedVersion, clearSpinner: true}
+	if delivery == nil || !delivery.trySendInTurn(item) {
+		sm.appendSessionEvent(sess.ID, runtime.SessionTitle(sess.ID, ""))
 	}
 }
 
@@ -2255,6 +2505,9 @@ func (sm *SessionManager) runAutoTitle(
 
 	if gen == nil {
 		sm.settleAutoTitleAttempt(ctx, sess, claim, 0)
+		if claim.Kind == session.TitleAttemptInitial {
+			sm.emitInitialTitleClear(ctx, rs, sess, claim.ExpectedVersion, delivery)
+		}
 		return
 	}
 
@@ -2267,14 +2520,18 @@ func (sm *SessionManager) runAutoTitle(
 			if !errors.Is(err, context.Canceled) {
 				slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "model_calls", res.ModelCalls, "error", err)
 			}
+			sm.emitInitialTitleClear(ctx, rs, sess, claim.ExpectedVersion, delivery)
 			return
 		}
 		if res.Title == "" {
 			sm.settleAutoTitleAttempt(ctx, sess, claim, res.ModelCalls)
+			sm.emitInitialTitleClear(ctx, rs, sess, claim.ExpectedVersion, delivery)
 			return
 		}
 		if sm.commitAndEmitActiveAutoTitle(ctx, rs, sess, claim, res.Title, true, res.ModelCalls, res.Title, delivery) {
 			slog.DebugContext(ctx, "Generated and emitted session title", "session_id", sess.ID, "title", res.Title, "model_calls", res.ModelCalls)
+		} else {
+			sm.emitInitialTitleClear(ctx, rs, sess, claim.ExpectedVersion, delivery)
 		}
 
 	case session.TitleAttemptRefinement:

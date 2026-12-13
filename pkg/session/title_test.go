@@ -979,6 +979,36 @@ func TestTitleOrder_SupersessionRules(t *testing.T) {
 	assert.True(t, legacy.Accept("Legacy 2", 0, TitleSourceUnset))
 	legacy.RecordManual("User Set", 0)
 	assert.False(t, legacy.Accept("Legacy After Manual", 0, TitleSourceUnset))
+
+	// Version-0 restored manual titles (without RecordManual pin) must reject
+	// unversioned and no-source events while preserving manual provenance.
+	restoredManual := TitleOrder{Version: 0, Source: TitleSourceManual, Title: "Restored Legacy Manual"}
+	assert.False(t, restoredManual.Accept("Legacy Unversioned Override", 0, TitleSourceUnset))
+	assert.False(t, restoredManual.Accept("No-Source Versioned Override", 1, TitleSourceUnset))
+	assert.False(t, restoredManual.Accept("Auto Override", 0, TitleSourceAuto))
+	assert.False(t, restoredManual.Accept("Auto Versioned Override", 2, TitleSourceAuto))
+	assert.Equal(t, "Restored Legacy Manual", restoredManual.Title)
+	assert.Equal(t, TitleSourceManual, restoredManual.Source)
+	assert.Equal(t, int64(0), restoredManual.Version)
+
+	// Authoritative re-emit of the same v0 manual title and newer manual updates still pass.
+	assert.True(t, restoredManual.Accept("Restored Legacy Manual", 0, TitleSourceManual))
+	assert.True(t, restoredManual.Accept("Updated Manual V1", 1, TitleSourceManual))
+	assert.Equal(t, "Updated Manual V1", restoredManual.Title)
+	assert.Equal(t, TitleSourceManual, restoredManual.Source)
+	assert.Equal(t, int64(1), restoredManual.Version)
+
+	// Session.SyncRemoteTitleEvent must also protect version-0 restored manual titles.
+	sess := New()
+	sess.Title = "Restored Session Manual"
+	require.Equal(t, int64(0), sess.TitleState().Version)
+	require.Equal(t, TitleSourceManual, sess.TitleState().Source)
+	assert.False(t, sess.SyncRemoteTitleEvent("Legacy No-Source Override", 0, TitleSourceUnset))
+	assert.False(t, sess.SyncRemoteTitleEvent("Versioned No-Source Override", 1, TitleSourceUnset))
+	st := sess.TitleState()
+	assert.Equal(t, "Restored Session Manual", st.Title)
+	assert.Equal(t, TitleSourceManual, st.Source)
+	assert.Equal(t, int64(0), st.Version)
 }
 
 func newTestSQLiteStore(t *testing.T) *SQLiteSessionStore {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -17,8 +18,10 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -1366,6 +1369,341 @@ func TestServerSessionTitle_FastRequestDoesNotAbortSlowerRefinement(t *testing.T
 		close(stop)
 		wg.Wait()
 	})
+
+	t.Run("detached inactive snapshot overlapping title PATCH keeps retained cursor and stays non-streaming", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		sess.Title = "Old Detached Title"
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+		sm.beforeInactiveSnapshotCursor = func() {
+			sm.beforeInactiveSnapshotCursor = nil
+			st, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Concurrent Detached PATCH")
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), st.Version)
+			assert.Equal(t, session.TitleSourceManual, st.Source)
+		}
+
+		snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Old Detached Title", snap.Title)
+		assert.Equal(t, retainedSeq, snap.LastEventSeq, "inactive snapshot after detach must preserve retained cursor")
+		assert.False(t, snap.Streaming, "title-only PATCH recreating a detached log must not falsely mark streaming")
+
+		// Tailing /events?since=<snap.LastEventSeq> must deliver the concurrent PATCH without a gap.
+		pe, loaded := sm.eventLogs.Load(sess.ID)
+		require.True(t, loaded)
+		pe.log.close("done")
+
+		var sawGap bool
+		var tailed []seqEvent
+		cursor := snap.LastEventSeq
+		require.True(t, sm.StreamEvents(ctx, sess.ID, &cursor, func(seq uint64, ev any) {
+			if _, isGap := ev.(gapEvent); isGap {
+				sawGap = true
+			}
+			if _, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+				tailed = append(tailed, seqEvent{seq: seq, event: ev})
+			}
+		}))
+		assert.False(t, sawGap, "tailing from retained cursor after detached PATCH must not emit a gap")
+		require.Len(t, tailed, 1)
+		assert.Equal(t, retainedSeq+1, tailed[0].seq)
+		te := tailed[0].event.(*runtime.SessionTitleEvent)
+		assert.Equal(t, "Concurrent Detached PATCH", te.Title)
+		assert.Equal(t, int64(1), te.Version)
+		assert.Equal(t, session.TitleSourceManual, te.Source)
+
+		snapAfter, err := sm.GetSessionSnapshot(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Concurrent Detached PATCH", snapAfter.Title)
+		assert.Equal(t, int64(1), snapAfter.TitleVersion)
+		assert.Equal(t, session.TitleSourceManual, snapAfter.TitleSource)
+		assert.False(t, snapAfter.Streaming)
+	})
+
+	t.Run("detached idle snapshot with no concurrent writes stays non-streaming and replays later PATCH without gap", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		sess.Title = "Detached Idle Title"
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+		snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Detached Idle Title", snap.Title)
+		assert.Equal(t, retainedSeq, snap.LastEventSeq)
+		assert.False(t, snap.Streaming, "idle detached session without a live log must not report streaming")
+
+		// A later inactive PATCH recreates the log at retainedSeq; tailing from
+		// snap.LastEventSeq must deliver it without a gap.
+		_, err = sm.UpdateSessionTitleWithState(ctx, sess.ID, "Later Detached PATCH")
+		require.NoError(t, err)
+
+		pe, loaded := sm.eventLogs.Load(sess.ID)
+		require.True(t, loaded)
+		pe.log.close("done")
+
+		var sawGap bool
+		var tailed []*runtime.SessionTitleEvent
+		cursor := snap.LastEventSeq
+		require.True(t, sm.StreamEvents(ctx, sess.ID, &cursor, func(_ uint64, ev any) {
+			if _, isGap := ev.(gapEvent); isGap {
+				sawGap = true
+			}
+			if te, ok := ev.(*runtime.SessionTitleEvent); ok {
+				tailed = append(tailed, te)
+			}
+		}))
+		assert.False(t, sawGap)
+		require.Len(t, tailed, 1)
+		assert.Equal(t, "Later Detached PATCH", tailed[0].Title)
+	})
+
+	t.Run("remote background subscription succeeds when detached inactive snapshot overlaps title PATCH", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		sess.Title = "Old Detached Remote Title"
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		detachSessionAtSeq(t, sm, sess, 3)
+
+		sm.beforeInactiveSnapshotCursor = func() {
+			sm.beforeInactiveSnapshotCursor = nil
+			_, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Remote Detached PATCH")
+			require.NoError(t, err)
+		}
+
+		srv := httptest.NewServer(NewWithManager(sm, "").e)
+		t.Cleanup(srv.Close)
+
+		client, err := remote.NewClient(srv.URL)
+		require.NoError(t, err)
+		rt, err := remote.NewRuntime(client)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		bgEvents := make(chan runtime.Event, 8)
+		rt.OnBackgroundEvent(func(ev runtime.Event) {
+			bgEvents <- ev
+		})
+
+		for range rt.RunStream(ctx, &session.Session{ID: sess.ID}) {
+		}
+
+		select {
+		case ev := <-bgEvents:
+			te, ok := ev.(*runtime.SessionTitleEvent)
+			require.True(t, ok, "expected SessionTitleEvent on background subscription without streaming/gap warning, got %T (%+v)", ev, ev)
+			assert.Equal(t, "Remote Detached PATCH", te.Title)
+			assert.Equal(t, int64(1), te.Version)
+			assert.Equal(t, session.TitleSourceManual, te.Source)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for detached concurrent title PATCH on remote background events")
+		}
+	})
+
+	t.Run("detached inactive snapshot overlapping multiple title PATCHes replays latest without gap", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		sess.Title = "Initial Detached"
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+		sm.beforeInactiveSnapshotCursor = func() {
+			sm.beforeInactiveSnapshotCursor = nil
+			_, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "First Detached PATCH")
+			require.NoError(t, err)
+			_, err = sm.UpdateSessionTitleWithState(ctx, sess.ID, "Second Detached PATCH")
+			require.NoError(t, err)
+		}
+
+		snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, retainedSeq, snap.LastEventSeq)
+		assert.False(t, snap.Streaming)
+
+		pe, loaded := sm.eventLogs.Load(sess.ID)
+		require.True(t, loaded)
+		pe.log.close("done")
+
+		var sawGap bool
+		var tailed []seqEvent
+		cursor := snap.LastEventSeq
+		require.True(t, sm.StreamEvents(ctx, sess.ID, &cursor, func(seq uint64, ev any) {
+			if _, isGap := ev.(gapEvent); isGap {
+				sawGap = true
+			}
+			if _, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+				tailed = append(tailed, seqEvent{seq: seq, event: ev})
+			}
+		}))
+		assert.False(t, sawGap)
+		require.Len(t, tailed, 1, "superseded first PATCH must be filtered, leaving only the latest title")
+		assert.Equal(t, retainedSeq+2, tailed[0].seq)
+		te := tailed[0].event.(*runtime.SessionTitleEvent)
+		assert.Equal(t, "Second Detached PATCH", te.Title)
+		assert.Equal(t, int64(2), te.Version)
+	})
+
+	t.Run("detached inactive snapshot boundary cases mark streaming when non-title or unverified advances occur", func(t *testing.T) {
+		t.Parallel()
+
+		t.Run("non-title event alongside title PATCH", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := newSQLiteServerStore(t)
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+			sm.beforeInactiveSnapshotCursor = func() {
+				sm.beforeInactiveSnapshotCursor = nil
+				_, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Detached Title Plus NonTitle")
+				require.NoError(t, err)
+				sm.appendSessionEvent(sess.ID, runtime.Warning("background warning", "root"))
+			}
+
+			snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, retainedSeq, snap.LastEventSeq)
+			assert.True(t, snap.Streaming)
+		})
+
+		t.Run("reattach event and second detach advances retained sequence", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := newSQLiteServerStore(t)
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+			sm.beforeInactiveSnapshotCursor = func() {
+				sm.beforeInactiveSnapshotCursor = nil
+				// Reattach, emit an event (advancing to retainedSeq+1), then detach again.
+				att := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+				sm.RegisterEventSource(sess.ID, func(srcCtx context.Context, send func(any)) {
+					send("mid-snapshot-event")
+					<-srcCtx.Done()
+				})
+				require.Eventually(t, func() bool {
+					seq, ok := sm.LastEventSeq(sess.ID)
+					return ok && seq == retainedSeq+1
+				}, time.Second, time.Millisecond)
+				att.Detach()
+			}
+
+			snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, retainedSeq, snap.LastEventSeq)
+			assert.True(t, snap.Streaming, "uninspectable detached sequence advance must mark streaming")
+		})
+
+		t.Run("concurrent session deletion clears retained cursor and marks streaming", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := newSQLiteServerStore(t)
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+			sm.beforeInactiveSnapshotCursor = func() {
+				sm.beforeInactiveSnapshotCursor = nil
+				require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+			}
+
+			snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, retainedSeq, snap.LastEventSeq)
+			assert.True(t, snap.Streaming)
+
+			seq, ok := sm.LastEventSeq(sess.ID)
+			assert.False(t, ok)
+			assert.Equal(t, uint64(0), seq, "deleted session must drop retained cursor")
+		})
+
+		t.Run("ring buffer eviction during detached snapshot marks streaming", func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := session.NewInMemorySessionStore()
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+			retainedSeq := detachSessionAtSeq(t, sm, sess, 2)
+
+			sm.beforeInactiveSnapshotCursor = func() {
+				sm.beforeInactiveSnapshotCursor = nil
+				for i := range defaultEventLogCapacity + 1 {
+					sm.appendSessionEvent(sess.ID, runtime.SessionTitleVersioned(sess.ID, "Title", int64(i+1), session.TitleSourceManual))
+				}
+			}
+
+			snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, retainedSeq, snap.LastEventSeq)
+			assert.True(t, snap.Streaming, "evicted title events past ring capacity must still mark streaming")
+		})
+	})
+}
+
+func detachSessionAtSeq(t *testing.T, sm *SessionManager, sess *session.Session, count int) uint64 {
+	t.Helper()
+
+	ctx := t.Context()
+	att := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	sm.RegisterEventSource(sess.ID, func(srcCtx context.Context, send func(any)) {
+		for i := range count {
+			send(map[string]int{"event": i + 1})
+		}
+		<-srcCtx.Done()
+	})
+	require.Eventually(t, func() bool {
+		seq, ok := sm.LastEventSeq(sess.ID)
+		return ok && seq == uint64(count)
+	}, time.Second, time.Millisecond)
+
+	att.Detach()
+	require.False(t, sm.HasEventSource(sess.ID))
+
+	retained, hasLog := sm.LastEventSeq(sess.ID)
+	require.False(t, hasLog, "detached session must not report a live event log")
+	require.Equal(t, uint64(count), retained, "detached session must retain its last sequence")
+	return retained
 }
 
 type blockingStreamFakeRuntime struct {
@@ -1384,4 +1722,1180 @@ func (f *blockingStreamFakeRuntime) RunStream(ctx context.Context, _ *session.Se
 		}
 	}()
 	return ch
+}
+
+type startedStreamFakeRuntime struct {
+	fakeRuntime
+
+	beforeStart <-chan struct{}
+	release     <-chan struct{}
+}
+
+func (f *startedStreamFakeRuntime) RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event {
+	ch := make(chan runtime.Event)
+	go func() {
+		defer close(ch)
+		if f.beforeStart != nil {
+			select {
+			case <-f.beforeStart:
+			case <-ctx.Done():
+				return
+			}
+		}
+		select {
+		case ch <- runtime.StreamStarted(sess.ID, "root"):
+		case <-ctx.Done():
+			return
+		}
+		if f.release != nil {
+			select {
+			case <-f.release:
+			case <-ctx.Done():
+				return
+			}
+		}
+		select {
+		case ch <- runtime.StreamStopped(sess.ID, "root", runtime.TurnEndReasonNormal):
+		case <-ctx.Done():
+		}
+	}()
+	return ch
+}
+
+func TestSessionManager_CancelledRunPersistsUndeliveredAutoTitleToEventLog(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dequeued_but_unsent_auto_title_flushed_on_cancel", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseStream := make(chan struct{})
+		defer close(releaseStream)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Committed Before Cancel"}},
+		}
+		gen := sessiontitle.New(tp)
+
+		rt := &blockingStreamFakeRuntime{release: releaseStream}
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  rt,
+			session:  sess,
+			titleGen: gen,
+		})
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		streamChan, err := sm.RunSession(runCtx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Hello"}}, "")
+		require.NoError(t, err)
+
+		// Wait until the auto-title commits to the session while never reading
+		// streamChan so the title is queued or dequeued-but-blocked on send.
+		require.Eventually(t, func() bool {
+			return sess.TitleState().Title == "Committed Before Cancel"
+		}, 3*time.Second, 5*time.Millisecond)
+
+		// Cancel the turn stream before consuming streamChan.
+		cancelRun()
+		var inTurnTitles []*runtime.SessionTitleEvent
+		for ev := range streamChan {
+			if te, ok := ev.(*runtime.SessionTitleEvent); ok {
+				inTurnTitles = append(inTurnTitles, te)
+			}
+		}
+		require.Empty(t, inTurnTitles, "cancelled unconsumed turn stream must not deliver the title in-turn")
+
+		var replayed []*runtime.SessionTitleEvent
+		require.Eventually(t, func() bool {
+			replayed = nil
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ok := sm.StreamEvents(streamCtx, sess.ID, nil, func(_ uint64, ev any) {
+				if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+					replayed = append(replayed, te)
+				}
+				cancel()
+			})
+			return ok && len(replayed) > 0
+		}, 3*time.Second, 5*time.Millisecond)
+
+		require.Len(t, replayed, 1, "undelivered auto-title must be persisted once to the lifetime event log")
+		assert.Equal(t, "Committed Before Cancel", replayed[0].Title)
+		assert.Equal(t, int64(1), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceAuto, replayed[0].Source)
+	})
+
+	t.Run("queued_in_channel_refined_title_flushed_when_cancelled_during_initial_title_reemit", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		sess.AddMessage(session.UserMessage("Turn 1"))
+		sess.AddMessage(session.UserMessage("Turn 2"))
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		// Seed an initial auto title v1 so turn 3 triggers refinement while
+		// RunSession blocks re-emitting the existing v1 title before entering the select loop.
+		claim, claimed, err := store.(session.TitleStateStore).ClaimAutoTitleAttempt(ctx, sess, 1, true, 1)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		_, applied, err := store.(session.TitleStateStore).CommitAutoTitle(ctx, sess, claim, "Initial Auto V1", true, 1)
+		require.NoError(t, err)
+		require.True(t, applied)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Refined Auto V2"}},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &fakeRuntime{},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		streamChan, err := sm.RunSession(runCtx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Turn 3 triggers refinement"}}, "")
+		require.NoError(t, err)
+
+		// Because streamChan is unread, RunSession stays blocked sending the
+		// existing v1 title while runAutoTitle commits and queues v2 into titleDelivery.ch.
+		require.Eventually(t, func() bool {
+			st := sess.TitleState()
+			return st.Title == "Refined Auto V2" && st.Version == 2
+		}, 3*time.Second, 5*time.Millisecond)
+
+		cancelRun()
+		for range streamChan {
+		}
+
+		var replayed []*runtime.SessionTitleEvent
+		require.Eventually(t, func() bool {
+			replayed = nil
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ok := sm.StreamEvents(streamCtx, sess.ID, nil, func(_ uint64, ev any) {
+				if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+					replayed = append(replayed, te)
+				}
+				cancel()
+			})
+			return ok && len(replayed) > 0
+		}, 3*time.Second, 5*time.Millisecond)
+
+		require.Len(t, replayed, 1, "queued refined auto-title must be persisted once to the lifetime event log")
+		assert.Equal(t, "Refined Auto V2", replayed[0].Title)
+		assert.Equal(t, int64(2), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceAuto, replayed[0].Source)
+	})
+
+	t.Run("queued_auto_title_superseded_by_manual_patch_not_logged_on_cancel", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseStream := make(chan struct{})
+		defer close(releaseStream)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Auto Before Manual"}},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &blockingStreamFakeRuntime{release: releaseStream},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		runCtx, cancelRun := context.WithCancel(ctx)
+		streamChan, err := sm.RunSession(runCtx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Hello"}}, "")
+		require.NoError(t, err)
+
+		// Wait for auto-title v1 to commit while streamChan is unread.
+		require.Eventually(t, func() bool {
+			return sess.TitleState().Title == "Auto Before Manual"
+		}, 3*time.Second, 5*time.Millisecond)
+
+		// Manual PATCH supersedes auto v1 before cancellation.
+		manualState, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Manual Wins Over Cancel")
+		require.NoError(t, err)
+		assert.Equal(t, int64(2), manualState.Version)
+
+		cancelRun()
+		for range streamChan {
+		}
+
+		// Replay event log: only the manual title should be present, never the superseded auto title.
+		seq, ok := sm.LastEventSeq(sess.ID)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), seq, "superseded undelivered auto-title must not be appended to event log")
+
+		var replayed []*runtime.SessionTitleEvent
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		sm.StreamEvents(streamCtx, sess.ID, nil, func(s uint64, ev any) {
+			if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+				replayed = append(replayed, te)
+			}
+			if s >= seq {
+				cancel()
+			}
+		})
+		require.Len(t, replayed, 1)
+		assert.Equal(t, "Manual Wins Over Cancel", replayed[0].Title)
+		assert.Equal(t, session.TitleSourceManual, replayed[0].Source)
+	})
+}
+
+func TestSessionManager_EmitsTitleCompletionAfterStreamStart(t *testing.T) {
+	t.Parallel()
+
+	t.Run("initial_failure_before_stream_started_emits_clear_after_stream_started", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		beforeStart := make(chan struct{})
+		attempted := make(chan struct{})
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{err: errors.New("provider failure")}},
+			onCall: func(context.Context, int, []chat.Message) {
+				close(attempted)
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &startedStreamFakeRuntime{beforeStart: beforeStart},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		streamChan, err := sm.RunSession(ctx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Hello"}}, "")
+		require.NoError(t, err)
+
+		// Wait for the initial title attempt to finish failing BEFORE StreamStartedEvent is emitted.
+		<-attempted
+		require.Eventually(t, func() bool {
+			rt, ok := sm.runtimeSessions.Load(sess.ID)
+			return ok && !rt.isTitleJobRunning()
+		}, 3*time.Second, 5*time.Millisecond)
+		close(beforeStart)
+
+		var events []runtime.Event
+		for ev := range streamChan {
+			events = append(events, ev)
+		}
+
+		startedIdx := -1
+		clearIdx := -1
+		for i, ev := range events {
+			switch e := ev.(type) {
+			case *runtime.StreamStartedEvent:
+				if startedIdx == -1 {
+					startedIdx = i
+				}
+			case *runtime.SessionTitleEvent:
+				if e.Title == "" {
+					clearIdx = i
+				}
+			}
+		}
+		require.NotEqual(t, -1, startedIdx, "expected StreamStartedEvent")
+		require.NotEqual(t, -1, clearIdx, "expected empty SessionTitleEvent completion after initial failure")
+		assert.Greater(t, clearIdx, startedIdx, "empty SessionTitleEvent must be emitted AFTER StreamStartedEvent")
+	})
+
+	t.Run("exhausted_auto_title_budget_emits_clear_after_stream_started", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		// Exhaust all automatic title attempts so RunSession cannot start a new auto job.
+		for range session.MaxAutoTitleAttempts {
+			claim, claimed, err := store.(session.TitleStateStore).ClaimAutoTitleAttempt(ctx, sess, 1, true, 1)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			require.NoError(t, store.(session.TitleStateStore).SettleAutoTitleAttempt(ctx, sess, claim, 1))
+		}
+		require.Empty(t, sess.TitleState().Title)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Should Not Be Called"}},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &startedStreamFakeRuntime{},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		streamChan, err := sm.RunSession(ctx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Turn after exhaustion"}}, "")
+		require.NoError(t, err)
+
+		var events []runtime.Event
+		for ev := range streamChan {
+			events = append(events, ev)
+		}
+
+		assert.Equal(t, 0, tp.callCount(), "exhausted budget must not invoke title provider")
+		startedIdx := -1
+		clearIdx := -1
+		for i, ev := range events {
+			switch e := ev.(type) {
+			case *runtime.StreamStartedEvent:
+				if startedIdx == -1 {
+					startedIdx = i
+				}
+			case *runtime.SessionTitleEvent:
+				if e.Title == "" {
+					clearIdx = i
+				}
+			}
+		}
+		require.NotEqual(t, -1, startedIdx, "expected StreamStartedEvent")
+		require.NotEqual(t, -1, clearIdx, "expected empty SessionTitleEvent when auto-title budget is exhausted")
+		assert.Greater(t, clearIdx, startedIdx, "empty SessionTitleEvent must be emitted AFTER StreamStartedEvent")
+	})
+
+	t.Run("initial_failure_after_stream_closes_logs_clear_to_event_log", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseTitle := make(chan struct{})
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{err: errors.New("late failure")}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &startedStreamFakeRuntime{},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		streamChan, err := sm.RunSession(ctx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "Hello"}}, "")
+		require.NoError(t, err)
+		for range streamChan {
+		}
+
+		// Now let the initial auto-title fail after the turn stream already closed.
+		close(releaseTitle)
+
+		var replayed []*runtime.SessionTitleEvent
+		require.Eventually(t, func() bool {
+			replayed = nil
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ok := sm.StreamEvents(streamCtx, sess.ID, nil, func(_ uint64, ev any) {
+				if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+					replayed = append(replayed, te)
+				}
+				cancel()
+			})
+			return ok && len(replayed) > 0
+		}, 3*time.Second, 5*time.Millisecond)
+
+		require.Len(t, replayed, 1)
+		assert.Empty(t, replayed[0].Title, "late initial failure must log an empty SessionTitleEvent to clear remote indicator")
+	})
+}
+
+type coalesceScriptFakeRuntime struct {
+	fakeRuntime
+
+	emitB        <-chan struct{}
+	emittedB     chan struct{}
+	finishStream <-chan struct{}
+}
+
+func (f *coalesceScriptFakeRuntime) RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event {
+	ch := make(chan runtime.Event)
+	go func() {
+		defer close(ch)
+		select {
+		case ch <- runtime.AgentChoice("root", sess.ID, "a", "m1"):
+		case <-ctx.Done():
+			return
+		}
+		if f.emitB != nil {
+			select {
+			case <-f.emitB:
+			case <-ctx.Done():
+				return
+			}
+		}
+		select {
+		case ch <- runtime.AgentChoice("root", sess.ID, "b", "m1"):
+		case <-ctx.Done():
+			return
+		}
+		if f.emittedB != nil {
+			close(f.emittedB)
+		}
+		if f.finishStream != nil {
+			select {
+			case <-f.finishStream:
+			case <-ctx.Done():
+			}
+		} else {
+			<-ctx.Done()
+		}
+	}()
+	return ch
+}
+
+type hookResponseWriter struct {
+	header  http.Header
+	code    int
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	onWrite func(chunk string) error
+	onFlush func() error
+}
+
+func newHookResponseWriter(onWrite func(chunk string) error) *hookResponseWriter {
+	return &hookResponseWriter{
+		header:  make(http.Header),
+		onWrite: onWrite,
+	}
+}
+
+func (w *hookResponseWriter) Header() http.Header        { return w.header }
+func (w *hookResponseWriter) WriteHeader(statusCode int) { w.code = statusCode }
+func (w *hookResponseWriter) Flush()                     { _ = w.FlushError() }
+
+func (w *hookResponseWriter) FlushError() error {
+	if w.onFlush != nil {
+		return w.onFlush()
+	}
+	return nil
+}
+
+func (w *hookResponseWriter) Write(p []byte) (int, error) {
+	if w.onWrite != nil {
+		if err := w.onWrite(string(p)); err != nil {
+			return 0, err
+		}
+	}
+	w.mu.Lock()
+	w.buf.Write(p)
+	w.mu.Unlock()
+	return len(p), nil
+}
+
+func TestServer_HTTPSSERunCoalesceTitleDeliveryAndCancelFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancelled_after_coalescer_reads_title_logs_once_to_event_log", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(time.Hour))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		emitB := make(chan struct{})
+		emittedB := make(chan struct{})
+		releaseTitle := make(chan struct{})
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Coalesced Auto V1"}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{emitB: emitB, emittedB: emittedB},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		defer cancelReq()
+
+		sawA := make(chan struct{}, 1)
+		sawB := make(chan struct{}, 1)
+		rec := newHookResponseWriter(func(chunk string) error {
+			if strings.Contains(chunk, `"content":"a"`) {
+				select {
+				case sawA <- struct{}{}:
+				default:
+				}
+			}
+			// Because the coalesce window is 1 hour, delta "b" can only flush
+			// after eventmerge.Coalesce has already read the non-mergeable
+			// SessionTitleEvent from runEvents. Cancelling and failing the write
+			// here guarantees the title was consumed from runEvents yet never
+			// reached the SSE client.
+			if strings.Contains(chunk, `"content":"b"`) {
+				select {
+				case sawB <- struct{}{}:
+				default:
+				}
+				cancelReq()
+				return errors.New("client disconnected during coalesced flush")
+			}
+			return nil
+		})
+
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.httpHandler(nil).ServeHTTP(rec, req)
+		}()
+
+		<-sawA
+		close(emitB)
+		<-emittedB
+		close(releaseTitle)
+		<-sawB
+		<-done
+
+		assert.NotContains(t, rec.buf.String(), "Coalesced Auto V1", "title must not have been written to cancelled SSE response")
+
+		var replayed []*runtime.SessionTitleEvent
+		require.Eventually(t, func() bool {
+			replayed = nil
+			streamCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			ok := sm.StreamEvents(streamCtx, sess.ID, nil, func(_ uint64, ev any) {
+				if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+					replayed = append(replayed, te)
+				}
+				cancel()
+			})
+			return ok && len(replayed) > 0
+		}, 3*time.Second, 5*time.Millisecond)
+
+		require.Len(t, replayed, 1, "title dropped by coalescer on cancel must be logged once to lifetime event log")
+		assert.Equal(t, "Coalesced Auto V1", replayed[0].Title)
+		assert.Equal(t, int64(1), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceAuto, replayed[0].Source)
+	})
+
+	t.Run("cancelled_after_coalescer_reads_title_superseded_by_manual_patch_does_not_log_stale_auto", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(time.Hour))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		emitB := make(chan struct{})
+		emittedB := make(chan struct{})
+		releaseTitle := make(chan struct{})
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Coalesced Stale Auto"}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{emitB: emitB, emittedB: emittedB},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		reqCtx, cancelReq := context.WithCancel(ctx)
+		defer cancelReq()
+
+		sawA := make(chan struct{}, 1)
+		rec := newHookResponseWriter(func(chunk string) error {
+			if strings.Contains(chunk, `"content":"a"`) {
+				select {
+				case sawA <- struct{}{}:
+				default:
+				}
+			}
+			if strings.Contains(chunk, `"content":"b"`) {
+				_, patchErr := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Manual Wins Coalesce")
+				require.NoError(t, patchErr)
+				cancelReq()
+				return errors.New("client disconnected after manual override")
+			}
+			return nil
+		})
+
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(reqCtx, http.MethodPost, "/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.httpHandler(nil).ServeHTTP(rec, req)
+		}()
+
+		<-sawA
+		close(emitB)
+		<-emittedB
+		close(releaseTitle)
+		<-done
+
+		seq, ok := sm.LastEventSeq(sess.ID)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), seq, "superseded coalesced auto-title must not be logged after manual PATCH")
+
+		var replayed []*runtime.SessionTitleEvent
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		sm.StreamEvents(streamCtx, sess.ID, nil, func(s uint64, ev any) {
+			if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+				replayed = append(replayed, te)
+			}
+			if s >= seq {
+				cancel()
+			}
+		})
+		require.Len(t, replayed, 1)
+		assert.Equal(t, "Manual Wins Coalesce", replayed[0].Title)
+		assert.Equal(t, session.TitleSourceManual, replayed[0].Source)
+	})
+
+	t.Run("normal_coalesced_sse_delivery_does_not_duplicate_in_event_log", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(time.Hour))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		emitB := make(chan struct{})
+		emittedB := make(chan struct{})
+		finishStream := make(chan struct{})
+		releaseTitle := make(chan struct{})
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Delivered Over SSE"}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{emitB: emitB, emittedB: emittedB, finishStream: finishStream},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		sawA := make(chan struct{}, 1)
+		sawTitle := make(chan struct{}, 1)
+		rec := newHookResponseWriter(func(chunk string) error {
+			if strings.Contains(chunk, `"content":"a"`) {
+				select {
+				case sawA <- struct{}{}:
+				default:
+				}
+			}
+			if strings.Contains(chunk, "Delivered Over SSE") {
+				select {
+				case sawTitle <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		})
+
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.httpHandler(nil).ServeHTTP(rec, req)
+		}()
+
+		<-sawA
+		close(emitB)
+		<-emittedB
+		close(releaseTitle)
+		<-sawTitle
+		close(finishStream)
+		<-done
+
+		assert.Contains(t, rec.buf.String(), "Delivered Over SSE")
+		assert.False(t, sm.HasEventSource(sess.ID), "in-turn SSE-delivered auto-title must not be duplicated into the lifetime event log")
+	})
+
+	t.Run("title_write_succeeds_but_flush_fails_replays_once_on_events", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(0))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseTitle := make(chan struct{})
+		finishStream := make(chan struct{})
+		defer close(finishStream)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Flush Failed Auto V1"}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{finishStream: finishStream},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		sawA := make(chan struct{}, 1)
+		var failNextFlush atomic.Bool
+		rec := newHookResponseWriter(func(chunk string) error {
+			if strings.Contains(chunk, `"content":"a"`) {
+				select {
+				case sawA <- struct{}{}:
+				default:
+				}
+			}
+			if strings.Contains(chunk, "Flush Failed Auto V1") {
+				// Accept the buffered Write, then fail the subsequent FlushError.
+				failNextFlush.Store(true)
+			}
+			return nil
+		})
+		rec.onFlush = func() error {
+			if failNextFlush.Load() {
+				return errors.New("broken pipe on flush")
+			}
+			return nil
+		}
+
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.httpHandler(nil).ServeHTTP(rec, req)
+		}()
+
+		<-sawA
+		close(releaseTitle)
+		<-done
+
+		// Verify the buffered write succeeded before FlushError failed, and the
+		// still-current title is replayed exactly once via GET /api/sessions/:id/events.
+		assert.Contains(t, rec.buf.String(), "Flush Failed Auto V1")
+
+		seq, ok := sm.LastEventSeq(sess.ID)
+		require.True(t, ok, "failed flush must leave title unacknowledged and log it to /events")
+		require.Equal(t, uint64(1), seq, "title must be logged exactly once")
+
+		httpSrv := httptest.NewServer(srv.httpHandler(nil))
+		defer httpSrv.Close()
+
+		eventsCtx, cancelEvents := context.WithCancel(ctx)
+		defer cancelEvents()
+		evReq, err := http.NewRequestWithContext(eventsCtx, http.MethodGet, httpSrv.URL+"/api/sessions/"+sess.ID+"/events", http.NoBody)
+		require.NoError(t, err)
+		evResp, err := httpSrv.Client().Do(evReq)
+		require.NoError(t, err)
+		defer evResp.Body.Close()
+
+		var replayed []runtime.SessionTitleEvent
+		scanner := bufio.NewScanner(evResp.Body)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !strings.HasPrefix(line, "data: ") {
+				continue
+			}
+			var te runtime.SessionTitleEvent
+			require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &te))
+			replayed = append(replayed, te)
+			cancelEvents()
+			break
+		}
+
+		require.Len(t, replayed, 1)
+		assert.Equal(t, "Flush Failed Auto V1", replayed[0].Title)
+		assert.Equal(t, int64(1), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceAuto, replayed[0].Source)
+	})
+
+	t.Run("title_write_succeeds_flush_fails_superseded_by_manual_patch_does_not_log_stale_auto", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(0))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseTitle := make(chan struct{})
+		finishStream := make(chan struct{})
+		defer close(finishStream)
+
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: "Flush Failed Stale Auto"}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{finishStream: finishStream},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		sawA := make(chan struct{}, 1)
+		var failNextFlush atomic.Bool
+		rec := newHookResponseWriter(func(chunk string) error {
+			if strings.Contains(chunk, `"content":"a"`) {
+				select {
+				case sawA <- struct{}{}:
+				default:
+				}
+			}
+			if strings.Contains(chunk, "Flush Failed Stale Auto") {
+				failNextFlush.Store(true)
+			}
+			return nil
+		})
+		rec.onFlush = func() error {
+			if failNextFlush.Load() {
+				_, patchErr := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Manual Wins Over Flush Error")
+				require.NoError(t, patchErr)
+				return errors.New("broken pipe on flush")
+			}
+			return nil
+		}
+
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.httpHandler(nil).ServeHTTP(rec, req)
+		}()
+
+		<-sawA
+		close(releaseTitle)
+		<-done
+
+		seq, ok := sm.LastEventSeq(sess.ID)
+		require.True(t, ok)
+		require.Equal(t, uint64(1), seq, "superseded auto-title must not be logged after flush error")
+
+		var replayed []*runtime.SessionTitleEvent
+		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		sm.StreamEvents(streamCtx, sess.ID, nil, func(s uint64, ev any) {
+			if te, isTitle := ev.(*runtime.SessionTitleEvent); isTitle {
+				replayed = append(replayed, te)
+			}
+			if s >= seq {
+				cancel()
+			}
+		})
+		require.Len(t, replayed, 1)
+		assert.Equal(t, "Manual Wins Over Flush Error", replayed[0].Title)
+		assert.Equal(t, int64(2), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceManual, replayed[0].Source)
+	})
+
+	t.Run("server_serve_production_otelhttp_flush_error_replays_once_on_events", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := newSQLiteServerStore(t)
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{}, WithStreamCoalesceWindow(0))
+		srv := NewWithManager(sm, "")
+
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		releaseTitle := make(chan struct{})
+		finishStream := make(chan struct{})
+		defer close(finishStream)
+
+		const expectedTitle = "ServerServe Flush Failed V1"
+		tp := &scriptedTitleProvider{
+			id:        modelsdev.NewID("openai", "gpt-4o-mini"),
+			responses: []titleReply{{content: expectedTitle}},
+			onCall: func(context.Context, int, []chat.Message) {
+				<-releaseTitle
+			},
+		}
+		gen := sessiontitle.New(tp)
+
+		sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
+			runtime:  &coalesceScriptFakeRuntime{finishStream: finishStream},
+			session:  sess,
+			titleGen: gen,
+		})
+
+		var lc net.ListenConfig
+		rawLn, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		ln := &failWriteOnceListener{
+			Listener: rawLn,
+			match:    []byte(expectedTitle),
+		}
+		ln.armed.Store(true)
+
+		serveCtx, cancelServe := context.WithCancel(ctx)
+		serveDone := make(chan error, 1)
+		go func() {
+			serveDone <- srv.Serve(serveCtx, ln)
+		}()
+		t.Cleanup(func() {
+			cancelServe()
+			_ = ln.Close()
+			require.NoError(t, <-serveDone)
+		})
+
+		baseURL := "http://" + rawLn.Addr().String()
+		body, err := json.Marshal(api.RunAgentRequest{Messages: []api.Message{{Content: "Hello"}}})
+		require.NoError(t, err)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/api/sessions/"+sess.ID+"/agent/agent.yaml/root", bytes.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+
+		client := &http.Client{}
+		t.Cleanup(client.CloseIdleConnections)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+
+		// Read until the first SSE event ("a") arrives over the real TCP socket,
+		// then release the title so net/http buffers the SSE title write and hits
+		// the failing socket Write during flushSSEResponse through otelhttp.
+		scanner := bufio.NewScanner(resp.Body)
+		var sawA bool
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.Contains(line, `"content":"a"`) {
+				sawA = true
+				close(releaseTitle)
+				continue
+			}
+			assert.NotContains(t, line, expectedTitle, "failed flush must not have delivered title to SSE client")
+		}
+		_ = resp.Body.Close()
+		require.True(t, sawA, "expected initial SSE event before releasing title")
+		require.False(t, ln.armed.Load(), "expected Server.Serve flush write to hit and fail on the underlying socket")
+
+		require.Eventually(t, func() bool {
+			seq, ok := sm.LastEventSeq(sess.ID)
+			return ok && seq == 1
+		}, 3*time.Second, 5*time.Millisecond, "failed flush on Server.Serve must leave title unacknowledged and log it once to /events")
+
+		eventsCtx, cancelEvents := context.WithCancel(ctx)
+		defer cancelEvents()
+		evReq, err := http.NewRequestWithContext(eventsCtx, http.MethodGet, baseURL+"/api/sessions/"+sess.ID+"/events", http.NoBody)
+		require.NoError(t, err)
+		evResp, err := client.Do(evReq)
+		require.NoError(t, err)
+		defer evResp.Body.Close()
+		require.Equal(t, http.StatusOK, evResp.StatusCode)
+
+		var replayed []runtime.SessionTitleEvent
+		evScanner := bufio.NewScanner(evResp.Body)
+		for evScanner.Scan() {
+			line := evScanner.Text()
+			payload, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var te runtime.SessionTitleEvent
+			require.NoError(t, json.Unmarshal([]byte(payload), &te))
+			replayed = append(replayed, te)
+			cancelEvents()
+			break
+		}
+
+		require.Len(t, replayed, 1)
+		assert.Equal(t, expectedTitle, replayed[0].Title)
+		assert.Equal(t, int64(1), replayed[0].Version)
+		assert.Equal(t, session.TitleSourceAuto, replayed[0].Source)
+	})
+}
+
+type failWriteOnceListener struct {
+	net.Listener
+
+	match []byte
+	armed atomic.Bool
+}
+
+func (l *failWriteOnceListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return &failWriteOnceConn{Conn: conn, match: l.match, armed: &l.armed}, nil
+}
+
+type failWriteOnceConn struct {
+	net.Conn
+
+	match []byte
+	armed *atomic.Bool
+}
+
+func (c *failWriteOnceConn) Write(p []byte) (int, error) {
+	if bytes.Contains(p, c.match) && c.armed.CompareAndSwap(true, false) {
+		_ = c.Close()
+		return 0, errors.New("broken pipe")
+	}
+	return c.Conn.Write(p)
+}
+
+type nonFlushingResponseWriter struct {
+	header http.Header
+	code   int
+}
+
+func (w *nonFlushingResponseWriter) Header() http.Header         { return w.header }
+func (w *nonFlushingResponseWriter) WriteHeader(statusCode int)  { w.code = statusCode }
+func (w *nonFlushingResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+type selfUnwrappingResponseWriter struct {
+	nonFlushingResponseWriter
+}
+
+func (w *selfUnwrappingResponseWriter) Unwrap() http.ResponseWriter { return w }
+
+func TestFlushSSEResponse(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unwraps_otelhttp_httpsnoop_to_underlying_flush_error", func(t *testing.T) {
+		t.Parallel()
+
+		wantErr := errors.New("broken pipe on flush")
+		raw := newHookResponseWriter(nil)
+		raw.onFlush = func() error { return wantErr }
+
+		var directWrapperErr error
+		var helperErr error
+		h := otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if fe, ok := w.(interface{ FlushError() error }); ok {
+				directWrapperErr = fe.FlushError()
+			}
+			res := echo.NewResponse(w, echo.New())
+			res.WriteHeader(http.StatusOK)
+			helperErr = flushSSEResponse(res)
+		}), "test-api")
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+		h.ServeHTTP(raw, req)
+
+		require.NoError(t, directWrapperErr, "otelhttp/httpsnoop wrapper masks FlushError via void Flush hook")
+		require.ErrorIs(t, helperErr, wantErr, "flushSSEResponse must unwrap to underlying FlushError")
+	})
+
+	t.Run("falls_back_to_flusher_when_no_flush_error", func(t *testing.T) {
+		t.Parallel()
+
+		rec := httptest.NewRecorder()
+		var helperErr error
+		h := otelhttp.NewHandler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			res := echo.NewResponse(w, echo.New())
+			res.WriteHeader(http.StatusOK)
+			helperErr = flushSSEResponse(res)
+		}), "test-api")
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/test", http.NoBody)
+		h.ServeHTTP(rec, req)
+
+		require.NoError(t, helperErr)
+		assert.True(t, rec.Flushed)
+	})
+
+	t.Run("ignores_err_not_supported_and_terminates_on_unwrap_cycle", func(t *testing.T) {
+		t.Parallel()
+
+		plain := &nonFlushingResponseWriter{header: make(http.Header)}
+		require.NoError(t, flushSSEResponse(echo.NewResponse(plain, echo.New())))
+
+		cycle := &selfUnwrappingResponseWriter{nonFlushingResponseWriter: nonFlushingResponseWriter{header: make(http.Header)}}
+		require.NoError(t, flushSSEResponse(echo.NewResponse(cycle, echo.New())))
+		require.NoError(t, flushSSEResponse(nil))
+	})
 }

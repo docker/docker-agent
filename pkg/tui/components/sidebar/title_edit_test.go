@@ -492,3 +492,107 @@ func TestSidebar_OverlappingFailedInlineEditsRestoreConfirmedAutoTitle(t *testin
 	_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Refined Auto V2", 2, session.TitleSourceAuto))
 	assert.Equal(t, "Refined Auto V2", m.sessionTitle)
 }
+
+func TestSidebar_AutoRefinementDuringPendingEditUpdatesRollbackTarget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("refinement_while_edit_pending_restored_on_rollback", func(t *testing.T) {
+		t.Parallel()
+
+		sess := session.New(session.WithID("root"))
+		sessionState := service.NewSessionState(sess)
+		sb := New(animation.NewRuntime(), t.Context(), sessionState)
+		m := sb.(*model)
+
+		// Start with confirmed automatic title v1.
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Auto V1", 1, session.TitleSourceAuto))
+		assert.Equal(t, "Auto V1", m.sessionTitle)
+
+		// User commits an optimistic inline edit.
+		m.BeginTitleEdit()
+		m.titleInput.SetValue("Optimistic Edit")
+		assert.Equal(t, "Optimistic Edit", m.CommitTitleEdit())
+		editID := sb.PendingTitleEditID()
+
+		// Auto refinement v2 arrives while the optimistic edit is still pending:
+		// display remains pinned to the optimistic edit, but rollback state advances.
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Refined Auto V2", 2, session.TitleSourceAuto))
+		assert.Equal(t, "Optimistic Edit", m.sessionTitle)
+
+		// A stale auto v1 arriving afterwards must not downgrade the rollback state.
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Stale Auto V1", 1, session.TitleSourceAuto))
+		assert.Equal(t, "Optimistic Edit", m.sessionTitle)
+
+		// Optimistic edit fails -> rollback must restore Refined Auto V2 (not stale Auto V1).
+		sb.RollbackTitleEdit(editID)
+		assert.Equal(t, "Refined Auto V2", m.sessionTitle)
+		assert.True(t, m.titleGenerated)
+		assert.Zero(t, sb.PendingTitleEditID())
+
+		// Delayed v1 is still rejected, while newer v3 is accepted.
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Delayed V1", 1, session.TitleSourceAuto))
+		assert.Equal(t, "Refined Auto V2", m.sessionTitle)
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Refined Auto V3", 3, session.TitleSourceAuto))
+		assert.Equal(t, "Refined Auto V3", m.sessionTitle)
+	})
+
+	t.Run("initial_auto_title_while_edit_pending_clears_spinner_and_updates_rollback", func(t *testing.T) {
+		t.Parallel()
+
+		sess := session.New(session.WithID("root"))
+		sessionState := service.NewSessionState(sess)
+		sb := New(animation.NewRuntime(), t.Context(), sessionState)
+		m := sb.(*model)
+
+		// Simulate stream started on untitled session so spinner is active.
+		_, _ = sb.Update(runtime.StreamStarted("root", "agent"))
+		assert.True(t, m.titleRegenerating)
+
+		// User commits optimistic inline edit before initial auto title completes.
+		m.BeginTitleEdit()
+		m.titleInput.SetValue("Optimistic First Title")
+		assert.Equal(t, "Optimistic First Title", m.CommitTitleEdit())
+		editID := sb.PendingTitleEditID()
+
+		// Initial auto title v1 arrives while edit is pending.
+		_, _ = sb.Update(runtime.SessionTitleVersioned("root", "Initial Auto V1", 1, session.TitleSourceAuto))
+		assert.Equal(t, "Optimistic First Title", m.sessionTitle)
+		assert.False(t, m.titleRegenerating, "auto title completion must clear generating spinner")
+
+		// Edit fails -> rollback restores Initial Auto V1 instead of empty string.
+		sb.RollbackTitleEdit(editID)
+		assert.Equal(t, "Initial Auto V1", m.sessionTitle)
+		assert.True(t, m.titleGenerated)
+	})
+}
+
+func TestSidebar_NestedChildStreamDoesNotRearmTitleSpinnerAfterEmptyCompletion(t *testing.T) {
+	t.Parallel()
+
+	sess := session.New(session.WithID("root"))
+	sessionState := service.NewSessionState(sess)
+	sb := New(animation.NewRuntime(), t.Context(), sessionState)
+	m := sb.(*model)
+
+	// Root stream starts on untitled session -> spinner active for title generation.
+	_, _ = sb.Update(runtime.StreamStarted("root", "root-agent"))
+	assert.True(t, m.titleRegenerating)
+	assert.False(t, m.titleGenerated)
+
+	// Empty completion clears the title spinner (e.g. budget exhausted or initial failure).
+	_, _ = sb.Update(runtime.SessionTitle("root", ""))
+	assert.False(t, m.titleRegenerating)
+	assert.False(t, m.titleGenerated)
+
+	// Delegated child stream starts and stops while root stream is active -> must not rearm title spinner.
+	_, _ = sb.Update(runtime.StreamStarted("child-1", "sub-agent"))
+	assert.False(t, m.titleRegenerating, "nested child StreamStartedEvent must not rearm root title spinner")
+
+	_, _ = sb.Update(runtime.StreamStopped("child-1", "sub-agent", runtime.TurnEndReasonNormal))
+	assert.False(t, m.titleRegenerating)
+
+	// Root stream stops -> title spinner remains off and main spinner stops.
+	_, _ = sb.Update(runtime.StreamStopped("root", "root-agent", runtime.TurnEndReasonNormal))
+	assert.False(t, m.titleRegenerating)
+	assert.False(t, m.spinnerActive)
+}

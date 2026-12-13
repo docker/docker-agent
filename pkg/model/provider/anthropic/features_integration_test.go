@@ -562,6 +562,58 @@ func TestTitleGenerationDisablesServerSideFallbacks(t *testing.T) {
 	assert.NotContains(t, req.body, "fallbacks", "title generation must not send server-side fallback chains")
 }
 
+func TestTitleGenerationDisablesSDKRetries(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		providerOpts map[string]any
+	}{
+		{name: "standard_messages_api"},
+		{name: "beta_messages_api", providerOpts: map[string]any{"interleaved_thinking": true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var hits int
+			var mu sync.Mutex
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				mu.Lock()
+				hits++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"api_error","message":"transient 500"}}`))
+			}))
+			defer srv.Close()
+
+			// Construct a real client via NewClient (which uses the SDK's default
+			// MaxRetries=2) so only WithGeneratingTitle disables retries.
+			cfg := &latest.ModelConfig{
+				Provider:     "anthropic",
+				Model:        "claude-sonnet-4-6",
+				BaseURL:      srv.URL,
+				ProviderOpts: tc.providerOpts,
+			}
+			env := environment.NewEnvListProvider([]string{"ANTHROPIC_API_KEY=test-key"})
+			client, err := NewClient(t.Context(), cfg, env, options.WithGeneratingTitle(), options.WithNoThinking())
+			require.NoError(t, err)
+
+			stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{user("hello")}, nil)
+			if err == nil {
+				defer stream.Close()
+				_, err = stream.Recv()
+			}
+			require.Error(t, err)
+
+			mu.Lock()
+			gotHits := hits
+			mu.Unlock()
+			assert.Equal(t, 1, gotHits, "WithGeneratingTitle must disable Anthropic SDK retries so one call makes exactly one outbound HTTP request")
+		})
+	}
+}
+
 func TestStrictTools_NamedToolFailsRequest(t *testing.T) {
 	t.Parallel()
 	srv := newScriptedServer(t, textReply("msg_1", "ok"))

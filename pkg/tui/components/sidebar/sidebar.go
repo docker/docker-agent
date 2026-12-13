@@ -1436,6 +1436,17 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return m, cmd
 	case *runtime.SessionTitleEvent:
 		if msg.Title != "" && !m.titleOrder.Accept(msg.Title, msg.Version, msg.Source) {
+			// Keep display pinned to the optimistic inline edit, but advance the
+			// rollback target so a failed edit restores the latest confirmed title.
+			if m.pendingTitleEdit != nil && m.pendingTitleEdit.confirmedOrder.Accept(msg.Title, msg.Version, msg.Source) {
+				m.pendingTitleEdit.confirmedTitle = msg.Title
+				m.pendingTitleEdit.confirmedGenerated = true
+				if m.titleRegenerating {
+					m.titleRegenerating = false
+					m.stopSpinner()
+					m.invalidateCache()
+				}
+			}
 			return m, nil
 		}
 		// Clear regenerating state now that title generation is done
@@ -1458,12 +1469,14 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		// Track the active session via a stack: the outermost stream owns the
 		// main session; nested sub-agent streams are pushed on top so their
 		// usage is shown while they run, then popped when they stop.
-		if len(m.sessionStack) == 0 {
+		isRootStart := len(m.sessionStack) == 0
+		if isRootStart {
 			m.rootSessionID = cmp.Or(msg.SessionID, m.rootSessionID)
 		}
 		m.sessionStack = append(m.sessionStack, streamIdentity{cmp.Or(msg.SessionID, m.activeSessionID()), msg.AgentName})
-		// If title hasn't been generated yet, show the title generation spinner
-		if !m.titleGenerated {
+		// Only the outermost root stream triggers automatic title generation;
+		// nested sub-agent streams must not rearm the root title spinner.
+		if isRootStart && !m.titleGenerated {
 			m.titleRegenerating = true
 		}
 		m.invalidateCache()

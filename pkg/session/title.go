@@ -561,7 +561,7 @@ func (o *TitleOrder) Accept(title string, version int64, source TitleSource) boo
 	if strings.TrimSpace(title) == "" {
 		return false
 	}
-	if o.Source == TitleSourceManual && source == TitleSourceAuto {
+	if o.Source == TitleSourceManual && source != TitleSourceManual {
 		return false
 	}
 	if version > 0 {
@@ -569,9 +569,6 @@ func (o *TitleOrder) Accept(title string, version int64, source TitleSource) boo
 		case version < o.Version:
 			return false
 		case version == o.Version:
-			if o.Source == TitleSourceManual && source != TitleSourceManual {
-				return false
-			}
 			if o.Source == source && o.Title != "" && o.Title != title {
 				return false
 			}

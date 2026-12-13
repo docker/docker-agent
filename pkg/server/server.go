@@ -149,20 +149,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		return err
 	}
 
-	var handler http.Handler = s.e
-	if _, tcp := ln.Addr().(*net.TCPAddr); tcp && s.authToken == "" {
-		handler = httpsec.LoopbackHost(handler)
-	}
-
-	// Wrap the Echo handler with otelhttp so the configured W3C
-	// propagator extracts `traceparent` / `tracestate` / `baggage`
-	// from incoming API requests. Without this the API server's
-	// runtime spans (already wired via `WithTracer` in the session
-	// manager) start fresh trace ids per request rather than
-	// chaining onto the calling client's trace.
 	srv := http.Server{
 		BaseContext:       func(net.Listener) context.Context { return ctx },
-		Handler:           otelhttp.NewHandler(handler, "agent-api"),
+		Handler:           s.httpHandler(ln.Addr()),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -172,6 +161,21 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 
 	return nil
+}
+
+func (s *Server) httpHandler(lnAddr net.Addr) http.Handler {
+	var handler http.Handler = s.e
+	if _, tcp := lnAddr.(*net.TCPAddr); tcp && s.authToken == "" {
+		handler = httpsec.LoopbackHost(handler)
+	}
+
+	// Wrap the Echo handler with otelhttp so the configured W3C
+	// propagator extracts `traceparent` / `tracestate` / `baggage`
+	// from incoming API requests. Without this the API server's
+	// runtime spans (already wired via `WithTracer` in the session
+	// manager) start fresh trace ids per request rather than
+	// chaining onto the calling client's trace.
+	return otelhttp.NewHandler(handler, "agent-api")
 }
 
 const maxAPITimeout = 5 * time.Minute
@@ -531,8 +535,10 @@ func (s *Server) runAgent(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
-	runEvents, err := s.sm.RunSession(c.Request().Context(), sessionID, agentFilename, currentAgent, req.Messages, req.Model)
+	runCtx, cancelRun := context.WithCancel(c.Request().Context())
+	runEvents, ackEvent, finishTitleDelivery, err := s.sm.runSession(runCtx, sessionID, agentFilename, currentAgent, req.Messages, req.Model, true)
 	if err != nil {
+		cancelRun()
 		if errors.Is(err, ErrSessionBusy) {
 			return echo.NewHTTPError(http.StatusConflict, err.Error())
 		}
@@ -541,7 +547,12 @@ func (s *Server) runAgent(c echo.Context) error {
 		}
 		return agentSourceHTTPError("failed to run session", err)
 	}
-	streamChan := eventmerge.Coalesce(c.Request().Context(), runEvents, s.sm.streamCoalesceWindow)
+	// Defers run LIFO: cancel the run first, then persist any committed auto-title
+	// that never reached the HTTP SSE writer (including ones dropped by Coalesce).
+	defer finishTitleDelivery()
+	defer cancelRun()
+
+	streamChan := eventmerge.Coalesce(runCtx, runEvents, s.sm.streamCoalesceWindow)
 
 	c.Response().Header().Set("Content-Type", "text/event-stream")
 	c.Response().Header().Set("Cache-Control", "no-cache")
@@ -560,13 +571,64 @@ func (s *Server) runAgent(c echo.Context) error {
 			if err != nil {
 				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to marshal event: %v", err))
 			}
-			fmt.Fprintf(c.Response(), "data: %s\n\n", string(data))
-			c.Response().Flush()
+			if _, err := fmt.Fprintf(c.Response(), "data: %s\n\n", string(data)); err != nil {
+				return nil
+			}
+			if err := flushSSEResponse(c.Response()); err != nil {
+				return nil
+			}
+			ackEvent(event)
 		case <-c.Request().Context().Done():
 			slog.DebugContext(c.Request().Context(), "Client disconnected from stream", "session_id", sessionID)
 			return nil
 		}
 	}
+}
+
+// flushSSEResponse flushes the SSE response using the innermost FlushError()
+// implementation in the ResponseWriter unwrap chain so wrappers like otelhttp's
+// httpsnoop (whose void Flush hook makes its own FlushError return nil) do not
+// mask broken-connection flush errors before acknowledging title delivery.
+func flushSSEResponse(res *echo.Response) error {
+	if res == nil {
+		return nil
+	}
+	type flushErrorer interface {
+		FlushError() error
+	}
+	type unwrapper interface {
+		Unwrap() http.ResponseWriter
+	}
+	var (
+		deepestErr flushErrorer
+		firstFlush http.Flusher
+	)
+	w := res.Writer
+	for range 64 {
+		if w == nil {
+			break
+		}
+		if fe, ok := w.(flushErrorer); ok {
+			deepestErr = fe
+		}
+		if firstFlush == nil {
+			if fl, ok := w.(http.Flusher); ok {
+				firstFlush = fl
+			}
+		}
+		u, ok := w.(unwrapper)
+		if !ok {
+			break
+		}
+		w = u.Unwrap()
+	}
+	if deepestErr != nil {
+		return deepestErr.FlushError()
+	}
+	if firstFlush != nil {
+		firstFlush.Flush()
+	}
+	return nil
 }
 
 func (s *Server) elicitation(c echo.Context) error {

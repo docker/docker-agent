@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 
@@ -150,7 +151,12 @@ func (c *Client) createBetaStream(
 		}
 		requestContext = updates.RequestContext
 	}
-	stream := client.Beta.Messages.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation never exceeds its model-call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Beta.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newBetaStreamAdapter(stream, trackUsage)
 	ad.requestContext = requestContext
@@ -168,22 +174,24 @@ func (c *Client) createBetaStream(
 		}
 	}
 
-	// Set up single retry for context length errors
-	ad.retryFn = func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion] {
-		used, err := countAnthropicTokensBeta(ctx, client, c.ModelConfig.Model, params.Messages, params.System, params.Tools, params.Betas...)
-		if err != nil {
-			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
-			return nil
+	// Set up single retry for context length errors (disabled for bounded title generation)
+	if !c.ModelOptions.GeneratingTitle() {
+		ad.retryFn = func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion] {
+			used, err := countAnthropicTokensBeta(ctx, client, c.ModelConfig.Model, params.Messages, params.System, params.Tools, params.Betas...)
+			if err != nil {
+				slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
+				return nil
+			}
+			newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
+			if newMaxTokens >= maxTokens {
+				slog.WarnContext(ctx, "Token count does not require clamping, not retrying")
+				return nil
+			}
+			slog.WarnContext(ctx, "Retrying with clamped max_tokens after context length error", "original", maxTokens, "clamped", newMaxTokens, "used", used)
+			retryParams := params
+			retryParams.MaxTokens = newMaxTokens
+			return client.Beta.Messages.NewStreaming(ctx, retryParams)
 		}
-		newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
-		if newMaxTokens >= maxTokens {
-			slog.WarnContext(ctx, "Token count does not require clamping, not retrying")
-			return nil
-		}
-		slog.WarnContext(ctx, "Retrying with clamped max_tokens after context length error", "original", maxTokens, "clamped", newMaxTokens, "used", used)
-		retryParams := params
-		retryParams.MaxTokens = newMaxTokens
-		return client.Beta.Messages.NewStreaming(ctx, retryParams)
 	}
 
 	slog.DebugContext(ctx, "Anthropic Beta API chat completion stream created successfully", "model", c.ModelConfig.Model)

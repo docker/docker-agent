@@ -183,6 +183,63 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 	assert.Empty(t, sm.GetActiveSessions(), "a closed idle tab must not stay in /api/sessions?active=true")
 }
 
+// TestDetachRuntime_IdleSnapshotOverlapPreservesRetainedSeq verifies that when
+// an idle attachment with buffered events detaches while GetSessionSnapshot is
+// parked holding its streaming guard, the snapshot still reports the retained
+// sequence number and stays non-streaming rather than dropping LastEventSeq to 0.
+func TestDetachRuntime_IdleSnapshotOverlapPreservesRetainedSeq(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sm, sess := newDetachTestManager(t)
+	rt := &snapshotBarrierRuntime{reading: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseSnapshot := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	t.Cleanup(releaseSnapshot)
+
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	sm.RegisterEventSource(sess.ID, func(srcCtx context.Context, send func(any)) {
+		send("event-1")
+		send("event-2")
+		<-srcCtx.Done()
+	})
+	require.Eventually(t, func() bool {
+		seq, ok := sm.LastEventSeq(sess.ID)
+		return ok && seq == 2
+	}, time.Second, time.Millisecond)
+
+	type snapResult struct {
+		lastSeq   uint64
+		streaming bool
+		err       error
+	}
+	done := make(chan snapResult, 1)
+	go func() {
+		snap, err := sm.GetSessionSnapshot(ctx, sess.ID)
+		if err != nil {
+			done <- snapResult{err: err}
+			return
+		}
+		done <- snapResult{lastSeq: snap.LastEventSeq, streaming: snap.Streaming}
+	}()
+
+	<-rt.reading
+	attachment.Detach()
+	_, stillAttached := sm.runtimeSessions.Load(sess.ID)
+	require.True(t, stillAttached, "teardown must wait for the snapshot's guard")
+
+	releaseSnapshot()
+
+	res := <-done
+	require.NoError(t, res.err)
+	assert.Equal(t, uint64(2), res.lastSeq)
+	assert.False(t, res.streaming)
+	require.Eventually(t, func() bool {
+		_, stillAttached := sm.runtimeSessions.Load(sess.ID)
+		return !stillAttached
+	}, 10*time.Second, time.Millisecond)
+}
+
 // TestDetachRuntime_StaleCleanupLeavesReplacementUsable covers the cleanup that
 // races a same-ID reattach: a detach for the old attachment must not remove the
 // replacement or clear its injector, key cache, event log or recall handler.

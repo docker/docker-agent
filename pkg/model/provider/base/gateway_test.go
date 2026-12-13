@@ -245,6 +245,37 @@ func TestNewGatewayClientAuthRetry(t *testing.T) {
 	assert.Equal(t, 1, wraps, "retry must reuse the wrapped transport")
 }
 
+func TestNewGatewayClientDisablesAuthRetryWhenGeneratingTitle(t *testing.T) {
+	t.Parallel()
+
+	var requestCount int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requestCount++
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	tokenCalls := 0
+	env := gatewayTokenEnv(func() string {
+		tokenCalls++
+		return fmt.Sprintf("token-%d", tokenCalls)
+	})
+	modelOpts := options.Apply(options.WithGeneratingTitle())
+	connection, err := NewGatewayClient(t.Context(), env, server.URL, "https://api.example.com", "/", &latest.ModelConfig{}, &modelOpts)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, connection.BaseURL, http.NoBody)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer "+connection.AuthToken)
+	resp, err := connection.HTTPClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Equal(t, 1, requestCount, "GeneratingTitle must disable trusted-gateway 401 replay so one call makes one outbound request")
+	assert.Equal(t, 1, tokenCalls, "GeneratingTitle must not trigger token refresh replay")
+}
+
 type gatewayTokenEnv func() string
 
 func (f gatewayTokenEnv) Get(_ context.Context, name string) (string, bool) {

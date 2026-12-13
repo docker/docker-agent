@@ -67,19 +67,19 @@ type App struct {
 	operation atomic.Uint64
 	ctx       func() context.Context
 
-	runtime                runtime.Runtime
-	session                *session.Session
-	firstMessage           *string
-	firstMessageAttach     string
-	queuedMessages         []string
-	events                 chan tea.Msg
-	eventsDone             <-chan struct{}
-	stopEvents             context.CancelFunc
-	throttleDuration       time.Duration
-	cancel                 context.CancelFunc
-	currentAgentModel      string                      // Tracks the current agent's model ID from AgentInfoEvent
-	exitAfterFirstResponse bool                        // Exit TUI after first assistant response completes
-	readOnly               bool                        // When true, no new messages can be sent to the LLM
+	runtime                 runtime.Runtime
+	session                 *session.Session
+	firstMessage            *string
+	firstMessageAttach      string
+	queuedMessages          []string
+	events                  chan tea.Msg
+	eventsDone              <-chan struct{}
+	stopEvents              context.CancelFunc
+	throttleDuration        time.Duration
+	cancel                  context.CancelFunc
+	currentAgentModel       string                      // Tracks the current agent's model ID from AgentInfoEvent
+	exitAfterFirstResponse  bool                        // Exit TUI after first assistant response completes
+	readOnly                bool                        // When true, no new messages can be sent to the LLM
 	titleMu                 sync.Mutex                  // Protects activeTitleSession, activeTitleSessionID, titleInFlight, and coordinates titleGenerating
 	titleEventMu            sync.Mutex                  // Serializes title-event publication against concurrent manual edits
 	activeTitleSession      *session.Session            // Active session for background title goroutines
@@ -88,8 +88,8 @@ type App struct {
 	titleGenerating         atomic.Bool                 // True when title generation is in progress for the active session
 	titleGen                titleGenerator              // Title generator for local runtime (nil for remote)
 	beforePublishTitleEvent func()                      // Optional test seam invoked between auto-title commit and UI publication
-	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
-	streamGuard            sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	snapshotController      builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
+	streamGuard             sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
 
 	eventGeneration atomic.Uint64
 	startOnce       sync.Once

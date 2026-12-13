@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	agentruntime "github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/page/chat"
 )
@@ -110,7 +111,7 @@ func TestActualProgramStalledDeliveryKeepsFinalResponse(t *testing.T) {
 				}
 			})
 			require.Eventually(t, func() bool {
-				rt.emit(agentruntime.SessionTitle("profile", "subscription-ready"))
+				rt.emit(agentruntime.SessionTitleVersioned("profile", "subscription-ready", 1, session.TitleSourceManual))
 				select {
 				case <-model.subscribed:
 					select {
