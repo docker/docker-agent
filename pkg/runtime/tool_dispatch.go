@@ -71,6 +71,9 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 	}
 
 	d := &toolexec.Dispatcher{
+		RegisterRequiredWork: func(ctx context.Context, sess *session.Session, work tools.RequiredWork) error {
+			return r.requiredWork.register(ctx, sess.ID, work)
+		},
 		AppendThought:       r.thoughtAppender(ctx, sess, caller),
 		Tracer:              r.tracer,
 		Hooks:               &hookDispatcher{r: r, events: events},

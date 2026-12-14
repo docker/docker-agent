@@ -125,15 +125,19 @@ func (lw *limitedWriter) Write(p []byte) (int, error) {
 
 // RunBackgroundJobArgs contains the parameters for run_background_job.
 type RunBackgroundJobArgs struct {
-	Cmd string `json:"cmd" jsonschema:"Shell command to run in background"`
-	Cwd string `json:"cwd,omitempty" jsonschema:"Working directory (default \".\")"`
+	Cmd               string `json:"cmd" jsonschema:"Shell command to run in background"`
+	Cwd               string `json:"cwd,omitempty" jsonschema:"Working directory (default \".\")"`
+	Required          bool   `json:"required,omitempty" jsonschema:"Require this finite job to resolve before normal turn completion. Never set for persistent servers or watchers."`
+	CompletionTimeout int    `json:"completion_timeout,omitempty" jsonschema:"Deadline in seconds for required work (default 600). Requires required=true."`
 }
 
 // RunBackgroundJobRecallArgs contains the parameters for run_background_job when recall is enabled.
 type RunBackgroundJobRecallArgs struct {
-	Cmd    string `json:"cmd" jsonschema:"Shell command to run in background"`
-	Cwd    string `json:"cwd,omitempty" jsonschema:"Working directory (default \".\")"`
-	Recall bool   `json:"recall,omitempty" jsonschema:"Ask to be recalled with a steering message when the background job finishes"`
+	Cmd               string `json:"cmd" jsonschema:"Shell command to run in background"`
+	Cwd               string `json:"cwd,omitempty" jsonschema:"Working directory (default \".\")"`
+	Recall            bool   `json:"recall,omitempty" jsonschema:"Ask to be recalled with a steering message when the background job finishes"`
+	Required          bool   `json:"required,omitempty" jsonschema:"Require this finite job to resolve before normal turn completion. Never set for persistent servers or watchers."`
+	CompletionTimeout int    `json:"completion_timeout,omitempty" jsonschema:"Deadline in seconds for required work (default 600). Requires required=true."`
 }
 
 // UnmarshalJSON accepts both "cmd" (canonical) and "command" (common alias),
@@ -141,7 +145,9 @@ type RunBackgroundJobRecallArgs struct {
 // command is the one the runtime classified (see shell.RunShellArgs).
 func (a *RunBackgroundJobArgs) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Cwd string `json:"cwd"`
+		Cwd               string `json:"cwd"`
+		Required          bool   `json:"required"`
+		CompletionTimeout int    `json:"completion_timeout"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -152,6 +158,8 @@ func (a *RunBackgroundJobArgs) UnmarshalJSON(data []byte) error {
 	}
 	a.Cmd = cmd
 	a.Cwd = raw.Cwd
+	a.Required = raw.Required
+	a.CompletionTimeout = raw.CompletionTimeout
 	return nil
 }
 
@@ -159,8 +167,10 @@ func (a *RunBackgroundJobArgs) UnmarshalJSON(data []byte) error {
 // resolved like [RunBackgroundJobArgs].
 func (a *RunBackgroundJobRecallArgs) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Cwd    string `json:"cwd"`
-		Recall bool   `json:"recall"`
+		Cwd               string `json:"cwd"`
+		Recall            bool   `json:"recall"`
+		Required          bool   `json:"required"`
+		CompletionTimeout int    `json:"completion_timeout"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -172,6 +182,8 @@ func (a *RunBackgroundJobRecallArgs) UnmarshalJSON(data []byte) error {
 	a.Cmd = cmd
 	a.Cwd = raw.Cwd
 	a.Recall = raw.Recall
+	a.Required = raw.Required
+	a.CompletionTimeout = raw.CompletionTimeout
 	return nil
 }
 
@@ -215,13 +227,15 @@ func statusToString(status int32) string {
 }
 
 type runBackgroundJobParams struct {
-	Cmd    string
-	Cwd    string
-	Recall bool
+	Cmd               string
+	Cwd               string
+	Recall            bool
+	Required          bool
+	CompletionTimeout int
 }
 
 func (h *backgroundJobsHandler) RunBackgroundJob(ctx context.Context, params RunBackgroundJobArgs, rt tools.Runtime) (*tools.ToolCallResult, error) {
-	return h.runBackgroundJob(ctx, rt, runBackgroundJobParams{Cmd: params.Cmd, Cwd: params.Cwd})
+	return h.runBackgroundJob(ctx, rt, runBackgroundJobParams{Cmd: params.Cmd, Cwd: params.Cwd, Required: params.Required, CompletionTimeout: params.CompletionTimeout})
 }
 
 func (h *backgroundJobsHandler) RunBackgroundJobWithRecall(ctx context.Context, params RunBackgroundJobRecallArgs, rt tools.Runtime) (*tools.ToolCallResult, error) {
@@ -234,6 +248,18 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 	}
 	if strings.TrimSpace(params.Cmd) == "" {
 		return tools.ResultError(`Error: missing or empty "cmd" parameter. Pass the shell command as {"cmd": "..."}.`), nil
+	}
+
+	var registrar tools.RequiredWorkRegistrar
+	if params.CompletionTimeout < 0 || (!params.Required && params.CompletionTimeout != 0) {
+		return tools.ResultError("completion_timeout must be non-negative and requires required=true"), nil
+	}
+	if params.Required {
+		var ok bool
+		registrar, ok = rt.(tools.RequiredWorkRegistrar)
+		if !ok || !rt.Supports(tools.CapabilityRequiredWork) {
+			return tools.ResultError("required background jobs are not supported by this host"), nil
+		}
 	}
 
 	if params.Recall {
@@ -286,6 +312,27 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 	h.jobs.Store(jobID, job)
 
 	go h.monitorJob(context.WithoutCancel(ctx), job, cmd)
+
+	if params.Required {
+		timeout := 10 * time.Minute
+		if params.CompletionTimeout > 0 {
+			timeout = time.Duration(params.CompletionTimeout) * time.Second
+		}
+		if err := registrar.RegisterRequiredWork(ctx, tools.RequiredWork{
+			ID: jobID, Deadline: job.startTime.Add(timeout),
+			Wait: func(ctx context.Context) (string, error) {
+				select {
+				case <-job.done:
+					return boundedBackgroundJobResult(job), nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			},
+		}); err != nil {
+			stopErr := stopBackgroundJob(job)
+			return tools.ResultError(fmt.Sprintf("Could not register required job: %v", errors.Join(err, stopErr))), nil
+		}
+	}
 
 	var recallStatus string
 	if params.Recall {
@@ -369,6 +416,10 @@ func (h *backgroundJobsHandler) ListBackgroundJobs(_ context.Context, _ map[stri
 	}
 
 	return tools.ResultSuccess(output.String()), nil
+}
+
+func boundedBackgroundJobResult(job *backgroundJob) string {
+	return builtins.BoundToolResult("background_jobs", ToolNameViewBackgroundJob, renderBackgroundJob(job), "The retained output is available through view_background_job while this job exists.")
 }
 
 func renderBackgroundJob(job *backgroundJob) string {
@@ -574,7 +625,9 @@ func (t *ToolSet) Instructions() string {
 
 Use run_background_job for long-running processes (servers, watchers). Output capped at 10MB per job. All jobs auto-terminate when the agent stops.
 
-Use wait_background_job to block until a job finishes and retrieve its exit code and full output. Pass an optional timeout (seconds) to cap how long to wait; the job keeps running if the timeout fires.`
+Use wait_background_job to block until a job finishes and retrieve its exit code and full output. Pass an optional timeout (seconds) to cap how long to wait; the job keeps running if the timeout fires.
+
+For finite validation that must finish before the turn ends, set required=true when starting the job. completion_timeout bounds this obligation (default 600 seconds). The runtime waits at normal completion and returns terminal output for another model step; an expired deadline ends the stream with an error. Do not mark persistent services or watchers required.`
 	if t.handler.recall {
 		instructions += `
 

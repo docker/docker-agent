@@ -100,6 +100,8 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
 func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event) {
+	// Callbacks belong to this stream; cancellation must not gate a later user turn.
+	r.requiredWork.take(sess.ID)
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -1340,6 +1342,17 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 
 	if a.StructuredOutput() == nil && answer.Content != "" && !answer.HasMedia && hasExplicitImageGenerationIntent(sess.GetLastUserMessageContent()) {
 		events.Emit(Warning(missingGeneratedImageWarning, a.Name()))
+	}
+
+	if resolved, err := r.resolveRequiredWork(ctx, sess, events); resolved {
+		if err != nil {
+			if ctx.Err() != nil {
+				return turnExit, turnEndReasonCanceled
+			}
+			r.emitError(ctx, sess, ErrorCodeToolFailed, err.Error(), events)
+			return turnExit, turnEndReasonError
+		}
+		return turnContinue, turnEndReasonContinue
 	}
 
 	slog.DebugContext(ctx, "Conversation stopped", "agent", a.Name())

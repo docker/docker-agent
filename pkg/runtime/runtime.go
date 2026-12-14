@@ -360,6 +360,8 @@ type LocalRuntime struct {
 	// stream has gone idle.
 	activeRootStreams atomic.Int32
 
+	requiredWork requiredWorkRegistry
+
 	// liveSessions is the registry of sessions with an active RunStream,
 	// keyed by session ID. It backs the /context team view (LiveSessions)
 	// and targeted manual compaction (CompactLiveSession). Guarded by

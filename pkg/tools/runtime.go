@@ -16,6 +16,8 @@ const (
 	// CapabilityRecall indicates [Runtime.Recall] can inject messages into
 	// a running agent loop.
 	CapabilityRecall Capability = "recall"
+	// CapabilityRequiredWork indicates finite work can gate normal completion.
+	CapabilityRequiredWork Capability = "required_work"
 )
 
 // ConfirmedRun describes an action a tool has to perform on the user's machine

@@ -1095,6 +1095,12 @@
         "recall": {
           "type": "boolean"
         },
+        "required": {
+          "type": "boolean"
+        },
+        "completion_timeout": {
+          "type": "integer"
+        },
         "description": {
           "type": "string"
         }

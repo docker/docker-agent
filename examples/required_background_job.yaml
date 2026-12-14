@@ -1,0 +1,11 @@
+agents:
+  root:
+    model: openai/gpt-5.4-mini
+    description: Run finite validation jobs before normal completion
+    instruction: |
+      Run requested finite builds and tests with required=true and a suitable
+      completion_timeout. Use their terminal results before reporting validation.
+      Never mark persistent servers or file watchers required.
+    toolsets:
+      - type: shell
+      - type: background_jobs

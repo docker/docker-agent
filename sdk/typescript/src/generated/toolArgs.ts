@@ -465,6 +465,8 @@ export const RunBackgroundJobArgsSchema = z.strictObject({
   cmd: z.string(),
   cwd: z.string().optional(),
   recall: z.boolean().optional(),
+  required: z.boolean().optional(),
+  completion_timeout: z.int().optional(),
   description: z.string().optional(),
 });
 export type RunBackgroundJobArgs = z.infer<typeof RunBackgroundJobArgsSchema>;

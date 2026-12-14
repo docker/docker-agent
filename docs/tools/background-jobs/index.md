@@ -28,6 +28,29 @@ toolsets:
 | `env`    | object  | Environment variables to set for all background job commands.                                                                                        |
 | `recall` | boolean | Let `run_background_job` expose a `recall` parameter so jobs can steer the agent when they finish (see [Background job recall](#background-job-recall)). Default `false`. |
 
+### Required finite work
+
+Set `required: true` on a `run_background_job` call when a finite build or test
+must resolve before the turn completes. `completion_timeout` sets a deadline in
+seconds from job creation (default: 600). It requires `required: true`.
+
+```json
+{"cmd":"go test ./...","required":true,"completion_timeout":300}
+```
+
+The native runtime waits at the normal completion boundary, then injects the
+terminal job output for another model step. Failed or stopped jobs are terminal
+results, not successful validation. A deadline ends the stream with an error;
+user cancellation still ends the turn immediately. Neither event automatically
+kills the process: use `stop_background_job` or close the owning toolset to stop
+it. Servers and watchers should leave `required` unset.
+
+This is opt-in and in-memory. It only enforces jobs explicitly registered by a
+tool, does not prove every necessary test was requested, and does not survive a
+runtime restart. Hosts without required-work support reject such calls before
+starting a process. It does not retract draft text already streamed by a model
+or replace the host's terminal stream status.
+
 ### Custom Environment Variables
 
 ```yaml
@@ -70,6 +93,8 @@ The background jobs toolset exposes five tools:
 | --------- | ------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
 | `cmd`     | string  | ✓        | The shell command to execute in the background.                                                                                             |
 | `cwd`     | string  | ✗        | Working directory to run the command in (default: `.`).                                                                                     |
+| `required` | boolean | ✗ | Register finite work that gates normal turn completion. Default `false`. |
+| `completion_timeout` | integer | ✗ | Required-work deadline in seconds from job creation; default `600`. Requires `required: true`. |
 | `recall`  | boolean | ✗        | Only available when the `background_jobs` toolset has `recall: true`. When true, send a steering message with the job output when it finishes. |
 
 `view_background_job` and `stop_background_job` each take a single required `job_id` string returned by `run_background_job` or `list_background_jobs`.

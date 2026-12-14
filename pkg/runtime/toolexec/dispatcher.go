@@ -237,6 +237,9 @@ type Dispatcher struct {
 	// [tools.ErrRecallNotSupported].
 	Recall func(ctx context.Context, sess *session.Session, a *agent.Agent, message string) error
 
+	// RegisterRequiredWork binds finite work to this call's session.
+	RegisterRequiredWork func(context.Context, *session.Session, tools.RequiredWork) error
+
 	// AppendThought binds internal scratchpad mutation to this batch's caller.
 	AppendThought func(ctx context.Context, owner any, thought string) ([]string, error)
 
@@ -1305,6 +1308,13 @@ func (r callRuntime) AppendThought(ctx context.Context, owner any, thought strin
 	return r.c.d.AppendThought(ctx, owner, thought)
 }
 
+func (r callRuntime) RegisterRequiredWork(ctx context.Context, work tools.RequiredWork) error {
+	if r.c.d.RegisterRequiredWork == nil {
+		return errors.New("required work is not supported by this host")
+	}
+	return r.c.d.RegisterRequiredWork(ctx, r.c.sess, work)
+}
+
 func (r callRuntime) Recall(ctx context.Context, message string) error {
 	if r.c.d.Recall == nil {
 		return tools.ErrRecallNotSupported
@@ -1341,6 +1351,8 @@ func (r callRuntime) Supports(capability tools.Capability) bool {
 		return true
 	case tools.CapabilityRecall:
 		return r.c.d.Recall != nil
+	case tools.CapabilityRequiredWork:
+		return r.c.d.RegisterRequiredWork != nil
 	}
 	return false
 }
