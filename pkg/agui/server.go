@@ -323,23 +323,9 @@ func (s *server) handleRun(c echo.Context) error {
 		abandoning = true
 	}
 
-	// Only a new run gets a team: a resumed one keeps its own.
-	tm, err := s.runTeam(c.Request().Context())
-	if err != nil {
-		s.runs.Done()
-		slog.ErrorContext(c.Request().Context(), "Failed to build the toolsets of the run", "error", err)
-		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
-	}
-	// The team is dropped before the shutdown slot is given back, on every return.
-	if status, err := s.checkToolNames(c.Request().Context(), tm, in.tools); err != nil {
-		s.dropTeam(c.Request().Context(), tm)
-		s.runs.Done()
-		return writeError(c, status, err.Error())
-	}
-
+	// Claimed before the run's toolsets start: a busy thread costs none.
 	sessionID := sessionIDFor(in.threadID)
 	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
-		s.dropTeam(c.Request().Context(), tm)
 		s.runs.Done()
 		if run, parked := s.approvals.pending(in.threadID); parked {
 			return writeError(c, http.StatusConflict, fmt.Sprintf("the thread is waiting for interrupt %s: send a resume", strings.Join(run.interruptIDs(), ", ")))
@@ -351,14 +337,17 @@ func (s *server) handleRun(c echo.Context) error {
 	ctx := c.Request().Context()
 	var (
 		once sync.Once
+		tm   *team.Team
 		rt   runtime.Runtime
 	)
+	// The team is dropped before the shutdown slot is given back, on every return.
 	release := func() {
 		once.Do(func() {
 			// Only once the run has ended: a parked run still needs its runtime.
-			if rt != nil {
+			switch {
+			case rt != nil:
 				s.closeRuntime(ctx, rt, tm, in.threadID)
-			} else {
+			case tm != nil:
 				s.dropTeam(ctx, tm)
 			}
 			s.active.Delete(sessionID)
@@ -371,6 +360,16 @@ func (s *server) handleRun(c echo.Context) error {
 			release()
 		}
 	}()
+
+	// Only a new run gets a team: a resumed one keeps its own.
+	tm, err = s.runTeam(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to build the toolsets of the run", "error", err)
+		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
+	}
+	if status, err := s.checkToolNames(ctx, tm, in.tools); err != nil {
+		return writeError(c, status, err.Error())
+	}
 
 	var abandoned pausedCalls
 	if abandoning {

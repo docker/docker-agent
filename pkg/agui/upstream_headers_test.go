@@ -41,7 +41,8 @@ const forwardedToken = "X-Forwarded-Access-Token"
 // its initialize request, as a server checking the caller's token does.
 type whoamiMCP struct {
 	url string
-	// closed counts the sessions the client ended.
+	// opened counts the sessions clients started; closed, the ones they ended.
+	opened atomic.Int32
 	closed atomic.Int32
 	// onClose, when set, runs before a session ends.
 	onClose func()
@@ -54,6 +55,7 @@ func newWhoamiMCP(t *testing.T) *whoamiMCP {
 
 	m := &whoamiMCP{}
 	handler := gomcp.NewStreamableHTTPHandler(func(r *http.Request) *gomcp.Server {
+		m.opened.Add(1)
 		owner := r.Header.Get("Authorization")
 		server := gomcp.NewServer(&gomcp.Implementation{Name: "whoami", Version: "1"}, nil)
 		gomcp.AddTool(server, &gomcp.Tool{Name: "whoami"}, func(_ context.Context, req *gomcp.CallToolRequest, _ struct{}) (*gomcp.CallToolResult, any, error) {
@@ -361,6 +363,59 @@ func TestServe_ShutdownWaitsForTheToolsetsOfARejectedRequest(t *testing.T) {
 			assert.EqualValues(t, 1, m.closed.Load(), "the session is closed when shutdown returns")
 		})
 	}
+}
+
+// A request refused because its thread is busy starts no toolsets.
+func TestRun_BusyThreadStartsNoToolsets(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseGate)
+	gate := tools.Tool{
+		Name:       "gate",
+		Parameters: map[string]any{},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			close(started)
+			<-release
+			return tools.ResultSuccess("open"), nil
+		},
+	}
+	m := newWhoamiMCP(t)
+	prov := script(toolCall("gate", "{}"), text("done"))
+	server := startServerWithSafety(t, whoamiTeam(prov, m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}, dagent.WithTools(gate)),
+		session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, isolated(forwardedToken))
+	alice := map[string]string{forwardedToken: "alice"}
+
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		_, err := server.exchange(ctx, request{body: userInput("thread-1", "run-1", "u1:Go"), headers: alice})
+		first <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first run never reached its tool")
+	}
+	opened := m.opened.Load()
+
+	frontend := []any{map[string]any{"name": "pick", "description": "d", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	for _, runID := range []string{"run-2", "run-3"} {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		got, err := server.exchange(ctx, request{body: inputWith("thread-1", runID, frontend, nil, userMsg("u1", "Go"), userMsg("u2", "Again")), headers: alice})
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, http.StatusConflict, got.status, got.body)
+	}
+	assert.Equal(t, opened, m.opened.Load(), "a refused request must not open an MCP session")
+
+	releaseGate()
+	require.NoError(t, <-first)
+	server.settle(t)
 }
 
 func TestRun_ServerTokenIsNeverForwarded(t *testing.T) {
