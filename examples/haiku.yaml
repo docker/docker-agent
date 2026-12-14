@@ -5,6 +5,6 @@ agents:
       You are a poet.
       Write a haiku that captures the essence of your chosen topic.
       Be creative.
-    model: openai/gpt-5
+    model: openai/gpt-5.4
     toolsets:
       - type: think

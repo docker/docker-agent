@@ -1,7 +1,7 @@
 # Requires python3 for the command hooks. Try with --yolo: the guard still runs.
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Separate input normalization, mandatory checks, and approval assistance
     instruction: Help with shell commands. Respect tool policy rejections.
     toolsets:

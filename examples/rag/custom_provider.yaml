@@ -13,7 +13,7 @@ models:
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: assistant with RAG using custom embedding provider
     instruction: |
       You are a helpful assistant with access to a knowledge base.
