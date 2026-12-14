@@ -54,6 +54,33 @@ func reportedOpenAIUsage(raw json.RawMessage) (*evaluator.Usage, error) {
 	return reportedUsage(encoded)
 }
 
+func reportedGoogleUsage(raw json.RawMessage) (*evaluator.Usage, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var usage *struct {
+		InputTokens   *int64 `json:"total_input_tokens"`
+		OutputTokens  int64  `json:"total_output_tokens"`
+		ThoughtTokens int64  `json:"total_thought_tokens"`
+	}
+	if err := json.Unmarshal(raw, &usage); err != nil {
+		return nil, errors.New("evaluator response has invalid token usage")
+	}
+	if usage == nil {
+		return nil, nil
+	}
+	if usage.OutputTokens < 0 || usage.ThoughtTokens < 0 || usage.OutputTokens > math.MaxInt64-usage.ThoughtTokens {
+		return nil, errors.New("evaluator response has invalid token usage")
+	}
+	if usage.InputTokens == nil {
+		return nil, nil
+	}
+	if *usage.InputTokens < 0 || *usage.InputTokens > math.MaxInt64-usage.OutputTokens-usage.ThoughtTokens {
+		return nil, errors.New("evaluator response has invalid token usage")
+	}
+	return &evaluator.Usage{InputTokens: *usage.InputTokens, OutputTokens: usage.OutputTokens + usage.ThoughtTokens}, nil
+}
+
 func (p *evaluatorClient) estimateCost(model string, usage *evaluator.Usage) *float64 {
 	if usage == nil {
 		return nil
@@ -65,6 +92,10 @@ func (p *evaluatorClient) estimateCost(model string, usage *evaluator.Usage) *fl
 	}
 	if price == nil && p.officialPricing && p.provider == "openai" && model == "gpt-6-luna" {
 		// Decisions pricing is independent of the chat model rate card.
+		price = &latest.CostConfig{Input: 0.10}
+	}
+	if price == nil && p.officialPricing && p.provider == "google" && model == "gemini-decision-1" {
+		// https://aistudio.google.com/docs/pricing: input $0.10/Mtok, output not applicable.
 		price = &latest.CostConfig{Input: 0.10}
 	}
 	if price == nil {

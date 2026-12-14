@@ -322,7 +322,7 @@ func gatherSourceEnvVars(ctx context.Context, source config.Source, env environm
 
 	var names []string
 	names = append(names, config.GatherEnvVarsForModels(ctx, cfg, env)...)
-	names = append(names, config.RequiredEvaluatorEnvVars(cfg, evaluatorOpts...)...)
+	names = append(names, config.RequiredEvaluatorEnvVars(ctx, cfg, env, evaluatorOpts...)...)
 
 	toolNames, err := config.GatherEnvVarsForTools(ctx, cfg)
 	if err != nil {
