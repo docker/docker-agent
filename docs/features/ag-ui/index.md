@@ -841,6 +841,12 @@ refused request must carry them again.
   agents neither see the state nor change it. The state has no schema: the
   agent's instructions describe its shape. State is not streamed from tool
   arguments as the model writes them (predictive state updates).
+- **A state change resets the prompt cache.** The state message comes before
+  the conversation, so the model call after a change reads the history, and
+  the state (up to 256 KiB), uncached. An unchanged state keeps the cache.
+  Only Anthropic models with
+  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates)
+  get the message after the conversation and keep the cache.
 - **`context` is ignored.** The entries of `RunAgentInput.context` are
   accepted but not shown to the model.
 - **Dropped modalities are not reported.** A media part the model does not
