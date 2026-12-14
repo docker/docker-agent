@@ -172,6 +172,14 @@ func WithSessionCompaction(enabled bool) Opt {
 	}
 }
 
+// WithPersistentSession makes transfer_task continue this agent's previous
+// sub-session in the same parent session instead of starting a fresh one.
+func WithPersistentSession(persistent bool) Opt {
+	return func(a *Agent) {
+		a.persistentSession = persistent
+	}
+}
+
 func WithSubAgents(subAgents ...*Agent) Opt {
 	return func(a *Agent) {
 		a.subAgents = subAgents

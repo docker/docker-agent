@@ -1235,23 +1235,57 @@ func cloneInstructionContext(state *InstructionContextState) *InstructionContext
 // AddSubSession adds a sub-session to the session as embedded history,
 // e.g. when a store hydrates a parent with its children. Its cost counts
 // as embedded (see EmbeddedSubSessionCost); use AddLiveSubSession for a
-// sub-session that ran live in this process.
+// sub-session that ran live in this process. Adding a sub-session that is
+// already attached replaces it in place, as the SQLite store does.
 func (s *Session) AddSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if i := s.subSessionIndexLocked(subSession.ID); i >= 0 {
+		s.Messages[i].SubSession = subSession
+		return
+	}
 	s.Messages = append(s.Messages, NewSubSessionItem(subSession))
 }
 
 // AddLiveSubSession adds a sub-session that ran live in this process: it
 // has its own TokenUsageEvent entry, having reported its own cost through
 // its own events, so EmbeddedSubSessionCost skips it to avoid double
-// counting in per-session aggregations.
+// counting in per-session aggregations. A sub-session that is already
+// attached, such as a resumed persistent one, keeps its position and is
+// only marked live.
 func (s *Session) AddLiveSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if i := s.subSessionIndexLocked(subSession.ID); i >= 0 {
+		s.Messages[i].SubSession = subSession
+		s.Messages[i].liveAttached = true
+		return
+	}
 	item := NewSubSessionItem(subSession)
 	item.liveAttached = true
 	s.Messages = append(s.Messages, item)
+}
+
+func (s *Session) subSessionIndexLocked(id string) int {
+	if id == "" {
+		return -1
+	}
+	return slices.IndexFunc(s.Messages, func(item Item) bool {
+		return item.SubSession != nil && item.SubSession.ID == id
+	})
+}
+
+// LatestSubSession returns the most recently attached direct sub-session
+// accepted by match, or nil when there is none.
+func (s *Session) LatestSubSession(match func(*Session) bool) *Session {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range slices.Backward(s.Messages) {
+		if item.SubSession != nil && match(item.SubSession) {
+			return item.SubSession
+		}
+	}
+	return nil
 }
 
 // AddError appends a recorded error to the session so it survives reload and
@@ -2273,6 +2307,15 @@ func (s *Session) newID() string {
 		return s.idgen()
 	}
 	return defaultNewID()
+}
+
+// Apply applies opts to an existing session, e.g. to refresh the runtime
+// settings of a sub-session before continuing it. Callers must not apply
+// options that add messages, and the session must not be running.
+func (s *Session) Apply(opts ...Opt) {
+	for _, opt := range opts {
+		opt(s)
+	}
 }
 
 // New creates a new agent session

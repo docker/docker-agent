@@ -255,6 +255,7 @@ type LocalRuntime struct {
 	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
 	// never held across hooks).
 	transferEmitMu            sync.Mutex
+	persistentTransfers       persistentTransfers
 	resumeChan                chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
 	tracer                    trace.Tracer
 	modelsDevFallback         func() *modelsdev.Database

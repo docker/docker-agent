@@ -799,6 +799,34 @@ func TestSessionCompactionKnob(t *testing.T) {
 	})
 }
 
+func TestPersistentSessionKnob(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    sub_agents: [designer, developer]
+  designer:
+    model: openai/gpt-4o
+    instruction: test
+    session:
+      persistent: true
+  developer:
+    model: openai/gpt-4o
+    instruction: test
+`)
+
+	team, err := Load(t.Context(), config.NewBytesSource("persistent_session.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.NoError(t, err)
+
+	for name, want := range map[string]bool{"root": false, "designer": true, "developer": false} {
+		a, err := team.Agent(name)
+		require.NoError(t, err)
+		assert.Equal(t, want, a.PersistentSession(), name)
+	}
+}
+
 func TestLoadHarnessAgentWithoutModel(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "dummy")
 
