@@ -352,11 +352,7 @@ func (e *fallbackExecutor) execute(
 			if attempt > 0 {
 				backoffDelay := backoff.Calculate(attempt - 1)
 				if pendingRetryAfter > 0 {
-					backoffDelay = pendingRetryAfter
-					if backoffDelay > backoff.MaxRetryAfterWait {
-						backoffDelay = backoff.MaxRetryAfterWait
-					}
-					pendingRetryAfter = 0
+					backoffDelay = min(pendingRetryAfter, backoff.MaxRetryAfterWait)
 				}
 				logRetryBackoff(a.Name(), modelEntry.provider.ID(), attempt, backoffDelay)
 				if !backoff.SleepWithContext(ctx, backoffDelay) {

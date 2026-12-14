@@ -5,9 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
-	"strings"
-	"time"
 
 	"github.com/docker/portcullis"
 	openaisdk "github.com/openai/openai-go/v3"
@@ -77,7 +74,7 @@ func wrapStreamError(streamErr *ssestream.StreamError) *modelerrors.StatusError 
 	}
 	return &modelerrors.StatusError{
 		StatusCode: statusCode,
-		RetryAfter: retryAfterFromStreamHeaders(payload.Error.Headers),
+		RetryAfter: modelerrors.RetryAfterFromHeaders(payload.Error.Headers),
 		Err:        streamErr,
 	}
 }
@@ -111,32 +108,4 @@ func statusCodeForStreamError(errorType, code string) int {
 		return http.StatusNotFound
 	}
 	return 0
-}
-
-// retryAfterFromStreamHeaders extracts the provider retry interval from the
-// in-band error headers, preferring the millisecond form when both are present.
-func retryAfterFromStreamHeaders(headers map[string]any) time.Duration {
-	var seconds, millis time.Duration
-	for name, value := range headers {
-		switch {
-		case strings.EqualFold(name, "retry-after-ms"):
-			millis = parseDurationValue(value, time.Millisecond)
-		case strings.EqualFold(name, "retry-after"):
-			seconds = parseDurationValue(value, time.Second)
-		}
-	}
-	if millis > 0 {
-		return millis
-	}
-	return seconds
-}
-
-// parseDurationValue parses a JSON number or numeric string as a duration in
-// the given unit, returning 0 for missing, invalid, or non-positive values.
-func parseDurationValue(value any, unit time.Duration) time.Duration {
-	n, err := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(value)), 10, 64)
-	if err != nil || n <= 0 {
-		return 0
-	}
-	return time.Duration(n) * unit
 }

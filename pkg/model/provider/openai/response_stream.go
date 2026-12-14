@@ -8,9 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
 	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/openai/openai-go/v3/responses"
@@ -578,9 +576,9 @@ func wrapFailedResponseError(event responses.ResponseStreamEventUnion, base erro
 	var raw struct {
 		Response struct {
 			Error struct {
-				Code    string            `json:"code"`
-				Type    string            `json:"type"`
-				Headers map[string]string `json:"headers"`
+				Code    string         `json:"code"`
+				Type    string         `json:"type"`
+				Headers map[string]any `json:"headers"`
 			} `json:"error"`
 		} `json:"response"`
 	}
@@ -592,19 +590,9 @@ func wrapFailedResponseError(event responses.ResponseStreamEventUnion, base erro
 		re.Type != "service_unavailable_error" {
 		return base
 	}
-	var retryAfter time.Duration
-	if v := re.Headers["retry-after"]; v != "" {
-		if seconds, err := strconv.Atoi(v); err == nil && seconds > 0 {
-			retryAfter = time.Duration(seconds) * time.Second
-		}
-	} else if v := re.Headers["retry-after-ms"]; v != "" {
-		if ms, err := strconv.ParseInt(v, 10, 64); err == nil && ms > 0 {
-			retryAfter = time.Duration(ms) * time.Millisecond
-		}
-	}
 	return &modelerrors.StatusError{
 		StatusCode: http.StatusServiceUnavailable,
-		RetryAfter: retryAfter,
+		RetryAfter: modelerrors.RetryAfterFromHeaders(re.Headers),
 		Err:        base,
 	}
 }

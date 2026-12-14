@@ -124,6 +124,36 @@ func TestResponseStream_FailedOverloadedIsRetryable(t *testing.T) {
 	assert.False(t, rateLimited)
 }
 
+func TestResponseStream_FailedOverloadedNumericRetryHeaders(t *testing.T) {
+	t.Parallel()
+
+	events := decodeEvents(t, []map[string]any{{
+		"type": "response.failed",
+		"response": map[string]any{
+			"id":     "resp_overloaded_numeric",
+			"status": "failed",
+			"error": map[string]any{
+				"code":    "server_is_overloaded",
+				"message": "Our servers are currently overloaded. Please try again later.",
+				"type":    "service_unavailable_error",
+				"headers": map[string]any{
+					"retry-after":    "not-a-number",
+					"retry-after-ms": 2500,
+				},
+			},
+		},
+	}})
+
+	a := newResponseStreamAdapter(&fakeEventStream{events: events}, true)
+	_, err := a.Recv()
+	require.Error(t, err)
+
+	var se *modelerrors.StatusError
+	require.ErrorAs(t, err, &se)
+	assert.Equal(t, http.StatusServiceUnavailable, se.StatusCode)
+	assert.Equal(t, 2500*time.Millisecond, se.RetryAfter)
+}
+
 func TestResponseStream_ServiceTier(t *testing.T) {
 	t.Parallel()
 
