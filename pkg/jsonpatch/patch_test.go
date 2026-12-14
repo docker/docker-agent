@@ -2,6 +2,7 @@ package jsonpatch
 
 import (
 	"encoding/json"
+	"math"
 	"os"
 	"strings"
 	"testing"
@@ -63,9 +64,11 @@ func TestClientAgreement(t *testing.T) {
 		ops, err := ParseOperations(mustDecode(t, string(c.Patch)))
 		if err == nil {
 			var out any
-			out, err = Apply(doc, ops)
+			var size int
+			out, size, err = apply(doc, ops, math.MaxInt)
 			if err == nil {
 				applied++
+				require.Lenf(t, Encode(out), size, "case %d: the size tracked as %s applies", i, c.Patch)
 				require.Truef(t, client[i].OK, "case %d: the server applies %s, the client refuses it", i, c.Patch)
 				assert.Truef(t, Equal(out, mustDecode(t, string(client[i].State))), "case %d: server %s, client %s", i, Encode(out), client[i].State)
 			}
@@ -113,6 +116,51 @@ func TestApplyIsAtomic(t *testing.T) {
 	assert.Equal(t, 1, perr.Index)
 	assert.Equal(t, "remove", perr.Op)
 	sameJSON(t, `{"a":[1]}`, string(Encode(doc)), "the document is never changed")
+}
+
+// The budget refuses the operation that would pass it, before it copies
+// anything, even when a later operation would shrink the document back.
+func TestApplyLimit(t *testing.T) {
+	t.Parallel()
+	doc := mustDecode(t, `{"a":"`+strings.Repeat("x", 1000)+`"}`)
+	size := Size(doc)
+	require.Len(t, Encode(doc), size)
+
+	parse := func(patch string) []Operation {
+		ops, err := ParseOperations(mustDecode(t, patch))
+		require.NoError(t, err)
+		return ops
+	}
+	doubling := `[{"op":"copy","from":"/a","path":"/b"},{"op":"copy","from":"","path":"/c"},{"op":"copy","from":"","path":"/d"},{"op":"copy","from":"","path":"/e"},{"op":"remove","path":"/e"},{"op":"remove","path":"/d"},{"op":"remove","path":"/c"}]`
+	_, err := ApplyLimit(doc, parse(doubling), 5000)
+	var perr *Error
+	require.ErrorAs(t, err, &perr)
+	assert.Equal(t, 2, perr.Index, "the copy that passes the budget")
+	assert.Equal(t, "copy", perr.Op)
+	assert.Contains(t, err.Error(), "larger than 5000 bytes")
+	assert.Len(t, Encode(doc), size, "the document is never changed")
+
+	grow := `[{"op":"copy","from":"/a","path":"/b"}]`
+	out, err := ApplyLimit(doc, parse(grow), math.MaxInt)
+	require.NoError(t, err)
+	final := len(Encode(out))
+	for name, tc := range map[string]struct {
+		patch string
+		limit int
+		fails bool
+	}{
+		"final size at the limit":  {grow, final, false},
+		"final size past it":       {grow, final - 1, true},
+		"add then remove":          {`[{"op":"add","path":"/big","value":"` + strings.Repeat("y", 5000) + `"},{"op":"remove","path":"/big"}]`, 5000, true},
+		"replace that grows":       {`[{"op":"replace","path":"/a","value":"` + strings.Repeat("y", 5000) + `"}]`, 5000, true},
+		"replace that shrinks":     {`[{"op":"replace","path":"/a","value":"y"}]`, size, false},
+		"move to a longer key":     {`[{"op":"move","from":"/a","path":"/a-much-longer-key"}]`, size, true},
+		"remove then add in place": {`[{"op":"remove","path":"/a"},{"op":"add","path":"/a","value":"` + strings.Repeat("x", 1000) + `"}]`, size, false},
+	} {
+		_, err := ApplyLimit(doc, parse(tc.patch), tc.limit)
+		assert.Equal(t, tc.fails, err != nil, "%s: %v", name, err)
+	}
+	assert.Len(t, Encode(doc), size)
 }
 
 func TestApplyErrors(t *testing.T) {

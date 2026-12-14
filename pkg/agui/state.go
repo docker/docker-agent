@@ -170,7 +170,7 @@ func (s *sharedState) applyLocked(c stateChange) error {
 	next := c.value
 	if c.ops != nil {
 		var err error
-		if next, err = jsonpatch.Apply(s.value, c.ops); err != nil {
+		if next, err = jsonpatch.ApplyLimit(s.value, c.ops, maxStateBytes); err != nil {
 			return err
 		}
 	}

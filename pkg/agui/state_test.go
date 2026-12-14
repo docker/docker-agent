@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"math"
 	"net/http"
@@ -621,6 +622,13 @@ func TestStateTools_InvalidArguments(t *testing.T) {
 	t.Parallel()
 
 	big := `"` + strings.Repeat("x", maxStateBytes) + `"`
+	// Each copy doubles the state; the removals would shrink it back.
+	var copies, removals []string
+	for i := range 16 {
+		copies = append(copies, fmt.Sprintf(`{"op":"copy","from":"","path":"/k%d"}`, i))
+		removals = append([]string{fmt.Sprintf(`{"op":"remove","path":"/k%d"}`, i)}, removals...)
+	}
+	doubling := `{"patch":[` + strings.Join(append(copies, removals...), ",") + `]}`
 	for name, tc := range map[string]struct{ tool, args, want string }{
 		"not JSON":         {updateStateTool, `{"patch":`, "the arguments are not valid JSON"},
 		"not an object":    {updateStateTool, `[1]`, "the arguments must be a JSON object"},
@@ -635,6 +643,7 @@ func TestStateTools_InvalidArguments(t *testing.T) {
 		"prototype":        {updateStateTool, `{"patch":[{"op":"add","path":"/__proto__/x","value":1}]}`, "is not allowed"},
 		"too many":         {updateStateTool, `{"patch":[` + strings.Repeat(`{"op":"test","path":"/a","value":1},`, maxPatchOperations) + `{"op":"test","path":"/a","value":1}]}`, "at most 256 operations"},
 		"oversize result":  {updateStateTool, `{"patch":[{"op":"add","path":"/b","value":` + big + `}]}`, "larger than 262144 bytes"},
+		"oversize step":    {updateStateTool, doubling, "operation 13 (copy): the document would be larger than 262144 bytes"},
 		"no state":         {setStateTool, `{}`, "state is required"},
 		"oversize state":   {setStateTool, `{"state":` + big + `}`, "larger than 262144 bytes"},
 		"set not JSON":     {setStateTool, `nope`, "the arguments are not valid JSON"},

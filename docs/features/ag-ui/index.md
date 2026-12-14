@@ -681,7 +681,9 @@ $ docker agent serve ag-ui ./agent.yaml --shared-state
   operations) are tool errors too: the model sent them, not the client.
 - **Bounds.** The state is at most 256 KiB once encoded, in the input and
   after every change: a change that would grow it past that is refused, and
-  an input past it gets `400 Bad Request`. Without `--shared-state` the
+  an input past it gets `400 Bad Request`. A patch is checked at every
+  operation, before it copies or inserts a value: one that passes the bound
+  midway is refused even if later operations would shrink the state again. Without `--shared-state` the
   bound does not apply: the state is ignored whatever its size.
 - **Baseline.** The server keeps no state between runs: the input is the
   only baseline, as the AG-UI specification says. `@ag-ui/client` sends its

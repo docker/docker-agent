@@ -3,6 +3,7 @@ package jsonpatch
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -119,15 +120,129 @@ func parsePointer(p string) ([]string, error) {
 
 // Apply applies ops to a copy of doc, all or none, and returns the result.
 func Apply(doc any, ops []Operation) (any, error) {
+	return ApplyLimit(doc, ops, math.MaxInt)
+}
+
+// ApplyLimit is Apply with a budget: an operation that would make the
+// document's encoding longer than limit bytes fails before it copies or
+// inserts anything, even if a later operation would shrink the document.
+func ApplyLimit(doc any, ops []Operation, limit int) (any, error) {
+	doc, _, err := apply(doc, ops, limit)
+	return doc, err
+}
+
+// apply also returns the length of the result's encoding, tracked as each
+// operation applies.
+func apply(doc any, ops []Operation, limit int) (any, int, error) {
+	size := Size(doc)
+	if size > limit {
+		return nil, 0, fmt.Errorf("the document is larger than %d bytes", limit)
+	}
 	doc = Clone(doc)
 	for i, op := range ops {
+		grown := size + growth(doc, size, op)
+		if grown > limit {
+			return nil, 0, &Error{Index: i, Op: op.Op, Reason: fmt.Sprintf("the document would be larger than %d bytes", limit)}
+		}
 		var err error
 		doc, err = applyOne(doc, op)
 		if err != nil {
-			return nil, &Error{Index: i, Op: op.Op, Reason: err.Error()}
+			return nil, 0, &Error{Index: i, Op: op.Op, Reason: err.Error()}
+		}
+		size = grown
+		if op.Op == "move" {
+			// Moving changes at most a key and a separator: measured after.
+			if size = Size(doc); size > limit {
+				return nil, 0, &Error{Index: i, Op: op.Op, Reason: fmt.Sprintf("the document would be larger than %d bytes", limit)}
+			}
 		}
 	}
-	return doc, nil
+	return doc, size, nil
+}
+
+// growth returns how much op changes the length of doc's encoding, size
+// bytes now, without changing doc. It is 0 for an operation that will fail,
+// and for move, which is measured once applied.
+func growth(doc any, size int, op Operation) int {
+	path, err := parsePointer(op.Path)
+	if err != nil {
+		return 0
+	}
+	switch op.Op {
+	case "add":
+		return insertGrowth(doc, size, path, Size(op.Value))
+	case "replace":
+		if len(path) == 0 {
+			return Size(op.Value) - size
+		}
+		if old, err := get(doc, path); err == nil {
+			return Size(op.Value) - Size(old)
+		}
+	case "remove":
+		return removeGrowth(doc, path)
+	case "copy":
+		from, err := parsePointer(op.From)
+		if err != nil {
+			return 0
+		}
+		if v, err := get(doc, from); err == nil {
+			return insertGrowth(doc, size, path, Size(v))
+		}
+	}
+	return 0
+}
+
+// insertGrowth is the growth of adding a value of n bytes at path.
+func insertGrowth(doc any, size int, path []string, n int) int {
+	if len(path) == 0 {
+		return n - size
+	}
+	parent, err := get(doc, path[:len(path)-1])
+	if err != nil {
+		return 0
+	}
+	last := path[len(path)-1]
+	switch c := parent.(type) {
+	case *Object:
+		if old, ok := c.Get(last); ok {
+			return n - Size(old)
+		}
+		return separator(len(c.keys)) + stringSize(last) + 1 + n
+	case *Array:
+		return separator(len(c.items)) + n
+	}
+	return 0
+}
+
+// removeGrowth is the (negative) growth of removing the value at path.
+func removeGrowth(doc any, path []string) int {
+	if len(path) == 0 {
+		return 0
+	}
+	parent, err := get(doc, path[:len(path)-1])
+	if err != nil {
+		return 0
+	}
+	last := path[len(path)-1]
+	switch c := parent.(type) {
+	case *Object:
+		if old, ok := c.Get(last); ok {
+			return -(separator(len(c.keys)-1) + stringSize(last) + 1 + Size(old))
+		}
+	case *Array:
+		if i, err := index(last, len(c.items)-1); err == nil {
+			return -(separator(len(c.items)-1) + Size(c.items[i]))
+		}
+	}
+	return 0
+}
+
+// separator is the length of the comma before a member that follows n others.
+func separator(n int) int {
+	if n > 0 {
+		return 1
+	}
+	return 0
 }
 
 func applyOne(doc any, op Operation) (any, error) {

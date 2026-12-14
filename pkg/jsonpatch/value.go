@@ -114,47 +114,85 @@ func Encode(v any) []byte {
 	return buf.Bytes()
 }
 
-func encodeValue(buf *bytes.Buffer, v any) {
+// Size returns the length of Encode(v), without building the encoding.
+func Size(v any) int {
+	var c counter
+	encodeValue(&c, v)
+	return int(c)
+}
+
+type writer interface {
+	io.Writer
+	io.ByteWriter
+	io.StringWriter
+}
+
+// counter is a writer that only counts bytes.
+type counter int
+
+func (c *counter) Write(p []byte) (int, error) {
+	*c += counter(len(p))
+	return len(p), nil
+}
+
+func (c *counter) WriteByte(byte) error {
+	*c++
+	return nil
+}
+
+func (c *counter) WriteString(s string) (int, error) {
+	*c += counter(len(s))
+	return len(s), nil
+}
+
+func encodeValue(w writer, v any) {
 	switch t := v.(type) {
 	case nil:
-		buf.WriteString("null")
+		_, _ = w.WriteString("null")
 	case bool:
-		buf.WriteString(strconv.FormatBool(t))
+		_, _ = w.WriteString(strconv.FormatBool(t))
 	case json.Number:
-		buf.WriteString(string(t))
+		_, _ = w.WriteString(string(t))
 	case string:
-		encodeString(buf, t)
+		encodeString(w, t)
 	case *Array:
-		buf.WriteByte('[')
+		_ = w.WriteByte('[')
 		for i, item := range t.items {
 			if i > 0 {
-				buf.WriteByte(',')
+				_ = w.WriteByte(',')
 			}
-			encodeValue(buf, item)
+			encodeValue(w, item)
 		}
-		buf.WriteByte(']')
+		_ = w.WriteByte(']')
 	case *Object:
-		buf.WriteByte('{')
+		_ = w.WriteByte('{')
 		for i, key := range t.keys {
 			if i > 0 {
-				buf.WriteByte(',')
+				_ = w.WriteByte(',')
 			}
-			encodeString(buf, key)
-			buf.WriteByte(':')
-			encodeValue(buf, t.vals[key])
+			encodeString(w, key)
+			_ = w.WriteByte(':')
+			encodeValue(w, t.vals[key])
 		}
-		buf.WriteByte('}')
+		_ = w.WriteByte('}')
 	default:
 		panic(fmt.Sprintf("jsonpatch: unexpected value type %T", v))
 	}
 }
 
-func encodeString(buf *bytes.Buffer, s string) {
-	enc := json.NewEncoder(buf)
+func encodeString(w writer, s string) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(s)
 	// Encode ends with a newline.
-	buf.Truncate(buf.Len() - 1)
+	_, _ = w.Write(buf.Bytes()[:buf.Len()-1])
+}
+
+func stringSize(s string) int {
+	var c counter
+	encodeString(&c, s)
+	return int(c)
 }
 
 // Clone returns a deep copy of v.
