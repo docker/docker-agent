@@ -3660,6 +3660,21 @@
       },
       "$comment": "pkg/config/latest/lifecycle.go LifecycleConfig"
     },
+    "MCPAllowedPath": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "read_only": {
+          "type": "boolean"
+        }
+      },
+      "$comment": "pkg/config/latest/types.go MCPAllowedPath",
+      "required": [
+        "path"
+      ]
+    },
     "MCPCatalogToolset": {
       "type": "object",
       "properties": {
@@ -3826,6 +3841,12 @@
         },
         "working_dir": {
           "type": "string"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MCPAllowedPath"
+          }
         },
         "lifecycle": {
           "$ref": "#/$defs/LifecycleConfig"
@@ -3999,6 +4020,12 @@
         },
         "working_dir": {
           "type": "string"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MCPAllowedPath"
+          }
         },
         "lifecycle": {
           "$ref": "#/$defs/LifecycleConfig"
@@ -5499,6 +5526,12 @@
         },
         "working_dir": {
           "type": "string"
+        },
+        "allowed_paths": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MCPAllowedPath"
+          }
         },
         "lifecycle": {
           "$ref": "#/$defs/LifecycleConfig"
