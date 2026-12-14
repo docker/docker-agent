@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -873,4 +875,52 @@ func TestState_NameCheckKeepsRegularToolsWhenACatalogFails(t *testing.T) {
 	sessions, err := server.store.GetSessions(t.Context())
 	require.NoError(t, err)
 	assert.Empty(t, sessions)
+}
+
+// lostFlushWriter takes every write, but fails to flush once a state frame
+// is written: the frames stay in a buffer that never reaches the client.
+type lostFlushWriter struct {
+	*httptest.ResponseRecorder
+}
+
+func (w *lostFlushWriter) FlushError() error {
+	if strings.Contains(w.Body.String(), "STATE_DELTA") {
+		return errors.New("connection reset")
+	}
+	return nil
+}
+
+// A state frame written but not flushed, as the run parks, is not delivered:
+// the resume streams its change again.
+func TestState_FailedFlushKeepsTheChange(t *testing.T) {
+	t.Parallel()
+
+	state := newSharedState(mustState(t, `{"z":0}`))
+	require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
+	tr := newTranslator("s1", "thread-1", "run-1")
+	tr.state = state
+
+	rec := &lostFlushWriter{ResponseRecorder: httptest.NewRecorder()}
+	c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
+	w := openStream(c)
+	var failed []events.EventType
+	for _, ev := range tr.interrupt(nil) {
+		if deliver(t.Context(), w, tr, ev) != nil {
+			failed = append(failed, ev.Type())
+		}
+	}
+	require.Contains(t, failed, events.EventTypeStateDelta)
+	assert.Contains(t, rec.Body.String(), "STATE_DELTA", "written, not flushed")
+
+	assert.Zero(t, state.reset(mustState(t, `{"z":0,"user":"edit"}`)))
+	sameJSON(t, `{"z":0,"user":"edit","a":1}`, string(state.encoded()))
+	resumed := newTranslator("s1", "thread-1", "run-2")
+	resumed.state = state
+	var replayed []events.JSONPatchOperation
+	for _, ev := range resumed.interrupt(nil) {
+		if d, ok := ev.(*events.StateDeltaEvent); ok {
+			replayed = append(replayed, d.Delta...)
+		}
+	}
+	assert.Equal(t, []events.JSONPatchOperation{{Op: "add", Path: "/a", Value: json.RawMessage("1")}}, replayed)
 }

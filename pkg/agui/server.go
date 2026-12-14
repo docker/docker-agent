@@ -915,8 +915,6 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	reqCtx := c.Request().Context()
 	unbind := context.AfterFunc(reqCtx, run.cancel)
 
-	// The SDK writer refuses a canceled context and logs every failed write.
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	writeCtx := context.WithoutCancel(reqCtx)
 	writable, parked := true, false
 	write := func(evts []events.Event) {
@@ -930,9 +928,8 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 				tr.delivered(ev)
 				continue
 			}
-			err := writer.WriteEvent(writeCtx, w, ev)
+			err := deliver(writeCtx, w, tr, ev)
 			if err == nil {
-				tr.delivered(ev)
 				continue
 			}
 			slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
@@ -1038,14 +1035,41 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	}
 }
 
-func openStream(c echo.Context) *echo.Response {
+func openStream(c echo.Context) sseStream {
 	w := c.Response()
 	w.Header().Set(echo.HeaderContentType, "text/event-stream")
 	w.Header().Set(echo.HeaderCacheControl, "no-cache")
 	w.Header().Set(echo.HeaderConnection, "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	w.Flush()
-	return w
+	// The SDK writer logs every failed write.
+	return sseStream{w: w, flusher: http.NewResponseController(w.Writer), writer: sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))}
+}
+
+// sseStream is a response the SDK writer flushes with an error: echo's Flush
+// drops it, and a frame left in the buffer did not reach the client.
+type sseStream struct {
+	w       *echo.Response
+	flusher *http.ResponseController
+	writer  *sse.SSEWriter
+}
+
+func (s sseStream) Write(p []byte) (int, error) { return s.w.Write(p) }
+
+func (s sseStream) Flush() error { return s.flusher.Flush() }
+
+// send writes ev and flushes it. The SDK writer refuses a canceled context.
+func (s sseStream) send(ctx context.Context, ev events.Event) error {
+	return s.writer.WriteEvent(ctx, s, ev)
+}
+
+// deliver sends ev and, once it is flushed, confirms its state change.
+func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) error {
+	if err := w.send(ctx, ev); err != nil {
+		return err
+	}
+	tr.delivered(ev)
+	return nil
 }
 
 // writeAbandoned answers the calls an abandoned interrupt left pending, in a
@@ -1060,9 +1084,8 @@ func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, 
 func writeStream(c echo.Context, in *runInput, evts []events.Event) {
 	w := openStream(c)
 	ctx := c.Request().Context()
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	for _, ev := range evts {
-		if err := writer.WriteEvent(context.WithoutCancel(ctx), w, ev); err != nil {
+		if err := w.send(context.WithoutCancel(ctx), ev); err != nil {
 			slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
 			return
 		}
