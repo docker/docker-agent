@@ -71,21 +71,25 @@ type sharedState struct {
 	// dropped are the calls whose change no longer applied on the state of
 	// the last resume: the model is told until it changes the state again.
 	dropped []string
+	// unset: the input had no state, which the server reads as {} but
+	// @ag-ui/client may hold as null (setState(null)). Its reducer cannot
+	// patch null: the next change streams as a snapshot.
+	unset bool
 }
 
-func newSharedState(value any) *sharedState {
+func newSharedState(value any, unset bool) *sharedState {
 	redactStateInLogs()
-	return &sharedState{value: value}
+	return &sharedState{value: value, unset: unset}
 }
 
 // reset makes value the baseline of a resumed run. The changes the client
 // has not seen, made while the run was paused or never written to its stream,
 // apply again on top of it, in order; it returns how many no longer apply and
 // are dropped.
-func (s *sharedState) reset(value any) int {
+func (s *sharedState) reset(value any, unset bool) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.value = value
+	s.value, s.unset = value, unset
 	pending := slices.Concat(s.sent, s.pending)
 	s.sent, s.pending, s.dropped = nil, nil, nil
 	dropped := 0
@@ -183,9 +187,10 @@ func (s *sharedState) applyLocked(c stateChange) error {
 	}
 	s.value = next
 	c.snapshot, c.delta = nil, nil
-	if c.ops != nil {
+	if c.ops != nil && !s.unset {
 		c.delta = deltaOf(c.ops)
 	}
+	s.unset = false
 	if c.delta == nil {
 		c.snapshot = encoded
 	}

@@ -401,7 +401,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	var state *sharedState
 	if s.sharedState {
-		state = newSharedState(in.state)
+		state = newSharedState(in.state, in.stateUnset)
 		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
 	}
 	gate := &pauseGate{sessionID: sess.ID}
@@ -555,7 +555,7 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	// changed the state while the run was paused.
 	dropped := 0
 	if run.state != nil {
-		dropped = run.state.reset(in.state)
+		dropped = run.state.reset(in.state, in.stateUnset)
 	}
 	resumed := ""
 	if run.approval != nil {

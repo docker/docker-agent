@@ -267,11 +267,15 @@ func TestState_AbsentOrNullStateIsEmpty(t *testing.T) {
 	t.Parallel()
 
 	for _, state := range []string{"", `null`} {
-		prov := script(calls(update("c1", `[{"op":"add","path":"/a","value":1}]`)), text("Done"))
+		prov := script(calls(update("c1", `[{"op":"add","path":"/a","value":1}]`)), calls(update("c2", `[{"op":"add","path":"/b","value":2}]`)), text("Done"))
 		server := stateServer(t, prov)
 		lines := server.run(t, stateInput("run-1", state, userMsg("u1", "Go")))
 		assert.Equal(t, `{}`, prov.stateShown(t, 0))
-		assert.Contains(t, lines, "STATE_DELTA delta=[map[op:add path:/a value:1]]")
+		// The client may hold null, which no delta patches: a snapshot first.
+		assert.NotContains(t, lines, "STATE_DELTA delta=[map[op:add path:/a value:1]]")
+		snapshot := slices.Index(lines, "STATE_SNAPSHOT snapshot=map[a:1]")
+		require.NotEqual(t, -1, snapshot, lines)
+		assert.Greater(t, slices.Index(lines, "STATE_DELTA delta=[map[op:add path:/b value:2]]"), snapshot)
 	}
 }
 
@@ -437,7 +441,7 @@ func TestState_ResumeReplacesTheParkedState(t *testing.T) {
 func TestSharedState_ResetRebasesUnstreamedChanges(t *testing.T) {
 	t.Parallel()
 
-	state := newSharedState(mustState(t, `{"list":[1]}`))
+	state := newSharedState(mustState(t, `{"list":[1]}`), false)
 	require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/list/-","value":2}]`)))
 	first, ok := state.changeOf("c1")
 	require.True(t, ok)
@@ -452,7 +456,7 @@ func TestSharedState_ResetRebasesUnstreamedChanges(t *testing.T) {
 	require.NoError(t, state.patch("c4", mustOps(t, `[{"op":"add","path":"/m","value":3}]`)))
 
 	// The client never saw [1,2]: its list has one item, so remove /list/1 fails.
-	assert.Equal(t, 1, state.reset(mustState(t, `{"list":[7],"user":true}`)))
+	assert.Equal(t, 1, state.reset(mustState(t, `{"list":[7],"user":true}`), false))
 	sameJSON(t, `{"list":[7],"user":true,"n":null,"m":3}`, string(state.encoded()))
 	_, ok = state.changeOf("c2")
 	assert.False(t, ok, "dropped")
@@ -488,7 +492,7 @@ func TestSharedState_UnwrittenChangesStreamAgain(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 
-			state := newSharedState(mustState(t, `{"z":0}`))
+			state := newSharedState(mustState(t, `{"z":0}`), false)
 			require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
 			tr := newTranslator("s1", "thread-1", "run-1")
 			tr.state = state
@@ -502,7 +506,7 @@ func TestSharedState_UnwrittenChangesStreamAgain(t *testing.T) {
 				client, rebased = `{"z":0,"a":1,"user":"edit"}`, `{"z":0,"a":1,"user":"edit"}`
 			}
 
-			assert.Zero(t, state.reset(mustState(t, client)))
+			assert.Zero(t, state.reset(mustState(t, client), false))
 			sameJSON(t, rebased, string(state.encoded()))
 			resumed := newTranslator("s1", "thread-1", "run-2")
 			resumed.state = state
@@ -528,9 +532,9 @@ func TestSharedState_DroppedNoticeEnds(t *testing.T) {
 	}
 	remove := mustOps(t, `[{"op":"remove","path":"/list/1"}]`)
 
-	state := newSharedState(mustState(t, `{"list":[1,2]}`))
+	state := newSharedState(mustState(t, `{"list":[1,2]}`), false)
 	require.NoError(t, state.patch("c2", remove))
-	require.Equal(t, 1, state.reset(mustState(t, `{"list":[7]}`)))
+	require.Equal(t, 1, state.reset(mustState(t, `{"list":[7]}`), false))
 	assert.Contains(t, shown(state), "succeeded: c2.")
 	assert.Contains(t, shown(state), "succeeded: c2.", "until the model acts on it")
 
@@ -548,11 +552,11 @@ func TestSharedState_DroppedNoticeEnds(t *testing.T) {
 	state.delivered()
 	state.delivered()
 	require.NoError(t, state.patch("c8", remove))
-	require.Equal(t, 1, state.reset(mustState(t, `{"list":[]}`)))
+	require.Equal(t, 1, state.reset(mustState(t, `{"list":[]}`), false))
 	assert.Contains(t, shown(state), "succeeded: c8.")
 
 	// Third pause, nothing dropped: no notice left.
-	require.Zero(t, state.reset(mustState(t, `{"list":[]}`)))
+	require.Zero(t, state.reset(mustState(t, `{"list":[]}`), false))
 	assert.NotContains(t, shown(state), notice)
 }
 
@@ -658,7 +662,7 @@ func TestStateTools_InvalidArguments(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			state := newSharedState(mustState(t, `{"a":1,"list":[]}`))
+			state := newSharedState(mustState(t, `{"a":1,"list":[]}`), false)
 			result := runStateTool(t, state, tc.tool, tc.args)
 			assert.True(t, result.IsError)
 			assert.Contains(t, result.Output, tc.want)
@@ -671,7 +675,7 @@ func TestStateTools_InvalidArguments(t *testing.T) {
 func TestStateTools_StringifiedPatch(t *testing.T) {
 	t.Parallel()
 
-	state := newSharedState(mustState(t, `{}`))
+	state := newSharedState(mustState(t, `{}`), false)
 	result := runStateTool(t, state, updateStateTool, `{"patch":"[{\"op\":\"add\",\"path\":\"/a\",\"value\":1}]"}`)
 	assert.False(t, result.IsError, result.Output)
 	assert.Equal(t, `{"a":1}`, string(state.encoded()))
@@ -770,7 +774,7 @@ func TestState_SDKClientConsumesStateEvents(t *testing.T) {
 func TestState_RedactedFromRequestLogs(t *testing.T) {
 	t.Parallel()
 
-	msgs, err := newSharedState(mustState(t, `{"plan":"state-secret"}`)).transform("s1")(t.Context(), &hooks.Input{SessionID: "s1"}, []chat.Message{
+	msgs, err := newSharedState(mustState(t, `{"plan":"state-secret"}`), false).transform("s1")(t.Context(), &hooks.Input{SessionID: "s1"}, []chat.Message{
 		{Role: chat.MessageRoleSystem, Content: "instructions"},
 		{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{
 			call("c1", updateStateTool, `{"patch":[{"op":"add","path":"/a","value":"patch-secret"}]}`),
@@ -895,7 +899,7 @@ func (w *lostFlushWriter) FlushError() error {
 func TestState_FailedFlushKeepsTheChange(t *testing.T) {
 	t.Parallel()
 
-	state := newSharedState(mustState(t, `{"z":0}`))
+	state := newSharedState(mustState(t, `{"z":0}`), false)
 	require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
 	tr := newTranslator("s1", "thread-1", "run-1")
 	tr.state = state
@@ -912,7 +916,7 @@ func TestState_FailedFlushKeepsTheChange(t *testing.T) {
 	require.Contains(t, failed, events.EventTypeStateDelta)
 	assert.Contains(t, rec.Body.String(), "STATE_DELTA", "written, not flushed")
 
-	assert.Zero(t, state.reset(mustState(t, `{"z":0,"user":"edit"}`)))
+	assert.Zero(t, state.reset(mustState(t, `{"z":0,"user":"edit"}`), false))
 	sameJSON(t, `{"z":0,"user":"edit","a":1}`, string(state.encoded()))
 	resumed := newTranslator("s1", "thread-1", "run-2")
 	resumed.state = state
@@ -923,4 +927,33 @@ func TestState_FailedFlushKeepsTheChange(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []events.JSONPatchOperation{{Op: "add", Path: "/a", Value: json.RawMessage("1")}}, replayed)
+}
+
+// After an absent or null input state, which the client may hold as null,
+// the first change streams as a snapshot, also when a resume applies it
+// again; later changes are deltas.
+func TestSharedState_UnsetStateStartsWithASnapshot(t *testing.T) {
+	t.Parallel()
+
+	state := newSharedState(mustState(t, `{}`), true)
+	require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
+	require.NoError(t, state.patch("c2", mustOps(t, `[{"op":"add","path":"/b","value":2}]`)))
+	changes := state.take(math.MaxInt)
+	require.Len(t, changes, 2)
+	sameJSON(t, `{"a":1}`, string(changes[0].snapshot))
+	assert.Nil(t, changes[0].delta)
+	assert.NotNil(t, changes[1].delta)
+
+	// Neither was written: the resume, null again, applies both on {}.
+	assert.Zero(t, state.reset(mustState(t, `{}`), true))
+	changes = state.take(math.MaxInt)
+	require.Len(t, changes, 2)
+	sameJSON(t, `{"a":1}`, string(changes[0].snapshot))
+	assert.NotNil(t, changes[1].delta)
+
+	// A resume with a state: deltas from the start.
+	assert.Zero(t, state.reset(mustState(t, `{"user":true}`), false))
+	changes = state.take(math.MaxInt)
+	require.Len(t, changes, 2)
+	assert.NotNil(t, changes[0].delta)
 }

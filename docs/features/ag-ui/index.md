@@ -668,6 +668,9 @@ $ docker agent serve ag-ui ./agent.yaml --shared-state
 
   A patch with an operation the AG-UI Go SDK cannot carry (a `null` `value`,
   the root pointer `""`) streams as a `STATE_SNAPSHOT` of the result instead.
+  So does the first change of a run, or of a resume, whose input `state` is
+  absent or `null`: the server reads it as `{}`, but `@ag-ui/client` keeps
+  the `null` of `setState(null)`, which no delta patches.
   Numbers and key order are kept as they came: the state is held as raw JSON.
 - **One state call per turn.** The calls of one turn run in parallel, so
   their order is not the one the model wrote. When a turn has several calls

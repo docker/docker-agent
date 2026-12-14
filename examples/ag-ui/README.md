@@ -137,8 +137,9 @@ Each one exits non-zero on the first failed assertion.
 - `state.mjs` runs a server started with `--shared-state`. It checks that the
   client's reducer applies every `STATE_DELTA` and `STATE_SNAPSHOT` without a
   warning and ends up with the state the server holds, snapshot fallbacks
-  included, and that a second run carries the state the application changed
-  with `setState`.
+  included, that a second run carries the state the application changed
+  with `setState`, and that after `setState(null)`, on a run and on a resume
+  approved in the replay, the first change comes as a `STATE_SNAPSHOT`.
 - `patch-cases.mjs` applies the JSON Patch cases of
   `pkg/jsonpatch/testdata/cases.json` as the client's reducer does
   (`fast-json-patch`), and prints what the client ends up with. Its output is

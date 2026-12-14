@@ -6,12 +6,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -76,8 +78,17 @@ func TestTSReplayState(t *testing.T) {
 		text("Planned"),
 		calls(update("c5", `[{"op":"move","from":"/user","path":"/owner"}]`)),
 		text("Done"),
+		// After setState(null): the first change of a run and of its resume
+		// streams as a snapshot.
+		calls(update("c6", `[{"op":"add","path":"/x","value":1}]`)),
+		calls(call("c7", "lookup", `{}`)),
+		calls(update("c8", `[{"op":"add","path":"/y","value":2}]`)),
+		calls(update("c9", `[{"op":"add","path":"/z","value":3}]`)),
+		text("Done"),
 	)
-	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{SharedState: true})
+	var executions atomic.Int32
+	server := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions))), session.NewInMemorySessionStore(),
+		session.SafetyPolicyBalanced, RunOptions{ToolApproval: true, SharedState: true})
 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
@@ -86,6 +97,10 @@ func TestTSReplayState(t *testing.T) {
 
 	// The second run starts from the client's state, setState included.
 	sameJSON(t, `{"plan":{"steps":[{"title":"Draft","done":true}]},"note":null,"count":2,"user":"edit"}`, prov.stateShown(t, 5))
+	sameJSON(t, `{}`, prov.stateShown(t, 7), "null is {}")
+	sameJSON(t, `{"x":1}`, prov.stateShown(t, 8))
+	sameJSON(t, `{}`, prov.stateShown(t, 9), "null is {} on the resume too")
+	assert.EqualValues(t, 1, executions.Load())
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-	assert.JSONEq(t, prov.stateShown(t, 6), lines[len(lines)-1], "the client holds the server's state")
+	assert.JSONEq(t, prov.stateShown(t, 11), lines[len(lines)-1], "the client holds the server's state")
 }

@@ -79,6 +79,8 @@ type runInput struct {
 	callIDs []string
 	// state is the shared state the run starts from: {} when absent or null.
 	state any
+	// stateUnset is an absent or null state: the client may hold null.
+	stateUnset bool
 	// stateSize is the size of state, encoded.
 	stateSize int
 }
@@ -121,7 +123,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err != nil {
 		return nil, err
 	}
-	state, stateSize, err := decodeState(raw)
+	state, stateSize, stateUnset, err := decodeState(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -197,30 +199,29 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	return &runInput{
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
-		callIDs: callIDs, state: state, stateSize: stateSize,
+		callIDs: callIDs, state: state, stateSize: stateSize, stateUnset: stateUnset,
 	}, nil
 }
 
 // decodeState reads the state of a RunAgentInput as raw JSON, with its encoded
-// size: key order and numbers stay as the client sent them.
-func decodeState(raw json.RawMessage) (any, int, error) {
+// size: key order and numbers stay as the client sent them. unset reports an
+// absent or null state, which means {}.
+func decodeState(raw json.RawMessage) (state any, size int, unset bool, err error) {
 	var body struct {
 		State json.RawMessage `json:"state"`
 	}
 	if err := json.Unmarshal(raw, &body); err != nil {
-		return nil, 0, fmt.Errorf("state: %w", err)
+		return nil, 0, false, fmt.Errorf("state: %w", err)
 	}
-	var state any
 	if len(body.State) > 0 {
-		var err error
 		if state, err = jsonpatch.Decode(body.State); err != nil {
-			return nil, 0, fmt.Errorf("state: %w", err)
+			return nil, 0, false, fmt.Errorf("state: %w", err)
 		}
 	}
 	if state == nil {
-		state = jsonpatch.NewObject()
+		state, unset = jsonpatch.NewObject(), true
 	}
-	return state, len(jsonpatch.Encode(state)), nil
+	return state, len(jsonpatch.Encode(state)), unset, nil
 }
 
 // decodeToolMessages validates the tool messages at indexes. Clients place a

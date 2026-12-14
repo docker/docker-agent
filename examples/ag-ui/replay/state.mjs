@@ -11,9 +11,9 @@ console.warn = (...args) => warned.push(args.join(" "));
 const url = process.argv[2];
 const agent = new HttpAgent({ url, threadId: "thread-state", initialState: { plan: { steps: [] } } });
 
-async function run(runId) {
+async function run(runId, params = {}) {
   const out = { kinds: [] };
-  await agent.runAgent({ runId }, {
+  await agent.runAgent({ runId, ...params }, {
     onRunErrorEvent: ({ event }) => assert.fail(`${runId}: ${event.message}`),
     onEvent: ({ event }) => { if (event.type.startsWith("STATE_")) out.kinds.push(event.type); },
   });
@@ -31,6 +31,22 @@ agent.addMessage({ id: "u2", role: "user", content: "Hand it over" });
 const second = await run("run-2");
 assert.deepEqual(second.kinds, ["STATE_DELTA"]);
 assert.deepEqual(agent.state, { plan: { steps: [{ title: "Draft", done: true }] }, note: null, count: 2, owner: "edit" });
+
+// setState(null): the reducer starts from null, which no delta patches. The
+// server reads null as {} and streams its first change as a snapshot.
+agent.setState(null);
+agent.addMessage({ id: "u3", role: "user", content: "Start over" });
+const third = await run("run-3");
+assert.deepEqual(third.kinds, ["STATE_SNAPSHOT"]);
+assert.deepEqual(agent.state, { x: 1 });
+assert.equal(agent.pendingInterrupts.length, 1);
+
+// The same on a resume: the application sets null while the run is paused.
+const resume = agent.pendingInterrupts.map((i) => ({ interruptId: i.id, status: "resolved", payload: { decision: "approve" } }));
+agent.setState(null);
+const fourth = await run("run-4", { resume });
+assert.deepEqual(fourth.kinds, ["STATE_SNAPSHOT", "STATE_DELTA"]);
+assert.deepEqual(agent.state, { y: 2, z: 3 });
 
 assert.deepEqual(warned, [], "every patch applied on the client");
 console.log(JSON.stringify(agent.state));

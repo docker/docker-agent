@@ -36,7 +36,7 @@ func sentToolSchemas(t *testing.T, api string) map[string]map[string]any {
 	require.NoError(t, err)
 	defer client.Close()
 
-	list, err := (&stateToolSet{state: newSharedState(mustState(t, `{}`)), sess: session.New()}).Tools(t.Context())
+	list, err := (&stateToolSet{state: newSharedState(mustState(t, `{}`), false), sess: session.New()}).Tools(t.Context())
 	require.NoError(t, err)
 	stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "go"}}, list)
 	require.NoError(t, err)
@@ -94,7 +94,7 @@ func TestStateTools_OpenAISchemaTakesAnyJSON(t *testing.T) {
 					var instance any
 					require.NoError(t, json.Unmarshal([]byte(args), &instance))
 					assert.NoError(t, resolved.Validate(instance), "%s %s", name, args)
-					result := runStateTool(t, newSharedState(mustState(t, `{}`)), name, args)
+					result := runStateTool(t, newSharedState(mustState(t, `{}`), false), name, args)
 					assert.False(t, result.IsError, "%s %s: %s", name, args, result.Output)
 				}
 			}
