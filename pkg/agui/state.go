@@ -301,6 +301,7 @@ func (t *stateToolSet) Tools(context.Context) ([]tools.Tool, error) {
 					"state": anyJSON("The new state: any JSON value."),
 				},
 				"required": []string{"state"},
+				"$defs":    jsonDefs(),
 			},
 			Handler:     t.set,
 			Annotations: tools.ToolAnnotations{Title: "Set shared state", ReadOnlyHint: true},
@@ -330,6 +331,7 @@ func (t *stateToolSet) Tools(context.Context) ([]tools.Tool, error) {
 					},
 				},
 				"required": []string{"patch"},
+				"$defs":    jsonDefs(),
 			},
 			Handler:     t.update,
 			Annotations: tools.ToolAnnotations{Title: "Update shared state", ReadOnlyHint: true},
@@ -337,19 +339,31 @@ func (t *stateToolSet) Tools(context.Context) ([]tools.Tool, error) {
 	}, nil
 }
 
-// anyJSON is the schema of any JSON value. Typed variants: some providers
-// give an untyped schema a type.
+// jsonDefs is the recursive definition of any JSON value. An object is an
+// additionalProperties schema, not an object without properties: strict
+// schema converters (OpenAI's) close those, and a closed object takes only {}.
+// That form also keeps the tool out of OpenAI strict mode, which cannot
+// describe arbitrary JSON. The variants are typed: some providers give an
+// untyped schema a type.
+func jsonDefs() map[string]any {
+	return map[string]any{"json": map[string]any{
+		"anyOf": []any{
+			map[string]any{"type": "object", "additionalProperties": map[string]any{"$ref": "#/$defs/json"}},
+			map[string]any{"type": "array", "items": map[string]any{"$ref": "#/$defs/json"}},
+			map[string]any{"type": "string"},
+			map[string]any{"type": "number"},
+			map[string]any{"type": "boolean"},
+			map[string]any{"type": "null"},
+		},
+	}}
+}
+
+// anyJSON is the schema of any JSON value, for a tool whose parameters
+// carry jsonDefs. A $ref takes no sibling keyword: the description wraps it.
 func anyJSON(description string) map[string]any {
-	scalar := []any{
-		map[string]any{"type": "object"},
-		map[string]any{"type": "string"},
-		map[string]any{"type": "number"},
-		map[string]any{"type": "boolean"},
-		map[string]any{"type": "null"},
-	}
 	return map[string]any{
 		"description": description,
-		"anyOf":       append(slices.Clone(scalar), map[string]any{"type": "array", "items": map[string]any{"anyOf": scalar}}),
+		"anyOf":       []any{map[string]any{"$ref": "#/$defs/json"}},
 	}
 }
 
