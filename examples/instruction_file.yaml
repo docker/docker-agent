@@ -1,6 +1,6 @@
 agents:
   coordinator:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Routes work between specialist agents
     # Instead of inlining a long prompt here, point at a Markdown file kept
     # next to the config. The path is relative to this config file's directory
@@ -10,7 +10,7 @@ agents:
       - writer
 
   writer:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Drafts and edits written content
     # instruction_file also accepts a list of files. Their contents are
     # concatenated in order (separated by a blank line), so a shared preamble

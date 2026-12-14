@@ -25,7 +25,7 @@ evaluators:
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Coding assistant with a provider-backed tool guard
     instruction: Help with the project. Respect tool policy decisions.
     safety: balanced

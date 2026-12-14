@@ -38,7 +38,7 @@ evaluators:
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Routes each request to the agent best suited for it
     instruction: Help with the request if no routing transition is produced.
     routing:
@@ -59,17 +59,17 @@ agents:
             min_probability: 0.85
 
   quick:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Answers narrow questions directly
     instruction: Answer the narrow question directly.
 
   specialist:
-    model: openai/gpt-5
+    model: openai/gpt-5.4
     description: Investigates complex tasks
     instruction: Investigate the complex task and explain the evidence.
 
   researcher:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Gathers evidence, then hands its report to the reviewer
     instruction: Investigate the request and report evidence and limitations.
     toolsets:
@@ -78,11 +78,11 @@ agents:
     force_handoff: reviewer
 
   reviewer:
-    model: openai/gpt-5
+    model: openai/gpt-5.4
     description: Reviews the researcher's report
     instruction: Review the research in the conversation and return a corrected answer.
 
   clarifier:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Asks for missing information
     instruction: Ask a focused question to obtain the missing information.

@@ -16,7 +16,7 @@
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Coder with shadow-git snapshots enabled
     instruction: |
       You are a coding assistant. Make focused changes and explain what you changed.
