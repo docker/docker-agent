@@ -383,7 +383,7 @@ func (r *specResolver) resolvePathItem(val any, visited map[string]bool) (yaml.M
 	if !ok || visited[ptr] {
 		return nil, nil
 	}
-	if !r.consumeSteps(1 + len(m)/64) {
+	if !r.consumeStep() {
 		return nil, nil
 	}
 	visited[ptr] = true
@@ -396,7 +396,11 @@ func (r *specResolver) resolvePathItem(val any, visited map[string]bool) (yaml.M
 	if len(m) == 1 {
 		return base, baseParams
 	}
-	mergedParams := mergeParameters(baseParams, r.parseParameters(m))
+	localParams := r.parseParameters(m)
+	if !r.consumeSteps(1 + (len(base)+len(m)+len(baseParams)+len(localParams))/64) {
+		return nil, nil
+	}
+	mergedParams := mergeParameters(baseParams, localParams)
 	out := make(yaml.MapSlice, len(base), len(base)+len(m))
 	copy(out, base)
 	index := buildMapSliceIndex(out, len(m))
@@ -445,19 +449,19 @@ func (r *specResolver) resolveMappingTracked(val any, visited map[string]bool, m
 	if res == nil {
 		return nil, nil, targetTrunc
 	}
-	mergedRefs := append([]string{ptr}, targetRefs...)
+	mergedRefs := append(targetRefs, ptr)
 	if !r.allowRefSiblings || len(m) == 1 || mode == refSiblingsIgnore {
 		return res, mergedRefs, targetTrunc
 	}
 	if mode == refSiblingsReference {
-		return applyReferenceObjectSiblings(res, m), mergedRefs, targetTrunc
+		return r.applyReferenceObjectSiblings(res, m), mergedRefs, targetTrunc
 	}
 	// Combine OpenAPI 3.1 siblings of $ref as a conjunction with the target.
 	merged, mergeTrunc := r.mergeSchemaSlices(res, m, visited)
 	return merged, mergedRefs, targetTrunc || mergeTrunc
 }
 
-func applyReferenceObjectSiblings(target, refObj yaml.MapSlice) yaml.MapSlice {
+func (r *specResolver) applyReferenceObjectSiblings(target, refObj yaml.MapSlice) yaml.MapSlice {
 	var out yaml.MapSlice
 	var index map[string]int
 	for _, entry := range refObj {
@@ -469,6 +473,9 @@ func applyReferenceObjectSiblings(target, refObj yaml.MapSlice) yaml.MapSlice {
 			continue
 		}
 		if out == nil {
+			if !r.consumeSteps(1 + len(target)/64) {
+				return target
+			}
 			out = make(yaml.MapSlice, len(target), len(target)+2)
 			copy(out, target)
 			index = buildMapSliceIndex(out, 2)
@@ -719,7 +726,7 @@ func (r *specResolver) mergeRefSibling(ms yaml.MapSlice, index map[string]int, k
 	case "required":
 		if a, okA := prev.([]any); okA {
 			if b, okB := val.([]any); okB {
-				ms[idx].Value = unionAnyStrings(a, b)
+				ms[idx].Value = r.unionAnyStrings(a, b)
 				return ms, false
 			}
 		}
@@ -866,7 +873,10 @@ func jsonNumberRat(v any) (*big.Rat, bool) {
 	}
 }
 
-func unionAnyStrings(a, b []any) []any {
+func (r *specResolver) unionAnyStrings(a, b []any) []any {
+	if !r.consumeSteps(1 + (len(a)+len(b))/64) {
+		return a
+	}
 	out := make([]any, 0, len(a)+len(b))
 	seen := make(map[string]bool, len(a)+len(b))
 	for _, list := range [][]any{a, b} {
@@ -884,7 +894,7 @@ func unionAnyStrings(a, b []any) []any {
 }
 
 func (r *specResolver) mergePropertiesMapSlice(a, b yaml.MapSlice, visited map[string]bool) (yaml.MapSlice, bool) {
-	if !r.consumeSteps(1 + len(b)/64) {
+	if !r.consumeSteps(1 + (len(a)+len(b))/64) {
 		return a, false
 	}
 	merged := make(yaml.MapSlice, len(a), len(a)+len(b))
@@ -945,7 +955,7 @@ func (r *specResolver) mergeResolvedSchemas(a, b yaml.MapSlice, aRefs, bRefs []s
 }
 
 func (r *specResolver) mergeSchemaSlices(base, overlay yaml.MapSlice, visited map[string]bool) (yaml.MapSlice, bool) {
-	if !r.consumeStep() {
+	if !r.consumeSteps(1 + (len(base)+len(overlay))/64) {
 		return base, false
 	}
 	out := make(yaml.MapSlice, len(base), len(base)+len(overlay))

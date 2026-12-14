@@ -1803,6 +1803,90 @@ func TestParseOpenAPISpec_SkipsNonPathKeysInPathsObject(t *testing.T) {
 	assert.Equal(t, "listItems", doc.Paths[0].Operations[0].Operation.OperationID)
 }
 
+func TestParseOpenAPISpec_LongRefChainMemoryAndBudget(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pure ref chain succeeds linearly", func(t *testing.T) {
+		t.Parallel()
+
+		var schemas strings.Builder
+		for i := range 499 {
+			fmt.Fprintf(&schemas, `"P%d":{"$ref":"#/components/schemas/P%d"},`, i, i+1)
+		}
+		schemas.WriteString(`"P499":{"$ref":"#/components/schemas/Leaf"},`)
+		schemas.WriteString(`"Leaf":{"type":"integer","enum":[1,2]}`)
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Linear Ref Chain", "version": "1.0.0"},
+			"paths": {
+				"/chain": {
+					"get": {
+						"operationId": "getChain",
+						"parameters": [
+							{"name": "p", "in": "query", "schema": {"$ref": "#/components/schemas/P0"}}
+						],
+						"responses": {"200": {"description": "ok"}}
+					}
+				}
+			},
+			"components": {"schemas": {` + schemas.String() + `}}
+		}`
+
+		doc, err := parseOpenAPISpec([]byte(spec))
+		require.NoError(t, err)
+		require.Len(t, doc.Paths, 1)
+		params := doc.Paths[0].Operations[0].Operation.Parameters
+		require.Len(t, params, 1)
+		assert.Equal(t, "integer", params[0].Schema["type"])
+		assert.Equal(t, []any{1, 2}, params[0].Schema["enum"])
+	})
+
+	t.Run("chained sibling copies over large base hit budget", func(t *testing.T) {
+		t.Parallel()
+
+		var baseProps strings.Builder
+		for i := range 1000 {
+			if i > 0 {
+				baseProps.WriteByte(',')
+			}
+			fmt.Fprintf(&baseProps, `"p%d":{"type":"string"}`, i)
+		}
+
+		var schemas strings.Builder
+		for i := range 699 {
+			fmt.Fprintf(&schemas,
+				`"C%d":{"$ref":"#/components/schemas/C%d","properties":{"p0":{"description":"d"}}},`,
+				i, i+1)
+		}
+		schemas.WriteString(`"C699":{"type":"object","properties":{` + baseProps.String() + `}}`)
+
+		spec := `{
+			"openapi": "3.1.0",
+			"info": {"title": "Chained Copies", "version": "1.0.0"},
+			"paths": {
+				"/chain-copy": {
+					"post": {
+						"operationId": "chainCopy",
+						"requestBody": {
+							"content": {
+								"application/json": {
+									"schema": {"$ref": "#/components/schemas/C0"}
+								}
+							}
+						}
+					}
+				}
+			},
+			"components": {"schemas": {` + schemas.String() + `}}
+		}`
+
+		_, err := parseOpenAPISpec([]byte(spec))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "complexity limit")
+	})
+}
+
 type testEnvProvider map[string]string
 
 func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
