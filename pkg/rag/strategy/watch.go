@@ -16,6 +16,20 @@ import (
 
 const fileWatchDebounce = 2 * time.Second
 
+type watchDebounceKey struct{}
+
+// WithWatchDebounce overrides the file-watcher debounce window for tests.
+func WithWatchDebounce(ctx context.Context, d time.Duration) context.Context {
+	return context.WithValue(ctx, watchDebounceKey{}, d)
+}
+
+func watchDebounce(ctx context.Context) time.Duration {
+	if d, ok := ctx.Value(watchDebounceKey{}).(time.Duration); ok && d > 0 {
+		return d
+	}
+	return fileWatchDebounce
+}
+
 type watchBatch struct {
 	files, created []string
 	rescan         bool
@@ -93,12 +107,13 @@ func watchFileChanges(ctx context.Context, watcher *fsnotify.Watcher, name strin
 	}()
 	pending, created := make(map[string]bool), make(map[string]bool)
 	needsRescan, due := false, false
+	debounceDelay := watchDebounce(ctx)
 	arm := func() {
 		due = false
 		if timer == nil {
-			timer = time.NewTimer(fileWatchDebounce)
+			timer = time.NewTimer(debounceDelay)
 		} else {
-			timer.Reset(fileWatchDebounce)
+			timer.Reset(debounceDelay)
 		}
 		debounce = timer.C
 	}

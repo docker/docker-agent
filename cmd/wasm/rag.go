@@ -72,9 +72,6 @@ func checkRAG(ts latest.Toolset, documents map[string][]byte) error {
 		if !s.Database.IsEmpty() {
 			errs = append(errs, fmt.Errorf("%s.database: nothing is persisted in the browser; documents are indexed in memory for the session", loc))
 		}
-		if s.Chunking.CodeAware {
-			errs = append(errs, fmt.Errorf("%s.chunking.code_aware: tree-sitter needs cgo and is not available in the browser", loc))
-		}
 		if respectVCS, _ := s.Params["respect_vcs"].(bool); respectVCS {
 			errs = append(errs, fmt.Errorf("%s.respect_vcs: there is no VCS checkout in the browser", loc))
 		}

@@ -348,6 +348,7 @@ func listImports(t *testing.T, pkg string) map[string]bool {
 // text/template looks methods up by name at run time, which makes the linker
 // keep every exported method of every reachable type. Embedders building with
 // docker_agent_no_hook_templates must get a runtime that doesn't import it.
+// Runtime behavior under this build tag is verified by `task check-tag-variants`.
 func TestNoHookTemplatesDropsTextTemplate(t *testing.T) {
 	t.Parallel()
 	const tags = "docker_agent_no_hook_templates"
@@ -360,18 +361,13 @@ func TestNoHookTemplatesDropsTextTemplate(t *testing.T) {
 	for dep := range strings.FieldsSeq(string(out)) {
 		assert.NotContains(t, []string{"text/template", "html/template", "github.com/xeipuuv/gojsonschema"}, dep)
 	}
-
-	cmd = exec.CommandContext(t.Context(), "go", "test", "-count=1", "-tags", tags,
-		"-run", "HookTemplatesDisabled", "./pkg/hooks", "./pkg/hooks/builtins")
-	cmd.Dir = ".."
-	out, err = cmd.CombinedOutput()
-	require.NoError(t, err, "%s", out)
 }
 
 // goja exposes Go methods to scripts by reflection, with the same effect on
 // the linker as text/template. Embedders building with
 // docker_agent_no_js_expansion must get ${env.NAME} expansion without it,
 // through every package that expands placeholders with pkg/js.
+// Runtime behavior under this build tag is verified by `task check-tag-variants`.
 func TestNoJSExpansionDropsGoja(t *testing.T) {
 	t.Parallel()
 	const tags = "docker_agent_no_js_expansion"
@@ -383,14 +379,6 @@ func TestNoJSExpansionDropsGoja(t *testing.T) {
 	for dep := range strings.FieldsSeq(string(out)) {
 		assert.False(t, strings.HasPrefix(dep, "github.com/dop251/goja"), "goja dependency without JavaScript expansion: %s", dep)
 	}
-
-	// The engine-less expander has its own tests, and must keep passing
-	// those of the packages that expand placeholders through it.
-	cmd = exec.CommandContext(t.Context(), "go", "test", "-count=1", "-tags", tags,
-		"./pkg/js", "./pkg/upstream", "./pkg/tools/builtin/fetch", "./pkg/tools/builtin/api/...")
-	cmd.Dir = ".."
-	out, err = cmd.CombinedOutput()
-	require.NoError(t, err, "%s", out)
 }
 
 func TestLocalRuntimeDoesNotImportRemoteTransport(t *testing.T) {

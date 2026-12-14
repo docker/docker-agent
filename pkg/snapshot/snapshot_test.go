@@ -1,9 +1,12 @@
 package snapshot
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -213,23 +216,68 @@ func TestOpenCanonicalizesSymlinkedDirectory(t *testing.T) {
 	}, patch.Files)
 }
 
+var (
+	templateRepoOnce sync.Once
+	templateRepoDir  string
+	errTemplateRepo  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if templateRepoDir != "" {
+		_ = os.RemoveAll(templateRepoDir)
+	}
+	os.Exit(code)
+}
+
+func initTemplateRepo(ctx context.Context) (string, error) {
+	tmp, err := os.MkdirTemp("", "snapshot-template-*") //nolint:forbidigo // Shared across parallel tests; cleaned up in TestMain.
+	if err != nil {
+		return "", err
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.email", "test@example.com"},
+		{"config", "user.name", "Test User"},
+		{"config", "commit.gpgsign", "false"},
+		{"config", "gc.auto", "0"},
+		{"config", "maintenance.auto", "false"},
+	} {
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
+		}
+	}
+	for name, content := range map[string]string{"a.txt": "A", "b.txt": "B"} {
+		if err := os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o644); err != nil {
+			return "", err
+		}
+	}
+	for _, args := range [][]string{
+		{"add", "."},
+		{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "init"},
+	} {
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
+		}
+	}
+	return tmp, nil
+}
+
 func bootstrapRepo(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
+	templateRepoOnce.Do(func() {
+		templateRepoDir, errTemplateRepo = initTemplateRepo(t.Context())
+	})
+	require.NoError(t, errTemplateRepo)
+
 	// Canonicalize so paths match git rev-parse --show-toplevel, which
 	// resolves symlinks (e.g. /var/folders -> /private/var/folders on macOS).
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	runGit(t, dir, "init")
-	runGit(t, dir, "config", "user.email", "test@example.com")
-	runGit(t, dir, "config", "user.name", "Test User")
-	runGit(t, dir, "config", "commit.gpgsign", "false")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.txt"), []byte("A"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.txt"), []byte("B"), 0o644))
-	runGit(t, dir, "add", ".")
-	runGit(t, dir, "commit", "-m", "init")
+	require.NoError(t, os.CopyFS(dir, os.DirFS(templateRepoDir)))
 	return dir
 }
 

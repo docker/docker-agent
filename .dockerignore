@@ -14,3 +14,11 @@
 !/pkg/model/provider/catalog/providers.json
 !/pkg/tools/builtin/mcpcatalog/servers.json
 !/pkg/tui/styles/themes/*.yaml
+./**/*_test.go
+/cmd/wasm
+/docs
+/e2e
+/examples
+/lint
+/scripts
+/sdk
