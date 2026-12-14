@@ -83,6 +83,11 @@ type runInput struct {
 	stateUnset bool
 	// stateSize is the size of state, encoded.
 	stateSize int
+	// context are the entries of RunAgentInput.context, shown to the model.
+	context []contextEntry
+	// warnings name the input the server serves without using it, never its
+	// content.
+	warnings []string
 }
 
 // decodeRunInput reads and validates a RunAgentInput.
@@ -105,10 +110,19 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		return nil, errors.New("request body must be a RunAgentInput object")
 	}
 
-	var in types.RunAgentInput
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	var warnings []string
+	versionWarning, err := checkProtocolVersion(raw)
+	if err != nil {
+		return nil, err
 	}
+	if versionWarning != "" {
+		warnings = append(warnings, versionWarning)
+	}
+	in, dropped, err := decodeEnvelope(raw)
+	if err != nil {
+		return nil, err
+	}
+	warnings = append(warnings, dropped...)
 
 	if err := validateID("threadId", in.ThreadID); err != nil {
 		return nil, err
@@ -131,20 +145,25 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err != nil {
 		return nil, err
 	}
+	entries, err := decodeContext(raw)
+	if err != nil {
+		return nil, err
+	}
 
 	// The session is the source of truth: only the trailing user messages,
 	// and the tool messages of the last turn, are read.
 	var tail, results []int
 	var callIDs []string
 	for i, m := range in.Messages {
+		if m.Role == "" {
+			// Dropped: unknown to this version.
+			continue
+		}
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
 		}
 		if len(m.ID) > maxIDLength {
 			return nil, fmt.Errorf("messages[%d]: id is longer than %d bytes", i, maxIDLength)
-		}
-		if !slices.Contains(knownRoles, m.Role) {
-			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
 		}
 		for _, tc := range m.ToolCalls {
 			callIDs = append(callIDs, tc.ID)
@@ -200,7 +219,58 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
 		callIDs: callIDs, state: state, stateSize: stateSize, stateUnset: stateUnset,
+		context: entries, warnings: warnings,
 	}, nil
+}
+
+// decodeEnvelope decodes a RunAgentInput whose messages of an unknown role are
+// dropped, with a warning each: AG-UI has a reader drop a union member it does
+// not recognise, whatever its fields hold. A dropped message keeps its index,
+// with an empty role.
+func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) {
+	var in types.RunAgentInput
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+	var items []json.RawMessage
+	if msgs := fields["messages"]; len(msgs) > 0 && string(msgs) != "null" {
+		if err := json.Unmarshal(msgs, &items); err != nil {
+			return in, nil, errors.New("messages must be an array")
+		}
+	}
+	// Read apart, with messages that name their fields.
+	delete(fields, "messages")
+	delete(fields, "context")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+	if err := json.Unmarshal(rest, &in); err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+
+	var warnings []string
+	in.Messages = make([]types.Message, len(items))
+	for i, item := range items {
+		var head map[string]json.RawMessage
+		if err := json.Unmarshal(item, &head); err != nil || head == nil {
+			return in, nil, fmt.Errorf("messages[%d]: must be an object", i)
+		}
+		var role types.Role
+		if err := json.Unmarshal(head["role"], &role); err != nil || string(head["role"]) == "null" {
+			return in, nil, fmt.Errorf("messages[%d]: role must be a string", i)
+		}
+		if !slices.Contains(knownRoles, role) {
+			// The role is the client's: bounded, quoted.
+			warnings = append(warnings, fmt.Sprintf("messages[%d]: message of unknown role %.64q dropped", i, role))
+			continue
+		}
+		if err := json.Unmarshal(item, &in.Messages[i]); err != nil {
+			return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+	}
+	return in, warnings, nil
 }
 
 // decodeState reads the state of a RunAgentInput as raw JSON, with its encoded

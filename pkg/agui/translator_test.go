@@ -14,6 +14,21 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+// validateSequence checks out with the SDK, which knows RUN_STARTED by its
+// Go type.
+func validateSequence(t *testing.T, out []events.Event) {
+	t.Helper()
+
+	sdk := make([]events.Event, len(out))
+	for i, ev := range out {
+		sdk[i] = ev
+		if started, ok := ev.(*runStartedEvent); ok {
+			sdk[i] = started.RunStartedEvent
+		}
+	}
+	require.NoError(t, events.ValidateSequence(sdk))
+}
+
 // translateAll renders the AG-UI events produced for a run's runtime events.
 func translateAll(t *testing.T, tr *translator, in ...runtime.Event) []string {
 	t.Helper()
@@ -22,7 +37,7 @@ func translateAll(t *testing.T, tr *translator, in ...runtime.Event) []string {
 	for _, event := range in {
 		out = append(out, tr.translate(event)...)
 	}
-	require.NoError(t, events.ValidateSequence(out))
+	validateSequence(t, out)
 
 	wire := make([]wireEvent, 0, len(out))
 	for _, event := range out {
@@ -387,7 +402,7 @@ func TestTranslator_ErrorDoesNotEndTheRun(t *testing.T) {
 	} {
 		out = append(out, tr.translate(event)...)
 	}
-	require.NoError(t, events.ValidateSequence(out))
+	validateSequence(t, out)
 
 	kinds := make([]events.EventType, 0, len(out))
 	for _, event := range out {
@@ -443,7 +458,7 @@ func TestTranslator_InterruptAndResume(t *testing.T) {
 	require.Len(t, paused.pending, 1)
 	assert.Equal(t, "call-1", paused.pending[0].id)
 	out = append(out, tr.interrupt([]types.Interrupt{{ID: "interrupt-1", Reason: "tool_call", ToolCallID: "call-1"}})...)
-	require.NoError(t, events.ValidateSequence(out))
+	validateSequence(t, out)
 	assert.Nil(t, tr.translate(runtime.AgentChoice("helper", "session", "late", "msg-2")))
 
 	var kinds []events.EventType

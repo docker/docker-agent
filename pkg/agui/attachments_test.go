@@ -575,7 +575,7 @@ func TestAttachments_InvalidPartChangesNothing(t *testing.T) {
 
 	for name, part := range map[string]map[string]any{
 		"data with null MIME": {"type": "image", "source": map[string]any{"type": "data", "value": b64(pngImage(t)), "mimeType": nil}},
-		"retired binary":      {"type": "binary", "mimeType": "image/png", "data": b64(pngImage(t))},
+		"unknown source type": {"type": "image", "source": map[string]any{"type": "s3", "value": "bucket/a.png"}},
 	} {
 		status, _, body := server.post(t, partsInput("run-1", userWith(part)))
 		assert.Equal(t, http.StatusBadRequest, status, name)
