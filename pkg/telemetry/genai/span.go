@@ -187,7 +187,7 @@ func StartChat(ctx context.Context, req ChatRequest) (context.Context, *ChatSpan
 // capturesContent reports whether the opt-in is on and the ctx the span
 // started under did not turn content capture off.
 func (s *ChatSpan) capturesContent() bool {
-	return !contentCaptureOff(s.metricCtx) && IsContentCaptureEnabled()
+	return !ContentCaptureOff(s.metricCtx) && IsContentCaptureEnabled()
 }
 
 // SetAttributes adds extra attributes to the span. Use for provider-specific
@@ -289,8 +289,13 @@ func (s *ChatSpan) RecordError(err error, errType string) {
 	s.mu.Lock()
 	s.errType = errType
 	s.mu.Unlock()
-	s.span.RecordError(err)
-	s.span.SetStatus(codes.Error, err.Error())
+	if ContentCaptureOff(s.metricCtx) {
+		// A provider error can quote the request.
+		s.span.SetStatus(codes.Error, errType)
+	} else {
+		s.span.RecordError(err)
+		s.span.SetStatus(codes.Error, err.Error())
+	}
 	s.span.SetAttributes(attribute.String("error.type", errType))
 }
 

@@ -361,6 +361,7 @@ func (c *Client) CreateChatCompletionStream(
 	// composes the anthropic-beta header manually (no params.Betas field).
 	betas := "fine-grained-tool-streaming-2025-05-14"
 	requestOpts := []option.RequestOption{option.WithHeader("anthropic-beta", betas)}
+	requestOpts = append(requestOpts, contentModeOptions(ctx)...)
 
 	stream := client.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
@@ -904,6 +905,16 @@ func clampMaxTokens(limit, used, configured int64) int64 {
 	return configured
 }
 
+// contentModeOptions keeps request content off the SDK's own spans, whatever
+// ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE says, when ctx turns content
+// capture off.
+func contentModeOptions(ctx context.Context) []option.RequestOption {
+	if !genai.ContentCaptureOff(ctx) {
+		return nil
+	}
+	return []option.RequestOption{option.WithOpenTelemetryTracesContentMode(option.OpenTelemetryContentModeMetadataOnly)}
+}
+
 // countAnthropicTokens calls Anthropic's Count Tokens API for the provided payload
 // and returns the number of input tokens.
 func countAnthropicTokens(
@@ -928,8 +939,13 @@ func countAnthropicTokens(
 	)
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			if genai.ContentCaptureOff(ctx) {
+				// The error can quote the request.
+				span.SetStatus(codes.Error, genai.ClassifyError(err))
+			} else {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			}
 		}
 		if count > 0 {
 			span.SetAttributes(attribute.Int64("cagent.anthropic.tokens.counted", count))
@@ -959,7 +975,7 @@ func countAnthropicTokens(
 		params.Tools = toolParams
 	}
 
-	result, err := client.Messages.CountTokens(ctx, params)
+	result, err := client.Messages.CountTokens(ctx, params, contentModeOptions(ctx)...)
 	if err != nil {
 		return 0, err
 	}

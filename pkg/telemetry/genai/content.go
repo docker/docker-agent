@@ -36,12 +36,14 @@ func IsContentCaptureEnabled() bool {
 type contentCaptureOffKey struct{}
 
 // WithoutContentCapture returns ctx with content capture off for the chat
-// spans started under it, whatever the opt-in.
+// spans started under it, whatever the opt-in. Their errors keep their
+// type, not their text.
 func WithoutContentCapture(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contentCaptureOffKey{}, true)
 }
 
-func contentCaptureOff(ctx context.Context) bool {
+// ContentCaptureOff reports whether ctx comes from [WithoutContentCapture].
+func ContentCaptureOff(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}

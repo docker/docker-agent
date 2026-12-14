@@ -564,7 +564,14 @@ func TestCodeModeTodoModelDenialReportsNoInput(t *testing.T) {
 	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeModel, Model: "openai/judge", Prompt: "Review {{ .ToolInput | toJSON }}", Schema: hooks.ShapeGuardDecision}, "Tool blocked by hook")
 }
 
-// quotingJudge denies with a reason quoting the prompt it was sent.
+// A model hook's provider can fail with an error that quotes the prompt.
+func TestCodeModeTodoModelFailureReportsNoInput(t *testing.T) {
+	// Not parallel: it reads the default logger.
+	codeModeTodoDenial(t, hooks.Hook{Type: hooks.HookTypeModel, Model: "openai/judge-down", Prompt: "Review {{ .ToolInput | toJSON }}", Schema: hooks.ShapeGuardDecision, OnError: string(hooks.ErrorPolicyBlock)}, "Hook failed; blocking event")
+}
+
+// quotingJudge denies with a reason quoting the prompt it was sent. As
+// judge-down, its stream fails with an error quoting it.
 type quotingJudge struct {
 	mockProvider
 
@@ -577,6 +584,9 @@ func (j *quotingJudge) BaseConfig() base.Config { return base.Config{ModelConfig
 func (j *quotingJudge) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
 	prompt := messages[len(messages)-1].Content
 	j.heard(prompt)
+	if j.cfg.Model == "judge-down" {
+		return &failingStream{err: fmt.Errorf("invalid request: %s", prompt)}, nil
+	}
 	reply, err := json.Marshal(map[string]string{"decision": "deny", "reason": "no todo " + prompt})
 	if err != nil {
 		return nil, err

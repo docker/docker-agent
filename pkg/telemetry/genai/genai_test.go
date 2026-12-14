@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -207,6 +208,57 @@ func TestWithoutContentCaptureKeepsContentOffTheChatSpan(t *testing.T) {
 		}
 		if off {
 			assert.NotContains(t, attrs.String(), secret)
+		}
+	}
+}
+
+func TestWithoutContentCaptureKeepsErrorTextOffTheChatSpan(t *testing.T) {
+	// Not parallel: it sets the global tracer.
+	spans := installRecordingTracer(t)
+	const secret = "plain-sensitive-value-4821"
+	providerErr := errors.New(`invalid request: "review ` + secret + `"`)
+	for _, failure := range []struct {
+		name string
+		fail func(*ChatSpan)
+	}{
+		{"start", func(span *ChatSpan) {
+			span.RecordError(providerErr, ClassifyError(providerErr))
+			span.End()
+		}},
+		{"recv", func(span *ChatSpan) {
+			stream := WrapStream(span, &errorStream{err: providerErr})
+			_, err := stream.Recv()
+			require.ErrorIs(t, err, providerErr)
+			stream.Close()
+		}},
+	} {
+		for _, off := range []bool{true, false} {
+			spans.Reset()
+			ctx := t.Context()
+			if off {
+				ctx = WithoutContentCapture(ctx)
+			}
+			_, span := StartChat(ctx, ChatRequest{Provider: ProviderAnthropic, Model: "judge", Stream: true})
+			failure.fail(span)
+
+			recorded := spans.GetSpans()
+			require.Len(t, recorded, 1, failure.name)
+			assert.Equal(t, codes.Error, recorded[0].Status.Code, failure.name)
+			assert.Contains(t, recorded[0].Attributes, attribute.String("error.type", ErrorTypeOther), failure.name)
+			var events strings.Builder
+			for _, event := range recorded[0].Events {
+				events.WriteString(event.Name + "\n")
+				for _, attr := range event.Attributes {
+					events.WriteString(attr.Value.String() + "\n")
+				}
+			}
+			if off {
+				assert.Equal(t, ErrorTypeOther, recorded[0].Status.Description, failure.name)
+				assert.NotContains(t, events.String(), secret, failure.name)
+			} else {
+				assert.Contains(t, recorded[0].Status.Description, secret, failure.name)
+				assert.Contains(t, events.String(), secret, failure.name)
+			}
 		}
 	}
 }

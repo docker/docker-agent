@@ -148,7 +148,7 @@ func (c *Client) createBetaStream(
 		}
 		requestContext = updates.RequestContext
 	}
-	stream := client.Beta.Messages.NewStreaming(ctx, params)
+	stream := client.Beta.Messages.NewStreaming(ctx, params, contentModeOptions(ctx)...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newBetaStreamAdapter(stream, trackUsage)
 	ad.requestContext = requestContext
@@ -179,7 +179,7 @@ func (c *Client) createBetaStream(
 		slog.WarnContext(ctx, "Retrying with clamped max_tokens after context length error", "original", maxTokens, "clamped", newMaxTokens, "used", used)
 		retryParams := params
 		retryParams.MaxTokens = newMaxTokens
-		return client.Beta.Messages.NewStreaming(ctx, retryParams)
+		return client.Beta.Messages.NewStreaming(ctx, retryParams, contentModeOptions(ctx)...)
 	}
 
 	slog.DebugContext(ctx, "Anthropic Beta API chat completion stream created successfully", "model", c.ModelConfig.Model)
@@ -218,7 +218,7 @@ func countAnthropicTokensBeta(
 		params.Tools = toolParams
 	}
 
-	result, err := client.Beta.Messages.CountTokens(ctx, params)
+	result, err := client.Beta.Messages.CountTokens(ctx, params, contentModeOptions(ctx)...)
 	if err != nil {
 		return 0, err
 	}
