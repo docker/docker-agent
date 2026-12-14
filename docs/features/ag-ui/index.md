@@ -395,9 +395,10 @@ X-Forwarded-Access-Token: <person's token>
 
 - Only the headers that placeholders name reach the toolsets, every operand
   of an expression such as `${headers["X-Primary"] || headers["X-Backup"]}`
-  included. An imported agent, or an expression that reads a header by a
-  computed name (`${headers['X-' + 'Token']}`), makes every request header
-  available to them.
+  included. Agents imported from an OCI reference or a URL are inspected
+  like the others. An expression that reads a header by a computed name
+  (`${headers['X-' + 'Token']}`) makes every request header available to
+  them.
 - A toolset sends the value to the origin of its own URL only: a redirect to
   another origin, or from `https` to `http`, does not get it.
 - When a toolset reads a request header, each run gets toolsets of its own,

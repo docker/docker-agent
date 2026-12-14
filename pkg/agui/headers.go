@@ -19,24 +19,16 @@ type headerUse struct {
 	names []string
 	// forwards is set when a toolset may read a header.
 	forwards bool
-	// exact is set when the toolsets read no header but names: an imported
-	// agent keeps no config to inspect, and an expression may name none.
+	// exact is set when the toolsets read no header but names: an
+	// expression may name none.
 	exact bool
 }
 
 func forwardedHeaders(t *team.Team) headerUse {
 	use := headerUse{exact: true}
-	for _, name := range t.AgentNames() {
-		cfg, ok := t.AgentConfig(name)
-		if !ok {
-			use.forwards, use.exact = true, false
-			continue
-		}
-		toolsets := cfg.Toolsets
-		// Fork skills load toolsets the agent's config does not list.
-		if a, err := t.Agent(name); err == nil {
-			toolsets = slices.Concat(toolsets, a.SkillToolsetConfigs())
-		}
+	// Linked agents too: an imported agent's own links are not team members.
+	for _, a := range teamAgents(t) {
+		toolsets := a.ToolsetConfigs()
 		for i := range toolsets {
 			for _, headers := range toolsetHeaders(&toolsets[i]) {
 				for k, v := range headers {

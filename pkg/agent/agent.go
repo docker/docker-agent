@@ -66,7 +66,7 @@ type Agent struct {
 	evaluators                map[string]evaluator.Evaluator
 	cache                     *cache.Cache
 	workingDirFactory         func(context.Context, string) (*Agent, error)
-	skillToolsetConfigs       []latest.Toolset
+	toolsetConfigs            []latest.Toolset
 	structuredOutput          *latest.StructuredOutput
 	// structuredOutputTool lazily compiles the tool-mode output tool once
 	// per agent (sync.OnceValues over structuredoutput.New); nil when the
@@ -488,9 +488,10 @@ func (a *Agent) StructuredOutputTool() (*structuredoutput.OutputTool, error) {
 	return a.structuredOutputTool()
 }
 
-// SkillToolsetConfigs returns the configs of the toolsets fork skills load.
-func (a *Agent) SkillToolsetConfigs() []latest.Toolset {
-	return a.skillToolsetConfigs
+// ToolsetConfigs returns the configs of the toolsets the agent and its fork
+// skills load, as the team loader resolved them.
+func (a *Agent) ToolsetConfigs() []latest.Toolset {
+	return a.toolsetConfigs
 }
 
 // Cache returns the response cache configured for this agent, or nil when

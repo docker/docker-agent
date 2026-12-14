@@ -54,11 +54,11 @@ func WithOwnedToolSets(toolsets ...*tools.StartableToolSet) Opt {
 	}
 }
 
-// WithSkillToolsetConfigs records the configs of the toolsets fork skills
-// load: they are not part of the agent's own toolsets.
-func WithSkillToolsetConfigs(configs []latest.Toolset) Opt {
+// WithToolsetConfigs records the configs of the toolsets the agent and its
+// fork skills load, for callers that inspect what they are configured with.
+func WithToolsetConfigs(configs []latest.Toolset) Opt {
 	return func(a *Agent) {
-		a.skillToolsetConfigs = configs
+		a.toolsetConfigs = configs
 	}
 }
 

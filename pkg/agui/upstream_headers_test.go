@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/sources"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
@@ -455,44 +456,44 @@ func TestServer_CORSAllowsForwardedHeaders(t *testing.T) {
 func TestForwardedHeaders(t *testing.T) {
 	t.Parallel()
 
-	agents := func(configs map[string]latest.AgentConfig, names ...string) *team.Team {
-		var members []*dagent.Agent
-		for _, name := range names {
-			members = append(members, dagent.New(name, ""))
-		}
-		return team.New(team.WithAgents(members...), team.WithAgentConfigs(configs))
+	configured := func(name string, toolsets ...latest.Toolset) *dagent.Agent {
+		return dagent.New(name, "", dagent.WithToolsetConfigs(toolsets))
+	}
+	agents := func(members ...*dagent.Agent) *team.Team {
+		return team.New(team.WithAgents(members...))
 	}
 
-	use := forwardedHeaders(agents(map[string]latest.AgentConfig{
-		"root": {Toolsets: []latest.Toolset{
-			{Type: "mcp", Remote: latest.Remote{Headers: map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}}},
-			{Type: "openapi", Headers: map[string]string{"X-Request-Id": "${headers.x-request-id}"}},
-		}},
-		"helper": {Toolsets: []latest.Toolset{
-			{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}},
-		}},
-	}, "root", "helper"))
+	use := forwardedHeaders(agents(
+		configured("root",
+			latest.Toolset{Type: "mcp", Remote: latest.Remote{Headers: map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"}}},
+			latest.Toolset{Type: "openapi", Headers: map[string]string{"X-Request-Id": "${headers.x-request-id}"}},
+		),
+		configured("helper", latest.Toolset{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}}),
+	))
 	assert.True(t, use.forwards)
 	assert.True(t, use.exact)
 	assert.ElementsMatch(t, []string{forwardedToken, "X-Request-Id"}, use.names)
 
-	use = forwardedHeaders(agents(map[string]latest.AgentConfig{
-		"root": {Toolsets: []latest.Toolset{{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}}}},
-	}, "root"))
+	use = forwardedHeaders(agents(configured("root", latest.Toolset{Type: "api", APIConfig: latest.APIToolConfig{Headers: map[string]string{"X-Env": "${env.TOKEN}"}}})))
 	assert.False(t, use.forwards)
 	assert.Empty(t, use.names)
 
 	// An expression that names no header may read any.
-	use = forwardedHeaders(agents(map[string]latest.AgentConfig{
-		"root": {Toolsets: []latest.Toolset{{Type: "openapi", Headers: map[string]string{"X": "${headers[env.NAME]}"}}}},
-	}, "root"))
+	use = forwardedHeaders(agents(configured("root", latest.Toolset{Type: "openapi", Headers: map[string]string{"X": "${headers[env.NAME]}"}})))
 	assert.True(t, use.forwards)
 	assert.False(t, use.exact)
 
-	// An imported agent keeps no config: its toolsets may read any header.
-	use = forwardedHeaders(agents(map[string]latest.AgentConfig{"root": {}}, "root", "imported"))
+	// An agent built without a config reads no header.
+	use = forwardedHeaders(agents(configured("root"), dagent.New("bare", "")))
+	assert.False(t, use.forwards)
+	assert.True(t, use.exact)
+
+	// A linked agent that is not a member, like an imported agent's own sub-agent, is inspected.
+	linked := configured("linked", latest.Toolset{Type: "mcp", Remote: latest.Remote{Headers: map[string]string{"Authorization": "${headers." + forwardedToken + "}"}}})
+	use = forwardedHeaders(agents(dagent.New("root", "", dagent.WithSubAgents(dagent.New("imported", "", dagent.WithHandoffs(linked))))))
 	assert.True(t, use.forwards)
-	assert.False(t, use.exact)
+	assert.True(t, use.exact)
+	assert.Equal(t, []string{forwardedToken}, use.names)
 }
 
 func TestForwardHeaders_KeepsOnlyTheNamedHeaders(t *testing.T) {
@@ -525,10 +526,9 @@ func TestForwardHeaders_KeepsTheHeadersOfEveryBranch(t *testing.T) {
 	t.Parallel()
 
 	configured := map[string]string{"Authorization": `${headers["X-Primary"] || headers["X-Backup"]}`}
-	use := forwardedHeaders(team.New(
-		team.WithAgents(dagent.New("root", "")),
-		team.WithAgentConfigs(map[string]latest.AgentConfig{"root": {Toolsets: []latest.Toolset{{Type: "mcp", Remote: latest.Remote{Headers: configured}}}}}),
-	))
+	use := forwardedHeaders(team.New(team.WithAgents(
+		dagent.New("root", "", dagent.WithToolsetConfigs([]latest.Toolset{{Type: "mcp", Remote: latest.Remote{Headers: configured}}})),
+	)))
 	require.True(t, use.exact)
 	assert.ElementsMatch(t, []string{"X-Primary", "X-Backup"}, use.names)
 
@@ -554,6 +554,94 @@ func TestWarnUnforwardedAuthorization(t *testing.T) {
 
 	warnUnforwardedAuthorization(t.Context(), logger, []string{forwardedToken, "Authorization"}, "secret")
 	assert.Contains(t, out.String(), "${headers.Authorization} is never forwarded")
+}
+
+// An imported agent is inspected like a declared one: a team that imports one
+// shares its toolsets unless a placeholder, in the import or its links, reads a header.
+func TestForwardedHeaders_ImportedAgent(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+
+	const placeholder = `
+    toolsets:
+      - type: mcp
+        remote:
+          url: https://tools.example.com/mcp
+          transport_type: streamable
+          headers:
+            Authorization: Bearer ${headers.X-Forwarded-Access-Token}
+`
+	const parent = `
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    cache:
+      enabled: true
+    sub_agents: [child:example/imported]
+    toolsets:
+      - type: mcp
+        remote:
+          url: https://tools.example.com/mcp
+          transport_type: streamable
+          headers:
+            Authorization: Bearer ${env.OPENAI_API_KEY}
+`
+	child := func(rootToolsets, helperToolsets string) string {
+		return `
+agents:
+  root:
+    model: openai/gpt-4o
+    description: imported
+    instruction: test
+    sub_agents: [helper]
+` + rootToolsets + `
+  helper:
+    model: openai/gpt-4o
+    description: helper
+    instruction: test
+` + helperToolsets
+	}
+
+	for name, tc := range map[string]struct {
+		child    string
+		forwards bool
+	}{
+		"no placeholder":                   {child: child("", ""), forwards: false},
+		"placeholder in the import":        {child: child(placeholder, ""), forwards: true},
+		"placeholder in the import's link": {child: child("", placeholder), forwards: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			opts := append(loaderdefaults.Opts(), teamloader.WithSourceResolver(func(ref string, _ environment.Provider) (config.Source, error) {
+				assert.Equal(t, "example/imported", ref)
+				return config.NewBytesSource("child.yaml", []byte(tc.child)), nil
+			}))
+			tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{}, opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
+
+			use := forwardedHeaders(tm)
+			assert.Equal(t, tc.forwards, use.forwards)
+			assert.True(t, use.exact)
+
+			var out bytes.Buffer
+			warnIgnoredCache(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), tm, use)
+
+			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+			srv.headers = use
+			run, err := srv.runTeam(t.Context())
+			require.NoError(t, err)
+			t.Cleanup(func() { srv.disposeTeam(context.WithoutCancel(t.Context()), run) })
+			if !tc.forwards {
+				assert.Empty(t, use.names)
+				assert.Empty(t, out.String(), "no cache warning without a placeholder")
+				assert.Same(t, tm, run, "the team shares its toolsets")
+				return
+			}
+			assert.Equal(t, []string{forwardedToken}, use.names)
+			assert.Contains(t, out.String(), "the response cache is disabled")
+			assert.NotSame(t, tm, run)
+		})
+	}
 }
 
 // The team loader's agents rebuild their toolsets for a run.

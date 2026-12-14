@@ -952,7 +952,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		}
 	}
 
-	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...), agent.WithSkillToolsetConfigs(skillToolsets))
+	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...), agent.WithToolsetConfigs(slices.Concat(agentConfig.Toolsets, skillToolsets)))
 	return toolOpts, warnings, nil
 }
 
