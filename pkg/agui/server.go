@@ -330,20 +330,16 @@ func (s *server) handleRun(c echo.Context) error {
 		slog.ErrorContext(c.Request().Context(), "Failed to build the toolsets of the run", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
 	}
-	// The run disposes of its team when it ends.
-	teamOwned := true
-	defer func() {
-		if teamOwned {
-			s.disposeTeam(c.Request().Context(), tm)
-		}
-	}()
+	// The team is dropped before the shutdown slot is given back, on every return.
 	if status, err := s.checkToolNames(c.Request().Context(), tm, in.tools); err != nil {
+		s.dropTeam(c.Request().Context(), tm)
 		s.runs.Done()
 		return writeError(c, status, err.Error())
 	}
 
 	sessionID := sessionIDFor(in.threadID)
 	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
+		s.dropTeam(c.Request().Context(), tm)
 		s.runs.Done()
 		if run, parked := s.approvals.pending(in.threadID); parked {
 			return writeError(c, http.StatusConflict, fmt.Sprintf("the thread is waiting for interrupt %s: send a resume", strings.Join(run.interruptIDs(), ", ")))
@@ -362,6 +358,8 @@ func (s *server) handleRun(c echo.Context) error {
 			// Only once the run has ended: a parked run still needs its runtime.
 			if rt != nil {
 				s.closeRuntime(ctx, rt, tm, in.threadID)
+			} else {
+				s.dropTeam(ctx, tm)
 			}
 			s.active.Delete(sessionID)
 			s.runs.Done()
@@ -451,7 +449,6 @@ func (s *server) handleRun(c echo.Context) error {
 	tr.stored(answered)
 
 	owned = false
-	teamOwned = false
 	run := s.startRun(ctx, rt, sess, release)
 	run.team = tm
 	run.gate, run.state, run.context = gate, state, appContext
@@ -687,6 +684,17 @@ func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
 		agent.WithCache(nil)(a)
 	}
 	return tm, nil
+}
+
+// dropTeam disposes of the team of a request that started no runtime. Like
+// closeRuntime, it runs off the response path and shutdown waits for it: call
+// it while the request still holds its slot of s.runs.
+func (s *server) dropTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.runs.Go(func() { s.disposeTeam(ctx, tm) })
 }
 
 // disposeTeam releases the toolsets of a team runTeam copied.

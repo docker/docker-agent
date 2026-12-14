@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -42,6 +43,8 @@ type whoamiMCP struct {
 	url string
 	// closed counts the sessions the client ended.
 	closed atomic.Int32
+	// onClose, when set, runs before a session ends.
+	onClose func()
 }
 
 // newWhoamiMCP serves "whoami", which reports the Authorization of the session
@@ -66,6 +69,9 @@ func newWhoamiMCP(t *testing.T) *whoamiMCP {
 	}, &gomcp.StreamableHTTPOptions{DisableLocalhostProtection: true})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
+			if m.onClose != nil {
+				m.onClose()
+			}
 			m.closed.Add(1)
 		}
 		handler.ServeHTTP(w, r)
@@ -285,6 +291,76 @@ func TestRun_ResumeCannotShadowAToolOfItsRun(t *testing.T) {
 		toolResult(t, render(server.send(t, resume(nil), map[string]string{forwardedToken: "bob"}))))
 	server.settle(t)
 	assert.EqualValues(t, 1, m.closed.Load())
+}
+
+// A request refused after its toolsets connected answers without waiting for
+// them to close, and keeps its shutdown slot until they are.
+func TestServe_ShutdownWaitsForTheToolsetsOfARejectedRequest(t *testing.T) {
+	t.Parallel()
+
+	frontend := func(name string) []any {
+		return []any{map[string]any{"name": name, "description": "d", "parameters": map[string]any{"type": "object", "properties": map[string]any{}}}}
+	}
+	for name, body := range map[string]string{
+		"a frontend tool takes the name of a server tool": inputWith("thread-1", "run-1", frontend("id_whoami"), nil, userMsg("u1", "Who am I?")),
+		"a tool result answers no call of the thread":     inputWith("thread-1", "run-1", frontend("pick"), nil, userMsg("u1", "Who am I?"), toolMsg("c9", "x")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			m := newWhoamiMCP(t)
+			closing := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseClose := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseClose)
+			m.onClose = func() {
+				close(closing)
+				<-release
+			}
+
+			tm := whoamiTeam(script(), m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"})
+			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+			isolated(forwardedToken)(srv)
+			ln := listen(t)
+			handler, err := srv.handler(RunOptions{}, ln.Addr())
+			require.NoError(t, err)
+
+			ctx, shutdown := context.WithCancel(t.Context())
+			defer shutdown()
+			served := make(chan error, 1)
+			go func() {
+				served <- srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}, ln)
+			}()
+
+			reqCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			target := &testServer{url: "http://" + ln.Addr().String() + Path}
+			got, err := target.exchange(reqCtx, request{body: body, headers: map[string]string{forwardedToken: "alice"}})
+			require.NoError(t, err, "the refusal must not wait for the toolsets to close")
+			require.Equal(t, http.StatusBadRequest, got.status, got.body)
+
+			select {
+			case <-closing:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the MCP session of the refused request was never closed")
+			}
+			shutdown()
+			select {
+			case err := <-served:
+				t.Fatalf("shutdown must wait for the MCP session to close (err: %v)", err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			releaseClose()
+			select {
+			case err := <-served:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("shutdown did not return once the session closed")
+			}
+			assert.EqualValues(t, 1, m.closed.Load(), "the session is closed when shutdown returns")
+		})
+	}
 }
 
 func TestRun_ServerTokenIsNeverForwarded(t *testing.T) {
