@@ -315,15 +315,9 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 	if len(frontend) == 0 && !s.sharedState {
 		return 0, nil
 	}
-	taken, err := s.sessionToolNames(ctx)
-	switch {
-	case err != nil && len(frontend) == 0:
-		// Only a catalog fails a listing: the run goes on without its tools,
-		// as the runtime's own listing does.
-		slog.WarnContext(ctx, "Could not check the shared state tool names against the agents' tools")
-		return 0, nil
-	case err != nil:
-		return http.StatusInternalServerError, err
+	taken, listErr := s.sessionToolNames(ctx)
+	if taken == nil {
+		return http.StatusInternalServerError, listErr
 	}
 	if s.sharedState {
 		for _, name := range stateToolNames {
@@ -332,6 +326,13 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 				return http.StatusInternalServerError, fmt.Errorf("agent %q has a tool named %q, which --shared-state reserves: rename or remove it", owner, name)
 			}
 		}
+	}
+	if listErr != nil {
+		if len(frontend) > 0 {
+			return http.StatusInternalServerError, listErr
+		}
+		// The runtime goes on without a failing catalog's tools: so does the run.
+		slog.WarnContext(ctx, "Could not check the shared state tool names against the agents' catalog tools")
 	}
 	for i, t := range frontend {
 		if s.sharedState && slices.Contains(stateToolNames, t.Name) {
@@ -344,13 +345,18 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 	return 0, nil
 }
 
+var errListTools = errors.New("failed to list the tools of the agent")
+
 // sessionToolNames maps the tools of the agents that run in the thread's
-// session to the first agent that has each.
+// session to the first agent that has each. When an agent's catalogs cannot
+// be listed, its regular tools still count and the map comes with
+// errListTools: it is nil only if the entry agent is unknown.
 func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error) {
 	entry, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
 		return nil, err
 	}
+	var listErr error
 	taken := make(map[string]string)
 	seen := map[*agent.Agent]bool{entry: true}
 	queue := []*agent.Agent{entry}
@@ -359,8 +365,12 @@ func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error
 		queue = queue[1:]
 		list, err := a.ToolsWithCatalog(ctx)
 		if err != nil {
-			slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
-			return nil, errors.New("failed to list the tools of the agent")
+			slog.ErrorContext(ctx, "Failed to list agent catalog tools", "agent", a.Name(), "error", err)
+			listErr = errListTools
+			// The regular tools, which the runtime still offers.
+			if list, err = a.Tools(ctx); err != nil {
+				slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
+			}
 		}
 		for _, t := range list {
 			if _, ok := taken[t.Name]; !ok {
@@ -374,7 +384,7 @@ func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error
 			}
 		}
 	}
-	return taken, nil
+	return taken, listErr
 }
 
 // routeTargets returns the agents a may switch the thread's session to:

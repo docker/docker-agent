@@ -839,3 +839,29 @@ func TestState_NameCheckToleratesListingFailure(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, status, "frontend tools are still checked")
 	assert.Contains(t, body, "failed to list the tools of the agent")
 }
+
+// A failing catalog does not hide the regular tools: one taking a state
+// tool's name still refuses the run before the session changes.
+func TestState_NameCheckKeepsRegularToolsWhenACatalogFails(t *testing.T) {
+	t.Parallel()
+
+	var executions atomic.Int32
+	tool := echoTool(&executions)
+	tool.Name = setStateTool
+	prov := script(text("Hi"))
+	tm := singleAgentTeam(prov, dagent.WithToolSets(catalogFailure{}), dagent.WithTools(tool))
+	root, err := tm.Agent("root")
+	require.NoError(t, err)
+	startable, ok := root.ToolSets()[0].(*tools.StartableToolSet)
+	require.True(t, ok)
+	require.NoError(t, startable.Start(t.Context()))
+	server := startServer(t, tm, session.NewInMemorySessionStore(), RunOptions{SharedState: true})
+
+	status, _, body := server.post(t, stateInput("run-1", `{}`, userMsg("u1", "Hi")))
+	assert.Equal(t, http.StatusInternalServerError, status)
+	assert.Contains(t, body, `agent \"root\" has a tool named \"set_shared_state\"`)
+	assert.Zero(t, prov.callCount())
+	sessions, err := server.store.GetSessions(t.Context())
+	require.NoError(t, err)
+	assert.Empty(t, sessions)
+}
