@@ -123,7 +123,7 @@ var headersWordRe = regexp.MustCompile(`\bheaders\b`)
 
 // PlaceholderNames returns the canonical names of the request headers that
 // values read by a literal name. exact is false when they may read others,
-// as ${headers[env.NAME]} does. Names are read from the text, not by
+// as ${headers['X-' + 'Token']} does. Names are read from the text, not by
 // evaluating it: evaluation skips the operands a short circuit leaves out.
 func PlaceholderNames(values map[string]string) (names []string, exact bool) {
 	exact = true

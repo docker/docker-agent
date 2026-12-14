@@ -359,6 +359,7 @@ func TestPlaceholderNames(t *testing.T) {
 	// A header read by a computed name, or through an alias, may be any.
 	for _, value := range []string{
 		"${headers[env.NAME]}",
+		"${headers['X-' + 'Token']}",
 		`${headers["X-Primary"] || headers[env.NAME]}`,
 		`${(h => h["X-Token"])(headers)}`,
 		"${Object.values(headers)}",
