@@ -234,11 +234,14 @@ func agentsAPIEntry(name string, cfg *latest.Config) (api.Agent, bool) {
 	if len(cfg.Agents) == 0 {
 		return api.Agent{}, false
 	}
-	root := cfg.Agents.First()
+	defaultAgent, ok := cfg.Agents.Lookup("root")
+	if !ok {
+		defaultAgent = cfg.Agents[0]
+	}
 	var commands []string
-	if len(root.Commands) > 0 {
-		commands = make([]string, 0, len(root.Commands))
-		for k := range root.Commands {
+	if len(defaultAgent.Commands) > 0 {
+		commands = make([]string, 0, len(defaultAgent.Commands))
+		for k := range defaultAgent.Commands {
 			commands = append(commands, k)
 		}
 		slices.Sort(commands)
@@ -246,7 +249,7 @@ func agentsAPIEntry(name string, cfg *latest.Config) (api.Agent, bool) {
 	return api.Agent{
 		Name:        name,
 		Multi:       len(cfg.Agents) > 1,
-		Description: root.Description,
+		Description: defaultAgent.Description,
 		Commands:    commands,
 	}, true
 }
