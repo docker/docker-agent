@@ -922,6 +922,12 @@ func (r *Runtime) SupportsModelSwitching() bool {
 	return true
 }
 
+// IsRemoteRuntime marks this runtime as executing on a remote server rather
+// than reading local host credentials.
+func (r *Runtime) IsRemoteRuntime() bool {
+	return true
+}
+
 // PermissionsInfo returns nil for remote runtime since permissions are handled server-side.
 func (r *Runtime) PermissionsInfo() *agentruntime.PermissionsInfo {
 	return nil

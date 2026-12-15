@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
 // ResolveFirstAvailableModels resolves reachable `first_available` models in the
@@ -23,8 +25,9 @@ import (
 // the environment variables it requires are set; local providers (dmr, ollama)
 // require none and therefore make reliable final fallbacks. When a models
 // gateway is configured, the first candidate is selected since the gateway
-// supplies the credentials.
-func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider) error {
+// supplies the credentials. If interactive ChatGPT authentication is enabled,
+// a candidate that only needs that login can be used after all available choices.
+func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider, opts ...options.Opt) error {
 	// Snapshot which models are selectors before mutating the map, so the
 	// nested-selector check is independent of map iteration order.
 	selectors := map[string]bool{}
@@ -37,9 +40,10 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 		return nil
 	}
 
+	modelOpts := options.Apply(opts...)
 	reachable := reachableFirstAvailableModels(cfg, selectors)
 	for _, name := range sortedKeys(reachable) {
-		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env); err != nil {
+		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
 			return err
 		}
 	}
@@ -47,9 +51,9 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 	return nil
 }
 
-func resolveFirstAvailableModel(ctx context.Context, cfg *latest.Config, name string, selectors map[string]bool, modelsGateway string, env environment.Provider) error {
+func resolveFirstAvailableModel(ctx context.Context, cfg *latest.Config, name string, selectors map[string]bool, modelsGateway string, env environment.Provider, deferChatGPTAuth bool) error {
 	m := cfg.Models[name]
-	chosen, ref, err := selectFirstAvailable(ctx, cfg, m.FirstAvailable, selectors, modelsGateway, env)
+	chosen, ref, err := selectFirstAvailable(ctx, cfg, m.FirstAvailable, selectors, modelsGateway, env, deferChatGPTAuth)
 	if err != nil {
 		if missingErr, ok := errors.AsType[*firstAvailableMissingEnvError](err); ok {
 			return missingErr
@@ -132,8 +136,10 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 
 // selectFirstAvailable returns the config of the first candidate that has
 // credentials configured, along with the reference that was selected.
-func selectFirstAvailable(ctx context.Context, cfg *latest.Config, refs []string, selectors map[string]bool, modelsGateway string, env environment.Provider) (latest.ModelConfig, string, error) {
+func selectFirstAvailable(ctx context.Context, cfg *latest.Config, refs []string, selectors map[string]bool, modelsGateway string, env environment.Provider, deferChatGPTAuth bool) (latest.ModelConfig, string, error) {
 	var missingByCandidate []firstAvailableMissingCandidate
+	var loginCandidate latest.ModelConfig
+	var loginRef string
 
 	for _, ref := range refs {
 		ref = strings.TrimSpace(ref)
@@ -153,12 +159,24 @@ func selectFirstAvailable(ctx context.Context, cfg *latest.Config, refs []string
 		if len(missing) == 0 {
 			return candidate, ref, nil
 		}
+		if deferChatGPTAuth && loginRef == "" {
+			required, err := requiredEnvVarsForModelConfig(ctx, &candidate, cfg, env, true)
+			if err != nil {
+				return latest.ModelConfig{}, "", err
+			}
+			if !slices.ContainsFunc(missing, func(name string) bool { return required.names[name] }) {
+				loginCandidate, loginRef = candidate, ref
+			}
+		}
 		missingByCandidate = append(missingByCandidate, firstAvailableMissingCandidate{
 			Ref:     ref,
 			Missing: missing,
 		})
 	}
 
+	if loginRef != "" {
+		return loginCandidate, loginRef, nil
+	}
 	if len(missingByCandidate) > 0 {
 		return latest.ModelConfig{}, "", &firstAvailableMissingEnvError{Candidates: missingByCandidate}
 	}
@@ -249,14 +267,14 @@ func modelMissingCredentials(ctx context.Context, cfg *latest.Config, model *lat
 		return nil, nil
 	}
 
-	required, err := requiredEnvVarsForModelConfig(ctx, model, cfg, env)
+	required, err := requiredEnvVarsForModelConfig(ctx, model, cfg, env, false)
 	if err != nil {
 		return nil, err
 	}
 
 	var missing []string
-	for _, name := range sortedKeys(required) {
-		if v, _ := env.Get(ctx, name); v == "" {
+	for _, name := range sortedKeys(required.names) {
+		if required.value(ctx, env, name) == "" {
 			slog.DebugContext(ctx, "First-available candidate missing credentials", "env", name, "provider", model.Provider, "model", model.Model)
 			missing = append(missing, name)
 		}
@@ -264,16 +282,16 @@ func modelMissingCredentials(ctx context.Context, cfg *latest.Config, model *lat
 	return missing, nil
 }
 
-func requiredEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, cfg *latest.Config, env environment.Provider) (map[string]bool, error) {
-	required := map[string]bool{}
-	addEnvVarsForModelConfig(ctx, model, cfg.Providers, required, env)
+func requiredEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, cfg *latest.Config, env environment.Provider, deferChatGPTAuth bool) (*modelEnvVars, error) {
+	required := newModelEnvVars()
+	addEnvVarsForModelConfig(ctx, model, cfg.Providers, required, env, deferChatGPTAuth)
 
 	for _, rule := range model.Routing {
 		ruleModel, err := resolveRoutingRuleModel(cfg, rule.Model)
 		if err != nil {
 			return nil, err
 		}
-		addEnvVarsForModelConfig(ctx, &ruleModel, cfg.Providers, required, env)
+		addEnvVarsForModelConfig(ctx, &ruleModel, cfg.Providers, required, env, deferChatGPTAuth)
 	}
 
 	return required, nil

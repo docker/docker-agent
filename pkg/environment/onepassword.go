@@ -66,7 +66,7 @@ func resolveOnePasswordReference(ctx context.Context, reference string) (string,
 
 func (p *OnePasswordProvider) Get(ctx context.Context, name string) (string, bool) {
 	value, found := p.provider.Get(ctx, name)
-	if !found || !strings.HasPrefix(value, onePasswordPrefix) {
+	if !found || !strings.HasPrefix(value, onePasswordPrefix) || credentialPresenceOnly(ctx) {
 		return value, found
 	}
 

@@ -246,3 +246,30 @@ func TestCredentialsExpired(t *testing.T) {
 	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(time.Minute)}).Expired(), "tokens about to expire refresh early")
 	assert.True(t, (&Credentials{ExpiresAt: time.Now().Add(-time.Hour)}).Expired())
 }
+
+func TestRefreshDoesNotReplaceNewLogin(t *testing.T) {
+	path := useTempCredentials(t)
+	writeCredentials(t, &Credentials{
+		AccessToken: "old", RefreshToken: "old-refresh", ExpiresAt: time.Now().Add(-time.Hour),
+	})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"access_token":"refreshed"}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(setAuthBaseURLForTests(srv.URL))
+	onBeforePersistRefresh = func() {
+		// The separate writer takes the file lock without sharing storeMu.
+		release, err := acquireStoreFileLock(t.Context(), path)
+		require.NoError(t, err)
+		defer release()
+		require.NoError(t, save(&Credentials{AccessToken: "replacement"}))
+	}
+	t.Cleanup(func() { onBeforePersistRefresh = nil })
+
+	_, err := AccessToken(t.Context())
+	require.NoError(t, err)
+	stored, err := Load()
+	require.NoError(t, err)
+	assert.Equal(t, "replacement", stored.AccessToken)
+}

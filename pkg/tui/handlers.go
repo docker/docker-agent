@@ -639,17 +639,20 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
 	}
-	cmd := m.sendCommandResult(messages.SendMsg{Content: promptContent})
-	return m, cmd
+	// Start the turn before Bubble Tea delivers the next message in a sequence.
+	if result := m.commandResult(messages.SendMsg{Content: promptContent}); result != nil {
+		return m.Update(result)
+	}
+	return m, nil
 }
 
 // Resolved prompts can arrive after a tab switch or an in-place session reset.
-func (m *appModel) sendCommandResult(input messages.SendMsg) tea.Cmd {
+func (m *appModel) commandResult(input messages.SendMsg) tea.Msg {
 	runner := m.supervisor.ActiveRunner()
 	if runner == nil || runner.App != m.application {
 		return nil
 	}
-	return core.CmdHandler(messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input})
+	return messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input}
 }
 
 // --- Model picker ---

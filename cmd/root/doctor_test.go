@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/codingharness"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -120,6 +121,44 @@ func TestDoctorCommand_ChatGPTLoginSource(t *testing.T) {
 	assert.Contains(t, output, "auto -> chatgpt/gpt-5.6")
 	assert.Contains(t, output, "No issues found.")
 	assert.NotContains(t, output, "chatgpt-access-token", "secret values must never be printed")
+}
+
+func TestDoctorChatGPTEndpointCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"access_token":"stored"}`), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+	for _, tc := range []struct {
+		name, endpoint, token, wantSource string
+	}{
+		{name: "default", wantSource: "chatgpt-login"},
+		{name: "custom", endpoint: "https://custom.invalid"},
+		{name: "blank", endpoint: "https://custom.invalid", token: " "},
+		{name: "explicit", endpoint: "https://custom.invalid", token: "explicit", wantSource: "environment"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &latest.Config{
+				Models: map[string]latest.ModelConfig{"model": {Provider: "chatgpt", Model: "gpt-5.2", BaseURL: tc.endpoint}},
+				Agents: []latest.AgentConfig{{Name: "root", Model: "model"}},
+			}
+			values := map[string]string{}
+			if tc.token != "" {
+				values[chatgpt.TokenEnvVar] = tc.token
+			}
+			sources := []environment.Source{
+				{Name: "environment", Provider: environment.NewMapEnvProvider(values)},
+				{Name: "chatgpt-login", Provider: environment.NewChatGPTLoginProvider()},
+			}
+			var report doctorReport
+			env := environment.NewPrefixedProvider(environment.SourceProviders(sources)...)
+			var flags doctorFlags
+			flags.checkAgentFile(t.Context(), "agent.yaml", cfg, env, sources, &report)
+			require.Len(t, report.AgentFile.Requirements, 1)
+			req := report.AgentFile.Requirements[0]
+			assert.Equal(t, tc.wantSource, req.Source)
+			assert.Equal(t, tc.wantSource != "", req.Found)
+			assert.Equal(t, tc.wantSource == "", len(report.Issues) > 0)
+		})
+	}
 }
 
 func TestDoctorCommand_ChatGPTDefaultModelWithoutLoginSuggestsSignIn(t *testing.T) {

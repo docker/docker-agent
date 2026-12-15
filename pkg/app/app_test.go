@@ -1180,6 +1180,16 @@ func TestMustSkipMirroredElicitation_ConcreteRuntimeClassification(t *testing.T)
 		"remote.Runtime delivers elicitations ONLY via RunStream (its OnElicitationRequest sink is a no-op); App must not skip that copy")
 }
 
+func TestApp_IsRemoteRuntime_ConcreteClassification(t *testing.T) {
+	t.Parallel()
+
+	localApp := &App{runtime: &runtime.LocalRuntime{}}
+	remoteApp := &App{runtime: &remote.Runtime{}}
+	assert.False(t, localApp.IsRemoteRuntime())
+	assert.True(t, remoteApp.IsRemoteRuntime())
+	assert.False(t, (*App)(nil).IsRemoteRuntime())
+}
+
 // elicitationEntryPoint names one of App's three RunStream-forwarding entry
 // points and how to invoke it, so the delivery coverage below can drive all
 // three through one table instead of duplicating the drive/drain logic.

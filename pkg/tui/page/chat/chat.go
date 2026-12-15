@@ -288,9 +288,14 @@ type chatPage struct {
 	bannerSnowMotion  animation.Subscription
 
 	// Message queue for enqueuing messages while agent is working
-	messageQueue    []queuedMessage
-	pendingMessages []queuedMessage
-	pendingSequence uint64
+	startupPrompts     msgtypes.StartupPromptsMsg
+	startupOrder       uint64
+	startupDispatching bool
+	startupCancelled   bool
+	shellCommands      map[string]bool
+	messageQueue       []queuedMessage
+	pendingMessages    []queuedMessage
+	pendingSequence    uint64
 
 	// Editing state for branching sessions
 	editing          bool
@@ -755,6 +760,17 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case messages.InlineEditCancelledMsg:
 		return p.handleInlineEditCancelled(msg)
 
+	case msgtypes.SendAttachmentMsg:
+		if p.app.IsReadOnly() {
+			return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
+		}
+		ctx, cancel := context.WithCancel(p.ctx())
+		p.msgCancel = cancel
+		p.startedRun()
+		working := p.setWorking(true)
+		p.app.RunWithMessage(ctx, cancel, msg.Content)
+		return p, working
+
 	case msgtypes.SendMsg:
 		slog.Debug(msg.Content)
 		return p.handleSendMsg(msg)
@@ -877,7 +893,7 @@ func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.
 	p.working = working
 	return tea.Batch(p.messages.SetWorkStatus(working, elapsed), core.CmdHandler(msgtypes.WorkingStateChangedMsg{
 		Working:     working,
-		QueueLength: len(p.messageQueue),
+		QueueLength: p.QueueLength(),
 	}))
 }
 
@@ -1238,13 +1254,12 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 		return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
 	}
 
-	if msg.BypassQueue || isBangCommand(msg.Content) {
-		cmd := p.processMessage(msg)
+	// A shell command or a pending dialog can hold the startup queue while idle.
+	if !msg.BypassQueue && (p.startupDispatching || len(p.startupPrompts.Prompts) != 0) {
+		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
-
-	// If not working, process immediately
-	if !p.working {
+	if msg.BypassQueue || isBangCommand(msg.Content) || !p.working {
 		cmd := p.processMessage(msg)
 		return p, cmd
 	}
@@ -1294,7 +1309,7 @@ func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
 	})
 	p.syncQueueToSidebar()
 
-	queueLen := len(p.messageQueue)
+	queueLen := p.QueueLength()
 	notifyMsg := fmt.Sprintf("Message queued (%d waiting) · Ctrl+X to clear", queueLen)
 
 	return notification.InfoCmd(notifyMsg)
@@ -1417,8 +1432,7 @@ func (p *chatPage) handleInlineEditCommitted(msg messages.InlineEditCommittedMsg
 		cancelCmd = p.cancelStream(false)
 	}
 
-	p.messageQueue = nil
-	p.syncQueueToSidebar()
+	p.resetQueue()
 
 	parentID := ""
 	if sess := p.app.Session(); sess != nil {
@@ -1539,6 +1553,9 @@ func (p *chatPage) consumePendingMessage(content string) {
 
 func (p *chatPage) restorePendingMessages() tea.Cmd {
 	pending := slices.Concat(p.pendingMessages, p.messageQueue)
+	for _, prompt := range p.startupPrompts.Prompts {
+		pending = append(pending, queuedMessage{content: prompt, order: p.startupOrder})
+	}
 	if len(pending) == 0 {
 		return notification.InfoCmd("No pending messages")
 	}
@@ -1562,17 +1579,100 @@ func (p *chatPage) restorePendingMessages() tea.Cmd {
 	}
 
 	p.pendingMessages = remaining
-	p.messageQueue = nil
-	p.syncQueueToSidebar()
+	p.resetQueue()
 	return tea.Batch(
 		core.CmdHandler(msgtypes.RestorePendingMessagesMsg{Content: strings.Join(restored, "\n")}),
 		core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelEditor}),
 	)
 }
 
+func (p *chatPage) reserveStartupOrder() {
+	// All remaining arguments keep the batch's place across turns and dialogs.
+	if p.startupOrder == 0 {
+		p.pendingSequence++
+		p.startupOrder = p.pendingSequence
+	}
+}
+
+// StartupCancelled reports whether the page's single CLI batch was cleared during dispatch.
+func StartupCancelled(page Page) bool {
+	p, ok := page.(*chatPage)
+	return ok && p.startupCancelled
+}
+
+// ReserveStartupPrompts keeps editor sends behind a pending UI action.
+func ReserveStartupPrompts(page Page, msg msgtypes.StartupPromptsMsg) {
+	if p, ok := page.(*chatPage); ok {
+		p.reserveStartupOrder()
+		p.startupPrompts = msg
+		p.startupDispatching = true
+		p.syncQueueToSidebar()
+	}
+}
+
+// ReleaseStartupPrompts lets the dispatched command start its turn.
+func ReleaseStartupPrompts(page Page) {
+	if p, ok := page.(*chatPage); ok {
+		p.startupPrompts = msgtypes.StartupPromptsMsg{}
+		p.startupDispatching = false
+		p.syncQueueToSidebar()
+	}
+}
+
+// DeferStartupPrompts holds the remaining arguments outside the bounded editor
+// queue. A paused stream can still own the turn while a dialog waits for input.
+func DeferStartupPrompts(page Page, msg msgtypes.StartupPromptsMsg) bool {
+	p, ok := page.(*chatPage)
+	if !ok {
+		return false
+	}
+	p.reserveStartupOrder()
+	if p.readyForNextTurn() && p.startupFirst() {
+		ReleaseStartupPrompts(page)
+		return false
+	}
+	p.startupDispatching = false
+	p.startupPrompts = msg
+	p.syncQueueToSidebar()
+	return true
+}
+
+func (p *chatPage) startupFirst() bool {
+	return len(p.messageQueue) == 0 || p.startupOrder < p.messageQueue[0].order
+}
+
+func (p *chatPage) readyForNextTurn() bool {
+	return !p.working && p.msgCancel == nil && p.streamDepth == 0 && len(p.shellCommands) == 0
+}
+
+// FinishStartupPrompts resumes editor input when the final argument was a UI
+// command or authentication dialog and no stream completion event will follow.
+func FinishStartupPrompts(page Page) tea.Cmd {
+	p, ok := page.(*chatPage)
+	if !ok {
+		return nil
+	}
+	p.startupOrder = 0
+	ReleaseStartupPrompts(page)
+	if !p.readyForNextTurn() {
+		return nil
+	}
+	return p.processNextQueuedMessage()
+}
+
 // processNextQueuedMessage pops the next message from the queue and processes it.
 // Returns nil if the queue is empty.
 func (p *chatPage) processNextQueuedMessage() tea.Cmd {
+	if p.startupDispatching {
+		return nil
+	}
+	if len(p.startupPrompts.Prompts) > 0 && p.startupFirst() {
+		if !p.readyForNextTurn() {
+			return nil
+		}
+		p.startupDispatching = true
+		return p.global(core.CmdHandler(p.startupPrompts))
+	}
 	if len(p.messageQueue) == 0 {
 		return nil
 	}
@@ -1591,15 +1691,25 @@ func (p *chatPage) processNextQueuedMessage() tea.Cmd {
 	return p.processMessage(msg)
 }
 
+func (p *chatPage) resetQueue() {
+	if p.startupOrder != 0 {
+		p.startupCancelled = true
+	}
+	p.messageQueue = nil
+	p.startupPrompts = msgtypes.StartupPromptsMsg{}
+	p.startupOrder = 0
+	p.startupDispatching = false
+	p.syncQueueToSidebar()
+}
+
 // handleClearQueue clears all queued messages and shows a notification.
 func (p *chatPage) handleClearQueue() (layout.Model, tea.Cmd) {
-	count := len(p.messageQueue)
+	count := p.QueueLength()
 	if count == 0 {
 		return p, notification.InfoCmd("No messages queued")
 	}
 
-	p.messageQueue = nil
-	p.syncQueueToSidebar()
+	p.resetQueue()
 
 	var msg string
 	if count == 1 {
@@ -1612,14 +1722,25 @@ func (p *chatPage) handleClearQueue() (layout.Model, tea.Cmd) {
 
 // syncQueueToSidebar updates the sidebar with truncated previews of queued messages.
 func (p *chatPage) syncQueueToSidebar() {
-	previews := make([]string, len(p.messageQueue))
-	for i, qm := range p.messageQueue {
+	previews := make([]string, 0, len(p.messageQueue)+1)
+	var startup string
+	if n := len(p.startupPrompts.Prompts); n > 0 {
+		startup = fmt.Sprintf("%d startup prompt(s)", n)
+	}
+	for _, qm := range p.messageQueue {
+		if startup != "" && p.startupOrder < qm.order {
+			previews = append(previews, startup)
+			startup = ""
+		}
 		// Take first line and limit length for preview
 		content := strings.TrimSpace(qm.content)
 		if idx := strings.IndexAny(content, "\n\r"); idx != -1 {
 			content = content[:idx]
 		}
-		previews[i] = content
+		previews = append(previews, content)
+	}
+	if startup != "" {
+		previews = append(previews, startup)
 	}
 	p.sidebar.SetQueuedMessages(previews...)
 }
@@ -1635,7 +1756,12 @@ func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	}
 
 	if isBangCommand(msg.Content) {
-		p.app.RunBangCommand(p.ctx(), msg.Content[1:])
+		if id := p.app.RunBangCommand(p.ctx(), msg.Content[1:]); id != "" {
+			if p.shellCommands == nil {
+				p.shellCommands = make(map[string]bool)
+			}
+			p.shellCommands[id] = true
+		}
 		return p.messages.ScrollToBottom()
 	}
 
@@ -1931,7 +2057,7 @@ func (p *chatPage) IsSelecting() bool {
 
 // QueueLength returns the number of queued messages
 func (p *chatPage) QueueLength() int {
-	return len(p.messageQueue)
+	return len(p.messageQueue) + len(p.startupPrompts.Prompts)
 }
 
 // FocusMessages gives focus to the messages panel

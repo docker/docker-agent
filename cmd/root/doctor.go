@@ -391,7 +391,8 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	}
 
 	requiredBy := map[string][]string{}
-	for _, name := range config.RequiredModelEnvVars(ctx, cfg, f.runConfig.ModelsGateway, env) {
+	modelVars, explicit := config.ModelEnvRequirements(ctx, cfg, f.runConfig.ModelsGateway, env)
+	for _, name := range modelVars {
 		requiredBy[name] = append(requiredBy[name], "models")
 	}
 	evaluatorOpts := append([]options.Opt{options.WithGateway(f.runConfig.ModelsGateway)}, f.runConfig.EvaluatorOptions...)
@@ -409,7 +410,12 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(requiredBy)) {
 		requirement := doctorEnvRequirement{EnvVar: name, RequiredBy: strings.Join(requiredBy[name], ", ")}
-		if source, foundAs, ok := findSourceValue(ctx, sources, name, slices.Contains(requiredBy[name], "evaluators")); ok {
+		lookupCtx := ctx
+		if explicit[name] {
+			lookupCtx = environment.WithoutChatGPTLogin(ctx)
+		}
+		requireUsable := explicit[name] || slices.Contains(requiredBy[name], "evaluators")
+		if source, foundAs, ok := findSourceValue(lookupCtx, sources, name, requireUsable); ok {
 			requirement.Found = true
 			requirement.Source = source
 			if foundAs != name {
@@ -541,9 +547,7 @@ func findSource(ctx context.Context, sources []environment.Source, name string) 
 	return findSourceValue(ctx, sources, name, false)
 }
 
-// findSourceValue optionally applies the evaluator rule: the value the runtime
-// resolves must be non-blank, so a blank value in a higher-priority source
-// shadows a valid one in a lower-priority source.
+// With requireUsable, blank values in higher-priority sources shadow valid ones.
 func findSourceValue(ctx context.Context, sources []environment.Source, name string, requireUsable bool) (source, foundAs string, found bool) {
 	names := environment.LookupNames(name)
 	if !requireUsable {

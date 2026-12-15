@@ -143,20 +143,7 @@ func Run(ctx context.Context, cfg Config) error {
 	<-subscriptionReady
 	m.app.Start(loopCtx)
 
-	if cfg.FirstMessage != nil || cfg.FirstMessageAttachment != "" {
-		first := ""
-		if cfg.FirstMessage != nil {
-			first = *cfg.FirstMessage
-		}
-		m.sendFirstMessage(loopCtx, first, cfg.FirstMessageAttachment)
-	}
-	for _, msg := range cfg.QueuedMessages {
-		if command, ok := strings.CutPrefix(strings.TrimSpace(msg), "!"); ok {
-			m.runBangCommand(loopCtx, command)
-			continue
-		}
-		m.enqueueFollowUp(msg, msg)
-	}
+	m.dispatchStartupMessages(loopCtx, cfg.FirstMessage, cfg.FirstMessageAttachment, cfg.QueuedMessages)
 
 	animationTicker := time.NewTicker(animation.ChatSpinnerFrameDuration)
 	defer animationTicker.Stop()

@@ -18,6 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/app/export"
 	"github.com/docker/docker-agent/pkg/app/transcript"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -25,6 +26,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/eventmerge"
@@ -97,9 +99,7 @@ func WithExitAfterFirstResponse() Opt {
 	}
 }
 
-// WithQueuedMessages sets messages to be queued after the first message is sent.
-// These messages will be delivered to the TUI as SendMsg events, which the
-// chat page will queue and process sequentially after each agent response.
+// WithQueuedMessages supplies the remaining startup prompts in command-line order.
 func WithQueuedMessages(msgs []string) Opt {
 	return func(a *App) {
 		a.queuedMessages = msgs
@@ -254,51 +254,40 @@ func (a *App) Start(ctx context.Context) {
 	})
 }
 
+// StartupInput lets the TUI capture a local command before tab restoration replaces the session.
+func (a *App) StartupInput() (input, attachment string, queued []string) {
+	if a.firstMessage == nil {
+		return "", "", nil
+	}
+	return *a.firstMessage, a.firstMessageAttach, a.queuedMessages
+}
+
 func (a *App) SendFirstMessage() tea.Cmd {
 	if a.firstMessage == nil {
 		return nil
 	}
 
-	cmds := []tea.Cmd{
-		func() tea.Msg {
-			// Use the shared PrepareUserMessage function for consistent attachment handling
-			userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, a.session, *a.firstMessage, a.firstMessageAttach)
-			if err != nil {
-				slog.Error("Failed to prepare first message", "error", err)
-				return nil
-			}
-			if userMsg == nil {
-				// Agent-only command with no content - agent switched but no message to send
-				return nil
-			}
-			// Inherit the attachment in any sub-session created by this turn.
-			a.session.AddAttachedFile(attachedPath)
-
-			// If the message has multi-content (attachments), we need to handle it specially
-			if len(userMsg.Message.MultiContent) > 0 {
-				return messages.SendAttachmentMsg{
-					Content: userMsg,
-				}
-			}
-
-			return messages.SendMsg{
-				Content: userMsg.Message.Content,
-			}
-		},
+	input, attachment, queued := a.StartupInput()
+	sess := a.session
+	return func() tea.Msg {
+		pending := messages.StartupPromptsMsg{SessionID: sess.ID, Prompts: queued}
+		userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, sess, input, attachment)
+		if err != nil {
+			slog.Error("Failed to prepare first message", "error", err)
+			pending.Err = err
+			return pending
+		}
+		if userMsg == nil {
+			// An agent-only command switches agents without sending a message.
+			return pending
+		}
+		sess.AddAttachedFile(attachedPath)
+		pending.Prompts = append([]string{userMsg.Message.Content}, queued...)
+		if len(userMsg.Message.MultiContent) > 0 {
+			pending.FirstAttachment = userMsg
+		}
+		return pending
 	}
-
-	// Queue additional messages to be sent after the first one.
-	// The TUI's message queue will hold them until the agent finishes
-	// processing the previous message.
-	for _, msg := range a.queuedMessages {
-		cmds = append(cmds, func() tea.Msg {
-			return messages.SendMsg{
-				Content: msg,
-			}
-		})
-	}
-
-	return tea.Sequence(cmds...)
 }
 
 // CurrentAgentTools returns the tools available to the current agent.
@@ -566,6 +555,24 @@ func (a *App) ResolveInputForSession(ctx context.Context, sess *session.Session,
 	}
 
 	return runtime.ResolveSessionCommand(ctx, a.runtime, sess, input)
+}
+
+// CurrentModelConfigs returns the configurations of the local agent's effective models.
+func (a *App) CurrentModelConfigs() []contracts.Config {
+	rt, ok := a.runtime.(interface{ CurrentAgent() *agent.Agent })
+	if !ok {
+		return nil
+	}
+	current := rt.CurrentAgent()
+	if current == nil {
+		return nil
+	}
+	models := current.EffectiveModels()
+	configs := make([]contracts.Config, 0, len(models))
+	for _, model := range models {
+		configs = append(configs, model.BaseConfig())
+	}
+	return configs
 }
 
 // CurrentAgentModel returns the model ID for the current agent.
@@ -1082,12 +1089,12 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	}()
 }
 
-func (a *App) RunBangCommand(ctx context.Context, command string) {
+func (a *App) RunBangCommand(ctx context.Context, command string) string {
 	ctx = a.ensureEventContext(ctx)
 	command = strings.TrimSpace(command)
 	if command == "" {
 		a.sendEvent(ctx, runtime.ShellOutput("Error: empty command"))
-		return
+		return ""
 	}
 
 	commandID := uuid.NewV4().String()
@@ -1104,6 +1111,7 @@ func (a *App) RunBangCommand(ctx context.Context, command string) {
 		err := cmd.Run()
 		a.sendEvent(ctx, runtime.ShellCommandFinished(commandID, command, writer.String(), err))
 	}()
+	return commandID
 }
 
 type commandOutputWriter struct {
@@ -1840,6 +1848,20 @@ func (a *App) AvailableModels(ctx context.Context) []modelcatalog.ModelChoice {
 // SupportsModelSwitching returns true if the runtime supports model switching.
 func (a *App) SupportsModelSwitching() bool {
 	return a.runtime.SupportsModelSwitching()
+}
+
+type remoteRuntimeMarker interface {
+	IsRemoteRuntime() bool
+}
+
+// IsRemoteRuntime reports whether this App is backed by a remote runtime whose
+// model calls and credentials live on a remote server rather than the local host.
+func (a *App) IsRemoteRuntime() bool {
+	if a == nil || a.runtime == nil {
+		return false
+	}
+	r, ok := a.runtime.(remoteRuntimeMarker)
+	return ok && r.IsRemoteRuntime()
 }
 
 // ShouldExitAfterFirstResponse returns true if the app is configured to exit

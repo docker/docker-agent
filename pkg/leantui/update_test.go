@@ -189,6 +189,37 @@ func TestFirstMessageBangCommandRunsLocally(t *testing.T) {
 	assert.Zero(t, rt.runCalls)
 }
 
+func TestStartupLoginDiscardsQueuedTasks(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(100)
+	m.app = app.New(t.Context(), rt, session.New())
+	first := " /login chatgpt "
+	m.dispatchStartupMessages(t.Context(), &first, "unused-attachment.txt", []string{"first task", "second task"})
+
+	assert.Empty(t, m.queue)
+	assert.Empty(t, m.pendingUsers)
+	assert.False(t, m.finishBusy(t.Context()))
+	assert.Zero(t, rt.runCalls)
+	transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "/login is not available in lean mode")
+	assert.Contains(t, transcript, "Skipped 2 queued startup")
+}
+
+func TestFirstLoginPromptIsHandledLocally(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(100)
+	m.app = app.New(t.Context(), rt, session.New())
+
+	m.sendFirstMessage(t.Context(), "/login chatgpt", "unused-attachment.txt")
+
+	assert.Zero(t, rt.runCalls)
+	assert.False(t, m.busy)
+	transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "/login is not available in lean mode")
+}
+
 func TestRosterOnlyTeamInfoPreservesActiveAgent(t *testing.T) {
 	t.Parallel()
 	m := bareModel(24)
@@ -283,6 +314,24 @@ func TestBangCommandAppearsImmediatelyAndTracksOutput(t *testing.T) {
 	assert.Nil(t, m.screen.Transcript.Tool(commandID))
 	require.Equal(t, 1, m.screen.Transcript.BlockCount())
 	assert.Contains(t, strings.Join(m.screen.Transcript.BlockLines(0, 80), "\n"), "firstsecond")
+}
+
+func TestReadOnlySessionRejectsStartupMessages(t *testing.T) {
+	t.Parallel()
+
+	for _, first := range []string{"!echo hi", "first task", ""} {
+		rt := &cycleThinkingRuntime{}
+		m := bareModel(80)
+		sess := session.New()
+		m.app = app.New(t.Context(), rt, sess, app.WithReadOnly())
+		m.dispatchStartupMessages(t.Context(), &first, "attachment.txt", []string{"second task", "third task"})
+		require.False(t, m.busy)
+		assert.Empty(t, m.queue)
+		assert.Empty(t, m.pendingUsers)
+		assert.Empty(t, sess.OwnMessages())
+		transcript := strings.Join(m.screen.Transcript.Lines(80, 0, false, m.sessionState, nil), "\n")
+		assert.Contains(t, transcript, "This session is read-only.")
+	}
 }
 
 func TestSubmitBangCommandHonorsReadOnlySession(t *testing.T) {
@@ -957,4 +1006,25 @@ func TestSlashModelFallbackDisabled(t *testing.T) {
 	m.refreshCommands(t.Context())
 
 	assert.False(t, m.screen.Autocomplete.Sync("/gpt"))
+}
+
+func TestLoginCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) {
+	t.Parallel()
+
+	for _, input := range []string{"/login", "/login chatgpt"} {
+		t.Run(input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+
+			m.submit(t.Context(), input, submitOptions{fromEditor: true, busyMode: busySubmitSteer})
+
+			assert.Zero(t, rt.runCalls, "lean TUI must handle /login locally instead of forwarding to the agent")
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, "/login is not available in lean mode")
+			assert.Contains(t, transcript, "docker agent setup")
+		})
+	}
 }

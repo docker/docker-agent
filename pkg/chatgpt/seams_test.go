@@ -1,9 +1,12 @@
 package chatgpt
 
-import "context"
+import (
+	"context"
+	"net"
+)
 
 // Test helpers swapping the package seams (issuer URL, callback bind address,
-// browser opener). Tests using them must not run in parallel.
+// callback listener, browser opener). Tests using them must not run in parallel.
 
 func setAuthBaseURLForTests(url string) (restore func()) {
 	old := authBaseURL
@@ -15,6 +18,12 @@ func setCallbackAddrForTests(addr string) (restore func()) {
 	old := callbackAddr
 	callbackAddr = addr
 	return func() { callbackAddr = old }
+}
+
+func setCallbackListenerForTests(listen func(ctx context.Context, network, addr string) (net.Listener, error)) (restore func()) {
+	old := listenCallback
+	listenCallback = listen
+	return func() { listenCallback = old }
 }
 
 func setBrowserOpenerForTests(open func(ctx context.Context, url string) error) (restore func()) {

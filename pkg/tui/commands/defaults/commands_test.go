@@ -624,3 +624,47 @@ func TestAttachDropCompletion_QueriesFreshOnEachCall(t *testing.T) {
 	assert.Equal(t, "/repo/notes.md", second[0].Label)
 	assert.Equal(t, "/repo/plan.md", second[1].Label)
 }
+
+func TestParseSlashCommand_Login(t *testing.T) {
+	t.Parallel()
+	parser := newTestParser()
+
+	t.Run("login without argument", func(t *testing.T) {
+		t.Parallel()
+		cmd := parser.Parse("/login")
+		require.NotNil(t, cmd)
+		msg, ok := cmd().(messages.OpenLoginDialogMsg)
+		require.True(t, ok)
+		assert.Empty(t, msg.Provider)
+	})
+
+	t.Run("login with provider argument", func(t *testing.T) {
+		t.Parallel()
+		cmd := parser.Parse("/login   chatgpt  ")
+		require.NotNil(t, cmd)
+		msg, ok := cmd().(messages.OpenLoginDialogMsg)
+		require.True(t, ok)
+		assert.Equal(t, "chatgpt", msg.Provider)
+	})
+}
+
+func TestLoginProviderCandidates(t *testing.T) {
+	t.Parallel()
+
+	items := builtInSessionCommands()
+	var loginItem *commands.Item
+	for i := range items {
+		if items[i].ID == "session.login" {
+			loginItem = &items[i]
+			break
+		}
+	}
+	require.NotNil(t, loginItem)
+	require.NotNil(t, loginItem.CompleteArgument)
+
+	candidates := loginItem.CompleteArgument()
+	require.Len(t, candidates, 1)
+	assert.Equal(t, "chatgpt", candidates[0].Label)
+	assert.Contains(t, candidates[0].Description, "legacy Codex OAuth")
+	assert.False(t, candidates[0].Disabled)
+}
