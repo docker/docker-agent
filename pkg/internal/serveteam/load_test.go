@@ -1,6 +1,7 @@
 package serveteam
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/testutil"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 func TestMain(m *testing.M) {
@@ -75,5 +77,49 @@ agents:
 			assert.Equal(t, want, loaded.Safety)
 			assert.Equal(t, []servesafety.Resolved{want}, reported)
 		})
+	}
+}
+
+func TestStopShutsDownToolSetsAcrossAgents(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	file := filepath.Join(t.TempDir(), "team.yaml")
+	const yaml = `version: "15"
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: Default agent.
+    toolsets:
+      - type: background_jobs
+  helper:
+    model: openai/gpt-4o
+    instruction: Selected agent.
+    toolsets:
+      - type: background_jobs
+`
+	require.NoError(t, os.WriteFile(file, []byte(yaml), 0o600))
+	cfg := &config.RuntimeConfig{ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{})}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	loaded, err := Load(ctx, file, "helper", cfg, "", nil)
+	require.NoError(t, err)
+	defer loaded.Stop(t.Context())
+	var started []*tools.StartableToolSet
+	for _, name := range []string{"root", "helper"} {
+		a, err := loaded.Team.Agent(name)
+		require.NoError(t, err)
+		sets := a.ToolSets()
+		require.NotEmpty(t, sets)
+		for _, set := range sets {
+			s, ok := set.(*tools.StartableToolSet)
+			require.True(t, ok)
+			require.NoError(t, s.Start(ctx))
+			require.True(t, s.IsStarted())
+			started = append(started, s)
+		}
+	}
+	cancel()
+	loaded.Stop(ctx)
+	for _, s := range started {
+		assert.False(t, s.IsStarted())
 	}
 }
