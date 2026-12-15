@@ -3,6 +3,7 @@
 package strategy
 
 import (
+	"errors"
 	"path/filepath"
 	"testing"
 
@@ -71,9 +72,7 @@ func TestSQLiteVectorDBConcurrentUpgrade(t *testing.T) {
 	for _, db := range []*sqliteVectorDB{a, b} {
 		go func() { results <- db.addEmbeddingInput(ctx) }()
 	}
-	for range 2 {
-		assert.NoError(t, <-results)
-	}
+	require.NoError(t, errors.Join(<-results, <-results))
 	for _, db := range []*sqliteVectorDB{a, b} {
 		var count int
 		require.NoError(t, db.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'embedding_input'", db.chunksTable).Scan(&count))
