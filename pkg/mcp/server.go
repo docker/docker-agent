@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -76,33 +77,13 @@ func StartHTTPServer(ctx context.Context, agentFilename, agentName string, runCo
 
 	slog.DebugContext(ctx, "Starting HTTP MCP server", "agent", agentFilename, "addr", ln.Addr())
 
-	agentSource, err := sources.Resolve(agentFilename, nil)
+	loaded, err := serveteam.Load(ctx, agentFilename, agentName, runConfig, options.CLISafety, options.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return fmt.Errorf("failed to load agents: %w", err)
-	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
+	defer loaded.Stop(ctx)
 
-	selectedAgent, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(options.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if options.OnSafetyPolicy != nil {
-		options.OnSafetyPolicy(resolvedSafety)
-	}
-
-	server, err := createMCPServerForTeam(ctx, t, agentFilename, agentName, runConfig, resolvedSafety.Policy)
+	server, err := createMCPServerForTeam(ctx, loaded.Team, agentFilename, agentName, runConfig, loaded.Safety.Policy)
 	if err != nil {
 		return err
 	}
