@@ -107,15 +107,25 @@ func (d *sqliteVectorDB) createSchema(ctx context.Context) error {
 	}
 
 	// Older semantic indexes predate embedding_input.
-	const hasInput = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = 'embedding_input')"
-	var present bool
-	if err := d.db.QueryRowContext(ctx, hasInput, d.chunksTable).Scan(&present); err != nil || present {
+	present, err := d.hasEmbeddingInput(ctx)
+	if err != nil || present {
 		return err
 	}
+	return d.addEmbeddingInput(ctx)
+}
+
+func (d *sqliteVectorDB) hasEmbeddingInput(ctx context.Context) (bool, error) {
+	const query = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = 'embedding_input')"
+	var present bool
+	err := d.db.QueryRowContext(ctx, query, d.chunksTable).Scan(&present)
+	return present, err
+}
+
+func (d *sqliteVectorDB) addEmbeddingInput(ctx context.Context) error {
 	_, err := d.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN embedding_input TEXT", d.chunksTable))
 	if err != nil {
 		// Another process may have upgraded the same index.
-		if checkErr := d.db.QueryRowContext(ctx, hasInput, d.chunksTable).Scan(&present); checkErr == nil && present {
+		if present, checkErr := d.hasEmbeddingInput(ctx); checkErr == nil && present {
 			return nil
 		}
 	}

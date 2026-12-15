@@ -49,3 +49,41 @@ func TestSQLiteVectorDBReopen(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLiteVectorDBConcurrentUpgrade(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	file := filepath.Join(t.TempDir(), "index.db")
+	// Both connections observe the legacy schema before either can run ALTER.
+	openLegacy := func() *sqliteVectorDB {
+		db, err := newSQLiteVectorDB(ctx, file, testVectorDimensions, "test", false)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, db.Close()) })
+		present, err := db.hasEmbeddingInput(ctx)
+		require.NoError(t, err)
+		require.False(t, present)
+		return db
+	}
+	a, b := openLegacy(), openLegacy()
+	meta := database.FileMetadata{SourcePath: testDocPath, FileHash: "v1"}
+	require.NoError(t, a.ReplaceFileDocuments(ctx, meta, docsFor("old"), embeddingsFor(1), []string{""}))
+	results := make(chan error, 2)
+	for _, db := range []*sqliteVectorDB{a, b} {
+		go func() { results <- db.addEmbeddingInput(ctx) }()
+	}
+	for range 2 {
+		assert.NoError(t, <-results)
+	}
+	for _, db := range []*sqliteVectorDB{a, b} {
+		var count int
+		require.NoError(t, db.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'embedding_input'", db.chunksTable).Scan(&count))
+		assert.Equal(t, 1, count)
+	}
+	reopened, err := newSemanticVectorDB(ctx, file, testVectorDimensions, "test")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	docs, err := reopened.SearchSimilarVectors(ctx, embeddingsFor(1)[0], 1)
+	require.NoError(t, err)
+	require.Len(t, docs, 1)
+	assert.Equal(t, "old", docs[0].Content)
+}
