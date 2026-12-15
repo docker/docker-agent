@@ -773,7 +773,8 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		e.currentCompletion = nil
 		e.argumentPrefix = ""
 		e.refreshSuggestion()
-		// Reset file loading state
+		// Invalidate results already queued when the popup closed.
+		e.fileLoadID++
 		e.fileFullLoadStarted = false
 		if e.fileLoadCancel != nil {
 			e.fileLoadCancel()
@@ -1110,7 +1111,7 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 		// For @ completion, start full file loading when user starts typing (if not already started)
 		var loadCmd tea.Cmd
 		if e.currentCompletion.Trigger() == "@" && e.completionWord != "" && !e.fileFullLoadStarted {
-			loadCmd = e.startFullFileLoad()
+			loadCmd = e.startFileLoad(true)
 		}
 
 		queryCmd := core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
@@ -1125,47 +1126,26 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	return core.CmdHandler(completion.CloseMsg{})
 }
 
-// startFullFileLoad starts full background file loading and returns a command that will
-// emit a fileLoadResultMsg when complete. This is triggered when the user starts typing.
-func (e *editor) startFullFileLoad() tea.Cmd {
-	e.fileFullLoadStarted = true
-	e.fileLoadID++
-	loadID := e.fileLoadID
-
-	// Cancel any previous load
+func (e *editor) startFileLoad(full bool) tea.Cmd {
+	loader, ok := e.currentCompletion.(completions.AsyncLoader)
+	if !ok {
+		return nil
+	}
 	if e.fileLoadCancel != nil {
 		e.fileLoadCancel()
 	}
-
 	ctx, cancel := context.WithCancel(context.Background())
 	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
-		return nil
-	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start full async load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: true}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
+	e.fileFullLoadStarted = full
+	e.fileLoadID++
+	loadID := e.fileLoadID
+	return tea.Batch(
+		core.CmdHandler(completion.SetLoadingMsg{Loading: true}),
+		func() tea.Msg {
+			items := completions.LoadFileItems(ctx, loader, full)
+			return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: full}
+		},
+	)
 }
 
 func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
@@ -1186,7 +1166,7 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 		openCmd := e.openCompletion(c, items)
 
 		// Start initial shallow file loading immediately
-		loadCmd := e.startInitialFileLoad()
+		loadCmd := e.startFileLoad(false)
 
 		return tea.Batch(openCmd, loadCmd)
 	}
@@ -1240,48 +1220,6 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 	}
 
 	return nil
-}
-
-// startInitialFileLoad starts a shallow file scan for immediate display.
-// It loads ~100 files from 2 levels deep for a snappy initial UX.
-func (e *editor) startInitialFileLoad() tea.Cmd {
-	e.fileLoadID++
-	loadID := e.fileLoadID
-
-	// Cancel any previous load
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
-		return nil
-	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start initial shallow load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadInitialItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: false}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
 }
 
 // getPasteCompletionItems returns completion items for paste attachments only.
