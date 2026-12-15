@@ -35,7 +35,7 @@ func attach(proc *os.Process) (*Group, error) {
 		return nil, err
 	}
 
-	defer windows.CloseHandle(handle)
+	defer func() { _ = windows.CloseHandle(handle) }()
 	if err := windows.AssignProcessToJobObject(job, handle); err != nil {
 		_ = windows.CloseHandle(job)
 		return nil, err

@@ -1,39 +1,36 @@
 package backgroundjobs
 
 import (
-	"os/exec"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 
-	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/tools/builtin/internal/processgroup"
+	"github.com/docker/docker-agent/pkg/testutil"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 func TestShutdownClosesCompletedWindowsJob(t *testing.T) {
 	t.Parallel()
-	// Keep a job member alive on stdin after its owning shell is marked done.
-	cmd := exec.CommandContext(t.Context(), "cmd.exe", "/d", "/q")
-	stdin, err := cmd.StdinPipe()
+	tool := newTestTool(t)
+	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
+	result, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{Cmd: testutil.StartWindowsChild}, tools.NopRuntime{})
 	require.NoError(t, err)
-	defer stdin.Close()
-	require.NoError(t, cmd.Start())
-	defer cmd.Process.Kill()
-	pg, err := processgroup.Attach(cmd)
-	require.NoError(t, err)
-	defer pg.Close()
-	job := &backgroundJob{processGroup: pg}
-	job.status.Store(statusCompleted)
-	tool := New(nil, &config.RuntimeConfig{})
-	tool.handler.jobs.Store("completed", job)
-	done := make(chan struct{})
-	go func() { _ = cmd.Wait(); close(done) }()
+	require.False(t, result.IsError, result.Output)
+	var job *backgroundJob
+	tool.handler.jobs.Range(func(_ string, candidate *backgroundJob) bool {
+		job = candidate
+		return false
+	})
+	require.NotNil(t, job)
+	require.True(t, waitForJob(job.done, 20*time.Second))
+	require.Equal(t, statusCompleted, job.status.Load(), job.output.String())
+
+	child := testutil.LiveWindowsChild(t, tool.handler.workingDir)
 	require.NoError(t, tool.Stop(t.Context()))
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("job member survived shutdown")
-	}
+	state, err := windows.WaitForSingleObject(child, 5000)
+	require.NoError(t, err)
+	require.Equal(t, uint32(windows.WAIT_OBJECT_0), state, "child survived shutdown")
 	require.NoError(t, tool.Stop(t.Context()))
 }
