@@ -2349,7 +2349,7 @@ func TestApplyAgentSwitchCommands_SwitchesAndStripsPrefix(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2373,7 +2373,7 @@ func TestApplyAgentSwitchCommands_SkipsSetWhenAlreadyOnTarget(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan another step"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2397,7 +2397,7 @@ func TestApplyAgentSwitchCommands_LeavesInstructionCommandsAlone(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/help me"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls, "instruction-expansion commands must not switch agents")
 	assert.Equal(t, "root", rt.currentAgent)
@@ -2416,7 +2416,7 @@ func TestApplyAgentSwitchCommands_PassesThroughUnknownCommands(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/random-command with args"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/random-command with args", messages[0].Content)
@@ -2436,7 +2436,7 @@ func TestApplyAgentSwitchCommands_IgnoresNonUserRoles(t *testing.T) {
 		{Role: chat.MessageRoleAssistant, Content: "/plan should not switch"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/plan should not switch", messages[0].Content)
@@ -2459,7 +2459,7 @@ func TestApplyAgentSwitchCommands_PropagatesSetCurrentAgentError(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "/plan explain X", messages[0].Content, "content must be untouched when the switch failed")
 }
@@ -2483,7 +2483,7 @@ func TestApplyAgentSwitchCommands_ResolvesUsingPreSwitchAgent(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2515,7 +2515,7 @@ func TestApplyAgentSwitchCommands_MultiBatchLookupUsesPreBatchAgent(t *testing.T
 		{Role: chat.MessageRoleUser, Content: "/build step two"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, "step one", messages[0].Content)
 	assert.Equal(t, "step two", messages[1].Content, "/build must be recognized against root's table even after /plan already switched the runtime")
@@ -2551,7 +2551,7 @@ func TestApplyAgentSwitchCommands_RollsBackOnBatchFailure(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/bad step two"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "root", rt.currentAgent, "runtime must be restored to the pre-batch agent")
 	assert.Equal(t, []string{"planner", "nonexistent", "root"}, rt.setCalls)

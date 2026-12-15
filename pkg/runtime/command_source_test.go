@@ -90,8 +90,8 @@ func (s *toolsOnlySource) CurrentAgentTools(context.Context) ([]tools.Tool, erro
 func TestToolCommandsNeedOnlyTools(t *testing.T) {
 	t.Parallel()
 	source := &toolsOnlySource{}
-	assert.Equal(t, "ordinary text", executeToolCommands(t.Context(), source, "ordinary text"))
+	assert.Equal(t, "ordinary text", executeToolCommands(t.Context(), source, nil, "ordinary text"))
 	assert.Zero(t, source.calls)
-	assert.Contains(t, executeToolCommands(t.Context(), source, "!missing()"), "not found")
+	assert.Contains(t, executeToolCommands(t.Context(), source, nil, "!missing()"), "not found")
 	assert.Equal(t, 1, source.calls)
 }

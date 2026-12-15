@@ -1149,6 +1149,8 @@ func (m *model) LoadFromSession(sess *session.Session) {
 	// Session has content if it has messages or token usage
 	m.sessionHasContent = len(sess.Messages) > 0 || sess.InputTokens > 0 || sess.OutputTokens > 0
 
+	m.todoComp.LoadFromSession(sess)
+
 	m.invalidateCache()
 }
 
