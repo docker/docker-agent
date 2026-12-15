@@ -262,7 +262,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		} else if callID, ok := a.itemCallIDMap[event.ItemID]; ok {
 			args := cmp.Or(event.Delta, event.Arguments)
 
-			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args), "delta_preview", args[:min(len(args), 20)])
+			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args))
 
 			if args != "" {
 				a.itemHasArgs[event.ItemID] = true
@@ -490,7 +490,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			"output_items", len(event.Response.Output),
 			"output_tokens", event.Response.Usage.OutputTokens,
 			"reasoning_tokens", event.Response.Usage.OutputTokensDetails.ReasoningTokens,
-			"response_raw", redactEncryptedContent([]byte(event.Response.RawJSON())),
+			"response_raw", redactResponse(event.Response.RawJSON()),
 		)
 		u := event.Response.Usage
 		if u.TotalTokens > 0 {
@@ -519,7 +519,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	default:
 		slog.Info("Unhandled stream event type", "type", event.Type)
-		slog.Debug("Unhandled stream event payload", "type", event.Type, "raw", redactEncryptedContent([]byte(event.RawJSON())))
+		slog.Debug("Unhandled stream event payload", "type", event.Type, "raw", redactResponse(event.RawJSON()))
 	}
 
 	if a.responseState != nil && (event.Type == "response.completed" || event.Type == "response.done" || event.Type == "response.incomplete") {

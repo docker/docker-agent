@@ -1,0 +1,1043 @@
+[
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/b",
+    "value": 2
+   }
+  ]
+ },
+ {
+  "doc": [
+   1,
+   2
+  ],
+  "patch": [
+   {
+    "op": "add",
+    "path": "/-1",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": [
+   1,
+   2
+  ],
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/-1"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/01",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/2",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {},
+  "patch": [
+   {
+    "op": "add",
+    "path": "/x/y",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {},
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/x"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 1
+   }
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a",
+    "path": "/a/b"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": 1.0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/a/-",
+    "value": 2
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "",
+    "value": {
+     "z": 1
+    }
+   }
+  ]
+ },
+ {
+  "doc": "str",
+  "patch": [
+   {
+    "op": "replace",
+    "path": "",
+    "value": 5
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1,
+   "b": 2,
+   "c": 3
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/b",
+    "value": 9
+   },
+   {
+    "op": "add",
+    "path": "/aa",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "n": 9007199254740993
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/m",
+    "value": 12345678901234567891
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 1
+   }
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": {
+     "b": 1.0
+    }
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/b",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": [
+   1
+  ],
+  "patch": [
+   {
+    "op": "add",
+    "path": "/0/x",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": null
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": null
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "copy",
+    "from": "/a",
+    "path": "/b"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2,
+    3
+   ]
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/a/1"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a/b": 1,
+   "m~n": 2
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/a~1b"
+   },
+   {
+    "op": "replace",
+    "path": "/m~0n",
+    "value": 3
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "a",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/b",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a/-",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a",
+    "path": "/a"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "": 1
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {}
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/",
+    "value": "x"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/1.0",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": []
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/0",
+    "value": 1
+   },
+   {
+    "op": "add",
+    "path": "/a/-",
+    "value": 2
+   }
+  ]
+ },
+ {
+  "doc": {},
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a",
+    "value": 1
+   },
+   {
+    "op": "remove",
+    "path": "/zz"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2
+   ]
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": [
+     1,
+     2
+    ]
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2
+   ]
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": [
+     2,
+     1
+    ]
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "x": 1,
+    "y": 2
+   }
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": {
+     "y": 2,
+     "x": 1
+    }
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": "1"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": ""
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "",
+    "path": "/b"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "copy",
+    "from": "/a",
+    "path": ""
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": [
+     1,
+     {
+      "c": 2
+     }
+    ]
+   }
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/b/1/c",
+    "path": "/d"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/__proto__/x",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/__proto__",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/constructor",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/ 0",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/+0",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": "<b>&"
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/c",
+    "value": "é "
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/zz",
+    "path": "/b"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/zz",
+    "value": null
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 1
+   }
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/b",
+    "path": "/a/b"
+   }
+  ]
+ },
+ {
+  "doc": [
+   [
+    1
+   ]
+  ],
+  "patch": [
+   {
+    "op": "move",
+    "from": "/0",
+    "path": "/0/0"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "",
+    "value": {
+     "a": 1
+    }
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "copy",
+    "from": "",
+    "path": "/x"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 2
+   }
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a",
+    "path": ""
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "",
+    "value": [
+     1,
+     2
+    ]
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/-",
+    "value": 2
+   },
+   {
+    "op": "add",
+    "path": "/a/0",
+    "value": 0
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2,
+    3
+   ]
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/0",
+    "path": "/a/2"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2,
+    3
+   ]
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/2",
+    "path": "/a/0"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2,
+    3
+   ]
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/a/1",
+    "value": 9
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1,
+    2,
+    3
+   ]
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/a/3",
+    "value": 9
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 1
+   }
+  },
+  "patch": [
+   {
+    "op": "copy",
+    "from": "/a",
+    "path": "/a/c"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": 1
+   },
+   "c": 2
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/b",
+    "path": "/a"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a~2b",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a~",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a~b": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a~0b",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/constructor/prototype",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/a/-"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "move",
+    "from": "/a/-",
+    "path": "/b"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": {
+    "b": null
+   }
+  },
+  "patch": [
+   {
+    "op": "replace",
+    "path": "/a/b",
+    "value": {
+     "c": []
+    }
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "remove",
+    "path": "/a"
+   },
+   {
+    "op": "add",
+    "path": "/a",
+    "value": 2
+   }
+  ]
+ },
+ {
+  "doc": {
+   "b": 1,
+   "a": 2
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/c",
+    "value": 3
+   },
+   {
+    "op": "remove",
+    "path": "/b"
+   },
+   {
+    "op": "add",
+    "path": "/b",
+    "value": 4
+   }
+  ]
+ },
+ {
+  "doc": [],
+  "patch": [
+   {
+    "op": "add",
+    "path": "/0",
+    "value": "x"
+   }
+  ]
+ },
+ {
+  "doc": [],
+  "patch": [
+   {
+    "op": "add",
+    "path": "/1",
+    "value": "x"
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a",
+    "value": {
+     "d": [
+      null,
+      true,
+      false,
+      "s",
+      1500.0
+     ]
+    }
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": "x"
+  },
+  "patch": [
+   {
+    "op": "add",
+    "path": "/a/0",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "copy",
+    "from": "/zz",
+    "path": ""
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": 1
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a",
+    "value": true
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a/0",
+    "value": 1
+   }
+  ]
+ },
+ {
+  "doc": {
+   "a": [
+    1
+   ]
+  },
+  "patch": [
+   {
+    "op": "test",
+    "path": "/a/1",
+    "value": 1
+   }
+  ]
+ }
+]
