@@ -1,14 +1,11 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"mime"
 	"net/http"
-	"strings"
 	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -70,12 +67,7 @@ func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		if resp.StatusCode == http.StatusOK {
 			if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType == "text/event-stream" {
-				resp.Body = &taskHTTPBody{
-					ReadCloser: resp.Body,
-					reader:     bufio.NewReader(resp.Body),
-					tasks:      t.tasks,
-					takeMethod: t.takePendingMethod,
-				}
+				resp.Body = t.wrapSSE(resp.Body, "")
 			}
 		}
 		return resp, nil
@@ -149,13 +141,7 @@ func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		return t.inspectJSONResponse(method, resp)
 	case "text/event-stream":
-		resp.Body = &taskHTTPBody{
-			ReadCloser: resp.Body,
-			reader:     bufio.NewReader(resp.Body),
-			tasks:      t.tasks,
-			method:     method,
-			takeMethod: t.takePendingMethod,
-		}
+		resp.Body = t.wrapSSE(resp.Body, method)
 		return resp, nil
 	default:
 		if trackedID != "" {
@@ -198,137 +184,21 @@ func (t *taskHTTPTransport) inspectJSONResponse(method string, resp *http.Respon
 	return resp, nil
 }
 
-// taskHTTPBody is a pull-driven SSE frame inspector for Streamable HTTP
-// responses carrying JSON-RPC responses over text/event-stream.
-type taskHTTPBody struct {
-	io.ReadCloser
-
-	reader        *bufio.Reader
-	tasks         *taskClient
-	method        string
-	takeMethod    func(string) (string, bool)
-	pending       []byte
-	skipLF        bool
-	seenFirstLine bool
-}
-
-func (b *taskHTTPBody) readSSELine(remaining int) (string, error) {
-	var line []byte
-	for {
-		ch, readErr := b.reader.ReadByte()
-		if readErr != nil {
-			return string(line), readErr
+func (t *taskHTTPTransport) wrapSSE(body io.ReadCloser, method string) io.ReadCloser {
+	return newSSEBody(body, "task", func(msg jsonrpc.Message) (jsonrpc.Message, bool, error) {
+		resp, ok := msg.(*jsonrpc.Response)
+		if !ok {
+			return msg, false, nil
 		}
-		if b.skipLF {
-			b.skipLF = false
-			if ch == '\n' {
-				continue
+		requestMethod, found := t.takePendingMethod(formatSubscriptionID(resp.ID.Raw()))
+		if !found {
+			if method == "" {
+				return msg, false, nil
 			}
+			requestMethod = method
 		}
-		if ch == '\n' {
-			return string(line), nil
-		}
-		if ch == '\r' {
-			if b.reader.Buffered() > 0 {
-				if next, peekErr := b.reader.Peek(1); peekErr == nil && len(next) == 1 && next[0] == '\n' {
-					_, _ = b.reader.ReadByte()
-					return string(line), nil
-				}
-			}
-			b.skipLF = true
-			return string(line), nil
-		}
-		line = append(line, ch)
-		if len(line)+1 > remaining {
-			return "", errors.New("MCP task SSE frame exceeds maximum size")
-		}
-	}
-}
-
-func (b *taskHTTPBody) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	for len(b.pending) == 0 {
-		var frame bytes.Buffer
-		var metaLines bytes.Buffer
-		var data []string
-		eventName := ""
-		for {
-			text, err := b.readSSELine(maxSSEFrameBytes - frame.Len())
-			if !b.seenFirstLine {
-				b.seenFirstLine = true
-				text = strings.TrimPrefix(text, "\uFEFF")
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) && (text != "" || frame.Len() > 0) {
-					frame.WriteString(text)
-					b.pending = frame.Bytes()
-					break
-				}
-				return 0, err
-			}
-			frame.WriteString(text)
-			frame.WriteByte('\n')
-			if text == "" {
-				if eventName == "" || eventName == "message" {
-					payload := strings.Join(data, "\n")
-					if msg, decodeErr := jsonrpc.DecodeMessage([]byte(payload)); decodeErr == nil {
-						if rpcResp, ok := msg.(*jsonrpc.Response); ok {
-							method := b.method
-							found := method != ""
-							if b.takeMethod != nil {
-								if trackedMethod, ok := b.takeMethod(formatSubscriptionID(rpcResp.ID.Raw())); ok {
-									method = trackedMethod
-									found = true
-								}
-							}
-							if found {
-								rewritten, changed, inspectErr := b.tasks.inspectResponse(method, rpcResp)
-								if inspectErr != nil {
-									return 0, inspectErr
-								}
-								if changed {
-									encoded, encodeErr := jsonrpc.EncodeMessage(rewritten)
-									if encodeErr != nil {
-										return 0, encodeErr
-									}
-									var out bytes.Buffer
-									out.Write(metaLines.Bytes())
-									if eventName != "" {
-										out.WriteString("event: ")
-										out.WriteString(eventName)
-										out.WriteByte('\n')
-									}
-									out.WriteString("data: ")
-									out.Write(encoded)
-									out.WriteString("\n\n")
-									b.pending = out.Bytes()
-									break
-								}
-							}
-						}
-					}
-				}
-				b.pending = frame.Bytes()
-				break
-			}
-			field, value, _ := strings.Cut(text, ":")
-			value = strings.TrimPrefix(value, " ")
-			switch field {
-			case "data":
-				data = append(data, value)
-			case "event":
-				eventName = value
-			case "id", "retry":
-				metaLines.WriteString(text)
-				metaLines.WriteByte('\n')
-			}
-		}
-	}
-	n := copy(p, b.pending)
-	b.pending = b.pending[n:]
-	return n, nil
+		return t.tasks.inspectResponse(requestMethod, resp)
+	})
 }
 
 func (c *sessionClient) enableHTTPTasks(client *gomcp.Client, httpClient *http.Client) (*taskClient, error) {
