@@ -11,8 +11,8 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-func TestShutdownClosesCompletedWindowsJob(t *testing.T) {
-	t.Parallel()
+func completedWindowsJob(t *testing.T) (*ToolSet, *backgroundJob, windows.Handle) {
+	t.Helper()
 	tool := newTestTool(t)
 	t.Cleanup(func() { _ = tool.Stop(t.Context()) })
 	result, err := tool.handler.RunBackgroundJob(t.Context(), RunBackgroundJobArgs{Cmd: testutil.StartWindowsChild}, tools.NopRuntime{})
@@ -27,7 +27,30 @@ func TestShutdownClosesCompletedWindowsJob(t *testing.T) {
 	require.True(t, waitForJob(job.done, 20*time.Second))
 	require.Equal(t, statusCompleted, job.status.Load(), job.output.String())
 
-	child := testutil.LiveWindowsChild(t, tool.handler.workingDir)
+	return tool, job, testutil.LiveWindowsChild(t, tool.handler.workingDir)
+}
+
+func TestExplicitStopClosesCompletedWindowsJob(t *testing.T) {
+	t.Parallel()
+	tool, job, child := completedWindowsJob(t)
+	args := StopBackgroundJobArgs{JobID: job.id}
+	result, err := tool.handler.StopBackgroundJob(t.Context(), args)
+	require.NoError(t, err)
+	require.False(t, result.IsError, result.Output)
+	state, err := windows.WaitForSingleObject(child, 5000)
+	require.NoError(t, err)
+	require.Equal(t, uint32(windows.WAIT_OBJECT_0), state, "child survived explicit stop")
+	require.Equal(t, statusCompleted, job.status.Load())
+
+	result, err = tool.handler.StopBackgroundJob(t.Context(), args)
+	require.NoError(t, err)
+	require.True(t, result.IsError)
+	require.Contains(t, result.Output, "not running")
+}
+
+func TestShutdownClosesCompletedWindowsJob(t *testing.T) {
+	t.Parallel()
+	tool, _, child := completedWindowsJob(t)
 	require.NoError(t, tool.Stop(t.Context()))
 	state, err := windows.WaitForSingleObject(child, 5000)
 	require.NoError(t, err)

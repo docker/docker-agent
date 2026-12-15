@@ -453,12 +453,9 @@ func (h *backgroundJobsHandler) StopBackgroundJob(_ context.Context, params Stop
 func stopBackgroundJob(job *backgroundJob, shutdown bool) error {
 	job.stopMu.Lock()
 	defer job.stopMu.Unlock()
-	if shutdown {
-		// A finished shell can leave descendants in its Windows job until shutdown.
-		defer job.processGroup.Close()
-	}
 	if status := job.status.Load(); status != statusRunning {
-		if shutdown {
+		// A finished shell can still have live descendants in its Windows job.
+		if job.processGroup.Close() || shutdown {
 			return nil
 		}
 		return fmt.Errorf("job %s is not running (current status: %s)", job.id, statusToString(status))

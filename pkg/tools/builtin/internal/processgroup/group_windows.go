@@ -67,13 +67,15 @@ func (pg *Group) Release() {
 	})
 }
 
-// Close terminates any remaining members of the job.
-func (pg *Group) Close() {
+// Close terminates remaining members and reports whether it closed a retained job.
+func (pg *Group) Close() bool {
+	closed := false
 	if pg != nil {
 		pg.once.Do(func() {
-			_ = windows.CloseHandle(pg.jobHandle)
+			closed = windows.CloseHandle(pg.jobHandle) == nil
 		})
 	}
+	return closed
 }
 
 func Terminate(proc *os.Process, pg *Group, _ bool) error {
