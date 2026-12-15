@@ -197,6 +197,11 @@ func newServer(t *team.Team, agentName string, store session.Store, safety serve
 
 // handler serves the endpoint for a listener bound to addr.
 func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
+	return routeHandler(options, addr, s.handleRun)
+}
+
+// routeHandler serves run behind the middlewares of the endpoint.
+func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -219,7 +224,7 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 	}
 	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
 
-	e.POST(Path, s.handleRun, requireJSON)
+	e.POST(Path, run, requireJSON)
 
 	var handler http.Handler = e
 	// Without a token, only the Host check stops a DNS-rebinding page.
@@ -1043,7 +1048,20 @@ func openStream(c echo.Context) sseStream {
 	w.WriteHeader(http.StatusOK)
 	w.Flush()
 	// The SDK writer logs every failed write.
-	return sseStream{w: w, flusher: http.NewResponseController(w.Writer), writer: sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))}
+	return sseStream{w: w, flusher: errFlusher(w.Writer), writer: sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))}
+}
+
+// errFlusher flushes the innermost writer: echo's Response (also added by
+// WrapMiddleware) and otelhttp's wrapper, even its FlushError, drop flush
+// errors. Neither buffers.
+func errFlusher(w http.ResponseWriter) *http.ResponseController {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return http.NewResponseController(w)
+		}
+		w = u.Unwrap()
+	}
 }
 
 // sseStream is a response the SDK writer flushes with an error: echo's Flush

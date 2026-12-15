@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -895,38 +896,56 @@ func (w *lostFlushWriter) FlushError() error {
 }
 
 // A state frame written but not flushed, as the run parks, is not delivered:
-// the resume streams its change again.
+// the resume streams its change again. The stream goes through the
+// endpoint's middlewares, whose writers flush without an error.
 func TestState_FailedFlushKeepsTheChange(t *testing.T) {
 	t.Parallel()
 
-	state := newSharedState(mustState(t, `{"z":0}`), false)
-	require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
-	tr := newTranslator("s1", "thread-1", "run-1")
-	tr.state = state
+	for name, token := range map[string]string{"no auth": "", "bearer auth": "secret"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 
-	rec := &lostFlushWriter{ResponseRecorder: httptest.NewRecorder()}
-	c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
-	w := openStream(c)
-	var failed []events.EventType
-	for _, ev := range tr.interrupt(nil) {
-		if deliver(t.Context(), w, tr, ev) != nil {
-			failed = append(failed, ev.Type())
-		}
-	}
-	require.Contains(t, failed, events.EventTypeStateDelta)
-	assert.Contains(t, rec.Body.String(), "STATE_DELTA", "written, not flushed")
+			state := newSharedState(mustState(t, `{"z":0}`), false)
+			require.NoError(t, state.patch("c1", mustOps(t, `[{"op":"add","path":"/a","value":1}]`)))
+			tr := newTranslator("s1", "thread-1", "run-1")
+			tr.state = state
 
-	assert.Zero(t, state.reset(mustState(t, `{"z":0,"user":"edit"}`), false))
-	sameJSON(t, `{"z":0,"user":"edit","a":1}`, string(state.encoded()))
-	resumed := newTranslator("s1", "thread-1", "run-2")
-	resumed.state = state
-	var replayed []events.JSONPatchOperation
-	for _, ev := range resumed.interrupt(nil) {
-		if d, ok := ev.(*events.StateDeltaEvent); ok {
-			replayed = append(replayed, d.Delta...)
-		}
+			var failed []events.EventType
+			handler, err := routeHandler(RunOptions{AuthToken: token}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, func(c echo.Context) error {
+				w := openStream(c)
+				for _, ev := range tr.interrupt(nil) {
+					if deliver(t.Context(), w, tr, ev) != nil {
+						failed = append(failed, ev.Type())
+					}
+				}
+				return nil
+			})
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, strings.NewReader(`{}`))
+			req.Host = "127.0.0.1"
+			req.Header.Set("Content-Type", "application/json")
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			rec := &lostFlushWriter{ResponseRecorder: httptest.NewRecorder()}
+			handler.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Contains(t, failed, events.EventTypeStateDelta)
+			assert.Contains(t, rec.Body.String(), "STATE_DELTA", "written, not flushed")
+
+			assert.Zero(t, state.reset(mustState(t, `{"z":0,"user":"edit"}`), false))
+			sameJSON(t, `{"z":0,"user":"edit","a":1}`, string(state.encoded()))
+			resumed := newTranslator("s1", "thread-1", "run-2")
+			resumed.state = state
+			var replayed []events.JSONPatchOperation
+			for _, ev := range resumed.interrupt(nil) {
+				if d, ok := ev.(*events.StateDeltaEvent); ok {
+					replayed = append(replayed, d.Delta...)
+				}
+			}
+			assert.Equal(t, []events.JSONPatchOperation{{Op: "add", Path: "/a", Value: json.RawMessage("1")}}, replayed)
+		})
 	}
-	assert.Equal(t, []events.JSONPatchOperation{{Op: "add", Path: "/a", Value: json.RawMessage("1")}}, replayed)
 }
 
 // After an absent or null input state, which the client may hold as null,
