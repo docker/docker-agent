@@ -53,6 +53,10 @@ func TestEmbeddedProviders(t *testing.T) {
 					t.Errorf("unknown unsupported_input_modalities entry %q", modality)
 				}
 			}
+			assert.Len(t, slices.Compact(slices.Sorted(slices.Values(alias.ExcludedCatalogModels))), len(alias.ExcludedCatalogModels))
+			for _, modelID := range alias.ExcludedCatalogModels {
+				assert.NotEmpty(t, modelID)
+			}
 			switch alias.APIFlavor {
 			case "", APIFlavorOpenAI, APIFlavorOpenAICompatible, APIFlavorGateway:
 			default:

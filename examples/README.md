@@ -242,6 +242,7 @@ remote MCP endpoints.
 | [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
 | [`nodecode.yaml`](nodecode.yaml) | Nodecode Cyber v1 security and coding model provider (`nodecode`). |
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
+| [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |
