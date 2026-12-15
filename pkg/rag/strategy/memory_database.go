@@ -245,7 +245,6 @@ func (d *memoryVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbeddin
 					FileHash:   file.hash,
 					CreatedAt:  file.indexedAt,
 				},
-				Embedding:      ch.embedding,
 				EmbeddingInput: ch.embeddingInput,
 				Similarity:     database.CosineSimilarity(queryEmbedding, ch.embedding),
 			})
