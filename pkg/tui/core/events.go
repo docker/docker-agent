@@ -39,7 +39,7 @@ func GetScrollDirection(msg tea.KeyPressMsg) (ScrollDirection, bool) {
 // NavigationKeys are common keys used for navigation that components might want to handle.
 // Note: vim-style keys (h, j, k, l) are intentionally excluded to avoid conflicts with
 // typing in completion popups where users need to type those letters.
-var NavigationKeys = []string{"up", "down", "left", "right", "enter", "esc"}
+var NavigationKeys = []string{"up", "down", "left", "right", "enter", "tab", "esc"}
 
 // IsNavigationKey returns true if the key is a common navigation key
 func IsNavigationKey(msg tea.KeyPressMsg) bool {
