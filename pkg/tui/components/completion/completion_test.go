@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -521,4 +522,52 @@ func TestCompletionManagerAutoSubmit(t *testing.T) {
 			assert.False(t, selectedMsg.AutoSubmit, "should have auto submit false")
 		}
 	})
+}
+
+func TestLoaderDismissal(t *testing.T) {
+	t.Parallel()
+	for name, key := range map[string]tea.Msg{
+		"escape": tea.KeyPressMsg{Code: tea.KeyEsc},
+		"enter":  tea.KeyPressMsg{Code: tea.KeyEnter},
+		"tab":    tea.KeyPressMsg{Code: tea.KeyTab},
+		"close":  CloseMsg{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := New().(*manager)
+			loader := &Loader{Load: func(context.Context, bool) []Item { return []Item{{Label: "late"}} }}
+			c.Update(OpenMsg{Loader: loader, Items: []Item{{Label: "browse"}}})
+			require.True(t, c.loading)
+			result := loadedMsg{loader: loader, items: []Item{{Label: "late"}}}
+			c.Update(key)
+			assert.False(t, c.loading)
+			c.Update(result)
+			assert.False(t, c.Open())
+			c.Update(OpenMsg{Items: []Item{{Label: "help"}}})
+			c.Update(result)
+			assert.Equal(t, []Item{{Label: "help"}}, c.items)
+			assert.False(t, c.loading)
+		})
+	}
+}
+
+func TestLoaderRejectsEarlierScan(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	loader := &Loader{Load: func(context.Context, bool) []Item { return []Item{{Label: "full"}} }}
+	_, load := c.Update(OpenMsg{Loader: loader})
+	shallow := load()
+	c.Update(QueryMsg{Query: "f"})
+	c.Update(shallow)
+	assert.Empty(t, c.items)
+	assert.True(t, c.loading)
+	c.Update(loadedMsg{loader: loader, full: true, items: []Item{{Label: "full"}}})
+	assert.False(t, c.loading)
+	assert.Equal(t, []Item{{Label: "full"}}, c.items)
+	other := &Loader{Load: loader.Load}
+	c.Update(OpenMsg{Loader: other})
+	defer other.Close()
+	c.Update(loadedMsg{loader: loader, items: []Item{{Label: "late"}}})
+	assert.Empty(t, c.items)
+	assert.True(t, c.loading)
 }

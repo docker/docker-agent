@@ -90,13 +90,6 @@ type Editor interface {
 	EnterHistorySearch() (layout.Model, tea.Cmd)
 }
 
-// fileLoadResultMsg is sent when async file loading completes.
-type fileLoadResultMsg struct {
-	loadID     uint64
-	items      []completion.Item
-	isFullLoad bool // true for full load, false for initial shallow load
-}
-
 // historySearchState holds the state for incremental history search.
 type historySearchState struct {
 	active                   bool
@@ -146,12 +139,7 @@ type editor struct {
 	// pasteCounter tracks the next paste number for display purposes.
 	pasteCounter int
 
-	// fileLoadID is incremented each time we start a new file load to ignore stale results
-	fileLoadID uint64
-	// fileFullLoadStarted tracks whether we've started full file loading (triggered by typing)
-	fileFullLoadStarted bool
-	// fileLoadCancel cancels any in-progress file loading
-	fileLoadCancel context.CancelFunc
+	fileLoader *completion.Loader
 
 	// historySearch holds state for history search mode
 	historySearch historySearchState
@@ -768,42 +756,16 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		e.clearSuggestion()
 		return e, nil
-	case completion.ClosedMsg:
-		e.completionWord = ""
-		e.currentCompletion = nil
-		e.argumentPrefix = ""
-		e.refreshSuggestion()
-		// Invalidate results already queued when the popup closed.
-		e.fileLoadID++
-		e.fileFullLoadStarted = false
-		if e.fileLoadCancel != nil {
-			e.fileLoadCancel()
-			e.fileLoadCancel = nil
+	case completion.CloseMsg:
+		if msg.Loader == nil || msg.Loader == e.fileLoader {
+			e.endCompletion()
 		}
+		return e, nil
+	case completion.ClosedMsg:
+		e.endCompletion()
+		e.refreshSuggestion()
 		cmd := e.Focus()
 		return e, cmd
-
-	case fileLoadResultMsg:
-		// Ignore stale results from older loads.
-		if msg.loadID != e.fileLoadID {
-			return e, nil
-		}
-
-		// Always stop the loading indicator for the active load, even if it was cancelled/errored.
-		if msg.items == nil {
-			return e, core.CmdHandler(completion.SetLoadingMsg{Loading: false})
-		}
-		// For full load, replace items (keeping pinned); for initial, append
-		var itemsCmd tea.Cmd
-		if msg.isFullLoad {
-			itemsCmd = core.CmdHandler(completion.ReplaceItemsMsg{Items: msg.items})
-		} else {
-			itemsCmd = core.CmdHandler(completion.AppendItemsMsg{Items: msg.items})
-		}
-		return e, tea.Batch(
-			core.CmdHandler(completion.SetLoadingMsg{Loading: false}),
-			itemsCmd,
-		)
 	case completion.SelectionChangedMsg:
 		// Show the selected completion item as a suggestion in the editor.
 		e.clearSuggestion()
@@ -1096,11 +1058,7 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 		}
 		// Value no longer starts with the argument prefix (e.g. the command
 		// name itself was edited) - end the argument-completion session.
-		e.argumentPrefix = ""
-		e.currentCompletion = nil
-		e.completionWord = ""
-		e.clearSuggestion()
-		return core.CmdHandler(completion.CloseMsg{})
+		return e.closeCompletion()
 	}
 
 	currentWord := e.textarea.Word()
@@ -1108,44 +1066,24 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.currentCompletion != nil && strings.HasPrefix(currentWord, e.currentCompletion.Trigger()) {
 		e.completionWord = strings.TrimPrefix(currentWord, e.currentCompletion.Trigger())
 
-		// For @ completion, start full file loading when user starts typing (if not already started)
-		var loadCmd tea.Cmd
-		if e.currentCompletion.Trigger() == "@" && e.completionWord != "" && !e.fileFullLoadStarted {
-			loadCmd = e.startFileLoad(true)
-		}
-
-		queryCmd := core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
-		if loadCmd != nil {
-			return tea.Batch(queryCmd, loadCmd)
-		}
-		return queryCmd
+		return core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
 	}
-
-	e.completionWord = ""
-	e.clearSuggestion()
-	return core.CmdHandler(completion.CloseMsg{})
+	return e.closeCompletion()
 }
 
-func (e *editor) startFileLoad(full bool) tea.Cmd {
-	loader, ok := e.currentCompletion.(completions.AsyncLoader)
-	if !ok {
-		return nil
-	}
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-	e.fileFullLoadStarted = full
-	e.fileLoadID++
-	loadID := e.fileLoadID
-	return tea.Batch(
-		core.CmdHandler(completion.SetLoadingMsg{Loading: true}),
-		func() tea.Msg {
-			items := completions.LoadFileItems(ctx, loader, full)
-			return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: full}
-		},
-	)
+func (e *editor) endCompletion() {
+	e.fileLoader.Close()
+	e.fileLoader = nil
+	e.currentCompletion = nil
+	e.completionWord = ""
+	e.argumentPrefix = ""
+	e.clearSuggestion()
+}
+
+func (e *editor) closeCompletion() tea.Cmd {
+	loader := e.fileLoader
+	e.endCompletion()
+	return core.CmdHandler(completion.CloseMsg{Loader: loader})
 }
 
 func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
@@ -1163,12 +1101,7 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 			Pinned: true,
 		})
 
-		openCmd := e.openCompletion(c, items)
-
-		// Start initial shallow file loading immediately
-		loadCmd := e.startFileLoad(false)
-
-		return tea.Batch(openCmd, loadCmd)
+		return e.openCompletion(c, items)
 	}
 
 	return e.openCompletion(c, c.Items())
@@ -1179,8 +1112,16 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 // and argument-mode (TryStartArgumentCompletion), which supply different
 // item sets for the same completion source.
 func (e *editor) openCompletion(c completions.Completion, items []completion.Item) tea.Cmd {
+	e.fileLoader.Close()
+	e.fileLoader = nil
+	if loader, ok := c.(completions.AsyncLoader); ok && c.Trigger() == "@" {
+		e.fileLoader = &completion.Loader{Load: func(ctx context.Context, full bool) []completion.Item {
+			return completions.LoadFileItems(ctx, loader, full)
+		}}
+	}
 	e.currentCompletion = c
 	return core.CmdHandler(completion.OpenMsg{
+		Loader:    e.fileLoader,
 		Items:     items,
 		MatchMode: c.MatchMode(),
 	})
@@ -1716,7 +1657,7 @@ func (e *editor) EnterHistorySearch() (layout.Model, tea.Cmd) {
 	e.setTextareaHeight(e.textareaHeight())
 	return e, tea.Batch(
 		e.searchInput.Focus(),
-		core.CmdHandler(completion.CloseMsg{}),
+		e.closeCompletion(),
 	)
 }
 
@@ -1743,12 +1684,12 @@ func (e *editor) handleHistorySearchKey(msg tea.KeyPressMsg) (layout.Model, tea.
 			e.userTyped = false
 		}
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 
 	case key.Matches(msg, historySearchClose):
 		cmd := e.exitHistorySearch()
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 	}
 
 	var cmd tea.Cmd

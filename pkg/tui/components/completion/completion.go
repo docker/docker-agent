@@ -2,6 +2,7 @@ package completion
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 
@@ -41,14 +42,38 @@ type Item struct {
 	Disabled bool
 }
 
+// Loader belongs to one popup, even when editors share a completion manager.
+type Loader struct {
+	Load   func(context.Context, bool) []Item
+	cancel context.CancelFunc
+	closed bool
+}
+
+// Close invalidates queued results as soon as the editor dismisses the popup.
+func (l *Loader) Close() {
+	if l != nil {
+		l.closed = true
+		if l.cancel != nil {
+			l.cancel()
+		}
+	}
+}
+
+type loadedMsg struct {
+	loader *Loader
+	full   bool
+	items  []Item
+}
+
 type OpenMsg struct {
+	Loader    *Loader
 	Items     []Item
 	MatchMode MatchMode
 }
 
 type OpenedMsg struct{}
 
-type CloseMsg struct{}
+type CloseMsg struct{ Loader *Loader }
 
 type ClosedMsg struct{}
 
@@ -150,6 +175,8 @@ type manager struct {
 	scrollOffset         int
 	visible              bool
 	matchMode            MatchMode
+	loader               *Loader
+	full                 bool
 	loading              bool // true when async loading is in progress
 }
 
@@ -168,6 +195,30 @@ func (c *manager) Open() bool {
 	return c.visible
 }
 
+func (c *manager) close() {
+	c.loader.Close()
+	c.loader = nil
+	c.loading = false
+	c.visible = false
+}
+
+func (c *manager) startLoad(full bool) tea.Cmd {
+	l := c.loader
+	if l == nil || l.closed {
+		return nil
+	}
+	if l.cancel != nil {
+		l.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l.cancel = cancel
+	c.loading = true
+	c.full = full
+	return func() tea.Msg {
+		return loadedMsg{loader: l, full: full, items: l.Load(ctx, full)}
+	}
+}
+
 func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -180,9 +231,17 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		c.filterItems(c.query)
 		// Keep the popup visible even with no results - user can backspace to broaden the query
 		cmd := c.notifySelectionChanged()
+		if msg.Query != "" && c.loader != nil && !c.full {
+			return c, tea.Batch(cmd, c.startLoad(true))
+		}
 		return c, cmd
 
 	case OpenMsg:
+		if msg.Loader != nil && msg.Loader.closed {
+			return c, nil
+		}
+		c.close()
+		c.loader = msg.Loader
 		c.items = msg.Items
 		c.matchMode = msg.MatchMode
 		c.selected = 0
@@ -190,18 +249,35 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		c.query = "" // Reset query when opening new completion
 		c.filterItems(c.query)
 		c.visible = len(c.filteredItems) > 0
+		load := c.startLoad(false)
 		if !c.visible {
-			return c, nil
+			return c, load
 		}
 		return c, tea.Batch(
+			load,
 			core.CmdHandler(OpenedMsg{}),
 			c.notifySelectionChanged(),
 		)
 
 	case CloseMsg:
-		c.visible = false
-		c.loading = false
+		if msg.Loader == nil || msg.Loader == c.loader {
+			c.close()
+		}
 		return c, nil
+
+	case loadedMsg:
+		if msg.loader != c.loader || msg.loader.closed || msg.full != c.full {
+			return c, nil
+		}
+		c.loading = false
+		if msg.items == nil {
+			return c, nil
+		}
+		// Apply synchronously so a close cannot race a queued item update.
+		if msg.full {
+			return c.Update(ReplaceItemsMsg{Items: msg.items})
+		}
+		return c.Update(AppendItemsMsg{Items: msg.items})
 
 	case SetLoadingMsg:
 		c.loading = msg.Loading
@@ -270,7 +346,7 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		case key.Matches(msg, c.keyMap.Enter):
 			if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-				c.visible = false
+				c.close()
 				return c, core.CmdHandler(ClosedMsg{})
 			}
 			selectedItem := c.filteredItems[c.selected]
@@ -279,7 +355,7 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				// can't be submitted. Keep the popup open.
 				return c, nil
 			}
-			c.visible = false
+			c.close()
 			return c, tea.Sequence(
 				core.CmdHandler(SelectedMsg{
 					Value:      selectedItem.Value,
@@ -290,14 +366,14 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			)
 		case key.Matches(msg, c.keyMap.Tab):
 			if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-				c.visible = false
+				c.close()
 				return c, core.CmdHandler(ClosedMsg{})
 			}
 			selectedItem := c.filteredItems[c.selected]
 			if selectedItem.Disabled {
 				return c, nil
 			}
-			c.visible = false
+			c.close()
 			return c, tea.Sequence(
 				core.CmdHandler(SelectedMsg{
 					Value:      selectedItem.Value,
@@ -307,7 +383,7 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				core.CmdHandler(ClosedMsg{}),
 			)
 		case key.Matches(msg, c.keyMap.Escape):
-			c.visible = false
+			c.close()
 			return c, core.CmdHandler(ClosedMsg{})
 		}
 	}
