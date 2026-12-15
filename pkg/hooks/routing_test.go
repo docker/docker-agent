@@ -187,6 +187,36 @@ func TestRoutingEvaluatorDecision(t *testing.T) {
 	}
 }
 
+func TestRoutingEvaluatorHonoursProviderProbabilityTolerance(t *testing.T) {
+	t.Parallel()
+	gemini := choice("a", map[string]float64{"a": 0.99, "b": 0.004, "c": 0})
+	gemini.ProbabilityTolerance = 0.02
+	boundary := choice("a", map[string]float64{"a": 0.96, "b": 0.02, "c": 0})
+	boundary.ProbabilityTolerance = 0.02
+	wide := choice("a", map[string]float64{"a": 0.9, "b": 0.05, "c": 0})
+	wide.ProbabilityTolerance = 0.02
+	for name, tt := range map[string]struct {
+		result *evaluator.Result
+		agent  string
+		reason string
+	}{
+		"gemini sum within tolerance":  {gemini, "agent_a", ""},
+		"gemini sum at the boundary":   {boundary, "agent_a", ""},
+		"gemini sum outside tolerance": {wide, "fallback", FallbackInvalidResult},
+		"strict provider keeps 1e-3":   {choice("a", map[string]float64{"a": 0.99, "b": 0.004, "c": 0}), "fallback", FallbackInvalidResult},
+		"strict provider within 1e-3":  {choice("a", map[string]float64{"a": 0.9995, "b": 0, "c": 0}), "agent_a", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			out, err := runRouting(t, routingHandler(&fixedEvaluator{result: tt.result}), Input{AgentName: "root", TaskInput: "hello"})
+			require.NoError(t, err)
+			hso := out.HookSpecificOutput
+			assert.Equal(t, tt.agent, hso.Transition.Agent)
+			assert.Equal(t, tt.reason, hso.Metadata["fallback_reason"])
+		})
+	}
+}
+
 func TestRoutingEvaluatorTerminalErrorsDoNotFallBack(t *testing.T) {
 	t.Parallel()
 	_, err := runRouting(t, routingHandler(&fixedEvaluator{err: &evaluator.TerminalError{Err: errors.New("budget exceeded")}}), Input{AgentName: "root"})

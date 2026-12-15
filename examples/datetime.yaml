@@ -1,6 +1,6 @@
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Reports the current date and time in your preferred format
     instruction: |
       Use get_datetime whenever the user asks for the current date or time.

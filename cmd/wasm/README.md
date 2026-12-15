@@ -449,9 +449,9 @@ documents is rejected when the session is created.
   `mcp_catalog` and `background_agents` need a process, a filesystem, a
   socket or the host environment and are not registered.
 - **RAG**: all `type: rag` toolsets in a no-RAG build (see *Optional RAG*).
-  When enabled, a strategy `database` (nothing persists), `chunking.code_aware`
-  (tree-sitter needs cgo) and `respect_vcs: true` (no checkout) are
-  rejected; `docs` never reach the filesystem.
+  When enabled, a strategy `database` (nothing persists) and
+  `respect_vcs: true` (no checkout) are rejected; `docs` never reach the
+  filesystem. `chunking.code_aware` is supported via pure-Go `go/ast` chunking.
 - **Hooks**: `type: command` and the builtins that read files or run git.
 - **Local files**: `add_prompt_files`, `cache.path`, `skills`, `memory.path`,
   non-HTTP `openapi.url`.

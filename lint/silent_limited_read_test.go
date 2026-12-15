@@ -119,20 +119,21 @@ func TestSilentLimitedRead(t *testing.T) {
 		{"file modified after stat", `info, err := file.Stat(); if err != nil { return err }; if info.Size() > 1<<20 { return nil }; _ = file.Truncate(2<<20); body, _ := stream.ReadAll(stream.LimitReader(file, 1<<20)); ` + write, 1},
 		{"two sinks one unguarded", read + `if len(body) < 1<<20 { _ = disk.WriteFile("first", body, 0600) }; ` + write, 1},
 	}
-	files := coptest.ProgramFiles{"go.mod": "module fixture\n\ngo 1.27\n"}
+	files := coptest.ProgramFiles{
+		"go.mod":           "module fixture\n\ngo 1.27\n",
+		"cases/helpers.go": limitedReadHelpers,
+	}
 	for i, tc := range tests {
-		files[fmt.Sprintf("case%d/sample.go", i)] = limitedReadFixture + `
-func run(resp, other *http.Response, request *http.Request, file *disk.File, limit int64, enabled bool) error { ` + tc.body + ` }
-`
+		files[fmt.Sprintf("cases/case%d.go", i)] = fmt.Sprintf("%s\nfunc run%d(resp, other *http.Response, request *http.Request, file *disk.File, limit int64, enabled bool) error { %s }\n", limitedReadCaseImports, i, tc.body)
 	}
 	got := make(map[string]int)
 	for _, offense := range coptest.RunProgram(t, SilentLimitedRead, files) {
 		assert.Equal(t, "Lint/SilentLimitedRead", offense.CopName)
 		assert.Contains(t, offense.Message, "silently truncate")
-		got[filepath.Base(filepath.Dir(offense.Pos.Filename))]++
+		got[filepath.Base(offense.Pos.Filename)]++
 	}
 	for i, tc := range tests {
-		assert.Equal(t, tc.want, got[fmt.Sprintf("case%d", i)], tc.name)
+		assert.Equal(t, tc.want, got[fmt.Sprintf("case%d.go", i)], tc.name)
 	}
 }
 
@@ -170,7 +171,7 @@ func TestSilentLimitedReadResponseBodyHonorsContentLength(t *testing.T) {
 	assert.Equal(t, resp.ContentLength, int64(len(body)))
 }
 
-const limitedReadFixture = `package fixture
+const limitedReadCaseImports = `package fixture
 import (
  "bytes"
  "encoding/json"
@@ -184,6 +185,16 @@ var _ = strings.NewReader
 var _ = bytes.TrimSpace
 var _ = json.Unmarshal
 var _ = fmt.Errorf
+var _ = stream.ReadAll
+var _ = http.StatusOK
+var _ = disk.ErrInvalid
+`
+
+const limitedReadHelpers = `package fixture
+import (
+ stream "io"
+ disk "os"
+)
 var otherData = []byte("other")
 var readAll = stream.ReadAll
 func consume(any) {}

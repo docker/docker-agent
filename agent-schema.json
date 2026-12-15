@@ -3415,7 +3415,7 @@
         "provider": {
           "type": "string",
           "minLength": 1,
-          "description": "Evaluator backend (typesafe or openai Decisions), or a named provider."
+          "description": "Evaluator backend (typesafe, openai or google Decisions), or a named provider."
         },
         "model": {
           "type": "string",
@@ -3435,7 +3435,7 @@
         },
         "base_url": {
           "type": "string",
-          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions."
+          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions; Google defaults to https://generativelanguage.googleapis.com with /v1beta/decisions."
         },
         "endpoint": {
           "type": "string",
@@ -3443,7 +3443,7 @@
         },
         "token_key": {
           "type": "string",
-          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY or OPENAI_API_KEY)."
+          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY with GEMINI_API_KEY as a fallback for google)."
         },
         "bypass_models_gateway": {
           "type": "boolean",

@@ -25,6 +25,7 @@ import (
 const (
 	defaultBaseURL = "https://api.typesafe.ai"
 	openAIBaseURL  = "https://api.openai.com/v1"
+	googleBaseURL  = "https://generativelanguage.googleapis.com"
 	defaultTimeout = 10 * time.Second
 )
 
@@ -40,6 +41,8 @@ func New(ctx context.Context, cfg latest.EvaluatorConfig, env environment.Provid
 		defaultURL, path, tokenKey = defaultBaseURL, "/v1/systemone", "TYPESAFE_API_KEY"
 	case "openai":
 		defaultURL, path, tokenKey = openAIBaseURL, "/v1/decisions", "OPENAI_API_KEY"
+	case "google":
+		defaultURL, path, tokenKey = googleBaseURL, "/v1beta/decisions", "GOOGLE_API_KEY"
 	default:
 		return nil, errors.New("unsupported evaluator provider")
 	}
@@ -51,7 +54,7 @@ func New(ctx context.Context, cfg latest.EvaluatorConfig, env environment.Provid
 	endpoint := cfg.Endpoint
 	if endpoint == "" {
 		endpoint = strings.TrimRight(baseURL, "/")
-		if cfg.Provider == "openai" && strings.HasSuffix(endpoint, "/v1") {
+		if (cfg.Provider == "openai" && strings.HasSuffix(endpoint, "/v1")) || (cfg.Provider == "google" && strings.HasSuffix(endpoint, "/v1beta")) {
 			endpoint += "/decisions"
 		} else {
 			endpoint += path
@@ -94,14 +97,17 @@ func New(ctx context.Context, cfg latest.EvaluatorConfig, env environment.Provid
 		officialPricing: endpoint == openAIBaseURL+"/decisions",
 		provider:        cfg.Provider, baseURL: baseURL, modelOpts: modelOpts,
 	}
-	// TypeSafe's base URL has no version suffix.
-	if cfg.Provider == "typesafe" {
-		connection.officialPricing = endpoint == defaultBaseURL+path
+	// OpenAI's base URL carries a version suffix; the others do not.
+	if cfg.Provider != "openai" {
+		connection.officialPricing = endpoint == defaultURL+path
 	}
 	if connection.timeout == 0 {
 		connection.timeout = defaultTimeout
 	}
-	result := assessment{resultType: cfg.Type, questionType: cfg.Type}
+	result := assessment{resultType: cfg.Type, questionType: cfg.Type, sumTolerance: roundingTolerance}
+	if cfg.Provider == "google" {
+		result.sumTolerance = googleSumTolerance
+	}
 	switch cfg.Type {
 	case "boolean":
 		result.questionType = "noul"
@@ -126,5 +132,9 @@ func New(ctx context.Context, cfg latest.EvaluatorConfig, env environment.Provid
 	if err != nil {
 		return nil, errors.New("invalid evaluator question")
 	}
-	return &typesafe{evaluatorClient: connection, assessment: result, question: questionJSON}, nil
+	backend := typesafe{evaluatorClient: connection, assessment: result, question: questionJSON}
+	if cfg.Provider == "google" {
+		return &google{backend}, nil
+	}
+	return &backend, nil
 }

@@ -7,16 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
-
-	"github.com/pb33f/libopenapi"
-	"github.com/pb33f/libopenapi/datamodel/high/base"
-	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
 
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -133,7 +129,7 @@ func (t *ToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
 }
 
 // fetchSpec retrieves and parses the OpenAPI specification from the configured URL.
-func (t *ToolSet) fetchSpec(ctx context.Context) (*v3.Document, error) {
+func (t *ToolSet) fetchSpec(ctx context.Context) (*openAPIDocument, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.specURL, http.NoBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -164,68 +160,28 @@ func (t *ToolSet) fetchSpec(ctx context.Context) (*v3.Document, error) {
 		return nil, errors.New("OpenAPI spec exceeds 10MB size limit")
 	}
 
-	doc, err := libopenapi.NewDocument(body)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse OpenAPI spec: %w", err)
-	}
-
-	model, buildErr := doc.BuildV3Model()
-	if buildErr != nil {
-		// Log validation issues but don't fail — some valid OpenAPI 3.1
-		// features may not be fully supported by the validator.
-		slog.WarnContext(ctx, "OpenAPI spec validation reported issues; proceeding anyway", "url", t.specURL, "error", buildErr)
-	}
-
-	if model == nil {
-		return nil, errors.New("failed to build OpenAPI V3 model from spec")
-	}
-
-	return &model.Model, nil
+	return parseOpenAPISpec(body)
 }
 
 // buildTools converts an OpenAPI spec into a list of tools.
-func (t *ToolSet) buildTools(spec *v3.Document) ([]tools.Tool, error) {
+func (t *ToolSet) buildTools(spec *openAPIDocument) ([]tools.Tool, error) {
 	baseURL, err := t.resolveBaseURL(spec)
 	if err != nil {
 		return nil, err
 	}
 
 	var result []tools.Tool
-	if spec.Paths != nil && spec.Paths.PathItems != nil {
-		for path, pathItem := range spec.Paths.PathItems.FromOldest() {
-			for method, op := range pathOperations(pathItem) {
-				result = append(result, t.operationToTool(baseURL, path, method, op))
-			}
+	for _, pathItem := range spec.Paths {
+		for _, op := range pathItem.Operations {
+			result = append(result, t.operationToTool(baseURL, pathItem.Path, op.Method, op.Operation))
 		}
 	}
 
 	return result, nil
 }
 
-// pathOperations returns all non-nil operations for a path item.
-func pathOperations(item *v3.PathItem) map[string]*v3.Operation {
-	all := map[string]*v3.Operation{
-		http.MethodGet:     item.Get,
-		http.MethodPost:    item.Post,
-		http.MethodPut:     item.Put,
-		http.MethodPatch:   item.Patch,
-		http.MethodDelete:  item.Delete,
-		http.MethodHead:    item.Head,
-		http.MethodOptions: item.Options,
-	}
-
-	ops := make(map[string]*v3.Operation, len(all))
-	for m, op := range all {
-		if op != nil {
-			ops[m] = op
-		}
-	}
-
-	return ops
-}
-
 // resolveBaseURL determines the base URL for API requests.
-func (t *ToolSet) resolveBaseURL(spec *v3.Document) (string, error) {
+func (t *ToolSet) resolveBaseURL(spec *openAPIDocument) (string, error) {
 	if len(spec.Servers) > 0 && spec.Servers[0].URL != "" {
 		serverURL := spec.Servers[0].URL
 
@@ -257,7 +213,7 @@ func (t *ToolSet) resolveBaseURL(spec *v3.Document) (string, error) {
 }
 
 // operationToTool converts a single OpenAPI operation to a tool.
-func (t *ToolSet) operationToTool(baseURL, path, method string, op *v3.Operation) tools.Tool {
+func (t *ToolSet) operationToTool(baseURL, path, method string, op *openAPIOperation) tools.Tool {
 	name := operationToolName(path, method, op)
 	desc := operationDescription(path, method, op)
 	schema := operationSchema(op)
@@ -287,16 +243,16 @@ func (t *ToolSet) operationToTool(baseURL, path, method string, op *v3.Operation
 }
 
 // operationToolName returns a tool name derived from the operationId or the method+path.
-func operationToolName(path, method string, op *v3.Operation) string {
-	if op.OperationId != "" {
-		return sanitizeToolName(op.OperationId)
+func operationToolName(path, method string, op *openAPIOperation) string {
+	if op.OperationID != "" {
+		return sanitizeToolName(op.OperationID)
 	}
 
 	return sanitizeToolName(strings.ToLower(method) + "_" + path)
 }
 
 // operationDescription returns a human-readable description for the operation.
-func operationDescription(path, method string, op *v3.Operation) string {
+func operationDescription(path, method string, op *openAPIOperation) string {
 	if op.Summary != "" {
 		return op.Summary
 	}
@@ -312,33 +268,30 @@ func operationDescription(path, method string, op *v3.Operation) string {
 }
 
 // operationSchema builds a JSON Schema object describing the tool parameters.
-func operationSchema(op *v3.Operation) map[string]any {
+func operationSchema(op *openAPIOperation) map[string]any {
 	properties := map[string]any{}
 	var required []string
 
 	// Path and query parameters.
 	for _, p := range op.Parameters {
-		if p == nil {
-			continue
-		}
-
-		prop := schemaProxyToProperty(p.Schema)
+		prop := make(map[string]any, len(p.Schema)+1)
+		maps.Copy(prop, p.Schema)
 		if p.Description != "" {
 			prop["description"] = p.Description
 		}
 
 		properties[p.Name] = prop
-		if p.Required != nil && *p.Required {
+		if p.Required {
 			required = append(required, p.Name)
 		}
 	}
 
 	// JSON request body properties (prefixed with "body_").
-	if body := requestBodySchema(op); body != nil {
-		for name, propProxy := range body.Properties.FromOldest() {
-			properties["body_"+name] = schemaProxyToProperty(propProxy)
+	if op.RequestBody != nil {
+		for _, prop := range op.RequestBody.Properties {
+			properties["body_"+prop.Name] = prop.Schema
 		}
-		for _, req := range body.Required {
+		for _, req := range op.RequestBody.Required {
 			required = append(required, "body_"+req)
 		}
 	}
@@ -352,82 +305,6 @@ func operationSchema(op *v3.Operation) map[string]any {
 	}
 
 	return schema
-}
-
-// requestBodySchema extracts the JSON schema from an operation's request body, if any.
-func requestBodySchema(op *v3.Operation) *base.Schema {
-	if op.RequestBody == nil || op.RequestBody.Content == nil {
-		return nil
-	}
-
-	jsonContent, ok := op.RequestBody.Content.Get("application/json")
-	if !ok || jsonContent.Schema == nil {
-		return nil
-	}
-
-	s := jsonContent.Schema.Schema()
-	if s == nil || s.Properties == nil {
-		return nil
-	}
-
-	return s
-}
-
-// schemaProxyToProperty converts a libopenapi SchemaProxy to a JSON Schema property map.
-func schemaProxyToProperty(proxy *base.SchemaProxy) map[string]any {
-	if proxy == nil {
-		return map[string]any{"type": "string"}
-	}
-
-	s := proxy.Schema()
-	if s == nil {
-		return map[string]any{"type": "string"}
-	}
-
-	prop := map[string]any{
-		"type": schemaType(s),
-	}
-
-	if s.Description != "" {
-		prop["description"] = s.Description
-	}
-	if len(s.Enum) > 0 {
-		enumValues := make([]any, 0, len(s.Enum))
-		for _, node := range s.Enum {
-			if node != nil {
-				enumValues = append(enumValues, yamlNodeToValue(node, node.Value))
-			}
-		}
-		prop["enum"] = enumValues
-	}
-	if s.Default != nil {
-		prop["default"] = yamlNodeToValue(s.Default, s.Default.Value)
-	}
-
-	return prop
-}
-
-// schemaType returns the JSON Schema type string for an OpenAPI schema.
-// Defaults to "string" when the type is unspecified.
-func schemaType(s *base.Schema) string {
-	if len(s.Type) > 0 {
-		return s.Type[0]
-	}
-
-	return "string"
-}
-
-type nodeDecoder interface {
-	Decode(target any) error
-}
-
-// yamlNodeToValue preserves decoded types, falling back to the raw value on error.
-func yamlNodeToValue(node nodeDecoder, fallback string) any {
-	var v any
-	if err := node.Decode(&v); err != nil {
-		return fallback
-	}
-	return v
 }
 
 // sanitizeToolName converts a string into a valid tool name.

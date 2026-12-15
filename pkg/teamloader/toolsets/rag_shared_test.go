@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/rag/strategy"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -107,30 +108,31 @@ agents:
 	require.NoError(t, err)
 	defer func() { assert.NoError(t, tm.StopToolSets(t.Context())) }()
 
+	startCtx := strategy.WithWatchDebounce(t.Context(), 25*time.Millisecond)
 	for _, name := range tm.AgentNames() {
 		a, err := tm.Agent(name)
 		require.NoError(t, err)
 		for _, ts := range a.ToolSets() {
 			s, ok := tools.As[*tools.StartableToolSet](ts)
 			require.True(t, ok)
-			require.NoError(t, s.Start(t.Context()))
+			require.NoError(t, s.Start(startCtx))
 		}
 	}
 	assert.Equal(t, 1, embedder.count("first version"), "initial indexing runs once")
 
-	// Retry writes after the watcher's 2s debounce, but observe completion promptly.
+	// Retry writes after the watcher's debounce, but observe completion promptly.
 	var lastWrite time.Time
 	require.Eventually(t, func() bool {
 		if embedder.count("second version") > 0 {
 			return true
 		}
-		if time.Since(lastWrite) >= 3*time.Second {
+		if time.Since(lastWrite) >= 75*time.Millisecond {
 			_ = os.WriteFile(note, []byte("second version"), 0o644)
 			lastWrite = time.Now()
 		}
 		return false
-	}, 30*time.Second, 10*time.Millisecond)
+	}, 10*time.Second, 10*time.Millisecond)
 	// Give any duplicate watcher time past its debounce to fire.
-	assert.Never(t, func() bool { return embedder.count("second version") > 1 }, 3*time.Second, 100*time.Millisecond,
+	assert.Never(t, func() bool { return embedder.count("second version") > 1 }, 150*time.Millisecond, 15*time.Millisecond,
 		"a change is re-embedded once")
 }

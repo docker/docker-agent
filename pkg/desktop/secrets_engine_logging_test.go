@@ -63,6 +63,27 @@ func TestSecretsEngineFailureLogging(t *testing.T) {
 		})
 	}
 
+	t.Run("an engine that does not answer the ping is warned about with a hint", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			engine, logs := newLoggingEngine(t, &fakeEngine{pingBlock: true})
+
+			_, _ = engine.fetch(t.Context())
+			assert.Equal(t, 1, countFailureLogs(logs, "WARN"))
+			assert.Contains(t, logs.String(), "hint=")
+		})
+	})
+
+	t.Run("a denied authorization is warned about", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			engine, logs := newLoggingEngine(t, &fakeEngine{denied: true})
+
+			_, _ = engine.fetch(t.Context())
+			assert.Equal(t, 1, countFailureLogs(logs, "WARN"))
+		})
+	})
+
 	t.Run("a missing Docker Desktop logs the SDK's hint", func(t *testing.T) {
 		t.Parallel()
 		synctest.Test(t, func(t *testing.T) {

@@ -75,6 +75,17 @@ and evaluation judge factory pass runtime gateway options automatically.
 `bypass_models_gateway: true` opts an evaluator out, requiring its direct key.
 No provider credentials are requested or leaked on gateway calls.
 
+## Gemini Decisions
+
+`provider: google` posts to `/v1beta/decisions` on
+`https://generativelanguage.googleapis.com`. It reuses TypeSafe's question and
+answer shapes but sends the state as a text `input`, authenticates direct calls
+with the `x-goog-api-key` header, and accepts a response with no `model` (the
+requested model is reported). Keys resolve like Google chat models:
+`GOOGLE_API_KEY`, then `GEMINI_API_KEY`. Probability sums are accepted within
+0.02, `total_input_tokens` is the usage input count, and blocked inputs are
+reported as errors naming only the documented reason.
+
 ## Usage observation and pricing
 
 `Result.Cost` is an estimated USD charge, with `nil` indicating unknown usage or
@@ -85,7 +96,8 @@ future versions are not guessed. Set `EvaluatorConfig.Cost` to override pricing,
 including for custom endpoints; an empty cost object explicitly means free.
 OpenAI Decisions `gpt-6-luna` uses its endpoint-specific base rate of $0.10/M
 input tokens (output free), not chat pricing. Regional/long-context modifiers may
-increase that charge. Official upstream pricing is retained through a gateway;
+increase that charge. Gemini Decisions `gemini-decision-1` costs $0.10/M input
+tokens on the official endpoint. Official upstream pricing is retained through a gateway;
 custom upstreams require overrides. Overrides are copied when constructing the client. Cache prices are unused.
 
 Observe request accounting independently of answer validity:

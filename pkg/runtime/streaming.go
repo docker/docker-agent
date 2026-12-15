@@ -129,6 +129,7 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	}()
 
 	var idleTimer *time.Timer
+	var idleDeadline time.Time
 	var idleC <-chan time.Time
 	if idleTimeout != latest.DisabledStreamIdleTimeout {
 		idleTimer = time.NewTimer(idleTimeout)
@@ -138,6 +139,8 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 
 	messageID := uuid.NewV4().String()
 	draft.begin(messageID)
+	draft.startCheckpointing()
+	defer draft.stopCheckpointing(ctx)
 	var fullContent strings.Builder
 	var fullReasoningContent strings.Builder
 	var thinkingSignature string
@@ -257,21 +260,34 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 		sess.SetUsage(input, messageUsage.OutputTokens)
 	}
 
+	failIdleStream := func() (streamResult, error) {
+		slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
+			"agent", a.Name(),
+			"session_id", sess.ID,
+			"idle_timeout", idleTimeout,
+		)
+		// Cancel the HTTP request context so Go's transport closes the
+		// underlying TCP connection and unblocks the reader goroutine.
+		if cancelStream != nil {
+			cancelStream(errStreamIdle)
+		}
+		retractStreamed()
+		return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
+			idleTimeout, errStreamIdle)
+	}
+
+	resetIdle := true
 mainLoop:
 	for {
 		// Bound each wait for the next chunk, not the time spent on the last
 		// one: storing it is not the model stalling.
-		if idleTimer != nil {
-			if !idleTimer.Stop() {
-				select {
-				case <-idleTimer.C:
-				default:
-				}
-			}
+		if idleTimer != nil && resetIdle {
+			idleDeadline = time.Now().Add(idleTimeout)
 			idleTimer.Reset(idleTimeout)
 		}
 		select {
 		case res := <-recvCh:
+			resetIdle = true
 			if errors.Is(res.err, io.EOF) {
 				break mainLoop
 			}
@@ -500,25 +516,30 @@ mainLoop:
 				providerFinishReason = choice.FinishReason
 			}
 
+		case <-draft.checkpointC():
+			if idleTimer == nil {
+				draft.flushCheckpoint(ctx)
+			} else {
+				// Preserve the remaining provider wait, excluding time in the store.
+				remaining := time.Until(idleDeadline)
+				if remaining <= 0 {
+					// Both timers may be ready; do not revive an expired stream.
+					return failIdleStream()
+				}
+				idleTimer.Stop()
+				draft.flushCheckpoint(ctx)
+				idleDeadline = time.Now().Add(remaining)
+				idleTimer.Reset(remaining)
+			}
+			resetIdle = false
+
 		case <-ctx.Done():
 			// Context cancelled (SIGTERM, Ctrl+C, or the caller cancelling the
 			// stream). Return promptly so graceful shutdown can proceed.
 			return failedResult(), ctx.Err()
 
 		case <-idleC:
-			slog.WarnContext(ctx, "Model stream stalled: no data received within idle timeout",
-				"agent", a.Name(),
-				"session_id", sess.ID,
-				"idle_timeout", idleTimeout,
-			)
-			// Cancel the HTTP request context so Go's transport closes the
-			// underlying TCP connection and unblocks the reader goroutine.
-			if cancelStream != nil {
-				cancelStream(errStreamIdle)
-			}
-			retractStreamed()
-			return failedResult(), fmt.Errorf("model stream stalled after %s with no data: %w",
-				idleTimeout, errStreamIdle)
+			return failIdleStream()
 		}
 	}
 

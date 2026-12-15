@@ -74,13 +74,26 @@ func GetTokenWithSource(ctx context.Context) (string, Source) {
 		return token, source
 	}
 
+	start := time.Now()
 	if token, _, ok := secretsEngineToken(ctx); ok {
 		return token, SourceSecretsEngine
 	}
 
+	token, source, found := fallbackToken(ctx)
+	if !found {
+		// A prompt answered after the fast lookup gave up is still worth the wait when nothing else works.
+		if engineToken, _, ok := awaitSecretsEngineToken(ctx, start); ok {
+			return engineToken, SourceSecretsEngine
+		}
+	}
+	return token, source
+}
+
+// fallbackToken tries the sources after the secrets engine. It reports whether the token it returns is usable.
+func fallbackToken(ctx context.Context) (string, Source, bool) {
 	token, err := fetchToken(ctx)
 	if err == nil && usable(token) && remember(token, SourceDesktop) {
-		return token, SourceDesktop
+		return token, SourceDesktop, true
 	}
 
 	logUnusableToken(ctx, token, err)
@@ -91,28 +104,28 @@ func GetTokenWithSource(ctx context.Context) (string, Source) {
 	// token is served without it being asked again.
 	minted, mintErr := mintToken(ctx)
 	if mintErr == nil && usable(minted) && remember(minted, SourceMinted) {
-		return minted, SourceMinted
+		return minted, SourceMinted, true
 	}
 	slog.DebugContext(ctx, "Could not mint a Docker token from the credential store", "error", mintErr)
 
 	// Signed out: a forced refresh can't help and would delay every caller.
 	if token == "" && !isLoggedIn(ctx) {
-		return "", SourceNone
+		return "", SourceNone, false
 	}
 
 	if fresh := forceTokenRefresh(ctx); fresh != "" && remember(fresh, SourceDesktop) {
 		slog.InfoContext(ctx, "Recovered a fresh token from Docker Desktop",
 			"fingerprint", tokenFingerprint(fresh))
-		return fresh, SourceDesktop
+		return fresh, SourceDesktop, true
 	}
 	if token == "" || wasRejected(token) {
 		slog.WarnContext(ctx, "Token refresh failed, no token available")
-		return "", SourceNone
+		return "", SourceNone, false
 	}
 	slog.WarnContext(ctx, "Token refresh failed, sending a token that expired or is about to",
 		"fingerprint", tokenFingerprint(token),
 		"expires_in", expiresIn(token))
-	return token, SourceDesktop
+	return token, SourceDesktop, false
 }
 
 // InvalidateToken forgets token, everywhere it may be cached, so the next

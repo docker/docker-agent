@@ -18,7 +18,7 @@
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: An assistant whose tool results are capped at ~2000 tokens each.
     instruction: |
       You are a helpful assistant with shell access. Use it to inspect the

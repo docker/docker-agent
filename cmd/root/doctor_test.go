@@ -789,6 +789,87 @@ agents:
 	assert.Contains(t, output, "evaluators")
 }
 
+func TestDoctorGoogleEvaluator(t *testing.T) {
+	t.Parallel()
+	write := func(t *testing.T, choices string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "agent.yaml")
+		require.NoError(t, os.WriteFile(path, []byte(`
+evaluators:
+  risk:
+    provider: google
+    model: gemini-decision-1
+    type: choice
+    instructions: Assess risk.
+    choices: `+choices+`
+agents:
+  root:
+    model: openai/gpt-5-mini
+    hooks:
+      tool_guard:
+        - hooks:
+            - type: evaluator
+              evaluator: risk
+              evaluator_policy:
+                decisions: {unsafe: deny}
+                min_probability: 0.9
+                fallback: ask
+`), 0o600))
+		return path
+	}
+
+	t.Run("gemini key satisfies the default", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.NoError(t, err, output)
+		assert.NotContains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("missing key", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test"}, nil, nil))
+		require.Error(t, err)
+		assert.Contains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("blank keys are missing", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "}, nil, nil))
+		require.Error(t, err)
+		assert.Contains(t, output, "GOOGLE_API_KEY")
+	})
+	t.Run("blank google key falls back to gemini", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " ", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.NoError(t, err, output)
+	})
+	t.Run("blank value shadows a lower-priority source", func(t *testing.T) {
+		t.Parallel()
+		for name, osEnv := range map[string]map[string]string{
+			"blank variable": {"OPENAI_API_KEY": "test", "GOOGLE_API_KEY": " "},
+			"blank override": {"OPENAI_API_KEY": "test", "DOCKER_AGENT_ENV_GOOGLE_API_KEY": " "},
+		} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				osProvider := environment.NewMapEnvProvider(osEnv)
+				fileProvider := environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "from-file"})
+				output, err := executeDoctor(t, []string{write(t, `{safe: "", unsafe: ""}`)}, withDoctorTestEnv(nil, nil, nil), func(f *doctorFlags) {
+					f.runConfig.EnvProviderForTests = environment.NewPrefixedProvider(osProvider, fileProvider)
+					f.sourcesForTests = []environment.Source{{Name: "environment", Provider: osProvider}, {Name: "env-file", Provider: fileProvider}}
+				})
+				require.Error(t, err)
+				assert.Contains(t, output, "GOOGLE_API_KEY")
+			})
+		}
+	})
+	t.Run("invalid option key", func(t *testing.T) {
+		t.Parallel()
+		output, err := executeDoctor(t, []string{"--json", write(t, `{" safe": "", unsafe: ""}`)}, withDoctorTestEnv(map[string]string{"OPENAI_API_KEY": "test", "GEMINI_API_KEY": "test"}, nil, nil))
+		require.Error(t, err)
+		var report doctorReport
+		require.NoError(t, json.Unmarshal([]byte(output), &report))
+		assert.Contains(t, report.Issues, `evaluators.risk: choice name " safe" is not a valid Gemini option key`)
+	})
+}
+
 func TestDoctorEvaluatorResolutionErrors(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {

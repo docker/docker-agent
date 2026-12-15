@@ -73,12 +73,21 @@ func (p *openAI) Evaluate(ctx context.Context, state any) (*evaluator.Result, er
 	return p.evaluate(ctx, state, p.payload, p.result)
 }
 
-func (p *openAI) payload(rawState json.RawMessage) ([]byte, error) {
+// textInput renders state as Decisions text input: strings verbatim, objects and arrays as JSON.
+func textInput(rawState json.RawMessage) (string, error) {
 	input := string(rawState)
 	if rawState[0] == '"' {
 		if err := json.Unmarshal(rawState, &input); err != nil {
-			return nil, err
+			return "", err
 		}
+	}
+	return input, nil
+}
+
+func (p *openAI) payload(rawState json.RawMessage) ([]byte, error) {
+	input, err := textInput(rawState)
+	if err != nil {
+		return nil, err
 	}
 	// Consumers supply arbitrary JSON state, not native Decisions messages.
 	return json.Marshal(struct {

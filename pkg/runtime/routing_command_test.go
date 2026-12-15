@@ -31,8 +31,8 @@ func TestRoutingCommandExample(t *testing.T) {
 		wantAnswer  string
 		wantRouting bool
 	}{
-		{"Diagnose this distributed DEADLOCK", "gpt-5 answer", true},
-		{"What does EXPOSE do?", "gpt-5-mini answer", false},
+		{"Diagnose this distributed DEADLOCK", "gpt-5.4 answer", true},
+		{"What does EXPOSE do?", "gpt-5.4-mini answer", false},
 	} {
 		t.Run(tt.request, func(t *testing.T) {
 			t.Parallel()
@@ -57,7 +57,7 @@ func TestRoutingCommandExample(t *testing.T) {
 			assert.Equal(t, tt.wantRouting, len(routeEvents(events)) == 1)
 			assert.Equal(t, tt.wantAnswer, sess.GetLastAssistantMessageContent())
 			if tt.wantRouting {
-				assert.Zero(t, providers["gpt-5-mini"].calls.Load(), "the routed-away agent never calls its model")
+				assert.Zero(t, providers["gpt-5.4-mini"].calls.Load(), "the routed-away agent never calls its model")
 			}
 		})
 	}
