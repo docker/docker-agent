@@ -42,7 +42,7 @@ func TestSSEInspectorOnlyReceivesCompleteMessages(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
-func TestTaskSSETrackedResponse(t *testing.T) {
+func TestTaskSSEResponseRouting(t *testing.T) {
 	t.Parallel()
 	const headers = "id: 42\nretry: 1000\nevent: message\ndata: "
 	const response = `{"jsonrpc":"2.0","id":7,"result":{"resultType":"task","taskId":"job-7","status":"working","createdAt":"2026-01-01T00:00:00Z","lastUpdatedAt":"2026-01-01T00:00:00Z","ttlMs":60000}}`
@@ -52,16 +52,28 @@ func TestTaskSSETrackedResponse(t *testing.T) {
 		{"resumed", "tools/call", ""},
 		{"different stream", "tools/call", "tools/list"},
 		{"unsupported request", "tools/list", "tools/call"},
+		{"untracked GET resume", "", ""},
+		{"untracked POST", "", "tools/call"},
+		{"unsupported POST", "", "tools/list"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			tasks := &taskClient{created: make(map[string]*taskData), tokenPrefix: "test"}
-			transport := &taskHTTPTransport{tasks: tasks, pendingMethods: map[string]string{"7": tc.tracked}}
+			transport := &taskHTTPTransport{tasks: tasks, pendingMethods: map[string]string{"8": "tools/list"}}
+			if tc.tracked != "" {
+				transport.trackPendingMethod("7", tc.tracked)
+			}
 			body := transport.wrapSSE(io.NopCloser(strings.NewReader(headers+response+"\n\n")), tc.stream)
 			defer body.Close()
 			data, err := io.ReadAll(body)
-			assert.Empty(t, transport.pendingMethods)
-			if tc.tracked == "tools/list" {
+			assert.Equal(t, map[string]string{"8": "tools/list"}, transport.pendingMethods)
+			switch {
+			case tc.tracked == "" && tc.stream == "":
+				require.NoError(t, err)
+				assert.Equal(t, headers+response+"\n\n", string(data))
+				assert.Empty(t, tasks.created)
+				return
+			case tc.tracked == "tools/list" || (tc.tracked == "" && tc.stream == "tools/list"):
 				require.ErrorContains(t, err, `unexpected CreateTaskResult for method "tools/list"`)
 				assert.Empty(t, data)
 				assert.Empty(t, tasks.created)
