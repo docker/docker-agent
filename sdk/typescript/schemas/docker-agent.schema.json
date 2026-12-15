@@ -6424,6 +6424,12 @@
         "title": {
           "type": "string"
         },
+        "title_version": {
+          "type": "integer"
+        },
+        "title_source": {
+          "type": "string"
+        },
         "created_at": {
           "type": "string",
           "format": "date-time"
@@ -6574,6 +6580,12 @@
           "type": "string"
         },
         "title": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "source": {
           "type": "string"
         }
       },
@@ -7703,6 +7715,12 @@
           "type": "string"
         },
         "title": {
+          "type": "string"
+        },
+        "title_version": {
+          "type": "integer"
+        },
+        "title_source": {
           "type": "string"
         }
       },

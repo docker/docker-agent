@@ -1,14 +1,10 @@
 package chat
 
 import (
-	"errors"
-	"log/slog"
-
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
 	"github.com/atotto/clipboard"
 
-	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
@@ -29,9 +25,14 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 	if p.sidebar.IsEditingTitle() {
 		switch msg.Key().Code {
 		case tea.KeyEnter:
+			prevEditID := p.sidebar.PendingTitleEditID()
 			newTitle := p.sidebar.CommitTitleEdit()
-			cmd := p.persistSessionTitle(newTitle)
+			editID := p.sidebar.PendingTitleEditID()
 			focusCmd := core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelEditor})
+			if editID == 0 || editID == prevEditID {
+				return p, focusCmd
+			}
+			cmd := p.persistSessionTitle(newTitle, editID)
 			return p, tea.Batch(cmd, focusCmd)
 		case tea.KeyEscape:
 			p.sidebar.CancelTitleEdit()
@@ -81,16 +82,25 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 	return p, cmd
 }
 
+type titlePersistFailedMsg struct {
+	inputResult
+
+	editID      uint64
+	failedTitle string
+	err         error
+}
+
 // persistSessionTitle saves the new session title to the store
-func (p *chatPage) persistSessionTitle(newTitle string) tea.Cmd {
+func (p *chatPage) persistSessionTitle(newTitle string, editID uint64) tea.Cmd {
+	scope, application, ctx, routingID := p.inputScope, p.app, p.ctx(), p.routingID
 	return func() tea.Msg {
-		if err := p.app.UpdateSessionTitle(p.ctx(), newTitle); err != nil {
-			// Show warning if title generation is in progress
-			if errors.Is(err, app.ErrTitleGenerating) {
-				return notification.ShowMsg{Text: "Title is being generated, please wait", Type: notification.TypeWarning}
-			}
-			slog.Warn("Failed to persist session title", "title", newTitle, "error", err)
-			return nil
+		if err := application.UpdateSessionTitle(ctx, newTitle); err != nil {
+			return routeInputResult(routingID, titlePersistFailedMsg{
+				inputResult: inputResult{scope: scope},
+				editID:      editID,
+				failedTitle: newTitle,
+				err:         err,
+			})
 		}
 		return nil
 	}

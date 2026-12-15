@@ -475,13 +475,16 @@ func (s *Server) updateSessionTitle(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
-	if err := s.sm.UpdateSessionTitle(c.Request().Context(), sessionID, req.Title); err != nil {
+	titleState, err := s.sm.UpdateSessionTitleWithState(c.Request().Context(), sessionID, req.Title)
+	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to update session title: %v", err))
 	}
 
 	return c.JSON(http.StatusOK, api.UpdateSessionTitleResponse{
-		ID:    sessionID,
-		Title: req.Title,
+		ID:           sessionID,
+		Title:        titleState.Title,
+		TitleVersion: titleState.Version,
+		TitleSource:  titleState.Source,
 	})
 }
 

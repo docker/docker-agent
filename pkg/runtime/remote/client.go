@@ -463,8 +463,19 @@ func (c *Client) ResumeElicitation(ctx context.Context, sessionID string, action
 
 // UpdateSessionTitle updates the title of a session
 func (c *Client) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	_, err := c.UpdateSessionTitleWithState(ctx, sessionID, title)
+	return err
+}
+
+// UpdateSessionTitleWithState updates the title of a session and returns the
+// server's committed title metadata (including monotonic title version).
+func (c *Client) UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (api.UpdateSessionTitleResponse, error) {
 	req := api.UpdateSessionTitleRequest{Title: title}
-	return c.doRequest(ctx, http.MethodPatch, "/api/sessions/"+sessionID+"/title", req, nil)
+	var resp api.UpdateSessionTitleResponse
+	if err := c.doRequest(ctx, http.MethodPatch, "/api/sessions/"+sessionID+"/title", req, &resp); err != nil {
+		return api.UpdateSessionTitleResponse{}, err
+	}
+	return resp, nil
 }
 
 // GetAgentToolCount returns the number of tools available for an agent.

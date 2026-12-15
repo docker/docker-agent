@@ -1296,11 +1296,19 @@ func (r *LocalRuntime) Close() error {
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
-// UpdateSessionTitle persists the session title via the session store.
+// UpdateSessionTitle persists the session title via the session store as manual.
 func (r *LocalRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
+	if ts, ok := r.sessionStore.(session.TitleStore); ok {
+		_, _, err := ts.SaveManualTitle(ctx, sess, title, -1)
+		return err
+	}
+	prev := sess.TitleState()
 	sess.SetTitle(title)
 	if r.sessionStore != nil {
-		return r.sessionStore.UpdateSession(ctx, sess)
+		if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+			sess.RestoreTitleState(prev)
+			return err
+		}
 	}
 	return nil
 }

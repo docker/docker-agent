@@ -560,7 +560,12 @@ func (c *Client) CreateChatCompletionStream(
 		return nil, err
 	}
 
-	stream := client.Chat.Completions.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Chat.Completions.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "OpenAI chat completion stream created successfully", "model", c.ModelConfig.Model)
 	return oaistream.NewStreamAdapter(stream, trackUsage), nil
@@ -844,7 +849,12 @@ func (c *Client) CreateResponseStream(
 		slog.ErrorContext(ctx, "Failed to create OpenAI client", "error", err)
 		return nil, err
 	}
-	stream := client.Responses.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Responses.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "OpenAI responses stream created successfully", "model", c.ModelConfig.Model)
 	return c.responseAdapter(ctx, stream), nil
@@ -931,6 +941,7 @@ func webSocketEnabled(cfg *latest.ModelConfig, opts *options.ModelOptions) bool 
 	return getTransport(cfg) == "websocket" &&
 		opts.Gateway() == "" &&
 		opts.TransportWrapper() == nil &&
+		!opts.GeneratingTitle() &&
 		!base.IsOpenCodeProvider(cfg)
 }
 

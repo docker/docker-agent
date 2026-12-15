@@ -565,9 +565,11 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 type SessionTitleEvent struct {
 	AgentContext
 
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title"`
+	Type      string              `json:"type"`
+	SessionID string              `json:"session_id"`
+	Title     string              `json:"title"`
+	Version   int64               `json:"version,omitempty"`
+	Source    session.TitleSource `json:"source,omitempty"`
 }
 
 func SessionTitle(sessionID, title string) Event {
@@ -575,6 +577,16 @@ func SessionTitle(sessionID, title string) Event {
 		Type:      "session_title",
 		SessionID: sessionID,
 		Title:     title,
+	}
+}
+
+func SessionTitleVersioned(sessionID, title string, version int64, source session.TitleSource) Event {
+	return &SessionTitleEvent{
+		Type:      "session_title",
+		SessionID: sessionID,
+		Title:     title,
+		Version:   version,
+		Source:    source,
 	}
 }
 

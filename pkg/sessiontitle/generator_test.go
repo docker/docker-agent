@@ -378,3 +378,89 @@ func TestGeneratorCloneFailuresExhaustCandidates(t *testing.T) {
 	assert.Zero(t, missing.calls)
 	assert.Zero(t, broken.calls)
 }
+
+func TestGenerator_GenerateAutoCapsAtMaxAutoCandidates(t *testing.T) {
+	t.Parallel()
+
+	fail := func() (chat.MessageStream, error) { return nil, errors.New("boom") }
+	p1 := &mockProvider{id: modelsdev.NewID("openai", "m1"), createFn: fail}
+	p2 := &mockProvider{id: modelsdev.NewID("openai", "m2"), createFn: fail}
+	p3 := &mockProvider{id: modelsdev.NewID("openai", "m3"), createFn: func() (chat.MessageStream, error) { return streamWithContent("Third"), nil }}
+
+	gen := New(p1, p2, p3)
+	title, err := gen.GenerateAuto(t.Context(), "sess-1", []string{"hello"})
+	require.Error(t, err)
+	assert.Empty(t, title)
+	assert.Equal(t, 1, p1.calls)
+	assert.Equal(t, 1, p2.calls)
+	assert.Equal(t, 0, p3.calls, "GenerateAuto must cap candidates at MaxAutoCandidates")
+
+	// Manual Generate still tries all candidates.
+	title, err = gen.Generate(t.Context(), "sess-1", []string{"hello"})
+	require.NoError(t, err)
+	assert.Equal(t, "Third", title)
+}
+
+func TestGenerator_RefineBoundsContextAndParsesKeepOrReplacement(t *testing.T) {
+	t.Parallel()
+
+	// Completers do not support refinement.
+	assert.False(t, NewFromCompleters(&mockCompleter{name: "cli", answer: "Title"}).SupportsRefinement())
+
+	var seenPrompts [][]chat.Message
+	p := &mockProvider{id: modelsdev.NewID("openai", "m1")}
+	p.baseCfgFn = func() base.Config {
+		return base.Config{RebuildProvider: func(context.Context, *latest.ModelConfig, ...options.Opt) (provider.Provider, error) {
+			return p, nil
+		}}
+	}
+
+	answers := []string{`"keep."`, "Refactored Title Refinement"}
+	p.createFn = func() (chat.MessageStream, error) {
+		ans := answers[0]
+		answers = answers[1:]
+		return streamWithContent(ans), nil
+	}
+	// Wrap CreateChatCompletionStream via a spy provider to inspect prompts.
+	spy := &promptSpyProvider{inner: p, seen: &seenPrompts}
+	gen := New(spy)
+	require.True(t, gen.SupportsRefinement())
+
+	msgs := []chat.Message{
+		{Role: chat.MessageRoleUser, Content: "Initial prompt about auth"},
+		{Role: chat.MessageRoleAssistant, Content: "Sure, checking auth"},
+		{Role: chat.MessageRoleTool, Content: "MUST_NOT_APPEAR"},
+		{Role: chat.MessageRoleUser, Content: "Actually switch to fixing SQLite locks"},
+	}
+
+	title, changed, err := gen.Refine(t.Context(), "sess-1", "Auth debugging", msgs)
+	require.NoError(t, err)
+	assert.False(t, changed)
+	assert.Equal(t, "Auth debugging", title)
+
+	title, changed, err = gen.Refine(t.Context(), "sess-1", "Auth debugging", msgs)
+	require.NoError(t, err)
+	assert.True(t, changed)
+	assert.Equal(t, "Refactored Title Refinement", title)
+	require.Len(t, seenPrompts, 2)
+	assert.NotContains(t, seenPrompts[0][1].Content, "MUST_NOT_APPEAR")
+	assert.Contains(t, seenPrompts[0][1].Content, "Original request:\nInitial prompt about auth")
+	assert.Contains(t, seenPrompts[0][1].Content, "User: Actually switch to fixing SQLite locks")
+}
+
+type promptSpyProvider struct {
+	inner *mockProvider
+	seen  *[][]chat.Message
+}
+
+func (s *promptSpyProvider) ID() modelsdev.ID { return s.inner.ID() }
+func (s *promptSpyProvider) BaseConfig() base.Config {
+	return base.Config{RebuildProvider: func(context.Context, *latest.ModelConfig, ...options.Opt) (provider.Provider, error) {
+		return s, nil
+	}}
+}
+
+func (s *promptSpyProvider) CreateChatCompletionStream(ctx context.Context, msgs []chat.Message, ts []tools.Tool) (chat.MessageStream, error) {
+	*s.seen = append(*s.seen, msgs)
+	return s.inner.CreateChatCompletionStream(ctx, msgs, ts)
+}

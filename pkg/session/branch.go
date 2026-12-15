@@ -82,6 +82,10 @@ func (s *Session) Clone() *Session {
 		Origin:                  s.Origin,
 		InputID:                 s.InputID,
 		Title:                   s.Title,
+		titleSource:             s.titleSource,
+		titleVersion:            s.titleVersion,
+		titleAutoAttempts:       s.titleAutoAttempts,
+		titleRefined:            s.titleRefined,
 		Evals:                   cloneEvalCriteria(s.Evals),
 		EvalResult:              cloneEvalResult(s.EvalResult),
 		CreatedAt:               s.CreatedAt,
@@ -230,7 +234,7 @@ func copySessionMetadata(dst, src *Session, title string) {
 	// session, not a pinned sub-session, so transient delegation state must
 	// not carry over. Clone() keeps them because it reproduces the session
 	// verbatim.
-	dst.SetTitle(title)
+	dst.SetDerivedTitle(title, src.TitleState())
 	dst.ToolsApproved = src.ToolsApproved
 	dst.SafetyPolicy = src.SafetyPolicy
 	dst.PriorSafetyPolicy = src.PriorSafetyPolicy

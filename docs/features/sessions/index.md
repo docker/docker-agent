@@ -131,7 +131,9 @@ Reporting and `--resume-instance` are deliberately bounded and fail closed:
 
 ## Session Titles
 
-Docker Agent auto-generates a short title for each session from your first message, using a one-shot call to the agent's own model. Point that call at a smaller, cheaper model instead with `title_model` on a model definition:
+Docker Agent auto-generates a short title for each session from your first message using a one-shot call to the agent's model (with `title_model` if configured). For direct model providers, an automatically generated title may be refined once after 3 user turns using bounded plain text from the current title, original request, and recent user/assistant turns (excluding tool outputs and schemas); if the title is still accurate, it stays unchanged. Automatic generation and refinement are capped at 3 total attempts (up to 6 model calls across fallbacks), persisted across reloads. External coding harnesses generate an initial title only and skip automatic refinement.
+
+Manually configured or edited titles (including titles set via `POST /api/sessions`, `PATCH /api/sessions/:id/title`, `/title <name>`, sidebar inline editing, or existing non-empty legacy session titles) are fixed and never overwritten by automatic generation or refinement, including in-flight background jobs. Point automatic title calls at a smaller, cheaper model with `title_model` on a model definition:
 
 ```yaml
 # examples/title_model.yaml
@@ -152,7 +154,7 @@ agents:
     instruction: You are a helpful assistant.
 ```
 
-When `title_model` is omitted, title generation reuses the agent's own model. Set or regenerate a title from inside the TUI with `/title` (see [Session Title Editing](../tui/index.md#session-title-editing)) — regenerating sends every user message in the session so far, not just the first — or generate one from the command line without starting a session at all:
+When `title_model` is omitted, title generation reuses the agent's own model. Set or regenerate a title from inside the TUI with `/title` (see [Session Title Editing](../tui/index.md#session-title-editing)) — manual regeneration uses a bounded summary of user messages and marks the resulting title as manually owned so later automatic refinement does not overwrite it — or generate one from the command line without starting a session at all:
 
 ```bash
 $ docker agent debug title agent.yaml "How do I configure a fallback model?"

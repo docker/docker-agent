@@ -217,7 +217,14 @@ func (c *Client) CreateChatCompletionStream(
 	input := c.buildConverseStreamInput(ctx, messages, requestTools)
 
 	// Call ConverseStream
-	output, err := c.bedrockClient.ConverseStream(ctx, input)
+	var callOpts []func(*bedrockruntime.Options)
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		callOpts = append(callOpts, func(o *bedrockruntime.Options) {
+			o.RetryMaxAttempts = 1
+		})
+	}
+	output, err := c.bedrockClient.ConverseStream(ctx, input, callOpts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", "error", err)
 		return nil, wrapBedrockError(fmt.Errorf("bedrock converse stream failed: %w", err))

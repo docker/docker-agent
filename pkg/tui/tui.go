@@ -1423,7 +1423,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.forwardChat(msg)
 
 	case *runtime.SessionTitleEvent:
-		m.activeTab.sessionState.SetSessionTitle(msg.Title)
+		if msg.Title != "" && !m.activeTab.sessionState.ApplyTitleEvent(msg) {
+			return m, nil
+		}
 		return m.forwardChat(msg)
 
 	case *runtime.PlanChangedEvent:
