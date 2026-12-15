@@ -465,7 +465,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	sink.Emit(StreamStarted(sess.ID, a.Name()))
 
 	if starting && a.HasHarness() && rec == nil {
-		streamReason = r.runHarnessAgent(ctx, sess, a, sink)
+		streamReason = r.runHarnessAgent(ctx, sess, a, ls.pendingPromptAcceptance, sink)
 		return
 	}
 
@@ -1064,11 +1064,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// Record acceptance here so a provider failure still preserves its history.
 	if pending := ls.pendingPromptAcceptance; pending != nil && ctx.Err() == nil {
 		ls.pendingPromptAcceptance = nil
-		if sess.MarkPromptAccepted(pending) {
-			r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
-				return store.UpdateSession(ctx, sess)
-			})
-		}
+		r.recordPromptAcceptance(ctx, sess, pending)
 	}
 	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
 	ls.RetryOf = ""

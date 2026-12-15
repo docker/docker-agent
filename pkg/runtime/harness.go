@@ -22,7 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) string {
+func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, pendingPrompt *session.Message, events EventSink) string {
 	if r.isolatedWorktree {
 		r.emitError(ctx, sess, ErrorCodeModelError, "external harness agents do not support isolated background worktrees", events)
 		return turnEndReasonError
@@ -192,6 +192,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 			}
 		}
 	}
+	r.recordPromptAcceptance(ctx, sess, pendingPrompt)
 	if harnessSessionID == "" {
 		err = provider.Run(ctx, prompt, handleEvent)
 	} else {

@@ -4,10 +4,11 @@ import (
 	"database/sql"
 	"testing"
 
-	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	_ "modernc.org/sqlite"
+
+	"github.com/docker/docker-agent/pkg/chat"
 )
 
 // openMemoryStore returns a SQLiteSessionStore backed by an in-memory database

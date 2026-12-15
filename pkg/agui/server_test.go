@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -636,6 +638,80 @@ func TestRun_AcceptedRetrySurvivesProviderFailure(t *testing.T) {
 	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
 	require.Equal(t, 2, prov.callCount())
 	assert.Equal(t, []string{"user: Hi", "user: More"}, prov.conversation(1))
+}
+
+func TestRun_HarnessAcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-deny-first-harness-call"
+	registry := hooks.NewRegistry()
+	var hookCalls atomic.Int32
+	require.NoError(t, registry.RegisterBuiltin(hookName, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		if hookCalls.Add(1) == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+
+	store := sqliteStore(t)
+	provider := &retryHarnessProvider{}
+	root := dagent.New("root", "", dagent.WithHarness(&latest.HarnessConfig{Type: "codex"}), dagent.WithHooks(&latest.HooksConfig{
+		BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: hookName}},
+	}))
+	server := startServer(t, team.New(team.WithAgents(root)), store, RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{
+			runtime.WithHooksRegistry(registry),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) { return provider, nil }),
+		}
+	}
+
+	blocked := server.run(t, userInput("thread-1", "run-1", "u1:original prompt"))
+	require.Contains(t, blocked[len(blocked)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Empty(t, provider.prompts())
+	stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	messages := stored.GetAllMessages()
+	require.Len(t, messages, 1)
+	require.False(t, stored.PromptAccepted(&messages[0]))
+
+	failed := server.run(t, userInput("thread-1", "run-2", "u1:original prompt"))
+	require.Contains(t, failed[len(failed)-1], "simulated harness failure")
+	require.Equal(t, []string{"original prompt"}, provider.prompts())
+
+	followUp := server.run(t, userInput("thread-1", "run-3", "u1:original prompt", "u2:follow up"))
+	require.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", followUp[len(followUp)-1])
+	assert.Equal(t, []string{"original prompt", "original prompt\n\nfollow up"}, provider.prompts())
+	assert.Equal(t, []string{"user: original prompt", "user: follow up", "assistant: answer"}, server.transcript(t))
+}
+
+type retryHarnessProvider struct {
+	mu       sync.Mutex
+	requests []string
+}
+
+func (*retryHarnessProvider) Name() string { return "codex" }
+
+func (p *retryHarnessProvider) Run(_ context.Context, prompt string, emit func(harness.Event)) error {
+	p.mu.Lock()
+	p.requests = append(p.requests, prompt)
+	first := len(p.requests) == 1
+	p.mu.Unlock()
+	if first {
+		return errors.New("simulated harness failure")
+	}
+	emit(harness.Event{Type: harness.EventResult, Result: "answer"})
+	return nil
+}
+
+func (*retryHarnessProvider) Resume(context.Context, string, string, func(harness.Event)) error {
+	return errors.New("unexpected resume of a harness that never issued a session ID")
+}
+
+func (p *retryHarnessProvider) prompts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.requests)
 }
 
 // A run cut off before any answer leaves a thread that ends on its prompt.
