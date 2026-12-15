@@ -11,6 +11,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelinfo"
@@ -126,10 +127,25 @@ func (r *LocalRuntime) resolveAgentThinkingLevels(ctx context.Context, agentName
 		return nil, "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		return harnessThinkingLevels(a.Harness())
+		caps, err := r.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), a.Harness())
+		if err != nil {
+			return nil, "", err
+		}
+		return caps.Levels, caps.Current, nil
 	}
 
 	return r.resolveThinkingLevelsForModels(ctx, a.EffectiveModels())
+}
+
+// ResolveCurrentAgentThinkingLevels returns the thinking-effort levels the
+// current agent's active model supports, preserving lookup errors such as
+// [harness.ErrDiscoveryPending] and [ErrUnsupported].
+func (r *LocalRuntime) ResolveCurrentAgentThinkingLevels(ctx context.Context) ([]effort.Level, error) {
+	supported, _, err := r.resolveAgentThinkingLevels(ctx, r.currentAgentName())
+	if err != nil {
+		return nil, err
+	}
+	return supported, nil
 }
 
 // CurrentAgentThinkingLevels returns the thinking-effort levels the current
@@ -140,7 +156,7 @@ func (r *LocalRuntime) resolveAgentThinkingLevels(ctx context.Context, agentName
 // vocabulary, because SetAgentThinkingLevel hard-rejects any level outside
 // it.
 func (r *LocalRuntime) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
-	supported, _, err := r.resolveAgentThinkingLevels(ctx, r.currentAgentName())
+	supported, err := r.ResolveCurrentAgentThinkingLevels(ctx)
 	if err != nil {
 		return nil
 	}
@@ -168,7 +184,7 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 		return "", fmt.Errorf("agent not found: %w", err)
 	}
 	if a.HasHarness() {
-		return applyHarnessThinkingLevel(ctx, a, pick)
+		return r.applyHarnessThinkingLevel(ctx, a, pick)
 	}
 
 	models := a.EffectiveModels()
@@ -201,40 +217,57 @@ func (r *LocalRuntime) applyAgentThinkingLevel(ctx context.Context, agentName st
 	return next, nil
 }
 
-// harnessEffortLevels are the harness.effort values config validation accepts.
-var harnessEffortLevels = []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh, effort.Max}
-
-// harnessThinkingLevels returns the levels a harness agent's effort can take
-// and its current one, "" while the CLI picks it.
-func harnessThinkingLevels(cfg *latest.HarnessConfig) ([]effort.Level, effort.Level, error) {
-	if cfg.Type != "claude-code" && cfg.Type != "command-code" && cfg.Type != "antigravity" {
-		return nil, "", fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+// harnessThinkingLevels resolves a harness agent's supported effort levels and
+// current active level via its [harness.EffortResolver] provider.
+func (r *LocalRuntime) harnessThinkingLevels(ctx context.Context, cfg *latest.HarnessConfig) (harness.EffortCapabilities, error) {
+	if p, err := r.newHarnessProvider(cfg); err == nil {
+		if resolver, ok := p.(harness.EffortResolver); ok {
+			caps, err := resolver.SupportedEffortLevels(ctx)
+			if errors.Is(err, harness.ErrDiscoveryPending) {
+				return harness.EffortCapabilities{}, err
+			}
+			if err != nil || len(caps.Levels) == 0 {
+				return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
+			}
+			return caps, nil
+		}
 	}
-	return slices.Clone(harnessEffortLevels), effort.Level(cfg.Effort), nil
+	return harness.EffortCapabilities{}, fmt.Errorf("harness %q does not support thinking levels: %w", cfg.Type, ErrUnsupported)
 }
 
-// harnessThinkingLabel is agentThinkingLabel for a harness agent.
-func harnessThinkingLabel(cfg *latest.HarnessConfig) string {
-	_, current, err := harnessThinkingLevels(cfg)
+// harnessThinkingLabel is agentThinkingLabel for a harness agent. It requests
+// non-blocking discovery so display-only team snapshots never block on an
+// external CLI catalog lookup.
+func (r *LocalRuntime) harnessThinkingLabel(ctx context.Context, cfg *latest.HarnessConfig) string {
+	label, _ := r.harnessThinkingLabelWithPending(ctx, cfg)
+	return label
+}
+
+func (r *LocalRuntime) harnessThinkingLabelWithPending(ctx context.Context, cfg *latest.HarnessConfig) (string, bool) {
+	caps, err := r.harnessThinkingLevels(harness.WithNonBlockingDiscovery(ctx), cfg)
 	switch {
+	case errors.Is(err, harness.ErrDiscoveryPending):
+		return "", true
 	case err != nil:
-		return ""
-	case current == "":
-		return "adaptive"
+		return "", false
+	case caps.Current == "":
+		return "adaptive", false
+	case caps.Current == effort.None:
+		return "off", false
 	default:
-		return string(current)
+		return string(caps.Current), false
 	}
 }
 
 // applyHarnessThinkingLevel is applyAgentThinkingLevel for a harness agent:
 // its next turns pass the picked level to the CLI.
-func applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
-	supported, current, err := harnessThinkingLevels(a.Harness())
+func (r *LocalRuntime) applyHarnessThinkingLevel(ctx context.Context, a *agent.Agent, pick func(supported []effort.Level, current effort.Level) (effort.Level, error)) (effort.Level, error) {
+	caps, err := r.harnessThinkingLevels(ctx, a.Harness())
 	if err != nil {
 		return "", err
 	}
 
-	next, err := pick(supported, current)
+	next, err := pick(caps.Levels, caps.Current)
 	if err != nil {
 		return "", err
 	}

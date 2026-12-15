@@ -1462,7 +1462,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case *runtime.TeamInfoEvent:
 		m.activeTab.sessionState.SetAvailableAgents(msg.AvailableAgents)
-		m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		if msg.CurrentAgent != "" {
+			m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		}
 		return m.forwardChat(msg)
 
 	case *runtime.AgentInfoEvent:
