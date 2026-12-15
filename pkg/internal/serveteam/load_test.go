@@ -80,7 +80,8 @@ agents:
 	}
 }
 
-func TestStopShutsDownToolSetsAcrossAgents(t *testing.T) {
+func loadBackgroundTeam(t *testing.T, ctx context.Context) *Loaded {
+	t.Helper()
 	t.Setenv("OPENAI_API_KEY", "DUMMY")
 	file := filepath.Join(t.TempDir(), "team.yaml")
 	const yaml = `version: "15"
@@ -98,11 +99,16 @@ agents:
 `
 	require.NoError(t, os.WriteFile(file, []byte(yaml), 0o600))
 	cfg := &config.RuntimeConfig{ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{})}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 	loaded, err := Load(ctx, file, "helper", cfg, "", nil)
 	require.NoError(t, err)
-	defer loaded.Stop(t.Context())
+	t.Cleanup(func() { loaded.Stop(t.Context()) })
+	return loaded
+}
+
+func TestStopShutsDownToolSetsAcrossAgents(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	loaded := loadBackgroundTeam(t, ctx)
 	var started []*tools.StartableToolSet
 	for _, name := range []string{"root", "helper"} {
 		a, err := loaded.Team.Agent(name)
