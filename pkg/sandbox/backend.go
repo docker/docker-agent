@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 const sbx = "sbx"
@@ -14,6 +15,10 @@ const sbx = "sbx"
 // Backend invokes the standalone sbx CLI in local or cloud mode.
 type Backend struct {
 	cloud bool
+
+	versionMu      sync.Mutex
+	versionChecked bool
+	versionOut     string
 }
 
 func NewBackend(cloud bool) *Backend {
@@ -74,4 +79,30 @@ func (b *Backend) command(ctx context.Context, env []string, args ...string) *ex
 	// Docker Agent can itself be running as a Docker CLI plugin.
 	cmd.Env = append(cmd.Env, "DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=")
 	return cmd
+}
+
+func (b *Backend) setVersionOutput(out string) {
+	b.versionMu.Lock()
+	defer b.versionMu.Unlock()
+	b.versionOut = out
+	b.versionChecked = true
+}
+
+func (b *Backend) versionOutput(ctx context.Context) string {
+	b.versionMu.Lock()
+	if b.versionChecked {
+		out := b.versionOut
+		b.versionMu.Unlock()
+		return out
+	}
+	b.versionMu.Unlock()
+
+	out, err := b.command(ctx, nil, "version").Output()
+	if err != nil {
+		slog.DebugContext(ctx, "Failed to query sbx version", "error", err)
+		return ""
+	}
+	versionOut := string(out)
+	b.setVersionOutput(versionOut)
+	return versionOut
 }

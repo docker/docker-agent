@@ -465,6 +465,75 @@ esac`, log, listing))
 	assert.NotContains(t, string(calls), "rm")
 }
 
+func TestEnsureWithV2AndV3LoginKitDefaultWorkload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX argv capture")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+
+	for _, tc := range []struct {
+		name string
+		v3   bool
+	}{
+		{name: "v3 login kit on default workload", v3: true},
+		{name: "v2 login kit on default workload", v3: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			paths.SetCacheDir(t.TempDir())
+			t.Cleanup(func() { paths.SetCacheDir("") })
+
+			loginKit, err := sandbox.LoginKit(gateway, tc.v3)
+			require.NoError(t, err)
+			canonicalLoginKit, err := sandbox.CanonicalPath(loginKit)
+			require.NoError(t, err)
+
+			workspace, err := sandbox.CanonicalPath(t.TempDir())
+			require.NoError(t, err)
+			configDir, err := sandbox.CanonicalPath(t.TempDir())
+			require.NoError(t, err)
+
+			fakeDir := t.TempDir()
+			listing := filepath.Join(fakeDir, "listing.json")
+			logFile := filepath.Join(fakeDir, "calls")
+			require.NoError(t, os.WriteFile(listing, []byte("[]\n"), 0o600))
+			writeMockScript(t, fakeDir, "sbx", fmt.Sprintf(`
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  ls) cat %q ;;
+  create) ;;
+  *) exit 99 ;;
+esac`, logFile, listing))
+			t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			backend := sandbox.NewBackend(false)
+			opts := sandbox.Options{Template: tmpl}
+
+			name, err := backend.Ensure(t.Context(), workspace, nil, configDir, loginKit, opts)
+			require.NoError(t, err)
+
+			calls, err := os.ReadFile(logFile)
+			require.NoError(t, err)
+			wantCreate := fmt.Sprintf("create --name %s -t %s --kit=%s docker-agent %s %s:ro %s:ro",
+				name, tmpl, loginKit, workspace, canonicalLoginKit, configDir)
+			assert.Contains(t, string(calls), wantCreate)
+
+			// Reuse on subsequent run with matching mounts.
+			require.NoError(t, os.WriteFile(listing,
+				fmt.Appendf(nil, `[{"name":%q,"workspaces":[%q,%q,%q]}]`, name, workspace, canonicalLoginKit+":ro", configDir+":ro"),
+				0o600))
+			reused, err := backend.Ensure(t.Context(), workspace, nil, configDir, loginKit, opts)
+			require.NoError(t, err)
+			assert.Equal(t, name, reused)
+
+			calls, err = os.ReadFile(logFile)
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(string(calls), "create "))
+		})
+	}
+}
+
 func TestCreateCloud(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX argv capture")

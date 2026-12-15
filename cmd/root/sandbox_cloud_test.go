@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/sandbox"
+	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
@@ -347,4 +348,339 @@ esac
 	assert.Contains(t, string(data), "first.example.com")
 	assert.NotContains(t, string(data), "second.example.com")
 	assert.NotContains(t, string(data), secondPath)
+}
+
+func TestRunInSandboxGatewayLoginKitFormatAndDefaults(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const gatewayHost = "ai-backend-service-stage.docker.com"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+
+	for _, tc := range []struct {
+		name              string
+		sbxVersion        string
+		helpBody          string
+		opts              sandbox.Options
+		wantV3            bool
+		wantAutoKit       bool
+		wantPolicyAllow   bool
+		wantTemplateInCmd bool
+	}{
+		{
+			name:              "sbx v0.56 default workload uses v3 login kit and preserves auto-kit, template, and network policy",
+			sbxVersion:        "sbx version v0.56.0-3201-g1dc0d70747 1dc0d70747 (build 49453180645.1)",
+			helpBody:          "printf 'error: sbx: unknown help topic: create docker-agent\\n' >&2; exit 1",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx nightly v0.50.0-1408-g86a77a6efc with extracted v3 default uses v3 login kit",
+			sbxVersion:        "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc",
+			helpBody:          "printf 'error: sbx: unknown help topic: create docker-agent\\n' >&2; exit 1",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx v0.50.1 default workload uses v2 login kit and preserves auto-kit, template, and network policy",
+			sbxVersion:        "sbx version v0.50.1 abcdef",
+			helpBody:          "printf 'Usage:\\n  sbx create docker-agent [PATH...] [flags]\\n'",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            false,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "explicit --sandbox-kit uses v3 login kit and skips host auto-kit and policy allow",
+			sbxVersion:        "sbx version v0.56.0-3201-g1dc0d70747",
+			helpBody:          "exit 99",
+			opts:              sandbox.Options{Workload: "docker/custom-workload:v3"},
+			wantV3:            true,
+			wantAutoKit:       false,
+			wantPolicyAllow:   false,
+			wantTemplateInCmd: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			cacheDir := t.TempDir()
+			paths.SetConfigDir(configDir)
+			paths.SetCacheDir(cacheDir)
+			t.Cleanup(func() {
+				paths.SetConfigDir("")
+				paths.SetCacheDir("")
+			})
+			t.Setenv("SANDBOX_VM_ID", "")
+			t.Setenv("DOCKER_TOKEN", "host-jwt-must-not-be-forwarded")
+
+			workspace := t.TempDir()
+			agentPath := filepath.Join(workspace, "agent.yaml")
+			require.NoError(t, os.WriteFile(agentPath, []byte(`runtime:
+  network_allowlist:
+    - custom.example.com
+agents:
+  root:
+    model: openai/gpt-4o
+`), 0o600))
+
+			fakeDir := t.TempDir()
+			callsFile := filepath.Join(fakeDir, "calls")
+			listingFile := filepath.Join(fakeDir, "listing.json")
+			require.NoError(t, os.WriteFile(listingFile, []byte("[]\n"), 0o600))
+
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  "version") printf '%%s\n' %q ;;
+  "help") %s ;;
+  "settings") printf '{"key":"kit.shortcuts.docker-agent","value":""}\n' ;;
+  "ls") cat %q ;;
+  "create"|"policy"|"exec") ;;
+  *) exit 99 ;;
+esac
+`, callsFile, tc.sbxVersion, tc.helpBody, listingFile)
+			writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+			t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			cmd := newRunCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			rc := &config.RuntimeConfig{
+				Config: config.Config{
+					WorkingDir:    workspace,
+					ModelsGateway: gateway,
+				},
+			}
+
+			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, tc.opts))
+
+			callsBytes, err := os.ReadFile(callsFile)
+			require.NoError(t, err)
+			calls := string(callsBytes)
+
+			wantKitDir := filepath.Join(cacheDir, "sandbox-login-kit", gatewayHost)
+			wantDescriptor := "spec.yaml"
+			if tc.wantV3 {
+				wantKitDir += "-v3"
+				wantDescriptor = "gateway.yaml"
+			}
+			_, err = os.Stat(filepath.Join(wantKitDir, wantDescriptor))
+			require.NoError(t, err)
+
+			assert.Contains(t, calls, "--kit="+wantKitDir)
+			if tc.wantTemplateInCmd {
+				assert.Contains(t, calls, "-t "+tmpl)
+				assert.Contains(t, calls, " docker-agent ")
+			} else {
+				assert.NotContains(t, calls, "-t ")
+				assert.Contains(t, calls, " "+tc.opts.Workload+" ")
+			}
+			if tc.wantAutoKit {
+				assert.Contains(t, calls, skills.KitDirEnv+"=")
+			} else {
+				assert.NotContains(t, calls, skills.KitDirEnv+"=")
+			}
+			if tc.wantPolicyAllow {
+				assert.Contains(t, calls, "policy allow network --sandbox ")
+				assert.Contains(t, calls, "models.dev")
+				assert.Contains(t, calls, "custom.example.com")
+				assert.Contains(t, calls, gatewayHost)
+			} else {
+				assert.NotContains(t, calls, "policy allow network")
+			}
+			// DOCKER_TOKEN must never be forwarded when the login kit is active.
+			assert.NotContains(t, calls, "-e DOCKER_TOKEN")
+			assert.NotContains(t, calls, "host-jwt-must-not-be-forwarded")
+
+			// Extract created sandbox name and mounts from create call, populate ls,
+			// and verify a second run reuses the sandbox without recreating it.
+			var createLine string
+			for line := range strings.SplitSeq(strings.TrimSpace(calls), "\n") {
+				if strings.HasPrefix(line, "create ") {
+					createLine = line
+					break
+				}
+			}
+			require.NotEmpty(t, createLine)
+			fields := strings.Fields(createLine)
+			require.Greater(t, len(fields), 4)
+			sandboxName := fields[2]
+			agentToken := tc.opts.Workload
+			if agentToken == "" {
+				agentToken = "docker-agent"
+			}
+			var workspaces []string
+			for i, f := range fields {
+				if f == agentToken {
+					workspaces = fields[i+1:]
+					break
+				}
+			}
+			require.NotEmpty(t, workspaces)
+			var wsJSON strings.Builder
+			for i, ws := range workspaces {
+				if i > 0 {
+					wsJSON.WriteByte(',')
+				}
+				fmt.Fprintf(&wsJSON, "%q", ws)
+			}
+			require.NoError(t, os.WriteFile(listingFile,
+				fmt.Appendf(nil, `[{"name":%q,"workspaces":[%s]}]`, sandboxName, wsJSON.String()),
+				0o600))
+
+			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, tc.opts))
+			callsBytes, err = os.ReadFile(callsFile)
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(string(callsBytes), "\ncreate ")+boolToInt(strings.HasPrefix(string(callsBytes), "create ")),
+				"second run must reuse the created sandbox")
+		})
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func TestRunInSandboxReusesExistingGatewaySandboxDuringRemoteShortcutOutage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+
+	configDir := t.TempDir()
+	cacheDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetCacheDir(cacheDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetCacheDir("")
+	})
+	t.Setenv("SANDBOX_VM_ID", "")
+
+	workspace := t.TempDir()
+	agentPath := filepath.Join(workspace, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+
+	fakeDir := t.TempDir()
+	callsFile := filepath.Join(fakeDir, "calls")
+	listingFile := filepath.Join(fakeDir, "listing.json")
+	disappearAfterListFile := filepath.Join(fakeDir, "disappear.flag")
+	inspectModeFile := filepath.Join(fakeDir, "inspect.mode")
+	require.NoError(t, os.WriteFile(listingFile, []byte("[]\n"), 0o600))
+	require.NoError(t, os.WriteFile(inspectModeFile, []byte("online"), 0o600))
+
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  "version") printf 'sbx version v0.50.1 abcdef\n' ;;
+  "settings") printf '{"key":"kit.shortcuts.docker-agent","value":"myorg/v2-agent:latest"}\n' ;;
+  "kit")
+    if [ "$(cat %q)" = "online" ]; then
+      printf '{"schemaVersion":"2","kind":"sandbox"}\n'
+    else
+      printf 'error: registry unreachable\n' >&2
+      exit 1
+    fi
+    ;;
+  "ls")
+    cat %q
+    if [ -f %q ]; then
+      rm -f %q
+      printf '[]\n' > %q
+    fi
+    ;;
+  "create"|"policy"|"exec") ;;
+  *) exit 99 ;;
+esac
+`, callsFile, inspectModeFile, listingFile, disappearAfterListFile, disappearAfterListFile, listingFile)
+	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cmd := newRunCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	rc := &config.RuntimeConfig{
+		Config: config.Config{
+			WorkingDir:    workspace,
+			ModelsGateway: gateway,
+		},
+	}
+	opts := sandbox.Options{Template: tmpl}
+
+	// First run creates the v2 gateway sandbox while the registry is reachable.
+	require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts))
+
+	callsBytes, err := os.ReadFile(callsFile)
+	require.NoError(t, err)
+	var createLine string
+	for line := range strings.SplitSeq(strings.TrimSpace(string(callsBytes)), "\n") {
+		if strings.HasPrefix(line, "create ") {
+			createLine = line
+			break
+		}
+	}
+	require.NotEmpty(t, createLine)
+	fields := strings.Fields(createLine)
+	sandboxName := fields[2]
+	var workspaces []string
+	for i, f := range fields {
+		if f == "docker-agent" {
+			workspaces = fields[i+1:]
+			break
+		}
+	}
+	require.NotEmpty(t, workspaces)
+	var wsJSON strings.Builder
+	for i, ws := range workspaces {
+		if i > 0 {
+			wsJSON.WriteByte(',')
+		}
+		fmt.Fprintf(&wsJSON, "%q", ws)
+	}
+	require.NoError(t, os.WriteFile(listingFile,
+		fmt.Appendf(nil, `[{"name":%q,"workspaces":[%s]}]`, sandboxName, wsJSON.String()),
+		0o600))
+
+	// Second run must reuse the existing sandbox even when kit inspect fails.
+	require.NoError(t, os.WriteFile(inspectModeFile, []byte("outage"), 0o600))
+	require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts))
+
+	callsBytes, err = os.ReadFile(callsFile)
+	require.NoError(t, err)
+	calls := string(callsBytes)
+	assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")),
+		"second run during registry outage must reuse the existing sandbox")
+	assert.Equal(t, 2, strings.Count(calls, "\nexec ")+boolToInt(strings.HasPrefix(calls, "exec ")),
+		"both online and outage-reuse runs should execute")
+
+	// Third run simulates the disappearance race: LoginKitForLaunch's ls sees the
+	// sandbox, then the sandbox disappears before EnsureForLaunch's ls.
+	// runInSandbox must fail with the original inspection error and never create.
+	require.NoError(t, os.WriteFile(disappearAfterListFile, []byte("1"), 0o600))
+	err = runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts)
+	require.ErrorContains(t, err, "no longer available to reuse")
+	require.ErrorContains(t, err, "determining kit format for kit.shortcuts.docker-agent")
+	require.ErrorContains(t, err, "registry unreachable")
+
+	callsBytes, err = os.ReadFile(callsFile)
+	require.NoError(t, err)
+	calls = string(callsBytes)
+	assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")),
+		"disappearance race during outage must never invoke sbx create")
+	assert.Equal(t, 2, strings.Count(calls, "\nexec ")+boolToInt(strings.HasPrefix(calls, "exec ")),
+		"failed disappearance race must not invoke sbx exec")
 }

@@ -132,8 +132,9 @@ directories. Use a kit to clone a repository remotely or transfer files explicit
 may be explicit local paths, ZIPs, git references, or OCI artifacts. sbx owns
 builds, caching, composition order, argument validation, credential capabilities,
 and permission checks. All members of a composition must use the same kit grammar.
-The built-in sbx docker-agent workload is currently v2: select a v3 workload when
-adding v3 mixins.
+Starting with sbx v0.51, the default `docker-agent` workload is a v3 kit; on
+older sbx releases it is v2, so adding v3 mixins on sbx < v0.51 requires
+selecting a v3 workload with `--sandbox-kit`.
 
 ```bash
 docker agent run --sandbox --sandbox-kit ./my-workload \
@@ -152,8 +153,11 @@ and headless/resume session commands.
 With an explicit workload, Docker Agent disables its host auto-kit so it does
 not hide sbx-provided skills/context. It also leaves network policy to the kit
 instead of adding post-create allowances. Local Docker gateway authentication
-uses a v3 credential/network mixin; legacy default launches retain their v2
-login kit. Cloud gateway credentials are never forwarded from the host.
+matches the resolved workload's kit format: it uses a v3 credential/network
+mixin for explicit `--sandbox-kit` workloads and default launches on sbx >= v0.51
+(or when `kit.shortcuts.docker-agent` resolves to a v3 kit), and retains the v2
+login kit on older sbx releases or v1/v2 `kit.shortcuts.docker-agent` overrides.
+Cloud gateway credentials are never forwarded from the host.
 
 > [!NOTE]
 > Current sbx cloud uploaded/assembled-kit paths reject required credential
