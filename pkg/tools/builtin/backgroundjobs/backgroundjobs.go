@@ -298,7 +298,6 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 
 func (h *backgroundJobsHandler) monitorJob(ctx context.Context, job *backgroundJob, cmd *exec.Cmd) {
 	defer close(job.done)
-	defer job.processGroup.Release()
 
 	err := cmd.Wait()
 
@@ -445,17 +444,24 @@ func (h *backgroundJobsHandler) StopBackgroundJob(_ context.Context, params Stop
 		return tools.ResultError("Job not found: " + params.JobID), nil
 	}
 
-	if err := stopBackgroundJob(job); err != nil {
+	if err := stopBackgroundJob(job, false); err != nil {
 		return tools.ResultError("Error: " + err.Error()), nil
 	}
 	return tools.ResultSuccess(fmt.Sprintf("Job %s stopped successfully", params.JobID)), nil
 }
 
-func stopBackgroundJob(job *backgroundJob) error {
+func stopBackgroundJob(job *backgroundJob, shutdown bool) error {
 	job.stopMu.Lock()
 	defer job.stopMu.Unlock()
-	if job.status.Load() != statusRunning {
-		return fmt.Errorf("job %s is not running (current status: %s)", job.id, statusToString(job.status.Load()))
+	if shutdown {
+		// A finished shell can leave descendants in its Windows job until shutdown.
+		defer job.processGroup.Close()
+	}
+	if status := job.status.Load(); status != statusRunning {
+		if shutdown {
+			return nil
+		}
+		return fmt.Errorf("job %s is not running (current status: %s)", job.id, statusToString(status))
 	}
 
 	if err := processgroup.Terminate(job.process, job.processGroup, false); err != nil {
@@ -649,13 +655,11 @@ func (t *ToolSet) Stop(context.Context) error {
 	var wg sync.WaitGroup
 	errs := make(chan error)
 	t.handler.jobs.Range(func(_ string, job *backgroundJob) bool {
-		if job.status.Load() == statusRunning {
-			wg.Go(func() {
-				if err := stopBackgroundJob(job); err != nil {
-					errs <- err
-				}
-			})
-		}
+		wg.Go(func() {
+			if err := stopBackgroundJob(job, true); err != nil {
+				errs <- err
+			}
+		})
 		return true
 	})
 	go func() {

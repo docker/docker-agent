@@ -7,7 +7,7 @@ import (
 )
 
 // Attach takes ownership of a started child, reaping it if setup fails.
-// Call Release after Wait to free the group's resources.
+// Release a finished shell or Close a background job at shutdown.
 func Attach(cmd *exec.Cmd) (*Group, error) {
 	pg, err := attach(cmd.Process)
 	if err != nil {

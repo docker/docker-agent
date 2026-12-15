@@ -23,3 +23,5 @@ func Terminate(_ *os.Process, _ *Group, _ bool) error {
 }
 
 func (*Group) Release() {}
+
+func (*Group) Close() {}

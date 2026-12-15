@@ -67,11 +67,16 @@ func (pg *Group) Release() {
 	})
 }
 
-func Terminate(proc *os.Process, pg *Group, _ bool) error {
+// Close terminates any remaining members of the job.
+func (pg *Group) Close() {
 	if pg != nil {
 		pg.once.Do(func() {
 			_ = windows.CloseHandle(pg.jobHandle)
 		})
 	}
+}
+
+func Terminate(proc *os.Process, pg *Group, _ bool) error {
+	pg.Close()
 	return proc.Kill()
 }

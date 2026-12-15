@@ -26,3 +26,5 @@ func Terminate(proc *os.Process, _ *Group, force bool) error {
 }
 
 func (*Group) Release() {}
+
+func (*Group) Close() {}
