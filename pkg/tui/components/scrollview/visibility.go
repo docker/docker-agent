@@ -11,7 +11,7 @@ import (
 
 const (
 	scrollbarHold = 2 * animation.MediumDuration
-	scrollbarFade = 150 * time.Millisecond
+	scrollbarFade = animation.FastDuration
 )
 
 type scrollbarVisibility struct {
