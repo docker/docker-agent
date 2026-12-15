@@ -122,7 +122,8 @@ func (d *sqliteVectorDB) createSchema(ctx context.Context) error {
 	return err
 }
 
-// ReplaceFileDocuments implements vectorStoreDB.
+// ReplaceFileDocuments requires one embedding input per document in both layouts.
+// Only the semantic layout persists the inputs.
 // It atomically replaces a file's indexed state in a single transaction:
 // delete the existing row (cascades to its chunks) -> insert the files row
 // with the final hash -> insert every chunk. If any step fails the whole
