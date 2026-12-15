@@ -75,3 +75,19 @@ func TestTypingWithoutPopupKeepsHistorySuggestion(t *testing.T) {
 	e.handleHistorySearchKey(tea.KeyPressMsg{Code: tea.KeyEscape})
 	assert.Equal(t, "ello", e.suggestion)
 }
+
+func TestTypingBeforeClosedMessageDiscardsOldSelection(t *testing.T) {
+	t.Parallel()
+	e := New(nil).(*editor)
+	e.Focus()
+	e.textarea.SetValue("/")
+	e.textarea.MoveToEnd()
+	e.startCompletion(&mockCompletion{trigger: "/"})
+	old := e.popup
+	old.Close()
+	e.Update(tea.KeyPressMsg{Code: 'x', Text: "x"})
+	e.Update(completion.SelectedMsg{Session: old, Value: "/exit"})
+	e.Update(completion.ClosedMsg{Session: old})
+	assert.Equal(t, "/x", e.Value())
+	assert.Nil(t, e.currentCompletion)
+}

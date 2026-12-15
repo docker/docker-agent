@@ -658,6 +658,13 @@ func (e *editor) IsHistoryRecall(msg tea.Msg) bool {
 // Update handles messages and updates the component state
 func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	defer e.updateAttachmentBanner()
+	// Input following a dismissal can overtake the popup's ClosedMsg.
+	if e.popup.Closed() {
+		switch msg.(type) {
+		case tea.KeyPressMsg, tea.PasteMsg:
+			e.endCompletion()
+		}
+	}
 
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
@@ -775,7 +782,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		cmd := e.Focus()
 		return e, cmd
 	case completion.SelectionChangedMsg:
-		if msg.Session != nil && msg.Session != e.popup {
+		if !msg.Current(e.popup) {
 			return e, nil
 		}
 		// Show the selected completion item as a suggestion in the editor.

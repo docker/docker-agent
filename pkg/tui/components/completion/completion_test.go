@@ -590,3 +590,33 @@ func TestQueryBeforeOpenStartsFullScan(t *testing.T) {
 	assert.True(t, c.Open())
 	assert.Equal(t, []Item{{Label: "deep/file"}}, c.filteredItems)
 }
+
+func TestSelectionUsesLatestQueryBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	for _, key := range []rune{tea.KeyTab, tea.KeyEnter} {
+		c := New().(*manager)
+		s := &Session{}
+		c.Update(OpenMsg{Session: s, Items: []Item{{Label: "alpha", Value: "@alpha"}, {Label: "beta", Value: "@beta"}}})
+		preview := c.notifySelectionChanged()().(SelectionChangedMsg)
+		pending := s.Query("beta")
+		assert.False(t, preview.Current(s))
+		_, cmd := c.Update(tea.KeyPressMsg{Code: key})
+		seq := extractSequenceCmds(cmd)
+		require.Len(t, seq, 2)
+		assert.Equal(t, "@beta", seq[0]().(SelectedMsg).Value)
+		c.Update(pending)
+		assert.False(t, c.Open())
+	}
+}
+
+func TestClosedSessionImmediatelyStopsHandlingInput(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	s := &Session{}
+	c.Update(OpenMsg{Session: s, Items: []Item{{Label: "alpha", Value: "@alpha"}}})
+	s.Close()
+	assert.False(t, c.Open())
+	assert.Empty(t, c.View())
+	_, cmd := c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	assert.Nil(t, cmd)
+}
