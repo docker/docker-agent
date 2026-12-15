@@ -1108,6 +1108,12 @@ func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
 	}
 
 	state := s.InstructionContext
+	if state.Initial == nil {
+		state.Initial = make(map[string]InstructionValue)
+	}
+	if state.Current == nil {
+		state.Current = make(map[string]InstructionValue)
+	}
 	items := ConversationItems(s.Messages)
 	latestSummary := -1
 	for i := range slices.Backward(items) {

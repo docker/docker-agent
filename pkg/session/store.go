@@ -824,7 +824,10 @@ func scanSession(scanner interface {
 	}
 
 	if instructionContextJSON.Valid && instructionContextJSON.String != "" {
-		sess.InstructionContext = &InstructionContextState{}
+		sess.InstructionContext = &InstructionContextState{
+			Initial: make(map[string]InstructionValue),
+			Current: make(map[string]InstructionValue),
+		}
 		if err := json.Unmarshal([]byte(instructionContextJSON.String), sess.InstructionContext); err != nil {
 			return nil, err
 		}
