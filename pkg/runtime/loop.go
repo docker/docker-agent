@@ -184,9 +184,22 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
 	// Persist the root before tools can append root-owned state.
-	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
-	})
+	persistRoot := func(bool) error {
+		r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
+			return store.UpdateSession(ctx, sess)
+		})
+		return nil
+	}
+	if resume != nil {
+		// Hold the scope before returning: ContinueStream pinned it across
+		// reading the session and releases its pin once this returns. The
+		// root is stored with the scope's state, which holds what slash
+		// commands activated since the session was read.
+		r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, r.teamAgents(), true)
+		_ = r.storeWithLiveToolsetState(ctx, sess, false, persistRoot)
+	} else {
+		_ = persistRoot(false)
+	}
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
@@ -203,9 +216,9 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
-	// A continued run's checkpoint is authoritative over state an earlier
-	// holder loaded from the session row.
-	r.acquireSessionToolsetScope(ctx, sess, r.teamAgents(), resume != nil)
+	if resume == nil {
+		r.acquireSessionToolsetScope(ctx, sess, r.teamAgents(), false)
+	}
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate

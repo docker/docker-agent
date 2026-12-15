@@ -125,7 +125,7 @@ func (s *sessionScopedRuntime) withSessionCommandScope(ctx context.Context, fn f
 	if p, ok := s.Runtime.(sessionCommandProvider); ok {
 		return p.withSessionCommandScope(ctx, s.sess, fn)
 	}
-	return fn(tools.WithStateScope(ctx, s.sess.ID))
+	return fn(tools.WithDirectActivation(tools.WithStateScope(ctx, s.sess.ID)))
 }
 
 func (s *sessionScopedRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {

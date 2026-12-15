@@ -29,14 +29,19 @@ type SourceIdentifier interface {
 }
 
 // ToolSetSourceIdentity returns a stable, non-secret source identifier for ts
-// by walking wrappers via [As], falling back to [DescribeToolSet].
+// by walking wrappers via [As], falling back to [DescribeToolSet] and the
+// configured name, which tells apart toolsets of one type.
 func ToolSetSourceIdentity(ts ToolSet) string {
 	if id, ok := As[SourceIdentifier](ts); ok {
 		if s := id.SourceIdentity(); s != "" {
 			return s
 		}
 	}
-	return DescribeToolSet(ts)
+	desc := DescribeToolSet(ts)
+	if name := GetName(ts); name != "" && name != desc {
+		return desc + " name=" + name
+	}
+	return desc
 }
 
 // DescribeToolSet returns a short description for ts suitable for user-visible

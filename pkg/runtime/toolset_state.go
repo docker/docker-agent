@@ -3,8 +3,11 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
+	"sync/atomic"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/session"
@@ -54,7 +57,10 @@ func collectStatefulToolSets(a *agent.Agent, extras []tools.ToolSet) []tools.Sta
 	return result
 }
 
-func (r *LocalRuntime) restoreAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent) {
+// restoreAgentToolsetState applies sess's saved toolset state for a to the
+// live toolsets. With rebase, toolsets that implement [tools.StateRebaser]
+// keep what they hold that a run checkpoint does not own.
+func (r *LocalRuntime) restoreAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent, rebase bool) {
 	if sess == nil || a == nil {
 		return
 	}
@@ -67,7 +73,11 @@ func (r *LocalRuntime) restoreAgentToolsetState(ctx context.Context, sess *sessi
 	attrs := sess.AttributesSnapshot()
 	for _, s := range statefuls {
 		key := toolsetStateAttributeKey(a.Name(), s.StateKey())
-		if err := s.RestoreState(scopedCtx, attrs[key]); err != nil {
+		restore := s.RestoreState
+		if rebaser, ok := s.(tools.StateRebaser); ok && rebase {
+			restore = rebaser.RebaseState
+		}
+		if err := restore(scopedCtx, attrs[key]); err != nil {
 			slog.WarnContext(ctx, "Failed to restore toolset state",
 				"session_id", sess.ID, "agent", a.Name(), "toolset", s.StateKey(), "error", err)
 		}
@@ -78,11 +88,6 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 	if sess == nil || a == nil {
 		return false
 	}
-	statefuls := collectStatefulToolSets(a, sess.ExtraToolSets)
-	if len(statefuls) == 0 {
-		return false
-	}
-
 	// Take the snapshot under the lock so whichever save publishes last also
 	// snapshotted last and carries every activation made before it.
 	if entry := r.liveToolsetScope(sess.ID); entry != nil {
@@ -90,9 +95,22 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 		defer entry.saveMu.Unlock()
 	}
 
+	changed := r.snapshotAgentToolsetState(ctx, sess, a)
+	if changed && persist && !sess.IsSubSession() && r.sessionStore != nil {
+		if err := r.persistToolsetAttributes(context.WithoutCancel(ctx), sess); err != nil {
+			slog.WarnContext(ctx, "Failed to persist toolset state",
+				"session_id", sess.ID, "agent", a.Name(), "error", err)
+		}
+	}
+	return changed
+}
+
+// snapshotAgentToolsetState copies a's live toolset state into sess and
+// reports whether it changed. The caller holds the scope's saveMu, if any.
+func (r *LocalRuntime) snapshotAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent) bool {
 	scopedCtx := tools.WithStateScope(ctx, sess.ID)
 	changed := false
-	for _, s := range statefuls {
+	for _, s := range collectStatefulToolSets(a, sess.ExtraToolSets) {
 		snapshot, err := s.SnapshotState(scopedCtx)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to snapshot toolset state",
@@ -103,14 +121,48 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 			changed = true
 		}
 	}
+	return changed
+}
 
-	if changed && persist && !sess.IsSubSession() && r.sessionStore != nil {
-		if err := r.persistToolsetAttributes(context.WithoutCancel(ctx), sess); err != nil {
-			slog.WarnContext(ctx, "Failed to persist toolset state",
-				"session_id", sess.ID, "agent", a.Name(), "error", err)
+// storeWithLiveToolsetState copies the live scope's toolset state into sess
+// and calls store, under saveMu so a slash command's save cannot interleave.
+// With adopt, sess's state is the base and only slash-command activations are
+// taken from the live scope.
+func (r *LocalRuntime) storeWithLiveToolsetState(ctx context.Context, sess *session.Session, adopt bool, store func(changed bool) error) error {
+	entry := r.liveToolsetScope(sess.ID)
+	if entry == nil {
+		return store(false)
+	}
+	agents := r.teamAgents()
+	if adopt {
+		entry.mu.Lock()
+		r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, agents, true)
+		entry.mu.Unlock()
+	}
+	entry.saveMu.Lock()
+	defer entry.saveMu.Unlock()
+	changed := false
+	for _, a := range agents {
+		if a != nil && r.snapshotAgentToolsetState(ctx, sess, a) {
+			changed = true
 		}
 	}
-	return changed
+	return store(changed)
+}
+
+// pinSessionToolsetScope holds a session's live toolset scope while a durable
+// run reads the session, so a slash command finishing meanwhile lands in the
+// scope, not only in a row already read.
+func (r *LocalRuntime) pinSessionToolsetScope(ctx context.Context, sessionID string) (unpin func(sess *session.Session)) {
+	pinned := session.New()
+	pinned.ID = sessionID
+	r.acquireSessionToolsetScope(ctx, pinned, nil, false)
+	return func(sess *session.Session) {
+		if sess == nil {
+			sess = pinned
+		}
+		r.releaseSessionToolsetScope(tools.WithStateScope(ctx, sessionID), sess)
+	}
 }
 
 func (r *LocalRuntime) persistToolsetAttributes(ctx context.Context, sess *session.Session) error {
@@ -177,17 +229,20 @@ func (r *LocalRuntime) liveToolsetScope(sessID string) *sessionToolsetScope {
 }
 
 // hydrateLocked restores the persisted state of each agent not yet restored
-// into the live scope, or of every agent when authoritative. entry.mu must be
-// held.
-func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent, authoritative bool) {
+// into the live scope. When continuing, it also rebases agents an earlier
+// holder already restored onto sess's state. entry.mu must be held.
+func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent, continuing bool) {
 	for _, a := range agents {
 		if a == nil {
 			continue
 		}
-		if _, ok := entry.hydrated[a.Name()]; ok && !authoritative {
+		_, hydrated := entry.hydrated[a.Name()]
+		if hydrated && !continuing {
 			continue
 		}
-		r.restoreAgentToolsetState(ctx, sess, a)
+		// Rebasing a scope that holds nothing restores; one that holds a
+		// shared toolset's state for another agent keeps its slash-command part.
+		r.restoreAgentToolsetState(ctx, sess, a, continuing)
 		if entry.hydrated == nil {
 			entry.hydrated = make(map[string]struct{})
 		}
@@ -203,7 +258,7 @@ func (r *LocalRuntime) hydrateSessionAgent(ctx context.Context, sess *session.Se
 	}
 	entry := r.liveToolsetScope(sess.ID)
 	if entry == nil {
-		r.restoreAgentToolsetState(ctx, sess, a)
+		r.restoreAgentToolsetState(ctx, sess, a, false)
 		return
 	}
 	entry.mu.Lock()
@@ -232,11 +287,10 @@ func (r *LocalRuntime) teamAgents() []*agent.Agent {
 // scope and, before returning, restores the persisted state of each of agents
 // that no earlier holder restored.
 //
-// When authoritative, sess's state replaces what the scope holds for agents
-// even if an earlier holder restored them. A continued durable run passes
-// true: its checkpoint can carry activations newer than the session row an
-// earlier holder, such as a tool listing, loaded.
-func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, agents []*agent.Agent, authoritative bool) {
+// A continued durable run passes continuing: its checkpoint can be newer than
+// the row an earlier holder loaded, so every agent is rebased onto it, keeping
+// what slash commands activated in the scope.
+func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *session.Session, agents []*agent.Agent, continuing bool) {
 	if sess == nil || sess.ID == "" {
 		return
 	}
@@ -259,7 +313,7 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 			continue
 		}
 		entry.refs++
-		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents, authoritative)
+		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents, continuing)
 		entry.mu.Unlock()
 		return
 	}
@@ -346,6 +400,62 @@ func (r *LocalRuntime) RestoreSessionToolsetState(ctx context.Context, sess *ses
 		if err != nil || a == nil {
 			continue
 		}
-		r.restoreAgentToolsetState(scopedCtx, sess, a)
+		r.restoreAgentToolsetState(scopedCtx, sess, a, false)
 	}
+}
+
+// mergeScopes numbers the throwaway scopes of mergeStoredToolsetState, so two
+// merges for the same session cannot share one.
+var mergeScopes atomic.Uint64
+
+// mergeStoredToolsetState folds into sess, restored from a run checkpoint, the
+// slash-command activations the session row holds. It goes through
+// SetToolsetState so a fork's history carries them too.
+func (r *LocalRuntime) mergeStoredToolsetState(ctx context.Context, sess *session.Session, stored map[string]string) {
+	if sess == nil || len(stored) == 0 {
+		return
+	}
+	attrs := sess.AttributesSnapshot()
+	// Combine in a throwaway scope of this call's own, so the session's live
+	// scope and any concurrent merge for the session are left alone.
+	mergeCtx := tools.WithStateScope(ctx, sess.ID+"\x00merge"+strconv.FormatUint(mergeScopes.Add(1), 10))
+	for _, a := range r.teamAgents() {
+		for _, s := range collectStatefulToolSets(a, sess.ExtraToolSets) {
+			key := toolsetStateAttributeKey(a.Name(), s.StateKey())
+			row, checkpointed := stored[key], attrs[key]
+			if row == "" || row == checkpointed {
+				continue
+			}
+			rebaser, ok := s.(tools.StateRebaser)
+			if !ok {
+				continue
+			}
+			merged, err := rebaseToolsetState(mergeCtx, rebaser, row, checkpointed)
+			if err != nil {
+				slog.WarnContext(ctx, "Failed to merge stored toolset state",
+					"session_id", sess.ID, "agent", a.Name(), "toolset", s.StateKey(), "error", err)
+				continue
+			}
+			sess.SetToolsetState(a.Name(), s.StateKey(), merged)
+		}
+	}
+}
+
+// rebaseToolsetState returns base rebased onto onto, computed in ctx's scope,
+// which it releases afterwards.
+func rebaseToolsetState(ctx context.Context, s tools.StateRebaser, base, onto string) (string, error) {
+	if releaser, ok := s.(tools.StateReleaser); ok {
+		defer releaser.ReleaseState(ctx)
+	}
+	if err := s.RestoreState(ctx, base); err != nil {
+		return "", fmt.Errorf("restoring the stored state: %w", err)
+	}
+	if err := s.RebaseState(ctx, onto); err != nil {
+		return "", fmt.Errorf("rebasing onto the checkpoint: %w", err)
+	}
+	merged, err := s.SnapshotState(ctx)
+	if err != nil {
+		return "", fmt.Errorf("snapshotting the rebased state: %w", err)
+	}
+	return merged, nil
 }

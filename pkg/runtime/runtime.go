@@ -955,7 +955,8 @@ func (r *LocalRuntime) withSessionCommandScope(ctx context.Context, sess *sessio
 		return fn(ctx)
 	}
 	a := r.CurrentAgent()
-	scopedCtx := tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout)
+	// What the command activates is the user's, not a run's.
+	scopedCtx := tools.WithDirectActivation(tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout))
 	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a}, false)
 	defer r.releaseSessionToolsetScope(scopedCtx, sess)
 

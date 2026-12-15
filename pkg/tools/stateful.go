@@ -69,6 +69,31 @@ type Stateful interface {
 	RestoreState(ctx context.Context, data string) error
 }
 
+type directActivationKey struct{}
+
+// WithDirectActivation marks ctx as acting outside a run's tool calls, as a
+// slash command does. Stateful toolsets record what they activate under it as
+// state a run checkpoint does not own; see [StateRebaser].
+func WithDirectActivation(ctx context.Context) context.Context {
+	return context.WithValue(ctx, directActivationKey{}, true)
+}
+
+// IsDirectActivation reports whether ctx was marked by [WithDirectActivation].
+func IsDirectActivation(ctx context.Context) bool {
+	direct, _ := ctx.Value(directActivationKey{}).(bool)
+	return direct
+}
+
+// StateRebaser is a Stateful toolset whose state has parts a run checkpoint
+// does not own, such as what a slash command activated. RebaseState restores
+// data as RestoreState does but keeps those parts of the scope's current
+// state. The runtime rebases in throwaway scopes, so a StateRebaser should
+// also be a [StateReleaser].
+type StateRebaser interface {
+	Stateful
+	RebaseState(ctx context.Context, data string) error
+}
+
 // StateReleaser is an optional interface for Stateful toolsets that hold
 // per-session in-memory state keyed by [StateScope]. Runtimes invoke
 // ReleaseState once a session scope finishes running so short-lived sessions do

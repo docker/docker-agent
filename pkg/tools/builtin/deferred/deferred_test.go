@@ -897,3 +897,419 @@ func TestDeferredToolset_JoinedProbeRetriesWhenFirstWaiterCancels(t *testing.T) 
 	assert.Contains(t, catalogNames(listed), "late_tool", "joining caller with remaining budget must retry when first waiter cancels")
 	assert.Equal(t, int32(2), src.calls.Load())
 }
+
+func TestDeferredToolset_RebaseStateKeepsDirectActivationsOnly(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	handler := tools.NewHandler(func(context.Context, struct{}) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("ok"), nil
+	})
+	newToolSet := func() *ToolSet {
+		dt := New()
+		dt.AddSource(&mockToolSet{toolList: []tools.Tool{
+			{Name: "from_checkpoint", Description: "in the checkpoint", Handler: handler},
+			{Name: "from_command", Description: "a slash command added it", Handler: handler},
+			{Name: "from_run", Description: "a run added it, result never recorded", Handler: handler},
+		}}, true, nil)
+		return dt
+	}
+
+	// The checkpoint holds from_checkpoint only.
+	cp := newToolSet()
+	_, err := cp.handleAddTool(tools.WithStateCallID(ctx, "call_cp"), AddToolArgs{Name: "from_checkpoint"})
+	require.NoError(t, err)
+	cp.CommitCallState(ctx, "call_cp")
+	checkpoint, err := cp.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	// The live scope holds a run activation the checkpoint never saw and a
+	// slash command's activation (no call ID).
+	dt := newToolSet()
+	_, err = dt.handleAddTool(tools.WithStateCallID(ctx, "call_run"), AddToolArgs{Name: "from_run"})
+	require.NoError(t, err)
+	dt.CommitCallState(ctx, "call_run")
+	_, err = dt.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "from_command"})
+	require.NoError(t, err)
+
+	require.NoError(t, dt.RebaseState(ctx, checkpoint))
+	require.NoError(t, dt.RebaseState(ctx, checkpoint), "rebasing twice changes nothing")
+	require.Error(t, dt.RebaseState(ctx, "not json"))
+
+	listed, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_checkpoint", "from_command"}, catalogNames(listed))
+
+	// The slash command's activation stays marked, so a later rebase keeps it too.
+	snap, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snap, `"name":"from_command","source":"*deferred.mockToolSet#0","direct":true`)
+	assert.NotContains(t, snap, "from_run")
+
+	again := newToolSet()
+	require.NoError(t, again.RestoreState(ctx, snap))
+	require.NoError(t, again.RebaseState(ctx, checkpoint))
+	listed, err = again.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_checkpoint", "from_command"}, catalogNames(listed))
+
+	// An empty checkpoint keeps only the slash command's activation.
+	require.NoError(t, dt.RebaseState(ctx, ""))
+	listed, err = dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_command"}, catalogNames(listed))
+}
+
+// A slash command that confirms a run's in-flight activation takes it over:
+// the run's call is later discarded and its checkpoint never saw the tool,
+// yet the command reported it active, so a rebase must keep it.
+func TestDeferredToolset_SlashCommandConfirmingInFlightActivationOwnsIt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	handler := tools.NewHandler(func(context.Context, struct{}) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("ok"), nil
+	})
+	dt := New()
+	dt.AddSource(&mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "x", Handler: handler}}}, true, nil)
+
+	_, err := dt.handleAddTool(tools.WithStateCallID(ctx, "call_run"), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	res, err := dt.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	assert.Contains(t, res.Output, "already active")
+	dt.DiscardCallState(ctx, "call_run")
+
+	snap, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snap, `"direct":true`)
+
+	require.NoError(t, dt.RebaseState(ctx, ""))
+	listed, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "x"}, catalogNames(listed))
+}
+
+// Discarding a call that activated a name drops the name's provenance with
+// the activation, so a later run activation of the same name is persisted as
+// a run's, not as direct.
+func TestDeferredToolset_DiscardedDirectActivationLeavesNoProvenance(t *testing.T) {
+	t.Parallel()
+	ctx := tools.WithStateScope(t.Context(), "session")
+
+	handler := tools.NewHandler(func(context.Context, struct{}) (*tools.ToolCallResult, error) {
+		return tools.ResultSuccess("ok"), nil
+	})
+	dt := New()
+	dt.AddSource(&mockToolSet{toolList: []tools.Tool{
+		{Name: "x", Description: "x", Handler: handler},
+		{Name: "keep", Description: "keep", Handler: handler},
+	}}, true, nil)
+
+	// keep holds the scope's state while x comes and goes.
+	_, err := dt.handleAddTool(ctx, AddToolArgs{Name: "keep"})
+	require.NoError(t, err)
+
+	// A direct activation made inside a run's call, then the call is cancelled.
+	_, err = dt.handleAddTool(tools.WithDirectActivation(tools.WithStateCallID(ctx, "call_a")), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	dt.DiscardCallState(ctx, "call_a")
+
+	_, err = dt.handleAddTool(tools.WithStateCallID(ctx, "call_b"), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	dt.CommitCallState(ctx, "call_b")
+
+	snap, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, snap, `"name":"x"`)
+	assert.NotContains(t, snap, `"direct":true`)
+}
+
+// A stalled source a pending restore waits on costs one bounded wait per
+// backoff, not one every listing, so it cannot hold up every turn. search_tool
+// and add_tool still wait for it.
+func TestDeferredToolset_ListingsBackOffAStalledSource(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	const bound = 300 * time.Millisecond
+	release := make(chan struct{})
+	defer close(release)
+	dt := New()
+	dt.SetDiscoveryTimeout(bound)
+	dt.AddSource(&blockingMockToolSet{release: release}, true, nil)
+	require.NoError(t, dt.RestoreState(ctx, `["stalled_tool"]`))
+
+	elapsed := func(f func()) time.Duration {
+		start := time.Now()
+		f()
+		return time.Since(start)
+	}
+	list := func() {
+		_, err := dt.Tools(ctx)
+		require.NoError(t, err)
+	}
+
+	assert.GreaterOrEqual(t, elapsed(list), bound/2, "the first listing waits for the source")
+	assert.Less(t, elapsed(func() {
+		for range 5 {
+			list()
+		}
+	}), bound, "later listings must not wait on the stalled source again")
+	assert.GreaterOrEqual(t, elapsed(func() {
+		_, err := dt.handleSearchTool(ctx, SearchToolArgs{Query: "stalled"})
+		require.NoError(t, err)
+	}), bound/2, "search_tool still waits for the source")
+
+	dt.mu.Lock()
+	dt.sources[0].retryAfter = time.Time{}
+	dt.mu.Unlock()
+	assert.GreaterOrEqual(t, elapsed(list), bound/2, "once the backoff is over, a listing waits again")
+}
+
+// Two sources of one identity are told apart only by their order, which a
+// changed configuration may not keep: a restore binds to the one of them that
+// offers its tool, and stays pending while more than one does.
+func TestDeferredToolset_RestoreBetweenSameIdentitySourcesBindsOnlyUnambiguously(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	source := func(desc string) tools.ToolSet {
+		return &describedMockToolSet{
+			desc:        "same-identity",
+			mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "dup", Description: desc}}},
+		}
+	}
+	dt1 := New()
+	dt1.AddSource(source("from alpha"), true, nil)
+	dt1.AddSource(source("from beta"), true, nil)
+	_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "dup"})
+	require.NoError(t, err)
+	snap, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+	require.Contains(t, snap, `"same-identity#0"`)
+
+	// The configuration now declares beta first: #0 is beta.
+	dt2 := New()
+	dt2.AddSource(source("from beta"), true, nil)
+	dt2.AddSource(source("from alpha"), true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+	_, err = dt2.handleSearchTool(ctx, SearchToolArgs{Query: "dup"})
+	require.NoError(t, err)
+
+	listed, err := dt2.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(listed), "dup must not bind to the source that took alpha's place")
+	kept, err := dt2.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, kept, `"dup"`, "the activation stays pending")
+
+	out, err := dt2.handleAddTool(ctx, AddToolArgs{Name: "dup"})
+	require.NoError(t, err)
+	assert.Contains(t, out.Output, "has been activated")
+
+	// A name only one of them offers binds to that one, wherever it is declared.
+	only := func(desc, tool string) tools.ToolSet {
+		return &describedMockToolSet{
+			desc:        "same-identity",
+			mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: tool, Description: desc}}},
+		}
+	}
+	dt3 := New()
+	dt3.AddSource(only("from alpha", "alpha_tool"), true, nil)
+	dt3.AddSource(only("from beta", "beta_tool"), true, nil)
+	_, err = dt3.handleAddTool(ctx, AddToolArgs{Name: "alpha_tool"})
+	require.NoError(t, err)
+	snap3, err := dt3.SnapshotState(ctx)
+	require.NoError(t, err)
+	dt4 := New()
+	dt4.AddSource(only("from beta", "beta_tool"), true, nil)
+	dt4.AddSource(only("from alpha", "alpha_tool"), true, nil)
+	require.NoError(t, dt4.RestoreState(ctx, snap3))
+	listed, err = dt4.Tools(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "alpha_tool"}, catalogNames(listed))
+	assert.Equal(t, "from alpha", listed[2].Description)
+
+	// A source whose identity is its own is still restored.
+	single := New()
+	single.AddSource(&describedMockToolSet{desc: "own", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "solo"}}}}, true, nil)
+	require.NoError(t, single.RestoreState(ctx, `[{"name":"solo","source":"own#0"}]`))
+	listed, err = single.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "solo"}, catalogNames(listed))
+}
+
+// authMockToolSet lists only for a caller that may prompt, as an MCP source
+// waiting on OAuth does. Its first listing waits for release.
+type authMockToolSet struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+	calls   atomic.Int32
+	list    []tools.Tool
+}
+
+func (a *authMockToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
+	if a.calls.Add(1) == 1 {
+		a.once.Do(func() { close(a.entered) })
+		<-a.release
+	}
+	if !tools.InteractivePromptsAllowed(ctx) {
+		return nil, &tools.AuthorizationRequiredError{URL: "https://example.com/mcp"}
+	}
+	return a.list, nil
+}
+
+// A caller that may prompt and joins a probe that could not, such as the
+// startup listing's, probes again once that one fails for want of a prompt.
+func TestDeferredToolset_InteractiveJoinerRetriesPromptlessProbe(t *testing.T) {
+	t.Parallel()
+
+	src := &authMockToolSet{
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+		list:    []tools.Tool{{Name: "oauth_tool", Description: "Behind OAuth"}},
+	}
+	dt := New()
+	dt.SetDiscoveryTimeout(2 * time.Second)
+	dt.AddSource(src, true, nil)
+	scope := tools.WithStateScope(t.Context(), "sess-oauth")
+	require.NoError(t, dt.RestoreState(scope, `["oauth_tool"]`))
+
+	startup := make(chan struct{})
+	go func() {
+		defer close(startup)
+		_, _ = dt.Tools(tools.WithoutInteractivePrompts(scope))
+	}()
+	<-src.entered
+
+	listed := make(chan []tools.Tool, 1)
+	go func() {
+		got, err := dt.Tools(scope)
+		assert.NoError(t, err)
+		listed <- got
+	}()
+	require.Eventually(t, func() bool { return inFlightProbeJoiners(dt) == 1 }, 2*time.Second, time.Millisecond)
+	close(src.release)
+
+	<-startup
+	assert.Contains(t, catalogNames(<-listed), "oauth_tool", "the interactive caller must probe the source itself")
+	assert.Equal(t, int32(2), src.calls.Load())
+}
+
+// A run's add_tool that takes up a restore its sources cannot bind, and is
+// then discarded, leaves the restore as it was: the session's activation is
+// not the call's.
+func TestDeferredToolset_DiscardedCallKeepsTheRestoreItTookUp(t *testing.T) {
+	t.Parallel()
+	ctx := tools.WithStateScope(t.Context(), "sess-restore")
+
+	source := func(desc string) tools.ToolSet {
+		return &describedMockToolSet{desc: "same", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: desc}}}}
+	}
+	dt := New()
+	dt.AddSource(source("one"), true, nil)
+	dt.AddSource(source("two"), true, nil)
+	// Both sources offer x, so the restore stays pending.
+	require.NoError(t, dt.RestoreState(ctx, `[{"name":"x","source":"same#1"}]`))
+
+	callCtx := tools.WithStateCallID(ctx, "call_1")
+	out, err := dt.handleAddTool(callCtx, AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	require.Contains(t, out.Output, "has been activated")
+	dt.DiscardCallState(callCtx, "call_1")
+
+	snap, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"x","source":"same#1"}]`, snap, "the restore must survive the discarded call")
+
+	// Committed, the call's activation replaces the restore.
+	_, err = dt.handleAddTool(tools.WithStateCallID(ctx, "call_2"), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	dt.CommitCallState(ctx, "call_2")
+	snap, err = dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"x","source":"same#0"}]`, snap)
+}
+
+// A restore whose source's declaration index is gone, because declarations
+// of one identity were merged, binds to the one source of that identity left.
+func TestDeferredToolset_RestoreFromAMergedDeclarationBinds(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dt := New()
+	dt.AddSource(&describedMockToolSet{desc: "same", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "y", Description: "Y"}}}}, true, nil)
+	require.NoError(t, dt.RestoreState(ctx, `[{"name":"y","source":"same#1"}]`))
+	listed, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "y"}, catalogNames(listed))
+}
+
+// deadlineMockToolSet fails every listing, recording whether it was bounded.
+type deadlineMockToolSet struct {
+	mu        sync.Mutex
+	deadlines []bool
+}
+
+func (s *deadlineMockToolSet) Tools(ctx context.Context) ([]tools.Tool, error) {
+	_, bounded := ctx.Deadline()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.deadlines = append(s.deadlines, bounded)
+	return nil, lifecycle.ErrNotStarted
+}
+
+func (s *deadlineMockToolSet) last(t *testing.T) bool {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	require.NotEmpty(t, s.deadlines)
+	return s.deadlines[len(s.deadlines)-1]
+}
+
+// search_tool and add_tool wait on a source as long as their context lets
+// them, as an OAuth prompt in the listing may need; the runtime's own listings
+// are bounded.
+func TestDeferredToolset_OnlyRuntimeListingsAreBounded(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	src := &deadlineMockToolSet{}
+	dt := New()
+	dt.AddSource(src, true, nil)
+
+	_, err := dt.handleSearchTool(ctx, SearchToolArgs{Query: "x"})
+	require.NoError(t, err)
+	assert.False(t, src.last(t), "search_tool must not bound the listing")
+	_, err = dt.handleAddTool(ctx, AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	assert.False(t, src.last(t), "add_tool must not bound the listing")
+
+	_, err = dt.handleSearchTool(tools.WithDiscoveryTimeout(ctx, time.Minute), SearchToolArgs{Query: "x"})
+	require.NoError(t, err)
+	assert.True(t, src.last(t), "a listing the runtime bounds is bounded")
+
+	require.NoError(t, dt.RestoreState(ctx, `["x"]`))
+	_, err = dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.True(t, src.last(t), "a listing for a pending restore is bounded")
+}
+
+// A source of the restore's identity that does not defer the name cannot
+// offer it, so the restore does not wait for it to be listed.
+func TestDeferredToolset_RestoreIgnoresSameIdentitySourceNotDeferringIt(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	source := func(tool string) tools.ToolSet {
+		return &describedMockToolSet{desc: "same", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: tool}}}}
+	}
+	dt := New()
+	dt.AddSource(source("a"), false, []string{"a"})
+	dt.AddSource(source("b"), false, []string{"b"})
+	require.NoError(t, dt.RestoreState(ctx, `[{"name":"b","source":"same#1"}]`))
+
+	listed, err := dt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "b"}, catalogNames(listed))
+}

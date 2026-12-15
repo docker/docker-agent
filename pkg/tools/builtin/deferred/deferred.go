@@ -25,6 +25,9 @@ const (
 	ToolNameAddTool    = "add_tool"
 
 	defaultDiscoveryTimeout = 10 * time.Second
+	// restoreBackoff is how long listings leave alone a source a
+	// pending restore waits on, once it outlasted a listing's bound.
+	restoreBackoff = 30 * time.Second
 )
 
 // ToolSet exposes search_tool/add_tool over the deferred tools of its
@@ -49,6 +52,7 @@ var (
 	_ tools.Named              = (*ToolSet)(nil)
 	_ tools.Catalog            = (*ToolSet)(nil)
 	_ tools.Stateful           = (*ToolSet)(nil)
+	_ tools.StateRebaser       = (*ToolSet)(nil)
 	_ tools.StateReleaser      = (*ToolSet)(nil)
 	_ tools.CallStateCommitter = (*ToolSet)(nil)
 )
@@ -56,6 +60,8 @@ var (
 type sourceProbe struct {
 	done chan struct{}
 	err  error
+	// interactive says the probe could prompt the user, as for OAuth.
+	interactive bool
 	// joiners counts callers that joined this probe instead of starting
 	// their own; guarded by ToolSet.mu.
 	joiners int
@@ -73,6 +79,9 @@ type deferredSource struct {
 	snapshot []tools.Tool
 	listed   bool
 	probing  *sourceProbe
+	// retryAfter is when listings may wait on the source again for a
+	// pending restore. search_tool and add_tool do not wait for it.
+	retryAfter time.Time
 }
 
 func (s *deferredSource) defers(name string) bool {
@@ -84,6 +93,10 @@ type activationState struct {
 	activatedBy      map[string]string
 	pendingRestore   map[string]string
 	uncommittedCalls map[string]map[string]struct{}
+	// direct holds the names add_tool activated or confirmed under
+	// tools.WithDirectActivation, as a slash command does. RebaseState keeps
+	// them over a run checkpoint that predates them.
+	direct map[string]struct{}
 }
 
 func newActivationState() *activationState {
@@ -92,6 +105,7 @@ func newActivationState() *activationState {
 		activatedBy:      make(map[string]string),
 		pendingRestore:   make(map[string]string),
 		uncommittedCalls: make(map[string]map[string]struct{}),
+		direct:           make(map[string]struct{}),
 	}
 }
 
@@ -117,25 +131,24 @@ func (s *activationState) addUncommittedCall(name, callID string) {
 type persistedActivation struct {
 	Name   string `json:"name"`
 	Source string `json:"source,omitempty"`
+	// Direct marks an activation made outside a run's tool calls.
+	Direct bool `json:"direct,omitempty"`
 }
 
 func New() *ToolSet {
 	return &ToolSet{
-		states:           make(map[string]*activationState),
-		discoveryTimeout: defaultDiscoveryTimeout,
+		states: make(map[string]*activationState),
 	}
 }
 
-// SetDiscoveryTimeout overrides the per-call bound used when listing
-// deferred sources. Non-positive values restore the default timeout.
+// SetDiscoveryTimeout bounds every listing of deferred sources, search_tool's
+// and add_tool's included. Non-positive values restore the default: only
+// listings for a pending restore, or under [tools.WithDiscoveryTimeout], are
+// bounded.
 func (d *ToolSet) SetDiscoveryTimeout(timeout time.Duration) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if timeout <= 0 {
-		d.discoveryTimeout = defaultDiscoveryTimeout
-		return
-	}
-	d.discoveryTimeout = timeout
+	d.discoveryTimeout = max(timeout, 0)
 }
 
 // Name implements tools.Named; loader-created, so no registry WithName wrapper.
@@ -196,9 +209,11 @@ func (d *ToolSet) SnapshotState(ctx context.Context) (string, error) {
 	names := slices.Sorted(maps.Keys(byName))
 	entries := make([]persistedActivation, 0, len(names))
 	for _, name := range names {
+		_, direct := state.direct[name]
 		entries = append(entries, persistedActivation{
 			Name:   name,
 			Source: byName[name],
+			Direct: direct,
 		})
 	}
 
@@ -230,18 +245,78 @@ func (d *ToolSet) RestoreState(ctx context.Context, data string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
+	state := stateFromActivations(entries)
+	if d.states == nil {
+		d.states = make(map[string]*activationState)
+	}
+	d.states[scope] = state
+	d.reconcilePendingLocked(state)
+	return nil
+}
+
+// stateFromActivations returns a state holding entries as pending restores.
+func stateFromActivations(entries []persistedActivation) *activationState {
 	state := newActivationState()
 	for _, entry := range entries {
 		if entry.Name == "" {
 			continue
 		}
 		state.pendingRestore[entry.Name] = entry.Source
+		if entry.Direct {
+			state.direct[entry.Name] = struct{}{}
+		}
+	}
+	return state
+}
+
+// RebaseState implements tools.StateRebaser: ctx's session scope takes the
+// state in data, as RestoreState would, and keeps on top of it every
+// activation it holds that add_tool made outside a run's tool call. A run's
+// own activations come only from data, so one whose call result the run never
+// recorded is not carried over.
+func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
+	var entries []persistedActivation
+	if strings.TrimSpace(data) != "" {
+		var err error
+		if entries, err = unmarshalActivations(data); err != nil {
+			return err
+		}
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	next := stateFromActivations(entries)
+	if prev := d.stateLocked(ctx); prev != nil {
+		for name := range prev.direct {
+			// data keeps its own binding of a name it holds.
+			_, inNext := next.activatedTools[name]
+			if _, pending := next.pendingRestore[name]; pending || inNext {
+				next.direct[name] = struct{}{}
+				continue
+			}
+			if tool, ok := prev.activatedTools[name]; ok && len(prev.uncommittedCalls[name]) == 0 {
+				delete(next.pendingRestore, name)
+				next.activatedTools[name] = tool
+				next.activatedBy[name] = prev.activatedBy[name]
+				next.direct[name] = struct{}{}
+				continue
+			}
+			if source, ok := prev.pendingRestore[name]; ok {
+				next.pendingRestore[name] = source
+				next.direct[name] = struct{}{}
+			}
+		}
+	}
+	if next.isEmpty() {
+		delete(d.states, tools.StateScope(ctx))
+		return nil
 	}
 	if d.states == nil {
 		d.states = make(map[string]*activationState)
 	}
-	d.states[scope] = state
-	d.reconcilePendingLocked(state)
+	d.states[tools.StateScope(ctx)] = next
+	d.reconcilePendingLocked(next)
 	return nil
 }
 
@@ -268,10 +343,59 @@ func unmarshalActivations(data string) ([]persistedActivation, error) {
 // matching already-listed sources. d.mu must be held for writing.
 func (d *ToolSet) reconcilePendingLocked(state *activationState) {
 	for name, sourceID := range state.pendingRestore {
+		if len(state.uncommittedCalls[name]) > 0 {
+			// A run's call took it up: see handleAddTool.
+			continue
+		}
+		sourceID, ok := d.restoreSourceLocked(name, sourceID)
+		if !ok {
+			continue
+		}
 		if outcome, _ := d.activateFromLocked(state, name, sourceID); outcome != outcomeNotFound {
 			delete(state.pendingRestore, name)
 		}
 	}
+}
+
+// restoreSourceLocked returns the source a pending restore of name binds to.
+// The "#N" of sourceID says only where its source was declared among those of
+// the same identity, which a changed configuration may not keep: the name
+// binds to the one source of that identity, or to the one of them offering
+// it once all are listed. While that is unknown, or more than one offers it,
+// ok is false.
+func (d *ToolSet) restoreSourceLocked(name, sourceID string) (string, bool) {
+	i := strings.LastIndex(sourceID, "#")
+	if i < 0 {
+		return sourceID, true
+	}
+	var group []*deferredSource
+	for _, source := range d.sources {
+		if source.base == sourceID[:i] {
+			group = append(group, source)
+		}
+	}
+	switch len(group) {
+	case 0:
+		return sourceID, true
+	case 1:
+		return group[0].id, true
+	}
+	found := ""
+	for _, source := range group {
+		if !source.defers(name) {
+			continue
+		}
+		if !source.listed {
+			return "", false
+		}
+		if slices.ContainsFunc(source.snapshot, func(tool tools.Tool) bool { return tool.Name == name }) {
+			if found != "" {
+				return "", false
+			}
+			found = source.id
+		}
+	}
+	return found, found != ""
 }
 
 // reconcilePendingAllLocked reconciles pending restores across every session
@@ -340,10 +464,21 @@ type AddToolArgs struct {
 	Name string `json:"name" jsonschema:"The name of the tool to activate"`
 }
 
-func (d *ToolSet) boundedDiscoveryTimeout(ctx context.Context) time.Duration {
+// discoveryBound returns how long a listing may wait on sources, and whether
+// it is bounded at all. search_tool and add_tool, asked for by the model, wait
+// as long as their context lets them, as an OAuth prompt may need; listings
+// the runtime makes on its own are bounded.
+func (d *ToolSet) discoveryBound(ctx context.Context, restoring bool) (time.Duration, bool) {
 	d.mu.RLock()
 	timeout := d.discoveryTimeout
 	d.mu.RUnlock()
+	if timeout <= 0 && tools.DiscoveryTimeout(ctx) <= 0 && !restoring {
+		return 0, false
+	}
+	return boundedDiscoveryTimeout(ctx, timeout), true
+}
+
+func boundedDiscoveryTimeout(ctx context.Context, timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		timeout = defaultDiscoveryTimeout
 	}
@@ -372,8 +507,12 @@ func sourceMatchesPending(source *deferredSource, pending map[string]string) boo
 		return true
 	}
 	for name, sourceID := range pending {
+		// A restore may bind to any source of its source's identity: see
+		// restoreSourceLocked.
 		if sourceID != "" && source.id != sourceID {
-			continue
+			if i := strings.LastIndex(sourceID, "#"); i < 0 || source.base != sourceID[:i] {
+				continue
+			}
 		}
 		if source.defers(name) {
 			return true
@@ -384,15 +523,20 @@ func sourceMatchesPending(source *deferredSource, pending map[string]string) boo
 
 // snapshotSources probes unlisted sources concurrently under a bounded
 // deadline. When pendingFilter is non-nil, only sources matching a pending
-// restore entry are queried; otherwise every unlisted source is queried.
+// restore entry are queried, and not one backing off; otherwise every
+// unlisted source is queried.
 func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]string) {
 	if ctx.Err() != nil {
 		return
 	}
 
+	now := time.Now()
 	d.mu.RLock()
 	var targets []*deferredSource
 	for _, source := range d.sources {
+		if pendingFilter != nil && now.Before(source.retryAfter) {
+			continue
+		}
 		if !source.listed && sourceMatchesPending(source, pendingFilter) {
 			targets = append(targets, source)
 		}
@@ -403,17 +547,19 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 		return
 	}
 
-	timeout := d.boundedDiscoveryTimeout(ctx)
-	if timeout <= 0 {
-		return
+	probeCtx, cancel := ctx, context.CancelFunc(func() {})
+	if timeout, bounded := d.discoveryBound(ctx, pendingFilter != nil); bounded {
+		if timeout <= 0 {
+			return
+		}
+		probeCtx, cancel = context.WithTimeout(ctx, timeout)
 	}
-
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var wg sync.WaitGroup
 	for _, source := range targets {
 		wg.Go(func() {
+			defer d.backOffStalled(ctx, probeCtx, source)
 			for range 2 {
 				probe, listed, joined := d.startOrJoinProbe(probeCtx, source)
 				if listed {
@@ -424,7 +570,11 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 					if !joined || probeCtx.Err() != nil {
 						return
 					}
-					if !errors.Is(probe.err, context.Canceled) && !errors.Is(probe.err, context.DeadlineExceeded) {
+					cut := errors.Is(probe.err, context.Canceled) || errors.Is(probe.err, context.DeadlineExceeded)
+					// A probe that could not prompt fails where this
+					// caller's own, which can, may not.
+					promptless := probe.err != nil && !probe.interactive && tools.InteractivePromptsAllowed(probeCtx)
+					if !cut && !promptless {
 						return
 					}
 				case <-probeCtx.Done():
@@ -434,6 +584,21 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 		})
 	}
 	wg.Wait()
+}
+
+// backOffStalled stops listings from waiting again on a source still unlisted
+// when probeCtx ran out, so a stalled source costs one wait per backoff, not
+// one per turn. A source that fails at once, as one starting does, is free to
+// retry.
+func (d *ToolSet) backOffStalled(ctx, probeCtx context.Context, source *deferredSource) {
+	if ctx.Err() != nil || probeCtx.Err() == nil {
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !source.listed {
+		source.retryAfter = time.Now().Add(restoreBackoff)
+	}
 }
 
 func (d *ToolSet) startOrJoinProbe(probeCtx context.Context, source *deferredSource) (probe *sourceProbe, listed, joined bool) {
@@ -448,7 +613,7 @@ func (d *ToolSet) startOrJoinProbe(probeCtx context.Context, source *deferredSou
 		return source.probing, false, true
 	}
 
-	probe = &sourceProbe{done: make(chan struct{})}
+	probe = &sourceProbe{done: make(chan struct{}), interactive: tools.InteractivePromptsAllowed(probeCtx)}
 	source.probing = probe
 	go d.runSourceProbe(probeCtx, source, probe)
 	return probe, false, false
@@ -628,6 +793,7 @@ func (d *ToolSet) CommitCallState(ctx context.Context, callID string) {
 	for name, callers := range state.uncommittedCalls {
 		if _, ok := callers[callID]; ok {
 			delete(state.uncommittedCalls, name)
+			delete(state.pendingRestore, name)
 		}
 	}
 }
@@ -655,8 +821,14 @@ func (d *ToolSet) DiscardCallState(ctx context.Context, callID string) {
 			delete(state.uncommittedCalls, name)
 			delete(state.activatedTools, name)
 			delete(state.activatedBy, name)
+			// The activation is gone, so is its provenance, unless a restore
+			// the call took up still holds the name.
+			if _, pending := state.pendingRestore[name]; !pending {
+				delete(state.direct, name)
+			}
 		}
 	}
+	d.reconcilePendingLocked(state)
 	if scope != "" && state.isEmpty() {
 		delete(d.states, scope)
 	}
@@ -677,7 +849,9 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 	)
 	if state != nil {
 		outcome, tool = d.activateFromLocked(state, args.Name, "")
-		if outcome != outcomeNotFound {
+		// A run's call keeps the restore it takes up until the call is
+		// committed, so discarding the call does not lose the restore.
+		if outcome != outcomeNotFound && (callID == "" || outcome != outcomeActivated) {
 			delete(state.pendingRestore, args.Name)
 		}
 		if callID == "" {
@@ -696,6 +870,11 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 		tool = found
 	} else {
 		outcome = outcomeNotFound
+	}
+	// A slash command owns what it activates, and what it finds already
+	// active: confirming a run's in-flight activation commits it above.
+	if state != nil && outcome != outcomeNotFound && tools.IsDirectActivation(ctx) {
+		state.direct[args.Name] = struct{}{}
 	}
 	var activatedCount int
 	if state != nil {
