@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -276,6 +277,46 @@ func TestNewClient_BearerTokenRequest(t *testing.T) {
 	assert.Equal(t, "bedrock-runtime.eu-west-1.amazonaws.com", got.URL.Host)
 	assert.Equal(t, "Bearer test-api-key-12345", got.Header.Get("Authorization"))
 	assert.Empty(t, got.Header.Get("X-Amz-Date"), "no SigV4 signing")
+}
+
+// Sequential on purpose: it swaps the default logger. A model hook's request
+// can hold a hidden tool input, and Bedrock's error can quote it.
+func TestCreateChatCompletionStream_ContentCaptureOffLogsTheErrorTypeAlone(t *testing.T) {
+	const hiddenInput = "plain-sensitive-value-4821"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	cfg := &latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-v2", ProviderOpts: map[string]any{"region": "eu-west-1"}}
+	client, err := NewClient(t.Context(), cfg, environment.NewMapEnvProvider(map[string]string{"AWS_BEARER_TOKEN_BEDROCK": "test-token"}),
+		options.WithHTTPTransportWrapper(func(http.RoundTripper) http.RoundTripper {
+			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Amzn-Errortype": []string{"ValidationException"}},
+					Body:       io.NopCloser(strings.NewReader(`{"message":"bad text: ` + hiddenInput + `"}`)), Request: req,
+				}, nil
+			})
+		}))
+	require.NoError(t, err)
+
+	for _, off := range []bool{true, false} {
+		logs.Reset()
+		ctx := t.Context()
+		if off {
+			ctx = genai.WithoutContentCapture(ctx)
+		}
+		_, err := client.CreateChatCompletionStream(ctx, []chat.Message{{Role: chat.MessageRoleUser, Content: "review " + hiddenInput}}, nil)
+		require.ErrorContains(t, err, hiddenInput, "the provider error quotes the request")
+
+		logged := logs.String()
+		assert.Contains(t, logged, "Bedrock ConverseStream failed")
+		if off {
+			assert.NotContains(t, logged, hiddenInput)
+		} else {
+			assert.Contains(t, logged, hiddenInput)
+		}
+	}
 }
 
 func TestNewClient_EndpointResolution(t *testing.T) {

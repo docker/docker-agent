@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -219,7 +220,7 @@ func (c *Client) CreateChatCompletionStream(
 	// Call ConverseStream
 	output, err := c.bedrockClient.ConverseStream(ctx, input)
 	if err != nil {
-		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", "error", err)
+		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", genai.ErrorLogAttr(ctx, err))
 		return nil, wrapBedrockError(fmt.Errorf("bedrock converse stream failed: %w", err))
 	}
 

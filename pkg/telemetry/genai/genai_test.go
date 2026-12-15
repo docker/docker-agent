@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -210,6 +211,20 @@ func TestWithoutContentCaptureKeepsContentOffTheChatSpan(t *testing.T) {
 			assert.NotContains(t, attrs.String(), secret)
 		}
 	}
+}
+
+func TestErrorLogAttrKeepsTheTypeAloneWithoutContentCapture(t *testing.T) {
+	t.Parallel()
+	err := errors.New("invalid request: plain-sensitive-value-4821")
+
+	attr := ErrorLogAttr(t.Context(), err)
+	assert.Equal(t, "error", attr.Key)
+	assert.Equal(t, err.Error(), attr.Value.String())
+
+	attr = ErrorLogAttr(WithoutContentCapture(t.Context()), err)
+	assert.Equal(t, "error_type", attr.Key)
+	assert.Equal(t, ErrorTypeOther, attr.Value.String())
+	assert.Equal(t, slog.KindString, attr.Value.Kind())
 }
 
 func TestWithoutContentCaptureKeepsErrorTextOffTheChatSpan(t *testing.T) {

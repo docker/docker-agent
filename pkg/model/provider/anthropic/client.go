@@ -371,7 +371,7 @@ func (c *Client) CreateChatCompletionStream(
 	ad.retryFn = func() *ssestream.Stream[anthropic.MessageStreamEventUnion] {
 		used, err := countAnthropicTokens(ctx, client, c.ModelConfig.Model, converted, sys, allTools)
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
+			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", genai.ErrorLogAttr(ctx, err))
 			return nil
 		}
 		newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)

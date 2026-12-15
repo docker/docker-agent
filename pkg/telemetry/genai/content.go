@@ -3,6 +3,7 @@ package genai
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -37,7 +38,7 @@ type contentCaptureOffKey struct{}
 
 // WithoutContentCapture returns ctx with content capture off for the chat
 // spans started under it, whatever the opt-in. Their errors keep their
-// type, not their text.
+// type, not their text, as do the logs that use [ErrorLogAttr].
 func WithoutContentCapture(ctx context.Context) context.Context {
 	return context.WithValue(ctx, contentCaptureOffKey{}, true)
 }
@@ -49,6 +50,15 @@ func ContentCaptureOff(ctx context.Context) bool {
 	}
 	off, _ := ctx.Value(contentCaptureOffKey{}).(bool)
 	return off
+}
+
+// ErrorLogAttr is err as a log attribute, by type alone when ctx turns
+// content capture off: a provider error can quote the request.
+func ErrorLogAttr(ctx context.Context, err error) slog.Attr {
+	if ContentCaptureOff(ctx) {
+		return slog.String("error_type", ClassifyError(err))
+	}
+	return slog.Any("error", err)
 }
 
 // messagePart matches the OTel GenAI semconv message part schema

@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/rag/prompts"
 	"github.com/docker/docker-agent/pkg/rag/types"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -168,7 +169,7 @@ func (c *Client) createBetaStream(
 	ad.retryFn = func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion] {
 		used, err := countAnthropicTokensBeta(ctx, client, c.ModelConfig.Model, params.Messages, params.System, params.Tools, params.Betas...)
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
+			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", genai.ErrorLogAttr(ctx, err))
 			return nil
 		}
 		newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
