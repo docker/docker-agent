@@ -1130,8 +1130,10 @@
         },
         "effort": {
           "type": "string",
-          "description": "Claude Code effort level forwarded as --effort",
+          "description": "Reasoning effort level forwarded to the harness CLI (supported levels depend on harness.type)",
           "enum": [
+            "none",
+            "minimal",
             "low",
             "medium",
             "high",

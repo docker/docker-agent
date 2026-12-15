@@ -346,6 +346,23 @@ type agentThinkingLevelsProvider interface {
 	CurrentAgentThinkingLevels(ctx context.Context) []effort.Level
 }
 
+type agentThinkingLevelsResolver interface {
+	ResolveCurrentAgentThinkingLevels(ctx context.Context) ([]effort.Level, error)
+}
+
+// ResolveCurrentAgentThinkingLevels returns the thinking-effort levels
+// supported by the current agent's active model, preserving errors such as
+// [harness.ErrDiscoveryPending] and [runtime.ErrUnsupported].
+func (a *App) ResolveCurrentAgentThinkingLevels(ctx context.Context) ([]effort.Level, error) {
+	if r, ok := a.runtime.(agentThinkingLevelsResolver); ok {
+		return r.ResolveCurrentAgentThinkingLevels(ctx)
+	}
+	if p, ok := a.runtime.(agentThinkingLevelsProvider); ok {
+		return p.CurrentAgentThinkingLevels(ctx), nil
+	}
+	return nil, runtime.ErrUnsupported
+}
+
 // CurrentAgentThinkingLevels returns the thinking-effort levels supported by
 // the current agent's active model, or nil when the runtime cannot resolve
 // this (remote runtime, unresolvable agent/model, or a model that does not

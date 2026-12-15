@@ -1205,12 +1205,14 @@ func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) 
 	return getAgentModelID(ctx, a)
 }
 
-// agentDetailsFromTeam converts team agent info to AgentDetails for events.
+// agentDetailsFromTeamWithPending converts team agent info to AgentDetails
+// for events and collects any harness configs whose discovery was still pending.
 // It accounts for active fallback cooldowns, returning the effective model
 // instead of the configured model when a fallback is in effect.
-func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails {
+func (r *LocalRuntime) agentDetailsFromTeamWithPending(ctx context.Context) ([]AgentDetails, []*latest.HarnessConfig) {
 	agentsInfo := r.team.AgentsInfo(ctx)
 	details := make([]AgentDetails, len(agentsInfo))
+	var pendingHarnesses []*latest.HarnessConfig
 	for i, info := range agentsInfo {
 		providerName := info.Provider
 		modelName := info.Model
@@ -1230,7 +1232,15 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 					modelName = fb.Model
 				}
 			}
-			thinking = r.agentThinkingLabel(ctx, a)
+			if a.HasHarness() {
+				var pending bool
+				thinking, pending = r.harnessThinkingLabelWithPending(ctx, a.Harness())
+				if pending {
+					pendingHarnesses = append(pendingHarnesses, a.Harness())
+				}
+			} else {
+				thinking = r.agentThinkingLabel(ctx, a)
+			}
 		}
 
 		details[i] = AgentDetails{
@@ -1243,7 +1253,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 			ExecutionCapabilities: capabilities,
 		}
 	}
-	return details
+	return details, pendingHarnesses
 }
 
 // agentThinkingLabel returns a short, user-facing label for the effective
@@ -1254,7 +1264,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 // display. A harness agent shows its effort, "adaptive" while its CLI picks it.
 func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
 	if a.HasHarness() {
-		return harnessThinkingLabel(a.Harness())
+		return r.harnessThinkingLabel(ctx, a.Harness())
 	}
 	models := a.EffectiveModels()
 	if len(models) == 0 {
