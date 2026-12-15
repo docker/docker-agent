@@ -131,6 +131,44 @@ func TestDeferredToolset_RemoteSourceIdentityAcrossRotationAndPaths(t *testing.T
 		assert.Empty(t, activatedDescription(t, dt2), "an activation saved against server-a must not bind to server-b")
 	})
 
+	t.Run("templated URL switching a routing query parameter drops the activation", func(t *testing.T) {
+		t.Parallel()
+		const url = "${env.URL}"
+
+		// Supabase-style: project_ref selects the database project.
+		dt1 := New()
+		dt1.AddSource(remoteSource(url, "project abc", envMap{"URL": "https://mcp.supabase.example/mcp?project_ref=abc"}), true, nil)
+		_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+		require.NoError(t, err)
+		snap, err := dt1.SnapshotState(ctx)
+		require.NoError(t, err)
+
+		dt2 := New()
+		dt2.AddSource(remoteSource(url, "project xyz", envMap{"URL": "https://mcp.supabase.example/mcp?project_ref=xyz"}), true, nil)
+		require.NoError(t, dt2.RestoreState(ctx, snap))
+
+		assert.Empty(t, activatedDescription(t, dt2), "an activation saved against project abc must not bind to project xyz")
+	})
+
+	t.Run("templated URL rotating only a credential next to a routing parameter keeps the activation", func(t *testing.T) {
+		t.Parallel()
+		const url = "${env.URL}"
+
+		dt1 := New()
+		dt1.AddSource(remoteSource(url, "project abc", envMap{"URL": "https://mcp.supabase.example/mcp?project_ref=abc&access_token=before"}), true, nil)
+		_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+		require.NoError(t, err)
+		snap, err := dt1.SnapshotState(ctx)
+		require.NoError(t, err)
+		assert.NotContains(t, snap, "before")
+
+		dt2 := New()
+		dt2.AddSource(remoteSource(url, "project abc", envMap{"URL": "https://mcp.supabase.example/mcp?access_token=after&project_ref=abc"}), true, nil)
+		require.NoError(t, dt2.RestoreState(ctx, snap))
+
+		assert.Equal(t, "project abc", activatedDescription(t, dt2))
+	})
+
 	t.Run("templated URL with a rotated query credential keeps the activation", func(t *testing.T) {
 		t.Parallel()
 		const url = "${env.URL}"

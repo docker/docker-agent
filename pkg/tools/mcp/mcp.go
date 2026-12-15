@@ -177,7 +177,8 @@ func remoteToolsetFromConfig(ctx context.Context, toolset latest.Toolset, envPro
 	// Identify the server by its configured URL template and by the endpoint
 	// the template resolves to: rotating a ${env.X} credential in the query
 	// must not unbind saved activations, while a ${env.URL} that now points at
-	// another server must.
+	// another server, or selects another target through a query parameter,
+	// must.
 	ts.sourceIdentity = buildRemoteIdentity(toolset.Name, toolset.Remote.URL+"\x00"+remoteEndpoint(remoteURL), toolset.Remote.TransportType)
 	return ts
 }
@@ -597,16 +598,60 @@ func buildGatewayIdentity(name, mcpServerName string) string {
 	return "mcp(ref=" + mcpServerName + ")"
 }
 
-// remoteEndpoint returns the part of a resolved remote URL that names the
-// server: scheme, host and path. Userinfo, query and fragment are dropped, as
-// they commonly carry credentials that rotate. An unparsable URL is returned
-// whole; the caller only ever hashes it.
+// credentialQueryParams are the query parameters, by whole name and case
+// insensitive, the source identity leaves out: they rotate on the same server.
+// Any other parameter may pick the target, as Supabase's project_ref does, so
+// it stays; an unlisted credential then unbinds on rotation, never misbinds.
+var credentialQueryParams = map[string]struct{}{
+	"access-token":         {},
+	"access_token":         {},
+	"accesstoken":          {},
+	"api-key":              {},
+	"api-token":            {},
+	"api_key":              {},
+	"api_token":            {},
+	"apikey":               {},
+	"apitoken":             {},
+	"auth":                 {},
+	"auth_token":           {},
+	"client_secret":        {},
+	"jwt":                  {},
+	"key":                  {},
+	"password":             {},
+	"secret":               {},
+	"sig":                  {},
+	"signature":            {},
+	"token":                {},
+	"x-amz-credential":     {},
+	"x-amz-security-token": {},
+	"x-amz-signature":      {},
+}
+
+// remoteEndpoint returns what of a resolved remote URL names its server and
+// target: scheme, host, path and the non-credential query, in canonical order.
+// What does not parse is kept whole, which can only unbind, never misbind.
 func remoteEndpoint(rawURL string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return rawURL
 	}
-	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.EscapedPath()
+	endpoint := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.Opaque + u.EscapedPath()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		// u.Query would drop the pairs it cannot parse, and with them
+		// whatever they route to.
+		return endpoint + "?" + u.RawQuery
+	}
+	for name := range query {
+		if _, ok := credentialQueryParams[strings.ToLower(name)]; ok {
+			query.Del(name)
+		}
+	}
+	if len(query) > 0 {
+		// Encode sorts by name, so reordered parameters keep the identity.
+		endpoint += "?" + query.Encode()
+	}
+	return endpoint
 }
 
 // buildRemoteIdentity constructs a stable, opaque identity for a remote

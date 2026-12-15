@@ -192,9 +192,15 @@ func TestRemoteEndpoint_KeepsServerDropsCredentials(t *testing.T) {
 	t.Parallel()
 
 	for raw, want := range map[string]string{
-		"https://user:secret@Example.COM:8443/mcp?key=xyz#frag": "https://example.com:8443/mcp",
-		"https://example.com/mcp?key=other":                     "https://example.com/mcp",
-		"unix:///tmp/mcp.sock":                                  "unix:///tmp/mcp.sock",
+		"https://user:secret@Example.COM:8443/mcp?key=xyz#frag":      "https://example.com:8443/mcp",
+		"https://example.com/mcp?key=other":                          "https://example.com/mcp",
+		"https://mcp.supabase.example/mcp?project_ref=abc&api_key=x": "https://mcp.supabase.example/mcp?project_ref=abc",
+		"https://h.example/mcp?read_only=true&project_ref=abc":       "https://h.example/mcp?project_ref=abc&read_only=true",
+		"https://h.example/mcp?API_KEY=x&Token=y&project_key=p":      "https://h.example/mcp?project_key=p",
+		"https://h.example/mcp?accessToken=x&X-Amz-Signature=y":      "https://h.example/mcp",
+		"https://h.example/mcp?project_ref=%zz&key=x":                "https://h.example/mcp?project_ref=%zz&key=x",
+		"localhost:8080/mcp":   "localhost://8080/mcp",
+		"unix:///tmp/mcp.sock": "unix:///tmp/mcp.sock",
 	} {
 		assert.Check(t, is.Equal(remoteEndpoint(raw), want), raw)
 	}
