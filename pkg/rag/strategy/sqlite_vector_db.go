@@ -16,20 +16,24 @@ import (
 	"github.com/docker/docker-agent/pkg/sqliteutil"
 )
 
-// semanticVectorDB implements vectorStoreDB for the semantic-embeddings strategy.
-// It stores document chunks with their embedding vectors AND the LLM-generated
-// summary (embedding_input) for debugging what text produced the embedding.
-type semanticVectorDB struct {
-	db               *sql.DB
-	ctx              func() context.Context
-	vectorDimensions int
-	tablePrefix      string
-	filesTable       string
-	chunksTable      string
+// sqliteVectorDB stores both raw chunks and semantic chunks with their embedding input.
+type sqliteVectorDB struct {
+	db                                   *sql.DB
+	ctx                                  func() context.Context
+	vectorDimensions                     int
+	tablePrefix, filesTable, chunksTable string
+	keepEmbeddingInput                   bool
 }
 
-// newSemanticVectorDB creates a new SQLite database for semantic embeddings.
-func newSemanticVectorDB(ctx context.Context, dbPath string, vectorDimensions int, strategyName string) (*semanticVectorDB, error) {
+func newChunkedVectorDB(ctx context.Context, dbPath string, vectorDimensions int, strategyName string) (*sqliteVectorDB, error) {
+	return newSQLiteVectorDB(ctx, dbPath, vectorDimensions, strategyName, false)
+}
+
+func newSemanticVectorDB(ctx context.Context, dbPath string, vectorDimensions int, strategyName string) (*sqliteVectorDB, error) {
+	return newSQLiteVectorDB(ctx, dbPath, vectorDimensions, strategyName, true)
+}
+
+func newSQLiteVectorDB(ctx context.Context, dbPath string, vectorDimensions int, strategyName string, keepEmbeddingInput bool) (*sqliteVectorDB, error) {
 	if err := ensureDir(dbPath); err != nil {
 		return nil, fmt.Errorf("failed to create database directory: %w", err)
 	}
@@ -41,13 +45,14 @@ func newSemanticVectorDB(ctx context.Context, dbPath string, vectorDimensions in
 
 	tablePrefix := sanitizeTableName(strategyName)
 
-	sdb := &semanticVectorDB{
-		db:               db,
-		ctx:              func() context.Context { return context.WithoutCancel(ctx) },
-		vectorDimensions: vectorDimensions,
-		tablePrefix:      tablePrefix,
-		filesTable:       tablePrefix + "_files",
-		chunksTable:      tablePrefix + "_chunks",
+	sdb := &sqliteVectorDB{
+		keepEmbeddingInput: keepEmbeddingInput,
+		db:                 db,
+		ctx:                func() context.Context { return context.WithoutCancel(ctx) },
+		vectorDimensions:   vectorDimensions,
+		tablePrefix:        tablePrefix,
+		filesTable:         tablePrefix + "_files",
+		chunksTable:        tablePrefix + "_chunks",
 	}
 
 	if err := sdb.createSchema(ctx); err != nil {
@@ -55,7 +60,11 @@ func newSemanticVectorDB(ctx context.Context, dbPath string, vectorDimensions in
 		return nil, fmt.Errorf("failed to create schema: %w", err)
 	}
 
-	slog.InfoContext(ctx, "Semantic vector database initialized",
+	label := "Chunked vector database initialized"
+	if keepEmbeddingInput {
+		label = "Semantic vector database initialized"
+	}
+	slog.InfoContext(ctx, label,
 		"vector_dimensions", vectorDimensions,
 		"path", dbPath,
 		"table_prefix", tablePrefix)
@@ -63,7 +72,11 @@ func newSemanticVectorDB(ctx context.Context, dbPath string, vectorDimensions in
 	return sdb, nil
 }
 
-func (d *semanticVectorDB) createSchema(ctx context.Context) error {
+func (d *sqliteVectorDB) createSchema(ctx context.Context) error {
+	inputColumn := ""
+	if d.keepEmbeddingInput {
+		inputColumn = "embedding_input TEXT,"
+	}
 	schema := fmt.Sprintf( //nolint:gosec // table names are internal, no user input
 		`
 	CREATE TABLE IF NOT EXISTS %s (
@@ -72,26 +85,41 @@ func (d *semanticVectorDB) createSchema(ctx context.Context) error {
 		indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
 	CREATE INDEX IF NOT EXISTS idx_%s_file_hash ON %s(file_hash);
-	
+
 	CREATE TABLE IF NOT EXISTS %s (
 		source_path TEXT NOT NULL,
 		chunk_index INTEGER NOT NULL,
 		content TEXT NOT NULL,
 		embedding BLOB NOT NULL,
-		embedding_input TEXT,
+		%s
 		PRIMARY KEY (source_path, chunk_index),
 		FOREIGN KEY (source_path) REFERENCES %s(source_path) ON DELETE CASCADE
 	);
-	`, d.filesTable, d.tablePrefix, d.filesTable, d.chunksTable, d.filesTable,
+	`, d.filesTable, d.tablePrefix, d.filesTable, d.chunksTable, inputColumn, d.filesTable,
 	)
 
 	if _, err := d.db.ExecContext(ctx, schema); err != nil {
 		return err
 	}
 
-	_, _ = d.db.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN embedding_input TEXT`, d.chunksTable))
+	if !d.keepEmbeddingInput {
+		return nil
+	}
 
-	return nil
+	// Older semantic indexes predate embedding_input.
+	const hasInput = "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = 'embedding_input')"
+	var present bool
+	if err := d.db.QueryRowContext(ctx, hasInput, d.chunksTable).Scan(&present); err != nil || present {
+		return err
+	}
+	_, err := d.db.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN embedding_input TEXT", d.chunksTable))
+	if err != nil {
+		// Another process may have upgraded the same index.
+		if checkErr := d.db.QueryRowContext(ctx, hasInput, d.chunksTable).Scan(&present); checkErr == nil && present {
+			return nil
+		}
+	}
+	return err
 }
 
 // ReplaceFileDocuments implements vectorStoreDB.
@@ -99,7 +127,7 @@ func (d *semanticVectorDB) createSchema(ctx context.Context) error {
 // delete the existing row (cascades to its chunks) -> insert the files row
 // with the final hash -> insert every chunk. If any step fails the whole
 // transaction rolls back, leaving the previous version (if any) intact.
-func (d *semanticVectorDB) ReplaceFileDocuments(ctx context.Context, meta database.FileMetadata, docs []database.Document, embeddings [][]float64, embeddingInputs []string) error {
+func (d *sqliteVectorDB) ReplaceFileDocuments(ctx context.Context, meta database.FileMetadata, docs []database.Document, embeddings [][]float64, embeddingInputs []string) error {
 	if len(docs) == 0 {
 		return errors.New("replace file documents: at least one document is required; use DeleteDocumentsByPath for an empty file")
 	}
@@ -124,8 +152,11 @@ func (d *semanticVectorDB) ReplaceFileDocuments(ctx context.Context, meta databa
 		return fmt.Errorf("failed to insert file metadata: %w", err)
 	}
 
-	chunkStmt, err := tx.PrepareContext(ctx,
-		fmt.Sprintf(`INSERT INTO %s (source_path, chunk_index, content, embedding, embedding_input) VALUES (?, ?, ?, ?, ?)`, d.chunksTable))
+	insert := `INSERT INTO %s (source_path, chunk_index, content, embedding) VALUES (?, ?, ?, ?)`
+	if d.keepEmbeddingInput {
+		insert = `INSERT INTO %s (source_path, chunk_index, content, embedding, embedding_input) VALUES (?, ?, ?, ?, ?)`
+	}
+	chunkStmt, err := tx.PrepareContext(ctx, fmt.Sprintf(insert, d.chunksTable))
 	if err != nil {
 		return fmt.Errorf("failed to prepare chunk insert: %w", err)
 	}
@@ -145,7 +176,12 @@ func (d *semanticVectorDB) ReplaceFileDocuments(ctx context.Context, meta databa
 			return fmt.Errorf("failed to marshal embedding: %w", err)
 		}
 
-		if _, err := chunkStmt.ExecContext(ctx, doc.SourcePath, doc.ChunkIndex, doc.Content, embJSON, embeddingInputs[i]); err != nil {
+		if d.keepEmbeddingInput {
+			_, err = chunkStmt.ExecContext(ctx, doc.SourcePath, doc.ChunkIndex, doc.Content, embJSON, embeddingInputs[i])
+		} else {
+			_, err = chunkStmt.ExecContext(ctx, doc.SourcePath, doc.ChunkIndex, doc.Content, embJSON)
+		}
+		if err != nil {
 			return fmt.Errorf("failed to insert chunk %d: %w", doc.ChunkIndex, err)
 		}
 	}
@@ -154,13 +190,17 @@ func (d *semanticVectorDB) ReplaceFileDocuments(ctx context.Context, meta databa
 }
 
 // SearchSimilarVectors implements vectorStoreDB.
-func (d *semanticVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbedding []float64, limit int) ([]VectorSearchResultData, error) {
+func (d *sqliteVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbedding []float64, limit int) ([]VectorSearchResultData, error) {
+	input := "NULL"
+	if d.keepEmbeddingInput {
+		input = "c.embedding_input"
+	}
 	query := fmt.Sprintf( //nolint:gosec // table names are internal, no user input
 		`
-	SELECT c.source_path, c.chunk_index, c.content, c.embedding, c.embedding_input, f.file_hash, f.indexed_at
+	SELECT c.source_path, c.chunk_index, c.content, c.embedding, %s, f.file_hash, f.indexed_at
 	FROM %s c
 	JOIN %s f ON c.source_path = f.source_path
-	`, d.chunksTable, d.filesTable,
+	`, input, d.chunksTable, d.filesTable,
 	)
 
 	rows, err := d.db.QueryContext(ctx, query)
@@ -211,12 +251,12 @@ func (d *semanticVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbedd
 	return results, nil
 }
 
-func (d *semanticVectorDB) DeleteDocumentsByPath(ctx context.Context, sourcePath string) error {
+func (d *sqliteVectorDB) DeleteDocumentsByPath(ctx context.Context, sourcePath string) error {
 	_, err := d.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE source_path = ?", d.filesTable), sourcePath)
 	return err
 }
 
-func (d *semanticVectorDB) GetFileMetadata(ctx context.Context, sourcePath string) (*database.FileMetadata, error) {
+func (d *sqliteVectorDB) GetFileMetadata(ctx context.Context, sourcePath string) (*database.FileMetadata, error) {
 	var metadata database.FileMetadata
 
 	err := d.db.QueryRowContext(ctx,
@@ -237,7 +277,7 @@ func (d *semanticVectorDB) GetFileMetadata(ctx context.Context, sourcePath strin
 	return &metadata, nil
 }
 
-func (d *semanticVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.FileMetadata, error) {
+func (d *sqliteVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.FileMetadata, error) {
 	rows, err := d.db.QueryContext(ctx,
 		fmt.Sprintf(`SELECT f.source_path, f.file_hash, f.indexed_at, COUNT(c.chunk_index) as chunk_count
 		 FROM %s f
@@ -260,11 +300,10 @@ func (d *semanticVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.F
 	return metadata, rows.Err()
 }
 
-func (d *semanticVectorDB) DeleteFileMetadata(ctx context.Context, sourcePath string) error {
-	_, err := d.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE source_path = ?", d.filesTable), sourcePath)
-	return err
+func (d *sqliteVectorDB) DeleteFileMetadata(ctx context.Context, sourcePath string) error {
+	return d.DeleteDocumentsByPath(ctx, sourcePath)
 }
 
-func (d *semanticVectorDB) Close() error {
+func (d *sqliteVectorDB) Close() error {
 	return sqliteutil.CheckpointAndClose(d.ctx(), d.db)
 }
