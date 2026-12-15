@@ -312,12 +312,6 @@ func (d *memoryVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.Fil
 	return all, nil
 }
 
-// DeleteFileMetadata drops the file and its chunks, matching the sqlite
-// schema where chunks cascade from the files row.
-func (d *memoryVectorDB) DeleteFileMetadata(ctx context.Context, sourcePath string) error {
-	return d.DeleteDocumentsByPath(ctx, sourcePath)
-}
-
 func (d *memoryVectorDB) Close() error {
 	return nil
 }

@@ -311,10 +311,6 @@ func (d *sqliteVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.Fil
 	return metadata, rows.Err()
 }
 
-func (d *sqliteVectorDB) DeleteFileMetadata(ctx context.Context, sourcePath string) error {
-	return d.DeleteDocumentsByPath(ctx, sourcePath)
-}
-
 func (d *sqliteVectorDB) Close() error {
 	return sqliteutil.CheckpointAndClose(d.ctx(), d.db)
 }
