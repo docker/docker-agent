@@ -644,6 +644,76 @@ agents:
 	}
 }
 
+// An expression with nested braces is detected: the imported agent's MCP
+// server gets the caller's header, and only it.
+func TestForwardedHeaders_ImportedAgentNestedBraces(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+
+	m := newWhoamiMCP(t)
+	const parent = `
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    sub_agents: [child:example/imported]
+`
+	child := `
+agents:
+  root:
+    model: openai/gpt-4o
+    description: imported
+    instruction: test
+    toolsets:
+      - type: mcp
+        name: id
+        allow_private_ips: true
+        remote:
+          url: ` + m.url + `
+          transport_type: streamable
+          headers:
+            Authorization: 'Bearer ${({enabled: true}).enabled && headers["` + forwardedToken + `"]}'
+`
+	opts := append(loaderdefaults.Opts(), teamloader.WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
+		return config.NewBytesSource("child.yaml", []byte(child)), nil
+	}))
+	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{}, opts...)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
+
+	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+	srv.headers = forwardedHeaders(tm)
+	require.True(t, srv.headers.forwards)
+	require.True(t, srv.headers.exact)
+	require.Equal(t, []string{forwardedToken}, srv.headers.names)
+
+	var forwarded http.Header
+	h := forwardHeaders(srv.headers, "")(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		forwarded = upstream.HeadersFromContext(r.Context())
+	}))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", http.NoBody)
+	req.Header.Set(forwardedToken, "alice")
+	req.Header.Set("Cookie", "session=1")
+	h.ServeHTTP(httptest.NewRecorder(), req)
+	assert.Equal(t, http.Header{forwardedToken: {"alice"}}, forwarded)
+	ctx := upstream.WithHeaders(t.Context(), forwarded)
+
+	run, err := srv.runTeam(ctx)
+	require.NoError(t, err)
+	require.NotSame(t, tm, run)
+	t.Cleanup(func() { srv.disposeTeam(context.WithoutCancel(t.Context()), run) })
+	var output string
+	for _, a := range teamAgents(run) {
+		list, err := a.Tools(ctx)
+		require.NoError(t, err)
+		if i := slices.IndexFunc(list, func(tool tools.Tool) bool { return tool.Name == "id_whoami" }); i >= 0 {
+			res, err := list[i].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Name: "id_whoami", Arguments: "{}"}}, nil)
+			require.NoError(t, err)
+			output = res.Output
+		}
+	}
+	assert.Equal(t, "session=Bearer alice call=Bearer alice", output)
+}
+
 // The team loader's agents rebuild their toolsets for a run.
 func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "DUMMY")

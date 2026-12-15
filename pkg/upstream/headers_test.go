@@ -326,6 +326,11 @@ func TestHasPlaceholder(t *testing.T) {
 		"${env.HEADERS}":                       false,
 		"${request_headers.X}":                 false,
 		"${env.A} and ${headers.X-Request-Id}": true,
+		// Nested braces, strings and regex literals do not end the expression.
+		`${({enabled: true}).enabled && headers["X-Token"]}`: true,
+		`${"}" + headers["X-Token"]}`:                        true,
+		`${/}/.test("a") && headers["X-Token"]}`:             true,
+		"${`${headers.X}`}":                                  true,
 	} {
 		assert.Equal(t, want, HasPlaceholder(value), value)
 	}
@@ -354,6 +359,9 @@ func TestPlaceholderNames(t *testing.T) {
 	assert.True(t, exact)
 	names, exact = PlaceholderNames(map[string]string{"X": `${headers["a"] ? headers["b"] : headers["c"]}`})
 	assert.ElementsMatch(t, []string{"A", "B", "C"}, names)
+	assert.True(t, exact)
+	names, exact = PlaceholderNames(map[string]string{"X": `${({enabled: true}).enabled && headers["X-Token"]}`})
+	assert.Equal(t, []string{"X-Token"}, names)
 	assert.True(t, exact)
 
 	// A header read by a computed name, or through an alias, may be any.

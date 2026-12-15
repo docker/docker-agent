@@ -107,8 +107,10 @@ func ResolveHeaders(ctx context.Context, headers map[string]string) map[string]s
 	return js.ExpandMapFunc(headers, "headers", upstream.Get, rewriteBracketNotation)
 }
 
-// anyHeaderPlaceholderRe matches an expression that may read a request header.
-var anyHeaderPlaceholderRe = regexp.MustCompile(`\$\{[^}]*\bheaders\b`)
+// anyHeaderPlaceholderRe matches "headers" anywhere after a "${": where an
+// expression ends depends on its braces, strings and regex literals, which
+// only the engine parses, so any later mention may be inside one.
+var anyHeaderPlaceholderRe = regexp.MustCompile(`\$\{[\s\S]*\bheaders\b`)
 
 // HasPlaceholder reports whether value may read a request header, whatever
 // the expression around it.
