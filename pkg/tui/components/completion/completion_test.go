@@ -535,10 +535,10 @@ func TestLoaderDismissal(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			c := New().(*manager)
-			loader := &Loader{Load: func(context.Context, bool) []Item { return []Item{{Label: "late"}} }}
-			c.Update(OpenMsg{Loader: loader, Items: []Item{{Label: "browse"}}})
+			session := &Session{Load: func(context.Context, bool) []Item { return []Item{{Label: "late"}} }}
+			c.Update(OpenMsg{Session: session, Items: []Item{{Label: "browse"}}})
 			require.True(t, c.loading)
-			result := loadedMsg{loader: loader, items: []Item{{Label: "late"}}}
+			result := loadedMsg{session: session, items: []Item{{Label: "late"}}}
 			c.Update(key)
 			assert.False(t, c.loading)
 			c.Update(result)
@@ -554,20 +554,39 @@ func TestLoaderDismissal(t *testing.T) {
 func TestLoaderRejectsEarlierScan(t *testing.T) {
 	t.Parallel()
 	c := New().(*manager)
-	loader := &Loader{Load: func(context.Context, bool) []Item { return []Item{{Label: "full"}} }}
-	_, load := c.Update(OpenMsg{Loader: loader})
+	session := &Session{Load: func(context.Context, bool) []Item { return []Item{{Label: "full"}} }}
+	_, load := c.Update(OpenMsg{Session: session})
 	shallow := load()
 	c.Update(QueryMsg{Query: "f"})
 	c.Update(shallow)
 	assert.Empty(t, c.items)
 	assert.True(t, c.loading)
-	c.Update(loadedMsg{loader: loader, full: true, items: []Item{{Label: "full"}}})
+	c.Update(loadedMsg{session: session, full: true, items: []Item{{Label: "full"}}})
 	assert.False(t, c.loading)
 	assert.Equal(t, []Item{{Label: "full"}}, c.items)
-	other := &Loader{Load: loader.Load}
-	c.Update(OpenMsg{Loader: other})
+	other := &Session{Load: session.Load}
+	c.Update(OpenMsg{Session: other})
 	defer other.Close()
-	c.Update(loadedMsg{loader: loader, items: []Item{{Label: "late"}}})
+	c.Update(loadedMsg{session: session, items: []Item{{Label: "late"}}})
 	assert.Empty(t, c.items)
 	assert.True(t, c.loading)
+}
+
+func TestQueryBeforeOpenStartsFullScan(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	s := &Session{Load: func(_ context.Context, full bool) []Item {
+		assert.True(t, full)
+		return []Item{{Label: "deep/file"}}
+	}}
+	defer s.Close()
+	old := s.Query("z")
+	c.Update(s.Query("file"))
+	_, load := c.Update(OpenMsg{Session: s})
+	require.NotNil(t, load)
+	c.Update(old)
+	c.Update(load())
+	assert.Equal(t, "file", c.query)
+	assert.True(t, c.Open())
+	assert.Equal(t, []Item{{Label: "deep/file"}}, c.filteredItems)
 }

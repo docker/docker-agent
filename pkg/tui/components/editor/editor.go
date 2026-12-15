@@ -139,7 +139,7 @@ type editor struct {
 	// pasteCounter tracks the next paste number for display purposes.
 	pasteCounter int
 
-	fileLoader *completion.Loader
+	popup *completion.Session
 
 	// historySearch holds state for history search mode
 	historySearch historySearchState
@@ -556,7 +556,10 @@ func (e *editor) AcceptSuggestion() tea.Cmd {
 
 	e.clearSuggestion()
 
-	// Update the completion query to reflect the new editor content
+	if e.popup == nil {
+		// A non-nil command tells switchFocus that Tab accepted a history entry.
+		return core.CmdHandler(nil)
+	}
 	return e.updateCompletionQuery()
 }
 
@@ -696,6 +699,9 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return e, cmd
 
 	case completion.SelectedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
+			return e, nil
+		}
 		if e.argumentPrefix != "" {
 			// Argument-mode selection: Value is the FULL command line (e.g.
 			// "/toolset-restart github"), not a single word, so it replaces
@@ -757,16 +763,21 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		e.clearSuggestion()
 		return e, nil
 	case completion.CloseMsg:
-		if msg.Loader == nil || msg.Loader == e.fileLoader {
+		if msg.Session == nil || msg.Session == e.popup {
 			e.endCompletion()
 		}
 		return e, nil
 	case completion.ClosedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
+			return e, nil
+		}
 		e.endCompletion()
-		e.refreshSuggestion()
 		cmd := e.Focus()
 		return e, cmd
 	case completion.SelectionChangedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
+			return e, nil
+		}
 		// Show the selected completion item as a suggestion in the editor.
 		e.clearSuggestion()
 		if msg.Value != "" && e.currentCompletion != nil {
@@ -1054,7 +1065,7 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.argumentPrefix != "" {
 		value := e.textarea.Value()
 		if query, ok := strings.CutPrefix(value, e.argumentPrefix); ok {
-			return core.CmdHandler(completion.QueryMsg{Query: query})
+			return core.CmdHandler(e.popup.Query(query))
 		}
 		// Value no longer starts with the argument prefix (e.g. the command
 		// name itself was edited) - end the argument-completion session.
@@ -1066,24 +1077,27 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.currentCompletion != nil && strings.HasPrefix(currentWord, e.currentCompletion.Trigger()) {
 		e.completionWord = strings.TrimPrefix(currentWord, e.currentCompletion.Trigger())
 
-		return core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
+		return core.CmdHandler(e.popup.Query(e.completionWord))
 	}
 	return e.closeCompletion()
 }
 
 func (e *editor) endCompletion() {
-	e.fileLoader.Close()
-	e.fileLoader = nil
+	e.popup.Close()
+	e.popup = nil
 	e.currentCompletion = nil
 	e.completionWord = ""
 	e.argumentPrefix = ""
-	e.clearSuggestion()
+	e.refreshSuggestion()
 }
 
 func (e *editor) closeCompletion() tea.Cmd {
-	loader := e.fileLoader
+	if e.popup == nil {
+		return nil
+	}
+	popup := e.popup
 	e.endCompletion()
-	return core.CmdHandler(completion.CloseMsg{Loader: loader})
+	return core.CmdHandler(completion.CloseMsg{Session: popup})
 }
 
 func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
@@ -1112,16 +1126,16 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 // and argument-mode (TryStartArgumentCompletion), which supply different
 // item sets for the same completion source.
 func (e *editor) openCompletion(c completions.Completion, items []completion.Item) tea.Cmd {
-	e.fileLoader.Close()
-	e.fileLoader = nil
+	e.popup.Close()
+	e.popup = &completion.Session{}
 	if loader, ok := c.(completions.AsyncLoader); ok && c.Trigger() == "@" {
-		e.fileLoader = &completion.Loader{Load: func(ctx context.Context, full bool) []completion.Item {
+		e.popup.Load = func(ctx context.Context, full bool) []completion.Item {
 			return completions.LoadFileItems(ctx, loader, full)
-		}}
+		}
 	}
 	e.currentCompletion = c
 	return core.CmdHandler(completion.OpenMsg{
-		Loader:    e.fileLoader,
+		Session:   e.popup,
 		Items:     items,
 		MatchMode: c.MatchMode(),
 	})
@@ -1152,12 +1166,8 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 		slashCommand, query, _ := strings.Cut(value, " ")
 		e.argumentPrefix = slashCommand + " "
 
-		// Sequenced (not batched) so the popup opens with the full item set
-		// before the query narrows it, regardless of scheduling order.
-		return tea.Sequence(
-			e.openCompletion(c, items),
-			core.CmdHandler(completion.QueryMsg{Query: query}),
-		)
+		open := e.openCompletion(c, items)
+		return tea.Sequence(open, core.CmdHandler(e.popup.Query(query)))
 	}
 
 	return nil
