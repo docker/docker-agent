@@ -1,7 +1,7 @@
 package sandbox
 
 import (
-	"archive/zip"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,18 +17,58 @@ func TestParseSBXVersion(t *testing.T) {
 		name                            string
 		output                          string
 		wantMajor, wantMinor, wantPatch int
-		wantPostTag                     bool
+		wantDevSuffix                   bool
 		wantOK                          bool
 	}{
 		{
 			name:      "user dev build after v0.56",
 			output:    "sbx version v0.56.0-3201-g1dc0d70747 1dc0d707472f1dba7aaf6aec0e3503de973c0026 (build 49453180645.1)\n",
-			wantMajor: 0, wantMinor: 56, wantPatch: 0, wantPostTag: true, wantOK: true,
+			wantMajor: 0, wantMinor: 56, wantPatch: 0, wantDevSuffix: true, wantOK: true,
 		},
 		{
 			name:      "nightly build anchored on v0.50.0",
 			output:    "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc\n",
-			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantPostTag: true, wantOK: true,
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "sbx dirty nightly build with .m suffix",
+			output:    "sbx version v0.50.0-1408-g86a77a6efc.m 86a77a6efc\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "dev build stamped from newer stable tag",
+			output:    "sbx version v0.55.1-0-g6449339abc 6449339abc\n",
+			wantMajor: 0, wantMinor: 55, wantPatch: 1, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "dirty tagged release with .m suffix",
+			output:    "sbx version v0.50.0.m\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "dirty prerelease with .m suffix",
+			output:    "sbx version v0.51.0-rc1.m\n",
+			wantMajor: 0, wantMinor: 51, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "nightly build with dirty suffix",
+			output:    "sbx version v0.50.0-1408-g86a77a6efc-dirty\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "dirty local build on v0.50.0",
+			output:    "sbx version v0.50.0+dirty\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "post-tag build after rc1",
+			output:    "sbx version v0.50.0-rc1-12-g6b595df4e3\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: true, wantOK: true,
+		},
+		{
+			name:      "non-hex git-like suffix is not a post-tag dev build",
+			output:    "sbx version v0.50.0-1-g123xyz\n",
+			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantDevSuffix: false, wantOK: true,
 		},
 		{
 			name:      "v0.51.0 release",
@@ -56,7 +96,7 @@ func TestParseSBXVersion(t *testing.T) {
 			wantMajor: 0, wantMinor: 50, wantPatch: 0, wantOK: true,
 		},
 		{
-			name:      "v0.49.2 pre-shortcuts release",
+			name:      "v0.49.2 pre-v3 release",
 			output:    "sbx version v0.49.2 abcdef\n",
 			wantMajor: 0, wantMinor: 49, wantPatch: 2, wantOK: true,
 		},
@@ -81,8 +121,18 @@ func TestParseSBXVersion(t *testing.T) {
 			wantOK: false,
 		},
 		{
+			name:   "unstamped dirty build v0.0.0.m",
+			output: "sbx version v0.0.0.m\n",
+			wantOK: false,
+		},
+		{
 			name:   "unstamped dev build ignores homebrew version suffix",
 			output: "sbx version v0.0.0+unknown (Homebrew docker/tap/sbx 0.50.0)\n",
+			wantOK: false,
+		},
+		{
+			name:   "warning banner on stdout does not false-positive",
+			output: "Warning: update available v0.56.0\n",
 			wantOK: false,
 		},
 		{
@@ -101,6 +151,11 @@ func TestParseSBXVersion(t *testing.T) {
 			wantOK: false,
 		},
 		{
+			name:   "missing delimiter before suffix rejected",
+			output: "sbx version v0.51.0beta1\n",
+			wantOK: false,
+		},
+		{
 			name:   "signed digit rejected",
 			output: "sbx version v0.+51.0\n",
 			wantOK: false,
@@ -115,169 +170,114 @@ func TestParseSBXVersion(t *testing.T) {
 			assert.Equal(t, tt.wantMajor, got.major)
 			assert.Equal(t, tt.wantMinor, got.minor)
 			assert.Equal(t, tt.wantPatch, got.patch)
-			assert.Equal(t, tt.wantPostTag, got.postTag)
+			assert.Equal(t, tt.wantDevSuffix, got.devSuffix)
 		})
 	}
 }
 
-func TestExtractUnconsumedKitArgKeys(t *testing.T) {
+func TestParseDefaultWorkloadHelpV3(t *testing.T) {
 	t.Parallel()
 
-	msg := `error: --kit-arg mixin_a: no kit declares this argument (available: version); --kit-arg other.flag: no kit named "other" was resolved (kits: my-kit); --kit-arg my-kit.extra: kit "my-kit" declares no argument "extra"`
-	keys := extractUnconsumedKitArgKeys(msg)
-	assert.Equal(t, map[string]bool{
-		"mixin_a":      true,
-		"other.flag":   true,
-		"my-kit.extra": true,
-	}, keys)
-
-	// Missing required arg hints ("--kit-arg foo=<value>") must not be treated as unconsumed.
-	unresolved := `error: kit "my-kit" requires an argument: version; supply it and re-run: --kit-arg version=<value>`
-	assert.Nil(t, extractUnconsumedKitArgKeys(unresolved))
-}
-
-func TestDetectDirKitV3(t *testing.T) {
-	t.Parallel()
-
-	writeFiles := func(t *testing.T, files map[string]string) string {
-		t.Helper()
-		dir := t.TempDir()
-		for name, content := range files {
-			require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600))
-		}
-		return dir
-	}
+	errExit1 := errors.New("exit status 1")
 
 	tests := []struct {
-		name    string
-		files   map[string]string
-		wantV3  bool
-		wantErr string
+		name   string
+		stdout string
+		stderr string
+		runErr error
+		wantV3 bool
+		wantOK bool
 	}{
 		{
-			name:   "v2 spec.yaml",
-			files:  map[string]string{"spec.yaml": "schemaVersion: \"2\"\nkind: sandbox\nname: docker-agent\n"},
-			wantV3: false,
-		},
-		{
-			name:   "v1 spec.yaml",
-			files:  map[string]string{"spec.yaml": "schemaVersion: \"1\"\nkind: sandbox\nname: docker-agent\n"},
-			wantV3: false,
-		},
-		{
-			name:   "legacy spec.yml",
-			files:  map[string]string{"spec.yml": "schemaVersion: \"2\"\nkind: sandbox\n"},
-			wantV3: false,
-		},
-		{
-			name: "legacy spec.yaml masks v3 descriptor",
-			files: map[string]string{
-				"spec.yaml":         "schemaVersion: \"2\"\nkind: sandbox\n",
-				"docker-agent.yaml": "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: workload\n",
-			},
-			wantV3: false,
-		},
-		{
-			name:   "v3 yaml descriptor",
-			files:  map[string]string{"docker-agent.yaml": "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: workload\n"},
+			name:   "sbx v0.56 unknown help topic on stderr with exit 1",
+			stderr: "error: sbx: unknown help topic: create docker-agent\n  try: sbx create --help\n",
+			runErr: errExit1,
 			wantV3: true,
+			wantOK: true,
 		},
 		{
-			name:   "v3 spec.yaml descriptor",
-			files:  map[string]string{"spec.yaml": "# syntax=docker/sandbox-kit:3\nschemaVersion: \"3\"\nkind: workload\n"},
+			name:   "cobra unknown help topic with exit 0 is v3 not v2",
+			stdout: "Unknown help topic [`create` `docker-agent`]\nUsage:\n  sbx create [flags]\n",
+			runErr: nil,
 			wantV3: true,
+			wantOK: true,
 		},
 		{
-			name: "v3 dockerfile comment descriptor",
-			files: map[string]string{
-				"docker-agent.dockerfile": "# syntax=docker/sandbox-kit:3\n# kit:\n#   schemaVersion: \"3\"\n#   kind: workload\nFROM scratch\n",
-			},
+			name:   "cobra unknown help topic on stderr with exit 0",
+			stderr: "Unknown help topic [`docker-agent`]\n",
+			stdout: "Usage:\n  sbx create AGENT|SANDBOX_KIT [PATH...] [flags]\n",
+			runErr: nil,
 			wantV3: true,
+			wantOK: true,
 		},
 		{
-			name: "ambiguous multiple v3 descriptors",
-			files: map[string]string{
-				"a.yaml": "schemaVersion: \"3\"\nkind: workload\n",
-				"b.yaml": "schemaVersion: \"3\"\nkind: workload\n",
-			},
-			wantErr: "multiple v3 descriptors",
+			name:   "embedded v2 create docker-agent usage block",
+			stdout: "Description:\n  Create a sandbox for docker-agent.\n\nUsage:\n  sbx create docker-agent [PATH...] [flags]\n\nExamples:\n  sbx create docker-agent .\n",
+			runErr: nil,
+			wantV3: false,
+			wantOK: true,
 		},
 		{
-			name:    "empty directory",
-			files:   map[string]string{},
-			wantErr: "no recognizable kit descriptor",
+			name:   "embedded v2 inline usage line",
+			stdout: "Usage: sbx create docker-agent [PATH...] [flags]\n",
+			runErr: nil,
+			wantV3: false,
+			wantOK: true,
+		},
+		{
+			name: "parent create help mentioning create docker-agent only in examples is inconclusive",
+			stdout: "Description:\n  Create a sandbox with sbx create docker-agent.\n\n" +
+				"Usage:\n  sbx create AGENT|SANDBOX_KIT [PATH...] [flags]\n  sbx create COMMAND\n\n" +
+				"Examples:\n  sbx create docker-agent .\n",
+			runErr: nil,
+			wantV3: false,
+			wantOK: false,
+		},
+		{
+			name:   "prefix collision in usage line is inconclusive",
+			stdout: "Usage:\n  sbx create docker-agent-extra [PATH...] [flags]\n",
+			runErr: nil,
+			wantV3: false,
+			wantOK: false,
+		},
+		{
+			name:   "unknown help topic for parent create without docker-agent is inconclusive",
+			stderr: "error: sbx: unknown help topic: create\n",
+			runErr: errExit1,
+			wantV3: false,
+			wantOK: false,
+		},
+		{
+			name:   "unknown help topic for different token prefix is inconclusive",
+			stderr: "error: sbx: unknown help topic: create docker-agent-extra\n",
+			runErr: errExit1,
+			wantV3: false,
+			wantOK: false,
+		},
+		{
+			name:   "non-zero exit with usage output is inconclusive",
+			stdout: "Usage:\n  sbx create docker-agent [PATH...] [flags]\n",
+			runErr: errExit1,
+			wantV3: false,
+			wantOK: false,
+		},
+		{
+			name:   "generic command failure is inconclusive",
+			stderr: "error: daemon unavailable\n",
+			runErr: errExit1,
+			wantV3: false,
+			wantOK: false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			dir := writeFiles(t, tt.files)
-			v3, err := detectDirKitV3(dir)
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			assert.Equal(t, tt.wantV3, v3)
+			gotV3, gotOK := parseDefaultWorkloadHelpV3(tt.stdout, tt.stderr, tt.runErr)
+			assert.Equal(t, tt.wantV3, gotV3)
+			assert.Equal(t, tt.wantOK, gotOK)
 		})
 	}
-}
-
-func TestDetectZipKitV3(t *testing.T) {
-	t.Parallel()
-
-	writeZip := func(t *testing.T, filename string, files map[string]string) string {
-		t.Helper()
-		zipPath := filepath.Join(t.TempDir(), filename)
-		f, err := os.Create(zipPath)
-		require.NoError(t, err)
-		zw := zip.NewWriter(f)
-		for name, content := range files {
-			w, err := zw.Create(name)
-			require.NoError(t, err)
-			_, err = w.Write([]byte(content))
-			require.NoError(t, err)
-		}
-		require.NoError(t, zw.Close())
-		require.NoError(t, f.Close())
-		return zipPath
-	}
-
-	t.Run("v2 zip", func(t *testing.T) {
-		t.Parallel()
-		p := writeZip(t, "kit.zip", map[string]string{"spec.yaml": "schemaVersion: \"2\"\nkind: sandbox\n"})
-		v3, err := detectZipKitV3(p)
-		require.NoError(t, err)
-		assert.False(t, v3)
-	})
-
-	t.Run("v2 zip without .zip suffix", func(t *testing.T) {
-		t.Parallel()
-		p := writeZip(t, "kit-archive", map[string]string{"spec.yaml": "schemaVersion: \"2\"\nkind: sandbox\n"})
-		v3, err := NewBackend(false).detectShortcutKitV3(t.Context(), p, nil)
-		require.NoError(t, err)
-		assert.False(t, v3)
-	})
-
-	t.Run("v3 zip without .zip suffix", func(t *testing.T) {
-		t.Parallel()
-		p := writeZip(t, "kit-v3-bundle", map[string]string{"docker-agent.yaml": "schemaVersion: \"3\"\nkind: workload\n"})
-		v3, err := NewBackend(false).detectShortcutKitV3(t.Context(), p, nil)
-		require.NoError(t, err)
-		assert.True(t, v3)
-	})
-
-	t.Run("v2 spec masks v3 yaml regardless of order", func(t *testing.T) {
-		t.Parallel()
-		p := writeZip(t, "kit.zip", map[string]string{
-			"a-v3.yaml": "schemaVersion: \"3\"\nkind: workload\n",
-			"spec.yaml": "schemaVersion: \"2\"\nkind: sandbox\n",
-		})
-		v3, err := detectZipKitV3(p)
-		require.NoError(t, err)
-		assert.False(t, v3)
-	})
 }
 
 func TestLoginKitSpecPath(t *testing.T) {

@@ -133,6 +133,15 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 		return fmt.Errorf("resolving config directory: %w", err)
 	}
 
+	// When the gateway is a Docker one, authenticate its requests via the
+	// sandbox proxy's sbx-login injection instead of forwarding a token.
+	// Without the kit those requests cannot authenticate at all, so a
+	// write failure is fatal.
+	loginKit, err := backend.LoginKit(ctx, runConfig.ModelsGateway, opts)
+	if err != nil {
+		return fmt.Errorf("configuring gateway authentication for the sandbox: %w", err)
+	}
+
 	// Resolve wd to an absolute path so that it matches the absolute
 	// workspace paths returned by `sbx ls --json`.
 	wd, err := sandbox.CanonicalPath(cmp.Or(runConfig.WorkingDir, "."))
@@ -200,17 +209,8 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	agentHosts := agentNetworkAllowlist(ctx, agentCfg)
 	userHosts := userCfg.SandboxAllowlist
 
-	// When the gateway is a Docker one, authenticate its requests via the
-	// sandbox proxy's sbx-login injection instead of forwarding a token.
-	// Without the kit those requests cannot authenticate at all, so a
-	// write failure is fatal.
-	loginKit, err := backend.LoginKitForLaunch(ctx, wd, extras, configDir, runConfig.ModelsGateway, opts)
-	if err != nil {
-		return fmt.Errorf("configuring gateway authentication for the sandbox: %w", err)
-	}
-
 	printModelsGateway(cmd.ErrOrStderr(), runConfig.ModelsGateway)
-	printGatewayLoginInjection(cmd.ErrOrStderr(), loginKit.Dir())
+	printGatewayLoginInjection(cmd.ErrOrStderr(), loginKit)
 	if opts.Workload == "" {
 		printModelsDevAllowance(cmd.ErrOrStderr())
 		printToolInstallAllowance(cmd.ErrOrStderr(), kitResult)
@@ -220,7 +220,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 		fmt.Fprintln(cmd.ErrOrStderr(), "Sandbox kit: sbx manages skills, context, credentials, and network policy; host auto-kit disabled")
 	}
 
-	name, err := backend.EnsureForLaunch(ctx, wd, extras, configDir, loginKit, opts)
+	name, err := backend.Ensure(ctx, wd, extras, configDir, loginKit, opts)
 	if err != nil {
 		return err
 	}
@@ -266,7 +266,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	// forward. Other trusted gateways (localhost, e.g. the record proxy)
 	// still gate on DOCKER_TOKEN inside the sandbox, so forward the
 	// current value as a one-shot; it cannot be refreshed in there.
-	if loginKit.Dir() == "" && environment.IsTrustedDockerURL(runConfig.ModelsGateway) {
+	if loginKit == "" && environment.IsTrustedDockerURL(runConfig.ModelsGateway) {
 		if token, _ := envProvider.Get(ctx, environment.DockerDesktopTokenEnv); token != "" {
 			envFlags = append(envFlags, "-e", environment.DockerDesktopTokenEnv)
 			envVars = append(envVars, environment.DockerDesktopTokenEnv+"="+token)

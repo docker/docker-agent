@@ -370,9 +370,19 @@ func TestRunInSandboxGatewayLoginKitFormatAndDefaults(t *testing.T) {
 		wantTemplateInCmd bool
 	}{
 		{
-			name:              "sbx v0.56 default workload uses v3 login kit and preserves auto-kit, template, and network policy",
+			name:              "sbx v0.56 dev build default workload uses v3 login kit and preserves auto-kit, template, and network policy",
 			sbxVersion:        "sbx version v0.56.0-3201-g1dc0d70747 1dc0d70747 (build 49453180645.1)",
 			helpBody:          "printf 'error: sbx: unknown help topic: create docker-agent\\n' >&2; exit 1",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx v0.56.0 tagged release uses v3 login kit without calling help",
+			sbxVersion:        "sbx version v0.56.0 abcdef",
+			helpBody:          "exit 99",
 			opts:              sandbox.Options{Template: tmpl},
 			wantV3:            true,
 			wantAutoKit:       true,
@@ -390,9 +400,19 @@ func TestRunInSandboxGatewayLoginKitFormatAndDefaults(t *testing.T) {
 			wantTemplateInCmd: true,
 		},
 		{
+			name:              "sbx unstamped dev build with embedded v2 help uses v2 login kit",
+			sbxVersion:        "sbx version v0.0.0+unknown",
+			helpBody:          "printf 'Usage:\\n  sbx create docker-agent [PATH...] [flags]\\n'",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            false,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
 			name:              "sbx v0.50.1 default workload uses v2 login kit and preserves auto-kit, template, and network policy",
 			sbxVersion:        "sbx version v0.50.1 abcdef",
-			helpBody:          "printf 'Usage:\\n  sbx create docker-agent [PATH...] [flags]\\n'",
+			helpBody:          "exit 99",
 			opts:              sandbox.Options{Template: tmpl},
 			wantV3:            false,
 			wantAutoKit:       true,
@@ -437,12 +457,12 @@ agents:
 			listingFile := filepath.Join(fakeDir, "listing.json")
 			require.NoError(t, os.WriteFile(listingFile, []byte("[]\n"), 0o600))
 
+			// Unexpected subcommands (including settings and kit inspect) fail loudly.
 			script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
 case "$1" in
   "version") printf '%%s\n' %q ;;
   "help") %s ;;
-  "settings") printf '{"key":"kit.shortcuts.docker-agent","value":""}\n' ;;
   "ls") cat %q ;;
   "create"|"policy"|"exec") ;;
   *) exit 99 ;;
@@ -553,134 +573,160 @@ func boolToInt(b bool) int {
 	return 0
 }
 
-func TestRunInSandboxReusesExistingGatewaySandboxDuringRemoteShortcutOutage(t *testing.T) {
+func TestRunInSandboxFailedCompositionNeverRunsExecOrLeaksToken(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sbx stub")
 	}
 
 	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const gatewayHost = "ai-backend-service-stage.docker.com"
 	const tmpl = "docker/docker-agent-sbx-templates:latest"
+	const secretToken = "host-jwt-must-not-be-forwarded-or-leaked"
 
-	configDir := t.TempDir()
-	cacheDir := t.TempDir()
-	paths.SetConfigDir(configDir)
-	paths.SetCacheDir(cacheDir)
-	t.Cleanup(func() {
-		paths.SetConfigDir("")
-		paths.SetCacheDir("")
-	})
-	t.Setenv("SANDBOX_VM_ID", "")
+	for _, tc := range []struct {
+		name           string
+		sbxVersion     string
+		wantKitSubdir  string
+		wantDescriptor string
+		createErr      string
+	}{
+		{
+			name:           "sbx v0.56.0 mixed-format create failure fails closed without exec",
+			sbxVersion:     "sbx version v0.56.0 abcdef",
+			wantKitSubdir:  gatewayHost + "-v3",
+			wantDescriptor: "gateway.yaml",
+			createErr:      "error: cannot compose v2 workload with v3 mixin",
+		},
+		{
+			// Note: sbx v0.50.1 does not enforce a general single-format guard for
+			// mixed v3/v2 kits (added in v0.51); this verifies that any non-zero
+			// sbx create failure on v0.50.1 still aborts before policy/exec.
+			name:           "sbx v0.50.1 create failure fails closed without exec",
+			sbxVersion:     "sbx version v0.50.1 abcdef",
+			wantKitSubdir:  gatewayHost,
+			wantDescriptor: "spec.yaml",
+			createErr:      "error: sandbox create rejected by backend",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			cacheDir := t.TempDir()
+			paths.SetConfigDir(configDir)
+			paths.SetCacheDir(cacheDir)
+			t.Cleanup(func() {
+				paths.SetConfigDir("")
+				paths.SetCacheDir("")
+			})
+			t.Setenv("SANDBOX_VM_ID", "")
+			t.Setenv("DOCKER_TOKEN", secretToken)
 
-	workspace := t.TempDir()
-	agentPath := filepath.Join(workspace, "agent.yaml")
-	require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+			workspace := t.TempDir()
+			agentPath := filepath.Join(workspace, "agent.yaml")
+			require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
 
-	fakeDir := t.TempDir()
-	callsFile := filepath.Join(fakeDir, "calls")
-	listingFile := filepath.Join(fakeDir, "listing.json")
-	disappearAfterListFile := filepath.Join(fakeDir, "disappear.flag")
-	inspectModeFile := filepath.Join(fakeDir, "inspect.mode")
-	require.NoError(t, os.WriteFile(listingFile, []byte("[]\n"), 0o600))
-	require.NoError(t, os.WriteFile(inspectModeFile, []byte("online"), 0o600))
-
-	script := fmt.Sprintf(`#!/bin/sh
+			fakeDir := t.TempDir()
+			callsFile := filepath.Join(fakeDir, "calls")
+			envTokenFile := filepath.Join(fakeDir, "host-sbx-saw-token")
+			script := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >> %q
+if [ -n "${DOCKER_TOKEN:-}" ]; then
+  printf '%%s\n' "$1" >> %q
+fi
 case "$1" in
-  "version") printf 'sbx version v0.50.1 abcdef\n' ;;
-  "settings") printf '{"key":"kit.shortcuts.docker-agent","value":"myorg/v2-agent:latest"}\n' ;;
-  "kit")
-    if [ "$(cat %q)" = "online" ]; then
-      printf '{"schemaVersion":"2","kind":"sandbox"}\n'
-    else
-      printf 'error: registry unreachable\n' >&2
-      exit 1
-    fi
+  "version") printf '%%s\n' %q ;;
+  "ls") printf '%%s\n' '[]' ;;
+  "create")
+    printf '%%s\n' %q >&2
+    exit 1
     ;;
-  "ls")
-    cat %q
-    if [ -f %q ]; then
-      rm -f %q
-      printf '[]\n' > %q
-    fi
-    ;;
-  "create"|"policy"|"exec") ;;
   *) exit 99 ;;
 esac
-`, callsFile, inspectModeFile, listingFile, disappearAfterListFile, disappearAfterListFile, listingFile)
-	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
-	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+`, callsFile, envTokenFile, tc.sbxVersion, tc.createErr)
+			writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+			t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	cmd := newRunCmd()
-	cmd.SetOut(io.Discard)
-	cmd.SetErr(io.Discard)
-	rc := &config.RuntimeConfig{
-		Config: config.Config{
-			WorkingDir:    workspace,
-			ModelsGateway: gateway,
-		},
+			// Capture real os.Stdout and os.Stderr at the subprocess boundary:
+			// Backend.Ensure wires sbx create's stdout and stderr directly to os.Stderr.
+			capturePipe := func(target **os.File) (finish func() string) {
+				orig := *target
+				r, w, pipeErr := os.Pipe()
+				require.NoError(t, pipeErr)
+				*target = w
+				var buf bytes.Buffer
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(&buf, r)
+					close(done)
+				}()
+				var closed bool
+				cleanup := func() string {
+					if !closed {
+						closed = true
+						*target = orig
+						_ = w.Close()
+						<-done
+						_ = r.Close()
+					}
+					return buf.String()
+				}
+				t.Cleanup(func() { _ = cleanup() })
+				return cleanup
+			}
+			finishOSStdout := capturePipe(&os.Stdout)
+			finishOSStderr := capturePipe(&os.Stderr)
+
+			var cmdStdout, cmdStderr bytes.Buffer
+			cmd := newRunCmd()
+			cmd.SetOut(&cmdStdout)
+			cmd.SetErr(&cmdStderr)
+			rc := &config.RuntimeConfig{
+				Config: config.Config{
+					WorkingDir:    workspace,
+					ModelsGateway: gateway,
+				},
+			}
+
+			err := runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, sandbox.Options{Template: tmpl})
+			capturedOSStdout := finishOSStdout()
+			capturedOSStderr := finishOSStderr()
+
+			require.ErrorContains(t, err, "sandbox create failed")
+			// Confirm the subprocess provisioning stderr was captured on real os.Stderr.
+			assert.Contains(t, capturedOSStderr, tc.createErr)
+
+			callsBytes, errRead := os.ReadFile(callsFile)
+			require.NoError(t, errRead)
+			calls := string(callsBytes)
+
+			wantKitDir := filepath.Join(cacheDir, "sandbox-login-kit", tc.wantKitSubdir)
+			assert.Contains(t, calls, "--kit="+wantKitDir)
+			assert.Contains(t, calls, " docker-agent ")
+			assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")))
+			assert.NotContains(t, calls, "exec ")
+			assert.NotContains(t, calls, "policy ")
+			assert.NotContains(t, calls, "settings ")
+			assert.NotContains(t, calls, "kit ")
+
+			// Verify the host-vs-guest token boundary: the trusted host sbx CLI
+			// inherits the host process environment during version/ls/create, but
+			// never receives the token via argv or login-kit files, never invokes
+			// sbx exec (so the guest never receives DOCKER_TOKEN), and never emits
+			// the token to Cobra or OS stdout/stderr or the returned error.
+			seenByHost, errSeen := os.ReadFile(envTokenFile)
+			require.NoError(t, errSeen)
+			assert.NotContains(t, string(seenByHost), "exec")
+
+			kitSpec, errSpec := os.ReadFile(filepath.Join(wantKitDir, tc.wantDescriptor))
+			require.NoError(t, errSpec)
+			assert.Contains(t, string(kitSpec), "proxyManaged: true")
+			assert.NotContains(t, string(kitSpec), secretToken)
+			assert.NotContains(t, calls, secretToken)
+			assert.NotContains(t, calls, "-e DOCKER_TOKEN")
+			assert.NotContains(t, cmdStdout.String(), secretToken)
+			assert.NotContains(t, cmdStderr.String(), secretToken)
+			assert.NotContains(t, capturedOSStdout, secretToken)
+			assert.NotContains(t, capturedOSStderr, secretToken)
+			assert.NotContains(t, err.Error(), secretToken)
+		})
 	}
-	opts := sandbox.Options{Template: tmpl}
-
-	// First run creates the v2 gateway sandbox while the registry is reachable.
-	require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts))
-
-	callsBytes, err := os.ReadFile(callsFile)
-	require.NoError(t, err)
-	var createLine string
-	for line := range strings.SplitSeq(strings.TrimSpace(string(callsBytes)), "\n") {
-		if strings.HasPrefix(line, "create ") {
-			createLine = line
-			break
-		}
-	}
-	require.NotEmpty(t, createLine)
-	fields := strings.Fields(createLine)
-	sandboxName := fields[2]
-	var workspaces []string
-	for i, f := range fields {
-		if f == "docker-agent" {
-			workspaces = fields[i+1:]
-			break
-		}
-	}
-	require.NotEmpty(t, workspaces)
-	var wsJSON strings.Builder
-	for i, ws := range workspaces {
-		if i > 0 {
-			wsJSON.WriteByte(',')
-		}
-		fmt.Fprintf(&wsJSON, "%q", ws)
-	}
-	require.NoError(t, os.WriteFile(listingFile,
-		fmt.Appendf(nil, `[{"name":%q,"workspaces":[%s]}]`, sandboxName, wsJSON.String()),
-		0o600))
-
-	// Second run must reuse the existing sandbox even when kit inspect fails.
-	require.NoError(t, os.WriteFile(inspectModeFile, []byte("outage"), 0o600))
-	require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts))
-
-	callsBytes, err = os.ReadFile(callsFile)
-	require.NoError(t, err)
-	calls := string(callsBytes)
-	assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")),
-		"second run during registry outage must reuse the existing sandbox")
-	assert.Equal(t, 2, strings.Count(calls, "\nexec ")+boolToInt(strings.HasPrefix(calls, "exec ")),
-		"both online and outage-reuse runs should execute")
-
-	// Third run simulates the disappearance race: LoginKitForLaunch's ls sees the
-	// sandbox, then the sandbox disappears before EnsureForLaunch's ls.
-	// runInSandbox must fail with the original inspection error and never create.
-	require.NoError(t, os.WriteFile(disappearAfterListFile, []byte("1"), 0o600))
-	err = runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, opts)
-	require.ErrorContains(t, err, "no longer available to reuse")
-	require.ErrorContains(t, err, "determining kit format for kit.shortcuts.docker-agent")
-	require.ErrorContains(t, err, "registry unreachable")
-
-	callsBytes, err = os.ReadFile(callsFile)
-	require.NoError(t, err)
-	calls = string(callsBytes)
-	assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")),
-		"disappearance race during outage must never invoke sbx create")
-	assert.Equal(t, 2, strings.Count(calls, "\nexec ")+boolToInt(strings.HasPrefix(calls, "exec ")),
-		"failed disappearance race must not invoke sbx exec")
 }

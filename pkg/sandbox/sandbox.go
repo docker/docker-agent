@@ -89,19 +89,6 @@ func (b *Backend) allForWorkspace(ctx context.Context, wd string) []Existing {
 // Ensure reuses only the sandbox named for this launch configuration. Other
 // sandboxes, including older docker-agent sandboxes, are never removed.
 func (b *Backend) Ensure(ctx context.Context, wd string, extras []string, configDir, loginKit string, opts Options) (string, error) {
-	return b.ensure(ctx, wd, extras, configDir, LaunchLoginKit{dir: loginKit}, opts)
-}
-
-// EnsureForLaunch reuses or creates the sandbox named for this launch
-// configuration using the login kit returned by [Backend.LoginKitForLaunch].
-// When loginKit is reuse-only (selected during a remote shortcut inspection
-// outage), EnsureForLaunch never runs sbx create; if the matching sandbox is
-// no longer present, it fails and preserves the original inspection error.
-func (b *Backend) EnsureForLaunch(ctx context.Context, wd string, extras []string, configDir string, loginKit LaunchLoginKit, opts Options) (string, error) {
-	return b.ensure(ctx, wd, extras, configDir, loginKit, opts)
-}
-
-func (b *Backend) ensure(ctx context.Context, wd string, extras []string, configDir string, loginKit LaunchLoginKit, opts Options) (string, error) {
 	wd, err := CanonicalPath(wd)
 	if err != nil {
 		return "", fmt.Errorf("resolving workspace path: %w", err)
@@ -111,21 +98,17 @@ func (b *Backend) ensure(ctx context.Context, wd string, extras []string, config
 		return "", fmt.Errorf("resolving config dir: %w", err)
 	}
 	extras = slices.Clone(extras)
-	if loginKit.dir != "" {
-		extras = append(extras, loginKit.dir)
+	if loginKit != "" {
+		extras = append(extras, loginKit)
 	}
 	extras = append(extras, configDir)
 	extras, err = cleanExtras(extras, wd)
 	if err != nil {
 		return "", err
 	}
-	name, err := launchName(wd, extras, loginKit.dir, opts)
+	name, err := launchName(wd, extras, loginKit, opts)
 	if err != nil {
 		return "", err
-	}
-	if loginKit.inspectErr != nil && loginKit.reuseName != "" && name != loginKit.reuseName {
-		return "", fmt.Errorf("cannot reuse sandbox %s because launch configuration changed to %s while remote kit inspection is unavailable: %w",
-			loginKit.reuseName, name, loginKit.inspectErr)
 	}
 	all, err := b.list(ctx)
 	if err != nil {
@@ -144,18 +127,14 @@ func (b *Backend) ensure(ctx context.Context, wd string, extras []string, config
 		}
 		return name, nil
 	}
-	if loginKit.inspectErr != nil {
-		return "", fmt.Errorf("sandbox %s is no longer available to reuse while remote kit inspection is unavailable: %w",
-			name, loginKit.inspectErr)
-	}
 
 	createArgs := []string{"create", "--name", name}
 	createArgs = append(createArgs, opts.kitFlags()...)
 	if opts.Template != "" {
 		createArgs = append(createArgs, "-t", opts.Template)
 	}
-	if loginKit.dir != "" {
-		createArgs = append(createArgs, "--kit="+csvValue(loginKit.dir))
+	if loginKit != "" {
+		createArgs = append(createArgs, "--kit="+csvValue(loginKit))
 	}
 	createArgs = append(createArgs, opts.agent(), wd)
 	for _, e := range extras {
