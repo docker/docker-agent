@@ -169,3 +169,19 @@ func TestSubmitCancelsCompletion(t *testing.T) {
 		})
 	}
 }
+
+func TestDelayedPreviewAfterArrowKey(t *testing.T) {
+	t.Parallel()
+	e := newTestEditor("/", "")
+	popup := completion.New()
+	_, open := popup.Update(completion.OpenMsg{Session: e.popup, Items: e.currentCompletion.Items()})
+	_, next := popup.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	e.Update(next())
+	require.Equal(t, "exit", e.suggestion)
+
+	// The initial preview has the same query but an older selection.
+	for _, msg := range collectMsgs(open) {
+		e.Update(msg)
+	}
+	require.Equal(t, "exit", e.suggestion)
+}

@@ -44,10 +44,11 @@ type Item struct {
 
 // Session belongs to one popup, even when editors share a completion manager.
 type Session struct {
-	query  string
-	Load   func(context.Context, bool) []Item
-	cancel context.CancelFunc
-	closed bool
+	query   string
+	preview string
+	Load    func(context.Context, bool) []Item
+	cancel  context.CancelFunc
+	closed  bool
 }
 
 // Query remembers input typed before the open command reaches the manager.
@@ -510,12 +511,15 @@ func (c *manager) selection() SelectionChangedMsg {
 	if c.selected < len(c.filteredItems) && !c.filteredItems[c.selected].Disabled {
 		msg.Value = c.filteredItems[c.selected].Value
 	}
+	if c.session != nil {
+		c.session.preview = msg.Value
+	}
 	return msg
 }
 
-// Current checks whether the preview still belongs to the active query.
+// Current rejects previews overtaken by typing, navigation or a scan result.
 func (msg SelectionChangedMsg) Current(s *Session) bool {
-	return msg.Session == nil || (s == msg.Session && !s.closed && s.query == msg.Query)
+	return msg.Session == s && (s == nil || !s.closed && s.query == msg.Query && s.preview == msg.Value)
 }
 
 // FilterItems filters and ranks completion items using the same matching logic

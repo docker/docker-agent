@@ -78,6 +78,11 @@ func TestCommandResultFollowsOriginPage(t *testing.T) {
 	require.Zero(t, m.activeTab.chatPage.QueueLength())
 
 	m.handleSwitchTab(id)
+	retired := m.sendCommandResult(messages.SendMsg{Content: "retired", Queue: true})
+	m.preparePageReplacement(id)
+	m.Update(retired())
+	require.Equal(t, 1, origin.chatPage.QueueLength())
+
 	late := m.sendCommandResult(messages.SendMsg{Content: "late"})
 	m.handleClearSession()
 	m.Update(late())

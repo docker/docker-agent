@@ -645,16 +645,11 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 
 // Resolved prompts can arrive after a tab switch or an in-place session reset.
 func (m *appModel) sendCommandResult(input messages.SendMsg) tea.Cmd {
-	id := m.supervisor.ActiveID()
-	page := m.activeTab.chatPage
-	return core.CmdHandler(messages.RoutedMsg{
-		SessionID: id,
-		Inner:     input,
-		Valid: func() bool {
-			tab := m.tabs[id]
-			return tab != nil && tab.chatPage == page
-		},
-	})
+	runner := m.supervisor.ActiveRunner()
+	if runner == nil || runner.App != m.application {
+		return nil
+	}
+	return core.CmdHandler(messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input})
 }
 
 // --- Model picker ---
