@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -65,7 +66,7 @@ func (p *countingProvider) BaseConfig() base.Config {
 func (p *countingProvider) MaxTokens() int { return 0 }
 
 // retryAfterProvider records when each attempt starts and fails the first
-// attempt with a structured error carrying a Retry-After hint.
+// attempt with a mid-stream structured error carrying a Retry-After hint.
 type retryAfterProvider struct {
 	id     string
 	err    error
@@ -81,10 +82,19 @@ func (p *retryAfterProvider) CreateChatCompletionStream(context.Context, []chat.
 	n := len(p.calls)
 	p.mu.Unlock()
 	if n == 1 {
-		return nil, p.err
+		return &errorStream{err: p.err}, nil
 	}
 	return p.stream, nil
 }
+
+// errorStream returns err from Recv, modeling a failure that surfaces after the
+// provider has created the stream.
+type errorStream struct{ err error }
+
+func (s *errorStream) Recv() (chat.MessageStreamResponse, error) {
+	return chat.MessageStreamResponse{}, s.err
+}
+func (*errorStream) Close() {}
 
 func (p *retryAfterProvider) BaseConfig() base.Config {
 	cfg := base.Config{}
@@ -574,7 +584,7 @@ func TestFallbackHonorsRetryAfter(t *testing.T) {
 				}
 				assert.True(t, gotContent, "should receive content after retrying")
 				primary.mu.Lock()
-				calls := append([]time.Time(nil), primary.calls...)
+				calls := slices.Clone(primary.calls)
 				primary.mu.Unlock()
 				require.Len(t, calls, 2, "primary should be called twice")
 				assert.Equal(t, tc.want, calls[1].Sub(calls[0]), "retry should start after the Retry-After hint (capped)")
