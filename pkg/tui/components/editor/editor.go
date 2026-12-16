@@ -90,13 +90,6 @@ type Editor interface {
 	EnterHistorySearch() (layout.Model, tea.Cmd)
 }
 
-// fileLoadResultMsg is sent when async file loading completes.
-type fileLoadResultMsg struct {
-	loadID     uint64
-	items      []completion.Item
-	isFullLoad bool // true for full load, false for initial shallow load
-}
-
 // historySearchState holds the state for incremental history search.
 type historySearchState struct {
 	active                   bool
@@ -146,12 +139,7 @@ type editor struct {
 	// pasteCounter tracks the next paste number for display purposes.
 	pasteCounter int
 
-	// fileLoadID is incremented each time we start a new file load to ignore stale results
-	fileLoadID uint64
-	// fileFullLoadStarted tracks whether we've started full file loading (triggered by typing)
-	fileFullLoadStarted bool
-	// fileLoadCancel cancels any in-progress file loading
-	fileLoadCancel context.CancelFunc
+	popup *completion.Session
 
 	// historySearch holds state for history search mode
 	historySearch historySearchState
@@ -558,6 +546,9 @@ func (e *editor) isCursorAtEnd() bool {
 // AcceptSuggestion applies the current suggestion into the textarea value and
 // returns a command to update the completion query, or nil if no suggestion was applied.
 func (e *editor) AcceptSuggestion() tea.Cmd {
+	if e.popup.Closed() {
+		e.endCompletion()
+	}
 	if !e.hasSuggestion || e.suggestion == "" {
 		return nil
 	}
@@ -568,7 +559,10 @@ func (e *editor) AcceptSuggestion() tea.Cmd {
 
 	e.clearSuggestion()
 
-	// Update the completion query to reflect the new editor content
+	if e.popup == nil {
+		// A non-nil command tells switchFocus that Tab accepted a history entry.
+		return core.CmdHandler(nil)
+	}
 	return e.updateCompletionQuery()
 }
 
@@ -591,13 +585,7 @@ func (e *editor) ScrollByWheel(delta int) {
 	}
 }
 
-// resetAndSend prepares a message for sending: processes pending file refs,
-// collects attachments, resets editor state, and returns the SendMsg command.
-func (e *editor) resetAndSend(content string) tea.Cmd {
-	return e.resetAndSendMode(content, false)
-}
-
-func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
+func (e *editor) prepareSend(content string, followUp bool) messages.SendMsg {
 	e.tryAddFileRef(e.pendingFileRef)
 	e.pendingFileRef = ""
 	attachments := e.collectAttachments(content)
@@ -626,8 +614,8 @@ func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
 	e.textarea.Reset()
 	e.updateAttachmentBanner()
 	e.userTyped = false
-	e.clearSuggestion()
-	return core.CmdHandler(messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp})
+	e.endCompletion()
+	return messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp}
 }
 
 // configureNewlineKeybinding sets up the newline keybinding from the
@@ -664,26 +652,38 @@ func (e *editor) IsHistoryRecall(msg tea.Msg) bool {
 	return ok && e.hist != nil && !e.userTyped && !e.historySearch.active && key.Matches(k, editorHistoryUp, editorHistoryDown)
 }
 
-// Update handles messages and updates the component state
+// UpdateWithSubmission lets the host deliver input before a tab switch or another key.
+func UpdateWithSubmission(ed Editor, msg tea.Msg) (Editor, *messages.SendMsg, tea.Cmd) {
+	if e, ok := ed.(*editor); ok {
+		var submission *messages.SendMsg
+		_, cmd := e.update(msg, func(input messages.SendMsg) tea.Cmd {
+			submission = &input
+			return nil
+		})
+		return e, submission, cmd
+	}
+	updated, cmd := ed.Update(msg)
+	return updated.(Editor), nil, cmd
+}
+
 func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
+	return e.update(msg, func(input messages.SendMsg) tea.Cmd { return core.CmdHandler(input) })
+}
+
+func (e *editor) update(msg tea.Msg, send func(messages.SendMsg) tea.Cmd) (layout.Model, tea.Cmd) {
 	defer e.updateAttachmentBanner()
+	// Input following a dismissal can overtake the popup's ClosedMsg.
+	if e.popup.Closed() {
+		switch msg.(type) {
+		case tea.KeyPressMsg, tea.PasteMsg:
+			e.endCompletion()
+		}
+	}
 
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
-		content, handled := e.handlePaste(msg.Content)
-		if handled {
-			e.textarea.WakeCursor()
-			return e, nil
-		}
-		// Forward the normalized content explicitly; falling through would
-		// hand the textarea the raw message, whose CR/CRLF line endings
-		// corrupt the rendered layout.
-		msg.Content = content
-		var cmd tea.Cmd
-		e.textarea, cmd = e.textarea.Update(msg)
-		e.refreshSuggestion()
-		return e, cmd
+		return e.insertPaste(msg.Content)
 	case tea.KeyboardEnhancementsMsg:
 		// Track keyboard enhancement support and configure newline keybinding accordingly
 		e.keyboardEnhancementsSupported = msg.Flags != 0 || termfeatures.SupportsModifiedEnter(os.Getenv)
@@ -708,12 +708,15 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return e, cmd
 
 	case completion.SelectedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
+			return e, nil
+		}
 		if e.argumentPrefix != "" {
 			// Argument-mode selection: Value is the FULL command line (e.g.
 			// "/toolset-restart github"), not a single word, so it replaces
 			// the editor content wholesale rather than splicing a trigger word.
 			if msg.AutoSubmit {
-				cmd := e.resetAndSend(msg.Value)
+				cmd := send(e.prepareSend(msg.Value, false))
 				return e, cmd
 			}
 			e.textarea.SetValue(msg.Value)
@@ -748,7 +751,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			if idx >= 0 {
 				extraText = currentValue[idx+len(triggerWord):]
 			}
-			cmd := e.resetAndSend(msg.Value + extraText)
+			cmd := send(e.prepareSend(msg.Value+extraText, false))
 			return e, cmd
 		}
 
@@ -768,42 +771,22 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		e.clearSuggestion()
 		return e, nil
-	case completion.ClosedMsg:
-		e.completionWord = ""
-		e.currentCompletion = nil
-		e.argumentPrefix = ""
-		e.refreshSuggestion()
-		// Reset file loading state
-		e.fileFullLoadStarted = false
-		if e.fileLoadCancel != nil {
-			e.fileLoadCancel()
-			e.fileLoadCancel = nil
+	case completion.CloseMsg:
+		if msg.Session == nil || msg.Session == e.popup {
+			e.endCompletion()
 		}
-		cmd := e.Focus()
-		return e, cmd
-
-	case fileLoadResultMsg:
-		// Ignore stale results from older loads.
-		if msg.loadID != e.fileLoadID {
+		return e, nil
+	case completion.ClosedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
 			return e, nil
 		}
-
-		// Always stop the loading indicator for the active load, even if it was cancelled/errored.
-		if msg.items == nil {
-			return e, core.CmdHandler(completion.SetLoadingMsg{Loading: false})
-		}
-		// For full load, replace items (keeping pinned); for initial, append
-		var itemsCmd tea.Cmd
-		if msg.isFullLoad {
-			itemsCmd = core.CmdHandler(completion.ReplaceItemsMsg{Items: msg.items})
-		} else {
-			itemsCmd = core.CmdHandler(completion.AppendItemsMsg{Items: msg.items})
-		}
-		return e, tea.Batch(
-			core.CmdHandler(completion.SetLoadingMsg{Loading: false}),
-			itemsCmd,
-		)
+		e.endCompletion()
+		cmd := e.Focus()
+		return e, cmd
 	case completion.SelectionChangedMsg:
+		if !msg.Current(e.popup) {
+			return e, nil
+		}
 		// Show the selected completion item as a suggestion in the editor.
 		e.clearSuggestion()
 		if msg.Value != "" && e.currentCompletion != nil {
@@ -838,7 +821,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				return e, nil
 			}
 			if value := e.textarea.Value(); value != "" {
-				cmd := e.resetAndSendMode(value, true)
+				cmd := send(e.prepareSend(value, true))
 				return e, cmd
 			}
 			return e, nil
@@ -859,10 +842,10 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			e.textarea, _ = e.textarea.Update(msg)
 			value := e.textarea.Value()
 
-			// If textarea inserted a newline, just refresh and return
 			if value != prev && !isSend {
 				e.refreshSuggestion()
-				return e, nil
+				cmd := e.updateCompletionQuery()
+				return e, cmd
 			}
 
 			// If the send key also inserted a newline, submit the previous value
@@ -870,7 +853,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				if prev != "" {
 					e.textarea.SetValue(prev)
 					e.textarea.MoveToEnd()
-					cmd := e.resetAndSend(prev)
+					cmd := send(e.prepareSend(prev, false))
 					return e, cmd
 				}
 				return e, nil
@@ -878,7 +861,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 			// Normal send: send current value
 			if value != "" {
-				cmd := e.resetAndSend(value)
+				cmd := send(e.prepareSend(value, false))
 				return e, cmd
 			}
 
@@ -964,19 +947,25 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 func (e *editor) handleClipboardPaste(read func() (string, error)) (layout.Model, tea.Cmd) {
 	content, err := read()
-	e.textarea.WakeCursor()
 	if err != nil {
+		e.textarea.WakeCursor()
 		slog.Warn("failed to read clipboard", "error", err)
 		return e, nil
 	}
 
-	// Insert the normalized content returned by handlePaste so the inserted
-	// text always matches what was classified.
+	return e.insertPaste(content)
+}
+
+func (e *editor) insertPaste(content string) (layout.Model, tea.Cmd) {
 	normalized, handled := e.handlePaste(content)
-	if !handled {
-		e.textarea.InsertString(normalized)
+	var cmd tea.Cmd
+	if handled {
+		e.textarea.WakeCursor()
+	} else {
+		e.textarea, cmd = e.textarea.Update(tea.PasteMsg{Content: normalized})
 	}
-	return e, nil
+	e.refreshSuggestion()
+	return e, tea.Batch(cmd, e.updateCompletionQuery())
 }
 
 // handleGraphemeBackspace implements backspace with grapheme cluster awareness.
@@ -1091,15 +1080,11 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.argumentPrefix != "" {
 		value := e.textarea.Value()
 		if query, ok := strings.CutPrefix(value, e.argumentPrefix); ok {
-			return core.CmdHandler(completion.QueryMsg{Query: query})
+			return core.CmdHandler(e.popup.Query(query))
 		}
 		// Value no longer starts with the argument prefix (e.g. the command
 		// name itself was edited) - end the argument-completion session.
-		e.argumentPrefix = ""
-		e.currentCompletion = nil
-		e.completionWord = ""
-		e.clearSuggestion()
-		return core.CmdHandler(completion.CloseMsg{})
+		return e.closeCompletion()
 	}
 
 	currentWord := e.textarea.Word()
@@ -1107,65 +1092,27 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.currentCompletion != nil && strings.HasPrefix(currentWord, e.currentCompletion.Trigger()) {
 		e.completionWord = strings.TrimPrefix(currentWord, e.currentCompletion.Trigger())
 
-		// For @ completion, start full file loading when user starts typing (if not already started)
-		var loadCmd tea.Cmd
-		if e.currentCompletion.Trigger() == "@" && e.completionWord != "" && !e.fileFullLoadStarted {
-			loadCmd = e.startFullFileLoad()
-		}
-
-		queryCmd := core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
-		if loadCmd != nil {
-			return tea.Batch(queryCmd, loadCmd)
-		}
-		return queryCmd
+		return core.CmdHandler(e.popup.Query(e.completionWord))
 	}
-
-	e.completionWord = ""
-	e.clearSuggestion()
-	return core.CmdHandler(completion.CloseMsg{})
+	return e.closeCompletion()
 }
 
-// startFullFileLoad starts full background file loading and returns a command that will
-// emit a fileLoadResultMsg when complete. This is triggered when the user starts typing.
-func (e *editor) startFullFileLoad() tea.Cmd {
-	e.fileFullLoadStarted = true
-	e.fileLoadID++
-	loadID := e.fileLoadID
+func (e *editor) endCompletion() {
+	e.popup.Close()
+	e.popup = nil
+	e.currentCompletion = nil
+	e.completionWord = ""
+	e.argumentPrefix = ""
+	e.refreshSuggestion()
+}
 
-	// Cancel any previous load
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
+func (e *editor) closeCompletion() tea.Cmd {
+	if e.popup == nil {
 		return nil
 	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start full async load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: true}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
+	popup := e.popup
+	e.endCompletion()
+	return core.CmdHandler(completion.CloseMsg{Session: popup})
 }
 
 func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
@@ -1183,12 +1130,7 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 			Pinned: true,
 		})
 
-		openCmd := e.openCompletion(c, items)
-
-		// Start initial shallow file loading immediately
-		loadCmd := e.startInitialFileLoad()
-
-		return tea.Batch(openCmd, loadCmd)
+		return e.openCompletion(c, items)
 	}
 
 	return e.openCompletion(c, c.Items())
@@ -1199,8 +1141,16 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 // and argument-mode (TryStartArgumentCompletion), which supply different
 // item sets for the same completion source.
 func (e *editor) openCompletion(c completions.Completion, items []completion.Item) tea.Cmd {
+	e.popup.Close()
+	e.popup = &completion.Session{}
+	if loader, ok := c.(completions.AsyncLoader); ok && c.Trigger() == "@" {
+		e.popup.Load = func(ctx context.Context, full bool) []completion.Item {
+			return completions.LoadFileItems(ctx, loader, full)
+		}
+	}
 	e.currentCompletion = c
 	return core.CmdHandler(completion.OpenMsg{
+		Session:   e.popup,
 		Items:     items,
 		MatchMode: c.MatchMode(),
 	})
@@ -1231,57 +1181,11 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 		slashCommand, query, _ := strings.Cut(value, " ")
 		e.argumentPrefix = slashCommand + " "
 
-		// Sequenced (not batched) so the popup opens with the full item set
-		// before the query narrows it, regardless of scheduling order.
-		return tea.Sequence(
-			e.openCompletion(c, items),
-			core.CmdHandler(completion.QueryMsg{Query: query}),
-		)
+		open := e.openCompletion(c, items)
+		return tea.Sequence(open, core.CmdHandler(e.popup.Query(query)))
 	}
 
 	return nil
-}
-
-// startInitialFileLoad starts a shallow file scan for immediate display.
-// It loads ~100 files from 2 levels deep for a snappy initial UX.
-func (e *editor) startInitialFileLoad() tea.Cmd {
-	e.fileLoadID++
-	loadID := e.fileLoadID
-
-	// Cancel any previous load
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
-		return nil
-	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start initial shallow load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadInitialItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: false}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
 }
 
 // getPasteCompletionItems returns completion items for paste attachments only.
@@ -1476,7 +1380,7 @@ func (e *editor) SetValue(content string) {
 	e.textarea.MoveToEnd()
 	e.updateAttachmentBanner()
 	e.userTyped = content != ""
-	e.refreshSuggestion()
+	e.endCompletion()
 }
 
 // InsertText inserts text at the current cursor position
@@ -1613,6 +1517,7 @@ func (e *editor) collectAttachments(content string) []messages.Attachment {
 
 // Cleanup removes any temporary paste files that haven't been sent yet.
 func (e *editor) Cleanup() {
+	e.popup.Close()
 	if e.banner != nil {
 		e.banner.ClearHover()
 	}
@@ -1778,7 +1683,7 @@ func (e *editor) EnterHistorySearch() (layout.Model, tea.Cmd) {
 	e.setTextareaHeight(e.textareaHeight())
 	return e, tea.Batch(
 		e.searchInput.Focus(),
-		core.CmdHandler(completion.CloseMsg{}),
+		e.closeCompletion(),
 	)
 }
 
@@ -1805,12 +1710,12 @@ func (e *editor) handleHistorySearchKey(msg tea.KeyPressMsg) (layout.Model, tea.
 			e.userTyped = false
 		}
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 
 	case key.Matches(msg, historySearchClose):
 		cmd := e.exitHistorySearch()
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 	}
 
 	var cmd tea.Cmd

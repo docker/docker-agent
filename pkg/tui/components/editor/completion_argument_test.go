@@ -258,6 +258,7 @@ func TestUpdateCompletionQueryArgumentMode(t *testing.T) {
 
 		e := newArgumentTestEditor("/toolset-restart git")
 		e.argumentPrefix = "/toolset-restart "
+		e.openCompletion(newArgumentCompletion(true), nil)
 
 		cmd := e.updateCompletionQuery()
 		require.NotNil(t, cmd)
@@ -273,7 +274,7 @@ func TestUpdateCompletionQueryArgumentMode(t *testing.T) {
 
 		e := newArgumentTestEditor("/toolset-restar")
 		e.argumentPrefix = "/toolset-restart "
-		e.currentCompletion = newArgumentCompletion(true)
+		e.openCompletion(newArgumentCompletion(true), nil)
 
 		cmd := e.updateCompletionQuery()
 		require.NotNil(t, cmd)

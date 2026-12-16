@@ -39,6 +39,9 @@ type Item struct {
 	// Immediate marks commands that should run as soon as they are submitted
 	// instead of being treated as ordinary queued chat input.
 	Immediate bool
+	// MessageOnly promises that Execute returns a single, side-effect-free
+	// message constructor that can run on the UI goroutine.
+	MessageOnly bool
 	// CompleteArgument, when set, returns the candidates for this command's
 	// argument. Called lazily at completion-popup-open time so results
 	// reflect current runtime state (e.g. toolset lifecycle). Nil for
@@ -57,21 +60,27 @@ func NewParser(categories ...Category) *Parser {
 }
 
 func (p *Parser) Parse(input string) tea.Cmd {
+	cmd, _ := p.Resolve(input)
+	return cmd
+}
+
+// Resolve also reports whether the result can be dispatched synchronously.
+func (p *Parser) Resolve(input string) (tea.Cmd, bool) {
 	if input == "" || input[0] != '/' {
-		return nil
+		return nil, false
 	}
 
 	// Split into command and argument
-	cmd, arg, _ := strings.Cut(input, " ")
+	name, arg, _ := strings.Cut(input, " ")
 
 	// Search through all categories and commands
 	for _, category := range p.categories {
 		for _, item := range category.Commands {
-			if item.SlashCommand == cmd && item.Immediate {
-				return item.Execute(arg)
+			if item.SlashCommand == name && item.Immediate {
+				return item.Execute(arg), item.MessageOnly
 			}
 		}
 	}
 
-	return nil
+	return nil, false
 }

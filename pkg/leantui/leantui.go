@@ -103,7 +103,7 @@ func Run(ctx context.Context, cfg Config) error {
 	fileCompletion := completions.NewFileCompletionAt(loopCtx, cfg.WorkingDir)
 	if loader, ok := fileCompletion.(completions.AsyncLoader); ok {
 		go func() {
-			items := <-loader.LoadItemsAsync(loopCtx)
+			items := completions.LoadFileItems(loopCtx, loader, true)
 			select {
 			case events <- fileCompletionsLoaded(items):
 			case <-done:

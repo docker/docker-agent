@@ -807,6 +807,10 @@ func BuildCommandCategories(ctx context.Context, application *app.App) []command
 	// Filter out hidden commands and sort by label in all categories.
 	for i := range categories {
 		categories[i].Commands = sortByLabel(visibleOnly(categories[i].Commands))
+		// All defaults use core.CmdHandler. Custom commands may perform I/O.
+		for j := range categories[i].Commands {
+			categories[i].Commands[j].MessageOnly = true
+		}
 	}
 
 	return categories

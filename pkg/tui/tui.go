@@ -784,9 +784,20 @@ func (m *appModel) editorOpts() []editor.Option {
 	return opts
 }
 
+// The popup is shared by all tabs. Dismiss it before replacing its editor.
+func (m *appModel) dismissCompletions() {
+	if m.activeTab != nil && m.activeTab.editor != nil {
+		m.activeTab.editor.Update(completion.CloseMsg{})
+	}
+	if m.completions != nil {
+		m.completions.Update(completion.CloseMsg{})
+	}
+}
+
 // initSessionComponents creates a new chat page, session state, and editor for
 // the given app, then activates the owning tab.
 func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session.Session) {
+	m.dismissCompletions()
 	m.resetResizeGrips()
 	m.cancelSidebarPlanEdit()
 	tab := m.ensureTab(tabID)
@@ -2324,6 +2335,9 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 		}
 		m.applySidebarCollapsed(sessionID)
 	} else {
+		if m.activeTab != tab {
+			m.dismissCompletions()
+		}
 		m.application = runner.App
 		m.activeTab = tab
 		if !m.ready {

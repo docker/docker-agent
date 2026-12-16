@@ -10,6 +10,8 @@ import (
 // Commands keep their native Bubble Tea composition; never wrap an opaque
 // command's result, which may be a Sequence or a terminal-control message.
 type Effects struct {
+	// Immediate produces a single UI message belonging to this turn of the event loop.
+	Immediate tea.Cmd
 	// Local work runs even when hidden and routes its results to the owning page.
 	Local tea.Cmd
 	// Visible commands drive chrome, notifications and dialogs. Hidden attention
@@ -21,7 +23,7 @@ type Effects struct {
 
 func (e Effects) Cmd(visible bool) tea.Cmd {
 	if visible {
-		return tea.Batch(e.Local, e.Visible, e.Global)
+		return tea.Batch(e.Immediate, e.Local, e.Visible, e.Global)
 	}
 	return tea.Batch(e.Local, e.Global)
 }

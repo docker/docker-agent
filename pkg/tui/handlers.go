@@ -639,7 +639,17 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
 	}
-	return m, core.CmdHandler(messages.SendMsg{Content: promptContent})
+	cmd := m.sendCommandResult(messages.SendMsg{Content: promptContent})
+	return m, cmd
+}
+
+// Resolved prompts can arrive after a tab switch or an in-place session reset.
+func (m *appModel) sendCommandResult(input messages.SendMsg) tea.Cmd {
+	runner := m.supervisor.ActiveRunner()
+	if runner == nil || runner.App != m.application {
+		return nil
+	}
+	return core.CmdHandler(messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input})
 }
 
 // --- Model picker ---
@@ -1297,7 +1307,9 @@ func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	if resolved != "" && switchSucceeded {
-		cmds = append(cmds, core.CmdHandler(messages.SendMsg{Content: resolved, BypassQueue: true}))
+		// A deferred bypass could cancel a newer turn started by the next key.
+		_, send := m.Update(messages.SendMsg{Content: resolved, BypassQueue: true})
+		cmds = append(cmds, send)
 	}
 
 	return m, tea.Batch(cmds...)
