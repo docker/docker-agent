@@ -21,6 +21,7 @@ import (
 type echoModel struct {
 	buf     string
 	delayed string
+	working bool
 }
 
 func (m *echoModel) Init() tea.Cmd { return nil }
@@ -34,6 +35,7 @@ func (m *echoModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case tea.KeyEnter:
 			m.buf = ""
 		case 'x':
+			m.working = true
 			// Pressing x schedules a message that lands a bit later, so a
 			// WaitFor must poll rather than read a single synchronous frame.
 			return m, tea.Tick(20*time.Millisecond, func(time.Time) tea.Msg {
@@ -43,6 +45,7 @@ func (m *echoModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.buf += msg.Text
 		}
 	case delayedMsg:
+		m.working = false
 		m.delayed = msg.text
 	case tea.MouseClickMsg:
 		m.buf = "clicked"
@@ -53,7 +56,11 @@ func (m *echoModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *echoModel) View() tea.View {
-	return tea.NewView("echo: " + m.buf + " " + m.delayed)
+	view := tea.NewView("echo: " + m.buf + " " + m.delayed)
+	if m.working {
+		view.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+	}
+	return view
 }
 
 func TestDriver_TypeAndAssert(t *testing.T) {
@@ -74,6 +81,11 @@ func TestDriver_WaitForPollsAsyncFrames(t *testing.T) {
 	// The delayed message only arrives via tea.Tick, so a synchronous Assert
 	// would miss it — WaitFor must poll until the frame updates.
 	d.Press('x').WaitFor(Contains("later"))
+}
+
+func TestDriver_WaitForIdle(t *testing.T) {
+	d := New(t, &echoModel{}, 80, 24)
+	d.Press('x').WaitForIdle().Assert(Contains("later"))
 }
 
 // quitModel quits the program on 'q'. It guards against sendSync deadlocking
