@@ -270,6 +270,7 @@ func (r *LocalRuntime) storeAnswer(ctx context.Context, sess *session.Session, d
 // emitError records an agent failure in sess, so it survives a reload and
 // travels with an export, and reports it.
 func (r *LocalRuntime) emitError(ctx context.Context, sess *session.Session, code, msg string, events EventSink) {
+	agentRunFrom(ctx).noteError(code)
 	r.persist(ctx, sess, "error", func(ctx context.Context, store session.Store) error {
 		return store.AddError(ctx, sess.ID, &session.Error{Message: msg, Code: code, CreatedAt: r.now().Format(time.RFC3339)})
 	})
