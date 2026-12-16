@@ -92,6 +92,31 @@ docker agent run agent.yaml --otel
 >
 > Both backends accept the traces signal only. Docker Agent also wires metric and log exporters at the same endpoint, so their periodic exports return `404` against trace-only backends. This is harmless to traces but appears in the debug log. Point a full OTLP collector at the endpoint if you also want metrics and logs.
 
+## Trace shape
+
+Agent runs, tool calls and transfers follow the [GenAI semantic conventions v0.1.0](https://github.com/open-telemetry/semantic-conventions-genai/tree/v0.1.0/docs/gen-ai), so a GenAI-aware backend lists them without queries written for Docker Agent:
+
+```text
+runtime.session                    one stream (a request, or a sub-agent's session)
+└─ invoke_agent Leave              gen_ai.operation.name=invoke_agent, gen_ai.agent.name=Leave
+   ├─ chat claude-haiku-5-5        gen_ai.operation.name=chat
+   ├─ runtime.tool.call            approval and hooks around the call
+   │  └─ execute_tool hr_documents gen_ai.operation.name=execute_tool
+   └─ runtime.tool.call
+      └─ execute_tool transfer_task   gen_ai.transfer.mode=return_to_caller,
+         │                            gen_ai.transfer.target.name=Payroll
+         └─ runtime.session
+            └─ invoke_agent Payroll
+```
+
+- **`invoke_agent {agent}`** — one span per run of an agent, whoever calls it (CLI, API, A2A, AG-UI, a transfer). It carries `gen_ai.agent.name`, `gen_ai.agent.description`, `gen_ai.conversation.id`, the run's `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` and `gen_ai.response.finish_reasons`. A run that fails has status `Error` and an `error.type`.
+- **`execute_tool {tool}`** — one span per tool call that runs. `gen_ai.agent.name` is the agent that called the tool. A call that is denied or handed to the client has a `runtime.tool.call` span only.
+- **Transfers** — `transfer_task` and `handoff` are their tool call: the `execute_tool` span carries `gen_ai.transfer.mode` (`return_to_caller` or `pass_control`) and `gen_ai.transfer.target.name`. After a `handoff`, or when a conversation is routed, the caller's `invoke_agent` span ends and the target's opens next to it, under the same `runtime.session`.
+- **Skills** — `run_skill` names its span `execute_tool run_skill {skill}` and sets `gen_ai.skill.name`. A skill started by a slash command has no tool call: it gets a `runtime.skill` span.
+- **AG-UI** — the HTTP server span is named `POST /ag-ui` and carries `http.route`, per the HTTP semantic conventions.
+
+Attributes in the `cagent.*` namespace (`cagent.agent.name`, `cagent.delegation.*`…) are Docker Agent extras, emitted next to the standard ones.
+
 ## Schema URL
 
 Every OTLP export — traces, metrics, and logs — carries a resource `schema_url` that declares which version of the [semantic conventions](https://opentelemetry.io/docs/specs/semconv/) the resource attributes follow. Docker Agent emits:

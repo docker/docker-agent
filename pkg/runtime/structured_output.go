@@ -217,7 +217,7 @@ func (r *LocalRuntime) rejectStructuredOutputCall(
 }
 
 // instrumentStructuredOutputCall wraps one intercepted output call with the
-// observability the dispatcher gives regular tool calls: a runtime.tool.call
+// observability the dispatcher gives regular tool calls: an execute_tool
 // span carrying the same gen_ai.* and legacy attributes, opt-in
 // argument/result content capture, and exactly one RecordToolCall metric.
 // It instruments only — approval and user tool hooks stay bypassed.
@@ -237,13 +237,17 @@ func (r *LocalRuntime) instrumentStructuredOutputCall(
 		attribute.String(genai.AttrToolName, tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, tc.ID),
+		attribute.String(genai.AttrAgentName, a.Name()),
 		attribute.String(genai.AttrAgentNameRuntime, a.Name()),
 		attribute.String(genai.AttrConversationID, sess.ID),
 	}
 	attrs = append(attrs, genai.LegacyToolAttributes(
 		tc.Function.Name, string(tc.Type), a.Name(), sess.ID, tc.ID,
 	)...)
-	ctx, span := r.startSpan(ctx, "runtime.tool.call", trace.WithAttributes(attrs...))
+	ctx, span := r.startSpan(ctx, genai.OperationExecuteTool+" "+tc.Function.Name,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attrs...),
+	)
 	defer span.End()
 
 	if genai.IsContentCaptureEnabled() && tc.Function.Arguments != "" {

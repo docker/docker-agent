@@ -1,0 +1,340 @@
+package runtime
+
+import (
+	"context"
+	"slices"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
+
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/skills"
+	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
+	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/handoff"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
+	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
+)
+
+// recordedSpans is the trace of a run, read once its stream has closed.
+type recordedSpans []sdktrace.ReadOnlySpan
+
+func newSpanRecorder(t *testing.T) (trace.Tracer, func() recordedSpans) {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { _ = tp.Shutdown(context.WithoutCancel(t.Context())) })
+	return tp.Tracer("test"), func() recordedSpans { return recorder.Ended() }
+}
+
+func spanAttr(span sdktrace.ReadOnlySpan, key string) (attribute.Value, bool) {
+	for _, attr := range span.Attributes() {
+		if string(attr.Key) == key {
+			return attr.Value, true
+		}
+	}
+	return attribute.Value{}, false
+}
+
+func spanString(span sdktrace.ReadOnlySpan, key string) string {
+	v, _ := spanAttr(span, key)
+	return v.AsString()
+}
+
+// operation returns the names of the spans a GenAI backend reads as op.
+func (s recordedSpans) operation(op string) []string {
+	var names []string
+	for _, span := range s {
+		if spanString(span, genai.AttrOperationName) == op {
+			names = append(names, span.Name())
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (s recordedSpans) named(t *testing.T, name string) sdktrace.ReadOnlySpan {
+	t.Helper()
+	var found []sdktrace.ReadOnlySpan
+	for _, span := range s {
+		if span.Name() == name {
+			found = append(found, span)
+		}
+	}
+	require.Len(t, found, 1, "spans named %q", name)
+	return found[0]
+}
+
+func (s recordedSpans) names() []string {
+	names := make([]string, len(s))
+	for i, span := range s {
+		names[i] = span.Name()
+	}
+	return names
+}
+
+// under says span is below ancestor in the trace.
+func (s recordedSpans) under(span, ancestor sdktrace.ReadOnlySpan) bool {
+	parents := make(map[trace.SpanID]trace.SpanID, len(s))
+	for _, sp := range s {
+		parents[sp.SpanContext().SpanID()] = sp.Parent().SpanID()
+	}
+	for id := span.Parent().SpanID(); id.IsValid(); id = parents[id] {
+		if id == ancestor.SpanContext().SpanID() {
+			return true
+		}
+	}
+	return false
+}
+
+// parentName returns the name of the span that span is directly under.
+func (s recordedSpans) parentName(span sdktrace.ReadOnlySpan) string {
+	for _, sp := range s {
+		if sp.SpanContext().SpanID() == span.Parent().SpanID() {
+			return sp.Name()
+		}
+	}
+	return ""
+}
+
+func runToEnd(events <-chan Event) {
+	for range events {
+	}
+}
+
+func TestGenAISpans_ToolCallAndTransferTask(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	lookup := newStubToolSet(nil, []tools.Tool{{
+		Name:       "lookup",
+		Parameters: map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			return tools.ResultSuccess("found"), nil
+		},
+	}}, nil)
+	child := agent.New("child", "child agent", agent.WithModel(&queueProvider{id: "test/child", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("child done").AddStopWithUsage(7, 3).Build(),
+	}}))
+	root := agent.New("root", "root agent",
+		agent.WithDescription("Answers and delegates"),
+		agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+			newStreamBuilder().AddToolCallName("tc_lookup", "lookup").AddToolCallArguments("tc_lookup", `{}`).AddToolCallStopWithUsage(10, 5).Build(),
+			newStreamBuilder().AddToolCallName("tc_transfer", transfertask.ToolNameTransferTask).
+				AddToolCallArguments("tc_transfer", `{"agent":"child","task":"inspect"}`).AddToolCallStopWithUsage(20, 5).Build(),
+			newStreamBuilder().AddContent("root done").AddStopWithUsage(30, 5).Build(),
+		}}),
+		agent.WithSubAgents(child),
+		agent.WithToolSets(lookup, transfertask.New()),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, child)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
+	runToEnd(rt.RunStream(t.Context(), sess))
+	got := spans()
+
+	// One invoke_agent span per run of an agent, and nothing else claims one.
+	assert.Equal(t, []string{"invoke_agent child", "invoke_agent root"}, got.operation(genai.OperationInvokeAgent))
+	rootRun := got.named(t, "invoke_agent root")
+	assert.Equal(t, trace.SpanKindInternal, rootRun.SpanKind())
+	assert.Equal(t, "root", spanString(rootRun, genai.AttrAgentName))
+	assert.Equal(t, "Answers and delegates", spanString(rootRun, genai.AttrAgentDescription))
+	assert.Equal(t, sess.ID, spanString(rootRun, genai.AttrConversationID))
+	assert.Equal(t, codes.Unset, rootRun.Status().Code)
+	assert.Equal(t, "runtime.session", got.parentName(rootRun))
+	input, _ := spanAttr(rootRun, genai.AttrUsageInputTokens)
+	output, _ := spanAttr(rootRun, genai.AttrUsageOutputTokens)
+	assert.Equal(t, int64(60), input.AsInt64(), "the run's own model calls, not the child's")
+	assert.Equal(t, int64(15), output.AsInt64())
+	finish, _ := spanAttr(rootRun, genai.AttrResponseFinishReasons)
+	assert.Equal(t, []string{"stop"}, finish.AsStringSlice())
+
+	// One execute_tool span per call, named after its tool.
+	assert.Equal(t, []string{"execute_tool lookup", "execute_tool transfer_task"}, got.operation(genai.OperationExecuteTool))
+	lookupCall := got.named(t, "execute_tool lookup")
+	assert.Equal(t, trace.SpanKindInternal, lookupCall.SpanKind())
+	assert.Equal(t, "root", spanString(lookupCall, genai.AttrAgentName))
+	assert.Equal(t, "tc_lookup", spanString(lookupCall, genai.AttrToolCallID))
+	assert.True(t, got.under(lookupCall, rootRun))
+	_, isTransfer := spanAttr(lookupCall, genai.AttrTransferMode)
+	assert.False(t, isTransfer)
+
+	// The transfer is its tool call; the target's run is under it.
+	transfer := got.named(t, "execute_tool transfer_task")
+	assert.Equal(t, genai.TransferModeReturnToCaller, spanString(transfer, genai.AttrTransferMode))
+	assert.Equal(t, "child", spanString(transfer, genai.AttrTransferTargetName))
+	assert.Equal(t, "root", spanString(transfer, genai.AttrAgentName), "the agent executing the tool, not the target")
+	assert.True(t, got.under(transfer, rootRun))
+	childRun := got.named(t, "invoke_agent child")
+	assert.True(t, got.under(childRun, transfer))
+	assert.Equal(t, "child", spanString(childRun, genai.AttrAgentName))
+	childInput, _ := spanAttr(childRun, genai.AttrUsageInputTokens)
+	assert.Equal(t, int64(7), childInput.AsInt64())
+	assert.NotContains(t, got.names(), "runtime.task_transfer")
+}
+
+func TestGenAISpans_HandoffOpensTheTargetRun(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	reviewer := agent.New("reviewer", "reviewer agent", agent.WithModel(&queueProvider{id: "test/reviewer", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("reviewed").AddStopWithUsage(8, 2).Build(),
+	}}))
+	root := agent.New("root", "root agent",
+		agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+			newStreamBuilder().AddToolCallName("tc_handoff", handoff.ToolNameHandoff).
+				AddToolCallArguments("tc_handoff", `{"agent":"reviewer"}`).AddToolCallStopWithUsage(10, 5).Build(),
+		}}),
+		agent.WithHandoffs(reviewer),
+		agent.WithToolSets(handoff.New()),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, reviewer)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+	got := spans()
+
+	assert.Equal(t, []string{"invoke_agent reviewer", "invoke_agent root"}, got.operation(genai.OperationInvokeAgent))
+	rootRun, reviewerRun := got.named(t, "invoke_agent root"), got.named(t, "invoke_agent reviewer")
+	stream := got.named(t, "runtime.session")
+	assert.Equal(t, stream.SpanContext().SpanID(), rootRun.Parent().SpanID())
+	assert.Equal(t, stream.SpanContext().SpanID(), reviewerRun.Parent().SpanID(), "control passed: the target is not under the caller")
+	assert.False(t, rootRun.EndTime().After(reviewerRun.StartTime()), "the caller's run ends where the target's starts")
+
+	transfer := got.named(t, "execute_tool handoff")
+	assert.Equal(t, genai.TransferModePassControl, spanString(transfer, genai.AttrTransferMode))
+	assert.Equal(t, "reviewer", spanString(transfer, genai.AttrTransferTargetName))
+	assert.Equal(t, "root", spanString(transfer, genai.AttrAgentName))
+	assert.True(t, got.under(transfer, rootRun))
+	assert.NotContains(t, got.names(), "runtime.handoff")
+
+	// Each run reports its own usage.
+	rootInput, _ := spanAttr(rootRun, genai.AttrUsageInputTokens)
+	reviewerInput, _ := spanAttr(reviewerRun, genai.AttrUsageInputTokens)
+	assert.Equal(t, int64(10), rootInput.AsInt64())
+	assert.Equal(t, int64(8), reviewerInput.AsInt64())
+}
+
+func TestGenAISpans_FailedRunIsAnError(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	root := agent.New("root", "root agent", agent.WithModel(&mockProviderWithError{id: "test/root"}))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"))))
+
+	run := spans().named(t, "invoke_agent root")
+	assert.Equal(t, codes.Error, run.Status().Code)
+	assert.Equal(t, ErrorCodeModelError, spanString(run, "error.type"))
+}
+
+func TestGenAISpans_SkillRefinesItsToolCall(t *testing.T) {
+	t.Parallel()
+
+	skill := skills.Skill{Name: "review", Description: "Read-only review", Context: "fork", InlineContent: "Review the code."}
+	newRuntime := func(t *testing.T, streams ...chat.MessageStream) (*LocalRuntime, func() recordedSpans) {
+		t.Helper()
+		tracer, spans := newSpanRecorder(t)
+		root := agent.New("root", "root agent",
+			agent.WithModel(&queueProvider{id: "test/root", streams: streams}),
+			agent.WithToolSets(skillstool.New([]skills.Skill{skill}, t.TempDir())),
+		)
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+			WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+		return rt, spans
+	}
+	assertNoWorkflow := func(t *testing.T, got recordedSpans) {
+		t.Helper()
+		assert.Empty(t, got.operation(genai.OperationInvokeWorkflow))
+		for _, span := range got {
+			_, ok := spanAttr(span, "gen_ai.workflow.name")
+			assert.False(t, ok, "gen_ai.workflow.name on %q", span.Name())
+		}
+	}
+
+	t.Run("run_skill", func(t *testing.T) {
+		t.Parallel()
+		rt, spans := newRuntime(t,
+			newStreamBuilder().AddToolCallWithStop("tc_skill", skillstool.ToolNameRunSkill, `{"name":"review","task":"review"}`).Build(),
+			newStreamBuilder().AddContent("skill done").AddStopWithUsage(1, 1).Build(),
+			newStreamBuilder().AddContent("root done").AddStopWithUsage(1, 1).Build(),
+		)
+		runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+		got := spans()
+
+		assert.Equal(t, []string{"execute_tool run_skill review"}, got.operation(genai.OperationExecuteTool))
+		call := got.named(t, "execute_tool run_skill review")
+		assert.Equal(t, "review", spanString(call, genai.AttrSkillName))
+		assert.Equal(t, skillstool.ToolNameRunSkill, spanString(call, genai.AttrToolName))
+		assertNoWorkflow(t, got)
+		assert.NotContains(t, got.names(), "runtime.skill")
+	})
+
+	t.Run("slash command", func(t *testing.T) {
+		t.Parallel()
+		rt, spans := newRuntime(t, newStreamBuilder().AddContent("skill done").AddStopWithUsage(1, 1).Build())
+		_, err := rt.RunSkillFork(t.Context(), session.New(session.WithUserMessage("go")),
+			skillstool.RunSkillArgs{Name: "review"}, NewChannelSink(make(chan Event, 128)))
+		require.NoError(t, err)
+		got := spans()
+
+		// No tool call to refine: the skill has a span of its own.
+		assert.Equal(t, "review", spanString(got.named(t, "runtime.skill"), genai.AttrSkillName))
+		assert.Empty(t, got.operation(genai.OperationExecuteTool))
+		assert.Equal(t, []string{"invoke_agent root"}, got.operation(genai.OperationInvokeAgent))
+		assertNoWorkflow(t, got)
+	})
+}
+
+// A runtime without a tracer must not describe a transfer on its caller's span.
+func TestGenAISpans_NoTracerLeavesTheCallerSpanAlone(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	reviewer := agent.New("reviewer", "reviewer agent", agent.WithModel(&queueProvider{id: "test/reviewer", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("reviewed").AddStopWithUsage(1, 1).Build(),
+	}}))
+	root := agent.New("root", "root agent",
+		agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+			newStreamBuilder().AddToolCallName("tc_handoff", handoff.ToolNameHandoff).
+				AddToolCallArguments("tc_handoff", `{"agent":"reviewer"}`).AddToolCallStopWithUsage(1, 1).Build(),
+		}}),
+		agent.WithHandoffs(reviewer),
+		agent.WithToolSets(handoff.New()),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, reviewer)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	ctx, caller := tracer.Start(t.Context(), "caller")
+	runToEnd(rt.RunStream(ctx, session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+	caller.End()
+
+	got := spans()
+	require.Equal(t, []string{"caller"}, got.names())
+	for _, attr := range got[0].Attributes() {
+		assert.NotContains(t, string(attr.Key), "gen_ai.transfer.")
+		assert.NotContains(t, string(attr.Key), "cagent.delegation.")
+	}
+}

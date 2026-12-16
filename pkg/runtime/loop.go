@@ -262,6 +262,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		)
 	}
 	ctx, sessionSpan := r.startSpan(ctx, "runtime.session", trace.WithAttributes(sessionAttrs...))
+	ar := &agentRun{r: r, sess: sess, parent: sessionSpan}
+	ctx = withAgentRun(ctx, ar)
 
 	// Swap in this stream's events channel for elicitation and save the
 	// previous one so it can be restored on teardown. This allows nested
@@ -297,6 +299,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
+		ar.finish(streamReason, streamFinishReason)
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
@@ -391,6 +394,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 		return
 	}
+	ctx = ar.enter(ctx, a)
 
 	ls := &loopState{
 		idleRetry:  liveEntry.idleRetry,
@@ -554,6 +558,9 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		// a model's tool calls and their results.
 		entering := from == phaseModel
 
+		// What precedes the turn's agent belongs to the agent still running.
+		ctx := ar.current(ctx)
+
 		// Pause the loop here if /pause has been toggled on. Any in-flight
 		// LLM request and its tool calls have already completed. Emit a
 		// RuntimePaused event right before blocking so the TUI can flip its
@@ -586,6 +593,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 			return
 		}
+		ctx = ar.enter(ctx, a)
 		if rec != nil && a.HasHarness() {
 			// A harness does its work outside the conversation: there
 			// would be no step to take the run up at. This holds for the
@@ -1162,6 +1170,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 			cost = *msgCost
 		}
 		r.telemetry.RecordTokenUsage(ctx, modelName, res.Usage.PromptTokens(), res.Usage.OutputTokens, cost)
+		agentRunFrom(ctx).addUsage(res.Usage.PromptTokens(), res.Usage.OutputTokens)
 	}
 
 	// Fold this turn into the run budget from the same computed value, so
