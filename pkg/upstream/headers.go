@@ -107,15 +107,10 @@ func ResolveHeaders(ctx context.Context, headers map[string]string) map[string]s
 	return js.ExpandMapFunc(headers, "headers", upstream.Get, rewriteBracketNotation)
 }
 
-// anyHeaderPlaceholderRe matches "headers" anywhere after a "${": where an
-// expression ends depends on its braces, strings and regex literals, which
-// only the engine parses, so any later mention may be inside one.
-var anyHeaderPlaceholderRe = regexp.MustCompile(`\$\{[\s\S]*\bheaders\b`)
-
-// HasPlaceholder reports whether value may read a request header, whatever
-// the expression around it.
+// HasPlaceholder reports whether an expression of value may read a request
+// header, whatever the expression around it.
 func HasPlaceholder(value string) bool {
-	return anyHeaderPlaceholderRe.MatchString(value)
+	return headersWordRe.MatchString(js.ExpressionText(value))
 }
 
 // headerAccessRe matches a header read by a literal name.
@@ -130,7 +125,7 @@ var headersWordRe = regexp.MustCompile(`\bheaders\b`)
 func PlaceholderNames(values map[string]string) (names []string, exact bool) {
 	exact = true
 	for _, v := range values {
-		v = rewriteBracketNotation(v)
+		v = js.ExpressionText(rewriteBracketNotation(v))
 		for _, m := range headerAccessRe.FindAllStringSubmatch(v, -1) {
 			name := http.CanonicalHeaderKey(cmp.Or(m[1], m[2], m[3]))
 			if !slices.Contains(names, name) {

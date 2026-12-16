@@ -570,6 +570,16 @@ func TestForwardedHeaders_ImportedAgent(t *testing.T) {
           headers:
             Authorization: Bearer ${headers.X-Forwarded-Access-Token}
 `
+	// Reads no request header: "headers" is outside the expression.
+	const envOnly = `
+    toolsets:
+      - type: mcp
+        remote:
+          url: https://tools.example.com/mcp
+          transport_type: streamable
+          headers:
+            Link: '<https://${env.DOCS_HOST}/headers>; rel="help"'
+`
 	const parent = `
 agents:
   root:
@@ -607,6 +617,7 @@ agents:
 		forwards bool
 	}{
 		"no placeholder":                   {child: child("", ""), forwards: false},
+		"env-only value naming headers":    {child: child(envOnly, ""), forwards: false},
 		"placeholder in the import":        {child: child(placeholder, ""), forwards: true},
 		"placeholder in the import's link": {child: child("", placeholder), forwards: true},
 	} {

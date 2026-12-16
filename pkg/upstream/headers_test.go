@@ -331,6 +331,10 @@ func TestHasPlaceholder(t *testing.T) {
 		`${"}" + headers["X-Token"]}`:                        true,
 		`${/}/.test("a") && headers["X-Token"]}`:             true,
 		"${`${headers.X}`}":                                  true,
+		// Text outside the expressions is not read.
+		`<https://${env.DOCS_HOST}/headers>; rel="help"`: false,
+		"${env.A} headers ${env.B}":                      false,
+		"${env.A}/headers/${headers.X}":                  true,
 	} {
 		assert.Equal(t, want, HasPlaceholder(value), value)
 	}
@@ -362,6 +366,10 @@ func TestPlaceholderNames(t *testing.T) {
 	assert.True(t, exact)
 	names, exact = PlaceholderNames(map[string]string{"X": `${({enabled: true}).enabled && headers["X-Token"]}`})
 	assert.Equal(t, []string{"X-Token"}, names)
+	assert.True(t, exact)
+
+	names, exact = PlaceholderNames(map[string]string{"Link": `<https://${headers.Host}/headers>; rel="help"`})
+	assert.Equal(t, []string{"Host"}, names)
 	assert.True(t, exact)
 
 	// A header read by a computed name, or through an alias, may be any.
