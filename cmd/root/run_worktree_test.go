@@ -21,7 +21,7 @@ func TestCleanupWorktreeAutoRemovesWhenClean(t *testing.T) {
 	wt := createTestWorktree(t)
 
 	var f runExecFlags
-	f.cleanupWorktree(t.Context(), discardPrinter(), wt)
+	assert.True(t, f.cleanupWorktree(t.Context(), discardPrinter(), wt))
 
 	assert.NoDirExists(t, wt.Dir)
 }
@@ -36,7 +36,7 @@ func TestCleanupWorktreeKeepsDirtyWithoutConfirmation(t *testing.T) {
 	setStdin(t, "") // EOF => prompt reads no answer => keep.
 
 	var f runExecFlags
-	f.cleanupWorktree(t.Context(), discardPrinter(), wt)
+	assert.False(t, f.cleanupWorktree(t.Context(), discardPrinter(), wt))
 
 	assert.DirExists(t, wt.Dir)
 }
@@ -50,7 +50,7 @@ func TestCleanupWorktreeRemovesDirtyOnConfirmation(t *testing.T) {
 	setStdin(t, "y\n")
 
 	var f runExecFlags
-	f.cleanupWorktree(t.Context(), discardPrinter(), wt)
+	assert.True(t, f.cleanupWorktree(t.Context(), discardPrinter(), wt))
 
 	assert.NoDirExists(t, wt.Dir)
 }

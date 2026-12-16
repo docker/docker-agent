@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/cli"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/hcl"
 	"github.com/docker/docker-agent/pkg/config/legacy"
@@ -56,6 +57,7 @@ func (f *runExecFlags) validateResumeInstanceInvocation(cmd *cobra.Command, args
 }
 
 func (f *runExecFlags) runResumeInstance(ctx context.Context, explicitDataDir bool) error {
+	originalConfigDir := paths.GetConfigDir()
 	prepared, err := f.prepareResumeInstance(ctx)
 	if err != nil {
 		return err
@@ -72,7 +74,31 @@ func (f *runExecFlags) runResumeInstance(ctx context.Context, explicitDataDir bo
 	defer reporter.closeStore()
 	tuiOptions = append(tuiOptions, resumeOpt)
 
-	return runTUI(ctx, prepared.initialRT, prepared.initialSess, prepared.backend.Spawner(prepared.initialRT), prepared.initialCleanup, tuiOptions, prepared.initialAppOpts...)
+	var candidates exitSessions
+	tuiOptions = append(tuiOptions, tui.WithExitSnapshot(candidates.capture))
+	err = runTUI(ctx, prepared.initialRT, prepared.initialSess, prepared.backend.Spawner(prepared.initialRT), prepared.initialCleanup, tuiOptions, prepared.initialAppOpts...)
+	if err != nil {
+		return err
+	}
+	if exitResumeTTYCheck() {
+		opts := exitResumeOptions{
+			isPlugin: os.Getenv("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND") != "",
+		}
+		if prepared.state.Agent != "" && prepared.state.Agent != "default" {
+			opts.agentRef = prepared.state.Agent
+		}
+		if !sameResumeDirectory(originalConfigDir, prepared.state.ConfigDir) {
+			opts.configDir = prepared.state.ConfigDir
+		}
+		if prepared.state.SessionDB != sessionDBPath("") {
+			opts.sessionDB = prepared.state.SessionDB
+		}
+		if explicitDataDir {
+			opts.dataDir = prepared.state.DataDir
+		}
+		printExitResumeNotice(ctx, cli.NewPrinter(os.Stdout), prepared.initialRT.SessionStore(), opts, candidates)
+	}
+	return nil
 }
 
 func newResumedReporter(ctx context.Context, prepared *preparedResumeInstance, instanceID, token, executable string, explicitDataDir bool) (*resumeReporter, tui.Option) {
