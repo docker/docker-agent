@@ -399,9 +399,13 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	return false, ""
 }
 
+// deferredToClient reports whether a call to t is left for the client to
+// answer in a later run. A client tool with a handler waits for its result.
+func deferredToClient(t tools.Tool) bool { return t.ClientExecuted && t.Handler == nil }
+
 func splitClientCalls(calls []tools.ToolCall, toolByName map[string]tools.Tool) (client, server []tools.ToolCall) {
 	for _, tc := range calls {
-		if toolByName[tc.Function.Name].ClientExecuted {
+		if deferredToClient(toolByName[tc.Function.Name]) {
 			client = append(client, tc)
 		} else {
 			server = append(server, tc)
@@ -599,7 +603,7 @@ func (c *call) process(ctx context.Context) CallOutcome {
 	// model-facing identifiers and never grant access to host-owned handlers.
 	var runTool func() CallOutcome
 	switch {
-	case c.tool.ClientExecuted:
+	case deferredToClient(c.tool):
 		runTool = c.deferToClient
 	case c.tool.RuntimeHandler != "":
 		handler, ok := c.d.Handlers[c.tool.RuntimeHandler]
