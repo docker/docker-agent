@@ -126,6 +126,8 @@ Each AG-UI thread is a Docker Agent session.
   `docker-agent.warning` that names its index and role
   (`messages[2]: message of unknown role "robot" dropped`), never its
   content.
+- A run starts with at most 32 `docker-agent.warning` events about its input.
+  One more then counts the others (`12 more warning(s) omitted`).
 - A user message is identified by its `id`. Among the user messages that end
   `messages`, those up to the last one the thread already holds are history;
   the ones after it are new.

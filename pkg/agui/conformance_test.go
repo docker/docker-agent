@@ -169,6 +169,47 @@ func TestInput_UnknownRoleIsDropped(t *testing.T) {
 	}
 }
 
+// A client chooses how many messages and parts are dropped: the run starts
+// with the first warnings and the count of the others.
+func TestInput_WarningsAreBounded(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hello"), text("Again"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+
+	const dropped = maxWarnings + 500
+	messages := make([]any, 0, dropped+1)
+	for range dropped {
+		messages = append(messages, map[string]any{"role": "robot"})
+	}
+	parts := []map[string]any{textPart("Hi")}
+	for range 10 {
+		parts = append(parts, map[string]any{"type": "sticker"})
+	}
+	user := userWith(parts...)
+	messages = append(messages, user)
+	body, err := json.Marshal(map[string]any{"threadId": "thread-1", "runId": "run-1", "messages": messages})
+	require.NoError(t, err)
+
+	status, evts, errBody := server.post(t, string(body))
+	require.Equal(t, http.StatusOK, status, errBody)
+	warnings := warningsOf(evts)
+	require.Len(t, warnings, maxWarnings+1)
+	assert.Equal(t, `messages[0]: message of unknown role "robot" dropped`, warnings[0])
+	assert.Equal(t, fmt.Sprintf(`messages[%d]: message of unknown role "robot" dropped`, maxWarnings-1), warnings[maxWarnings-1])
+	assert.Equal(t, fmt.Sprintf("%d more warning(s) omitted", dropped+10-maxWarnings), warnings[maxWarnings])
+	assert.Equal(t, 1, prov.callCount(), "the run is served")
+
+	// At the bound, nothing is omitted.
+	body, err = json.Marshal(map[string]any{"threadId": "thread-2", "runId": "run-1", "messages": messages[dropped-maxWarnings+10:]})
+	require.NoError(t, err)
+	status, evts, errBody = server.post(t, string(body))
+	require.Equal(t, http.StatusOK, status, errBody)
+	warnings = warningsOf(evts)
+	require.Len(t, warnings, maxWarnings)
+	assert.Contains(t, warnings[maxWarnings-1], "unknown part skipped")
+}
+
 // A content part of an unknown type, the retired binary part included, is
 // skipped like a part the server cannot use: the model gets a placeholder
 // and nothing of the part is stored.

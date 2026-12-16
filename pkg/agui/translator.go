@@ -20,6 +20,12 @@ import (
 const customEventPrefix = "docker-agent."
 
 const (
+	// maxWarnings bounds the warnings a run starts with.
+	maxWarnings     = 32
+	omittedWarnings = "%d more warning(s) omitted"
+)
+
+const (
 	errorCodeCanceled = "canceled"
 	errorCodeFailed   = "run_failed"
 	errorCodeLength   = "length"
@@ -76,8 +82,10 @@ type translator struct {
 	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
-	// warnings are sent once the run starts.
-	warnings []*runtime.WarningEvent
+	// warnings are sent once the run starts: the first maxWarnings, then the
+	// count of the others.
+	warnings        []*runtime.WarningEvent
+	omittedWarnings int
 
 	text      streamedMessage
 	reasoning streamedMessage
@@ -493,6 +501,11 @@ func (t *translator) start(out []events.Event) []events.Event {
 	}
 	t.started = true
 	out = append(out, newRunStartedEvent(t.threadID, t.runID))
+	if t.omittedWarnings > 0 {
+		omitted := fmt.Sprintf(omittedWarnings, t.omittedWarnings)
+		t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: omitted, SessionID: t.sessionID})
+		t.omittedWarnings = 0
+	}
 	for _, w := range t.warnings {
 		out = append(out, events.NewCustomEvent(customEventPrefix+w.Type, events.WithValue(w)))
 	}
@@ -626,6 +639,11 @@ func (t *translator) delivered(ev events.Event) {
 }
 
 func (t *translator) warn(message string) {
+	// A client chooses how many messages and parts are dropped.
+	if len(t.warnings) >= maxWarnings {
+		t.omittedWarnings++
+		return
+	}
 	t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: message, SessionID: t.sessionID})
 }
 
