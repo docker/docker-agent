@@ -100,7 +100,7 @@ func (m *appModel) forwardDialog(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // forwardCompletions is a convenience for handlers whose entire response is
 // to forward the message to the completion manager.
-func (m *appModel) forwardCompletions(msg tea.Msg) (tea.Model, tea.Cmd) {
-	cmd := m.updateCompletionsCmd(msg)
+func (m *appModel) forwardCompletions(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	cmd := m.completions.HandleKey(msg, m.updateEditorCmd)
 	return m, cmd
 }

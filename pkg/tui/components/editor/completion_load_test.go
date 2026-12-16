@@ -91,3 +91,49 @@ func TestTypingBeforeClosedMessageDiscardsOldSelection(t *testing.T) {
 	assert.Equal(t, "/x", e.Value())
 	assert.Nil(t, e.currentCompletion)
 }
+
+func TestPasteUpdatesPopupBeforeTab(t *testing.T) {
+	t.Parallel()
+	for _, source := range []string{"bracketed", "clipboard"} {
+		t.Run(source, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEditor("/", "")
+			popup := completion.New()
+			popup.Update(completion.OpenMsg{Session: e.popup, Items: e.currentCompletion.Items()})
+			var cmd tea.Cmd
+			if source == "clipboard" {
+				_, cmd = e.handleClipboardPaste(func() (string, error) { return "exit", nil })
+			} else {
+				_, cmd = e.Update(tea.PasteMsg{Content: "exit"})
+			}
+			query, ok := findQueryMsg(cmd)
+			require.True(t, ok)
+			require.Equal(t, "exit", query.Query)
+			// Press Tab before the query message reaches the popup.
+			_, accept := popup.Update(tea.KeyPressMsg{Code: tea.KeyTab})
+			for _, msg := range collectMsgs(accept) {
+				e.Update(msg)
+			}
+			require.Equal(t, "/exit ", e.Value())
+			popup.Update(query)
+			require.False(t, popup.Open())
+		})
+	}
+}
+
+func TestEscapeBeforeTabDiscardsPopupSuggestion(t *testing.T) {
+	t.Parallel()
+	e := newTestEditor("/", "")
+	popup := completion.New()
+	_, open := popup.Update(completion.OpenMsg{Session: e.popup, Items: e.currentCompletion.Items()})
+	for _, msg := range collectMsgs(open) {
+		e.Update(msg)
+	}
+	require.True(t, e.hasSuggestion)
+	_, closePopup := popup.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	require.Nil(t, e.AcceptSuggestion())
+	require.Equal(t, "/", e.Value())
+	require.False(t, e.hasSuggestion)
+	e.Update(closePopup())
+	require.Nil(t, e.popup)
+}

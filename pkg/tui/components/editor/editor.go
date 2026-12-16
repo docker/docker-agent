@@ -546,6 +546,9 @@ func (e *editor) isCursorAtEnd() bool {
 // AcceptSuggestion applies the current suggestion into the textarea value and
 // returns a command to update the completion query, or nil if no suggestion was applied.
 func (e *editor) AcceptSuggestion() tea.Cmd {
+	if e.popup.Closed() {
+		e.endCompletion()
+	}
 	if !e.hasSuggestion || e.suggestion == "" {
 		return nil
 	}
@@ -669,19 +672,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
-		content, handled := e.handlePaste(msg.Content)
-		if handled {
-			e.textarea.WakeCursor()
-			return e, nil
-		}
-		// Forward the normalized content explicitly; falling through would
-		// hand the textarea the raw message, whose CR/CRLF line endings
-		// corrupt the rendered layout.
-		msg.Content = content
-		var cmd tea.Cmd
-		e.textarea, cmd = e.textarea.Update(msg)
-		e.refreshSuggestion()
-		return e, cmd
+		return e.insertPaste(msg.Content)
 	case tea.KeyboardEnhancementsMsg:
 		// Track keyboard enhancement support and configure newline keybinding accordingly
 		e.keyboardEnhancementsSupported = msg.Flags != 0 || termfeatures.SupportsModifiedEnter(os.Getenv)
@@ -840,10 +831,10 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			e.textarea, _ = e.textarea.Update(msg)
 			value := e.textarea.Value()
 
-			// If textarea inserted a newline, just refresh and return
 			if value != prev && !isSend {
 				e.refreshSuggestion()
-				return e, nil
+				cmd := e.updateCompletionQuery()
+				return e, cmd
 			}
 
 			// If the send key also inserted a newline, submit the previous value
@@ -945,19 +936,25 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 func (e *editor) handleClipboardPaste(read func() (string, error)) (layout.Model, tea.Cmd) {
 	content, err := read()
-	e.textarea.WakeCursor()
 	if err != nil {
+		e.textarea.WakeCursor()
 		slog.Warn("failed to read clipboard", "error", err)
 		return e, nil
 	}
 
-	// Insert the normalized content returned by handlePaste so the inserted
-	// text always matches what was classified.
+	return e.insertPaste(content)
+}
+
+func (e *editor) insertPaste(content string) (layout.Model, tea.Cmd) {
 	normalized, handled := e.handlePaste(content)
-	if !handled {
-		e.textarea.InsertString(normalized)
+	var cmd tea.Cmd
+	if handled {
+		e.textarea.WakeCursor()
+	} else {
+		e.textarea, cmd = e.textarea.Update(tea.PasteMsg{Content: normalized})
 	}
-	return e, nil
+	e.refreshSuggestion()
+	return e, tea.Batch(cmd, e.updateCompletionQuery())
 }
 
 // handleGraphemeBackspace implements backspace with grapheme cluster awareness.

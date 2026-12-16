@@ -168,6 +168,7 @@ type Manager interface {
 	layout.Model
 
 	GetLayers() []*lipgloss.Layer
+	HandleKey(msg tea.KeyPressMsg, send func(tea.Msg) tea.Cmd) tea.Cmd
 	Open() bool
 	// SetEditorBottom sets the height from the bottom of the screen where the editor ends.
 	// This is used to position the completion popup above the editor.
@@ -321,69 +322,73 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return c.itemsUpdated()
 
 	case tea.KeyPressMsg:
-		if !c.Open() {
-			return c, nil
-		}
-		session := c.session
-		// A navigation key can arrive before the previous keystroke's QueryMsg.
-		if session != nil && c.query != session.query {
-			c.filterItems()
-		}
-		switch {
-		case key.Matches(msg, c.keyMap.Up):
-			if c.selected > 0 {
-				c.selected--
-			} else if len(c.filteredItems) > 0 {
-				c.selected = len(c.filteredItems) - 1
-			}
-			if c.selected < c.scrollOffset {
-				c.scrollOffset = c.selected
-			}
-			if c.selected >= c.scrollOffset+maxItems {
-				c.scrollOffset = c.selected - maxItems + 1
-			}
-			cmd := c.notifySelectionChanged()
-			return c, cmd
-
-		case key.Matches(msg, c.keyMap.Down):
-			if c.selected < len(c.filteredItems)-1 {
-				c.selected++
-			} else if len(c.filteredItems) > 0 {
-				c.selected = 0
-				c.scrollOffset = 0
-			}
-			if c.selected >= c.scrollOffset+maxItems {
-				c.scrollOffset = c.selected - maxItems + 1
-			}
-			cmd := c.notifySelectionChanged()
-			return c, cmd
-
-		case key.Matches(msg, c.keyMap.Enter, c.keyMap.Tab):
-			if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-				c.close()
-				return c, core.CmdHandler(ClosedMsg{Session: session})
-			}
-			item := c.filteredItems[c.selected]
-			if item.Disabled {
-				return c, nil
-			}
-			c.close()
-			return c, tea.Sequence(
-				core.CmdHandler(SelectedMsg{
-					Session:    session,
-					Value:      item.Value,
-					Execute:    item.Execute,
-					AutoSubmit: key.Matches(msg, c.keyMap.Enter),
-				}),
-				core.CmdHandler(ClosedMsg{Session: session}),
-			)
-		case key.Matches(msg, c.keyMap.Escape):
-			c.close()
-			return c, core.CmdHandler(ClosedMsg{Session: session})
-		}
+		cmd := c.HandleKey(msg, core.CmdHandler)
+		return c, cmd
 	}
-
 	return c, nil
+}
+
+// HandleKey lets the app apply selections before the next keystroke.
+func (c *manager) HandleKey(msg tea.KeyPressMsg, send func(tea.Msg) tea.Cmd) tea.Cmd {
+	if !c.Open() {
+		return nil
+	}
+	session := c.session
+	// A navigation key can arrive before the previous keystroke's QueryMsg.
+	if session != nil && c.query != session.query {
+		c.filterItems()
+	}
+	switch {
+	case key.Matches(msg, c.keyMap.Up):
+		if c.selected > 0 {
+			c.selected--
+		} else if len(c.filteredItems) > 0 {
+			c.selected = len(c.filteredItems) - 1
+		}
+		if c.selected < c.scrollOffset {
+			c.scrollOffset = c.selected
+		}
+		if c.selected >= c.scrollOffset+maxItems {
+			c.scrollOffset = c.selected - maxItems + 1
+		}
+		return send(c.selection())
+
+	case key.Matches(msg, c.keyMap.Down):
+		if c.selected < len(c.filteredItems)-1 {
+			c.selected++
+		} else if len(c.filteredItems) > 0 {
+			c.selected = 0
+			c.scrollOffset = 0
+		}
+		if c.selected >= c.scrollOffset+maxItems {
+			c.scrollOffset = c.selected - maxItems + 1
+		}
+		return send(c.selection())
+
+	case key.Matches(msg, c.keyMap.Enter, c.keyMap.Tab):
+		if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
+			c.close()
+			return send(ClosedMsg{Session: session})
+		}
+		item := c.filteredItems[c.selected]
+		if item.Disabled {
+			return nil
+		}
+		c.close()
+		return tea.Sequence(
+			send(SelectedMsg{
+				Session:    session,
+				Value:      item.Value,
+				Execute:    item.Execute,
+				AutoSubmit: key.Matches(msg, c.keyMap.Enter),
+			}),
+			send(ClosedMsg{Session: session}),
+		)
+	case key.Matches(msg, c.keyMap.Escape):
+		c.close()
+		return send(ClosedMsg{Session: session})
+	}
+	return nil
 }
 
 func (c *manager) SetSize(width, height int) tea.Cmd {
@@ -497,11 +502,15 @@ func (c *manager) GetLayers() []*lipgloss.Layer {
 // Disabled items report an empty value so the editor's ghost-suggestion
 // preview shows nothing for entries that can't be submitted.
 func (c *manager) notifySelectionChanged() tea.Cmd {
+	return core.CmdHandler(c.selection())
+}
+
+func (c *manager) selection() SelectionChangedMsg {
 	msg := SelectionChangedMsg{Session: c.session, Query: c.query}
 	if c.selected < len(c.filteredItems) && !c.filteredItems[c.selected].Disabled {
 		msg.Value = c.filteredItems[c.selected].Value
 	}
-	return core.CmdHandler(msg)
+	return msg
 }
 
 // Current checks whether the preview still belongs to the active query.
