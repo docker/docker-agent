@@ -10,17 +10,20 @@ import (
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/tui/components/completion"
 	"github.com/docker/docker-agent/pkg/tui/components/editor/completions"
+	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
 func TestCloseCancelsPendingFileOpen(t *testing.T) {
 	t.Parallel()
-	for _, action := range []string{"delete trigger", "space", "history"} {
+	for _, action := range []string{"delete trigger", "space", "history", "replace"} {
 		t.Run(action, func(t *testing.T) {
 			t.Parallel()
 			e := New(nil).(*editor)
 			open := e.startCompletion(completions.NewFileCompletionAt(t.Context(), t.TempDir()))
 			require.NotNil(t, e.popup)
 			switch action {
+			case "replace":
+				e.SetValue("restored draft")
 			case "history":
 				e.EnterHistorySearch()
 			case "space":
@@ -136,4 +139,33 @@ func TestEscapeBeforeTabDiscardsPopupSuggestion(t *testing.T) {
 	require.False(t, e.hasSuggestion)
 	e.Update(closePopup())
 	require.Nil(t, e.popup)
+}
+
+func TestSubmitCancelsCompletion(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"pending open", "follow-up with popup"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			e := newTestEditor("/", "")
+			popup := completion.New()
+			open := completion.OpenMsg{Session: e.popup, Items: e.currentCompletion.Items()}
+			enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+			if name == "follow-up with popup" {
+				popup.Update(open)
+				require.True(t, popup.Open())
+				enter.Mod = tea.ModAlt
+			}
+
+			_, cmd := e.Update(enter)
+			require.NotNil(t, cmd)
+			sent := cmd().(messages.SendMsg)
+			require.Equal(t, "/", sent.Content)
+			require.Equal(t, enter.Mod == tea.ModAlt, sent.FollowUp)
+			require.Nil(t, e.popup)
+			popup.Update(open)
+			require.False(t, popup.Open())
+			_, stale := e.Update(completion.SelectedMsg{Session: open.Session, Value: "/exit", AutoSubmit: true})
+			require.Nil(t, stale)
+		})
+	}
 }

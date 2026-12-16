@@ -614,7 +614,7 @@ func (e *editor) prepareSend(content string, followUp bool) messages.SendMsg {
 	e.textarea.Reset()
 	e.updateAttachmentBanner()
 	e.userTyped = false
-	e.clearSuggestion()
+	e.endCompletion()
 	return messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp}
 }
 
@@ -1380,7 +1380,7 @@ func (e *editor) SetValue(content string) {
 	e.textarea.MoveToEnd()
 	e.updateAttachmentBanner()
 	e.userTyped = content != ""
-	e.refreshSuggestion()
+	e.endCompletion()
 }
 
 // InsertText inserts text at the current cursor position
@@ -1517,6 +1517,7 @@ func (e *editor) collectAttachments(content string) []messages.Attachment {
 
 // Cleanup removes any temporary paste files that haven't been sent yet.
 func (e *editor) Cleanup() {
+	e.popup.Close()
 	if e.banner != nil {
 		e.banner.ClearHover()
 	}

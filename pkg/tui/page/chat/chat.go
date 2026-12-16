@@ -1171,11 +1171,16 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	// re-parsing would match the same command again and loop forever.
 	if !msg.BypassQueue {
 		if cmd, messageOnly := p.parseImmediateCommand(msg.Content); cmd != nil {
-			if messageOnly && p.effects != nil {
-				p.effects.Immediate = cmd
-				return p, nil
+			if !messageOnly || p.effects == nil {
+				return p, cmd
 			}
-			return p, cmd
+			action := cmd()
+			// Skills submit to this page even when its tab is hidden.
+			if resolved, ok := action.(msgtypes.SendMsg); ok && resolved.BypassQueue {
+				return p.handleSendMsg(resolved)
+			}
+			p.effects.Immediate = core.CmdHandler(action)
+			return p, nil
 		}
 	}
 

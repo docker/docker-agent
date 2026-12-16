@@ -25,6 +25,7 @@ import (
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/commands"
+	"github.com/docker/docker-agent/pkg/tui/commands/defaults"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
 	"github.com/docker/docker-agent/pkg/tui/core"
@@ -858,4 +859,25 @@ func TestHandleSendMsg_BypassQueueExecutesWhileWorking(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "resolved skill prompt", BypassQueue: true})
 	require.NotNil(t, cmd)
 	assert.Equal(t, 0, p.QueueLength(), "BypassQueue message must not be queued while working")
+}
+
+func TestHiddenSkillSubmission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		rt := &skillDispatchRuntime{skillset: skillstool.New([]skills.Skill{{
+			Name: "services", Description: "List services", InlineContent: "List repository services.",
+		}}, t.TempDir())}
+		sess := session.New()
+		a := app.New(t.Context(), rt, sess)
+		parser := commands.NewParser(defaults.BuildCommandCategories(t.Context(), a)...)
+		p := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess), WithCommandParser(parser))
+		defer Cleanup(p)
+
+		// Resolved MCP prompts can reach an inactive page after a tab switch.
+		_, effects := p.UpdateEffects(messages.SendMsg{Content: "/services please"})
+		require.Nil(t, effects.Cmd(false))
+		synctest.Wait()
+		require.Equal(t, 1, rt.runStreamCallCount())
+		assert.Contains(t, rt.lastRunMessage(), `<skill name="services">`)
+	})
 }
