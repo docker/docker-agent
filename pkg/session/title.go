@@ -26,15 +26,6 @@ const (
 	AutoTitleRefinementTurn = 3
 )
 
-// TitleAttemptKind distinguishes initial auto-title generation from refinement.
-type TitleAttemptKind int
-
-const (
-	TitleAttemptNone TitleAttemptKind = iota
-	TitleAttemptInitial
-	TitleAttemptRefinement
-)
-
 // TitleState is a lock-safe snapshot of a session's title and provenance.
 type TitleState struct {
 	Title        string
@@ -44,57 +35,22 @@ type TitleState struct {
 	Refined      bool
 }
 
-// NextAutoAttemptKind checks turn-independent eligibility before inspecting
-// conversation history. Returns TitleAttemptNone when manual, exhausted, or
-// already refined.
-func (s TitleState) NextAutoAttemptKind(supportsRefinement bool) TitleAttemptKind {
-	if s.Source == TitleSourceManual || s.AutoAttempts >= MaxAutoTitleAttempts {
-		return TitleAttemptNone
+// AutoTitleTurn returns the first eligible user turn, or zero to skip history collection.
+func (s TitleState) AutoTitleTurn(supportsRefinement bool) int {
+	if s.Refined || s.AutoAttempts >= MaxAutoTitleAttempts {
+		return 0
 	}
-	switch s.Source {
-	case TitleSourceUnset:
-		if strings.TrimSpace(s.Title) != "" {
-			return TitleAttemptNone
-		}
-		return TitleAttemptInitial
-	case TitleSourceAuto:
-		if supportsRefinement && !s.Refined {
-			return TitleAttemptRefinement
-		}
-		return TitleAttemptNone
-	default:
-		return TitleAttemptNone
+	if s.Source == TitleSourceUnset && strings.TrimSpace(s.Title) == "" {
+		return 1
 	}
+	if s.Source == TitleSourceAuto && supportsRefinement {
+		return AutoTitleRefinementTurn
+	}
+	return 0
 }
 
-// NeedsAutoTitle reports which automatic title operation should run given the
-// current user turn count.
-func (s TitleState) NeedsAutoTitle(userTurns int, supportsRefinement bool) TitleAttemptKind {
-	switch s.NextAutoAttemptKind(supportsRefinement) {
-	case TitleAttemptInitial:
-		if userTurns >= 1 {
-			return TitleAttemptInitial
-		}
-	case TitleAttemptRefinement:
-		if userTurns >= AutoTitleRefinementTurn {
-			return TitleAttemptRefinement
-		}
-	}
-	return TitleAttemptNone
-}
-
-// TitleStore provides atomic persistence for manual and automatic title updates.
-type TitleStore interface {
-	// SaveManualTitle persists an explicit manual title. When expectedVersion < 0,
-	// it unconditionally sets the manual title and bumps version. When
-	// expectedVersion >= 0 (manual /title regeneration), it commits only if the
-	// stored version still matches expectedVersion.
-	SaveManualTitle(ctx context.Context, sess *Session, title string, expectedVersion int64) (TitleState, bool, error)
-
-	// SaveAutoTitle atomically records attempts and conditionally commits an
-	// automatic title or refinement unless the session is already manual.
-	SaveAutoTitle(ctx context.Context, sess *Session, title string, refined bool, attempts int) (TitleState, bool, error)
-}
+// TitleChange runs under the store's write lock. Returning false skips the write.
+type TitleChange func(*TitleState) bool
 
 func normalizeTitleSource(title string, source TitleSource) TitleSource {
 	switch source {
@@ -110,24 +66,20 @@ func normalizeTitleSource(title string, source TitleSource) TitleSource {
 
 func mergeTitleState(stored, incoming TitleState) TitleState {
 	merged := incoming
+	// Manual ownership takes precedence even for legacy, unversioned titles.
+	switch {
+	case stored.Source != incoming.Source && (stored.Source == TitleSourceManual || incoming.Source == TitleSourceManual):
+		if stored.Source == TitleSourceManual {
+			merged = stored
+		}
+	case stored.Version > incoming.Version:
+		merged = stored
+	case stored.Version == incoming.Version && stored.Source == TitleSourceManual && strings.TrimSpace(incoming.Title) == "":
+		merged = stored
+	}
+	merged.Version = max(stored.Version, incoming.Version)
 	merged.AutoAttempts = max(stored.AutoAttempts, incoming.AutoAttempts)
 	merged.Refined = stored.Refined || incoming.Refined
-
-	switch {
-	case stored.Source == TitleSourceManual && incoming.Source != TitleSourceManual:
-		merged.Title = stored.Title
-		merged.Source = TitleSourceManual
-		merged.Version = max(stored.Version, incoming.Version)
-	case incoming.Source == TitleSourceManual && stored.Source != TitleSourceManual:
-		merged.Version = max(stored.Version, incoming.Version)
-	case stored.Version > incoming.Version:
-		merged.Title = stored.Title
-		merged.Source = stored.Source
-		merged.Version = stored.Version
-	case stored.Version == incoming.Version && stored.Source == TitleSourceManual && strings.TrimSpace(stored.Title) != "" && strings.TrimSpace(incoming.Title) == "":
-		merged.Title = stored.Title
-		merged.Source = stored.Source
-	}
 	return merged
 }
 
@@ -159,18 +111,71 @@ func (s *Session) setTitleStateLocked(st TitleState) {
 	s.titleRefined = st.Refined
 }
 
-func (s *Session) syncTitleState(st TitleState) {
-	if s == nil {
-		return
+func (s *Session) updateTitle(ctx context.Context, store Store, change TitleChange) (TitleState, bool, error) {
+	if store == nil {
+		return s.changeTitle(change)
 	}
+	state, applied, err := store.UpdateTitleState(ctx, s.ID, s.Origin, change)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	// A newer commit may already have reached this handle.
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.setTitleStateLocked(st)
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), state))
+	return state, applied, nil
 }
 
-// RestoreTitleState restores a previously snapshotted TitleState on rollback.
-func (s *Session) RestoreTitleState(st TitleState) {
-	s.syncTitleState(st)
+func (s *Session) changeTitle(change TitleChange) (TitleState, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.titleStateLocked()
+	if !change(&state) {
+		return s.titleStateLocked(), false, nil
+	}
+	s.setTitleStateLocked(state)
+	return state, true, nil
+}
+
+// SaveManualTitle checks the starting version for regeneration. Explicit edits use -1.
+func (s *Session) SaveManualTitle(ctx context.Context, store Store, title string, expectedVersion int64) (TitleState, bool, error) {
+	return s.updateTitle(ctx, store, func(st *TitleState) bool {
+		if expectedVersion >= 0 && st.Version != expectedVersion {
+			return false
+		}
+		st.Title = title
+		st.Source = TitleSourceManual
+		st.Version++
+		return true
+	})
+}
+
+// ClaimAutoTitle spends one attempt before calling the provider, including failures.
+func (s *Session) ClaimAutoTitle(ctx context.Context, store Store, start TitleState) (TitleState, bool, error) {
+	return s.updateTitle(ctx, store, func(st *TitleState) bool {
+		if *st != start || st.AutoTitleTurn(true) == 0 {
+			return false
+		}
+		st.AutoAttempts++
+		return true
+	})
+}
+
+// SaveAutoTitle accepts only the latest claim. KEEP completes refinement without renaming.
+func (s *Session) SaveAutoTitle(ctx context.Context, store Store, claim TitleState, title string) (TitleState, bool, error) {
+	title = strings.TrimSpace(title)
+	return s.updateTitle(ctx, store, func(st *TitleState) bool {
+		if *st != claim || st.Refined || st.Source == TitleSourceManual || st.AutoAttempts == 0 {
+			return false
+		}
+		st.Refined = st.Source == TitleSourceAuto
+		if title != "" && title != st.Title {
+			st.Title = title
+			st.Source = TitleSourceAuto
+			st.Version++
+		}
+		return true
+	})
 }
 
 // SetDerivedTitle sets the initial title of a cloned, branched, or forked
@@ -178,51 +183,15 @@ func (s *Session) RestoreTitleState(st TitleState) {
 func (s *Session) SetDerivedTitle(title string, parent TitleState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if strings.TrimSpace(title) == "" {
-		s.Title = ""
-		s.titleSource = TitleSourceUnset
-		s.titleVersion = 0
-		s.titleAutoAttempts = 0
-		s.titleRefined = false
-		return
+	var state TitleState
+	if strings.TrimSpace(title) != "" {
+		state = TitleState{Title: title, Source: TitleSourceManual, Version: 1}
+		if parent.Source == TitleSourceAuto {
+			state.Source = TitleSourceAuto
+			state.Refined = parent.Refined
+		}
 	}
-	s.Title = title
-	s.titleVersion = 1
-	s.titleAutoAttempts = 0
-	if parent.Source == TitleSourceAuto {
-		s.titleSource = TitleSourceAuto
-		s.titleRefined = parent.Refined
-	} else {
-		s.titleSource = TitleSourceManual
-		s.titleRefined = false
-	}
-}
-
-// ApplyAutoTitle applies an automatic title or refinement in memory (used when
-// no TitleStore is attached).
-func (s *Session) ApplyAutoTitle(title string, refined bool, attempts int) (TitleState, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cur := s.titleStateLocked()
-	next := applyAutoTitleTransition(cur, title, refined, attempts)
-	s.setTitleStateLocked(next)
-	return next, cur.Source != TitleSourceManual
-}
-
-func applyAutoTitleTransition(cur TitleState, title string, refined bool, attempts int) TitleState {
-	cur.AutoAttempts = max(cur.AutoAttempts, attempts)
-	if cur.Source == TitleSourceManual {
-		return cur
-	}
-	cur.Refined = cur.Refined || refined
-	trimmed := strings.TrimSpace(title)
-	if trimmed != "" && trimmed != cur.Title {
-		cur.Title = trimmed
-		cur.Source = TitleSourceAuto
-		cur.Version++
-	}
-	return cur
+	s.setTitleStateLocked(state)
 }
 
 // ApplyRemoteManualTitle updates s after a manual PATCH succeeds on a remote
@@ -314,7 +283,7 @@ func (s *Session) TitleConversationMessages() (messages []chat.Message, userTurn
 		if role != chat.MessageRoleUser && role != chat.MessageRoleAssistant {
 			continue
 		}
-		text := visibleMessageText(&own[i].Message)
+		text := TitleMessageText(&own[i].Message)
 		if text == "" {
 			continue
 		}
@@ -329,15 +298,13 @@ func (s *Session) TitleConversationMessages() (messages []chat.Message, userTurn
 	return messages, userTurns
 }
 
-func visibleMessageText(msg *chat.Message) string {
+// TitleMessageText extracts only visible text from a conversation message.
+func TitleMessageText(msg *chat.Message) string {
 	if msg == nil {
 		return ""
 	}
 	if text := strings.TrimSpace(msg.Content); text != "" {
 		return text
-	}
-	if len(msg.MultiContent) == 0 {
-		return ""
 	}
 	var parts []string
 	for _, part := range msg.MultiContent {

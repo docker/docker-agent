@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -234,11 +235,14 @@ func agentsAPIEntry(name string, cfg *latest.Config) (api.Agent, bool) {
 	if len(cfg.Agents) == 0 {
 		return api.Agent{}, false
 	}
-	root := cfg.Agents.First()
+	defaultAgent, ok := cfg.Agents.Lookup("root")
+	if !ok {
+		defaultAgent = cfg.Agents[0]
+	}
 	var commands []string
-	if len(root.Commands) > 0 {
-		commands = make([]string, 0, len(root.Commands))
-		for k := range root.Commands {
+	if len(defaultAgent.Commands) > 0 {
+		commands = make([]string, 0, len(defaultAgent.Commands))
+		for k := range defaultAgent.Commands {
 			commands = append(commands, k)
 		}
 		slices.Sort(commands)
@@ -246,7 +250,7 @@ func agentsAPIEntry(name string, cfg *latest.Config) (api.Agent, bool) {
 	return api.Agent{
 		Name:        name,
 		Multi:       len(cfg.Agents) > 1,
-		Description: root.Description,
+		Description: defaultAgent.Description,
 		Commands:    commands,
 	}, true
 }
@@ -475,6 +479,9 @@ func (s *Server) updateSessionTitle(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
+	if strings.TrimSpace(req.Title) == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "title must not be blank")
+	}
 	titleState, err := s.sm.UpdateSessionTitleWithState(c.Request().Context(), sessionID, req.Title)
 	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to update session title: %v", err))

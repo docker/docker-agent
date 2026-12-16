@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/sandbox"
+	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
@@ -347,4 +348,446 @@ esac
 	assert.Contains(t, string(data), "first.example.com")
 	assert.NotContains(t, string(data), "second.example.com")
 	assert.NotContains(t, string(data), secondPath)
+}
+
+func TestRunInSandboxGatewayLoginKitFormatAndDefaults(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const gatewayHost = "ai-backend-service-stage.docker.com"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+
+	for _, tc := range []struct {
+		name              string
+		sbxVersion        string
+		helpBody          string
+		opts              sandbox.Options
+		wantV3            bool
+		wantAutoKit       bool
+		wantPolicyAllow   bool
+		wantTemplateInCmd bool
+	}{
+		{
+			name:              "sbx v0.56 dev build default workload uses v3 login kit and preserves auto-kit, template, and network policy",
+			sbxVersion:        "sbx version v0.56.0-3201-g1dc0d70747 1dc0d70747 (build 49453180645.1)",
+			helpBody:          "printf 'error: sbx: unknown help topic: create docker-agent\\n' >&2; exit 1",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx v0.56.0 tagged release uses v3 login kit without calling help",
+			sbxVersion:        "sbx version v0.56.0 abcdef",
+			helpBody:          "exit 99",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx nightly v0.50.0-1408-g86a77a6efc with extracted v3 default uses v3 login kit",
+			sbxVersion:        "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc",
+			helpBody:          "printf 'error: sbx: unknown help topic: create docker-agent\\n' >&2; exit 1",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            true,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx unstamped dev build with embedded v2 help uses v2 login kit",
+			sbxVersion:        "sbx version v0.0.0+unknown",
+			helpBody:          "printf 'Usage:\\n  sbx create docker-agent [PATH...] [flags]\\n'",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            false,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "sbx v0.50.1 default workload uses v2 login kit and preserves auto-kit, template, and network policy",
+			sbxVersion:        "sbx version v0.50.1 abcdef",
+			helpBody:          "exit 99",
+			opts:              sandbox.Options{Template: tmpl},
+			wantV3:            false,
+			wantAutoKit:       true,
+			wantPolicyAllow:   true,
+			wantTemplateInCmd: true,
+		},
+		{
+			name:              "explicit --sandbox-kit uses v3 login kit and skips host auto-kit and policy allow",
+			sbxVersion:        "sbx version v0.56.0-3201-g1dc0d70747",
+			helpBody:          "exit 99",
+			opts:              sandbox.Options{Workload: "docker/custom-workload:v3"},
+			wantV3:            true,
+			wantAutoKit:       false,
+			wantPolicyAllow:   false,
+			wantTemplateInCmd: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			cacheDir := t.TempDir()
+			paths.SetConfigDir(configDir)
+			paths.SetCacheDir(cacheDir)
+			t.Cleanup(func() {
+				paths.SetConfigDir("")
+				paths.SetCacheDir("")
+			})
+			t.Setenv("SANDBOX_VM_ID", "")
+			t.Setenv("DOCKER_TOKEN", "host-jwt-must-not-be-forwarded")
+
+			workspace := t.TempDir()
+			agentPath := filepath.Join(workspace, "agent.yaml")
+			require.NoError(t, os.WriteFile(agentPath, []byte(`runtime:
+  network_allowlist:
+    - custom.example.com
+agents:
+  root:
+    model: openai/gpt-4o
+`), 0o600))
+
+			fakeDir := t.TempDir()
+			callsFile := filepath.Join(fakeDir, "calls")
+			listingFile := filepath.Join(fakeDir, "listing.json")
+			require.NoError(t, os.WriteFile(listingFile, []byte("[]\n"), 0o600))
+
+			// Unexpected subcommands (including settings and kit inspect) fail loudly.
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  "version") printf '%%s\n' %q ;;
+  "help") %s ;;
+  "ls") cat %q ;;
+  "create"|"policy"|"exec") ;;
+  *) exit 99 ;;
+esac
+`, callsFile, tc.sbxVersion, tc.helpBody, listingFile)
+			writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+			t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			cmd := newRunCmd()
+			cmd.SetOut(io.Discard)
+			cmd.SetErr(io.Discard)
+			rc := &config.RuntimeConfig{
+				Config: config.Config{
+					WorkingDir:    workspace,
+					ModelsGateway: gateway,
+				},
+			}
+
+			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, tc.opts))
+
+			callsBytes, err := os.ReadFile(callsFile)
+			require.NoError(t, err)
+			calls := string(callsBytes)
+
+			wantKitDir := filepath.Join(cacheDir, "sandbox-login-kit", gatewayHost)
+			wantDescriptor := "spec.yaml"
+			if tc.wantV3 {
+				wantKitDir += "-v3"
+				wantDescriptor = "gateway.yaml"
+			}
+			_, err = os.Stat(filepath.Join(wantKitDir, wantDescriptor))
+			require.NoError(t, err)
+
+			assert.Contains(t, calls, "--kit="+wantKitDir)
+			if tc.wantTemplateInCmd {
+				assert.Contains(t, calls, "-t "+tmpl)
+				assert.Contains(t, calls, " docker-agent ")
+			} else {
+				assert.NotContains(t, calls, "-t ")
+				assert.Contains(t, calls, " "+tc.opts.Workload+" ")
+			}
+			if tc.wantAutoKit {
+				assert.Contains(t, calls, skills.KitDirEnv+"=")
+			} else {
+				assert.NotContains(t, calls, skills.KitDirEnv+"=")
+			}
+			if tc.wantPolicyAllow {
+				assert.Contains(t, calls, "policy allow network --sandbox ")
+				assert.Contains(t, calls, "models.dev")
+				assert.Contains(t, calls, "custom.example.com")
+				assert.Contains(t, calls, gatewayHost)
+			} else {
+				assert.NotContains(t, calls, "policy allow network")
+			}
+			// DOCKER_TOKEN must never be forwarded when the login kit is active.
+			assert.NotContains(t, calls, "-e DOCKER_TOKEN")
+			assert.NotContains(t, calls, "host-jwt-must-not-be-forwarded")
+
+			// Extract created sandbox name and mounts from create call, populate ls,
+			// and verify a second run reuses the sandbox without recreating it.
+			var createLine string
+			for line := range strings.SplitSeq(strings.TrimSpace(calls), "\n") {
+				if strings.HasPrefix(line, "create ") {
+					createLine = line
+					break
+				}
+			}
+			require.NotEmpty(t, createLine)
+			fields := strings.Fields(createLine)
+			require.Greater(t, len(fields), 4)
+			sandboxName := fields[2]
+			agentToken := tc.opts.Workload
+			if agentToken == "" {
+				agentToken = "docker-agent"
+			}
+			var workspaces []string
+			for i, f := range fields {
+				if f == agentToken {
+					workspaces = fields[i+1:]
+					break
+				}
+			}
+			require.NotEmpty(t, workspaces)
+			var wsJSON strings.Builder
+			for i, ws := range workspaces {
+				if i > 0 {
+					wsJSON.WriteByte(',')
+				}
+				fmt.Fprintf(&wsJSON, "%q", ws)
+			}
+			require.NoError(t, os.WriteFile(listingFile,
+				fmt.Appendf(nil, `[{"name":%q,"workspaces":[%s]}]`, sandboxName, wsJSON.String()),
+				0o600))
+
+			require.NoError(t, runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, tc.opts))
+			callsBytes, err = os.ReadFile(callsFile)
+			require.NoError(t, err)
+			assert.Equal(t, 1, strings.Count(string(callsBytes), "\ncreate ")+boolToInt(strings.HasPrefix(string(callsBytes), "create ")),
+				"second run must reuse the created sandbox")
+		})
+	}
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func TestRunInSandboxFailedCompositionNeverRunsExecOrLeaksToken(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const gatewayHost = "ai-backend-service-stage.docker.com"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+	const secretToken = "host-jwt-must-not-be-forwarded-or-leaked"
+
+	for _, tc := range []struct {
+		name           string
+		sbxVersion     string
+		wantKitSubdir  string
+		wantDescriptor string
+		createErr      string
+	}{
+		{
+			name:           "sbx v0.56.0 mixed-format create failure fails closed without exec",
+			sbxVersion:     "sbx version v0.56.0 abcdef",
+			wantKitSubdir:  gatewayHost + "-v3",
+			wantDescriptor: "gateway.yaml",
+			createErr:      "error: cannot compose v2 workload with v3 mixin",
+		},
+		{
+			// Note: sbx v0.50.1 does not enforce a general single-format guard for
+			// mixed v3/v2 kits (added in v0.51); this verifies that any non-zero
+			// sbx create failure on v0.50.1 still aborts before policy/exec.
+			name:           "sbx v0.50.1 create failure fails closed without exec",
+			sbxVersion:     "sbx version v0.50.1 abcdef",
+			wantKitSubdir:  gatewayHost,
+			wantDescriptor: "spec.yaml",
+			createErr:      "error: sandbox create rejected by backend",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configDir := t.TempDir()
+			cacheDir := t.TempDir()
+			paths.SetConfigDir(configDir)
+			paths.SetCacheDir(cacheDir)
+			t.Cleanup(func() {
+				paths.SetConfigDir("")
+				paths.SetCacheDir("")
+			})
+			t.Setenv("SANDBOX_VM_ID", "")
+			t.Setenv("DOCKER_TOKEN", secretToken)
+
+			workspace := t.TempDir()
+			agentPath := filepath.Join(workspace, "agent.yaml")
+			require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+
+			fakeDir := t.TempDir()
+			callsFile := filepath.Join(fakeDir, "calls")
+			envTokenFile := filepath.Join(fakeDir, "host-sbx-saw-token")
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+if [ -n "${DOCKER_TOKEN:-}" ]; then
+  printf '%%s\n' "$1" >> %q
+fi
+case "$1" in
+  "version") printf '%%s\n' %q ;;
+  "ls") printf '%%s\n' '[]' ;;
+  "create")
+    printf '%%s\n' %q >&2
+    exit 1
+    ;;
+  *) exit 99 ;;
+esac
+`, callsFile, envTokenFile, tc.sbxVersion, tc.createErr)
+			writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+			t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			// Capture real os.Stdout and os.Stderr at the subprocess boundary:
+			// Backend.Ensure wires sbx create's stdout and stderr directly to os.Stderr.
+			capturePipe := func(target **os.File) (finish func() string) {
+				orig := *target
+				r, w, pipeErr := os.Pipe()
+				require.NoError(t, pipeErr)
+				*target = w
+				var buf bytes.Buffer
+				done := make(chan struct{})
+				go func() {
+					_, _ = io.Copy(&buf, r)
+					close(done)
+				}()
+				var closed bool
+				cleanup := func() string {
+					if !closed {
+						closed = true
+						*target = orig
+						_ = w.Close()
+						<-done
+						_ = r.Close()
+					}
+					return buf.String()
+				}
+				t.Cleanup(func() { _ = cleanup() })
+				return cleanup
+			}
+			finishOSStdout := capturePipe(&os.Stdout)
+			finishOSStderr := capturePipe(&os.Stderr)
+
+			var cmdStdout, cmdStderr bytes.Buffer
+			cmd := newRunCmd()
+			cmd.SetOut(&cmdStdout)
+			cmd.SetErr(&cmdStderr)
+			rc := &config.RuntimeConfig{
+				Config: config.Config{
+					WorkingDir:    workspace,
+					ModelsGateway: gateway,
+				},
+			}
+
+			err := runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, sandbox.Options{Template: tmpl})
+			capturedOSStdout := finishOSStdout()
+			capturedOSStderr := finishOSStderr()
+
+			require.ErrorContains(t, err, "sandbox create failed")
+			// Confirm the subprocess provisioning stderr was captured on real os.Stderr.
+			assert.Contains(t, capturedOSStderr, tc.createErr)
+
+			callsBytes, errRead := os.ReadFile(callsFile)
+			require.NoError(t, errRead)
+			calls := string(callsBytes)
+
+			wantKitDir := filepath.Join(cacheDir, "sandbox-login-kit", tc.wantKitSubdir)
+			assert.Contains(t, calls, "--kit="+wantKitDir)
+			assert.Contains(t, calls, " docker-agent ")
+			assert.Equal(t, 1, strings.Count(calls, "\ncreate ")+boolToInt(strings.HasPrefix(calls, "create ")))
+			assert.NotContains(t, calls, "exec ")
+			assert.NotContains(t, calls, "policy ")
+			assert.NotContains(t, calls, "settings ")
+			assert.NotContains(t, calls, "kit ")
+
+			// Verify the host-vs-guest token boundary: the trusted host sbx CLI
+			// inherits the host process environment during version/ls/create, but
+			// never receives the token via argv or login-kit files, never invokes
+			// sbx exec (so the guest never receives DOCKER_TOKEN), and never emits
+			// the token to Cobra or OS stdout/stderr or the returned error.
+			seenByHost, errSeen := os.ReadFile(envTokenFile)
+			require.NoError(t, errSeen)
+			assert.NotContains(t, string(seenByHost), "exec")
+
+			kitSpec, errSpec := os.ReadFile(filepath.Join(wantKitDir, tc.wantDescriptor))
+			require.NoError(t, errSpec)
+			assert.Contains(t, string(kitSpec), "proxyManaged: true")
+			assert.NotContains(t, string(kitSpec), secretToken)
+			assert.NotContains(t, calls, secretToken)
+			assert.NotContains(t, calls, "-e DOCKER_TOKEN")
+			assert.NotContains(t, cmdStdout.String(), secretToken)
+			assert.NotContains(t, cmdStderr.String(), secretToken)
+			assert.NotContains(t, capturedOSStdout, secretToken)
+			assert.NotContains(t, capturedOSStderr, secretToken)
+			assert.NotContains(t, err.Error(), secretToken)
+		})
+	}
+}
+
+func TestRunInSandboxInconclusiveDevBuildFailsBeforeCreate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+	const secretToken = "host-jwt-must-not-be-forwarded-or-leaked"
+
+	configDir := t.TempDir()
+	cacheDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetCacheDir(cacheDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetCacheDir("")
+	})
+	t.Setenv("SANDBOX_VM_ID", "")
+	t.Setenv("DOCKER_TOKEN", secretToken)
+
+	workspace := t.TempDir()
+	agentPath := filepath.Join(workspace, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+
+	fakeDir := t.TempDir()
+	callsFile := filepath.Join(fakeDir, "calls")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  "version") printf 'sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc\n' ;;
+  "help") printf 'Usage:\n  sbx create AGENT [PATH...] [flags]\n\nExamples:\n  sbx create docker-agent .\n' ;;
+  *) exit 99 ;;
+esac
+`, callsFile)
+	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cmd := newRunCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	rc := &config.RuntimeConfig{
+		Config: config.Config{
+			WorkingDir:    workspace,
+			ModelsGateway: gateway,
+		},
+	}
+
+	err := runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, sandbox.Options{Template: tmpl})
+	require.ErrorContains(t, err, "configuring gateway authentication for the sandbox")
+	require.ErrorContains(t, err, "cannot determine")
+	require.ErrorContains(t, err, "--sandbox-kit")
+	assert.NotContains(t, err.Error(), secretToken)
+
+	callsBytes, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, "version\nhelp create docker-agent\n", string(callsBytes))
+
+	_, statErr := os.Stat(filepath.Join(cacheDir, "sandbox-login-kit"))
+	assert.True(t, os.IsNotExist(statErr), "inconclusive detection must not materialize login kit")
 }

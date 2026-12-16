@@ -42,24 +42,14 @@ func TestTitleState_EligibilityAndConversationExtraction(t *testing.T) {
 	t.Parallel()
 
 	var unset TitleState
-	assert.Equal(t, TitleAttemptInitial, unset.NextAutoAttemptKind(true))
-	assert.Equal(t, TitleAttemptNone, unset.NeedsAutoTitle(0, true))
-	assert.Equal(t, TitleAttemptInitial, unset.NeedsAutoTitle(1, true))
-
+	assert.Equal(t, 1, unset.AutoTitleTurn(false))
 	auto := TitleState{Title: "Initial", Source: TitleSourceAuto, Version: 1, AutoAttempts: 1}
-	assert.Equal(t, TitleAttemptRefinement, auto.NextAutoAttemptKind(true))
-	assert.Equal(t, TitleAttemptNone, auto.NextAutoAttemptKind(false))
-	assert.Equal(t, TitleAttemptNone, auto.NeedsAutoTitle(2, true))
-	assert.Equal(t, TitleAttemptRefinement, auto.NeedsAutoTitle(3, true))
-
+	assert.Equal(t, 3, auto.AutoTitleTurn(true))
+	assert.Zero(t, auto.AutoTitleTurn(false))
 	auto.Refined = true
-	assert.Equal(t, TitleAttemptNone, auto.NextAutoAttemptKind(true))
-
-	exhausted := TitleState{AutoAttempts: MaxAutoTitleAttempts}
-	assert.Equal(t, TitleAttemptNone, exhausted.NextAutoAttemptKind(true))
-
-	manual := TitleState{Title: "Custom", Source: TitleSourceManual, Version: 1}
-	assert.Equal(t, TitleAttemptNone, manual.NextAutoAttemptKind(true))
+	assert.Zero(t, auto.AutoTitleTurn(true))
+	assert.Zero(t, TitleState{AutoAttempts: MaxAutoTitleAttempts}.AutoTitleTurn(true))
+	assert.Zero(t, TitleState{Source: TitleSourceManual}.AutoTitleTurn(true))
 
 	sess := New()
 	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleSystem, Content: "sys"}})
@@ -88,38 +78,56 @@ func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 		t.Helper()
 		ctx := t.Context()
 		store := newStore(t)
-		ts := store.(TitleStore)
 
-		// 1. Initial auto title, KEEP refinement without version bump, then stale UpdateSession guard.
+		// Two callers that loaded the same state can spend only one attempt.
 		sess := New()
 		require.NoError(t, store.AddSession(ctx, sess))
 
-		st, applied, err := ts.SaveAutoTitle(ctx, sess, "Auto Title", false, 1)
+		sibling := sess.Clone()
+		claim, applied, err := sess.ClaimAutoTitle(ctx, store, sess.TitleState())
+		require.NoError(t, err)
+		require.True(t, applied)
+		current, ok, err := sibling.ClaimAutoTitle(ctx, store, sibling.TitleState())
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.Equal(t, claim, current)
+		initial := claim
+		st, applied, err := sess.SaveAutoTitle(ctx, store, claim, "Auto Title")
 		require.NoError(t, err)
 		assert.True(t, applied)
 		assert.Equal(t, TitleState{Title: "Auto Title", Source: TitleSourceAuto, Version: 1, AutoAttempts: 1}, st)
 
 		// KEEP refinement sets Refined=true without bumping Version.
-		st, applied, err = ts.SaveAutoTitle(ctx, sess, "", true, 2)
+		claim, applied, err = sess.ClaimAutoTitle(ctx, store, st)
+		require.NoError(t, err)
+		require.True(t, applied)
+		st, applied, err = sess.SaveAutoTitle(ctx, store, claim, "")
 		require.NoError(t, err)
 		assert.True(t, applied)
 		assert.Equal(t, TitleState{Title: "Auto Title", Source: TitleSourceAuto, Version: 1, AutoAttempts: 2, Refined: true}, st)
 
+		for _, late := range []TitleState{initial, claim, st} {
+			current, ok, err := sibling.SaveAutoTitle(ctx, store, late, "Too late")
+			require.NoError(t, err)
+			require.False(t, ok)
+			require.Equal(t, st, current)
+		}
+
 		// Concurrent manual edit beats late auto title, and stale UpdateSession cannot revert it.
 		staleHandle := sess.Clone()
-		st, applied, err = ts.SaveManualTitle(ctx, sess, "Manual Title", -1)
+		st, applied, err = sess.SaveManualTitle(ctx, store, "Manual Title", -1)
 		require.NoError(t, err)
 		assert.True(t, applied)
 		assert.Equal(t, TitleSourceManual, st.Source)
 		assert.Equal(t, int64(2), st.Version)
 
-		// Delayed auto title must be rejected while recording attempt count.
-		st, applied, err = ts.SaveAutoTitle(ctx, staleHandle, "Late Auto", true, 3)
+		// Delayed auto title must be rejected without changing the claim count.
+		st, applied, err = staleHandle.SaveAutoTitle(ctx, store, claim, "Late Auto")
 		require.NoError(t, err)
 		assert.False(t, applied)
 		assert.Equal(t, "Manual Title", st.Title)
 		assert.Equal(t, TitleSourceManual, st.Source)
-		assert.Equal(t, 3, st.AutoAttempts)
+		assert.Equal(t, 2, st.AutoAttempts)
 
 		// Stale UpdateSession must preserve manual title and version.
 		staleHandle.Title = "Stale Auto"
@@ -131,15 +139,15 @@ func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "Manual Title", got.TitleSnapshot())
 		assert.Equal(t, TitleSourceManual, got.TitleState().Source)
-		assert.Equal(t, 3, got.TitleState().AutoAttempts)
+		assert.Equal(t, 2, got.TitleState().AutoAttempts)
 
-		// 2. Conditional manual /title regeneration rejects if version moved concurrently.
-		st, applied, err = ts.SaveManualTitle(ctx, sess, "Regenerated", 1) // expectedVersion=1, current=2
+		// Conditional manual /title regeneration rejects if version moved concurrently.
+		st, applied, err = sess.SaveManualTitle(ctx, store, "Regenerated", 1) // expectedVersion=1, current=2
 		require.NoError(t, err)
 		assert.False(t, applied)
 		assert.Equal(t, "Manual Title", st.Title)
 
-		st, applied, err = ts.SaveManualTitle(ctx, sess, "Regenerated", 2)
+		st, applied, err = sess.SaveManualTitle(ctx, store, "Regenerated", 2)
 		require.NoError(t, err)
 		assert.True(t, applied)
 		assert.Equal(t, "Regenerated", st.Title)
@@ -152,9 +160,27 @@ func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 				Title:        "Regenerated",
 				Source:       TitleSourceManual,
 				Version:      3,
-				AutoAttempts: 3,
+				AutoAttempts: 2,
 				Refined:      true,
 			}, got.TitleState())
+		}
+		require.NoError(t, store.DeleteSession(ctx, sess.ID))
+		_, _, err = sess.SaveAutoTitle(ctx, store, claim, "Deleted")
+		require.ErrorIs(t, err, ErrNotFound)
+		_, _, err = sess.SaveManualTitle(ctx, store, "Deleted", st.Version)
+		require.ErrorIs(t, err, ErrNotFound)
+		_, err = store.GetSession(ctx, sess.ID)
+		require.ErrorIs(t, err, ErrNotFound)
+
+		exhausted := New()
+		require.NoError(t, store.AddSession(ctx, exhausted))
+		for i := range MaxAutoTitleAttempts + 1 {
+			handle, err := store.GetSession(ctx, exhausted.ID)
+			require.NoError(t, err)
+			state, claimed, err := handle.ClaimAutoTitle(ctx, store, handle.TitleState())
+			require.NoError(t, err)
+			assert.Equal(t, i < MaxAutoTitleAttempts, claimed)
+			assert.Equal(t, min(i+1, MaxAutoTitleAttempts), state.AutoAttempts)
 		}
 	}
 
@@ -178,7 +204,7 @@ func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 	})
 }
 
-func TestSQLiteMigration033_FreezesLegacyTitlesAsManual(t *testing.T) {
+func TestSQLiteMigration034_FreezesLegacyTitlesAsManual(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
@@ -198,21 +224,20 @@ func TestSQLiteMigration033_FreezesLegacyTitlesAsManual(t *testing.T) {
 	named, err := store.GetSession(ctx, "legacy-named")
 	require.NoError(t, err)
 	assert.Equal(t, TitleSourceManual, named.TitleState().Source)
-	assert.Equal(t, TitleAttemptNone, named.TitleState().NextAutoAttemptKind(true))
+	assert.Equal(t, 0, named.TitleState().AutoTitleTurn(true))
 
 	empty, err := store.GetSession(ctx, "legacy-empty")
 	require.NoError(t, err)
 	assert.Equal(t, TitleSourceUnset, empty.TitleState().Source)
 	assert.Empty(t, strings.TrimSpace(empty.TitleSnapshot()))
-	assert.Equal(t, TitleAttemptInitial, empty.TitleState().NextAutoAttemptKind(true))
+	assert.Equal(t, 1, empty.TitleState().AutoTitleTurn(true))
 }
 
 func TestDerivedTitleOwnership_CloneForkBranch(t *testing.T) {
 	t.Parallel()
 
 	parent := New()
-	_, applied := parent.ApplyAutoTitle("Auto Parent", true, 1)
-	assert.True(t, applied)
+	parent.setTitleStateLocked(TitleState{Title: "Auto Parent", Source: TitleSourceAuto, Refined: true, Version: 1})
 
 	cloned := parent.Clone()
 	assert.Equal(t, parent.TitleState(), cloned.TitleState())

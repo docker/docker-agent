@@ -1433,6 +1433,10 @@ func NewSessionStore(client Backend) *SessionStore {
 	return &SessionStore{client: client}
 }
 
+func (s *SessionStore) UpdateTitleState(context.Context, string, string, session.TitleChange) (session.TitleState, bool, error) {
+	return session.TitleState{}, false, agentruntime.ErrUnsupported
+}
+
 func (s *SessionStore) AddSession(context.Context, *session.Session) error {
 	return fmt.Errorf("add session: %w", agentruntime.ErrUnsupported)
 }

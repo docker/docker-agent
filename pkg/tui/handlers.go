@@ -18,6 +18,7 @@ import (
 	"github.com/docker/docker-agent/pkg/browser"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/evaluation"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
@@ -732,7 +733,10 @@ func (m *appModel) handleCycleThinkingLevel() (tea.Model, tea.Cmd) {
 	if !m.application.SupportsModelSwitching() {
 		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
 	}
-	if _, err := m.application.CycleAgentThinkingLevel(m.ctx()); err != nil {
+	if _, err := m.application.CycleAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx())); err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
 		if errors.Is(err, runtime.ErrUnsupported) {
 			return m, notification.InfoCmd("Current model does not support thinking levels")
 		}
@@ -756,8 +760,11 @@ func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, notification.ErrorCmd(fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level))
 	}
-	applied, err := m.application.SetAgentThinkingLevel(m.ctx(), parsed)
+	applied, err := m.application.SetAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx()), parsed)
 	if err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
 		if errors.Is(err, runtime.ErrUnsupported) {
 			return m, notification.InfoCmd("Current model does not support thinking levels")
 		}
@@ -768,18 +775,33 @@ func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
 
 // openEffortPicker opens the effort picker dialog listing the thinking-effort
 // levels supported by the current agent's model (/effort without arguments).
-// The sidebar's thinking label doubles as the support signal: it is empty
-// exactly when the runtime reports no selectable thinking configuration.
+// For non-harness models, the sidebar's thinking label doubles as the support
+// signal: it is empty when the model exposes no thinking configuration.
 func (m *appModel) openEffortPicker() (tea.Model, tea.Cmd) {
 	agent := m.activeTab.sessionState.GetCurrentAgent()
-	if agent.Thinking == "" {
-		return m, notification.InfoCmd("Current model does not support thinking levels")
-	}
-	levels := modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
+	var levels []effort.Level
 	if caps := agent.ExecutionCapabilities; caps != nil && caps.Mode == inspection.ExecutionModeHarness {
 		// A harness has no provider/model to derive levels from; the runtime
-		// resolves its CLI's effort levels locally.
-		levels = m.application.CurrentAgentThinkingLevels(m.ctx())
+		// resolves its CLI's effort levels locally without blocking the UI.
+		var err error
+		levels, err = m.application.ResolveCurrentAgentThinkingLevels(harness.WithNonBlockingDiscovery(m.ctx()))
+		if err != nil {
+			if errors.Is(err, harness.ErrDiscoveryPending) {
+				return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+			}
+			if errors.Is(err, runtime.ErrUnsupported) {
+				return m, notification.InfoCmd("Current model does not support thinking levels")
+			}
+			return m, notification.ErrorCmd(fmt.Sprintf("Failed to load thinking levels: %v", err))
+		}
+	} else {
+		if agent.Thinking == "" {
+			return m, notification.InfoCmd("Current model does not support thinking levels")
+		}
+		levels = modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
+	}
+	if len(levels) == 0 {
+		return m, notification.InfoCmd("Current model does not support thinking levels")
 	}
 	// "off" maps onto none; adaptive/token labels leave no level marked current.
 	current, ok := effort.Parse(agent.Thinking)
@@ -1344,5 +1366,5 @@ func (m *appModel) startShell() (tea.Model, tea.Cmd) {
 	if runner := m.supervisor.GetRunner(m.supervisor.ActiveID()); runner != nil && runner.WorkingDir != "" {
 		cmd.Dir = runner.WorkingDir
 	}
-	return m, tea.ExecProcess(cmd, nil)
+	return m, execTerminalProcess(cmd, nil)
 }

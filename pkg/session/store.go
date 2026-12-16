@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 var (
@@ -150,6 +151,9 @@ type Store interface {
 	// UpdateSessionTitle updates only the title
 	UpdateSessionTitle(ctx context.Context, sessionID, title string) error
 
+	// UpdateTitleState atomically changes an existing session's title metadata.
+	UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error)
+
 	// Close releases any resources held by the store (e.g., database connections).
 	Close() error
 }
@@ -162,6 +166,9 @@ type InMemorySessionStore struct {
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
+	todoListMu       sync.Mutex
+	todoLists        map[string]map[TodoListKey]todo.List
+	todoListOwners   map[string]string
 	messageID        atomic.Int64 // counter for message IDs, incremented via Add(1)
 }
 
@@ -276,6 +283,8 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	s.scratchpadMu.Lock()
 	defer s.scratchpadMu.Unlock()
+	s.todoListMu.Lock()
+	defer s.todoListMu.Unlock()
 	pending := []string{id}
 	seen := make(map[string]struct{})
 	for len(pending) > 0 {
@@ -308,6 +317,7 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 			delete(s.scratchpadOwners, sessionID)
 		}
 	}
+	s.deleteTodoListsLocked(seen)
 	return nil
 }
 
@@ -319,39 +329,10 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		return ErrEmptyID
 	}
 
-	// Snapshot the input session under its mu so the field copy
-	// doesn't race with concurrent writers (e.g. the runtime stream
-	// goroutine updating token counts via SetUsage).
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	newSession := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		titleSource:         normalizeTitleSource(session.Title, session.titleSource),
-		titleVersion:        session.titleVersion,
-		titleAutoAttempts:   session.titleAutoAttempts,
-		titleRefined:        session.titleRefined,
-		Evals:               session.Evals,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		AttachedFiles:       slices.Clone(session.AttachedFiles),
-		ParentID:            session.ParentID,
-	}
+	newSession := session.storeSnapshotLocked(session.persistenceCostLocked())
+	newSession.Evals = session.Evals
+	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
 	session.mu.RUnlock()
 
 	s.titleMu.Lock()
@@ -454,36 +435,45 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 	return nil
 }
 
+// storeSnapshotLocked copies persisted metadata while the caller holds s.mu.
+// Messages are stored separately. Compaction computes cost from the new summary.
+func (s *Session) storeSnapshotLocked(cost float64) *Session {
+	return &Session{
+		ID:                  s.ID,
+		Origin:              s.Origin,
+		Title:               s.Title,
+		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
+		titleVersion:        s.titleVersion,
+		titleAutoAttempts:   s.titleAutoAttempts,
+		titleRefined:        s.titleRefined,
+		CreatedAt:           s.CreatedAt,
+		ToolsApproved:       s.ToolsApproved,
+		SafetyPolicy:        s.SafetyPolicy,
+		HideToolResults:     s.HideToolResults,
+		WorkingDir:          s.WorkingDir,
+		SendUserMessage:     s.SendUserMessage,
+		MaxIterations:       s.MaxIterations,
+		Starred:             s.Starred,
+		InputTokens:         s.InputTokens,
+		OutputTokens:        s.OutputTokens,
+		Cost:                cost,
+		Permissions:         s.Permissions.Clone(),
+		Attributes:          maps.Clone(s.Attributes),
+		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
+		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
+		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		ParentID:            s.ParentID,
+	}
+}
+
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
 	resultingCost := session.totalCostLocked() + item.Cost
-	return &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		titleSource:         normalizeTitleSource(session.Title, session.titleSource),
-		titleVersion:        session.titleVersion,
-		titleAutoAttempts:   session.titleAutoAttempts,
-		titleRefined:        session.titleRefined,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         inputTokens,
-		OutputTokens:        outputTokens,
-		Cost:                resultingCost,
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}, resultingCost
+	snapshot := session.storeSnapshotLocked(resultingCost)
+	snapshot.InputTokens = inputTokens
+	snapshot.OutputTokens = outputTokens
+	return snapshot, resultingCost
 }
 
 // PersistCompaction atomically reflects a successful compaction in the stored
@@ -701,75 +691,17 @@ func (s *InMemorySessionStore) UpdateSessionTitle(_ context.Context, sessionID, 
 	return nil
 }
 
-// SaveManualTitle atomically persists an explicit manual title edit or conditional
-// /title AI regeneration (when expectedVersion >= 0).
-func (s *InMemorySessionStore) SaveManualTitle(_ context.Context, sess *Session, title string, expectedVersion int64) (TitleState, bool, error) {
-	if sess == nil || sess.ID == "" {
-		return TitleState{}, false, ErrEmptyID
-	}
+func (s *InMemorySessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
 	s.titleMu.Lock()
 	defer s.titleMu.Unlock()
-
-	stored, exists := s.sessions.Load(sess.ID)
-	if !exists {
-		cur := sess.TitleState()
-		if expectedVersion >= 0 && cur.Version != expectedVersion {
-			return cur, false, nil
-		}
-		sess.SetTitle(title)
-		next := sess.TitleState()
-		s.sessions.Store(sess.ID, sess.Clone())
-		return next, true, nil
+	stored, err := s.GetSession(ctx, id)
+	if err != nil {
+		return TitleState{}, false, err
 	}
-
-	stored.mu.Lock()
-	cur := stored.titleStateLocked()
-	if expectedVersion >= 0 && cur.Version != expectedVersion {
-		stored.mu.Unlock()
-		if stored != sess {
-			sess.syncTitleState(cur)
-		}
-		return cur, false, nil
+	if stored.Origin != origin {
+		return TitleState{}, false, ErrOriginMismatch
 	}
-	next := cur
-	next.Title = title
-	next.Source = TitleSourceManual
-	next.Version++
-	stored.setTitleStateLocked(next)
-	stored.mu.Unlock()
-
-	if stored != sess {
-		sess.syncTitleState(next)
-	}
-	return next, true, nil
-}
-
-// SaveAutoTitle atomically records attempts and conditionally commits an
-// automatic title or refinement unless the session is already manual.
-func (s *InMemorySessionStore) SaveAutoTitle(_ context.Context, sess *Session, title string, refined bool, attempts int) (TitleState, bool, error) {
-	if sess == nil || sess.ID == "" {
-		return TitleState{}, false, ErrEmptyID
-	}
-	s.titleMu.Lock()
-	defer s.titleMu.Unlock()
-
-	stored, exists := s.sessions.Load(sess.ID)
-	if !exists {
-		next, applied := sess.ApplyAutoTitle(title, refined, attempts)
-		s.sessions.Store(sess.ID, sess.Clone())
-		return next, applied, nil
-	}
-
-	stored.mu.Lock()
-	cur := stored.titleStateLocked()
-	next := applyAutoTitleTransition(cur, title, refined, attempts)
-	stored.setTitleStateLocked(next)
-	stored.mu.Unlock()
-
-	if stored != sess {
-		sess.syncTitleState(next)
-	}
-	return next, cur.Source != TitleSourceManual, nil
+	return stored.changeTitle(change)
 }
 
 // Close is a no-op for in-memory stores.
@@ -915,7 +847,10 @@ func scanSession(scanner interface {
 	}
 
 	if instructionContextJSON.Valid && instructionContextJSON.String != "" {
-		sess.InstructionContext = &InstructionContextState{}
+		sess.InstructionContext = &InstructionContextState{
+			Initial: make(map[string]InstructionValue),
+			Current: make(map[string]InstructionValue),
+		}
 		if err := json.Unmarshal([]byte(instructionContextJSON.String), sess.InstructionContext); err != nil {
 			return nil, err
 		}
@@ -1240,6 +1175,9 @@ func deleteSessionTreeTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM think_scratchpad WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM todo_lists WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
 	if err != nil {
 		return err
@@ -1277,38 +1215,8 @@ func (s *SQLiteSessionStore) UpdateSession(ctx context.Context, session *Session
 }
 
 func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
-	// Snapshot the persisted fields under session.mu so the reads below
-	// don't race with concurrent writers on the runtime stream goroutine
-	// (SetUsage / ApplyCompaction update InputTokens/OutputTokens while a
-	// stream is running). Mirrors InMemorySessionStore.UpdateSession.
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	snapshot := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		titleSource:         normalizeTitleSource(session.Title, session.titleSource),
-		titleVersion:        session.titleVersion,
-		titleAutoAttempts:   session.titleAutoAttempts,
-		titleRefined:        session.titleRefined,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
 	session.mu.RUnlock()
 
 	fields, err := sessionPersistedFieldsOf(snapshot)
@@ -1903,126 +1811,44 @@ func (s *SQLiteSessionStore) UpdateSessionTitle(ctx context.Context, sessionID, 
 	return err
 }
 
-func (s *SQLiteSessionStore) scanTitleRow(ctx context.Context, tx *sql.Tx, sessionID string) (origin string, state TitleState, exists bool, err error) {
-	var titleSource string
+func (s *SQLiteSessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	if id == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedOrigin string
+	var state TitleState
 	err = tx.QueryRowContext(ctx,
 		`SELECT origin, title, title_source, title_version, title_auto_attempts, title_refined
-		 FROM sessions WHERE id = ?`,
-		sessionID,
-	).Scan(&origin, &state.Title, &titleSource, &state.Version, &state.AutoAttempts, &state.Refined)
+         FROM sessions WHERE id = ?`, id,
+	).Scan(&storedOrigin, &state.Title, &state.Source, &state.Version, &state.AutoAttempts, &state.Refined)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", TitleState{}, false, nil
+		return TitleState{}, false, ErrNotFound
 	}
-	if err != nil {
-		return "", TitleState{}, false, err
-	}
-	state.Source = normalizeTitleSource(state.Title, TitleSource(titleSource))
-	return origin, state, true, nil
-}
-
-// SaveManualTitle atomically persists an explicit manual title edit or conditional
-// /title AI regeneration (when expectedVersion >= 0).
-func (s *SQLiteSessionStore) SaveManualTitle(ctx context.Context, sess *Session, title string, expectedVersion int64) (TitleState, bool, error) {
-	if sess == nil || sess.ID == "" {
-		return TitleState{}, false, ErrEmptyID
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return TitleState{}, false, err
 	}
-	defer func() { _ = tx.Rollback() }()
-
-	origin, cur, exists, err := s.scanTitleRow(ctx, tx, sess.ID)
+	if storedOrigin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	state.Source = normalizeTitleSource(state.Title, state.Source)
+	next := state
+	if !change(&next) {
+		return state, false, nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, title_source = ?, title_version = ?, title_auto_attempts = ?, title_refined = ? WHERE id = ?`,
+		next.Title, next.Source, next.Version, next.AutoAttempts, next.Refined, id)
 	if err != nil {
-		return TitleState{}, false, err
-	}
-	if !exists {
-		cur = sess.TitleState()
-		if expectedVersion >= 0 && cur.Version != expectedVersion {
-			return cur, false, nil
-		}
-		next := cur
-		next.Title = title
-		next.Source = TitleSourceManual
-		next.Version++
-		clone := sess.Clone()
-		clone.setTitleStateLocked(next)
-		if err := s.addSessionTx(ctx, tx, clone); err != nil {
-			return TitleState{}, false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return TitleState{}, false, err
-		}
-		sess.syncTitleState(next)
-		return next, true, nil
-	}
-	if origin != sess.Origin {
-		return TitleState{}, false, fmt.Errorf("save manual title %q: %w", sess.ID, ErrOriginMismatch)
-	}
-	if expectedVersion >= 0 && cur.Version != expectedVersion {
-		sess.syncTitleState(cur)
-		return cur, false, nil
-	}
-	next := cur
-	next.Title = title
-	next.Source = TitleSourceManual
-	next.Version++
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET title = ?, title_source = ?, title_version = ? WHERE id = ? AND origin = ?`,
-		next.Title, string(next.Source), next.Version, sess.ID, origin,
-	); err != nil {
 		return TitleState{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
 		return TitleState{}, false, err
 	}
-	sess.syncTitleState(next)
 	return next, true, nil
-}
-
-// SaveAutoTitle atomically records attempts and conditionally commits an
-// automatic title or refinement unless the session is already manual.
-func (s *SQLiteSessionStore) SaveAutoTitle(ctx context.Context, sess *Session, title string, refined bool, attempts int) (TitleState, bool, error) {
-	if sess == nil || sess.ID == "" {
-		return TitleState{}, false, ErrEmptyID
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return TitleState{}, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	origin, cur, exists, err := s.scanTitleRow(ctx, tx, sess.ID)
-	if err != nil {
-		return TitleState{}, false, err
-	}
-	if !exists {
-		cur = sess.TitleState()
-		next := applyAutoTitleTransition(cur, title, refined, attempts)
-		clone := sess.Clone()
-		clone.setTitleStateLocked(next)
-		if err := s.addSessionTx(ctx, tx, clone); err != nil {
-			return TitleState{}, false, err
-		}
-		if err := tx.Commit(); err != nil {
-			return TitleState{}, false, err
-		}
-		sess.syncTitleState(next)
-		return next, cur.Source != TitleSourceManual, nil
-	}
-	if origin != sess.Origin {
-		return TitleState{}, false, fmt.Errorf("save auto title %q: %w", sess.ID, ErrOriginMismatch)
-	}
-	next := applyAutoTitleTransition(cur, title, refined, attempts)
-	if _, err := tx.ExecContext(ctx,
-		`UPDATE sessions SET title = ?, title_source = ?, title_version = ?, title_auto_attempts = ?, title_refined = ? WHERE id = ? AND origin = ?`,
-		next.Title, string(next.Source), next.Version, next.AutoAttempts, next.Refined, sess.ID, origin,
-	); err != nil {
-		return TitleState{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return TitleState{}, false, err
-	}
-	sess.syncTitleState(next)
-	return next, cur.Source != TitleSourceManual, nil
 }

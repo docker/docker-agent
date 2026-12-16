@@ -18,6 +18,16 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+func TestNilGenerator(t *testing.T) {
+	t.Parallel()
+	gen := New()
+	for _, generate := range []func(context.Context, string, []string) (string, error){gen.Generate, gen.GenerateAuto} {
+		title, err := generate(t.Context(), "session", []string{"hi"})
+		require.NoError(t, err)
+		assert.Empty(t, title)
+	}
+}
+
 type mockProvider struct {
 	id        modelsdev.ID
 	calls     int

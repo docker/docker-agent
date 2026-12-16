@@ -74,7 +74,7 @@ func TestNilTitleGenerator(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name string
-		gen  titleGenerator
+		gen  sessiontitle.Source
 	}{
 		{"nil", nil}, {"typed nil", (*sessiontitle.Generator)(nil)}, {"no providers", sessiontitle.New()},
 	} {
@@ -140,11 +140,7 @@ type failingAutoStore struct {
 	saveAutoErr error
 }
 
-func (s *failingAutoStore) SaveManualTitle(ctx context.Context, sess *session.Session, title string, expectedVersion int64) (session.TitleState, bool, error) {
-	return s.Store.(session.TitleStore).SaveManualTitle(ctx, sess, title, expectedVersion)
-}
-
-func (s *failingAutoStore) SaveAutoTitle(context.Context, *session.Session, string, bool, int) (session.TitleState, bool, error) {
+func (s *failingAutoStore) UpdateTitleState(context.Context, string, string, session.TitleChange) (session.TitleState, bool, error) {
 	return session.TitleState{}, false, s.saveAutoErr
 }
 
@@ -225,17 +221,25 @@ func TestApp_FailedManualSavePreservesJobAndFailedPersistClearsSpinner(t *testin
 		badStore := &failingAutoStore{Store: session.NewInMemorySessionStore(), saveAutoErr: errors.New("sqlite busy")}
 		sess2 := session.New()
 		rt2 := &failingTitleRuntime{mockRuntime: mockRuntime{store: badStore}, streamStart: true}
-		app2 := New(t.Context(), rt2, sess2, WithTitleGenerator(&recordingTitleGenerator{title: "Won't Persist"}))
+		gen2 := &recordingTitleGenerator{title: "Won't Persist"}
+		app2 := New(t.Context(), rt2, sess2, WithTitleGenerator(gen2))
 		app2.Run(t.Context(), func() {}, "hello", nil)
 		synctest.Wait()
 
+		assert.Zero(t, gen2.calls)
 		var seen []string
-		for len(app2.events) > 0 {
-			switch ev := unwrappedTestEvent(<-app2.events).(type) {
-			case *runtime.StreamStartedEvent:
-				seen = append(seen, "start")
-			case *runtime.SessionTitleEvent:
-				seen = append(seen, "title:"+ev.Title)
+	drain:
+		for {
+			select {
+			case msg := <-app2.events:
+				switch ev := unwrappedTestEvent(msg).(type) {
+				case *runtime.StreamStartedEvent:
+					seen = append(seen, "start")
+				case *runtime.SessionTitleEvent:
+					seen = append(seen, "title:"+ev.Title)
+				}
+			default:
+				break drain
 			}
 		}
 		require.Contains(t, seen, "start")
@@ -274,5 +278,43 @@ func TestApp_RegenerateRespectsConcurrentManualEdit(t *testing.T) {
 		close(release)
 		synctest.Wait()
 		assert.Equal(t, "User Chosen", sess.TitleSnapshot())
+	})
+}
+
+func TestRegenerateReplacesAutoJob(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		sess := session.New(session.WithUserMessage("hello"))
+		store := struct{ session.Store }{session.NewInMemorySessionStore()}
+		require.NoError(t, store.UpdateSession(ctx, sess))
+		auto := make(chan struct{})
+		manual := make(chan struct{})
+		calls := 0
+		gen := &scriptedTitleGen{genFn: func(context.Context, string, []string) (string, error) {
+			calls++
+			if calls == 1 {
+				<-auto
+				return "Superseded", nil
+			}
+			<-manual
+			return "Requested", nil
+		}}
+		app := New(ctx, &mockRuntime{store: store}, sess, WithTitleGenerator(gen))
+		app.maybeStartAutoTitle(ctx, sess)
+		synctest.Wait()
+		require.NoError(t, app.RegenerateSessionTitle(ctx))
+		close(auto)
+		synctest.Wait()
+		assert.True(t, app.IsTitleGenerating())
+		assert.Empty(t, app.events)
+		assert.Empty(t, sess.TitleSnapshot())
+		close(manual)
+		synctest.Wait()
+		assert.False(t, app.IsTitleGenerating())
+		stored, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, session.TitleState{Title: "Requested", Source: session.TitleSourceManual, AutoAttempts: 1, Version: 1}, stored.TitleState())
+		assert.Equal(t, stored.TitleState(), sess.TitleState())
 	})
 }

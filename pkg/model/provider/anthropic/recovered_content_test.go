@@ -60,9 +60,9 @@ func TestRecoveredContentPreservesTextBoundaries(t *testing.T) {
 
 func assertRecoveredParams(t *testing.T, turn *chat.Message, want string, wantOK bool) {
 	t.Helper()
-	standard, ok := recoveredParams(turn)
+	standard, ok := recoveredParams(turn, false)
 	require.Equal(t, wantOK, ok)
-	beta, ok := betaRecoveredParams(turn)
+	beta, ok := betaRecoveredParams(turn, false)
 	require.Equal(t, wantOK, ok)
 	if wantOK {
 		assert.JSONEq(t, want, rawJSON(t, standard))
@@ -91,7 +91,7 @@ func TestRecoveredContentTextEdits(t *testing.T) {
 		t.Parallel()
 		turn := recordedTurn(`[{"type":"thinking","thinking":"plan","signature":"sig"},{"type":"text","text":"old"}]`, 1,
 			chat.Message{ReasoningContent: "plan"}, nil)
-		raw, ok := recoveredContent(&turn, false)
+		raw, ok := recoveredContent(&turn, false, false)
 		require.True(t, ok)
 		assert.JSONEq(t, `[{"type":"thinking","thinking":"plan","signature":"sig"},{"type":"text","text":""}]`, string(raw))
 	})

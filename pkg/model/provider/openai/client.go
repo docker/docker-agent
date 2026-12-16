@@ -897,7 +897,9 @@ func (c *Client) buildWSHeaderFn() func(ctx context.Context) (http.Header, error
 		} else if c.ModelConfig.TokenKey != "" {
 			apiKey, _ = authTokenForTokenKey(ctx, &c.ModelConfig, c.Env)
 		}
-		if apiKey == "" && !isKeylessAlias(&c.ModelConfig) {
+		// Match the HTTP client: custom providers without token_key send no auth,
+		// and keyless aliases must not receive the standard OpenAI key.
+		if apiKey == "" && !isKeylessAlias(&c.ModelConfig) && !isCustomProvider(&c.ModelConfig) {
 			// Fall back to the standard OPENAI_API_KEY env var via the
 			// environment provider so that secret resolution is
 			// consistent with the HTTP client path.

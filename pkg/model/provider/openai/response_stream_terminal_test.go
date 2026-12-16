@@ -143,3 +143,34 @@ func TestResponseStream_ServiceTier(t *testing.T) {
 		}
 	}
 }
+
+func TestResponseStream_TrackingDisabled(t *testing.T) {
+	t.Parallel()
+	for _, terminal := range []string{"response.completed", "response.done", "response.incomplete"} {
+		t.Run(terminal, func(t *testing.T) {
+			t.Parallel()
+			c := responseStateClient()
+			c.ModelConfig.TrackUsage = new(false)
+			events := decodeEvents(t, []map[string]any{{
+				"type": terminal,
+				"response": map[string]any{
+					"id":    "resp_1",
+					"usage": map[string]any{"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+				},
+			}})
+			adapter := c.responseAdapter(t.Context(), &fakeEventStream{events: events})
+			defer adapter.Close()
+			r, err := adapter.Recv()
+			require.NoError(t, err)
+			assert.Nil(t, r.Usage)
+			require.Len(t, r.Choices, 1)
+			want := chat.FinishReasonStop
+			if terminal == "response.incomplete" {
+				want = chat.FinishReasonLength
+			}
+			assert.Equal(t, want, r.Choices[0].FinishReason)
+			require.NotNil(t, r.Choices[0].Delta.OpenAIResponse)
+			assert.Equal(t, "resp_1", r.Choices[0].Delta.OpenAIResponse.ID)
+		})
+	}
+}

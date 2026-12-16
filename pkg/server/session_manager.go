@@ -415,10 +415,11 @@ func (sm *SessionManager) appendSessionEvent(sessionID string, event any) {
 	}
 }
 
-// appendExistingEventLog appends event only if sessionID already has a live
-// event log, avoiding lazy event-log creation on detached or inactive sessions.
-func (sm *SessionManager) appendExistingEventLog(sessionID string, event any) {
-	if pe, ok := sm.eventLogs.Load(sessionID); ok {
+// Only API-owned runtimes may create a replay log. Attached views own their log's lifetime.
+func (sm *SessionManager) appendTitleEvent(rs *activeRuntimes, id string, event runtime.Event) {
+	if rs.done == nil {
+		sm.appendSessionEvent(id, event)
+	} else if pe, ok := sm.eventLogs.Load(id); ok {
 		pe.log.append(event)
 	}
 }
@@ -1043,7 +1044,8 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 	for _, s := range siblings {
 		siblingTitles = append(siblingTitles, s.TitleSnapshot())
 	}
-	forked.SetTitle(session.NextForkTitle(parent.TitleSnapshot(), siblingTitles))
+	parentTitle := parent.TitleState()
+	forked.SetDerivedTitle(session.NextForkTitle(parentTitle.Title, siblingTitles), parentTitle)
 
 	if err := sm.sessionStore.AddSession(ctx, forked); err != nil {
 		return nil, err
@@ -1370,7 +1372,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			return nil, err
 		}
 	}
-	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, messages); err != nil {
+	if err := sm.applyAgentSwitchCommands(ctx, runtimeSession.runtime, sess, messages); err != nil {
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
@@ -1395,25 +1397,13 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 	streamChan := make(chan runtime.Event)
 
-	// Check turn-independent title eligibility before copying conversation history.
 	startState := sess.TitleState()
-	var (
-		titleEvents      <-chan runtime.Event
-		startedAutoTitle bool
-	)
-	if titleGen != nil {
-		supportsRefinement := titleGen.SupportsRefinement()
-		if startState.NextAutoAttemptKind(supportsRefinement) != session.TitleAttemptNone {
-			conversation, userTurns := sess.TitleConversationMessages()
-			kind := startState.NeedsAutoTitle(userTurns, supportsRefinement)
-			if kind != session.TitleAttemptNone {
-				if jobCtx, jobID, ok := runtimeSession.startTitleJob(context.WithoutCancel(ctx), kind == session.TitleAttemptInitial); ok {
-					startedAutoTitle = true
-					ch := make(chan runtime.Event, 1)
-					titleEvents = ch
-					go sm.runAutoTitle(jobCtx, runtimeSession, sess, titleGen, startState, kind, conversation, jobID, ch)
-				}
-			}
+	var titleEvents chan runtime.Event
+	rootStarted := make(chan struct{})
+	if attempt := sessiontitle.Prepare(sess, titleGen); attempt != nil {
+		if jobCtx, jobID, ok := runtimeSession.startTitleJob(context.WithoutCancel(ctx), attempt.Start.Source == session.TitleSourceUnset); ok {
+			titleEvents = make(chan runtime.Event, 1)
+			go sm.runAutoTitle(jobCtx, runtimeSession, sess, attempt, jobID, rootStarted, titleEvents)
 		}
 	}
 
@@ -1426,6 +1416,9 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		defer close(streamChan)
 		defer cancel()
 		defer runtimeSession.unlockStream(sm, sessionID)
+		// A stream can end without a root start, including on cancellation.
+		releaseTitle := sync.OnceFunc(func() { close(rootStarted) })
+		defer releaseTitle()
 
 		if startState.Title != "" {
 			// Re-emit the existing title so late-joining SSE consumers
@@ -1442,21 +1435,11 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			for range events {
 			}
 		}(stream)
-		var sawRootStart, pendingEmptyTitle bool
+		pending := titleEvents
 		for stream != nil {
 			select {
-			case event, ok := <-titleEvents:
-				titleEvents = nil
-				if !ok {
-					continue
-				}
-				if te, isTitle := event.(*runtime.SessionTitleEvent); isTitle && te.Title == "" && !sawRootStart {
-					pendingEmptyTitle = true
-					continue
-				}
-				if te, isTitle := event.(*runtime.SessionTitleEvent); isTitle && te.Title != "" {
-					pendingEmptyTitle = false
-				}
+			case event := <-pending:
+				pending = nil
 				if !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
@@ -1468,37 +1451,23 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
-				if !sawRootStart {
-					if ss, isStart := event.(*runtime.StreamStartedEvent); isStart && (ss.SessionID == "" || ss.SessionID == sess.ID) {
-						sawRootStart = true
-						if pendingEmptyTitle || ((runtimeSession.done == nil || titleGen != nil) && !startedAutoTitle && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "") {
-							pendingEmptyTitle = false
-							if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitle(sess.ID, "")) {
-								return
-							}
+				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
+					releaseTitle()
+					if titleEvents == nil && (runtimeSession.done == nil || titleGen != nil) && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "" {
+						if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitle(sess.ID, "")) {
+							return
 						}
 					}
 				}
 			}
 		}
-
-		// Forward a title that completed alongside the runtime without waiting
-		// for a slow title provider before finalizing the stream.
+		// Late results remain available on the session's replay log.
 		select {
-		case event, ok := <-titleEvents:
-			if ok {
-				if te, isTitle := event.(*runtime.SessionTitleEvent); isTitle && te.Title == "" && !sawRootStart {
-					pendingEmptyTitle = true
-				} else if !sendStreamEvent(streamCtx, streamChan, event) {
-					return
-				}
-			}
-		default:
-		}
-		if pendingEmptyTitle {
-			if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitle(sess.ID, "")) {
+		case event := <-pending:
+			if !sendStreamEvent(streamCtx, streamChan, event) {
 				return
 			}
+		default:
 		}
 
 		if err := sm.persistActiveSession(ctx, sessionID, runtimeSession, sess); err != nil {
@@ -1881,27 +1850,12 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 			return session.TitleState{}, ErrSessionNotRunning
 		}
 
-		var st session.TitleState
-		if ts, ok := sm.sessionStore.(session.TitleStore); ok {
-			var err error
-			st, _, err = ts.SaveManualTitle(ctx, sess, title, -1)
-			if err != nil {
-				return session.TitleState{}, err
-			}
-		} else {
-			prev := sess.TitleState()
-			sess.SetTitle(title)
-			if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-				sess.RestoreTitleState(prev)
-				return session.TitleState{}, err
-			}
-			st = sess.TitleState()
+		st, _, err := sess.SaveManualTitle(ctx, sm.sessionStore, title, -1)
+		if err != nil {
+			return session.TitleState{}, err
 		}
-		// Cancel in-flight auto-title only after the manual save succeeds so a
-		// failed PATCH never strands an initial spinner.
 		rt.cancelTitleJob()
-		sm.appendExistingEventLog(sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
-		slog.DebugContext(ctx, "Updated title for active session", "session_id", sessionID, "title", st.Title, "version", st.Version)
+		sm.appendTitleEvent(rt, sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
 		return st, nil
 	}
 	defer sm.mux.Unlock()
@@ -1910,124 +1864,54 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 	if err != nil {
 		return session.TitleState{}, err
 	}
-	if ts, ok := sm.sessionStore.(session.TitleStore); ok {
-		st, _, err := ts.SaveManualTitle(ctx, sess, title, -1)
-		return st, err
-	}
-	sess.SetTitle(title)
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-		return session.TitleState{}, err
-	}
-	return sess.TitleState(), nil
+	st, _, err := sess.SaveManualTitle(ctx, sm.sessionStore, title, -1)
+	return st, err
 }
 
-func (sm *SessionManager) saveActiveAutoTitle(
-	ctx context.Context,
-	rs *activeRuntimes,
-	sess *session.Session,
-	title string,
-	refined bool,
-	attempts int,
-	emitIfCommitted bool,
-) (runtime.Event, bool) {
+func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session,
+	attempt *sessiontitle.Attempt, jobID uint64, rootStarted <-chan struct{}, events chan<- runtime.Event,
+) {
+	defer rs.finishTitleJob(jobID)
+	claim, title := attempt.Generate(ctx, sess, sm.sessionStore)
 	if sm.beforePersistActiveSession != nil {
 		sm.beforePersistActiveSession()
 	}
-	rs.modelSwitch.Lock()
-	defer rs.modelSwitch.Unlock()
-	if !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
-		return nil, false
-	}
 
-	prevVersion := sess.TitleState().Version
-	var (
-		newState session.TitleState
-		applied  bool
-	)
-	if ts, ok := sm.sessionStore.(session.TitleStore); ok {
-		var err error
-		newState, applied, err = ts.SaveAutoTitle(ctx, sess, title, refined, attempts)
+	rs.modelSwitch.Lock()
+	if ctx.Err() != nil || !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
+		rs.modelSwitch.Unlock()
+		return
+	}
+	if strings.TrimSpace(title) != "" {
+		state, applied, err := sess.SaveAutoTitle(ctx, sm.sessionStore, claim, title)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
-			return nil, false
 		}
-	} else {
-		newState, applied = sess.ApplyAutoTitle(title, refined, attempts)
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
-			slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
-			return nil, false
+		if applied && state.Version > claim.Version {
+			event := runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source)
+			sm.appendTitleEvent(rs, sess.ID, event)
+			events <- event
+			rs.modelSwitch.Unlock()
+			return
 		}
 	}
+	rs.modelSwitch.Unlock()
 
-	if emitIfCommitted && applied && newState.Title != "" && newState.Version > prevVersion {
-		ev := runtime.SessionTitleVersioned(sess.ID, newState.Title, newState.Version, newState.Source)
-		sm.appendExistingEventLog(sess.ID, ev)
-		return ev, true
-	}
-	return nil, false
-}
-
-func (sm *SessionManager) runAutoTitle(
-	ctx context.Context,
-	rs *activeRuntimes,
-	sess *session.Session,
-	gen *sessiontitle.Generator,
-	startState session.TitleState,
-	kind session.TitleAttemptKind,
-	conversation []chat.Message,
-	jobID uint64,
-	events chan<- runtime.Event,
-) {
-	var emit runtime.Event
-	defer func() {
-		rs.finishTitleJob(jobID)
-		if emit != nil {
-			events <- emit
-		} else if kind == session.TitleAttemptInitial && sess.TitleState().Version == startState.Version {
-			events <- runtime.SessionTitle(sess.ID, "")
-		}
-		close(events)
-	}()
-
-	if gen == nil {
+	if attempt.Start.Source != session.TitleSourceUnset {
 		return
 	}
-	attempts := startState.AutoAttempts + 1
-	bgCtx := context.WithoutCancel(ctx)
-	var (
-		newTitle string
-		changed  bool
-		err      error
-	)
-	switch kind {
-	case session.TitleAttemptInitial:
-		newTitle, err = gen.GenerateAuto(ctx, sess.ID, sessiontitle.BuildInitialMessages(conversation))
-		changed = strings.TrimSpace(newTitle) != ""
-	case session.TitleAttemptRefinement:
-		newTitle, changed, err = gen.Refine(ctx, sess.ID, startState.Title, conversation)
-	default:
+	// A clear sent before the root stream starts would leave its spinner running.
+	select {
+	case <-rootStarted:
+	case <-ctx.Done():
 		return
 	}
-
-	if err != nil {
-		sm.saveActiveAutoTitle(bgCtx, rs, sess, "", false, attempts, false)
-		if !errors.Is(err, context.Canceled) {
-			slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
-		}
-		return
-	}
-	if kind == session.TitleAttemptInitial && !changed {
-		sm.saveActiveAutoTitle(bgCtx, rs, sess, "", false, attempts, false)
-		return
-	}
-	if kind == session.TitleAttemptRefinement && !changed {
-		sm.saveActiveAutoTitle(bgCtx, rs, sess, "", true, attempts, false)
-		return
-	}
-
-	if ev, ok := sm.saveActiveAutoTitle(bgCtx, rs, sess, newTitle, kind == session.TitleAttemptRefinement, attempts, true); ok {
-		emit = ev
-		slog.DebugContext(ctx, "Generated and emitted session title", "session_id", sess.ID, "title", newTitle)
+	rs.modelSwitch.Lock()
+	defer rs.modelSwitch.Unlock()
+	if ctx.Err() == nil && sm.runtimeActive(sess.ID, rs) && rs.session == sess && sess.TitleSnapshot() == "" {
+		event := runtime.SessionTitle(sess.ID, "")
+		sm.appendTitleEvent(rs, sess.ID, event)
+		events <- event
 	}
 }
 
@@ -2348,7 +2232,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 // then apply switches. This keeps each message's interpretation
 // consistent regardless of how earlier messages in the same batch might
 // have mutated the runtime.
-func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, messages []api.Message) error {
+func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runtime.Runtime, sess *session.Session, messages []api.Message) error {
 	originalAgent := rt.CurrentAgentName(ctx)
 
 	type pending struct {
@@ -2361,14 +2245,14 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 		if messages[i].Role != chat.MessageRoleUser {
 			continue
 		}
-		cmd, _, ok := runtime.LookupCommand(ctx, rt, messages[i].Content)
+		cmd, _, ok := runtime.LookupSessionCommand(ctx, rt, sess, messages[i].Content)
 		if !ok || cmd.Agent == "" {
 			continue
 		}
 		switches = append(switches, pending{
 			idx:     i,
 			target:  cmd.Agent,
-			content: runtime.ResolveCommand(ctx, rt, messages[i].Content),
+			content: runtime.ResolveSessionCommand(ctx, rt, sess, messages[i].Content),
 		})
 	}
 

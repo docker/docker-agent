@@ -560,32 +560,23 @@ func (r *LocalRuntime) elicitationHandler(ctx context.Context, req *mcp.ElicitPa
 	})
 }
 
-// requestElicitation emits spec as an ElicitationRequest event and waits for
-// the embedder's response, correlated by elicitation ID.
+// requestElicitation declines spec when nobody can answer it, and asks the
+// user otherwise.
 func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationSpec) (tools.ElicitationResult, error) {
+	if spec.sessionID == "" {
+		spec.sessionID = genai.ConversationIDFromContext(ctx)
+	}
+	if spec.agentName == "" {
+		spec.agentName = r.currentAgentName()
+	}
+
 	// In non-interactive mode (e.g., MCP serve), there is no user to respond
 	// to elicitation requests. Decline immediately instead of blocking forever.
-	if r.nonInteractive {
+	if r.nonInteractive && r.parent == nil {
 		slog.DebugContext(ctx, "Declining elicitation in non-interactive mode", "message", spec.message)
-		if r.isolatedWorktree {
-			sessionID := spec.sessionID
-			if sessionID == "" {
-				sessionID = genai.ConversationIDFromContext(ctx)
-			}
-			r.elicitationDeclines.record(sessionID, backgroundElicitationDeclinedNote(spec.message))
-		}
 		return tools.ElicitationResult{
 			Action: tools.ElicitationActionDecline,
 		}, nil
-	}
-
-	sessionID := spec.sessionID
-	if sessionID == "" {
-		sessionID = genai.ConversationIDFromContext(ctx)
-	}
-	agentName := spec.agentName
-	if agentName == "" {
-		agentName = r.currentAgentName()
 	}
 
 	// A background session (run_background_agent) marks its context so
@@ -596,14 +587,24 @@ func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationS
 	// --exec CLI path, which never registers OnElicitationRequest, or a
 	// background agent and a sink limited by WithForegroundElicitationOnly), nobody at
 	// all can answer this request. Decline immediately with a model-readable
-	// note instead of parking a goroutine forever (#3584).
-	if r.backgroundElicitationUnanswerable(ctx) {
+	// note instead of parking a goroutine forever (#3584). A background
+	// task's runtime keeps its notes, and asks through the runtime that
+	// started it.
+	asker := r.root()
+	if r.nonInteractive || asker.backgroundElicitationUnanswerable(ctx) {
 		slog.WarnContext(ctx, "Declining elicitation: background session has no UI to answer it", "message", spec.message)
-		r.elicitationDeclines.record(sessionID, backgroundElicitationDeclinedNote(spec.message))
+		r.elicitationDeclines.record(spec.sessionID, backgroundElicitationDeclinedNote(spec.message))
 		return tools.ElicitationResult{
 			Action: tools.ElicitationActionDecline,
 		}, nil
 	}
+	return asker.askUser(ctx, spec)
+}
+
+// askUser emits spec as an ElicitationRequest event and waits for the
+// embedder's response, correlated by elicitation ID.
+func (r *LocalRuntime) askUser(ctx context.Context, spec elicitationSpec) (tools.ElicitationResult, error) {
+	sessionID, agentName := spec.sessionID, spec.agentName
 
 	// No *agent.Agent is threaded into MCP handler callbacks, so fall back
 	// to the current agent here. The session ID is the conversation ID the

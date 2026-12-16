@@ -69,7 +69,7 @@ func TestNativeReasoning_RoundTrip(t *testing.T) {
 	var reloaded chat.Message
 	require.NoError(t, json.Unmarshal(raw, &reloaded))
 
-	blocks := convertAssistantContent(&reloaded)
+	blocks := convertAssistantContent(&reloaded, false)
 	require.Len(t, blocks, 5)
 
 	first, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)

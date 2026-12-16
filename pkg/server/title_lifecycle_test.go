@@ -7,8 +7,10 @@ import (
 	"io"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -31,6 +33,7 @@ import (
 
 type scriptedTitleProvider struct {
 	mu      sync.Mutex
+	release <-chan struct{}
 	replies []string
 	errs    []error
 	calls   int
@@ -45,6 +48,9 @@ func (p *scriptedTitleProvider) BaseConfig() base.Config {
 }
 
 func (p *scriptedTitleProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	if p.release != nil {
+		<-p.release
+	}
 	p.mu.Lock()
 	idx := p.calls
 	p.calls++
@@ -84,15 +90,12 @@ type failingTitleStore struct {
 	failManual bool
 }
 
-func (s *failingTitleStore) SaveManualTitle(ctx context.Context, sess *session.Session, title string, expectedVersion int64) (session.TitleState, bool, error) {
-	if s.failManual {
+func (s *failingTitleStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	var state session.TitleState
+	if s.failManual && change(&state) && state.Source == session.TitleSourceManual {
 		return session.TitleState{}, false, errors.New("write failed")
 	}
-	return s.Store.(session.TitleStore).SaveManualTitle(ctx, sess, title, expectedVersion)
-}
-
-func (s *failingTitleStore) SaveAutoTitle(ctx context.Context, sess *session.Session, title string, refined bool, attempts int) (session.TitleState, bool, error) {
-	return s.Store.(session.TitleStore).SaveAutoTitle(ctx, sess, title, refined, attempts)
+	return s.Store.UpdateTitleState(ctx, id, origin, change)
 }
 
 func TestServer_TitleLifecycleRefinementKeepReplayAndManualSupersession(t *testing.T) {
@@ -114,14 +117,13 @@ func TestServer_TitleLifecycleRefinementKeepReplayAndManualSupersession(t *testi
 
 	sm := newTestSessionManager(t, sess, rt)
 	sm.sessionStore = store
-	sm.ensureEventLog(sess.ID)
 	sm.runtimeSessions.Store(sess.ID, &activeRuntimes{
 		runtime:  rt,
 		session:  sess,
 		titleGen: sessiontitle.New(tp),
 	})
 
-	// Turn 1: initial title committed as v1 and appended to existing event log.
+	// API sessions start without a replay log.
 	ch, err := sm.RunSession(ctx, sess.ID, "agent.yaml", "root", []api.Message{{Content: "turn 1"}}, "")
 	require.NoError(t, err)
 	for range ch {
@@ -129,7 +131,6 @@ func TestServer_TitleLifecycleRefinementKeepReplayAndManualSupersession(t *testi
 	require.Eventually(t, func() bool { return sess.TitleSnapshot() == "Initial Title" }, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, int64(1), sess.TitleState().Version)
 
-	// Record event log cursor BEFORE v1? Actually replay from 0 must still see v1 after KEEP!
 	// Turn 2: no refinement. Turn 3: KEEP refinement preserves v1 without breaking /events replay.
 	for _, msg := range []string{"turn 2", "turn 3"} {
 		ch, err = sm.RunSession(ctx, sess.ID, "agent.yaml", "root", []api.Message{{Content: msg}}, "")
@@ -156,6 +157,15 @@ func TestServer_TitleLifecycleRefinementKeepReplayAndManualSupersession(t *testi
 
 	// Manual PATCH updates title_version/title_source via HTTP handler.
 	addr := startAttachedServer(t, ctx, sm)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, addr+"/api/sessions/"+sess.ID+"/title", strings.NewReader("{\"title\":\"  \"}"))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	response, err := newTestHTTPClient(t).Do(req)
+	require.NoError(t, err)
+	response.Body.Close()
+	require.Equal(t, http.StatusBadRequest, response.StatusCode)
+	assert.Equal(t, session.TitleSourceAuto, sess.TitleState().Source)
+
 	body := httpDoTCP(t, ctx, http.MethodPatch, addr+"/api/sessions/"+sess.ID+"/title", api.UpdateSessionTitleRequest{Title: "Manual Name"})
 	var resp api.UpdateSessionTitleResponse
 	require.NoError(t, json.Unmarshal(body, &resp))
@@ -214,6 +224,28 @@ func TestServer_CancelledTurnDeliversCommittedTitleAndFailedPatchPreservesJob(t 
 	assert.Contains(t, titles, "Delayed title")
 }
 
+func TestLateTitleFailureReplaysSpinnerCompletion(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &scriptedStreamRuntime{events: []runtime.Event{runtime.StreamStarted(sess.ID, "root"), runtime.StreamStopped(sess.ID, "root", "normal")}}
+		sm := newTestSessionManager(t, sess, rt)
+		rs, ok := sm.runtimeSessions.Load(sess.ID)
+		require.True(t, ok)
+		release := make(chan struct{})
+		rs.titleGen = sessiontitle.New(&scriptedTitleProvider{release: release, errs: []error{errors.New("provider failed")}})
+		stream, err := sm.RunSession(t.Context(), sess.ID, "agent.yaml", "root", []api.Message{{Content: "hello"}}, "")
+		require.NoError(t, err)
+		for range stream {
+		}
+		require.False(t, sm.HasEventSource(sess.ID))
+		close(release)
+		synctest.Wait()
+		require.True(t, sm.HasEventSource(sess.ID))
+		assert.Equal(t, []any{runtime.SessionTitle(sess.ID, "")}, collectEventLog(t, sm, sess.ID, 1))
+	})
+}
+
 func TestServer_InactivePatchStaysNonStreamingAndExhaustedEmitsClear(t *testing.T) {
 	t.Parallel()
 
@@ -237,8 +269,10 @@ func TestServer_InactivePatchStaysNonStreamingAndExhaustedEmitsClear(t *testing.
 
 	// Exhausted untitled session must emit empty spinner-clear AFTER StreamStartedEvent.
 	exhausted := session.New()
-	for i := range session.MaxAutoTitleAttempts {
-		_, _ = exhausted.ApplyAutoTitle("", false, i+1)
+	for range session.MaxAutoTitleAttempts {
+		_, ok, err := exhausted.ClaimAutoTitle(ctx, nil, exhausted.TitleState())
+		require.NoError(t, err)
+		require.True(t, ok)
 	}
 	require.NoError(t, store.AddSession(ctx, exhausted))
 	rt := &scriptedStreamRuntime{events: []runtime.Event{

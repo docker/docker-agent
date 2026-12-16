@@ -32,9 +32,11 @@ import (
 	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -88,6 +90,9 @@ type RunOptions struct {
 	Elicitation bool
 	// MaxRequestBytes bounds a request body; zero or less means 32 MiB.
 	MaxRequestBytes int64
+	// SharedState gives the thread's agents the client's state and tools to
+	// change it; otherwise the state is ignored, with a warning.
+	SharedState bool
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
@@ -145,6 +150,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -162,6 +168,7 @@ type server struct {
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
 	approvals    *approvals
+	sharedState  bool
 	drainTimeout time.Duration
 	// runtimeOpts adds options to the runtime of each run.
 	runtimeOpts func() []runtime.Opt
@@ -191,6 +198,11 @@ func newServer(t *team.Team, agentName string, store session.Store, safety serve
 
 // handler serves the endpoint for a listener bound to addr.
 func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
+	return routeHandler(options, addr, s.handleRun)
+}
+
+// routeHandler serves run behind the middlewares of the endpoint.
+func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -213,7 +225,7 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 	}
 	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
 
-	e.POST(Path, s.handleRun, requireJSON)
+	e.POST(Path, run, requireJSON)
 
 	var handler http.Handler = e
 	// Without a token, only the Host check stops a DNS-rebinding page.
@@ -302,6 +314,10 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
+	// A server that ignores the state accepts any: the client sends it anyway.
+	if s.sharedState && in.stateSize > maxStateBytes {
+		return writeError(c, http.StatusBadRequest, fmt.Sprintf("state: the state is larger than %d bytes", maxStateBytes))
+	}
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
@@ -367,7 +383,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	if abandoning && len(in.newMessages) == 0 && len(in.toolResults) == 0 {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
-		writeAbandoned(c, in, sessionID, abandoned)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	}
 	sess, answered, err := s.resolveSession(ctx, sessionID, in)
@@ -376,7 +392,7 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusConflict, err.Error())
 	case errors.Is(err, errNoNewMessage) && abandoning:
 		s.approvals.dropAbandoned(in.threadID, in.resume)
-		writeAbandoned(c, in, sessionID, abandoned)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	case errors.Is(err, errNoNewMessage):
 		return writeError(c, http.StatusBadRequest, err.Error())
@@ -389,6 +405,11 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
+	var state *sharedState
+	if s.sharedState {
+		state = newSharedState(in.state, in.stateUnset)
+		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
+	}
 	gate := &pauseGate{sessionID: sess.ID}
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.runAgent(answered)),
@@ -399,6 +420,10 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
+	}
+	if state != nil {
+		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
@@ -411,16 +436,26 @@ func (s *server) handleRun(c echo.Context) error {
 
 	owned = false
 	run := s.startRun(ctx, rt, sess, release)
-	run.gate = gate
+	run.gate, run.state = gate, state
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
+	s.withState(tr, run.state, in)
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
 	s.stream(c, run, tr, in)
 	return nil
+}
+
+// withState gives tr the run's shared state to stream, or warns that the
+// server ignores the state the client sent.
+func (s *server) withState(tr *translator, state *sharedState, in *runInput) {
+	tr.state = state
+	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
+		tr.warn(stateDisabledWarning)
+	}
 }
 
 // runAgent returns the agent a run starts with: the entry agent, or the agent
@@ -523,12 +558,22 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
+	// The input is the baseline of the resumed run: the application may have
+	// changed the state while the run was paused.
+	dropped := 0
+	if run.state != nil {
+		dropped = run.state.reset(in.state, in.stateUnset)
+	}
 	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
 		resumed = run.approval.toolCallID
 	}
 	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.withState(tr, run.state, in)
+	if dropped > 0 {
+		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
+	}
 	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
@@ -877,8 +922,6 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	reqCtx := c.Request().Context()
 	unbind := context.AfterFunc(reqCtx, run.cancel)
 
-	// The SDK writer refuses a canceled context and logs every failed write.
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	writeCtx := context.WithoutCancel(reqCtx)
 	writable, parked := true, false
 	write := func(evts []events.Event) {
@@ -889,16 +932,19 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Not a write failure: the client is still there.
 			if err := ev.Validate(); err != nil {
 				slog.ErrorContext(reqCtx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				tr.delivered(ev)
 				continue
 			}
-			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
-				slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
-				writable = false
-				// The client is gone: stop the run, keep draining it. A parked
-				// run waits for a resume, which may come from another client.
-				if !parked {
-					run.cancel()
-				}
+			err := deliver(writeCtx, w, tr, ev)
+			if err == nil {
+				continue
+			}
+			slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+			writable = false
+			// The client is gone: stop the run, keep draining it. A parked
+			// run waits for a resume, which may come from another client.
+			if !parked {
+				run.cancel()
 			}
 		}
 	}
@@ -996,20 +1042,61 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	}
 }
 
-func openStream(c echo.Context) *echo.Response {
+func openStream(c echo.Context) sseStream {
 	w := c.Response()
 	w.Header().Set(echo.HeaderContentType, "text/event-stream")
 	w.Header().Set(echo.HeaderCacheControl, "no-cache")
 	w.Header().Set(echo.HeaderConnection, "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	w.Flush()
-	return w
+	// The SDK writer logs every failed write.
+	return sseStream{w: w, flusher: errFlusher(w.Writer), writer: sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))}
+}
+
+// errFlusher flushes the innermost writer: echo's Response (also added by
+// WrapMiddleware) and otelhttp's wrapper, even its FlushError, drop flush
+// errors. Neither buffers.
+func errFlusher(w http.ResponseWriter) *http.ResponseController {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return http.NewResponseController(w)
+		}
+		w = u.Unwrap()
+	}
+}
+
+// sseStream is a response the SDK writer flushes with an error: echo's Flush
+// drops it, and a frame left in the buffer did not reach the client.
+type sseStream struct {
+	w       *echo.Response
+	flusher *http.ResponseController
+	writer  *sse.SSEWriter
+}
+
+func (s sseStream) Write(p []byte) (int, error) { return s.w.Write(p) }
+
+func (s sseStream) Flush() error { return s.flusher.Flush() }
+
+// send writes ev and flushes it. The SDK writer refuses a canceled context.
+func (s sseStream) send(ctx context.Context, ev events.Event) error {
+	return s.writer.WriteEvent(ctx, s, ev)
+}
+
+// deliver sends ev and, once it is flushed, confirms its state change.
+func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) error {
+	if err := w.send(ctx, ev); err != nil {
+		return err
+	}
+	tr.delivered(ev)
+	return nil
 }
 
 // writeAbandoned answers the calls an abandoned interrupt left pending, in a
 // run with nothing else to do.
-func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
+func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
+	s.withState(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 
@@ -1017,9 +1104,8 @@ func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending paus
 func writeStream(c echo.Context, in *runInput, evts []events.Event) {
 	w := openStream(c)
 	ctx := c.Request().Context()
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	for _, ev := range evts {
-		if err := writer.WriteEvent(context.WithoutCancel(ctx), w, ev); err != nil {
+		if err := w.send(context.WithoutCancel(ctx), ev); err != nil {
 			slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
 			return
 		}

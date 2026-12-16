@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -572,8 +573,8 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 			events:  events,
 		}
 
-		_, _, started := app.startTitleJob(ctx, sess.ID, true, false, false)
-		require.True(t, started)
+		_, job := app.startTitleJob(ctx, sess, true, false)
+		require.NotNil(t, job)
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
 		require.NoError(t, err)
@@ -752,8 +753,8 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 			titleGen: &recordingTitleGenerator{},
 		}
 
-		_, _, started := app.startTitleJob(ctx, sess.ID, true, true, true)
-		require.True(t, started)
+		_, job := app.startTitleJob(ctx, sess, true, true)
+		require.NotNil(t, job)
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
@@ -908,10 +909,15 @@ type thinkingLevelsMockRuntime struct {
 	mockRuntime
 
 	levels []effort.Level
+	err    error
 }
 
 func (m *thinkingLevelsMockRuntime) CurrentAgentThinkingLevels(context.Context) []effort.Level {
 	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) ResolveCurrentAgentThinkingLevels(context.Context) ([]effort.Level, error) {
+	return m.levels, m.err
 }
 
 func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
@@ -920,6 +926,8 @@ func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
 	app := New(t.Context(), &mockRuntime{}, session.New())
 	assert.Nil(t, app.CurrentAgentThinkingLevels(t.Context()),
 		"runtimes without a thinking-levels resolution degrade to no /effort candidates")
+	_, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
 }
 
 func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T) {
@@ -929,6 +937,20 @@ func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T)
 	app := New(t.Context(), rt, session.New())
 
 	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, app.CurrentAgentThinkingLevels(t.Context()))
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, got)
+}
+
+func TestApp_ResolveCurrentAgentThinkingLevels_PreservesPendingError(t *testing.T) {
+	t.Parallel()
+
+	rt := &thinkingLevelsMockRuntime{err: harness.ErrDiscoveryPending}
+	app := New(t.Context(), rt, session.New())
+
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	assert.Nil(t, got)
+	require.ErrorIs(t, err, harness.ErrDiscoveryPending)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {

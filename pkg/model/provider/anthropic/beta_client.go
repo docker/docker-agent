@@ -18,6 +18,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/rag/prompts"
 	"github.com/docker/docker-agent/pkg/rag/types"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -151,9 +152,8 @@ func (c *Client) createBetaStream(
 		}
 		requestContext = updates.RequestContext
 	}
-	var requestOpts []option.RequestOption
+	requestOpts := contentModeOptions(ctx)
 	if c.ModelOptions.GeneratingTitle() {
-		// Disable SDK retries so one-shot title generation stays within its call budget.
 		requestOpts = append(requestOpts, option.WithMaxRetries(0))
 	}
 	stream := client.Beta.Messages.NewStreaming(ctx, params, requestOpts...)
@@ -174,24 +174,26 @@ func (c *Client) createBetaStream(
 		}
 	}
 
-	// Set up single retry for context length errors (disabled for title generation)
-	if !c.ModelOptions.GeneratingTitle() {
-		ad.retryFn = func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion] {
-			used, err := countAnthropicTokensBeta(ctx, client, c.ModelConfig.Model, params.Messages, params.System, params.Tools, params.Betas...)
-			if err != nil {
-				slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
-				return nil
-			}
-			newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
-			if newMaxTokens >= maxTokens {
-				slog.WarnContext(ctx, "Token count does not require clamping, not retrying")
-				return nil
-			}
-			slog.WarnContext(ctx, "Retrying with clamped max_tokens after context length error", "original", maxTokens, "clamped", newMaxTokens, "used", used)
-			retryParams := params
-			retryParams.MaxTokens = newMaxTokens
-			return client.Beta.Messages.NewStreaming(ctx, retryParams, requestOpts...)
+	if c.ModelOptions.GeneratingTitle() {
+		return ad, nil
+	}
+
+	// Set up single retry for context length errors
+	ad.retryFn = func() *ssestream.Stream[anthropic.BetaRawMessageStreamEventUnion] {
+		used, err := countAnthropicTokensBeta(ctx, client, c.ModelConfig.Model, params.Messages, params.System, params.Tools, params.Betas...)
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", genai.ErrorLogAttr(ctx, err))
+			return nil
 		}
+		newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
+		if newMaxTokens >= maxTokens {
+			slog.WarnContext(ctx, "Token count does not require clamping, not retrying")
+			return nil
+		}
+		slog.WarnContext(ctx, "Retrying with clamped max_tokens after context length error", "original", maxTokens, "clamped", newMaxTokens, "used", used)
+		retryParams := params
+		retryParams.MaxTokens = newMaxTokens
+		return client.Beta.Messages.NewStreaming(ctx, retryParams, contentModeOptions(ctx)...)
 	}
 
 	slog.DebugContext(ctx, "Anthropic Beta API chat completion stream created successfully", "model", c.ModelConfig.Model)
@@ -230,7 +232,7 @@ func countAnthropicTokensBeta(
 		params.Tools = toolParams
 	}
 
-	result, err := client.Beta.Messages.CountTokens(ctx, params)
+	result, err := client.Beta.Messages.CountTokens(ctx, params, contentModeOptions(ctx)...)
 	if err != nil {
 		return 0, err
 	}

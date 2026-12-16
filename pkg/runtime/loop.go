@@ -398,7 +398,32 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	}
 
 	// Emit team information
-	sink.Emit(TeamInfo(r.agentDetailsFromTeam(ctx), a.Name()))
+	details, pendingHarnesses := r.agentDetailsFromTeamWithPending(ctx)
+	sink.Emit(TeamInfo(details, a.Name()))
+	if len(pendingHarnesses) > 0 {
+		refreshCtx := ctx
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.refreshPendingHarnesses(refreshCtx, pendingHarnesses, func(ev Event) bool {
+				wait := r.streamStoppedTimeout()
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case events <- ev:
+					return true
+				case <-timer.C:
+					slog.WarnContext(refreshCtx, "dropping harness refresh event: consumer did not drain within the delivery deadline", "wait", wait)
+					return false
+				case <-refreshCtx.Done():
+					return false
+				}
+			})
+		}()
+		defer func() {
+			<-done
+		}()
+	}
 
 	// Surface the run budget from the first frame, before any model call,
 	// so the configured ceilings are visible immediately rather than only

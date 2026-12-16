@@ -58,12 +58,13 @@ require (
 	github.com/labstack/echo/v4 v4.16.6
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-runewidth v0.0.31
+	github.com/microsoft/agent-host-protocol/clients/go v1.1.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/muesli/cancelreader v0.2.2
 	github.com/natefinch/atomic v1.0.1
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/rivo/uniseg v0.4.7
-	github.com/rumpl/harness v0.0.0-20261208231404-ae16c0824f26
+	github.com/rumpl/harness v0.0.0-20261215112732-6e33551774d5
 	github.com/rumpl/keepawake v0.1.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0

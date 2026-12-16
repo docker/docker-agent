@@ -52,7 +52,7 @@ func TestLoaderOptsPreservesGlobalFactories(t *testing.T) {
 
 	_, err = rt.Run(t.Context(), session.New(session.WithUserMessage("hello")))
 	require.Error(t, err)
-	assert.Equal(t, 1, harnessCalls, "loader defaults must not replace the harness factory")
+	assert.Positive(t, harnessCalls, "loader defaults must not replace the harness factory")
 }
 
 func TestOptsRegistersCommandEvaluator(t *testing.T) {

@@ -431,6 +431,7 @@ $ docker agent serve ag-ui <config> [flags]
 | `-s, --session-db <path>` | `<data-dir>/session.db` | Path to the SQLite session database. Each AG-UI thread is a session in it.        |
 | `--tool-approval`         | `false`                 | Let the client approve or reject, through an AG-UI interrupt, a tool call that would otherwise ask for confirmation (and is denied without the flag). Calls the policy allows or denies outright are unchanged; `restricted` denies instead of asking and `autonomous` never asks, so use `strict` or `balanced` (a warning is printed otherwise). |
 | `--elicitation`           | `false`                 | Let the client answer, through an AG-UI interrupt, the elicitation requests of the thread's MCP tools (declined without the flag). Forms that ask for credentials, the MCP OAuth flow and non-`http(s)` URLs are still declined. |
+| `--shared-state`          | `false`                 | Show the client's `state` to the thread's agents and give them the `set_shared_state` and `update_shared_state` tools, whose changes stream as `STATE_SNAPSHOT` / `STATE_DELTA`. Without the flag a non-empty `state` is ignored, with a `docker-agent.warning`. Under `strict` the tools ask for approval, which needs `--tool-approval` (a warning is printed otherwise). See [Shared state](../ag-ui/index.md#shared-state). |
 
 All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
 
@@ -438,12 +439,41 @@ All [runtime configuration flags](#runtime-configuration-flags) are also accepte
 # Examples
 $ docker agent serve ag-ui agent.yaml
 $ docker agent serve ag-ui agent.yaml --safety balanced --tool-approval
+$ docker agent serve ag-ui agent.yaml --shared-state
 $ docker agent serve ag-ui ./team.yaml --agent reviewer
 $ docker agent serve ag-ui myorg/agent:tag --listen 127.0.0.1:9090
 $ docker agent serve ag-ui agent.yaml --auth-token "$AG_UI_TOKEN" --cors-origin http://localhost:3000
 ```
 
 See [AG-UI](../ag-ui/index.md) for the endpoint, the event mapping and the current limitations.
+
+### `docker agent serve ahp`
+
+Start an [Agent Host Protocol](https://microsoft.github.io/agent-host-protocol/) (AHP) server: JSON-RPC over WebSocket. Each agent of the team is an agent provider; clients create sessions and chats, stream turns and approve tool calls, and every connected client sees the same state.
+
+```bash
+$ docker agent serve ahp <config> [flags]
+```
+
+| Flag                   | Default          | Description                                                                         |
+| ---------------------- | ---------------- | ----------------------------------------------------------------------------------- |
+| `-a, --agent <name>`   | (all agents)     | Serve only this agent of the team.                                                  |
+| `-l, --listen <addr>`  | `127.0.0.1:8085` | Address to listen on.                                                               |
+| `--auth-token <token>` | (none)           | Bearer token the WebSocket upgrade request must carry (`Authorization: Bearer <token>`). |
+| `--insecure-no-auth`   | `false`          | Allow an unauthenticated non-loopback listener (unsafe).                            |
+| `--safety <policy>`    | `restricted`     | Tool safety policy. Calls the policy asks about wait for the client's approval; `restricted` denies them instead, so use `strict` or `balanced` to approve calls from the client. |
+
+All [runtime configuration flags](#runtime-configuration-flags) are also accepted.
+
+```bash
+# Examples
+$ docker agent serve ahp agent.yaml
+$ docker agent serve ahp agent.yaml --safety balanced
+$ docker agent serve ahp ./team.yaml --agent reviewer
+$ docker agent serve ahp myorg/agent:tag --listen 0.0.0.0:9090 --auth-token "$AHP_TOKEN"
+```
+
+See [Agent Host Protocol](../ahp/index.md) for what the host supports.
 
 ### `docker agent serve acp`
 
