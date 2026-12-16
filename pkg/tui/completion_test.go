@@ -1,12 +1,15 @@
 package tui
 
 import (
+	"context"
 	"testing"
+	"testing/synctest"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/components/completion"
@@ -87,4 +90,45 @@ func TestCommandResultFollowsOriginPage(t *testing.T) {
 	m.handleClearSession()
 	m.Update(late())
 	require.False(t, m.activeTab.chatPage.IsWorking())
+}
+
+func TestExitBeforeTabSwitch(t *testing.T) {
+	t.Parallel()
+	for _, word := range []string{"exit", "quit", ":q"} {
+		t.Run(word, func(t *testing.T) {
+			t.Parallel()
+			m := newTabLifecycleModel(t)
+			first := m.supervisor.ActiveID()
+			m.handleSpawnSession("/other")
+			second := m.supervisor.ActiveID()
+			m.focusedPanel = PanelEditor
+			m.activeTab.editor.SetValue(word)
+			m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			require.Equal(t, first, m.supervisor.ActiveID())
+			require.Nil(t, m.supervisor.GetRunner(second))
+		})
+	}
+}
+
+type completionCommandRuntime struct{ stubRuntime }
+
+func (completionCommandRuntime) CurrentAgentInfo(context.Context) runtime.CurrentAgentInfo {
+	// A resolved instruction is model input even when it matches an exit keyword.
+	return runtime.CurrentAgentInfo{Commands: types.Commands{"example": {Instruction: "exit"}}}
+}
+
+func TestAgentCommandStartsBeforeNextInput(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m := newTabLifecycleModel(t)
+		id := m.supervisor.ActiveID()
+		a := app.New(t.Context(), completionCommandRuntime{}, m.application.Session())
+		m.supervisor.ReplaceRunnerApp(t.Context(), id, a, "/initial", nil)
+		m.initSessionComponents(id, a, a.Session())
+		m.Update(messages.AgentCommandMsg{Command: "/example"})
+		require.True(t, m.activeTab.chatPage.IsWorking())
+		m.Update(messages.SendMsg{Content: "second", Queue: true})
+		require.Equal(t, 1, m.activeTab.chatPage.QueueLength())
+		synctest.Wait()
+	})
 }

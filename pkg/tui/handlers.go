@@ -1307,7 +1307,9 @@ func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	if resolved != "" && switchSucceeded {
-		cmds = append(cmds, m.sendCommandResult(messages.SendMsg{Content: resolved, BypassQueue: true}))
+		// A deferred bypass could cancel a newer turn started by the next key.
+		_, send := m.Update(messages.SendMsg{Content: resolved, BypassQueue: true})
+		cmds = append(cmds, send)
 	}
 
 	return m, tea.Batch(cmds...)

@@ -1154,22 +1154,29 @@ func (p *chatPage) parseImmediateCommand(content string) (tea.Cmd, bool) {
 	return p.commandParser.Resolve(content)
 }
 
+func (p *chatPage) immediate(action tea.Msg) (layout.Model, tea.Cmd) {
+	cmd := core.CmdHandler(action)
+	if p.effects == nil {
+		return p, cmd
+	}
+	p.effects.Immediate = cmd
+	return p, nil
+}
+
 // handleSendMsg handles incoming messages from the editor. Depending on
 // state they are processed immediately, steered into the ongoing stream, or
 // queued until the current turn ends.
 func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
-	// Handle "exit", "quit", and ":q" as special keywords to quit the session
-	// immediately, equivalent to the /exit slash command.
-	switch strings.TrimSpace(msg.Content) {
-	case "exit", "quit", ":q":
-		return p, core.CmdHandler(msgtypes.ExitSessionMsg{})
-	}
-
 	// Immediate UI slash commands (e.g. /exit, /compact) run even in read-only
 	// mode. A BypassQueue message has already been resolved (e.g. an agent
 	// command or fork-mode skill re-dispatching itself) and must skip parsing:
 	// re-parsing would match the same command again and loop forever.
 	if !msg.BypassQueue {
+		switch strings.TrimSpace(msg.Content) {
+		case "exit", "quit", ":q":
+			return p.immediate(msgtypes.ExitSessionMsg{})
+		}
+
 		if cmd, messageOnly := p.parseImmediateCommand(msg.Content); cmd != nil {
 			if !messageOnly || p.effects == nil {
 				return p, cmd
@@ -1179,8 +1186,7 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 			if resolved, ok := action.(msgtypes.SendMsg); ok && resolved.BypassQueue {
 				return p.handleSendMsg(resolved)
 			}
-			p.effects.Immediate = core.CmdHandler(action)
-			return p, nil
+			return p.immediate(action)
 		}
 	}
 
