@@ -254,6 +254,7 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
 		{"nodecode, no base_url", &latest.ModelConfig{Provider: "nodecode", Model: "nodecode-cyber-v1"}, false},
 		{"inference, no base_url", &latest.ModelConfig{Provider: "inference", Model: "glm-5.3"}, false},
+		{"bf16, no base_url", &latest.ModelConfig{Provider: "bf16", Model: "deepseek/deepseek-v4.1-flash-uncensored-fast"}, false},
 		{"ovhcloud", &latest.ModelConfig{Provider: "ovhcloud", Model: "Qwen3.5-397B-A17B"}, true},
 		{"open-model host alias cerebras", &latest.ModelConfig{Provider: "cerebras", Model: "qwen-3-coder-480b"}, true},
 		{"open-model host fireworks", &latest.ModelConfig{Provider: "fireworks", Model: "accounts/fireworks/models/kimi-k3"}, true},
