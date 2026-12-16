@@ -412,17 +412,19 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
-	owned = false
-	run := s.startRun(ctx, rt, sess, release)
-	run.gate, run.state = gate, state
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
-	s.withState(tr, run.state, in)
+	s.withState(tr, state, in)
+	// Snapshot history before RunStream can append this run's own calls.
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
+
+	owned = false
+	run := s.startRun(ctx, rt, sess, release)
+	run.gate, run.state = gate, state
 	s.stream(c, run, tr, in)
 	return nil
 }
@@ -508,6 +510,14 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
 	}
 
+	// Either an elicitation answer or an approval can unblock the runtime.
+	resumed := ""
+	if run.approval != nil {
+		resumed = run.approval.toolCallID
+	}
+	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.trackCalls(ctx, tr, run.sess, in.callIDs)
+
 	// Before the grant: a resume rejected here leaves only the answers stored,
 	// which its replay finds as history.
 	lost, delivered := run.answerElicitations(in.resume)
@@ -542,17 +552,13 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if run.state != nil {
 		dropped = run.state.reset(in.state, in.stateUnset)
 	}
-	resumed := ""
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
-		resumed = run.approval.toolCallID
 	}
-	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
 	s.withState(tr, run.state, in)
 	if dropped > 0 {
 		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
 	}
-	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an
