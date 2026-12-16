@@ -306,10 +306,6 @@ func TestAttachments_UnusablePartsAreSkipped(t *testing.T) {
 		},
 		"bad data URI":           {sourcePart("image", "url", "data:image/png;base64,@@placeholder-secret@@"), "the data is not valid base64 or a valid data URI"},
 		"data URI without comma": {sourcePart("image", "url", "data:image/png;placeholder-secret"), "the data is not valid base64 or a valid data URI"},
-		"oversized data": {
-			map[string]any{"type": "video", "source": map[string]any{"type": "data", "value": strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+4), "mimeType": "video/mp4"}},
-			"the content is too large",
-		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -340,6 +336,22 @@ func TestAttachments_UnusablePartsAreSkipped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Exercise the real inline limit without round-tripping 27 MiB through JSON and HTTP.
+func TestAttachments_OversizedDataIsSkipped(t *testing.T) {
+	t.Parallel()
+
+	value := strings.Repeat("A", base64.StdEncoding.EncodedLen(chat.MaxInlineBinarySize)+4)
+	parts, err := decodeContent([]any{
+		textPart("Look"),
+		map[string]any{"type": "video", "source": map[string]any{"type": "data", "value": value, "mimeType": "video/mp4"}},
+	})
+	require.NoError(t, err)
+	prompt, warnings := promptOf([]userMessage{{id: "u1", parts: parts}})
+	assert.Equal(t, []string{"messages[0].content[1]: video part skipped: the content is too large"}, warnings)
+	assert.Equal(t, "Look\n[Attachment: video 1 (content unavailable)]", prompt.Message.Content)
+	assert.Empty(t, prompt.Message.MultiContent)
 }
 
 // A skipped part next to a used one keeps the used one.
