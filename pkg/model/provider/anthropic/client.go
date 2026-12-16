@@ -437,7 +437,7 @@ func (c *Client) convertMessagesWithDeferred(ctx context.Context, messages []cha
 				pendingAssistantToolUse = len(msg.ToolCalls) > 0
 				continue
 			}
-			if blocks, ok := recoveredParams(msg); ok {
+			if blocks, ok := recoveredParams(msg, c.requiresRecordedThinking(i, loopStart)); ok {
 				anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(blocks...))
 				pendingAssistantToolUse = len(msg.ToolCalls) > 0
 				continue
