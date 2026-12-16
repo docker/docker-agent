@@ -211,7 +211,19 @@ func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http
 		handler = httpsec.LoopbackHost(handler)
 	}
 	// otelhttp extracts the caller's trace context; the span covers the stream.
-	return otelhttp.NewHandler(handler, "agui.run"), nil
+	return withRoute(otelhttp.NewHandler(handler, "agui.run")), nil
+}
+
+// withRoute tells otelhttp the route of the request: it names the server
+// span "{method} {route}" and sets http.route from the request's Pattern,
+// which only http.ServeMux fills in.
+func withRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == Path {
+			r.Pattern = Path
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireJSON makes a cross-origin browser request need a CORS preflight.
