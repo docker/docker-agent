@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  fluence_model:
+    provider: fluence
+    model: z-ai/glm-5.3-flashx
+
+agents:
+  root:
+    model: fluence_model
+    description: Assistant using Fluence Inference
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think
