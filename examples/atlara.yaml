@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  atlara_model:
+    provider: atlara
+    model: DeepSeek-V4.1-Flash
+
+agents:
+  root:
+    model: atlara_model
+    description: Assistant using Atlara
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

@@ -206,6 +206,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "inference",
 		},
 		{
+			name: "atlara api key present",
+			envVars: map[string]string{
+				"ATLARA_API_KEY": "test-key",
+			},
+			expectedProvider: "atlara",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -584,6 +591,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "infer",
 			expectedModel:     "infer/claude-opus-5-5:low-cost",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "atlara provider",
+			envVars: map[string]string{
+				"ATLARA_API_KEY": "test-key",
+			},
+			expectedProvider:  "atlara",
+			expectedModel:     "DeepSeek-V4.1-Flash",
 			expectedMaxTokens: 32000,
 		},
 		{
