@@ -12,6 +12,7 @@ import (
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/google/jsonschema-go/jsonschema"
 
+	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/structuredoutput"
@@ -76,9 +77,15 @@ type runInput struct {
 	// callIDs are the tool call IDs of the client history: a new call must
 	// not reuse one, also one the thread never stored (a retracted call).
 	callIDs []string
+	// state is the shared state the run starts from: {} when absent or null.
+	state any
+	// stateUnset is an absent or null state: the client may hold null.
+	stateUnset bool
+	// stateSize is the size of state, encoded.
+	stateSize int
 }
 
-// decodeRunInput reads and validates a RunAgentInput; state is rejected.
+// decodeRunInput reads and validates a RunAgentInput.
 func decodeRunInput(body io.Reader) (*runInput, error) {
 	dec := json.NewDecoder(body)
 	var raw json.RawMessage
@@ -116,8 +123,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isEmptyValue(in.State) {
-		return nil, errors.New("state: shared state is not supported")
+	state, stateSize, stateUnset, err := decodeState(raw)
+	if err != nil {
+		return nil, err
 	}
 	resume, err := decodeResume(in.Resume)
 	if err != nil {
@@ -191,8 +199,29 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	return &runInput{
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
-		callIDs: callIDs,
+		callIDs: callIDs, state: state, stateSize: stateSize, stateUnset: stateUnset,
 	}, nil
+}
+
+// decodeState reads the state of a RunAgentInput as raw JSON, with its encoded
+// size: key order and numbers stay as the client sent them. unset reports an
+// absent or null state, which means {}.
+func decodeState(raw json.RawMessage) (state any, size int, unset bool, err error) {
+	var body struct {
+		State json.RawMessage `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, 0, false, fmt.Errorf("state: %w", err)
+	}
+	if len(body.State) > 0 {
+		if state, err = jsonpatch.Decode(body.State); err != nil {
+			return nil, 0, false, fmt.Errorf("state: %w", err)
+		}
+	}
+	if state == nil {
+		state, unset = jsonpatch.NewObject(), true
+	}
+	return state, len(jsonpatch.Encode(state)), unset, nil
 }
 
 // decodeToolMessages validates the tool messages at indexes. Clients place a
@@ -397,19 +426,4 @@ func validateID(field, value string) error {
 		return fmt.Errorf("%s is longer than %d bytes", field, maxIDLength)
 	}
 	return nil
-}
-
-// isEmptyValue reports whether a decoded JSON value carries no data.
-func isEmptyValue(v any) bool {
-	switch value := v.(type) {
-	case nil:
-		return true
-	case map[string]any:
-		return len(value) == 0
-	case []any:
-		return len(value) == 0
-	case string:
-		return value == ""
-	}
-	return false
 }

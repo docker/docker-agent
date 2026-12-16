@@ -282,6 +282,7 @@ type LocalRuntime struct {
 	runs           session.RunStore
 	toolsetScopeMu sync.Mutex
 	toolsetScopes  map[string]*sessionToolsetScope
+	toolsetSaveSeq atomic.Uint64
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -954,7 +955,7 @@ func (r *LocalRuntime) withSessionCommandScope(ctx context.Context, sess *sessio
 	if sess == nil || sess.ID == "" {
 		return fn(ctx)
 	}
-	a := r.CurrentAgent()
+	a := r.requestAgent(sess)
 	// What the command activates is the user's, not a run's.
 	scopedCtx := tools.WithDirectActivation(tools.WithDiscoveryTimeout(tools.WithStateScope(ctx, sess.ID), r.toolListTimeout))
 	r.acquireSessionToolsetScope(scopedCtx, sess, []*agent.Agent{a}, false)
@@ -1241,12 +1242,14 @@ func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) 
 	return getAgentModelID(ctx, a)
 }
 
-// agentDetailsFromTeam converts team agent info to AgentDetails for events.
+// agentDetailsFromTeamWithPending converts team agent info to AgentDetails
+// for events and collects any harness configs whose discovery was still pending.
 // It accounts for active fallback cooldowns, returning the effective model
 // instead of the configured model when a fallback is in effect.
-func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails {
+func (r *LocalRuntime) agentDetailsFromTeamWithPending(ctx context.Context) ([]AgentDetails, []*latest.HarnessConfig) {
 	agentsInfo := r.team.AgentsInfo(ctx)
 	details := make([]AgentDetails, len(agentsInfo))
+	var pendingHarnesses []*latest.HarnessConfig
 	for i, info := range agentsInfo {
 		providerName := info.Provider
 		modelName := info.Model
@@ -1266,7 +1269,15 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 					modelName = fb.Model
 				}
 			}
-			thinking = r.agentThinkingLabel(ctx, a)
+			if a.HasHarness() {
+				var pending bool
+				thinking, pending = r.harnessThinkingLabelWithPending(ctx, a.Harness())
+				if pending {
+					pendingHarnesses = append(pendingHarnesses, a.Harness())
+				}
+			} else {
+				thinking = r.agentThinkingLabel(ctx, a)
+			}
 		}
 
 		details[i] = AgentDetails{
@@ -1279,7 +1290,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 			ExecutionCapabilities: capabilities,
 		}
 	}
-	return details
+	return details, pendingHarnesses
 }
 
 // agentThinkingLabel returns a short, user-facing label for the effective
@@ -1290,7 +1301,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 // display. A harness agent shows its effort, "adaptive" while its CLI picks it.
 func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
 	if a.HasHarness() {
-		return harnessThinkingLabel(a.Harness())
+		return r.harnessThinkingLabel(ctx, a.Harness())
 	}
 	models := a.EffectiveModels()
 	if len(models) == 0 {

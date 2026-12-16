@@ -1184,3 +1184,411 @@ func TestContinuingKeepsCommandActivationInToolsetSharedByAnotherAgent(t *testin
 	assert.Contains(t, snap, "secret_ping")
 	assert.Contains(t, snap, "other_ping", "restoring helper must not drop the command's activation on the shared toolset")
 }
+
+// Suspending after activating tool X from source A, restarting with A removed
+// and source B offering X, then running !add_tool(name=X) before ContinueStream
+// must preserve B's direct binding over the checkpoint's unavailable A binding.
+func TestDurableRuntime_ContinueStreamKeepsSlashCommandAcrossDistinctSources(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	var aCalls, bCalls atomic.Int32
+	newAgent := func(sourceName string, calls *atomic.Int32, m *queueProvider, extra ...tools.Tool) *agent.Agent {
+		shared := tools.Tool{
+			Name:        "shared_ping",
+			Description: "from " + sourceName,
+			Parameters:  map[string]any{"type": "object"},
+			Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+				calls.Add(1)
+				return tools.ResultSuccess("pong:" + sourceName), nil
+			},
+		}
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{desc: sourceName, list: []tools.Tool{shared}}, true, nil)
+		return agent.New("root", "test",
+			agent.WithModel(m),
+			agent.WithToolSets(dt),
+			agent.WithTools(extra...),
+			agent.WithCommands(types.Commands{
+				"activate_shared": {Instruction: `!add_tool(name=shared_ping)`},
+			}),
+		)
+	}
+
+	stalled := &gatedStream{
+		MessageStream: newStreamBuilder().AddContent("later").AddStopWithUsage(1, 1).Build(),
+		reached:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+
+	m1 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_add", deferred.ToolNameAddTool).
+				AddToolCallArguments("call_add", `{"name":"shared_ping"}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			stalled,
+		},
+	}
+	rt1 := durableRuntime(t, store, newAgent("source-a", &aCalls, m1))
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	sess := session.New(session.WithUserMessage("activate shared_ping from A"), session.WithToolsApproved(true))
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		drain(rt1.RunStream(runCtx, sess))
+	}()
+	<-stalled.reached
+	cancelRun(ErrSuspended)
+	close(stalled.release)
+	<-runDone
+
+	row, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	// Restart with source-a removed and source-b offering shared_ping.
+	hooked := &getHookStore{SQLiteSessionStore: store.(*session.SQLiteSessionStore)}
+	m2 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_use", "shared_ping").
+				AddToolCallArguments("call_use", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+	rt2 := durableRuntime(t, hooked, newAgent("source-b", &bCalls, m2))
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+	hooked.afterGet = func() {
+		assert.Contains(t, ResolveSessionCommand(ctx, rt2, row, "/activate_shared"), "shared_ping")
+	}
+
+	continued(t, rt2, sess.ID)
+	assert.Zero(t, aCalls.Load())
+	assert.Equal(t, int32(1), bCalls.Load(), "continued turn must invoke direct activation from source-b")
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, stored.AttributesSnapshot()[toolsetStateAttributeKey("root", "deferred")], `"source":"source-b#0"`)
+}
+
+// Reproduces the restart-before-continue path when BOTH the checkpoint and the
+// newer slash-command activation are direct: running /activate_shared on rt2
+// saves a direct source-b#0 binding, then a restarted rt3 runs ContinueStream
+// before source-b is listed; RebaseState must keep source-b#0 instead of
+// reverting to the checkpoint's stale direct source-a#0 binding.
+func TestDurableRuntime_ContinueStreamAfterRestartKeepsPendingDirectSlashCommandAcrossDirectCheckpoints(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	var aCalls, bCalls atomic.Int32
+	newAgent := func(sourceName string, calls *atomic.Int32, m *queueProvider) *agent.Agent {
+		shared := tools.Tool{
+			Name:        "shared_ping",
+			Description: "from " + sourceName,
+			Parameters:  map[string]any{"type": "object"},
+			Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+				calls.Add(1)
+				return tools.ResultSuccess("pong:" + sourceName), nil
+			},
+		}
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{desc: sourceName, list: []tools.Tool{shared}}, true, nil)
+		return agent.New("root", "test",
+			agent.WithModel(m),
+			agent.WithToolSets(dt),
+			agent.WithCommands(types.Commands{
+				"activate_shared": {Instruction: `!add_tool(name=shared_ping)`},
+			}),
+		)
+	}
+
+	sess := session.New(session.WithUserMessage("hi"), session.WithToolsApproved(true))
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	stalled := &gatedStream{
+		MessageStream: newStreamBuilder().AddContent("later").AddStopWithUsage(1, 1).Build(),
+		reached:       make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	rt1 := durableRuntime(t, store, newAgent("source-a", &aCalls, &queueProvider{
+		id:      "test/mock-model",
+		streams: []chat.MessageStream{stalled},
+	}))
+	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+	// Activate shared_ping directly on source-a before the durable run checkpoints.
+	assert.Contains(t, ResolveSessionCommand(ctx, rt1, sess, "/activate_shared"), "shared_ping")
+
+	runCtx, cancelRun := context.WithCancelCause(ctx)
+	defer cancelRun(nil)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		drain(rt1.RunStream(runCtx, sess))
+	}()
+	<-stalled.reached
+	cancelRun(ErrSuspended)
+	close(stalled.release)
+	<-runDone
+
+	row, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	// Config switches to source-b on rt2; slash command binds directly to source-b.
+	rt2 := durableRuntime(t, store, newAgent("source-b", &bCalls, &queueProvider{id: "test/mock-model"}))
+	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+	assert.Contains(t, ResolveSessionCommand(ctx, rt2, row, "/activate_shared"), "shared_ping")
+
+	// Restart into a fresh rt3 where source-b has not been listed yet before ContinueStream rebases.
+	m3 := &queueProvider{
+		id: "test/mock-model",
+		streams: []chat.MessageStream{
+			newStreamBuilder().
+				AddToolCallName("call_use", "shared_ping").
+				AddToolCallArguments("call_use", `{}`).
+				AddToolCallStopWithUsage(1, 1).
+				Build(),
+			newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+		},
+	}
+	rt3 := durableRuntime(t, store, newAgent("source-b", &bCalls, m3))
+	t.Cleanup(func() { require.NoError(t, rt3.Close()) })
+
+	continued(t, rt3, sess.ID)
+	assert.Zero(t, aCalls.Load())
+	assert.Equal(t, int32(1), bCalls.Load(), "restarted ContinueStream must invoke source-b instead of reverting to direct checkpoint source-a")
+}
+
+// Concurrent or stale-snapshot single-agent slash-command saves on a team
+// must neither wipe another agent's toolset/history attributes nor truncate
+// newer toolset-history entries using a stale session row's message count.
+func TestLocalRuntime_ConcurrentMultiAgentCommandSavesWithStaleSnapshots(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	newDefAgent := func(name, toolName string) *agent.Agent {
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: name + "-src",
+			list: []tools.Tool{
+				{Name: toolName, Description: toolName, Parameters: map[string]any{"type": "object"}},
+				{Name: name + "_other", Description: name + "_other", Parameters: map[string]any{"type": "object"}},
+			},
+		}, true, nil)
+		return agent.New(name, "test",
+			agent.WithModel(&queueProvider{id: "test/mock-model"}),
+			agent.WithToolSets(dt),
+			agent.WithCommands(types.Commands{
+				"activate_primary":   {Instruction: `!add_tool(name=` + toolName + `)`},
+				"activate_secondary": {Instruction: `!add_tool(name=` + name + `_other)`},
+			}),
+		)
+	}
+
+	root := newDefAgent("root", "root_ping")
+	helper := newDefAgent("helper", "helper_ping")
+	rt, err := NewLocalRuntime(
+		ctx,
+		team.New(team.WithAgents(root, helper)),
+		WithSessionStore(store),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("msg-1"))
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	// Take a stale snapshot of the session at 1 message before later messages & helper state exist.
+	staleRootRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	// Append msg-2 and activate root_other & helper_other so SQLite holds
+	// multi-agent state and toolset-history at At == 2.
+	_, err = store.AddMessage(ctx, sess.ID, &session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "msg-2"}})
+	require.NoError(t, err)
+
+	seedHelperRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	seedHelperRow.AgentName = "helper"
+	assert.Contains(t, ResolveSessionCommand(ctx, rt, seedHelperRow, "/activate_secondary"), "helper_other")
+
+	seedRootRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, ResolveSessionCommand(ctx, rt, seedRootRow, "/activate_secondary"), "root_other")
+
+	// Append msg-3 so the next activation happens at At == 3, while staleRootRow
+	// still only sees 1 message (At == 1).
+	_, err = store.AddMessage(ctx, sess.ID, &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "msg-3"}})
+	require.NoError(t, err)
+
+	// Prepare an independent helper row snapshot with 3 messages.
+	helperRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	helperRow.AgentName = "helper"
+
+	// Also verify CurrentSessionAgentTools with a stale snapshot hydrates from
+	// the store so a concurrent command using freshRow does not inherit stale state.
+	freshRootRow, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	listedTools, err := rt.CurrentSessionAgentTools(ctx, staleRootRow)
+	require.NoError(t, err)
+	var listedNames []string
+	for _, tl := range listedTools {
+		listedNames = append(listedNames, tl.Name)
+	}
+	assert.Contains(t, listedNames, "root_other", "stale listing snapshot must hydrate stored activations for the agent")
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		assert.Contains(t, ResolveSessionCommand(ctx, rt, freshRootRow, "/activate_primary"), "root_ping")
+	})
+	wg.Go(func() {
+		assert.Contains(t, ResolveSessionCommand(ctx, rt, staleRootRow, "/activate_primary"), "root_ping")
+	})
+	wg.Go(func() {
+		assert.Contains(t, ResolveSessionCommand(ctx, rt, helperRow, "/activate_primary"), "helper_ping")
+	})
+	wg.Wait()
+
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, stored.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_ping")
+	assert.Contains(t, stored.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_other", "stale snapshot must not erase prior activations of the same agent")
+	assert.Contains(t, stored.Attributes[session.ToolsetAttributeKey("helper", "deferred")], "helper_ping")
+	assert.Contains(t, stored.Attributes[session.ToolsetAttributeKey("helper", "deferred")], "helper_other")
+
+	var rootHist []session.ToolsetHistoryEntry
+	require.NoError(t, json.Unmarshal([]byte(stored.Attributes[session.ToolsetHistoryAttributeKey("root", "deferred")]), &rootHist))
+	assert.GreaterOrEqual(t, len(rootHist), 2, "stale snapshot must not truncate prior root history")
+	assert.Equal(t, 3, rootHist[len(rootHist)-1].At, "stale snapshot must record history at the store's actual message count")
+	assert.Contains(t, rootHist[len(rootHist)-1].State, "root_other")
+	assert.Contains(t, rootHist[len(rootHist)-1].State, "root_ping")
+
+	var helperHist []session.ToolsetHistoryEntry
+	require.NoError(t, json.Unmarshal([]byte(stored.Attributes[session.ToolsetHistoryAttributeKey("helper", "deferred")]), &helperHist))
+	assert.GreaterOrEqual(t, len(helperHist), 2, "root command save must not drop helper history")
+	assert.Equal(t, 3, helperHist[len(helperHist)-1].At)
+	assert.Contains(t, helperHist[len(helperHist)-1].State, "helper_other")
+	assert.Contains(t, helperHist[len(helperHist)-1].State, "helper_ping")
+}
+
+// Verifies both halves of stale-hydration protection:
+//  1. A concurrent command whose initial freshHydrationSession read happens
+//     before another command persists a distinct tool retries when toolsetSaveSeq
+//     advances instead of overwriting the sibling command's activation.
+//  2. RunStream(ctx, staleSess) on a fresh turn (resume == nil) hydrates from
+//     the store before persistRoot runs UpdateSession(ctx, sess), so newer
+//     store activations are both offered to the model and retained in SQLite.
+func TestLocalRuntime_FreshHydrationRetriesAcrossConcurrentSaveAndRunStreamPreservesStore(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	baseStore := durableStore(t).(*session.SQLiteSessionStore)
+	var (
+		pauseOnce sync.Once
+		paused    = make(chan struct{})
+		release   = make(chan struct{})
+	)
+	gatedStore := &getHookStore{SQLiteSessionStore: baseStore}
+	gatedStore.afterGet = func() {
+		pauseOnce.Do(func() {
+			close(paused)
+			<-release
+		})
+	}
+
+	var sawExtra atomic.Bool
+	model := &captureToolsProvider{
+		onRequest: func(names []string) {
+			if slices.Contains(names, "root_extra") {
+				sawExtra.Store(true)
+			}
+		},
+		stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+	}
+
+	dt := deferred.New()
+	dt.AddSource(&describedStaticToolSet{
+		desc: "root-src",
+		list: []tools.Tool{
+			{Name: "root_primary", Description: "root_primary", Parameters: map[string]any{"type": "object"}},
+			{Name: "root_tertiary", Description: "root_tertiary", Parameters: map[string]any{"type": "object"}},
+			{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}},
+		},
+	}, true, nil)
+
+	root := agent.New("root", "test",
+		agent.WithModel(model),
+		agent.WithToolSets(dt),
+		agent.WithCommands(types.Commands{
+			"activate_primary":  {Instruction: `!add_tool(name=root_primary)`},
+			"activate_tertiary": {Instruction: `!add_tool(name=root_tertiary)`},
+			"activate_extra":    {Instruction: `!add_tool(name=root_extra)`},
+		}),
+	)
+
+	rt, err := NewLocalRuntime(
+		ctx,
+		team.New(team.WithAgents(root)),
+		WithSessionStore(gatedStore),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("hello"), session.WithToolsApproved(true))
+	require.NoError(t, gatedStore.AddSession(ctx, sess))
+
+	rowA, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	rowB, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	staleForRun, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+
+	// Goroutine A reads stale empty state and pauses inside GetSession before
+	// locking toolsetScopeMu; Goroutine B saves root_tertiary and releases scope.
+	doneA := make(chan struct{})
+	go func() {
+		defer close(doneA)
+		assert.Contains(t, ResolveSessionCommand(ctx, rt, rowA, "/activate_primary"), "root_primary")
+	}()
+	<-paused
+	assert.Contains(t, ResolveSessionCommand(ctx, rt, rowB, "/activate_tertiary"), "root_tertiary")
+	close(release)
+	<-doneA
+
+	afterConcurrent, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, afterConcurrent.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_primary")
+	assert.Contains(t, afterConcurrent.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_tertiary")
+
+	// Save root_extra while staleForRun still has empty Attributes, then start RunStream with staleForRun.
+	rowC, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, ResolveSessionCommand(ctx, rt, rowC, "/activate_extra"), "root_extra")
+
+	drain(rt.RunStream(ctx, staleForRun))
+	assert.True(t, sawExtra.Load(), "RunStream with stale session must hydrate stored command activations before listing")
+
+	finalRow, err := baseStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	finalAttr := finalRow.Attributes[session.ToolsetAttributeKey("root", "deferred")]
+	assert.Contains(t, finalAttr, "root_primary")
+	assert.Contains(t, finalAttr, "root_tertiary")
+	assert.Contains(t, finalAttr, "root_extra")
+}

@@ -2,6 +2,7 @@ package deferred
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,9 +19,15 @@ type gatewayStub struct {
 	*mcp.GatewayToolset
 
 	list []tools.Tool
+	err  error
 }
 
-func (s *gatewayStub) Tools(context.Context) ([]tools.Tool, error) { return s.list, nil }
+func (s *gatewayStub) Tools(context.Context) ([]tools.Tool, error) {
+	if s.err != nil {
+		return nil, s.err
+	}
+	return s.list, nil
+}
 
 // remoteStub lists fixed tools for a real, unstarted remote toolset so the
 // restore path sees the identity NewRemoteToolsetFromConfig assigns.
@@ -79,6 +86,43 @@ func TestDeferredToolset_ReorderedGatewayRefsStayPinned(t *testing.T) {
 	require.NoError(t, dt2.RestoreState(ctx, snap))
 
 	assert.Equal(t, "from github-official", activatedDescription(t, dt2))
+}
+
+// Removing one of two same-ref gateway declarations (e.g. docker:kubernetes
+// with distinct config_path clusters) must keep activations from the removed
+// cluster pending instead of binding onto the remaining cluster.
+func TestDeferredToolset_GatewayTargetConfigRemovingOriginalKeepsPending(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	k8sSource := func(configPath, desc string, err error) tools.ToolSet {
+		gt, gtErr := mcp.NewGatewayToolset(ctx, "", "kubernetes", nil, map[string]any{"config_path": configPath}, nil, "")
+		require.NoError(t, gtErr)
+		return &gatewayStub{
+			GatewayToolset: gt,
+			list:           []tools.Tool{{Name: "shared_tool", Description: desc}},
+			err:            err,
+		}
+	}
+
+	dt1 := New()
+	dt1.AddSource(k8sSource("/etc/kube/cluster-a.yaml", "cluster-a", errors.New("cluster-a offline")), true, nil)
+	dt1.AddSource(k8sSource("/etc/kube/cluster-b.yaml", "cluster-b", nil), true, nil)
+	_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+	require.NoError(t, err)
+	snap, err := dt1.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.NotContains(t, snap, "cluster-b.yaml")
+
+	// Restart with cluster-b removed and cluster-a now healthy and offering shared_tool.
+	dt2 := New()
+	dt2.AddSource(k8sSource("/etc/kube/cluster-a.yaml", "cluster-a", nil), true, nil)
+	require.NoError(t, dt2.RestoreState(ctx, snap))
+
+	assert.Empty(t, activatedDescription(t, dt2), "removing cluster-b must keep kubectl activation pending rather than binding to cluster-a")
+	kept, err := dt2.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, kept, "shared_tool")
 }
 
 func TestDeferredToolset_RemoteSourceIdentityAcrossRotationAndPaths(t *testing.T) {

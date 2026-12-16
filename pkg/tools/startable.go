@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -34,6 +35,11 @@ type SourceIdentifier interface {
 func ToolSetSourceIdentity(ts ToolSet) string {
 	if id, ok := As[SourceIdentifier](ts); ok {
 		if s := id.SourceIdentity(); s != "" {
+			if _, selfNamed := id.(Named); !selfNamed {
+				if name := GetName(ts); name != "" && name != s && !containsSourceName(s, name) {
+					return s + " name=" + name
+				}
+			}
 			return s
 		}
 	}
@@ -42,6 +48,13 @@ func ToolSetSourceIdentity(ts ToolSet) string {
 		return desc + " name=" + name
 	}
 	return desc
+}
+
+func containsSourceName(identity, name string) bool {
+	token := "name=" + name
+	return strings.Contains(identity, token+" ") ||
+		strings.Contains(identity, token+")") ||
+		strings.HasSuffix(identity, token)
 }
 
 // DescribeToolSet returns a short description for ts suitable for user-visible

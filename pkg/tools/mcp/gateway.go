@@ -52,8 +52,13 @@ func NewGatewayToolset(_ context.Context, name, mcpServerName string, secrets []
 	inner := NewToolsetCommand(name, "docker", nil, nil, cwd, policy...)
 	inner.description = "mcp(ref=" + mcpServerName + ")"
 	// Every gateway runs the same docker command, so the stdio identity
-	// cannot tell two refs apart; identify the toolset by its catalog ref.
-	inner.sourceIdentity = buildGatewayIdentity(name, mcpServerName)
+	// cannot tell two refs or target configs apart; identify the toolset by
+	// its catalog ref and target configuration.
+	var cfg []byte
+	if config != nil {
+		cfg = configData
+	}
+	inner.sourceIdentity = buildGatewayIdentity(name, mcpServerName, cfg, cwd)
 	return &GatewayToolset{
 		Toolset:       inner,
 		mcpServerName: mcpServerName,

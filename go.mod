@@ -63,7 +63,7 @@ require (
 	github.com/natefinch/atomic v1.0.1
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/rivo/uniseg v0.4.7
-	github.com/rumpl/harness v0.0.0-20261208231404-ae16c0824f26
+	github.com/rumpl/harness v0.0.0-20261215112732-6e33551774d5
 	github.com/rumpl/keepawake v0.1.0
 	github.com/spf13/cobra v1.10.2
 	github.com/spf13/pflag v1.1.0

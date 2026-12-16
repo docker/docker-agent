@@ -164,6 +164,34 @@ func TestToolsetSourceIdentity_GatewayRefs(t *testing.T) {
 	assert.Check(t, github.SourceIdentity() != notion.SourceIdentity())
 	assert.Check(t, is.Equal(github.SourceIdentity(), newGateway("", "github-official").SourceIdentity()))
 	assert.Check(t, is.Equal(newGateway("gh", "github-official").SourceIdentity(), "mcp(ref=github-official name=gh)"))
+
+	clusterA, err := NewGatewayToolset(t.Context(), "", "kubernetes", nil, map[string]any{
+		"config_path": "/secret/kubeconfig-cluster-a",
+		"namespace":   "prod-a",
+	}, nil, "")
+	assert.NilError(t, err)
+	clusterB, err := NewGatewayToolset(t.Context(), "", "kubernetes", nil, map[string]any{
+		"config_path": "/secret/kubeconfig-cluster-b",
+		"namespace":   "prod-b",
+	}, nil, "")
+	assert.NilError(t, err)
+	assert.Check(t, clusterA.SourceIdentity() != clusterB.SourceIdentity())
+	assert.Check(t, !strings.Contains(clusterA.SourceIdentity(), "kubeconfig-cluster-a"))
+	assert.Check(t, !strings.Contains(clusterB.SourceIdentity(), "kubeconfig-cluster-b"))
+
+	rebuiltA, err := NewGatewayToolset(t.Context(), "", "kubernetes", nil, map[string]any{
+		"namespace":   "prod-a",
+		"config_path": "/secret/kubeconfig-cluster-a",
+	}, nil, "")
+	assert.NilError(t, err)
+	assert.Check(t, is.Equal(clusterA.SourceIdentity(), rebuiltA.SourceIdentity()))
+
+	dirA, err := NewGatewayToolset(t.Context(), "", "kubernetes", nil, nil, nil, "/work/cluster-a")
+	assert.NilError(t, err)
+	dirB, err := NewGatewayToolset(t.Context(), "", "kubernetes", nil, nil, nil, "/work/cluster-b")
+	assert.NilError(t, err)
+	assert.Check(t, dirA.SourceIdentity() != dirB.SourceIdentity())
+	assert.Check(t, !strings.Contains(dirA.SourceIdentity(), "cluster-a"))
 }
 
 func TestToolsetSourceIdentity_RemoteStableAcrossCredentialRotation(t *testing.T) {
@@ -186,6 +214,12 @@ func TestToolsetSourceIdentity_RemoteStableAcrossCredentialRotation(t *testing.T
 
 	otherPath := remote("https://mcp.example.com/other?key=${env.API_KEY}", testEnvProvider{"API_KEY": "rotating-key-one"})
 	assert.Check(t, before.SourceIdentity() != otherPath.SourceIdentity())
+
+	directBefore := NewRemoteToolset("", "https://user:pass1@MCP.Example.com/sse?project_ref=p1&token=old#a", "sse", nil, nil)
+	directAfter := NewRemoteToolset("", "https://user:pass2@mcp.example.com/sse?token=new&project_ref=p1#b", "sse", nil, nil)
+	assert.Check(t, is.Equal(directBefore.SourceIdentity(), directAfter.SourceIdentity()))
+	assert.Check(t, !strings.Contains(directBefore.SourceIdentity(), "old"))
+	assert.Check(t, !strings.Contains(directBefore.SourceIdentity(), "pass1"))
 }
 
 func TestRemoteEndpoint_KeepsServerDropsCredentials(t *testing.T) {

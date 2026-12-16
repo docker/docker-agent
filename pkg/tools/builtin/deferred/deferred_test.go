@@ -958,6 +958,35 @@ func TestDeferredToolset_RebaseStateKeepsDirectActivationsOnly(t *testing.T) {
 	listed, err = dt.Tools(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_command"}, catalogNames(listed))
+
+	// Direct slash-command activation on a distinct source preserves its own
+	// source even when the checkpoint already carries the same tool name on an
+	// unavailable source.
+	alt := New()
+	alt.AddSource(&describedMockToolSet{
+		desc:        "source-b",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "from_checkpoint", Description: "from source B", Handler: handler}}},
+	}, true, nil)
+	_, err = alt.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "from_checkpoint"})
+	require.NoError(t, err)
+	staleCP := `[{"name":"from_checkpoint","source":"source-a#0"}]`
+	require.NoError(t, alt.RebaseState(ctx, staleCP))
+	listed, err = alt.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_checkpoint"}, catalogNames(listed))
+	altSnap, err := alt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"from_checkpoint","source":"source-b#0","direct":true}]`, altSnap)
+
+	// When the newer direct activation is itself still pending (unlisted
+	// source-b after a restart), rebasing onto a direct checkpoint from
+	// source-a must keep the newer source-b binding rather than reverting to a.
+	restarted := New()
+	require.NoError(t, restarted.RestoreState(ctx, `[{"name":"from_checkpoint","source":"source-b#0","direct":true}]`))
+	require.NoError(t, restarted.RebaseState(ctx, `[{"name":"from_checkpoint","source":"source-a#0","direct":true}]`))
+	restartedSnap, err := restarted.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"from_checkpoint","source":"source-b#0","direct":true}]`, restartedSnap)
 }
 
 // A slash command that confirms a run's in-flight activation takes it over:
@@ -1213,37 +1242,58 @@ func TestDeferredToolset_DiscardedCallKeepsTheRestoreItTookUp(t *testing.T) {
 	// Both sources offer x, so the restore stays pending.
 	require.NoError(t, dt.RestoreState(ctx, `[{"name":"x","source":"same#1"}]`))
 
-	callCtx := tools.WithStateCallID(ctx, "call_1")
-	out, err := dt.handleAddTool(callCtx, AddToolArgs{Name: "x"})
+	// Parallel journaled add_tool calls taking up the same pending restore must
+	// keep the original pending binding until a call commits, and survive both
+	// calls being discarded.
+	call1Ctx := tools.WithStateCallID(ctx, "call_1")
+	call2Ctx := tools.WithStateCallID(ctx, "call_2")
+	out1, err := dt.handleAddTool(call1Ctx, AddToolArgs{Name: "x"})
 	require.NoError(t, err)
-	require.Contains(t, out.Output, "has been activated")
-	dt.DiscardCallState(callCtx, "call_1")
+	require.Contains(t, out1.Output, "has been activated")
+	out2, err := dt.handleAddTool(call2Ctx, AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	require.Contains(t, out2.Output, "already active")
 
+	snapBeforeCommit, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"x","source":"same#1"}]`, snapBeforeCommit, "uncommitted parallel calls must keep pending restore in sibling checkpoints")
+
+	dt.DiscardCallState(call1Ctx, "call_1")
+	snapAfterFirstDiscard, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"x","source":"same#1"}]`, snapAfterFirstDiscard)
+
+	dt.DiscardCallState(call2Ctx, "call_2")
 	snap, err := dt.SnapshotState(ctx)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"name":"x","source":"same#1"}]`, snap, "the restore must survive the discarded call")
+	assert.JSONEq(t, `[{"name":"x","source":"same#1"}]`, snap, "the restore must survive both discarded calls")
 
 	// Committed, the call's activation replaces the restore.
-	_, err = dt.handleAddTool(tools.WithStateCallID(ctx, "call_2"), AddToolArgs{Name: "x"})
+	_, err = dt.handleAddTool(tools.WithStateCallID(ctx, "call_3"), AddToolArgs{Name: "x"})
 	require.NoError(t, err)
-	dt.CommitCallState(ctx, "call_2")
+	dt.CommitCallState(ctx, "call_3")
 	snap, err = dt.SnapshotState(ctx)
 	require.NoError(t, err)
 	assert.JSONEq(t, `[{"name":"x","source":"same#0"}]`, snap)
 }
 
-// A restore whose source's declaration index is gone, because declarations
-// of one identity were merged, binds to the one source of that identity left.
-func TestDeferredToolset_RestoreFromAMergedDeclarationBinds(t *testing.T) {
+// Removing one declaration that shared an identity with another (e.g. two
+// unnamed declarations) must keep activations saved against #1 pending instead
+// of binding them onto the remaining #0 declaration.
+func TestDeferredToolset_RemovingOriginalSameIdentityDeclarationKeepsPending(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
 
 	dt := New()
-	dt.AddSource(&describedMockToolSet{desc: "same", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "y", Description: "Y"}}}}, true, nil)
+	dt.AddSource(&describedMockToolSet{desc: "same", mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "y", Description: "other"}}}}, true, nil)
 	require.NoError(t, dt.RestoreState(ctx, `[{"name":"y","source":"same#1"}]`))
 	listed, err := dt.Tools(ctx)
 	require.NoError(t, err)
-	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "y"}, catalogNames(listed))
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool}, catalogNames(listed))
+
+	kept, err := dt.SnapshotState(ctx)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"y","source":"same#1"}]`, kept)
 }
 
 // deadlineMockToolSet fails every listing, recording whether it was bounded.

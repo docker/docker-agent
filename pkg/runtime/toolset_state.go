@@ -97,7 +97,7 @@ func (r *LocalRuntime) saveAgentToolsetState(ctx context.Context, sess *session.
 
 	changed := r.snapshotAgentToolsetState(ctx, sess, a)
 	if changed && persist && !sess.IsSubSession() && r.sessionStore != nil {
-		if err := r.persistToolsetAttributes(context.WithoutCancel(ctx), sess); err != nil {
+		if err := r.persistAgentToolsetState(context.WithoutCancel(ctx), sess, a); err != nil {
 			slog.WarnContext(ctx, "Failed to persist toolset state",
 				"session_id", sess.ID, "agent", a.Name(), "error", err)
 		}
@@ -136,7 +136,7 @@ func (r *LocalRuntime) storeWithLiveToolsetState(ctx context.Context, sess *sess
 	agents := r.teamAgents()
 	if adopt {
 		entry.mu.Lock()
-		r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, agents, true)
+		r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, nil, agents, true)
 		entry.mu.Unlock()
 	}
 	entry.saveMu.Lock()
@@ -147,7 +147,11 @@ func (r *LocalRuntime) storeWithLiveToolsetState(ctx context.Context, sess *sess
 			changed = true
 		}
 	}
-	return store(changed)
+	err := store(changed)
+	if err == nil {
+		r.toolsetSaveSeq.Add(1)
+	}
+	return err
 }
 
 // pinSessionToolsetScope holds a session's live toolset scope while a durable
@@ -165,6 +169,43 @@ func (r *LocalRuntime) pinSessionToolsetScope(ctx context.Context, sessionID str
 	}
 }
 
+func (r *LocalRuntime) persistAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent) error {
+	if r.sessionStore == nil || sess == nil || a == nil || sess.IsSubSession() {
+		return nil
+	}
+	fresh, err := r.sessionStore.GetSession(ctx, sess.ID)
+	if errors.Is(err, session.ErrNotFound) {
+		if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+			return err
+		}
+		r.toolsetSaveSeq.Add(1)
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// Reload onto the stored row so stale caller snapshots preserve other
+	// agents' attributes and compute toolset-history positions from full history.
+	if fresh != sess && !r.snapshotAgentToolsetState(tools.WithStateScope(ctx, sess.ID), fresh, a) {
+		return nil
+	}
+	origin, attrs := fresh.AgentToolsetStateSnapshot(a.Name())
+	if updater, ok := r.sessionStore.(session.ToolsetAttributeUpdater); ok {
+		err := updater.UpdateAgentToolsetAttributes(ctx, sess.ID, origin, a.Name(), attrs)
+		if !errors.Is(err, session.ErrNotFound) {
+			if err == nil {
+				r.toolsetSaveSeq.Add(1)
+			}
+			return err
+		}
+	}
+	if err := r.sessionStore.UpdateSession(ctx, fresh); err != nil {
+		return err
+	}
+	r.toolsetSaveSeq.Add(1)
+	return nil
+}
+
 func (r *LocalRuntime) persistToolsetAttributes(ctx context.Context, sess *session.Session) error {
 	if r.sessionStore == nil || sess == nil || sess.IsSubSession() {
 		return nil
@@ -173,19 +214,30 @@ func (r *LocalRuntime) persistToolsetAttributes(ctx context.Context, sess *sessi
 	if updater, ok := r.sessionStore.(session.ToolsetAttributeUpdater); ok {
 		err := updater.UpdateToolsetAttributes(ctx, sess.ID, origin, attrs)
 		if !errors.Is(err, session.ErrNotFound) {
+			if err == nil {
+				r.toolsetSaveSeq.Add(1)
+			}
 			return err
 		}
 	} else {
 		fresh, err := r.sessionStore.GetSession(ctx, sess.ID)
 		if err == nil {
 			fresh.ReplaceToolsetAttributes(attrs)
-			return r.sessionStore.UpdateSession(ctx, fresh)
+			if err := r.sessionStore.UpdateSession(ctx, fresh); err != nil {
+				return err
+			}
+			r.toolsetSaveSeq.Add(1)
+			return nil
 		}
 		if !errors.Is(err, session.ErrNotFound) {
 			return err
 		}
 	}
-	return r.sessionStore.UpdateSession(ctx, sess)
+	if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+		return err
+	}
+	r.toolsetSaveSeq.Add(1)
+	return nil
 }
 
 func (r *LocalRuntime) commitToolsetCallState(ctx context.Context, sess *session.Session, a *agent.Agent, callID string) {
@@ -228,10 +280,33 @@ func (r *LocalRuntime) liveToolsetScope(sessID string) *sessionToolsetScope {
 	return r.toolsetScopes[sessID]
 }
 
+func (r *LocalRuntime) hydrationSource(sess, fresh *session.Session, a *agent.Agent) *session.Session {
+	if fresh != nil && a != nil {
+		if _, freshAttrs := fresh.AgentToolsetStateSnapshot(a.Name()); len(freshAttrs) > 0 {
+			return fresh
+		}
+	}
+	return sess
+}
+
+func hasUnhydratedAgent(entry *sessionToolsetScope, agents []*agent.Agent) bool {
+	for _, a := range agents {
+		if a == nil {
+			continue
+		}
+		if _, hydrated := entry.hydrated[a.Name()]; !hydrated {
+			return true
+		}
+	}
+	return false
+}
+
 // hydrateLocked restores the persisted state of each agent not yet restored
 // into the live scope. When continuing, it also rebases agents an earlier
-// holder already restored onto sess's state. entry.mu must be held.
-func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent, continuing bool) {
+// holder already restored onto sess's state. When fresh is provided (for a
+// non-continuing hydration), any agent with persisted attributes in fresh uses
+// fresh instead of a potentially stale caller sess. entry.mu must be held.
+func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess, fresh *session.Session, agents []*agent.Agent, continuing bool) {
 	for _, a := range agents {
 		if a == nil {
 			continue
@@ -240,14 +315,29 @@ func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetS
 		if hydrated && !continuing {
 			continue
 		}
+		source := sess
+		if !continuing {
+			source = r.hydrationSource(sess, fresh, a)
+		}
 		// Rebasing a scope that holds nothing restores; one that holds a
 		// shared toolset's state for another agent keeps its slash-command part.
-		r.restoreAgentToolsetState(ctx, sess, a, continuing)
+		r.restoreAgentToolsetState(ctx, source, a, continuing)
 		if entry.hydrated == nil {
 			entry.hydrated = make(map[string]struct{})
 		}
 		entry.hydrated[a.Name()] = struct{}{}
 	}
+}
+
+func (r *LocalRuntime) freshHydrationSession(ctx context.Context, sess *session.Session, agents []*agent.Agent, continuing bool) *session.Session {
+	if continuing || len(agents) == 0 || sess == nil || sess.IsSubSession() || r.sessionStore == nil {
+		return nil
+	}
+	fresh, err := r.sessionStore.GetSession(ctx, sess.ID)
+	if err != nil || fresh == nil || fresh == sess {
+		return nil
+	}
+	return fresh
 }
 
 // hydrateSessionAgent restores a's persisted state into the session's live
@@ -256,17 +346,35 @@ func (r *LocalRuntime) hydrateSessionAgent(ctx context.Context, sess *session.Se
 	if sess == nil || a == nil {
 		return
 	}
-	entry := r.liveToolsetScope(sess.ID)
-	if entry == nil {
-		r.restoreAgentToolsetState(ctx, sess, a, false)
+	agents := []*agent.Agent{a}
+	trackSave := !sess.IsSubSession() && r.sessionStore != nil
+	for {
+		var seq uint64
+		if trackSave {
+			seq = r.toolsetSaveSeq.Load()
+		}
+		fresh := r.freshHydrationSession(ctx, sess, agents, false)
+		entry := r.liveToolsetScope(sess.ID)
+		if entry == nil {
+			if trackSave && r.toolsetSaveSeq.Load() != seq {
+				continue
+			}
+			r.restoreAgentToolsetState(ctx, r.hydrationSource(sess, fresh, a), a, false)
+			return
+		}
+		entry.mu.Lock()
+		if entry.retired {
+			entry.mu.Unlock()
+			continue
+		}
+		if trackSave && hasUnhydratedAgent(entry, agents) && r.toolsetSaveSeq.Load() != seq {
+			entry.mu.Unlock()
+			continue
+		}
+		r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, fresh, agents, false)
+		entry.mu.Unlock()
 		return
 	}
-	entry.mu.Lock()
-	defer entry.mu.Unlock()
-	if entry.retired {
-		return
-	}
-	r.hydrateLocked(tools.WithStateScope(ctx, sess.ID), entry, sess, []*agent.Agent{a}, false)
 }
 
 // teamAgents returns every agent of the runtime's team.
@@ -295,6 +403,15 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 		return
 	}
 	sessID := sess.ID
+	trackSave := !continuing && len(agents) > 0 && !sess.IsSubSession() && r.sessionStore != nil
+	var (
+		seq   uint64
+		fresh *session.Session
+	)
+	if trackSave {
+		seq = r.toolsetSaveSeq.Load()
+		fresh = r.freshHydrationSession(ctx, sess, agents, continuing)
+	}
 	for {
 		r.toolsetScopeMu.Lock()
 		if r.toolsetScopes == nil {
@@ -312,8 +429,18 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 			entry.mu.Unlock()
 			continue
 		}
+		if trackSave && hasUnhydratedAgent(entry, agents) && r.toolsetSaveSeq.Load() != seq {
+			if entry.refs == 0 {
+				entry.retired = true
+				r.retireSessionToolsetScope(sessID, entry)
+			}
+			entry.mu.Unlock()
+			seq = r.toolsetSaveSeq.Load()
+			fresh = r.freshHydrationSession(ctx, sess, agents, continuing)
+			continue
+		}
 		entry.refs++
-		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, agents, continuing)
+		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, fresh, agents, continuing)
 		entry.mu.Unlock()
 		return
 	}

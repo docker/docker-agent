@@ -40,3 +40,30 @@ func TestAgentsAPIEntry_SingleAndMultiAgent(t *testing.T) {
 	assert.True(t, agent.Multi)
 	assert.Equal(t, "lead", agent.Description)
 }
+
+func TestAgentsAPIEntry_UsesRootAgentWhenItIsNotFirst(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{Agents: latest.Agents{
+		{Name: "helper", Description: "helper description"},
+		{Name: "root", Description: "root description"},
+	}}
+
+	entry, ok := agentsAPIEntry("team", cfg)
+	require.True(t, ok)
+	assert.True(t, entry.Multi)
+	assert.Equal(t, "root description", entry.Description)
+}
+
+func TestAgentsAPIEntry_FallsBackToFirstAgentWhenRootIsAbsent(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{Agents: latest.Agents{
+		{Name: "helper", Description: "first description"},
+		{Name: "reviewer", Description: "second description"},
+	}}
+
+	entry, ok := agentsAPIEntry("team", cfg)
+	require.True(t, ok)
+	assert.Equal(t, "first description", entry.Description)
+}

@@ -363,7 +363,7 @@ func newRemoteToolset(
 		mcpClient:      newRemoteClient(urlString, transport, headers, tokenStore, oauthConfig, allowPrivateIPs, env),
 		logID:          sanitizeRemoteAddress(urlString),
 		description:    desc,
-		sourceIdentity: buildRemoteIdentity(name, urlString, transport),
+		sourceIdentity: buildRemoteIdentity(name, remoteEndpoint(urlString), transport),
 		callTimeout:    firstOrZero(policy).CallTimeout,
 	}
 	ts.supervisor = newSupervisor(ts, remotePolicy(firstOrZero(policy)))
@@ -589,69 +589,33 @@ func buildRemoteDescription(rawURL, transport string) string {
 }
 
 // buildGatewayIdentity identifies a catalog (ref: docker:...) toolset by its
-// server ref, which is stable across declaration reordering and carries no
-// secrets.
-func buildGatewayIdentity(name, mcpServerName string) string {
+// server ref plus an opaque digest of target configuration and working directory
+// when set, distinguishing multiple declarations of the same ref (such as two
+// docker:kubernetes clusters) without persisting config paths or secrets.
+func buildGatewayIdentity(name, mcpServerName string, configData []byte, cwd string) string {
+	var parts []string
+	parts = append(parts, "ref="+mcpServerName)
 	if name != "" {
-		return fmt.Sprintf("mcp(ref=%s name=%s)", mcpServerName, name)
+		parts = append(parts, "name="+name)
 	}
-	return "mcp(ref=" + mcpServerName + ")"
-}
-
-// credentialQueryParams are the query parameters, by whole name and case
-// insensitive, the source identity leaves out: they rotate on the same server.
-// Any other parameter may pick the target, as Supabase's project_ref does, so
-// it stays; an unlisted credential then unbinds on rotation, never misbinds.
-var credentialQueryParams = map[string]struct{}{
-	"access-token":         {},
-	"access_token":         {},
-	"accesstoken":          {},
-	"api-key":              {},
-	"api-token":            {},
-	"api_key":              {},
-	"api_token":            {},
-	"apikey":               {},
-	"apitoken":             {},
-	"auth":                 {},
-	"auth_token":           {},
-	"client_secret":        {},
-	"jwt":                  {},
-	"key":                  {},
-	"password":             {},
-	"secret":               {},
-	"sig":                  {},
-	"signature":            {},
-	"token":                {},
-	"x-amz-credential":     {},
-	"x-amz-security-token": {},
-	"x-amz-signature":      {},
+	if len(configData) > 0 || cwd != "" {
+		h := sha256.New()
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(cwd)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(cwd))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(configData)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(configData)
+		parts = append(parts, "cfg="+hex.EncodeToString(h.Sum(nil)))
+	}
+	return "mcp(" + strings.Join(parts, " ") + ")"
 }
 
 // remoteEndpoint returns what of a resolved remote URL names its server and
 // target: scheme, host, path and the non-credential query, in canonical order.
-// What does not parse is kept whole, which can only unbind, never misbind.
 func remoteEndpoint(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	endpoint := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host) + u.Opaque + u.EscapedPath()
-	query, err := url.ParseQuery(u.RawQuery)
-	if err != nil {
-		// u.Query would drop the pairs it cannot parse, and with them
-		// whatever they route to.
-		return endpoint + "?" + u.RawQuery
-	}
-	for name := range query {
-		if _, ok := credentialQueryParams[strings.ToLower(name)]; ok {
-			query.Del(name)
-		}
-	}
-	if len(query) > 0 {
-		// Encode sorts by name, so reordered parameters keep the identity.
-		endpoint += "?" + query.Encode()
-	}
-	return endpoint
+	return tools.CanonicalEndpointURL(rawURL)
 }
 
 // buildRemoteIdentity constructs a stable, opaque identity for a remote

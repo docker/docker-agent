@@ -31,21 +31,39 @@ type ToolsetHistoryEntry struct {
 	State        string `json:"state"`
 }
 
+func encodeToolsetAgentName(agentName string) string {
+	if !strings.ContainsAny(agentName, "%.") {
+		return agentName
+	}
+	return strings.NewReplacer("%", "%25", ".", "%2E").Replace(agentName)
+}
+
 // ToolsetAttributeKey returns the Session.Attributes key for an agent toolset state.
 func ToolsetAttributeKey(agentName, stateKey string) string {
-	return ToolsetAttributePrefix + agentName + "." + stateKey
+	return ToolsetAttributePrefix + encodeToolsetAgentName(agentName) + "." + stateKey
 }
 
 // ToolsetHistoryAttributeKey returns the Session.Attributes key storing the
 // branch/fork position history for an agent toolset state.
 func ToolsetHistoryAttributeKey(agentName, stateKey string) string {
-	return ToolsetHistoryAttributePrefix + agentName + "." + stateKey
+	return ToolsetHistoryAttributePrefix + encodeToolsetAgentName(agentName) + "." + stateKey
 }
 
 // IsToolsetAttributeKey reports whether key belongs to runtime-managed toolset
 // persistence (current state or branch timeline history).
 func IsToolsetAttributeKey(key string) bool {
 	return strings.HasPrefix(key, ToolsetAttributePrefix) || strings.HasPrefix(key, ToolsetHistoryAttributePrefix)
+}
+
+// IsAgentToolsetAttributeKey reports whether key belongs to runtime-managed
+// toolset persistence for agentName (or any agent when agentName is empty).
+func IsAgentToolsetAttributeKey(key, agentName string) bool {
+	if agentName == "" {
+		return IsToolsetAttributeKey(key)
+	}
+	encoded := encodeToolsetAgentName(agentName)
+	return strings.HasPrefix(key, ToolsetAttributePrefix+encoded+".") ||
+		strings.HasPrefix(key, ToolsetHistoryAttributePrefix+encoded+".")
 }
 
 // SetToolsetState atomically updates the persisted snapshot and transcript
@@ -175,21 +193,21 @@ func (s *Session) ReplaceToolsetAttributes(attrs map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	replaceToolsetAttributesLocked(s, attrs)
+	replaceToolsetAttributesLocked(s, "", attrs)
 }
 
-func replaceToolsetAttributesLocked(s *Session, attrs map[string]string) {
+func replaceToolsetAttributesLocked(s *Session, agentName string, attrs map[string]string) {
 	if s.Attributes == nil && len(attrs) == 0 {
 		return
 	}
 
 	for k := range s.Attributes {
-		if IsToolsetAttributeKey(k) {
+		if IsAgentToolsetAttributeKey(k, agentName) {
 			delete(s.Attributes, k)
 		}
 	}
 	for k, v := range attrs {
-		if !IsToolsetAttributeKey(k) {
+		if !IsAgentToolsetAttributeKey(k, agentName) {
 			continue
 		}
 		if s.Attributes == nil {
@@ -199,9 +217,28 @@ func replaceToolsetAttributesLocked(s *Session, attrs map[string]string) {
 	}
 }
 
+// ReplaceToolsetAttributesForAgent updates only runtime-managed toolset
+// attributes for agentName in s (or all agents when agentName is empty).
+func ReplaceToolsetAttributesForAgent(s *Session, agentName string, attrs map[string]string) {
+	if s == nil {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	replaceToolsetAttributesLocked(s, agentName, attrs)
+}
+
 // ToolsetStateSnapshot atomically returns s.Origin and a copy of all
 // runtime-managed toolset attributes on s.
 func (s *Session) ToolsetStateSnapshot() (origin string, attrs map[string]string) {
+	return s.AgentToolsetStateSnapshot("")
+}
+
+// AgentToolsetStateSnapshot atomically returns s.Origin and a copy of the
+// runtime-managed toolset attributes for agentName (or all agents when empty).
+func (s *Session) AgentToolsetStateSnapshot(agentName string) (origin string, attrs map[string]string) {
 	if s == nil {
 		return "", nil
 	}
@@ -210,7 +247,7 @@ func (s *Session) ToolsetStateSnapshot() (origin string, attrs map[string]string
 	defer s.mu.RUnlock()
 
 	for k, v := range s.Attributes {
-		if !IsToolsetAttributeKey(k) {
+		if !IsAgentToolsetAttributeKey(k, agentName) {
 			continue
 		}
 		if attrs == nil {
@@ -225,6 +262,7 @@ func (s *Session) ToolsetStateSnapshot() (origin string, attrs map[string]string
 // session without overwriting unrelated metadata columns or host attributes.
 type ToolsetAttributeUpdater interface {
 	UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error
+	UpdateAgentToolsetAttributes(ctx context.Context, sessionID, origin, agentName string, attrs map[string]string) error
 }
 
 // reconcileBranchedToolsetAttributes adjusts toolset attributes on a newly

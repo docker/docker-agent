@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 var (
@@ -161,6 +162,9 @@ type InMemorySessionStore struct {
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
+	todoListMu       sync.Mutex
+	todoLists        map[string]map[TodoListKey]todo.List
+	todoListOwners   map[string]string
 	messageID        atomic.Int64 // counter for message IDs, incremented via Add(1)
 }
 
@@ -275,6 +279,8 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	s.scratchpadMu.Lock()
 	defer s.scratchpadMu.Unlock()
+	s.todoListMu.Lock()
+	defer s.todoListMu.Unlock()
 	pending := []string{id}
 	seen := make(map[string]struct{})
 	for len(pending) > 0 {
@@ -307,6 +313,7 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 			delete(s.scratchpadOwners, sessionID)
 		}
 	}
+	s.deleteTodoListsLocked(seen)
 	return nil
 }
 
@@ -381,7 +388,13 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 
 // UpdateToolsetAttributes updates only runtime-managed toolset attributes on
 // an existing in-memory session without overwriting unrelated fields.
-func (s *InMemorySessionStore) UpdateToolsetAttributes(_ context.Context, sessionID, origin string, attrs map[string]string) error {
+func (s *InMemorySessionStore) UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error {
+	return s.UpdateAgentToolsetAttributes(ctx, sessionID, origin, "", attrs)
+}
+
+// UpdateAgentToolsetAttributes updates runtime-managed toolset attributes for
+// agentName (or all agents when agentName is empty) without overwriting other agents.
+func (s *InMemorySessionStore) UpdateAgentToolsetAttributes(_ context.Context, sessionID, origin, agentName string, attrs map[string]string) error {
 	if sessionID == "" {
 		return ErrEmptyID
 	}
@@ -396,7 +409,7 @@ func (s *InMemorySessionStore) UpdateToolsetAttributes(_ context.Context, sessio
 	if existing.Origin != origin {
 		return fmt.Errorf("update session %q: %w", sessionID, ErrOriginMismatch)
 	}
-	replaceToolsetAttributesLocked(existing, attrs)
+	replaceToolsetAttributesLocked(existing, agentName, attrs)
 	return nil
 }
 
@@ -845,7 +858,10 @@ func scanSession(scanner interface {
 	}
 
 	if instructionContextJSON.Valid && instructionContextJSON.String != "" {
-		sess.InstructionContext = &InstructionContextState{}
+		sess.InstructionContext = &InstructionContextState{
+			Initial: make(map[string]InstructionValue),
+			Current: make(map[string]InstructionValue),
+		}
 		if err := json.Unmarshal([]byte(instructionContextJSON.String), sess.InstructionContext); err != nil {
 			return nil, err
 		}
@@ -1170,6 +1186,9 @@ func deleteSessionTreeTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM think_scratchpad WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM todo_lists WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
 	if err != nil {
 		return err
@@ -1316,6 +1335,13 @@ func (s *SQLiteSessionStore) SetSessionStarred(ctx context.Context, id string, s
 // SQLite without overwriting unrelated columns such as starred, title, or host
 // attributes.
 func (s *SQLiteSessionStore) UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error {
+	return s.UpdateAgentToolsetAttributes(ctx, sessionID, origin, "", attrs)
+}
+
+// UpdateAgentToolsetAttributes persists runtime-managed toolset attributes for
+// agentName (or all agents when agentName is empty) inside a transaction so other
+// agents' attributes are never removed.
+func (s *SQLiteSessionStore) UpdateAgentToolsetAttributes(ctx context.Context, sessionID, origin, agentName string, attrs map[string]string) error {
 	if sessionID == "" {
 		return ErrEmptyID
 	}
@@ -1346,12 +1372,12 @@ func (s *SQLiteSessionStore) UpdateToolsetAttributes(ctx context.Context, sessio
 		}
 	}
 	for k := range merged {
-		if IsToolsetAttributeKey(k) {
+		if IsAgentToolsetAttributeKey(k, agentName) {
 			delete(merged, k)
 		}
 	}
 	for k, v := range attrs {
-		if IsToolsetAttributeKey(k) {
+		if IsAgentToolsetAttributeKey(k, agentName) {
 			merged[k] = v
 		}
 	}

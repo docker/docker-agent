@@ -54,6 +54,9 @@ type Provider struct {
 	// UnsupportedInputModalities lists models.dev input modalities that requests to this
 	// provider cannot carry, such as video over Chat Completions; the model picker omits them.
 	UnsupportedInputModalities []string `json:"unsupported_input_modalities,omitempty"`
+	// ExcludedCatalogModels lists stale or invalid models.dev model IDs for this
+	// provider that model discovery omits because the provider API rejects them.
+	ExcludedCatalogModels []string `json:"excluded_catalog_models,omitempty"`
 	// Headers supplies default HTTP headers; user http_headers override them case-insensitively.
 	Headers map[string]string `json:"headers,omitempty"`
 	// QueryParams maps string-valued provider_opts keys to URL query parameter names.
@@ -165,4 +168,10 @@ func IsKnownProvider(name string) bool {
 func IsCatalogProvider(name string) bool {
 	p, exists := Find(name)
 	return exists && !p.RequiresConfiguration
+}
+
+// IsCatalogModelExcluded reports whether modelID in models.dev is excluded
+// from discovery listings for providerName.
+func IsCatalogModelExcluded(providerName, modelID string) bool {
+	return slices.Contains(Lookup(providerName).ExcludedCatalogModels, modelID)
 }

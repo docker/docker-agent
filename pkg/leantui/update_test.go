@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
@@ -28,20 +29,21 @@ import (
 )
 
 type cycleThinkingRuntime struct {
-	supports   bool
-	level      effort.Level
-	err        error
-	cycleCalls int
-	setCalls   int
-	setLevel   effort.Level
-	runCalls   int
-	followUps  []runtime.QueuedMessage
-	steered    []runtime.QueuedMessage
-	steerErr   error
-	models     []modelcatalog.ModelChoice
-	modelRef   string
-	modelErr   error
-	store      session.Store
+	supports       bool
+	level          effort.Level
+	err            error
+	cycleCalls     int
+	setCalls       int
+	setLevel       effort.Level
+	sawNonBlocking bool
+	runCalls       int
+	followUps      []runtime.QueuedMessage
+	steered        []runtime.QueuedMessage
+	steerErr       error
+	models         []modelcatalog.ModelChoice
+	modelRef       string
+	modelErr       error
+	store          session.Store
 }
 
 func (r *cycleThinkingRuntime) CurrentAgentInfo(context.Context) runtime.CurrentAgentInfo {
@@ -147,7 +149,8 @@ func (r *cycleThinkingRuntime) SetAgentModel(_ context.Context, _, modelRef stri
 	return r.modelErr
 }
 
-func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
+func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(ctx context.Context, _ string) (effort.Level, error) {
+	r.sawNonBlocking = harness.NonBlockingDiscovery(ctx)
 	r.cycleCalls++
 	if r.err != nil {
 		return "", r.err
@@ -155,7 +158,8 @@ func (r *cycleThinkingRuntime) CycleAgentThinkingLevel(context.Context, string) 
 	return r.level, nil
 }
 
-func (r *cycleThinkingRuntime) SetAgentThinkingLevel(_ context.Context, _ string, level effort.Level) (effort.Level, error) {
+func (r *cycleThinkingRuntime) SetAgentThinkingLevel(ctx context.Context, _ string, level effort.Level) (effort.Level, error) {
+	r.sawNonBlocking = harness.NonBlockingDiscovery(ctx)
 	r.setCalls++
 	if r.err != nil {
 		return "", r.err
@@ -183,6 +187,45 @@ func TestFirstMessageBangCommandRunsLocally(t *testing.T) {
 
 	requireBangCommandOutput(t, m.app, "echo bang", "bang")
 	assert.Zero(t, rt.runCalls)
+}
+
+func TestRosterOnlyTeamInfoPreservesActiveAgent(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, session.New())
+	m.sessionState = service.NewSessionState(session.New())
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{
+		{Name: "root", Model: "gpt-5"},
+		{Name: "specialist", Model: "gemini-4-hydrogen-high"},
+	}, "specialist"))
+	assert.Equal(t, "specialist", m.status.Agent)
+	assert.Equal(t, "specialist", m.sessionState.CurrentAgentName())
+	assert.Empty(t, m.status.Thinking)
+
+	m.handleEvent(t.Context(), runtime.TeamInfo([]runtime.AgentDetails{
+		{Name: "root", Model: "gpt-5"},
+		{Name: "specialist", Model: "gemini-4-hydrogen-high", Thinking: "high"},
+	}, ""))
+	assert.Equal(t, "specialist", m.status.Agent)
+	assert.Equal(t, "specialist", m.sessionState.CurrentAgentName())
+	assert.Equal(t, "high", m.status.Thinking)
+}
+
+func TestEffortActionsUseNonBlockingAndHandlePending(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{supports: true, err: harness.ErrDiscoveryPending}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+
+	m.handleCycleThinkingLevel(t.Context())
+	assert.True(t, rt.sawNonBlocking)
+	assert.Equal(t, 1, rt.cycleCalls)
+
+	rt.sawNonBlocking = false
+	m.handleSetThinkingLevel(t.Context(), "high")
+	assert.True(t, rt.sawNonBlocking)
+	assert.Equal(t, 1, rt.setCalls)
 }
 
 func TestSubmitBangCommandRunsImmediatelyWhileBusy(t *testing.T) {

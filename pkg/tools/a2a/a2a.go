@@ -129,7 +129,7 @@ func sanitizeURLForLog(rawURL string) string {
 
 // SourceIdentity returns a stable, opaque identifier for deferred toolset persistence.
 func (t *Toolset) SourceIdentity() string {
-	sum := sha256.Sum256([]byte(t.url))
+	sum := sha256.Sum256([]byte(tools.CanonicalEndpointURL(t.url)))
 	digest := hex.EncodeToString(sum[:])
 	if t.name != "" {
 		return fmt.Sprintf("a2a(name=%s digest=%s)", t.name, digest)

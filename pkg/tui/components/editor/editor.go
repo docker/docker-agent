@@ -162,6 +162,13 @@ type editor struct {
 // Option configures the Editor.
 type Option func(*editor)
 
+// WithAnimationRuntime binds attachment hover to the program's animation clock.
+func WithAnimationRuntime(ar *animation.Runtime) Option {
+	return func(e *editor) {
+		e.banner.hoverFade = animation.NewHoverFade[string](ar, animation.FastDuration, animation.EaseOutCubic)
+	}
+}
+
 // WithCompletions sets the available completions for the editor.
 func WithCompletions(comps ...completions.Completion) Option {
 	return func(e *editor) {
@@ -1429,13 +1436,6 @@ type AttachmentBar interface {
 
 // Banner returns the attachment bar surface for composer layout and input routing.
 func (e *editor) Banner() AttachmentBar { return e.banner }
-
-// WithAnimationRuntime binds attachment hover to the owning program clock.
-func WithAnimationRuntime(ar *animation.Runtime) Option {
-	return func(e *editor) {
-		e.banner.hoverFade = animation.NewHoverFade[string](ar, animation.ShortDuration, animation.Linear)
-	}
-}
 
 // Focus gives focus to the component
 func (e *editor) Focus() tea.Cmd {

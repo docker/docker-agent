@@ -190,16 +190,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 		})
 		return nil
 	}
-	if resume != nil {
-		// Hold the scope before returning: ContinueStream pinned it across
-		// reading the session and releases its pin once this returns. The
-		// root is stored with the scope's state, which holds what slash
-		// commands activated since the session was read.
-		r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, r.teamAgents(), true)
-		_ = r.storeWithLiveToolsetState(ctx, sess, false, persistRoot)
-	} else {
-		_ = persistRoot(false)
-	}
+	// Acquire the scope before persisting so any store-side toolset activations
+	// (e.g. slash commands run against another row) are hydrated into the scope
+	// and mirrored onto sess rather than overwritten by UpdateSession. For a
+	// resumed run (continuing), keep the checkpoint authoritative while keeping
+	// any slash-command activations made since the session was read.
+	r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, r.teamAgents(), resume != nil)
+	_ = r.storeWithLiveToolsetState(ctx, sess, false, persistRoot)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
@@ -216,9 +213,6 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
-	if resume == nil {
-		r.acquireSessionToolsetScope(ctx, sess, r.teamAgents(), false)
-	}
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
@@ -416,7 +410,32 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	}
 
 	// Emit team information
-	sink.Emit(TeamInfo(r.agentDetailsFromTeam(ctx), a.Name()))
+	details, pendingHarnesses := r.agentDetailsFromTeamWithPending(ctx)
+	sink.Emit(TeamInfo(details, a.Name()))
+	if len(pendingHarnesses) > 0 {
+		refreshCtx := ctx
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			r.refreshPendingHarnesses(refreshCtx, pendingHarnesses, func(ev Event) bool {
+				wait := r.streamStoppedTimeout()
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				select {
+				case events <- ev:
+					return true
+				case <-timer.C:
+					slog.WarnContext(refreshCtx, "dropping harness refresh event: consumer did not drain within the delivery deadline", "wait", wait)
+					return false
+				case <-refreshCtx.Done():
+					return false
+				}
+			})
+		}()
+		defer func() {
+			<-done
+		}()
+	}
 
 	// Surface the run budget from the first frame, before any model call,
 	// so the configured ceilings are visible immediately rather than only

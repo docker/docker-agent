@@ -160,4 +160,17 @@ func TestToolset_SourceIdentityOpaqueAndDistinct(t *testing.T) {
 	if strings.Contains(tsA.SourceIdentity(), "secret-token-a") || strings.Contains(tsB.SourceIdentity(), "secret-token-b") {
 		t.Fatalf("source identity leaked secret URL segment: %q / %q", tsA.SourceIdentity(), tsB.SourceIdentity())
 	}
+
+	tsRot1 := NewToolset("", "https://user:pass1@A2A.Example.com/agent?tenant=1&token=rot1#a", nil)
+	tsRot2 := NewToolset("", "https://user:pass2@a2a.example.com/agent?token=rot2&tenant=1#b", nil)
+	if tsRot1.SourceIdentity() != tsRot2.SourceIdentity() {
+		t.Fatalf("credential/userinfo/case rotation changed identity: %q != %q", tsRot1.SourceIdentity(), tsRot2.SourceIdentity())
+	}
+	if strings.Contains(tsRot1.SourceIdentity(), "pass1") || strings.Contains(tsRot1.SourceIdentity(), "rot1") {
+		t.Fatalf("source identity leaked secret: %q", tsRot1.SourceIdentity())
+	}
+	tsOtherTenant := NewToolset("", "https://a2a.example.com/agent?tenant=2", nil)
+	if tsRot1.SourceIdentity() == tsOtherTenant.SourceIdentity() {
+		t.Fatalf("distinct routing param should produce distinct identity")
+	}
 }

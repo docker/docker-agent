@@ -289,12 +289,6 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 	next := stateFromActivations(entries)
 	if prev := d.stateLocked(ctx); prev != nil {
 		for name := range prev.direct {
-			// data keeps its own binding of a name it holds.
-			_, inNext := next.activatedTools[name]
-			if _, pending := next.pendingRestore[name]; pending || inNext {
-				next.direct[name] = struct{}{}
-				continue
-			}
 			if tool, ok := prev.activatedTools[name]; ok && len(prev.uncommittedCalls[name]) == 0 {
 				delete(next.pendingRestore, name)
 				next.activatedTools[name] = tool
@@ -303,7 +297,13 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 				continue
 			}
 			if source, ok := prev.pendingRestore[name]; ok {
-				next.pendingRestore[name] = source
+				if _, nextDirect := next.direct[name]; source != "" || !nextDirect {
+					next.pendingRestore[name] = source
+				}
+				next.direct[name] = struct{}{}
+				continue
+			}
+			if _, pending := next.pendingRestore[name]; pending {
 				next.direct[name] = struct{}{}
 			}
 		}
@@ -378,6 +378,11 @@ func (d *ToolSet) restoreSourceLocked(name, sourceID string) (string, bool) {
 	case 0:
 		return sourceID, true
 	case 1:
+		// Only one declaration remains: verify it matches the saved occurrence
+		// (same#1 removed leaving same#0 must stay pending).
+		if group[0].id != sourceID {
+			return "", false
+		}
 		return group[0].id, true
 	}
 	found := ""
@@ -560,7 +565,7 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 	for _, source := range targets {
 		wg.Go(func() {
 			defer d.backOffStalled(ctx, probeCtx, source)
-			for range 2 {
+			for retriedPromptless := false; ; {
 				probe, listed, joined := d.startOrJoinProbe(probeCtx, source)
 				if listed {
 					return
@@ -574,9 +579,14 @@ func (d *ToolSet) snapshotSources(ctx context.Context, pendingFilter map[string]
 					// A probe that could not prompt fails where this
 					// caller's own, which can, may not.
 					promptless := probe.err != nil && !probe.interactive && tools.InteractivePromptsAllowed(probeCtx)
-					if !cut && !promptless {
-						return
+					if cut {
+						continue
 					}
+					if promptless && !retriedPromptless {
+						retriedPromptless = true
+						continue
+					}
+					return
 				case <-probeCtx.Done():
 					return
 				}
@@ -849,17 +859,20 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 	)
 	if state != nil {
 		outcome, tool = d.activateFromLocked(state, args.Name, "")
-		// A run's call keeps the restore it takes up until the call is
-		// committed, so discarding the call does not lose the restore.
-		if outcome != outcomeNotFound && (callID == "" || outcome != outcomeActivated) {
-			delete(state.pendingRestore, args.Name)
-		}
-		if callID == "" {
+		switch {
+		case callID == "":
+			if outcome != outcomeNotFound {
+				delete(state.pendingRestore, args.Name)
+			}
 			if outcome == outcomeAlreadyActive {
 				delete(state.uncommittedCalls, args.Name)
 			}
-		} else if outcome == outcomeActivated || (outcome == outcomeAlreadyActive && len(state.uncommittedCalls[args.Name]) > 0) {
+		case outcome == outcomeActivated || (outcome == outcomeAlreadyActive && len(state.uncommittedCalls[args.Name]) > 0):
+			// A run's call keeps any pending restore until a call for this
+			// name commits or a direct command takes ownership.
 			state.addUncommittedCall(args.Name, callID)
+		case outcome == outcomeAlreadyActive:
+			delete(state.pendingRestore, args.Name)
 		}
 	} else if sourceID, found, ok := d.findDeferredToolLocked(args.Name, ""); ok {
 		state = d.ensureStateLocked(ctx)
