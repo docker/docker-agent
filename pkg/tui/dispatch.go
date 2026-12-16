@@ -27,6 +27,12 @@ import (
 func (m *appModel) updateChatCmd(msg tea.Msg) tea.Cmd {
 	updated, effects := m.activeTab.chatPage.UpdateEffects(msg)
 	m.activeTab.chatPage = updated
+	if effects.Immediate != nil {
+		// A command such as /clear can replace the editor before the next key.
+		_, cmd := m.Update(effects.Immediate())
+		effects.Immediate = nil
+		return tea.Batch(cmd, effects.Cmd(true))
+	}
 	return effects.Cmd(true)
 }
 
@@ -38,8 +44,8 @@ func (m *appModel) updateEditorCmd(msg tea.Msg) tea.Cmd {
 	banner := ed.BannerHeight()
 	recall, ok := ed.(editor.HistoryRecall)
 	historyArrow := ok && recall.IsHistoryRecall(msg)
-	updated, cmd := ed.Update(msg)
-	m.activeTab.editor = updated.(editor.Editor)
+	updated, submission, cmd := editor.UpdateWithSubmission(ed, msg)
+	m.activeTab.editor = updated
 	after := m.activeTab.editor.Value()
 	searching := m.activeTab.editor.IsHistorySearchActive()
 	if after != before {
@@ -51,7 +57,11 @@ func (m *appModel) updateEditorCmd(msg tea.Msg) tea.Cmd {
 		}
 	}
 	if after != before || searching != wasSearching || banner != m.activeTab.editor.BannerHeight() {
-		return tea.Batch(cmd, m.syncComposerHeight())
+		cmd = tea.Batch(cmd, m.syncComposerHeight())
+	}
+	if submission != nil {
+		_, send := m.Update(*submission)
+		cmd = tea.Batch(cmd, send)
 	}
 	return cmd
 }

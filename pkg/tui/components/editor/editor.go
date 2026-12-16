@@ -585,13 +585,7 @@ func (e *editor) ScrollByWheel(delta int) {
 	}
 }
 
-// resetAndSend prepares a message for sending: processes pending file refs,
-// collects attachments, resets editor state, and returns the SendMsg command.
-func (e *editor) resetAndSend(content string) tea.Cmd {
-	return e.resetAndSendMode(content, false)
-}
-
-func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
+func (e *editor) prepareSend(content string, followUp bool) messages.SendMsg {
 	e.tryAddFileRef(e.pendingFileRef)
 	e.pendingFileRef = ""
 	attachments := e.collectAttachments(content)
@@ -621,7 +615,7 @@ func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
 	e.updateAttachmentBanner()
 	e.userTyped = false
 	e.clearSuggestion()
-	return core.CmdHandler(messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp})
+	return messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp}
 }
 
 // configureNewlineKeybinding sets up the newline keybinding from the
@@ -658,8 +652,25 @@ func (e *editor) IsHistoryRecall(msg tea.Msg) bool {
 	return ok && e.hist != nil && !e.userTyped && !e.historySearch.active && key.Matches(k, editorHistoryUp, editorHistoryDown)
 }
 
-// Update handles messages and updates the component state
+// UpdateWithSubmission lets the host deliver input before a tab switch or another key.
+func UpdateWithSubmission(ed Editor, msg tea.Msg) (Editor, *messages.SendMsg, tea.Cmd) {
+	if e, ok := ed.(*editor); ok {
+		var submission *messages.SendMsg
+		_, cmd := e.update(msg, func(input messages.SendMsg) tea.Cmd {
+			submission = &input
+			return nil
+		})
+		return e, submission, cmd
+	}
+	updated, cmd := ed.Update(msg)
+	return updated.(Editor), nil, cmd
+}
+
 func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
+	return e.update(msg, func(input messages.SendMsg) tea.Cmd { return core.CmdHandler(input) })
+}
+
+func (e *editor) update(msg tea.Msg, send func(messages.SendMsg) tea.Cmd) (layout.Model, tea.Cmd) {
 	defer e.updateAttachmentBanner()
 	// Input following a dismissal can overtake the popup's ClosedMsg.
 	if e.popup.Closed() {
@@ -705,7 +716,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			// "/toolset-restart github"), not a single word, so it replaces
 			// the editor content wholesale rather than splicing a trigger word.
 			if msg.AutoSubmit {
-				cmd := e.resetAndSend(msg.Value)
+				cmd := send(e.prepareSend(msg.Value, false))
 				return e, cmd
 			}
 			e.textarea.SetValue(msg.Value)
@@ -740,7 +751,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			if idx >= 0 {
 				extraText = currentValue[idx+len(triggerWord):]
 			}
-			cmd := e.resetAndSend(msg.Value + extraText)
+			cmd := send(e.prepareSend(msg.Value+extraText, false))
 			return e, cmd
 		}
 
@@ -810,7 +821,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				return e, nil
 			}
 			if value := e.textarea.Value(); value != "" {
-				cmd := e.resetAndSendMode(value, true)
+				cmd := send(e.prepareSend(value, true))
 				return e, cmd
 			}
 			return e, nil
@@ -842,7 +853,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				if prev != "" {
 					e.textarea.SetValue(prev)
 					e.textarea.MoveToEnd()
-					cmd := e.resetAndSend(prev)
+					cmd := send(e.prepareSend(prev, false))
 					return e, cmd
 				}
 				return e, nil
@@ -850,7 +861,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 			// Normal send: send current value
 			if value != "" {
-				cmd := e.resetAndSend(value)
+				cmd := send(e.prepareSend(value, false))
 				return e, cmd
 			}
 

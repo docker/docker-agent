@@ -639,7 +639,22 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
 	}
-	return m, core.CmdHandler(messages.SendMsg{Content: promptContent})
+	cmd := m.sendCommandResult(messages.SendMsg{Content: promptContent})
+	return m, cmd
+}
+
+// Resolved prompts can arrive after a tab switch or an in-place session reset.
+func (m *appModel) sendCommandResult(input messages.SendMsg) tea.Cmd {
+	id := m.supervisor.ActiveID()
+	page := m.activeTab.chatPage
+	return core.CmdHandler(messages.RoutedMsg{
+		SessionID: id,
+		Inner:     input,
+		Valid: func() bool {
+			tab := m.tabs[id]
+			return tab != nil && tab.chatPage == page
+		},
+	})
 }
 
 // --- Model picker ---
@@ -1297,7 +1312,7 @@ func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	if resolved != "" && switchSucceeded {
-		cmds = append(cmds, core.CmdHandler(messages.SendMsg{Content: resolved, BypassQueue: true}))
+		cmds = append(cmds, m.sendCommandResult(messages.SendMsg{Content: resolved, BypassQueue: true}))
 	}
 
 	return m, tea.Batch(cmds...)
