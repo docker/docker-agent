@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -88,21 +89,31 @@ func (b *Backend) setVersionOutput(out string) {
 	b.versionChecked = true
 }
 
-func (b *Backend) versionOutput(ctx context.Context) string {
+func (b *Backend) versionOutput(ctx context.Context) (string, error) {
 	b.versionMu.Lock()
 	if b.versionChecked {
 		out := b.versionOut
 		b.versionMu.Unlock()
-		return out
+		return out, nil
 	}
 	b.versionMu.Unlock()
 
-	out, err := b.command(ctx, nil, "version").Output()
-	if err != nil {
-		slog.DebugContext(ctx, "Failed to query sbx version", "error", err)
-		return ""
+	cmd := b.command(ctx, nil, "version")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("querying sbx version: %w", ctx.Err())
+		}
+		errMsg := firstNonEmptyLine(stderr.String())
+		slog.DebugContext(ctx, "Failed to query sbx version", "error", err, "stderr", errMsg)
+		if errMsg != "" {
+			return "", fmt.Errorf("querying sbx version: %w (%s)", err, errMsg)
+		}
+		return "", fmt.Errorf("querying sbx version: %w", err)
 	}
-	versionOut := string(out)
+	versionOut := stdout.String()
 	b.setVersionOutput(versionOut)
-	return versionOut
+	return versionOut, nil
 }

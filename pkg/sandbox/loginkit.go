@@ -31,31 +31,54 @@ func (b *Backend) LoginKit(ctx context.Context, gateway string, opts Options) (s
 	if dockerGatewayHostname(gateway) == "" {
 		return "", nil
 	}
-	return LoginKit(gateway, b.useV3LoginKit(ctx, opts))
+	v3, err := b.useV3LoginKit(ctx, opts)
+	if err != nil {
+		return "", err
+	}
+	return LoginKit(gateway, v3)
 }
 
-func (b *Backend) useV3LoginKit(ctx context.Context, opts Options) bool {
+func (b *Backend) useV3LoginKit(ctx context.Context, opts Options) (bool, error) {
 	if opts.Workload != "" {
-		return true
+		return true, nil
 	}
 
-	ver := parseSBXVersion(b.versionOutput(ctx))
+	versionOut, err := b.versionOutput(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	ver := parseSBXVersion(versionOut)
 	if ver.ok && !ver.devSuffix {
-		return ver.major > 0 || ver.minor >= sbxV3DefaultMinor
+		return ver.major > 0 || ver.minor >= sbxV3DefaultMinor, nil
 	}
 
 	// Probe the installed sbx binary offline for development/dirty builds
 	// (e.g. v0.50.0-1408-g....m or v0.55.1-0-g...) and unstamped builds
 	// (v0.0.0+unknown) whose reported version may not reflect whether
 	// docker-agent is still an embedded v2 subcommand or an extracted v3 kit.
-	if v3, ok := b.probeDefaultWorkloadV3(ctx); ok {
-		return v3
+	v3, ok, probeErr := b.probeDefaultWorkloadV3(ctx)
+	if ok {
+		return v3, nil
+	}
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("probing default sbx workload format: %w", ctx.Err())
 	}
 
-	if !ver.ok {
-		return true
+	versionDesc := firstNonEmptyLine(versionOut)
+	if versionDesc == "" {
+		versionDesc = "empty sbx version output"
 	}
-	return ver.major > 0 || ver.minor >= sbxV3DefaultMinor
+	if probeErr != nil {
+		return false, fmt.Errorf(
+			"cannot determine whether the default sbx docker-agent workload uses kit v2 or v3 (%s; `sbx help create docker-agent` failed: %w): install a tagged sbx release or pass --sandbox-kit to specify a v3 workload",
+			versionDesc, probeErr,
+		)
+	}
+	return false, fmt.Errorf(
+		"cannot determine whether the default sbx docker-agent workload uses kit v2 or v3 (%s; `sbx help create docker-agent` output was inconclusive): install a tagged sbx release or pass --sandbox-kit to specify a v3 workload",
+		versionDesc,
+	)
 }
 
 // LoginKit materialises a tiny sbx mixin kit declaring the reserved
@@ -178,18 +201,21 @@ type sbxVersion struct {
 // "-1408-g86a77a6efc", "-1408-g86a77a6efc.m", or "-rc1-12-g6b595df4e3".
 var gitDescribePostTag = regexp.MustCompile(`-\d+-g[0-9a-fA-F]+(?:$|[-+.])`)
 
+func firstNonEmptyLine(s string) string {
+	for candidate := range strings.SplitSeq(s, "\n") {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 // parseSBXVersion extracts major.minor.patch from `sbx version` output.
 // Pre-release suffixes (e.g. v0.51.0-rc1, v0.56.0-3201-g...) keep their
 // numeric core so v0.51.0-rc1 compares at minor 51. Unstamped dev builds
 // (v0.0.0+unknown) and unparseable output return ok=false.
 func parseSBXVersion(output string) sbxVersion {
-	var line string
-	for candidate := range strings.SplitSeq(output, "\n") {
-		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
-			line = trimmed
-			break
-		}
-	}
+	line := firstNonEmptyLine(output)
 	if line == "" {
 		return sbxVersion{}
 	}
@@ -264,13 +290,26 @@ func parseDigits(s string) (int, bool) {
 // probeDefaultWorkloadV3 asks sbx whether `docker-agent` is still registered as
 // an embedded `create` subcommand (v2) or has been extracted to a published v3
 // kit. Runs offline without touching sandboxd.
-func (b *Backend) probeDefaultWorkloadV3(ctx context.Context) (v3, ok bool) {
+func (b *Backend) probeDefaultWorkloadV3(ctx context.Context) (v3, ok bool, err error) {
 	cmd := b.command(ctx, nil, "help", "create", "docker-agent")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err := cmd.Run()
-	return parseDefaultWorkloadHelpV3(stdout.String(), stderr.String(), err)
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return false, false, ctx.Err()
+	}
+	v3, ok = parseDefaultWorkloadHelpV3(stdout.String(), stderr.String(), runErr)
+	if ok {
+		return v3, true, nil
+	}
+	if runErr != nil {
+		if msg := firstNonEmptyLine(stderr.String()); msg != "" {
+			return false, false, fmt.Errorf("%w: %s", runErr, msg)
+		}
+		return false, false, runErr
+	}
+	return false, false, nil
 }
 
 func parseDefaultWorkloadHelpV3(stdout, stderr string, runErr error) (v3, ok bool) {

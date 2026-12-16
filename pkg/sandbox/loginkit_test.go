@@ -1,6 +1,7 @@
 package sandbox_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -147,10 +148,12 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 		name              string
 		versionOut        string
 		versionStderr     string
+		versionFail       bool
 		helpBody          string
 		opts              sandbox.Options
 		skipCheckAvail    bool
 		wantV3            bool
+		wantErrContains   []string
 		wantNoVersionCall bool
 		wantHelpCall      bool
 	}{
@@ -162,11 +165,11 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 			wantHelpCall: true,
 		},
 		{
-			name:         "v0.56 dev build with inconclusive help falls back to version v3",
-			versionOut:   "sbx version v0.56.0-3201-g1dc0d70747 1dc0d70747",
-			helpBody:     helpParentExamples,
-			wantV3:       true,
-			wantHelpCall: true,
+			name:            "v0.56 dev build with inconclusive help returns actionable error",
+			versionOut:      "sbx version v0.56.0-3201-g1dc0d70747 1dc0d70747",
+			helpBody:        helpParentExamples,
+			wantErrContains: []string{"cannot determine", "v0.56.0-3201-g1dc0d70747", "inconclusive", "--sandbox-kit"},
+			wantHelpCall:    true,
 		},
 		{
 			name:       "v0.56.0 clean release uses v3 directly from cached version",
@@ -249,11 +252,18 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 			wantHelpCall: true,
 		},
 		{
-			name:         "nightly v0.50.0-1408-g86a77a6efc with inconclusive help falls back to version v2",
-			versionOut:   "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc",
-			helpBody:     helpParentExamples,
-			wantV3:       false,
-			wantHelpCall: true,
+			name:            "nightly v0.50.0-1408-g86a77a6efc with inconclusive help returns actionable error",
+			versionOut:      "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc",
+			helpBody:        helpParentExamples,
+			wantErrContains: []string{"cannot determine", "v0.50.0-1408-g86a77a6efc", "inconclusive", "--sandbox-kit"},
+			wantHelpCall:    true,
+		},
+		{
+			name:            "nightly v0.50.0-1408-g86a77a6efc with failing help probe returns actionable error",
+			versionOut:      "sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc",
+			helpBody:        "printf 'error: unexpected help failure\\n' >&2; exit 1",
+			wantErrContains: []string{"cannot determine", "v0.50.0-1408-g86a77a6efc", "unexpected help failure", "--sandbox-kit"},
+			wantHelpCall:    true,
 		},
 		{
 			name:         "unstamped v0.0.0+unknown built from v0.50.1 embedded v2 uses v2 via help probe",
@@ -270,18 +280,25 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 			wantHelpCall: true,
 		},
 		{
-			name:         "unstamped v0.0.0+unknown with inconclusive help defaults to v3",
-			versionOut:   "sbx version v0.0.0+unknown",
-			helpBody:     helpParentExamples,
-			wantV3:       true,
-			wantHelpCall: true,
+			name:            "unstamped v0.0.0+unknown with inconclusive help returns actionable error",
+			versionOut:      "sbx version v0.0.0+unknown",
+			helpBody:        helpParentExamples,
+			wantErrContains: []string{"cannot determine", "v0.0.0+unknown", "inconclusive", "--sandbox-kit"},
+			wantHelpCall:    true,
 		},
 		{
-			name:         "unparseable version with inconclusive help defaults to v3",
-			versionOut:   "sbx version dev",
-			helpBody:     "exit 1",
-			wantV3:       true,
-			wantHelpCall: true,
+			name:            "unparseable version with failing help returns actionable error",
+			versionOut:      "sbx version dev",
+			helpBody:        "printf 'error: daemon unavailable\\n' >&2; exit 1",
+			wantErrContains: []string{"cannot determine", "sbx version dev", "daemon unavailable", "--sandbox-kit"},
+			wantHelpCall:    true,
+		},
+		{
+			name:            "empty version output with inconclusive help returns actionable error",
+			versionOut:      "",
+			helpBody:        helpParentExamples,
+			wantErrContains: []string{"cannot determine", "empty sbx version output", "inconclusive", "--sandbox-kit"},
+			wantHelpCall:    true,
 		},
 		{
 			name:          "stderr noise on sbx version does not corrupt parsing",
@@ -294,6 +311,13 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 			versionOut:     "sbx version v0.56.0 abcdef",
 			skipCheckAvail: true,
 			wantV3:         true,
+		},
+		{
+			name:            "lazy version query failure returns error without probing help",
+			versionStderr:   "sbx broken",
+			versionFail:     true,
+			skipCheckAvail:  true,
+			wantErrContains: []string{"querying sbx version", "sbx broken"},
 		},
 		{
 			name:              "explicit workload always uses v3 without querying sbx",
@@ -320,8 +344,14 @@ func TestBackendLoginKit_SelectsFormatByVersionAndHelpProbe(t *testing.T) {
 				helpBody = "exit 99"
 			}
 			versionBody := fmt.Sprintf("printf '%%s\\n' %q", tt.versionOut)
+			if tt.versionOut == "" {
+				versionBody = ":"
+			}
 			if tt.versionStderr != "" {
-				versionBody = fmt.Sprintf("printf '%%s\\n' %q >&2; printf '%%s\\n' %q", tt.versionStderr, tt.versionOut)
+				versionBody = fmt.Sprintf("printf '%%s\\n' %q >&2; %s", tt.versionStderr, versionBody)
+			}
+			if tt.versionFail {
+				versionBody += "; exit 1"
 			}
 
 			// Unexpected subcommands (including settings and kit inspect) fail loudly.
@@ -340,17 +370,27 @@ esac`, callsFile, versionBody, helpBody))
 			}
 
 			dir, err := backend.LoginKit(t.Context(), gateway, tt.opts)
-			require.NoError(t, err)
+			if len(tt.wantErrContains) > 0 {
+				require.Error(t, err)
+				assert.Empty(t, dir)
+				for _, substr := range tt.wantErrContains {
+					require.ErrorContains(t, err, substr)
+				}
+				_, statErr := os.Stat(filepath.Join(cacheDir, "sandbox-login-kit"))
+				assert.True(t, os.IsNotExist(statErr), "failed detection must not materialize login kit")
+			} else {
+				require.NoError(t, err)
 
-			wantDir := filepath.Join(cacheDir, "sandbox-login-kit", "ai-backend-service-stage.docker.com")
-			wantFile := "spec.yaml"
-			if tt.wantV3 {
-				wantDir += "-v3"
-				wantFile = "gateway.yaml"
+				wantDir := filepath.Join(cacheDir, "sandbox-login-kit", "ai-backend-service-stage.docker.com")
+				wantFile := "spec.yaml"
+				if tt.wantV3 {
+					wantDir += "-v3"
+					wantFile = "gateway.yaml"
+				}
+				assert.Equal(t, wantDir, dir)
+				_, err = os.Stat(filepath.Join(dir, wantFile))
+				require.NoError(t, err, "expected %s in %s", wantFile, dir)
 			}
-			assert.Equal(t, wantDir, dir)
-			_, err = os.Stat(filepath.Join(dir, wantFile))
-			require.NoError(t, err, "expected %s in %s", wantFile, dir)
 
 			callsBytes, _ := os.ReadFile(callsFile)
 			calls := string(callsBytes)
@@ -369,6 +409,35 @@ esac`, callsFile, versionBody, helpBody))
 			assert.NotContains(t, calls, "kit ")
 		})
 	}
+}
+
+func TestBackendLoginKit_CanceledContextPropagatesOnProbe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	cacheDir := t.TempDir()
+	paths.SetCacheDir(cacheDir)
+	t.Cleanup(func() { paths.SetCacheDir("") })
+
+	fakeDir := t.TempDir()
+	writeMockScript(t, fakeDir, "sbx", `
+case "$1" in
+  version) printf 'sbx version v0.50.0-1408-g86a77a6efc\n' ;;
+  help) printf 'error: sbx: unknown help topic: create docker-agent\n' >&2; exit 1 ;;
+  *) exit 99 ;;
+esac`)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	backend := sandbox.NewBackend(false)
+	require.NoError(t, backend.CheckAvailable(t.Context()))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	dir, err := backend.LoginKit(ctx, "https://api.docker.com/proxy", sandbox.Options{})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, dir)
 }
 
 func TestBackendLoginKit_NonDockerGatewaySkipsProbes(t *testing.T) {

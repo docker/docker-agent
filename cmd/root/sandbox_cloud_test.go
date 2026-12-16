@@ -730,3 +730,64 @@ esac
 		})
 	}
 }
+
+func TestRunInSandboxInconclusiveDevBuildFailsBeforeCreate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sbx stub")
+	}
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	const tmpl = "docker/docker-agent-sbx-templates:latest"
+	const secretToken = "host-jwt-must-not-be-forwarded-or-leaked"
+
+	configDir := t.TempDir()
+	cacheDir := t.TempDir()
+	paths.SetConfigDir(configDir)
+	paths.SetCacheDir(cacheDir)
+	t.Cleanup(func() {
+		paths.SetConfigDir("")
+		paths.SetCacheDir("")
+	})
+	t.Setenv("SANDBOX_VM_ID", "")
+	t.Setenv("DOCKER_TOKEN", secretToken)
+
+	workspace := t.TempDir()
+	agentPath := filepath.Join(workspace, "agent.yaml")
+	require.NoError(t, os.WriteFile(agentPath, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
+
+	fakeDir := t.TempDir()
+	callsFile := filepath.Join(fakeDir, "calls")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$1" in
+  "version") printf 'sbx version v0.50.0-1408-g86a77a6efc 86a77a6efc\n' ;;
+  "help") printf 'Usage:\n  sbx create AGENT [PATH...] [flags]\n\nExamples:\n  sbx create docker-agent .\n' ;;
+  *) exit 99 ;;
+esac
+`, callsFile)
+	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	cmd := newRunCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	rc := &config.RuntimeConfig{
+		Config: config.Config{
+			WorkingDir:    workspace,
+			ModelsGateway: gateway,
+		},
+	}
+
+	err := runInSandbox(t.Context(), cmd, []string{agentPath}, rc, false, sandbox.Options{Template: tmpl})
+	require.ErrorContains(t, err, "configuring gateway authentication for the sandbox")
+	require.ErrorContains(t, err, "cannot determine")
+	require.ErrorContains(t, err, "--sandbox-kit")
+	assert.NotContains(t, err.Error(), secretToken)
+
+	callsBytes, readErr := os.ReadFile(callsFile)
+	require.NoError(t, readErr)
+	assert.Equal(t, "version\nhelp create docker-agent\n", string(callsBytes))
+
+	_, statErr := os.Stat(filepath.Join(cacheDir, "sandbox-login-kit"))
+	assert.True(t, os.IsNotExist(statErr), "inconclusive detection must not materialize login kit")
+}

@@ -155,7 +155,10 @@ not hide sbx-provided skills/context. It also leaves network policy to the kit
 instead of adding post-create allowances. Local Docker gateway authentication
 uses a v3 credential/network mixin for explicit `--sandbox-kit` workloads and
 default launches on sbx >= v0.51, and retains the v2 login kit on older sbx
-releases. Docker Agent does not inspect `kit.shortcuts.docker-agent` overrides:
+releases. For untagged, dirty, or development `sbx` builds, Docker Agent probes
+`sbx help create docker-agent` and fails with an error if the format cannot be
+determined (install a tagged `sbx` release or pass `--sandbox-kit`). Docker
+Agent does not inspect `kit.shortcuts.docker-agent` overrides:
 on `sbx >= v0.51`, creating a sandbox whose custom shortcut uses a different kit
 format than the default v3 workload fails closed in `sbx create` with a format
 mismatch error rather than running the agent or forwarding host gateway tokens.
