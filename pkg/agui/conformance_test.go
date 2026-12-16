@@ -2,7 +2,9 @@ package agui
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -18,10 +20,14 @@ import (
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
@@ -466,6 +472,85 @@ func TestContext_ShownOnEveryCallNotStored(t *testing.T) {
 	// The next run shows its own context only: none.
 	server.run(t, userInput("thread-1", "run-2", "u1:Research", "u2:Again"))
 	assert.Nil(t, rootProv.contextShown(t, 2))
+}
+
+// compactingProvider overflows on its first call: the runtime compacts the
+// thread natively, then calls again.
+type compactingProvider struct {
+	*scriptedProvider
+
+	overflowed atomic.Bool
+	compacted  [][]chat.Message
+}
+
+func (p *compactingProvider) CreateChatCompletionStream(ctx context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
+	if p.overflowed.CompareAndSwap(false, true) {
+		return nil, modelerrors.NewContextOverflowError(errors.New("prompt too long"))
+	}
+	return p.scriptedProvider.CreateChatCompletionStream(ctx, messages, offered)
+}
+
+func (p *compactingProvider) BaseConfig() base.Config {
+	return base.Config{ModelConfig: latest.ModelConfig{ProviderOpts: map[string]any{"native_compaction": true}}}
+}
+
+func (p *compactingProvider) CompactConversation(_ context.Context, messages []chat.Message, _ []tools.Tool, _ string) (*chat.CompactionResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.compacted = append(p.compacted, messages)
+	var b strings.Builder
+	for _, m := range messages {
+		b.WriteString(m.Content + "\n")
+	}
+	// As a provider would: the summary keeps what the prompt held.
+	return &chat.CompactionResult{Summary: b.String(), Provider: "test"}, nil
+}
+
+// A native compaction stores a summary of the prompt it is given: neither the
+// context nor the shared state is in it, and the call after it shows both.
+func TestContext_NotInNativeCompaction(t *testing.T) {
+	t.Parallel()
+
+	prov := &compactingProvider{scriptedProvider: script(text("Hello"), text("Again"))}
+	root := dagent.New("root", "You are a test agent", dagent.WithModel(prov))
+	server := startServer(t, team.New(team.WithAgents(root)), sqliteStore(t), RunOptions{SharedState: true})
+
+	lines := server.run(t, withFields(t,
+		contextInput(t, userInput("thread-1", "run-1", "u1:Hi"), entry("Account", "context-secret")),
+		map[string]any{"state": map[string]any{"cart": "state-secret"}}))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+
+	require.Len(t, prov.compacted, 1, "the overflow compacts the thread")
+	var compacted []string
+	for _, m := range prov.compacted[0] {
+		compacted = append(compacted, m.Content)
+	}
+	assert.Contains(t, compacted, "Hi", "the compaction gets the conversation")
+	assert.NotContains(t, strings.Join(compacted, "\n"), "context-secret")
+	assert.NotContains(t, strings.Join(compacted, "\n"), "state-secret")
+
+	// The call after the compaction still shows them.
+	var shown []string
+	for _, m := range prov.calls[0] {
+		shown = append(shown, m.Content)
+	}
+	assert.Contains(t, strings.Join(shown, "\n"), `[{"description":"Account","value":"context-secret"}]`)
+	assert.JSONEq(t, `{"cart":"state-secret"}`, prov.stateShown(t, 0))
+
+	sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	stored, err := json.Marshal(sess.Messages)
+	require.NoError(t, err)
+	assert.Contains(t, string(stored), "You are a test agent", "the summary is stored")
+	assert.NotContains(t, string(stored), "context-secret")
+	assert.NotContains(t, string(stored), "state-secret")
+
+	// A run without context does not get the earlier one through the summary.
+	server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:More"))
+	for _, m := range prov.calls[1] {
+		assert.NotContains(t, m.Content, "context-secret")
+		assert.NotContains(t, m.Content, "state-secret")
+	}
 }
 
 // A resume shows its own context, not the paused run's.

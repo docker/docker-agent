@@ -237,10 +237,11 @@ func stateEvents(changes []stateChange) []events.Event {
 }
 
 // transform shows the state to the model calls of the thread's session, as a
-// transient system message after the instructions.
+// transient system message after the instructions. A compaction does not get
+// it: its summary is stored.
 func (s *sharedState) transform(sessionID string) runtime.MessageTransform {
 	return func(_ context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
-		if in.SessionID != sessionID {
+		if in.SessionID != sessionID || in.Compaction {
 			return msgs, nil
 		}
 		state, dropped := s.shown()

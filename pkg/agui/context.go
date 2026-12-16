@@ -105,10 +105,11 @@ func (c *runContext) set(entries []contextEntry) {
 
 // transform shows the context to the model calls of the thread's session, as
 // a transient system message after the instructions. The entries are encoded
-// as JSON: escaped, they cannot close the envelope.
+// as JSON: escaped, they cannot close the envelope. A compaction does not get
+// it: its summary is stored.
 func (c *runContext) transform(sessionID string) runtime.MessageTransform {
 	return func(_ context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
-		if in.SessionID != sessionID {
+		if in.SessionID != sessionID || in.Compaction {
 			return msgs, nil
 		}
 		c.mu.Lock()

@@ -711,7 +711,8 @@ $ docker agent serve ag-ui ./agent.yaml --shared-state
 - **What the agent sees.** Every model call of the thread's agents gets the
   current state as a system message after its instructions, introduced as
   application data, not instructions. The message is built for the call: it
-  is not stored in the session. Its value is the one the run holds at that
+  is not stored in the session, and a compaction of the thread does not get
+  it. Its value is the one the run holds at that
   call, so the call after a change sees the new value.
 - **How the agent changes it.** Two built-in tools are offered:
   - `set_shared_state` with `{"state": <any JSON value>}` replaces the state
@@ -816,8 +817,9 @@ With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
   as a system message after its instructions: the entries as JSON, introduced
   as application data, not instructions. It is always on: AG-UI asks every
   server to make the context available to the model.
-- The message is not stored in the session. Each run shows the context of its
-  own input: a run without `context` shows none, and a
+- The message is not stored in the session, and a compaction of the thread
+  does not get it either, so the stored summary cannot keep it. Each run shows
+  the context of its own input: a run without `context` shows none, and a
   [resume](#tool-approval-interrupts) shows the context it carries, not the
   paused run's.
 - Sub-agents and background agents don't get it.

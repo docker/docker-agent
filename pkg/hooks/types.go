@@ -329,6 +329,12 @@ type Input struct {
 	// JSON payload: cross-process hooks never see it.
 	ModelCapabilities *modelinfo.ModelCapabilities `json:"-"`
 
+	// Compaction marks the in-process before_llm_call message transforms
+	// of a provider-native compaction: the provider's summary of these
+	// messages is stored in the session, so a transform must not add there
+	// what the session must not keep. Excluded from the JSON payload.
+	Compaction bool `json:"-"`
+
 	// Iteration is the 1-based run-loop iteration counter for the
 	// model call this dispatch is gating. Populated for
 	// [EventBeforeLLMCall] (1 for the first call of the RunStream, 2
