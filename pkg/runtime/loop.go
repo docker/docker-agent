@@ -302,7 +302,11 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
-		ar.finish(streamReason, streamFinishReason)
+		spanReason := streamReason
+		if crash != nil {
+			spanReason = turnEndReasonError
+		}
+		ar.finish(spanReason, streamFinishReason)
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)

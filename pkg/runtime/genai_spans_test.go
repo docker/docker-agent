@@ -338,3 +338,77 @@ func TestGenAISpans_NoTracerLeavesTheCallerSpanAlone(t *testing.T) {
 		assert.NotContains(t, string(attr.Key), "cagent.delegation.")
 	}
 }
+
+// A refused transfer or handoff is no transfer: its tool span must not say one happened.
+func TestGenAISpans_RefusedTransferIsNotATransfer(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		tool, args string
+	}{
+		{transfertask.ToolNameTransferTask, `{"agent":"ghost","task":"inspect"}`},
+		{handoff.ToolNameHandoff, `{"agent":"ghost"}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			t.Parallel()
+
+			tracer, spans := newSpanRecorder(t)
+			child := agent.New("child", "child agent", agent.WithModel(&queueProvider{id: "test/child"}))
+			root := agent.New("root", "root agent",
+				agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+					newStreamBuilder().AddToolCallName("tc", tc.tool).AddToolCallArguments("tc", tc.args).AddToolCallStopWithUsage(1, 1).Build(),
+					newStreamBuilder().AddContent("root done").AddStopWithUsage(1, 1).Build(),
+				}}),
+				agent.WithSubAgents(child),
+				agent.WithHandoffs(child),
+				agent.WithToolSets(transfertask.New(), handoff.New()),
+			)
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, child)),
+				WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+			runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+			got := spans()
+
+			call := got.named(t, "execute_tool "+tc.tool)
+			for _, attr := range call.Attributes() {
+				assert.NotContains(t, string(attr.Key), "gen_ai.transfer.")
+				assert.NotContains(t, string(attr.Key), "cagent.delegation.")
+			}
+			assert.Equal(t, []string{"invoke_agent root"}, got.operation(genai.OperationInvokeAgent))
+		})
+	}
+}
+
+type panickingProvider struct{ mockProviderWithError }
+
+func (*panickingProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	panic("provider crashed")
+}
+
+func TestGenAISpans_CrashedRunIsAnError(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	root := agent.New("root", "root agent", agent.WithModel(&panickingProvider{mockProviderWithError{id: "test/root"}}))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("go"))
+	events := make(chan Event, defaultEventChannelCapacity)
+	entry := rt.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+	crashed := make(chan any, 1)
+	go func() {
+		defer func() { crashed <- recover() }()
+		rt.runStreamLoop(t.Context(), sess, entry, nil, events)
+	}()
+	runToEnd(events)
+	assert.Equal(t, "provider crashed", <-crashed, "the panic goes on")
+
+	run := spans().named(t, "invoke_agent root")
+	assert.Equal(t, codes.Error, run.Status().Code)
+	assert.Equal(t, genai.ErrorTypeOther, spanString(run, "error.type"))
+}
