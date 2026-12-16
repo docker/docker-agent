@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -401,12 +402,12 @@ agents:
 			f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
 			f.runConfig.EnvProviderOverride = environment.NewNoEnvProvider()
 			req := runtime.LoadTeamRequest{Source: source, RunConfig: &f.runConfig}
-			f.interactiveLogin = f.canUseInteractiveLogin(true)
+			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 			_, err := f.loadAgentFrom(t.Context(), req)
 			require.ErrorContains(t, err, "CHATGPT_OAUTH_TOKEN")
 
 			f.disabledCommands = nil
-			f.interactiveLogin = f.canUseInteractiveLogin(true)
+			f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 			result, err := f.loadAgentFrom(t.Context(), req)
 			require.NoError(t, err)
 			for _, args := range [][]string{{"chatgpt.yaml"}, {"chatgpt.yaml", "hello"}} {
@@ -415,6 +416,7 @@ agents:
 				assert.True(t, errorIndicatesNoUsableModel(err))
 			}
 			require.NoError(t, f.startupLoginError(t.Context(), result.Team, []string{"chatgpt.yaml", " /login chatgpt ", "hello"}))
+			require.NoError(t, f.startupLoginError(t.Context(), result.Team, []string{"chatgpt.yaml", "/logout", "/login", "hello"}))
 			stopToolSets(t.Context(), result.Team)
 
 			if name == "named provider" {
@@ -425,6 +427,28 @@ agents:
 			}
 		})
 	}
+}
+
+func TestStartupLogoutWithoutLogin(t *testing.T) {
+	t.Setenv("SANDBOX_VM_ID", "")
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte("{"), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+
+	f := runExecFlags{disabledCommands: []string{" /LoGiN "}}
+	args := []string{"chatgpt.yaml", " /logout chatgpt "}
+	f.runConfig.EnvProviderOverride = environment.NewChatGPTLoginProvider()
+	f.interactiveLogin = f.canDeferChatGPTAuth(true, args)
+	loaded := loadCLIRuntimeConfig(t, &f, "agents:\n  root:\n    model: chatgpt/gpt-5.2\n    instruction: test\n")
+	require.NoError(t, f.startupLoginError(t.Context(), loaded.Team, args))
+
+	assert.False(t, f.canDeferChatGPTAuth(false, args))
+	assert.False(t, f.canDeferChatGPTAuth(true, []string{"chatgpt.yaml", "hello", "/logout"}))
+	f.lean = true
+	assert.False(t, f.canDeferChatGPTAuth(true, args))
+	f.lean = false
+	f.disabledCommands = append(f.disabledCommands, "LoGoUt")
+	assert.False(t, f.canDeferChatGPTAuth(true, args))
 }
 
 func TestStartupSetupChecksResolvedRoutes(t *testing.T) {

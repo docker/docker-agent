@@ -524,7 +524,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		statusOut.Println("Recording mode enabled, cassette: " + cassettePath)
 	}
 
-	f.interactiveLogin = f.canUseInteractiveLogin(useTUI)
+	f.interactiveLogin = f.canDeferChatGPTAuth(useTUI, args)
 
 	b, err := f.selectBackend(agentFileName)
 	if err != nil {
@@ -975,12 +975,25 @@ func (f *runExecFlags) dispatchWorktreeCreate(ctx context.Context, out *cli.Prin
 	return nil
 }
 
-func (f *runExecFlags) canUseInteractiveLogin(useTUI bool) bool {
-	return useTUI && !f.lean && !f.dryRun &&
-		f.recordPath == "" && f.fakeResponses == "" &&
-		!slices.ContainsFunc(f.disabledCommands, func(key string) bool {
-			return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(key), "/"), "login")
+func (f *runExecFlags) canDeferChatGPTAuth(useTUI bool, args []string) bool {
+	if !useTUI || f.lean || f.dryRun || f.recordPath != "" || f.fakeResponses != "" {
+		return false
+	}
+	disabled := func(name string) bool {
+		return slices.ContainsFunc(f.disabledCommands, func(key string) bool {
+			return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(key), "/"), name)
 		})
+	}
+	// Startup logout must be able to remove corrupt credentials even without /login.
+	return !disabled("login") || (startupCommand(args) == "/logout" && !disabled("logout"))
+}
+
+func startupCommand(args []string) string {
+	if len(args) < 2 {
+		return ""
+	}
+	name, _, _ := strings.Cut(strings.TrimSpace(args[1]), " ")
+	return name
 }
 
 func (f *runExecFlags) loadAgentFrom(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error) {

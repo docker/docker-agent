@@ -392,7 +392,7 @@ func (m *model) handleSlash(ctx context.Context, text string, mode busySubmitMod
 	case "btw":
 		m.handleSideQuestion(ctx, rest)
 		return true
-	case "login":
+	case "login", "logout":
 		return m.handleLeanUnsupportedAuthSlash(text)
 	}
 
@@ -702,11 +702,16 @@ func (m *model) handleLeanUnsupportedAuthSlash(text string) bool {
 		return false
 	}
 	name, _ := splitCommand(trimmed)
-	if name == "login" {
+	switch name {
+	case "login":
 		m.addNotice("", "/login is not available in lean mode. Use `docker agent setup` or run without --lean.", ui.StMuted())
 		return true
+	case "logout":
+		m.addNotice("", "/logout is not available in lean mode. Run without --lean to sign out interactively.", ui.StMuted())
+		return true
+	default:
+		return false
 	}
-	return false
 }
 
 func (m *model) dispatchStartupMessages(ctx context.Context, firstMessage *string, firstAttachment string, queued []string) {

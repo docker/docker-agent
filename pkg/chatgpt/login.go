@@ -79,11 +79,13 @@ type LoginSession struct {
 	AuthURL     string
 	RedirectURI string
 
-	server     *http.Server
-	listener   net.Listener
-	reqCtx     context.Context //nolint:containedctx // Cancels the callback and its lock waits.
-	cancelReqs context.CancelFunc
-	settled    chan struct{}
+	server           *http.Server
+	listener         net.Listener
+	reqCtx           context.Context //nolint:containedctx // Cancelled by Cancel/Close to abort in-flight token exchanges and lock waits.
+	cancelReqs       context.CancelFunc
+	settled          chan struct{}
+	initialFP        CredentialsFingerprint
+	logoutGeneration string
 
 	mu        sync.Mutex
 	done      bool
@@ -97,8 +99,9 @@ type LoginSession struct {
 	closedNow      atomic.Bool
 
 	// Test seams (nil in production) for deterministic concurrency ordering.
-	onBeforeCommit func()
-	onAfterCommit  func()
+	onBeforeCommit     func()
+	onBeforeRevalidate func()
+	onAfterCommit      func()
 }
 
 // StartLogin starts the localhost callback server and builds the authorization
@@ -111,6 +114,26 @@ func StartLogin(ctx context.Context) (*LoginSession, error) {
 	if activeFileLockMode == storeFileLockUnsupported {
 		return nil, errUnsupportedFileLock
 	}
+	path, ok := credentialsPath()
+	if !ok {
+		return nil, errCredentialsStorageUnavailable
+	}
+	// Logout can roll back its generation while retaining the credential file.
+	// Snapshot both under the same lock used by sign-out.
+	release, err := acquireStoreFileLock(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	generation, err := readLogoutGeneration(path)
+	_, initialFP, snapshotErr := readCredentialsWithFingerprint(path)
+	release()
+	if err != nil {
+		return nil, err
+	}
+	if initialFP.Unreadable {
+		return nil, fmt.Errorf("inspect the unreadable ChatGPT credentials entry and remove it manually before signing in: %w", snapshotErr)
+	}
+
 	verifier := oauth2.GenerateVerifier()
 	state, err := randomState()
 	if err != nil {
@@ -141,14 +164,16 @@ func StartLogin(ctx context.Context) (*LoginSession, error) {
 	shutdownCtx, cancelShutdown := context.WithCancel(baseCtx)
 
 	session := &LoginSession{
-		AuthURL:        buildAuthorizationURL(redirectURI, state, oauth2.S256ChallengeFromVerifier(verifier)),
-		RedirectURI:    redirectURI,
-		listener:       listener,
-		reqCtx:         reqCtx,
-		cancelReqs:     cancelReqs,
-		settled:        make(chan struct{}),
-		shutdownCtx:    shutdownCtx,
-		cancelShutdown: cancelShutdown,
+		AuthURL:          buildAuthorizationURL(redirectURI, state, oauth2.S256ChallengeFromVerifier(verifier)),
+		RedirectURI:      redirectURI,
+		listener:         listener,
+		reqCtx:           reqCtx,
+		cancelReqs:       cancelReqs,
+		settled:          make(chan struct{}),
+		initialFP:        initialFP,
+		logoutGeneration: generation,
+		shutdownCtx:      shutdownCtx,
+		cancelShutdown:   cancelShutdown,
 	}
 
 	mux := http.NewServeMux()
@@ -192,7 +217,11 @@ func StartLogin(ctx context.Context) (*LoginSession, error) {
 
 		committed, saveErr := session.commitCredentials(creds)
 		if saveErr != nil {
-			writeCallbackPage(w, http.StatusInternalServerError, "Sign-in failed", "Failed to save credentials: "+saveErr.Error())
+			status := http.StatusInternalServerError
+			if errors.Is(saveErr, ErrCredentialsChanged) {
+				status = http.StatusConflict
+			}
+			writeCallbackPage(w, status, "Sign-in failed", "Failed to save credentials: "+saveErr.Error())
 			return
 		}
 		if !committed {
@@ -259,6 +288,23 @@ func (s *LoginSession) commitCredentials(creds *Credentials) (bool, error) {
 		return false, err
 	}
 	defer releaseFileLock()
+
+	// Revalidate before taking s.mu so cancellation can still win during slow reads.
+	if s.onBeforeRevalidate != nil {
+		s.onBeforeRevalidate()
+	}
+	generation, err := readLogoutGeneration(path)
+	if err != nil {
+		s.settleError(err)
+		return false, err
+	}
+	_, currentFP, _ := readCredentialsWithFingerprint(path)
+	if generation != s.logoutGeneration || !loginBaseCompatible(s.initialFP, currentFP) {
+		if _, alreadyCommitted := s.settleError(ErrCredentialsChanged); alreadyCommitted {
+			return false, nil
+		}
+		return false, ErrCredentialsChanged
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -473,10 +519,15 @@ func exchangeAuthorizationCode(ctx context.Context, code, verifier, redirectURI 
 		return nil, errors.New("token response contained no access token")
 	}
 
+	loginID, err := randomState()
+	if err != nil {
+		return nil, err
+	}
 	creds := &Credentials{
 		AccessToken:  token.AccessToken,
 		RefreshToken: token.RefreshToken,
 		IDToken:      token.IDToken,
+		LoginID:      loginID,
 		ExpiresAt:    expiryFromToken(token),
 		LastRefresh:  time.Now(),
 	}

@@ -648,6 +648,29 @@ func TestParseSlashCommand_Login(t *testing.T) {
 	})
 }
 
+func TestParseSlashCommand_Logout(t *testing.T) {
+	t.Parallel()
+	parser := newTestParser()
+
+	t.Run("logout without argument", func(t *testing.T) {
+		t.Parallel()
+		cmd := parser.Parse("/logout")
+		require.NotNil(t, cmd)
+		msg, ok := cmd().(messages.OpenLogoutDialogMsg)
+		require.True(t, ok)
+		assert.Empty(t, msg.Provider)
+	})
+
+	t.Run("logout with provider argument", func(t *testing.T) {
+		t.Parallel()
+		cmd := parser.Parse("/logout   chatgpt  ")
+		require.NotNil(t, cmd)
+		msg, ok := cmd().(messages.OpenLogoutDialogMsg)
+		require.True(t, ok)
+		assert.Equal(t, "chatgpt", msg.Provider)
+	})
+}
+
 func TestLoginProviderCandidates(t *testing.T) {
 	t.Parallel()
 

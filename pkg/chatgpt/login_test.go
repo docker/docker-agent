@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -489,7 +490,6 @@ func TestStartLogin_SaveFailureReturnsHTTPErrorToBrowser(t *testing.T) {
 	// Point credentials path under a regular file so MkdirAll/save fails
 	// deterministically regardless of user privileges.
 	blocker := filepath.Join(t.TempDir(), "not-a-dir")
-	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
 	restorePath := SetCredentialsPathForTests(filepath.Join(blocker, "chatgpt-auth.json"))
 	t.Cleanup(restorePath)
 
@@ -500,6 +500,8 @@ func TestStartLogin_SaveFailureReturnsHTTPErrorToBrowser(t *testing.T) {
 	session, err := StartLogin(t.Context())
 	require.NoError(t, err)
 	defer func() { _ = session.Close() }()
+	require.NoError(t, os.RemoveAll(blocker))
+	require.NoError(t, os.WriteFile(blocker, []byte("x"), 0o600))
 
 	type cbResp struct {
 		status int
@@ -1295,6 +1297,346 @@ func TestStartLogin_ListenerFreedImmediatelyOnCancelCloseErrorSuccess(t *testing
 	})
 }
 
+func TestStartLogin_CancelPromptlyWhileExternalFileLockHeld(t *testing.T) {
+	requireOSFileLock(t)
+	path := useTempCredentials(t)
+	startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_new", "pro")), "")
+	defer setCallbackAddrForTests("127.0.0.1:0")()
+
+	session, err := StartLogin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+
+	// Hold the cross-process lock externally so commitCredentials blocks in
+	// acquireStoreFileLock rather than finishing immediately.
+	releaseRaw, err := tryAcquireFileLock(path + ".lock")
+	require.NoError(t, err)
+	var releaseOnce sync.Once
+	releaseLock := func() {
+		releaseOnce.Do(releaseRaw)
+	}
+	defer releaseLock()
+
+	contended := make(chan struct{})
+	var contendedOnce sync.Once
+	onFileLockContended = func() {
+		contendedOnce.Do(func() { close(contended) })
+	}
+	t.Cleanup(func() { onFileLockContended = nil })
+
+	cbDone := triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+	select {
+	case <-contended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commitCredentials did not reach file-lock contention")
+	}
+
+	// Cancel must return immediately without blocking on the 5s file-lock wait.
+	start := time.Now()
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, cancelErr := session.Cancel()
+		cancelDone <- cancelErr
+	}()
+	select {
+	case cancelErr := <-cancelDone:
+		require.ErrorIs(t, cancelErr, context.Canceled)
+		assert.Less(t, time.Since(start), time.Second, "Cancel must not block while commitCredentials waits on the cross-process lock")
+	case <-time.After(time.Second):
+		releaseLock()
+		t.Fatal("Cancel blocked while commitCredentials waited on the cross-process lock")
+	}
+
+	// Wait for callback goroutine to exit after reqCtx cancellation, then
+	// release the external lock and verify no credentials were persisted.
+	select {
+	case <-cbDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("callback handler did not unwind after Cancel")
+	}
+	releaseLock()
+	assert.False(t, LoggedIn(), "cancelled login must not persist credentials after external lock releases")
+}
+
+func TestStartLogin_RequiresRemovalOfUnreadableEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("creating symlinks requires elevated Windows privileges")
+	}
+	path := useTempCredentials(t)
+	target := filepath.Join(t.TempDir(), "missing")
+	require.NoError(t, os.Symlink(target, path))
+
+	session, err := StartLogin(t.Context())
+	require.ErrorContains(t, err, "remove it manually")
+	assert.Nil(t, session)
+	link, err := os.Readlink(path)
+	require.NoError(t, err)
+	assert.Equal(t, target, link)
+}
+
+func TestStartLogin_CrossProcessCASPreventsResurrectionAndClobber(t *testing.T) {
+	t.Run("does not resurrect credentials after cross-process logout", func(t *testing.T) {
+		useTempCredentials(t)
+		writeCredentials(t, &Credentials{
+			AccessToken: "old-A",
+			LoginID:     "login-1",
+			AccountID:   "acc_A",
+			Email:       "alice@example.com",
+			ExpiresAt:   time.Now().Add(time.Hour),
+		})
+
+		idClaims := chatgptClaims("acc_A", "pro")
+		idClaims["email"] = "alice@example.com"
+		startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_A", "pro")), makeJWT(t, idClaims))
+		defer setCallbackAddrForTests("127.0.0.1:0")()
+
+		session, err := StartLogin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+
+		// Another process signs out while this login is pending.
+		removed, err := removeCredentialsFile(t.Context(), nil)
+		require.NoError(t, err)
+		require.True(t, removed)
+
+		cbDone := triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+		<-cbDone
+
+		_, waitErr := session.Wait(t.Context())
+		require.ErrorIs(t, waitErr, ErrCredentialsChanged)
+		assert.False(t, HasCredentialsFile(), "stale login must not resurrect credentials removed by another process")
+	})
+
+	t.Run("rejects stale callback when credentials appeared and were removed", func(t *testing.T) {
+		useTempCredentials(t)
+		startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_A", "pro")), "")
+		defer setCallbackAddrForTests("127.0.0.1:0")()
+
+		session, err := StartLogin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+
+		saveWithFileLockForTests(t, &Credentials{AccessToken: "another-login", LoginID: "another-generation"})
+		removed, err := removeCredentialsFile(t.Context(), nil)
+		require.NoError(t, err)
+		require.True(t, removed)
+
+		<-triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+		_, err = session.Wait(t.Context())
+		require.ErrorIs(t, err, ErrCredentialsChanged)
+		assert.False(t, HasCredentialsFile())
+	})
+
+	t.Run("does not clobber newer login committed by another process", func(t *testing.T) {
+		useTempCredentials(t)
+		idClaims := chatgptClaims("acc_old", "plus")
+		idClaims["email"] = "old@example.com"
+		startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_old", "plus")), makeJWT(t, idClaims))
+		defer setCallbackAddrForTests("127.0.0.1:0")()
+
+		session, err := StartLogin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+
+		// Another process commits a newer login while this login is pending.
+		saveWithFileLockForTests(t, &Credentials{
+			AccessToken: "newer-B",
+			LoginID:     "login-B",
+			AccountID:   "acc_B",
+			Email:       "bob@example.com",
+			ExpiresAt:   time.Now().Add(time.Hour),
+		})
+
+		cbDone := triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+		<-cbDone
+
+		_, waitErr := session.Wait(t.Context())
+		require.ErrorIs(t, waitErr, ErrCredentialsChanged)
+
+		stored, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, "newer-B", stored.AccessToken, "stale login must not overwrite newer credentials")
+		assert.Equal(t, "bob@example.com", stored.Email)
+	})
+
+	for _, tc := range []struct {
+		name, initialID, replacementID string
+	}{
+		{"new login ID", "login-gen-1", "login-gen-2"},
+		{"changed legacy credentials", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			useTempCredentials(t)
+			writeCredentials(t, &Credentials{
+				AccessToken: "access-A-gen1",
+				LoginID:     tc.initialID,
+				AccountID:   "acc_A",
+				Email:       "alice@example.com",
+				ExpiresAt:   time.Now().Add(time.Hour),
+			})
+
+			idClaims := chatgptClaims("acc_A", "plus")
+			idClaims["email"] = "alice@example.com"
+			startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_A", "plus")), makeJWT(t, idClaims))
+			defer setCallbackAddrForTests("127.0.0.1:0")()
+
+			session, err := StartLogin(t.Context())
+			require.NoError(t, err)
+			defer func() { _ = session.Close() }()
+
+			// Another sign-in to the same account completes before this callback.
+			saveWithFileLockForTests(t, &Credentials{
+				AccessToken: "access-A-newer-signin",
+				LoginID:     tc.replacementID,
+				AccountID:   "acc_A",
+				Email:       "alice@example.com",
+				ExpiresAt:   time.Now().Add(time.Hour),
+			})
+
+			cbDone := triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+			<-cbDone
+
+			_, waitErr := session.Wait(t.Context())
+			require.ErrorIs(t, waitErr, ErrCredentialsChanged)
+
+			stored, err := Load()
+			require.NoError(t, err)
+			assert.Equal(t, "access-A-newer-signin", stored.AccessToken, "stale callback must not overwrite newer same-account sign-in")
+			assert.Equal(t, tc.replacementID, stored.LoginID)
+		})
+	}
+
+	t.Run("allows commit after routine same-account token refresh", func(t *testing.T) {
+		useTempCredentials(t)
+		writeCredentials(t, &Credentials{
+			AccessToken: "access-A-1",
+			LoginID:     "login-gen-1",
+			AccountID:   "acc_A",
+			Email:       "alice@example.com",
+			ExpiresAt:   time.Now().Add(time.Minute),
+		})
+
+		idClaims := chatgptClaims("acc_B", "pro")
+		idClaims["email"] = "bob@example.com"
+		startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_B", "pro")), makeJWT(t, idClaims))
+		defer setCallbackAddrForTests("127.0.0.1:0")()
+
+		session, err := StartLogin(t.Context())
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+
+		// Routine background refresh of Account A preserves LoginID while user signs into Account B.
+		saveWithFileLockForTests(t, &Credentials{
+			AccessToken: "access-A-refreshed",
+			LoginID:     "login-gen-1",
+			AccountID:   "acc_A",
+			Email:       "alice@example.com",
+			ExpiresAt:   time.Now().Add(time.Hour),
+		})
+
+		cbDone := triggerCallbackAsync(t.Context(), session.AuthURL, nil)
+		<-cbDone
+
+		res, waitErr := session.Wait(t.Context())
+		require.NoError(t, waitErr)
+		require.NotNil(t, res)
+		assert.Equal(t, "bob@example.com", res.Email)
+
+		stored, err := Load()
+		require.NoError(t, err)
+		assert.NotEmpty(t, stored.LoginID)
+		assert.NotEqual(t, "login-gen-1", stored.LoginID, "fresh sign-in must stamp a new LoginID")
+	})
+}
+
+func TestStartLogin_CancelReturnsPromptlyWhileRevalidatePaused(t *testing.T) {
+	useTempCredentials(t)
+
+	startFakeIssuer(t, makeJWT(t, chatgptClaims("acc_new", "pro")), "")
+	defer setCallbackAddrForTests("127.0.0.1:0")()
+
+	session, err := StartLogin(t.Context())
+	require.NoError(t, err)
+	defer func() { _ = session.Close() }()
+
+	addr := session.listener.Addr().String()
+	revalidateEntered := make(chan struct{})
+	releaseRevalidate := make(chan struct{})
+	var releaseOnce sync.Once
+	unblockRevalidate := func() { releaseOnce.Do(func() { close(releaseRevalidate) }) }
+	t.Cleanup(unblockRevalidate)
+
+	session.onBeforeRevalidate = func() {
+		close(revalidateEntered)
+		<-releaseRevalidate
+	}
+
+	type cbResp struct {
+		status int
+		body   string
+		err    error
+	}
+	cbCh := make(chan cbResp, 1)
+	go func() {
+		u, parseErr := url.Parse(session.AuthURL)
+		if parseErr != nil {
+			cbCh <- cbResp{err: parseErr}
+			return
+		}
+		cbURL := u.Query().Get("redirect_uri") + "?code=auth-code&state=" + url.QueryEscape(u.Query().Get("state"))
+		resp, reqErr := http.Get(cbURL) //nolint:noctx // local test callback
+		if reqErr != nil {
+			cbCh <- cbResp{err: reqErr}
+			return
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		cbCh <- cbResp{status: resp.StatusCode, body: string(body)}
+	}()
+
+	select {
+	case <-revalidateEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("commitCredentials did not reach onBeforeRevalidate")
+	}
+
+	// Cancel must return promptly without waiting for stalled disk revalidation
+	// and must release the callback port immediately.
+	start := time.Now()
+	cancelDone := make(chan error, 1)
+	go func() {
+		_, cancelErr := session.Cancel()
+		cancelDone <- cancelErr
+	}()
+	select {
+	case cancelErr := <-cancelDone:
+		require.ErrorIs(t, cancelErr, context.Canceled)
+		assert.Less(t, time.Since(start), time.Second, "Cancel must not block while commitCredentials revalidates on disk")
+	case <-time.After(time.Second):
+		unblockRevalidate()
+		t.Fatal("Cancel blocked while commitCredentials revalidated on disk")
+	}
+
+	rebound, bindErr := (&net.ListenConfig{}).Listen(t.Context(), "tcp", addr)
+	require.NoError(t, bindErr, "callback port must be immediately rebindable after Cancel")
+	_ = rebound.Close()
+
+	// Unblocking revalidation must not save credentials after cancellation.
+	unblockRevalidate()
+
+	select {
+	case r := <-cbCh:
+		if r.err == nil {
+			assert.Equal(t, http.StatusBadRequest, r.status)
+			assert.Contains(t, r.body, "Sign-in cancelled")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("callback did not exit after revalidation unblocked")
+	}
+
+	assert.False(t, LoggedIn(), "cancelled login must not persist credentials after stalled revalidation resumes")
+}
+
 type gatedCloseListener struct {
 	net.Listener
 
@@ -1446,4 +1788,62 @@ func TestStartLogin_SanitizesAndBoundsUntrustedCallbackError(t *testing.T) {
 		assert.False(t, r < 0x20 || (r >= 0x7f && r <= 0x9f),
 			"error must not contain raw terminal control character %U: %q", r, msg)
 	}
+}
+
+func TestStartLoginSnapshotsAfterCancelledLogoutRollsBack(t *testing.T) {
+	requireOSFileLock(t)
+	path := useTempCredentials(t)
+	writeCredentials(t, &Credentials{AccessToken: "before", LoginID: "existing"})
+	require.NoError(t, writeLogoutGeneration(path, "prior-generation"))
+	defer setCallbackAddrForTests("127.0.0.1:0")()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	logoutCtx, cancelLogout := context.WithCancel(ctx)
+	defer cancelLogout()
+	generationWritten := make(chan struct{})
+	onBeforeRemoveCredentials = func() {
+		close(generationWritten)
+		<-logoutCtx.Done()
+	}
+	contended := make(chan struct{})
+	onFileLockContended = sync.OnceFunc(func() { close(contended) })
+	t.Cleanup(func() {
+		onBeforeRemoveCredentials = nil
+		onFileLockContended = nil
+	})
+
+	logoutDone := make(chan error, 1)
+	go func() {
+		_, err := LogoutContext(logoutCtx)
+		logoutDone <- err
+	}()
+	select {
+	case <-generationWritten:
+	case <-ctx.Done():
+		t.Fatal("logout did not write the provisional generation")
+	}
+
+	type loginResult struct {
+		session *LoginSession
+		err     error
+	}
+	loginDone := make(chan loginResult, 1)
+	go func() {
+		session, err := StartLogin(ctx)
+		loginDone <- loginResult{session: session, err: err}
+	}()
+	select {
+	case <-contended:
+		cancelLogout()
+	case <-ctx.Done():
+		t.Fatal("login did not wait for the pending logout")
+	}
+
+	require.ErrorIs(t, <-logoutDone, context.Canceled)
+	result := <-loginDone
+	require.NoError(t, result.err)
+	defer func() { _ = result.session.Close() }()
+	assert.Equal(t, "prior-generation", result.session.logoutGeneration)
+	assert.Equal(t, "existing", result.session.initialFP.LoginID)
 }

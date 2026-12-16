@@ -41,13 +41,25 @@ type CloseLoginDialogMsg struct {
 	Owner Dialog
 }
 
+// ErrLogoutCredentialsChanged is returned by LoginProvider.Logout when the
+// stored credentials changed (or became unverifiable) between confirmation and
+// removal.
+var ErrLogoutCredentialsChanged = errors.New("stored credentials changed before sign-out")
+
 // LoginStatus describes a provider's current local credential state for
-// display in the /login dialog. It intentionally excludes secrets (tokens).
+// display in the /login and /logout dialogs. It intentionally excludes secrets.
 type LoginStatus struct {
-	SignedIn          bool
-	AccountLabel      string
-	Corrupt           bool
-	EnvOverrideActive bool
+	SignedIn                bool
+	HasStoredFile           bool
+	AccountLabel            string
+	Corrupt                 bool
+	Unreadable              bool
+	CredentialsPath         string
+	EnvOverrideActive       bool
+	ActiveModelUsesProvider bool
+	// Fingerprint carries an opaque non-secret snapshot token passed back to
+	// LoginProvider.Logout so sign-out can refuse deleting a replacement login.
+	Fingerprint any
 }
 
 // LoginOutcome summarizes a completed sign-in for display. It carries only
@@ -68,7 +80,8 @@ type LoginFlow interface {
 	Close() error
 }
 
-// LoginProvider describes one authentication provider supported by /login.
+// LoginProvider describes one authentication provider supported by /login
+// and /logout.
 type LoginProvider struct {
 	ID           string
 	Name         string
@@ -76,6 +89,7 @@ type LoginProvider struct {
 	EffectNote   string
 	Status       func() LoginStatus
 	Start        func(ctx context.Context) (LoginFlow, error)
+	Logout       func(ctx context.Context, expected any) (removed bool, err error)
 }
 
 // LoginDialogOption customizes a login dialog (primarily for testing).
@@ -96,10 +110,27 @@ func WithLoginSuccessCommand(cmd tea.Cmd) LoginDialogOption {
 	return func(d *loginDialog) { d.onSuccess = cmd }
 }
 
-// SetLoginDiscardCommand configures cmd before a login dialog opens.
-func SetLoginDiscardCommand(d Dialog, cmd tea.Cmd) {
-	if login, ok := d.(*loginDialog); ok {
-		login.onDiscard = cmd
+// SetAuthDiscardCommand configures cmd before an authentication dialog opens.
+func SetAuthDiscardCommand(d Dialog, cmd tea.Cmd) {
+	switch d := d.(type) {
+	case *loginDialog:
+		d.onDiscard = cmd
+	case *logoutDialog:
+		d.onDiscard = cmd
+	}
+}
+
+// DiscardAuthDialog releases a rejected dialog and reports any held prompts.
+func DiscardAuthDialog(d Dialog) tea.Cmd {
+	switch d := d.(type) {
+	case *loginDialog:
+		d.Close()
+		return d.onDiscard
+	case *logoutDialog:
+		d.Close()
+		return d.onDiscard
+	default:
+		return nil
 	}
 }
 
@@ -281,6 +312,11 @@ func NewLoginDialog(ctx context.Context, provider LoginProvider, opts ...LoginDi
 func IsLoginDialog(d Dialog) bool {
 	_, ok := d.(*loginDialog)
 	return ok
+}
+
+// IsAuthDialog reports whether d is either the /login or /logout dialog.
+func IsAuthDialog(d Dialog) bool {
+	return IsLoginDialog(d) || IsLogoutDialog(d)
 }
 
 // FixedPosition reports whether the dialog is currently showing the borderless
@@ -1041,7 +1077,7 @@ func (d *loginDialog) renderAuthorizingBody(width int) string {
 		c.AddContent(styles.WarningStyle.Width(width).Render(
 			"Warning: replaces shared login for all tabs & processes (Esc cancels).",
 		))
-	case d.status.Corrupt:
+	case d.status.Corrupt || d.status.Unreadable:
 		c.AddContent(styles.WarningStyle.Width(width).Render(
 			"Warning: replaces unreadable shared login for all tabs & processes (Esc cancels).",
 		))

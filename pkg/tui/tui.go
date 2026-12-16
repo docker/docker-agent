@@ -1217,7 +1217,8 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case messages.SpawnSessionMsg, messages.SwitchTabMsg,
 			messages.CloseTabMsg, messages.ReorderTabMsg,
 			messages.ToggleSidebarMsg, messages.OpenSettingsDialogMsg,
-			messages.ShowPlanBrowserMsg, messages.OpenLoginDialogMsg:
+			messages.ShowPlanBrowserMsg, messages.OpenLoginDialogMsg,
+			messages.OpenLogoutDialogMsg:
 			return m, nil
 		}
 	}
@@ -1464,6 +1465,11 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if !m.leanMode && dialog.IsHelpDialog(msg.Model) && m.dialogMgr.HasDialog(dialog.IsHelpDialog) {
 			return m, nil
 		}
+		if dialog.IsAuthDialog(msg.Model) {
+			if cmd, blocked := m.rejectAuthDialogOpen(msg.Model); blocked {
+				return m, cmd
+			}
+		}
 		m.cancelSidebarPlanEdit()
 		return m.forwardDialog(msg)
 	case dialog.CloseDialogMsg:
@@ -1480,6 +1486,8 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case dialog.ClosePlanDetailMsg:
 		return m.forwardDialog(msg)
 	case dialog.CloseLoginDialogMsg:
+		return m.forwardDialog(msg)
+	case dialog.CloseLogoutDialogMsg:
 		return m.forwardDialog(msg)
 
 	case dialog.ExitConfirmedMsg:
@@ -1644,6 +1652,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleStartupCommand(msg)
 	case messages.OpenLoginDialogMsg:
 		return m.handleOpenLoginDialog(msg.Provider)
+
+	case messages.OpenLogoutDialogMsg:
+		return m.handleOpenLogoutDialog(msg.Provider, nil)
 
 	// --- Session commands (slash commands, command palette) ---
 
@@ -3395,7 +3406,8 @@ func (m *appModel) View() tea.View {
 		return m.viewCache
 	}
 	if m.paneHidden && m.viewCacheInitialized && m.err == nil {
-		// A replacement dialog must not keep an old authorization URL visible.
+		// An invalidated auth frame can contain details from a dialog that
+		// was dismissed or replaced while the pane was hidden.
 		if m.viewCacheSensitive {
 			m.viewCache = tea.View{}
 			m.viewCacheInitialized = false
@@ -3423,7 +3435,7 @@ func (m *appModel) View() tea.View {
 	m.viewCache = view
 	m.viewCacheValid = true
 	m.viewCacheInitialized = true
-	m.viewCacheSensitive = m.dialogMgr != nil && m.dialogMgr.HasDialog(dialog.IsLoginDialog)
+	m.viewCacheSensitive = m.dialogMgr != nil && m.dialogMgr.HasDialog(dialog.IsAuthDialog)
 	return view
 }
 

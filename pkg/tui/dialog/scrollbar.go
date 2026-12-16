@@ -77,3 +77,4 @@ func (d *loginDialog) activeScrollview() *scrollview.Model {
 	}
 	return d.scrollview
 }
+func (d *logoutDialog) activeScrollview() *scrollview.Model { return d.scrollview }
