@@ -724,9 +724,18 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 		return nil, errors.New("no agent resolved for the calling session")
 	}
 
+	if errResult := validateAgentInList(a.Name(), params.Agent, "transfer task to", "sub-agents list", a.SubAgents()); errResult != nil {
+		return errResult, nil
+	}
+
+	childLineage, guardErr := validateDelegation(sess, a.Name(), params.Agent)
+	if guardErr != "" {
+		return tools.ResultError(guardErr), nil
+	}
+
 	// GenAI semconv models a transfer made through a tool as a refinement of
 	// its execute_tool span, with no span of its own; the target's run is
-	// the invoke_agent span of the sub-session.
+	// the invoke_agent span of the sub-session. A refused transfer is none.
 	delegationAttrs := []attribute.KeyValue{
 		attribute.String(genai.AttrTransferMode, genai.TransferModeReturnToCaller),
 		attribute.String(genai.AttrTransferTargetName, params.Agent),
@@ -744,15 +753,6 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 		)
 	}
 	r.toolSpan(ctx).SetAttributes(delegationAttrs...)
-
-	if errResult := validateAgentInList(a.Name(), params.Agent, "transfer task to", "sub-agents list", a.SubAgents()); errResult != nil {
-		return errResult, nil
-	}
-
-	childLineage, guardErr := validateDelegation(sess, a.Name(), params.Agent)
-	if guardErr != "" {
-		return tools.ResultError(guardErr), nil
-	}
 
 	slog.DebugContext(ctx, "Transferring task to agent", "from_agent", a.Name(), "to_agent", params.Agent, "task", params.Task)
 
@@ -779,17 +779,6 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 
 	ca := currentAgent.Name()
 
-	// A handoff swaps the agent in place: the tool span carries the
-	// transfer, and the loop opens the target's invoke_agent span on the
-	// next turn.
-	r.toolSpan(ctx).SetAttributes(
-		attribute.String(genai.AttrTransferMode, genai.TransferModePassControl),
-		attribute.String(genai.AttrTransferTargetName, params.Agent),
-		attribute.String("cagent.delegation.from_agent", ca),
-		attribute.String("cagent.delegation.to_agent", params.Agent),
-		attribute.String("cagent.delegation.kind", "handoff"),
-	)
-
 	if sess.AgentName != "" && !sess.AllowsAgentHandoffs() {
 		return tools.ResultError("handoffs are disabled for this pinned session"), nil
 	}
@@ -802,6 +791,17 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 	if err != nil {
 		return nil, err
 	}
+
+	// A handoff swaps the agent in place: the tool span carries the
+	// transfer, and the loop opens the target's invoke_agent span on the
+	// next turn. A refused handoff is none.
+	r.toolSpan(ctx).SetAttributes(
+		attribute.String(genai.AttrTransferMode, genai.TransferModePassControl),
+		attribute.String(genai.AttrTransferTargetName, next.Name()),
+		attribute.String("cagent.delegation.from_agent", ca),
+		attribute.String("cagent.delegation.to_agent", next.Name()),
+		attribute.String("cagent.delegation.kind", "handoff"),
+	)
 
 	r.executeOnAgentSwitchHooks(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
 	r.switchSessionAgent(ctx, sess, next, evts)
