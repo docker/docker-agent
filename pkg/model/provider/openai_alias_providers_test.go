@@ -199,6 +199,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
 	},
 	{
+		provider:        "fluence",
+		envVar:          "FLUENCE_API_KEY",
+		testKey:         "test-fluence-key",
+		model:           "z-ai/glm-5.3-flashx",
+		greeting:        "Hello from Fluence",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_FLUENCE_LIVE_TEST",
+	},
+	{
 		provider:        "inference",
 		envVar:          "INFERENCE_API_KEY",
 		testKey:         "test-inference-key",
