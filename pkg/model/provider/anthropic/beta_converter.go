@@ -76,7 +76,7 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 				betaMessages = append(betaMessages, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
 				continue
 			}
-			if blocks, ok := betaRecoveredParams(msg); ok {
+			if blocks, ok := betaRecoveredParams(msg, c.requiresRecordedThinking(i, loopStart)); ok {
 				betaMessages = append(betaMessages, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
 				continue
 			}

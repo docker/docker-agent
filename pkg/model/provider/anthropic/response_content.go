@@ -176,13 +176,17 @@ func toolInput(raw string) any {
 	return v
 }
 
-// recoveredContent rebuilds msg's own recorded response in its original order
-// when its thinking is unchanged, taking text, tool names and arguments from
-// msg. Runtime transforms (sanitized tool names, redacted arguments) change
-// only those, so the signed and redacted thinking blocks stay valid. ok is
-// false when thinking changed, tool calls no longer line up, text edits cannot
-// preserve thinking prefixes and block boundaries, or the state is unreadable.
-func recoveredContent(msg *chat.Message, keepMarkers bool) (json.RawMessage, bool) {
+// recoveredContent rebuilds msg's own recorded response in its original order,
+// taking text, tool names and arguments from msg. Runtime transforms (sanitized
+// tool names, redacted arguments) change only those, so the signed and
+// redacted thinking blocks stay valid. ok is false when tool calls no longer
+// line up, text edits cannot preserve thinking prefixes and block boundaries,
+// the state is unreadable, or thinking changed and keepThinking is false.
+//
+// keepThinking replays the recorded thinking even when the flattened copy was
+// rewritten (e.g. by redact_secrets): the API requires it in the active tool
+// loop, and it goes back only to the provider that produced it.
+func recoveredContent(msg *chat.Message, keepMarkers, keepThinking bool) (json.RawMessage, bool) {
 	state := msg.ProviderState
 	if !msg.HasOwnRawContent(providerStateName) || state.Version > chat.ProviderStateVersion {
 		return nil, false
@@ -221,7 +225,7 @@ func recoveredContent(msg *chat.Message, keepMarkers bool) (json.RawMessage, boo
 			call++
 		}
 	}
-	if call != len(msg.ToolCalls) || thinking.String() != msg.ReasoningContent {
+	if call != len(msg.ToolCalls) || (!keepThinking && thinking.String() != msg.ReasoningContent) {
 		return nil, false
 	}
 	if visible.String() == msg.Content {
@@ -249,8 +253,8 @@ func recoveredContent(msg *chat.Message, keepMarkers bool) (json.RawMessage, boo
 }
 
 // recoveredParams is recoveredContent decoded for the Messages API.
-func recoveredParams(msg *chat.Message) ([]anthropic.ContentBlockParamUnion, bool) {
-	raw, ok := recoveredContent(msg, false)
+func recoveredParams(msg *chat.Message, keepThinking bool) ([]anthropic.ContentBlockParamUnion, bool) {
+	raw, ok := recoveredContent(msg, false, keepThinking)
 	if !ok {
 		return nil, false
 	}
@@ -272,8 +276,8 @@ func recoveredParams(msg *chat.Message) ([]anthropic.ContentBlockParamUnion, boo
 }
 
 // betaRecoveredParams is recoveredContent decoded for the Beta Messages API.
-func betaRecoveredParams(msg *chat.Message) ([]anthropic.BetaContentBlockParamUnion, bool) {
-	raw, ok := recoveredContent(msg, true)
+func betaRecoveredParams(msg *chat.Message, keepThinking bool) ([]anthropic.BetaContentBlockParamUnion, bool) {
+	raw, ok := recoveredContent(msg, true, keepThinking)
 	if !ok {
 		return nil, false
 	}
@@ -311,11 +315,16 @@ func recordedThinking(msg *chat.Message) bool {
 	})
 }
 
-// flattenedThinking reports whether a non-replayable assistant turn may carry
-// its flattened thinking. A turn with its own raw content whose thinking
-// changed since it was recorded loses that thinking, except inside the active
-// tool loop of a thinking request, where the API requires it and the request
-// is refused.
+// requiresRecordedThinking reports whether the API requires message i's
+// recorded thinking: it is in the active tool loop of a thinking request.
+func (c *Client) requiresRecordedThinking(i, loopStart int) bool {
+	return i >= loopStart && c.requestThinks()
+}
+
+// flattenedThinking reports whether an unrecoverable assistant turn may carry
+// its flattened thinking. A turn with its own raw content that no longer maps
+// onto its recorded blocks loses that thinking, unless the API requires it,
+// in which case the request is refused.
 func (c *Client) flattenedThinking(i, loopStart int, msg *chat.Message) (bool, error) {
 	if !msg.HasOwnRawContent(providerStateName) {
 		return msg.ThinkingSignature != "", nil
@@ -323,8 +332,8 @@ func (c *Client) flattenedThinking(i, loopStart int, msg *chat.Message) (bool, e
 	if !recordedThinking(msg) {
 		return false, nil
 	}
-	if i >= loopStart && c.requestThinks() {
-		return false, fmt.Errorf("%s: the thinking of an assistant turn in the current tool loop changed after it was recorded and cannot be replayed; start a new user turn to continue", c.ModelConfig.Model)
+	if c.requiresRecordedThinking(i, loopStart) {
+		return false, fmt.Errorf("%s: an assistant turn in the current tool loop changed after it was recorded and its thinking cannot be replayed; start a new user turn to continue", c.ModelConfig.Model)
 	}
 	slog.Warn("Anthropic: omitting thinking that changed after it was recorded", "index", i)
 	return false, nil
