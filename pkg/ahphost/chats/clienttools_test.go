@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -30,7 +31,8 @@ func TestClientToolRunsUnderTheDefaultPolicy(t *testing.T) {
 
 	model := &toolCallModel{tool: "pick_color"}
 	rt, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(model)))),
-		runtime.WithSessionCompaction(false), runtime.WithModelStore(unpriced{}))
+		runtime.WithSessionCompaction(false), runtime.WithModelStore(unpriced{}),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = rt.Close() })
 

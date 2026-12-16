@@ -36,6 +36,7 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -419,6 +420,7 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
 	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
