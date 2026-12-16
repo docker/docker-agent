@@ -757,6 +757,27 @@ func (a *RuntimeAttachment) Deleted() bool {
 	return a.rs.deleted.Load()
 }
 
+// PersistIfLive runs persist unless the session has been deleted, holding the
+// attachment's metadata lock so a concurrent DeleteSession either waits for the
+// write or is observed before it. It reports whether persist ran; committed is
+// carried to a same-ID replacement when persist succeeds.
+func (a *RuntimeAttachment) PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error) {
+	if a.rs.handoffDone != nil {
+		<-a.rs.handoffDone
+	}
+	a.rs.modelSwitch.Lock()
+	var commit func(*session.Session)
+	defer func() { a.rs.unlockModelSwitch(commit) }()
+	if a.rs.deleted.Load() {
+		return false, nil
+	}
+	if err := persist(); err != nil {
+		return true, err
+	}
+	commit = committed
+	return true, nil
+}
+
 // Unlock releases the attachment's stream guard. When the attachment was
 // detached while its stream was still running, this is where the manager can
 // finally drop the registration: the #3590 busy guard is no longer needed once
@@ -1861,6 +1882,10 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 				}
 				slog.WarnContext(ctx, "failed to persist mid-turn session state",
 					"session_id", sessionID, "confirmation", confirmation, "err", err)
+				// The session-wide verbs make the runtime reapply the change
+				// to the live session, which would undo the rollback. Approve
+				// only the pending call.
+				resumeType = runtime.ResumeTypeApprove
 			} else {
 				committed = applyCommit
 			}

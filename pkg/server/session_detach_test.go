@@ -28,11 +28,12 @@ type recallRuntime struct {
 
 func (r *recallRuntime) SetRecallHandler(handler runtime.RecallHandler) { r.handler = handler }
 
-// waitForHandoff acquires and immediately releases the attachment's stream
-// guard via defer so callers can synchronize on same-ID handoff completion.
+// waitForHandoff blocks until the attachment's same-ID handoff, if any, has
+// completed.
 func waitForHandoff(a *RuntimeAttachment) {
-	a.Lock()
-	defer a.Unlock()
+	if a.rs.handoffDone != nil {
+		<-a.rs.handoffDone
+	}
 }
 
 // runStreamRecordingRuntime records RunStream invocations and mimics
@@ -52,6 +53,58 @@ func (r *runStreamRecordingRuntime) RunStream(ctx context.Context, sess *session
 	ch := make(chan runtime.Event)
 	close(ch)
 	return ch
+}
+
+// UpdateSessionTitle mimics LocalRuntime.UpdateSessionTitle, which upserts.
+func (r *runStreamRecordingRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
+	sess.SetTitle(title)
+	return r.store.UpdateSession(ctx, sess)
+}
+
+// gatedTitleGenerator counts Generate calls and, when release is set, blocks
+// until it is closed.
+type gatedTitleGenerator struct {
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedTitleGenerator) Generate(context.Context, string, []string) (string, error) {
+	g.calls.Add(1)
+	if g.release != nil {
+		close(g.entered)
+		<-g.release
+	}
+	return "generated", nil
+}
+
+// TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted checks that a title
+// generated for a direct run is dropped when DELETE completes before it does.
+func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	gen := &gatedTitleGenerator{entered: make(chan struct{}), release: make(chan struct{})}
+	directApp := app.New(ctx, rt, sess, app.WithStreamGuard(attachment), app.WithTitleGenerator(gen))
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	directApp.Run(runCtx, runCancel, "hello", nil)
+	<-gen.entered
+
+	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+	close(gen.release)
+
+	assert.Never(t, func() bool {
+		_, err := store.GetSession(ctx, sess.ID)
+		return err == nil
+	}, 200*time.Millisecond, 10*time.Millisecond, "a late title must not recreate the deleted session")
 }
 
 func newDetachTestManager(t *testing.T) (*SessionManager, *session.Session) {
@@ -530,8 +583,8 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 		entered: make(chan struct{}),
 		release: make(chan struct{}),
 	}
+	// Untitled, so the queued direct turn would also start title generation.
 	sess := session.New()
-	sess.Title = "original"
 	require.NoError(t, store.AddSession(ctx, sess))
 	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
 	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
@@ -543,7 +596,8 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 	replacementSess := sess.Clone()
 	replacementRT := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store}
 	replacement := sm.AttachRuntime(ctx, sess.ID, replacementRT, replacementSess)
-	directApp := app.New(ctx, replacementRT, replacementSess, app.WithStreamGuard(replacement))
+	titleGen := &gatedTitleGenerator{}
+	directApp := app.New(ctx, replacementRT, replacementSess, app.WithStreamGuard(replacement), app.WithTitleGenerator(titleGen))
 	runCtx, runCancel := context.WithCancel(ctx)
 	defer runCancel()
 	directApp.Run(runCtx, runCancel, "should not resurrect", nil)
@@ -563,6 +617,7 @@ func TestDetachRuntime_ReattachDuringDeleteRejectsQueuedUpdate(t *testing.T) {
 	assert.Never(t, func() bool { return replacementRT.calls.Load() > 0 }, 100*time.Millisecond, 10*time.Millisecond,
 		"a queued direct turn must not start after DELETE succeeds")
 	assert.Empty(t, replacementSess.Messages, "a queued direct turn must not add messages to a deleted attachment")
+	assert.Zero(t, titleGen.calls.Load(), "a queued direct turn must not generate a title for a deleted session")
 
 	_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
 	assert.False(t, stillRegistered, "a deleted session's replacement must not stay registered")
@@ -1127,6 +1182,27 @@ func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
 // ResumeSession's store persistence fails for approve-autonomous or
 // approve-tool, the current tool decision still resumes without leaking the
 // unpersisted approval onto a same-ID replacement or a later rename.
+// approvingResumeRuntime applies to sess the session-wide side effects that
+// the tool dispatcher applies when it receives an approving resume.
+type approvingResumeRuntime struct {
+	*fakeRuntime
+
+	sess    *session.Session
+	resumed []runtime.ResumeType
+}
+
+func (r *approvingResumeRuntime) Resume(_ context.Context, req runtime.ResumeRequest) {
+	r.resumed = append(r.resumed, req.Type)
+	switch req.Type {
+	case runtime.ResumeTypeApproveBalanced:
+		r.sess.SetSafetyPolicy(session.SafetyPolicyBalanced)
+	case runtime.ResumeTypeApproveAutonomous:
+		r.sess.SetSafetyPolicy(session.SafetyPolicyAutonomous)
+	case runtime.ResumeTypeApproveTool:
+		r.sess.AppendPermissionAllow(req.ToolName)
+	}
+}
+
 func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 	t.Parallel()
 
@@ -1150,7 +1226,8 @@ func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 			sess := session.New()
 			require.NoError(t, store.AddSession(ctx, sess))
 			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
-			attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+			rt := &approvingResumeRuntime{fakeRuntime: &fakeRuntime{}, sess: sess}
+			attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 			attachment.Lock()
 
 			resumed := make(chan error, 1)
@@ -1162,6 +1239,7 @@ func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 			replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
 			close(store.release)
 			require.NoError(t, <-resumed)
+			assert.Equal(t, []runtime.ResumeType{runtime.ResumeTypeApprove}, rt.resumed, "the pending call must still be approved")
 
 			waitForHandoff(replacement)
 			attachment.Unlock()

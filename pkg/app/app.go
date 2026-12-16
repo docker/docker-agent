@@ -604,18 +604,23 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	a.cancel = cancel
 	sess := a.session
 
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
+	// If this is the first message and no title exists, start local title
+	// generation once the stream guard confirms the session still exists.
+	titleNeeded := sess.TitleSnapshot() == "" && a.titleGen != nil
+	if titleNeeded {
 		a.titleGenerating.Store(true)
-		go a.generateTitle(ctx, sess, []string{message})
 	}
 
 	go func() {
 		release, ok := a.acquireStreamGuard()
 		if !ok {
+			a.rejectDirectRun(ctx, sess, titleNeeded)
 			return
 		}
 		defer release()
+		if titleNeeded {
+			go a.generateTitle(ctx, sess, []string{message})
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -989,6 +994,34 @@ func (a *App) acquireStreamGuard() (func(), bool) {
 	return a.streamGuard.Unlock, true
 }
 
+// rejectDirectRun finishes a Run, Retry or RunWithMessage whose stream guard
+// was refused because the session was deleted. The runtime is never started,
+// so the terminal event is emitted here: consumers clear their "Working…"
+// state and advance their message queue only on a StreamStoppedEvent.
+func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session, titlePending bool) {
+	ctx = context.WithoutCancel(ctx)
+	if titlePending {
+		a.titleGenerating.Store(false)
+		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+	}
+	a.sendEvent(ctx, runtime.StreamStopped(sess.ID, a.runtime.CurrentAgentName(ctx), runtime.TurnEndReasonError))
+}
+
+// titlePersistenceGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment. PersistIfLive runs persist serialized with
+// session deletion, and not at all once the session has been deleted.
+type titlePersistenceGuard interface {
+	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
+}
+
+func (a *App) persistGeneratedTitle(ctx context.Context, sess *session.Session, title string) (bool, error) {
+	persist := func() error { return a.runtime.UpdateSessionTitle(ctx, sess, title) }
+	if g, ok := a.streamGuard.(titlePersistenceGuard); ok {
+		return g.PersistIfLive(persist, func(s *session.Session) { s.SetTitle(title) })
+	}
+	return true, persist()
+}
+
 // processInlineAttachment handles content that is already in memory (e.g. pasted
 // text). The content is appended to textBuilder wrapped in an XML tag for context.
 func (a *App) processInlineAttachment(att messages.Attachment, textBuilder *strings.Builder) {
@@ -1018,6 +1051,7 @@ func (a *App) Retry(ctx context.Context, cancel context.CancelFunc) {
 	go func() {
 		release, ok := a.acquireStreamGuard()
 		if !ok {
+			a.rejectDirectRun(ctx, sess, false)
 			return
 		}
 		defer release()
@@ -1048,11 +1082,14 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	a.cancel = cancel
 	sess := a.session
 
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
+	// If this is the first message and no title exists, start local title
+	// generation once the stream guard confirms the session still exists.
+	titleNeeded := sess.TitleSnapshot() == "" && a.titleGen != nil
+	var userMessage string
+	if titleNeeded {
 		a.titleGenerating.Store(true)
 		// Extract text content from the message for title generation
-		userMessage := msg.Message.Content
+		userMessage = msg.Message.Content
 		if userMessage == "" && len(msg.Message.MultiContent) > 0 {
 			for _, part := range msg.Message.MultiContent {
 				if part.Type == chat.MessagePartTypeText {
@@ -1061,15 +1098,18 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 				}
 			}
 		}
-		go a.generateTitle(ctx, sess, []string{userMessage})
 	}
 
 	go func() {
 		release, ok := a.acquireStreamGuard()
 		if !ok {
+			a.rejectDirectRun(ctx, sess, titleNeeded)
 			return
 		}
 		defer release()
+		if titleNeeded {
+			go a.generateTitle(ctx, sess, []string{userMessage})
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -2114,8 +2154,13 @@ func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMess
 	}
 
 	// Persist the title
-	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
+	live, err := a.persistGeneratedTitle(ctx, sess, title)
+	if err != nil {
 		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
+	}
+	if !live {
+		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		return
 	}
 
 	// Emit the title event to update the UI
