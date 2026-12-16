@@ -757,7 +757,9 @@ func (a *RuntimeAttachment) Deleted() bool {
 	return a.rs.deleted.Load()
 }
 
-// PersistIfLive runs persist unless the session has been deleted, holding the
+// PersistIfLive runs persist unless the session has been deleted or the
+// attachment detached (a same-ID replacement may own, or have deleted, the
+// session by then), holding the
 // attachment's metadata lock so a concurrent DeleteSession either waits for the
 // write or is observed before it. It reports whether persist ran; committed is
 // carried to a same-ID replacement when persist succeeds.
@@ -768,7 +770,7 @@ func (a *RuntimeAttachment) PersistIfLive(persist func() error, committed func(*
 	a.rs.modelSwitch.Lock()
 	var commit func(*session.Session)
 	defer func() { a.rs.unlockModelSwitch(commit) }()
-	if a.rs.deleted.Load() {
+	if a.rs.deleted.Load() || a.rs.closing.Load() {
 		return false, nil
 	}
 	if err := persist(); err != nil {

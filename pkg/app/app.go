@@ -1009,7 +1009,8 @@ func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session, titleP
 
 // titlePersistenceGuard is optionally implemented by a streamGuard backed by a
 // SessionManager attachment. PersistIfLive runs persist serialized with
-// session deletion, and not at all once the session has been deleted.
+// session deletion, and not at all once the session has been deleted or the
+// attachment detached.
 type titlePersistenceGuard interface {
 	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
 }
@@ -1017,7 +1018,17 @@ type titlePersistenceGuard interface {
 func (a *App) persistGeneratedTitle(ctx context.Context, sess *session.Session, title string) (bool, error) {
 	persist := func() error { return a.runtime.UpdateSessionTitle(ctx, sess, title) }
 	if g, ok := a.streamGuard.(titlePersistenceGuard); ok {
-		return g.PersistIfLive(persist, func(s *session.Session) { s.SetTitle(title) })
+		// The runtime sets the title before writing it, so a failed write is
+		// rolled back under the guard, before a same-ID replacement can inherit it.
+		persistOrRollback := func() error {
+			previous := sess.TitleSnapshot()
+			err := persist()
+			if err != nil {
+				sess.SetTitle(previous)
+			}
+			return err
+		}
+		return g.PersistIfLive(persistOrRollback, func(s *session.Session) { s.SetTitle(title) })
 	}
 	return true, persist()
 }
@@ -2157,6 +2168,8 @@ func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMess
 	live, err := a.persistGeneratedTitle(ctx, sess, title)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
+		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, sess.TitleSnapshot()))
+		return
 	}
 	if !live {
 		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))

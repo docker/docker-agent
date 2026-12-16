@@ -107,6 +107,107 @@ func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
 	}, 200*time.Millisecond, 10*time.Millisecond, "a late title must not recreate the deleted session")
 }
 
+// gatedStreamTitleRuntime keeps its stream open until release is closed, and
+// persists titles like LocalRuntime.UpdateSessionTitle: the session is mutated
+// before the store write.
+type gatedStreamTitleRuntime struct {
+	*fakeRuntime
+
+	store   session.Store
+	release chan struct{}
+}
+
+func (r *gatedStreamTitleRuntime) RunStream(context.Context, *session.Session) <-chan runtime.Event {
+	ch := make(chan runtime.Event)
+	go func() {
+		defer close(ch)
+		<-r.release
+	}()
+	return ch
+}
+
+func (r *gatedStreamTitleRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
+	sess.SetTitle(title)
+	return r.store.UpdateSession(ctx, sess)
+}
+
+// TestDetachRuntime_ReattachDropsFailedGeneratedTitle checks that a generated
+// title whose store write fails while a same-ID replacement is waiting for it
+// stays neither on the live session, nor on the replacement, nor in the store
+// after the replacement's next write.
+func TestDetachRuntime_ReattachDropsFailedGeneratedTitle(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedFailingStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess.Clone()))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &gatedStreamTitleRuntime{fakeRuntime: &fakeRuntime{}, store: store, release: make(chan struct{})}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	directApp := app.New(ctx, rt, sess, app.WithStreamGuard(attachment), app.WithTitleGenerator(&gatedTitleGenerator{}))
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	directApp.Run(runCtx, runCancel, "hello", nil)
+	<-store.entered
+
+	attachment.Detach()
+	clone := sess.Clone()
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
+	close(store.release)
+	close(rt.release)
+
+	waitForHandoff(replacement)
+	require.Eventually(t, func() bool { return !directApp.IsTitleGenerating() }, 5*time.Second, 10*time.Millisecond)
+
+	assert.Empty(t, sess.TitleSnapshot(), "live session must not keep the unpersisted title")
+	assert.Empty(t, clone.TitleSnapshot(), "replacement must not inherit the unpersisted title")
+
+	require.NoError(t, sm.UpdateSessionPermissions(ctx, sess.ID, &session.PermissionsConfig{Allow: []string{"shell"}}))
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Empty(t, stored.TitleSnapshot(), "a later write must not persist the failed title")
+
+	replacement.Detach()
+}
+
+// TestDetachRuntime_TitleFinishingAfterReattachAndDeleteIsNotPersisted checks
+// that a title generated for a detached attachment is dropped once a same-ID
+// replacement has been attached and deleted.
+func TestDetachRuntime_TitleFinishingAfterReattachAndDeleteIsNotPersisted(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	gen := &gatedTitleGenerator{entered: make(chan struct{}), release: make(chan struct{})}
+	directApp := app.New(ctx, rt, sess, app.WithStreamGuard(attachment), app.WithTitleGenerator(gen))
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	directApp.Run(runCtx, runCancel, "hello", nil)
+	<-gen.entered
+	require.Eventually(t, func() bool { return rt.calls.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	attachment.Detach()
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
+	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
+	close(gen.release)
+
+	require.Eventually(t, func() bool { return !directApp.IsTitleGenerating() }, 5*time.Second, 10*time.Millisecond)
+	_, err := store.GetSession(ctx, sess.ID)
+	require.Error(t, err, "a late title must not recreate the deleted session")
+}
+
 func newDetachTestManager(t *testing.T) (*SessionManager, *session.Session) {
 	t.Helper()
 
@@ -1178,10 +1279,6 @@ func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
 	}
 }
 
-// TestDetachRuntime_ReattachIgnoresFailedResumeApproval checks that when
-// ResumeSession's store persistence fails for approve-autonomous or
-// approve-tool, the current tool decision still resumes without leaking the
-// unpersisted approval onto a same-ID replacement or a later rename.
 // approvingResumeRuntime applies to sess the session-wide side effects that
 // the tool dispatcher applies when it receives an approving resume.
 type approvingResumeRuntime struct {
@@ -1203,6 +1300,10 @@ func (r *approvingResumeRuntime) Resume(_ context.Context, req runtime.ResumeReq
 	}
 }
 
+// TestDetachRuntime_ReattachIgnoresFailedResumeApproval checks that when
+// ResumeSession's store persistence fails for approve-autonomous or
+// approve-tool, the current tool decision still resumes without leaking the
+// unpersisted approval onto a same-ID replacement or a later rename.
 func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 	t.Parallel()
 
