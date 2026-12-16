@@ -11,9 +11,9 @@ func TestStoreAddAndList(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	a, err := s.add("later", "do A", "in:10m", testNow)
+	a, err := s.add("later", "do A", "in:10m", testNow, nil)
 	require.NoError(t, err)
-	b, err := s.add("sooner", "do B", "in:1m", testNow)
+	b, err := s.add("sooner", "do B", "in:1m", testNow, nil)
 	require.NoError(t, err)
 
 	require.NotEqual(t, a.ID, b.ID)
@@ -29,7 +29,7 @@ func TestStoreAddInvalidSpec(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	_, err := s.add("bad", "x", "whenever", testNow)
+	_, err := s.add("bad", "x", "whenever", testNow, nil)
 	require.Error(t, err)
 	require.Empty(t, s.list())
 }
@@ -38,7 +38,7 @@ func TestStoreCancel(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("x", "do x", "hourly", testNow)
+	sc, err := s.add("x", "do x", "hourly", testNow, nil)
 	require.NoError(t, err)
 
 	require.False(t, s.cancel("nope"))
@@ -51,7 +51,7 @@ func TestStoreClaimDueOneShot(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("once", "do once", "in:10m", testNow)
+	sc, err := s.add("once", "do once", "in:10m", testNow, nil)
 	require.NoError(t, err)
 
 	require.Empty(t, s.claimDue(testNow.Add(9*time.Minute)))
@@ -68,7 +68,7 @@ func TestStoreFinishFireRecurringReArms(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("loop", "tick", "every:1h", testNow)
+	sc, err := s.add("loop", "tick", "every:1h", testNow, nil)
 	require.NoError(t, err)
 
 	due := s.claimDue(testNow.Add(time.Hour))
@@ -85,7 +85,7 @@ func TestStoreFinishFireRecurringSkipsMissedSlots(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("loop", "tick", "every:1h", testNow)
+	sc, err := s.add("loop", "tick", "every:1h", testNow, nil)
 	require.NoError(t, err)
 
 	due := s.claimDue(testNow.Add(3*time.Hour + 30*time.Minute))
@@ -98,7 +98,7 @@ func TestStoreFinishFireFailureRetriesWithoutChangingRecurringCadence(t *testing
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("loop", "tick", "every:1h", testNow)
+	sc, err := s.add("loop", "tick", "every:1h", testNow, nil)
 	require.NoError(t, err)
 
 	due := s.claimDue(testNow.Add(time.Hour))
@@ -117,7 +117,7 @@ func TestStoreCancelWhileFiring(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	sc, err := s.add("once", "do once", "in:10m", testNow)
+	sc, err := s.add("once", "do once", "in:10m", testNow, nil)
 	require.NoError(t, err)
 	require.Len(t, s.claimDue(testNow.Add(10*time.Minute)), 1)
 
@@ -130,7 +130,7 @@ func TestStoreUntilNextIgnoresInFlightSchedules(t *testing.T) {
 	t.Parallel()
 
 	s := newStore()
-	_, err := s.add("x", "do x", "in:5m", testNow)
+	_, err := s.add("x", "do x", "in:5m", testNow, nil)
 	require.NoError(t, err)
 	require.Len(t, s.claimDue(testNow.Add(5*time.Minute)), 1)
 
@@ -145,7 +145,7 @@ func TestStoreUntilNext(t *testing.T) {
 	_, ok := s.untilNext(testNow)
 	require.False(t, ok)
 
-	_, err := s.add("x", "do x", "in:5m", testNow)
+	_, err := s.add("x", "do x", "in:5m", testNow, nil)
 	require.NoError(t, err)
 	d, ok := s.untilNext(testNow)
 	require.True(t, ok)

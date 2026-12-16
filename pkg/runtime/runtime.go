@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -239,12 +240,18 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
-	isolatedWorktree  bool
-	worktreePrompt    worktreePrompt
-	worktreeRoot      string
-	liveSessionParent *LocalRuntime
-	harnessFactory    *harness.Factory
-	commandEvaluator  *CommandEvaluatorFactory
+	// opts configured the runtime. A background agent's runtime is
+	// configured with them too: see deriveBackground.
+	opts []Opt
+	// parent is the runtime a background runtime runs a task for. Live
+	// sessions, background tasks, questions to the user and /pause are
+	// its parent's.
+	parent           *LocalRuntime
+	isolatedWorktree bool
+	worktreePrompt   worktreePrompt
+	worktreeRoot     string
+	harnessFactory   *harness.Factory
+	commandEvaluator *CommandEvaluatorFactory
 
 	ctx           func() context.Context
 	toolMap       map[string]ToolHandlerFunc
@@ -396,6 +403,7 @@ type LocalRuntime struct {
 	bgAgents *agenttool.Handler
 
 	extraToolsetRuns extraToolsetRuns
+	recallRetries    recallRetries
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -733,6 +741,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
+		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
 		liveSessions:                 make(map[string]*liveSessionEntry),
@@ -842,7 +851,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	// Build cooldowns after opts so they pick up [WithClock].
-	r.fallback.cooldowns = newCooldownManager(r.now)
+	if r.fallback.cooldowns == nil {
+		r.fallback.cooldowns = newCooldownManager(r.now)
+	}
 
 	// Default the runtime's working directory to the process CWD when no
 	// caller supplied one. This matches the session's default and ensures
@@ -1301,8 +1312,11 @@ func (r *LocalRuntime) SessionStore() session.Store {
 // Embedders that own the store are responsible for closing it once
 // when their process is shutting down.
 func (r *LocalRuntime) Close() error {
-	r.bgAgents.StopAll()
+	if r.ownsBackgroundTasks() {
+		r.bgAgents.StopAll()
+	}
 	r.OnToolsChanged(nil)
+	r.recallRetries.close()
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
@@ -1540,10 +1554,13 @@ func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
 
 	r.recallMu.RLock()
 	handler := r.recallHandler
-	r.recallMu.RUnlock()
 	if handler == nil {
+		// Steer under the lock so a background task's handOverRecalls
+		// cannot miss the message.
+		defer r.recallMu.RUnlock()
 		return r.Steer(ctx, msg)
 	}
+	r.recallMu.RUnlock()
 	if !handler(ctx, msg) {
 		return errors.New("recall handler rejected message")
 	}
