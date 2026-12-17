@@ -1,0 +1,28 @@
+models:
+  model:
+    provider: openai
+    model: gpt-4o
+
+mcps:
+  markitdown:
+    ref: docker:markitdown
+    config:
+      paths:
+        - ./docs
+    allowed_paths:
+      - path: ./docs
+
+agents:
+  root:
+    model: model
+    toolsets:
+      - type: mcp
+        ref: markitdown
+  override:
+    model: model
+    toolsets:
+      - type: mcp
+        ref: markitdown
+        allowed_paths:
+          - path: ./out
+            read_only: false

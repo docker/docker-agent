@@ -455,6 +455,17 @@ func (t *Toolset) validate() error {
 	if t.WorkingDir != "" && t.Type == "mcp" && t.Remote.URL != "" {
 		return errors.New("working_dir is not valid for remote MCP toolsets (no local subprocess)")
 	}
+	if len(t.AllowedPaths) > 0 && t.Type != "mcp" {
+		return errors.New("allowed_paths can only be used with type 'mcp'")
+	}
+	if len(t.AllowedPaths) > 0 && (t.Command != "" || t.Remote.URL != "") {
+		return errors.New("allowed_paths is only valid for Docker MCP toolsets (ref: docker:<name>)")
+	}
+	for i, p := range t.AllowedPaths {
+		if strings.TrimSpace(p.Path) == "" {
+			return fmt.Errorf("allowed_paths[%d]: path must not be empty", i)
+		}
+	}
 	if t.Lifecycle != nil && t.Type != "mcp" && t.Type != "lsp" {
 		return errors.New("lifecycle can only be used with type 'mcp' or 'lsp'")
 	}

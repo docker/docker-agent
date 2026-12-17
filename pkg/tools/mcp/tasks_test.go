@@ -58,7 +58,7 @@ func TestCreateToolSetExperimentalTasks(t *testing.T) {
 }
 
 func TestGatewayToolsetExperimentalTasksSetter(t *testing.T) {
-	ts, err := NewGatewayToolset(t.Context(), "demo", "demo-server", nil, nil, environment.NewMapEnvProvider(nil), "")
+	ts, err := NewGatewayToolset(t.Context(), "demo", "demo-server", nil, nil, environment.NewMapEnvProvider(nil), nil, "")
 	require.NoError(t, err)
 
 	var iface any = ts

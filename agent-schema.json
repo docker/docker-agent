@@ -2198,6 +2198,30 @@
       },
       "additionalProperties": false
     },
+    "MCPAllowedPath": {
+      "type": "object",
+      "description": "A host path a Docker MCP server's container may bind-mount.",
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Host path. Supports ${env.VAR} and ~; relative paths are resolved against the toolset's working directory.",
+          "examples": [
+            ".",
+            "./docs",
+            "${env.HOME}/notes"
+          ]
+        },
+        "read_only": {
+          "type": "boolean",
+          "description": "Defaults to true: the path and everything under it may be mounted read-only. Set to false to allow a writable mount of exactly this path (not its subdirectories)."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
     "MCPToolset": {
       "type": "object",
       "description": "Reusable MCP server definition. Define once at the top level and reference by name from agent toolsets.",
@@ -2266,6 +2290,13 @@
               }
             }
           ]
+        },
+        "allowed_paths": {
+          "type": "array",
+          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
+          "items": {
+            "$ref": "#/definitions/MCPAllowedPath"
+          }
         },
         "working_dir": {
           "type": "string",
@@ -2658,6 +2689,13 @@
         "version": {
           "type": "string",
           "description": "Package reference for auto-installation of MCP/LSP tool binaries. Format: 'owner/repo' or 'owner/repo@version'. Set to 'false' to disable auto-install for this toolset."
+        },
+        "allowed_paths": {
+          "type": "array",
+          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
+          "items": {
+            "$ref": "#/definitions/MCPAllowedPath"
+          }
         },
         "working_dir": {
           "type": "string",

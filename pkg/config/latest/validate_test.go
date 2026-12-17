@@ -264,6 +264,10 @@ func TestToolsetValidateAttributeTypeMismatch(t *testing.T) {
 		{name: "rag_config on non-rag", toolset: Toolset{Type: "shell", RAGConfig: &RAGConfig{}}, wantErr: "rag_config can only be used with type 'rag'"},
 		{name: "working_dir on wrong type", toolset: Toolset{Type: "shell", WorkingDir: "/tmp"}, wantErr: "working_dir can only be used with type 'mcp' or 'lsp'"},
 		{name: "working_dir on remote mcp", toolset: Toolset{Type: "mcp", WorkingDir: "/tmp", Remote: Remote{URL: "https://mcp.example.com"}}, wantErr: "working_dir is not valid for remote MCP toolsets"},
+		{name: "allowed_paths on wrong type", toolset: Toolset{Type: "filesystem", AllowedPaths: []MCPAllowedPath{{Path: "."}}}, wantErr: "allowed_paths can only be used with type 'mcp'"},
+		{name: "allowed_paths on local mcp", toolset: Toolset{Type: "mcp", Command: "server", AllowedPaths: []MCPAllowedPath{{Path: "."}}}, wantErr: "allowed_paths is only valid for Docker MCP toolsets"},
+		{name: "allowed_paths on remote mcp", toolset: Toolset{Type: "mcp", Remote: Remote{URL: "https://mcp.example.com"}, AllowedPaths: []MCPAllowedPath{{Path: "."}}}, wantErr: "allowed_paths is only valid for Docker MCP toolsets"},
+		{name: "blank allowed_paths entry", toolset: Toolset{Type: "mcp", Ref: "docker:markitdown", AllowedPaths: []MCPAllowedPath{{Path: "."}, {Path: " "}}}, wantErr: "allowed_paths[1]: path must not be empty"},
 		{name: "lifecycle on wrong type", toolset: Toolset{Type: "shell", Lifecycle: &LifecycleConfig{}}, wantErr: "lifecycle can only be used with type 'mcp' or 'lsp'"},
 		{name: "invalid lifecycle", toolset: Toolset{Type: "mcp", Command: "server", Lifecycle: &LifecycleConfig{Profile: "bogus"}}, wantErr: `lifecycle.profile "bogus" is not supported`},
 	}
@@ -376,6 +380,8 @@ func TestToolsetValidateValidToolsets(t *testing.T) {
 		{name: "mcp local allow_private_ips disabled", toolset: Toolset{Type: "mcp", Command: "server", AllowPrivateIPs: new(false)}},
 		{name: "mcp remote", toolset: Toolset{Type: "mcp", Remote: Remote{URL: "https://mcp.example.com", TransportType: "sse", Headers: map[string]string{"Authorization": "Bearer x"}}, AllowPrivateIPs: new(true)}},
 		{name: "mcp ref", toolset: Toolset{Type: "mcp", Ref: "docker/duckduckgo", Name: "search", AllowPrivateIPs: new(true)}},
+		{name: "mcp docker ref with allowed_paths", toolset: Toolset{Type: "mcp", Ref: "docker:markitdown", Config: map[string]any{"paths": []any{"./docs"}}, AllowedPaths: []MCPAllowedPath{{Path: "."}, {Path: "./out", ReadOnly: new(false)}}}},
+		{name: "mcp definition ref with allowed_paths", toolset: Toolset{Type: "mcp", Ref: "markitdown_def", AllowedPaths: []MCPAllowedPath{{Path: "."}}}},
 		{name: "a2a", toolset: Toolset{Type: "a2a", URL: "https://agent.example.com", Name: "helper", Headers: map[string]string{"A": "b"}, Remote: Remote{Headers: map[string]string{"C": "d"}}}},
 		{name: "lsp", toolset: Toolset{Type: "lsp", Command: "gopls", Args: []string{"serve"}, FileTypes: []string{"go"}, Version: "golang/tools", WorkingDir: ".", Env: map[string]string{"A": "b"}, Lifecycle: &LifecycleConfig{Profile: LifecycleProfileStrict}}},
 		{name: "openapi", toolset: Toolset{Type: "openapi", URL: "https://api.example.com/spec.yaml", Headers: map[string]string{"A": "b"}}},
@@ -795,4 +801,12 @@ func TestStructuredOutputToolMode(t *testing.T) {
 	require.False(t, (&StructuredOutput{}).ToolMode())
 	require.False(t, (&StructuredOutput{Mode: StructuredOutputModeNative}).ToolMode())
 	require.True(t, (&StructuredOutput{Mode: StructuredOutputModeTool}).ToolMode())
+}
+
+func TestMCPAllowedPathIsReadOnly(t *testing.T) {
+	t.Parallel()
+
+	assert.True(t, MCPAllowedPath{Path: "."}.IsReadOnly())
+	assert.True(t, MCPAllowedPath{Path: ".", ReadOnly: new(true)}.IsReadOnly())
+	assert.False(t, MCPAllowedPath{Path: ".", ReadOnly: new(false)}.IsReadOnly())
 }

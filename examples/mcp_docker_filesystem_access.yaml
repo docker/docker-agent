@@ -1,0 +1,25 @@
+#!/usr/bin/env docker agent run
+
+# Example: give a Docker MCP server access to project files.
+#
+# Paths in config values that the catalog mounts into the container (here
+# markitdown's `paths`) accept ${env.VAR}, ~ and paths relative to the
+# toolset's working directory. A bare name such as `data` is a Docker named
+# volume, so write `./data` for a relative directory.
+#
+# allowed_paths lets this server's gateway mount those host paths, without
+# setting MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS for the whole process.
+
+agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    description: Converts project documents to Markdown
+    instruction: Convert the documents the user asks for to Markdown.
+    toolsets:
+      - type: mcp
+        ref: docker:markitdown
+        config:
+          paths:
+            - ./docs
+        allowed_paths:
+          - path: ./docs

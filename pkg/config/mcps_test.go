@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/legacy"
 )
 
@@ -168,4 +169,30 @@ func TestMCPDefinitions_WorkingDir(t *testing.T) {
 	require.Len(t, override.Toolsets, 1)
 	tsOverride := override.Toolsets[0]
 	assert.Equal(t, "./override/path", tsOverride.WorkingDir)
+}
+
+func TestMCPDefinitions_AllowedPaths(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(t.Context(), NewFileSource("testdata/mcp_definitions_allowed_paths.yaml"))
+	require.NoError(t, err)
+
+	root, ok := cfg.Agents.Lookup("root")
+	require.True(t, ok)
+	require.Len(t, root.Toolsets, 1)
+	assert.Equal(t, "docker:markitdown", root.Toolsets[0].Ref)
+	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./docs"}}, root.Toolsets[0].AllowedPaths)
+
+	// A toolset-level list replaces the definition's list.
+	override, ok := cfg.Agents.Lookup("override")
+	require.True(t, ok)
+	require.Len(t, override.Toolsets, 1)
+	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./out", ReadOnly: new(false)}}, override.Toolsets[0].AllowedPaths)
+}
+
+func TestMCPDefinitions_AllowedPathsRequireDockerRef(t *testing.T) {
+	t.Parallel()
+
+	_, err := Load(t.Context(), NewFileSource("testdata/mcp_definitions_allowed_paths_local.yaml"))
+	require.ErrorContains(t, err, "allowed_paths is only valid for Docker MCP toolsets, but MCP definition 'local' has no docker ref")
 }

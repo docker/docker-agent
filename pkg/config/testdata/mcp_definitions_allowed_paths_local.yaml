@@ -1,0 +1,17 @@
+models:
+  model:
+    provider: openai
+    model: gpt-4o
+
+mcps:
+  local:
+    command: my-mcp-server
+
+agents:
+  root:
+    model: model
+    toolsets:
+      - type: mcp
+        ref: local
+        allowed_paths:
+          - path: .
