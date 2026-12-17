@@ -31,3 +31,9 @@ func setBrowserOpenerForTests(open func(ctx context.Context, url string) error) 
 	openBrowser = open
 	return func() { openBrowser = old }
 }
+
+func setFileLockModeForTests(mode storeFileLockMode) (restore func()) {
+	old := activeFileLockMode
+	activeFileLockMode = mode
+	return func() { activeFileLockMode = old }
+}

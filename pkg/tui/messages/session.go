@@ -103,6 +103,10 @@ type (
 	// optional; when non-empty it targets that provider directly.
 	OpenLoginDialogMsg struct{ Provider string }
 
+	// OpenLogoutDialogMsg opens the provider-aware /logout dialog. Provider is
+	// optional; when non-empty it targets that provider directly.
+	OpenLogoutDialogMsg struct{ Provider string }
+
 	// StreamCancelledMsg notifies components that the stream has been cancelled.
 	StreamCancelledMsg struct{ ShowMessage bool }
 

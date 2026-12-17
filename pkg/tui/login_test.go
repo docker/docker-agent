@@ -538,11 +538,11 @@ func TestLoginCommand_HiddenPanePurgesCachedOAuthFrameAfterDismissal(t *testing.
 	}
 	require.False(t, m.dialogMgr.Open())
 
-	next := dialog.NewLoginDialog(t.Context(), dialog.LoginProvider{ID: "chatgpt", Name: "ChatGPT"})
-	_, _ = m.Update(dialog.OpenDialogMsg{Model: next})
-	require.True(t, m.dialogMgr.HasDialog(dialog.IsLoginDialog))
+	logout := dialog.NewLogoutDialog(t.Context(), dialog.LoginProvider{ID: "chatgpt", Name: "ChatGPT"})
+	_, _ = m.Update(dialog.OpenDialogMsg{Model: logout})
+	require.True(t, m.dialogMgr.HasDialog(dialog.IsLogoutDialog))
 
-	// A replacement login must not keep the dismissed frame alive.
+	// A replacement auth dialog must not keep the dismissed login frame alive.
 	viewAfterDismiss := ansi.Strip(m.View().Content)
 	assert.NotContains(t, viewAfterDismiss, "hiddencachesecret88")
 	assert.NotContains(t, viewAfterDismiss, "hiddenchallenge88")

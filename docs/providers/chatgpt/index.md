@@ -57,8 +57,20 @@ then copy the authorization URL to your browser. You can also sign in
 on the host with `docker agent setup`. The command is unavailable on `--remote` server sessions,
 during `--record` or cassette replay, and in the lean TUI.
 
-To sign out manually, stop all Docker Agent processes sharing the config
-directory before removing `~/.config/cagent/chatgpt-auth.json`.
+To sign out locally during a TUI session, run `/logout` (or `/logout chatgpt`)
+and confirm (`y`) to remove `chatgpt-auth.json` from your active Docker Agent
+config directory (`~/.config/cagent/chatgpt-auth.json` by default). Sign-out
+affects all tabs and sessions sharing that config directory, is local-only (it
+does not sign out your browser or revoke tokens with OpenAI), and leaves any
+explicit `CHATGPT_OAUTH_TOKEN` or custom model `token_key` intact. Stop older
+Docker Agent processes sharing this config directory before signing out. An
+older process can recreate the credentials file if a token refresh completes
+after sign-out.
+
+Like `/login`, `/logout` is unavailable on `--remote` sessions, during
+`--record`/cassette replay, and in the lean TUI; if the config directory is
+mounted read-only, sign out from the host. To remove the file manually, first
+stop all Docker Agent processes sharing that config directory.
 
 Related commands:
 

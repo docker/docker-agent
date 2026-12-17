@@ -900,6 +900,11 @@ func TestLoginDialog_WarnsSharedScopeBeforeAuthorization(t *testing.T) {
 			initialWants: []string{"replaces unreadable shared login for all tabs & processes", "Esc cancels", "https://auth.openai.com/oauth/authorize", "Esc cancel"},
 		},
 		{
+			name:         "unreadable credentials",
+			status:       LoginStatus{Unreadable: true},
+			initialWants: []string{"replaces unreadable shared login for all tabs & processes", "Esc cancels", "https://auth.openai.com/oauth/authorize", "Esc cancel"},
+		},
+		{
 			name:         "fresh sign in",
 			status:       LoginStatus{},
 			initialWants: []string{"Shared login applies to all tabs & processes", "https://auth.openai.com/oauth/authorize", "Esc cancel"},

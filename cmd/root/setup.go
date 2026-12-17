@@ -919,11 +919,9 @@ func (f *runExecFlags) startupLoginError(ctx context.Context, t *team.Team, args
 	if f.sessionID != "" || f.resumeInstanceID != "" || f.tour {
 		return nil
 	}
-	if len(args) > 1 {
-		name, _, _ := strings.Cut(strings.TrimSpace(args[1]), " ")
-		if name == "/login" {
-			return nil
-		}
+	switch startupCommand(args) {
+	case "/login", "/logout":
+		return nil
 	}
 	agent, err := t.AgentOrDefault(f.agentName)
 	if err != nil {

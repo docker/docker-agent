@@ -1028,3 +1028,132 @@ func TestLoginCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) {
 		})
 	}
 }
+
+type recordingRunRuntime struct {
+	*cycleThinkingRuntime
+
+	ran chan string
+}
+
+func (r *recordingRunRuntime) RunStream(_ context.Context, sess *session.Session) <-chan runtime.Event {
+	msgs := sess.GetAllMessages()
+	last := ""
+	if len(msgs) > 0 {
+		last = msgs[len(msgs)-1].Message.Content
+	}
+	r.ran <- last
+	ch := make(chan runtime.Event)
+	close(ch)
+	return ch
+}
+
+func TestLogoutCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		input      string
+		wantNotice string
+	}{
+		{input: "/login", wantNotice: "/login is not available in lean mode"},
+		{input: "/login chatgpt", wantNotice: "/login is not available in lean mode"},
+		{input: "/logout", wantNotice: "/logout is not available in lean mode"},
+		{input: "/logout chatgpt", wantNotice: "/logout is not available in lean mode"},
+	}
+
+	for _, tc := range cases {
+		t.Run("editor/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+
+			m.submit(t.Context(), tc.input, submitOptions{fromEditor: true, busyMode: busySubmitSteer})
+
+			assert.Zero(t, rt.runCalls, "lean TUI must handle auth command locally instead of forwarding to the agent")
+			assert.False(t, m.busy)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+			assert.Contains(t, transcript, "--lean")
+		})
+
+		t.Run("startup-first/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			first := tc.input
+
+			m.dispatchStartupMessages(t.Context(), &first, "", []string{"must not run"})
+
+			assert.Zero(t, rt.runCalls, "lean startup first message must handle auth command locally")
+			assert.False(t, m.busy)
+			assert.Empty(t, m.queue)
+			assert.Contains(t, strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n"), "Skipped 1 queued startup")
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+		})
+
+		t.Run("startup-queued/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &recordingRunRuntime{
+				cycleThinkingRuntime: &cycleThinkingRuntime{},
+				ran:                  make(chan string, 4),
+			}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			first := "hello"
+
+			m.dispatchStartupMessages(t.Context(), &first, "", []string{tc.input, "follow-up"})
+
+			require.True(t, m.busy, "initial normal prompt should start a run")
+			require.Equal(t, "hello", <-rt.ran, "initial normal prompt should reach the agent")
+			require.Empty(t, m.queue)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+			assert.Contains(t, transcript, "Skipped 1 queued startup")
+			assert.False(t, m.finishBusy(t.Context()))
+			assert.Empty(t, rt.ran)
+		})
+
+		t.Run("queue-drain/"+tc.input, func(t *testing.T) {
+			t.Parallel()
+
+			rt := &cycleThinkingRuntime{}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			m.busy = true
+			m.enqueueFollowUp(tc.input, tc.input)
+
+			assert.False(t, m.finishBusy(t.Context()))
+			assert.Zero(t, rt.runCalls, "queue drain must reject literal auth command locally instead of starting an agent run")
+			assert.False(t, m.busy)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.Contains(t, transcript, tc.wantNotice)
+		})
+	}
+
+	t.Run("queue-mode-expanded-command-reaches-agent", func(t *testing.T) {
+		t.Parallel()
+
+		for _, expanded := range []string{"/logout check auth flow", "/login verify oauth setup"} {
+			rt := &recordingRunRuntime{
+				cycleThinkingRuntime: &cycleThinkingRuntime{},
+				ran:                  make(chan string, 2),
+			}
+			m := bareModel(100)
+			m.app = app.New(t.Context(), rt, session.New())
+			m.busy = true
+
+			m.dispatchUserMessage(t.Context(), "/review", expanded, busySubmitQueue)
+			require.Len(t, m.queue, 1)
+
+			assert.True(t, m.finishBusy(t.Context()), "expanded custom command must still reach the agent")
+			require.Equal(t, expanded, <-rt.ran)
+			transcript := strings.Join(m.screen.Transcript.Lines(100, 0, false, m.sessionState, nil), "\n")
+			assert.NotContains(t, transcript, "is not available in lean mode")
+		}
+	})
+}

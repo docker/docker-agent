@@ -81,17 +81,31 @@ func chatgptProcessEnvOverrideActive() bool {
 }
 
 func chatgptLoginStatus() dialog.LoginStatus {
+	return chatgptLoginStatusFor(false)
+}
+
+func chatgptLoginStatusFor(activeModelUsesChatGPT bool) dialog.LoginStatus {
 	status := dialog.LoginStatus{
-		EnvOverrideActive: chatgptProcessEnvOverrideActive(),
+		EnvOverrideActive:       chatgptProcessEnvOverrideActive(),
+		ActiveModelUsesProvider: activeModelUsesChatGPT,
 	}
-	// LoadSnapshot reads the atomically persisted credentials file without
-	// waiting on storeMu, so opening /login never blocks behind an in-flight
-	// network token refresh.
-	creds, err := chatgpt.LoadSnapshot()
+	if path, ok := chatgpt.CredentialsPath(); ok {
+		status.CredentialsPath = path
+	}
+	// LoadSnapshotWithFingerprint reads the atomically persisted credentials
+	// file without waiting on storeMu, so opening /login or /logout never
+	// blocks behind an in-flight network token refresh.
+	creds, fp, err := chatgpt.LoadSnapshotWithFingerprint()
+	fpCopy := fp
+	status.Fingerprint = &fpCopy
+	status.HasStoredFile = fp.Exists
+	status.Unreadable = fp.Unreadable
 	switch {
 	case err == nil:
 		status.SignedIn = true
 		status.AccountLabel = formatChatGPTAccountLabel(creds.Email, creds.Plan)
+	case fp.Unreadable:
+		// Handled up front via status.Unreadable (fail closed with manual hint).
 	case !errors.Is(err, chatgpt.ErrNotLoggedIn):
 		status.Corrupt = true
 	}
@@ -99,22 +113,39 @@ func chatgptLoginStatus() dialog.LoginStatus {
 }
 
 // defaultLoginProviders returns the authentication providers currently
-// supported by /login. Today only the existing legacy ChatGPT/Codex OAuth flow
-// is implemented.
+// supported by /login and /logout. Today only the existing legacy
+// ChatGPT/Codex OAuth flow is implemented.
 func defaultLoginProviders() []dialog.LoginProvider {
+	return defaultAuthProviders(false)
+}
+
+func defaultAuthProviders(activeModelUsesChatGPT bool) []dialog.LoginProvider {
 	return []dialog.LoginProvider{
 		{
 			ID:           chatgpt.ProviderName,
 			Name:         "ChatGPT",
 			CallbackNote: "Callback listens on http://localhost:1455/auth/callback on this host. Browser launch is optional, but in SSH sessions the browser completing sign-in must be able to reach localhost:1455 (for example via port forwarding).",
 			EffectNote:   "Credentials are saved locally and take effect on the next request using the stored ChatGPT login (unless overridden by CHATGPT_OAUTH_TOKEN or a model's token_key).",
-			Status:       chatgptLoginStatus,
+			Status: func() dialog.LoginStatus {
+				return chatgptLoginStatusFor(activeModelUsesChatGPT)
+			},
 			Start: func(ctx context.Context) (dialog.LoginFlow, error) {
 				session, err := chatgpt.StartLogin(ctx)
 				if err != nil {
 					return nil, err
 				}
 				return &chatgptLoginFlow{session: session}, nil
+			},
+			Logout: func(ctx context.Context, expected any) (bool, error) {
+				var fp *chatgpt.CredentialsFingerprint
+				if f, ok := expected.(*chatgpt.CredentialsFingerprint); ok {
+					fp = f
+				}
+				removed, err := chatgpt.LogoutIfMatchesContext(ctx, fp)
+				if errors.Is(err, chatgpt.ErrCredentialsChanged) {
+					return false, fmt.Errorf("%w: %w", dialog.ErrLogoutCredentialsChanged, err)
+				}
+				return removed, err
 			},
 		},
 	}
@@ -124,7 +155,10 @@ func (m *appModel) loginProviders() []dialog.LoginProvider {
 	if m.loginProvidersFn != nil {
 		return m.loginProvidersFn()
 	}
-	return m.withChatGPTTokenStatus(defaultLoginProviders())
+	// Capture the current model on the TUI update goroutine so async /logout
+	// status reads never race App.TrackCurrentAgentModel or tab switches.
+	model := strings.ToLower(strings.TrimSpace(m.application.CurrentAgentModel(m.ctx())))
+	return m.withChatGPTTokenStatus(defaultAuthProviders(strings.HasPrefix(model, "chatgpt/")))
 }
 
 func (m *appModel) withChatGPTTokenStatus(providers []dialog.LoginProvider) []dialog.LoginProvider {
@@ -175,6 +209,22 @@ func (m *appModel) loginContext() context.Context {
 	return m.ctx()
 }
 
+// rejectAuthDialogOpen enforces mutual exclusion between /login and /logout at
+// dialog insertion time as well as command dispatch time, so two auth commands
+// queued before either OpenDialogMsg executes cannot both stack.
+func (m *appModel) rejectAuthDialogOpen(model dialog.Dialog) (tea.Cmd, bool) {
+	var notice tea.Cmd
+	switch {
+	case dialog.IsLoginDialog(model) && m.dialogMgr.HasDialog(dialog.IsLogoutDialog):
+		notice = notification.InfoCmd("Finish or cancel the active /logout dialog before running /login.")
+	case dialog.IsLogoutDialog(model) && m.dialogMgr.HasDialog(dialog.IsLoginDialog):
+		notice = notification.InfoCmd("Finish or cancel the active /login flow before running /logout.")
+	case !m.dialogMgr.HasDialog(dialog.IsAuthDialog):
+		return nil, false
+	}
+	return tea.Sequence(notice, dialog.DiscardAuthDialog(model)), true
+}
+
 func (m *appModel) handleOpenLoginDialog(providerArg string, opts ...dialog.LoginDialogOption) (tea.Model, tea.Cmd) {
 	if m.cassetteMode {
 		return m, notification.InfoCmd("/login is disabled during session recording and cassette replay.")
@@ -184,6 +234,9 @@ func (m *appModel) handleOpenLoginDialog(providerArg string, opts ...dialog.Logi
 	}
 	if m.dialogMgr.HasDialog(dialog.IsLoginDialog) {
 		return m, nil
+	}
+	if m.dialogMgr.HasDialog(dialog.IsLogoutDialog) {
+		return m, notification.InfoCmd("Finish or cancel the active /logout dialog before running /login.")
 	}
 
 	providers := m.loginProviders()
@@ -240,7 +293,7 @@ func startupDialogCommand(cmd tea.Cmd, sessionID string, count int) tea.Cmd {
 	return func() tea.Msg {
 		msg := cmd()
 		if open, ok := msg.(dialog.OpenDialogMsg); ok {
-			dialog.SetLoginDiscardCommand(open.Model, discard)
+			dialog.SetAuthDiscardCommand(open.Model, discard)
 			return startupDialogMsg{sessionID: sessionID, count: count, open: open}
 		}
 		if notice, ok := msg.(notification.ShowMsg); ok && count > 0 {
@@ -249,4 +302,63 @@ func startupDialogCommand(cmd tea.Cmd, sessionID string, count int) tea.Cmd {
 		}
 		return tea.Sequence(core.CmdHandler(msg), finish)()
 	}
+}
+
+func (m *appModel) handleOpenLogoutDialog(providerArg string, afterSuccess tea.Cmd) (tea.Model, tea.Cmd) {
+	if m.cassetteMode {
+		return m, notification.InfoCmd("/logout is disabled during session recording and cassette replay.")
+	}
+	if m.application.IsRemoteRuntime() {
+		return m, notification.InfoCmd("/logout only removes local credentials on this machine and cannot sign out a remote runtime session.")
+	}
+	if m.dialogMgr.HasDialog(dialog.IsLogoutDialog) {
+		return m, nil
+	}
+	if m.dialogMgr.HasDialog(dialog.IsLoginDialog) {
+		return m, notification.InfoCmd("Finish or cancel the active /login flow before running /logout.")
+	}
+
+	providers := m.loginProviders()
+	logoutProviders := make([]dialog.LoginProvider, 0, len(providers))
+	supported := make([]string, 0, len(providers))
+	for _, p := range providers {
+		if p.Logout != nil {
+			logoutProviders = append(logoutProviders, p)
+			supported = append(supported, p.ID)
+		}
+	}
+
+	requested := strings.TrimSpace(providerArg)
+	var selected dialog.LoginProvider
+	if requested != "" {
+		var matched *dialog.LoginProvider
+		for i := range providers {
+			if strings.EqualFold(providers[i].ID, requested) {
+				matched = &providers[i]
+				break
+			}
+		}
+		if matched == nil {
+			if len(supported) == 0 {
+				return m, notification.ErrorCmd(fmt.Sprintf("Unsupported logout provider %q (no sign-out providers available)", requested))
+			}
+			return m, notification.ErrorCmd(fmt.Sprintf(
+				"Unsupported logout provider %q (supported: %s)",
+				requested,
+				strings.Join(supported, ", "),
+			))
+		}
+		if matched.Logout == nil {
+			return m, notification.ErrorCmd(fmt.Sprintf("Sign-out is not supported for provider %q", matched.ID))
+		}
+		selected = *matched
+	} else {
+		if len(logoutProviders) == 0 {
+			return m, notification.ErrorCmd("No sign-out providers are available.")
+		}
+		selected = logoutProviders[0]
+	}
+
+	d := dialog.NewLogoutDialog(m.loginContext(), selected, dialog.WithLogoutSuccessCommand(afterSuccess))
+	return m, core.CmdHandler(dialog.OpenDialogMsg{Model: d})
 }

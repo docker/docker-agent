@@ -241,6 +241,18 @@ func builtInSessionCommands() []commands.Item {
 			CompleteArgument: loginProviderCandidates,
 		},
 		{
+			ID:           "session.logout",
+			Label:        "Logout",
+			SlashCommand: "/logout",
+			Description:  "Sign out locally from a supported model provider (usage: /logout [provider])",
+			Category:     "Session",
+			Immediate:    true,
+			Execute: func(arg string) tea.Cmd {
+				return core.CmdHandler(messages.OpenLogoutDialogMsg{Provider: strings.TrimSpace(arg)})
+			},
+			CompleteArgument: loginProviderCandidates,
+		},
+		{
 			ID:           "session.model",
 			Label:        "Model",
 			SlashCommand: "/model",

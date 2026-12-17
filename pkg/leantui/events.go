@@ -281,12 +281,15 @@ func (m *model) finishBusy(ctx context.Context) bool {
 	m.busy = false
 	m.runCancel = nil
 
-	if len(m.queue) > 0 {
+	for len(m.queue) > 0 {
 		next := m.queue[0]
 		m.queue[0] = ui.PendingUserMessage{}
 		m.queue = m.queue[1:]
 		if pending, ok := m.consumePendingUser(ui.PendingUserFollowUp, next.Content); ok {
 			next.Display = pending.Display
+		}
+		if m.handleLeanUnsupportedAuthSlash(next.Display) {
+			continue
 		}
 		m.addUserEcho(next.Display)
 		m.ignoreUserEcho(next.Content)

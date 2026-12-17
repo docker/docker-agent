@@ -127,7 +127,10 @@ func (d *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return d.handleClosePlanDetail(msg)
 
 	case CloseLoginDialogMsg:
-		return d.handleCloseLogin(msg)
+		return d.handleCloseOwned(msg.Owner)
+
+	case CloseLogoutDialogMsg:
+		return d.handleCloseOwned(msg.Owner)
 
 	case CloseAllDialogsMsg:
 		return d.handleCloseAll()
@@ -335,6 +338,11 @@ func (d *manager) adjustMouseMsg(msg tea.Msg) tea.Msg {
 
 // handleOpen processes dialog opening requests and adds to stack
 func (d *manager) handleOpen(msg OpenDialogMsg) (layout.Model, tea.Cmd) {
+	if (IsLoginDialog(msg.Model) && d.HasDialog(IsLogoutDialog)) ||
+		(IsLogoutDialog(msg.Model) && d.HasDialog(IsLoginDialog)) {
+		discardDialog(msg.Model)
+		return d, nil
+	}
 	d.ClearScrollbarPointer()
 	d.stack = append(d.stack, dialogEntry{
 		dialog:           msg.Model,
@@ -387,16 +395,16 @@ func (d *manager) handleClosePlanDetail(msg ClosePlanDetailMsg) (layout.Model, t
 	return d, nil
 }
 
-// handleCloseLogin removes only the matching login dialog instance from the
-// stack (at any depth), so a queued login dismissal never pops a tool prompt
-// or other dialog that stacked on top before the message was delivered.
-func (d *manager) handleCloseLogin(msg CloseLoginDialogMsg) (layout.Model, tea.Cmd) {
-	if msg.Owner == nil {
+// handleCloseOwned removes only the matching dialog instance from the stack
+// (at any depth), so a queued /login or /logout dismissal never pops a tool
+// prompt or other dialog that stacked on top before the message was delivered.
+func (d *manager) handleCloseOwned(owner Dialog) (layout.Model, tea.Cmd) {
+	if owner == nil {
 		return d, nil
 	}
 	idx := -1
 	for i, entry := range slices.Backward(d.stack) {
-		if entry.dialog == msg.Owner {
+		if entry.dialog == owner {
 			idx = i
 			break
 		}

@@ -22,7 +22,7 @@ type startupCommandMsg struct {
 
 func isStartupAuthCommand(input string) bool {
 	name, _, _ := strings.Cut(strings.TrimSpace(input), " ")
-	return name == "/login"
+	return name == "/login" || name == "/logout"
 }
 
 func (m *appModel) resolveStartupCommand(input, attachment string, queued []string) tea.Cmd {
@@ -77,6 +77,8 @@ func (m *appModel) handleStartupCommand(msg startupCommandMsg) (tea.Model, tea.C
 		return model, tea.Batch(cmd, resume)
 	case messages.OpenLoginDialogMsg:
 		model, cmd = m.handleOpenLoginDialog(command.Provider, dialog.WithLoginSuccessCommand(afterSuccess))
+	case messages.OpenLogoutDialogMsg:
+		model, cmd = m.handleOpenLogoutDialog(command.Provider, afterSuccess)
 	case messages.SendMsg, messages.MCPPromptMsg:
 		chat.ReleaseStartupPrompts(m.activeTab.chatPage)
 		_, send := m.Update(command)
