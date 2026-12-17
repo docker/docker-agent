@@ -401,6 +401,7 @@ func (s *server) handleRun(c echo.Context) error {
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
 		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
 		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
+		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
 	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))

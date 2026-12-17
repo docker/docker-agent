@@ -335,6 +335,10 @@ type LocalRuntime struct {
 	// Read-only after construction.
 	transforms []registeredTransform
 
+	// responseCacheBypass reports the sessions kept out of the response
+	// cache; nil keeps none out.
+	responseCacheBypass func(sessionID string) bool
+
 	// fallback owns the model-fallback chain (primary + configured
 	// fallbacks), per-attempt retry/backoff for transient errors, and
 	// the per-agent "sticky" cooldown after a fallback succeeds. It
@@ -496,6 +500,13 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
 	return func(r *LocalRuntime) { r.directElicitation = handler }
+}
+
+// WithResponseCacheBypass keeps the sessions bypass reports out of the
+// agents' response cache, lookup and storage alike: the cache keys on the
+// question alone, which does not determine their answers.
+func WithResponseCacheBypass(bypass func(sessionID string) bool) Opt {
+	return func(r *LocalRuntime) { r.responseCacheBypass = bypass }
 }
 
 // WithForegroundElicitationOnly keeps background agents' requests away from

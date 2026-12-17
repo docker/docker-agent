@@ -846,6 +846,11 @@ With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
   replays them, the call is sent as a plain request and stores nothing. With
   OpenAI `transport: websocket`, which chains each response to the previous
   one on the connection, the call goes over SSE.
+- A run that carries a context goes around the agent's
+  [response cache](../../configuration/agents/index.md#response-cache): the cache keys on
+  the question alone, and would replay in another thread an answer drawn
+  from this context. Such a run neither reads the cache nor stores its
+  answer, also after a resume without context.
 - Sub-agents and background agents don't get it.
 - An agent that runs on an external [harness](../harnesses/index.md) doesn't get it
   either: a harness keeps its own conversation and resumes it on later runs,

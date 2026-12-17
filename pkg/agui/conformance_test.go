@@ -21,6 +21,7 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/attachment"
+	"github.com/docker/docker-agent/pkg/cache"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
@@ -933,6 +934,63 @@ func TestContext_ReplacedOnResume(t *testing.T) {
 	interrupt = interruptOf(t, evts)["id"].(string)
 	server.run(t, resumeInput("thread-1", "run-4", resolved(interrupt, decision("approve"))))
 	assert.Nil(t, prov.contextShown(t, 3), "an absent context is none")
+}
+
+// The response cache keys on the question alone: a run that carries a context
+// neither reads it nor stores its answer, so no other thread is answered from
+// this one's context.
+func TestContext_BypassesResponseCache(t *testing.T) {
+	t.Parallel()
+
+	answers, err := cache.New(cache.Config{Enabled: true})
+	require.NoError(t, err)
+	prov := script(text("Sunny in Paris"), text("Rainy in Lyon"), text("Where?"), text("Windy in Nice"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithCache(answers)), session.NewInMemorySessionStore(), RunOptions{})
+	ask := func(thread string, entries ...map[string]any) {
+		t.Helper()
+		body := userInput(thread, "run-1", "u1:Weather?")
+		if len(entries) > 0 {
+			body = contextInput(t, body, entries...)
+		}
+		status, evts, errBody := server.post(t, body)
+		require.Equal(t, http.StatusOK, status, errBody)
+		require.Equal(t, "RUN_FINISHED", evts[len(evts)-1].kind())
+	}
+
+	ask("thread-1", entry("City", "Paris"))
+	ask("thread-2", entry("City", "Lyon"))
+	require.Equal(t, 2, prov.callCount(), "the answer of another context is not replayed")
+	assert.Equal(t, []contextEntry{{"City", "Lyon"}}, prov.contextShown(t, 1))
+	ask("thread-3")
+	require.Equal(t, 3, prov.callCount(), "no answer drawn from a context was stored")
+	ask("thread-4")
+	require.Equal(t, 3, prov.callCount(), "without context the cache answers")
+	ask("thread-5", entry("City", "Nice"))
+	assert.Equal(t, 4, prov.callCount(), "a run with a context does not read the cache")
+
+	// A context the run had at any point keeps its answer out: before a
+	// resume without one, or only since the resume.
+	var executions atomic.Int32
+	answers, err = cache.New(cache.Config{Enabled: true})
+	require.NoError(t, err)
+	prov = script(toolCall("lookup", `{}`), text("Sunny"), toolCall("lookup", `{}`), text("Rainy"), text("Where?"))
+	paused := startServerWithSafety(t, singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)), dagent.WithCache(answers)),
+		session.NewInMemorySessionStore(), session.SafetyPolicyStrict, RunOptions{ToolApproval: true})
+
+	status, evts, body := paused.post(t, contextInput(t, userInput("thread-1", "run-1", "u1:Weather?"), entry("City", "Paris")))
+	require.Equal(t, http.StatusOK, status, body)
+	paused.run(t, resumeInput("thread-1", "run-2", resolved(interruptOf(t, evts)["id"].(string), decision("approve"))))
+	require.Equal(t, 2, prov.callCount())
+
+	status, evts, body = paused.post(t, userInput("thread-2", "run-1", "u1:Weather?"))
+	require.Equal(t, http.StatusOK, status, body)
+	require.Equal(t, 3, prov.callCount(), "the answer of the run paused with a context was not stored")
+	paused.run(t, contextInput(t, resumeInput("thread-2", "run-2", resolved(interruptOf(t, evts)["id"].(string), decision("approve"))), entry("City", "Lyon")))
+	require.Equal(t, 4, prov.callCount())
+
+	status, _, body = paused.post(t, userInput("thread-3", "run-1", "u1:Weather?"))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, 5, prov.callCount(), "the answer of the run resumed with a context was not stored")
 }
 
 // The context is bounded; a refused one changes nothing.

@@ -101,17 +101,32 @@ func decodeString(raw json.RawMessage) (string, bool) {
 type runContext struct {
 	mu      sync.Mutex
 	entries []contextEntry
+	// shown is set once the run had a context: a later answer may come from
+	// it, also after a resume without one.
+	shown bool
 }
 
 func newRunContext(entries []contextEntry) *runContext {
 	redactContextInLogs()
-	return &runContext{entries: entries}
+	return &runContext{entries: entries, shown: len(entries) > 0}
 }
 
 func (c *runContext) set(entries []contextEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = entries
+	c.shown = c.shown || len(entries) > 0
+}
+
+// bypassCache keeps the thread's session out of the response cache once the
+// run had a context: the cache keys on the question alone, and would give
+// another thread an answer drawn from this one's context.
+func (c *runContext) bypassCache(sessionID string) func(string) bool {
+	return func(id string) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return id == sessionID && c.shown
+	}
 }
 
 // transform shows the context to the model calls of the thread's session, as
