@@ -45,7 +45,7 @@ Harness agents do **not** need a `model:` field — the external CLI manages its
 | --- | --- | --- | --- |
 | `type` | all | string | **Required.** One of `claude-code`, `codex`, `opencode`, `pi`, `command-code`, `antigravity` |
 | `model` | all | string | Optional model override forwarded to the CLI. When omitted, the CLI uses its own default model. |
-| `effort` | `claude-code`, `command-code`, `antigravity` | string | Reasoning effort: `low` \| `medium` \| `high` \| `xhigh` \| `max` — forwarded as `--effort`. When omitted, the CLI uses its own default. |
+| `effort` | `claude-code`, `command-code`, `codex`, `pi`, `antigravity` | string | Reasoning effort level: `low` \| `medium` \| `high` \| `xhigh` \| `max` (`codex` supports `low`–`xhigh`; `pi` supports `none`, `minimal`, `low`–`max`). When omitted, the CLI uses its own default. |
 | `agent` | `opencode` | string | opencode agent profile name |
 | `thinking` | `opencode` | boolean | Enable extended thinking — forwarded as `--thinking` |
 
@@ -155,6 +155,7 @@ agents:
     harness:
       type: codex
       model: o4-mini     # optional model override
+      effort: high       # optional: low | medium | high | xhigh
 ```
 
 Codex runs through its documented `codex exec --json` interface. A successful
@@ -204,13 +205,29 @@ agents:
     description: Antigravity coding agent
     harness:
       type: antigravity
-      model: gemini-4-hydrogen-high # optional model override, forwarded as --model
-      effort: high                  # low | medium | high | xhigh | max
+      model: gemini-4-hydrogen # optional: base model family or variant ID from `agy models`
+      effort: high             # optional: low | medium | high | xhigh | max (model-dependent)
 ```
 
 The `antigravity` harness runs the `agy` binary non-interactively with
 `--dangerously-skip-permissions --output-format stream-json`. `model` and
 `effort` are optional; when omitted, the CLI uses its own defaults.
+
+Available effort levels vary by model and account. Docker Agent discovers the
+confirmed tiers for a configured `model` via `agy models`:
+
+- Interactive effort switching (`/effort` and <kbd>Shift</kbd>+<kbd>Tab</kbd>)
+  is enabled when `model` matches a multi-tier model family (such as
+  `gemini-4-hydrogen`) or one of its tier-suffixed variants (such as
+  `gemini-4-hydrogen-high`) reported by `agy models`.
+- When an explicit `effort` is configured or switched on a confirmed
+  tier-suffixed model ID, Docker Agent normalizes `--model` to its base family
+  before passing `--effort` so `agy` does not reject a conflicting tier suffix.
+  When `effort` is omitted, the configured model ID is passed verbatim.
+- When `model` is omitted, does not expose multiple effort tiers (for example
+  `gemini-pro-orchestrator`), or `agy models` cannot be queried, interactive
+  effort switching is disabled rather than offering tiers the CLI would reject.
+  Any `effort` set directly in YAML is still forwarded as `--effort`.
 
 ## What Does NOT Work
 

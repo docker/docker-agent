@@ -224,7 +224,7 @@
       "properties": {
         "provider": {
           "type": "string",
-          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, airub, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
+          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, nodecode, airub, inference, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
           "examples": [
             "openai",
             "anthropic",
@@ -1130,8 +1130,10 @@
         },
         "effort": {
           "type": "string",
-          "description": "Claude Code effort level forwarded as --effort",
+          "description": "Reasoning effort level forwarded to the harness CLI (supported levels depend on harness.type)",
           "enum": [
+            "none",
+            "minimal",
             "low",
             "medium",
             "high",
@@ -3415,7 +3417,7 @@
         "provider": {
           "type": "string",
           "minLength": 1,
-          "description": "Evaluator backend (typesafe or openai Decisions), or a named provider."
+          "description": "Evaluator backend (typesafe, openai or google Decisions), or a named provider."
         },
         "model": {
           "type": "string",
@@ -3435,7 +3437,7 @@
         },
         "base_url": {
           "type": "string",
-          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions."
+          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions; Google defaults to https://generativelanguage.googleapis.com with /v1beta/decisions."
         },
         "endpoint": {
           "type": "string",
@@ -3443,7 +3445,7 @@
         },
         "token_key": {
           "type": "string",
-          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY or OPENAI_API_KEY)."
+          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY with GEMINI_API_KEY as a fallback for google)."
         },
         "bypass_models_gateway": {
           "type": "boolean",

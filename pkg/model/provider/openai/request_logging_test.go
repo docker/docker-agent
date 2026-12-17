@@ -12,9 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // The debug log of a request keeps attachment content out; the model still
@@ -93,5 +95,56 @@ func TestRequestDebugLogRedactsAttachments(t *testing.T) {
 			assert.NotContains(t, log.String(), secret, api)
 		}
 		assert.Contains(t, log.String(), "[redacted]", api)
+	}
+}
+
+// Application data registered for redaction (the AG-UI shared state) stays out
+// of the debug log of a request; the model still gets it.
+func TestRequestDebugLogRedactsSharedState(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	attachment.RegisterRedaction(attachment.Redaction{Envelope: "logging_test_state", Tools: []string{"logging_test_update"}})
+
+	for api, path := range map[string]string{"openai_responses": "/responses", "openai_chatcompletions": "/chat/completions"} {
+		log.Reset()
+		var sent []byte
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, path, r.URL.Path)
+			sent, _ = io.ReadAll(r.Body)
+			if api == "openai_responses" {
+				writeResponsesSSEResponse(w)
+			} else {
+				writeSSEResponse(w)
+			}
+		}))
+		client, err := NewClient(t.Context(), &latest.ModelConfig{
+			Provider: "openai", Model: "state-test", BaseURL: server.URL,
+			ProviderOpts: map[string]any{"api_type": api, "transport": "sse"},
+		}, environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test"}))
+		require.NoError(t, err)
+
+		stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{
+			{Role: chat.MessageRoleSystem, Content: "visible instructions\n\n<logging_test_state>\n{\"plan\":\"state-secret\"}\n</logging_test_state>"},
+			{Role: chat.MessageRoleUser, Content: "go"},
+			{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{ID: "c1", Type: "function", Function: tools.FunctionCall{Name: "logging_test_update", Arguments: `{"patch":"patch-secret"}`}}}},
+			{Role: chat.MessageRoleTool, ToolCallID: "c1", Content: "updated"},
+		}, nil)
+		require.NoError(t, err)
+		for {
+			if _, err := stream.Recv(); err != nil {
+				break
+			}
+		}
+		stream.Close()
+		client.Close()
+		server.Close()
+
+		for _, secret := range []string{"state-secret", "patch-secret"} {
+			assert.Contains(t, string(sent), secret, api)
+			assert.NotContains(t, log.String(), secret, api)
+		}
+		assert.Contains(t, log.String(), "visible instructions", api)
 	}
 }

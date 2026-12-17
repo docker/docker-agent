@@ -17,7 +17,7 @@ func (c *call) transformToolInput(ctx context.Context) (CallOutcome, bool) {
 	}
 	in := NewHooksInput(c.sess, c.tc)
 	in.ToolCategory = c.tool.Category
-	result := c.d.Hooks.Dispatch(ctx, c.a, hooks.EventToolInputTransform, in)
+	result := c.dispatchHook(ctx, hooks.EventToolInputTransform, in)
 	if outcome, canceled := c.hookCanceled(ctx); canceled {
 		return outcome, true
 	}
@@ -79,8 +79,11 @@ func (c *call) runToolGuards(ctx context.Context, runTool func() CallOutcome) (C
 	preempt := c.preYoloResult
 
 	if c.toolGuardAsks() {
-		// A mandatory ask cannot turn an explicit policy denial into approval.
-		decision := c.permissionDecision()
+		// A mandatory ask cannot turn a denial into approval.
+		decision, canceled := c.decision(ctx)
+		if canceled {
+			return c.canceled(ctx), true
+		}
 		if decision.Outcome == OutcomeDeny {
 			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
 			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
@@ -105,7 +108,10 @@ func (c *call) recheckRewrittenInput(ctx context.Context, runTool func() CallOut
 	if outcome, handled := c.consultMandatoryHooks(ctx); handled {
 		return outcome, true
 	}
-	decision := c.permissionDecision()
+	decision, canceled := c.decision(ctx)
+	if canceled {
+		return c.canceled(ctx), true
+	}
 	if decision.Outcome == OutcomeDeny {
 		c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
 		c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
@@ -113,7 +119,7 @@ func (c *call) recheckRewrittenInput(ctx context.Context, runTool func() CallOut
 	}
 	c.rewrittenInputAsk = c.rewrittenInputAsk || c.toolGuardAsks() ||
 		(c.preYoloResult != nil && c.preYoloResult.Decision == hooks.DecisionAsk) ||
-		(decision.Outcome == OutcomeAsk && decision.Reason == ReasonChecker)
+		(decision.Outcome == OutcomeAsk && decision.Reason != ReasonMode)
 	if c.rewrittenInputAsk {
 		return c.askUser(ctx, runTool), true
 	}
@@ -146,11 +152,16 @@ func (c *call) canceled(ctx context.Context) CallOutcome {
 
 func (c *call) blockToolHook(ctx context.Context, event hooks.EventType, source, reason string) {
 	message := fmt.Sprintf("The tool call was rejected by a %s hook.", event)
+	if c.hideInput {
+		// The reason may quote the hidden input: neither the log, the
+		// response transforms nor the caller get it.
+		reason = ""
+	}
 	if reason = strings.TrimSpace(reason); reason != "" {
 		message += " Reason: " + reason
 	}
 	slog.DebugContext(ctx, "Tool blocked by hook", "tool", c.tc.Function.Name, "event", event, "reason", reason, "session_id", c.sess.ID)
 	c.notifyApproval(ctx, ApprovalDecisionDeny, source)
-	c.em.EmitHookBlocked(c.tc, c.tool, message, c.a.Name())
+	c.em.EmitHookBlocked(c.reportedCall(), c.tool, message, c.a.Name())
 	c.errorResponse(ctx, message)
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
@@ -239,12 +241,18 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
-	isolatedWorktree  bool
-	worktreePrompt    worktreePrompt
-	worktreeRoot      string
-	liveSessionParent *LocalRuntime
-	harnessFactory    *harness.Factory
-	commandEvaluator  *CommandEvaluatorFactory
+	// opts configured the runtime. A background agent's runtime is
+	// configured with them too: see deriveBackground.
+	opts []Opt
+	// parent is the runtime a background runtime runs a task for. Live
+	// sessions, background tasks, questions to the user and /pause are
+	// its parent's.
+	parent           *LocalRuntime
+	isolatedWorktree bool
+	worktreePrompt   worktreePrompt
+	worktreeRoot     string
+	harnessFactory   *harness.Factory
+	commandEvaluator *CommandEvaluatorFactory
 
 	ctx           func() context.Context
 	toolMap       map[string]ToolHandlerFunc
@@ -305,6 +313,10 @@ type LocalRuntime struct {
 	// snapshot via [builtins.SnapshotController]) without the runtime
 	// hard-coding their wiring. Set via [WithAutoInjector].
 	autoInjectors []builtins.AutoInjector
+
+	// toolApproval is the embedder's addition to tool call approval. Set
+	// via [WithToolApproval].
+	toolApproval toolexec.Approval
 
 	// hooksExecByAgent holds the per-agent [hooks.Executor], keyed by
 	// agent name. Built once in [LocalRuntime.buildHooksExecutors]
@@ -396,6 +408,7 @@ type LocalRuntime struct {
 	bgAgents *agenttool.Handler
 
 	extraToolsetRuns extraToolsetRuns
+	recallRetries    recallRetries
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -718,6 +731,15 @@ func WithHooksRegistry(reg *hooks.Registry) Opt {
 	}
 }
 
+// WithToolApproval adds an embedder's rules to how tool calls are
+// approved, such as for tools that its client application runs: see
+// [toolexec.Approval].
+func WithToolApproval(approval toolexec.Approval) Opt {
+	return func(r *LocalRuntime) {
+		r.toolApproval = approval
+	}
+}
+
 // New creates a runtime ready to drive an agent loop. It is a thin
 // alias for [NewLocalRuntime] returning the [Runtime] interface.
 func New(ctx context.Context, agents *team.Team, opts ...Opt) (Runtime, error) {
@@ -733,6 +755,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
+		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
 		liveSessions:                 make(map[string]*liveSessionEntry),
@@ -842,7 +865,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	// Build cooldowns after opts so they pick up [WithClock].
-	r.fallback.cooldowns = newCooldownManager(r.now)
+	if r.fallback.cooldowns == nil {
+		r.fallback.cooldowns = newCooldownManager(r.now)
+	}
 
 	// Default the runtime's working directory to the process CWD when no
 	// caller supplied one. This matches the session's default and ensures
@@ -1205,12 +1230,14 @@ func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) 
 	return getAgentModelID(ctx, a)
 }
 
-// agentDetailsFromTeam converts team agent info to AgentDetails for events.
+// agentDetailsFromTeamWithPending converts team agent info to AgentDetails
+// for events and collects any harness configs whose discovery was still pending.
 // It accounts for active fallback cooldowns, returning the effective model
 // instead of the configured model when a fallback is in effect.
-func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails {
+func (r *LocalRuntime) agentDetailsFromTeamWithPending(ctx context.Context) ([]AgentDetails, []*latest.HarnessConfig) {
 	agentsInfo := r.team.AgentsInfo(ctx)
 	details := make([]AgentDetails, len(agentsInfo))
+	var pendingHarnesses []*latest.HarnessConfig
 	for i, info := range agentsInfo {
 		providerName := info.Provider
 		modelName := info.Model
@@ -1230,7 +1257,15 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 					modelName = fb.Model
 				}
 			}
-			thinking = r.agentThinkingLabel(ctx, a)
+			if a.HasHarness() {
+				var pending bool
+				thinking, pending = r.harnessThinkingLabelWithPending(ctx, a.Harness())
+				if pending {
+					pendingHarnesses = append(pendingHarnesses, a.Harness())
+				}
+			} else {
+				thinking = r.agentThinkingLabel(ctx, a)
+			}
 		}
 
 		details[i] = AgentDetails{
@@ -1243,7 +1278,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 			ExecutionCapabilities: capabilities,
 		}
 	}
-	return details
+	return details, pendingHarnesses
 }
 
 // agentThinkingLabel returns a short, user-facing label for the effective
@@ -1254,7 +1289,7 @@ func (r *LocalRuntime) agentDetailsFromTeam(ctx context.Context) []AgentDetails 
 // display. A harness agent shows its effort, "adaptive" while its CLI picks it.
 func (r *LocalRuntime) agentThinkingLabel(ctx context.Context, a *agent.Agent) string {
 	if a.HasHarness() {
-		return harnessThinkingLabel(a.Harness())
+		return r.harnessThinkingLabel(ctx, a.Harness())
 	}
 	models := a.EffectiveModels()
 	if len(models) == 0 {
@@ -1291,8 +1326,11 @@ func (r *LocalRuntime) SessionStore() session.Store {
 // Embedders that own the store are responsible for closing it once
 // when their process is shutting down.
 func (r *LocalRuntime) Close() error {
-	r.bgAgents.StopAll()
+	if r.ownsBackgroundTasks() {
+		r.bgAgents.StopAll()
+	}
 	r.OnToolsChanged(nil)
+	r.recallRetries.close()
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
@@ -1530,10 +1568,13 @@ func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
 
 	r.recallMu.RLock()
 	handler := r.recallHandler
-	r.recallMu.RUnlock()
 	if handler == nil {
+		// Steer under the lock so a background task's handOverRecalls
+		// cannot miss the message.
+		defer r.recallMu.RUnlock()
 		return r.Steer(ctx, msg)
 	}
+	r.recallMu.RUnlock()
 	if !handler(ctx, msg) {
 		return errors.New("recall handler rejected message")
 	}

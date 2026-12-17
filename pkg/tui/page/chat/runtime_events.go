@@ -101,7 +101,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		p.sidebar.ResetStreamTracking()
 		model, cleanup := p.messages.Update(msg)
 		p.messages = model.(messages.Model)
-		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.setWorking(false), p.setPendingResponse(false))
+		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.finishWorkTurn(), p.setPendingResponse(false))
 	case *runtime.StreamStoppedEvent:
 		return true, p.handleStreamStopped(msg)
 
@@ -221,7 +221,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 			p.msgCancel = nil
 			return true, tea.Batch(
 				sidebarCmd,
-				p.setWorking(false),
+				p.finishWorkTurn(),
 				p.setPendingResponse(false),
 				p.processNextQueuedMessage(),
 				p.messages.ScrollToBottom(),
@@ -414,8 +414,8 @@ func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningE
 // accepted (it closed the exact inverse hop of a recorded start) additionally
 // adds the delegation-return transition to the chat ("child returned control
 // to parent"); a stale stop — no matching hop — stays silent everywhere, and
-// a start adds nothing to the chat: the transfer_task tool call already
-// narrates the outbound direction. Boundaries arriving after the user
+// an accepted start records the compact-only outbound transition. In the
+// ordinary transcript the transfer_task tool already narrates it. Boundaries arriving after the user
 // cancelled the stream are dropped entirely: the delegation they belong to
 // was already torn down visually.
 func (p *chatPage) handleAgentSwitching(msg *runtime.AgentSwitchingEvent) tea.Cmd {
@@ -424,7 +424,11 @@ func (p *chatPage) handleAgentSwitching(msg *runtime.AgentSwitchingEvent) tea.Cm
 	}
 	res := p.sidebar.SetAgentSwitching(msg.Switching, msg.FromAgent, msg.ToAgent)
 	cmd := tea.Batch(res.Cmd, p.scheduleTransferTimers(res.Timers))
-	if msg.Switching || !res.Accepted {
+	if !res.Accepted {
+		return cmd
+	}
+	if msg.Switching {
+		p.messages.AddAgentDelegation(msg.FromAgent, msg.ToAgent)
 		return cmd
 	}
 	returnCmd := p.messages.AddAgentReturn(msg.FromAgent, msg.ToAgent)
@@ -487,7 +491,7 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 	}
 	p.msgCancel = nil
 	p.streamCancelled = false
-	spinnerCmd := p.setWorking(false)
+	spinnerCmd := p.finishWorkTurn()
 	p.setPendingResponse(false)
 	queueCmd := p.processNextQueuedMessage()
 

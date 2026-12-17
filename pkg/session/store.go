@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
 var (
@@ -161,6 +162,9 @@ type InMemorySessionStore struct {
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
+	todoListMu       sync.Mutex
+	todoLists        map[string]map[TodoListKey]todo.List
+	todoListOwners   map[string]string
 	messageID        atomic.Int64 // counter for message IDs, incremented via Add(1)
 }
 
@@ -276,6 +280,8 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	s.scratchpadMu.Lock()
 	defer s.scratchpadMu.Unlock()
+	s.todoListMu.Lock()
+	defer s.todoListMu.Unlock()
 	pending := []string{id}
 	seen := make(map[string]struct{})
 	for len(pending) > 0 {
@@ -308,6 +314,7 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 			delete(s.scratchpadOwners, sessionID)
 		}
 	}
+	s.deleteTodoListsLocked(seen)
 	return nil
 }
 
@@ -319,35 +326,10 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		return ErrEmptyID
 	}
 
-	// Snapshot the input session under its mu so the field copy
-	// doesn't race with concurrent writers (e.g. the runtime stream
-	// goroutine updating token counts via SetUsage).
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	newSession := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		Evals:               session.Evals,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		AttachedFiles:       slices.Clone(session.AttachedFiles),
-		ParentID:            session.ParentID,
-	}
+	newSession := session.storeSnapshotLocked(session.persistenceCostLocked())
+	newSession.Evals = session.Evals
+	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
 	session.mu.RUnlock()
 
 	// Preserve existing messages and reject origin changes if session already exists.
@@ -465,32 +447,41 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 	return nil
 }
 
+// storeSnapshotLocked copies persisted metadata while the caller holds s.mu.
+// Messages are stored separately. Compaction computes cost from the new summary.
+func (s *Session) storeSnapshotLocked(cost float64) *Session {
+	return &Session{
+		ID:                  s.ID,
+		Origin:              s.Origin,
+		Title:               s.Title,
+		CreatedAt:           s.CreatedAt,
+		ToolsApproved:       s.ToolsApproved,
+		SafetyPolicy:        s.SafetyPolicy,
+		HideToolResults:     s.HideToolResults,
+		WorkingDir:          s.WorkingDir,
+		SendUserMessage:     s.SendUserMessage,
+		MaxIterations:       s.MaxIterations,
+		Starred:             s.Starred,
+		InputTokens:         s.InputTokens,
+		OutputTokens:        s.OutputTokens,
+		Cost:                cost,
+		Permissions:         s.Permissions.Clone(),
+		Attributes:          maps.Clone(s.Attributes),
+		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
+		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
+		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		ParentID:            s.ParentID,
+	}
+}
+
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
 	resultingCost := session.totalCostLocked() + item.Cost
-	return &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         inputTokens,
-		OutputTokens:        outputTokens,
-		Cost:                resultingCost,
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}, resultingCost
+	snapshot := session.storeSnapshotLocked(resultingCost)
+	snapshot.InputTokens = inputTokens
+	snapshot.OutputTokens = outputTokens
+	return snapshot, resultingCost
 }
 
 // PersistCompaction atomically reflects a successful compaction in the stored
@@ -846,7 +837,10 @@ func scanSession(scanner interface {
 	}
 
 	if instructionContextJSON.Valid && instructionContextJSON.String != "" {
-		sess.InstructionContext = &InstructionContextState{}
+		sess.InstructionContext = &InstructionContextState{
+			Initial: make(map[string]InstructionValue),
+			Current: make(map[string]InstructionValue),
+		}
 		if err := json.Unmarshal([]byte(instructionContextJSON.String), sess.InstructionContext); err != nil {
 			return nil, err
 		}
@@ -1170,6 +1164,9 @@ func deleteSessionTreeTx(ctx context.Context, tx *sql.Tx, id string) error {
 	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM think_scratchpad WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, subtree+"DELETE FROM todo_lists WHERE session_id IN (SELECT id FROM subtree) OR root_id IN (SELECT id FROM subtree)", id); err != nil {
+		return err
+	}
 	result, err := tx.ExecContext(ctx, "DELETE FROM sessions WHERE id = ?", id)
 	if err != nil {
 		return err
@@ -1207,34 +1204,8 @@ func (s *SQLiteSessionStore) UpdateSession(ctx context.Context, session *Session
 }
 
 func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
-	// Snapshot the persisted fields under session.mu so the reads below
-	// don't race with concurrent writers on the runtime stream goroutine
-	// (SetUsage / ApplyCompaction update InputTokens/OutputTokens while a
-	// stream is running). Mirrors InMemorySessionStore.UpdateSession.
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	snapshot := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
 	session.mu.RUnlock()
 
 	fields, err := sessionPersistedFieldsOf(snapshot)

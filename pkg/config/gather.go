@@ -26,8 +26,10 @@ func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway
 
 	// The gateway supplies evaluator credentials unless explicitly bypassed.
 	opts := append([]options.Opt{options.WithGateway(modelsGateway)}, evaluatorOpts...)
-	for _, name := range RequiredEvaluatorEnvVars(cfg, opts...) {
+	evaluatorEnv := map[string]bool{}
+	for _, name := range RequiredEvaluatorEnvVars(ctx, cfg, env, opts...) {
 		requiredEnv[name] = true
+		evaluatorEnv[name] = true
 	}
 
 	// Tools
@@ -44,7 +46,8 @@ func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway
 	}
 
 	for _, e := range sortedKeys(requiredEnv) {
-		if v, _ := env.Get(ctx, e); v == "" {
+		// Evaluators reject whitespace-only credentials at runtime.
+		if v, _ := env.Get(ctx, e); v == "" || (evaluatorEnv[e] && strings.TrimSpace(v) == "") {
 			missing = append(missing, e)
 			missingModelCreds = missingModelCreds || modelEnv[e]
 		}
@@ -237,14 +240,7 @@ func addEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, cu
 		case alias.APIType == "google" || alias.APIType == "amazon-bedrock":
 			addEnvVarsForAPI(ctx, alias.APIType, model, requiredEnv, env)
 		case len(alias.TokenEnvVars) > 0:
-			key := alias.TokenEnvVars[0]
-			for _, candidate := range catalog.TokenKeys(model.Provider, key) {
-				if value, _ := env.Get(ctx, candidate); value != "" {
-					key = candidate
-					break
-				}
-			}
-			requiredEnv[key] = true
+			requiredEnv[effectiveTokenKey(ctx, env, model.Provider, alias.TokenEnvVars[0])] = true
 		}
 		// A templated alias base URL (e.g. Cloudflare's account/gateway-scoped
 		// endpoint) references env vars that must resolve when the provider is
@@ -277,6 +273,16 @@ func addEnvVarsForAPI(ctx context.Context, providerType string, model *latest.Mo
 			}
 		}
 	}
+}
+
+// effectiveTokenKey returns the first of the provider's token variables that is set, or key when none is.
+func effectiveTokenKey(ctx context.Context, env environment.Provider, provider, key string) string {
+	for _, candidate := range catalog.TokenKeys(provider, key) {
+		if value, _ := env.Get(ctx, candidate); strings.TrimSpace(value) != "" {
+			return candidate
+		}
+	}
+	return key
 }
 
 func GatherEnvVarsForTools(ctx context.Context, cfg *latest.Config) ([]string, error) {
@@ -326,7 +332,8 @@ func sortedKeys(requiredEnv map[string]bool) []string {
 }
 
 // RequiredEvaluatorEnvVars mirrors the effective evaluator connection options.
-func RequiredEvaluatorEnvVars(cfg *latest.Config, opts ...options.Opt) []string {
+// Like models, a provider with several token variables requires the first one set in env.
+func RequiredEvaluatorEnvVars(ctx context.Context, cfg *latest.Config, env environment.Provider, opts ...options.Opt) []string {
 	required := map[string]bool{}
 	for _, a := range cfg.Agents {
 		for _, matchers := range a.Hooks.Events() {
@@ -345,7 +352,7 @@ func RequiredEvaluatorEnvVars(cfg *latest.Config, opts ...options.Opt) []string 
 					}
 					connection := options.ForEvaluator(resolved, opts...)
 					if connection.Gateway() == "" && connection.TokenSource() == nil {
-						required[resolved.TokenKey] = true
+						required[effectiveTokenKey(ctx, env, resolved.Provider, resolved.TokenKey)] = true
 					}
 				}
 			}

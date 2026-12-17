@@ -16,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
 	"github.com/docker/docker-agent/pkg/modelpicker"
 	"github.com/docker/docker-agent/pkg/programstatus"
@@ -210,7 +211,7 @@ func (m *model) handleCycleThinkingLevel(ctx context.Context) {
 	if !m.thinkingLevelChangeable() {
 		return
 	}
-	level, err := m.app.CycleAgentThinkingLevel(ctx)
+	level, err := m.app.CycleAgentThinkingLevel(harness.WithNonBlockingDiscovery(ctx))
 	if err != nil {
 		m.reportThinkingLevelError("change", err)
 		return
@@ -233,7 +234,7 @@ func (m *model) handleSetThinkingLevel(ctx context.Context, level string) {
 		m.addNotice("✗ ", fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level), ui.StError())
 		return
 	}
-	applied, err := m.app.SetAgentThinkingLevel(ctx, parsed)
+	applied, err := m.app.SetAgentThinkingLevel(harness.WithNonBlockingDiscovery(ctx), parsed)
 	if err != nil {
 		m.reportThinkingLevelError("set", err)
 		return
@@ -256,8 +257,12 @@ func (m *model) thinkingLevelChangeable() bool {
 }
 
 // reportThinkingLevelError emits a notice for a failed thinking-level change,
-// distinguishing the unsupported-model case from other failures.
+// distinguishing pending discovery and unsupported models from other failures.
 func (m *model) reportThinkingLevelError(action string, err error) {
+	if errors.Is(err, harness.ErrDiscoveryPending) {
+		m.addNotice("", "Loading supported thinking levels, please try again shortly", ui.StMuted())
+		return
+	}
 	if errors.Is(err, runtime.ErrUnsupported) {
 		m.addNotice("", "Current model does not support thinking levels", ui.StMuted())
 		return

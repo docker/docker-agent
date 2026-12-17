@@ -3,7 +3,7 @@
 
 agents:
   root:
-    model: gpt-5-mini-min # <- try with gpt-5-mini-high, gpt-5-6-max, or gpt-5-6-none
+    model: gpt-5-4-mini-low # <- try with gpt-5-4-mini-high, gpt-5-6-max, or gpt-5-6-none
     # model: claude-4-6-sonnet-min # <- try with claude-4-6-sonnet-high or claude-opus-4-8-adaptive
     # model: gemini-4-neon-adaptive # <- try with -low or -xhigh variants
     description: a helpful assistant that thinks
@@ -14,14 +14,14 @@ agents:
       - type: shell
 
 models:
-  gpt-5-mini-min:
+  gpt-5-4-mini-low:
     provider: openai
-    model: gpt-5-mini
-    thinking_budget: minimal # <- openai supports "none", "minimal", "low", "medium", "high", "xhigh", "max" (xhigh needs gpt-5.2+; none/max need gpt-5.6+; minimal is dropped on gpt-5.6+)
+    model: gpt-5.4-mini
+    thinking_budget: low # <- openai supports "none", "minimal", "low", "medium", "high", "xhigh", "max" (xhigh needs gpt-5.2+; none/max need gpt-5.6+; minimal is dropped on gpt-5.6+)
 
-  gpt-5-mini-high:
+  gpt-5-4-mini-high:
     provider: openai
-    model: gpt-5-mini
+    model: gpt-5.4-mini
     thinking_budget: high
 
   gpt-5-6-max:

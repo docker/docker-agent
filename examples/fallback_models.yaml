@@ -18,7 +18,7 @@ agents:
     fallback:
       models:
         - openai/gpt-4o
-        - openai/gpt-5-mini
+        - openai/gpt-5.4-mini
     description: A reliable assistant with automatic failover
     instruction: |
       You are a helpful assistant. Your responses should be clear and concise.
@@ -31,7 +31,7 @@ agents:
 # models:
 #   fast_backup:
 #     provider: openai
-#     model: gpt-5-mini
+#     model: gpt-5.4-mini
 
 # Example with explicit configuration (for power users):
 # agents:

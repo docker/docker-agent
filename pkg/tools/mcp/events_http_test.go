@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -157,19 +156,19 @@ func TestHTTPEventBody(t *testing.T) {
 	notification := "event: message\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\r\ndata: \"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}}\r\n\r\n"
 	response := "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}\n\n"
 	body := io.NopCloser(strings.NewReader(": keepalive\n\n" + notification + response))
-	filtered := &eventHTTPBody{ReadCloser: body, reader: bufio.NewReader(body), events: events}
+	filtered := newSSEBody(body, "event", events.inspectSSE)
 	output, err := io.ReadAll(filtered)
 	require.NoError(t, err)
 	assert.Equal(t, ": keepalive\n\n"+response, string(output))
 	assert.Len(t, sub.messages, 1)
 	require.NoError(t, cancelCtx.Err())
 	oversized := io.NopCloser(strings.NewReader("data: " + strings.Repeat("x", maxSSEFrameBytes+1)))
-	_, err = io.ReadAll(&eventHTTPBody{ReadCloser: oversized, reader: bufio.NewReader(oversized), events: events})
+	_, err = io.ReadAll(newSSEBody(oversized, "event", events.inspectSSE))
 	require.ErrorContains(t, err, "exceeds maximum size")
 
 	// Passthrough SSE frames > 1 MiB (up to SDK's 16 MiB cap) must succeed.
 	largeFrame := "data: " + strings.Repeat("a", 2*1024*1024) + "\n\n"
-	largeOut, err := io.ReadAll(&eventHTTPBody{ReadCloser: io.NopCloser(strings.NewReader(largeFrame)), reader: bufio.NewReader(strings.NewReader(largeFrame)), events: events})
+	largeOut, err := io.ReadAll(newSSEBody(io.NopCloser(strings.NewReader(largeFrame)), "event", events.inspectSSE))
 	require.NoError(t, err)
 	assert.Len(t, largeOut, len(largeFrame))
 
@@ -177,7 +176,7 @@ func TestHTTPEventBody(t *testing.T) {
 	bomFrame := "\uFEFFdata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}}\n\n"
 	bomSub := &eventSubscription{wireID: "7", cancel: cancel, messages: make(chan *jsonrpc.Request, 2)}
 	bomEvents := &eventClient{subscriptions: map[string]*eventSubscription{"bom": bomSub}}
-	bomOut, err := io.ReadAll(&eventHTTPBody{ReadCloser: io.NopCloser(strings.NewReader(bomFrame)), reader: bufio.NewReader(strings.NewReader(bomFrame)), events: bomEvents})
+	bomOut, err := io.ReadAll(newSSEBody(io.NopCloser(strings.NewReader(bomFrame)), "event", bomEvents.inspectSSE))
 	require.NoError(t, err)
 	assert.Empty(t, bomOut)
 	assert.Len(t, bomSub.messages, 1)
@@ -188,7 +187,7 @@ func TestHTTPEventBody(t *testing.T) {
 		"\n\r",
 		"\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\r\r",
 	}}
-	fragBody := &eventHTTPBody{ReadCloser: io.NopCloser(fragReader), reader: bufio.NewReader(fragReader), events: events}
+	fragBody := newSSEBody(io.NopCloser(fragReader), "event", events.inspectSSE)
 	fragOut, err := io.ReadAll(fragBody)
 	require.NoError(t, err)
 	assert.Equal(t, "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n\n", string(fragOut))
@@ -197,7 +196,7 @@ func TestHTTPEventBody(t *testing.T) {
 	// without waiting for another byte, and emit an unambiguous blank-line
 	// terminated metadata frame.
 	pr, pw := io.Pipe()
-	crFiltered := &eventHTTPBody{ReadCloser: pr, reader: bufio.NewReader(pr), events: events}
+	crFiltered := newSSEBody(pr, "event", events.inspectSSE)
 	crNotification := "id: evt-42\rretry: 2500\revent: message\rdata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/events/active\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":7}}}\r\r"
 	go func() {
 		_, _ = io.WriteString(pw, crNotification)

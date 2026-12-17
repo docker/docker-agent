@@ -3,14 +3,12 @@ package chatserver
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -25,22 +23,12 @@ type agentPolicy struct {
 	fallback string
 }
 
-// newAgentPolicy validates the requested agent name against the team and
-// returns the selection policy. If agentName is empty, every agent in the
-// team is exposed and the team's default agent is used as fallback.
-// Otherwise only that one agent is exposed and used.
-func newAgentPolicy(t *team.Team, agentName string) (agentPolicy, error) {
-	if agentName != "" {
-		if !slices.Contains(t.AgentNames(), agentName) {
-			return agentPolicy{}, fmt.Errorf("agent %q not found", agentName)
-		}
-		return agentPolicy{exposed: []string{agentName}, fallback: agentName}, nil
+// The shared loader has already validated the selected fallback agent.
+func newAgentPolicy(names []string, selected string, pinned bool) agentPolicy {
+	if pinned {
+		names = []string{selected}
 	}
-	a, err := t.DefaultAgent()
-	if err != nil {
-		return agentPolicy{}, fmt.Errorf("resolving default agent: %w", err)
-	}
-	return agentPolicy{exposed: t.AgentNames(), fallback: a.Name()}, nil
+	return agentPolicy{exposed: names, fallback: selected}
 }
 
 // pick returns the agent name to use for a request. The "model" field is

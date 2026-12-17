@@ -67,14 +67,22 @@ type Driver struct {
 // frameStore accumulates ANSI-stripped frames captured on the program
 // goroutine. It is read from the test goroutine, hence the mutex.
 type frameStore struct {
-	mu     sync.Mutex
-	frames []string
+	mu      sync.Mutex
+	frames  []string
+	working bool
 }
 
-func (s *frameStore) push(frame string) {
+func (s *frameStore) push(frame string, working bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.frames = append(s.frames, frame)
+	s.working = working
+}
+
+func (s *frameStore) idle() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.frames) > 0 && !s.working
 }
 
 // latest returns the most recently captured frame, or "" if none yet.
@@ -272,17 +280,27 @@ func (d *Driver) Frame() string {
 // timeout it fails the test with the last frame for context.
 func (d *Driver) WaitFor(m Matcher) *Driver {
 	d.tb.Helper()
+	return d.waitFor(m.describe(), func() bool { return m.match(d.frames.latest()) })
+}
+
+// WaitForIdle waits for the terminal progress indicator to clear. Wait for
+// visible output first so the initial idle frame cannot satisfy the wait.
+func (d *Driver) WaitForIdle() *Driver {
+	d.tb.Helper()
+	return d.waitFor("the terminal progress indicator to clear", d.frames.idle)
+}
+
+func (d *Driver) waitFor(description string, ready func() bool) *Driver {
+	d.tb.Helper()
 
 	deadline := time.Now().Add(d.waitTimeout)
-	for time.Now().Before(deadline) {
-		if m.match(d.frames.latest()) {
-			return d
+	for !ready() {
+		if time.Now().After(deadline) {
+			d.tb.Fatalf("tuitest: timed out after %s waiting for %s\n--- last frame ---\n%s",
+				d.waitTimeout, description, d.frames.latest())
 		}
 		time.Sleep(pollInterval)
 	}
-
-	d.tb.Fatalf("tuitest: timed out after %s waiting for %s\n--- last frame ---\n%s",
-		d.waitTimeout, m.describe(), d.frames.latest())
 	return d
 }
 
@@ -331,14 +349,15 @@ type captureModel struct {
 }
 
 func (c *captureModel) recordFrame() {
-	frame := ansiline.PlainFrame(c.inner.View().Content)
+	view := c.inner.View()
+	frame := ansiline.PlainFrame(view.Content)
 	// Feed the sink before the store: the store push is what sendSync/WaitFor
 	// synchronize on, so any sink side effect (dump file, live output) must be
 	// complete by the time a test observes the frame and inspects that output.
 	if c.sink != nil {
 		c.sink.frame(frame)
 	}
-	c.frames.push(frame)
+	c.frames.push(frame, view.ProgressBar != nil)
 }
 
 func (c *captureModel) Init() tea.Cmd {

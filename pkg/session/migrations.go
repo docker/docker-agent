@@ -515,6 +515,24 @@ func getAllMigrations() []Migration {
 			`,
 			DownSQL: `DROP TABLE IF EXISTS session_runs`,
 		},
+		{
+			ID:          33,
+			Name:        "033_add_todo_lists",
+			Description: "Retain conversation-scoped todo lists under their root session",
+			UpSQL: `
+				CREATE TABLE todo_lists (
+					root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+					session_id TEXT NOT NULL,
+					agent_name TEXT NOT NULL,
+					toolset_key TEXT NOT NULL,
+					last_id INTEGER NOT NULL,
+					todos TEXT NOT NULL,
+					PRIMARY KEY (session_id, agent_name, toolset_key)
+				);
+				CREATE INDEX idx_todo_lists_root ON todo_lists(root_id);
+			`,
+			DownSQL: `DROP TABLE IF EXISTS todo_lists`,
+		},
 	}
 }
 

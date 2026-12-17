@@ -1,10 +1,13 @@
 package todotool
 
 import (
+	"slices"
 	"strings"
 
 	"charm.land/lipgloss/v2"
 
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 	"github.com/docker/docker-agent/pkg/tui/components/tab"
@@ -55,6 +58,47 @@ func (c *SidebarComponent) SetTodos(result *tools.ToolCallResult) error {
 	c.todos = todos
 	c.renderCache = nil // todos changed — drop the stale render cache
 	return nil
+}
+
+// LoadFromSession shows the list a restored session showed last: its latest
+// successful todo result, sub-sessions included.
+func (c *SidebarComponent) LoadFromSession(sess *session.Session) {
+	c.todos = nil
+	c.renderCache = nil
+	if result := lastTodoResult(sess); result != nil {
+		_ = c.SetTodos(result)
+	}
+}
+
+func lastTodoResult(sess *session.Session) *tools.ToolCallResult {
+	var last *tools.ToolCallResult
+	todoCalls := make(map[string]bool)
+	for _, item := range sess.Messages {
+		if item.SubSession != nil {
+			if result := lastTodoResult(item.SubSession); result != nil {
+				last = result
+			}
+			continue
+		}
+		if item.Message == nil || item.Message.Implicit {
+			continue
+		}
+		msg := item.Message.Message
+		switch msg.Role {
+		case chat.MessageRoleAssistant:
+			// Definitions skip unknown tools, so they are matched by name, not position.
+			for _, call := range msg.ToolCalls {
+				todoCalls[call.ID] = slices.ContainsFunc(msg.ToolDefinitions, func(def tools.Tool) bool {
+					return def.Name == call.Function.Name && def.Category == "todo"
+				})
+			}
+		case chat.MessageRoleTool:
+			if todoCalls[msg.ToolCallID] && !msg.IsError && msg.ToolResultMeta != nil {
+				last = &tools.ToolCallResult{Meta: msg.ToolResultMeta}
+			}
+		}
+	}
+	return last
 }
 
 // InvalidateCache drops the memoized render. The sidebar calls this when the

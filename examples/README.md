@@ -240,7 +240,9 @@ remote MCP endpoints.
 | [`infer.yaml`](infer.yaml) | Infer multi-model API with per-model routes (`infer`). |
 | [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
 | [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
+| [`nodecode.yaml`](nodecode.yaml) | Nodecode Cyber v1 security and coding model provider (`nodecode`). |
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
+| [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |
@@ -273,6 +275,7 @@ and `opencode-zen` remain accepted for existing configurations.
 |------|---------------|
 | [`permissions.yaml`](permissions.yaml) | Top-level `permissions` block with `allow`/`deny` patterns for tool calls. |
 | [`evaluators-openai.yaml`](evaluators-openai.yaml) | Native OpenAI Decisions tool guard, routed through the configured models gateway. |
+| [`evaluators-gemini.yaml`](evaluators-gemini.yaml) | Gemini Decisions tool guard using the Google chat API key (`GOOGLE_API_KEY` or `GEMINI_API_KEY`). |
 | [`evaluators.yaml`](evaluators.yaml) | TypeSafe Jev assessments with a separate, fail-closed tool-guard policy. |
 | [`evaluators-laya.yaml`](evaluators-laya.yaml) | Laya on Baseten using an exact evaluator endpoint and the same tool-guard policy. |
 | [`llm_judge.yaml`](llm_judge.yaml) | Layered defense: deterministic permissions + an LLM-as-judge `pre_tool_use` hook + user prompts. |

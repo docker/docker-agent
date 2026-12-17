@@ -3,7 +3,15 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+
+	"github.com/docker/docker-agent/pkg/attachment"
 )
+
+// redactResponse returns a raw response or stream event for logging: its
+// function call items carry arguments the attachment redactions may cover.
+func redactResponse(raw string) string {
+	return redactEncryptedContent(attachment.RedactPayloads([]byte(raw)))
+}
 
 // Preserve request diagnostics while removing opaque provider state.
 func redactEncryptedContent(data []byte) string {

@@ -10,7 +10,7 @@
 
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Example agent demonstrating working_dir for MCP and LSP toolsets
     instruction: |
       You are a helpful coding assistant with access to language server and MCP tools

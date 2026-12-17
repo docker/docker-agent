@@ -1,6 +1,7 @@
 package completion
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
@@ -521,4 +522,101 @@ func TestCompletionManagerAutoSubmit(t *testing.T) {
 			assert.False(t, selectedMsg.AutoSubmit, "should have auto submit false")
 		}
 	})
+}
+
+func TestLoaderDismissal(t *testing.T) {
+	t.Parallel()
+	for name, key := range map[string]tea.Msg{
+		"escape": tea.KeyPressMsg{Code: tea.KeyEsc},
+		"enter":  tea.KeyPressMsg{Code: tea.KeyEnter},
+		"tab":    tea.KeyPressMsg{Code: tea.KeyTab},
+		"close":  CloseMsg{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := New().(*manager)
+			session := &Session{Load: func(context.Context, bool) []Item { return []Item{{Label: "late"}} }}
+			c.Update(OpenMsg{Session: session, Items: []Item{{Label: "browse"}}})
+			require.True(t, c.loading)
+			result := loadedMsg{session: session, items: []Item{{Label: "late"}}}
+			c.Update(key)
+			assert.False(t, c.loading)
+			c.Update(result)
+			assert.False(t, c.Open())
+			c.Update(OpenMsg{Items: []Item{{Label: "help"}}})
+			c.Update(result)
+			assert.Equal(t, []Item{{Label: "help"}}, c.items)
+			assert.False(t, c.loading)
+		})
+	}
+}
+
+func TestLoaderRejectsEarlierScan(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	session := &Session{Load: func(context.Context, bool) []Item { return []Item{{Label: "full"}} }}
+	_, load := c.Update(OpenMsg{Session: session})
+	shallow := load()
+	c.Update(QueryMsg{Query: "f"})
+	c.Update(shallow)
+	assert.Empty(t, c.items)
+	assert.True(t, c.loading)
+	c.Update(loadedMsg{session: session, full: true, items: []Item{{Label: "full"}}})
+	assert.False(t, c.loading)
+	assert.Equal(t, []Item{{Label: "full"}}, c.items)
+	other := &Session{Load: session.Load}
+	c.Update(OpenMsg{Session: other})
+	defer other.Close()
+	c.Update(loadedMsg{session: session, items: []Item{{Label: "late"}}})
+	assert.Empty(t, c.items)
+	assert.True(t, c.loading)
+}
+
+func TestQueryBeforeOpenStartsFullScan(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	s := &Session{Load: func(_ context.Context, full bool) []Item {
+		assert.True(t, full)
+		return []Item{{Label: "deep/file"}}
+	}}
+	defer s.Close()
+	old := s.Query("z")
+	c.Update(s.Query("file"))
+	_, load := c.Update(OpenMsg{Session: s})
+	require.NotNil(t, load)
+	c.Update(old)
+	c.Update(load())
+	assert.Equal(t, "file", c.query)
+	assert.True(t, c.Open())
+	assert.Equal(t, []Item{{Label: "deep/file"}}, c.filteredItems)
+}
+
+func TestSelectionUsesLatestQueryBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	for _, key := range []rune{tea.KeyTab, tea.KeyEnter} {
+		c := New().(*manager)
+		s := &Session{}
+		c.Update(OpenMsg{Session: s, Items: []Item{{Label: "alpha", Value: "@alpha"}, {Label: "beta", Value: "@beta"}}})
+		preview := c.notifySelectionChanged()().(SelectionChangedMsg)
+		pending := s.Query("beta")
+		assert.False(t, preview.Current(s))
+		_, cmd := c.Update(tea.KeyPressMsg{Code: key})
+		seq := extractSequenceCmds(cmd)
+		require.Len(t, seq, 2)
+		assert.Equal(t, "@beta", seq[0]().(SelectedMsg).Value)
+		c.Update(pending)
+		assert.False(t, c.Open())
+	}
+}
+
+func TestClosedSessionImmediatelyStopsHandlingInput(t *testing.T) {
+	t.Parallel()
+	c := New().(*manager)
+	s := &Session{}
+	c.Update(OpenMsg{Session: s, Items: []Item{{Label: "alpha", Value: "@alpha"}}})
+	s.Close()
+	assert.False(t, c.Open())
+	assert.Empty(t, c.View())
+	_, cmd := c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	assert.Nil(t, cmd)
 }

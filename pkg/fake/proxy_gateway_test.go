@@ -431,16 +431,25 @@ func TestEvaluatorRecordingGatewayDoesNotLeakCredentials(t *testing.T) {
 
 func TestEvaluatorRecordingPreservesEnvironmentProviderKey(t *testing.T) {
 	t.Parallel()
-	for _, backend := range []string{"typesafe", "openai"} {
+	for _, backend := range []string{"typesafe", "openai", "google"} {
 		t.Run(backend, func(t *testing.T) {
 			t.Parallel()
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, "Bearer resolved-key", r.Header.Get("Authorization"))
+				if backend == "google" {
+					assert.Equal(t, "resolved-key", r.Header.Get("X-Goog-Api-Key"))
+					assert.Empty(t, r.Header.Get("Authorization"))
+				} else {
+					assert.Equal(t, "Bearer resolved-key", r.Header.Get("Authorization"))
+				}
 				response := `{"model":"jev","answers":{"evaluation":{"type":"noul","noul":1}}}`
-				if backend == "openai" {
+				switch backend {
+				case "google":
+					assert.Equal(t, "/v1beta/decisions", r.URL.Path)
+					response = `{"answers":{"evaluation":{"type":"noul","noul":0.99}}}`
+				case "openai":
 					assert.Equal(t, "/v1/decisions", r.URL.Path)
 					response = `{"model":"gpt-6-luna","answers":[{"type":"predicate","name":"evaluation","probability":1}]}`
-				} else {
+				default:
 					assert.Equal(t, "/v1/systemone", r.URL.Path)
 				}
 				_, err := io.WriteString(w, response)
@@ -483,7 +492,7 @@ func TestEvaluatorRecordingPrivateOriginStaysDirect(t *testing.T) {
 
 func TestEvaluatorRecordingNeverFollowsRedirects(t *testing.T) {
 	t.Parallel()
-	for _, backend := range []string{"typesafe", "openai"} {
+	for _, backend := range []string{"typesafe", "openai", "google"} {
 		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 			for _, throughGateway := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%d/gateway=%t", backend, status, throughGateway), func(t *testing.T) {

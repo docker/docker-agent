@@ -7,7 +7,9 @@ import (
 	"image"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"time"
@@ -191,13 +193,14 @@ type appModel struct {
 
 	// Exact root view cache. Unchanged accepted ticks return this complete value,
 	// preserving metadata and function fields as well as content.
-	viewCache            tea.View
-	viewCacheValid       bool
-	viewCacheInitialized bool
-	foreground           viewForeground
-	paneHidden           bool
-	tmuxVisibilityProbe  func(context.Context) bool
-	visibilityGeneration uint64
+	viewCache              tea.View
+	viewCacheValid         bool
+	viewCacheInitialized   bool
+	foreground             viewForeground
+	paneHidden             bool
+	terminalExecInProgress bool
+	tmuxVisibilityProbe    func(context.Context) bool
+	visibilityGeneration   uint64
 
 	// Window state
 	width, height int
@@ -308,6 +311,10 @@ type appModel struct {
 	showBanner             bool
 	startupBannerAnimation bool
 	bannerSnow             bool
+	// compactWorkLog groups agent activity into Work blocks on new and existing tabs.
+	compactWorkLog bool
+	// visibleReplies is the prose-retention policy applied to every tab's transcript.
+	visibleReplies messages.VisibleReplies
 
 	// buildCommandCategories is a function that returns the list of command categories.
 	buildCommandCategories func(context.Context, tea.Model) []commands.Category
@@ -574,6 +581,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		interruptMode:                 messages.ParseInterruptMode(userSettings.GetInterruptConfirmation()),
 		showBanner:                    userSettings.GetShowBanner(),
 		showTopMargin:                 userSettings.GetTopMargin(),
+		compactWorkLog:                userSettings.GetCompactWorkLog(),
+		visibleReplies:                messages.ParseVisibleReplies(userSettings.GetVisibleReplies()),
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		dockerDesktop:                 os.Getenv("TERM_PROGRAM") == "docker_desktop",
 		appName:                       "docker agent",
@@ -592,6 +601,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	// Create initial chat page (after options are applied so leanMode is set)
 	initialChatPage := chat.New(m.ar, m.ctx(), initialApp, initialSessionState, append(m.chatPageOpts(), m.runLifecycleOption(initialTab))...)
 	initialChatPage.SetRoutingID(sessID)
+	initialChatPage.SetCompactWorkLog(m.compactWorkLog)
+	initialChatPage.SetVisibleReplies(m.visibleReplies)
 	initialTab.chatPage = initialChatPage
 
 	// Initialize status bar (pass m as help provider)
@@ -781,9 +792,20 @@ func (m *appModel) editorOpts() []editor.Option {
 	return opts
 }
 
+// The popup is shared by all tabs. Dismiss it before replacing its editor.
+func (m *appModel) dismissCompletions() {
+	if m.activeTab != nil && m.activeTab.editor != nil {
+		m.activeTab.editor.Update(completion.CloseMsg{})
+	}
+	if m.completions != nil {
+		m.completions.Update(completion.CloseMsg{})
+	}
+}
+
 // initSessionComponents creates a new chat page, session state, and editor for
 // the given app, then activates the owning tab.
 func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session.Session) {
+	m.dismissCompletions()
 	m.resetResizeGrips()
 	m.cancelSidebarPlanEdit()
 	tab := m.ensureTab(tabID)
@@ -797,6 +819,8 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	cp := chat.New(m.ar, m.ctx(), a, ss, opts...)
 	cp.Update(m.planSidebarData)
 	cp.SetRoutingID(tabID)
+	cp.SetCompactWorkLog(m.compactWorkLog)
+	cp.SetVisibleReplies(m.visibleReplies)
 	ed := editor.New(m.history, m.editorOpts()...)
 
 	tab.chatPage = cp
@@ -964,6 +988,34 @@ func (m *appModel) init() tea.Cmd {
 	)
 }
 
+type terminalExecMsg struct{ exec tea.Msg }
+
+func execTerminalProcess(cmd *exec.Cmd, callback tea.ExecCallback) tea.Cmd {
+	process := tea.ExecProcess(cmd, callback)
+	return func() tea.Msg { return terminalExecMsg{exec: process()} }
+}
+
+// FilterTerminalHandoff pauses animations before Bubble Tea relinquishes the
+// terminal. Bubble Tea delivers the same suspend or exec message to Update
+// after the handoff completes, even if it fails.
+func FilterTerminalHandoff(model tea.Model, msg tea.Msg) tea.Msg {
+	m, ok := model.(*appModel)
+	if !ok {
+		return msg
+	}
+	switch msg := msg.(type) {
+	case terminalExecMsg:
+		m.ar.Pause()
+		m.terminalExecInProgress = true
+		return msg.exec
+	case tea.SuspendMsg:
+		if goruntime.GOOS != "windows" {
+			m.ar.Pause()
+		}
+	}
+	return msg
+}
+
 // Update handles messages. It wraps update so the getting-started tour can
 // observe every message that flows through the TUI (to detect completed
 // steps) without ever consuming it.
@@ -979,6 +1031,13 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	if m.application != nil && !m.application.IsCurrentOperation(msg) {
 		return m, nil
+	}
+	var resume tea.Cmd
+	if m.terminalExecInProgress {
+		m.terminalExecInProgress = false
+		if !m.paneHidden {
+			resume = m.ar.Resume()
+		}
 	}
 	m.acknowledgeProgramStatus(msg)
 	msg = messages.LocalMouse(msg, 0, m.topMargin())
@@ -1020,7 +1079,7 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if _, tick := msg.(animation.TickMsg); !tick {
 		cursorCmd = m.syncInputCursor()
 	}
-	cmd = tea.Batch(cmd, pointerCmd, cursorCmd, m.syncNotificationAvoidance(), m.refreshProgramStatus(), m.syncBannerSnow(previousPage))
+	cmd = tea.Batch(resume, cmd, pointerCmd, cursorCmd, m.syncNotificationAvoidance(), m.refreshProgramStatus(), m.syncBannerSnow(previousPage))
 	return model, cmd
 }
 
@@ -1246,6 +1305,16 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmd := m.handleWindowResize(msg.Width, msg.Height)
 		return m, cmd
 
+	case terminalExecMsg:
+		// Hosts without the handoff filter still run the original process.
+		return m, func() tea.Msg { return msg.exec }
+
+	case tea.SuspendMsg:
+		if goruntime.GOOS == "windows" || m.paneHidden {
+			return m, nil
+		}
+		return m, m.ar.Resume()
+
 	case tea.BlurMsg:
 		m.resetResizeGrips()
 		m.terminalFocus = terminalBlurred
@@ -1414,7 +1483,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case *runtime.TeamInfoEvent:
 		m.activeTab.sessionState.SetAvailableAgents(msg.AvailableAgents)
-		m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		if msg.CurrentAgent != "" {
+			m.activeTab.sessionState.SetCurrentAgentName(msg.CurrentAgent)
+		}
 		return m.forwardChat(msg)
 
 	case *runtime.AgentInfoEvent:
@@ -1716,7 +1787,12 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleApplySettings(msg)
 
 	case messages.CancelLayoutPreviewMsg:
+		m.applyVisibleReplies(msg.OriginalVisibleReplies)
 		return m.applyLayoutSettings(msg.Original)
+
+	case messages.PreviewVisibleRepliesMsg:
+		m.applyVisibleReplies(msg.Policy)
+		return m, nil
 
 	// --- MCP prompts ---
 
@@ -2274,6 +2350,9 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 		}
 		m.applySidebarCollapsed(sessionID)
 	} else {
+		if m.activeTab != tab {
+			m.dismissCompletions()
+		}
 		m.application = runner.App
 		m.activeTab = tab
 		if !m.ready {
@@ -3547,7 +3626,7 @@ func (m *appModel) openExternalEditor() (tea.Model, tea.Cmd) {
 	cmd := editorname.Command(tmpPath)
 
 	ed := m.activeTab.editor
-	return m, tea.ExecProcess(cmd, externalEditorCallback(ed, tmpPath))
+	return m, execTerminalProcess(cmd, externalEditorCallback(ed, tmpPath))
 }
 
 // externalEditorCallback builds the tea.ExecProcess callback that reads the

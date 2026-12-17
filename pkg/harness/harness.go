@@ -7,10 +7,16 @@ package harness
 
 import (
 	"context"
+	"errors"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/tools"
 )
+
+// ErrDiscoveryPending is returned by a non-blocking [EffortResolver] lookup
+// when capability discovery missed its cache and is running in the background.
+var ErrDiscoveryPending = errors.New("harness capability discovery in progress")
 
 // EventType identifies an Event.
 type EventType string
@@ -71,6 +77,39 @@ type Completer interface {
 type Eliciter interface {
 	Provider
 	WithElicitation(elicit tools.ElicitationHandler) Provider
+}
+
+// EffortCapabilities describes the selectable reasoning-effort levels for a harness.
+type EffortCapabilities struct {
+	Levels  []effort.Level
+	Current effort.Level
+}
+
+// EffortResolver is an optional Provider capability for harnesses whose
+// selectable reasoning-effort levels depend on the configured model or account.
+type EffortResolver interface {
+	Provider
+	SupportedEffortLevels(ctx context.Context) (EffortCapabilities, error)
+}
+
+type nonBlockingDiscoveryKey struct{}
+
+// WithNonBlockingDiscovery marks ctx so capability lookups return cached data
+// immediately (including stale-while-revalidate) instead of blocking.
+func WithNonBlockingDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nonBlockingDiscoveryKey{}, true)
+}
+
+// WithBlockingDiscovery clears any non-blocking discovery marker on ctx while
+// preserving cancellation and other context values.
+func WithBlockingDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, nonBlockingDiscoveryKey{}, false)
+}
+
+// NonBlockingDiscovery reports whether ctx requested non-blocking discovery.
+func NonBlockingDiscovery(ctx context.Context) bool {
+	nb, _ := ctx.Value(nonBlockingDiscoveryKey{}).(bool)
+	return nb
 }
 
 // Factory builds the Provider for a harness configuration.

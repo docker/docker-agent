@@ -265,6 +265,9 @@ type FastRenderer struct {
 	// contexts that render markdown but do not hit-test clicks on the icon
 	// (reasoning blocks, dialogs), so no dead copy button is ever shown.
 	hideCopyIcon bool
+
+	// allowSGR keeps embedded SGR styling; untrusted text never carries it.
+	allowSGR bool
 }
 
 // NewFastRenderer creates a new fast markdown renderer with the given width.
@@ -276,6 +279,13 @@ func NewFastRenderer(width int) *FastRenderer {
 // renderer for chaining.
 func (r *FastRenderer) HideCopyIcon() *FastRenderer {
 	r.hideCopyIcon = true
+	return r
+}
+
+// AllowSGR keeps SGR styling embedded in the input, for trusted display
+// transformer output. Other escape sequences are always removed.
+func (r *FastRenderer) AllowSGR() *FastRenderer {
+	r.allowSGR = true
 	return r
 }
 
@@ -298,7 +308,7 @@ func (r *FastRenderer) RenderCodeBlock(code, language string) string {
 	p := parserPool.Get().(*parser)
 	p.reset("", r.width)
 	p.hideCopyIcon = true
-	p.renderCodeBlock(sanitizeForTerminal(code), language)
+	p.renderCodeBlock(sanitizeForTerminal(code, false), language)
 	result := finalizeOutput(p.out.String(), r.width)
 	parserPool.Put(p)
 	return result
@@ -313,7 +323,7 @@ func (r *FastRenderer) RenderWithCodeBlocks(input string) (string, []CodeBlock, 
 		return "", nil, nil
 	}
 
-	input = sanitizeForTerminal(input)
+	input = sanitizeForTerminal(input, r.allowSGR)
 
 	p := parserPool.Get().(*parser)
 	p.reset(input, r.width)
@@ -332,8 +342,14 @@ func (r *FastRenderer) RenderWithCodeBlocks(input string) (string, []CodeBlock, 
 // parses agree. If controls change the parse, hide copy labels rather than
 // associate a visible block with the wrong source.
 func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeBlock, error) {
+	if containsHiddenControl(input) {
+		// Styling may be trusted for display, but controls are never safe to copy.
+		safe := *r
+		safe.HideCopyIcon()
+		return safe.RenderWithCodeBlocks(input)
+	}
 	out, blocks, err := r.RenderWithCodeBlocks(input)
-	if err != nil || len(blocks) == 0 || sanitizeForTerminal(input) == input {
+	if err != nil || len(blocks) == 0 || sanitizeForTerminal(input, false) == input {
 		return out, blocks, err
 	}
 	p := parserPool.Get().(*parser)
@@ -353,7 +369,7 @@ func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeB
 		normalizedBlocks = slices.Clone(p.codeBlocks)
 		parserPool.Put(p)
 	}
-	compatible := len(rawBlocks) == len(blocks) && len(normalizedBlocks) == len(blocks) && sanitizeForTerminal(rawOutput) == sanitizeForTerminal(out)
+	compatible := len(rawBlocks) == len(blocks) && len(normalizedBlocks) == len(blocks) && sanitizeForTerminal(rawOutput, false) == sanitizeForTerminal(out, false)
 	if compatible {
 		for i := range blocks {
 			// Remove CR only when the normalized parse identifies it as a line separator.
@@ -361,7 +377,7 @@ func (r *FastRenderer) RenderWithSourceCodeBlocks(input string) (string, []CodeB
 			if strings.ReplaceAll(trimmed, "\r\n", "\n") == normalizedBlocks[i].Content {
 				rawBlocks[i].Content = trimmed
 			}
-			if strings.ReplaceAll(rawBlocks[i].Content, "\r\n", "\n") != normalizedBlocks[i].Content || blocks[i].Line != normalizedBlocks[i].Line || blocks[i].Content != sanitizeForTerminal(rawBlocks[i].Content) || containsHiddenControl(rawBlocks[i].Content) {
+			if strings.ReplaceAll(rawBlocks[i].Content, "\r\n", "\n") != normalizedBlocks[i].Content || blocks[i].Line != normalizedBlocks[i].Line || blocks[i].Content != sanitizeForTerminal(rawBlocks[i].Content, false) || containsHiddenControl(rawBlocks[i].Content) {
 				compatible = false
 				break
 			}
@@ -410,6 +426,9 @@ type parser struct {
 	lineIdx      int
 	codeBlocks   []CodeBlock
 	hideCopyIcon bool
+
+	// inlineSGR is the input's own styling while rendering inline text.
+	inlineSGR sgrState
 }
 
 func (p *parser) reset(input string, width int) {
@@ -1693,8 +1712,9 @@ func isHorizontalRule(line string) bool {
 }
 
 // writeHyperlinkStart writes the OSC 8 opening sequence for a clickable hyperlink.
+// Styling embedded in the displayed URL is not part of the target.
 func writeHyperlinkStart(b *strings.Builder, url string) {
-	b.WriteString(xansi.SetHyperlink(url))
+	b.WriteString(xansi.SetHyperlink(stripEscapes(url, false)))
 }
 
 // writeHyperlinkEnd writes the OSC 8 closing sequence to end a hyperlink.
@@ -1705,11 +1725,16 @@ func writeHyperlinkEnd(b *strings.Builder) {
 // findURLEnd returns the length of a URL starting at the given position.
 // It stops at whitespace, or certain trailing punctuation that is unlikely
 // part of the URL (e.g., trailing period, comma, parenthesis if unmatched).
+// Embedded escape sequences are part of the displayed URL.
 func findURLEnd(s string) int {
 	i := 0
 	parenDepth := 0
 	for i < len(s) {
 		c := s[i]
+		if c == '\x1b' {
+			i, _ = scanAnsiSequence(s, i)
+			continue
+		}
 		if c <= ' ' {
 			break
 		}
@@ -1725,12 +1750,12 @@ func findURLEnd(s string) int {
 		i++
 	}
 	for i > 0 {
-		c := s[i-1]
-		if c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' {
-			i--
-		} else {
+		// Trailing styling must not shield punctuation from trimming.
+		v := trimTrailingSGR(s[:i])
+		if v == "" || !strings.ContainsRune(".,;:!?", rune(v[len(v)-1])) {
 			break
 		}
+		i = len(v) - 1
 	}
 	return i
 }
@@ -1746,6 +1771,7 @@ func (p *parser) renderInline(text string) string {
 func (p *parser) renderInlineWithWidth(text string) (string, int) {
 	var out strings.Builder
 	out.Grow(len(text) + 64)
+	p.inlineSGR = sgrState{}
 	width := p.renderInlineWithStyleTo(&out, text, p.styles.ansiText)
 	return out.String(), width
 }
@@ -1759,6 +1785,7 @@ func (p *parser) renderInlineWithStyle(text string, restoreStyle ansiStyle) stri
 	}
 	var out strings.Builder
 	out.Grow(len(text) + 64)
+	p.inlineSGR = sgrState{}
 	p.renderInlineWithStyleTo(&out, text, restoreStyle)
 	return out.String()
 }
@@ -1772,10 +1799,10 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 
 	// Fast path: check if text contains any markdown characters or URLs
 	// If not, apply the restore style directly and return
-	firstMarker := strings.IndexAny(text, inlineMarkdownChars)
+	firstMarker := indexOutsideEscapes(text, inlineMarkdownChars)
 	firstURL := findFirstURL(text)
 	if firstMarker == -1 && firstURL == -1 {
-		restoreStyle.renderTo(out, text)
+		p.inlineSGR.renderStyled(out, restoreStyle, text)
 		return textWidth(text)
 	}
 
@@ -1790,7 +1817,7 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 	// Optimization: write any leading plain text in one batch
 	if firstTrigger > 0 {
 		plain := text[:firstTrigger]
-		restoreStyle.renderTo(out, plain)
+		p.inlineSGR.renderStyled(out, restoreStyle, plain)
 		width += textWidth(plain)
 		text = text[firstTrigger:]
 	}
@@ -1802,17 +1829,18 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 		// LaTeX must be recognized before backslash escape processing so \(...\)
 		// remains a math delimiter while escaped dollar signs remain literal.
 		if rendered, consumed, recognized := renderInlineLatex(text[i:]); recognized {
-			restoreStyle.renderTo(out, rendered)
+			p.inlineSGR.renderStyled(out, restoreStyle, rendered)
 			width += textWidth(rendered)
 			i += consumed
 			continue
 		}
 
-		// Check for escaped characters
-		if text[i] == '\\' && i+1 < n {
-			out.WriteByte(text[i+1])
-			width += runewidth.RuneWidth(rune(text[i+1]))
-			i += 2
+		// Check for escaped characters; an escape sequence is never escaped.
+		if text[i] == '\\' && i+1 < n && text[i+1] != '\x1b' {
+			r, size := utf8.DecodeRuneInString(text[i+1:])
+			p.inlineSGR.renderStyled(out, restoreStyle, text[i+1:i+1+size])
+			width += runewidth.RuneWidth(r)
+			i += 1 + size
 			continue
 		}
 
@@ -1821,21 +1849,15 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 			end := strings.Index(text[i+1:], "`")
 			if end != -1 {
 				code := text[i+1 : i+1+end]
-				// Use flags to check if parent has formatting attributes that should carry to code
-				if restoreStyle.hasStrike || restoreStyle.hasBold {
-					// Write code style prefix, then inherited formatting, then code, then suffix
-					out.WriteString(p.styles.ansiCode.prefix)
-					if restoreStyle.hasBold {
-						out.WriteString("\x1b[1m")
-					}
-					if restoreStyle.hasStrike {
-						out.WriteString("\x1b[9m")
-					}
-					out.WriteString(code)
-					out.WriteString(p.styles.ansiCode.suffix)
-				} else {
-					p.styles.ansiCode.renderTo(out, code)
+				// Carry the parent's bold and strikethrough into the code span.
+				codeStyle := p.styles.ansiCode
+				if restoreStyle.hasBold {
+					codeStyle.prefix += "\x1b[1m"
 				}
+				if restoreStyle.hasStrike {
+					codeStyle.prefix += "\x1b[9m"
+				}
+				p.inlineSGR.renderStyled(out, codeStyle, code)
 				// Restore parent style after code (since ansiCode.suffix resets everything)
 				out.WriteString(restoreStyle.prefix)
 				width += textWidth(code)
@@ -1878,13 +1900,13 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 		}
 
 		// Check for italic (*text* or _text_) - but not in the middle of words for _
-		if text[i] == '*' || (text[i] == '_' && (i == 0 || !isWord(text[i-1]))) {
+		if text[i] == '*' || (text[i] == '_' && !endsWithWord(text[:i])) {
 			delim := text[i]
 			end := -1
 			for j := i + 1; j < n; j++ {
 				if text[j] == delim {
 					// For underscore, check it's not in the middle of a word
-					if delim == '_' && j+1 < n && isWord(text[j+1]) {
+					if delim == '_' && startsWithWord(text[j+1:]) {
 						continue
 					}
 					end = j
@@ -1922,7 +1944,7 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 				footnoteRef := text[i : i+closeBracket+1]
 				// Validate it looks like a footnote (not empty after ^)
 				if closeBracket > 2 {
-					p.styles.ansiFootnote.renderTo(out, footnoteRef)
+					p.inlineSGR.renderStyled(out, p.styles.ansiFootnote, footnoteRef)
 					width += textWidth(footnoteRef)
 					i = i + closeBracket + 1
 					continue
@@ -1943,13 +1965,13 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 					if linkText != url {
 						// Emit OSC 8 hyperlink wrapping styled link text
 						writeHyperlinkStart(out, url)
-						p.styles.ansiLinkText.renderTo(out, linkText)
+						p.inlineSGR.renderStyled(out, p.styles.ansiLinkText, linkText)
 						writeHyperlinkEnd(out)
 						width += textWidth(linkText)
 					} else {
 						// URL is the same as the text — emit clickable link with URL as text
 						writeHyperlinkStart(out, url)
-						p.styles.ansiLink.renderTo(out, linkText)
+						p.inlineSGR.renderStyled(out, p.styles.ansiLink, linkText)
 						writeHyperlinkEnd(out)
 						width += textWidth(linkText)
 					}
@@ -1963,6 +1985,11 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 			start := i
 			origStart := i // Track original start to detect no-progress
 			for i < n && !isInlineMarker(text[i]) {
+				// Transformer styling stays inside the run it decorates.
+				if text[i] == '\x1b' {
+					i, _ = scanAnsiSequence(text, i)
+					continue
+				}
 				// Auto-link URL detection. URLs we recognize all start with 'h'
 				// ("http://" or "https://"), so a single-byte gate keeps this hot
 				// loop tight on prose: we only pay for slice creation + memequal
@@ -1971,21 +1998,21 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 					// First, emit any plain text before the URL
 					if i > start {
 						plainText := text[start:i]
-						restoreStyle.renderTo(out, plainText)
+						p.inlineSGR.renderStyled(out, restoreStyle, plainText)
 						width += textWidth(plainText)
 					}
 					// Find URL boundaries, but don't extend past inline markdown markers.
 					// Use urlStopMarkdownChars (excludes _ and \ which are valid in URLs)
 					// to avoid splitting URLs like https://example.com/Thing_(foo).
 					remaining := text[i:]
-					if nextMarker := strings.IndexAny(remaining, urlStopMarkdownChars); nextMarker >= 0 {
+					if nextMarker := indexOutsideEscapes(remaining, urlStopMarkdownChars); nextMarker >= 0 {
 						remaining = remaining[:nextMarker]
 					}
 					urlLen := findURLEnd(remaining)
 					autoURL := text[i : i+urlLen]
 					// Emit OSC 8 hyperlink
 					writeHyperlinkStart(out, autoURL)
-					p.styles.ansiLink.renderTo(out, autoURL)
+					p.inlineSGR.renderStyled(out, p.styles.ansiLink, autoURL)
 					writeHyperlinkEnd(out)
 					width += textWidth(autoURL)
 					i += urlLen
@@ -2001,7 +2028,7 @@ func (p *parser) renderInlineWithStyleTo(out *strings.Builder, text string, rest
 			// Emit remaining plain text
 			if i > start && start < n {
 				plainText := text[start:i]
-				restoreStyle.renderTo(out, plainText)
+				p.inlineSGR.renderStyled(out, restoreStyle, plainText)
 				width += textWidth(plainText)
 			}
 		}
@@ -2042,6 +2069,9 @@ func longestWordWidth(s string) int {
 // textWidth calculates the visual width of plain text (no ANSI codes).
 // Optimized for ASCII-only strings which are common.
 func textWidth(s string) int {
+	if strings.IndexByte(s, '\x1b') >= 0 {
+		return ansiStringWidth(s)
+	}
 	// Fast path for ASCII-only strings
 	isASCII := true
 	for i := range len(s) {
@@ -2063,8 +2093,11 @@ func textWidth(s string) int {
 
 func findClosingBracket(text string) int {
 	depth := 0
-	for i, c := range text {
-		switch c {
+	for i := 0; i < len(text); i++ {
+		switch text[i] {
+		case '\x1b':
+			end, _ := scanAnsiSequence(text, i)
+			i = end - 1
 		case '[':
 			depth++
 		case ']':
@@ -2075,6 +2108,40 @@ func findClosingBracket(text string) int {
 		}
 	}
 	return -1
+}
+
+// indexOutsideEscapes finds the first byte of chars outside ANSI escape
+// sequences.
+func indexOutsideEscapes(text, chars string) int {
+	if strings.IndexByte(text, '\x1b') < 0 {
+		return strings.IndexAny(text, chars)
+	}
+	for i := 0; i < len(text); {
+		if text[i] == '\x1b' {
+			i, _ = scanAnsiSequence(text, i)
+			continue
+		}
+		if strings.IndexByte(chars, text[i]) >= 0 {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+// endsWithWord reports whether the last visible byte of s is a word byte.
+func endsWithWord(s string) bool {
+	s = trimTrailingSGR(s)
+	return s != "" && isWord(s[len(s)-1])
+}
+
+// startsWithWord reports whether the first visible byte of s is a word byte.
+func startsWithWord(s string) bool {
+	i := 0
+	for i < len(s) && s[i] == '\x1b' {
+		i, _ = scanAnsiSequence(s, i)
+	}
+	return i < len(s) && isWord(s[i])
 }
 
 func isWord(b byte) bool {
@@ -2260,6 +2327,9 @@ func (p *parser) renderCodeBlockWithIndent(code, lang, indent string, availableW
 	// Use cached background style
 	bgStyle := p.styles.ansiCodeBg
 
+	// Styling embedded in the code, replayed on each wrapped part.
+	var sgr sgrState
+
 	// Render empty line at the top with a copy affordance pushed to the right
 	// edge. Record the rendered line index so click handlers can map a click
 	// back to this block's raw content. When the copy icon is hidden the row
@@ -2322,6 +2392,10 @@ func (p *parser) renderCodeBlockWithIndent(code, lang, indent string, availableW
 			exceeded := false
 
 			for pos < len(segment) {
+				if segment[pos] == '\x1b' {
+					pos, _ = scanAnsiSequence(segment, pos)
+					continue
+				}
 				r, size := utf8.DecodeRuneInString(segment[pos:])
 				rw := runewidth.RuneWidth(r)
 
@@ -2341,7 +2415,7 @@ func (p *parser) renderCodeBlockWithIndent(code, lang, indent string, availableW
 			}
 
 			if !exceeded {
-				style.renderTo(&lineBuilder, segment)
+				sgr.renderStyled(&lineBuilder, style, segment)
 				lineWidth += width
 				return
 			}
@@ -2350,7 +2424,7 @@ func (p *parser) renderCodeBlockWithIndent(code, lang, indent string, availableW
 			case lastSpacePos >= 0:
 				// Found whitespace - break there (preferred)
 				part := segment[:lastSpacePos+1] // include the space
-				style.renderTo(&lineBuilder, part)
+				sgr.renderStyled(&lineBuilder, style, part)
 				lineWidth += lastSpaceWidth
 				segment = segment[lastSpaceBytePos:]
 				flushLine()
@@ -2358,19 +2432,24 @@ func (p *parser) renderCodeBlockWithIndent(code, lang, indent string, availableW
 				// No whitespace found and we're mid-line - flush and retry with full width
 				flushLine()
 				// Don't consume segment, let next iteration try with full line width
-			case pos > 0:
+			case width > 0:
 				// No whitespace, at line start, but we measured some chars that fit
 				// Break at character boundary as last resort
-				style.renderTo(&lineBuilder, segment[:pos])
+				sgr.renderStyled(&lineBuilder, style, segment[:pos])
 				lineWidth += width
 				segment = segment[pos:]
 				flushLine()
 			default:
-				// Nothing fits (remaining width too small) - write one char and continue
-				r, size := utf8.DecodeRuneInString(segment)
-				style.renderTo(&lineBuilder, string(r))
+				// Nothing visible fits: write the next rune with the zero-width
+				// bytes around it, so no row holds only escapes.
+				r, size := utf8.DecodeRuneInString(segment[pos:])
+				end := pos + size
+				for end < len(segment) && segment[end] == '\x1b' {
+					end, _ = scanAnsiSequence(segment, end)
+				}
+				sgr.renderStyled(&lineBuilder, style, segment[:end])
 				lineWidth += runewidth.RuneWidth(r)
-				segment = segment[size:]
+				segment = segment[end:]
 				flushLine()
 			}
 		}
@@ -2430,9 +2509,9 @@ func writeCodeSegmentsWithAutoLinks(segment string, style ansiStyle, lineBuilder
 		}
 		urlLen := findURLEnd(segment[idx:])
 		url := segment[idx : idx+urlLen]
-		lineBuilder.WriteString(xansi.SetHyperlink(url))
+		writeHyperlinkStart(lineBuilder, url)
 		writeSegment(url, style)
-		lineBuilder.WriteString(xansi.ResetHyperlink())
+		writeHyperlinkEnd(lineBuilder)
 		segment = segment[idx+urlLen:]
 	}
 }
@@ -2475,14 +2554,22 @@ func expandTabs(s string, currentWidth int) string {
 	}
 	var result strings.Builder
 	width := currentWidth
-	for _, r := range s {
-		if r == '\t' {
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '\x1b':
+			end, _ := scanAnsiSequence(s, i)
+			result.WriteString(s[i:end])
+			i = end
+		case '\t':
 			n := 4 - (width % 4)
 			result.WriteString(spaces(n))
 			width += n
-		} else {
-			result.WriteRune(r)
+			i++
+		default:
+			r, size := utf8.DecodeRuneInString(s[i:])
+			result.WriteString(s[i : i+size])
 			width += runewidth.RuneWidth(r)
+			i += size
 		}
 	}
 	return result.String()
@@ -2741,7 +2828,8 @@ func (p *parser) syntaxHighlight(code, lang string) []token {
 // doSyntaxHighlight performs the actual syntax highlighting without caching.
 func (p *parser) doSyntaxHighlight(code, lang string) []token {
 	lexer := p.getLexer(lang)
-	if lexer == nil {
+	// Lexers would split trusted SGR across tokens; its styling replaces highlighting.
+	if lexer == nil || strings.IndexByte(code, '\x1b') >= 0 {
 		return []token{{text: code, style: p.getCodeStyle(chroma.None)}}
 	}
 
@@ -2839,13 +2927,22 @@ func (p *parser) wrapText(text string, width int) string {
 		if len(broken) == 1 {
 			return broken[0]
 		}
-		return strings.Join(broken, "\n")
+		var out strings.Builder
+		var style sgrState
+		for j, part := range broken {
+			if j > 0 {
+				style.writeLineBreak(&out)
+			}
+			out.WriteString(part)
+			style.applyCodes(part)
+		}
+		return out.String()
 	}
 
 	var out strings.Builder
 	out.Grow(len(text) + len(text)/40)
 
-	var active []string // currently-active CSI styles (cleared on \x1b[m)
+	var style sgrState
 	lineWidth := 0
 
 	n := len(text)
@@ -2862,18 +2959,15 @@ func (p *parser) wrapText(text string, width int) string {
 		// Collect the next word — plain bytes plus any embedded ANSI sequences.
 		wordStart := i
 		wordWidth := 0
-		var wordAnsi []string
+		styleOnly := true
 		for i < n && text[i] != ' ' && text[i] != '\t' {
 			c := text[i]
 			if c == '\x1b' {
-				end, kind := scanAnsiSequence(text, i)
-				if kind != 0 {
-					wordAnsi = append(wordAnsi, text[i:end])
-				}
-				// Lone ESC: zero-width pass-through (no width change).
-				i = end
+				// Escape sequences, and a lone ESC, take no width.
+				i, _ = scanAnsiSequence(text, i)
 				continue
 			}
+			styleOnly = false
 			if c < utf8.RuneSelf {
 				wordWidth++
 				i++
@@ -2885,19 +2979,24 @@ func (p *parser) wrapText(text string, width int) string {
 		}
 		word := text[wordStart:i]
 
-		// Fold this word's ANSI codes into the active set BEFORE handling it.
-		// For a long word that gets split, this ensures the continuation-line
-		// breaks below close and re-open any styles that were opened inside the
-		// word, instead of replaying only the styles active before it.
-		active = updateActiveStyles(active, wordAnsi)
-		// Layout decision: do we need to wrap before this word?
+		// Style-only runs take no columns: never wrap or separate for one;
+		// the next visible word places the space.
+		if styleOnly {
+			out.WriteString(word)
+			style.applyCodes(word)
+			continue
+		}
+
+		// Layout decision: do we need to wrap before this word? A wrap here
+		// replays the styles active before the word; its own codes are folded
+		// in as it is written.
 		haveLine := lineWidth > 0
 		needsWrap := haveLine && lineWidth+1+wordWidth > width
 		if wordWidth > width && haveLine {
 			needsWrap = true
 		}
 		if needsWrap {
-			writeLineBreak(&out, active)
+			style.writeLineBreak(&out)
 			lineWidth = 0
 		} else if haveLine {
 			out.WriteByte(' ')
@@ -2910,51 +3009,23 @@ func (p *parser) wrapText(text string, width int) string {
 			broken := breakWord(word, width)
 			for j, part := range broken {
 				if j > 0 {
-					writeLineBreak(&out, active)
+					style.writeLineBreak(&out)
 				}
 				out.WriteString(part)
+				style.applyCodes(part)
 			}
 			// Always end a broken-word run with a line break so the following
 			// word starts on a fresh line.
-			writeLineBreak(&out, active)
+			style.writeLineBreak(&out)
 			lineWidth = 0
 		} else {
 			out.WriteString(word)
+			style.applyCodes(word)
 			lineWidth += wordWidth
 		}
 	}
 
 	return out.String()
-}
-
-// writeLineBreak emits a styled line break: it closes any active CSI styles,
-// writes '\n', then re-opens those styles so the next line continues with the
-// same formatting.
-func writeLineBreak(out *strings.Builder, active []string) {
-	if len(active) > 0 {
-		out.WriteString("\x1b[m")
-	}
-	out.WriteByte('\n')
-	for _, s := range active {
-		out.WriteString(s)
-	}
-}
-
-// updateActiveStyles folds a sequence of newly-seen ANSI codes into the list
-// of currently-active CSI styles. OSC sequences are line-local and ignored;
-// a full CSI reset (\x1b[m or \x1b[0m) clears the list.
-func updateActiveStyles(active, newCodes []string) []string {
-	for _, code := range newCodes {
-		if strings.HasPrefix(code, "\x1b]") {
-			continue
-		}
-		if code == "\x1b[m" || code == "\x1b[0m" {
-			active = active[:0]
-		} else {
-			active = append(active, code)
-		}
-	}
-	return active
 }
 
 func breakWord(word string, maxWidth int) []string {

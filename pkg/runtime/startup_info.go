@@ -9,6 +9,8 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/session"
@@ -19,7 +21,7 @@ import (
 // sidebar's agent/model/thinking display. It returns false when sending was
 // aborted (e.g. the context was cancelled). Shared by EmitStartupInfo and
 // EmitAgentInfo so both render identical model labels.
-func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent, send func(Event) bool) bool {
+func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent, send func(Event) bool) (bool, []*latest.HarnessConfig) {
 	modelID := r.getEffectiveModelID(ctx, a)
 	modelLabel := modelID.String()
 	contextLimit := r.contextLimitForAgentModel(ctx, a, modelID)
@@ -42,9 +44,10 @@ func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent,
 	info.CompactionModel = compactionModel
 	info.PrimaryContextLimit = primaryLimit
 	if !send(info) {
-		return false
+		return false, nil
 	}
-	return send(TeamInfo(r.agentDetailsFromTeam(ctx), r.currentAgentName()))
+	details, pending := r.agentDetailsFromTeamWithPending(ctx)
+	return send(TeamInfo(details, r.currentAgentName())), pending
 }
 
 func (r *LocalRuntime) contextLimitForAgentModel(ctx context.Context, a *agent.Agent, modelID modelsdev.ID) int64 {
@@ -61,13 +64,18 @@ func (r *LocalRuntime) EmitAgentInfo(ctx context.Context, events EventSink) {
 	if a == nil {
 		return
 	}
-	r.emitAgentAndTeamInfo(ctx, a, func(event Event) bool {
+	send := func(event Event) bool {
 		if ctx.Err() != nil {
 			return false
 		}
 		events.Emit(event)
 		return true
-	})
+	}
+	ok, pendingHarnesses := r.emitAgentAndTeamInfo(ctx, a, send)
+	if !ok {
+		return
+	}
+	r.refreshPendingHarnesses(ctx, pendingHarnesses, send)
 }
 
 // EmitStartupInfo emits initial agent, team, and toolset information for immediate sidebar display.
@@ -96,7 +104,8 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// Emit agent and team information immediately for fast sidebar display.
 	// Use getEffectiveModelID to account for active fallback cooldowns.
 	modelID := r.getEffectiveModelID(ctx, a)
-	if !r.emitAgentAndTeamInfo(ctx, a, send) {
+	ok, pendingHarnesses := r.emitAgentAndTeamInfo(ctx, a, send)
+	if !ok {
 		return
 	}
 
@@ -166,6 +175,40 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// the user only sees the toolset disappear from the sidebar with no clue
 	// as to why.
 	r.emitAgentWarnings(a, events)
+
+	r.refreshPendingHarnesses(ctx, pendingHarnesses, send)
+}
+
+func (r *LocalRuntime) refreshPendingHarnesses(ctx context.Context, pending []*latest.HarnessConfig, send func(Event) bool) {
+	if len(pending) == 0 || ctx.Err() != nil {
+		return
+	}
+	lookupCtx := harness.WithBlockingDiscovery(ctx)
+	const maxRefreshAttempts = 3
+	for attempt := range maxRefreshAttempts {
+		var resolved bool
+		for _, cfg := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			if caps, err := r.harnessThinkingLevels(lookupCtx, cfg); err == nil && len(caps.Levels) > 0 {
+				resolved = true
+			}
+		}
+		if !resolved || ctx.Err() != nil {
+			if attempt > 0 && ctx.Err() == nil {
+				details, _ := r.agentDetailsFromTeamWithPending(ctx)
+				send(TeamInfo(details, ""))
+			}
+			return
+		}
+		details, nextPending := r.agentDetailsFromTeamWithPending(ctx)
+		if len(nextPending) == 0 || attempt == maxRefreshAttempts-1 {
+			send(TeamInfo(details, ""))
+			return
+		}
+		pending = nextPending
+	}
 }
 
 // emitToolsProgressively loads tools from each toolset and emits progress updates.

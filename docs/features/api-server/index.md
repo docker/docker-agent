@@ -45,9 +45,9 @@ Each agent entry in the `GET /api/agents` response contains:
 | Field        | Type            | Description                                                                                   |
 | ------------ | --------------- | --------------------------------------------------------------------------------------------- |
 | `name`       | string          | Agent identifier (config filename without `.yaml`).                                           |
-| `description`| string          | The root agent's `description` field.                                                         |
+| `description`| string          | The `description` of the `root` agent, or of the first agent when no agent is named `root`.   |
 | `multi`      | boolean         | `true` when the config defines more than one agent.                                           |
-| `commands`   | array of string | Sorted list of named command keys defined on the root agent. Omitted when no commands exist.  |
+| `commands`   | array of string | Sorted list of named command keys defined on that same agent. Omitted when no commands exist. |
 
 ### Remote agent sources
 

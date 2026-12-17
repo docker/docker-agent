@@ -30,6 +30,10 @@ inputs:
     description: Install Task.
     required: false
     default: 'true'
+  build-cache:
+    description: Restore (and on main, save) the Go build cache.
+    required: false
+    default: 'true'
 
 runs:
   using: composite
@@ -52,6 +56,16 @@ runs:
         foreach ($entry in $paths.GetEnumerator()) {
           go env -w "$($entry.Key)=$($entry.Value)"
         }
+
+    # Exclude build and cache paths before actions/cache unpacks thousands of files.
+    - if: runner.os == 'Windows'
+      name: Exclude build paths from Defender
+      continue-on-error: true
+      shell: pwsh
+      run: |
+        $paths = @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, (go env GOROOT), (go env GOPATH), (go env GOCACHE), (go env GOMODCACHE))
+        Add-MpPreference -ExclusionPath $paths
+        Get-MpPreference | Select-Object -ExpandProperty ExclusionPath
 
     - if: inputs.task == 'true'
       uses: go-task/setup-task@a00fbb05ce67b35648be3c78cbc9fd85354c757e # v2.2.0
@@ -85,7 +99,7 @@ runs:
         restore-keys: gomod-v${{ inputs.cache-version }}-${{ runner.os }}-
 
     # Build cache: per job, SHA suffix so main refreshes it on every push.
-    - if: github.ref == 'refs/heads/main' && inputs.save == 'true'
+    - if: inputs.build-cache == 'true' && github.ref == 'refs/heads/main' && inputs.save == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.build }}
@@ -94,7 +108,7 @@ runs:
           gobuild-v${{ inputs.build-cache-version }}-${{ runner.os }}-${{ inputs.cache-name }}-${{ hashFiles('go.sum') }}-
           gobuild-v${{ inputs.build-cache-version }}-${{ runner.os }}-${{ inputs.cache-name }}-
 
-    - if: github.ref != 'refs/heads/main' || inputs.save != 'true'
+    - if: inputs.build-cache == 'true' && (github.ref != 'refs/heads/main' || inputs.save != 'true')
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ steps.paths.outputs.build }}
@@ -104,7 +118,7 @@ runs:
           gobuild-v${{ inputs.build-cache-version }}-${{ runner.os }}-${{ inputs.cache-name }}-
 
     # Post steps run in reverse order: prune after the job, before cache/save.
-    - if: github.ref == 'refs/heads/main' && inputs.save == 'true'
+    - if: inputs.build-cache == 'true' && github.ref == 'refs/heads/main' && inputs.save == 'true'
       uses: $/.github/actions/trim-go-cache
       with:
         path: ${{ steps.paths.outputs.build }}

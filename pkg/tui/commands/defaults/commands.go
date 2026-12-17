@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/feedback"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/toolcommon"
@@ -647,7 +648,9 @@ type effortLevelsSource interface {
 // no resolvable levels (remote runtime, non-reasoning model) yields no
 // candidates, and the popup simply doesn't open.
 func effortCandidates(ctx context.Context, source effortLevelsSource) []commands.ArgumentCandidate {
-	levels := source.CurrentAgentThinkingLevels(ctx)
+	// CompleteArgument runs synchronously on the TUI update loop; request
+	// non-blocking harness discovery so a cold cache never stalls keypresses.
+	levels := source.CurrentAgentThinkingLevels(harness.WithNonBlockingDiscovery(ctx))
 	candidates := make([]commands.ArgumentCandidate, 0, len(levels))
 	for _, level := range levels {
 		candidates = append(candidates, commands.ArgumentCandidate{Label: string(level)})
@@ -804,6 +807,10 @@ func BuildCommandCategories(ctx context.Context, application *app.App) []command
 	// Filter out hidden commands and sort by label in all categories.
 	for i := range categories {
 		categories[i].Commands = sortByLabel(visibleOnly(categories[i].Commands))
+		// All defaults use core.CmdHandler. Custom commands may perform I/O.
+		for j := range categories[i].Commands {
+			categories[i].Commands[j].MessageOnly = true
+		}
 	}
 
 	return categories

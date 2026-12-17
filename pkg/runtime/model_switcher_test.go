@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -14,11 +18,13 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -475,6 +481,11 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		t.Parallel()
 		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "claude-code"})
 
+		// Read-only thinking labels do not require WithModelSwitcherConfig.
+		noSwitcherAgent := agent.New("a", "", agent.WithHarness(&latest.HarnessConfig{Type: "claude-code", Effort: "high"}))
+		noSwitcher := &LocalRuntime{team: team.New(team.WithAgents(noSwitcherAgent))}
+		assert.Equal(t, "high", noSwitcher.agentThinkingLabel(t.Context(), noSwitcherAgent))
+
 		assert.Equal(t, allEfforts, r.CurrentAgentThinkingLevels(t.Context()))
 		assert.Equal(t, "adaptive", r.agentThinkingLabel(t.Context(), root))
 
@@ -512,19 +523,457 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		assert.Equal(t, "xhigh", root.Harness().Effort)
 	})
 
-	t.Run("antigravity supports effort switching", func(t *testing.T) {
+	t.Run("antigravity uses EffortResolver capabilities", func(t *testing.T) {
 		t.Parallel()
-		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "antigravity", Effort: "high"})
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		tm := team.New(team.WithAgents(root))
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			cur := effort.Level(cfg.Effort)
+			if cur == "" && cfg.Model == "gemini-4-hydrogen-high" {
+				cur = effort.High
+			}
+			return stubEffortHarnessProvider{
+				caps: harness.EffortCapabilities{
+					Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+					Current: cur,
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
 		assert.Equal(t, "high", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, r.CurrentAgentThinkingLevels(t.Context()))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.NoError(t, err)
+		assert.Equal(t, effort.Low, level)
+
+		_, err = r.SetAgentThinkingLevel(t.Context(), "root", effort.XHigh)
+		require.ErrorContains(t, err, "not supported")
+	})
+
+	t.Run("antigravity fails closed when resolver errors, returns empty, or is absent", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name string
+			p    harness.Provider
+		}{
+			{name: "no resolver", p: stubPlainHarnessProvider{}},
+			{name: "empty levels", p: stubEffortHarnessProvider{}},
+			{name: "error", p: stubEffortHarnessProvider{err: errors.New("agy failed")}},
+		} {
+			root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen"}))
+			tm := team.New(team.WithAgents(root))
+			factory := harness.Factory(func(*latest.HarnessConfig) (harness.Provider, error) { return tc.p, nil })
+			r := &LocalRuntime{
+				team:             tm,
+				agents:           newAgentRouter(tm, "root"),
+				modelSwitcherCfg: &modelcatalog.Config{},
+				harnessFactory:   &factory,
+			}
+
+			_, err := r.CycleAgentThinkingLevel(t.Context(), "root")
+			require.ErrorIs(t, err, ErrUnsupported, tc.name)
+			assert.Empty(t, r.agentThinkingLabel(t.Context(), root), tc.name)
+		}
+	})
+
+	t.Run("antigravity non-blocking label and startup TeamInfo refresh", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		tm := team.New(team.WithAgents(root))
+		var warmed atomic.Bool
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			return stubEffortHarnessProvider{
+				resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+					if harness.NonBlockingDiscovery(ctx) && !warmed.Load() {
+						return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+					}
+					warmed.Store(true)
+					return harness.EffortCapabilities{
+						Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+						Current: effort.High,
+					}, nil
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
+		assert.Empty(t, r.harnessThinkingLabel(t.Context(), root.Harness()))
+
+		var emitted []Event
+		r.EmitStartupInfo(t.Context(), session.New(), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
+		var teamEvents []*TeamInfoEvent
+		for _, ev := range emitted {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		assert.Equal(t, "root", teamEvents[0].CurrentAgent)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Equal(t, "high", teamEvents[1].AvailableAgents[0].Thinking)
+	})
+
+	t.Run("startup TeamInfo refreshes when discovery completes right after initial snapshot", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		tm := team.New(team.WithAgents(root))
+		var calls atomic.Int32
+		var seenBlockingForCurrent atomic.Bool
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			return stubEffortHarnessProvider{
+				resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+					if calls.Add(1) == 1 && harness.NonBlockingDiscovery(ctx) {
+						return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+					}
+					if !harness.NonBlockingDiscovery(ctx) {
+						seenBlockingForCurrent.Store(true)
+					}
+					return harness.EffortCapabilities{
+						Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+						Current: effort.High,
+					}, nil
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
+		var emitted []Event
+		r.EmitStartupInfo(t.Context(), session.New(), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
+		var teamEvents []*TeamInfoEvent
+		for _, ev := range emitted {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Equal(t, "high", teamEvents[1].AvailableAgents[0].Thinking)
+
+		// CurrentAgentThinkingLevels always uses non-blocking discovery even with a plain context.
+		seenBlockingForCurrent.Store(false)
+		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, r.CurrentAgentThinkingLevels(t.Context()))
+		assert.False(t, seenBlockingForCurrent.Load())
+	})
+
+	t.Run("EmitAgentInfo and RunStream refresh TeamInfo when discovery was pending", func(t *testing.T) {
+		t.Parallel()
+		var resolved atomic.Bool
+		var runCalls atomic.Int32
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		tm := team.New(team.WithAgents(root))
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			return stubEffortHarnessProvider{
+				resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+					if harness.NonBlockingDiscovery(ctx) && !resolved.Load() {
+						return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+					}
+					resolved.Store(true)
+					return harness.EffortCapabilities{
+						Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+						Current: effort.High,
+					}, nil
+				},
+				onRun: func() {
+					if runCalls.Add(1) == 1 {
+						// Simulate post-invalidation discovery becoming ready after the turn starts.
+						resolved.Store(true)
+					}
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
+		var emitted []Event
+		// Even when caller passes a non-blocking context (e.g. App.refreshAgentInfo after
+		// an effort change), EmitAgentInfo clears the marker for its background follow-up.
+		r.EmitAgentInfo(harness.WithNonBlockingDiscovery(t.Context()), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
+		var teamEvents []*TeamInfoEvent
+		for _, ev := range emitted {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Equal(t, "high", teamEvents[1].AvailableAgents[0].Thinking)
+
+		// Reset discovery to pending and run a turn; RunStream must also emit a refreshed TeamInfo.
+		resolved.Store(false)
+		teamEvents = nil
+		for ev := range r.RunStream(t.Context(), session.New(session.WithUserMessage("hi"))) {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Equal(t, "high", teamEvents[1].AvailableAgents[0].Thinking)
+	})
+
+	t.Run("refreshPendingHarnesses awaits replacement discovery after cache invalidation", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		tm := team.New(team.WithAgents(root))
+		var blockingCalls atomic.Int32
+		var replacementCached atomic.Bool
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			return stubEffortHarnessProvider{
+				resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+					caps := harness.EffortCapabilities{
+						Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+						Current: effort.High,
+					}
+					if harness.NonBlockingDiscovery(ctx) {
+						if !replacementCached.Load() {
+							return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+						}
+						return caps, nil
+					}
+					if blockingCalls.Add(1) == 2 {
+						replacementCached.Store(true)
+					}
+					return caps, nil
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
+		var emitted []Event
+		r.EmitStartupInfo(t.Context(), session.New(), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
+		var teamEvents []*TeamInfoEvent
+		for _, ev := range emitted {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Equal(t, "high", teamEvents[1].AvailableAgents[0].Thinking)
+		assert.Equal(t, int32(2), blockingCalls.Load())
+	})
+
+	t.Run("refreshPendingHarnesses rebuilds fresh snapshot when replacement discovery fails", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+		helper := agent.New("helper", "helper", agent.WithHarness(&latest.HarnessConfig{Type: "codex", Effort: "low"}))
+		tm := team.New(team.WithAgents(root, helper))
+		var blockingCalls atomic.Int32
+		factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+			if cfg.Type == "codex" {
+				return stubEffortHarnessProvider{
+					caps: harness.EffortCapabilities{
+						Levels:  []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh},
+						Current: effort.Level(cfg.Effort),
+					},
+				}, nil
+			}
+			return stubEffortHarnessProvider{
+				resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+					if harness.NonBlockingDiscovery(ctx) {
+						return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+					}
+					if blockingCalls.Add(1) == 1 {
+						return harness.EffortCapabilities{
+							Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+							Current: effort.High,
+						}, nil
+					}
+					helper.SetHarnessEffort("xhigh")
+					return harness.EffortCapabilities{}, errors.New("replacement discovery failed")
+				},
+			}, nil
+		})
+		r, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithSessionCompaction(false),
+			WithModelStore(mockModelStore{}),
+			WithModelSwitcherConfig(&modelcatalog.Config{}),
+			WithHarnessFactory(factory),
+		)
+		require.NoError(t, err)
+
+		var emitted []Event
+		r.EmitStartupInfo(t.Context(), session.New(), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
+		var teamEvents []*TeamInfoEvent
+		for _, ev := range emitted {
+			if te, ok := ev.(*TeamInfoEvent); ok {
+				teamEvents = append(teamEvents, te)
+			}
+		}
+		require.Len(t, teamEvents, 2)
+		require.Len(t, teamEvents[0].AvailableAgents, 2)
+		assert.Empty(t, teamEvents[0].AvailableAgents[0].Thinking)
+		assert.Equal(t, "low", teamEvents[0].AvailableAgents[1].Thinking)
+		require.Len(t, teamEvents[1].AvailableAgents, 2)
+		assert.Empty(t, teamEvents[1].CurrentAgent)
+		assert.Empty(t, teamEvents[1].AvailableAgents[0].Thinking)
+		assert.Equal(t, "xhigh", teamEvents[1].AvailableAgents[1].Thinking)
+	})
+
+	t.Run("runStreamLoop bounds pending harness refresh delivery when consumer abandons channel", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			var resolved atomic.Bool
+			var blockingOnce sync.Once
+			var runOnce sync.Once
+			blockingStarted := make(chan struct{})
+			releaseDiscovery := make(chan struct{})
+			turnRan := make(chan struct{})
+
+			root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "antigravity", Model: "gemini-4-hydrogen-high"}))
+			tm := team.New(team.WithAgents(root))
+			factory := harness.Factory(func(cfg *latest.HarnessConfig) (harness.Provider, error) {
+				return stubEffortHarnessProvider{
+					resolve: func(ctx context.Context) (harness.EffortCapabilities, error) {
+						if harness.NonBlockingDiscovery(ctx) && !resolved.Load() {
+							return harness.EffortCapabilities{}, harness.ErrDiscoveryPending
+						}
+						if !harness.NonBlockingDiscovery(ctx) {
+							blockingOnce.Do(func() { close(blockingStarted) })
+							<-releaseDiscovery
+							resolved.Store(true)
+						}
+						return harness.EffortCapabilities{
+							Levels:  []effort.Level{effort.Low, effort.Medium, effort.High},
+							Current: effort.High,
+						}, nil
+					},
+					onRun: func() {
+						runOnce.Do(func() { close(turnRan) })
+					},
+				}, nil
+			})
+			r, err := NewLocalRuntime(
+				t.Context(),
+				tm,
+				WithSessionCompaction(false),
+				WithModelStore(mockModelStore{}),
+				WithModelSwitcherConfig(&modelcatalog.Config{}),
+				WithHarnessFactory(factory),
+			)
+			require.NoError(t, err)
+			const timeout = 50 * time.Millisecond
+			r.streamStoppedDeliveryTimeout = timeout
+
+			sess := session.New(session.WithUserMessage("hi"))
+			events := make(chan Event, defaultEventChannelCapacity)
+			entry := r.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+
+			loopDone := make(chan struct{})
+			go func() {
+				defer close(loopDone)
+				r.runStreamLoop(t.Context(), sess, entry, nil, events)
+			}()
+
+			<-blockingStarted
+			<-turnRan
+			synctest.Wait()
+
+		fillLoop:
+			for {
+				select {
+				case events <- Error("fill"):
+				default:
+					break fillLoop
+				}
+			}
+
+			start := time.Now()
+			close(releaseDiscovery)
+
+			select {
+			case <-loopDone:
+			case <-time.After(2*timeout + 2*time.Second):
+				t.Fatal("runStreamLoop deadlocked waiting for abandoned events channel during harness refresh")
+			}
+			assert.GreaterOrEqual(t, time.Since(start), timeout)
+			for range events {
+			}
+			assert.Empty(t, r.liveSessions)
+		})
+	})
+
+	t.Run("codex exposes low through xhigh", func(t *testing.T) {
+		t.Parallel()
+		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "codex"})
+
+		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh}, r.CurrentAgentThinkingLevels(t.Context()))
+		assert.Equal(t, "adaptive", r.agentThinkingLabel(t.Context(), root))
+
+		level, err := r.SetAgentThinkingLevel(t.Context(), "root", effort.XHigh)
+		require.NoError(t, err)
 		assert.Equal(t, effort.XHigh, level)
+		assert.Equal(t, "xhigh", root.Harness().Effort)
+
+		_, err = r.SetAgentThinkingLevel(t.Context(), "root", effort.Max)
+		require.ErrorContains(t, err, "not supported")
+	})
+
+	t.Run("pi exposes none through max and displays off for none", func(t *testing.T) {
+		t.Parallel()
+		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "pi", Effort: "none"})
+
+		want := []effort.Level{effort.None, effort.Minimal, effort.Low, effort.Medium, effort.High, effort.XHigh, effort.Max}
+		assert.Equal(t, want, r.CurrentAgentThinkingLevels(t.Context()))
+		assert.Equal(t, "off", r.agentThinkingLabel(t.Context(), root))
+
+		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
+		require.NoError(t, err)
+		assert.Equal(t, effort.Minimal, level)
+		assert.Equal(t, "minimal", r.agentThinkingLabel(t.Context(), root))
 	})
 
 	t.Run("harness without an effort flag is unsupported", func(t *testing.T) {
 		t.Parallel()
-		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "codex"})
+		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "opencode"})
 
 		_, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.ErrorIs(t, err, ErrUnsupported)
@@ -1058,3 +1507,41 @@ func TestAgentThinkingConfigurationIsLocalAndConservative(t *testing.T) {
 		})
 	}
 }
+
+type stubPlainHarnessProvider struct{}
+
+func (stubPlainHarnessProvider) Name() string { return "antigravity" }
+func (stubPlainHarnessProvider) Run(context.Context, string, func(harness.Event)) error {
+	return nil
+}
+
+func (stubPlainHarnessProvider) Resume(context.Context, string, string, func(harness.Event)) error {
+	return nil
+}
+
+type stubEffortHarnessProvider struct {
+	stubPlainHarnessProvider
+
+	caps    harness.EffortCapabilities
+	err     error
+	resolve func(context.Context) (harness.EffortCapabilities, error)
+	onRun   func()
+}
+
+func (p stubEffortHarnessProvider) Run(ctx context.Context, prompt string, fn func(harness.Event)) error {
+	if p.onRun != nil {
+		p.onRun()
+	}
+	return p.stubPlainHarnessProvider.Run(ctx, prompt, fn)
+}
+
+func (p stubEffortHarnessProvider) SupportedEffortLevels(ctx context.Context) (harness.EffortCapabilities, error) {
+	if p.resolve != nil {
+		return p.resolve(ctx)
+	}
+	return p.caps, p.err
+}
+
+type funcSink func(Event)
+
+func (f funcSink) Emit(ev Event) { f(ev) }

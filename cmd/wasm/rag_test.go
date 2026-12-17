@@ -44,7 +44,6 @@ func TestRAGRejectsWhatDocumentsCannotHonour(t *testing.T) {
 		want     string
 	}{
 		"database":    {"database: rag.db", "strategies[0].database: nothing is persisted"},
-		"code_aware":  {"chunking:\n      code_aware: true", "strategies[0].chunking.code_aware: tree-sitter needs cgo"},
 		"respect_vcs": {"respect_vcs: true", "strategies[0].respect_vcs: there is no VCS"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -145,6 +144,42 @@ func TestRAGExampleLoadsOverTheSessionDocuments(t *testing.T) {
 	s, err := browserHost.openSession(t.Context(), opts)
 	require.NoError(t, err)
 	require.NoError(t, s.close())
+}
+
+func TestRAGCodeAwareGoInWasm(t *testing.T) {
+	yaml := `
+agents:
+  root:
+    model: mock/root
+    instruction: Answer from Go source.
+    toolsets:
+      - type: rag
+        ref: code
+rag:
+  code:
+    docs: [src]
+    strategies:
+      - type: bm25
+        chunking:
+          code_aware: true
+          size: 80
+`
+	docs := map[string][]byte{
+		"src/math.go": []byte("package math\n\n// Add sums two integers.\nfunc Add(a, b int) int { return a + b }\n\n// Multiply multiplies two integers.\nfunc Multiply(a, b int) int { return a * b }\n"),
+	}
+	models := map[string]provider.Provider{
+		"root": newScriptedModel("mock/root", toolTurn("code", `{"query":"Multiply"}`), textTurn("a * b")),
+	}
+	h := testHost(&echoToolSet{}, models)
+	s := openTestSession(t, h, sessionOptions{YAML: yaml, Documents: docs})
+	defer func() { require.NoError(t, s.close()) }()
+
+	var c collectingEmitter
+	_, err := s.send("how does Multiply work?", c.emit)
+	require.NoError(t, err)
+	results := c.find("tool_result")
+	require.Len(t, results, 1)
+	assert.Contains(t, results[0]["output"], "Multiply")
 }
 
 // keywordEmbedder is an offline embedding model: vectors count the words

@@ -197,7 +197,7 @@ $ docker agent eval agent.yaml --judge-type evaluator --judge-model typesafe/jev
 `--judge-model` defaults to `openai/gpt-5.6-terra` for `llm` and
 `typesafe/jev-latest` for `evaluator`. An explicit model always takes precedence.
 TypeSafe judges require `TYPESAFE_API_KEY` on the host, through the normal
-credential sources. Evaluator requests do not use the models gateway.
+credential sources, unless a models gateway is configured, which then handles evaluator requests (see below).
 
 Evaluator judges return a probability that the criterion is satisfied:
 **0.5 or higher passes**, lower values fail. Results retain that probability,
@@ -235,8 +235,8 @@ Named providers from the agent or user configuration supply connection defaults;
 agent definitions take precedence. For a named judge using a user-level provider,
 the container receives only its provider type, base URL, and token variable name
 so the definition can load. The full user configuration and judge credential
-values are not forwarded automatically. Both TypeSafe Jev and native OpenAI Decisions are supported; use
-`--judge-model openai/gpt-6-luna` for the latter. Evaluator judges automatically use
+values are not forwarded automatically. TypeSafe Jev, native OpenAI Decisions, and Gemini Decisions are supported; use
+`--judge-model openai/gpt-6-luna` or `--judge-model google/gemini-decision-1` for the latter two. Evaluator judges automatically use
 the configured models gateway with Docker authentication and no upstream key on
 the client. Set `bypass_models_gateway: true` on a named evaluator to call a
 private endpoint directly. Endpoint support also allows Jev-compatible services

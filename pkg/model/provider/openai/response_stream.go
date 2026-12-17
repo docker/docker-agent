@@ -262,7 +262,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		} else if callID, ok := a.itemCallIDMap[event.ItemID]; ok {
 			args := cmp.Or(event.Delta, event.Arguments)
 
-			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args), "delta_preview", args[:min(len(args), 20)])
+			slog.Debug("Emitting arguments delta", "item_id", event.ItemID, "call_id", callID, "delta_length", len(args))
 
 			if args != "" {
 				a.itemHasArgs[event.ItemID] = true
@@ -440,23 +440,6 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	case "response.done", "response.completed":
 		slog.Info("Response done received", "event_type", event.Type)
-		// Extract usage
-		u := event.Response.Usage
-		if u.TotalTokens > 0 {
-			// chat.Usage treats InputTokens, CachedInputTokens and
-			// CacheWriteTokens as mutually exclusive buckets, while the
-			// provider's input_tokens_details is a breakdown of input_tokens.
-			// Subtract both detail counts so InputTokens is only the fresh
-			// remainder and the three buckets sum back to input_tokens.
-			response.Usage = &chat.Usage{
-				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
-				OutputTokens:      u.OutputTokens,
-				CachedInputTokens: u.InputTokensDetails.CachedTokens,
-				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
-				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
-				ServiceTier:       a.serviceTier,
-			}
-		}
 		// Check if there were any tool calls in the output
 		hasToolCalls := false
 		for _, output := range event.Response.Output {
@@ -490,19 +473,8 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			"output_items", len(event.Response.Output),
 			"output_tokens", event.Response.Usage.OutputTokens,
 			"reasoning_tokens", event.Response.Usage.OutputTokensDetails.ReasoningTokens,
-			"response_raw", redactEncryptedContent([]byte(event.Response.RawJSON())),
+			"response_raw", redactResponse(event.Response.RawJSON()),
 		)
-		u := event.Response.Usage
-		if u.TotalTokens > 0 {
-			response.Usage = &chat.Usage{
-				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
-				OutputTokens:      u.OutputTokens,
-				CachedInputTokens: u.InputTokensDetails.CachedTokens,
-				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
-				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
-				ServiceTier:       a.serviceTier,
-			}
-		}
 		finishReason := chat.FinishReasonLength
 		if reason == "content_filter" {
 			finishReason = chat.FinishReasonRefusal
@@ -519,10 +491,30 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	default:
 		slog.Info("Unhandled stream event type", "type", event.Type)
-		slog.Debug("Unhandled stream event payload", "type", event.Type, "raw", redactEncryptedContent([]byte(event.RawJSON())))
+		slog.Debug("Unhandled stream event payload", "type", event.Type, "raw", redactResponse(event.RawJSON()))
 	}
 
-	if a.responseState != nil && (event.Type == "response.completed" || event.Type == "response.done" || event.Type == "response.incomplete") {
+	complete := event.Type == "response.completed" || event.Type == "response.done"
+	terminal := complete || event.Type == "response.incomplete"
+	if terminal {
+		u := event.Response.Usage
+		if a.trackUsage && u.TotalTokens > 0 {
+			// chat.Usage treats InputTokens, CachedInputTokens and
+			// CacheWriteTokens as mutually exclusive buckets, while the
+			// provider's input_tokens_details is a breakdown of input_tokens.
+			// Subtract both detail counts so InputTokens is only the fresh
+			// remainder and the three buckets sum back to input_tokens.
+			response.Usage = &chat.Usage{
+				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
+				OutputTokens:      u.OutputTokens,
+				CachedInputTokens: u.InputTokensDetails.CachedTokens,
+				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
+				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
+				ServiceTier:       a.serviceTier,
+			}
+		}
+	}
+	if a.responseState != nil && terminal {
 		state := a.responseState.Clone()
 		state.ID = event.Response.ID
 		if a.preserveOutput && len(event.Response.Output) > 0 {
@@ -551,7 +543,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		}
 		response.Choices[0].Delta.OpenAIResponse = state
 	}
-	if a.onResponseDone != nil && (event.Type == "response.completed" || event.Type == "response.done") {
+	if complete && a.onResponseDone != nil {
 		a.onResponseDone(event.Response)
 	}
 	return response, nil

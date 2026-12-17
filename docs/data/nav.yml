@@ -219,6 +219,8 @@
       url: /providers/huggingface/
     - title: Infer
       url: /providers/infer/
+    - title: Inference.net
+      url: /providers/inference/
     - title: Local Models
       url: /providers/local/
     - title: Lunaroute
@@ -237,6 +239,8 @@
       url: /providers/nativ/
     - title: Nebius
       url: /providers/nebius/
+    - title: Nodecode
+      url: /providers/nodecode/
     - title: NVIDIA
       url: /providers/nvidia/
     - title: Obscurify.ai

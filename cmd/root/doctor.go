@@ -395,7 +395,7 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 		requiredBy[name] = append(requiredBy[name], "models")
 	}
 	evaluatorOpts := append([]options.Opt{options.WithGateway(f.runConfig.ModelsGateway)}, f.runConfig.EvaluatorOptions...)
-	for _, name := range config.RequiredEvaluatorEnvVars(cfg, evaluatorOpts...) {
+	for _, name := range config.RequiredEvaluatorEnvVars(ctx, cfg, env, evaluatorOpts...) {
 		requiredBy[name] = append(requiredBy[name], "evaluators")
 	}
 	toolVars, toolErr := config.GatherEnvVarsForTools(ctx, cfg)
@@ -409,7 +409,7 @@ func (f *doctorFlags) checkAgentFile(ctx context.Context, ref string, cfg *lates
 	var missing []string
 	for _, name := range slices.Sorted(maps.Keys(requiredBy)) {
 		requirement := doctorEnvRequirement{EnvVar: name, RequiredBy: strings.Join(requiredBy[name], ", ")}
-		if source, foundAs, ok := findSource(ctx, sources, name); ok {
+		if source, foundAs, ok := findSourceValue(ctx, sources, name, slices.Contains(requiredBy[name], "evaluators")); ok {
 			requirement.Found = true
 			requirement.Source = source
 			if foundAs != name {
@@ -538,11 +538,32 @@ func providerCredentialHint(provider, envVar string) string {
 // are skipped so a source that merely defines the variable (e.g. an env file
 // with `KEY=`) is not reported as supplying a credential.
 func findSource(ctx context.Context, sources []environment.Source, name string) (source, foundAs string, found bool) {
-	for _, candidate := range environment.LookupNames(name) {
-		for _, s := range sources {
-			if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
-				return s.Name, candidate, true
+	return findSourceValue(ctx, sources, name, false)
+}
+
+// findSourceValue optionally applies the evaluator rule: the value the runtime
+// resolves must be non-blank, so a blank value in a higher-priority source
+// shadows a valid one in a lower-priority source.
+func findSourceValue(ctx context.Context, sources []environment.Source, name string, requireUsable bool) (source, foundAs string, found bool) {
+	names := environment.LookupNames(name)
+	if !requireUsable {
+		for _, candidate := range names {
+			for _, s := range sources {
+				if value, ok := s.Provider.Get(ctx, candidate); ok && value != "" {
+					return s.Name, candidate, true
+				}
 			}
+		}
+		return "", "", false
+	}
+	// Mirrors environment.PrefixedProvider: non-empty overrides win, then the first source defining the name.
+	for _, candidate := range names {
+		for _, s := range sources {
+			value, ok := s.Provider.Get(ctx, candidate)
+			if !ok || (value == "" && candidate != name) {
+				continue
+			}
+			return s.Name, candidate, strings.TrimSpace(value) != ""
 		}
 	}
 	return "", "", false
