@@ -23,6 +23,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/history"
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/plans"
 	"github.com/docker/docker-agent/pkg/programstatus"
@@ -248,6 +249,12 @@ type appModel struct {
 	// the first FocusMsg (Docker Desktop needs it to restore terminal modes).
 	terminalFocus terminalFocus
 	exposedInput  input.Cursor
+
+	// markdown is shared by every tab so transformers run once per program.
+	// stopMarkdown ends its worker and processes with the TUI, not the caller.
+	markdown     *markdowntransform.Display
+	stopMarkdown context.CancelFunc
+	markdownDone <-chan struct{}
 
 	// lightDarkModeSet is true while DEC mode 2031 (terminal color-scheme
 	// reports) is enabled. Set when the auto theme turns the mode on, so the
@@ -548,6 +555,7 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	}
 
 	initialSessionState := service.NewSessionState(initialApp.Session())
+	markdownCtx, stopMarkdown := context.WithCancel(ctx)
 	sessID := initialApp.Session().ID
 	initialTab := &tabModel{sessionState: initialSessionState}
 
@@ -585,6 +593,9 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		visibleReplies:                messages.ParseVisibleReplies(userSettings.GetVisibleReplies()),
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		dockerDesktop:                 os.Getenv("TERM_PROGRAM") == "docker_desktop",
+		markdown:                      markdowntransform.Start(markdownCtx, userSettings.MarkdownTransformers),
+		stopMarkdown:                  stopMarkdown,
+		markdownDone:                  markdownCtx.Done(),
 		appName:                       "docker agent",
 		appVersion:                    version.Version,
 	}
@@ -766,6 +777,7 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 		chat.WithShowBanner(m.showBanner),
 		chat.WithBannerInteraction(m.startupBannerAnimation),
 		chat.WithBannerSnow(m.bannerSnow),
+		chat.WithMarkdownDisplay(m.markdown),
 	}
 
 	if m.leanMode {
@@ -860,7 +872,7 @@ func (m *appModel) contextShutdownCmd() tea.Cmd {
 func (m *appModel) Init() tea.Cmd {
 	initCmd := m.init()
 	m.updateProgramResume()
-	return tea.Batch(initCmd, m.loadHistoryCmd(), m.waitForThemeChange(), m.tourStartupCmd(), m.autoThemeInitCmd(), m.refreshPlanSidebarCmd(), m.initTmuxVisibilityCmd(), m.refreshProgramStatus(), m.programStatusProbeCmd())
+	return tea.Batch(initCmd, m.loadHistoryCmd(), m.waitForThemeChange(), m.tourStartupCmd(), m.autoThemeInitCmd(), m.refreshPlanSidebarCmd(), m.initTmuxVisibilityCmd(), m.refreshProgramStatus(), m.programStatusProbeCmd(), m.waitMarkdownTransform())
 }
 
 // loadHistoryCmd reads the command history off the UI goroutine, so the
@@ -1770,6 +1782,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case messages.ThemeChangedMsg:
 		return m.applyThemeChanged()
+
+	case messages.MarkdownTransformedMsg:
+		return m.handleMarkdownTransformed()
 
 	case messages.ThemeFileChangedMsg:
 		model, cmd := m.handleThemeFileChanged(msg.ThemeRef)
@@ -3506,6 +3521,9 @@ func (m *appModel) shutdownTimeoutOrDefault() time.Duration {
 // exit) and the context watcher (external cancellation).
 func (m *appModel) cleanupManagedResources() {
 	m.cleanupOnce.Do(func() {
+		if m.stopMarkdown != nil {
+			m.stopMarkdown()
+		}
 		if m.cancelThemes != nil {
 			m.cancelThemes()
 		}
