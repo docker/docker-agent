@@ -117,7 +117,7 @@ func unixSocketPath(rawURL string) (string, bool) {
 	return strings.CutPrefix(rawURL, "unix://")
 }
 
-func (c *remoteMCPClient) Initialize(ctx context.Context, _ *gomcp.InitializeRequest) (*gomcp.InitializeResult, error) {
+func (c *remoteMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeRequest) (*gomcp.InitializeResult, error) {
 	// Create HTTP client with OAuth support. We keep a reference to the
 	// oauthTransport so we can enrich Connect errors with the server's own
 	// explanation — without this, a plain `Bad Request` bubbles up and the
@@ -165,7 +165,7 @@ func (c *remoteMCPClient) Initialize(ctx context.Context, _ *gomcp.InitializeReq
 
 	// Override the SDK default that advertises deprecated roots support.
 	opts := &gomcp.ClientOptions{
-		Capabilities:             &gomcp.ClientCapabilities{},
+		Capabilities:             clientCapabilities(req),
 		ElicitationHandler:       c.handleElicitationRequest,
 		ToolListChangedHandler:   toolChanged,
 		PromptListChangedHandler: promptChanged,

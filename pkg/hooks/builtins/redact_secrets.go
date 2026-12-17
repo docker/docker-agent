@@ -204,7 +204,7 @@ func redactResultMeta(meta any) (json.RawMessage, bool) {
 		// Unserializable metadata cannot be scrubbed safely.
 		return json.RawMessage("null"), true
 	}
-	redacted, changed := redactRequestContext(raw)
+	redacted, changed := RedactJSON(raw)
 	if changed && len(redacted) == 0 {
 		return json.RawMessage("null"), true
 	}
@@ -335,7 +335,7 @@ func redactMessage(m chat.Message) chat.Message {
 	}
 
 	if m.ProviderState != nil {
-		if rc, changed := redactRequestContext(m.ProviderState.RequestContext); changed {
+		if rc, changed := RedactJSON(m.ProviderState.RequestContext); changed {
 			state := *m.ProviderState
 			state.RequestContext = rc
 			m.ProviderState = &state
@@ -343,7 +343,7 @@ func redactMessage(m chat.Message) chat.Message {
 	}
 
 	if m.Compaction != nil {
-		if rc, changed := redactRequestContext(m.Compaction.RequestContext); changed {
+		if rc, changed := RedactJSON(m.Compaction.RequestContext); changed {
 			c := *m.Compaction
 			c.RequestContext = rc
 			m.Compaction = &c
@@ -353,12 +353,9 @@ func redactMessage(m chat.Message) chat.Message {
 	return m
 }
 
-// redactRequestContext scrubs every string inside a provider request
-// log by walking it as generic JSON. The raw bytes are returned
-// unchanged when nothing matched (or when they aren't JSON at all, in
-// which case the provider ignores them anyway). Numbers are kept as
-// [json.Number] so a rewrite never alters them.
-func redactRequestContext(raw json.RawMessage) (json.RawMessage, bool) {
+// RedactJSON scrubs strings in JSON without rounding numbers. Invalid JSON
+// is returned unchanged.
+func RedactJSON(raw json.RawMessage) (json.RawMessage, bool) {
 	if len(raw) == 0 {
 		return raw, false
 	}

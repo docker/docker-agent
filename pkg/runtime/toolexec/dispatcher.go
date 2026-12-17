@@ -624,7 +624,8 @@ func (c *call) process(ctx context.Context) CallOutcome {
 		return CallOutcome{}
 	default:
 		runTool = func() CallOutcome {
-			return c.runToolset(ctx)
+			_, outcome := c.runToolset(ctx)
+			return outcome
 		}
 	}
 
@@ -1307,6 +1308,28 @@ func resumeVerdict(ctx context.Context, sess *session.Session, req ResumeRequest
 	return false, ""
 }
 
+// RunOutOfBand uses the same approval and hook pipeline as a model call,
+// without writing an unmatched tool response into the conversation.
+func (d *Dispatcher) RunOutOfBand(ctx context.Context, sess *session.Session, tc tools.ToolCall, tool tools.Tool, em Emitter) (*tools.ToolCallResult, error) {
+	c := &call{d: d, sess: sess, em: em, a: d.AgentFor(sess), tc: tc, tool: tool, available: true, outOfBand: true}
+	var result *tools.ToolCallResult
+	outcome := c.approveAndRun(ctx, func() CallOutcome {
+		var ran CallOutcome
+		result, ran = c.runToolset(ctx)
+		return ran
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if outcome.StopRun {
+		return nil, errors.New("tool call stopped by hook")
+	}
+	if result == nil {
+		return nil, tools.ErrConfirmationDenied
+	}
+	return result, nil
+}
+
 // runToolset executes a tool from an agent's toolset (MCP, filesystem, ...),
 // surrounding the call with the post-tool-use hook. The pre-tool-use
 // hook fires earlier in [call.approveAndRun] (so an LLM-judge can
@@ -1314,18 +1337,18 @@ func resumeVerdict(ctx context.Context, sess *session.Session, req ResumeRequest
 // argument rewrite the hook requested has already been applied to
 // c.tc. The post-tool-use hook may signal run termination via its
 // returned [CallOutcome].
-func (c *call) runToolset(ctx context.Context) CallOutcome {
+func (c *call) runToolset(ctx context.Context) (*tools.ToolCallResult, CallOutcome) {
 	c.hookFollows = c.d.Hooks != nil
 	res, nestedStop := c.invoke(ctx, "runtime.tool.handler", func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
 		res, err := c.tool.Handler(ctx, c.tc, callRuntime{c})
 		return res, 0, err
 	})
 	if nestedStop != nil {
-		return CallOutcome{StopRun: true, StopMessage: nestedStop.Message}
+		return res, CallOutcome{StopRun: true, StopMessage: nestedStop.Message}
 	}
 
 	stop, msg := c.postHook(ctx, res)
-	return CallOutcome{StopRun: stop, StopMessage: msg}
+	return res, CallOutcome{StopRun: stop, StopMessage: msg}
 }
 
 // runHandler executes a runtime-managed tool handler. post_tool_use does not
@@ -1538,7 +1561,9 @@ func (c *call) invoke(ctx context.Context, spanName string, exec func(ctx contex
 	}
 
 	c.em.EmitToolCallResponse(c.tc.ID, c.tool, res, res.Output, c.a.Name())
-	c.recordToolResponse(ctx, res)
+	if !c.outOfBand {
+		c.recordToolResponse(ctx, res)
+	}
 	return res, stop
 }
 

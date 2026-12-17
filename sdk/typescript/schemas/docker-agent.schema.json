@@ -723,6 +723,12 @@
           "$ref": "#/$defs/HookStartedEvent"
         },
         {
+          "$ref": "#/$defs/MCPAppEvent"
+        },
+        {
+          "$ref": "#/$defs/MCPAppResultEvent"
+        },
+        {
           "$ref": "#/$defs/MCPInitFinishedEvent"
         },
         {
@@ -3659,6 +3665,76 @@
         }
       },
       "$comment": "pkg/config/latest/lifecycle.go LifecycleConfig"
+    },
+    "MCPAppEvent": {
+      "type": "object",
+      "properties": {
+        "agent_name": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "mcp_app"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "app_id": {
+          "type": "string"
+        },
+        "resource_uri": {
+          "type": "string"
+        },
+        "tool": true,
+        "arguments": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "result": true
+      },
+      "$comment": "pkg/runtime/mcp_apps.go MCPAppEvent",
+      "required": [
+        "timestamp",
+        "type",
+        "tool_call_id",
+        "app_id",
+        "resource_uri",
+        "tool",
+        "arguments",
+        "result"
+      ]
+    },
+    "MCPAppResultEvent": {
+      "type": "object",
+      "properties": {
+        "agent_name": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "mcp_app_result"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "$comment": "pkg/runtime/mcp_apps.go MCPAppResultEvent",
+      "required": [
+        "timestamp",
+        "type",
+        "tool_call_id",
+        "result"
+      ]
     },
     "MCPCatalogToolset": {
       "type": "object",
