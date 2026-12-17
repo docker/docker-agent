@@ -33,10 +33,10 @@ type vectorStoreDB interface {
 	// never left half-written by an interruption.
 	ReplaceFileDocuments(ctx context.Context, meta database.FileMetadata, docs []database.Document, embeddings [][]float64, embeddingInputs []string) error
 	SearchSimilarVectors(ctx context.Context, queryEmbedding []float64, limit int) ([]VectorSearchResultData, error)
+	// DeleteDocumentsByPath removes the file metadata and all its chunks.
 	DeleteDocumentsByPath(ctx context.Context, sourcePath string) error
 	GetFileMetadata(ctx context.Context, sourcePath string) (*database.FileMetadata, error)
 	GetAllFileMetadata(ctx context.Context) ([]database.FileMetadata, error)
-	DeleteFileMetadata(ctx context.Context, sourcePath string) error
 	Close() error
 }
 
@@ -789,12 +789,6 @@ func (s *VectorStore) cleanupOrphanedDocuments(ctx context.Context, seenFiles ma
 
 		if err := s.db.DeleteDocumentsByPath(ctx, meta.SourcePath); err != nil {
 			slog.ErrorContext(ctx, "Failed to delete orphaned documents",
-				"path", meta.SourcePath, "error", err)
-			continue
-		}
-
-		if err := s.db.DeleteFileMetadata(ctx, meta.SourcePath); err != nil {
-			slog.ErrorContext(ctx, "Failed to delete orphaned metadata",
 				"path", meta.SourcePath, "error", err)
 			continue
 		}
