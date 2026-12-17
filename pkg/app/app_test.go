@@ -1512,9 +1512,14 @@ func TestApp_DirectRunOnDeletedSessionEmitsStreamStopped(t *testing.T) {
 				synctest.Wait()
 
 				var stopped []*runtime.StreamStoppedEvent
-				for len(events) > 0 {
-					if ev, ok := unwrappedTestEvent(<-events).(*runtime.StreamStoppedEvent); ok {
-						stopped = append(stopped, ev)
+				for draining := true; draining; {
+					select {
+					case msg := <-events:
+						if ev, ok := unwrappedTestEvent(msg).(*runtime.StreamStoppedEvent); ok {
+							stopped = append(stopped, ev)
+						}
+					default:
+						draining = false
 					}
 				}
 				require.Len(t, stopped, 1)

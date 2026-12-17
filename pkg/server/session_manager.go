@@ -770,7 +770,7 @@ func (a *RuntimeAttachment) PersistIfLive(persist func() error, committed func(*
 	a.rs.modelSwitch.Lock()
 	var commit func(*session.Session)
 	defer func() { a.rs.unlockModelSwitch(commit) }()
-	if a.rs.deleted.Load() || a.rs.closing.Load() {
+	if a.rs.deleted.Load() || !a.sm.runtimeActive(a.sessionID, a.rs) {
 		return false, nil
 	}
 	if err := persist(); err != nil {
