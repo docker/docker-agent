@@ -3,9 +3,11 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -345,6 +347,60 @@ func TestCallToolStripsNullArguments(t *testing.T) {
 			assert.Equal(t, tt.expectedArgs, capturedArgs)
 		})
 	}
+}
+
+func TestCallToolPreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var capturedRaw json.RawMessage
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	server.AddTool(&mcp.Tool{
+		Name:        "lookup",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		capturedRaw = slices.Clone(req.Params.Arguments)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: "ok"}},
+		}, nil
+	})
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(t.Context(), serverTransport, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ss.Close()) }()
+
+	client := &sessionClient{}
+	sdkClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	cs, err := sdkClient.Connect(t.Context(), clientTransport, nil)
+	require.NoError(t, err)
+	client.setSession(cs)
+	defer func() { require.NoError(t, cs.Close()) }()
+
+	ts := newTestToolset("db", "test", &mockMCPClient{callToolFn: client.CallTool})
+	ts.markStartedForTesting()
+
+	res, err := ts.callTool(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      "db_lookup",
+			Arguments: `{"id": 9007199254740993, "nested": {"snowflake": 1234567890123456789, "ids": [9007199254740995]}, "optional": null}`,
+		},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(capturedRaw))
+	dec.UseNumber()
+	require.NoError(t, dec.Decode(&got))
+
+	assert.Equal(t, json.Number("9007199254740993"), got["id"])
+	assert.NotContains(t, got, "optional")
+
+	nested, ok := got["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
+	assert.Equal(t, []any{json.Number("9007199254740995")}, nested["ids"])
 }
 
 func TestProcessMCPContent(t *testing.T) {
