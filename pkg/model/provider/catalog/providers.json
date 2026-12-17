@@ -13,7 +13,6 @@
     "api_type": "openai",
     "api_flavor": "openai",
     "auto_responses": true,
-    "openai_vendor": true,
     "default_model": "gpt-5.6",
     "base_url": "https://api.openai.com/v1",
     "token_env_vars": [
@@ -23,7 +22,6 @@
   {
     "name": "chatgpt",
     "auto_responses": true,
-    "openai_vendor": true,
     "api_type": "openai",
     "api_flavor": "openai",
     "base_url": "https://chatgpt.com/backend-api/codex",
@@ -416,7 +414,6 @@
   {
     "name": "azure",
     "requires_configuration": true,
-    "openai_vendor": true,
     "api_flavor": "openai",
     "query_params": {
       "api_version": "api-version"
