@@ -414,12 +414,15 @@ title_model: anthropic/claude-haiku-4-5
 
 The value can be a named entry from the `models` stanza or an inline
 `provider/model` string. When omitted, the agent's primary model generates
-titles.
+titles. The reference can itself be a `first_available` selector; the selector
+is resolved at load time like any other named model.
 
 > [!WARNING]
 > **Constraint**
 >
-> `title_model` cannot be combined with `first_available` model selection — the combination is rejected at validation time.
+> A `first_available` selector cannot itself set `title_model` — the
+> combination is rejected at validation time. A selector defined in the
+> `models` stanza can still be used as the `title_model` reference.
 
 ## Delegating Session Compaction
 
