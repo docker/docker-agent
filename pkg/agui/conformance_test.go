@@ -337,6 +337,12 @@ func TestTranslator_UsageOnTerminalEvents(t *testing.T) {
 			Usage: chat.Usage{InputTokens: 1000}, Model: "openai/gpt-5",
 		}}),
 		runtime.NewTokenUsageEvent("session", "root", &runtime.Usage{InputTokens: 1000}),
+		// A hook evaluator's call, under the bare name evaluators report, then
+		// one that reported no usage.
+		&runtime.EvaluationUsageEvent{Type: "evaluation_usage", SessionID: "session", Evaluation: &session.Evaluation{
+			Model: "gpt-5-mini", Usage: &chat.Usage{InputTokens: 30, OutputTokens: 2},
+		}},
+		&runtime.EvaluationUsageEvent{Type: "evaluation_usage", SessionID: "session", Evaluation: &session.Evaluation{Model: "gpt-5-nano"}},
 	}
 	want := []events.TokenUsage{
 		{
@@ -347,6 +353,10 @@ func TestTranslator_UsageOnTerminalEvents(t *testing.T) {
 		{
 			Provider: "anthropic", Model: "claude-sonnet-4-5",
 			InputTokens: events.TokenCount(7), OutputTokens: events.TokenCount(3), TotalTokens: events.TokenCount(10),
+		},
+		{
+			Model:       "gpt-5-mini",
+			InputTokens: events.TokenCount(30), OutputTokens: events.TokenCount(2), TotalTokens: events.TokenCount(32),
 		},
 	}
 	usageOf := func(ends func(*translator) []events.Event) []events.TokenUsage {

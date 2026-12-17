@@ -255,8 +255,10 @@ one entry per provider and model, as AG-UI 1.0 defines it:
   charged no token and is left out.
 - A [compaction](../../guides/compaction/index.md) of the thread during the run is
   counted, on the model that wrote the summary.
-- Model calls the runtime makes beside the conversation are not counted: a
-  hook evaluator, a compaction that produced no summary.
+- A hook evaluator's model call is counted when it reports its token counts,
+  in an entry of its own: evaluators report the model name alone, so the
+  entry has no `provider`.
+- A compaction that produced no summary is not counted.
 - `provider` is the provider of the model reference, lowercase, and `model`
   its name: `openai/gpt-5-mini` gives `openai` and `gpt-5-mini`.
 - `inputTokens` counts every prompt token charged: cache reads and cache

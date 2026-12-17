@@ -447,6 +447,8 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		out = t.custom(e.Type, e)
 	case *runtime.SessionSummaryEvent:
 		t.usage.addCompaction(e)
+	case *runtime.EvaluationUsageEvent:
+		t.usage.addEvaluation(e)
 	case *runtime.WarningEvent:
 		out = t.custom(e.Type, e)
 	case *runtime.SessionTitleEvent:

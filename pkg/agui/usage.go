@@ -25,7 +25,8 @@ type usageTotals struct {
 }
 
 // runUsage sums the model calls a run reported, sub-sessions included: the
-// responses of its agents and the compactions of their sessions.
+// responses of its agents, the compactions of their sessions and the calls of
+// their hook evaluators.
 type runUsage struct {
 	order  []usageKey
 	totals map[usageKey]*usageTotals
@@ -57,6 +58,14 @@ func (u *runUsage) add(e *runtime.TokenUsageEvent) {
 func (u *runUsage) addCompaction(e *runtime.SessionSummaryEvent) {
 	if e.Usage != nil {
 		u.count(e.Model, *e.Usage)
+	}
+}
+
+// addEvaluation counts the model call of a hook evaluator, when it reported
+// its usage.
+func (u *runUsage) addEvaluation(e *runtime.EvaluationUsageEvent) {
+	if e.Evaluation != nil && e.Evaluation.Usage != nil {
+		u.count(e.Evaluation.Model, *e.Evaluation.Usage)
 	}
 }
 
