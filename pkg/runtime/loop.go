@@ -132,6 +132,9 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	// telemetry down and exit.
 	trace.SpanFromContext(ctx).End()
 
+	if !sess.IsSubSession() && r.apps != nil {
+		r.apps.end()
+	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
 
@@ -171,6 +174,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
 	if rootStream {
+		if r.apps != nil {
+			if err := r.apps.begin(nil); err != nil {
+				events <- ErrorForSession(sess.ID, err.Error())
+				close(events)
+				return events
+			}
+		}
 		r.activeRootStreams.Add(1)
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends

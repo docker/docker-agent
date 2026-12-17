@@ -37,6 +37,7 @@ import (
 )
 
 type activeRuntimes struct {
+	mcpApps bool
 	runtime runtime.Runtime
 	// team is the team the server built for this runtime (RunSession), stopped on deletion.
 	// Nil for attached runtimes: their embedder owns the team.
@@ -56,6 +57,7 @@ type activeRuntimes struct {
 // SessionManager manages sessions for the HTTP API server and the --listen
 // control plane.
 type SessionManager struct {
+	mcpApps         bool
 	runtimeSessions *concurrent.Map[string, *activeRuntimes]
 	deletedSessions *concurrent.Map[string, *activeRuntimes]
 	eventLogs       *concurrent.Map[string, *pumpedEventLog]
@@ -1206,6 +1208,10 @@ var (
 // recorded so a bad ref does not leave an orphaned user message in the
 // history.
 func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string) (<-chan runtime.Event, error) {
+	return sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false)
+}
+
+func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string, apps bool) (<-chan runtime.Event, error) {
 	sm.mux.Lock()
 	runtimeSession, exists := sm.runtimeSessions.Load(sessionID)
 
@@ -1225,13 +1231,18 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 		var rt runtime.Runtime
 		var sessionTeam *team.Team
-		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig)
+		var opts []runtime.Opt
+		if apps {
+			opts = append(opts, runtime.WithMCPApps())
+		}
+		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig, opts...)
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
 			return nil, err
 		}
 		runtimeSession = &activeRuntimes{
+			mcpApps:  apps,
 			runtime:  rt,
 			team:     sessionTeam,
 			cancel:   cancel,
@@ -1386,6 +1397,9 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			case event, ok := <-stream:
 				if !ok {
 					stream = nil
+					continue
+				}
+				if _, isApp := event.(*runtime.MCPAppEvent); isApp && !apps {
 					continue
 				}
 				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
@@ -1640,6 +1654,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 				continue
 			}
+			if _, app := event.(*runtime.MCPAppEvent); app {
+				continue // Host-only payloads never enter the replay log.
+			}
 			sm.appendSessionEvent(sessionID, event)
 		}
 		if err := sm.persistActiveSession(context.WithoutCancel(ctx), sessionID, rt, sess); err != nil && !errors.Is(err, ErrSessionNotRunning) {
@@ -1821,7 +1838,7 @@ func (sm *SessionManager) generateTitle(ctx context.Context, sess *session.Sessi
 	}
 }
 
-func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
+func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig, extra ...runtime.Opt) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
 	// Caller (RunSession) holds sm.mux and has already verified that no
 	// active runtime exists for this session. This function is purely a
 	// constructor: it must not touch sm.runtimeSessions, otherwise it would
@@ -1905,6 +1922,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		runtime.WithBudget(loadResult.Budget),
 		runtime.WithNamedBudgets(loadResult.Budgets, loadResult.AgentBudgets),
 	}
+	opts = append(opts, extra...)
 	newRuntime := runtime.New
 	if sm.newRuntime != nil {
 		newRuntime = sm.newRuntime

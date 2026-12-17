@@ -169,6 +169,7 @@ type Settings struct {
 
 // ExperimentalSettings enables opt-in experimental features.
 type ExperimentalSettings struct {
+	MCPApps bool `yaml:"mcp_apps,omitempty"`
 	// MCPEvents enables experimental SEP-3415 event discovery and push
 	// subscriptions over stdio and Streamable HTTP.
 	MCPEvents bool `yaml:"mcp_events,omitempty"`
@@ -178,6 +179,10 @@ type ExperimentalSettings struct {
 	// MCPTasks enables experimental SEP-2663 MCP Tasks asynchronous tool
 	// execution over stdio and Streamable HTTP.
 	MCPTasks bool `yaml:"mcp_tasks,omitempty"`
+}
+
+func (s *Settings) MCPAppsEnabled() bool {
+	return s != nil && s.Experimental != nil && s.Experimental.MCPApps
 }
 
 // MCPEventsEnabled reports whether experimental MCP Events push subscriptions are enabled.

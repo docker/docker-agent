@@ -103,9 +103,10 @@ type DocumentContent struct {
 }
 
 type ToolCallResult struct {
-	Output  string `json:"output"`
-	IsError bool   `json:"isError,omitempty"`
-	Meta    any    `json:"meta,omitempty"`
+	MCPApp  *MCPApp `json:"-"`
+	Output  string  `json:"output"`
+	IsError bool    `json:"isError,omitempty"`
+	Meta    any     `json:"meta,omitempty"`
 	// Images contains optional image attachments returned by the tool.
 	Images []MediaContent `json:"images,omitempty"`
 	// Audios contains optional audio attachments returned by the tool.

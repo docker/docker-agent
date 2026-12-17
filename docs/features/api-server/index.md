@@ -221,6 +221,58 @@ Event types include:
 
 Append-only outputs such as CLI `--exec` and ACP thought chunks cannot retract bytes already delivered; their consumers may still show declined reasoning. The mutable TUI, lean TUI, WASM demo and persisted transcript apply the reset.
 
+## Experimental MCP Apps
+
+An external UI can use [MCP Apps (2026-01-26)](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx) over the native API. Docker Agent owns the MCP connections and approval policy. Your UI renders the apps. For in-process hosts, see the [Go SDK](../../guides/go-sdk/index.md#experimental-mcp-apps).
+
+Enable the extension in `~/.config/cagent/config.yaml` on the server:
+
+```yaml
+settings:
+  experimental:
+    mcp_apps: true
+```
+
+Start `docker-agent serve api ./agent.yaml` with an Apps-enabled MCP toolset. Create a session with `POST /api/sessions` and `{}`. Send `X-MCP-Apps: 1` on the **first** agent request and each subsequent one:
+
+```bash
+curl -N "http://127.0.0.1:8080/api/sessions/$SID/agent/agent" \
+  -H 'Content-Type: application/json' -H 'X-MCP-Apps: 1' \
+  -d '{"messages":[{"role":"user","content":"Show my board"}]}'
+```
+
+The first run negotiates `io.modelcontextprotocol/ui` with the MCP servers. A session started without the header stays text-only. Omitting the header on a later request suppresses app events for that response. The normal `tool_call_response` is always available as a fallback. For a linked tool, a subsequent `mcp_app` event carries the corresponding call ID, actual arguments, original MCP tool and result:
+
+```json
+{
+  "type": "mcp_app",
+  "tool_call_id": "call_1",
+  "app_id": "opaque-handle",
+  "resource_uri": "ui://board/view.html",
+  "tool": {"name": "show", "inputSchema": {"type": "object"}, "_meta": {"ui": {"resourceUri": "ui://board/view.html"}}},
+  "arguments": {},
+  "result": {"content": [{"type": "text", "text": "Board ready"}], "structuredContent": {"items": []}, "_meta": {"view": "list"}}
+}
+```
+
+### Read the page and call its tools
+
+- `GET /api/sessions/:id/mcp-apps/:app_id/resource` returns JSON with a single `contents` entry. Its `uri`, `mimeType` (`text/html;profile=mcp-app`), `text` (UTF-8 HTML, up to 8 MiB) and optional `_meta.ui` describe the **linked page only**. The read response takes precedence over `resources/list`. Ignore additional response fields such as `ttlMs` and `cacheScope`. There is no arbitrary resource or URL parameter.
+- `POST /api/sessions/:id/mcp-apps/:app_id/tools/call` accepts `{"name":"refresh","arguments":{}}` as JSON. Use the original MCP name, without the Docker Agent toolset prefix. Only tools visible to `app` on the same live connection are eligible. App-only tools stay out of the model's tool list. Toolset filters, read-only restrictions and session permissions still apply. Permission rules use the prefixed name if the toolset is named.
+- Read the call's SSE stream to EOF. Handle `tool_call_confirmation` with the usual `POST /api/sessions/:id/resume` and `{"confirmation":"approve"}` or `{"confirmation":"reject"}`. The final `mcp_app_result` carries a new `tool_call_id` and the MCP `result` (including `isError` when applicable). After streaming starts, a policy denial, user rejection or transport failure emits `error` instead. App calls do not start a model turn, append tool history or open another app.
+
+Check the HTTP status **before** parsing SSE. For a valid call request, a busy session returns `409` before checking the handle. Wait for the active stream to close. When idle, an unknown, evicted or stale handle returns `404`; a tool outside the app's scope returns `403`. A failed or invalid page read returns `502`. Keep the text result visible if rendering fails.
+
+Handles are scoped to the session, active agent and originating MCP connection. The runtime keeps the 64 most recently used handles in memory. Run the original tool again to get a new handle after eviction, reconnection or a restart.
+
+### Host responsibilities
+
+Treat HTML, app messages and tool output as untrusted. Follow the [sandbox proxy requirements](https://github.com/modelcontextprotocol/ext-apps/blob/main/specification/2026-01-26/apps.mdx#sandbox-proxy): isolate origins, restrict CSP and device permissions, and validate message sources. Never give the app API credentials, `app_id`, or access to `/resume`. Use a trusted same-origin backend for browser clients.
+
+After the app completes `ui/initialize` and `ui/notifications/initialized`, send `ui/notifications/tool-input` with `{"arguments":…}` and `ui/notifications/tool-result` with the event's `result`. Keep `_meta` out of model input. Forward `tools/call` through the scoped endpoint and return the final result to the requesting view. Send `ui/resource-teardown` when removing the view.
+
+For `ui/message` or `ui/update-model-context`, show the user what the app wants to share. With consent, submit the message through the ordinary agent endpoint or attach the latest approved context as untrusted data to the next prompt. Docker Agent does not inject app messages automatically.
+
 ## Typical Workflow
 
 1. **List agents** — `GET /api/agents` to discover available agents

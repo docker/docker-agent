@@ -105,6 +105,8 @@ export type AgentStreamingEvent =
   | HookBlockedEvent
   | HookFinishedEvent
   | HookStartedEvent
+  | MCPAppEvent
+  | MCPAppResultEvent
   | MCPInitFinishedEvent
   | MCPInitStartedEvent
   | MaxIterationsReachedEvent
@@ -332,6 +334,28 @@ export interface HookStartedEvent {
   type: 'hook_started';
   session_id: string;
   hook_event: HookEventType;
+}
+
+/** Go: pkg/runtime/mcp_apps.go MCPAppEvent */
+export interface MCPAppEvent {
+  agent_name?: string;
+  timestamp: string;
+  type: 'mcp_app';
+  tool_call_id: string;
+  app_id: string;
+  resource_uri: string;
+  tool: unknown;
+  arguments: Record<string, unknown> | null;
+  result: unknown;
+}
+
+/** Go: pkg/runtime/mcp_apps.go MCPAppResultEvent */
+export interface MCPAppResultEvent {
+  agent_name?: string;
+  timestamp: string;
+  type: 'mcp_app_result';
+  tool_call_id: string;
+  result: unknown;
 }
 
 /** Go: pkg/runtime/event.go MCPInitFinishedEvent */

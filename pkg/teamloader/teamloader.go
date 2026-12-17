@@ -1161,6 +1161,11 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 }
 
 func (o *loadOptions) wrapToolset(ctx context.Context, inner tools.ToolSet, cfg latest.Toolset, agentReadOnly bool, expander Expander) (tools.ToolSet, error) {
+	if apps, ok := tools.As[interface {
+		SetAppFilters(names []string, readOnly bool)
+	}](inner); ok {
+		apps.SetAppFilters(cfg.Tools, cfg.ReadOnly || agentReadOnly)
+	}
 	wrapped := WithToolsFilter(inner, cfg.Tools...)
 	wrapped = WithReadOnlyFilter(wrapped, cfg.ReadOnly || agentReadOnly)
 	wrapped = WithInstructions(wrapped, expander.Expand(ctx, cfg.Instruction, nil))

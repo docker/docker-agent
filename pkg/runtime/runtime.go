@@ -241,6 +241,7 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
+	apps *appRegistry
 	// opts configured the runtime. A background agent's runtime is
 	// configured with them too: see deriveBackground.
 	opts []Opt
@@ -902,6 +903,10 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		return nil, fmt.Errorf("agent %s has no valid model", defaultAgent.Name())
 	}
 
+	if r.apps != nil && r.parent == nil {
+		r.enableMCPApps()
+	}
+
 	// Register runtime-managed tool handlers once during construction.
 	// This avoids concurrent map writes when multiple goroutines call
 	// RunStream on the same runtime (e.g. background agent sessions).
@@ -1326,6 +1331,9 @@ func (r *LocalRuntime) SessionStore() session.Store {
 // Embedders that own the store are responsible for closing it once
 // when their process is shutting down.
 func (r *LocalRuntime) Close() error {
+	if r.apps != nil {
+		r.apps.close()
+	}
 	if r.ownsBackgroundTasks() {
 		r.bgAgents.StopAll()
 	}
