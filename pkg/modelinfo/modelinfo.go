@@ -572,10 +572,7 @@ func HasOpenAIQualifier(modelID string) bool {
 // so it cannot be folded in here.
 func IsOpenAIVendor(provider, modelID string) bool {
 	provider = strings.ToLower(strings.TrimSpace(provider))
-	if catalog.Lookup(provider).OpenAIVendor {
-		return true
-	}
-	return HasOpenAIQualifier(modelID)
+	return catalog.Lookup(provider).APIFlavor == catalog.APIFlavorOpenAI || HasOpenAIQualifier(modelID)
 }
 
 // isOSeries reports whether the (already-normalized) identifier names an
