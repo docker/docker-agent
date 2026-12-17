@@ -36,7 +36,8 @@ var versionPattern = regexp.MustCompile(`^(\d+)\.(\d+)$`)
 
 // checkProtocolVersion reads the client's version declaration. It returns a
 // warning for a declaration served without being understood: a newer minor,
-// or one that is not MAJOR.MINOR. Only another major line is refused.
+// or one that is not MAJOR.MINOR. Only another major line is refused. The
+// declaration is the client's: quoted, bounded.
 func checkProtocolVersion(raw json.RawMessage) (string, error) {
 	var body struct {
 		Version json.RawMessage `json:"protocolVersion"`
@@ -62,9 +63,9 @@ func checkProtocolVersion(raw json.RawMessage) (string, error) {
 	case errMajor != nil || errMinor != nil:
 		return "protocolVersion cannot be interpreted: the run is served as AG-UI " + protocolVersion, nil
 	case major != protocolMajor:
-		return "", fmt.Errorf("protocolVersion %q is not supported: this server speaks AG-UI %s", version, protocolVersion)
+		return "", fmt.Errorf("protocolVersion %.64q is not supported: this server speaks AG-UI %s", version, protocolVersion)
 	case minor > protocolMinor:
-		return fmt.Sprintf("protocolVersion %q is newer than this server's: the run is served as AG-UI %s", version, protocolVersion), nil
+		return fmt.Sprintf("protocolVersion %.64q is newer than this server's: the run is served as AG-UI %s", version, protocolVersion), nil
 	}
 	return "", nil
 }

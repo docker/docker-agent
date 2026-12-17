@@ -134,6 +134,27 @@ func TestVersion_InputDeclaration(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
 }
 
+// Leading zeros make a declaration of any length a valid number: what the
+// server says of it stays bounded.
+func TestVersion_LongDeclarationIsCut(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("ok"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+	zeros := strings.Repeat("0", 10_000)
+
+	status, _, body := server.post(t, withFields(t, userInput("thread-1", "run-1", "u1:Hi"), map[string]any{"protocolVersion": zeros + "2.0"}))
+	require.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "is not supported")
+	assert.Less(t, len(body), 300)
+	assert.Zero(t, sessionCount(t, server.store))
+
+	status, evts, body := server.post(t, withFields(t, userInput("thread-1", "run-1", "u1:Hi"), map[string]any{"protocolVersion": zeros + "1.7"}))
+	require.Equal(t, http.StatusOK, status, body)
+	require.Len(t, warningsOf(evts), 1)
+	assert.Equal(t, fmt.Sprintf("protocolVersion %q is newer than this server's: the run is served as AG-UI 1.0", zeros[:64]), warningsOf(evts)[0])
+}
+
 // A message of an unknown role is dropped, whatever its fields hold: the
 // others are read as if it were absent, and the warning names its path and
 // role, never its content.
