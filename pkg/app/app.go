@@ -169,15 +169,14 @@ func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
 // and title persistence.
 func (a *App) SetStreamGuard(l sync.Locker) {
 	a.streamGuardMu.Lock()
+	defer a.streamGuardMu.Unlock()
 	a.streamGuard = l
-	a.streamGuardMu.Unlock()
 }
 
 func (a *App) currentStreamGuard() sync.Locker {
 	a.streamGuardMu.RLock()
-	guard := a.streamGuard
-	a.streamGuardMu.RUnlock()
-	return guard
+	defer a.streamGuardMu.RUnlock()
+	return a.streamGuard
 }
 
 func (a *App) notifySessionChange(ctx context.Context, sess *session.Session) {

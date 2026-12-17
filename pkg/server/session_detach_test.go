@@ -1064,7 +1064,7 @@ func TestDetachRuntime_ReattachKeepsWriteFinishedBeforeAttach(t *testing.T) {
 	override, ok := stored.AgentModelOverride("root")
 	assert.True(t, ok, "a model write that finished before attach must survive the rename")
 	assert.Equal(t, "openai/gpt-5", override)
-	got, has := newRT.agentModel("root")
+	got, has := newRT.rootModel()
 	assert.True(t, has, "the replacement runtime must run with the inherited override")
 	assert.Equal(t, "openai/gpt-5", got)
 
@@ -1112,7 +1112,7 @@ func TestDetachRuntime_ReattachClearsInheritedRuntimeModel(t *testing.T) {
 
 	_, ok := clone.AgentModelOverride("root")
 	assert.False(t, ok, "the cleared override must not stay on the replacement session")
-	_, has := newRT.agentModel("root")
+	_, has := newRT.rootModel()
 	assert.False(t, has, "the replacement runtime must not keep the cleared model")
 
 	replacement.Detach()
@@ -1235,7 +1235,7 @@ func TestDetachRuntime_ReattachLockWaitsForHandoff(t *testing.T) {
 	go func() {
 		replacement.Lock()
 		defer replacement.Unlock()
-		model, _ := newRT.agentModel("root")
+		model, _ := newRT.rootModel()
 		firstTurnModel <- model
 	}()
 	select {
@@ -1518,7 +1518,7 @@ func TestHandoff_SharedSessionClearsPrebuiltRuntimeModel(t *testing.T) {
 	waitForHandoff(replacement)
 	old.Detach()
 
-	_, has := newRT.agentModel("root")
+	_, has := newRT.rootModel()
 	assert.False(t, has, "shared-session handoff must clear the override on a prebuilt replacement runtime")
 	replacement.Detach()
 }

@@ -102,11 +102,11 @@ func (rs *activeRuntimes) recordClearedModel(agent string) {
 		return
 	}
 	rs.handoffMu.Lock()
+	defer rs.handoffMu.Unlock()
 	if rs.clearedModels == nil {
 		rs.clearedModels = make(map[string]struct{})
 	}
 	rs.clearedModels[agent] = struct{}{}
-	rs.handoffMu.Unlock()
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
