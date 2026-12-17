@@ -71,3 +71,9 @@ func (d *planBrowserDialog) activeScrollview() *scrollview.Model    { return d.s
 func (d *sessionBrowserDialog) activeScrollview() *scrollview.Model { return d.scrollview }
 func (d *ElicitationDialog) activeScrollview() *scrollview.Model    { return d.scrollview }
 func (d *settingsDialog) activeScrollview() *scrollview.Model       { return d.body }
+func (d *loginDialog) activeScrollview() *scrollview.Model {
+	if d.FixedPosition() {
+		return nil
+	}
+	return d.scrollview
+}

@@ -15,6 +15,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -32,6 +34,9 @@ const (
 	// loginTimeout bounds how long the login waits for the user to complete
 	// the browser flow. Matches the MCP OAuth wait budget.
 	loginTimeout = 10 * time.Minute
+
+	maxCallbackErrorCodeRunes = 64
+	maxCallbackErrorDescRunes = 256
 )
 
 // callbackAddr is a variable so tests can bind an ephemeral port.
@@ -40,6 +45,9 @@ var callbackAddr = "127.0.0.1:1455"
 // openBrowser is a seam for tests; production opens the system browser.
 var openBrowser = browser.Open
 
+// listenCallback is a seam for tests; production binds a TCP listener.
+var listenCallback = (&net.ListenConfig{}).Listen
+
 // LoginResult summarizes a completed login for display.
 type LoginResult struct {
 	Email     string
@@ -47,20 +55,79 @@ type LoginResult struct {
 	AccountID string
 }
 
-// Login runs the interactive "Sign in with ChatGPT" flow: it starts the
-// localhost callback server, opens the browser on the authorization URL
-// (also printed to out for manual use), exchanges the authorization code,
-// and persists the resulting credentials.
-func Login(ctx context.Context, out io.Writer) (*LoginResult, error) {
+type onceCloseListener struct {
+	net.Listener
+
+	once sync.Once
+	err  error
+}
+
+func (l *onceCloseListener) Close() error {
+	l.once.Do(func() { l.err = l.Listener.Close() })
+	return l.err
+}
+
+// LoginSession represents an active ChatGPT OAuth authorization-code + PKCE
+// flow with a running localhost callback server. Call Wait to await completion
+// or Cancel/Close to abort early and release the callback port.
+//
+// A single mutex arbitrates committing credentials to disk vs. failure or
+// cancellation: the browser receives a success page only after credentials are
+// persisted, and Cancel reports whether a commit already won so callers never
+// falsely claim credentials were preserved after they were replaced.
+type LoginSession struct {
+	AuthURL     string
+	RedirectURI string
+
+	server     *http.Server
+	listener   net.Listener
+	reqCtx     context.Context //nolint:containedctx // Cancels the callback and its lock waits.
+	cancelReqs context.CancelFunc
+	settled    chan struct{}
+
+	mu        sync.Mutex
+	done      bool
+	committed *LoginResult
+	err       error
+
+	shutdownCtx    context.Context //nolint:containedctx // Cancelled by immediate close to wake graceful Shutdown.
+	cancelShutdown context.CancelFunc
+	closeOnce      sync.Once
+	shutdownOnce   sync.Once
+	closedNow      atomic.Bool
+
+	// Test seams (nil in production) for deterministic concurrency ordering.
+	onBeforeCommit func()
+	onAfterCommit  func()
+}
+
+// StartLogin starts the localhost callback server and builds the authorization
+// URL for the ChatGPT OAuth flow without opening a browser. Callers must call
+// Close (or Cancel) when finished to release the callback port.
+func StartLogin(ctx context.Context) (*LoginSession, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if activeFileLockMode == storeFileLockUnsupported {
+		return nil, errUnsupportedFileLock
+	}
 	verifier := oauth2.GenerateVerifier()
 	state, err := randomState()
 	if err != nil {
 		return nil, err
 	}
 
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", callbackAddr)
+	rawListener, err := listenCallback(ctx, "tcp", callbackAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to listen on %s (is another sign-in already in progress?): %w", callbackAddr, err)
+	}
+	// Share one sync.Once-guarded closer between http.Server.Serve/Shutdown and
+	// Cancel/Close so concurrent closes wait for the underlying socket close to
+	// complete instead of racing ahead with net.ErrClosed.
+	listener := &onceCloseListener{Listener: rawListener}
+	if err := ctx.Err(); err != nil {
+		_ = listener.Close()
+		return nil, err
 	}
 
 	redirectURI := "http://localhost:1455" + callbackPath
@@ -69,91 +136,283 @@ func Login(ctx context.Context, out io.Writer) (*LoginResult, error) {
 		redirectURI = "http://" + listener.Addr().String() + callbackPath
 	}
 
-	type outcome struct {
-		creds *Credentials
-		err   error
-	}
-	done := make(chan outcome, 1)
-	report := func(creds *Credentials, err error) {
-		select {
-		case done <- outcome{creds: creds, err: err}:
-		default:
-		}
+	baseCtx := context.WithoutCancel(ctx)
+	reqCtx, cancelReqs := context.WithCancel(baseCtx)
+	shutdownCtx, cancelShutdown := context.WithCancel(baseCtx)
+
+	session := &LoginSession{
+		AuthURL:        buildAuthorizationURL(redirectURI, state, oauth2.S256ChallengeFromVerifier(verifier)),
+		RedirectURI:    redirectURI,
+		listener:       listener,
+		reqCtx:         reqCtx,
+		cancelReqs:     cancelReqs,
+		settled:        make(chan struct{}),
+		shutdownCtx:    shutdownCtx,
+		cancelShutdown: cancelShutdown,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
+		if session.isSettled() {
+			writeCallbackPage(w, http.StatusBadRequest, "Sign-in cancelled", "This sign-in attempt is no longer active.")
+			return
+		}
 		query := r.URL.Query()
 		if errCode := query.Get("error"); errCode != "" {
-			description := query.Get("error_description")
-			writeCallbackPage(w, http.StatusBadRequest, "Sign-in failed", errCode+": "+description)
-			report(nil, fmt.Errorf("authorization failed: %s: %s", errCode, description))
+			errCode = boundRunes(errCode, maxCallbackErrorCodeRunes)
+			description := boundRunes(query.Get("error_description"), maxCallbackErrorDescRunes)
+			detail := errCode
+			callbackErr := fmt.Errorf("authorization failed: %q", errCode)
+			if description != "" {
+				detail = errCode + ": " + description
+				callbackErr = fmt.Errorf("authorization failed: %q: %q", errCode, description)
+			}
+			writeCallbackPage(w, http.StatusBadRequest, "Sign-in failed", detail)
+			session.settleError(callbackErr)
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(query.Get("state")), []byte(state)) != 1 {
 			writeCallbackPage(w, http.StatusBadRequest, "Sign-in failed", "state mismatch in authorization response")
-			report(nil, errors.New("state mismatch in authorization response"))
+			session.settleError(errors.New("state mismatch in authorization response"))
 			return
 		}
 		code := query.Get("code")
 		if code == "" {
 			writeCallbackPage(w, http.StatusBadRequest, "Sign-in failed", "no authorization code in callback")
-			report(nil, errors.New("no authorization code in callback"))
+			session.settleError(errors.New("no authorization code in callback"))
 			return
 		}
 
 		creds, err := exchangeAuthorizationCode(r.Context(), code, verifier, redirectURI)
 		if err != nil {
 			writeCallbackPage(w, http.StatusInternalServerError, "Sign-in failed", err.Error())
-			report(nil, err)
+			session.settleError(err)
 			return
 		}
+
+		committed, saveErr := session.commitCredentials(creds)
+		if saveErr != nil {
+			writeCallbackPage(w, http.StatusInternalServerError, "Sign-in failed", "Failed to save credentials: "+saveErr.Error())
+			return
+		}
+		if !committed {
+			writeCallbackPage(w, http.StatusBadRequest, "Sign-in cancelled", "This sign-in attempt was cancelled.")
+			return
+		}
+
+		if session.onAfterCommit != nil {
+			session.onAfterCommit()
+		}
 		writeCallbackPage(w, http.StatusOK, "Signed in to ChatGPT", "You can close this tab and return to the terminal.")
-		report(creds, nil)
 	})
 
-	server := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	session.server = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return reqCtx },
+	}
 	go func() {
-		if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			report(nil, fmt.Errorf("callback server failed: %w", err))
+		if err := session.server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+			session.settleError(fmt.Errorf("callback server failed: %w", err))
 		}
 	}()
+
+	return session, nil
+}
+
+func (s *LoginSession) isSettled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.done
+}
+
+func (s *LoginSession) outcome() (*LoginResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.committed != nil {
+		return new(*s.committed), nil
+	}
+	return nil, s.err
+}
+
+func (s *LoginSession) commitCredentials(creds *Credentials) (bool, error) {
+	if s.onBeforeCommit != nil {
+		s.onBeforeCommit()
+	}
+	// Take the store locks before s.mu so cancellation can interrupt either wait.
+	if err := lockStoreContext(s.reqCtx); err != nil {
+		return false, nil
+	}
+	defer unlockStore()
+
+	path, ok := credentialsPath()
+	if !ok {
+		s.settleError(errCredentialsStorageUnavailable)
+		return false, errCredentialsStorageUnavailable
+	}
+	releaseFileLock, err := acquireStoreFileLock(s.reqCtx, path)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return false, nil
+		}
+		s.settleError(err)
+		return false, err
+	}
+	defer releaseFileLock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return false, nil
+	}
+	if err := save(creds); err != nil {
+		s.done = true
+		s.err = err
+		close(s.settled)
+		return false, err
+	}
+	s.committed = &LoginResult{
+		Email:     creds.Email,
+		Plan:      creds.Plan,
+		AccountID: creds.AccountID,
+	}
+	s.done = true
+	close(s.settled)
+	return true, nil
+}
+
+// settleError atomically marks a pending session as failed/cancelled under s.mu
+// so no concurrent callback can commit credentials afterward. If credentials
+// were already persisted before settleError ran, it returns a copy of the
+// committed LoginResult and true.
+func (s *LoginSession) settleError(err error) (*LoginResult, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		if s.committed != nil {
+			return new(*s.committed), true
+		}
+		return nil, false
+	}
+	s.done = true
+	s.err = err
+	close(s.settled)
+	return nil, false
+}
+
+// OpenBrowser launches the system browser on the session's authorization URL.
+func (s *LoginSession) OpenBrowser(ctx context.Context) error {
+	return openBrowser(ctx, s.AuthURL)
+}
+
+// Wait blocks until the OAuth callback succeeds, fails, times out, or ctx is
+// cancelled. If credentials were already persisted before cancellation or a
+// concurrent failure, Wait returns the committed LoginResult rather than
+// falsely reporting cancellation or failure.
+func (s *LoginSession) Wait(ctx context.Context) (*LoginResult, error) {
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
+		if err := s.Close(); err != nil {
 			slog.WarnContext(ctx, "Failed to shut down ChatGPT login callback server", "error", err)
 		}
 	}()
 
-	authURL := buildAuthorizationURL(redirectURI, state, oauth2.S256ChallengeFromVerifier(verifier))
+	timer := time.NewTimer(loginTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-s.settled:
+		return s.outcome()
+	case <-ctx.Done():
+		return s.cancelWithError(ctx.Err())
+	case <-timer.C:
+		return s.cancelWithError(fmt.Errorf("timed out after %s waiting for the browser sign-in to complete", loginTimeout))
+	}
+}
+
+// Cancel returns context.Canceled unless a commit or failure already won.
+// It can wait for an in-progress credential write.
+func (s *LoginSession) Cancel() (*LoginResult, error) {
+	return s.cancelWithError(context.Canceled)
+}
+
+func (s *LoginSession) cancelWithError(cause error) (*LoginResult, error) {
+	if committed, ok := s.settleError(cause); ok {
+		// Free the port now while the winning callback flushes its response.
+		_ = s.listener.Close()
+		go func() { _ = s.shutdownServer() }()
+		return committed, nil
+	}
+	s.closeListenerNow()
+	return s.outcome()
+}
+
+// Close cancels any in-flight sign-in and shuts down the callback server.
+// It is safe to call multiple times.
+func (s *LoginSession) Close() error {
+	s.settleError(context.Canceled)
+	return s.shutdownServer()
+}
+
+func (s *LoginSession) closeListenerNow() {
+	s.closedNow.Store(true)
+	s.closeOnce.Do(func() {
+		s.cancelReqs()
+		s.cancelShutdown()
+		_ = s.server.Close()
+		// Close listener directly too in case Serve has not registered it yet.
+		_ = s.listener.Close()
+	})
+}
+
+func (s *LoginSession) shutdownServer() error {
+	var closeErr error
+	s.shutdownOnce.Do(func() {
+		// Cancel request contexts immediately so losing/overlapping token
+		// exchanges abort instead of stalling Shutdown; writing the winning
+		// 200 OK HTML page does not depend on r.Context().
+		s.cancelReqs()
+		if s.closedNow.Load() {
+			s.closeListenerNow()
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(s.shutdownCtx, 5*time.Second)
+		defer cancel()
+		if err := s.server.Shutdown(shutdownCtx); err != nil {
+			if !s.closedNow.Load() {
+				closeErr = err
+			}
+			s.closeListenerNow()
+			return
+		}
+		// Close listener directly too in case Serve has not registered it yet.
+		_ = s.listener.Close()
+		s.cancelShutdown()
+	})
+	return closeErr
+}
+
+// Login runs the interactive "Sign in with ChatGPT" flow: it starts the
+// localhost callback server, opens the browser on the authorization URL
+// (also printed to out for manual use), exchanges the authorization code,
+// and persists the resulting credentials.
+func Login(ctx context.Context, out io.Writer) (*LoginResult, error) {
+	session, err := StartLogin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err := session.Close(); err != nil {
+			slog.WarnContext(ctx, "Failed to shut down ChatGPT login callback server", "error", err)
+		}
+	}()
+
 	fmt.Fprintf(out, "Opening your browser to sign in with your ChatGPT account...\n\n")
-	fmt.Fprintf(out, "If the browser does not open, visit:\n  %s\n\n", authURL)
-	if err := openBrowser(ctx, authURL); err != nil {
+	fmt.Fprintf(out, "If the browser does not open, visit:\n  %s\n\n", session.AuthURL)
+	if err := session.OpenBrowser(ctx); err != nil {
 		slog.WarnContext(ctx, "Failed to open the browser for ChatGPT sign-in", "error", err)
 	}
 
-	select {
-	case result := <-done:
-		if result.err != nil {
-			return nil, result.err
-		}
-		storeMu.Lock()
-		err := save(result.creds)
-		storeMu.Unlock()
-		if err != nil {
-			return nil, err
-		}
-		return &LoginResult{
-			Email:     result.creds.Email,
-			Plan:      result.creds.Plan,
-			AccountID: result.creds.AccountID,
-		}, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-time.After(loginTimeout):
-		return nil, fmt.Errorf("timed out after %s waiting for the browser sign-in to complete", loginTimeout)
-	}
+	return session.Wait(ctx)
 }
 
 // buildAuthorizationURL composes the auth.openai.com authorize URL with the
@@ -223,6 +482,20 @@ func exchangeAuthorizationCode(ctx context.Context, code, verifier, redirectURI 
 	}
 	applyClaims(creds)
 	return creds, nil
+}
+
+func boundRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
 }
 
 func randomState() (string, error) {

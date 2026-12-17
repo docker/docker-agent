@@ -392,6 +392,8 @@ func (m *model) handleSlash(ctx context.Context, text string, mode busySubmitMod
 	case "btw":
 		m.handleSideQuestion(ctx, rest)
 		return true
+	case "login":
+		return m.handleLeanUnsupportedAuthSlash(text)
 	}
 
 	if skillName, task, ok := m.app.SkillCommandFork(ctx, text); ok {
@@ -694,7 +696,63 @@ func (m *model) enqueueFollowUp(display, content string) {
 	m.pendingUsers = append(m.pendingUsers, msg)
 }
 
+func (m *model) handleLeanUnsupportedAuthSlash(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	name, _ := splitCommand(trimmed)
+	if name == "login" {
+		m.addNotice("", "/login is not available in lean mode. Use `docker agent setup` or run without --lean.", ui.StMuted())
+		return true
+	}
+	return false
+}
+
+func (m *model) dispatchStartupMessages(ctx context.Context, firstMessage *string, firstAttachment string, queued []string) {
+	if m.app.IsReadOnly() && (firstMessage != nil || firstAttachment != "" || len(queued) > 0) {
+		m.addNotice("⚠ ", "This session is read-only.", ui.StWarning())
+		return
+	}
+	rejectAuth := func(text string, remaining int) bool {
+		if !m.handleLeanUnsupportedAuthSlash(text) {
+			return false
+		}
+		if remaining > 0 {
+			m.addNotice("", fmt.Sprintf("Skipped %d queued startup prompt(s).", remaining), ui.StMuted())
+		}
+		return true
+	}
+	if firstMessage != nil || firstAttachment != "" {
+		first := ""
+		if firstMessage != nil {
+			first = *firstMessage
+		}
+		if rejectAuth(first, len(queued)) {
+			return
+		}
+		m.sendFirstMessage(ctx, first, firstAttachment)
+	}
+	for i, msg := range queued {
+		if command, ok := strings.CutPrefix(strings.TrimSpace(msg), "!"); ok {
+			m.runBangCommand(ctx, command)
+			continue
+		}
+		if rejectAuth(msg, len(queued)-i-1) {
+			return
+		}
+		if !m.busy {
+			m.sendFirstMessage(ctx, msg, "")
+			continue
+		}
+		m.enqueueFollowUp(msg, msg)
+	}
+}
+
 func (m *model) sendFirstMessage(ctx context.Context, msg, attachPath string) {
+	if m.handleLeanUnsupportedAuthSlash(msg) {
+		return
+	}
 	var atts []messages.Attachment
 	if attachPath != "" {
 		if abs, err := filepath.Abs(attachPath); err == nil {

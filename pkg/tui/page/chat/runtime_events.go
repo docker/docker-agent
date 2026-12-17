@@ -126,6 +126,12 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleMessageAdded(msg)
 
 	case *runtime.ShellOutputEvent:
+		if msg.Done && p.shellCommands[msg.CommandID] {
+			delete(p.shellCommands, msg.CommandID)
+			if p.readyForNextTurn() {
+				return true, tea.Batch(p.handleShellCommand(msg), p.processNextQueuedMessage())
+			}
+		}
 		return true, p.handleShellCommand(msg)
 
 	// ===== Tool Events =====

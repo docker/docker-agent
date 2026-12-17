@@ -565,6 +565,10 @@ func (r *LocalRuntime) createProviderFromConfig(ctx context.Context, cfg *latest
 		options.WithProviders(r.modelSwitcherCfg.Providers),
 	}
 
+	if r.deferChatGPTAuth {
+		opts = append(opts, options.WithDeferredChatGPTAuth())
+	}
+
 	// Use max_tokens from config if specified, otherwise look up from models.dev
 	if cfg.MaxTokens != nil {
 		opts = append(opts, options.WithMaxTokens(*cfg.MaxTokens))
@@ -592,6 +596,14 @@ func (r *LocalRuntime) createProviderFromConfig(ctx context.Context, cfg *latest
 		r.modelSwitcherCfg.EnvProvider,
 		opts...,
 	)
+}
+
+// WithDeferredChatGPTAuth allows a saved or selected model to be restored
+// before the interactive user has signed in.
+func WithDeferredChatGPTAuth() Opt {
+	return func(r *LocalRuntime) {
+		r.deferChatGPTAuth = true
+	}
 }
 
 // WithModelSwitcherConfig sets the model switcher configuration for the runtime.

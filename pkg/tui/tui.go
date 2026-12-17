@@ -189,14 +189,26 @@ type appModel struct {
 	statusBar            statusbar.StatusBar
 	completions          completion.Manager
 
+	// Optional test seams for /login provider injection and dialog options.
+	loginProvidersFn func() []dialog.LoginProvider
+	loginDialogOpts  []dialog.LoginDialogOption
+
+	// loginCtx inherits parent-context cancellation and is also cancelled on
+	// managed shutdown, so active or starting /login flows release their
+	// callback listener even when Bubble Tea exits without delivering messages.
+	loginCtx     context.Context //nolint:containedctx // Owns /login cancellation across UI and external shutdown.
+	cancelLogins context.CancelFunc
+
 	// Lean-mode working indicator
 	workingSpinner spinner.Spinner
+	cassetteMode   bool
 
 	// Exact root view cache. Unchanged accepted ticks return this complete value,
 	// preserving metadata and function fields as well as content.
 	viewCache              tea.View
 	viewCacheValid         bool
 	viewCacheInitialized   bool
+	viewCacheSensitive     bool
 	foreground             viewForeground
 	paneHidden             bool
 	terminalExecInProgress bool
@@ -390,6 +402,16 @@ func WithLeanMode() Option {
 	}
 }
 
+// WithCassetteMode marks the TUI as running under session recording or
+// cassette replay. Interactive credential flows such as /login are blocked
+// with a notice so OAuth URLs never enter recorded frames and replays stay
+// synchronized.
+func WithCassetteMode() Option {
+	return func(m *appModel) {
+		m.cassetteMode = true
+	}
+}
+
 // WithHideSidebar hides the chat sidebar. Unlike lean mode, the rest of
 // the chrome (tab bar, status bar, dialogs) remains visible. The user
 // cannot bring the sidebar back via the TUI.
@@ -525,6 +547,7 @@ func WithToolRenderers(renderers map[string]tool.Builder) Option {
 func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initialWorkingDir string, cleanup func(), opts ...Option) tea.Model {
 	tuiCtx := func() context.Context { return context.WithoutCancel(ctx) }
 	themeCtx, cancelThemes := context.WithCancel(ctx)
+	loginCtx, cancelLogins := context.WithCancel(ctx)
 
 	ar := animation.NewRuntime()
 
@@ -565,6 +588,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		shutdownDone:  ctx.Done(),
 		themeCtx:      themeCtx,
 		cancelThemes:  cancelThemes,
+		loginCtx:      loginCtx,
+		cancelLogins:  cancelLogins,
 		themeChanges:  make(chan messages.ThemeFileChangedMsg),
 		toolRenderers: tooldefaults.NewRegistry(),
 		buildCommandCategories: func(ctx context.Context, _ tea.Model) []commands.Category {
@@ -823,6 +848,7 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	tab := m.ensureTab(tabID)
 	if tab.chatPage != nil {
 		m.retireAttention(tab)
+		tab.pendingStartup = nil
 		chat.Cleanup(tab.chatPage)
 	}
 	ss := service.NewSessionState(sess)
@@ -941,6 +967,25 @@ func (m *appModel) tourStartupCmd() tea.Cmd {
 }
 
 func (m *appModel) init() tea.Cmd {
+	prompt, attachment, queued := m.application.StartupInput()
+	initCmd := m.initTabs()
+	var first tea.Cmd
+	// Only auth commands bypass agent command expansion and attachment preparation.
+	if isStartupAuthCommand(prompt) {
+		first = m.resolveStartupCommand(prompt, attachment, queued)
+	} else {
+		first = m.application.SendFirstMessage()
+		if first != nil {
+			chat.ReserveStartupPrompts(m.activeTab.chatPage, messages.StartupPromptsMsg{
+				SessionID: m.application.Session().ID,
+				Prompts:   append([]string{prompt}, queued...),
+			})
+		}
+	}
+	return tea.Batch(initCmd, first)
+}
+
+func (m *appModel) initTabs() tea.Cmd {
 	shutdownCmd := m.contextShutdownCmd()
 	// If a different tab should be active on startup, switch to it directly.
 	// The initial tab's pending restore stays lazy — it will be loaded via
@@ -951,7 +996,7 @@ func (m *appModel) init() tea.Cmd {
 		m.pendingActiveTab = ""
 		_, switchCmd := m.handleSwitchTab(tabID)
 		if m.supervisor.ActiveID() != tabID {
-			return tea.Batch(m.init(), switchCmd)
+			return tea.Batch(m.initTabs(), switchCmd)
 		}
 		return tea.Batch(m.dialogMgr.Init(), switchCmd, m.syncInputCursor(), shutdownCmd)
 	}
@@ -996,7 +1041,6 @@ func (m *appModel) init() tea.Cmd {
 		m.activeTab.editor.Init(),
 		m.activeTab.editor.Focus(),
 		m.syncInputCursor(),
-		m.application.SendFirstMessage(),
 	)
 }
 
@@ -1173,7 +1217,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case messages.SpawnSessionMsg, messages.SwitchTabMsg,
 			messages.CloseTabMsg, messages.ReorderTabMsg,
 			messages.ToggleSidebarMsg, messages.OpenSettingsDialogMsg,
-			messages.ShowPlanBrowserMsg:
+			messages.ShowPlanBrowserMsg, messages.OpenLoginDialogMsg:
 			return m, nil
 		}
 	}
@@ -1435,6 +1479,8 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.forwardDialog(msg)
 	case dialog.ClosePlanDetailMsg:
 		return m.forwardDialog(msg)
+	case dialog.CloseLoginDialogMsg:
+		return m.forwardDialog(msg)
 
 	case dialog.ExitConfirmedMsg:
 		m.clearProgramResume()
@@ -1548,6 +1594,13 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeTab.editor.SetValue(msg.Content)
 		return m, tea.Batch(m.setPanelFocus(PanelEditor), m.activeTab.editor.Focus(), m.syncComposerHeight())
 
+	case messages.StartupPromptsMsg:
+		return m.handleStartupPrompts(msg)
+	case startupDialogMsg:
+		if deferred, cmd := m.deferStartupAction(msg.sessionID, msg, msg.count); deferred {
+			return m, cmd
+		}
+		return m.Update(msg.open)
 	case messages.SendMsg:
 		// Forward send messages to the active content view
 		if m.history != nil && !msg.BypassQueue {
@@ -1588,6 +1641,11 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case messages.AskSideQuestionMsg:
 		return m.handleAskSideQuestion(msg.Question)
+
+	case startupCommandMsg:
+		return m.handleStartupCommand(msg)
+	case messages.OpenLoginDialogMsg:
+		return m.handleOpenLoginDialog(msg.Provider)
 
 	// --- Session commands (slash commands, command palette) ---
 
@@ -1825,11 +1883,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleAttachFile(msg.FilePath)
 
 	case messages.SendAttachmentMsg:
-		if m.application.IsReadOnly() {
-			return m, notification.WarningCmd("Session is read-only. No new messages can be sent.")
-		}
-		m.application.RunWithMessage(m.ctx(), nil, msg.Content)
-		return m, nil
+		return m.forwardChat(msg)
 
 	// --- URL opening ---
 
@@ -2413,6 +2467,10 @@ func (m *appModel) handleSwitchTab(sessionID string) (tea.Model, tea.Cmd) {
 	if pendingCmd := m.replayPendingEvent(sessionID); pendingCmd != nil {
 		cmds = append(cmds, pendingCmd)
 	}
+	if tab.pendingStartup != nil {
+		cmds = append(cmds, core.CmdHandler(tab.pendingStartup))
+		tab.pendingStartup = nil
+	}
 	cmds = append(cmds, m.refreshPlanSidebarCmd())
 
 	return m, tea.Batch(cmds...)
@@ -2551,6 +2609,7 @@ func (m *appModel) handleWindowResize(width, height int) tea.Cmd {
 	}
 	// Old geometry can push stale lean-mode lines into scrollback.
 	m.viewCacheInitialized = false
+	m.viewCacheSensitive = false
 	m.viewCacheValid = false
 	if !m.isDragging && (width != m.width || height != m.height) {
 		m.composerGrip.Reset()
@@ -2696,7 +2755,7 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m.handleOpenModelPicker()
 
 	case key.Matches(msg, keys.ClearQueue):
-		return m, core.CmdHandler(messages.ClearQueueMsg{})
+		return m.forwardChat(messages.ClearQueueMsg{})
 
 	case key.Matches(msg, keys.Help):
 		return m.openHelp()
@@ -3338,14 +3397,21 @@ func (m *appModel) View() tea.View {
 		return m.viewCache
 	}
 	if m.paneHidden && m.viewCacheInitialized && m.err == nil {
-		// Keep completion signals live without composing the hidden transcript.
-		view := m.viewCache
-		view.WindowTitle = m.windowTitle()
-		view.ProgressBar = nil
-		if m.activeTab.chatPage.IsWorking() {
-			view.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+		// A replacement dialog must not keep an old authorization URL visible.
+		if m.viewCacheSensitive {
+			m.viewCache = tea.View{}
+			m.viewCacheInitialized = false
+			m.viewCacheSensitive = false
+		} else {
+			// Keep completion signals live without composing the hidden transcript.
+			view := m.viewCache
+			view.WindowTitle = m.windowTitle()
+			view.ProgressBar = nil
+			if m.activeTab.chatPage.IsWorking() {
+				view.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
+			}
+			return view
 		}
-		return view
 	}
 	view := m.composeView()
 	view.Content = m.topRow + view.Content
@@ -3359,6 +3425,7 @@ func (m *appModel) View() tea.View {
 	m.viewCache = view
 	m.viewCacheValid = true
 	m.viewCacheInitialized = true
+	m.viewCacheSensitive = m.dialogMgr != nil && m.dialogMgr.HasDialog(dialog.IsLoginDialog)
 	return view
 }
 
@@ -3419,6 +3486,7 @@ func (m *appModel) composeView() tea.View {
 	// Handle overlays
 	hasOverlays := !m.leanMode && (m.dialogMgr.Open() || m.notification.Open() || m.completions.Open() || m.tour.Active())
 
+	plainCopy := m.dialogMgr != nil && dialog.UsesNativeTextSelection(m.dialogMgr.TopDialog())
 	if hasOverlays {
 		var layers []*lipgloss.Layer
 
@@ -3444,8 +3512,15 @@ func (m *appModel) composeView() tea.View {
 				completionLayers = nil
 			}
 		}
-		layers = append(layers, dialogLayers...)
-		layers = append(layers, m.notification.GetLayers()...)
+		if plainCopy {
+			// Paint the borderless copy surface above notifications so runtime
+			// toasts cannot overwrite URL segments or the copy-view help line.
+			layers = append(layers, m.notification.GetLayers()...)
+			layers = append(layers, dialogLayers...)
+		} else {
+			layers = append(layers, dialogLayers...)
+			layers = append(layers, m.notification.GetLayers()...)
+		}
 		layers = append(layers, completionLayers...)
 
 		// Help covers the completion it describes, without changing its state.
@@ -3467,7 +3542,13 @@ func (m *appModel) composeView() tea.View {
 	if len(m.foreground.layers) > 0 {
 		baseView = m.foreground.compose(baseView)
 	}
-	return toFullscreenView(baseView, windowTitle, m.activeTab.chatPage.IsWorking(), m.leanMode)
+	view := toFullscreenView(baseView, windowTitle, m.activeTab.chatPage.IsWorking(), m.leanMode)
+	if plainCopy {
+		// Disable terminal mouse reporting so ordinary drag-to-select copies
+		// the borderless authorization URL natively.
+		view.MouseMode = tea.MouseModeNone
+	}
+	return view
 }
 
 // windowTitle returns the terminal window title for the current model state.
@@ -3526,6 +3607,9 @@ func (m *appModel) cleanupManagedResources() {
 		if m.stopMarkdown != nil {
 			m.stopMarkdown()
 		}
+		if m.cancelLogins != nil {
+			m.cancelLogins()
+		}
 		if m.cancelThemes != nil {
 			m.cancelThemes()
 		}
@@ -3563,6 +3647,9 @@ func (m *appModel) Shutdown() {
 func (m *appModel) cleanupAll() {
 	m.cleanupAllOnce.Do(func() {
 		m.composer.motion.Cancel()
+		if m.dialogMgr != nil {
+			_, _ = m.dialogMgr.Update(dialog.CloseAllDialogsMsg{})
+		}
 		for _, tab := range m.tabs {
 			if tab.editor != nil {
 				tab.editor.Cleanup()

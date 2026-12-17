@@ -297,6 +297,7 @@ type LocalRuntime struct {
 	workingDir       string   // Working directory for hooks execution
 	env              []string // Environment variables for hooks execution
 	modelSwitcherCfg *modelcatalog.Config
+	deferChatGPTAuth bool
 	providerRegistry *provider.Registry
 	catalogOnce      sync.Once
 	modelCatalog     *modelcatalog.Catalog

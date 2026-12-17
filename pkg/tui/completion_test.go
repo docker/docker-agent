@@ -72,23 +72,23 @@ func TestCommandResultFollowsOriginPage(t *testing.T) {
 	id := m.supervisor.ActiveID()
 	origin := m.activeTab
 	origin.chatPage.Update(runtime.StreamStarted(m.application.Session().ID, "root"))
-	cmd := m.sendCommandResult(messages.SendMsg{Content: "resolved", Queue: true})
+	result := m.commandResult(messages.SendMsg{Content: "resolved", Queue: true})
 
 	m.handleSpawnSession("/other")
 	require.NotSame(t, origin, m.activeTab)
-	m.Update(cmd())
+	m.Update(result)
 	require.Equal(t, 1, origin.chatPage.QueueLength())
 	require.Zero(t, m.activeTab.chatPage.QueueLength())
 
 	m.handleSwitchTab(id)
-	retired := m.sendCommandResult(messages.SendMsg{Content: "retired", Queue: true})
+	retired := m.commandResult(messages.SendMsg{Content: "retired", Queue: true})
 	m.preparePageReplacement(id)
-	m.Update(retired())
+	m.Update(retired)
 	require.Equal(t, 1, origin.chatPage.QueueLength())
 
-	late := m.sendCommandResult(messages.SendMsg{Content: "late"})
+	late := m.commandResult(messages.SendMsg{Content: "late"})
 	m.handleClearSession()
-	m.Update(late())
+	m.Update(late)
 	require.False(t, m.activeTab.chatPage.IsWorking())
 }
 

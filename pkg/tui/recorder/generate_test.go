@@ -55,7 +55,7 @@ func TestGenerateTest_BasicChat(t *testing.T) {
 	}))
 
 	assert.Contains(t, src, "func TestRecordedMyScenario(t *testing.T)")
-	assert.Contains(t, src, `newTUI(t, "testdata/basic.yaml", 120, 40)`)
+	assert.Contains(t, src, `newTUI(t, "testdata/basic.yaml", 120, 40, tui.WithCassetteMode())`)
 	assert.Contains(t, src, `WaitFor(tuitest.Not(tuitest.Contains("Loading")))`)
 	assert.Contains(t, src, `Type("What's 2+2?")`)
 	assert.Contains(t, src, "Enter()")

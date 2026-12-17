@@ -126,6 +126,9 @@ func (d *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case ClosePlanDetailMsg:
 		return d.handleClosePlanDetail(msg)
 
+	case CloseLoginDialogMsg:
+		return d.handleCloseLogin(msg)
+
 	case CloseAllDialogsMsg:
 		return d.handleCloseAll()
 
@@ -183,6 +186,9 @@ func (d *manager) broadcastToAll(msg tea.Msg) tea.Cmd {
 		d.stack[i].dialog = u.(Dialog)
 		cmds = append(cmds, cmd)
 	}
+	if len(d.stack) > 0 && isFixedPosition(d.stack[len(d.stack)-1].dialog) {
+		d.drag.active = false
+	}
 	return tea.Batch(cmds...)
 }
 
@@ -209,6 +215,9 @@ func (d *manager) forwardToTop(msg tea.Msg) tea.Cmd {
 	}
 	u, cmd := d.stack[top].dialog.Update(msg)
 	d.stack[top].dialog = u.(Dialog)
+	if isFixedPosition(d.stack[top].dialog) {
+		d.drag.active = false
+	}
 	current := dialogScrollview(d.stack[top].dialog)
 	if current != view {
 		if view != nil {
@@ -227,6 +236,36 @@ func (d *manager) forwardToTop(msg tea.Msg) tea.Cmd {
 // the draggable title zone: border top + padding top + title line + separator.
 const titleZoneHeight = 4
 
+// UsesNativeTextSelection reports whether d is currently showing a borderless
+// plain-text copy surface that requires terminal mouse reporting to be
+// disabled so ordinary drag-to-select copies the text cleanly.
+func UsesNativeTextSelection(d Dialog) bool {
+	if d == nil {
+		return false
+	}
+	sel, ok := d.(interface{ UsesNativeTextSelection() bool })
+	return ok && sel.UsesNativeTextSelection()
+}
+
+// fixedPositioner is optionally implemented by dialogs whose current view must
+// stay anchored at Position() with no drag offset (e.g. a borderless full-width
+// plain-text copy view at column 0).
+type fixedPositioner interface {
+	FixedPosition() bool
+}
+
+func isFixedPosition(d Dialog) bool {
+	fp, ok := d.(fixedPositioner)
+	return ok && fp.FixedPosition()
+}
+
+func dialogOffset(e dialogEntry) (int, int) {
+	if isFixedPosition(e.dialog) {
+		return 0, 0
+	}
+	return e.offsetX, e.offsetY
+}
+
 // handleDragStart checks if a mouse click is in the title zone of the topmost
 // dialog (border, padding, title text, and separator). If so, it initiates a
 // drag operation and returns true.
@@ -236,10 +275,14 @@ func (d *manager) handleDragStart(x, y int) bool {
 	}
 	top := len(d.stack) - 1
 	e := &d.stack[top]
+	if isFixedPosition(e.dialog) {
+		return false
+	}
 
 	row, col := e.dialog.Position()
-	row += e.offsetY
-	col += e.offsetX
+	ox, oy := dialogOffset(*e)
+	row += oy
+	col += ox
 	w := lipgloss.Width(e.dialog.View())
 
 	// Check horizontal bounds
@@ -271,6 +314,10 @@ func (d *manager) handleDragMotion(x, y int) {
 		return
 	}
 	e := &d.stack[len(d.stack)-1]
+	if isFixedPosition(e.dialog) {
+		d.drag.active = false
+		return
+	}
 	e.offsetX = d.drag.origDX + (x - d.drag.startX)
 	e.offsetY = d.drag.origDY + (y - d.drag.startY)
 }
@@ -282,7 +329,8 @@ func (d *manager) adjustMouseMsg(msg tea.Msg) tea.Msg {
 		return msg
 	}
 	e := d.stack[len(d.stack)-1]
-	return messages.LocalMouse(msg, e.offsetX, e.offsetY)
+	ox, oy := dialogOffset(e)
+	return messages.LocalMouse(msg, ox, oy)
 }
 
 // handleOpen processes dialog opening requests and adds to stack
@@ -309,8 +357,8 @@ func (d *manager) handleOpen(msg OpenDialogMsg) (layout.Model, tea.Cmd) {
 
 // discardDialog releases a permanently removed dialog, not one parked for replay.
 func discardDialog(model Dialog) {
-	if query, ok := model.(*sideQueryDialog); ok {
-		query.Close()
+	if closer, ok := model.(interface{ Close() }); ok {
+		closer.Close()
 	}
 	animation.StopView(model)
 }
@@ -339,6 +387,36 @@ func (d *manager) handleClosePlanDetail(msg ClosePlanDetailMsg) (layout.Model, t
 	return d, nil
 }
 
+// handleCloseLogin removes only the matching login dialog instance from the
+// stack (at any depth), so a queued login dismissal never pops a tool prompt
+// or other dialog that stacked on top before the message was delivered.
+func (d *manager) handleCloseLogin(msg CloseLoginDialogMsg) (layout.Model, tea.Cmd) {
+	if msg.Owner == nil {
+		return d, nil
+	}
+	idx := -1
+	for i, entry := range slices.Backward(d.stack) {
+		if entry.dialog == msg.Owner {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return d, nil
+	}
+	wasTop := idx == len(d.stack)-1
+	if wasTop {
+		d.ClearScrollbarPointer()
+		d.drag.active = false
+	}
+	discardDialog(d.stack[idx].dialog)
+	d.stack = slices.Delete(d.stack, idx, idx+1)
+	if wasTop {
+		d.bindTopScrollbar()
+	}
+	return d, nil
+}
+
 // handleCloseAll closes all dialogs in the stack
 func (d *manager) handleCloseAll() (layout.Model, tea.Cmd) {
 	d.ClearScrollbarPointer()
@@ -362,9 +440,10 @@ func (d *manager) ContainsTop(x, y int) bool {
 	}
 	e := d.stack[len(d.stack)-1]
 	row, col := e.dialog.Position()
+	ox, oy := dialogOffset(e)
 	view := e.dialog.View()
-	return x >= col+e.offsetX && x < col+e.offsetX+lipgloss.Width(view) &&
-		y >= row+e.offsetY && y < row+e.offsetY+lipgloss.Height(view)
+	return x >= col+ox && x < col+ox+lipgloss.Width(view) &&
+		y >= row+oy && y < row+oy+lipgloss.Height(view)
 }
 
 // TopIsExitConfirmation returns true if the topmost dialog is the exit
@@ -435,7 +514,8 @@ func (d *manager) GetLayers() []*lipgloss.Layer {
 	for _, e := range d.stack {
 		view := e.dialog.View()
 		row, col := e.dialog.Position()
-		layer := lipgloss.NewLayer(view).X(col + e.offsetX).Y(row + e.offsetY)
+		ox, oy := dialogOffset(e)
+		layer := lipgloss.NewLayer(view).X(col + ox).Y(row + oy)
 		if _, ok := e.dialog.(*attachmentPreviewDialog); ok {
 			layer.ID(AttachmentPreviewLayerID)
 		}

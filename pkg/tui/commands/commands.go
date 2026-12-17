@@ -66,8 +66,17 @@ func (p *Parser) Parse(input string) tea.Cmd {
 
 // Resolve also reports whether the result can be dispatched synchronously.
 func (p *Parser) Resolve(input string) (tea.Cmd, bool) {
-	if input == "" || input[0] != '/' {
+	item, arg := p.Lookup(input)
+	if item == nil {
 		return nil, false
+	}
+	return item.Execute(arg), item.MessageOnly
+}
+
+// Lookup finds an immediate command without invoking its handler.
+func (p *Parser) Lookup(input string) (*Item, string) {
+	if input == "" || input[0] != '/' {
+		return nil, ""
 	}
 
 	// Split into command and argument
@@ -75,12 +84,13 @@ func (p *Parser) Resolve(input string) (tea.Cmd, bool) {
 
 	// Search through all categories and commands
 	for _, category := range p.categories {
-		for _, item := range category.Commands {
+		for i := range category.Commands {
+			item := &category.Commands[i]
 			if item.SlashCommand == name && item.Immediate {
-				return item.Execute(arg), item.MessageOnly
+				return item, arg
 			}
 		}
 	}
 
-	return nil, false
+	return nil, ""
 }

@@ -53,6 +53,9 @@ func NewDockerDesktopProvider() *DockerDesktopProvider {
 }
 
 func (p *DockerDesktopProvider) Get(ctx context.Context, name string) (string, bool) {
+	if credentialPresenceOnly(ctx) {
+		return "", false
+	}
 	switch name {
 	case DockerDesktopEmail:
 		return desktop.GetUserInfo(ctx).Email, true

@@ -139,6 +139,11 @@ func IsDefaultEndpoint(name, endpoint string) bool {
 	return endpoint == "" || strings.TrimRight(endpoint, "/") == strings.TrimRight(Lookup(name).BaseURL, "/")
 }
 
+// IsChatGPTLoginEndpoint reports whether a resolved endpoint can use the stored login.
+func IsChatGPTLoginEndpoint(endpoint string) bool {
+	return IsDefaultEndpoint("chatgpt", endpoint) || IsDefaultEndpoint("openai", endpoint)
+}
+
 // TokenKeys returns credential sources in priority order. Alternatives only apply
 // to the built-in token key, never to an explicitly overridden credential.
 func TokenKeys(name, tokenKey string) []string {
