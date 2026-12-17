@@ -4305,6 +4305,12 @@
         },
         "finish_reason": {
           "$ref": "#/$defs/FinishReason"
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UsageAttempt"
+          }
         }
       },
       "$comment": "pkg/runtime/event.go MessageUsage",
@@ -7834,6 +7840,41 @@
       },
       "$comment": "pkg/chat/chat.go Usage",
       "required": [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cached_write_tokens"
+      ]
+    },
+    "UsageAttempt": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "billed": {
+          "type": "boolean"
+        },
+        "dispatched": {
+          "type": "boolean"
+        },
+        "input_tokens": {
+          "type": "integer"
+        },
+        "output_tokens": {
+          "type": "integer"
+        },
+        "cached_input_tokens": {
+          "type": "integer"
+        },
+        "cached_write_tokens": {
+          "type": "integer"
+        }
+      },
+      "$comment": "pkg/chat/chat.go UsageAttempt",
+      "required": [
+        "model",
+        "billed",
         "input_tokens",
         "output_tokens",
         "cached_input_tokens",

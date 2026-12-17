@@ -5,6 +5,7 @@ import (
 
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/events"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 )
@@ -21,21 +22,45 @@ type usageTotals struct {
 	input, output, cached, cacheWrite, reasoning int64
 }
 
-// runUsage sums the model responses a run reported, sub-sessions included.
+// runUsage sums the model calls a run reported, sub-sessions included: the
+// responses of its agents and the compactions of their sessions.
 type runUsage struct {
 	order  []usageKey
 	totals map[usageKey]*usageTotals
 }
 
 // add counts the response a TokenUsageEvent reports. A snapshot refreshes
-// totals without reporting a response.
+// totals without reporting a response, as the event after a compaction does.
 func (u *runUsage) add(e *runtime.TokenUsageEvent) {
 	if e.Usage == nil || e.Usage.SnapshotOnly || e.Usage.LastMessage == nil {
 		return
 	}
 	m := e.Usage.LastMessage
-	key := usageKey{model: m.Model}
-	if id, err := modelsdev.ParseID(m.Model); err == nil {
+	if len(m.Attempts) == 0 {
+		u.count(m.Model, m.Usage)
+		return
+	}
+	// A server fallback spread the response across models: the message's own
+	// usage repeats the last one. A hop the provider did not bill charged no
+	// token.
+	for _, attempt := range m.Attempts {
+		if attempt.Billed {
+			u.count(attempt.Model, *attempt.Usage())
+		}
+	}
+}
+
+// addCompaction counts the model call that wrote a compaction summary: its
+// usage comes with the summary, not with a response.
+func (u *runUsage) addCompaction(e *runtime.SessionSummaryEvent) {
+	if e.Usage != nil {
+		u.count(e.Model, *e.Usage)
+	}
+}
+
+func (u *runUsage) count(model string, m chat.Usage) {
+	key := usageKey{model: model}
+	if id, err := modelsdev.ParseID(model); err == nil {
 		key = usageKey{provider: strings.ToLower(id.Provider), model: id.Model}
 	}
 	if u.totals == nil {

@@ -519,6 +519,10 @@ type MessageUsage struct {
 	Cost         float64
 	Model        string
 	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	// Attempts lists each model that ran when a server fallback spread the
+	// response across models, Model being its provider-qualified ID. The
+	// embedded Usage then describes only the last one.
+	Attempts []chat.UsageAttempt `json:"attempts,omitempty"`
 }
 
 // NewTokenUsageEvent creates a TokenUsageEvent with the given usage data.

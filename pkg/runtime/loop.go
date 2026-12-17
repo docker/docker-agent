@@ -1190,6 +1190,9 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	}
 
 	msgUsage := r.recordAssistantMessage(ctx, sess, a, draft, res, agentTools, modelID.String(), msgCost, events)
+	if msgUsage != nil && usedModel != nil {
+		msgUsage.Attempts = reportedAttempts(res.UsageAttempts, dispatchedConfig(res, usedModel.BaseConfig()))
+	}
 
 	usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.LastMessage = msgUsage

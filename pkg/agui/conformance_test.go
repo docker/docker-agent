@@ -407,6 +407,68 @@ func TestUsage_OnRunError(t *testing.T) {
 	}}, wireUsage(t, last))
 }
 
+// A server fallback spreads one response across models: each billed hop is
+// counted on its own model, the last one once, and a hop the provider did not
+// bill is left out.
+func TestUsage_ServerFallbackHops(t *testing.T) {
+	t.Parallel()
+
+	const primary, fallback = "claude-opus-4-8", "claude-sonnet-4-6"
+	api := anthropictest.NewServer(t, anthropictest.FallbackBillingReply("msg_1", false,
+		anthropictest.BillingHop{Model: primary, Category: "cyber", Iterations: [][4]int64{{60, 2, 3, 4}}},
+		anthropictest.BillingHop{Model: fallback, Iterations: [][4]int64{{10, 1, 5, 6}}}))
+	model := anthropicModel(t, api, primary, map[string]any{"fallbacks": []any{fallback}})
+	root := dagent.New("root", "You are terse.", dagent.WithModel(model))
+	server := startServer(t, team.New(team.WithAgents(root)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, evts, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	last := evts[len(evts)-1]
+	require.Equal(t, "RUN_FINISHED", last.kind())
+	assert.Equal(t, []map[string]any{
+		{"provider": "anthropic", "model": primary, "inputTokens": 67.0, "outputTokens": 2.0, "totalTokens": 69.0, "cachedInputTokens": 3.0, "cacheWriteInputTokens": 4.0},
+		{"provider": "anthropic", "model": fallback, "inputTokens": 21.0, "outputTokens": 1.0, "totalTokens": 22.0, "cachedInputTokens": 5.0, "cacheWriteInputTokens": 6.0},
+	}, wireUsage(t, last))
+
+	tr := newTranslator("session", "thread", "run")
+	tr.translate(runtime.NewTokenUsageEvent("session", "root", &runtime.Usage{LastMessage: &runtime.MessageUsage{
+		Usage: chat.Usage{InputTokens: 10, OutputTokens: 1},
+		Model: "anthropic/" + fallback,
+		Attempts: []chat.UsageAttempt{
+			{Model: "anthropic/" + primary, InputTokens: 60, OutputTokens: 2},
+			{Model: "anthropic/" + fallback, Billed: true, InputTokens: 10, OutputTokens: 1},
+		},
+	}}))
+	out := tr.translate(runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal))
+	assert.Equal(t, []events.TokenUsage{{
+		Provider: "anthropic", Model: fallback,
+		InputTokens: events.TokenCount(10), OutputTokens: events.TokenCount(1), TotalTokens: events.TokenCount(11),
+	}}, out[len(out)-1].(*events.RunFinishedEvent).Usage)
+}
+
+// A compaction during the run is a model call of the run: its usage comes
+// with the summary, and the totals refreshed after it are not a response.
+func TestUsage_Compaction(t *testing.T) {
+	t.Parallel()
+
+	prov := &compactingProvider{
+		scriptedProvider: script(text("Hello")),
+		usage:            chat.Usage{InputTokens: 50, OutputTokens: 9, CachedInputTokens: 5},
+	}
+	root := dagent.New("root", "You are a test agent", dagent.WithModel(prov))
+	server := startServer(t, team.New(team.WithAgents(root)), session.NewInMemorySessionStore(), RunOptions{})
+
+	status, evts, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	last := evts[len(evts)-1]
+	require.Equal(t, "RUN_FINISHED", last.kind())
+	require.Len(t, prov.compacted, 1, "the overflow compacts the thread")
+	// The response after the compaction reports 3 input and 7 output tokens.
+	assert.Equal(t, []map[string]any{{
+		"provider": "test", "model": "mock-model", "inputTokens": 58.0, "outputTokens": 16.0, "totalTokens": 74.0, "cachedInputTokens": 5.0,
+	}}, wireUsage(t, last))
+}
+
 // contextShown returns the context entries the n-th model call showed, and
 // checks the message that shows them: transient, after the instructions.
 func (p *scriptedProvider) contextShown(t *testing.T, n int) []contextEntry {
@@ -597,6 +659,8 @@ type compactingProvider struct {
 
 	overflowed atomic.Bool
 	compacted  [][]chat.Message
+	// usage is what a compaction reports.
+	usage chat.Usage
 }
 
 func (p *compactingProvider) CreateChatCompletionStream(ctx context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
@@ -619,7 +683,7 @@ func (p *compactingProvider) CompactConversation(_ context.Context, messages []c
 		b.WriteString(m.Content + "\n")
 	}
 	// As a provider would: the summary keeps what the prompt held.
-	return &chat.CompactionResult{Summary: b.String(), Provider: "test"}, nil
+	return &chat.CompactionResult{Summary: b.String(), Provider: "test", Usage: p.usage}, nil
 }
 
 // A native compaction stores a summary of the prompt it is given: neither the

@@ -249,6 +249,14 @@ one entry per provider and model, as AG-UI 1.0 defines it:
 - It sums every model response of the run: its sub-agents' (`transfer_task`)
   and the fallback models' included. A response reported after the terminal
   event, by a background agent, is not counted.
+- A response that an Anthropic
+  [server-side fallback](../../providers/anthropic/index.md#server-side-fallbacks) spread across
+  models counts each hop on its own model. A hop the provider did not bill
+  charged no token and is left out.
+- A [compaction](../../guides/compaction/index.md) of the thread during the run is
+  counted, on the model that wrote the summary.
+- Model calls the runtime makes beside the conversation are not counted: a
+  session title, a hook evaluator, a compaction that produced no summary.
 - `provider` is the provider of the model reference, lowercase, and `model`
   its name: `openai/gpt-5-mini` gives `openai` and `gpt-5-mini`.
 - `inputTokens` counts every prompt token charged: cache reads and cache

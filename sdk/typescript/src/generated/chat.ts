@@ -131,3 +131,14 @@ export interface Usage {
   reasoning_tokens?: number;
   service_tier?: string;
 }
+
+/** Go: pkg/chat/chat.go UsageAttempt */
+export interface UsageAttempt {
+  model: string;
+  billed: boolean;
+  dispatched?: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cached_write_tokens: number;
+}
