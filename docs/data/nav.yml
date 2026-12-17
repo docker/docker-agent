@@ -217,6 +217,8 @@
       url: /providers/groq/
     - title: HopBase
       url: /providers/hopbase/
+    - title: Hopscotch
+      url: /providers/hopscotch/
     - title: Hugging Face
       url: /providers/huggingface/
     - title: Infer
