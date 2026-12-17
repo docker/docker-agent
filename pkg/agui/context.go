@@ -36,8 +36,8 @@ var redactContextInLogs = sync.OnceFunc(func() {
 	attachment.RegisterRedaction(attachment.Redaction{Envelope: contextEnvelope})
 })
 
-// decodeContext validates the context of a RunAgentInput: absent or null
-// means none. Unknown properties of an entry are ignored.
+// decodeContext validates the context of a RunAgentInput: absent means none.
+// Unknown properties of an entry are ignored.
 func decodeContext(raw json.RawMessage) ([]contextEntry, error) {
 	var body struct {
 		Context json.RawMessage `json:"context"`
@@ -45,11 +45,12 @@ func decodeContext(raw json.RawMessage) ([]contextEntry, error) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return nil, fmt.Errorf("context: %w", err)
 	}
-	if len(body.Context) == 0 || string(body.Context) == "null" {
+	if len(body.Context) == 0 {
 		return nil, nil
 	}
 	var items []json.RawMessage
-	if err := json.Unmarshal(body.Context, &items); err != nil {
+	// Unmarshal reads null into a nil slice without an error.
+	if err := json.Unmarshal(body.Context, &items); err != nil || items == nil {
 		return nil, errors.New("context must be an array")
 	}
 	if len(items) > maxContextEntries {

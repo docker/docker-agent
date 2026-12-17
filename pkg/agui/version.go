@@ -44,12 +44,12 @@ func checkProtocolVersion(raw json.RawMessage) (string, error) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		return "", fmt.Errorf("protocolVersion: %w", err)
 	}
-	// null is how some clients write an absent optional field.
-	if len(body.Version) == 0 || string(body.Version) == "null" {
+	if len(body.Version) == 0 {
 		return "", nil
 	}
 	var version string
-	if err := json.Unmarshal(body.Version, &version); err != nil {
+	// Unmarshal reads null into a string without an error.
+	if err := json.Unmarshal(body.Version, &version); err != nil || string(body.Version) == "null" {
 		return "", errors.New("protocolVersion must be a string")
 	}
 	m := versionPattern.FindStringSubmatch(version)

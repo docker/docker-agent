@@ -87,7 +87,6 @@ func TestVersion_InputDeclaration(t *testing.T) {
 		warning string
 	}{
 		"absent":         {version: nil},
-		"null":           {version: json.RawMessage("null")},
 		"current":        {version: "1.0"},
 		"newer minor":    {version: "1.7", warning: `protocolVersion "1.7" is newer than this server's: the run is served as AG-UI 1.0`},
 		"not MAJOR.MINO": {version: "next", warning: "protocolVersion is not a MAJOR.MINOR version: the run is served as AG-UI 1.0"},
@@ -116,7 +115,7 @@ func TestVersion_InputDeclaration(t *testing.T) {
 
 	prov := script(text("ok"))
 	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
-	for name, version := range map[string]any{"next major": "2.0", "number": 1, "object": map[string]any{}} {
+	for name, version := range map[string]any{"next major": "2.0", "number": 1, "object": map[string]any{}, "null": json.RawMessage("null")} {
 		status, _, body := server.post(t, withFields(t, userInput("thread-1", "run-1", "u1:Hi"), map[string]any{"protocolVersion": version}))
 		assert.Equal(t, http.StatusBadRequest, status, name)
 		assert.Contains(t, body, "protocolVersion", name)
@@ -604,6 +603,11 @@ func TestContext_Bounds(t *testing.T) {
 		status, _, body := server.post(t, contextInput(t, userInput("thread-1", "run-1", "u1:Hi"), tc.entries...))
 		assert.Equal(t, http.StatusBadRequest, status, name)
 		assert.Contains(t, body, tc.want, name)
+	}
+	for name, value := range map[string]any{"null": json.RawMessage("null"), "object": map[string]any{}} {
+		status, _, body := server.post(t, withFields(t, userInput("thread-1", "run-1", "u1:Hi"), map[string]any{"context": value}))
+		assert.Equal(t, http.StatusBadRequest, status, name)
+		assert.Contains(t, body, "context must be an array", name)
 	}
 	assert.Zero(t, sessionCount(t, server.store))
 	assert.Zero(t, prov.callCount())

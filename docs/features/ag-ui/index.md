@@ -174,12 +174,12 @@ The `protocolVersion` of the `RunAgentInput` is the client's own declaration
 
 | `protocolVersion`                         | What the server does                                               |
 | ----------------------------------------- | ------------------------------------------------------------------ |
-| Absent or `null`                          | Serves the run: a client from before versions.                     |
+| Absent                                    | Serves the run: a client from before versions.                     |
 | `1.0`                                     | Serves the run.                                                    |
 | A newer minor (`1.7`)                     | Serves the run as 1.0. It starts with a `docker-agent.warning`.    |
 | Not `MAJOR.MINOR` (`next`, `1.0.1`)       | Serves the run as 1.0, with a `docker-agent.warning`.              |
 | Another major (`2.0`, `0.9`)              | `400 Bad Request`, before anything is stored.                      |
-| Not a string                              | `400 Bad Request`.                                                 |
+| Not a string, `null` included             | `400 Bad Request`, before anything is stored.                      |
 
 ## Event mapping
 
@@ -282,7 +282,7 @@ nothing: the same `threadId` still accepts a valid request.
 | `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
 | `state`          | Any JSON value; absent or `null` means `{}`. Read only with `--shared-state` (see [Shared state](#shared-state)), which accepts at most 256 KiB once encoded; otherwise a non-empty `state` of any size is ignored, and the run starts with a `docker-agent.warning`: `shared state is disabled on this server; the state was not given to the agent`. |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
-| `context`        | Absent, `null`, or an array of at most 64 objects, each with a string `description` and a string `value`, at most 8 KiB each and 64 KiB in all once encoded as JSON. Other properties of an entry are ignored. See [Context](#context). |
+| `context`        | Absent, or an array of at most 64 objects, each with a string `description` and a string `value`, at most 8 KiB each and 64 KiB in all once encoded as JSON. Other properties of an entry are ignored. `null` is refused: AG-UI 1.0 makes it an array. The AG-UI Go SDK client writes an unset `Context` as `null`, so set it to an empty slice. See [Context](#context). |
 | `forwardedProps` | Accepted and ignored.                                                      |
 
 `resume` is rejected rather than silently ignored when the server runs with
