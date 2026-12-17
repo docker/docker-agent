@@ -334,7 +334,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	assert.Equal(t, dir, rt.workingDir)
 	harnessAgent := agent.New("harness", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
 	events := make(chan Event, 1)
-	assert.Equal(t, turnEndReasonError, child.runHarnessAgent(t.Context(), session.New(), harnessAgent, NewChannelSink(events)))
+	assert.Equal(t, turnEndReasonError, child.runHarnessAgent(t.Context(), session.New(), harnessAgent, nil, NewChannelSink(events)))
 	assert.IsType(t, &ErrorEvent{}, <-events)
 	assert.Equal(t, "root", rt.currentAgentName())
 	assert.Equal(t, "first", child.currentAgentName())

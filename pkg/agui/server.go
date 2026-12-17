@@ -50,7 +50,7 @@ const (
 	Path = "/ag-ui"
 
 	// sessionOrigin marks the sessions this server may resume.
-	sessionOrigin = "ag-ui"
+	sessionOrigin = session.OriginAGUI
 	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
@@ -679,7 +679,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
-		hideRejectedPrompts(sess)
+		// Associate stored hook errors with their prompts before moving a retry.
+		hideRejectedPrompts(sess, prompt)
+		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -690,7 +692,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
 		sess.ClientTools = in.tools
-		if prompt != nil {
+		if prompt != nil && !reusedPrompt {
 			sess.AddMessage(prompt)
 		}
 		return sess, answered, nil
@@ -755,8 +757,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		return prompt, warnings, nil
 	}
 
-	// A retry resends a prompt whose run stored no output: submit it again,
-	// attachments included.
+	// A retry reuses the stored prompt, including its attachments and identity.
 	for _, item := range slices.Backward(sess.Messages) {
 		switch {
 		case item.IsSubSession():
@@ -766,9 +767,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
 				return nil, nil, errNoNewMessage
 			}
-			prompt := session.UserMessage(m.Message.Content, slices.Clone(m.Message.MultiContent)...)
-			prompt.Message.MessageID = m.Message.MessageID
-			return prompt, nil, nil
+			return m, nil, nil
 		}
 	}
 	return nil, nil, errNoNewMessage
@@ -857,21 +856,44 @@ func rememberBatch(sess *session.Session, messages []userMessage) {
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
 // history. Only this run's copy changes: the store keeps them.
-func hideRejectedPrompts(sess *session.Session) {
+func hideRejectedPrompts(sess *session.Session, retry *session.Message) {
 	for i, item := range sess.Messages {
-		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		m := item.Message
+		if m == nil || m == retry || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
+		blocked := false
+		accepted := sess.PromptAccepted(m)
 		for _, next := range sess.Messages[i+1:] {
-			if next.IsMessage() || next.IsSubSession() {
+			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
+				accepted = true
+				break
+			}
+			if next.IsMessage() {
 				break
 			}
 			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
-				sess.Messages[i].Message = nil
-				break
+				blocked = true
 			}
 		}
+		if blocked && !accepted {
+			sess.Messages[i].Message = nil
+		}
 	}
+}
+
+// movePromptToEnd reuses the prompt already present in a private session clone
+// for a retry. Moving it behind the failed run's error makes it the live turn
+// without adding a second copy to the model conversation.
+func movePromptToEnd(sess *session.Session, prompt *session.Message) bool {
+	for i, item := range sess.Messages {
+		if item.Message != prompt {
+			continue
+		}
+		sess.Messages = append(slices.Delete(sess.Messages, i, i+1), item)
+		return true
+	}
+	return false
 }
 
 // promptOf merges user messages into one prompt, so the hooks see all of its

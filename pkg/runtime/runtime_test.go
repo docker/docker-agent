@@ -436,6 +436,16 @@ func mockTurnInfo(sessionID string) *AgentInfoEvent {
 	return &AgentInfoEvent{Type: "agent_info", SessionID: sessionID, AgentName: "root", Model: "test/mock-model", AgentContext: newAgentContext("root")}
 }
 
+func initialUserMessageEvent(t *testing.T, sess *session.Session, content string) Event {
+	t.Helper()
+	messages := sess.GetAllMessages()
+	require.NotEmpty(t, messages)
+	event := UserMessage(content, sess.ID, nil, 0).(*UserMessageEvent)
+	event.MessageID = messages[0].Message.MessageID
+	require.NotEmpty(t, event.MessageID)
+	return event
+}
+
 func TestSimple(t *testing.T) {
 	t.Parallel()
 
@@ -459,7 +469,7 @@ func TestSimple(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -501,7 +511,7 @@ func TestMultipleContentChunks(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Please greet me", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Please greet me"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -545,7 +555,7 @@ func TestWithReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -588,7 +598,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi there", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi there"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),

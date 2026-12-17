@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +23,7 @@ import (
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -431,13 +433,19 @@ func TestRun_ThreadKeepsServerSideHistory(t *testing.T) {
 func blockForbidden(t *testing.T, seen *[]string) (dagent.Opt, func() []runtime.Opt) {
 	t.Helper()
 
+	return blockPromptWhen(t, seen, func(prompt string) bool { return strings.Contains(prompt, "forbidden") })
+}
+
+func blockPromptWhen(t *testing.T, seen *[]string, reject func(string) bool) (dagent.Opt, func() []runtime.Opt) {
+	t.Helper()
+
 	const name = "test-block-forbidden"
 	var mu sync.Mutex
 	hook := func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		*seen = append(*seen, in.Prompt)
-		if strings.Contains(in.Prompt, "forbidden") {
+		if reject(in.Prompt) {
 			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
 		}
 		return nil, nil
@@ -481,8 +489,106 @@ func TestRun_BlockedPromptNeverReachesTheModel(t *testing.T) {
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
 	require.Equal(t, 1, prov.callCount())
 	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
-	// The thread keeps them.
-	assert.Equal(t, []string{"user: forbidden", "user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+	// The thread keeps the rejected prompt once, even though the hook ran twice.
+	assert.Equal(t, []string{"user: forbidden", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_BeforeModelDenialStaysOutOfFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	const name = "test-deny-first-model-call"
+	registry := hooks.NewRegistry()
+	var mu sync.Mutex
+	calls := 0
+	require.NoError(t, registry.RegisterBuiltin(name, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls++
+		if calls == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+	config := &latest.HooksConfig{BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: name}}}
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, dagent.WithHooks(config)), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{runtime.WithHooksRegistry(registry)}
+	}
+
+	denied := server.run(t, userInput("thread-1", "run-1", "u1:denied"))
+	require.Contains(t, denied[len(denied)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Zero(t, prov.callCount())
+
+	allowed := server.run(t, userInput("thread-1", "run-2", "u1:denied", "u2:allowed"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", allowed[len(allowed)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: allowed"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: denied", "user: allowed", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_RetryKeepsLegacyProviderFailureInHistory(t *testing.T) {
+	t.Parallel()
+
+	store := sqliteStore(t)
+	legacy := session.New(session.WithID(sessionIDFor("thread-1")), session.WithOrigin(sessionOrigin))
+	first := session.UserMessage("first")
+	first.Message.MessageID = "u1"
+	legacy.AddMessage(first)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeModelError, Message: "fixture provider failure"})
+	second := session.UserMessage("second")
+	second.Message.MessageID = "u2"
+	legacy.AddMessage(second)
+	legacy.AddError(&session.Error{Code: runtime.ErrorCodeHookBlocked, Message: "fixture hook denial"})
+	require.NoError(t, store.AddSession(t.Context(), legacy))
+
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov), store, RunOptions{})
+	retry := server.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second"))
+	require.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retry[len(retry)-1])
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: first", "user: second"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: first", "user: second", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_BlockedPromptWithInterleavedSubSessionStaysRejected(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:forbidden"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	// A worker from an earlier run finishes after the hook rejects this turn.
+	child := session.New(session.WithUserMessage("background task"))
+	require.NoError(t, server.store.AddSubSession(t.Context(), sessionIDFor("thread-1"), child))
+
+	server.run(t, userInput("thread-1", "run-2", "u1:forbidden", "u2:fine"))
+	require.Equal(t, 1, prov.callCount())
+	assert.Equal(t, []string{"user: fine"}, prov.conversation(0))
+	assert.Equal(t, []string{"user: forbidden", "user: background task", "user: fine", "assistant: answer"}, server.transcript(t))
+}
+
+func TestRun_AcceptedRetryRemainsInFollowUpHistory(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"), text("again"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Equal(t, []string{"user: Hi", "assistant: answer"}, server.transcript(t))
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "assistant: answer", "user: More"}, prov.conversation(1))
 }
 
 func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
@@ -501,14 +607,111 @@ func TestRun_RetryAfterFailedRunSubmitsThePromptAgain(t *testing.T) {
 	prov.setErr(nil)
 	retried := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", retried[len(retried)-1])
-	// The thread keeps both submissions; the hooks saw each of them.
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: recovered"}, server.transcript(t))
+	// The thread keeps one prompt; the hooks still saw both submissions.
+	assert.Equal(t, []string{"user: Hi", "assistant: recovered"}, server.transcript(t))
 	assert.Equal(t, []string{"Hi", "Hi"}, seen)
+	assert.Equal(t, []string{"user: Hi"}, prov.conversation(1))
 
 	// The message is known: it is not submitted a third time.
 	status, _, body := server.post(t, userInput("thread-1", "run-3", "u1:Hi"))
 	assert.Equal(t, http.StatusBadRequest, status)
 	assert.Contains(t, body, "no new user message")
+}
+
+func TestRun_AcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	var seen []string
+	withHook, opts := blockPromptWhen(t, &seen, func(string) bool { return len(seen) == 1 })
+	prov := script(text("answer"))
+	server := startServer(t, singleAgentTeam(prov, withHook), sqliteStore(t), RunOptions{})
+	server.srv.runtimeOpts = opts
+
+	first := server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Contains(t, first[len(first)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+
+	prov.setErr(errors.New("simulated model failure"))
+	accepted := server.run(t, userInput("thread-1", "run-2", "u1:Hi"))
+	require.Contains(t, accepted[len(accepted)-1], "RUN_ERROR")
+
+	prov.setErr(nil)
+	server.run(t, userInput("thread-1", "run-3", "u1:Hi", "u2:More"))
+	require.Equal(t, 2, prov.callCount())
+	assert.Equal(t, []string{"user: Hi", "user: More"}, prov.conversation(1))
+}
+
+func TestRun_HarnessAcceptedRetrySurvivesProviderFailure(t *testing.T) {
+	t.Parallel()
+
+	const hookName = "test-deny-first-harness-call"
+	registry := hooks.NewRegistry()
+	var hookCalls atomic.Int32
+	require.NoError(t, registry.RegisterBuiltin(hookName, func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		if hookCalls.Add(1) == 1 {
+			return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "denied by policy"}, nil
+		}
+		return nil, nil
+	}))
+
+	store := sqliteStore(t)
+	provider := &retryHarnessProvider{}
+	root := dagent.New("root", "", dagent.WithHarness(&latest.HarnessConfig{Type: "codex"}), dagent.WithHooks(&latest.HooksConfig{
+		BeforeLLMCall: []latest.HookDefinition{{Type: "builtin", Command: hookName}},
+	}))
+	server := startServer(t, team.New(team.WithAgents(root)), store, RunOptions{})
+	server.srv.runtimeOpts = func() []runtime.Opt {
+		return []runtime.Opt{
+			runtime.WithHooksRegistry(registry),
+			runtime.WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) { return provider, nil }),
+		}
+	}
+
+	blocked := server.run(t, userInput("thread-1", "run-1", "u1:original prompt"))
+	require.Contains(t, blocked[len(blocked)-1], "RUN_ERROR code="+runtime.ErrorCodeHookBlocked)
+	require.Empty(t, provider.prompts())
+	stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	messages := stored.GetAllMessages()
+	require.Len(t, messages, 1)
+	require.False(t, stored.PromptAccepted(&messages[0]))
+
+	failed := server.run(t, userInput("thread-1", "run-2", "u1:original prompt"))
+	require.Contains(t, failed[len(failed)-1], "simulated harness failure")
+	require.Equal(t, []string{"original prompt"}, provider.prompts())
+
+	followUp := server.run(t, userInput("thread-1", "run-3", "u1:original prompt", "u2:follow up"))
+	require.Equal(t, "RUN_FINISHED runId=run-3 threadId=thread-1", followUp[len(followUp)-1])
+	assert.Equal(t, []string{"original prompt", "original prompt\n\nfollow up"}, provider.prompts())
+	assert.Equal(t, []string{"user: original prompt", "user: follow up", "assistant: answer"}, server.transcript(t))
+}
+
+type retryHarnessProvider struct {
+	mu       sync.Mutex
+	requests []string
+}
+
+func (*retryHarnessProvider) Name() string { return "codex" }
+
+func (p *retryHarnessProvider) Run(_ context.Context, prompt string, emit func(harness.Event)) error {
+	p.mu.Lock()
+	p.requests = append(p.requests, prompt)
+	first := len(p.requests) == 1
+	p.mu.Unlock()
+	if first {
+		return errors.New("simulated harness failure")
+	}
+	emit(harness.Event{Type: harness.EventResult, Result: "answer"})
+	return nil
+}
+
+func (*retryHarnessProvider) Resume(context.Context, string, string, func(harness.Event)) error {
+	return errors.New("unexpected resume of a harness that never issued a session ID")
+}
+
+func (p *retryHarnessProvider) prompts() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.requests)
 }
 
 // A run cut off before any answer leaves a thread that ends on its prompt.
@@ -524,11 +727,11 @@ func TestRun_RetryOfUnansweredPrompt(t *testing.T) {
 	server := startServer(t, singleAgentTeam(script(text("hello"), text("again"))), store, RunOptions{})
 
 	server.run(t, userInput("thread-1", "run-1", "u1:Hi"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello"}, server.transcript(t))
 
 	// The next message is announced and stored as usual.
 	server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:More"))
-	assert.Equal(t, []string{"user: Hi", "user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
+	assert.Equal(t, []string{"user: Hi", "assistant: hello", "user: More", "assistant: again"}, server.transcript(t))
 }
 
 func TestRun_ThreadSurvivesRestart(t *testing.T) {
