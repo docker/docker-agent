@@ -59,15 +59,16 @@ func decodeContext(raw json.RawMessage) ([]contextEntry, error) {
 	out := make([]contextEntry, 0, len(items))
 	size := 0
 	for i, item := range items {
-		var fields map[string]any
+		// Raw: an ignored property may hold a value Go cannot decode.
+		var fields map[string]json.RawMessage
 		if err := json.Unmarshal(item, &fields); err != nil || fields == nil {
 			return nil, fmt.Errorf("context[%d]: must be an object", i)
 		}
-		description, ok := fields["description"].(string)
+		description, ok := decodeString(fields["description"])
 		if !ok {
 			return nil, fmt.Errorf("context[%d]: description must be a string", i)
 		}
-		value, ok := fields["value"].(string)
+		value, ok := decodeString(fields["value"])
 		if !ok {
 			return nil, fmt.Errorf("context[%d]: value must be a string", i)
 		}
@@ -85,6 +86,15 @@ func decodeContext(raw json.RawMessage) ([]contextEntry, error) {
 		out = append(out, entry)
 	}
 	return out, nil
+}
+
+// decodeString reads a JSON string: absent and null are not one.
+func decodeString(raw json.RawMessage) (string, bool) {
+	var s string
+	if len(raw) == 0 || string(raw) == "null" || json.Unmarshal(raw, &s) != nil {
+		return "", false
+	}
+	return s, true
 }
 
 // runContext holds the context of a run: a resume replaces it.

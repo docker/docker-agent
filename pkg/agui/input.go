@@ -242,6 +242,9 @@ func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) 
 	// Read apart, with messages that name their fields.
 	delete(fields, "messages")
 	delete(fields, "context")
+	// Not read here, and decoded into any, which not every JSON value fits.
+	delete(fields, "state")
+	delete(fields, "forwardedProps")
 	rest, err := json.Marshal(fields)
 	if err != nil {
 		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
@@ -266,11 +269,79 @@ func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) 
 			warnings = append(warnings, fmt.Sprintf("messages[%d]: message of unknown role %.64q dropped", i, role))
 			continue
 		}
+		_, hasMetadata := head["metadata"]
+		if content, ok := head["content"]; ok || hasMetadata {
+			if ok {
+				head["content"] = readContent(role, content)
+			}
+			// Not read: only its being an object is checked.
+			var metadata map[string]json.RawMessage
+			if json.Unmarshal(head["metadata"], &metadata) == nil && metadata != nil {
+				head["metadata"] = json.RawMessage("{}")
+			}
+			encoded, err := json.Marshal(head)
+			if err != nil {
+				return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			item = encoded
+		}
 		if err := json.Unmarshal(item, &in.Messages[i]); err != nil {
 			return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
 	}
 	return in, warnings, nil
+}
+
+// readContent keeps of a message's content the fields the server reads. The
+// SDK decodes content into any, where a value an ignored field holds can fail
+// (a number float64 cannot hold) and refuse the input: the content of a role
+// the server does not read is dropped, a part of an unknown type keeps its
+// type, a known part its text and source.
+func readContent(role types.Role, content json.RawMessage) json.RawMessage {
+	if role != types.RoleUser && role != types.RoleTool {
+		return json.RawMessage("null")
+	}
+	var parts []json.RawMessage
+	if err := json.Unmarshal(content, &parts); err != nil || parts == nil {
+		return content
+	}
+	for i, part := range parts {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(part, &fields); err != nil || fields == nil {
+			continue
+		}
+		kept := map[string]json.RawMessage{}
+		keep(kept, fields, "type")
+		var kind string
+		if json.Unmarshal(fields["type"], &kind) == nil && (kind == types.InputContentTypeText || slices.Contains(mediaKinds, kind)) {
+			keep(kept, fields, "text")
+			var source map[string]json.RawMessage
+			if err := json.Unmarshal(fields["source"], &source); err == nil && source != nil {
+				read := map[string]json.RawMessage{}
+				keep(read, source, "type", "value", "mimeType")
+				if encoded, err := json.Marshal(read); err == nil {
+					fields["source"] = encoded
+				}
+			}
+			keep(kept, fields, "source")
+		}
+		if encoded, err := json.Marshal(kept); err == nil {
+			parts[i] = encoded
+		}
+	}
+	encoded, err := json.Marshal(parts)
+	if err != nil {
+		return content
+	}
+	return encoded
+}
+
+func keep(dst, src map[string]json.RawMessage, keys ...string) {
+	for _, key := range keys {
+		if value, ok := src[key]; ok {
+			dst[key] = value
+		}
+	}
 }
 
 // decodeState reads the state of a RunAgentInput as raw JSON, with its encoded

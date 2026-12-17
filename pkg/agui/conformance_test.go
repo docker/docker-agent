@@ -253,6 +253,44 @@ func TestInput_UnknownPartIsSkipped(t *testing.T) {
 	assert.Empty(t, stored.MultiContent)
 }
 
+// What the server does not read cannot refuse the input, whatever it holds:
+// 1e1000 is valid JSON that Go cannot decode into a float64.
+func TestInput_IgnoredFieldsOfAnyValue(t *testing.T) {
+	t.Parallel()
+
+	prov := multimodal(text("ok"), text("again"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+
+	status, evts, body := server.post(t, `{"threadId":"thread-1","runId":"run-1","messages":[
+		{"id":"s1","role":"system","content":[{"type":"text","text":"sys","weight":1e1000}]},
+		{"id":"u1","role":"user","metadata":{"score":1e1000},"content":[
+			{"type":"text","text":"Look","metadata":{"score":1e1000}},
+			{"type":"sticker","payload":1e1000,"source":{"size":1e1000}},
+			{"type":"image","source":{"type":"url","value":"https://example.com/a.png","width":1e1000},"metadata":1e1000}
+		]}
+	],"context":[{"description":"d","value":"v","extension":1e1000}],"forwardedProps":{"n":1e1000},"state":{"n":1e1000}}`)
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, "RUN_FINISHED", evts[len(evts)-1].kind())
+	warnings := warningsOf(evts)
+	require.Len(t, warnings, 3)
+	assert.Equal(t, stateDisabledWarning, warnings[0])
+	assert.Equal(t, `messages[1].content[1]: unknown part skipped: type "sticker" is unknown`, warnings[1])
+	assert.Contains(t, warnings[2], "messages[1].content[2]: image part skipped")
+	assert.Equal(t, []contextEntry{{Description: "d", Value: "v"}}, prov.contextShown(t, 0))
+
+	// A field the server reads is still validated, and so is the type of one
+	// it does not.
+	for name, message := range map[string]string{
+		"text":     `{"id":"u2","role":"user","content":[{"type":"text","text":1e1000}]}`,
+		"metadata": `{"id":"u2","role":"user","content":"Hi","metadata":1e1000}`,
+	} {
+		status, _, body = server.post(t, `{"threadId":"thread-1","runId":"run-2","messages":[`+message+`]}`)
+		assert.Equal(t, http.StatusBadRequest, status, name)
+		assert.Contains(t, body, "messages[0]", name)
+	}
+	assert.Equal(t, 1, prov.callCount())
+}
+
 func usageMessage(model string, u chat.Usage) runtime.Event {
 	return runtime.NewTokenUsageEvent("session", "root", &runtime.Usage{
 		InputTokens: 999, OutputTokens: 999,
