@@ -3,6 +3,8 @@ package openapi
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,15 +44,16 @@ func CreateToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 	if toolset.AllowPrivateIPsEnabled() {
 		opts = append(opts, WithAllowPrivateIPs(true))
 	}
-	opts = append(opts, WithExpander(expander))
+	opts = append(opts, WithExpander(expander), WithURLTemplate(toolset.URL))
 
 	return New(specURL, toolset.Headers, opts...), nil
 }
 
 // ToolSet generates HTTP tools from an OpenAPI specification.
 type ToolSet struct {
-	specURL string
-	headers map[string]string
+	specURL     string
+	urlTemplate string
+	headers     map[string]string
 
 	timeout         time.Duration
 	maxOutputBytes  int
@@ -60,8 +63,9 @@ type ToolSet struct {
 
 // Verify interface compliance.
 var (
-	_ tools.ToolSet      = (*ToolSet)(nil)
-	_ tools.Instructable = (*ToolSet)(nil)
+	_ tools.ToolSet          = (*ToolSet)(nil)
+	_ tools.Instructable     = (*ToolSet)(nil)
+	_ tools.SourceIdentifier = (*ToolSet)(nil)
 )
 
 // Option configures an openapi ToolSet.
@@ -95,6 +99,13 @@ func WithExpander(expander headerExpander) Option {
 	return func(t *ToolSet) { t.expander = expander }
 }
 
+// WithURLTemplate records the unexpanded URL template (such as `${env.SPEC_URL}`)
+// alongside the resolved spec URL so SourceIdentity stays distinct across env-var
+// references without leaking secret values.
+func WithURLTemplate(urlTemplate string) Option {
+	return func(t *ToolSet) { t.urlTemplate = urlTemplate }
+}
+
 // New creates a new OpenAPI toolset from the given spec URL.
 func New(specURL string, headers map[string]string, opts ...Option) *ToolSet {
 	t := &ToolSet{
@@ -108,6 +119,13 @@ func New(specURL string, headers map[string]string, opts ...Option) *ToolSet {
 		opt(t)
 	}
 	return t
+}
+
+// SourceIdentity returns a stable, opaque identifier for deferred toolset persistence.
+func (t *ToolSet) SourceIdentity() string {
+	idInput := t.urlTemplate + "\x00" + tools.CanonicalEndpointURL(t.specURL)
+	sum := sha256.Sum256([]byte(idInput))
+	return fmt.Sprintf("openapi(digest=%s)", hex.EncodeToString(sum[:]))
 }
 
 // Instructions returns usage instructions for the OpenAPI toolset.

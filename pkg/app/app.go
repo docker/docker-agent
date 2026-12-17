@@ -261,7 +261,7 @@ func (a *App) SendFirstMessage() tea.Cmd {
 
 	cmds := []tea.Cmd{
 		func() tea.Msg {
-			// Use the shared PrepareUserMessage function for consistent attachment handling
+			// Use the shared PrepareSessionUserMessage function for consistent attachment and session state handling
 			userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, a.session, *a.firstMessage, a.firstMessageAttach)
 			if err != nil {
 				slog.Error("Failed to prepare first message", "error", err)
@@ -301,9 +301,10 @@ func (a *App) SendFirstMessage() tea.Cmd {
 	return tea.Sequence(cmds...)
 }
 
-// CurrentAgentTools returns the tools available to the current agent.
+// CurrentAgentTools returns the tools available to the current agent for the
+// active session.
 func (a *App) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
-	return a.runtime.CurrentAgentTools(ctx)
+	return runtime.ForSession(a.runtime, a.session).CurrentAgentTools(ctx)
 }
 
 // agentConfigProvider is an optional runtime capability: exposing an agent's

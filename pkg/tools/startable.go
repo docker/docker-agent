@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +20,41 @@ import (
 // error messages and warnings). The string must never contain secrets.
 type Describer interface {
 	Describe() string
+}
+
+// SourceIdentifier can be implemented by a ToolSet to provide a stable,
+// non-secret identity string for persisting activation source bindings across
+// restarts and configuration reordering.
+type SourceIdentifier interface {
+	SourceIdentity() string
+}
+
+// ToolSetSourceIdentity returns a stable, non-secret source identifier for ts
+// by walking wrappers via [As], falling back to [DescribeToolSet] and the
+// configured name, which tells apart toolsets of one type.
+func ToolSetSourceIdentity(ts ToolSet) string {
+	if id, ok := As[SourceIdentifier](ts); ok {
+		if s := id.SourceIdentity(); s != "" {
+			if _, selfNamed := id.(Named); !selfNamed {
+				if name := GetName(ts); name != "" && name != s && !containsSourceName(s, name) {
+					return s + " name=" + name
+				}
+			}
+			return s
+		}
+	}
+	desc := DescribeToolSet(ts)
+	if name := GetName(ts); name != "" && name != desc {
+		return desc + " name=" + name
+	}
+	return desc
+}
+
+func containsSourceName(identity, name string) bool {
+	token := "name=" + name
+	return strings.Contains(identity, token+" ") ||
+		strings.Contains(identity, token+")") ||
+		strings.HasSuffix(identity, token)
 }
 
 // DescribeToolSet returns a short description for ts suitable for user-visible

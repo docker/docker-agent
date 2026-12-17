@@ -184,9 +184,19 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
 	// Persist the root before tools can append root-owned state.
-	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
-	})
+	persistRoot := func(bool) error {
+		r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
+			return store.UpdateSession(ctx, sess)
+		})
+		return nil
+	}
+	// Acquire the scope before persisting so any store-side toolset activations
+	// (e.g. slash commands run against another row) are hydrated into the scope
+	// and mirrored onto sess rather than overwritten by UpdateSession. For a
+	// resumed run (continuing), keep the checkpoint authoritative while keeping
+	// any slash-command activations made since the session was read.
+	r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, r.teamAgents(), resume != nil)
+	_ = r.storeWithLiveToolsetState(ctx, sess, false, persistRoot)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)
@@ -202,6 +212,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
 	sink := &channelSink{ch: events}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
+	ctx = tools.WithStateScope(ctx, sess.ID)
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
@@ -287,6 +298,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
+		r.releaseSessionToolsetScope(ctx, sess)
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
@@ -584,6 +596,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 
 		r.emitAgentWarnings(a, sink)
+
+		r.hydrateSessionAgent(ctx, sess, a)
 
 		agentTools, err := r.getTools(ctx, sess, a, sessionSpan, sink, true)
 		if err != nil {
@@ -1231,6 +1245,9 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		loopSink.recall(own[min(messageCountBeforeTools, len(own)):], answer.Calls, agentTools)
 	}
 	stopRun, stopMsg := r.processToolCalls(ctx, sess, a, dispatchCalls, agentTools, loopSink, t.rec.journal())
+	if len(answer.Calls) > 0 {
+		r.saveAgentToolsetState(ctx, sess, a, r.runs == nil)
+	}
 	if err := t.rec.failure(); err != nil {
 		return turnExit, r.stopUnrecorded(ctx, sess, a, err, events), true
 	}
@@ -1676,7 +1693,8 @@ func (r *LocalRuntime) getTools(ctx context.Context, sess *session.Session, a *a
 	}
 
 	// Catalog tools ride through the same session filters below.
-	agentTools, err := listAgentTools(ctx, a)
+	listCtx := tools.WithDiscoveryTimeout(ctx, r.toolListTimeout)
+	agentTools, err := listAgentTools(listCtx, a)
 	if err == nil {
 		agentTools = filterExcludedTools(agentTools, sess.ExcludedTools)
 		agentTools = r.skillSubSessionTools(ctx, sess, a, agentTools)
