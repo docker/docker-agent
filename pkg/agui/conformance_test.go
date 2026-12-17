@@ -244,6 +244,65 @@ func TestInput_WarningsAreBounded(t *testing.T) {
 	assert.Contains(t, warnings[maxWarnings-1], "unknown part skipped")
 }
 
+// The bound is on the warnings about the input: the server's own notices are
+// sent whatever the client dropped.
+func TestInput_WarningsLeaveRoomForNotices(t *testing.T) {
+	t.Parallel()
+
+	prov := script(text("Hello"))
+	server := startServer(t, singleAgentTeam(prov), sqliteStore(t), RunOptions{})
+
+	messages := make([]any, 0, maxWarnings+9)
+	for range maxWarnings + 8 {
+		messages = append(messages, map[string]any{"role": "robot"})
+	}
+	messages = append(messages, userMsg("u1", "Hi"))
+	body, err := json.Marshal(map[string]any{
+		"threadId": "thread-1", "runId": "run-1", "messages": messages, "state": map[string]any{"a": 1},
+	})
+	require.NoError(t, err)
+
+	status, evts, errBody := server.post(t, string(body))
+	require.Equal(t, http.StatusOK, status, errBody)
+	warnings := warningsOf(evts)
+	require.Len(t, warnings, maxWarnings+2)
+	assert.Equal(t, stateDisabledWarning, warnings[maxWarnings])
+	assert.Equal(t, "8 more warning(s) omitted", warnings[maxWarnings+1])
+}
+
+// Dropped messages cost the decoding neither a warning past the bound nor a
+// message: the others keep their index in the input.
+func TestInput_DroppedMessagesAreBoundedAtDecoding(t *testing.T) {
+	t.Parallel()
+
+	const dropped = 5000
+	robots := strings.Repeat(`{"role":"robot"},`, dropped)
+	raw := `{"threadId":"t","runId":"r","messages":[` + robots + `{"id":"u1","role":"user","content":[{"type":"text","text":"Hi"},{"type":"sticker"}]}]}`
+
+	var warnings inputWarnings
+	_, history, err := decodeEnvelope(json.RawMessage(raw), &warnings)
+	require.NoError(t, err)
+	require.Len(t, history, 1)
+	assert.Equal(t, dropped, history[0].index)
+	assert.LessOrEqual(t, cap(history), 8)
+	assert.Len(t, warnings.list, maxWarnings)
+	assert.Equal(t, dropped-maxWarnings, warnings.omitted)
+
+	in, err := decodeRunInput(strings.NewReader(raw))
+	require.NoError(t, err)
+	assert.Len(t, in.warnings.list, maxWarnings)
+	assert.Equal(t, dropped-maxWarnings, in.warnings.omitted)
+	require.Len(t, in.newMessages, 1)
+	_, partWarnings := promptOf(in.newMessages)
+	assert.Equal(t, []string{fmt.Sprintf(`messages[%d].content[1]: unknown part skipped: type "sticker" is unknown`, dropped)}, partWarnings)
+
+	// An invalid message after dropped ones is named by its index in the input.
+	_, err = decodeRunInput(strings.NewReader(`{"threadId":"t","runId":"r","messages":[{"role":"robot"},{"role":"robot"},{"role":"user","content":"Hi"}]}`))
+	require.EqualError(t, err, "messages[2]: id is required")
+	_, err = decodeRunInput(strings.NewReader(`{"threadId":"t","runId":"r","messages":[{"role":"robot"},{"id":"t1","role":"tool","toolCallId":"c1","content":[{"text":"x"}]}]}`))
+	require.EqualError(t, err, "messages[1]: content[0]: type must be a string")
+}
+
 // A content part of an unknown type, the retired binary part included, is
 // skipped like a part the server cannot use: the model gets a placeholder
 // and nothing of the part is stored.

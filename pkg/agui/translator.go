@@ -20,7 +20,7 @@ import (
 const customEventPrefix = "docker-agent."
 
 const (
-	// maxWarnings bounds the warnings a run starts with.
+	// maxWarnings bounds the warnings about its input a run starts with.
 	maxWarnings     = 32
 	omittedWarnings = "%d more warning(s) omitted"
 )
@@ -82,9 +82,10 @@ type translator struct {
 	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
-	// warnings are sent once the run starts: the first maxWarnings, then the
-	// count of the others.
+	// warnings are sent once the run starts: of those about the input, the
+	// first maxWarnings, then the count of the others.
 	warnings        []*runtime.WarningEvent
+	inputWarnings   int
 	omittedWarnings int
 
 	text      streamedMessage
@@ -217,7 +218,7 @@ func newAbandonTranslator(sessionID, threadID, runID string, paused pausedCalls)
 // result, the calls it left get theirs.
 func (t *translator) stored(a *answers) {
 	for _, w := range a.warnings {
-		t.warn(w)
+		t.warnInput(w)
 	}
 	for _, wire := range a.answered {
 		if idx := slices.IndexFunc(t.calls, func(c *invocation) bool { return c.id == wire }); idx >= 0 {
@@ -642,12 +643,19 @@ func (t *translator) delivered(ev events.Event) {
 	}
 }
 
-func (t *translator) warn(message string) {
-	// A client chooses how many messages and parts are dropped.
-	if len(t.warnings) >= maxWarnings {
+// warnInput warns about the input. A client chooses how many messages and
+// parts are dropped: past the bound they are counted, and leave room for the
+// server's own notices.
+func (t *translator) warnInput(message string) {
+	if t.inputWarnings >= maxWarnings {
 		t.omittedWarnings++
 		return
 	}
+	t.inputWarnings++
+	t.warn(message)
+}
+
+func (t *translator) warn(message string) {
 	t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: message, SessionID: t.sessionID})
 }
 

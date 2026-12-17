@@ -434,9 +434,10 @@ func (s *server) handleRun(c echo.Context) error {
 // withInput gives tr the warnings about the input and the run's shared state
 // to stream, or warns that the server ignores the state the client sent.
 func (s *server) withInput(tr *translator, state *sharedState, in *runInput) {
-	for _, w := range in.warnings {
-		tr.warn(w)
+	for _, w := range in.warnings.list {
+		tr.warnInput(w)
 	}
+	tr.omittedWarnings += in.warnings.omitted
 	tr.state = state
 	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
 		tr.warn(stateDisabledWarning)

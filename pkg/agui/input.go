@@ -87,7 +87,30 @@ type runInput struct {
 	context []contextEntry
 	// warnings name the input the server serves without using it, never its
 	// content.
-	warnings []string
+	warnings inputWarnings
+}
+
+// inputWarnings are the first warnings an input earned and the count of the
+// others: the client chooses how many messages are dropped.
+type inputWarnings struct {
+	list    []string
+	omitted int
+}
+
+func (w *inputWarnings) addf(format string, args ...any) {
+	if len(w.list) >= maxWarnings {
+		w.omitted++
+		return
+	}
+	w.list = append(w.list, fmt.Sprintf(format, args...))
+}
+
+// wireMessage is a message of the input, with its index there: a dropped
+// message has none.
+type wireMessage struct {
+	types.Message
+
+	index int
 }
 
 // decodeRunInput reads and validates a RunAgentInput.
@@ -110,19 +133,18 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		return nil, errors.New("request body must be a RunAgentInput object")
 	}
 
-	var warnings []string
+	var warnings inputWarnings
 	versionWarning, err := checkProtocolVersion(raw)
 	if err != nil {
 		return nil, err
 	}
 	if versionWarning != "" {
-		warnings = append(warnings, versionWarning)
+		warnings.addf("%s", versionWarning)
 	}
-	in, dropped, err := decodeEnvelope(raw)
+	in, history, err := decodeEnvelope(raw, &warnings)
 	if err != nil {
 		return nil, err
 	}
-	warnings = append(warnings, dropped...)
 
 	if err := validateID("threadId", in.ThreadID); err != nil {
 		return nil, err
@@ -154,11 +176,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	// and the tool messages of the last turn, are read.
 	var tail, results []int
 	var callIDs []string
-	for i, m := range in.Messages {
-		if m.Role == "" {
-			// Dropped: unknown to this version.
-			continue
-		}
+	// tail and results hold positions in history.
+	for pos, m := range history {
+		i := m.index
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
 		}
@@ -173,10 +193,10 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		}
 		switch m.Role {
 		case types.RoleUser:
-			tail = append(tail, i)
+			tail = append(tail, pos)
 		case types.RoleTool:
 			// The client adds its answers after the calls it ran.
-			results = append(results, i)
+			results = append(results, pos)
 		case types.RoleAssistant:
 			if len(tail) > 0 {
 				// User messages started a new turn.
@@ -194,8 +214,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 
 	messages := make([]userMessage, 0, len(tail))
 	seen := make(map[string]bool, len(tail))
-	for _, i := range tail {
-		m := in.Messages[i]
+	for _, pos := range tail {
+		m := history[pos]
+		i := m.index
 		if seen[m.ID] {
 			return nil, fmt.Errorf("messages[%d]: duplicate id %q", i, m.ID)
 		}
@@ -210,7 +231,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		messages = append(messages, userMessage{id: m.ID, index: i, parts: parts})
 	}
 
-	toolResults, err := decodeToolMessages(in.Messages, results)
+	toolResults, err := decodeToolMessages(history, results)
 	if err != nil {
 		return nil, err
 	}
@@ -223,11 +244,11 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	}, nil
 }
 
-// decodeEnvelope decodes a RunAgentInput whose messages of an unknown role are
-// dropped, with a warning each: AG-UI has a reader drop a union member it does
-// not recognise, whatever its fields hold. A dropped message keeps its index,
-// with an empty role.
-func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) {
+// decodeEnvelope decodes a RunAgentInput, its messages apart: one of an
+// unknown role is dropped, with a warning, as AG-UI has a reader drop a union
+// member it does not recognise, whatever its fields hold. The others keep
+// their index in the input.
+func decodeEnvelope(raw json.RawMessage, warnings *inputWarnings) (types.RunAgentInput, []wireMessage, error) {
 	var in types.RunAgentInput
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
@@ -253,8 +274,7 @@ func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) 
 		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
 	}
 
-	var warnings []string
-	in.Messages = make([]types.Message, len(items))
+	var messages []wireMessage
 	for i, item := range items {
 		var head map[string]json.RawMessage
 		if err := json.Unmarshal(item, &head); err != nil || head == nil {
@@ -266,7 +286,7 @@ func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) 
 		}
 		if !slices.Contains(knownRoles, role) {
 			// The role is the client's: bounded, quoted.
-			warnings = append(warnings, fmt.Sprintf("messages[%d]: message of unknown role %.64q dropped", i, role))
+			warnings.addf("messages[%d]: message of unknown role %.64q dropped", i, role)
 			continue
 		}
 		_, hasMetadata := head["metadata"]
@@ -285,11 +305,13 @@ func decodeEnvelope(raw json.RawMessage) (types.RunAgentInput, []string, error) 
 			}
 			item = encoded
 		}
-		if err := json.Unmarshal(item, &in.Messages[i]); err != nil {
+		message := wireMessage{index: i}
+		if err := json.Unmarshal(item, &message.Message); err != nil {
 			return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
 		}
+		messages = append(messages, message)
 	}
-	return in, warnings, nil
+	return in, messages, nil
 }
 
 // readContent keeps of a message's content the fields the server reads. The
@@ -365,13 +387,14 @@ func decodeState(raw json.RawMessage) (state any, size int, unset bool, err erro
 	return state, len(jsonpatch.Encode(state)), unset, nil
 }
 
-// decodeToolMessages validates the tool messages at indexes. Clients place a
+// decodeToolMessages validates the tool messages at positions. Clients place a
 // result after the message of its call, not necessarily at the end.
-func decodeToolMessages(msgs []types.Message, indexes []int) ([]toolMessage, error) {
-	out := make([]toolMessage, 0, len(indexes))
-	seen := make(map[string]bool, len(indexes))
-	for _, i := range indexes {
-		m := msgs[i]
+func decodeToolMessages(msgs []wireMessage, positions []int) ([]toolMessage, error) {
+	out := make([]toolMessage, 0, len(positions))
+	seen := make(map[string]bool, len(positions))
+	for _, pos := range positions {
+		m := msgs[pos]
+		i := m.index
 		if err := validateID(fmt.Sprintf("messages[%d].toolCallId", i), m.ToolCallID); err != nil {
 			return nil, err
 		}
