@@ -73,7 +73,12 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	}
 	// Harness labels are not models.dev identities and carry no resolved
 	// capabilities; capability-gated transforms skip on nil.
-	messages = r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID, nil, messages)
+	messages = r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID, nil, false, messages)
+	// A harness keeps its own conversation, where a prompt stays.
+	if chat.HasUnstored(messages) {
+		messages = slices.DeleteFunc(slices.Clone(messages), func(m chat.Message) bool { return m.Unstored })
+		events.Emit(Warning(fmt.Sprintf("Agent %s runs on an external harness, which keeps its own conversation: the context given for this request only was not sent to it.", a.Name()), a.Name()))
+	}
 	prompt := strings.TrimSpace(harnessPrompt(messages))
 	if prompt == "" {
 		msg := "cannot run external harness without a user prompt"

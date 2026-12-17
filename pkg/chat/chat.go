@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -147,6 +148,19 @@ type Message struct {
 	// session sets on assembled copies, strips on ingestion and keeps
 	// JSON-serialized so it survives before_llm_call hook rewrites.
 	TurnScoped bool `json:"turn_scoped,omitempty"`
+
+	// Unstored marks a message given for this request only: nothing may
+	// store it or replay it on a later request. A provider that records
+	// request state (Anthropic cache_preserving_updates, OpenAI WebSocket
+	// response chaining) sends the request without recording it, and an
+	// external harness, which keeps its own conversation, is not given the
+	// message. Request-assembly state, like TurnScoped.
+	Unstored bool `json:"unstored,omitempty"`
+}
+
+// HasUnstored reports whether a request carries an [Message.Unstored] message.
+func HasUnstored(messages []Message) bool {
+	return slices.ContainsFunc(messages, func(m Message) bool { return m.Unstored })
 }
 
 // MessageFile is the legacy file attachment shape kept for stored sessions.
@@ -244,6 +258,10 @@ type Usage struct {
 	ReasoningTokens   int64 `json:"reasoning_tokens,omitempty"`
 	// ServiceTier is the actual processing tier reported by the provider, not the requested tier.
 	ServiceTier string `json:"service_tier,omitempty"`
+	// InputUnreported and OutputUnreported mark a count the provider left out
+	// of its report: InputTokens or OutputTokens is then not a reported zero.
+	InputUnreported  bool `json:"input_unreported,omitempty"`
+	OutputUnreported bool `json:"output_unreported,omitempty"`
 }
 
 // UsageAttempt is one attempt of a response a server fallback spread across
@@ -281,6 +299,8 @@ func (u *Usage) Add(other *Usage) {
 	u.CachedInputTokens += other.CachedInputTokens
 	u.CacheWriteTokens += other.CacheWriteTokens
 	u.ReasoningTokens += other.ReasoningTokens
+	u.InputUnreported = u.InputUnreported || other.InputUnreported
+	u.OutputUnreported = u.OutputUnreported || other.OutputUnreported
 }
 
 // MessageStream interface represents a stream of chat completions

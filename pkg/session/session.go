@@ -1058,6 +1058,7 @@ func (s *Session) addMessageLocked(msg *Message) int {
 		// future prompt assembly.
 		msg.Message.CacheControl = false
 		msg.Message.TurnScoped = false
+		msg.Message.Unstored = false
 	}
 	s.Messages = append(s.Messages, NewMessageItem(msg))
 	return len(s.Messages) - 1

@@ -145,7 +145,7 @@ func (c *Client) createBetaStream(
 		params.Betas = append(params.Betas, nativeCompactionBeta)
 	}
 	var requestContext json.RawMessage
-	if cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) {
+	if c.recordsConversationUpdates(messages) {
 		updates, err := applyConversationUpdates(ctx, c.ModelConfig.Model, &params, messages, transient)
 		if err != nil {
 			return nil, err

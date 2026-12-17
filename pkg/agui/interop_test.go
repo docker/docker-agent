@@ -40,11 +40,11 @@ func TestInterop_SDKClientConsumesStream(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 	frames, errs, err := client.Stream(sse.StreamOptions{
 		Context: t.Context(),
-		Payload: types.RunAgentInput{
+		Payload: sdkInput(types.RunAgentInput{
 			ThreadID: "thread-1",
 			RunID:    "run-1",
 			Messages: []types.Message{{ID: "u1", Role: types.RoleUser, Content: "Research this"}},
-		},
+		}),
 	})
 	require.NoError(t, err)
 
@@ -91,7 +91,7 @@ func TestInterop_SDKClientResolvesInterrupt(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 	stream := func(input types.RunAgentInput) []events.Event {
 		t.Helper()
-		frames, errs, err := client.Stream(sse.StreamOptions{Context: t.Context(), Payload: input})
+		frames, errs, err := client.Stream(sse.StreamOptions{Context: t.Context(), Payload: sdkInput(input)})
 		require.NoError(t, err)
 		decoder := events.NewEventDecoder(nil)
 		var decoded []events.Event
@@ -154,6 +154,15 @@ type referenceClient struct {
 	messages          []types.Message
 }
 
+// sdkInput is input as AG-UI 1.0 allows it: the SDK writes an unset context
+// as null, which is not an array.
+func sdkInput(input types.RunAgentInput) types.RunAgentInput {
+	if input.Context == nil {
+		input.Context = []types.Context{}
+	}
+	return input
+}
+
 func newReferenceClient(t *testing.T, url string) *referenceClient {
 	t.Helper()
 	client := sse.NewClient(sse.Config{Endpoint: url, ReadTimeout: 30 * time.Second})
@@ -181,7 +190,7 @@ func (c *referenceClient) run(input types.RunAgentInput) ([]events.Event, error)
 	if err := c.checkCoverage(input.Resume); err != nil {
 		return nil, err
 	}
-	frames, errs, err := c.client.Stream(sse.StreamOptions{Context: t.Context(), Payload: input})
+	frames, errs, err := c.client.Stream(sse.StreamOptions{Context: t.Context(), Payload: sdkInput(input)})
 	if err != nil {
 		return nil, err
 	}

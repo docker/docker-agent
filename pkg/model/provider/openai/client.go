@@ -835,6 +835,8 @@ func (c *Client) CreateResponseStream(
 	transport := getTransport(&c.ModelConfig)
 
 	switch {
+	case chat.HasUnstored(messages):
+		// A WebSocket response is chained to the next one, with its input.
 	case webSocketEnabled(&c.ModelConfig, &c.ModelOptions):
 		stream, err := c.createWebSocketStream(ctx, params)
 		if err != nil {
