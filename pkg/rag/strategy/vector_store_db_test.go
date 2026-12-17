@@ -306,6 +306,9 @@ func TestSearchSimilarVectors_RanksAcrossFilesAndLimits(t *testing.T) {
 			results, err := db.SearchSimilarVectors(ctx, []float64{1, 0, 0}, 2)
 			require.NoError(t, err)
 			require.Len(t, results, 2, "limit is applied after ranking")
+			for _, result := range results {
+				assert.Nil(t, result.Embedding, "ranked results must not retain raw vectors")
+			}
 			assert.Equal(t, "/x.txt", results[0].SourcePath)
 			assert.Equal(t, "/x.txt_0", results[0].ID)
 			assert.InDelta(t, 1.0, results[0].Similarity, 1e-9)

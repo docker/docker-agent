@@ -45,6 +45,7 @@ type vectorStoreDB interface {
 type VectorSearchResultData struct {
 	database.Document
 
+	// Deprecated: Search results no longer retain raw vectors. This field is always nil.
 	Embedding      []float64
 	EmbeddingInput string // Only populated for semantic-embeddings
 	Similarity     float64

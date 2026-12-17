@@ -241,7 +241,6 @@ func (d *sqliteVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbeddin
 		similarity := database.CosineSimilarity(queryEmbedding, embedding)
 		results = append(results, VectorSearchResultData{
 			Document:       doc,
-			Embedding:      embedding,
 			EmbeddingInput: embeddingInput.String,
 			Similarity:     similarity,
 		})
