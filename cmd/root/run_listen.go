@@ -41,18 +41,58 @@ func (f *runExecFlags) recallCoordinatorOpt(ctx context.Context, rt runtime.Runt
 	if !exposed {
 		sm = server.NewSessionManager(ctx, nil, rt.SessionStore(), 0, &f.runConfig, server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot))
 	}
-	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
-	return withCoordinator(attachment, exposed), attachment.Detach
+	return bindCoordinator(ctx, sm, rt, sess, exposed)
 }
 
-func withCoordinator(attachment *server.RuntimeAttachment, exposed bool) app.Opt {
-	return func(a *app.App) {
-		app.WithStreamGuard(attachment)(a)
+func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.Runtime, sess *session.Session, exposed bool) (app.Opt, func()) {
+	var mu sync.Mutex
+	current := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	wire := func(attachment *server.RuntimeAttachment, a *app.App) {
+		a.SetStreamGuard(attachment)
 		if exposed {
 			registerAppEventSource(attachment, a)
 		}
 		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
 	}
+
+	opt := func(a *app.App) {
+		mu.Lock()
+		att := current
+		mu.Unlock()
+		if att != nil {
+			wire(att, a)
+		}
+		app.WithOnSessionChange(func(changeCtx context.Context, a *app.App, newSess *session.Session) {
+			if newSess == nil {
+				return
+			}
+			mu.Lock()
+			prev := current
+			current = nil
+			mu.Unlock()
+			if prev != nil {
+				prev.Detach()
+			}
+			next := sm.AttachRuntime(changeCtx, newSess.ID, rt, newSess)
+			mu.Lock()
+			current = next
+			mu.Unlock()
+			wire(next, a)
+		})(a)
+	}
+
+	detach := func() {
+		mu.Lock()
+		att := current
+		current = nil
+		mu.Unlock()
+		if att != nil {
+			att.Detach()
+		}
+	}
+
+	return opt, detach
 }
 
 // registerAppEventSource exposes an App's runtime events on the control
@@ -79,11 +119,11 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 	}
 
 	sm := server.NewSessionManager(ctx, nil, rt.SessionStore(), 0, &f.runConfig, server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot))
-	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 	// Publish the serving manager so sessions spawned later (TUI tabs) attach
 	// to it too (see recallCoordinatorOpt). Set before the TUI starts, so no
 	// spawn can race it.
 	f.listenSM = sm
+	opt, detach := bindCoordinator(ctx, sm, rt, sess, true)
 
 	ln, err := server.Listen(ctx, f.listenAddr)
 	if err != nil {
@@ -117,7 +157,7 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 		}
 	}()
 
-	return withCoordinator(attachment, true), attachment.Detach, nil
+	return opt, detach, nil
 }
 
 // detachOnClose runs detach before cleanup, once, so a closed tab stops being

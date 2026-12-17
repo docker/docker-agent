@@ -280,6 +280,12 @@ type Session struct {
 	clock func() time.Time `json:"-"`
 	idgen func() string    `json:"-"`
 
+	// inheritedCostOffset holds the portion of committed cost inherited across
+	// a same-ID attachment handoff that is not represented in this session's
+	// current item history, so persistenceCostLocked preserves both the
+	// inherited total and any new costs billed after handoff. Protected by mu.
+	inheritedCostOffset float64 `json:"-"`
+
 	// ID is the unique identifier for the session
 	ID string `json:"id"`
 
@@ -1010,7 +1016,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	workingDir := src.WorkingDir
 	sendUserMessage := src.SendUserMessage
 	maxIterations := src.MaxIterations
-	starred := src.Starred
 	inputTokens := src.InputTokens
 	outputTokens := src.OutputTokens
 	cost := src.persistenceCostLocked()
@@ -1034,10 +1039,12 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.WorkingDir = workingDir
 	s.SendUserMessage = sendUserMessage
 	s.MaxIterations = maxIterations
-	s.Starred = starred
+	// Starred is updated directly in the store (SetSessionStarred) rather than
+	// on the live session, so preserve the replacement's loaded value.
 	s.InputTokens = inputTokens
 	s.OutputTokens = outputTokens
 	s.Cost = cost
+	s.inheritedCostOffset = max(0, cost-s.totalCostLocked())
 	s.Permissions = perms
 	s.Attributes = attrs
 	s.AgentModelOverrides = overrides

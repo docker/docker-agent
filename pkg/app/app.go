@@ -64,7 +64,9 @@ type App struct {
 	titleGenerating        atomic.Bool                 // True when title generation is in progress
 	titleGen               titleGenerator              // Title generator for local runtime (nil for remote)
 	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
-	streamGuard            sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	streamGuardMu          sync.RWMutex
+	streamGuard            sync.Locker                                   // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	onSessionChange        func(context.Context, *App, *session.Session) // Invoked when NewSession/ReplaceSession switches a.session so an attached SessionManager can rebind its RuntimeAttachment
 
 	eventGeneration atomic.Uint64
 	startOnce       sync.Once
@@ -149,7 +151,38 @@ func WithSnapshotController(c builtins.SnapshotController) Opt {
 // is safe.
 func WithStreamGuard(l sync.Locker) Opt {
 	return func(a *App) {
-		a.streamGuard = l
+		a.SetStreamGuard(l)
+	}
+}
+
+// WithOnSessionChange registers a hook called whenever NewSession or
+// ReplaceSession switches the App's active session. Callers that attach the
+// App to a SessionManager use it to rebind the RuntimeAttachment, stream
+// guard, and control-plane registrations to the new session.
+func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
+	return func(a *App) {
+		a.onSessionChange = fn
+	}
+}
+
+// SetStreamGuard replaces the stream guard held around direct RunStream calls
+// and title persistence.
+func (a *App) SetStreamGuard(l sync.Locker) {
+	a.streamGuardMu.Lock()
+	a.streamGuard = l
+	a.streamGuardMu.Unlock()
+}
+
+func (a *App) currentStreamGuard() sync.Locker {
+	a.streamGuardMu.RLock()
+	guard := a.streamGuard
+	a.streamGuardMu.RUnlock()
+	return guard
+}
+
+func (a *App) notifySessionChange(ctx context.Context, sess *session.Session) {
+	if a.onSessionChange != nil {
+		a.onSessionChange(ctx, a, sess)
 	}
 }
 
@@ -603,6 +636,7 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	// If this is the first message and no title exists, start local title
 	// generation once the stream guard confirms the session still exists.
@@ -612,14 +646,18 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	}
 
 	go func() {
-		release, ok := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
 		if !ok {
 			a.rejectDirectRun(ctx, sess, titleNeeded)
 			return
 		}
 		defer release()
 		if titleNeeded {
-			go a.generateTitle(ctx, sess, []string{message})
+			if sess.TitleSnapshot() == "" {
+				go a.generateTitleWithGuard(ctx, sess, guard, []string{message})
+			} else {
+				a.titleGenerating.Store(false)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -983,15 +1021,19 @@ type deletableStreamGuard interface {
 // SessionManager.RunSession already uses so a concurrent AddMessage/
 // UpdateMessage/RunSession sees this stream as busy the same way (#3590).
 func (a *App) acquireStreamGuard() (func(), bool) {
-	if a.streamGuard == nil {
+	return a.acquireStreamGuardFor(a.currentStreamGuard())
+}
+
+func (a *App) acquireStreamGuardFor(guard sync.Locker) (func(), bool) {
+	if guard == nil {
 		return func() {}, true
 	}
-	a.streamGuard.Lock()
-	if g, ok := a.streamGuard.(deletableStreamGuard); ok && g.Deleted() {
-		a.streamGuard.Unlock()
+	guard.Lock()
+	if g, ok := guard.(deletableStreamGuard); ok && g.Deleted() {
+		guard.Unlock()
 		return func() {}, false
 	}
-	return a.streamGuard.Unlock, true
+	return guard.Unlock, true
 }
 
 // rejectDirectRun finishes a Run, Retry or RunWithMessage whose stream guard
@@ -1015,9 +1057,9 @@ type titlePersistenceGuard interface {
 	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
 }
 
-func (a *App) persistGeneratedTitle(ctx context.Context, sess *session.Session, title string) (bool, error) {
+func (a *App) persistGeneratedTitle(ctx context.Context, sess *session.Session, guard sync.Locker, title string) (bool, error) {
 	persist := func() error { return a.runtime.UpdateSessionTitle(ctx, sess, title) }
-	if g, ok := a.streamGuard.(titlePersistenceGuard); ok {
+	if g, ok := guard.(titlePersistenceGuard); ok {
 		// The runtime sets the title before writing it, so a failed write is
 		// rolled back under the guard, before a same-ID replacement can inherit it.
 		persistOrRollback := func() error {
@@ -1058,9 +1100,10 @@ func (a *App) Retry(ctx context.Context, cancel context.CancelFunc) {
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release, ok := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
 		if !ok {
 			a.rejectDirectRun(ctx, sess, false)
 			return
@@ -1092,6 +1135,7 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	// If this is the first message and no title exists, start local title
 	// generation once the stream guard confirms the session still exists.
@@ -1112,14 +1156,18 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	}
 
 	go func() {
-		release, ok := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
 		if !ok {
 			a.rejectDirectRun(ctx, sess, titleNeeded)
 			return
 		}
 		defer release()
 		if titleNeeded {
-			go a.generateTitle(ctx, sess, []string{userMessage})
+			if sess.TitleSnapshot() == "" {
+				go a.generateTitleWithGuard(ctx, sess, guard, []string{userMessage})
+			} else {
+				a.titleGenerating.Store(false)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -1491,6 +1539,7 @@ func (a *App) NewSession() {
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
 	a.session = sess
+	a.notifySessionChange(a.ctx(), sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -1963,6 +2012,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel = nil
 	}
 	a.session = sess
+	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -2140,6 +2190,10 @@ func (a *App) IsTitleGenerating() bool {
 // This method always clears the titleGenerating flag when done (success or failure).
 // It should be called in a goroutine.
 func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMessages []string) {
+	a.generateTitleWithGuard(ctx, sess, a.currentStreamGuard(), userMessages)
+}
+
+func (a *App) generateTitleWithGuard(ctx context.Context, sess *session.Session, guard sync.Locker, userMessages []string) {
 	// Always clear the flag when done, whether success or failure
 	defer a.titleGenerating.Store(false)
 
@@ -2165,7 +2219,7 @@ func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMess
 	}
 
 	// Persist the title
-	live, err := a.persistGeneratedTitle(ctx, sess, title)
+	live, err := a.persistGeneratedTitle(ctx, sess, guard, title)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
 		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, sess.TitleSnapshot()))
@@ -2205,7 +2259,9 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 			}
 		}
 
-		go a.generateTitle(ctx, a.session, userMessages)
+		sess := a.session
+		guard := a.currentStreamGuard()
+		go a.generateTitleWithGuard(ctx, sess, guard, userMessages)
 		return nil
 	}
 

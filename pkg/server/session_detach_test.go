@@ -1419,3 +1419,195 @@ func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 		})
 	}
 }
+
+func TestHandoff_PreservesCommittedCostWithEvaluations(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	c1 := 0.25
+	c2 := 0.75
+	sess := session.New()
+	sess.AddEvaluation(&session.Evaluation{ID: "eval-1", Cost: &c1})
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	// Replacement was loaded before a later billed evaluation landed on prev.
+	replacementSess := sess.Clone()
+	sess.AddEvaluation(&session.Evaluation{ID: "eval-2", Cost: &c2})
+	require.InDelta(t, 1.0, sess.TotalCost(), 1e-9)
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, replacementSess)
+	waitForHandoff(replacement)
+	old.Detach()
+
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.0, stored.Cost, 1e-9, "rename on replacement must not regress committed cost when evaluation history is incomplete")
+
+	replacement.Detach()
+}
+
+func TestHandoff_PreservesStoreOnlyStarUpdate(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	liveSess := sess.Clone()
+	old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, liveSess)
+
+	// SetSessionStarred updates only the store, not the old live session.
+	require.NoError(t, sm.SetSessionStarred(ctx, sess.ID, true))
+	require.False(t, liveSess.Starred)
+
+	loaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	require.True(t, loaded.Starred)
+
+	replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, loaded)
+	waitForHandoff(replacement)
+	old.Detach()
+
+	assert.True(t, loaded.Starred, "handoff must not overwrite a store-only star update")
+	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	stored, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.True(t, stored.Starred, "rename after handoff must preserve the starred state")
+
+	replacement.Detach()
+}
+
+func TestHandoff_SharedSessionClearsPrebuiltRuntimeModel(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &gatedUpdateStore{
+		Store:   session.NewInMemorySessionStore(),
+		entered: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	sess := session.New()
+	sess.SetAgentModelOverride("root", "openai/gpt-4o")
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	oldRT := newModelSwitchingRuntime(nil)
+	require.NoError(t, oldRT.SetAgentModel(ctx, "root", "openai/gpt-4o"))
+	old := sm.AttachRuntime(ctx, sess.ID, oldRT, sess)
+
+	cleared := make(chan error, 1)
+	go func() {
+		_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "")
+		cleared <- err
+	}()
+	<-store.entered
+
+	// Replacement reuses prev.session with a prebuilt runtime that still has the override.
+	newRT := newModelSwitchingRuntime(nil)
+	require.NoError(t, newRT.SetAgentModel(ctx, "root", "openai/gpt-4o"))
+	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, sess)
+
+	close(store.release)
+	require.NoError(t, <-cleared)
+	waitForHandoff(replacement)
+	old.Detach()
+
+	_, has := newRT.agentModel("root")
+	assert.False(t, has, "shared-session handoff must clear the override on a prebuilt replacement runtime")
+	replacement.Detach()
+}
+
+func TestHandoff_QueuedDirectRunSkipsTitleWhenInherited(t *testing.T) {
+	t.Parallel()
+
+	for _, viaMessage := range []bool{false, true} {
+		name := "Run"
+		if viaMessage {
+			name = "RunWithMessage"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := &gatedUpdateStore{
+				Store:   session.NewInMemorySessionStore(),
+				entered: make(chan struct{}),
+				release: make(chan struct{}),
+			}
+			sess := session.New()
+			require.NoError(t, store.AddSession(ctx, sess))
+
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+			titled := make(chan error, 1)
+			go func() { titled <- sm.UpdateSessionTitle(ctx, sess.ID, "Inherited Title") }()
+			<-store.entered
+
+			replacementSess := sess.Clone()
+			replacementRT := &runStreamRecordingRuntime{fakeRuntime: &fakeRuntime{}, store: store}
+			replacement := sm.AttachRuntime(ctx, sess.ID, replacementRT, replacementSess)
+			titleGen := &gatedTitleGenerator{}
+			directApp := app.New(ctx, replacementRT, replacementSess, app.WithStreamGuard(replacement), app.WithTitleGenerator(titleGen))
+
+			runCtx, runCancel := context.WithCancel(ctx)
+			defer runCancel()
+			if viaMessage {
+				directApp.RunWithMessage(runCtx, runCancel, session.UserMessage("hello"))
+			} else {
+				directApp.Run(runCtx, runCancel, "hello", nil)
+			}
+
+			close(store.release)
+			require.NoError(t, <-titled)
+			waitForHandoff(replacement)
+			old.Detach()
+
+			require.Eventually(t, func() bool {
+				return replacementRT.calls.Load() == 1
+			}, 5*time.Second, 10*time.Millisecond)
+
+			assert.Zero(t, titleGen.calls.Load(), "queued direct run must not generate a title after inheriting one")
+			assert.Equal(t, "Inherited Title", replacementSess.TitleSnapshot())
+			assert.False(t, directApp.IsTitleGenerating(), "titleGenerating flag must be cleared when inherited title skips generation")
+
+			replacement.Detach()
+		})
+	}
+}
+
+func TestDetachRuntime_HandoffPreservesCostBilledAfterHandoff(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	c1, c2, c3 := 0.25, 0.75, 0.5
+
+	s := session.New()
+	s.AddEvaluation(&session.Evaluation{ID: "e1", Cost: &c1})
+	require.NoError(t, store.AddSession(ctx, s))
+
+	r := s.Clone()
+	s.AddEvaluation(&session.Evaluation{ID: "e2", Cost: &c2})
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	old := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, s)
+	rep := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, r)
+	waitForHandoff(rep)
+	old.Detach()
+
+	r.AddEvaluation(&session.Evaluation{ID: "e3", Cost: &c3})
+	require.NoError(t, sm.UpdateSessionTitle(ctx, s.ID, "x"))
+
+	got, err := store.GetSession(ctx, s.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.5, got.Cost, 1e-9, "cost billed after handoff must be added on top of inherited cost")
+
+	rep.Detach()
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -29,6 +30,7 @@ type recallRuntime struct {
 
 	store         session.Store
 	recallHandler runtime.RecallHandler
+	runCalls      atomic.Int32
 }
 
 func (r *recallRuntime) SessionStore() session.Store { return r.store }
@@ -41,6 +43,17 @@ func (r *recallRuntime) SetRecallHandler(handler runtime.RecallHandler) {
 // and registers event sinks; the embedded nil Runtime would panic, so the bare
 // recall fixture stubs them out.
 func (r *recallRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {}
+
+func (r *recallRuntime) ResetStartupInfo() {}
+
+func (r *recallRuntime) CurrentAgentName(context.Context) string { return "root" }
+
+func (r *recallRuntime) RunStream(_ context.Context, _ *session.Session) <-chan runtime.Event {
+	r.runCalls.Add(1)
+	ch := make(chan runtime.Event)
+	close(ch)
+	return ch
+}
 
 func (r *recallRuntime) OnToolsChanged(func(runtime.Event)) {}
 
@@ -239,4 +252,136 @@ func TestInitialAndSpawnedTabCloseDetachFromListenManager(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(flags.listenSM.GetActiveSessions()) == 0
 	}, 5*time.Second, 10*time.Millisecond, "closing the spawned tab must detach it")
+}
+
+func TestBindCoordinator_RebindsOnNewSessionAndReplaceSession(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	store := session.NewInMemorySessionStore()
+	initialSess := session.New()
+	require.NoError(t, store.AddSession(ctx, initialSess))
+
+	rt := &recallRuntime{store: store}
+	flags, _ := testListenFlags(t)
+	flags.agentName = "root"
+
+	coordinatorOpt, detach, err := flags.startSessionCoordinator(ctx, cli.NewPrinter(io.Discard), rt, initialSess)
+	require.NoError(t, err)
+	defer detach()
+
+	a := app.New(ctx, rt, initialSess, coordinatorOpt)
+	require.Equal(t, []string{initialSess.ID}, activeSessionIDs(flags.listenSM))
+
+	// /clear switches the App to a brand-new session.
+	a.NewSession()
+	clearedSess := a.Session()
+	require.NotEqual(t, initialSess.ID, clearedSess.ID)
+	require.NoError(t, store.AddSession(ctx, clearedSess))
+	require.Equal(t, []string{clearedSess.ID}, activeSessionIDs(flags.listenSM))
+
+	// Deleting the old session must not mark the new session's attachment deleted.
+	require.NoError(t, flags.listenSM.DeleteSession(ctx, initialSess.ID))
+	assert.Equal(t, []string{clearedSess.ID}, activeSessionIDs(flags.listenSM))
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	a.Run(runCtx, runCancel, "turn on new session", nil)
+	require.Eventually(t, func() bool {
+		return rt.runCalls.Load() == 1
+	}, 5*time.Second, 10*time.Millisecond, "direct run on cleared session must not be rejected after deleting old session")
+
+	// In-place session load switches the App again.
+	loadedSess := session.New()
+	require.NoError(t, store.AddSession(ctx, loadedSess))
+	a.ReplaceSession(ctx, loadedSess)
+	require.Equal(t, []string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+
+	// Deleting the previously cleared session must leave the loaded session attached.
+	require.NoError(t, flags.listenSM.DeleteSession(ctx, clearedSess.ID))
+	assert.Equal(t, []string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+
+	runCtx2, runCancel2 := context.WithCancel(ctx)
+	defer runCancel2()
+	a.Run(runCtx2, runCancel2, "turn on loaded session", nil)
+	require.Eventually(t, func() bool {
+		return rt.runCalls.Load() == 2
+	}, 5*time.Second, 10*time.Millisecond, "direct run on loaded session must not be rejected after deleting previous session")
+
+	// Closing the tab detaches the latest active session.
+	detach()
+	assert.Empty(t, activeSessionIDs(flags.listenSM))
+}
+
+type gatedRecallTitleGen struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (g *gatedRecallTitleGen) Generate(context.Context, string, []string) (string, error) {
+	close(g.entered)
+	<-g.release
+	return "generated", nil
+}
+
+func (r *recallRuntime) UpdateSessionTitle(ctx context.Context, s *session.Session, title string) error {
+	s.SetTitle(title)
+	return r.store.UpdateSession(ctx, s)
+}
+
+func TestBindCoordinator_PreservesRecallHandlerAfterNewSession(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	store := session.NewInMemorySessionStore()
+	s := session.New()
+	require.NoError(t, store.AddSession(ctx, s))
+
+	rt := &recallRuntime{store: store}
+	flags, _ := testListenFlags(t)
+	opt, detach, err := flags.startSessionCoordinator(ctx, cli.NewPrinter(io.Discard), rt, s)
+	require.NoError(t, err)
+	defer detach()
+
+	a := app.New(ctx, rt, s, opt)
+	require.NotNil(t, rt.recallHandler)
+
+	a.NewSession()
+	assert.NotNil(t, rt.recallHandler, "recall handler must remain registered after /clear")
+}
+
+func TestBindCoordinator_LateTitleAfterClearAndDeleteDoesNotRecreateSession(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	store := session.NewInMemorySessionStore()
+	s := session.New()
+	s.AddMessage(session.UserMessage("hi"))
+	require.NoError(t, store.AddSession(ctx, s))
+
+	rt := &recallRuntime{store: store}
+	flags, _ := testListenFlags(t)
+	opt, detach, err := flags.startSessionCoordinator(ctx, cli.NewPrinter(io.Discard), rt, s)
+	require.NoError(t, err)
+	defer detach()
+
+	g := &gatedRecallTitleGen{entered: make(chan struct{}), release: make(chan struct{})}
+	a := app.New(ctx, rt, s, opt, app.WithTitleGenerator(g))
+
+	require.NoError(t, a.RegenerateSessionTitle(ctx))
+	<-g.entered
+
+	a.NewSession()
+	require.NoError(t, flags.listenSM.DeleteSession(ctx, s.ID))
+	close(g.release)
+
+	require.Eventually(t, func() bool { return !a.IsTitleGenerating() }, 5*time.Second, 5*time.Millisecond)
+	_, err = store.GetSession(ctx, s.ID)
+	assert.Error(t, err, "late title generation must not recreate the deleted session")
 }

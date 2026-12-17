@@ -59,6 +59,7 @@ type activeRuntimes struct {
 	handoffMu      sync.Mutex
 	handoffWaiting bool
 	handoffCommits []func(*session.Session)
+	clearedModels  map[string]struct{}
 
 	// Protected by SessionManager.mux: carry an in-flight DeleteSession outcome
 	// across a same-ID replacement chain.
@@ -91,6 +92,21 @@ func (rs *activeRuntimes) unlockModelSwitch(commits ...func(*session.Session)) {
 		}
 	}
 	rs.modelSwitch.Unlock()
+}
+
+// recordClearedModel remembers that agent's model override was explicitly
+// cleared on this attachment so a same-ID replacement sharing the same
+// *session.Session still clears the override on its prebuilt runtime.
+func (rs *activeRuntimes) recordClearedModel(agent string) {
+	if agent == "" {
+		return
+	}
+	rs.handoffMu.Lock()
+	if rs.clearedModels == nil {
+		rs.clearedModels = make(map[string]struct{})
+	}
+	rs.clearedModels[agent] = struct{}{}
+	rs.handoffMu.Unlock()
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
@@ -655,6 +671,8 @@ func (sm *SessionManager) snapshotHandoff(prev, rs *activeRuntimes) map[string]s
 	prev.handoffMu.Lock()
 	commits := prev.handoffCommits
 	prev.handoffCommits = nil
+	cleared := prev.clearedModels
+	prev.clearedModels = nil
 	prev.handoffMu.Unlock()
 
 	var before map[string]string
@@ -662,6 +680,16 @@ func (sm *SessionManager) snapshotHandoff(prev, rs *activeRuntimes) map[string]s
 		return nil
 	}
 	before, _ = rs.session.ModelStateSnapshot()
+	if len(cleared) > 0 {
+		if before == nil {
+			before = make(map[string]string, len(cleared))
+		}
+		for agent := range cleared {
+			if _, ok := before[agent]; !ok {
+				before[agent] = ""
+			}
+		}
+	}
 	if rs.session == prev.session {
 		return before
 	}
@@ -2917,6 +2945,9 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 	}
 
 	sess.SetAgentModelOverride(agentName, modelRef)
+	if modelRef == "" {
+		rs.recordClearedModel(agentName)
+	}
 	committed = func(s *session.Session) { s.SetAgentModelOverride(agentName, modelRef) }
 
 	slog.DebugContext(ctx, "Updated session model override", "session_id", sessionID, "agent", agentName, "model", modelRef)
