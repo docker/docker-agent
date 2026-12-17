@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/oaistream"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -487,7 +489,8 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		// empty turn.
 		e := event.Response.Error
 		slog.Error("Response failed", "code", e.Code, "message", e.Message, "response_id", event.Response.ID)
-		return chat.MessageStreamResponse{}, fmt.Errorf("openai response failed (%s): %s [response_id=%s]", e.Code, e.Message, event.Response.ID)
+		err := fmt.Errorf("openai response failed (%s): %s [response_id=%s]", e.Code, e.Message, event.Response.ID)
+		return chat.MessageStreamResponse{}, wrapFailedResponseError(event, err)
 
 	default:
 		slog.Info("Unhandled stream event type", "type", event.Type)
@@ -552,4 +555,36 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 // Close closes the stream
 func (a *ResponseStreamAdapter) Close() {
 	_ = a.stream.Close()
+}
+
+// wrapFailedResponseError turns an overloaded-server error delivered inside a
+// 200 Responses stream into a retryable *modelerrors.StatusError. The ChatGPT
+// backend reports overloads as a response.failed event with
+// code=server_is_overloaded / type=service_unavailable_error and puts the
+// retry interval in the error's headers map, so the HTTP wrapper never sees a
+// 503 or a Retry-After header. Without this, the retry loop sees a plain error
+// and gives up instead of honouring the hint.
+func wrapFailedResponseError(event responses.ResponseStreamEventUnion, base error) error {
+	var raw struct {
+		Response struct {
+			Error struct {
+				Code    string         `json:"code"`
+				Type    string         `json:"type"`
+				Headers map[string]any `json:"headers"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(event.RawJSON()), &raw); err != nil {
+		return base
+	}
+	re := raw.Response.Error
+	if re.Code != "server_is_overloaded" && re.Code != "service_unavailable" &&
+		re.Type != "service_unavailable_error" {
+		return base
+	}
+	return &modelerrors.StatusError{
+		StatusCode: http.StatusServiceUnavailable,
+		RetryAfter: modelerrors.RetryAfterFromHeaders(re.Headers),
+		Err:        base,
+	}
 }
