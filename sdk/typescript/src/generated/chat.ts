@@ -130,6 +130,8 @@ export interface Usage {
   cached_write_tokens: number;
   reasoning_tokens?: number;
   service_tier?: string;
+  input_unreported?: boolean;
+  output_unreported?: boolean;
 }
 
 /** Go: pkg/chat/chat.go UsageAttempt */

@@ -398,6 +398,8 @@ export interface MessageUsage {
   cached_write_tokens: number;
   reasoning_tokens?: number;
   service_tier?: string;
+  input_unreported?: boolean;
+  output_unreported?: boolean;
   Cost: number;
   Model: string;
   finish_reason?: FinishReason;

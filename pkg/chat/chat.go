@@ -258,6 +258,10 @@ type Usage struct {
 	ReasoningTokens   int64 `json:"reasoning_tokens,omitempty"`
 	// ServiceTier is the actual processing tier reported by the provider, not the requested tier.
 	ServiceTier string `json:"service_tier,omitempty"`
+	// InputUnreported and OutputUnreported mark a count the provider left out
+	// of its report: InputTokens or OutputTokens is then not a reported zero.
+	InputUnreported  bool `json:"input_unreported,omitempty"`
+	OutputUnreported bool `json:"output_unreported,omitempty"`
 }
 
 // UsageAttempt is one attempt of a response a server fallback spread across
@@ -295,6 +299,8 @@ func (u *Usage) Add(other *Usage) {
 	u.CachedInputTokens += other.CachedInputTokens
 	u.CacheWriteTokens += other.CacheWriteTokens
 	u.ReasoningTokens += other.ReasoningTokens
+	u.InputUnreported = u.InputUnreported || other.InputUnreported
+	u.OutputUnreported = u.OutputUnreported || other.OutputUnreported
 }
 
 // MessageStream interface represents a stream of chat completions

@@ -256,12 +256,17 @@ one entry per provider and model, as AG-UI 1.0 defines it:
 - A [compaction](../../guides/compaction/index.md) of the thread during the run is
   counted, on the model that wrote the summary.
 - Model calls the runtime makes beside the conversation are not counted: a
-  session title, a hook evaluator, a compaction that produced no summary.
+  hook evaluator, a compaction that produced no summary.
 - `provider` is the provider of the model reference, lowercase, and `model`
   its name: `openai/gpt-5-mini` gives `openai` and `gpt-5-mini`.
 - `inputTokens` counts every prompt token charged: cache reads and cache
   writes are part of it. `outputTokens` includes reasoning tokens.
   `totalTokens` is their sum.
+- A count a provider left out of its report is not sent, and neither is
+  `totalTokens` then: AG-UI forbids a zero without data. Gemini models can
+  report the input without the output, or the reverse. One response without
+  a count makes that count unknown for its model in the run; an entry left
+  with no count is not sent.
 - `cachedInputTokens`, `cacheWriteInputTokens` and `reasoningTokens` are the
   parts of those totals the provider reported. They are sent only when they
   are not zero: a provider that does not report a part cannot be told from

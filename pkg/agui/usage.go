@@ -17,9 +17,11 @@ type usageKey struct {
 }
 
 // usageTotals sums the token counts of the responses of one model. Input
-// excludes cache reads and writes, as chat.Usage counts them.
+// excludes cache reads and writes, as chat.Usage counts them. A count one
+// response left unreported makes its sum unknown.
 type usageTotals struct {
 	input, output, cached, cacheWrite, reasoning int64
+	inputUnknown, outputUnknown                  bool
 }
 
 // runUsage sums the model calls a run reported, sub-sessions included: the
@@ -77,25 +79,30 @@ func (u *runUsage) count(model string, m chat.Usage) {
 	t.cached += m.CachedInputTokens
 	t.cacheWrite += m.CacheWriteTokens
 	t.reasoning += m.ReasoningTokens
+	t.inputUnknown = t.inputUnknown || m.InputUnreported
+	t.outputUnknown = t.outputUnknown || m.OutputUnreported
 }
 
 // entries returns the usage of the run as AG-UI reports it: input counts
 // every prompt token charged, and output includes reasoning, as every
-// provider adapter reports it. chat.Usage cannot tell an unreported part
-// from a zero, and AG-UI forbids a zero without data: parts are sent only
-// when positive.
+// provider adapter reports it. AG-UI forbids a zero without data: a count a
+// provider left unreported is not sent, nor the total it is part of, and
+// parts, whose absence chat.Usage cannot tell from a zero, only when positive.
 func (u *runUsage) entries() []events.TokenUsage {
 	out := make([]events.TokenUsage, 0, len(u.order))
 	for _, key := range u.order {
 		t := u.totals[key]
 		// The SDK refuses a negative count, and with it the terminal event.
 		input, output := max(t.input+t.cached+t.cacheWrite, 0), max(t.output, 0)
-		entry := events.TokenUsage{
-			Provider:     key.provider,
-			Model:        key.model,
-			InputTokens:  new(input),
-			OutputTokens: new(output),
-			TotalTokens:  new(input + output),
+		entry := events.TokenUsage{Provider: key.provider, Model: key.model}
+		if !t.inputUnknown {
+			entry.InputTokens = new(input)
+		}
+		if !t.outputUnknown {
+			entry.OutputTokens = new(output)
+		}
+		if !t.inputUnknown && !t.outputUnknown {
+			entry.TotalTokens = new(input + output)
 		}
 		if t.cached > 0 {
 			entry.CachedInputTokens = new(t.cached)
@@ -105,6 +112,9 @@ func (u *runUsage) entries() []events.TokenUsage {
 		}
 		if t.reasoning > 0 {
 			entry.ReasoningTokens = new(t.reasoning)
+		}
+		if entry == (events.TokenUsage{Provider: key.provider, Model: key.model}) {
+			continue
 		}
 		out = append(out, entry)
 	}

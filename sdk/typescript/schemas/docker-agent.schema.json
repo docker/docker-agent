@@ -4297,6 +4297,12 @@
         "service_tier": {
           "type": "string"
         },
+        "input_unreported": {
+          "type": "boolean"
+        },
+        "output_unreported": {
+          "type": "boolean"
+        },
         "Cost": {
           "type": "number"
         },
@@ -7836,6 +7842,12 @@
         },
         "service_tier": {
           "type": "string"
+        },
+        "input_unreported": {
+          "type": "boolean"
+        },
+        "output_unreported": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/chat/chat.go Usage",

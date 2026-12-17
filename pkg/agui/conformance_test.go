@@ -335,6 +335,48 @@ func TestTranslator_UsageNeverNegative(t *testing.T) {
 	assert.Equal(t, int64(0), *finished.Usage[0].InputTokens)
 }
 
+// A count a provider left out of its report is not sent, nor the total it is
+// part of: a reported zero is, and one response without the count makes the
+// model's sum unknown.
+func TestTranslator_UsageOmitsUnreportedCounts(t *testing.T) {
+	t.Parallel()
+
+	usageOf := func(reported ...runtime.Event) string {
+		tr := newTranslator("session", "thread", "run")
+		for _, ev := range reported {
+			tr.translate(ev)
+		}
+		out := tr.translate(runtime.StreamStopped("session", "root", runtime.TurnEndReasonNormal))
+		finished := out[len(out)-1].(*events.RunFinishedEvent)
+		require.NoError(t, finished.Validate())
+		data, err := json.Marshal(finished.Usage)
+		require.NoError(t, err)
+		return string(data)
+	}
+
+	assert.JSONEq(t, `[{"provider":"google","model":"gemini-3","inputTokens":12,"outputTokens":0,"totalTokens":12}]`,
+		usageOf(usageMessage("google/gemini-3", chat.Usage{InputTokens: 12})), "a reported zero")
+	assert.JSONEq(t, `[{"provider":"google","model":"gemini-3","inputTokens":12}]`,
+		usageOf(usageMessage("google/gemini-3", chat.Usage{InputTokens: 12, OutputUnreported: true})))
+	assert.JSONEq(t, `[{"provider":"google","model":"gemini-3","outputTokens":3,"cachedInputTokens":2}]`,
+		usageOf(usageMessage("google/gemini-3", chat.Usage{OutputTokens: 3, CachedInputTokens: 2, InputUnreported: true})))
+	assert.JSONEq(t, `[{"provider":"google","model":"gemini-3","inputTokens":22},{"provider":"openai","model":"gpt-5","inputTokens":1,"outputTokens":1,"totalTokens":2}]`,
+		usageOf(
+			usageMessage("google/gemini-3", chat.Usage{InputTokens: 10, OutputTokens: 4}),
+			usageMessage("google/gemini-3", chat.Usage{InputTokens: 12, OutputUnreported: true}),
+			usageMessage("openai/gpt-5", chat.Usage{InputTokens: 1, OutputTokens: 1}),
+		), "one response without the count")
+	assert.Equal(t, "null", usageOf(usageMessage("google/gemini-3", chat.Usage{InputUnreported: true, OutputUnreported: true})), "no count: no entry")
+
+	// Through the runtime, from a response to the wire.
+	partial := text("ok")
+	partial[len(partial)-1].Usage = &chat.Usage{InputTokens: 12, OutputUnreported: true}
+	server := startServer(t, singleAgentTeam(script(partial)), session.NewInMemorySessionStore(), RunOptions{})
+	status, evts, body := server.post(t, userInput("thread-1", "run-1", "u1:Hi"))
+	require.Equal(t, http.StatusOK, status, body)
+	assert.Equal(t, []map[string]any{{"provider": "test", "model": "mock-model", "inputTokens": 12.0}}, wireUsage(t, evts[len(evts)-1]))
+}
+
 func wireUsage(t *testing.T, ev wireEvent) []map[string]any {
 	t.Helper()
 
@@ -416,7 +458,8 @@ func TestUsage_ServerFallbackHops(t *testing.T) {
 	const primary, fallback = "claude-opus-4-8", "claude-sonnet-4-6"
 	api := anthropictest.NewServer(t, anthropictest.FallbackBillingReply("msg_1", false,
 		anthropictest.BillingHop{Model: primary, Category: "cyber", Iterations: [][4]int64{{60, 2, 3, 4}}},
-		anthropictest.BillingHop{Model: fallback, Iterations: [][4]int64{{10, 1, 5, 6}}}))
+		anthropictest.BillingHop{Model: fallback, Iterations: [][4]int64{{10, 1, 5, 6}}}),
+		anthropictest.StickyReply("msg_2", fallback, "sticky"))
 	model := anthropicModel(t, api, primary, map[string]any{"fallbacks": []any{fallback}})
 	root := dagent.New("root", "You are terse.", dagent.WithModel(model))
 	server := startServer(t, team.New(team.WithAgents(root)), session.NewInMemorySessionStore(), RunOptions{})
@@ -429,6 +472,14 @@ func TestUsage_ServerFallbackHops(t *testing.T) {
 		{"provider": "anthropic", "model": primary, "inputTokens": 67.0, "outputTokens": 2.0, "totalTokens": 69.0, "cachedInputTokens": 3.0, "cacheWriteInputTokens": 4.0},
 		{"provider": "anthropic", "model": fallback, "inputTokens": 21.0, "outputTokens": 1.0, "totalTokens": 22.0, "cachedInputTokens": 5.0, "cacheWriteInputTokens": 6.0},
 	}, wireUsage(t, last))
+
+	// The next response stays on the fallback model: it is the same entry.
+	status, evts, body = server.post(t, userInput("thread-1", "run-2", "u1:Hi", "u2:Again"))
+	require.Equal(t, http.StatusOK, status, body)
+	sticky := wireUsage(t, evts[len(evts)-1])
+	require.Len(t, sticky, 1)
+	assert.Equal(t, "anthropic", sticky[0]["provider"])
+	assert.Equal(t, fallback, sticky[0]["model"])
 
 	tr := newTranslator("session", "thread", "run")
 	tr.translate(runtime.NewTokenUsageEvent("session", "root", &runtime.Usage{LastMessage: &runtime.MessageUsage{
