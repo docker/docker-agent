@@ -483,7 +483,8 @@ func TestFrontendTools_UnansweredCallGetsAnError(t *testing.T) {
 
 	prov := script(calls(call("c1", "pick_date", `{"secret":"s3cr3t"}`)), text("Sure"))
 	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
-	server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	first := server.run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
+	require.Contains(t, first, "TOOL_CALL_START toolCallId=c1 toolCallName=pick_date")
 
 	lines := server.run(t, frontendInput("thread-1", "run-2", userMsg("u1", "Book"), assistantCall("c1", "pick_date"), userMsg("u2", "Forget it")))
 	// The client learns the result the server gave its call.
