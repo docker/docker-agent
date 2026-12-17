@@ -657,12 +657,10 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case titlePersistFailedMsg:
 		p.sidebar.RollbackTitleEdit(msg.editID)
 		if errors.Is(msg.err, app.ErrTitleGenerating) {
-			return p, func() tea.Msg {
-				return notification.ShowMsg{Text: "Title is being generated, please wait", Type: notification.TypeWarning}
-			}
+			return p, notification.WarningCmd("Title is being generated, please wait")
 		}
 		slog.Warn("Failed to persist session title", "title", msg.failedTitle, "error", msg.err)
-		return p, nil
+		return p, notification.ErrorCmd(fmt.Sprintf("Failed to set session title: %v", msg.err))
 	case animation.TickMsg:
 		before, after := msg.ElapsedBounds()
 		if p.bannerSnowMotion.IsActive() {

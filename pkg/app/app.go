@@ -944,6 +944,7 @@ func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session,
 	if !sawRootStop {
 		a.synthesizeStreamStopped(ctx, sess.ID, agentName, sawRootError)
 	}
+	a.maybeRefineTitle(ctx, sess)
 }
 
 // isRootSessionEvent reports whether event belongs to the given root
@@ -2131,6 +2132,14 @@ func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
 	}()
 }
 
+// maybeRefineTitle catches the refinement turn when steer or follow-up messages
+// reached it mid-stream, or when the initial title job was still running.
+func (a *App) maybeRefineTitle(ctx context.Context, sess *session.Session) {
+	if sess.TitleState().Source == session.TitleSourceAuto {
+		a.maybeStartAutoTitle(ctx, sess)
+	}
+}
+
 // RegenerateSessionTitle supersedes automatic generation but never another manual request.
 func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 	sess := a.session
@@ -2140,7 +2149,8 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 	if a.titleGen == nil {
 		return errors.New("title regeneration not available")
 	}
-	ctx, job := a.startTitleJob(ctx, sess, true, true)
+	// Stamp the job so a result landing after the session is replaced is discarded.
+	ctx, job := a.startTitleJob(a.ensureEventContext(ctx), sess, true, true)
 	if job == nil {
 		return ErrTitleGenerating
 	}
@@ -2181,6 +2191,7 @@ func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *ac
 	}
 	if applied && state.Version > job.version {
 		a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
+		a.maybeRefineTitle(ctx, sess)
 	} else if job.showSpin && sess.TitleState().Version == job.version {
 		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
 	}

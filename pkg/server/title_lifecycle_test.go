@@ -238,12 +238,50 @@ func TestLateTitleFailureReplaysSpinnerCompletion(t *testing.T) {
 		require.NoError(t, err)
 		for range stream {
 		}
-		require.False(t, sm.HasEventSource(sess.ID))
+		// Clients can tail /events while the job is pending.
+		require.True(t, sm.HasEventSource(sess.ID))
 		close(release)
 		synctest.Wait()
-		require.True(t, sm.HasEventSource(sess.ID))
 		assert.Equal(t, []any{runtime.SessionTitle(sess.ID, "")}, collectEventLog(t, sm, sess.ID, 1))
 	})
+}
+
+func TestServer_RefinesWhenInitialTitleLandsAfterRefinementTurn(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &scriptedStreamRuntime{events: []runtime.Event{runtime.StreamStarted(sess.ID, "root"), runtime.StreamStopped(sess.ID, "root", "normal")}}
+		sm := newTestSessionManager(t, sess, rt)
+		rs, ok := sm.runtimeSessions.Load(sess.ID)
+		require.True(t, ok)
+		tp := &scriptedTitleProvider{replies: []string{"Initial Title", "Refined Title"}}
+		rs.titleGen = sessiontitle.New(tp)
+
+		stream, err := sm.RunSession(t.Context(), sess.ID, "agent.yaml", "root", []api.Message{{Content: "one"}, {Content: "two"}, {Content: "three"}}, "")
+		require.NoError(t, err)
+		for range stream {
+		}
+		synctest.Wait()
+		assert.Equal(t, "Refined Title", sess.TitleSnapshot())
+		assert.True(t, sess.TitleState().Refined)
+		assert.Equal(t, 2, tp.calls)
+	})
+}
+
+func TestServer_RenamesAttachedSessionBeforeFirstTurn(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	sess := session.New()
+	sm := newTestSessionManager(t, session.New(), &scriptedStreamRuntime{})
+	sm.runtimeSessions.Store(sess.ID, &activeRuntimes{runtime: &scriptedStreamRuntime{}, session: sess, done: make(chan struct{})})
+
+	st, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Named Early")
+	require.NoError(t, err)
+	assert.Equal(t, session.TitleSourceManual, st.Source)
+	stored, err := sm.sessionStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, st, stored.TitleState())
 }
 
 func TestServer_InactivePatchStaysNonStreamingAndExhaustedEmitsClear(t *testing.T) {

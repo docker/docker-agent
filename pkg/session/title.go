@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/chat"
@@ -150,6 +151,22 @@ func (s *Session) SaveManualTitle(ctx context.Context, store Store, title string
 	})
 }
 
+// RenameTitle persists an explicit manual title. A session without messages
+// can be named before its first turn creates the stored row.
+func (s *Session) RenameTitle(ctx context.Context, store Store, title string) (TitleState, error) {
+	state, _, err := s.SaveManualTitle(ctx, store, title, -1)
+	if !errors.Is(err, ErrNotFound) || s.OwnMessageCount() != 0 {
+		return state, err
+	}
+	initial := s.Clone()
+	initial.SetTitle(title)
+	if err := store.AddSession(ctx, initial); err != nil {
+		return TitleState{}, err
+	}
+	s.SetTitle(title)
+	return s.TitleState(), nil
+}
+
 // ClaimAutoTitle spends one attempt before calling the provider, including failures.
 func (s *Session) ClaimAutoTitle(ctx context.Context, store Store, start TitleState) (TitleState, bool, error) {
 	return s.updateTitle(ctx, store, func(st *TitleState) bool {
@@ -273,17 +290,17 @@ func (o *TitleOrder) RecordManual(title string, version int64) {
 // stripped to plain visible text (excluding tool outputs, tool calls, schemas,
 // reasoning, and binary parts), plus the count of non-empty user turns.
 func (s *Session) TitleConversationMessages() (messages []chat.Message, userTurns int) {
-	own := s.OwnMessages()
-	messages = make([]chat.Message, 0, len(own))
-	for i := range own {
-		if own[i].Implicit {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range ConversationItems(s.Messages) {
+		if !item.IsMessage() || item.Message.Implicit {
 			continue
 		}
-		role := own[i].Message.Role
+		role := item.Message.Message.Role
 		if role != chat.MessageRoleUser && role != chat.MessageRoleAssistant {
 			continue
 		}
-		text := TitleMessageText(&own[i].Message)
+		text := TitleMessageText(&item.Message.Message)
 		if text == "" {
 			continue
 		}

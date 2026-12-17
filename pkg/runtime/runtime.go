@@ -1336,18 +1336,8 @@ func (r *LocalRuntime) Close() error {
 
 // UpdateSessionTitle persists the session title via the session store as manual.
 func (r *LocalRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
-	_, _, err := sess.SaveManualTitle(ctx, r.sessionStore, title, -1)
-	if !errors.Is(err, session.ErrNotFound) || sess.OwnMessageCount() != 0 {
-		return err
-	}
-	// A user can name a new local session before its first turn creates the row.
-	initial := sess.Clone()
-	initial.SetTitle(title)
-	if err := r.sessionStore.AddSession(ctx, initial); err != nil {
-		return err
-	}
-	sess.SetTitle(title)
-	return nil
+	_, err := sess.RenameTitle(ctx, r.sessionStore, title)
+	return err
 }
 
 type agentsIgnorePatternProvider interface {

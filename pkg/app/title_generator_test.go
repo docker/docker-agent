@@ -185,6 +185,28 @@ func TestApp_TitleRefinementAndManualSupersession(t *testing.T) {
 	})
 }
 
+func TestApp_RefinesWhenInitialTitleLandsAfterRefinementTurn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		store := session.NewInMemorySessionStore()
+		sess := session.New(session.WithUserMessage("hello 1"), session.WithUserMessage("hello 2"))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+		gen := &scriptedTitleGen{
+			genFn: func(context.Context, string, []string) (string, error) { return "Initial Auto", nil },
+			refineFn: func(context.Context, string, string, []chat.Message) (string, bool, error) {
+				return "Refined Auto", true, nil
+			},
+		}
+		app := New(t.Context(), &mockRuntime{store: store}, sess, WithTitleGenerator(gen))
+
+		app.Run(t.Context(), func() {}, "hello 3", nil)
+		synctest.Wait()
+		assert.Equal(t, 1, gen.refineCalls)
+		assert.Equal(t, "Refined Auto", sess.TitleSnapshot())
+	})
+}
+
 func TestApp_FailedManualSavePreservesJobAndFailedPersistClearsSpinner(t *testing.T) {
 	t.Parallel()
 
