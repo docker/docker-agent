@@ -250,7 +250,7 @@ func TestServer_RefinesWhenInitialTitleLandsAfterRefinementTurn(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		sess := session.New()
-		rt := &scriptedStreamRuntime{events: []runtime.Event{runtime.StreamStarted(sess.ID, "root"), runtime.StreamStopped(sess.ID, "root", "normal")}}
+		rt := &fakeRuntime{release: make(chan struct{})}
 		sm := newTestSessionManager(t, sess, rt)
 		rs, ok := sm.runtimeSessions.Load(sess.ID)
 		require.True(t, ok)
@@ -259,12 +259,18 @@ func TestServer_RefinesWhenInitialTitleLandsAfterRefinementTurn(t *testing.T) {
 
 		stream, err := sm.RunSession(t.Context(), sess.ID, "agent.yaml", "root", []api.Message{{Content: "one"}, {Content: "two"}, {Content: "three"}}, "")
 		require.NoError(t, err)
+		// Both titles reach the still-open turn stream.
+		var titles []string
+		for len(titles) < 2 {
+			if te, ok := (<-stream).(*runtime.SessionTitleEvent); ok {
+				titles = append(titles, te.Title)
+			}
+		}
+		assert.Equal(t, []string{"Initial Title", "Refined Title"}, titles)
+		assert.True(t, sess.TitleState().Refined)
+		close(rt.release)
 		for range stream {
 		}
-		synctest.Wait()
-		assert.Equal(t, "Refined Title", sess.TitleSnapshot())
-		assert.True(t, sess.TitleState().Refined)
-		assert.Equal(t, 2, tp.calls)
 	})
 }
 

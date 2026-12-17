@@ -1399,7 +1399,9 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 	startState := sess.TitleState()
 	rootStarted := make(chan struct{})
-	titleEvents := sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted)
+	// Room for an initial title and the refinement it can chain into.
+	titleEvents := make(chan runtime.Event, 2)
+	titleStarted := sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 
 	go func() {
 		// Defers run LIFO: close(streamChan) last, so by the time the
@@ -1429,11 +1431,9 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 			for range events {
 			}
 		}(stream)
-		pending := titleEvents
 		for stream != nil {
 			select {
-			case event := <-pending:
-				pending = nil
+			case event := <-titleEvents:
 				if !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
@@ -1447,7 +1447,7 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 				}
 				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
 					releaseTitle()
-					if titleEvents == nil && (runtimeSession.done == nil || titleGen != nil) && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "" {
+					if !titleStarted && (runtimeSession.done == nil || titleGen != nil) && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "" {
 						event := runtime.SessionTitle(sess.ID, "")
 						sm.appendTitleEvent(runtimeSession, sess.ID, event)
 						if !sendStreamEvent(streamCtx, streamChan, event) {
@@ -1457,17 +1457,21 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 				}
 			}
 		}
-		// Late results remain available on the session's replay log.
-		select {
-		case event := <-pending:
-			if !sendStreamEvent(streamCtx, streamChan, event) {
-				return
+		// Later results remain available on the session's replay log.
+	drain:
+		for {
+			select {
+			case event := <-titleEvents:
+				if !sendStreamEvent(streamCtx, streamChan, event) {
+					return
+				}
+			default:
+				break drain
 			}
-		default:
 		}
 		// Steer and follow-up messages can reach the refinement turn mid-stream.
 		if sess.TitleState().Source == session.TitleSourceAuto {
-			sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted)
+			sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 		}
 
 		if err := sm.persistActiveSession(ctx, sessionID, runtimeSession, sess); err != nil {
@@ -1870,21 +1874,20 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 
 // startAutoTitle starts an eligible title job. API-owned sessions get their
 // replay log now so clients can tail /events while the job runs.
-func (sm *SessionManager) startAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}) <-chan runtime.Event {
+func (sm *SessionManager) startAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) bool {
 	attempt := sessiontitle.Prepare(sess, rs.titleGen)
 	if attempt == nil {
-		return nil
+		return false
 	}
 	jobCtx, jobID, ok := rs.startTitleJob(context.WithoutCancel(ctx), attempt.Start.Source == session.TitleSourceUnset)
 	if !ok {
-		return nil
+		return false
 	}
 	if rs.done == nil {
 		sm.ensureEventLog(sess.ID)
 	}
-	events := make(chan runtime.Event, 1)
 	go sm.runAutoTitle(jobCtx, rs, sess, attempt, jobID, rootStarted, events)
-	return events
+	return true
 }
 
 func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session,
@@ -1895,7 +1898,10 @@ func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, 
 	publish := func(event runtime.Event) {
 		rs.finishTitleJob(jobID)
 		sm.appendTitleEvent(rs, sess.ID, event)
-		events <- event
+		select {
+		case events <- event:
+		default: // No turn stream left to read it; the replay log has it.
+		}
 	}
 	claim, title := attempt.Generate(ctx, sess, sm.sessionStore)
 	if sm.beforePersistActiveSession != nil {
@@ -1916,7 +1922,7 @@ func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, 
 			publish(runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
 			rs.modelSwitch.Unlock()
 			// The refinement turn may have arrived while this job ran.
-			sm.startAutoTitle(ctx, rs, sess, rootStarted)
+			sm.startAutoTitle(ctx, rs, sess, rootStarted, events)
 			return
 		}
 	}

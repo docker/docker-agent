@@ -55,7 +55,7 @@ func TestTitleState_EligibilityAndConversationExtraction(t *testing.T) {
 	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleSystem, Content: "sys"}})
 	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "first request"}, Implicit: true})
 	sess.AddMessage(UserMessage("real user 1"))
-	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "assistant reply", ToolCalls: []tools.ToolCall{{ID: "1"}}}})
+	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "assistant reply<tool_call>{\"arguments\":\"secret\"}</tool_call>", ToolCalls: []tools.ToolCall{{ID: "1"}}}})
 	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleTool, Content: "huge tool output"}})
 	sess.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleUser, MultiContent: []chat.MessagePart{
 		{Type: chat.MessagePartTypeText, Text: "second request"},

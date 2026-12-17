@@ -320,17 +320,21 @@ func TitleMessageText(msg *chat.Message) string {
 	if msg == nil {
 		return ""
 	}
-	if text := strings.TrimSpace(msg.Content); text != "" {
-		return text
-	}
-	var parts []string
-	for _, part := range msg.MultiContent {
-		if part.Type != chat.MessagePartTypeText {
-			continue
+	text := strings.TrimSpace(msg.Content)
+	if text == "" {
+		var parts []string
+		for _, part := range msg.MultiContent {
+			if part.Type != chat.MessagePartTypeText {
+				continue
+			}
+			if t := strings.TrimSpace(part.Text); t != "" {
+				parts = append(parts, t)
+			}
 		}
-		if text := strings.TrimSpace(part.Text); text != "" {
-			parts = append(parts, text)
-		}
+		text = strings.Join(parts, "\n")
 	}
-	return strings.Join(parts, "\n")
+	if msg.Role == chat.MessageRoleAssistant {
+		text = strings.TrimSpace(chat.VisibleAssistantContent(text))
+	}
+	return text
 }
