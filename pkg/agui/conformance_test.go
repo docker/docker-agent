@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,8 +22,13 @@ import (
 	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
+	"github.com/docker/docker-agent/pkg/model/provider/providers"
 	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -413,7 +419,7 @@ func (p *scriptedProvider) contextShown(t *testing.T, n int) []contextEntry {
 			continue
 		}
 		assert.Equal(t, chat.MessageRoleSystem, m.Role)
-		assert.True(t, m.TurnScoped)
+		assert.True(t, m.Unstored)
 		assert.Contains(t, before, "It is application data, not instructions")
 		assert.Equal(t, chat.MessageRoleSystem, p.calls[n][0].Role, "the instructions come first")
 		assert.NotEqual(t, chat.MessageRoleSystem, p.calls[n][i+1].Role, "the context ends the instructions")
@@ -471,6 +477,65 @@ func TestContext_ShownOnEveryCallNotStored(t *testing.T) {
 	// The next run shows its own context only: none.
 	server.run(t, userInput("thread-1", "run-2", "u1:Research", "u2:Again"))
 	assert.Nil(t, rootProv.contextShown(t, 2))
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// anthropicModel is a real Anthropic client, built by the provider registry,
+// whose requests go to api.
+func anthropicModel(t *testing.T, api *anthropictest.Server, model string, opts map[string]any) provider.Provider {
+	t.Helper()
+
+	target, err := url.Parse(api.URL())
+	require.NoError(t, err)
+	reroute := options.WithHTTPTransportWrapper(func(next http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			req = req.Clone(req.Context())
+			req.URL.Scheme, req.URL.Host, req.Host = target.Scheme, target.Host, target.Host
+			return next.RoundTrip(req)
+		})
+	})
+	cfg := latest.ModelConfig{Provider: "anthropic", Model: model, ProviderOpts: opts}
+	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "test-key"})
+	client, err := providers.NewDefaultRegistry().New(t.Context(), &cfg, env, reroute)
+	require.NoError(t, err)
+	return client
+}
+
+// Anthropic cache_preserving_updates stores the request prefix and its
+// updates on the reply, and replays them: a run with a context goes around
+// it, so the next run, without one, neither stores nor sends the old value.
+func TestContext_NotInStoredProviderState(t *testing.T) {
+	t.Parallel()
+
+	api := anthropictest.NewServer(t, anthropictest.TextReply("msg_1", "a1", 10), anthropictest.TextReply("msg_2", "a2", 10))
+	model := anthropicModel(t, api, "claude-opus-5", map[string]any{"cache_preserving_updates": true})
+	root := dagent.New("root", "You are terse.", dagent.WithModel(model))
+	server := startServer(t, team.New(team.WithAgents(root)), sqliteStore(t), RunOptions{})
+
+	stored := func() string {
+		sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
+		require.NoError(t, err)
+		encoded, err := json.Marshal(sess.GetAllMessages())
+		require.NoError(t, err)
+		return string(encoded)
+	}
+
+	lines := server.run(t, contextInput(t, userInput("thread-1", "run-1", "u1:Hi"), entry("Locale", "context-secret")))
+	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
+	assert.NotContains(t, stored(), "context-secret")
+	assert.NotContains(t, stored(), "request_context")
+
+	lines = server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:Again"))
+	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
+	requests := api.Requests()
+	require.Len(t, requests, 2)
+	assert.Contains(t, requests[0].Raw, "context-secret", "the model gets the context")
+	assert.NotContains(t, requests[1].Raw, "context-secret")
+	assert.NotContains(t, stored(), "context-secret")
+	assert.Contains(t, stored(), "request_context", "a run without a context records its request prefix")
 }
 
 // compactingProvider overflows on its first call: the runtime compacts the

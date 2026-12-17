@@ -822,6 +822,13 @@ With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
   the context of its own input: a run without `context` shows none, and a
   [resume](#tool-approval-interrupts) shows the context it carries, not the
   paused run's.
+- A model call that shows a context leaves out what would keep it for later
+  calls. With Anthropic
+  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates),
+  which stores the request prefix and its updates with the answer and
+  replays them, the call is sent as a plain request and stores nothing. With
+  OpenAI `transport: websocket`, which chains each response to the previous
+  one on the connection, the call goes over SSE.
 - Sub-agents and background agents don't get it.
 - `user_prompt_submit` hooks don't see it: it is application data, not what
   the user writes.
@@ -949,9 +956,11 @@ refused request must carry them again.
   context messages come before the conversation, so the model call after a
   change reads the history, the state (up to 256 KiB) and the context (up to
   64 KiB), uncached. An unchanged state or context keeps the cache.
-  Only Anthropic models with
+  Anthropic models with
   [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates)
-  get these messages after the conversation and keep the cache.
+  get the state message after the conversation and keep the cache, but only
+  on runs without a context: a model call that shows a context does not use
+  cache-preserving updates (see [Context](#context)).
 - **`messages` is not the complete history.** The server keeps its session
   as the source of truth and reads only the end of `messages` (see
   [Threads and sessions](#threads-and-sessions)), where AG-UI 1.0 has a

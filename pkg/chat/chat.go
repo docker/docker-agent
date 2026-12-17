@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -147,6 +148,19 @@ type Message struct {
 	// session sets on assembled copies, strips on ingestion and keeps
 	// JSON-serialized so it survives before_llm_call hook rewrites.
 	TurnScoped bool `json:"turn_scoped,omitempty"`
+
+	// Unstored marks a message given for this request only: nothing may
+	// store it or replay it on a later request. A provider that records
+	// request state (Anthropic cache_preserving_updates, OpenAI WebSocket
+	// response chaining) sends the request without recording it, and an
+	// external harness, which keeps its own conversation, is not given the
+	// message. Request-assembly state, like TurnScoped.
+	Unstored bool `json:"unstored,omitempty"`
+}
+
+// HasUnstored reports whether a request carries an [Message.Unstored] message.
+func HasUnstored(messages []Message) bool {
+	return slices.ContainsFunc(messages, func(m Message) bool { return m.Unstored })
 }
 
 // MessageFile is the legacy file attachment shape kept for stored sessions.

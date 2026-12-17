@@ -1573,6 +1573,9 @@
         },
         "turn_scoped": {
           "type": "boolean"
+        },
+        "unstored": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/chat/chat.go Message",

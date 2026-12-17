@@ -8,6 +8,13 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 )
 
+// recordsConversationUpdates reports whether the request goes through
+// cache_preserving_updates. One with an unstored message does not: the
+// baseline and the updates are stored on the reply and replayed later.
+func (c *Client) recordsConversationUpdates(messages []chat.Message) bool {
+	return cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) && !chat.HasUnstored(messages)
+}
+
 // betaSystemContext splits the system messages of a Beta request into the
 // stable top-level system blocks and the turn-scoped reminder texts that
 // applyConversationUpdates appends after the last user turn with
@@ -19,7 +26,7 @@ import (
 // reminder. Text extraction (trimming, one block per multi-content part)
 // is shared with the top-level path so both render identically.
 func (c *Client) betaSystemContext(messages []chat.Message) (sys []anthropic.BetaTextBlockParam, transient []string) {
-	if !cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) {
+	if !c.recordsConversationUpdates(messages) {
 		return extractBetaSystemBlocks(messages), nil
 	}
 	// A structured-output retry can end on an assistant turn. Keep reminders

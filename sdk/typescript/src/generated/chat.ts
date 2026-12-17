@@ -37,6 +37,7 @@ export interface ChatMessage {
   finish_reason?: FinishReason;
   cache_control?: boolean;
   turn_scoped?: boolean;
+  unstored?: boolean;
 }
 
 /** Go: pkg/chat/compaction.go CompactionResult */
