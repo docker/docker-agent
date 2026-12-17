@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
@@ -536,6 +538,56 @@ func TestContext_NotInStoredProviderState(t *testing.T) {
 	assert.NotContains(t, requests[1].Raw, "context-secret")
 	assert.NotContains(t, stored(), "context-secret")
 	assert.Contains(t, stored(), "request_context", "a run without a context records its request prefix")
+}
+
+// recordingHarness is an external harness that keeps the prompts it gets.
+type recordingHarness struct {
+	mu      sync.Mutex
+	prompts []string
+}
+
+func (h *recordingHarness) Name() string { return "claude-code" }
+
+func (h *recordingHarness) answer(call, prompt string, handle func(harness.Event)) error {
+	h.mu.Lock()
+	h.prompts = append(h.prompts, call+": "+prompt)
+	h.mu.Unlock()
+	handle(harness.Event{Type: harness.EventSessionID, SessionID: "harness-thread"})
+	handle(harness.Event{Type: harness.EventResult, Result: "ok"})
+	return nil
+}
+
+func (h *recordingHarness) Run(_ context.Context, prompt string, handle func(harness.Event)) error {
+	return h.answer("run", prompt, handle)
+}
+
+func (h *recordingHarness) Resume(_ context.Context, sessionID, prompt string, handle func(harness.Event)) error {
+	return h.answer("resume "+sessionID, prompt, handle)
+}
+
+// An external harness keeps its own conversation, which it resumes on the
+// next run: it is not given the context, and the run says so. Not parallel:
+// the harness driver is registered for the process.
+func TestContext_NotGivenToHarness(t *testing.T) {
+	h := &recordingHarness{}
+	runtime.RegisterHarness(func(*latest.HarnessConfig) (harness.Provider, error) { return h, nil })
+	t.Cleanup(func() { runtime.RegisterHarness(nil) })
+
+	root := dagent.New("root", "", dagent.WithHarness(&latest.HarnessConfig{Type: "claude-code"}))
+	server := startServer(t, team.New(team.WithAgents(root)), sqliteStore(t), RunOptions{})
+
+	status, evts, errBody := server.post(t, contextInput(t, userInput("thread-1", "run-1", "u1:First"), entry("Locale", "context-secret")))
+	require.Equal(t, http.StatusOK, status, errBody)
+	require.Equal(t, "RUN_FINISHED", evts[len(evts)-1].kind())
+	require.Len(t, warningsOf(evts), 1)
+	assert.Contains(t, warningsOf(evts)[0], "Agent root runs on an external harness")
+
+	status, evts, errBody = server.post(t, userInput("thread-1", "run-2", "u1:First", "u2:Second"))
+	require.Equal(t, http.StatusOK, status, errBody)
+	require.Equal(t, "RUN_FINISHED", evts[len(evts)-1].kind())
+	assert.Empty(t, warningsOf(evts))
+
+	assert.Equal(t, []string{"run: First", "resume harness-thread: Second"}, h.prompts)
 }
 
 // compactingProvider overflows on its first call: the runtime compacts the

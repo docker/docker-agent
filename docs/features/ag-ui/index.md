@@ -830,6 +830,10 @@ With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
   OpenAI `transport: websocket`, which chains each response to the previous
   one on the connection, the call goes over SSE.
 - Sub-agents and background agents don't get it.
+- An agent that runs on an external [harness](../harnesses/index.md) doesn't get it
+  either: a harness keeps its own conversation and resumes it on later runs,
+  so a context sent to it would stay there. Each harness turn of such a run
+  sends a `docker-agent.warning` saying the context was not sent.
 - `user_prompt_submit` hooks don't see it: it is application data, not what
   the user writes.
 - The context is never logged, and stays out of the provider request dumps
