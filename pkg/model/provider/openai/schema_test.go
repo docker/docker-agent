@@ -1356,8 +1356,8 @@ func TestConvertParametersToSchema_NullableContainers(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.want, tt.property(out))
+			assert.Equal(t, tt.wantStrict, strict)
 			if tt.wantStrict {
-				assert.True(t, strict)
 				assert.True(t, isStrictCompatible(out))
 			}
 			assertNoNullableContainerTypePairs(t, out)
