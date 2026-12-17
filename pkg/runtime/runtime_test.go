@@ -5282,3 +5282,15 @@ func TestEmptyTurnWarning(t *testing.T) {
 		assert.Contains(t, got, "empty response")
 	})
 }
+
+func TestUpdateSessionTitleBeforeFirstTurn(t *testing.T) {
+	t.Parallel()
+	store := session.NewInMemorySessionStore()
+	rt := &LocalRuntime{sessionStore: store}
+	sess := session.New()
+	require.NoError(t, rt.UpdateSessionTitle(t.Context(), sess, "New task"))
+	got, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, session.TitleState{Title: "New task", Source: session.TitleSourceManual, Version: 1}, got.TitleState())
+	assert.Equal(t, got.TitleState(), sess.TitleState())
+}

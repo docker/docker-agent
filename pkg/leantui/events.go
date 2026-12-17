@@ -2,6 +2,7 @@ package leantui
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/chat"
@@ -160,7 +161,10 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 	case *runtime.ToolsetInfoEvent:
 		m.refreshCommands(ctx)
 	case *runtime.SessionTitleEvent:
-		if m.isSubSessionEvent(e.SessionID) {
+		if m.isSubSessionEvent(e.SessionID) || strings.TrimSpace(e.Title) == "" {
+			return
+		}
+		if m.sessionState != nil && !m.sessionState.ApplyTitleEvent(e) {
 			return
 		}
 		m.applySessionTitle(e.Title)

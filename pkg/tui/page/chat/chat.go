@@ -3,6 +3,7 @@ package chat
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -671,6 +672,13 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case titlePersistFailedMsg:
+		p.sidebar.RollbackTitleEdit(msg.editID)
+		if errors.Is(msg.err, app.ErrTitleGenerating) {
+			return p, notification.WarningCmd("Title is being generated, please wait")
+		}
+		slog.Warn("Failed to persist session title", "title", msg.failedTitle, "error", msg.err)
+		return p, notification.ErrorCmd(fmt.Sprintf("Failed to set session title: %v", msg.err))
 	case animation.TickMsg:
 		before, after := msg.ElapsedBounds()
 		if p.bannerSnowMotion.IsActive() {

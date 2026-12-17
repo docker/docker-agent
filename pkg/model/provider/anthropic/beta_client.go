@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/option"
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 
@@ -132,9 +133,11 @@ func (c *Client) createBetaStream(
 		slog.DebugContext(ctx, "Anthropic Beta provider_opts: set top_k", "value", topK)
 	}
 
-	if spec, _ := parseFallbacks(c.ModelConfig.ProviderOpts); spec.enabled() {
-		params.Betas = append(params.Betas, serverSideFallbackBeta)
-		params.Fallbacks = spec.param()
+	if c.serverSideFallbacksEnabled() {
+		if spec, _ := parseFallbacks(c.ModelConfig.ProviderOpts); spec.enabled() {
+			params.Betas = append(params.Betas, serverSideFallbackBeta)
+			params.Fallbacks = spec.param()
+		}
 	}
 
 	configureCacheDiagnostics(&params, messages, c.ModelConfig.ProviderOpts)
@@ -149,11 +152,17 @@ func (c *Client) createBetaStream(
 		}
 		requestContext = updates.RequestContext
 	}
-	stream := client.Beta.Messages.NewStreaming(ctx, params, contentModeOptions(ctx)...)
+	requestOpts := contentModeOptions(ctx)
+	if c.ModelOptions.GeneratingTitle() {
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Beta.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newBetaStreamAdapter(stream, trackUsage)
 	ad.requestContext = requestContext
-	ad.fallbackModels = fallbackTargets(c.ModelConfig.ProviderOpts)
+	if c.serverSideFallbacksEnabled() {
+		ad.fallbackModels = fallbackTargets(c.ModelConfig.ProviderOpts)
+	}
 	for _, message := range params.Messages {
 		if message.Role != anthropic.BetaMessageParamRoleAssistant {
 			continue
@@ -163,6 +172,10 @@ func (c *Client) createBetaStream(
 				ad.fallbackModels = append(ad.fallbackModels, block.OfFallback.To.Model)
 			}
 		}
+	}
+
+	if c.ModelOptions.GeneratingTitle() {
+		return ad, nil
 	}
 
 	// Set up single retry for context length errors

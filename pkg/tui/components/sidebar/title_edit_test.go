@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/service"
@@ -389,4 +390,46 @@ func TestSidebar_WorkingDirectory(t *testing.T) {
 	m.workingDirectory = "~/projects/myapp"
 
 	assert.Equal(t, "~/projects/myapp", sb.WorkingDirectory())
+}
+
+func TestSidebar_TitleEditRollbackAndManualProtection(t *testing.T) {
+	t.Parallel()
+
+	// Simulate restored version-0 legacy manual title.
+	sess := session.New()
+	sess.Title = "Legacy Manual"
+	sessionState := service.NewSessionState(sess)
+	sb := New(animation.NewRuntime(), t.Context(), sessionState)
+	sb.LoadFromSession(sess)
+	m := sb.(*model)
+
+	// Unversioned/auto event must not overwrite restored manual title.
+	sb.Update(runtime.SessionTitle(sess.ID, "Auto Overwrite"))
+	assert.Equal(t, "Legacy Manual", m.sessionTitle)
+
+	// Optimistic edit rollback must restore a newer confirmed refinement that
+	// arrived while the edit was pending.
+	sess2 := session.New()
+	sb2 := New(animation.NewRuntime(), t.Context(), service.NewSessionState(sess2))
+	m2 := sb2.(*model)
+	sb2.Update(runtime.SessionTitleVersioned(sess2.ID, "Auto V1", 1, session.TitleSourceAuto))
+	sb2.BeginTitleEdit()
+	m2.titleInput.SetValue("User Typo")
+	committed := sb2.CommitTitleEdit()
+	assert.Equal(t, "User Typo", committed)
+	editID := sb2.PendingTitleEditID()
+	require.NotZero(t, editID)
+
+	// Auto V2 arrives while optimistic edit is in flight: display stays pinned,
+	// rollback target advances to Auto V2.
+	sb2.Update(runtime.SessionTitleVersioned(sess2.ID, "Auto V2", 2, session.TitleSourceAuto))
+	assert.Equal(t, "User Typo", m2.sessionTitle)
+
+	sb2.RollbackTitleEdit(editID)
+	assert.Equal(t, "Auto V2", m2.sessionTitle)
+	assert.Zero(t, sb2.PendingTitleEditID())
+
+	// Sub-session StreamStartedEvent must not rearm the title spinner.
+	sb2.Update(runtime.StreamStarted("child", "worker"))
+	assert.False(t, m2.titleRegenerating)
 }

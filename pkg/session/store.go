@@ -151,6 +151,9 @@ type Store interface {
 	// UpdateSessionTitle updates only the title
 	UpdateSessionTitle(ctx context.Context, sessionID, title string) error
 
+	// UpdateTitleState atomically changes an existing session's title metadata.
+	UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error)
+
 	// Close releases any resources held by the store (e.g., database connections).
 	Close() error
 }
@@ -159,6 +162,7 @@ type InMemorySessionStore struct {
 	sessions         *concurrent.Map[string, *Session]
 	generatedFiles   *concurrent.Map[string, GeneratedFile] // keyed by generatedFileKey
 	generatedBlobs   *concurrent.Map[string, []byte]        // keyed by generatedFileKey
+	titleMu          sync.Mutex
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
@@ -332,6 +336,9 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
 	session.mu.RUnlock()
 
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
+
 	// Preserve existing messages and reject origin changes if session already exists.
 	if existing, exists := s.sessions.Load(session.ID); exists {
 		existing.mu.RLock()
@@ -339,6 +346,8 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 			existing.mu.RUnlock()
 			return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 		}
+		mergedTitle := mergeTitleState(existing.titleStateLocked(), newSession.titleStateLocked())
+		newSession.setTitleStateLocked(mergedTitle)
 		newSession.Messages = make([]Item, len(existing.Messages))
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
@@ -454,6 +463,10 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		ID:                  s.ID,
 		Origin:              s.Origin,
 		Title:               s.Title,
+		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
+		titleVersion:        s.titleVersion,
+		titleAutoAttempts:   s.titleAutoAttempts,
+		titleRefined:        s.titleRefined,
 		CreatedAt:           s.CreatedAt,
 		ToolsApproved:       s.ToolsApproved,
 		SafetyPolicy:        s.SafetyPolicy,
@@ -578,7 +591,7 @@ type SQLiteSessionStore struct {
 // sessionSelectColumns is the canonical SELECT list for the sessions table.
 // The column order matches what scanSession expects; all read paths use this
 // constant so that adding a column requires updating exactly one place.
-const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
+const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
 
 // sessionPersistedFields holds the encoded form of a Session's JSON-bearing
 // columns plus the SQL representation of parent_id (nil for the empty
@@ -689,12 +702,27 @@ func (s *InMemorySessionStore) UpdateSessionTitle(_ context.Context, sessionID, 
 	if sessionID == "" {
 		return ErrEmptyID
 	}
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
 	session, exists := s.sessions.Load(sessionID)
 	if !exists {
 		return ErrNotFound
 	}
 	session.SetTitle(title)
 	return nil
+}
+
+func (s *InMemorySessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
+	stored, err := s.GetSession(ctx, id)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if stored.Origin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	return stored.changeTitle(change)
 }
 
 // Close is a no-op for in-memory stores.
@@ -791,6 +819,7 @@ func scanSession(scanner interface {
 	var (
 		sess                    Session
 		safetyPolicy            sql.NullString
+		titleSource             string
 		workingDir              sql.NullString
 		permissionsJSON         sql.NullString
 		parentID                sql.NullString
@@ -804,13 +833,16 @@ func scanSession(scanner interface {
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
+		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleRefined,
+		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
 		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -1215,13 +1247,28 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
-		   title = excluded.title,
+		   title = CASE
+		     WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
+		     WHEN excluded.title_source = 'manual' AND sessions.title_source != 'manual' THEN excluded.title
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title
+		     WHEN sessions.title_version = excluded.title_version AND sessions.title_source = 'manual' AND TRIM(sessions.title) != '' AND TRIM(excluded.title) = '' THEN sessions.title
+		     ELSE excluded.title
+		   END,
+		   title_source = CASE
+		     WHEN sessions.title_source = 'manual' OR excluded.title_source = 'manual' THEN 'manual'
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title_source
+		     ELSE excluded.title_source
+		   END,
+		   title_version = MAX(sessions.title_version, excluded.title_version),
+		   title_auto_attempts = MAX(sessions.title_auto_attempts, excluded.title_auto_attempts),
+		   title_refined = MAX(sessions.title_refined, excluded.title_refined),
 		   tools_approved = excluded.tools_approved,
 		   safety_policy = excluded.safety_policy,
 		   input_tokens = excluded.input_tokens,
@@ -1240,7 +1287,8 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
@@ -1547,17 +1595,20 @@ func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, sessi
 	}
 	session.mu.RLock()
 	cost := session.persistenceCostLocked()
+	titleState := session.titleStateLocked()
 	session.mu.RUnlock()
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, session.Origin, session.ToolsApproved, string(session.SafetyPolicy), session.InputTokens, session.OutputTokens,
-		session.Title, cost, session.SendUserMessage, session.MaxIterations,
+		titleState.Title, string(titleState.Source), titleState.Version, titleState.AutoAttempts, titleState.Refined,
+		cost, session.SendUserMessage, session.MaxIterations,
 		session.WorkingDir, session.CreatedAt.Format(time.RFC3339), session.Starred,
 		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.CustomModelsUsedJSON, false,
 		fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1686,17 +1737,19 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
@@ -1818,13 +1871,55 @@ func (s *SQLiteSessionStore) UpdateSessionTokens(ctx context.Context, sessionID 
 	return err
 }
 
-// UpdateSessionTitle updates only the title.
+// UpdateSessionTitle updates only the title, marking it as manual and bumping version.
 func (s *SQLiteSessionStore) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
 	if sessionID == "" {
 		return ErrEmptyID
 	}
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE sessions SET title = ? WHERE id = ?",
-		title, sessionID)
+		"UPDATE sessions SET title = ?, title_source = ?, title_version = title_version + 1 WHERE id = ?",
+		title, string(TitleSourceManual), sessionID)
 	return err
+}
+
+func (s *SQLiteSessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	if id == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedOrigin string
+	var state TitleState
+	err = tx.QueryRowContext(ctx,
+		`SELECT origin, title, title_source, title_version, title_auto_attempts, title_refined
+         FROM sessions WHERE id = ?`, id,
+	).Scan(&storedOrigin, &state.Title, &state.Source, &state.Version, &state.AutoAttempts, &state.Refined)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TitleState{}, false, ErrNotFound
+	}
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if storedOrigin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	state.Source = normalizeTitleSource(state.Title, state.Source)
+	next := state
+	if !change(&next) {
+		return state, false, nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, title_source = ?, title_version = ?, title_auto_attempts = ?, title_refined = ? WHERE id = ?`,
+		next.Title, next.Source, next.Version, next.AutoAttempts, next.Refined, id)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TitleState{}, false, err
+	}
+	return next, true, nil
 }
