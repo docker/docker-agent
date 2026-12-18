@@ -22,6 +22,20 @@ func TestRunRejectsRemovedSbxFlag(t *testing.T) {
 	require.ErrorContains(t, cmd.ParseFlags([]string{"--sandbox", "--sbx=false"}), "unknown flag: --sbx")
 }
 
+func TestDockerAgentArgs_KeepLogFileOnHost(t *testing.T) {
+	t.Parallel()
+
+	cmd, _, err := NewRootCmd().Find([]string{"run"})
+	require.NoError(t, err)
+	hostLog := filepath.Join(t.TempDir(), "host.log")
+	require.NoError(t, cmd.ParseFlags([]string{"--sandbox", "--debug", "--log-file", hostLog}))
+
+	got := dockerAgentArgs(cmd, []string{"default"}, "", nil)
+	assert.Contains(t, got, "--debug=true")
+	assert.NotContains(t, got, "--log-file")
+	assert.NotContains(t, got, hostLog)
+}
+
 // TestDockerAgentArgs_NoDuplicateArgs is a regression test for a bug where the
 // agent file and --config-dir were appended twice, causing the agent file to be
 // passed as the first message inside the sandbox.
