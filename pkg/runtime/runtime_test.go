@@ -669,13 +669,30 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 		return true
 	})
 
-	recall := QueuedMessage{Content: "job finished"}
-	require.NoError(t, rt.recall(t.Context(), recall))
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
 	assert.False(t, handlerCalled)
 
 	got, ok := rt.steerQueue.Dequeue(t.Context())
 	require.True(t, ok)
-	assert.Equal(t, recall, got)
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+}
+
+func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
+	t.Parallel()
+
+	rt := &LocalRuntime{steerQueue: NewInMemoryMessageQueue(1)}
+	var got QueuedMessage
+	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		got = msg
+		return true
+	})
+
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+
+	ctx := WithRecall(t.Context(), true)
+	assert.True(t, IsRecall(ctx))
+	assert.False(t, IsRecall(WithRecall(ctx, false)))
 }
 
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
@@ -720,6 +737,8 @@ func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
 		}
 	}
 	assert.True(t, sawRecall, "recall message should be emitted as a steered user message")
+	msgs := sess.GetAllMessages()
+	assert.True(t, msgs[len(msgs)-1].Message.Recall, "steered recall must keep its provenance in the session")
 }
 
 // TestXMLToolCallFallback verifies that <tool_call> blocks in text content

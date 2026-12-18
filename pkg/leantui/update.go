@@ -681,7 +681,7 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 			m.addPendingUser(msg.ID, display, content, ui.PendingUserFollowUp)
 			return
 		default:
-			m.enqueueFollowUp(display, content)
+			m.enqueueFollowUp(ctx, display, content)
 			return
 		}
 	}
@@ -690,8 +690,8 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 	m.startRun(ctx, content, nil)
 }
 
-func (m *model) enqueueFollowUp(display, content string) {
-	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp}
+func (m *model) enqueueFollowUp(ctx context.Context, display, content string) {
+	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp, Recall: runtime.IsRecall(ctx)}
 	m.queue = append(m.queue, msg)
 	m.pendingUsers = append(m.pendingUsers, msg)
 }
@@ -750,7 +750,7 @@ func (m *model) dispatchStartupMessages(ctx context.Context, firstMessage *strin
 			m.sendFirstMessage(ctx, msg, "")
 			continue
 		}
-		m.enqueueFollowUp(msg, msg)
+		m.enqueueFollowUp(ctx, msg, msg)
 	}
 }
 

@@ -1579,6 +1579,7 @@ func (r *LocalRuntime) SetRecallHandler(handler RecallHandler) {
 }
 
 func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
+	msg.Recall = true
 	if r.activeRootStreams.Load() > 0 {
 		return r.Steer(ctx, msg)
 	}

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -24,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
+	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
 )
@@ -804,6 +806,44 @@ func TestAltEnterWhileBusyQueuesRuntimeFollowUp(t *testing.T) {
 	assert.True(t, m.screen.Editor.IsEmpty())
 }
 
+func TestInjectedRecallKeepsProvenance(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		m := bareModel(24)
+		m.app = app.New(t.Context(), &cycleThinkingRuntime{}, sess)
+		m.sessionState = service.NewSessionState(sess)
+		m.busy = true
+
+		m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+		require.Len(t, m.queue, 1)
+		assert.True(t, m.queue[0].Recall)
+
+		require.True(t, m.finishBusy(t.Context()))
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
+func TestBusyRecallKeepsProvenanceInRuntimeQueues(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+	m.busy = true
+
+	m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true, BypassQueue: true})
+	m.dispatchUserMessage(runtime.WithRecall(t.Context(), true), "job queued", "job queued", busySubmitFollowUp)
+
+	require.Len(t, rt.steered, 1)
+	assert.True(t, rt.steered[0].Recall)
+	require.Len(t, rt.followUps, 1)
+	assert.True(t, rt.followUps[0].Recall)
+}
+
 func TestOptionUpCancelsPendingSteerAndRestoresEditor(t *testing.T) {
 	t.Parallel()
 	rt := &cycleThinkingRuntime{}
@@ -1125,7 +1165,7 @@ func TestLogoutCommandShowsUnavailableNoticeWithoutSendingToAgent(t *testing.T) 
 			m := bareModel(100)
 			m.app = app.New(t.Context(), rt, session.New())
 			m.busy = true
-			m.enqueueFollowUp(tc.input, tc.input)
+			m.enqueueFollowUp(t.Context(), tc.input, tc.input)
 
 			assert.False(t, m.finishBusy(t.Context()))
 			assert.Zero(t, rt.runCalls, "queue drain must reject literal auth command locally instead of starting an agent run")

@@ -71,6 +71,28 @@ func TestTitleState_EligibilityAndConversationExtraction(t *testing.T) {
 	assert.Equal(t, "second request", msgs[2].Content)
 }
 
+func TestTitleConversationMessages_SkipsStoredRecalls(t *testing.T) {
+	t.Parallel()
+
+	store, err := newSQLiteStoreForTest(t, filepath.Join(t.TempDir(), "recall.db"))
+	require.NoError(t, err)
+	defer store.(*SQLiteSessionStore).Close()
+
+	sess := New(WithUserMessage("fix the login bug"))
+	recall := UserMessage("Background job job_1 finished with status completed.")
+	recall.Message.Recall = true
+	sess.AddMessage(recall)
+	require.NoError(t, store.AddSession(t.Context(), sess))
+
+	loaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.True(t, loaded.GetAllMessages()[1].Message.Recall, "recall provenance must survive persistence")
+	msgs, turns := loaded.TitleConversationMessages()
+	assert.Equal(t, 1, turns, "a recall is not a user turn")
+	require.Len(t, msgs, 1)
+	assert.Equal(t, "fix the login bug", msgs[0].Content)
+}
+
 func TestStores_TitleOwnershipRefinementAndMigration(t *testing.T) {
 	t.Parallel()
 

@@ -60,6 +60,10 @@ type Message struct {
 	// RetryOf identifies the first model attempt in the same retry sequence.
 	RetryOf string `json:"retry_of,omitempty"`
 
+	// Recall marks a user message that a tool delivered (background job,
+	// MCP event, webhook, or schedule) rather than one the user wrote.
+	Recall bool `json:"recall,omitempty"`
+
 	// ReasoningContent carries the reasoning text of a reasoning model. It is a
 	// generic internal field, not one wire field: it is filled from
 	// delta.reasoning_content / delta.reasoning on OpenAI-compatible streams

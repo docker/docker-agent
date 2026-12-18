@@ -349,6 +349,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				if prompt.CreatedAt != "" {
 					input.Message.CreatedAt = prompt.CreatedAt
 				}
+				input.Message.Recall = prompt.Recall
 			}
 		}
 	}

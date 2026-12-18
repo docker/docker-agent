@@ -217,6 +217,7 @@ type queuedMessage struct {
 	runtimeContent string
 	attachments    []msgtypes.Attachment
 	followUp       bool
+	recall         bool
 	order          uint64
 }
 
@@ -1313,6 +1314,7 @@ func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
 	p.messageQueue = append(p.messageQueue, queuedMessage{
 		content:     msg.Content,
 		attachments: msg.Attachments,
+		recall:      msg.Recall,
 		order:       p.pendingSequence,
 	})
 	p.syncQueueToSidebar()
@@ -1356,7 +1358,7 @@ type (
 // which is the moment the agent actually sees it.
 func (p *chatPage) steerMessage(msg msgtypes.SendMsg) tea.Cmd {
 	scope, application, sess, routingID := p.inputScope, p.app, p.app.Session(), p.routingID
-	ctx := scope.ctx
+	ctx := runtime.WithRecall(scope.ctx, msg.Recall)
 	p.pendingSequence++
 	order := p.pendingSequence
 	return func() tea.Msg {
@@ -1381,7 +1383,7 @@ func (p *chatPage) steerMessage(msg msgtypes.SendMsg) tea.Cmd {
 
 func (p *chatPage) followUpMessage(msg msgtypes.SendMsg) tea.Cmd {
 	scope, application, sess, routingID := p.inputScope, p.app, p.app.Session(), p.routingID
-	ctx := scope.ctx
+	ctx := runtime.WithRecall(scope.ctx, msg.Recall)
 	p.pendingSequence++
 	order := p.pendingSequence
 	return func() tea.Msg {
@@ -1694,6 +1696,7 @@ func (p *chatPage) processNextQueuedMessage() tea.Cmd {
 	msg := msgtypes.SendMsg{
 		Content:     queued.content,
 		Attachments: queued.attachments,
+		Recall:      queued.recall,
 	}
 
 	return p.processMessage(msg)
@@ -1783,7 +1786,7 @@ func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	p.sidebar.ResetStreamTracking()
 
 	ctx, cancel := context.WithCancel(p.ctx())
-	ctx = p.app.BeginOperation(ctx)
+	ctx = runtime.WithRecall(p.app.BeginOperation(ctx), msg.Recall)
 	p.msgCancel = cancel
 
 	// Start working state immediately to show the user something is happening.
