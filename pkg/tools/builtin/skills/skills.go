@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,8 +94,11 @@ type ToolSet struct {
 	// declared toolset names by the loader). Nil for skills without any.
 	forkToolSets map[string][]tools.ToolSet
 
-	mcpProviders []registeredMCPProvider
-	mcpMu        sync.Mutex
+	mcpProviders               []registeredMCPProvider
+	mcpMu                      sync.Mutex
+	commandDiscoveryGeneration uint64
+	commandDiscovery           map[string]*commandDiscoveryState
+	commandListeners           map[string]func()
 }
 
 type registeredMCPProvider struct {
@@ -145,6 +149,9 @@ func (s *ToolSet) SetMCPProviders(providers []skills.MCPSkillProvider) {
 		registered = append(registered, registeredMCPProvider{origin: origin, provider: p})
 	}
 	s.mcpProviders = registered
+	s.commandDiscoveryGeneration++
+	s.commandDiscovery = nil
+	s.commandListeners = nil
 }
 
 func sanitizeMCPOrigin(raw string) string {
@@ -185,36 +192,39 @@ func (s *ToolSet) discoverMCPSkills(ctx context.Context) (active bool, discovere
 	s.mcpMu.Lock()
 	providers := s.mcpProviders
 	s.mcpMu.Unlock()
-
 	for _, rp := range providers {
 		if !rp.provider.SupportsMCPSkills() {
 			continue
 		}
 		active = true
-		listed, err := rp.provider.ListMCPSkills(ctx)
-		if err != nil {
-			slog.WarnContext(ctx, "Failed to list MCP skills", "server", rp.origin, "error", err)
-			continue
-		}
-		nameCounts := make(map[string]int, len(listed))
-		for _, item := range listed {
-			nameCounts[item.Name]++
-		}
-		for _, item := range listed {
-			ref := skills.FormatMCPSkillRef(rp.origin, item.URI)
-			slashName := rp.origin + ":" + item.Name
-			if item.Name == "" || nameCounts[item.Name] > 1 || s.FindSkill(slashName) != nil {
-				slashName = ref
-			}
-			discovered = append(discovered, discoveredMCPSkill{
-				origin:    rp.origin,
-				ref:       ref,
-				slashName: slashName,
-				summary:   item,
-			})
+		listed, err := s.discoverProviderSkills(ctx, rp)
+		if err == nil {
+			discovered = append(discovered, listed...)
 		}
 	}
 	return active, discovered
+}
+
+func (s *ToolSet) discoverProviderSkills(ctx context.Context, rp registeredMCPProvider) ([]discoveredMCPSkill, error) {
+	listed, err := rp.provider.ListMCPSkills(ctx)
+	if err != nil {
+		slog.WarnContext(ctx, "Failed to list MCP skills", "server", rp.origin, "error", err)
+		return nil, err
+	}
+	nameCounts := make(map[string]int, len(listed))
+	for _, item := range listed {
+		nameCounts[item.Name]++
+	}
+	out := make([]discoveredMCPSkill, 0, len(listed))
+	for _, item := range listed {
+		ref := skills.FormatMCPSkillRef(rp.origin, item.URI)
+		slashName := rp.origin + ":" + item.Name
+		if item.Name == "" || nameCounts[item.Name] > 1 || s.FindSkill(slashName) != nil {
+			slashName = ref
+		}
+		out = append(out, discoveredMCPSkill{origin: rp.origin, ref: ref, slashName: slashName, summary: item})
+	}
+	return out, nil
 }
 
 func (s *ToolSet) resolveMCPSkill(ctx context.Context, name string) (skills.MCPSkillProvider, string, string, bool, error) {
@@ -269,6 +279,115 @@ func (s *ToolSet) Skills(ctx context.Context) []skills.Skill {
 		})
 	}
 	return out
+}
+
+const (
+	commandDiscoveryTimeout  = 2 * time.Second
+	commandDiscoveryInterval = 5 * time.Second
+)
+
+// CommandSkills reads local metadata and the latest remote snapshot without making MCP calls.
+func (s *ToolSet) CommandSkills() []skills.Skill {
+	out := slices.Clone(s.skills)
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	for _, rp := range s.mcpProviders {
+		if state := s.commandDiscovery[rp.origin]; state != nil {
+			for _, skill := range state.snapshot {
+				out = append(out, skills.Skill{
+					Name:        skill.slashName,
+					Description: fmt.Sprintf("[mcp:%s] %s", skill.origin, skill.summary.Description),
+				})
+			}
+		}
+	}
+	return out
+}
+
+type commandDiscoveryState struct {
+	inFlight bool
+	last     time.Time
+	snapshot []discoveredMCPSkill
+}
+
+// RefreshCommandSkills starts one bounded discovery per provider.
+// Listeners are retained only while discovery is in flight.
+func (s *ToolSet) RefreshCommandSkills(ctx context.Context, sessionID string, updated func()) {
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	if len(s.mcpProviders) == 0 {
+		return
+	}
+	if s.commandDiscovery == nil {
+		s.commandDiscovery = make(map[string]*commandDiscoveryState, len(s.mcpProviders))
+	}
+	generation := s.commandDiscoveryGeneration
+	pending := false
+	for _, rp := range s.mcpProviders {
+		state := s.commandDiscovery[rp.origin]
+		if state == nil {
+			state = &commandDiscoveryState{}
+			s.commandDiscovery[rp.origin] = state
+		}
+		if state.inFlight {
+			pending = true
+			continue
+		}
+		if time.Since(state.last) < commandDiscoveryInterval {
+			continue
+		}
+		state.inFlight = true
+		pending = true
+		go s.refreshProviderCommandSkills(context.WithoutCancel(ctx), rp, generation)
+	}
+	if pending {
+		if s.commandListeners == nil {
+			s.commandListeners = make(map[string]func())
+		}
+		s.commandListeners[sessionID] = updated
+	}
+}
+
+func (s *ToolSet) refreshProviderCommandSkills(ctx context.Context, rp registeredMCPProvider, generation uint64) {
+	ctx, cancel := context.WithTimeout(ctx, commandDiscoveryTimeout)
+	defer cancel()
+	var remote []discoveredMCPSkill
+	var err error
+	if rp.provider.SupportsMCPSkills() {
+		remote, err = s.discoverProviderSkills(ctx, rp)
+	}
+
+	s.mcpMu.Lock()
+	if generation != s.commandDiscoveryGeneration {
+		s.mcpMu.Unlock()
+		return
+	}
+	state := s.commandDiscovery[rp.origin]
+	state.inFlight = false
+	state.last = time.Now()
+	var callbacks []func()
+	if err == nil && ctx.Err() == nil && !slices.EqualFunc(state.snapshot, remote, sameSkillCommand) {
+		state.snapshot = remote
+		for _, callback := range s.commandListeners {
+			callbacks = append(callbacks, callback)
+		}
+	}
+	pending := false
+	for _, state := range s.commandDiscovery {
+		pending = pending || state.inFlight
+	}
+	if !pending {
+		s.commandListeners = nil
+	}
+	s.mcpMu.Unlock()
+
+	for _, callback := range callbacks {
+		callback()
+	}
+}
+
+func sameSkillCommand(a, b discoveredMCPSkill) bool {
+	return a.slashName == b.slashName && a.ref == b.ref && a.summary.Description == b.summary.Description
 }
 
 // FindSkill returns the skill with the given name, or nil if not found.

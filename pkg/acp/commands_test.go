@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -82,7 +83,7 @@ func TestCommandDiscoveryIsMetadataOnly(t *testing.T) {
 		"usage": {Instruction: "collision"}, "new": {Instruction: "collision"}, "compact": {Instruction: "collision"},
 		"script": {Instruction: "${shell({cmd: 'touch marker'})}"}, "bang": {Instruction: "!shell(cmd='touch marker')"}, "url": {URL: "https://example.com"},
 	}}}
-	commands := availableCommands(t.Context(), &Session{rt: rt})
+	commands := availableCommands(configuredCommands(t.Context(), &Session{rt: rt}), commandSkillToolset(&Session{rt: rt}))
 	var names []string
 	for _, cmd := range commands {
 		names = append(names, cmd.Name)
@@ -349,7 +350,7 @@ func TestCommandUnicodeWhitespace(t *testing.T) {
 		assert.Equal(t, []string{"Explain argument"}, sessionUserMessages(s.sess))
 		_, err = a.Prompt(t.Context(), promptRequest("/usage"+separator))
 		require.NoError(t, err)
-		assert.Len(t, availableCommands(t.Context(), &Session{rt: rt}), 3)
+		assert.Len(t, availableCommands(configuredCommands(t.Context(), &Session{rt: rt}), commandSkillToolset(&Session{rt: rt})), 3)
 	}
 }
 
@@ -542,6 +543,128 @@ func (r *skillCommandRuntime) ReadSkillContent(_ context.Context, _ *session.Ses
 	return "Skill body", nil
 }
 
+type commandMCPProvider struct {
+	skills.MCPSkillProvider
+
+	origin   string
+	started  chan struct{}
+	release  chan struct{}
+	finished chan error
+}
+
+func (p *commandMCPProvider) SkillOrigin() string   { return p.origin }
+func (*commandMCPProvider) SupportsMCPSkills() bool { return true }
+
+func (p *commandMCPProvider) ListMCPSkills(ctx context.Context) ([]skills.MCPSkillSummary, error) {
+	p.started <- struct{}{}
+	select {
+	case <-p.release:
+		p.finished <- nil
+		return []skills.MCPSkillSummary{{Name: "review", URI: "skill://remote/review", Description: "Review code"}}, nil
+	case <-ctx.Done():
+		p.finished <- ctx.Err()
+		return nil, ctx.Err()
+	}
+}
+
+func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		st := skillstool.New([]skills.Skill{{Name: "local-skill"}}, t.TempDir())
+		p := &commandMCPProvider{origin: "remote", started: make(chan struct{}, 2), release: make(chan struct{}), finished: make(chan error, 2)}
+		healthy := &commandMCPProvider{origin: "healthy", started: make(chan struct{}, 2), release: make(chan struct{}), finished: make(chan error, 2)}
+		close(healthy.release)
+		st.SetMCPProviders([]skills.MCPSkillProvider{p, healthy})
+		rt := &skillCommandRuntime{
+			commandRuntime: commandRuntime{current: "root"},
+			skillsets:      map[string]*skillstool.ToolSet{"root": st},
+		}
+		a, s, peer := newPromptTestAgent(t, rt)
+		done := make(chan error, 1)
+		go func() {
+			_, err := a.Prompt(t.Context(), promptRequest("/usage"))
+			done <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		default:
+			close(p.release)
+			t.Fatal("/usage waited for remote skill discovery")
+		}
+		require.Len(t, p.started, 1)
+		assert.Contains(t, strings.Join(peer.out.(*captureWriter).lines(), "\n"), "context limit unknown")
+		assert.Contains(t, strings.Join(peer.out.(*captureWriter).lines(), "\n"), "healthy:review")
+		require.NoError(t, <-healthy.finished)
+		assert.True(t, isCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/local-skill")}))
+		assert.False(t, isCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/remote:review")}))
+		require.NoError(t, a.emitAvailableCommands(t.Context(), s))
+		require.Len(t, p.started, 1)
+		synctest.Wait()
+
+		time.Sleep(3 * time.Second) //nolint:forbidigo // synctest advances the discovery deadline
+		synctest.Wait()
+		require.ErrorIs(t, <-p.finished, context.DeadlineExceeded)
+
+		time.Sleep(6 * time.Second) //nolint:forbidigo // synctest advances the retry interval
+		close(p.release)
+		require.NoError(t, a.emitAvailableCommands(t.Context(), s))
+		synctest.Wait()
+		require.NoError(t, <-p.finished)
+		assert.Contains(t, strings.Join(peer.out.(*captureWriter).lines(), "\n"), "remote:review")
+		resolved, handled, err := a.dispatchCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/remote:review")})
+		require.NoError(t, err)
+		assert.False(t, handled)
+		assert.Contains(t, resolved[0].Text.Text, "Skill body")
+		assert.Equal(t, []string{"remote:review"}, rt.reads)
+		require.Len(t, p.started, 2)
+	})
+}
+
+func TestRemoteSkillDiscoveryDoesNotAdvertiseAfterAgentSwitch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &commandMCPProvider{origin: "old-agent", started: make(chan struct{}, 1), release: make(chan struct{}), finished: make(chan error, 1)}
+		old := skillstool.New(nil, t.TempDir())
+		old.SetMCPProviders([]skills.MCPSkillProvider{p})
+		rt := &skillCommandRuntime{
+			commandRuntime: commandRuntime{current: "root", commands: map[string]types.Commands{
+				"root":  {"switch": {Agent: "other"}},
+				"other": {},
+			}},
+			skillsets: map[string]*skillstool.ToolSet{
+				"root":  old,
+				"other": skillstool.New([]skills.Skill{{Name: "other-skill"}}, t.TempDir()),
+			},
+		}
+		a, s, peer := newPromptTestAgent(t, rt)
+		issued := make(chan error, 1)
+		go func() { issued <- a.emitAvailableCommands(t.Context(), s) }()
+		synctest.Wait()
+		closeOnFailure := true
+		defer func() {
+			if closeOnFailure {
+				close(p.release)
+			}
+		}()
+		select {
+		case err := <-issued:
+			require.NoError(t, err)
+		default:
+			t.Fatal("command advertisement waited for remote discovery")
+		}
+		require.Len(t, p.started, 1)
+		_, err := a.Prompt(t.Context(), promptRequest("/switch"))
+		require.NoError(t, err)
+		close(p.release)
+		closeOnFailure = false
+		synctest.Wait()
+		require.NoError(t, <-p.finished)
+		output := strings.Join(peer.out.(*captureWriter).lines(), "\n")
+		assert.Contains(t, output, "other-skill")
+		assert.NotContains(t, output, "old-agent:review")
+	})
+}
+
 func TestInlineSkillCommands(t *testing.T) {
 	rt := &skillCommandRuntime{
 		commandRuntime: commandRuntime{current: "root", commands: map[string]types.Commands{
@@ -561,7 +684,7 @@ func TestInlineSkillCommands(t *testing.T) {
 	ctx := t.Context()
 	s := &Session{rt: rt}
 	a := &Agent{}
-	cmds := availableCommands(ctx, s)
+	cmds := availableCommands(configuredCommands(ctx, s), commandSkillToolset(s))
 	names := func(commands []acpsdk.AvailableCommand) []string {
 		out := make([]string, 0, len(commands))
 		for _, command := range commands {
@@ -594,7 +717,7 @@ func TestInlineSkillCommands(t *testing.T) {
 	_, handled, err := a.dispatchCommand(ctx, s, []acpsdk.ContentBlock{acpsdk.TextBlock("/switch")})
 	require.NoError(t, err)
 	require.True(t, handled)
-	assert.Equal(t, []string{"compact", "usage", "other-skill"}, names(availableCommands(ctx, s)))
+	assert.Equal(t, []string{"compact", "usage", "other-skill"}, names(availableCommands(configuredCommands(ctx, s), commandSkillToolset(s))))
 	assert.False(t, isCommand(ctx, s, []acpsdk.ContentBlock{acpsdk.TextBlock("/summarize")}))
 }
 

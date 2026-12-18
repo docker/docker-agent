@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -42,13 +44,12 @@ func configuredCommands(ctx context.Context, s *Session) types.Commands {
 	return s.rt.CurrentAgentInfo(ctx).Commands
 }
 
-func availableCommands(ctx context.Context, s *Session) []acp.AvailableCommand {
+func availableCommands(configured types.Commands, st *skillstool.ToolSet) []acp.AvailableCommand {
 	commands := []acp.AvailableCommand{
 		{Name: "compact", Description: "Summarize and compact session history", Input: commandInput("Optional compaction instructions")},
 		{Name: "usage", Description: "Display current context token usage and session cost"},
 	}
-	configured := configuredCommands(ctx, s)
-	skills := inlineSkillCommands(ctx, s)
+	skills := inlineSkillCommands(st)
 	for name := range configured {
 		delete(skills, name)
 	}
@@ -73,18 +74,22 @@ func availableCommands(ctx context.Context, s *Session) []acp.AvailableCommand {
 	return commands
 }
 
-func inlineSkillCommands(ctx context.Context, s *Session) map[string]string {
+func commandSkillToolset(s *Session) *skillstool.ToolSet {
 	var st *skillstool.ToolSet
 	if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
 		st = rt.SessionAgentSkillsToolset(s.sess)
 	} else {
 		st = s.rt.CurrentAgentSkillsToolset()
 	}
+	return st
+}
+
+func inlineSkillCommands(st *skillstool.ToolSet) map[string]string {
 	if st == nil {
 		return nil
 	}
 	commands := make(map[string]string)
-	for _, skill := range st.Skills(ctx) {
+	for _, skill := range st.CommandSkills() {
 		if skill.IsFork() || skill.Name == "" || strings.Contains(skill.Name, "/") || strings.IndexFunc(skill.Name, unicode.IsSpace) >= 0 {
 			continue
 		}
@@ -103,8 +108,39 @@ func (a *Agent) emitAvailableCommands(ctx context.Context, s *Session) error {
 	}
 	s.commandMu.Lock()
 	defer s.commandMu.Unlock()
+	if s.commandsClosed() {
+		return nil
+	}
+	s.commandGeneration++
+	generation := s.commandGeneration
+	st := commandSkillToolset(s)
+	configured := maps.Clone(configuredCommands(ctx, s))
+	if st != nil {
+		st.RefreshCommandSkills(ctx, s.id, func() {
+			s.commandMu.Lock()
+			defer s.commandMu.Unlock()
+			if s.commandGeneration != generation || s.commandsClosed() {
+				return
+			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+			defer cancel()
+			if err := a.sendAvailableCommands(ctx, s, configured, st); err != nil {
+				slog.DebugContext(ctx, "Failed to emit refreshed skill commands", "error", err)
+			}
+		})
+	}
+	return a.sendAvailableCommands(ctx, s, configured, st)
+}
+
+func (s *Session) commandsClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (a *Agent) sendAvailableCommands(ctx context.Context, s *Session, configured types.Commands, st *skillstool.ToolSet) error {
 	return a.sendUpdate(ctx, s.id, acp.SessionUpdate{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
-		SessionUpdate: "available_commands_update", AvailableCommands: availableCommands(ctx, s),
+		SessionUpdate: "available_commands_update", AvailableCommands: availableCommands(configured, st),
 	}})
 }
 
@@ -157,7 +193,7 @@ func isCommand(ctx context.Context, s *Session, prompt []acp.ContentBlock) bool 
 	if _, ok := configuredCommands(ctx, s)[parsed.name]; ok {
 		return true
 	}
-	_, ok = inlineSkillCommands(ctx, s)[parsed.name]
+	_, ok = inlineSkillCommands(commandSkillToolset(s))[parsed.name]
 	return ok
 }
 
@@ -183,7 +219,7 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 
 	cmd, ok := configuredCommands(ctx, s)[name]
 	if !ok {
-		if _, ok := inlineSkillCommands(ctx, s)[name]; !ok {
+		if _, ok := inlineSkillCommands(commandSkillToolset(s))[name]; !ok {
 			return prompt, false, nil
 		}
 		var content string
@@ -214,7 +250,13 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 		resolved += args
 	}
 	if cmd.Agent != "" {
-		if err := s.rt.SetCurrentAgent(ctx, cmd.Agent); err != nil {
+		s.commandMu.Lock()
+		err := s.rt.SetCurrentAgent(ctx, cmd.Agent)
+		if err == nil {
+			s.commandGeneration++
+		}
+		s.commandMu.Unlock()
+		if err != nil {
 			return nil, true, acp.NewInvalidParams(fmt.Sprintf("cannot switch agent: %s", err))
 		}
 		a.refreshCommands(ctx, s)

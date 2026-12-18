@@ -86,9 +86,10 @@ type Session struct {
 	lastConfig      *sessionConfiguration
 	modelSelections map[string]modelSelection
 
-	mu         sync.Mutex
-	commandMu  sync.Mutex
-	titleOrder session.TitleOrder
+	mu                sync.Mutex
+	commandMu         sync.Mutex
+	commandGeneration uint64
+	titleOrder        session.TitleOrder
 
 	turns       chan struct{}
 	cancel      context.CancelFunc
