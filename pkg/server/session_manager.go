@@ -594,12 +594,25 @@ func (sm *SessionManager) StreamEvents(ctx context.Context, sessionID string, si
 // (see RuntimeAttachment.Detach), so a view closing must detach through the
 // handle it attached rather than through the session ID.
 func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, rt runtime.Runtime, sess *session.Session) *RuntimeAttachment {
+	return sm.AttachRuntimeAfter(ctx, sessionID, rt, sess, nil)
+}
+
+// AttachRuntimeAfter is [SessionManager.AttachRuntime] for a runtime being
+// rebound from another attachment to another session: the new attachment's stream stays busy
+// until a turn still unwinding on from releases its own, so one runtime never
+// runs two turns at once. The guard is taken before the attachment is
+// published, leaving no window for an HTTP run. It does not block. A nil from
+// attaches normally.
+func (sm *SessionManager) AttachRuntimeAfter(ctx context.Context, sessionID string, rt runtime.Runtime, sess *session.Session, from *RuntimeAttachment) *RuntimeAttachment {
 	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	rs := &activeRuntimes{
 		runtime: rt,
 		done:    ctx.Done(),
 		cancel:  cancel,
 		session: sess,
+	}
+	if from != nil {
+		sm.holdStreamUntilReleased(sessionID, rs, from)
 	}
 	// Serialise the registration with Detach/finishDetach and DeleteSession: a
 	// detach or delete for a previous attachment must observe either the old
@@ -679,6 +692,20 @@ func (sm *SessionManager) AttachRuntime(ctx context.Context, sessionID string, r
 	}
 	sm.markReady()
 	return &RuntimeAttachment{sm: sm, sessionID: sessionID, rs: rs}
+}
+
+// holdStreamUntilReleased keeps the unpublished rs busy while prev's stream is.
+func (sm *SessionManager) holdStreamUntilReleased(sessionID string, rs *activeRuntimes, prev *RuntimeAttachment) {
+	if prev.rs.streaming.TryLock() {
+		prev.Unlock()
+		return
+	}
+	rs.streaming.Lock()
+	go func() {
+		prev.rs.streaming.Lock()
+		prev.Unlock()
+		(&RuntimeAttachment{sm: sm, sessionID: sessionID, rs: rs}).Unlock()
+	}()
 }
 
 // drainReplacedAttachment waits for any in-flight DeleteSession or metadata
@@ -837,25 +864,6 @@ func (a *RuntimeAttachment) Lock() {
 		<-a.rs.handoffDone
 	}
 	a.rs.streaming.Lock()
-}
-
-// SerializeAfter keeps this attachment's stream busy until a turn still
-// unwinding on prev releases its own. It is for rebinding one runtime to
-// another session, which must not run two turns at once. It does not block.
-func (a *RuntimeAttachment) SerializeAfter(prev *RuntimeAttachment) {
-	if prev.rs.streaming.TryLock() {
-		prev.Unlock()
-		return
-	}
-	// a was just attached, so nothing else can be streaming on it yet.
-	if !a.rs.streaming.TryLock() {
-		return
-	}
-	go func() {
-		prev.rs.streaming.Lock()
-		prev.Unlock()
-		a.Unlock()
-	}()
 }
 
 // Deleted reports whether the attachment was torn down by a session deletion

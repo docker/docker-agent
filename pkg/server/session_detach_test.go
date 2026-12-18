@@ -1642,6 +1642,91 @@ func TestDetachRuntime_HandoffPreservesCostBilledAfterHandoff(t *testing.T) {
 	rep.Detach()
 }
 
+func TestHandoff_ModelSaveDoesNotDoubleCountStoredCost(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	c1, c2, c3 := 0.25, 0.75, 0.5
+
+	s := session.New()
+	s.AddEvaluation(&session.Evaluation{ID: "e1", Cost: &c1})
+	r := s.Clone()
+	s.AddEvaluation(&session.Evaluation{ID: "e2", Cost: &c2})
+	require.NoError(t, store.AddSession(ctx, s.Clone()))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	old := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, s)
+	rep := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, r)
+	waitForHandoff(rep)
+	old.Detach()
+	defer rep.Detach()
+
+	// The model change saves a clone of the replacement's incomplete history.
+	require.NoError(t, store.UpdateSession(ctx, r.Clone()))
+	require.NoError(t, store.AddEvaluation(ctx, s.ID, &session.Evaluation{ID: "e3", Cost: &c3}))
+
+	got, err := store.GetSession(ctx, s.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.5, got.Cost, 1e-9)
+}
+
+// publishHookRuntime runs a hook when the manager registers its recall handler,
+// which happens as an attachment is published.
+type publishHookRuntime struct {
+	*fakeRuntime
+
+	onPublish func()
+}
+
+func (r *publishHookRuntime) SetRecallHandler(runtime.RecallHandler) {
+	if r.onPublish != nil {
+		r.onPublish()
+	}
+}
+
+func TestAttachRuntimeAfter_StreamIsBusyWhenPublished(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	first, saved := session.New(), session.New()
+	require.NoError(t, store.AddSession(ctx, first))
+	require.NoError(t, store.AddSession(ctx, saved))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &publishHookRuntime{fakeRuntime: &fakeRuntime{}}
+	old := sm.AttachRuntime(ctx, first.ID, rt, first)
+	old.Lock() // a turn that is still unwinding
+	old.Detach()
+
+	busyOnPublish := false
+	rt.onPublish = func() {
+		rs, ok := sm.runtimeSessions.Load(saved.ID)
+		require.True(t, ok)
+		if rs.streaming.TryLock() {
+			rs.streaming.Unlock()
+			return
+		}
+		busyOnPublish = true
+	}
+	next := sm.AttachRuntimeAfter(ctx, saved.ID, rt, saved, old)
+	defer next.Detach()
+	assert.True(t, busyOnPublish, "no run may acquire the guard after publication")
+
+	_, err := sm.RunSession(ctx, saved.ID, "", "root", []api.Message{{Content: "http turn"}}, "")
+	require.ErrorIs(t, err, ErrSessionBusy)
+
+	old.Unlock()
+	require.Eventually(t, func() bool {
+		if !next.rs.streaming.TryLock() {
+			return false
+		}
+		next.Unlock()
+		return true
+	}, 5*time.Second, 5*time.Millisecond)
+}
+
 func TestDetachRuntime_HandoffPreservesTitleState(t *testing.T) {
 	t.Parallel()
 
