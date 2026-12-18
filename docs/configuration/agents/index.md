@@ -74,6 +74,8 @@ agents:
       case_sensitive: boolean
       trim_spaces: boolean
       path: string
+    session: # Optional: sub-session behavior when another agent delegates to this one
+      persistent: boolean # Optional: continue the previous sub-session on each transfer_task (default: false)
     harness: # Optional: delegate to an external coding CLI (Claude Code, Codex, opencode, pi, Command Code, Antigravity)
       type: string # Required: claude-code | codex | opencode | pi | command-code | antigravity
       model: string # Optional: model override forwarded to the CLI (omit for the CLI's own default)
@@ -127,6 +129,7 @@ agents:
 | `hooks`                     | object  | ✗        | Lifecycle hooks for running commands at various points. See [Hooks](../hooks/index.md).                                                                                   |
 | `structured_output`         | object  | ✗        | Constrain agent output to match a JSON schema. See [Structured Output](../structured-output/index.md).                                                                    |
 | `cache`                     | object  | ✗        | Response cache. When the same user question is asked again, the previous answer is replayed verbatim and the model is not called. See [Response Cache](#response-cache) below.                  |
+| `session`                   | object  | ✗        | Sub-session behavior when another agent delegates to this one with `transfer_task`. Set `persistent: true` to continue this agent's previous sub-session in the same conversation instead of starting a fresh one. Default: `persistent: false`. See [Persistent Sub-Agent Sessions](../../concepts/multi-agent/index.md#persistent-sub-agent-sessions). |
 | `harness`                   | object  | ✗        | Run this agent through an external coding CLI instead of a model. **Note:** Any `toolsets:` defined on the same agent are silently ignored when `harness:` is set — the external CLI brings its own tools. See [Coding Harnesses](../../features/harnesses/index.md). |
 
 > [!WARNING]

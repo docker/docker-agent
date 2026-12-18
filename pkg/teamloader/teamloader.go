@@ -482,6 +482,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			agent.WithMaxToolResultTokens(agentConfig.MaxToolResultTokens),
 			agent.WithNumHistoryItems(agentConfig.NumHistoryItems),
 			agent.WithSessionCompaction(agentConfig.SessionCompactionEnabled()),
+			agent.WithPersistentSession(agentConfig.PersistentSession()),
 			agent.WithCommands(expander.ExpandCommands(ctx, agentConfig.Commands)),
 			agent.WithHooks(agentConfig.Hooks),
 			agent.WithEvaluators(evaluators),
