@@ -92,11 +92,50 @@ with `SCROKROAD_API_KEY`:
 - **Token variable:** `SCROKROAD_API_KEY`
 
 Reasoning models accept `reasoning_effort` and return reasoning as
-`reasoning_content`; `none` turns reasoning off on the models that support it.
-Images are accepted as base64 data URLs only. When a Docker Agent models gateway
+`reasoning_content`. When a Docker Agent models gateway
 is configured, the built-in alias routes through that gateway instead; set
 `bypass_models_gateway: true` on a named model to call Scrokroad directly. See
 [Gateway Bypass](../../configuration/models/index.md#gateway-bypass).
+
+## Images
+
+Scrokroad is absent from Docker Agent's embedded models.dev catalog, so
+attachment detection falls back to text-only and image attachments are dropped
+before the request is sent. If the model you chose takes image input (the
+[model page](https://scrokroad.com/models) says so; for example
+`minimax-m3.1-flash`, `deepseek-v4.1-flash` or `qwen4-35b-uncensored`), set
+`models.<name>.capabilities`; see
+[Attachment Capability Overrides](../../configuration/models/index.md#attachment-capability-overrides):
+
+```yaml
+models:
+  scrokroad_vision:
+    provider: scrokroad
+    model: minimax-m3.1-flash
+    capabilities:
+      image: true
+```
+
+Scrokroad accepts images as base64 data URLs only; remote image URLs are
+rejected.
+
+## Turning Reasoning Off
+
+`deepseek-v4.1-flash`, `deepseek-v4.1-flash-1214`,
+`deepseek-v4.1-flash-uncensored` and `qwen4-35b-uncensored` accept
+`reasoning_effort: none`. Docker Agent's `thinking_budget` setting does not
+send `reasoning_effort` to these models, so set it through
+[`provider_opts.extra_body`](../../configuration/models/index.md#extra-request-body):
+
+```yaml
+models:
+  scrokroad_fast:
+    provider: scrokroad
+    model: deepseek-v4.1-flash
+    provider_opts:
+      extra_body:
+        reasoning_effort: none
+```
 
 ## Example: Security Review Assistant
 
