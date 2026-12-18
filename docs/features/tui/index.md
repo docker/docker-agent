@@ -270,7 +270,7 @@ Set it to `false` or omit it to keep the default collapsed behavior. See [User S
 
 #### Compact Work Log
 
-Set `compact_work_log: true` (or use the **Compact work log** toggle on the **Behavior** tab of `/settings`) to group an exchange's reasoning and tool calls into one collapsible **Work** block. While the agent is running the header reads `Working`; afterwards it shows `Work`, the tool count, and the elapsed time. Click the header to expand or collapse it.
+Set `compact_work_log: true` (or use the **Compact work log** toggle on the **Behavior** tab of `/settings`) to group an exchange's reasoning and tool calls into one collapsible **Work** block. While the agent is running the header reads `Working` (or a waiting label, such as while a tool awaits approval); afterwards it reads `Work`. The header also shows the tool count when at least one tool has run, and the elapsed time once the block has finished and took a second or longer. Click the header to expand or collapse it.
 
 With the compact work log on, `visible_replies` controls how many regular assistant replies stay visible in the transcript: `latest`, `3` (default), `5`, or `all`. Older replies of an exchange fold into its Work block.
 
