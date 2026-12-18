@@ -9,10 +9,8 @@ import (
 	"syscall"
 )
 
-// preparePrivate makes dir an owner-only (0700) directory and pre-creates the
-// database as 0600: SQLite creates its journal, WAL and SHM files with the
-// main file's mode.
-func preparePrivate(dir, dbPath string) error {
+// preparePrivateDir makes dir an owner-only (0700) directory.
+func preparePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -26,10 +24,12 @@ func preparePrivate(dir, dbPath string) error {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
 		return fmt.Errorf("%s is not owned by the current user", dir)
 	}
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // directories need the execute bit
-		return err
-	}
+	return os.Chmod(dir, 0o700) //nolint:gosec // directories need the execute bit
+}
 
+// preparePrivateFiles pre-creates the database as 0600: SQLite creates its
+// journal, WAL and SHM files with the main file's mode.
+func preparePrivateFiles(dbPath string) error {
 	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
 		return err
