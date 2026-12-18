@@ -213,6 +213,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "bf16",
 		},
 		{
+			name: "niceai api key present",
+			envVars: map[string]string{
+				"NICEAI_API_KEY": "test-key",
+			},
+			expectedProvider: "niceai",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -600,6 +607,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "bf16",
 			expectedModel:     "deepseek/deepseek-v4.1-flash-uncensored-fast",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "niceai provider",
+			envVars: map[string]string{
+				"NICEAI_API_KEY": "test-key",
+			},
+			expectedProvider:  "niceai",
+			expectedModel:     "gpt-6.2-sol",
 			expectedMaxTokens: 32000,
 		},
 		{
