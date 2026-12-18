@@ -241,6 +241,7 @@ remote MCP endpoints.
 | [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
 | [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
 | [`nodecode.yaml`](nodecode.yaml) | Nodecode Cyber v1 security and coding model provider (`nodecode`). |
+| [`scrokroad.yaml`](scrokroad.yaml) | Scrokroad open-weight and uncensored model API (`scrokroad`). |
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
 | [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |

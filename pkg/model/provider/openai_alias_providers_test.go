@@ -199,6 +199,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
 	},
 	{
+		provider:        "scrokroad",
+		envVar:          "SCROKROAD_API_KEY",
+		testKey:         "test-scrokroad-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from Scrokroad",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
+	},
+	{
 		provider:        "inference",
 		envVar:          "INFERENCE_API_KEY",
 		testKey:         "test-inference-key",

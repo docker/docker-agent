@@ -253,6 +253,7 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"infer, no base_url", &latest.ModelConfig{Provider: "infer", Model: "infer/claude-opus-5-5:low-cost"}, false},
 		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
 		{"nodecode, no base_url", &latest.ModelConfig{Provider: "nodecode", Model: "nodecode-cyber-v1"}, false},
+		{"scrokroad, no base_url", &latest.ModelConfig{Provider: "scrokroad", Model: "deepseek-v4.1-flash"}, false},
 		{"inference, no base_url", &latest.ModelConfig{Provider: "inference", Model: "glm-5.3"}, false},
 		{"bf16, no base_url", &latest.ModelConfig{Provider: "bf16", Model: "deepseek/deepseek-v4.1-flash-uncensored-fast"}, false},
 		{"niceai, no base_url", &latest.ModelConfig{Provider: "niceai", Model: "gpt-6.2-sol"}, false},
