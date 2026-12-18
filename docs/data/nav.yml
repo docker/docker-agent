@@ -191,6 +191,8 @@
       url: /providers/baseten/
     - title: BF16
       url: /providers/bf16/
+    - title: NiceAI
+      url: /providers/niceai/
     - title: Cerebras
       url: /providers/cerebras/
     - title: Cloudflare AI Gateway
