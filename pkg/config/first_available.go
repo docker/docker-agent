@@ -48,6 +48,19 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 		}
 	}
 
+	// Determine the effective title model only after the agent's primary
+	// selectors are resolved: a winning candidate may carry its own
+	// title_model (which can name another selector), and a title_model on an
+	// unused fallback model must not be resolved.
+	for _, name := range sortedKeys(reachableTitleModelSelectors(cfg, selectors)) {
+		if reachable[name] {
+			continue
+		}
+		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -129,6 +142,45 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 
 	if !hasRootReference {
 		return selectors
+	}
+
+	return reachable
+}
+
+// reachableTitleModelSelectors returns the first_available selectors referenced
+// by the effective title model of each agent after the agent's primary
+// selectors have been resolved. A title_model that names a selector must be
+// resolved before the teamloader instantiates it, but only the effective title
+// reference is visited: a title_model on an unused fallback model is not.
+func reachableTitleModelSelectors(cfg *latest.Config, selectors map[string]bool) map[string]bool {
+	reachable := map[string]bool{}
+	seen := map[string]bool{}
+
+	var visit func(string)
+	visit = func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+
+		model, exists := cfg.Models[ref]
+		if !exists {
+			return
+		}
+		if selectors[ref] {
+			reachable[ref] = true
+			return
+		}
+		for _, rule := range model.Routing {
+			visit(rule.Model)
+		}
+	}
+
+	for _, agent := range cfg.Agents {
+		if agent.Harness == nil {
+			visit(EffectiveTitleModelRef(cfg, &agent))
+		}
 	}
 
 	return reachable

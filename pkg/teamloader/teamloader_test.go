@@ -349,6 +349,32 @@ agents:
 		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
 	})
 
+	t.Run("first_available title model", func(t *testing.T) {
+		data := []byte(`models:
+  primary:
+    provider: openai
+    model: gpt-5
+    title_model: fast
+  fast:
+    first_available:
+      - openai/gpt-4o-mini
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: primary
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+
 	t.Run("no title model", func(t *testing.T) {
 		data := []byte(`agents:
   root:
@@ -369,6 +395,76 @@ agents:
 		models := root.TitleModels(t.Context())
 		require.Len(t, models, 1)
 		assert.Equal(t, "openai/gpt-4o", models[0].ID().String())
+	})
+}
+
+func TestTitleModelResolutionFromSelectedCandidate(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	t.Run("selected candidate title selector is resolved", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+      - slow
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: title-fast
+  slow:
+    provider: anthropic
+    model: claude-haiku-4-5
+  second:
+    provider: openai
+    model: gpt-4o-mini
+  title-fast:
+    first_available:
+      - openai/gpt-4o-mini
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title-selected.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+
+	t.Run("unused fallback title selector needs no credentials", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: openai/gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-4o-mini
+    title_model: title-second
+  title-second:
+    first_available:
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("title-unused.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.TitleModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
 	})
 }
 
