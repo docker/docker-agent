@@ -1445,6 +1445,9 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Forward paste to editor
 		return m.forwardEditor(msg)
 
+	case editor.ClipboardMsg:
+		return m.routeClipboard(msg)
+
 	// --- Mouse ---
 
 	case tea.MouseClickMsg:
@@ -1599,8 +1602,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	// --- SendMsg from editor ---
 
 	case messages.RestorePendingMessagesMsg:
-		m.activeTab.editor.SetValue(msg.Content)
-		return m, tea.Batch(m.setPanelFocus(PanelEditor), m.activeTab.editor.Focus(), m.syncComposerHeight())
+		return m.restorePendingDraft(m.activeTab, msg)
 
 	case messages.StartupPromptsMsg:
 		return m.handleStartupPrompts(msg)
@@ -1612,7 +1614,14 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case messages.SendMsg:
 		// Forward send messages to the active content view
 		if m.history != nil && !msg.BypassQueue {
-			_ = m.history.Add(msg.Content)
+			// Input history persists text only. Keep queued messages intact for Alt+Up.
+			content := msg.Content
+			for _, att := range msg.Attachments {
+				if len(att.Data) > 0 && att.Placeholder != "" {
+					content = strings.ReplaceAll(content, att.Placeholder, "["+att.Name+" unavailable, paste again]")
+				}
+			}
+			_ = m.history.Add(content)
 		}
 		return m.forwardChat(msg)
 
@@ -1935,6 +1944,17 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	}
 }
 
+func (m *appModel) restorePendingDraft(tab *tabModel, msg messages.RestorePendingMessagesMsg) (tea.Model, tea.Cmd) {
+	if tab == nil || tab.editor == nil {
+		return m, nil
+	}
+	_, _ = tab.editor.Update(msg)
+	if tab != m.activeTab {
+		return m, nil
+	}
+	return m, tea.Batch(m.setPanelFocus(PanelEditor), tab.editor.Focus(), m.syncComposerHeight())
+}
+
 // handleRoutedMsg processes messages routed to specific sessions.
 func (m *appModel) handleRoutedMsg(msg messages.RoutedMsg) (tea.Model, tea.Cmd) {
 	if msg.Valid != nil && !msg.Valid() {
@@ -1959,6 +1979,9 @@ func (m *appModel) handleRoutedMsg(msg messages.RoutedMsg) (tea.Model, tea.Cmd) 
 	tab := m.tabs[msg.SessionID]
 	if tab == nil && runner != nil {
 		tab = m.ensureTab(msg.SessionID)
+	}
+	if restore, ok := msg.Inner.(messages.RestorePendingMessagesMsg); ok {
+		return m.restorePendingDraft(tab, restore)
 	}
 	stateCmd := m.applyTabEvent(tab, msg.Inner)
 	if tab == nil || tab.chatPage == nil {
@@ -2810,7 +2833,7 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case key.Matches(msg, keys.SwitchFocus):
 		return m.switchFocus()
 
-	// Esc: cancel stream (works regardless of focus)
+	// Esc: exit attachment focus or cancel stream
 	case key.Matches(msg, key.NewBinding(key.WithKeys("esc"))):
 		if m.focusedPanel == PanelAttachments {
 			cmd := m.setPanelFocus(PanelEditor)

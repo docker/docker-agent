@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,56 +18,18 @@ import (
 	tuiinput "github.com/docker/docker-agent/pkg/tui/core/input"
 )
 
-func TestHandlePaste_SmallContent(t *testing.T) {
+func TestPasteInlineLimits(t *testing.T) {
 	t.Parallel()
-
-	e := &editor{}
-	// Content that's under both limits: few lines and few chars
-	smallContent := "line1\nline2\nline3"
-
-	_, handled := e.handlePaste(smallContent)
-
-	assert.False(t, handled, "small content should not be handled (return false)")
-	assert.Empty(t, e.attachments, "no attachments should be created for small content")
-}
-
-func TestHandlePaste_AtLineLimitIsInline(t *testing.T) {
-	t.Parallel()
-
-	e := &editor{}
-	// Exactly at line limit (10 lines) and under char limit should be inline
-	lines := make([]string, maxInlinePasteLines)
-	for i := range lines {
-		lines[i] = "short"
+	for _, text := range []string{
+		"line1\nline2\nline3",
+		strings.Repeat("x\n", maxInlinePasteLines-1) + "x",
+		strings.Repeat("x", maxInlinePasteChars),
+	} {
+		e := newPasteTestEditor()
+		_, _ = e.Update(tea.PasteMsg{Content: text})
+		assert.Equal(t, text, e.Value())
+		assert.Empty(t, e.attachments)
 	}
-	content := strings.Join(lines, "\n")
-
-	_, handled := e.handlePaste(content)
-
-	assert.False(t, handled, "content at line limit should be inline")
-}
-
-func TestHandlePaste_AtCharLimitIsInline(t *testing.T) {
-	t.Parallel()
-
-	e := &editor{}
-	// Exactly at char limit and under line limit should be inline
-	content := strings.Repeat("x", maxInlinePasteChars)
-
-	_, handled := e.handlePaste(content)
-
-	assert.False(t, handled, "content at char limit should be inline")
-}
-
-func TestHandlePaste_ReturnsNormalizedContent(t *testing.T) {
-	t.Parallel()
-
-	e := &editor{}
-
-	normalized, handled := e.handlePaste("line1\r\nline2\rline3")
-
-	assert.False(t, handled, "small content should not be handled (return false)")
-	assert.Equal(t, "line1\nline2\nline3", normalized, "CRLF and bare CR should be normalized to LF")
 }
 
 func TestUpdate_PasteInsertsNormalizedLineEndings(t *testing.T) {
@@ -92,13 +55,15 @@ func TestEmptyClipboardPasteWakesHiddenCursor(t *testing.T) {
 		pending := tick.Apply(caret)
 		require.False(t, caret.VirtualCursor())
 
-		_, cmd := e.handleClipboardPaste(func() (string, error) { return "", nil })
-		require.Nil(t, cmd, "clipboard input must not replace the timer")
+		_, cmd := e.handleClipboardPaste(func(context.Context) (string, error) { return "", nil })
+		require.NotNil(t, cmd)
+		_, next := e.Update(cmd())
+		require.Nil(t, next, "clipboard input must not replace the timer")
 		require.Equal(t, "draft", e.Value())
 		require.True(t, caret.VirtualCursor(), "an empty clipboard paste immediately wakes the caret")
 
 		tuiinput.Expose(caret, nil)
-		_, _ = e.handleClipboardPaste(func() (string, error) { return "", nil })
+		_, _ = e.handleClipboardPaste(func(context.Context) (string, error) { return "", nil })
 		require.False(t, caret.VirtualCursor(), "a covered composer must remain hidden")
 		tick, ok = pending().(*tuiinput.BlinkMsg)
 		require.True(t, ok)
@@ -705,9 +670,7 @@ func TestHandlePaste_DragDropSingleFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, []byte("PNG"), 0o644))
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste(file)
-
-	assert.True(t, handled, "valid file path should be handled as drag-and-drop")
+	_, _ = e.Update(tea.PasteMsg{Content: file})
 	assert.Len(t, e.attachments, 1)
 	assert.Contains(t, e.textarea.Value(), "@"+file)
 }
@@ -722,9 +685,7 @@ func TestHandlePaste_DragDropMultipleFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(file2, []byte("JPG"), 0o644))
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste(file1 + " " + file2)
-
-	assert.True(t, handled)
+	_, _ = e.Update(tea.PasteMsg{Content: file1 + " " + file2})
 	assert.Len(t, e.attachments, 2)
 	assert.Contains(t, e.textarea.Value(), "@"+file1)
 	assert.Contains(t, e.textarea.Value(), "@"+file2)
@@ -742,9 +703,7 @@ func TestHandlePaste_RollbackOnPartialFailure(t *testing.T) {
 	require.NoError(t, os.WriteFile(bigFile, make([]byte, 5*1024*1024), 0o644))
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste(goodFile + " " + bigFile)
-
-	assert.False(t, handled, "should fall through to text paste when any file fails")
+	_, _ = e.Update(tea.PasteMsg{Content: goodFile + " " + bigFile})
 	assert.Empty(t, e.attachments, "partial attachments should be rolled back")
 	assert.NotContains(t, e.textarea.Value(), "@"+goodFile,
 		"rolled-back placeholder text should be removed from textarea")
@@ -760,11 +719,9 @@ func TestHandlePaste_UnsupportedTypeRollback(t *testing.T) {
 	require.NoError(t, os.WriteFile(sh, []byte("#!/bin/sh"), 0o644))
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste(png + " " + sh)
-
-	assert.False(t, handled, "unsupported file type should cause fallback to text")
+	_, _ = e.Update(tea.PasteMsg{Content: png + " " + sh})
 	assert.Empty(t, e.attachments, "no attachments when file type is unsupported")
-	assert.Empty(t, e.textarea.Value(), "textarea should be clean after rollback")
+	assert.Equal(t, png+" "+sh, e.Value())
 }
 
 func TestHandlePaste_SymlinkRejected(t *testing.T) {
@@ -777,9 +734,7 @@ func TestHandlePaste_SymlinkRejected(t *testing.T) {
 	require.NoError(t, os.Symlink(realFile, link))
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste(link)
-
-	assert.False(t, handled, "symlink should be rejected")
+	_, _ = e.Update(tea.PasteMsg{Content: link})
 	assert.Empty(t, e.attachments)
 }
 
@@ -787,68 +742,8 @@ func TestHandlePaste_PathTraversalRejected(t *testing.T) {
 	t.Parallel()
 
 	e := newPasteTestEditor()
-	_, handled := e.handlePaste("../../etc/passwd")
-
-	assert.False(t, handled, "path traversal should be rejected")
+	_, _ = e.Update(tea.PasteMsg{Content: "../../etc/passwd"})
 	assert.Empty(t, e.attachments)
-}
-
-func TestRemoveLastNAttachments_CleansTextarea(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	file1 := filepath.Join(tmpDir, "a.png")
-	file2 := filepath.Join(tmpDir, "b.png")
-	require.NoError(t, os.WriteFile(file1, []byte("PNG"), 0o644))
-	require.NoError(t, os.WriteFile(file2, []byte("PNG"), 0o644))
-
-	e := newPasteTestEditor()
-	require.NoError(t, e.AttachFile(file1))
-	require.NoError(t, e.AttachFile(file2))
-
-	assert.Len(t, e.attachments, 2)
-	assert.Contains(t, e.textarea.Value(), "@"+file1)
-	assert.Contains(t, e.textarea.Value(), "@"+file2)
-
-	// Roll back the last one
-	e.removeLastNAttachments(1)
-
-	assert.Len(t, e.attachments, 1)
-	assert.Contains(t, e.textarea.Value(), "@"+file1, "first attachment should remain")
-	assert.NotContains(t, e.textarea.Value(), "@"+file2, "second attachment should be removed")
-
-	// Roll back the remaining one
-	e.removeLastNAttachments(1)
-
-	assert.Empty(t, e.attachments)
-	assert.Empty(t, strings.TrimSpace(e.textarea.Value()), "textarea should be empty after full rollback")
-}
-
-func TestRemoveLastNAttachments_PreservesTempAttachments(t *testing.T) {
-	t.Parallel()
-
-	tmpDir := t.TempDir()
-	file := filepath.Join(tmpDir, "file.png")
-	require.NoError(t, os.WriteFile(file, []byte("PNG"), 0o644))
-
-	e := newPasteTestEditor()
-
-	// Simulate a temp (paste) attachment
-	e.attachments = append(e.attachments, attachment{
-		path:        "/tmp/paste-1.txt",
-		placeholder: "@paste-1",
-		isTemp:      true,
-	})
-
-	// Add a real file attachment
-	require.NoError(t, e.AttachFile(file))
-	assert.Len(t, e.attachments, 2)
-
-	// Roll back 1 — should only remove the non-temp one
-	e.removeLastNAttachments(1)
-
-	assert.Len(t, e.attachments, 1)
-	assert.True(t, e.attachments[0].isTemp, "temp attachment should be preserved")
 }
 
 func TestAttachFile_DuplicateRejected(t *testing.T) {

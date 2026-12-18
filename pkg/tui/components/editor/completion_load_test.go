@@ -1,6 +1,7 @@
 package editor
 
 import (
+	"context"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -105,7 +106,9 @@ func TestPasteUpdatesPopupBeforeTab(t *testing.T) {
 			popup.Update(completion.OpenMsg{Session: e.popup, Items: e.currentCompletion.Items()})
 			var cmd tea.Cmd
 			if source == "clipboard" {
-				_, cmd = e.handleClipboardPaste(func() (string, error) { return "exit", nil })
+				_, cmd = e.handleClipboardPaste(func(context.Context) (string, error) { return "exit", nil })
+				require.NotNil(t, cmd)
+				_, cmd = e.Update(cmd())
 			} else {
 				_, cmd = e.Update(tea.PasteMsg{Content: "exit"})
 			}
@@ -184,4 +187,15 @@ func TestDelayedPreviewAfterArrowKey(t *testing.T) {
 		e.Update(msg)
 	}
 	require.Equal(t, "exit", e.suggestion)
+}
+
+func TestCompleteAttachedFilePreservesDraft(t *testing.T) {
+	t.Parallel()
+	e := newTestEditor("explain @report.pdf @rep", "rep")
+	e.currentCompletion = &mockCompletion{trigger: "@"}
+	e.attachments = []attachment{{placeholder: "@report.pdf"}}
+	_, send, _ := UpdateWithSubmission(e, completion.SelectedMsg{Value: "@report.pdf", AutoSubmit: true})
+	require.Nil(t, send)
+	require.Equal(t, "explain @report.pdf @report.pdf ", e.Value())
+	require.Len(t, e.attachments, 1)
 }
