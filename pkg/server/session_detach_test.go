@@ -1671,6 +1671,41 @@ func TestHandoff_ModelSaveDoesNotDoubleCountStoredCost(t *testing.T) {
 	assert.InDelta(t, 1.5, got.Cost, 1e-9)
 }
 
+func TestHandoff_BtwDoesNotDoubleCountStoredCost(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	c1, c2 := 0.25, 0.75
+
+	s := session.New()
+	s.AddEvaluation(&session.Evaluation{ID: "e1", Cost: &c1})
+	r := s.Clone()
+	s.AddEvaluation(&session.Evaluation{ID: "e2", Cost: &c2})
+	require.NoError(t, store.AddSession(ctx, s.Clone()))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	old := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, s)
+	rep := sm.AttachRuntime(ctx, s.ID, &fakeRuntime{}, r)
+	waitForHandoff(rep)
+	old.Detach()
+	defer rep.Detach()
+
+	// /btw adds the record to the live session, calls UpdateSession, then
+	// appends the same record to the store via AddAuxiliaryUsage.
+	c3 := 0.5
+	rec := &session.AuxiliaryUsage{ID: "aux1", Purpose: "/btw", Cost: &c3}
+	r.AddAuxiliaryUsage(rec)
+	require.NoError(t, store.UpdateSession(ctx, r))
+	auxStore, ok := store.(session.AuxiliaryUsageStore)
+	require.True(t, ok)
+	require.NoError(t, auxStore.AddAuxiliaryUsage(ctx, s.ID, rec))
+
+	got, err := store.GetSession(ctx, s.ID)
+	require.NoError(t, err)
+	assert.InDelta(t, 1.5, got.Cost, 1e-9)
+}
+
 // publishHookRuntime runs a hook when the manager registers its recall handler,
 // which happens as an attachment is published.
 type publishHookRuntime struct {

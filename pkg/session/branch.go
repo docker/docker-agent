@@ -105,6 +105,7 @@ func (s *Session) Clone() *Session {
 		InputTokens:             s.InputTokens,
 		OutputTokens:            s.OutputTokens,
 		Cost:                    s.Cost,
+		inheritedCost:           s.inheritedCost,
 		inheritedCostOffset:     s.inheritedCostOffset,
 		Permissions:             s.Permissions.Clone(),
 		Attributes:              maps.Clone(s.Attributes),

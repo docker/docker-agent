@@ -352,9 +352,10 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
 		// The offset was relative to the caller's history, which may lack items
-		// the store retains: rebase it so they are not counted twice.
+		// the store retains: rebase only the inherited portion onto the store's
+		// history so neither retained items nor pending charges are counted twice.
 		if newSession.inheritedCostOffset > 0 {
-			newSession.inheritedCostOffset = max(0, newSession.Cost-newSession.totalCostLocked())
+			newSession.inheritedCostOffset = max(0, newSession.inheritedCost-newSession.totalCostLocked())
 		}
 	}
 
@@ -483,6 +484,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		InputTokens:         s.InputTokens,
 		OutputTokens:        s.OutputTokens,
 		Cost:                cost,
+		inheritedCost:       s.inheritedCost,
 		inheritedCostOffset: s.inheritedCostOffset,
 		Permissions:         s.Permissions.Clone(),
 		Attributes:          maps.Clone(s.Attributes),

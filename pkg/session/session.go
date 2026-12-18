@@ -308,10 +308,12 @@ type Session struct {
 	clock func() time.Time `json:"-"`
 	idgen func() string    `json:"-"`
 
-	// inheritedCostOffset holds the portion of committed cost inherited across
-	// a same-ID attachment handoff that is not represented in this session's
-	// current item history, so persistenceCostLocked preserves both the
-	// inherited total and any new costs billed after handoff. Protected by mu.
+	// inheritedCost holds the committed total inherited across a same-ID
+	// attachment handoff; inheritedCostOffset holds the portion of that total
+	// not represented in this session's current item history, so
+	// persistenceCostLocked preserves both the inherited total and any new
+	// costs billed after handoff. Protected by mu.
+	inheritedCost       float64 `json:"-"`
 	inheritedCostOffset float64 `json:"-"`
 
 	// ID is the unique identifier for the session
@@ -1169,6 +1171,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.InputTokens = inputTokens
 	s.OutputTokens = outputTokens
 	s.Cost = cost
+	s.inheritedCost = cost
 	s.inheritedCostOffset = max(0, cost-s.totalCostLocked())
 	s.Permissions = perms
 	s.Attributes = attrs
