@@ -122,6 +122,24 @@ func (m *appModel) forwardEditor(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// A paste belongs to the original editor even after a tab switch or dialog.
+func (m *appModel) routeClipboard(msg editor.ClipboardMsg) (tea.Model, tea.Cmd) {
+	target := msg.Target
+	if target == nil {
+		return m, nil
+	}
+	if m.activeTab != nil && m.activeTab.editor == target {
+		return m.forwardEditor(msg)
+	}
+	for _, tab := range m.tabs {
+		if tab != nil && tab.editor == target {
+			_, cmd := target.Update(msg)
+			return m, cmd
+		}
+	}
+	return m, nil
+}
+
 // forwardDialog is a convenience for handlers whose entire response is to
 // forward the message to the dialog manager.
 func (m *appModel) forwardDialog(msg tea.Msg) (tea.Model, tea.Cmd) {

@@ -10,6 +10,8 @@ import "github.com/docker/docker-agent/pkg/session"
 type Attachment struct {
 	// Name is the human-readable label (e.g. "paste-1", "main.go").
 	Name string
+	// Placeholder is the exact image marker or file reference in the draft.
+	Placeholder string
 	// FilePath is the resolved, absolute path to a file on disk.
 	// Empty when the content is supplied inline (paste attachments).
 	FilePath string
@@ -114,7 +116,10 @@ type (
 	ClearQueueMsg struct{}
 
 	// RestorePendingMessagesMsg restores canceled pending messages to the editor.
-	RestorePendingMessagesMsg struct{ Content string }
+	RestorePendingMessagesMsg struct {
+		Content     string
+		Attachments []Attachment
+	}
 
 	// ToggleSplitDiffMsg toggles split diff view mode.
 	ToggleSplitDiffMsg struct{}

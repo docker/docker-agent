@@ -1572,17 +1572,15 @@ func (p *chatPage) restorePendingMessages() tea.Cmd {
 	slices.SortStableFunc(pending, func(a, b queuedMessage) int { return cmp.Compare(a.order, b.order) })
 
 	restored := make([]string, 0, len(pending))
+	var restoredAttachments []msgtypes.Attachment
 	remaining := make([]queuedMessage, 0, len(p.pendingMessages))
 	for _, msg := range pending {
-		if msg.id == "" {
-			restored = append(restored, msg.content)
-			continue
-		}
-		if !p.app.CancelPendingMessage(p.ctx(), runtime.QueuedMessage{ID: msg.id}, msg.followUp) {
+		if msg.id != "" && !p.app.CancelPendingMessage(p.ctx(), runtime.QueuedMessage{ID: msg.id}, msg.followUp) {
 			remaining = append(remaining, msg)
 			continue
 		}
 		restored = append(restored, msg.content)
+		restoredAttachments = append(restoredAttachments, msg.attachments...)
 	}
 	if len(restored) == 0 {
 		return notification.InfoCmd("No pending messages")
@@ -1590,10 +1588,15 @@ func (p *chatPage) restorePendingMessages() tea.Cmd {
 
 	p.pendingMessages = remaining
 	p.resetQueue()
-	return tea.Batch(
-		core.CmdHandler(msgtypes.RestorePendingMessagesMsg{Content: strings.Join(restored, "\n")}),
-		core.CmdHandler(msgtypes.RequestFocusMsg{Target: msgtypes.PanelEditor}),
-	)
+	restore := msgtypes.RestorePendingMessagesMsg{Content: strings.Join(restored, "\n"), Attachments: restoredAttachments}
+	if p.routingID == "" {
+		return core.CmdHandler(restore)
+	}
+	scope := p.inputScope
+	return core.CmdHandler(msgtypes.RoutedMsg{
+		SessionID: p.routingID, Inner: restore,
+		Valid: func() bool { return scope.ctx.Err() == nil },
+	})
 }
 
 func (p *chatPage) reserveStartupOrder() {

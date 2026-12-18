@@ -769,7 +769,6 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	msgs := runTimerCmd(t, cmd)
 	assert.Contains(t, msgs, messages.RestorePendingMessagesMsg{Content: "first steer\nthen follow up\nstartup one\nstartup two\nlocally queued"})
 	assert.Zero(t, p.QueueLength())
-	assert.Contains(t, msgs, messages.RequestFocusMsg{Target: messages.PanelEditor})
 }
 
 func TestConsumedSteerIsNotRestored(t *testing.T) {
