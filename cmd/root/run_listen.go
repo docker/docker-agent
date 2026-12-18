@@ -75,6 +75,10 @@ func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.
 				prev.Detach()
 			}
 			next := sm.AttachRuntime(changeCtx, newSess.ID, rt, newSess)
+			if prev != nil {
+				// The cancelled turn may still be unwinding on this runtime.
+				next.SerializeAfter(prev)
+			}
 			mu.Lock()
 			current = next
 			mu.Unlock()

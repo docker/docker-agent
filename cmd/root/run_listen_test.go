@@ -385,3 +385,58 @@ func TestBindCoordinator_LateTitleAfterClearAndDeleteDoesNotRecreateSession(t *t
 	_, err = store.GetSession(ctx, s.ID)
 	assert.Error(t, err, "late title generation must not recreate the deleted session")
 }
+
+// heldStreamRuntime keeps its first stream open past cancellation, like a turn
+// that is still unwinding.
+type heldStreamRuntime struct {
+	*recallRuntime
+
+	release chan struct{}
+}
+
+func (r *heldStreamRuntime) RunStream(context.Context, *session.Session) <-chan runtime.Event {
+	ch := make(chan runtime.Event)
+	if r.runCalls.Add(1) > 1 {
+		close(ch)
+		return ch
+	}
+	go func() {
+		<-r.release
+		close(ch)
+	}()
+	return ch
+}
+
+func TestBindCoordinator_TurnAfterClearWaitsForOldStream(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	store := session.NewInMemorySessionStore()
+	s := session.New()
+	require.NoError(t, store.AddSession(ctx, s))
+
+	rt := &heldStreamRuntime{recallRuntime: &recallRuntime{store: store}, release: make(chan struct{})}
+	flags, _ := testListenFlags(t)
+	opt, detach, err := flags.startSessionCoordinator(ctx, cli.NewPrinter(io.Discard), rt, s)
+	require.NoError(t, err)
+	defer detach()
+
+	a := app.New(ctx, rt, s, opt)
+	oldCtx, oldCancel := context.WithCancel(ctx)
+	a.Run(oldCtx, oldCancel, "old turn", nil)
+	require.Eventually(t, func() bool { return rt.runCalls.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+
+	// Two /clear in a row: the wait carries through the intermediate session.
+	a.NewSession()
+	a.NewSession()
+	newCtx, newCancel := context.WithCancel(ctx)
+	defer newCancel()
+	a.Run(newCtx, newCancel, "new turn", nil)
+
+	assert.Never(t, func() bool { return rt.runCalls.Load() > 1 }, 200*time.Millisecond, 10*time.Millisecond,
+		"new turn must not overlap the old one on the same runtime")
+	close(rt.release)
+	require.Eventually(t, func() bool { return rt.runCalls.Load() == 2 }, 5*time.Second, 5*time.Millisecond)
+}

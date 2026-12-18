@@ -1186,7 +1186,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 func (s *Session) SyncCost() float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.totalCostLocked() + s.inheritedCostOffset
 	return s.Cost
 }
 

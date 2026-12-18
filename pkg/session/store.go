@@ -478,6 +478,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		InputTokens:         s.InputTokens,
 		OutputTokens:        s.OutputTokens,
 		Cost:                cost,
+		inheritedCostOffset: s.inheritedCostOffset,
 		Permissions:         s.Permissions.Clone(),
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
@@ -490,7 +491,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
-	resultingCost := session.totalCostLocked() + item.Cost
+	resultingCost := session.totalCostLocked() + session.inheritedCostOffset + item.Cost
 	snapshot := session.storeSnapshotLocked(resultingCost)
 	snapshot.InputTokens = inputTokens
 	snapshot.OutputTokens = outputTokens

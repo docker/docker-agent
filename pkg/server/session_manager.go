@@ -729,6 +729,12 @@ func (sm *SessionManager) snapshotHandoff(prev, rs *activeRuntimes) map[string]s
 	prev.clearedModels = nil
 	prev.handoffMu.Unlock()
 
+	// A later replacement may have been built before the clear too, so the
+	// markers travel down the chain.
+	for agent := range cleared {
+		rs.recordClearedModel(agent)
+	}
+
 	var before map[string]string
 	if rs.session == nil || prev.session == nil {
 		return nil
@@ -831,6 +837,25 @@ func (a *RuntimeAttachment) Lock() {
 		<-a.rs.handoffDone
 	}
 	a.rs.streaming.Lock()
+}
+
+// SerializeAfter keeps this attachment's stream busy until a turn still
+// unwinding on prev releases its own. It is for rebinding one runtime to
+// another session, which must not run two turns at once. It does not block.
+func (a *RuntimeAttachment) SerializeAfter(prev *RuntimeAttachment) {
+	if prev.rs.streaming.TryLock() {
+		prev.Unlock()
+		return
+	}
+	// a was just attached, so nothing else can be streaming on it yet.
+	if !a.rs.streaming.TryLock() {
+		return
+	}
+	go func() {
+		prev.rs.streaming.Lock()
+		prev.Unlock()
+		a.Unlock()
+	}()
 }
 
 // Deleted reports whether the attachment was torn down by a session deletion

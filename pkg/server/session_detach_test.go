@@ -1738,3 +1738,78 @@ func TestDetachRuntime_HandoffPreservesTitleState(t *testing.T) {
 		replacement.Detach()
 	})
 }
+
+func TestHandoff_InheritedCostSurvivesUsageAndModelSaves(t *testing.T) {
+	t.Parallel()
+
+	for _, path := range []string{"usage", "model"} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := session.NewInMemorySessionStore()
+			c1, c2, c3 := 0.25, 0.75, 0.5
+
+			sess := session.New()
+			sess.AddEvaluation(&session.Evaluation{ID: "e1", Cost: &c1})
+			require.NoError(t, store.AddSession(ctx, sess))
+
+			// The replacement never sees e2.
+			repSess := sess.Clone()
+			sess.AddEvaluation(&session.Evaluation{ID: "e2", Cost: &c2})
+
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+			rep := sm.AttachRuntime(ctx, sess.ID, newModelSwitchingRuntime(nil), repSess)
+			waitForHandoff(rep)
+			old.Detach()
+			repSess.AddAuxiliaryUsage(&session.AuxiliaryUsage{ID: "a1", Cost: &c3})
+
+			if path == "usage" {
+				require.NoError(t, store.UpdateSessionTokens(ctx, sess.ID, 1, 1, repSess.SyncCost()))
+			} else {
+				_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "openai/gpt-4o")
+				require.NoError(t, err)
+			}
+
+			got, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.InDelta(t, 1.5, got.Cost, 1e-9)
+			rep.Detach()
+		})
+	}
+}
+
+func TestHandoff_ModelClearSurvivesConsecutiveHandoffs(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	sess := session.New()
+	sess.SetAgentModelOverride("root", "openai/gpt-4o")
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	withOverride := func() *modelSwitchingRuntime {
+		rt := newModelSwitchingRuntime(nil)
+		require.NoError(t, rt.SetAgentModel(ctx, "root", "openai/gpt-4o"))
+		return rt
+	}
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	a := sm.AttachRuntime(ctx, sess.ID, withOverride(), sess)
+
+	// B and C are both built before A clears the override.
+	bRT, cRT := withOverride(), withOverride()
+	_, _, err := sm.SetSessionAgentModel(ctx, sess.ID, "")
+	require.NoError(t, err)
+
+	b := sm.AttachRuntime(ctx, sess.ID, bRT, sess)
+	waitForHandoff(b)
+	c := sm.AttachRuntime(ctx, sess.ID, cRT, sess)
+	waitForHandoff(c)
+	a.Detach()
+	b.Detach()
+
+	_, has := cRT.rootModel()
+	assert.False(t, has, "C must run on the default model")
+	c.Detach()
+}
