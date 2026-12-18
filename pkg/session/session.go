@@ -1133,7 +1133,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	}
 
 	src.mu.RLock()
-	title := src.Title
+	titleState := src.titleStateLocked()
 	toolsApproved := src.ToolsApproved
 	safety := src.SafetyPolicy
 	prior := src.PriorSafetyPolicy
@@ -1156,7 +1156,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Title = title
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), titleState))
 	s.ToolsApproved = toolsApproved
 	s.SafetyPolicy = safety
 	s.PriorSafetyPolicy = prior

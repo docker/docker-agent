@@ -926,7 +926,7 @@ func TestDetachRuntime_ReattachKeepsWriteFinishingDuringAttach(t *testing.T) {
 		assert.NoError(t, <-modelWrite)
 	}
 	replacement := sm.AttachRuntime(ctx, sess.ID, rt, sess.Clone())
-	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, replacement.rs.session))
 
 	stored, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
@@ -1075,7 +1075,7 @@ func TestDetachRuntime_ReattachKeepsWriteFinishedBeforeAttach(t *testing.T) {
 	newRT := newModelSwitchingRuntime(nil)
 	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, clone)
 	attachment.Unlock()
-	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, clone))
 
 	stored, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
@@ -1126,7 +1126,7 @@ func TestDetachRuntime_ReattachClearsInheritedRuntimeModel(t *testing.T) {
 
 	replacement := sm.AttachRuntime(ctx, sess.ID, newRT, clone)
 	attachment.Unlock()
-	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, clone))
 
 	_, ok := clone.AgentModelOverride("root")
 	assert.False(t, ok, "the cleared override must not stay on the replacement session")
@@ -1172,6 +1172,7 @@ func TestDetachRuntime_ReattachKeepsUsageAcrossRename(t *testing.T) {
 	close(store.release)
 	require.NoError(t, <-persisted)
 	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, loaded))
 
 	stored, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
@@ -1356,7 +1357,7 @@ func TestDetachRuntime_ReattachDropsRejectedMutations(t *testing.T) {
 			assertUntouched(clone)
 			assert.NotEqual(t, "rejected", clone.TitleSnapshot())
 
-			require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+			require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, clone))
 			stored, err := store.GetSession(ctx, sess.ID)
 			require.NoError(t, err)
 			assertUntouched(stored)
@@ -1439,7 +1440,7 @@ func TestDetachRuntime_ReattachIgnoresFailedResumeApproval(t *testing.T) {
 			}
 			assertUntouched(clone)
 
-			require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+			require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, clone))
 			stored, err := store.GetSession(ctx, sess.ID)
 			require.NoError(t, err)
 			assertUntouched(stored)
@@ -1471,7 +1472,7 @@ func TestHandoff_PreservesCommittedCostWithEvaluations(t *testing.T) {
 	waitForHandoff(replacement)
 	old.Detach()
 
-	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, replacementSess))
 	stored, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
 	assert.InDelta(t, 1.0, stored.Cost, 1e-9, "rename on replacement must not regress committed cost when evaluation history is incomplete")
@@ -1504,7 +1505,7 @@ func TestHandoff_PreservesStoreOnlyStarUpdate(t *testing.T) {
 	old.Detach()
 
 	assert.True(t, loaded.Starred, "handoff must not overwrite a store-only star update")
-	require.NoError(t, sm.UpdateSessionTitle(ctx, sess.ID, "renamed"))
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, replacement.rs, loaded))
 	stored, err := store.GetSession(ctx, sess.ID)
 	require.NoError(t, err)
 	assert.True(t, stored.Starred, "rename after handoff must preserve the starred state")
@@ -1639,4 +1640,101 @@ func TestDetachRuntime_HandoffPreservesCostBilledAfterHandoff(t *testing.T) {
 	assert.InDelta(t, 1.5, got.Cost, 1e-9, "cost billed after handoff must be added on top of inherited cost")
 
 	rep.Detach()
+}
+
+func TestDetachRuntime_HandoffPreservesTitleState(t *testing.T) {
+	t.Parallel()
+
+	t.Run("auto title via PersistIfLive", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		mem := session.NewInMemorySessionStore()
+		sess := session.New()
+		require.NoError(t, mem.AddSession(ctx, sess))
+		claim, ok, err := sess.ClaimAutoTitle(ctx, mem, sess.TitleState())
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		store := &gatedUpdateStore{
+			Store:   mem,
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+		old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+		persisted := make(chan error, 1)
+		go func() {
+			var state session.TitleState
+			var applied bool
+			_, err := old.PersistIfLive(
+				func() error {
+					var saveErr error
+					state, applied, saveErr = sess.SaveAutoTitle(ctx, store, claim, "Auto Title")
+					return saveErr
+				},
+				func(s *session.Session) {
+					if applied {
+						s.MergeTitleState(state)
+					}
+				},
+			)
+			persisted <- err
+		}()
+		<-store.entered
+
+		clone := sess.Clone()
+		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
+		close(store.release)
+		require.NoError(t, <-persisted)
+		waitForHandoff(replacement)
+		old.Detach()
+
+		got := clone.TitleState()
+		assert.Equal(t, "Auto Title", got.Title)
+		assert.Equal(t, session.TitleSourceAuto, got.Source, "auto title must not be coerced to manual on handoff")
+		assert.Equal(t, int64(1), got.Version, "auto title version must not be double-bumped")
+		assert.Equal(t, 1, got.AutoAttempts)
+		assert.False(t, got.Refined)
+
+		replacement.Detach()
+	})
+
+	t.Run("manual title via UpdateSessionTitleWithState", func(t *testing.T) {
+		t.Parallel()
+
+		ctx := t.Context()
+		store := &gatedUpdateStore{
+			Store:   session.NewInMemorySessionStore(),
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		sess := session.New()
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+		old := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+		updated := make(chan error, 1)
+		go func() {
+			_, err := sm.UpdateSessionTitleWithState(ctx, sess.ID, "Manual Title")
+			updated <- err
+		}()
+		<-store.entered
+
+		clone := sess.Clone()
+		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, clone)
+		close(store.release)
+		require.NoError(t, <-updated)
+		waitForHandoff(replacement)
+		old.Detach()
+
+		got := clone.TitleState()
+		assert.Equal(t, "Manual Title", got.Title)
+		assert.Equal(t, session.TitleSourceManual, got.Source)
+		assert.Equal(t, int64(1), got.Version, "manual title version must not be double-bumped on handoff")
+
+		replacement.Detach()
+	})
 }

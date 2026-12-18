@@ -2347,7 +2347,7 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 		if err != nil {
 			return session.TitleState{}, err
 		}
-		committed = func(s *session.Session) { s.SetTitle(st.Title) }
+		committed = func(s *session.Session) { s.MergeTitleState(st) }
 		rt.cancelTitleJob()
 		sm.appendTitleEvent(rt, sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
 		return st, nil
@@ -2410,7 +2410,7 @@ func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, 
 		}
 		if applied && state.Version > claim.Version {
 			publish(runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
-			rs.unlockModelSwitch(func(s *session.Session) { s.SetTitle(state.Title) })
+			rs.unlockModelSwitch(func(s *session.Session) { s.MergeTitleState(state) })
 			// The refinement turn may have arrived while this job ran.
 			sm.startAutoTitle(ctx, rs, sess, rootStarted, events)
 			return

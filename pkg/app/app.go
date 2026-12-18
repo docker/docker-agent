@@ -1080,22 +1080,28 @@ type titlePersistenceGuard interface {
 	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
 }
 
-func (a *App) persistGeneratedTitle(ctx context.Context, sess *session.Session, guard sync.Locker, title string) (bool, error) {
-	persist := func() error { return a.runtime.UpdateSessionTitle(ctx, sess, title) }
+func (a *App) persistGeneratedTitle(guard sync.Locker, persist func() (session.TitleState, bool, error)) (session.TitleState, bool, error) {
+	var state session.TitleState
+	var applied bool
 	if g, ok := guard.(titlePersistenceGuard); ok {
-		// The runtime sets the title before writing it, so a failed write is
-		// rolled back under the guard, before a same-ID replacement can inherit it.
-		persistOrRollback := func() error {
-			previous := sess.TitleSnapshot()
-			err := persist()
-			if err != nil {
-				sess.SetTitle(previous)
-			}
-			return err
+		persisted, err := g.PersistIfLive(
+			func() error {
+				var persistErr error
+				state, applied, persistErr = persist()
+				return persistErr
+			},
+			func(s *session.Session) {
+				if applied {
+					s.MergeTitleState(state)
+				}
+			},
+		)
+		if !persisted {
+			return session.TitleState{}, false, nil
 		}
-		return g.PersistIfLive(persistOrRollback, func(s *session.Session) { s.SetTitle(title) })
+		return state, applied, err
 	}
-	return true, persist()
+	return persist()
 }
 
 // processInlineAttachment handles content that is already in memory (e.g. pasted
@@ -2247,9 +2253,10 @@ func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
 	if job == nil {
 		return
 	}
+	guard := a.currentStreamGuard()
 	go func() {
 		claim, title := attempt.Generate(ctx, sess, a.SessionStore())
-		a.finishTitleJob(ctx, sess, job, claim, title)
+		a.finishTitleJob(ctx, sess, job, guard, claim, title)
 	}()
 }
 
@@ -2275,6 +2282,7 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 	if job == nil {
 		return ErrTitleGenerating
 	}
+	guard := a.currentStreamGuard()
 	conversation, _ := sess.TitleConversationMessages()
 	go func() {
 		title, err := a.titleGen.Generate(ctx, sess.ID, sessiontitle.BuildInitialMessages(conversation))
@@ -2282,12 +2290,12 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 			slog.ErrorContext(ctx, "Failed to regenerate session title", "session_id", sess.ID, "error", err)
 			title = ""
 		}
-		a.finishTitleJob(ctx, sess, job, session.TitleState{}, title)
+		a.finishTitleJob(ctx, sess, job, guard, session.TitleState{}, title)
 	}()
 	return nil
 }
 
-func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, claim session.TitleState, title string) {
+func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, guard sync.Locker, claim session.TitleState, title string) {
 	a.titleMu.Lock()
 	if a.titleJobs[sess.ID] != job {
 		a.titleMu.Unlock()
@@ -2298,11 +2306,12 @@ func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *ac
 	var applied bool
 	var err error
 	if strings.TrimSpace(title) != "" {
-		if job.manual {
-			state, applied, err = sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
-		} else {
-			state, applied, err = sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
-		}
+		state, applied, err = a.persistGeneratedTitle(guard, func() (session.TitleState, bool, error) {
+			if job.manual {
+				return sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
+			}
+			return sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
+		})
 	}
 	delete(a.titleJobs, sess.ID)
 	a.titleMu.Unlock()
