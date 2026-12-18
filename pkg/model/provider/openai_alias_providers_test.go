@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -155,6 +156,63 @@ var openAIAliasProviders = []openAIAliasProvider{
 		model:           "deepseek-v4.1-flash-fast",
 		greeting:        "Hello from UncensoredLabs",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_UNCENSOREDLABS_LIVE_TEST",
+	},
+	{
+		provider:        "lunomi",
+		envVar:          "LUNOMI_API_KEY",
+		testKey:         "test-lunomi-key",
+		model:           "deepseek-v4.1-flash-uncensored",
+		greeting:        "Hello from Lunomi",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
+	},
+	{
+		provider:        "airub",
+		envVar:          "AIRUB_API_KEY",
+		testKey:         "test-airub-key",
+		model:           "claude-sonnet-5-5",
+		greeting:        "Hello from airub",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
+	},
+	{
+		provider:        "infer",
+		envVar:          "INFER_API_KEY",
+		testKey:         "test-infer-key",
+		model:           "infer/claude-opus-5-5:low-cost",
+		greeting:        "Hello from Infer",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFER_LIVE_TEST",
+	},
+	{
+		provider:             "trustedrouter",
+		envVar:               "TRUSTEDROUTER_API_KEY",
+		testKey:              "sk-tr-v1-test-key",
+		model:                "trustedrouter/auto",
+		greeting:             "Hello from TrustedRouter",
+		mergesSystemMessages: true,
+		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
+	},
+	{
+		provider:        "nodecode",
+		envVar:          "NODECODE_API_KEY",
+		testKey:         "test-nodecode-key",
+		model:           "nodecode-cyber-v1",
+		greeting:        "Hello from Nodecode",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
+	},
+	{
+		provider:        "inference",
+		envVar:          "INFERENCE_API_KEY",
+		testKey:         "test-inference-key",
+		model:           "glm-5.3",
+		greeting:        "Hello from Inference.net",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFERENCE_LIVE_TEST",
+	},
+	{
+		provider:        "bf16",
+		envVar:          "BF16_API_KEY",
+		testKey:         "test-bf16-key",
+		model:           "deepseek/deepseek-v4.1-flash-uncensored-fast",
+		greeting:        "Hello from BF16",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
 	},
 	{
 		provider: "deepseek",
@@ -384,6 +442,71 @@ func TestOpenAIAliasProvider_EndToEndRequest(t *testing.T) {
 			} else {
 				assert.Equal(t, 2, systemCount, "%s is a first-party API: system messages must be left untouched", p.provider)
 			}
+		})
+	}
+}
+
+// A keyless alias must not receive the OpenAI credential.
+func TestOpenAIAliasProvider_KeylessAliasDoesNotSendOpenAIKey(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-from-os-env")
+
+	auth := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer server.Close()
+
+	provider, err := fullTestRegistry().New(t.Context(),
+		&latest.ModelConfig{Provider: "ollama", Model: "llama3.2", BaseURL: server.URL},
+		environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-from-provider-chain"}))
+	require.NoError(t, err)
+
+	stream, err := provider.CreateChatCompletionStream(t.Context(),
+		[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
+	require.NoError(t, err)
+	defer stream.Close()
+	_, _ = stream.Recv()
+
+	assert.NotContains(t, <-auth, "sk-")
+}
+
+// Behind a models gateway only the gateway's own token may be sent. Without
+// one, the SDK must not fill in the OpenAI key from the OS environment.
+func TestOpenAIAliasProvider_KeylessAliasGatewayAuthorization(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-from-os-env")
+
+	for _, tc := range []struct {
+		name        string
+		dockerToken string
+		want        string
+	}{
+		{name: "no gateway token"},
+		{name: "docker token", dockerToken: "docker-jwt", want: "Bearer docker-jwt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			auth := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth <- r.Header.Get("Authorization")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			}))
+			defer server.Close()
+
+			provider, err := fullTestRegistry().New(t.Context(),
+				&latest.ModelConfig{Provider: "ollama", Model: "llama3.2"},
+				environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: tc.dockerToken}),
+				options.WithGateway(server.URL))
+			require.NoError(t, err)
+
+			stream, err := provider.CreateChatCompletionStream(t.Context(),
+				[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}, nil)
+			require.NoError(t, err)
+			defer stream.Close()
+			_, _ = stream.Recv()
+
+			assert.Equal(t, tc.want, <-auth)
 		})
 	}
 }

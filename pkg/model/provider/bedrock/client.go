@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -217,9 +218,16 @@ func (c *Client) CreateChatCompletionStream(
 	input := c.buildConverseStreamInput(ctx, messages, requestTools)
 
 	// Call ConverseStream
-	output, err := c.bedrockClient.ConverseStream(ctx, input)
+	var callOpts []func(*bedrockruntime.Options)
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		callOpts = append(callOpts, func(o *bedrockruntime.Options) {
+			o.RetryMaxAttempts = 1
+		})
+	}
+	output, err := c.bedrockClient.ConverseStream(ctx, input, callOpts...)
 	if err != nil {
-		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", "error", err)
+		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", genai.ErrorLogAttr(ctx, err))
 		return nil, wrapBedrockError(fmt.Errorf("bedrock converse stream failed: %w", err))
 	}
 
@@ -235,7 +243,7 @@ func (c *Client) buildConverseStreamInput(ctx context.Context, messages []chat.M
 	enableCaching := c.promptCachingEnabled()
 
 	// Convert and set messages (excluding system)
-	input.Messages, input.System = convertMessages(ctx, messages, c.ID(), c.ModelOptions.ModelsDevStore(), c.CapsOverride(), enableCaching)
+	input.Messages, input.System = convertMessages(ctx, messages, c.ID(), c.ModelOptions.ModelsDevStore(), c.CapsOverride(), enableCaching, c.requestThinks())
 
 	// Compute thinking fields first — its presence drives the inference config.
 	additionalFields := c.buildAdditionalModelRequestFields()
@@ -403,7 +411,7 @@ func (c *Client) buildAdditionalModelRequestFields() document.Interface {
 	claude5, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model)
 
 	// Forward top_k from provider_opts (Anthropic on Bedrock supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !isClaude5 {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !isClaude5 && !c.isThinkingEnabled() {
 		fields["top_k"] = topK
 		slog.Debug("Bedrock provider_opts: set top_k", "value", topK)
 	}

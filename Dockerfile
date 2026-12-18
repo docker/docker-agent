@@ -12,29 +12,24 @@ FROM crazymax/osxcross:15.5-debian AS osxcross
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine${ALPINE_VERSION} AS builder-base
 COPY --from=xx / /
-RUN apk add --no-cache clang zig
 WORKDIR /src
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=bind,source=go.mod,target=go.mod \
     --mount=type=bind,source=go.sum,target=go.sum \
     go mod download
-ENV CGO_ENABLED=1
 
 FROM builder-base AS builder-linux
-ARG TARGETPLATFORM
 ARG TARGETOS
 ARG TARGETARCH
-RUN --mount=type=cache,target=/var/cache/apk,id=apk-$TARGETPLATFORM,sharing=locked \
-    xx-apk add musl-dev
+ENV CGO_ENABLED=0
 COPY . ./
 ARG GIT_TAG
 ARG GIT_COMMIT
-RUN --mount=type=cache,target=/root/.cache/go-build,id=go-build-$TARGETPLATFORM \
+RUN --mount=type=cache,target=/root/.cache/go-build,id=go-build-linux-$TARGETARCH \
     --mount=type=cache,target=/go/pkg/mod <<EOT
     set -ex
     test "$TARGETOS" = "linux"
-    export XX_GO_PREFER_C_COMPILER=zig
-    xx-go build -trimpath -tags no_audio -ldflags "-s -w -linkmode=external -X 'github.com/docker/docker-agent/pkg/version.Version=$GIT_TAG' -X 'github.com/docker/docker-agent/pkg/version.Commit=$GIT_COMMIT'" -o /binaries/docker-agent-$TARGETOS-$TARGETARCH .
+    xx-go build -trimpath -ldflags "-s -w -X 'github.com/docker/docker-agent/pkg/version.Version=$GIT_TAG' -X 'github.com/docker/docker-agent/pkg/version.Commit=$GIT_COMMIT'" -o /binaries/docker-agent-$TARGETOS-$TARGETARCH .
     xx-verify --static /binaries/docker-agent-$TARGETOS-$TARGETARCH
 EOT
 
@@ -42,6 +37,8 @@ FROM builder-base AS builder-cross
 ARG TARGETPLATFORM
 ARG TARGETOS
 ARG TARGETARCH
+RUN apk add --no-cache clang zig
+ENV CGO_ENABLED=1
 RUN --mount=type=cache,target=/var/cache/apk,id=apk-$TARGETPLATFORM,sharing=locked \
     xx-apk add musl-dev
 COPY . ./
@@ -49,6 +46,7 @@ ARG GIT_TAG
 ARG GIT_COMMIT
 RUN --mount=type=bind,from=osxcross,src=/osxsdk,target=/xx-sdk \
     --mount=type=cache,target=/root/.cache/go-build,id=go-build-$TARGETPLATFORM \
+    --mount=type=cache,target=/root/.cache/zig,id=zig-$TARGETPLATFORM \
     --mount=type=cache,target=/go/pkg/mod <<EOT
     set -ex
     if [ "$TARGETOS" != "darwin" ]; then
@@ -58,7 +56,7 @@ RUN --mount=type=bind,from=osxcross,src=/osxsdk,target=/xx-sdk \
       # -Werror,-Woverriding-deployment-version when targeting arm64.
       export MACOSX_VERSION_MIN=11.0
     fi
-    xx-go build -trimpath -tags no_audio -ldflags "-s -w -linkmode=external -X 'github.com/docker/docker-agent/pkg/version.Version=$GIT_TAG' -X 'github.com/docker/docker-agent/pkg/version.Commit=$GIT_COMMIT'" -o /binaries/docker-agent-$TARGETOS-$TARGETARCH .
+    xx-go build -trimpath -ldflags "-s -w -linkmode=external -X 'github.com/docker/docker-agent/pkg/version.Version=$GIT_TAG' -X 'github.com/docker/docker-agent/pkg/version.Commit=$GIT_COMMIT'" -o /binaries/docker-agent-$TARGETOS-$TARGETARCH .
     xx-verify --static /binaries/docker-agent-$TARGETOS-$TARGETARCH
     if [ "$TARGETOS" = "windows" ]; then
       mv /binaries/docker-agent-$TARGETOS-$TARGETARCH /binaries/docker-agent-$TARGETOS-$TARGETARCH.exe
@@ -85,11 +83,11 @@ apt-get install -yy --no-install-recommends vim tmux
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
-COPY --chmod=0755 --from=docker/mcp-gateway:v2 /docker-mcp /usr/local/lib/docker/cli-plugins/docker-mcp
 COPY --chmod=0755 --from=registry.k8s.io/kubectl:v1.37.0 /bin/kubectl /usr/local/bin/kubectl
 COPY --chmod=0755 --from=amazon/aws-cli:2.36.42 /usr/local/aws-cli/ /usr/local/aws-cli/
 RUN ln -s /usr/local/aws-cli/v2/current/bin/aws /usr/local/bin/aws && \
     ln -s /usr/local/aws-cli/v2/current/bin/aws_completer /usr/local/bin/aws_completer
+COPY --chmod=0755 --from=docker/mcp-gateway:v2 /docker-mcp /usr/local/lib/docker/cli-plugins/docker-mcp
 USER agent
 ENV DOCKER_AGENT_NO_TOUR=1 \
     DOCKER_AGENT_HIDE_TELEMETRY_BANNER=1 \

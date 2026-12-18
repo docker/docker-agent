@@ -51,18 +51,33 @@ func (s *capabilityProbeToolset) Tools(context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
 
+type capabilityProbeHarnessProvider struct {
+	runCalls *int
+}
+
+func (capabilityProbeHarnessProvider) Name() string { return "codex" }
+func (p capabilityProbeHarnessProvider) Run(context.Context, string, func(harness.Event)) error {
+	*p.runCalls++
+	return nil
+}
+
+func (p capabilityProbeHarnessProvider) Resume(context.Context, string, string, func(harness.Event)) error {
+	*p.runCalls++
+	return nil
+}
+
 func TestExecutionCapabilitiesInspectionIsLazy(t *testing.T) {
 	t.Parallel()
 	toolset := &capabilityProbeToolset{}
 	native := agent.New("native", "", agent.WithModel(&mockProvider{id: "test/model"}), agent.WithToolSets(toolset))
 	external := agent.New("external", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}), agent.WithToolSets(toolset))
-	factoryCalls := 0
+	factoryCalls, runCalls := 0, 0
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(native, external)),
 		WithModelStore(mockModelStore{}), WithSessionCompaction(false),
 		WithBudget(&latest.BudgetConfig{MaxTokens: 10}),
 		WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) {
 			factoryCalls++
-			return nil, nil
+			return capabilityProbeHarnessProvider{runCalls: &runCalls}, nil
 		}))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
@@ -75,6 +90,8 @@ func TestExecutionCapabilitiesInspectionIsLazy(t *testing.T) {
 		assert.Equal(t, tc.want, rt.AgentExecutionCapabilities(tc.name))
 		assert.Equal(t, tc.want, rt.AgentConfigInfo(t.Context(), tc.name).ExecutionCapabilities)
 	}
+	assert.Zero(t, factoryCalls)
+
 	var events []Event
 	rt.EmitAgentInfo(t.Context(), EventSinkFunc(func(event Event) { events = append(events, event) }))
 	require.Len(t, events, 2)
@@ -84,13 +101,14 @@ func TestExecutionCapabilitiesInspectionIsLazy(t *testing.T) {
 	assert.Equal(t, nativeExecutionProfile(), roster.AvailableAgents[0].ExecutionCapabilities)
 	assert.Equal(t, harnessExecutionProfile(), roster.AvailableAgents[1].ExecutionCapabilities)
 	assert.Zero(t, toolset.calls)
-	assert.Zero(t, factoryCalls)
+	assert.Zero(t, runCalls)
 	assert.False(t, rt.budgetStarted, "inspection must not initialize budget counters")
 
 	require.NoError(t, rt.SetCurrentAgent(t.Context(), "external"))
 	events = nil
 	rt.EmitAgentInfo(t.Context(), EventSinkFunc(func(event Event) { events = append(events, event) }))
 	assert.Equal(t, harnessExecutionProfile(), events[0].(*AgentInfoEvent).ExecutionCapabilities)
+	assert.Zero(t, runCalls)
 }
 
 func TestExecutionCapabilitiesStreamRoster(t *testing.T) {

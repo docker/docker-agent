@@ -43,7 +43,7 @@ models:
   # models.dev has never seen).
   proxy-multimodal:
     provider: vision-proxy
-    model: gemini-2.5-pro
+    model: gemini-4-carbon
     capabilities:
       image: true
       pdf: true

@@ -18,6 +18,7 @@ import (
 	"github.com/openai/openai-go/v3/option"
 	"github.com/openai/openai-go/v3/shared"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/httpclient"
@@ -326,11 +327,12 @@ func (c *Client) CreateChatCompletionStream(ctx context.Context, messages []chat
 		slog.DebugContext(ctx, "DMR extra request fields applied", "fields", extraFields)
 	}
 
-	// Log the request in JSON format for debugging
-	if requestJSON, err := json.Marshal(params); err == nil {
-		slog.DebugContext(ctx, "DMR chat completion request", "request", string(requestJSON))
-	} else {
-		slog.ErrorContext(ctx, "Failed to marshal DMR request to JSON", "error", err)
+	if slog.Default().Enabled(ctx, slog.LevelDebug) {
+		if requestJSON, err := json.Marshal(params); err == nil {
+			slog.DebugContext(ctx, "DMR chat completion request", "request", string(attachment.RedactRequest(ctx, requestJSON, messages)))
+		} else {
+			slog.ErrorContext(ctx, "Failed to marshal DMR request to JSON", "error", err)
+		}
 	}
 
 	if structuredOutput := c.ModelOptions.StructuredOutput(); structuredOutput != nil {
@@ -346,7 +348,12 @@ func (c *Client) CreateChatCompletionStream(ctx context.Context, messages []chat
 		}
 	}
 
-	stream := c.client.Chat.Completions.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := c.client.Chat.Completions.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "DMR chat completion stream created successfully", "model", c.ModelConfig.Model, "base_url", c.BaseURL)
 	return oaistream.NewStreamAdapter(stream, trackUsage), nil

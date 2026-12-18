@@ -81,10 +81,10 @@ func (r *LocalRuntime) handleReadSession(ctx context.Context, sess *session.Sess
 		return nil, fmt.Errorf("reading session %q: %w", id, err)
 	}
 
-	owned := target.GetAllMessages()
-	msgs := make([]chat.Message, 0, len(owned))
-	for i := range owned {
-		msgs = append(msgs, owned[i].Message)
+	messages := target.GetAllConversationMessages()
+	msgs := make([]chat.Message, len(messages))
+	for i := range messages {
+		msgs[i] = messages[i].Message
 	}
 
 	transcript := sessioncontext.RenderTranscript(sessioncontext.Header{

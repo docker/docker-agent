@@ -30,7 +30,7 @@ func TestAppendSteerAndEmitConcurrentWithAddMessage(t *testing.T) {
 	var wg sync.WaitGroup
 	for range n {
 		wg.Go(func() {
-			rt.appendSteerAndEmit(sess, QueuedMessage{Content: "steer"}, sink)
+			rt.addUserMessage(t.Context(), sess, QueuedMessage{Content: "steer"}, sink)
 		})
 		wg.Go(func() {
 			sess.AddMessage(session.UserMessage("concurrent-http-add"))

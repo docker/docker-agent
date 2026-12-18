@@ -17,9 +17,12 @@ type (
 	// OpenModelPickerMsg opens the model picker dialog.
 	OpenModelPickerMsg struct{}
 
-	// RefreshModelPickerMsg forces a refresh of model discovery and reopens
-	// the model picker with the updated choices.
-	RefreshModelPickerMsg struct{ Query string }
+	// RefreshModelPickerMsg requests a refresh of model discovery from the
+	// model picker identified by Origin.
+	RefreshModelPickerMsg struct {
+		Query  string
+		Origin any
+	}
 
 	// ModelPickerRefreshedMsg carries the asynchronously refreshed choices.
 	ModelPickerRefreshedMsg struct {

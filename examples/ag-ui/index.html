@@ -49,9 +49,21 @@
   .tool b { font-family: var(--mono); }
   .tool pre { margin: 4px 0 0; font: 11px/1.4 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
   .tool .result { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 4px; }
+  .ask { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; background: var(--tool); border: 1px solid var(--accent); border-radius: 8px; padding: 8px 10px; }
+  .ask.done { border-color: var(--line); color: var(--muted); }
+  label.inline { flex-direction: row; align-items: center; gap: 4px; align-self: center; font-size: 12px; }
   .step { align-self: center; font-size: 11px; color: var(--muted); }
   .error { align-self: stretch; background: var(--error-bg); color: var(--error); border-radius: 8px; padding: 8px 12px; }
   .error code { font-family: var(--mono); font-weight: 600; }
+  .warning { align-self: stretch; border: 1px solid var(--accent); color: var(--muted); border-radius: 8px; padding: 6px 12px; font-size: 12px; }
+  .msg.user img { display: block; max-width: 180px; max-height: 180px; margin-top: 6px; border-radius: 6px; }
+  .msg.user .file { font-size: 12px; margin-top: 4px; }
+  #attached { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 16px; }
+  #attached:not(:empty) { padding-top: 8px; border-top: 1px solid var(--line); background: var(--panel); }
+  #attached button { font-size: 12px; padding: 2px 8px; }
+  #state { margin: 8px 16px; height: 140px; resize: vertical; font: 12px/1.45 var(--mono); }
+  #state.changed { outline: 2px solid var(--accent); }
+  #state.invalid { outline: 2px solid var(--error); }
   #log { font: 11px/1.45 var(--mono); padding: 8px 16px; }
   #log div { padding: 2px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
   #log .type { color: var(--accent); font-weight: 600; }
@@ -68,15 +80,19 @@
   <label>Bearer token (optional) <input id="token" type="password" autocomplete="off"></label>
   <label>Thread <input id="thread" spellcheck="false"></label>
   <button id="new-thread" type="button">New thread</button>
+  <label class="inline" title="Offer the page's tools (pick_date, confirm, get_browser_context) to the agent"><input id="offer-tools" type="checkbox"> Frontend tools</label>
   <span id="status">idle</span>
 </header>
 <main>
   <section>
     <h2>Conversation</h2>
     <div id="chat">
-      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet.</p>
+      <p class="hint" id="hint">Send a message to start a run. The thread lives on the server: after a reload, keep the same thread ID and the agent still remembers the conversation. Try “Write a haiku about containers” to see a hand-over to the poet, or, with frontend tools on, “Book me a table for dinner” to have the agent ask through the page. With a server started with <code>--shared-state</code>, the agent reads and changes the shared state on the right: try “Plan a weekend in Lyon in the shared state”.</p>
     </div>
+    <div id="attached"></div>
     <form id="composer">
+      <input id="files" type="file" multiple hidden accept="image/*,audio/*,video/*,application/pdf,text/*,application/json">
+      <button type="button" id="attach" title="Attach images, audio, video or documents">Attach</button>
       <textarea id="prompt" placeholder="Message the agent — Enter to send, Shift+Enter for a new line" autofocus></textarea>
       <button class="primary" id="send">Send</button>
       <button type="button" id="retry" title="Send the same messages again" disabled>Retry</button>
@@ -84,6 +100,8 @@
     </form>
   </section>
   <section>
+    <h2>Shared state <span>sent with each run</span></h2>
+    <textarea id="state" spellcheck="false" aria-label="Shared state (JSON)"></textarea>
     <h2>AG-UI events <button type="button" id="clear-log">Clear</button></h2>
     <div id="log"></div>
   </section>
@@ -108,6 +126,97 @@ const store = (key, value) => localStorage.setItem("ag-ui-demo." + key, value);
 $("endpoint").value = stored("endpoint", "http://127.0.0.1:8084/ag-ui");
 $("thread").value = stored("thread", crypto.randomUUID());
 store("thread", $("thread").value);
+
+$("offer-tools").checked = stored("tools", "true") === "true";
+$("state").value = stored("state", "{}");
+
+// The state the application shares with the agent. The server keeps no copy:
+// every run sends it, and the client's reducer applies the changes streamed.
+function showState(state, changed = true) {
+  $("state").value = JSON.stringify(state, null, 2);
+  $("state").classList.remove("invalid");
+  $("state").classList.toggle("changed", changed);
+  store("state", $("state").value);
+}
+
+function readState() {
+  try {
+    const state = JSON.parse($("state").value.trim() || "{}");
+    $("state").classList.remove("invalid");
+    return state;
+  } catch {
+    $("state").classList.add("invalid");
+    return undefined;
+  }
+}
+
+// Frontend tools: the agent calls them, the page runs them and sends the
+// result in the next run. Each one returns its answer, or waits for the user.
+const frontendTools = {
+  pick_date: {
+    description: "Ask the user to pick a date in the page. Returns the date as YYYY-MM-DD.",
+    parameters: { type: "object", properties: { question: { type: "string", description: "What the date is for" } }, required: ["question"] },
+    ask: (args, answer) => {
+      const date = el("input");
+      date.type = "date";
+      const ok = el("button", "primary", "Send date");
+      ok.type = "button";
+      ok.onclick = () => date.value && answer(date.value);
+      return [args.question ?? "Pick a date", date, ok];
+    },
+  },
+  confirm: {
+    description: "Ask the user to confirm an action in the page. Returns \"yes\" or \"no\".",
+    parameters: { type: "object", properties: { message: { type: "string", description: "What to confirm" } }, required: ["message"] },
+    ask: (args, answer) => {
+      const yes = el("button", "primary", "Yes");
+      const no = el("button", "", "No");
+      yes.type = no.type = "button";
+      yes.onclick = () => answer("yes");
+      no.onclick = () => answer("no");
+      return [args.message ?? "Confirm?", yes, no];
+    },
+  },
+  get_browser_context: {
+    description: "Returns the user's time zone, language and local time, from the browser.",
+    parameters: { type: "object", properties: {} },
+    run: () => JSON.stringify({
+      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      language: navigator.language,
+      localTime: new Date().toString(),
+    }),
+  },
+};
+
+// Application context: shown to the model on every call of the run, as data.
+function pageContext() {
+  const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  return [{ description: "The user's browser language and time zone", value: `${navigator.language}, ${timeZone}` }];
+}
+
+function offeredTools() {
+  if (!$("offer-tools").checked) return [];
+  return Object.entries(frontendTools).map(([name, { description, parameters }]) => ({ name, description, parameters }));
+}
+
+// The calls waiting for the user: a new message sends the answers already
+// given, and the server gives the others an error result.
+let waiting = null;
+
+function addResults({ ids, results }) {
+  // A result follows its call's message, before any later message.
+  for (const id of ids.filter((id) => results.has(id))) {
+    const at = messages.findIndex((m) => m.toolCalls?.some((c) => c.id === id));
+    messages.splice(at + 1, 0, { id: crypto.randomUUID(), role: "tool", toolCallId: id, content: results.get(id) });
+  }
+}
+
+function closeWidgets() {
+  for (const widget of waiting?.widgets ?? []) {
+    widget.classList.add("done");
+    widget.querySelectorAll("button, input").forEach((n) => { n.disabled = true; });
+  }
+}
 
 // What the client believes the history is. The server only reads the user
 // messages that end it, and keeps its own copy of everything else.
@@ -179,15 +288,25 @@ function renderer() {
         toolCalls.get(event.toolCallId)?.args.append(event.delta);
         break;
       case "TOOL_CALL_RESULT": {
-        const call = toolCalls.get(event.toolCallId);
-        if (call) call.card.append(el("pre", "result", event.content));
+        // A call of an earlier run: a frontend call the page left unanswered.
+        const call = toolCalls.get(event.toolCallId) ?? { card: addToChat(el("div", "tool", `Result of ${event.toolCallId}`)) };
+        call.card.append(el("pre", "result", event.content));
         break;
       }
+      case "STATE_SNAPSHOT":
+      case "STATE_DELTA":
+        addToChat(el("div", "step", "shared state updated"));
+        break;
       case "STEP_STARTED":
         addToChat(el("div", "step", `→ ${event.stepName} takes over`));
         break;
       case "STEP_FINISHED":
         addToChat(el("div", "step", `← ${event.stepName} is done`));
+        break;
+      case "CUSTOM":
+        // A part the server could not use (a URL, an undecodable image...)
+        // does not fail the run: it comes back as a warning.
+        if (event.name === "docker-agent.warning") addToChat(el("div", "warning", `Warning: ${event.value?.message}`));
         break;
       case "RUN_ERROR": {
         const banner = addToChat(el("div", "error"));
@@ -204,6 +323,12 @@ async function run() {
   const url = $("endpoint").value.trim();
   const threadId = $("thread").value.trim();
   const token = $("token").value;
+  const state = readState();
+  if (state === undefined) {
+    addToChat(el("div", "error", "The shared state is not valid JSON: fix it, then retry."));
+    $("retry").disabled = false;
+    return;
+  }
   store("endpoint", url);
   store("thread", threadId);
 
@@ -212,6 +337,7 @@ async function run() {
     threadId,
     headers: token ? { Authorization: `Bearer ${token}` } : {},
     initialMessages: messages,
+    initialState: state,
   });
 
   const runId = crypto.randomUUID();
@@ -220,11 +346,15 @@ async function run() {
   setStatus("running…", "running");
 
   let outcome = "finished";
+  let pending = [];
   const render = renderer();
   try {
-    await agent.runAgent({ runId }, {
+    await agent.runAgent({ runId, tools: offeredTools(), context: pageContext() }, {
+      onStateChanged: ({ state }) => showState(state),
       onEvent: ({ event }) => {
         if (event.type === "RUN_ERROR") outcome = event.code ?? "failed";
+        if (event.type === "RUN_FINISHED") pending = event.outcome?.pendingToolCallIds ?? [];
+        for (const u of event.usage ?? []) logLine("", "usage", `${u.provider}/${u.model}: ${u.inputTokens} in, ${u.outputTokens} out`);
         render(event);
       },
     });
@@ -238,19 +368,133 @@ async function run() {
   }
   // Keep what the client rebuilt, as a real application would. After a
   // failure the history still ends on the user message, so Retry can resend it.
-  if (outcome === "finished") messages = agent.messages;
+  if (outcome === "finished") messages = withoutMedia(agent.messages);
   setRunning(false);
   setStatus(outcome, outcome === "finished" ? "" : "failed");
   $("retry").disabled = outcome === "finished";
+  if (outcome === "finished" && pending.length > 0) answerCalls(pending);
 }
 
-$("composer").addEventListener("submit", (event) => {
+// Runs the pending frontend calls, then sends every result in one run.
+function answerCalls(ids) {
+  const calls = new Map(messages.flatMap((m) => m.toolCalls ?? []).map((c) => [c.id, c]));
+  const current = { ids, results: new Map(), widgets: [] };
+  const { results } = current;
+  waiting = current;
+  const send = () => {
+    if (waiting !== current || results.size < ids.length) return;
+    waiting = null;
+    addResults(current);
+    run();
+  };
+  setStatus(`waiting for ${ids.length} answer(s)`, "running");
+  for (const id of ids) {
+    const call = calls.get(id);
+    const tool = frontendTools[call?.function.name];
+    let args = {};
+    try { args = JSON.parse(call?.function.arguments || "{}"); } catch {}
+    const answer = (content) => {
+      if (results.has(id)) return;
+      results.set(id, content);
+      logLine("", "answer", `${id}: ${content}`);
+      if (results.size < ids.length) setStatus(`waiting for ${ids.length - results.size} answer(s)`, "running");
+      send();
+    };
+    if (!tool) {
+      answer(JSON.stringify({ error: `unknown tool ${call?.function.name}` }));
+    } else if (tool.run) {
+      answer(tool.run(args));
+    } else {
+      const widget = addToChat(el("div", "ask"));
+      widget.append(...tool.ask(args, (content) => {
+        widget.classList.add("done");
+        widget.querySelectorAll("button, input").forEach((n) => { n.disabled = true; });
+        widget.append(` → ${content}`);
+        answer(content);
+      }));
+      current.widgets.push(widget);
+    }
+  }
+}
+
+// Attachments travel inline, as AG-UI 1.0 content parts with a base64 "data"
+// source. The page sends its history with every run, but the server reads
+// only the new messages: once a run has finished, the thread holds the
+// attachments, and the page keeps a text stub, so the history stays under
+// the server's request size limit.
+let attached = [];
+
+const withoutMedia = (history) => history.map((m) => Array.isArray(m.content) && m.content.some((p) => p.type !== "text")
+  ? { ...m, content: m.content.map((p) => p.type === "text" ? p : { type: "text", text: `[Attachment: ${p.type}]` }) }
+  : m);
+
+const partType = (mimeType) => ["image", "audio", "video"].find((kind) => mimeType.startsWith(kind + "/")) ?? "document";
+
+const base64Of = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result.slice(reader.result.indexOf(",") + 1));
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(file);
+});
+
+function showAttached() {
+  $("attached").replaceChildren(...attached.map((file, i) => {
+    const chip = el("button", "", `${file.name} ✕`);
+    chip.type = "button";
+    chip.title = "Remove";
+    chip.addEventListener("click", () => { attached.splice(i, 1); showAttached(); });
+    return chip;
+  }));
+}
+
+$("attach").addEventListener("click", () => $("files").click());
+$("files").addEventListener("change", () => {
+  attached.push(...$("files").files);
+  $("files").value = "";
+  showAttached();
+});
+
+async function contentOf(text, files) {
+  if (files.length === 0) return text;
+  const parts = await Promise.all(files.map(async (file) => ({
+    type: partType(file.type),
+    source: { type: "data", value: await base64Of(file), mimeType: file.type || "application/octet-stream" },
+  })));
+  return text ? [{ type: "text", text }, ...parts] : parts;
+}
+
+$("composer").addEventListener("submit", async (event) => {
   event.preventDefault();
   const text = $("prompt").value.trim();
-  if (!text || running) return;
+  const files = attached;
+  if ((!text && files.length === 0) || running) return;
+  setRunning(true);
   $("prompt").value = "";
-  messages = [...messages, { id: crypto.randomUUID(), role: "user", content: text }];
-  addToChat(el("div", "msg user", text));
+  attached = [];
+  showAttached();
+  if (waiting) {
+    closeWidgets();
+    addResults(waiting);
+    waiting = null;
+  }
+  let content;
+  try {
+    content = await contentOf(text, files);
+  } catch (error) {
+    setRunning(false);
+    addToChat(el("div", "error", `Cannot read the attachments: ${error?.message ?? error}`));
+    return;
+  }
+  messages = [...messages, { id: crypto.randomUUID(), role: "user", content }];
+  const bubble = addToChat(el("div", "msg user", text));
+  for (const file of files) {
+    if (file.type.startsWith("image/")) {
+      bubble.append(Object.assign(el("img"), { src: URL.createObjectURL(file), alt: file.name }));
+    } else {
+      bubble.append(el("div", "file", `📎 ${file.name}`));
+    }
+  }
+  setRunning(false);
   run();
 });
 
@@ -272,10 +516,20 @@ $("new-thread").addEventListener("click", () => {
   if (running) return;
   $("thread").value = crypto.randomUUID();
   store("thread", $("thread").value);
+  closeWidgets();
+  waiting = null;
   messages = [];
+  showState({}, false);
   $("chat").replaceChildren();
   $("retry").disabled = true;
   setStatus("idle");
+});
+
+$("offer-tools").addEventListener("change", () => store("tools", $("offer-tools").checked));
+
+$("state").addEventListener("input", () => {
+  $("state").classList.remove("changed");
+  if (readState() !== undefined) store("state", $("state").value);
 });
 
 $("clear-log").addEventListener("click", () => $("log").replaceChildren());

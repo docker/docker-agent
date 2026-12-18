@@ -37,6 +37,7 @@ You rarely need to hand-edit this file. Most fields are managed from the TUI's `
 | `hide_tool_results` | boolean | `false` | Hide tool call results in the TUI by default. Mirrors the `--hide-tool-results` flag and the <kbd>Ctrl</kbd>+<kbd>O</kbd> toggle. |
 | `expand_thinking` | boolean | `false` | Start new sessions with thinking/tool blocks expanded instead of collapsed. |
 | `split_diff_view` | boolean | `true` | Render file-edit diffs side-by-side instead of unified. |
+| `sticky_user_message` | boolean | `true` | Pin the first line of the current turn's user message to the top of the full TUI chat while it is scrolled out of view. It renders as a single highlighted row prefixed with `↑`, and disappears when the message is visible again or the next user message reaches the top. Managed from the **Pin user message** toggle on the **Appearance** tab of `/settings`; applies immediately. |
 | `render_images` | boolean | `true` | Render images in the TUI using the Kitty graphics protocol. Applies to both tool-result images and Markdown images in agent responses. Automatically disabled when the terminal does not support Kitty. |
 | `show_banner` | boolean | `true` | Show the braille wordmark startup banner. In the full TUI it appears on an empty conversation; in the [lean TUI](../../features/tui/index.md#lean-tui) it is printed at the start of the transcript, before any resumed session. Managed from the **Appearance** tab of `/settings` in the full TUI; the lean TUI's `/settings` panel has a *Show startup banner* toggle (labeled "next launch") that is saved for future launches. Unlike other settings marked **next launch**, saving it also adds or removes the banner in the current session, but only while the session's welcome block is still in the transcript: it cannot erase a banner already printed to your terminal scrollback, and after resuming another session with `/sessions` there is no welcome block to update. |
 | `fade_scroll_edges` | boolean | `true` | Fade the top and bottom edges of scrollable areas in the full TUI when more content lies beyond them. Managed from the **Fade scroll edges** toggle on the **Appearance** tab of `/settings`. |
@@ -64,9 +65,43 @@ You rarely need to hand-edit this file. Most fields are managed from the TUI's `
 | `hooks` | object | _unset_ | Global lifecycle hooks applied to every agent, additive with agent-config and CLI hooks. See [Global (user-level) hooks](../hooks/index.md#global-user-level-hooks). |
 | `keybindings` | array | _unset_ | Remap TUI keyboard shortcuts. See [Custom Keybindings](../../features/tui/index.md#custom-keybindings) for the full list of actions and syntax. |
 | `layout` | object | _unset_ | Sidebar position and section visibility. See [Layout Settings](#layout-settings) below. |
+| `experimental.mcp_apps` | boolean | `false` | Let [API clients that opt in](../../features/api-server/index.md#experimental-mcp-apps) receive MCP Apps and call their tools. |
 | `experimental.mcp_events` | boolean | `false` | Enable experimental MCP Events push subscriptions (proposed SEP-3415) over stdio and Streamable HTTP. |
 | `experimental.mcp_skills` | boolean | `false` | Enable experimental MCP Skills discovery and verified loading (`io.modelcontextprotocol/skills`, SEP-2640). |
 | `experimental.mcp_tasks` | boolean | `false` | Enable experimental MCP Tasks asynchronous tool execution (`io.modelcontextprotocol/tasks`, SEP-2663) over stdio and Streamable HTTP. |
+
+## Markdown Transformers
+
+`markdown_transformers` rewrites assistant Markdown before the full or lean TUI renders it, like Pi's `registerMarkdownTransformer`. Results are display-only: stored messages, model context, and exports keep the original Markdown. User messages, thinking blocks, and tool results are not transformed. Transformers run on the machine showing the TUI, including when it is attached to a remote agent.
+
+```yaml
+settings:
+  markdown_transformers:
+    - command: python3 /absolute/path/to/emphasis.py
+      timeout_ms: 1000
+```
+
+Each `command` starts once, under your shell, and serves newline-delimited [JSON-RPC 2.0](https://www.jsonrpc.org/specification) on stdin and stdout. The TUI sends one `markdown/transform` request per Markdown snapshot: on streaming updates, completion, session restore, and width changes.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"markdown/transform","params":{"markdown":"[[Done]] Tests passed.","message_type":"assistant","is_streaming":false,"available_width":78,"session_id":"session-id","message_id":"message-id"}}
+```
+
+`available_width` is the number of terminal columns for the rendered Markdown. `session_id` and `message_id` are omitted when unknown. Reply with the same `id`:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"markdown":"✓ Tests passed."}}
+```
+
+Each request carries the complete Markdown, so transformers can stay stateless. While a reply streams, it is transformed at most once every 50 ms, with its latest snapshot; its first and completed snapshots are sent without delay. Requests are sent one at a time; lines with other IDs, such as notifications, are ignored. Write diagnostics to stderr, which goes to the debug log. Exit when stdin closes: on restart or shutdown the TUI closes stdin and stops the started process; it also tries to stop processes the transformer spawned, but only on a best-effort basis.
+
+Transformers run in list order, each receiving the previous output. A transformer that fails a request is skipped for that request. Error replies and results without a `markdown` string keep the process running; malformed JSON, no reply within `timeout_ms` (default 1000), or process exit restart it on a later request, at most once per second. Transformers never block the TUI: a message shows its source until its first result arrives, then its latest result. The most recently rendered messages are transformed first, so live replies are not delayed by a restored transcript.
+
+The returned Markdown may contain ANSI SGR styling, for example `\u001b[32mDone\u001b[39m`; other escape sequences, such as cursor movement, screen clearing, or OSC, are removed. Assistant replies themselves never reach the terminal or a transformer with escape sequences: all of them, including styling, are removed first. Keep each styled span self-contained within the text it decorates, and end it with selective resets such as `39` (foreground), `49` (background), `22` (bold), or `27` (reverse): a full reset (`0`) also ends surrounding Markdown styling, such as bold. Do not style Markdown delimiters, code, or image references.
+
+The copy-message action copies the original reply; selecting text with the mouse copies what is displayed. Per-code-block copy buttons are hidden while transformers are configured, because rewritten fences cannot be mapped back to the source code. In the lean TUI, rows already in terminal scrollback cannot be edited. A result that changes such rows never clears scrollback: changed text is written again below it, as with other late Markdown updates, and styling-only changes are skipped. Restart the TUI after changing this setting.
+
+See [`examples/markdown-transform`](https://github.com/docker/docker-agent/tree/main/examples/markdown-transform) for a Python transformer that draws status pills. To encourage that syntax, add instructions such as “Use `[[Done]]`, `[[Failed]]`, or `[[Needs you]]` for status” to your agent's instruction or `AGENTS.md`.
 
 ## Layout Settings
 
@@ -106,6 +141,7 @@ settings:
   lean: false
   expand_thinking: false
   split_diff_view: true
+  sticky_user_message: true
   render_images: true
   show_banner: true
   fade_scroll_edges: true

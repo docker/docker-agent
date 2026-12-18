@@ -76,7 +76,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 		runtimeMaxIterations,
 	)
 	appendStopMsg := func() {
-		addAgentMessage(sess, a, &chat.Message{
+		r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 			Role:      chat.MessageRoleAssistant,
 			Content:   stopMsg,
 			CreatedAt: r.now().Format(time.RFC3339),
@@ -195,7 +195,7 @@ func (r *LocalRuntime) handleStreamError(
 			a.Name(),
 		))
 		if err := r.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
-			events.Emit(ErrorForSession(sess.ID, err.Error()))
+			r.emitError(ctx, sess, "", err.Error(), events)
 			return streamErrorFatal
 		}
 		return streamErrorRetry
@@ -206,7 +206,7 @@ func (r *LocalRuntime) handleStreamError(
 	slog.ErrorContext(ctx, "All models failed", "agent", a.Name(), "error", err)
 	r.telemetry.RecordError(ctx, err.Error())
 	errMsg := modelerrors.FormatError(err)
-	events.Emit(ErrorWithCodeForSession(sess.ID, classifyErrorCode(err), errMsg))
+	r.emitError(ctx, sess, classifyErrorCode(err), errMsg, events)
 	r.notifyError(ctx, a, sess.ID, errMsg)
 	return streamErrorFatal
 }

@@ -74,12 +74,6 @@ func (m *appModel) helpSections() []dialog.HelpSection {
 		tabBindings = append(tabBindings, tabKeys.CloseTab)
 	}
 	precedence := []key.Binding{keys.Quit}
-	if m.isTranscribing() {
-		send := shortcut("Stop transcription and send", "enter")
-		stop := shortcut("Stop transcription", "esc")
-		sections = append(sections, dialog.HelpSection{Title: "Transcription", Bindings: []key.Binding{send, stop}})
-		precedence = append(precedence, send, stop)
-	}
 
 	global := []key.Binding{keys.Suspend, keys.Commands, keys.ToggleYolo, keys.ToggleHideToolResults, keys.CycleAgent, keys.ModelPicker, keys.ClearQueue}
 	focus := describe(keys.SwitchFocus, "Switch focus, unless completing an argument or accepting a suggestion")
@@ -110,10 +104,7 @@ func (m *appModel) helpSections() []dialog.HelpSection {
 	// Context always describes the layer under Help, not Help itself.
 	beforePanel := append(slices.Clone(chatPrecedence), external, keys.HistorySearch, keys.ToggleSidebar, thinking, focus, agent)
 	composer := composerHelp(keys, m.keyboardEnhancementsSupported, beforePanel)
-	composer = append(composer, helpBindings([]key.Binding{external}, chatPrecedence...)...)
-	if !ed.IsRecording() {
-		composer = append(composer, helpBindings([]key.Binding{keys.HistorySearch}, chatPrecedence...)...)
-	}
+	composer = append(composer, helpBindings([]key.Binding{external, keys.HistorySearch}, chatPrecedence...)...)
 	composer = append(composer, helpBindings([]key.Binding{describe(keys.ClearQueue, "Clear queued messages")}, beforeTabs...)...)
 	transcript := page.Bindings()
 	if page.IsInlineEditing() {

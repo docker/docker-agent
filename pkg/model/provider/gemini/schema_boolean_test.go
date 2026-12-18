@@ -1,15 +1,15 @@
 package gemini
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// A tool input schema containing a boolean sub-schema — the shape a JSON Schema
-// generator emits for a Go any/interface{} field — must convert without error.
-// Before normalizeBooleanSchemas this failed with
-// "cannot unmarshal bool into Go struct field Schema.properties of type genai.Schema".
+// A boolean sub-schema — what a JSON Schema generator emits for a Go
+// any/interface{} field — must become an object schema Gemini accepts.
 func TestConvertParametersToSchema_BooleanSubSchema(t *testing.T) {
 	params := map[string]any{
 		"type": "object",
@@ -33,13 +33,18 @@ func TestConvertParametersToSchema_BooleanSubSchema(t *testing.T) {
 
 	schema, err := ConvertParametersToSchema(params)
 	require.NoError(t, err)
-	require.NotNil(t, schema)
-	if _, ok := schema.Properties["count"]; !ok {
-		t.Errorf("count property dropped; got %v", schema.Properties)
-	}
-	if _, ok := schema.Properties["nested"]; !ok {
-		t.Errorf("nested property dropped; got %v", schema.Properties)
-	}
+	data, err := json.Marshal(schema)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"type": "object",
+		"properties": {
+			"address": {"type": "string"},
+			"count": {},
+			"for_each": {},
+			"nested": {"type": "array", "items": {"type": "object", "properties": {"value": {}}}}
+		},
+		"required": ["address"]
+	}`, string(data))
 }
 
 func TestNormalizeBooleanSchemas(t *testing.T) {
@@ -52,8 +57,7 @@ func TestNormalizeBooleanSchemas(t *testing.T) {
 				"items": true,
 			},
 		},
-		// additionalProperties booleans must be preserved: genai ignores the
-		// keyword, and false carries meaning for other clients.
+		// additionalProperties booleans are meaningful and must be preserved.
 		"additionalProperties": false,
 	}
 	normalizeBooleanSchemas(m)

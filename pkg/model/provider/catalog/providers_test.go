@@ -45,3 +45,18 @@ func TestNebiusUsesTokenFactoryEndpoint(t *testing.T) {
 	assert.Equal(t, "https://api.tokenfactory.nebius.com/v1", nebius.BaseURL)
 	assert.Equal(t, []string{"NEBIUS_API_KEY"}, nebius.TokenEnvVars)
 }
+
+func TestIsCatalogModelExcluded(t *testing.T) {
+	t.Parallel()
+
+	for _, stale := range []string{
+		"google/gemma-3",
+		"meta/llama-3.2-1b-instruct",
+		"meta/llama-3.2-3b-instruct",
+	} {
+		assert.True(t, IsCatalogModelExcluded("inference", stale), stale)
+		assert.False(t, IsCatalogModelExcluded("openrouter", stale), stale)
+	}
+	assert.False(t, IsCatalogModelExcluded("inference", "glm-5.3"))
+	assert.False(t, IsCatalogModelExcluded("unknown", "google/gemma-3"))
+}

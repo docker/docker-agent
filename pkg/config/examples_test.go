@@ -39,8 +39,12 @@ var modelsDevAbsentProviders = map[string]bool{
 	"straitly":              true, // Straitly model IDs come from its own /v1/models endpoint, not models.dev.
 	"morse":                 true, // Morse model IDs come from its own /v1/models endpoint, not models.dev.
 	"uncensoredlabs":        true, // UncensoredLabs model IDs come from its own /v1/models endpoint, not models.dev.
+	"lunomi":                true, // Lunomi model IDs come from its own /v1/models endpoint, not models.dev.
+	"airub":                 true, // airub model IDs come from its own /v1/models endpoint, not models.dev.
+	"bf16":                  true, // bf16.ai model IDs come from its own /v1/models endpoint, not models.dev.
 	"dmr":                   true, // Docker Model Runner (local, not in catalog)
 	"cloudflare-workers-ai": true, // example uses an @cf/... model id not present in the models.dev snapshot (only variant ids like -fp8 are listed)
+	"inference":             true, // live /v1/models IDs (e.g. glm-5.3, moonshotai/kimi-k3.1-pro) differ from the models.dev snapshot
 	"cloudflare-ai-gateway": true, // multi-provider router; example model ids use the gateway's provider/model form, not guaranteed to match a models.dev id
 }
 
@@ -51,6 +55,9 @@ func collectExamples(t *testing.T) []string {
 	err := filepath.WalkDir(filepath.Join("..", "..", "examples"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if d.IsDir() && d.Name() == "node_modules" {
+			return filepath.SkipDir
 		}
 		if !d.IsDir() {
 			ext := filepath.Ext(path)

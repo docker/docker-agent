@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	baseharness "github.com/rumpl/harness"
+	"github.com/rumpl/harness/antigravity"
 	"github.com/rumpl/harness/claudecode"
 	"github.com/rumpl/harness/codex"
 	"github.com/rumpl/harness/commandcode"
@@ -20,6 +21,7 @@ const (
 	TypePi          = "pi"
 	TypeOpenCode    = "opencode"
 	TypeCommandCode = "command-code"
+	TypeAntigravity = "antigravity"
 )
 
 func NewProvider(cfg *latest.HarnessConfig) (baseharness.Provider, error) {
@@ -31,13 +33,15 @@ func NewProvider(cfg *latest.HarnessConfig) (baseharness.Provider, error) {
 	case TypeClaudeCode:
 		return newClaudeCodeProvider(cfg), nil
 	case TypeCodex:
-		return codex.New(cfg.Model), nil
+		return newCodexProvider(cfg), nil
 	case TypePi:
-		return pi.New(cfg.Model), nil
+		return newPiProvider(cfg), nil
 	case TypeOpenCode:
 		return newOpenCodeProvider(cfg), nil
 	case TypeCommandCode:
 		return newCommandCodeProvider(cfg), nil
+	case TypeAntigravity:
+		return newAntigravityProvider(cfg), nil
 	default:
 		return nil, fmt.Errorf("unsupported harness type %q", cfg.Type)
 	}
@@ -51,12 +55,36 @@ func newClaudeCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {
 	return claudecode.New(cfg.Model, opts...)
 }
 
+func newCodexProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []codex.Option
+	if cfg.Effort != "" {
+		opts = append(opts, codex.WithEffort(baseharness.Effort(cfg.Effort)))
+	}
+	return codex.New(cfg.Model, opts...)
+}
+
+func newPiProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []pi.Option
+	if cfg.Effort != "" {
+		opts = append(opts, pi.WithEffort(baseharness.Effort(cfg.Effort)))
+	}
+	return pi.New(cfg.Model, opts...)
+}
+
 func newCommandCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {
 	var opts []commandcode.Option
 	if cfg.Effort != "" {
 		opts = append(opts, commandcode.WithEffort(cfg.Effort))
 	}
 	return commandcode.New(cfg.Model, opts...)
+}
+
+func newAntigravityProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []antigravity.Option
+	if cfg.Effort != "" {
+		opts = append(opts, antigravity.WithEffort(antigravity.Effort(cfg.Effort)))
+	}
+	return antigravity.New(cfg.Model, opts...)
 }
 
 func newOpenCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {

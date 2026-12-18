@@ -46,7 +46,7 @@ func branchSessionWithTitle(parent *Session, branchAtPosition int, titleFn func(
 	}
 
 	branched := New()
-	copySessionMetadata(branched, parent, titleFn(parent.TitleSnapshot()))
+	copySessionMetadata(branched, parent, titleFn)
 
 	branched.Messages = make([]Item, 0, branchAtPosition)
 	for i := range branchAtPosition {
@@ -82,6 +82,10 @@ func (s *Session) Clone() *Session {
 		Origin:                  s.Origin,
 		InputID:                 s.InputID,
 		Title:                   s.Title,
+		titleSource:             s.titleSource,
+		titleVersion:            s.titleVersion,
+		titleAutoAttempts:       s.titleAutoAttempts,
+		titleRefined:            s.titleRefined,
 		Evals:                   cloneEvalCriteria(s.Evals),
 		EvalResult:              cloneEvalResult(s.EvalResult),
 		CreatedAt:               s.CreatedAt,
@@ -109,6 +113,8 @@ func (s *Session) Clone() *Session {
 		ExcludedTools:           slices.Clone(s.ExcludedTools),
 		AllowedTools:            slices.Clone(s.AllowedTools),
 		ExtraToolSets:           slices.Clone(s.ExtraToolSets),
+		ClientTools:             slices.Clone(s.ClientTools),
+		ContinuesTurn:           s.ContinuesTurn,
 		DisableStructuredOutput: s.DisableStructuredOutput,
 		AgentName:               s.AgentName,
 		allowAgentHandoffs:      s.allowAgentHandoffs,
@@ -199,7 +205,7 @@ func cloneSubSession(src *Session) (*Session, error) {
 	}
 
 	cloned := New()
-	copySessionMetadata(cloned, src, src.TitleSnapshot())
+	copySessionMetadata(cloned, src, nil)
 	cloned.CreatedAt = src.CreatedAt
 
 	// Snapshot under src.mu: a sub-session created by a background agent
@@ -219,7 +225,7 @@ func cloneSubSession(src *Session) (*Session, error) {
 	return cloned, nil
 }
 
-func copySessionMetadata(dst, src *Session, title string) {
+func copySessionMetadata(dst, src *Session, titleFn func(string) string) {
 	if src == nil || dst == nil {
 		return
 	}
@@ -228,7 +234,12 @@ func copySessionMetadata(dst, src *Session, title string) {
 	// session, not a pinned sub-session, so transient delegation state must
 	// not carry over. Clone() keeps them because it reproduces the session
 	// verbatim.
-	dst.SetTitle(title)
+	parent := src.TitleState()
+	title := parent.Title
+	if titleFn != nil {
+		title = titleFn(title)
+	}
+	dst.SetDerivedTitle(title, parent)
 	dst.ToolsApproved = src.ToolsApproved
 	dst.SafetyPolicy = src.SafetyPolicy
 	dst.PriorSafetyPolicy = src.PriorSafetyPolicy

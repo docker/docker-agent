@@ -64,7 +64,7 @@ func TestEmptyMapSchemaForGemini(t *testing.T) {
 
 	schemaJSON, err := json.Marshal(schema)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"type": "object"}`, string(schemaJSON))
+	assert.JSONEq(t, `{"type": "object", "properties": {}}`, string(schemaJSON))
 }
 
 func TestEmptySchemaForGemini(t *testing.T) {
@@ -76,7 +76,7 @@ func TestEmptySchemaForGemini(t *testing.T) {
 
 	schemaJSON, err := json.Marshal(schema)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"type": "object"}`, string(schemaJSON))
+	assert.JSONEq(t, `{"type": "object", "properties": {}}`, string(schemaJSON))
 }
 
 func TestNilSchemaForGemini(t *testing.T) {
@@ -86,7 +86,7 @@ func TestNilSchemaForGemini(t *testing.T) {
 
 	schemaJSON, err := json.Marshal(schema)
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"type": "object"}`, string(schemaJSON))
+	assert.JSONEq(t, `{"type": "object", "properties": {}}`, string(schemaJSON))
 }
 
 func TestSchemaForGemini(t *testing.T) {
@@ -101,7 +101,7 @@ func TestSchemaForGemini(t *testing.T) {
 	assert.JSONEq(t, `
 {
     "type": "object",
-    "propertyOrdering": ["direction", "labels", "perPage", "repo"],
+    "additionalProperties": false,
     "properties": {
       "direction": {
         "description": "Order",
@@ -134,8 +134,8 @@ func TestSchemaForGemini(t *testing.T) {
 }
 
 // TestNonStringEnumSchemaForGemini makes sure non-string enum values are
-// converted to strings. genai.Schema declares enum as []string and the Gemini
-// API rejects non-string enum values, so schemas like the GitHub MCP
+// converted to strings. The Gemini API rejects non-string enum values, so
+// schemas like the GitHub MCP
 // issue_write tool ("enum": [true]) would otherwise fail.
 // See https://github.com/docker/docker-agent/issues/3477
 func TestNonStringEnumSchemaForGemini(t *testing.T) {
@@ -178,13 +178,11 @@ func TestNonStringEnumSchemaForGemini(t *testing.T) {
 	assert.JSONEq(t, `
 {
     "type": "object",
-    "propertyOrdering": ["issue_fields"],
     "properties": {
       "issue_fields": {
         "type": "array",
         "items": {
           "type": "object",
-          "propertyOrdering": ["delete", "priority", "state"],
           "properties": {
             "delete": {
               "type": "boolean",

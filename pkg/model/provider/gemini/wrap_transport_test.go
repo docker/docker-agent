@@ -30,18 +30,6 @@ func (c *geminiCountingTransport) RoundTrip(req *http.Request) (*http.Response, 
 	return c.base.RoundTrip(req)
 }
 
-// writeGeminiSSEResponse writes a minimal valid Gemini streaming response.
-func writeGeminiSSEResponse(w http.ResponseWriter) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	flusher, _ := w.(http.Flusher)
-
-	payload := `{"candidates":[{"content":{"parts":[{"text":"hi"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":1,"totalTokenCount":2}}`
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", payload)
-	if flusher != nil {
-		flusher.Flush()
-	}
-}
-
 func TestNewClient_TransportWrapperInvokedDirectPath(t *testing.T) {
 	geminiintegration.Require(t)
 	t.Parallel()
@@ -54,7 +42,7 @@ func TestNewClient_TransportWrapperInvokedDirectPath(t *testing.T) {
 
 	cfg := &latest.ModelConfig{
 		Provider: "google",
-		Model:    "gemini-2.0-flash",
+		Model:    "gemini-3.8-flash",
 		BaseURL:  server.URL,
 	}
 	env := environment.NewMapEnvProvider(map[string]string{
@@ -97,7 +85,7 @@ func TestNewClient_TransportWrapperInvokedGatewayPath(t *testing.T) {
 
 	cfg := &latest.ModelConfig{
 		Provider: "google",
-		Model:    "gemini-2.0-flash",
+		Model:    "gemini-3.8-flash",
 	}
 	// server.URL is 127.0.0.1 which IsTrustedDockerURL considers trusted,
 	// so we must supply the Docker Desktop token.
@@ -146,7 +134,7 @@ func TestNewClient_TransportWrapperVertexAIFallsBackToGeminiAPI(t *testing.T) {
 
 	cfg := &latest.ModelConfig{
 		Provider: "google",
-		Model:    "gemini-2.0-flash",
+		Model:    "gemini-3.8-flash",
 		BaseURL:  server.URL,
 		ProviderOpts: map[string]any{
 			"project":  "test-project",
@@ -197,7 +185,7 @@ func TestNewClient_VertexAIExplicitTokenSource(t *testing.T) {
 
 	cfg := &latest.ModelConfig{
 		Provider: "google",
-		Model:    "gemini-2.0-flash",
+		Model:    "gemini-3.8-flash",
 		BaseURL:  server.URL,
 		ProviderOpts: map[string]any{
 			"project":  "test-project",
@@ -233,7 +221,7 @@ func TestNewClient_VertexAIExplicitTokenSource(t *testing.T) {
 
 	require.Len(t, got, 2)
 	for i, req := range got {
-		assert.Contains(t, req.URL.Path, "/projects/test-project/locations/us-central1/publishers/google/models/gemini-2.0-flash:")
+		assert.Equal(t, "/v1beta1/projects/test-project/locations/us-central1/interactions", req.URL.Path)
 		assert.Equal(t, fmt.Sprintf("Bearer token-%d", i+2), req.Header.Get("Authorization"))
 	}
 	assert.EqualValues(t, 2, counter.calls.Load(), "transport wrapper applies on the Vertex AI path")
@@ -243,7 +231,7 @@ func TestNewClient_VertexAIExplicitTokenSourceFailsFast(t *testing.T) {
 	t.Parallel()
 	cfg := &latest.ModelConfig{
 		Provider:     "google",
-		Model:        "gemini-2.0-flash",
+		Model:        "gemini-3.8-flash",
 		ProviderOpts: map[string]any{"project": "test-project", "location": "us-central1"},
 	}
 	_, err := NewClient(t.Context(), cfg, environment.NewNoEnvProvider(),

@@ -233,6 +233,8 @@ export interface SessionResponse {
 export interface SessionSnapshotResponse {
   id: string;
   title: string;
+  title_version?: number;
+  title_source?: string;
   created_at: string;
   working_dir?: string;
   messages: SessionMessage[] | null;
@@ -304,6 +306,8 @@ export interface UpdateSessionTitleRequest {
 export interface UpdateSessionTitleResponse {
   id: string;
   title: string;
+  title_version?: number;
+  title_source?: string;
 }
 
 /** Go: pkg/api/types.go UpdateSessionTokensRequest */

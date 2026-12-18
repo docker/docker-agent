@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 )
 
 type mockCatalogStore struct {
@@ -22,6 +23,14 @@ type mockCatalogStore struct {
 
 func (m *mockCatalogStore) GetDatabase(context.Context) (*modelsdev.Database, error) {
 	return m.db, nil
+}
+
+func (m *mockCatalogStore) GetModel(_ context.Context, id modelsdev.ID) (*modelsdev.Model, error) {
+	model, ok := m.db.Providers[id.Provider].Models[id.Model]
+	if !ok {
+		return nil, fmt.Errorf("model %q not found", id.String())
+	}
+	return &model, nil
 }
 
 func TestIsEmbeddingModel(t *testing.T) {
@@ -504,4 +513,105 @@ func TestBuildCatalogChoices_CanonicalProviders(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestCatalogMetadata_OmitsUnsupportedInputModalities verifies that the picker
+// does not advertise an input modality the provider's requests cannot carry:
+// Infer goes through Chat Completions, whose conversion drops video
+// attachments, so the video input listed by models.dev is left out for Infer
+// models while other providers keep it.
+func TestCatalogMetadata_OmitsUnsupportedInputModalities(t *testing.T) {
+	t.Parallel()
+
+	allInputs := []string{"text", "image", "video", "audio", "pdf"}
+	gemini := modelsdev.Model{
+		Name:       "Gemini 3.1 Pro Preview",
+		Modalities: modelsdev.Modalities{Input: allInputs, Output: []string{"text"}},
+	}
+	r := &Catalog{
+		Store: &mockCatalogStore{db: &modelsdev.Database{Providers: map[string]modelsdev.Provider{
+			"infer":  {Models: map[string]modelsdev.Model{"infer/gemini-3.1-pro-preview:official": gemini}},
+			"google": {Models: map[string]modelsdev.Model{"gemini-3.1-pro-preview": gemini}},
+		}}},
+		Config: &Config{
+			EnvProvider: environment.NewMapEnvProvider(map[string]string{
+				"INFER_API_KEY":  "test-key",
+				"GOOGLE_API_KEY": "test-key",
+			}),
+		},
+	}
+
+	inputs := make(map[string][]string)
+	for _, choice := range r.buildCatalogChoices(t.Context()) {
+		inputs[choice.Ref] = choice.InputModalities
+	}
+	require.Contains(t, inputs, "infer/infer/gemini-3.1-pro-preview:official")
+	require.Contains(t, inputs, "google/gemini-3.1-pro-preview")
+	assert.Equal(t, []string{"text", "image", "audio", "pdf"}, inputs["infer/infer/gemini-3.1-pro-preview:official"])
+	assert.Equal(t, allInputs, inputs["google/gemini-3.1-pro-preview"])
+
+	// A configured Infer model is filtered the same way.
+	configured := ModelChoice{Provider: "infer"}
+	r.populateCatalogMetadata(t.Context(), &configured, "infer", "infer/gemini-3.1-pro-preview:official")
+	assert.Equal(t, []string{"text", "image", "audio", "pdf"}, configured.InputModalities)
+
+	// The models.dev entry itself is left untouched.
+	assert.Equal(t, []string{"text", "image", "video", "audio", "pdf"}, gemini.Modalities.Input)
+}
+
+// TestBuildCatalogChoices_OmitsExcludedCatalogModels verifies that the runtime
+// model picker omits stale models.dev IDs excluded by the provider catalog
+// (such as Inference.net's retired snapshot entries) while keeping any valid
+// models surfaced for the same provider.
+func TestBuildCatalogChoices_OmitsExcludedCatalogModels(t *testing.T) {
+	t.Parallel()
+
+	t.Run("embedded snapshot", func(t *testing.T) {
+		t.Parallel()
+
+		r := &Catalog{
+			Store: &mockCatalogStore{db: embedded.Snapshot()},
+			Config: &Config{
+				EnvProvider: environment.NewMapEnvProvider(map[string]string{
+					"INFERENCE_API_KEY": "test-key",
+				}),
+			},
+		}
+
+		for _, choice := range r.buildCatalogChoices(t.Context()) {
+			if choice.Provider != "inference" {
+				continue
+			}
+			assert.False(t, catalog.IsCatalogModelExcluded("inference", choice.Model),
+				"stale excluded model %q must not surface in runtime picker", choice.Ref)
+		}
+	})
+
+	t.Run("mixed stale and valid models", func(t *testing.T) {
+		t.Parallel()
+
+		textModel := modelsdev.Model{
+			Name:       "Test Model",
+			Modalities: modelsdev.Modalities{Output: []string{"text"}},
+		}
+		r := &Catalog{
+			Store: &mockCatalogStore{db: &modelsdev.Database{Providers: map[string]modelsdev.Provider{
+				"inference": {Models: map[string]modelsdev.Model{
+					"google/gemma-3":             textModel,
+					"meta/llama-3.2-1b-instruct": textModel,
+					"meta/llama-3.2-3b-instruct": textModel,
+					"glm-5.3":                    textModel,
+				}},
+			}}},
+			Config: &Config{
+				EnvProvider: environment.NewMapEnvProvider(map[string]string{
+					"INFERENCE_API_KEY": "test-key",
+				}),
+			},
+		}
+
+		choices := r.buildCatalogChoices(t.Context())
+		require.Len(t, choices, 1)
+		assert.Equal(t, "inference/glm-5.3", choices[0].Ref)
+	})
 }

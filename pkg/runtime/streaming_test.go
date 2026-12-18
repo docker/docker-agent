@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"strings"
 	"sync"
@@ -120,7 +121,7 @@ func TestHandleStream_Refusal(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -148,7 +149,7 @@ func TestHandleStream_RefusalDropsPartialToolCalls(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -177,7 +178,7 @@ func TestHandleStream_LengthDropsTruncatedToolCalls(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -192,6 +193,49 @@ func TestHandleStream_LengthDropsTruncatedToolCalls(t *testing.T) {
 		}
 	}
 	assert.True(t, retracted, "the truncated call must be announced as retracted")
+}
+
+// failingStream ends with err after its responses.
+type failingStream struct {
+	mockStream
+
+	err error
+}
+
+func (s *failingStream) Recv() (chat.MessageStreamResponse, error) {
+	r, err := s.mockStream.Recv()
+	if errors.Is(err, io.EOF) {
+		return r, s.err
+	}
+	return r, err
+}
+
+// A stream that fails withdraws the calls it announced: the retry or fallback
+// model streams its own, and may reuse their IDs for other tools.
+func TestHandleStream_FailedStreamRetractsToolCalls(t *testing.T) {
+	t.Parallel()
+
+	built := newStreamBuilder().
+		AddContent("let me check").
+		AddToolCallName("call_1", "pick_date").
+		AddToolCallArguments("call_1", `{"after":`).
+		Build()
+	stream := &failingStream{mockStream: *built, err: errors.New("connection reset")}
+
+	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+	sess := session.New(session.WithUserMessage("go"))
+	evCh := make(chan Event, 64)
+	_, err := handleStream(t.Context(), nil, stream, a, nil, sess, NewChannelSink(evCh), nil, testStreamIdleTimeout)
+	require.Error(t, err)
+	close(evCh)
+
+	var retracted [][]string
+	for _, ev := range drainEvents(evCh) {
+		if ev, ok := ev.(*ToolCallsRetractedEvent); ok {
+			retracted = append(retracted, ev.ToolCallIDs)
+		}
+	}
+	assert.Equal(t, [][]string{{"call_1"}}, retracted)
 }
 
 // TestHandleStream_LengthKeepsPartialText is the other half of the truncation
@@ -211,7 +255,7 @@ func TestHandleStream_LengthKeepsPartialText(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -238,7 +282,7 @@ func TestHandleStream_ToolCallAndStopInSameChunk(t *testing.T) {
 	evCh := make(chan Event, 64) // buffered so handleStream never blocks on Emit
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -268,7 +312,7 @@ func TestHandleStream_ToolCallThenSeparateStop(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -336,7 +380,7 @@ func TestHandleStream_MediaAccumulatesAlongsideText(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -368,7 +412,7 @@ func TestHandleStream_MediaOnlyTurnNotTreatedAsEmpty(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -400,7 +444,7 @@ func TestHandleStream_MultipleMediaBlobsInOneChunk(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -440,7 +484,7 @@ func TestHandleStream_MediaInTerminalChunkIsAccumulated(t *testing.T) {
 			evCh := make(chan Event, 64)
 			res, err := handleStream(
 				t.Context(), nil, stream, a, nil, sess,
-				NewChannelSink(evCh), testStreamIdleTimeout,
+				NewChannelSink(evCh), nil, testStreamIdleTimeout,
 			)
 			require.NoError(t, err)
 
@@ -469,7 +513,7 @@ func TestHandleStream_WhitespaceOnlyContentStops(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -496,7 +540,7 @@ func TestHandleStream_ContentOnlyBareEOFStops(t *testing.T) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 
@@ -550,7 +594,7 @@ func TestHandleStream_ConfiguredIdleTimeoutBoundary(t *testing.T) {
 		go func() {
 			_, err := handleStream(
 				t.Context(), func(error) { stream.Close() }, stream, a, nil, sess,
-				NewChannelSink(make(chan Event, 64)), testStreamIdleTimeout,
+				NewChannelSink(make(chan Event, 64)), nil, testStreamIdleTimeout,
 			)
 			resultCh <- err
 		}()
@@ -591,7 +635,7 @@ func TestHandleStream_IdleTimeout(t *testing.T) {
 		evCh := make(chan Event, 64)
 		res, err := handleStream(
 			t.Context(), cancelStream, stream, a, nil, sess,
-			NewChannelSink(evCh), 30*time.Second,
+			NewChannelSink(evCh), nil, 30*time.Second,
 		)
 
 		require.Error(t, err)
@@ -630,7 +674,7 @@ func TestHandleStream_IdleTimeoutAfterResponseStarted(t *testing.T) {
 
 				res, err := handleStream(
 					t.Context(), cancelStream, stream, a, nil, sess,
-					NewChannelSink(make(chan Event, 64)), 50*time.Millisecond,
+					NewChannelSink(make(chan Event, 64)), nil, 50*time.Millisecond,
 				)
 
 				require.ErrorIs(t, err, errStreamIdle)
@@ -695,7 +739,7 @@ func TestHandleStream_ContextCancellation(t *testing.T) {
 	// Use a long idle timeout so only context cancellation can trigger.
 	res, err := handleStream(
 		ctx, cancelStream, stream, a, nil, sess,
-		NewChannelSink(evCh), 10*time.Minute,
+		NewChannelSink(evCh), nil, 10*time.Minute,
 	)
 
 	require.Error(t, err)
@@ -729,7 +773,7 @@ func runMarkerStream(t *testing.T, stream *mockStream) (streamResult, string) {
 	evCh := make(chan Event, 64)
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, sess,
-		NewChannelSink(evCh), testStreamIdleTimeout,
+		NewChannelSink(evCh), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 	return res, agentChoiceText(evCh)
@@ -896,7 +940,7 @@ func TestHandleStream_PreservesProviderToolCallID(t *testing.T) {
 	a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
 	res, err := handleStream(
 		t.Context(), nil, stream, a, nil, session.New(session.WithUserMessage("go")),
-		NewChannelSink(make(chan Event, 64)), testStreamIdleTimeout,
+		NewChannelSink(make(chan Event, 64)), nil, testStreamIdleTimeout,
 	)
 	require.NoError(t, err)
 	require.Len(t, res.Calls, 1)

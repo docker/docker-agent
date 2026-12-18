@@ -203,8 +203,8 @@ func LoadMarkdownReference(ctx context.Context, ref MarkdownReference) (Inline, 
 			return Inline{}, false
 		}
 		mimeType = strings.TrimSuffix(strings.TrimPrefix(ref.Source[:comma], "data:"), ";base64")
-		decoded, err := base64.StdEncoding.DecodeString(ref.Source[comma+1:])
-		if err != nil || len(decoded) > maxMarkdownImageBytes {
+		decoded, err := chat.DecodeBase64Bounded(ref.Source[comma+1:], maxMarkdownImageBytes)
+		if err != nil {
 			return Inline{}, false
 		}
 		data = decoded
@@ -269,7 +269,7 @@ func FromBase64(name, mimeType, encoded string) (Inline, bool) {
 		return Inline{}, false
 	}
 
-	data, err := base64.StdEncoding.DecodeString(encoded)
+	data, err := chat.DecodeBase64Bounded(encoded, chat.MaxInlineBinarySize)
 	if err != nil {
 		return Inline{}, false
 	}

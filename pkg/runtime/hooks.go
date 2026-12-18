@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
@@ -158,7 +159,7 @@ func (r *LocalRuntime) executeTurnStartHooks(ctx context.Context, sess *session.
 }
 
 // Reason values reported in [hooks.Input.Reason] when [hooks.EventTurnEnd]
-// fires. The same values (including the exported trio below, plus
+// fires. The same values (including the exported ones below, plus
 // hook_blocked/loop_detected/budget_exceeded) are also reported verbatim in
 // [StreamStoppedEvent.Reason] — loop.go passes its turnEndReason*
 // classification straight through to StreamStopped. The runtime guarantees
@@ -178,6 +179,10 @@ const (
 	// still-"normal" exit to canceled when ctx is done; a cancelled model
 	// call may report "error" instead.
 	TurnEndReasonCanceled = "canceled"
+	// TurnEndReasonClientToolCalls — the model called client-executed
+	// tools ([session.Session.ClientTools]): the run stops, leaving their
+	// calls for the client application to answer in a later run.
+	TurnEndReasonClientToolCalls = "client_tool_calls"
 )
 
 // The remaining turnEndReason values below also end up in
@@ -357,7 +362,7 @@ func (r *LocalRuntime) executeSessionEndHooks(ctx context.Context, sess *session
 // question and resolve the agent through the runtime closure.
 func (r *LocalRuntime) executeStopHooks(ctx context.Context, sess *session.Session, a *agent.Agent, responseContent string, events EventSink) {
 	if a.Cache() != nil {
-		ctx = context.WithValue(ctx, responseCacheBypassKey{}, promptHasAttachments(sess))
+		ctx = context.WithValue(ctx, responseCacheBypassKey{}, r.skipsResponseCache(sess))
 	}
 	r.dispatchHook(ctx, a, hooks.EventStop, &hooks.Input{
 		SessionID:       sess.ID,
@@ -682,6 +687,38 @@ func (r *LocalRuntime) executeAfterCompactionHooks(
 		CompactionReason: reason,
 		Summary:          summary,
 	}, events)
+}
+
+// promptText returns the user text of a message as the model reads it: a
+// message with parts reaches it through them only, text documents included.
+// attached reports whether it holds document text.
+func promptText(content string, parts []chat.MessagePart) (text string, attached bool) {
+	if len(parts) == 0 {
+		return content, false
+	}
+	var texts []string
+	if !slices.ContainsFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText }) && content != "" {
+		texts = append(texts, content)
+	}
+	for _, p := range parts {
+		switch {
+		case p.Type == chat.MessagePartTypeText:
+			texts = append(texts, p.Text)
+		case p.Type == chat.MessagePartTypeDocument && p.Document != nil && p.Document.Source.InlineText != "":
+			texts = append(texts, p.Document.Source.InlineText)
+			attached = true
+		}
+	}
+	return strings.Join(texts, "\n"), attached
+}
+
+// promptHookContext marks ctx when the hook input holds document text, so a
+// model hook rendering it keeps it out of the provider's request log.
+func promptHookContext(ctx context.Context, attached bool) context.Context {
+	if attached {
+		return attachment.WithPlainText(ctx)
+	}
+	return ctx
 }
 
 // executeUserPromptSubmitHooks fires user_prompt_submit once per user

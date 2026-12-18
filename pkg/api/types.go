@@ -235,8 +235,10 @@ type ForkSessionRequest struct {
 
 // UpdateSessionTitleResponse represents the response from updating a session's title
 type UpdateSessionTitleResponse struct {
-	ID    string `json:"id"`
-	Title string `json:"title"`
+	ID           string              `json:"id"`
+	Title        string              `json:"title"`
+	TitleVersion int64               `json:"title_version,omitempty"`
+	TitleSource  session.TitleSource `json:"title_source,omitempty"`
 }
 
 // AddMessageRequest represents a request to add a message to a session
@@ -255,8 +257,8 @@ type AddSummaryRequest struct {
 	// Tokens is the legacy wire name for FirstKeptEntry, kept so older
 	// clients keep working. Deprecated: use FirstKeptEntry.
 	Tokens int `json:"tokens,omitempty"`
-	// FirstKeptEntry is the index of the first message kept verbatim
-	// during the compaction this summary came from.
+	// FirstKeptEntry is the index in [session.ConversationItems] of the first
+	// message kept verbatim during the compaction this summary came from.
 	FirstKeptEntry int         `json:"first_kept_entry,omitempty"`
 	Cost           float64     `json:"cost,omitempty"`
 	Model          string      `json:"model,omitempty"`
@@ -353,6 +355,8 @@ type SessionStatusResponse struct {
 type SessionSnapshotResponse struct {
 	ID            string                     `json:"id"`
 	Title         string                     `json:"title"`
+	TitleVersion  int64                      `json:"title_version,omitempty"`
+	TitleSource   session.TitleSource        `json:"title_source,omitempty"`
 	CreatedAt     time.Time                  `json:"created_at"`
 	WorkingDir    string                     `json:"working_dir,omitempty"`
 	Messages      []session.Message          `json:"messages"`

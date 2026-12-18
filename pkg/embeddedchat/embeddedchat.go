@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
 	dagentcfg "github.com/docker/docker-agent/pkg/config"
 	dagentruntime "github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
@@ -79,6 +81,8 @@ type Config struct {
 	// leaves the runtime blocked until RespondToElicitation is called. When
 	// false, requests are declined automatically.
 	ForwardElicitation bool
+	// MCPApps opts into experimental MCP Apps for a dedicated team.
+	MCPApps bool
 	// ForwardAllEvents also delivers runtime events the compact projection
 	// would drop (reasoning, handoffs, model fallback, token usage, ...) as
 	// events carrying only RuntimeEvent. Events the wrapper answers itself
@@ -100,6 +104,8 @@ type Event struct {
 	// only). The runtime is blocked until RespondToElicitation is called with
 	// its ElicitationID.
 	Elicitation *dagentruntime.ElicitationRequestEvent
+	App         *dagentruntime.MCPAppEvent
+	AppResult   *dagentruntime.MCPAppResultEvent
 	// RuntimeEvent is the original docker-agent runtime event. Without
 	// Config.ForwardAllEvents only projected events are forwarded; callers that
 	// need the full raw stream can also use Runtime().RunStream directly.
@@ -202,6 +208,9 @@ func New(ctx context.Context, cfg Config) (*Session, error) {
 		dagentruntime.WithModelsDevFallback(runConfig.ModelsDevFallback),
 	)
 	runtimeOpts = append(runtimeOpts, cfg.RuntimeOptions...)
+	if cfg.MCPApps {
+		runtimeOpts = append(runtimeOpts, dagentruntime.WithMCPApps())
+	}
 	rt, err := dagentruntime.New(ctx, tm, runtimeOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("embeddedchat: create runtime: %w", err)
@@ -264,6 +273,9 @@ func (s *Session) Restart() error {
 		return ErrClosed
 	}
 	s.cancelActiveLocked()
+	if rt, ok := s.rt.(*dagentruntime.LocalRuntime); ok {
+		rt.ForgetMCPApps()
+	}
 	s.resetConversationLocked()
 	return nil
 }
@@ -310,29 +322,60 @@ func (s *Session) cancelActiveLocked() {
 // If ctx is cancelled, Send drains the runtime stream until it stops, but no
 // further events are delivered to the caller.
 func (s *Session) Send(ctx context.Context, prompt string) (<-chan Event, error) {
+	return s.start(ctx, func(ctx context.Context) (<-chan dagentruntime.Event, error) {
+		s.session.AddMessage(session.UserMessage(prompt))
+		return s.rt.RunStream(ctx, s.session), nil
+	})
+}
+
+// ReadMCPApp fetches only the UI page referenced by the app event.
+func (s *Session) ReadMCPApp(ctx context.Context, appID string) (*mcp.ReadResourceResult, error) {
 	s.mu.Lock()
+	apps, ok := s.rt.(dagentruntime.MCPApps)
+	sess, closed := s.session, s.closed
+	s.mu.Unlock()
+	if closed {
+		return nil, ErrClosed
+	}
+	if !ok {
+		return nil, tools.ErrMCPAppUnavailable
+	}
+	return apps.ReadMCPApp(ctx, sess, appID)
+}
+
+// CallMCPAppTool streams a call on the app's server. Handle approvals as for Send.
+func (s *Session) CallMCPAppTool(ctx context.Context, appID, name string, args map[string]any) (<-chan Event, error) {
+	return s.start(ctx, func(ctx context.Context) (<-chan dagentruntime.Event, error) {
+		apps, ok := s.rt.(dagentruntime.MCPApps)
+		if !ok {
+			return nil, tools.ErrMCPAppUnavailable
+		}
+		return apps.CallMCPAppTool(ctx, s.session, appID, name, args)
+	})
+}
+
+func (s *Session) start(ctx context.Context, run func(context.Context) (<-chan dagentruntime.Event, error)) (<-chan Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.rt == nil || s.session == nil {
-		s.mu.Unlock()
 		return nil, ErrNotInitialized
 	}
 	if s.closed {
-		s.mu.Unlock()
 		return nil, ErrClosed
 	}
 	if s.activeCancel != nil {
-		s.mu.Unlock()
 		return nil, ErrRunActive
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	events, err := run(runCtx)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	s.activeCancel = cancel
 	s.activeRun++
-	runID := s.activeRun
-	s.session.AddMessage(session.UserMessage(prompt))
-	events := s.rt.RunStream(runCtx, s.session)
-	s.mu.Unlock()
-
 	out := make(chan Event, eventBufferSize(s.eventBuffer))
-	go s.forwardEvents(runCtx, events, out, cancel, runID)
+	go s.forwardEvents(runCtx, events, out, cancel, s.activeRun)
 	return out, nil
 }
 
@@ -450,6 +493,10 @@ func eventBufferSize(configured int) int {
 // compact Event shape used by embedded chat UIs.
 func TranslateRuntimeEvent(event dagentruntime.Event) (Event, bool) {
 	switch e := event.(type) {
+	case *dagentruntime.MCPAppEvent:
+		return Event{RuntimeEvent: event, App: e}, true
+	case *dagentruntime.MCPAppResultEvent:
+		return Event{RuntimeEvent: event, AppResult: e}, true
 	case *dagentruntime.AgentChoiceEvent:
 		if e.Content == "" {
 			return Event{}, false

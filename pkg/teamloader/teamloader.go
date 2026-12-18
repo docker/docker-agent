@@ -381,7 +381,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 	// Resolve `first_available` model selectors into concrete provider/model
 	// definitions now that the environment is available, so the rest of the
 	// pipeline sees regular model definitions.
-	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env); err != nil {
+	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env, loadOpts.modelOpts...); err != nil {
 		return nil, err
 	}
 
@@ -1161,6 +1161,11 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 }
 
 func (o *loadOptions) wrapToolset(ctx context.Context, inner tools.ToolSet, cfg latest.Toolset, agentReadOnly bool, expander Expander) (tools.ToolSet, error) {
+	if apps, ok := tools.As[interface {
+		SetAppFilters(names []string, readOnly bool)
+	}](inner); ok {
+		apps.SetAppFilters(cfg.Tools, cfg.ReadOnly || agentReadOnly)
+	}
 	wrapped := WithToolsFilter(inner, cfg.Tools...)
 	wrapped = WithReadOnlyFilter(wrapped, cfg.ReadOnly || agentReadOnly)
 	wrapped = WithInstructions(wrapped, expander.Expand(ctx, cfg.Instruction, nil))

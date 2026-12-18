@@ -22,8 +22,9 @@ func (b *attachmentBanner) Hover(x, y int) tea.Cmd {
 }
 
 func (b *attachmentBanner) Tick(tick animation.TickMsg) {
-	if b.hoverFade.Tick(tick) {
+	if b.hoverFade.Tick() {
 		b.reflow()
+		tick.MarkDirty()
 	}
 }
 

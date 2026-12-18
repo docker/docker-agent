@@ -29,15 +29,13 @@ import (
 	"github.com/docker/docker-agent/pkg/a2a/a2astore"
 	"github.com/docker/docker-agent/pkg/a2a/pushsender"
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/version"
 )
 
@@ -87,32 +85,11 @@ type taskDeps struct {
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
 	slog.DebugContext(ctx, "Starting A2A server", "source", agentFilename, "agent", agentName, "addr", ln.Addr().String())
 
-	agentSource, err := sources.Resolve(agentFilename, nil)
+	loaded, err := serveteam.Load(ctx, agentFilename, agentName, runConfig, options.CLISafety, options.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return fmt.Errorf("failed to load agents: %w", err)
-	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	selectedAgent, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(options.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if options.OnSafetyPolicy != nil {
-		options.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
 
 	expandedSessionDB, err := pathx.ExpandHomeDir(sessionDB)
 	if err != nil {
@@ -172,11 +149,11 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return err
 	}
 
-	e, err := newServer(ctx, t, agentFilename, agentName, sessStore, taskDeps{
+	e, err := newServer(ctx, loaded.Team, agentFilename, agentName, sessStore, taskDeps{
 		tasks:       a2aStore.Tasks(a2asrv.NewTaskStoreAuthenticator()),
 		pushConfigs: a2aStore,
 		pushSender:  pushSender,
-	}, resolvedSafety, workingDir, ln.Addr().String(), options)
+	}, loaded.Safety, workingDir, ln.Addr().String(), options)
 	if err != nil {
 		return fmt.Errorf("failed to create A2A server: %w", err)
 	}

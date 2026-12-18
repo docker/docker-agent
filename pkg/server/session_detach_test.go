@@ -65,6 +65,10 @@ func (r *runStreamRecordingRuntime) UpdateSessionTitle(ctx context.Context, sess
 	return r.store.UpdateSession(ctx, sess)
 }
 
+func (r *runStreamRecordingRuntime) SessionStore() session.Store {
+	return r.store
+}
+
 // gatedTitleGenerator counts Generate calls and, when release is set, blocks
 // until it is closed.
 type gatedTitleGenerator struct {
@@ -182,6 +186,10 @@ func (r *gatedStreamTitleRuntime) RunStream(context.Context, *session.Session) <
 		<-r.release
 	}()
 	return ch
+}
+
+func (r *gatedStreamTitleRuntime) SessionStore() session.Store {
+	return r.store
 }
 
 func (r *gatedStreamTitleRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
@@ -562,6 +570,16 @@ func (s *gatedUpdateStore) UpdateSession(ctx context.Context, sess *session.Sess
 		<-s.release
 	}
 	return s.Store.UpdateSession(ctx, sess)
+}
+
+func (s *gatedUpdateStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+	}
+	return s.Store.UpdateTitleState(ctx, id, origin, change)
 }
 
 // TestDetachRuntime_WaitsForInFlightMetadataWrite checks that a detach does not
@@ -1273,6 +1291,17 @@ func (s *gatedFailingStore) UpdateSession(ctx context.Context, sess *session.Ses
 	return s.Store.UpdateSession(ctx, sess)
 }
 
+func (s *gatedFailingStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	gated := false
+	s.once.Do(func() { gated = true })
+	if gated {
+		close(s.entered)
+		<-s.release
+		return session.TitleState{}, false, errors.New("synthetic store failure")
+	}
+	return s.Store.UpdateTitleState(ctx, id, origin, change)
+}
+
 // TestDetachRuntime_ReattachDropsRejectedMutations checks that a metadata write
 // which fails while a same-ID replacement is waiting for it is not carried over,
 // neither to the replacement's session nor to the store by its next write.
@@ -1603,7 +1632,7 @@ func TestDetachRuntime_HandoffPreservesCostBilledAfterHandoff(t *testing.T) {
 	old.Detach()
 
 	r.AddEvaluation(&session.Evaluation{ID: "e3", Cost: &c3})
-	require.NoError(t, sm.UpdateSessionTitle(ctx, s.ID, "x"))
+	require.NoError(t, store.UpdateSession(ctx, r))
 
 	got, err := store.GetSession(ctx, s.ID)
 	require.NoError(t, err)

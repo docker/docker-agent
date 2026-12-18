@@ -1,7 +1,6 @@
 package gemini
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
@@ -14,37 +13,6 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/testutil/geminiintegration"
 )
-
-// systemInstructionTextsInBody decodes body's systemInstruction part texts
-// (genai serializes GenerateContentConfig.SystemInstruction under the
-// top-level "systemInstruction" key for the Gemini Developer API), returning
-// nil when the key is absent.
-func systemInstructionTextsInBody(t *testing.T, body []byte) []string {
-	t.Helper()
-
-	var req map[string]any
-	require.NoError(t, json.Unmarshal(body, &req))
-
-	si, ok := req["systemInstruction"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	parts, ok := si["parts"].([]any)
-	if !ok {
-		return nil
-	}
-	var out []string
-	for _, p := range parts {
-		partMap, ok := p.(map[string]any)
-		if !ok {
-			continue
-		}
-		if text, ok := partMap["text"].(string); ok {
-			out = append(out, text)
-		}
-	}
-	return out
-}
 
 // TestCreateChatCompletionStream_MediaFileInstruction_PositiveRoutes pins
 // that ordinary image-output chat requests carry the media-file marker
@@ -62,7 +30,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_PositiveRoutes(t *testi
 		{
 			name: "gateway",
 			cfg: func(string) *latest.ModelConfig {
-				return &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image", OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
+				return &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image", OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
 			},
 			env:     map[string]string{environment.DockerDesktopTokenEnv: "test-dd-token"},
 			gateway: true,
@@ -70,7 +38,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_PositiveRoutes(t *testi
 		{
 			name: "direct Gemini API",
 			cfg: func(serverURL string) *latest.ModelConfig {
-				return &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image", BaseURL: serverURL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
+				return &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image", BaseURL: serverURL, OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)}}
 			},
 			env: map[string]string{"GOOGLE_API_KEY": "test-key"},
 		},
@@ -94,10 +62,9 @@ func TestCreateChatCompletionStream_MediaFileInstruction_PositiveRoutes(t *testi
 
 			bodies := captured.all()
 			require.Len(t, bodies, 1)
-			texts := systemInstructionTextsInBody(t, bodies[0])
-			require.Len(t, texts, 1, "the instruction must be sent exactly once")
-			assert.Equal(t, imageOutputMediaFileInstruction, texts[0])
-			assert.Equal(t, 1, strings.Count(texts[0], "[media-file: "), "the instruction must show the marker format exactly once")
+			instruction := decodeInteractionRequest(t, bodies[0]).SystemInstruction
+			assert.Equal(t, imageOutputMediaFileInstruction, instruction)
+			assert.Equal(t, 1, strings.Count(instruction, "[media-file: "), "the instruction must show the marker format exactly once")
 		})
 	}
 }
@@ -121,7 +88,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_AbsentOnOtherRoutes(t *
 			name: "gateway, declared false: absent",
 			cfg: func(string) *latest.ModelConfig {
 				return &latest.ModelConfig{
-					Provider: "google", Model: "gemini-2.5-flash-image",
+					Provider: "google", Model: "gemini-3.1-flash-image",
 					OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(false)},
 				}
 			},
@@ -131,7 +98,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_AbsentOnOtherRoutes(t *
 		{
 			name: "gateway, declaration missing: absent",
 			cfg: func(string) *latest.ModelConfig {
-				return &latest.ModelConfig{Provider: "google", Model: "gemini-2.5-flash-image"}
+				return &latest.ModelConfig{Provider: "google", Model: "gemini-3.1-flash-image"}
 			},
 			env:     map[string]string{environment.DockerDesktopTokenEnv: "test-dd-token"},
 			gateway: true,
@@ -140,7 +107,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_AbsentOnOtherRoutes(t *
 			name: "gateway, declared true, generating title: absent",
 			cfg: func(string) *latest.ModelConfig {
 				return &latest.ModelConfig{
-					Provider: "google", Model: "gemini-2.5-flash-image",
+					Provider: "google", Model: "gemini-3.1-flash-image",
 					OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 				}
 			},
@@ -152,7 +119,7 @@ func TestCreateChatCompletionStream_MediaFileInstruction_AbsentOnOtherRoutes(t *
 			name: "gateway, declared true, compacting: absent",
 			cfg: func(string) *latest.ModelConfig {
 				return &latest.ModelConfig{
-					Provider: "google", Model: "gemini-2.5-flash-image",
+					Provider: "google", Model: "gemini-3.1-flash-image",
 					OutputCapabilities: &latest.OutputCapabilitiesConfig{Image: new(true)},
 				}
 			},
@@ -185,7 +152,13 @@ func TestCreateChatCompletionStream_MediaFileInstruction_AbsentOnOtherRoutes(t *
 
 			bodies := captured.all()
 			require.Len(t, bodies, 1)
-			assert.Nil(t, systemInstructionTextsInBody(t, bodies[0]), "the marker instruction must be absent on this route")
+			assert.Empty(t, decodeInteractionRequest(t, bodies[0]).SystemInstruction, "the marker instruction must be absent on this route")
 		})
 	}
+}
+
+func TestAppendImageOutputMediaFileInstruction(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, imageOutputMediaFileInstruction, *appendImageOutputMediaFileInstruction(nil))
+	assert.Equal(t, "Be terse.\n\n"+imageOutputMediaFileInstruction, *appendImageOutputMediaFileInstruction(new("Be terse.")))
 }

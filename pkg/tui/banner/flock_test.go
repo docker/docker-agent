@@ -3,11 +3,18 @@ package banner
 import (
 	"image"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 )
+
+func paint(f *Flock) string {
+	c := NewCanvas("", image.Rect(0, 0, 100, Height), nil)
+	f.Paint(c, 1, 100, image.Point{})
+	return c.Render()
+}
 
 func TestFlockRepelsAndReturns(t *testing.T) {
 	const width = 100
@@ -21,12 +28,12 @@ func TestFlockRepelsAndReturns(t *testing.T) {
 		}
 		return total
 	}
-	before := hover.Composite("", 1, width, image.Point{}, image.Rect(0, 0, width, Height), nil)
+	before := paint(&hover)
 	hover.Step(70*time.Millisecond, 1, width)
 	click.Step(70*time.Millisecond, 1, width)
 	assert.Positive(t, displacement(&hover))
 	assert.Greater(t, displacement(&click), displacement(&hover))
-	assert.NotEqual(t, before, hover.Composite("", 1, width, image.Point{}, image.Rect(0, 0, width, Height), nil))
+	assert.NotEqual(t, before, paint(&hover))
 	for _, p := range hover.dots {
 		x, y, _ := dustPosition(p.homeX, p.homeY, width, 1)
 		if p.x != 0 || p.y != 0 {
@@ -40,4 +47,22 @@ func TestFlockRepelsAndReturns(t *testing.T) {
 	}
 	assert.False(t, active)
 	assert.Empty(t, hover.dots)
+}
+
+func TestFlockDotsFollowWordmark(t *testing.T) {
+	const width = 100
+	origin := image.Pt(0, 3)
+	var f Flock
+	assert.Empty(t, slices.Collect(f.Dots(0, width, origin)), "dust in flight is not solid")
+
+	static := slices.Collect(f.Dots(1, width, origin))
+	assert.Len(t, static, len(wordmarkDots()))
+	left := (width - Width) / 2 * 2
+	for _, dot := range static {
+		assert.True(t, dot.In(image.Rect(left, 12, left+Width*2, 12+Height*4)), "dot %v outside the wordmark", dot)
+	}
+
+	f.Point(50, 2, true, 1, width)
+	f.Step(70*time.Millisecond, 1, width)
+	assert.NotEqual(t, static, slices.Collect(f.Dots(1, width, origin)), "displacement moves the dots")
 }

@@ -521,7 +521,7 @@ func TestGatedStreamCopy(t *testing.T) {
 
 func TestEvaluatorMatcherPreservesEvidence(t *testing.T) {
 	t.Parallel()
-	for _, path := range []string{"/v1/systemone", "/v1/decisions", "/development/predict"} {
+	for _, path := range []string{"/v1/systemone", "/v1/decisions", "/v1beta/decisions", "/development/predict"} {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 			const recorded = `{"model":"model","questions":{"evaluation":{"instructions":"Assess."}},"state":{"integer":9007199254740993,"id":"call_123"}}`

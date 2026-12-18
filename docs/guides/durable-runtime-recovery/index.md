@@ -161,8 +161,8 @@ checkpoint decoding, so even a decoding error can follow transcript removal.
 | Repeated continuation gives up | Inspect the underlying failure rather than blindly retrying. Five consecutive crashes at the same progress point exhaust recovery. |
 | Cost changes after recovery | Repeated model calls can incur new charges. Paid calls remain billed after transcript truncation; subsequent usage updates recompute the stored cost column from recorded items. |
 
-Streaming deltas are persisted best-effort; checkpoints wait for the final
-message write. Treat displayed output as provisional until its step is
+Streamed answers are stored chunk by chunk, best-effort, and replaced by the
+completed answer. Treat displayed output as provisional until its step is
 recorded: recovery can replace streamed output from an unfinished step. A model
 request retried after it began streaming can also leave an earlier attempt's
 row in stored history alongside the completed attempt.

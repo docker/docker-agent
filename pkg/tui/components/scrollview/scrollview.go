@@ -92,6 +92,10 @@ type Model struct {
 	// scrollOffset tracks the desired scroll position independently of the
 	// scrollbar, so EnsureLineVisible works before SetContent is called.
 	scrollOffset int
+
+	// pinnedTop overlays the first viewport row after edge fading, so it is
+	// never dimmed. It must be exactly ContentWidth columns wide.
+	pinnedTop string
 }
 
 // New creates a new scrollview with the given options.
@@ -145,6 +149,10 @@ func (m *Model) SetContentWithTrailingSlack(lines []string, contentHeight, trail
 	m.sb.SetDimensions(m.height, m.totalHeight)
 	m.reconcileScrollbarVisibility()
 }
+
+// SetPinnedTop overlays the first viewport row with a pre-rendered line of
+// exactly ContentWidth columns, bypassing the edge fade. Pass "" to clear it.
+func (m *Model) SetPinnedTop(line string) { m.pinnedTop = line }
 
 // lineWidth returns the display width of content line i, memoized across frames.
 func (m *Model) lineWidth(i int) int {
@@ -433,6 +441,9 @@ func (m *Model) composeLines(lines []string, baseLine int, padded bool) string {
 		}
 		if fade {
 			line = m.fade.line(line, len(lines), i, top, bottom)
+		}
+		if i == 0 && m.pinnedTop != "" {
+			line = m.pinnedTop
 		}
 		b.WriteString(line)
 		b.WriteString(gap)

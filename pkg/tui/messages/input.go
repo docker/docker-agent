@@ -1,18 +1,12 @@
 package messages
 
-// Input messages control editor input, attachments, and speech.
+// Input messages control editor input and attachments.
 type (
 	// AttachFileMsg attaches a file directly or opens file picker if empty/directory.
 	AttachFileMsg struct{ FilePath string }
 
 	// InsertFileRefMsg inserts @filepath reference into editor.
 	InsertFileRefMsg struct{ FilePath string }
-
-	// StartSpeakMsg starts speech-to-text transcription.
-	StartSpeakMsg struct{}
-
-	// StopSpeakMsg stops speech-to-text transcription.
-	StopSpeakMsg struct{}
 
 	// StartShellMsg starts an interactive shell.
 	StartShellMsg struct{}

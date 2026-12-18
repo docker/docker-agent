@@ -8,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -341,42 +340,6 @@ func TestThinkParallelReloadedConversations(t *testing.T) {
 	require.Len(t, result, 1)
 	assert.ElementsMatch(t, []string{"parallel-0", "parallel-1", "final"}, strings.Split(result[0], "\n")[1:])
 	require.NoError(t, rt.Close())
-}
-
-type thinkStartedProvider struct {
-	queueProvider
-
-	started chan struct{}
-	once    sync.Once
-}
-
-func (p *thinkStartedProvider) CreateChatCompletionStream(ctx context.Context, messages []chat.Message, available []tools.Tool) (chat.MessageStream, error) {
-	p.once.Do(func() { close(p.started) })
-	return p.queueProvider.CreateChatCompletionStream(ctx, messages, available)
-}
-
-func TestThinkRootObserverPrecedesProducer(t *testing.T) {
-	t.Parallel()
-	synctest.Test(t, func(t *testing.T) {
-		prov := &thinkStartedProvider{queueProvider: queueProvider{streams: []chat.MessageStream{thinkStream("ready"), thinkStop()}}, started: make(chan struct{})}
-		caller := agent.New("root", "test", agent.WithModel(prov), agent.WithToolSets(think.New()))
-		rt := thinkRuntime(t, team.New(team.WithAgents(caller)), session.NewInMemorySessionStore(), "root")
-		release, entered, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
-		WithEventObserver(&fnObserver{onStart: func(context.Context, *session.Session) { close(entered); <-release }})(rt)
-		sess := session.New(session.WithUserMessage("start"))
-		sess.ToolsApproved = true
-		go func() { defer close(finished); assert.Equal(t, []string{"Thoughts:\nready"}, drainThink(t, rt, sess)) }()
-		<-entered
-		synctest.Wait()
-		select {
-		case <-prov.started:
-			t.Error("producer started before synchronous root observers completed")
-		default:
-		}
-		close(release)
-		<-finished
-		require.NoError(t, rt.Close())
-	})
 }
 
 func TestThinkTelemetryBaggageDoesNotOwnState(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"slices"
 	"strings"
 	"testing"
@@ -12,7 +13,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/concurrent"
 )
 
 // fakeEventStream replays pre-decoded Responses API events. It implements
@@ -986,4 +989,80 @@ func TestResponseStream_SnapshotParts(t *testing.T) {
 			assert.Equal(t, chat.FinishReasonRefusal, finish)
 		})
 	}
+}
+
+// Arguments may hold application data (the AG-UI shared state): the adapter
+// logs their size, never a part of them.
+func TestResponseStreamAdapter_ArgumentsNotLogged(t *testing.T) {
+	// Not parallel: it swaps the process-global default logger.
+	var buf concurrent.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	events := decodeEvents(t, []map[string]any{
+		{
+			"type":    "response.output_item.added",
+			"item_id": "fc_1",
+			"item":    map[string]any{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "update_shared_state"},
+		},
+		{"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": `{"patch":"s3cr3t"}`},
+		toolCallsCompletedEvent("resp_args_not_logged"),
+	})
+	adapter := newResponseStreamAdapter(&fakeEventStream{events: events}, true)
+	var args strings.Builder
+	for range 2 {
+		resp, err := adapter.Recv()
+		require.NoError(t, err)
+		for _, choice := range resp.Choices {
+			for _, tc := range choice.Delta.ToolCalls {
+				args.WriteString(tc.Function.Arguments)
+			}
+		}
+	}
+	assert.JSONEq(t, `{"patch":"s3cr3t"}`, args.String())
+
+	logs := buf.String()
+	assert.Contains(t, logs, "Emitting arguments delta")
+	assert.NotContains(t, logs, "s3cr3t")
+	assert.NotContains(t, logs, "patch")
+}
+
+// The raw dumps of a response.incomplete and of an unhandled event keep the
+// arguments of calls registered for redaction out of the debug log.
+func TestResponseStreamAdapter_RawDumpsRedactArguments(t *testing.T) {
+	// Not parallel: it swaps the process-global default logger.
+	var buf concurrent.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+	attachment.RegisterRedaction(attachment.Redaction{Tools: []string{"stream_test_update"}})
+
+	stateCall := map[string]any{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "stream_test_update", "arguments": `{"patch":"incomplete-secret"}`, "status": "completed"}
+	events := decodeEvents(t, []map[string]any{
+		{"type": "response.future_event", "item": map[string]any{"type": "function_call", "name": "stream_test_update", "arguments": "unhandled-secret"}},
+		{
+			"type": "response.incomplete",
+			"response": map[string]any{
+				"id": "resp_incomplete", "status": "incomplete",
+				"incomplete_details": map[string]any{"reason": "max_output_tokens"},
+				"output":             []any{stateCall},
+			},
+		},
+	})
+	adapter := newResponseStreamAdapter(&fakeEventStream{events: events}, true)
+	for {
+		resp, err := adapter.Recv()
+		require.NoError(t, err)
+		if len(resp.Choices) > 0 && resp.Choices[0].FinishReason != "" {
+			break
+		}
+	}
+
+	logs := buf.String()
+	assert.Contains(t, logs, "Response incomplete")
+	assert.Contains(t, logs, "Unhandled stream event payload")
+	assert.Contains(t, logs, "stream_test_update")
+	assert.NotContains(t, logs, "incomplete-secret")
+	assert.NotContains(t, logs, "unhandled-secret")
 }

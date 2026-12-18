@@ -31,6 +31,7 @@ type tabModel struct {
 	// Non-nil until the saved conversation is loaded on first activation.
 	pendingRestore          *string
 	pendingUsage            *runtime.TokenUsageEvent
+	pendingStartup          tea.Msg
 	pendingSidebarCollapsed *bool
 	needsInit               bool
 	// Keys are runtime event pointers; retain every prompt's unfinished input.

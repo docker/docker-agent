@@ -1,7 +1,6 @@
 package chat
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"strings"
@@ -35,7 +34,7 @@ func parseDataURI(uri string) (mimeType string, data []byte, err error) {
 		mimeType = "application/octet-stream"
 	}
 
-	data, err = base64.StdEncoding.DecodeString(payload)
+	data, err = DecodeBase64Bounded(payload, MaxInlineBinarySize)
 	if err != nil {
 		return "", nil, fmt.Errorf("base64 decode: %w", err)
 	}

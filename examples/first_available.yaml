@@ -12,6 +12,6 @@ models:
   smart:
     first_available:
       - anthropic/claude-sonnet-4-6
-      - openai/gpt-5
-      - google/gemini-2.5-flash
+      - openai/gpt-5.4
+      - google/gemini-4-hydrogen
       - dmr/ai/qwen3

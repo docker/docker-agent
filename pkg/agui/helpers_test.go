@@ -22,6 +22,7 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -37,11 +38,13 @@ const testWorkspaceRoot = "/srv/agui-workspace"
 type mockStream struct {
 	responses []chat.MessageStreamResponse
 	idx       int
+	// err ends the stream instead of io.EOF.
+	err error
 }
 
 func (m *mockStream) Recv() (chat.MessageStreamResponse, error) {
 	if m.idx >= len(m.responses) {
-		return chat.MessageStreamResponse{}, io.EOF
+		return chat.MessageStreamResponse{}, cmp.Or(m.err, io.EOF)
 	}
 	resp := m.responses[m.idx]
 	m.idx++
@@ -57,6 +60,13 @@ type scriptedProvider struct {
 	streams [][]chat.MessageStreamResponse
 	err     error
 	calls   [][]chat.Message
+	// offered are the tool names each call received.
+	offered [][]string
+	// cuts ends the n-th scripted stream with an error.
+	cuts   map[int]error
+	served int
+	// caps are the declared input capabilities; nil means text only.
+	caps *latest.CapabilitiesConfig
 }
 
 func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
@@ -65,11 +75,16 @@ func script(streams ...[]chat.MessageStreamResponse) *scriptedProvider {
 
 func (p *scriptedProvider) ID() modelsdev.ID { return modelsdev.NewID("test", "mock-model") }
 
-func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
+func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, messages []chat.Message, offered []tools.Tool) (chat.MessageStream, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.calls = append(p.calls, messages)
+	names := make([]string, 0, len(offered))
+	for _, t := range offered {
+		names = append(names, t.Name)
+	}
+	p.offered = append(p.offered, names)
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -78,11 +93,14 @@ func (p *scriptedProvider) CreateChatCompletionStream(_ context.Context, message
 	}
 	next := p.streams[0]
 	p.streams = p.streams[1:]
-	return &mockStream{responses: next}, nil
+	p.served++
+	return &mockStream{responses: next, err: p.cuts[p.served-1]}, nil
 }
 
-func (p *scriptedProvider) BaseConfig() base.Config { return base.Config{} }
-func (p *scriptedProvider) MaxTokens() int          { return 0 }
+func (p *scriptedProvider) BaseConfig() base.Config {
+	return base.Config{ModelConfig: latest.ModelConfig{Capabilities: p.caps}}
+}
+func (p *scriptedProvider) MaxTokens() int { return 0 }
 
 func (p *scriptedProvider) setErr(err error) {
 	p.mu.Lock()
@@ -191,6 +209,7 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 
@@ -374,9 +393,10 @@ func readEvents(r io.Reader, onEvent func(wireEvent)) ([]wireEvent, error) {
 }
 
 // render turns wire events into comparable lines such as
-// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events and timestamps
-// are dropped, and runtime-generated message IDs are replaced by m1, m2, ...
-// in order of appearance.
+// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events, timestamps,
+// the version declaration and token usage (see conformance_test.go) are
+// dropped, and runtime-generated message IDs are replaced by m1, m2, ... in
+// order of appearance.
 func render(events []wireEvent) []string {
 	aliases := map[string]string{}
 	alias := func(id string) string {
@@ -400,7 +420,7 @@ func render(events []wireEvent) []string {
 		}
 		keys := make([]string, 0, len(event))
 		for key := range event {
-			if key != "type" && key != "timestamp" {
+			if key != "type" && key != "timestamp" && key != "protocolVersion" && key != "usage" {
 				keys = append(keys, key)
 			}
 		}

@@ -13,7 +13,7 @@ _Docker Agent's default interface is a rich, interactive terminal UI with file a
 
 ## Launching the TUI
 
-Both the full TUI and the lean TUI display a braille “Docker Agent” title on startup. It uses a violet-to-pink-to-apricot gradient on dark backgrounds and dark grey on light backgrounds, adjusted for contrast against the selected theme’s background. On supported TrueColor terminals, the full TUI draws a twisting stream of dots from the left edge of the chat pane into a cloud that settles into the title from left to right once at launch. Set `DOCKER_AGENT_REDUCE_MOTION=1` to skip the animation; the banner remains static. In the animated banner, the dots also react to the mouse: hovering over the banner pushes nearby dots away, and a left click gives them a stronger burst; they then spring back into the wordmark. Text, dialogs, completions and notifications stay on top of the dots, and mouse input is still routed normally. Terminals without detected TrueColor support, redirected output, and the lean TUI also use the static banner. In lean mode, the terminal's actual background may differ from the selected theme.
+Both the full TUI and the lean TUI display a braille “Docker Agent” title on startup. It uses a violet-to-pink-to-apricot gradient on dark backgrounds and dark grey on light backgrounds, adjusted for contrast against the selected theme’s background. On supported TrueColor terminals, the full TUI draws a twisting stream of dots from the left edge of the chat pane into a cloud that settles into the title from left to right once at launch. Set `DOCKER_AGENT_REDUCE_MOTION=1` to skip the animation; the banner remains static. In the animated banner, the dots also react to the mouse: hovering over the banner pushes nearby dots away, and a left click gives them a stronger burst; they then spring back into the wordmark. From December 1 to 26, snow also falls across the empty chat pane and passes behind the wordmark for as long as the banner is shown; the snow shifts with the mouse position for a parallax effect (nearer flakes move more than distant ones) and eases back to center when the pointer leaves the pane. Text, dialogs, completions and notifications stay on top of the dots, and mouse input is still routed normally. Terminals without detected TrueColor support, redirected output, and the lean TUI also use the static banner. In lean mode, the terminal's actual background may differ from the selected theme.
 
 - **Full TUI:** the banner is centered in the empty chat pane. It is not drawn if the pane is narrower than 76 columns or shorter than 6 rows, and it disappears as soon as the conversation has content: when you send a message, when the agent starts responding, or when the agent's `welcome_message` is shown (which replaces the banner as soon as the agent info arrives).
 - **Lean TUI:** the banner is printed left-aligned at the start of the transcript, above the resumed session if any, and stays in the scrollback as messages arrive.
@@ -110,8 +110,10 @@ Type `/` during a session to see available commands, or press <kbd>Ctrl</kbd>+<k
 | `/export`          | Export the session as HTML                                                           |
 | `/sessions`        | Browse and load past sessions                                                        |
 | `/plans`           | Browse and manage every [shared plan](../../tools/plan/index.md). Filter, open a detail view, refresh, export to a file, set status, edit/create in `$VISUAL`/`$EDITOR`, and delete, all guarded against concurrent edits. Not available in the lean TUI |
+| `/login`           | Sign in or re-authenticate with a supported model provider (`/login [provider]`, currently `chatgpt` legacy Codex OAuth). Opens a local OAuth modal (`o` opens the browser, `c` copies the URL, `p` toggles a borderless plain-text copy view, `s` saves the full URL to a private temporary file, `Esc` cancels without changing existing credentials). Requires `localhost:1455` reachability from the browser; unavailable in Docker Sandboxes, on `--remote` sessions, during `--record`/cassette replay, and in the lean TUI |
+| `/logout`          | Sign out locally from a supported model provider (`/logout [provider]`, currently `chatgpt`). Prompts for explicit `y` confirmation before removing local credentials shared across tabs and sessions on this machine; local-only (does not sign out your browser or revoke server tokens) and leaves explicit `CHATGPT_OAUTH_TOKEN` or model `token_key` settings intact. Unavailable on `--remote` sessions, during `--record`/cassette replay, and in the lean TUI |
 | `/model`           | Change the model for the current agent                                               |
-| `/effort`          | Set the current model's reasoning-effort level (`/effort <none\|minimal\|low\|medium\|high\|xhigh\|max>`, or `/effort` alone to pick from the supported levels; reasoning models and `claude-code` / `command-code` harnesses only). Press <kbd>Tab</kbd> after `/effort` and a space to complete a level the current model supports |
+| `/effort`          | Set the current model's reasoning-effort level (`/effort <none\|minimal\|low\|medium\|high\|xhigh\|max>`, or `/effort` alone to pick from the supported levels; reasoning models and `claude-code` / `command-code` / `antigravity` harnesses only). Press <kbd>Tab</kbd> after `/effort` and a space to complete a level the current model supports |
 | `/settings`        | Manage appearance, behavior, and notification preferences                           |
 | `/yolo`            | Toggle automatic tool call approval                                                  |
 | `/title`           | Set or regenerate session title                                                      |
@@ -127,27 +129,11 @@ Type `/` during a session to see available commands, or press <kbd>Ctrl</kbd>+<k
 | `/skills`          | List skills available to the current agent                                           |
 | `/toolset-restart` | Force a supervisor-driven reconnect of the named toolset (`/toolset-restart <name>`). Press <kbd>Tab</kbd> after `/toolset-restart` and a space to complete a toolset name; non-restartable toolsets are shown dimmed and cannot be selected. |
 | `/permissions`     | Inspect and edit tool permission rules                                               |
-| `/speak`           | Voice input via OpenAI's Realtime API (macOS only; requires `OPENAI_API_KEY`)           |
 | `/exit`            | Exit the application (aliases: `/quit`, `/q`)                                        |
 
 Slash commands (both built-in and named) execute immediately when entered. Regular chat messages sent while the agent is working are steered into the ongoing stream by default: the agent picks them up mid-turn (they appear in the transcript at the point the agent sees them) without breaking the stream. Prefer the previous end-of-turn behavior? Switch **While agent is working** to `Queue` on the **Behavior** tab of `/settings`; queued messages are processed in order once the stream stops.
 
 Agent-defined commands (prompts, URL links, agent-switching shortcuts) are configured under `commands:` in the agent YAML — see [Custom Commands](../../configuration/commands/index.md) for the full reference, including how to hide commands with `--disable-commands`.
-
-### Voice Input (`/speak`)
-
-In the full TUI on macOS, `/speak` captures microphone audio and sends it directly to OpenAI's Realtime API for transcription. It is not local or system-provided speech recognition. Its provider, endpoint, and API key are not selected from your chat model's configuration.
-
-Docker's models gateway currently does **not** support `/speak`. Even when your chat uses the gateway, voice input requires a separate OpenAI API key set in the `OPENAI_API_KEY` environment variable **before starting Docker Agent**:
-
-```bash
-export OPENAI_API_KEY=your_openai_api_key
-docker agent run agent.yaml
-```
-
-Run `/speak` to start voice input. Press <kbd>Enter</kbd> to finish transcription and send the message once the final text arrives. Press <kbd>Escape</kbd> to cancel without sending; text already received stays in the draft. Errors or a finalization timeout keep the draft instead of sending a partial message.
-
-Dictation stays with the tab where it started. Switching tabs while transcription finishes keeps the text in the original draft without sending it.
 
 ### Plans Sidebar
 
@@ -220,7 +206,7 @@ The thinking state of each model is shown with a gauge + value on the card and a
 
 The **effort gauge** is a fixed-width six-cell indicator (`▰` filled, `▱` empty) so the badge column stays aligned. It maps the six selectable levels one-to-one onto filled-cell counts — `minimal` → `▰▱▱▱▱▱`, `low` → `▰▰▱▱▱▱`, `medium` → `▰▰▰▱▱▱`, `high` → `▰▰▰▰▱▱`, `xhigh` → `▰▰▰▰▰▱`, `max` → `▰▰▰▰▰▰` — with a low→high color ramp as a secondary cue. A capable-but-disabled model shows a dim empty gauge (`▱▱▱▱▱▱` `off`), adaptive budgets show `auto`, and token budgets keep `◉ <count>`. The same gauge + value renders on the focus card, the Agent Inspector, and the row.
 
-Harness-backed agents (e.g. `claude-code`) show the harness type as their model. `claude-code` and `command-code` harnesses show their `effort` on the gauge, or `auto` while the CLI picks it; other harnesses show no thinking gauge. Press **Shift+Tab** to cycle the current model's thinking-effort level; a `✻ Thinking: <level>` toast confirms the change (useful when the sidebar is hidden).
+Harness-backed agents (e.g. `claude-code`) show the harness type as their model. `claude-code`, `command-code`, `codex`, and `pi` harnesses show their `effort` on the gauge (`auto` while the CLI picks it, `off` for `pi` at `none`); `antigravity` shows the gauge when its configured `model` exposes multiple effort tiers via `agy models`; other harnesses (`opencode`) show no thinking gauge. Press **Shift+Tab** to cycle the current model's thinking-effort level; a `✻ Thinking: <level>` toast confirms the change (useful when the sidebar is hidden).
 
 ### Agent Delegation Feedback
 
@@ -358,7 +344,7 @@ Attached files are also recorded on the session so sub-agents spawned by task tr
 
 ## Generated Media
 
-Some models (e.g. Gemini image-output models like `gemini-2.5-flash-image`)
+Some models (e.g. Gemini image-output models like `gemini-3.1-flash-image`)
 are designed to generate an image directly as part of their reply, not just
 describe one. Whether Docker Agent asks a model for image output is decided by
 [`output_capabilities.image`](../../configuration/models/index.md#output-capabilities)
@@ -495,13 +481,13 @@ Docker Agent automatically saves your sessions. Use `/sessions` to browse past c
 
 ### Session Title Editing
 
-Customize session titles to make them more meaningful and easier to find. By default, Docker Agent auto-generates titles based on your first message, but you can override or regenerate them at any time.
+Customize session titles to make them more meaningful and easier to find. By default, Docker Agent auto-generates a title on your first message and may refine an automatically generated title once after 3 user turns (bounded to 3 total automatic attempts and up to 6 model calls across fallbacks). You can set a title at any time in local or remote sessions, and regenerate a title with AI in local sessions.
 
 **Using the `/title` command:**
 
 ```bash
-/title                     # Regenerate title using AI (based on recent messages)
-/title My Custom Title     # Set a specific title
+/title                     # Regenerate title using AI (local sessions only; bounded summary of user messages)
+/title My Custom Title     # Set a specific title (local and remote sessions)
 ```
 
 **Using the sidebar:**
@@ -511,7 +497,7 @@ Customize session titles to make them more meaningful and easier to find. By def
 3. Press <kbd>Enter</kbd> to save, or <kbd>Escape</kbd> to cancel
 
 > [!NOTE]
-> Manually set titles are preserved and won’t be overwritten by auto-generation. Title changes are persisted immediately to the session.
+> Manually set or regenerated titles are preserved and won’t be overwritten by automatic generation or refinement, including in-flight background jobs. Title changes are persisted immediately to the session.
 
 ## Keyboard Shortcuts
 

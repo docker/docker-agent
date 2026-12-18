@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -86,7 +87,7 @@ func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 }
 
 func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
-	sess.Title = title
+	sess.SetTitle(title)
 	return nil
 }
 func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
@@ -561,7 +562,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		assert.Contains(t, err.Error(), "no active session")
 	})
 
-	t.Run("returns ErrTitleGenerating when generation in progress", func(t *testing.T) {
+	t.Run("supersedes in-flight auto title generation", func(t *testing.T) {
 		t.Parallel()
 
 		rt := &mockRuntime{}
@@ -573,14 +574,14 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 			events:  events,
 		}
 
-		// Simulate title generation in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, false)
+		require.NotNil(t, job)
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
-		require.ErrorIs(t, err, ErrTitleGenerating)
-
-		// Title should not be updated
-		assert.Empty(t, sess.Title)
+		require.NoError(t, err)
+		assert.Equal(t, "New Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.False(t, app.IsTitleGenerating())
 	})
 }
 
@@ -747,13 +748,14 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		sess := session.New()
 		events := make(chan tea.Msg, 16)
 		app := &App{
-			runtime: rt,
-			session: sess,
-			events:  events,
+			runtime:  rt,
+			session:  sess,
+			events:   events,
+			titleGen: &recordingTitleGenerator{},
 		}
 
-		// Simulate title generation already in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, true)
+		require.NotNil(t, job)
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
@@ -908,10 +910,15 @@ type thinkingLevelsMockRuntime struct {
 	mockRuntime
 
 	levels []effort.Level
+	err    error
 }
 
 func (m *thinkingLevelsMockRuntime) CurrentAgentThinkingLevels(context.Context) []effort.Level {
 	return m.levels
+}
+
+func (m *thinkingLevelsMockRuntime) ResolveCurrentAgentThinkingLevels(context.Context) ([]effort.Level, error) {
+	return m.levels, m.err
 }
 
 func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
@@ -920,6 +927,8 @@ func TestApp_CurrentAgentThinkingLevels_UnsupportedRuntime(t *testing.T) {
 	app := New(t.Context(), &mockRuntime{}, session.New())
 	assert.Nil(t, app.CurrentAgentThinkingLevels(t.Context()),
 		"runtimes without a thinking-levels resolution degrade to no /effort candidates")
+	_, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
 }
 
 func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T) {
@@ -929,6 +938,20 @@ func TestApp_CurrentAgentThinkingLevels_PassesThroughRuntimeLevels(t *testing.T)
 	app := New(t.Context(), rt, session.New())
 
 	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, app.CurrentAgentThinkingLevels(t.Context()))
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, got)
+}
+
+func TestApp_ResolveCurrentAgentThinkingLevels_PreservesPendingError(t *testing.T) {
+	t.Parallel()
+
+	rt := &thinkingLevelsMockRuntime{err: harness.ErrDiscoveryPending}
+	app := New(t.Context(), rt, session.New())
+
+	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
+	assert.Nil(t, got)
+	require.ErrorIs(t, err, harness.ErrDiscoveryPending)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {
@@ -1159,6 +1182,16 @@ func TestMustSkipMirroredElicitation_ConcreteRuntimeClassification(t *testing.T)
 		"remote.Runtime delivers elicitations ONLY via RunStream (its OnElicitationRequest sink is a no-op); App must not skip that copy")
 }
 
+func TestApp_IsRemoteRuntime_ConcreteClassification(t *testing.T) {
+	t.Parallel()
+
+	localApp := &App{runtime: &runtime.LocalRuntime{}}
+	remoteApp := &App{runtime: &remote.Runtime{}}
+	assert.False(t, localApp.IsRemoteRuntime())
+	assert.True(t, remoteApp.IsRemoteRuntime())
+	assert.False(t, (*App)(nil).IsRemoteRuntime())
+}
+
 // elicitationEntryPoint names one of App's three RunStream-forwarding entry
 // points and how to invoke it, so the delivery coverage below can drive all
 // three through one table instead of duplicating the drive/drain logic.
@@ -1312,7 +1345,7 @@ func streamStoppedEvents(msgs []tea.Msg) []*runtime.StreamStoppedEvent {
 // runtime documents the channel close, not receipt of StreamStoppedEvent,
 // as the terminal signal, and drops the event under back-pressure
 // (LocalRuntime.finalizeEventChannel's non-blocking emit) — a fast local
-// model streaming faster than the persistence observer can keep up
+// model streaming faster than the consumer can keep up
 // reliably triggers this. Run/Retry/RunWithMessage all funnel through
 // forwardRunStreamEvents, so every case is driven across all three via
 // elicitationEntryPoints, mirroring TestElicitationDeliveryAcrossEntryPoints.

@@ -24,6 +24,7 @@ type ModelOptions struct {
 	compacting           bool
 	textOnly             bool
 	noThinking           bool
+	auxiliaryNoThinking  bool
 	disableAutoPull      bool
 	maxTokens            int64
 	maxTokensInheritable bool
@@ -32,6 +33,17 @@ type ModelOptions struct {
 	transportWrapper     func(http.RoundTripper) http.RoundTripper
 	tokenSource          TokenSource
 	openAIVendor         bool
+	deferChatGPTAuth     bool
+}
+
+func (c *ModelOptions) DeferChatGPTAuth() bool { return c.deferChatGPTAuth }
+
+// WithDeferredChatGPTAuth lets interactive clients construct models before the
+// user signs in. Requests still require a usable ChatGPT credential.
+func WithDeferredChatGPTAuth() Opt {
+	return func(cfg *ModelOptions) {
+		cfg.deferChatGPTAuth = true
+	}
 }
 
 func (c *ModelOptions) Gateway() string {
@@ -76,6 +88,12 @@ func (c *ModelOptions) MaxTokensInheritable() bool {
 
 func (c *ModelOptions) NoThinking() bool {
 	return c.noThinking
+}
+
+// AuxiliaryNoThinking reports whether a clone turned thinking off for a
+// one-shot request, unlike a configured thinking_budget none.
+func (c *ModelOptions) AuxiliaryNoThinking() bool {
+	return c.auxiliaryNoThinking
 }
 
 // DisableAutoPull reports whether providers must not download missing models
@@ -224,6 +242,14 @@ func WithNoThinking() Opt {
 	}
 }
 
+// WithAuxiliaryNoThinking turns thinking off for a clone's one-shot request.
+func WithAuxiliaryNoThinking() Opt {
+	return func(cfg *ModelOptions) {
+		cfg.noThinking = true
+		cfg.auxiliaryNoThinking = true
+	}
+}
+
 // WithDisableAutoPull prevents providers from downloading missing models
 // during client construction.
 func WithDisableAutoPull() Opt {
@@ -321,7 +347,11 @@ func FromModelOptions(m ModelOptions) []Opt {
 		out = append(out, WithCompacting())
 	}
 	if m.noThinking {
-		out = append(out, WithNoThinking())
+		if m.auxiliaryNoThinking {
+			out = append(out, WithAuxiliaryNoThinking())
+		} else {
+			out = append(out, WithNoThinking())
+		}
 	}
 	if m.disableAutoPull {
 		out = append(out, WithDisableAutoPull())
@@ -344,6 +374,9 @@ func FromModelOptions(m ModelOptions) []Opt {
 	}
 	if m.tokenSource != nil {
 		out = append(out, WithTokenSource(m.tokenSource))
+	}
+	if m.deferChatGPTAuth {
+		out = append(out, WithDeferredChatGPTAuth())
 	}
 	if m.openAIVendor {
 		out = append(out, WithOpenAIVendor(true))

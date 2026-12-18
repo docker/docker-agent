@@ -240,3 +240,19 @@ func TestMaxTokensPropagationAndRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestWithAuxiliaryNoThinking_RoundTrips(t *testing.T) {
+	t.Parallel()
+
+	src := Apply(WithAuxiliaryNoThinking())
+	require.True(t, src.NoThinking())
+	require.True(t, src.AuxiliaryNoThinking())
+
+	dst := Apply(FromModelOptions(src)...)
+	assert.True(t, dst.NoThinking())
+	assert.True(t, dst.AuxiliaryNoThinking())
+
+	configured := Apply(FromModelOptions(Apply(WithNoThinking()))...)
+	assert.True(t, configured.NoThinking())
+	assert.False(t, configured.AuxiliaryNoThinking())
+}

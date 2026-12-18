@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -54,11 +55,15 @@ type Runtime struct {
 	resolvedDefault   string
 	resolvedDefaultMu sync.Mutex
 
-	// submitted counts, per session, the messages the server has accepted.
+	// submitted counts the user and assistant rows consumed by accepted requests,
+	// including skipped attempts so marking an earlier row cannot move the cursor.
 	// A session first seen here is assumed to hold only unsent input.
 	submitted map[string]int
 
 	stateMu sync.Mutex // sessionID, submitted and pendingOAuthElicitations
+
+	titleMu     sync.Mutex
+	titleOrders map[string]*session.TitleOrder
 
 	reconcileMu       sync.RWMutex // snapshots must not race foreground delivery
 	backgroundInit    sync.Mutex
@@ -66,6 +71,10 @@ type Runtime struct {
 	backgroundHandler func(agentruntime.Event)
 	background        *remoteEventSubscription
 	closed            bool
+}
+
+type versionedTitleClient interface {
+	UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (api.UpdateSessionTitleResponse, error)
 }
 
 // Cursor-based subscriptions are optional so other Backend implementations
@@ -487,15 +496,16 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		}
 		defer r.reconcileMu.RUnlock()
 
-		messages := r.convertSessionMessages(sess)
+		history := sess.GetAllMessages()
 		r.stateMu.Lock()
 		if r.sessionID != sess.ID {
 			clear(r.pendingOAuthElicitations)
 		}
 		r.sessionID = sess.ID
 		// The server appends every message it receives to the session.
-		pending := messages[min(r.submitted[sess.ID], len(messages)):]
+		submitted := r.submitted[sess.ID]
 		r.stateMu.Unlock()
+		pending, next := pendingSessionMessages(history, submitted)
 		r.startBackgroundEvents(ctx, sess.ID)
 
 		// Snapshot the queued override but do NOT clear it yet: if the
@@ -522,7 +532,7 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		}
 
 		r.stateMu.Lock()
-		r.submitted[sess.ID] = len(messages)
+		r.submitted[sess.ID] = next
 		r.stateMu.Unlock()
 
 		// Server accepted the request, so the override (if any) has been
@@ -544,6 +554,9 @@ func (r *Runtime) RunStream(ctx context.Context, sess *session.Session) <-chan a
 		}()
 		var sawRootStop, sawError bool
 		send := func(event agentruntime.Event) bool {
+			if te, ok := event.(*agentruntime.SessionTitleEvent); ok && !r.acceptTitleEvent(te) {
+				return true
+			}
 			r.trackOAuthElicitation(event)
 			return sendClientEvent(ctx, events, event)
 		}
@@ -653,20 +666,29 @@ func (r *Runtime) Summarize(ctx context.Context, sess *session.Session, _ string
 	sink.Emit(agentruntime.SessionSummary(sess.ID, "Session compacted successfully", r.currentAgent, 0, 0, "", nil))
 }
 
-func (r *Runtime) convertSessionMessages(sess *session.Session) []api.Message {
-	sessionMessages := sess.GetAllMessages()
-	messages := make([]api.Message, 0, len(sessionMessages))
-
-	for i := range sessionMessages {
-		if sessionMessages[i].Message.Role == chat.MessageRoleUser || sessionMessages[i].Message.Role == chat.MessageRoleAssistant {
-			messages = append(messages, api.Message{
-				Role:    sessionMessages[i].Message.Role,
-				Content: sessionMessages[i].Message.Content,
-			})
+func pendingSessionMessages(history []session.Message, submitted int) ([]api.Message, int) {
+	seen := 0
+	for i := range history {
+		if role := history[i].Message.Role; role == chat.MessageRoleUser || role == chat.MessageRoleAssistant {
+			seen++
 		}
 	}
-
-	return messages
+	remaining := max(0, seen-submitted)
+	pending := make([]api.Message, 0, remaining)
+	var retries session.StreamRetryHistory
+	for i := len(history) - 1; i >= 0 && remaining > 0; i-- {
+		msg := &history[i].Message
+		if msg.Role != chat.MessageRoleUser && msg.Role != chat.MessageRoleAssistant {
+			continue
+		}
+		remaining--
+		if retries.Skip(msg) {
+			continue
+		}
+		pending = append(pending, api.Message{Role: msg.Role, Content: msg.Content})
+	}
+	slices.Reverse(pending)
+	return pending, seen
 }
 
 func (r *Runtime) trackOAuthElicitation(event agentruntime.Event) {
@@ -910,6 +932,12 @@ func (r *Runtime) SupportsModelSwitching() bool {
 	return true
 }
 
+// IsRemoteRuntime marks this runtime as executing on a remote server rather
+// than reading local host credentials.
+func (r *Runtime) IsRemoteRuntime() bool {
+	return true
+}
+
 // PermissionsInfo returns nil for remote runtime since permissions are handled server-side.
 func (r *Runtime) PermissionsInfo() *agentruntime.PermissionsInfo {
 	return nil
@@ -937,11 +965,78 @@ func (r *Runtime) RunSkillFork(context.Context, *session.Session, skills.RunSkil
 // UpdateSessionTitle updates the title of the current session on the remote server.
 func (r *Runtime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
 	sessionID := r.activeSessionID()
-	sess.SetTitle(title)
 	if sessionID == "" {
 		return errors.New("cannot update session title: no session ID available")
 	}
-	return r.client.UpdateSessionTitle(ctx, sessionID, title)
+	var serverVersion int64
+	if vc, ok := r.client.(versionedTitleClient); ok {
+		resp, err := vc.UpdateSessionTitleWithState(ctx, sessionID, title)
+		if err != nil {
+			return err
+		}
+		serverVersion = resp.TitleVersion
+		if resp.Title != "" {
+			title = resp.Title
+		}
+	} else if err := r.client.UpdateSessionTitle(ctx, sessionID, title); err != nil {
+		return err
+	}
+	if sess != nil {
+		st := sess.ApplyRemoteManualTitle(title, serverVersion)
+		r.recordManualTitle(sessionID, st.Title, st.Version)
+	} else {
+		r.recordManualTitle(sessionID, title, serverVersion)
+	}
+	return nil
+}
+
+func (r *Runtime) titleOrderLocked(sessionID string) *session.TitleOrder {
+	if r.titleOrders == nil {
+		r.titleOrders = make(map[string]*session.TitleOrder)
+	}
+	order := r.titleOrders[sessionID]
+	if order == nil {
+		order = &session.TitleOrder{}
+		r.titleOrders[sessionID] = order
+	}
+	return order
+}
+
+func (r *Runtime) recordManualTitle(sessionID, title string, version int64) {
+	if sessionID == "" {
+		return
+	}
+	r.titleMu.Lock()
+	defer r.titleMu.Unlock()
+	r.titleOrderLocked(sessionID).RecordManual(title, version)
+}
+
+func (r *Runtime) acceptTitleEvent(ev *agentruntime.SessionTitleEvent) bool {
+	if ev == nil || strings.TrimSpace(ev.Title) == "" {
+		return true
+	}
+	sessionID := cmp.Or(ev.SessionID, r.activeSessionID())
+	if sessionID == "" {
+		return true
+	}
+	r.titleMu.Lock()
+	defer r.titleMu.Unlock()
+	return r.titleOrderLocked(sessionID).Accept(ev.Title, ev.Version, ev.Source)
+}
+
+func (r *Runtime) recordSnapshotTitle(snapshot *api.SessionSnapshotResponse) bool {
+	if snapshot == nil || snapshot.ID == "" || strings.TrimSpace(snapshot.Title) == "" {
+		return false
+	}
+	r.titleMu.Lock()
+	defer r.titleMu.Unlock()
+	order := r.titleOrderLocked(snapshot.ID)
+	if snapshot.TitleSource == session.TitleSourceManual {
+		before := *order
+		order.RecordManual(snapshot.Title, snapshot.TitleVersion)
+		return *order != before
+	}
+	return order.Accept(snapshot.Title, snapshot.TitleVersion, snapshot.TitleSource)
 }
 
 // CurrentMCPPrompts returns available MCP prompts from the server.
@@ -1046,6 +1141,9 @@ func (r *Runtime) deliverBackgroundEvent(subscription *remoteEventSubscription, 
 }
 
 func (r *Runtime) emitBackgroundEvent(subscription *remoteEventSubscription, event agentruntime.Event) bool {
+	if te, ok := event.(*agentruntime.SessionTitleEvent); ok && !r.acceptTitleEvent(te) {
+		return true
+	}
 	return subscription.history.deliver(event, func(event agentruntime.Event) bool {
 		return r.deliverBackgroundEvent(subscription, event)
 	})
@@ -1109,6 +1207,7 @@ func (r *Runtime) startBackgroundEvents(ctx context.Context, sessionID string) {
 	}
 	subscription.history = newRemoteMessageHistory(snapshot.Messages)
 	r.backgroundMu.Unlock()
+	r.recordSnapshotTitle(snapshot)
 
 	go func() {
 		defer r.clearBackgroundSubscription(subscription)
@@ -1211,6 +1310,11 @@ func (r *Runtime) reconcileIdleSnapshot(ctx context.Context, subscription *remot
 		r.deliverBackgroundEvent(subscription, event)
 	}); err != nil {
 		return nil, err
+	}
+	if r.recordSnapshotTitle(snapshot) {
+		if !r.deliverBackgroundEvent(subscription, agentruntime.SessionTitleVersioned(snapshot.ID, snapshot.Title, snapshot.TitleVersion, snapshot.TitleSource)) {
+			return nil, context.Canceled
+		}
 	}
 	if !r.deliverBackgroundEvent(subscription, agentruntime.SessionRecovered(snapshot.ID)) {
 		return nil, context.Canceled
@@ -1333,6 +1437,10 @@ type SessionStore struct {
 // NewSessionStore creates a new SessionStore.
 func NewSessionStore(client Backend) *SessionStore {
 	return &SessionStore{client: client}
+}
+
+func (s *SessionStore) UpdateTitleState(context.Context, string, string, session.TitleChange) (session.TitleState, bool, error) {
+	return session.TitleState{}, false, agentruntime.ErrUnsupported
 }
 
 func (s *SessionStore) AddSession(context.Context, *session.Session) error {

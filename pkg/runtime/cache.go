@@ -59,7 +59,7 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 	events EventSink,
 ) bool {
 	c := a.Cache()
-	if c == nil || promptHasAttachments(sess) {
+	if c == nil || r.skipsResponseCache(sess) {
 		return false
 	}
 	question := sess.GetLastUserMessageContent()
@@ -111,7 +111,7 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 	events.Emit(AgentInfo(a.Name(), modelID, a.Description(), a.WelcomeMessage()))
 	messageID := uuid.NewV4().String()
 	events.Emit(AgentChoice(a.Name(), sess.ID, cached, messageID))
-	addAgentMessage(sess, a, &chat.Message{
+	r.addAgentMessage(ctx, sess, a, nil, &chat.Message{
 		MessageID: messageID,
 		Role:      chat.MessageRoleAssistant,
 		Content:   cached,
@@ -161,6 +161,12 @@ func (r *LocalRuntime) cacheResponseBuiltin(ctx context.Context, in *hooks.Input
 }
 
 type responseCacheBypassKey struct{}
+
+// skipsResponseCache reports a session whose answers the text of the question
+// does not determine.
+func (r *LocalRuntime) skipsResponseCache(sess *session.Session) bool {
+	return promptHasAttachments(sess) || (r.responseCacheBypass != nil && r.responseCacheBypass(sess.ID))
+}
 
 // The response cache keys only on text, not the payloads in MultiContent.
 func promptHasAttachments(sess *session.Session) bool {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	openaisdk "github.com/openai/openai-go/v3"
+	"github.com/openai/openai-go/v3/packages/ssestream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -92,6 +93,23 @@ func TestWrapOpenAIError(t *testing.T) {
 		assert.Equal(t, 10*time.Second, retryAfter)
 	})
 
+	t.Run("X-Request-Id header is kept in the error message", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		apiErr.Response.Header.Set("X-Request-Id", "req_123")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request (Request-ID: req_123)", result.Error())
+	})
+
+	t.Run("no X-Request-Id header leaves the message unchanged", func(t *testing.T) {
+		t.Parallel()
+		apiErr := makeTestOpenAIError(t, 400, "")
+		require.NoError(t, apiErr.UnmarshalJSON([]byte(`{"message":"Bad Request"}`)))
+		result := WrapOpenAIError(apiErr)
+		assert.Equal(t, "HTTP 400: Bad Request", result.Error())
+	})
+
 	t.Run("wrapped in fmt.Errorf still classified correctly", func(t *testing.T) {
 		t.Parallel()
 		apiErr := makeTestOpenAIError(t, 500, "")
@@ -99,5 +117,60 @@ func TestWrapOpenAIError(t *testing.T) {
 		retryable, rateLimited, _ := modelerrors.ClassifyModelError(wrapped)
 		assert.True(t, retryable)
 		assert.False(t, rateLimited)
+	})
+}
+
+// makeTestStreamError builds the *ssestream.StreamError the OpenAI SDK returns
+// for an in-band SSE error event delivered on an otherwise-200 stream.
+func makeTestStreamError(data string) *ssestream.StreamError {
+	return &ssestream.StreamError{
+		Message: "received error while streaming: " + data,
+		Event:   ssestream.Event{Type: "error", Data: []byte(data)},
+	}
+}
+
+func TestWrapOpenAIErrorStreamError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("service_unavailable_error maps to 503 with retry-after", func(t *testing.T) {
+		t.Parallel()
+		streamErr := makeTestStreamError(`{"type":"error","error":{"message":"Our servers are currently overloaded. Please try again later.","type":"service_unavailable_error","param":null,"code":"server_is_overloaded","headers":{"retry-after":"330","retry-after-ms":"330000"}}}`)
+		result := WrapOpenAIError(streamErr)
+
+		var se *modelerrors.StatusError
+		require.ErrorAs(t, result, &se)
+		assert.Equal(t, http.StatusServiceUnavailable, se.StatusCode)
+		assert.Equal(t, 330*time.Second, se.RetryAfter)
+		require.ErrorIs(t, result, streamErr)
+
+		retryable, rateLimited, _ := modelerrors.ClassifyModelError(result)
+		assert.True(t, retryable)
+		assert.False(t, rateLimited)
+	})
+
+	t.Run("retry-after-ms alone is honored", func(t *testing.T) {
+		t.Parallel()
+		streamErr := makeTestStreamError(`{"type":"error","error":{"type":"service_unavailable_error","code":"server_is_overloaded","headers":{"retry-after-ms":2500}}}`)
+		var se *modelerrors.StatusError
+		require.ErrorAs(t, WrapOpenAIError(streamErr), &se)
+		assert.Equal(t, 2500*time.Millisecond, se.RetryAfter)
+	})
+
+	t.Run("rate_limit_error maps to 429", func(t *testing.T) {
+		t.Parallel()
+		streamErr := makeTestStreamError(`{"type":"error","error":{"type":"rate_limit_error","code":"rate_limit_exceeded","headers":{"retry-after":"7"}}}`)
+		var se *modelerrors.StatusError
+		require.ErrorAs(t, WrapOpenAIError(streamErr), &se)
+		assert.Equal(t, http.StatusTooManyRequests, se.StatusCode)
+		assert.Equal(t, 7*time.Second, se.RetryAfter)
+	})
+
+	t.Run("unknown in-band error passes through unchanged", func(t *testing.T) {
+		t.Parallel()
+		streamErr := makeTestStreamError(`{"type":"error","error":{"type":"weird_error","message":"boom"}}`)
+		result := WrapOpenAIError(streamErr)
+		assert.Equal(t, streamErr, result)
+		var se *modelerrors.StatusError
+		assert.NotErrorAs(t, result, &se)
 	})
 }

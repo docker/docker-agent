@@ -10,7 +10,7 @@ import (
 // TestInMemoryStoreAddMessageConcurrentUniqueIDs pins the fix for
 // InMemorySessionStore.messageID: it used to be a plain int64 incremented
 // with `s.messageID++`, which loses increments under concurrent AddMessage
-// calls (HTTP handlers racing the runtime's PersistenceObserver) and can
+// calls (HTTP handlers racing the runtime's own writes) and can
 // hand out duplicate IDs. A duplicate ID makes UpdateMessage (which looks
 // up messages by ID) edit the wrong message. The counter must be an
 // atomic.Int64 incremented via Add(1) so every concurrent AddMessage call

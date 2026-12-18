@@ -49,7 +49,12 @@ func TestCloneVertexNativeDispatch(t *testing.T) {
 				body, err := io.ReadAll(req.Body)
 				require.NoError(t, err)
 				assert.Contains(t, string(body), `"anthropic_version":"vertex-2023-10-16"`)
-				assert.Contains(t, string(body), `"top_k":9007199254740993`)
+				// The original thinks, so only the clone sends top_k.
+				if wireCalls == 1 {
+					assert.NotContains(t, string(body), `"top_k"`)
+				} else {
+					assert.Contains(t, string(body), `"top_k":9007199254740993`)
+				}
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")), Request: req}, nil
 			})
 		})
@@ -127,7 +132,6 @@ func TestCloneVertexNativeDispatch(t *testing.T) {
 						assert.Empty(t, req.Header.Get("X-Api-Key"))
 						body, err := io.ReadAll(req.Body)
 						require.NoError(t, err)
-						assert.Contains(t, string(body), `"top_k":9007199254740993`)
 						var payload map[string]any
 						require.NoError(t, json.Unmarshal(body, &payload))
 						assert.Equal(t, "vertex-2023-10-16", payload["anthropic_version"])
@@ -135,8 +139,10 @@ func TestCloneVertexNativeDispatch(t *testing.T) {
 						if httpclient.SessionIDFromContext(req.Context()) == "clone-session" {
 							assert.NotContains(t, payload, "thinking")
 							assert.InDelta(t, float64(256), payload["max_tokens"], 0)
+							assert.Contains(t, string(body), `"top_k":9007199254740993`)
 						} else {
 							assert.Contains(t, payload, "thinking")
+							assert.NotContains(t, payload, "top_k")
 						}
 						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")), Request: req}, nil
 					})

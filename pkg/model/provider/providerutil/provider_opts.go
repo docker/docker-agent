@@ -8,7 +8,7 @@ import (
 )
 
 // GetProviderOptFloat64 extracts a float64 value from provider opts.
-// YAML may parse numbers as float64 or int, so this handles both.
+// YAML decodes a positive integer as uint64 and a negative one as int64.
 func GetProviderOptFloat64(opts map[string]any, key string) (float64, bool) {
 	v, ok := opts[key]
 	if !ok {
@@ -23,6 +23,8 @@ func GetProviderOptFloat64(opts map[string]any, key string) (float64, bool) {
 		return float64(n), true
 	case int64:
 		return float64(n), true
+	case uint64:
+		return float64(n), true
 	default:
 		slog.Debug("provider_opts type mismatch, ignoring",
 			"key", key,
@@ -34,7 +36,7 @@ func GetProviderOptFloat64(opts map[string]any, key string) (float64, bool) {
 }
 
 // GetProviderOptInt64 extracts an int64 value from provider opts.
-// YAML may parse numbers as float64 or int, so this handles both.
+// YAML decodes a positive integer as uint64 and JSON decodes it as float64.
 func GetProviderOptInt64(opts map[string]any, key string) (int64, bool) {
 	v, ok := opts[key]
 	if !ok {
@@ -45,6 +47,13 @@ func GetProviderOptInt64(opts map[string]any, key string) (int64, bool) {
 		return int64(n), true
 	case int64:
 		return n, true
+	case uint64:
+		if n <= math.MaxInt64 {
+			return int64(n), true
+		}
+		slog.Debug("provider_opts: uint64 value overflows int64",
+			"key", key, "value", v)
+		return 0, false
 	case float64:
 		if n == math.Trunc(n) && n >= math.MinInt64 && n <= math.MaxInt64 {
 			return int64(n), true

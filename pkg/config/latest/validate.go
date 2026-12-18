@@ -294,21 +294,35 @@ func (a *AgentConfig) validateHarness() error {
 
 	h := a.Harness
 	switch h.Type {
-	case "claude-code", "codex", "pi", "opencode", "command-code":
+	case "claude-code", "codex", "pi", "opencode", "command-code", "antigravity":
 	case "":
 		return errors.New("harness.type is required")
 	default:
-		return fmt.Errorf("unsupported harness.type %q (must be one of: claude-code, codex, pi, opencode, command-code)", h.Type)
+		return fmt.Errorf("unsupported harness.type %q (must be one of: claude-code, codex, pi, opencode, command-code, antigravity)", h.Type)
 	}
 
 	if h.Effort != "" {
-		if h.Type != "claude-code" && h.Type != "command-code" {
-			return errors.New("harness.effort can only be used with harness.type 'claude-code' or 'command-code'")
-		}
-		switch h.Effort {
-		case "low", "medium", "high", "xhigh", "max":
+		switch h.Type {
+		case "claude-code", "command-code", "antigravity":
+			switch h.Effort {
+			case "low", "medium", "high", "xhigh", "max":
+			default:
+				return errors.New("harness.effort must be one of: low, medium, high, xhigh, max")
+			}
+		case "codex":
+			switch h.Effort {
+			case "low", "medium", "high", "xhigh":
+			default:
+				return errors.New("harness.effort for codex must be one of: low, medium, high, xhigh")
+			}
+		case "pi":
+			switch h.Effort {
+			case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+			default:
+				return errors.New("harness.effort for pi must be one of: none, minimal, low, medium, high, xhigh, max")
+			}
 		default:
-			return errors.New("harness.effort must be one of: low, medium, high, xhigh, max")
+			return errors.New("harness.effort can only be used with harness.type 'claude-code', 'command-code', 'codex', 'pi', or 'antigravity'")
 		}
 	}
 	if h.Agent != "" && h.Type != "opencode" {

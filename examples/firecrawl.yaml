@@ -1,0 +1,11 @@
+agents:
+  root:
+    model: openai/gpt-4o
+    description: Agent that searches and scrapes the live web with Firecrawl.
+    instruction: |
+      You are an AI assistant that can search the web and read pages with Firecrawl.
+      Use the Firecrawl tools to find current sources, scrape the pages you need, and answer
+      clearly and concisely, citing the URLs you used.
+    toolsets:
+      - type: mcp
+        ref: docker:firecrawl

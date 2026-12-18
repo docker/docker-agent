@@ -123,8 +123,10 @@ func TestModelPickerRefreshShortcut(t *testing.T) {
 
 	_, cmd := d.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 	require.NotNil(t, cmd)
-	msg := cmd()
-	assert.Equal(t, messages.RefreshModelPickerMsg{}, msg)
+	msg, ok := cmd().(messages.RefreshModelPickerMsg)
+	require.True(t, ok)
+	assert.Same(t, d, msg.Origin)
+	assert.Empty(t, msg.Query)
 	assert.Empty(t, d.textInput.Value())
 	assert.Contains(t, d.View(), "refresh")
 }
@@ -157,8 +159,21 @@ func TestModelPickerRefreshShortcutWorksWithSearch(t *testing.T) {
 	_, cmd := d.Update(tea.KeyPressMsg{Code: 'r', Mod: tea.ModCtrl})
 	assert.Equal(t, "m", d.textInput.Value())
 	require.NotNil(t, cmd)
-	msg := cmd()
-	assert.Equal(t, messages.RefreshModelPickerMsg{Query: "m"}, msg)
+	msg, ok := cmd().(messages.RefreshModelPickerMsg)
+	require.True(t, ok)
+	assert.Same(t, d, msg.Origin)
+	assert.Equal(t, "m", msg.Query)
+}
+
+func TestMatchesModelPickerOriginRejectsInvalidIdentity(t *testing.T) {
+	t.Parallel()
+
+	picker := NewModelPickerDialog(nil)
+	var nilPicker *modelPickerDialog
+	assert.False(t, MatchesModelPickerOrigin(picker, nil))
+	assert.False(t, MatchesModelPickerOrigin(picker, nilPicker))
+	assert.False(t, MatchesModelPickerOrigin(nilPicker, nilPicker))
+	assert.False(t, MatchesModelPickerOrigin(NewHelpDialog(nil), picker))
 }
 
 func TestModelPickerSorting(t *testing.T) {

@@ -482,10 +482,11 @@ Rules checked at startup:
   `default` only logs that it has no effect.
 - The request must be valid for every listed model, or the API rejects it up
   front. A configuration is rejected when a listed fallback (such as a Claude
-  5.x model) refuses what the request sends: `temperature` or `top_p` (sent
-  only with thinking off), `top_k`, or token-budget thinking, including an
+  5.x model) refuses what the request sends: `temperature`, `top_p` or `top_k`
+  (sent only with thinking off), or token-budget thinking, including an
   effort level that an older model without adaptive thinking turns into a
-  token budget.
+  token budget. Session titles and `/btw`, which turn thinking off, leave out
+  `temperature`, `top_p` and `top_k` instead.
 
 Fallback models receive the exact same request as the primary model
 (thinking configuration, task budget, beta features, ...), so list only

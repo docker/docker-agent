@@ -89,6 +89,13 @@ func NewModelPickerDialogWithQuery(models []modelcatalog.ModelChoice, query stri
 	return newModelPickerDialog(models, query)
 }
 
+// MatchesModelPickerOrigin reports whether top is the picker instance that requested a refresh.
+func MatchesModelPickerOrigin(top Dialog, origin any) bool {
+	picker, _ := top.(*modelPickerDialog)
+	source, _ := origin.(*modelPickerDialog)
+	return picker != nil && picker == source
+}
+
 func newModelPickerDialog(models []modelcatalog.ModelChoice, query string) Dialog {
 	start := time.Now()
 	d := &modelPickerDialog{
@@ -182,7 +189,7 @@ func (d *modelPickerDialog) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			cmd := d.handleSelection()
 			return d, cmd
 		case key.Matches(msg, d.refresh):
-			return d, core.CmdHandler(messages.RefreshModelPickerMsg{Query: d.textInput.Value()})
+			return d, core.CmdHandler(messages.RefreshModelPickerMsg{Query: d.textInput.Value(), Origin: d})
 		default:
 			cmd := d.handleInputChange(msg)
 			return d, cmd

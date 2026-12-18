@@ -224,7 +224,7 @@
       "properties": {
         "provider": {
           "type": "string",
-          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
+          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, nodecode, airub, inference, bf16, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
           "examples": [
             "openai",
             "anthropic",
@@ -1116,7 +1116,8 @@
             "codex",
             "pi",
             "opencode",
-            "command-code"
+            "command-code",
+            "antigravity"
           ],
           "examples": [
             "claude-code",
@@ -1129,8 +1130,10 @@
         },
         "effort": {
           "type": "string",
-          "description": "Claude Code effort level forwarded as --effort",
+          "description": "Reasoning effort level forwarded to the harness CLI (supported levels depend on harness.type)",
           "enum": [
+            "none",
+            "minimal",
             "low",
             "medium",
             "high",
@@ -1776,7 +1779,7 @@
           "description": "Whether to track usage"
         },
         "thinking_budget": {
-          "description": "Controls reasoning effort/budget. Use 'none' or 0 to disable thinking. OpenAI: string levels ('none','minimal','low','medium','high','xhigh','max') \u2014 'xhigh' requires gpt-5.2+; 'none' and 'max' require gpt-5.6+ (Sol/Terra/Luna); 'minimal' is not accepted on gpt-5.6+. Anthropic: integer token budget (1024-32768), 'adaptive' (adaptive thinking with high effort by default), 'adaptive/<effort>' where effort is low/medium/high/xhigh/max ('xhigh' is supported by Claude Opus 4.7+), or effort levels ('low','medium','high','xhigh','max') which use adaptive thinking with the given effort. Amazon Bedrock (Claude): integer token budget or effort levels ('low','medium','high') mapped to token budgets. Google Gemini 2.5: integer token budget (-1 for dynamic, 0 to disable, 24576 max). Google Gemini 3: string levels ('minimal' Flash only,'low','medium','high'). Thinking is only enabled when explicitly configured.",
+          "description": "Controls reasoning effort/budget. Use 'none' or 0 to disable thinking. OpenAI: string levels ('none','minimal','low','medium','high','xhigh','max') \u2014 'xhigh' requires gpt-5.2+; 'none' and 'max' require gpt-5.6+ (Sol/Terra/Luna); 'minimal' is not accepted on gpt-5.6+. Anthropic: integer token budget (1024-32768), 'adaptive' (adaptive thinking with high effort by default), 'adaptive/<effort>' where effort is low/medium/high/xhigh/max ('xhigh' is supported by Claude Opus 4.7+), or effort levels ('low','medium','high','xhigh','max') which use adaptive thinking with the given effort. Amazon Bedrock (Claude): integer token budget or effort levels ('low','medium','high') mapped to token budgets. Google Gemini: string levels ('minimal','low','medium','high','xhigh', clamped to what the model supports), 'adaptive' for the model default, or 'adaptive/<effort>'; integer token budgets are ignored. Thinking is only enabled when explicitly configured.",
           "oneOf": [
             {
               "type": "string",
@@ -1787,7 +1790,7 @@
               "type": "integer",
               "minimum": -1,
               "maximum": 32768,
-              "description": "Token budget for extended thinking (Anthropic, Bedrock Claude, Gemini 2.5). Use 0 to disable thinking."
+              "description": "Token budget for extended thinking (Anthropic, Bedrock Claude). Use 0 to disable thinking."
             }
           ],
           "examples": [
@@ -3414,7 +3417,7 @@
         "provider": {
           "type": "string",
           "minLength": 1,
-          "description": "Evaluator backend (typesafe or openai Decisions), or a named provider."
+          "description": "Evaluator backend (typesafe, openai or google Decisions), or a named provider."
         },
         "model": {
           "type": "string",
@@ -3434,7 +3437,7 @@
         },
         "base_url": {
           "type": "string",
-          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions."
+          "description": "API base URL. TypeSafe defaults to https://api.typesafe.ai with /v1/systemone; OpenAI defaults to https://api.openai.com/v1 with /decisions; Google defaults to https://generativelanguage.googleapis.com with /v1beta/decisions."
         },
         "endpoint": {
           "type": "string",
@@ -3442,7 +3445,7 @@
         },
         "token_key": {
           "type": "string",
-          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY or OPENAI_API_KEY)."
+          "description": "API key environment variable for direct calls (TYPESAFE_API_KEY, OPENAI_API_KEY, or GOOGLE_API_KEY with GEMINI_API_KEY as a fallback for google)."
         },
         "bypass_models_gateway": {
           "type": "boolean",

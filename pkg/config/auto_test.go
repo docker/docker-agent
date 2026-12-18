@@ -164,6 +164,55 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "uncensoredlabs",
 		},
 		{
+			name: "infer api key present",
+			envVars: map[string]string{
+				"INFER_API_KEY": "test-key",
+			},
+			expectedProvider: "infer",
+		},
+		{
+			name: "trustedrouter api key present",
+			envVars: map[string]string{
+				"TRUSTEDROUTER_API_KEY": "test-key",
+			},
+			expectedProvider: "trustedrouter",
+		},
+		{
+			name: "lunomi api key present",
+			envVars: map[string]string{
+				"LUNOMI_API_KEY": "test-key",
+			},
+			expectedProvider: "lunomi",
+		},
+		{
+			name: "nodecode api key present",
+			envVars: map[string]string{
+				"NODECODE_API_KEY": "test-key",
+			},
+			expectedProvider: "nodecode",
+		},
+		{
+			name: "airub api key present",
+			envVars: map[string]string{
+				"AIRUB_API_KEY": "test-key",
+			},
+			expectedProvider: "airub",
+		},
+		{
+			name: "inference api key present",
+			envVars: map[string]string{
+				"INFERENCE_API_KEY": "test-key",
+			},
+			expectedProvider: "inference",
+		},
+		{
+			name: "bf16 api key present",
+			envVars: map[string]string{
+				"BF16_API_KEY": "test-key",
+			},
+			expectedProvider: "bf16",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -439,6 +488,33 @@ func TestAutoModelConfig(t *testing.T) {
 			expectedMaxTokens: 32000,
 		},
 		{
+			name: "trustedrouter provider",
+			envVars: map[string]string{
+				"TRUSTEDROUTER_API_KEY": "test-key",
+			},
+			expectedProvider:  "trustedrouter",
+			expectedModel:     "trustedrouter/auto",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "nodecode provider",
+			envVars: map[string]string{
+				"NODECODE_API_KEY": "test-key",
+			},
+			expectedProvider:  "nodecode",
+			expectedModel:     "nodecode-cyber-v1",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "inference provider",
+			envVars: map[string]string{
+				"INFERENCE_API_KEY": "test-key",
+			},
+			expectedProvider:  "inference",
+			expectedModel:     "glm-5.3",
+			expectedMaxTokens: 32000,
+		},
+		{
 			name:              "lunaroute provider",
 			envVars:           map[string]string{"LUNAROUTE_API_KEY": "lr_test"},
 			expectedProvider:  "lunaroute",
@@ -488,6 +564,42 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "uncensoredlabs",
 			expectedModel:     "deepseek-v4.1-flash-fast",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "lunomi provider",
+			envVars: map[string]string{
+				"LUNOMI_API_KEY": "test-key",
+			},
+			expectedProvider:  "lunomi",
+			expectedModel:     "deepseek-v4.1-flash-uncensored",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "airub provider",
+			envVars: map[string]string{
+				"AIRUB_API_KEY": "test-key",
+			},
+			expectedProvider:  "airub",
+			expectedModel:     "claude-sonnet-5-5",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "infer provider",
+			envVars: map[string]string{
+				"INFER_API_KEY": "test-key",
+			},
+			expectedProvider:  "infer",
+			expectedModel:     "infer/claude-opus-5-5:low-cost",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "bf16 provider",
+			envVars: map[string]string{
+				"BF16_API_KEY": "test-key",
+			},
+			expectedProvider:  "bf16",
+			expectedModel:     "deepseek/deepseek-v4.1-flash-uncensored-fast",
 			expectedMaxTokens: 32000,
 		},
 		{
@@ -701,6 +813,9 @@ func TestDefaultModels(t *testing.T) {
 	assert.Equal(t, "orcarouter/auto", DefaultModels["orcarouter"])
 	assert.Equal(t, "glm-5.3", DefaultModels["lunaroute"])
 	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["cloudgpu"])
+	assert.Equal(t, "trustedrouter/auto", DefaultModels["trustedrouter"])
+	assert.Equal(t, "nodecode-cyber-v1", DefaultModels["nodecode"])
+	assert.Equal(t, "glm-5.3", DefaultModels["inference"])
 	assert.Equal(t, "qwen/qwen3.8-max", DefaultModels["atlascloud"])
 	assert.Equal(t, "deepseek/v4-flash/chat", DefaultModels["popnow"])
 	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Pro-0813", DefaultModels["baseten"])
@@ -722,7 +837,7 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 	t.Parallel()
 
 	// Verify that AutoModelConfig always returns a model from DefaultModels
-	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
+	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "inference", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
 
 	for _, provider := range providers {
 		t.Run(provider, func(t *testing.T) {
@@ -754,6 +869,12 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 				envVars["POPNOW_API_KEY"] = "test-key"
 			case "cloudgpu":
 				envVars["CLOUDGPU_API_KEY"] = "test-key"
+			case "trustedrouter":
+				envVars["TRUSTEDROUTER_API_KEY"] = "test-key"
+			case "nodecode":
+				envVars["NODECODE_API_KEY"] = "test-key"
+			case "inference":
+				envVars["INFERENCE_API_KEY"] = "test-key"
 			case "baseten":
 				envVars["BASETEN_API_KEY"] = "test-key"
 			case "ovhcloud":

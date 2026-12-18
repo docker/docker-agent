@@ -885,61 +885,6 @@ func TestRunForwarding_DirectTransferOwnBudgetStopFailsAfterLifecycle(t *testing
 	assert.NotEmpty(t, completedChild.GetLastAssistantMessageContent())
 }
 
-func TestRunForwarding_IgnoresMismatchedBudgetStop(t *testing.T) {
-	observer := &mismatchedBudgetObserver{}
-	primary := &providerSequence{id: "test/delegate", streams: []chat.MessageStream{
-		newStreamBuilder().
-			AddToolCallName("call_unknown", "unknown_tool").
-			AddToolCallArguments("call_unknown", `{}`).
-			AddToolCallStopWithUsage(1, 1).
-			Build(),
-		newStreamBuilder().AddContent("must not dispatch").AddStopWithUsage(1, 1).Build(),
-	}}
-	delegate := agent.New("delegate", "Delegate", agent.WithModel(primary))
-	root := agent.New("root", "Root", agent.WithModel(primary))
-	agent.WithSubAgents(delegate)(root)
-
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, delegate)),
-		WithSessionCompaction(false), WithModelStore(mockModelStore{}),
-		WithBudget(&latest.BudgetConfig{MaxTokens: 1}), WithEventObserver(observer))
-	require.NoError(t, err)
-	rt.ensureBudget()
-	parent := session.New(session.WithUserMessage("Test"))
-	observer.mismatchedSessionID = parent.ID
-
-	var forwardedBudget *BudgetExceededEvent
-	result, err := rt.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(event Event) {
-		if budgetEvent, ok := event.(*BudgetExceededEvent); ok {
-			forwardedBudget = budgetEvent
-		}
-	}), delegationRequest{
-		AgentName:            "delegate",
-		directNativeTransfer: true,
-	})
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, 1, primary.callCount())
-	require.NotEmpty(t, observer.childSessionID)
-	require.NotNil(t, forwardedBudget)
-	assert.Equal(t, parent.ID, forwardedBudget.SessionID)
-	assert.NotEqual(t, observer.childSessionID, forwardedBudget.SessionID)
-}
-
-type mismatchedBudgetObserver struct {
-	mismatchedSessionID string
-	childSessionID      string
-}
-
-func (o *mismatchedBudgetObserver) OnRunStart(_ context.Context, sess *session.Session) {
-	o.childSessionID = sess.ID
-}
-
-func (o *mismatchedBudgetObserver) OnEvent(_ context.Context, _ *session.Session, event Event) {
-	if budgetEvent, ok := event.(*BudgetExceededEvent); ok {
-		budgetEvent.SessionID = o.mismatchedSessionID
-	}
-}
-
 func TestRunForwarding_CancellationCannotReturnStaleSuccess(t *testing.T) {
 	primary := &providerSequence{id: "test/delegate", streams: []chat.MessageStream{
 		newStreamBuilder().AddContent("stale").AddStopWithUsage(1, 1).Build(),

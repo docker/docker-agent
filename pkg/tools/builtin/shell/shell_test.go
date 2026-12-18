@@ -3,7 +3,6 @@ package shell
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +25,7 @@ func TestNew(t *testing.T) {
 
 	assert.NotNil(t, tool)
 	assert.NotNil(t, tool.handler)
+	assert.Equal(t, 10*time.Minute, tool.handler.timeout)
 	assertPlatformDefaultShell(t, tool.handler, "/bin/bash")
 
 	t.Setenv("SHELL", "")
@@ -146,6 +146,7 @@ func TestShellTool_Instructions(t *testing.T) {
 	instructions := tool.Instructions()
 
 	assert.Contains(t, instructions, "Shell Tools")
+	assert.Contains(t, instructions, "Default timeout: 10m0s")
 	assert.Contains(t, instructions, shellpath.ShellBaseName(tool.handler.shell),
 		"instructions must name the resolved shell so the model uses its syntax")
 	assert.Contains(t, instructions, displayOS())
@@ -467,59 +468,4 @@ func TestShellTool_DetachedBackgroundedChildDoesNotBlockReturn(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("shell tool hung when command backgrounded a detached child")
 	}
-}
-
-// TestReapSpawnedChild verifies that reapSpawnedChild both terminates a
-// running child and waits on it so no zombie is left behind. This exercises
-// the error path we take when cmd.Start() succeeded but a follow-up call
-// (e.g. createProcessGroup) failed.
-func TestReapSpawnedChild(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX-specific: relies on /bin/sh and ProcessState.Exited()")
-	}
-
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "sleep 60")
-	cmd.SysProcAttr = platformSpecificSysProcAttr()
-	require.NoError(t, cmd.Start())
-
-	start := time.Now()
-	reapSpawnedChild(cmd, nil)
-	elapsed := time.Since(start)
-
-	assert.Less(t, elapsed, 3*time.Second, "reapSpawnedChild should return promptly after kill")
-	require.NotNil(t, cmd.ProcessState, "ProcessState must be populated - Wait() was not called")
-	// After Wait(), ProcessState.Exited() returns false for signaled
-	// processes but the important property is that the child was reaped,
-	// which is exactly what ProcessState != nil guarantees.
-}
-
-// TestReapSpawnedChild_HandlesAlreadyExited verifies that reaping a process
-// that has already exited is a no-op (does not block, does not panic).
-func TestReapSpawnedChild_HandlesAlreadyExited(t *testing.T) {
-	t.Parallel()
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX-specific")
-	}
-
-	cmd := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 0")
-	stdout, err := cmd.StdoutPipe()
-	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	// EOF on stdout means the child has exited (its fds are closed on exit).
-	_, err = io.ReadAll(stdout)
-	require.NoError(t, err)
-
-	done := make(chan struct{})
-	go func() {
-		reapSpawnedChild(cmd, nil)
-		close(done)
-	}()
-
-	select {
-	case <-done:
-	case <-time.After(3 * time.Second):
-		t.Fatal("reapSpawnedChild hung on an already-exited process")
-	}
-	require.NotNil(t, cmd.ProcessState, "process must have been reaped")
 }

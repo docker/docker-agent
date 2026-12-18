@@ -1,9 +1,14 @@
 package providerutil
 
 import (
+	"math"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/config/latest"
 )
 
 func TestGetProviderOptFloat64(t *testing.T) {
@@ -20,6 +25,7 @@ func TestGetProviderOptFloat64(t *testing.T) {
 		{"float64 value", map[string]any{"top_k": 40.0}, "top_k", 40.0, true},
 		{"int value", map[string]any{"top_k": 40}, "top_k", 40.0, true},
 		{"int64 value", map[string]any{"top_k": int64(40)}, "top_k", 40.0, true},
+		{"uint64 value", map[string]any{"top_k": uint64(40)}, "top_k", 40.0, true},
 		{"float32 value", map[string]any{"top_k": float32(40.5)}, "top_k", float64(float32(40.5)), true},
 		{"string value", map[string]any{"top_k": "40"}, "top_k", 0, false},
 	}
@@ -103,6 +109,9 @@ func TestGetProviderOptInt64(t *testing.T) {
 		{"missing key", map[string]any{}, "seed", 0, false},
 		{"int value", map[string]any{"seed": 42}, "seed", 42, true},
 		{"int64 value", map[string]any{"seed": int64(42)}, "seed", 42, true},
+		{"uint64 value", map[string]any{"seed": uint64(42)}, "seed", 42, true},
+		{"uint64 max int64", map[string]any{"seed": uint64(math.MaxInt64)}, "seed", math.MaxInt64, true},
+		{"uint64 overflow", map[string]any{"seed": uint64(math.MaxInt64) + 1}, "seed", 0, false},
 		{"float64 whole number", map[string]any{"seed": 42.0}, "seed", 42, true},
 		{"float64 fractional", map[string]any{"seed": 42.5}, "seed", 0, false},
 		{"string value", map[string]any{"seed": "42"}, "seed", 0, false},
@@ -117,6 +126,29 @@ func TestGetProviderOptInt64(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNumericProviderOptsFromYAML(t *testing.T) {
+	t.Parallel()
+	var cfg latest.ModelConfig
+	require.NoError(t, yaml.Unmarshal([]byte(`provider: openai
+model: m
+provider_opts:
+  top_k: 40
+  seed: -7
+`), &cfg))
+
+	topK, ok := GetProviderOptInt64(cfg.ProviderOpts, "top_k")
+	require.True(t, ok)
+	assert.Equal(t, int64(40), topK)
+
+	seed, ok := GetProviderOptInt64(cfg.ProviderOpts, "seed")
+	require.True(t, ok)
+	assert.Equal(t, int64(-7), seed)
+
+	topKFloat, ok := GetProviderOptFloat64(cfg.ProviderOpts, "top_k")
+	require.True(t, ok)
+	assert.InDelta(t, 40.0, topKFloat, 0)
 }
 
 func TestHasProviderOpt(t *testing.T) {

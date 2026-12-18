@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -235,6 +237,58 @@ func TestChatGPTNotSignedInFailsFastWithGuidance(t *testing.T) {
 	assert.Contains(t, err.Error(), chatgpt.TokenEnvVar)
 }
 
+func TestDeferredChatGPTAuthSuggestsInteractiveLogin(t *testing.T) {
+	cfg := &latest.ModelConfig{Provider: chatgpt.ProviderName, Model: "gpt-5.2"}
+	client, err := NewClient(t.Context(), cfg, environment.NewNoEnvProvider(), options.WithDeferredChatGPTAuth())
+	require.NoError(t, err)
+	_, err = client.chatgptAuth.tokenSource(t.Context())
+	require.ErrorContains(t, err, "/login")
+	assert.ErrorContains(t, err, "docker agent setup")
+}
+
+func TestChatGPTCustomEndpointRequiresExplicitCredentials(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"access_token":"stored-login"}`), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+	server, captured := startFakeCodexBackend(t)
+	t.Setenv("OPENAI_BASE_URL", server.URL)
+
+	explicit := map[string]string{}
+	env := environment.NewChain(environment.NewMapEnvProvider(explicit), environment.NewChatGPTLoginProvider())
+	cfg := &latest.ModelConfig{Provider: chatgpt.ProviderName, Model: "gpt-5.2", BaseURL: server.URL}
+	for _, source := range []environment.Provider{environment.NewNoEnvProvider(), env} {
+		_, err := NewClient(t.Context(), cfg, source)
+		require.ErrorContains(t, err, chatgpt.TokenEnvVar)
+		_, err = NewClient(t.Context(), cfg, source, options.WithDeferredChatGPTAuth())
+		require.ErrorContains(t, err, chatgpt.TokenEnvVar)
+	}
+
+	cfg.BaseURL = "" // OPENAI_BASE_URL must use the same policy.
+	cfg.TokenKey = chatgpt.TokenEnvVar
+	_, err := NewClient(t.Context(), cfg, env)
+	require.ErrorContains(t, err, chatgpt.TokenEnvVar)
+	explicit[chatgpt.TokenEnvVar] = "explicit-token"
+	client, err := NewClient(t.Context(), cfg, env, options.WithDeferredChatGPTAuth())
+	require.NoError(t, err)
+	defer client.Close()
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}})
+	assert.Equal(t, "Bearer explicit-token", captured().header.Get("Authorization"))
+	h, err := client.buildWSHeaderFn()(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer explicit-token", h.Get("Authorization"))
+
+	delete(explicit, chatgpt.TokenEnvVar)
+	_, err = client.buildWSHeaderFn()(t.Context())
+	require.ErrorContains(t, err, chatgpt.TokenEnvVar)
+	stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "again"}}, nil)
+	if err == nil {
+		defer stream.Close()
+		_, err = stream.Recv()
+	}
+	require.ErrorContains(t, err, chatgpt.TokenEnvVar)
+	assert.Equal(t, "Bearer explicit-token", captured().header.Get("Authorization"))
+}
+
 func TestChatGPTFallsBackToStoredLogin(t *testing.T) {
 	token := chatgptTestToken(t, "acc_stored")
 	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
@@ -248,12 +302,13 @@ func TestChatGPTFallsBackToStoredLogin(t *testing.T) {
 	cfg := &latest.ModelConfig{
 		Provider: "chatgpt",
 		Model:    "gpt-5.2",
-		BaseURL:  server.URL,
+		BaseURL:  catalog.Lookup(chatgpt.ProviderName).BaseURL,
 	}
 
 	// The env provider knows nothing about the token: the client falls back
 	// to the stored login (embedders without the chatgpt-login source).
-	client, err := NewClient(t.Context(), cfg, environment.NewNoEnvProvider())
+	redirect, _ := redirectTo(t, server.URL)
+	client, err := NewClient(t.Context(), cfg, environment.NewNoEnvProvider(), redirect)
 	require.NoError(t, err)
 
 	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}})
@@ -353,4 +408,186 @@ func TestChatGPTImageInputFromOpenAICatalog(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestChatGPTReLoginTakesEffectOnNextRequest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	restore := chatgpt.SetCredentialsPathForTests(path)
+	defer restore()
+
+	token1 := chatgptTestToken(t, "acc_first")
+	creds1 := fmt.Sprintf(`{"access_token":%q,"expires_at":%q}`, token1, time.Now().Add(time.Hour).Format(time.RFC3339))
+	require.NoError(t, os.WriteFile(path, []byte(creds1), 0o600))
+
+	server, captured := startFakeCodexBackend(t)
+
+	cfg := &latest.ModelConfig{
+		Provider: "chatgpt",
+		Model:    "gpt-5.2",
+		BaseURL:  catalog.Lookup(chatgpt.ProviderName).BaseURL,
+	}
+	env := environment.NewChain(environment.NewChatGPTLoginProvider())
+	redirect, _ := redirectTo(t, server.URL)
+	client, err := NewClient(t.Context(), cfg, env, redirect, options.WithDeferredChatGPTAuth())
+	require.NoError(t, err)
+
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "first"}})
+	got1 := captured()
+	assert.Equal(t, "Bearer "+token1, got1.header.Get("Authorization"))
+	assert.Equal(t, "acc_first", got1.header.Get("chatgpt-account-id"))
+
+	// Simulate mid-session /login replacing the stored credentials file.
+	token2 := chatgptTestToken(t, "acc_second")
+	creds2 := fmt.Sprintf(`{"access_token":%q,"expires_at":%q}`, token2, time.Now().Add(time.Hour).Format(time.RFC3339))
+	require.NoError(t, os.WriteFile(path, []byte(creds2), 0o600))
+
+	// Existing client picks up the replacement credentials on the next request.
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "second"}})
+	got2 := captured()
+	assert.Equal(t, "Bearer "+token2, got2.header.Get("Authorization"))
+	assert.Equal(t, "acc_second", got2.header.Get("chatgpt-account-id"))
+}
+
+func TestChatGPTReLoginTakesEffectOverWebSocket(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	restore := chatgpt.SetCredentialsPathForTests(path)
+	defer restore()
+
+	token1 := chatgptTestToken(t, "acc_ws_first")
+	creds1 := fmt.Sprintf(`{"access_token":%q,"expires_at":%q}`, token1, time.Now().Add(time.Hour).Format(time.RFC3339))
+	require.NoError(t, os.WriteFile(path, []byte(creds1), 0o600))
+
+	var (
+		mu          sync.Mutex
+		dialHeaders []http.Header
+		msgCount    int
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/responses", r.URL.Path)
+		mu.Lock()
+		dialHeaders = append(dialHeaders, r.Header.Clone())
+		mu.Unlock()
+
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("WebSocket upgrade failed: %v", err)
+			return
+		}
+		defer conn.Close()
+
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			mu.Lock()
+			msgCount++
+			respID := fmt.Sprintf("resp_ws_%d", msgCount)
+			mu.Unlock()
+			eventData, _ := json.Marshal(completedEvent(respID))
+			if err := conn.WriteMessage(websocket.TextMessage, eventData); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+
+	cfg := &latest.ModelConfig{
+		Provider: "chatgpt",
+		Model:    "gpt-5.2",
+		BaseURL:  catalog.Lookup(chatgpt.ProviderName).BaseURL,
+		ProviderOpts: map[string]any{
+			"transport": "websocket",
+		},
+	}
+	env := environment.NewChain(environment.NewChatGPTLoginProvider())
+	client, err := NewClient(t.Context(), cfg, env)
+	require.NoError(t, err)
+	defer client.Close()
+	client.wsPool.wsURL = httpToWSURL(server.URL)
+
+	// Request 1 opens the WebSocket with account 1's token and ChatGPT Codex headers.
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "first"}})
+	// Request 2 with the same login reuses the pooled WebSocket connection.
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "second"}})
+
+	// Simulate mid-session /login replacing the stored credentials file.
+	token2 := chatgptTestToken(t, "acc_ws_second")
+	creds2 := fmt.Sprintf(`{"access_token":%q,"expires_at":%q}`, token2, time.Now().Add(time.Hour).Format(time.RFC3339))
+	require.NoError(t, os.WriteFile(path, []byte(creds2), 0o600))
+
+	// Request 3 must invalidate the pooled connection and redial with account 2.
+	drainChatStream(t, client, []chat.Message{{Role: chat.MessageRoleUser, Content: "third"}})
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, 3, msgCount)
+	require.Len(t, dialHeaders, 2, "must reuse connection while login is unchanged and redial after re-login")
+
+	assert.Equal(t, "Bearer "+token1, dialHeaders[0].Get("Authorization"))
+	assert.Equal(t, "acc_ws_first", dialHeaders[0].Get("chatgpt-account-id"))
+	assert.Equal(t, "responses_websockets=2026-02-06", dialHeaders[0].Get("OpenAI-Beta"))
+	assert.Equal(t, chatgpt.Originator, dialHeaders[0].Get("originator"))
+	assert.NotEmpty(t, dialHeaders[0].Get("session_id"))
+
+	assert.Equal(t, "Bearer "+token2, dialHeaders[1].Get("Authorization"))
+	assert.Equal(t, "acc_ws_second", dialHeaders[1].Get("chatgpt-account-id"))
+	assert.Equal(t, "responses_websockets=2026-02-06", dialHeaders[1].Get("OpenAI-Beta"))
+	assert.Equal(t, chatgpt.Originator, dialHeaders[1].Get("originator"))
+	assert.Equal(t, dialHeaders[0].Get("session_id"), dialHeaders[1].Get("session_id"))
+
+	// Explicit provider_opts.http_headers override for OpenAI-Beta still wins on WebSocket.
+	overrideCfg := &latest.ModelConfig{
+		Provider: "chatgpt",
+		Model:    "gpt-5.2",
+		BaseURL:  cfg.BaseURL,
+		ProviderOpts: map[string]any{
+			"transport": "websocket",
+			"http_headers": map[string]any{
+				"OpenAI-Beta": "custom-ws-beta",
+			},
+		},
+	}
+	overrideClient, err := NewClient(t.Context(), overrideCfg, env)
+	require.NoError(t, err)
+	defer overrideClient.Close()
+	h, err := overrideClient.buildWSHeaderFn()(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "custom-ws-beta", h.Get("OpenAI-Beta"))
+	assert.Equal(t, "Bearer "+token2, h.Get("Authorization"))
+}
+
+func TestDeferredChatGPTAuthNeverUsesStoredLoginForExplicitKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"access_token":"stored-login"}`), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+
+	env := environment.NewChain(environment.NewChatGPTLoginProvider())
+	cfg := &latest.ModelConfig{
+		Provider: "chatgpt",
+		Model:    "gpt-5.2",
+		BaseURL:  "https://example.invalid",
+		TokenKey: "CUSTOM_TOKEN",
+	}
+	_, err := NewClient(t.Context(), cfg, env, options.WithDeferredChatGPTAuth())
+	require.ErrorContains(t, err, "set CUSTOM_TOKEN")
+	token, err := chatgptTokenSource(env, cfg.TokenKey, true, false)(t.Context())
+	require.ErrorContains(t, err, "set CUSTOM_TOKEN")
+	assert.Empty(t, token)
+
+	_, err = NewClient(t.Context(), cfg, env)
+	require.ErrorContains(t, err, "set CUSTOM_TOKEN")
+	cfg.BaseURL = "https://chatgpt.com/backend-api/codex"
+	client, err := NewClient(t.Context(), cfg, env)
+	require.NoError(t, err)
+	token, err = client.chatgptAuth.tokenSource(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "stored-login", token)
+
+	cfg.TokenKey = chatgpt.TokenEnvVar
+	client, err = NewClient(t.Context(), cfg, env)
+	require.NoError(t, err)
+	token, err = client.chatgptAuth.tokenSource(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "stored-login", token)
 }

@@ -278,7 +278,7 @@ func TestGetFileMetadata_ReportsChunkCountOrNil(t *testing.T) {
 			assert.Equal(t, 3, meta.ChunkCount)
 			assert.NotEmpty(t, meta.LastIndexed)
 
-			require.NoError(t, db.DeleteFileMetadata(ctx, testDocPath))
+			require.NoError(t, db.DeleteDocumentsByPath(ctx, testDocPath))
 			meta, err = db.GetFileMetadata(ctx, testDocPath)
 			require.NoError(t, err)
 			assert.Nil(t, meta)
@@ -306,12 +306,39 @@ func TestSearchSimilarVectors_RanksAcrossFilesAndLimits(t *testing.T) {
 			results, err := db.SearchSimilarVectors(ctx, []float64{1, 0, 0}, 2)
 			require.NoError(t, err)
 			require.Len(t, results, 2, "limit is applied after ranking")
+			for _, result := range results {
+				assert.Nil(t, result.Embedding, "ranked results must not retain raw vectors")
+			}
 			assert.Equal(t, "/x.txt", results[0].SourcePath)
 			assert.Equal(t, "/x.txt_0", results[0].ID)
 			assert.InDelta(t, 1.0, results[0].Similarity, 1e-9)
 			assert.Equal(t, "/z.txt", results[1].SourcePath)
 			assert.Equal(t, "h", results[1].FileHash)
 			assert.NotEmpty(t, results[1].CreatedAt)
+		})
+	}
+}
+
+func TestCleanupOrphanedDocuments(t *testing.T) {
+	t.Parallel()
+	for _, factory := range vectorDBFactories {
+		t.Run(factory.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			db := newTestDB(t, factory)
+			store := &VectorStore{db: db, fileHashes: map[string]string{testDocPath: "hash"}}
+			meta := database.FileMetadata{SourcePath: testDocPath, FileHash: "hash"}
+			require.NoError(t, db.ReplaceFileDocuments(ctx, meta, docsFor("old"), embeddingsFor(1), inputsFor("s", 1)))
+			require.NoError(t, store.cleanupOrphanedDocuments(ctx, map[string]bool{testDocPath: true}))
+			require.Contains(t, store.fileHashes, testDocPath)
+			require.NoError(t, store.cleanupOrphanedDocuments(ctx, nil))
+			assert.Empty(t, store.fileHashes)
+			all, err := db.GetAllFileMetadata(ctx)
+			require.NoError(t, err)
+			assert.Empty(t, all)
+			results, err := db.SearchSimilarVectors(ctx, embeddingsFor(1)[0], 1)
+			require.NoError(t, err)
+			assert.Empty(t, results)
 		})
 	}
 }

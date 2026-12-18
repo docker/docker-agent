@@ -95,7 +95,7 @@ models:
 
   gemini-rerank:
     provider: google
-    model: gemini-2.5-flash
+    model: gemini-4-hydrogen
     max_tokens: 64000
   
   claude-rerank:

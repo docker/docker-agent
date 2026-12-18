@@ -436,6 +436,16 @@ func mockTurnInfo(sessionID string) *AgentInfoEvent {
 	return &AgentInfoEvent{Type: "agent_info", SessionID: sessionID, AgentName: "root", Model: "test/mock-model", AgentContext: newAgentContext("root")}
 }
 
+func initialUserMessageEvent(t *testing.T, sess *session.Session, content string) Event {
+	t.Helper()
+	messages := sess.GetAllMessages()
+	require.NotEmpty(t, messages)
+	event := UserMessage(content, sess.ID, nil, 0).(*UserMessageEvent)
+	event.MessageID = messages[0].Message.MessageID
+	require.NotEmpty(t, event.MessageID)
+	return event
+}
+
 func TestSimple(t *testing.T) {
 	t.Parallel()
 
@@ -459,7 +469,7 @@ func TestSimple(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -501,7 +511,7 @@ func TestMultipleContentChunks(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Please greet me", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Please greet me"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -545,7 +555,7 @@ func TestWithReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -588,7 +598,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi there", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi there"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -2936,9 +2946,8 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	// unconditionally so the TUI's streamDepth counter stays balanced and
 	// the user sees the error context.
 	//
-	// SubSessionCompletedEvent must fire: the persistence pipeline
-	// (PersistenceObserver) writes the sub-session to the store on this
-	// event; without it the store never learns the sub-session existed.
+	// SubSessionCompletedEvent must fire so consumers learn the sub-session
+	// completed.
 	close(evts)
 	var sawSubSessionCompleted, sawErrorEvent bool
 	for ev := range evts {
@@ -2952,7 +2961,7 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 	assert.True(t, sawErrorEvent,
 		"ErrorEvent must be forwarded to the parent sink to keep TUI streamDepth balanced")
 	assert.True(t, sawSubSessionCompleted,
-		"SubSessionCompletedEvent must fire on the error path so observers persist the sub-session")
+		"SubSessionCompletedEvent must fire on the error path")
 }
 
 // TestDenyOverridesYoloMode verifies that Deny permissions take precedence over the yolo flag.
@@ -5272,4 +5281,16 @@ func TestEmptyTurnWarning(t *testing.T) {
 		got := emptyTurnWarning(res, true, "test/model", chat.FinishReasonNull)
 		assert.Contains(t, got, "empty response")
 	})
+}
+
+func TestUpdateSessionTitleBeforeFirstTurn(t *testing.T) {
+	t.Parallel()
+	store := session.NewInMemorySessionStore()
+	rt := &LocalRuntime{sessionStore: store}
+	sess := session.New()
+	require.NoError(t, rt.UpdateSessionTitle(t.Context(), sess, "New task"))
+	got, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, session.TitleState{Title: "New task", Source: session.TitleSourceManual, Version: 1}, got.TitleState())
+	assert.Equal(t, got.TitleState(), sess.TitleState())
 }

@@ -97,7 +97,8 @@ func (e *captureEmitter) EmitHookBlocked(tc tools.ToolCall, _ tools.Tool, messag
 	e.hookBlocks = append(e.hookBlocks, hookBlockRecord{ToolCall: tc, Message: message})
 }
 
-func (e *captureEmitter) EmitMessageAdded(_ string, msg *session.Message, _ string) {
+func (e *captureEmitter) AddMessage(_ context.Context, sess *session.Session, msg *session.Message, _ string) {
+	sess.AddMessage(msg)
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.messages = append(e.messages, msg)

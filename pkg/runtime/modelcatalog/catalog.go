@@ -351,7 +351,7 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 
 	iterateStart := time.Now()
 	var choices []ModelChoice
-	var providerCount, modelCount, skippedProvider, skippedNonText, skippedEmbedding, skippedDuplicate int
+	var providerCount, modelCount, skippedProvider, skippedExcluded, skippedNonText, skippedEmbedding, skippedDuplicate int
 	for providerID, prov := range db.Providers {
 		providerCount++
 		// Check if this provider is supported and user has credentials
@@ -367,6 +367,10 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 
 		for modelID, model := range prov.Models {
 			modelCount++
+			if catalog.IsCatalogModelExcluded(dockerAgentProvider, modelID) {
+				skippedExcluded++
+				continue
+			}
 			// Skip models that don't output text (not suitable for chat)
 			if !slices.Contains(model.Modalities.Output, "text") {
 				skippedNonText++
@@ -407,6 +411,7 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 		"models", len(choices),
 		"available_providers", len(availableProviders),
 		"skipped_provider", skippedProvider,
+		"skipped_excluded", skippedExcluded,
 		"skipped_non_text", skippedNonText,
 		"skipped_embedding", skippedEmbedding,
 		"skipped_duplicate", skippedDuplicate,
@@ -438,7 +443,9 @@ func (r *Catalog) populateCatalogMetadata(ctx context.Context, choice *ModelChoi
 }
 
 // applyCatalogMetadata copies pricing/limit/modality information from a
-// models.dev Model entry onto a ModelChoice.
+// models.dev Model entry onto a ModelChoice. Input modalities that requests to
+// the choice's provider cannot carry are left out, so callers set
+// choice.Provider first.
 func applyCatalogMetadata(choice *ModelChoice, m *modelsdev.Model) {
 	if m == nil {
 		return
@@ -452,8 +459,20 @@ func applyCatalogMetadata(choice *ModelChoice, m *modelsdev.Model) {
 	}
 	choice.ContextLimit = m.Limit.Context
 	choice.OutputLimit = m.Limit.Output
-	choice.InputModalities = slices.Clone(m.Modalities.Input)
+	choice.InputModalities = deliverableInputModalities(choice.Provider, m.Modalities.Input)
 	choice.OutputModalities = slices.Clone(m.Modalities.Output)
+}
+
+// deliverableInputModalities returns a copy of the models.dev input modalities
+// without those the provider's catalog entry marks unsupported, so the picker
+// never advertises an attachment the request would drop.
+func deliverableInputModalities(providerID string, input []string) []string {
+	unsupported := catalog.Lookup(providerID).UnsupportedInputModalities
+	return slices.DeleteFunc(slices.Clone(input), func(modality string) bool {
+		return slices.ContainsFunc(unsupported, func(u string) bool {
+			return strings.EqualFold(u, modality)
+		})
+	})
 }
 
 // isEmbeddingModel returns true if the model is an embedding model

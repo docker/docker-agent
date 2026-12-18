@@ -368,7 +368,7 @@ func TestDoCompactPersistenceFailureReportsFailedWithoutApplying(t *testing.T) {
 		session.NewMessageItem(session.UserMessage("hi")),
 		session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
 	}))
-	require.NoError(t, base.AddSession(t.Context(), sess))
+	require.NoError(t, base.AddSession(t.Context(), sess.Clone()))
 	before := len(sess.Messages)
 
 	events := make(chan Event, 32)
@@ -442,45 +442,6 @@ func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
 	assert.NotContains(t, continuation.String(), "old question", "reload must continue from the compacted view")
 }
 
-func TestDoCompactObservedRunDoesNotDuplicateSummary(t *testing.T) {
-	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	summaryStream := newStreamBuilder().AddContent("one summary").AddStopWithUsage(1, 1).Build()
-	prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
-	root := agent.New("root", "test", agent.WithModel(prov))
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
-		WithSessionCompaction(false),
-		WithSessionStore(store),
-		WithModelStore(mockModelStoreWithLimit{limit: 100_000}),
-	)
-	require.NoError(t, err)
-
-	sess := session.New(session.WithID("compact-dedup"), session.WithMessages([]session.Item{
-		session.NewMessageItem(session.UserMessage("hi")),
-		session.NewMessageItem(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "hello"}}),
-	}))
-	require.NoError(t, store.AddSession(t.Context(), sess))
-
-	inner := make(chan Event, 32)
-	observed := rt.observe(t.Context(), sess, inner)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(inner)))
-	close(inner)
-	for range observed {
-	}
-
-	reloaded, err := store.GetSession(t.Context(), sess.ID)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	var summaries int
-	for _, item := range reloaded.Messages {
-		if item.Summary != "" {
-			summaries++
-		}
-	}
-	assert.Equal(t, 1, summaries, "intrinsic persistence and the observer must not both append the summary")
-}
-
 // TestDoCompactNoHooksMatchesPriorBehavior is a regression guard: with
 // no compaction-related hooks configured, compactWithReason must still
 // emit the same SessionCompaction started/completed pair that all
@@ -537,7 +498,7 @@ func TestDoCompactNoHooksMatchesPriorBehavior(t *testing.T) {
 // TestDoCompactSummaryEventCarriesCost pins the cost plumbing of the LLM
 // compaction path: the summarization stream's billed cost
 // (compactor.Result.Cost) must land on the applied summary item and on the
-// emitted SessionSummaryEvent — the value the persistence observer stores.
+// emitted SessionSummaryEvent.
 // The compaction sub-runtime inherits the parent's model store, which is
 // what prices the summary call here.
 func TestDoCompactSummaryEventCarriesCost(t *testing.T) {

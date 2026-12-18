@@ -1,7 +1,9 @@
 package genai
 
 import (
+	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"strings"
 
@@ -30,6 +32,33 @@ func IsContentCaptureEnabled() bool {
 	default:
 		return false
 	}
+}
+
+type contentCaptureOffKey struct{}
+
+// WithoutContentCapture returns ctx with content capture off for the chat
+// spans started under it, whatever the opt-in. Their errors keep their
+// type, not their text, as do the logs that use [ErrorLogAttr].
+func WithoutContentCapture(ctx context.Context) context.Context {
+	return context.WithValue(ctx, contentCaptureOffKey{}, true)
+}
+
+// ContentCaptureOff reports whether ctx comes from [WithoutContentCapture].
+func ContentCaptureOff(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	off, _ := ctx.Value(contentCaptureOffKey{}).(bool)
+	return off
+}
+
+// ErrorLogAttr is err as a log attribute, by type alone when ctx turns
+// content capture off: a provider error can quote the request.
+func ErrorLogAttr(ctx context.Context, err error) slog.Attr {
+	if ContentCaptureOff(ctx) {
+		return slog.String("error_type", ClassifyError(err))
+	}
+	return slog.Any("error", err)
 }
 
 // messagePart matches the OTel GenAI semconv message part schema
@@ -64,7 +93,7 @@ type structuredMessage struct {
 //
 // No-op when content capture is disabled or the span is nil.
 func SetInputMessages(span *ChatSpan, messages []chat.Message) {
-	if span == nil || !IsContentCaptureEnabled() {
+	if span == nil || !span.capturesContent() {
 		return
 	}
 
@@ -95,7 +124,7 @@ func SetInputMessages(span *ChatSpan, messages []chat.Message) {
 // `gen_ai.output.messages`. Use after streaming has completed and the
 // final assistant message is known.
 func SetOutputMessages(span *ChatSpan, content, reasoning string, toolCalls []tools.ToolCall) {
-	if span == nil || !IsContentCaptureEnabled() {
+	if span == nil || !span.capturesContent() {
 		return
 	}
 	parts := []messagePart{}
@@ -125,7 +154,7 @@ func SetOutputMessages(span *ChatSpan, content, reasoning string, toolCalls []to
 // SetToolDefinitions serialises the tool definitions presented to the
 // model into `gen_ai.tool.definitions`.
 func SetToolDefinitions(span *ChatSpan, toolDefs []tools.Tool) {
-	if span == nil || !IsContentCaptureEnabled() || len(toolDefs) == 0 {
+	if span == nil || !span.capturesContent() || len(toolDefs) == 0 {
 		return
 	}
 	encoded, err := json.Marshal(toolDefs)

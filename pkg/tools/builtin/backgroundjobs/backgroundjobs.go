@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/safety"
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/internal/processgroup"
 )
 
 const (
@@ -89,7 +90,7 @@ type backgroundJob struct {
 	cmd           string
 	cwd           string
 	process       *os.Process
-	processGroup  *processGroup
+	processGroup  *processgroup.Group
 	outputMu      sync.RWMutex
 	output        *bytes.Buffer
 	startTime     time.Time
@@ -251,7 +252,7 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, params.Cmd)...) //nolint:noctx // background jobs intentionally outlive the request context
 	cmd.Env = h.env
 	cmd.Dir = h.resolveWorkDir(params.Cwd)
-	cmd.SysProcAttr = platformSpecificSysProcAttr()
+	cmd.SysProcAttr = processgroup.SysProcAttr()
 	cmd.WaitDelay = waitDelayAfterJobExit
 
 	job := &backgroundJob{
@@ -274,9 +275,8 @@ func (h *backgroundJobsHandler) runBackgroundJob(ctx context.Context, rt tools.R
 		return tools.ResultError(fmt.Sprintf("Error starting background command: %s", err)), nil
 	}
 
-	pg, err := createProcessGroup(cmd.Process)
+	pg, err := processgroup.Attach(cmd)
 	if err != nil {
-		reapSpawnedChild(cmd, pg)
 		return tools.ResultError(fmt.Sprintf("Error creating process group: %s", err)), nil
 	}
 
@@ -444,20 +444,24 @@ func (h *backgroundJobsHandler) StopBackgroundJob(_ context.Context, params Stop
 		return tools.ResultError("Job not found: " + params.JobID), nil
 	}
 
-	if err := stopBackgroundJob(job); err != nil {
+	if err := stopBackgroundJob(job, false); err != nil {
 		return tools.ResultError("Error: " + err.Error()), nil
 	}
 	return tools.ResultSuccess(fmt.Sprintf("Job %s stopped successfully", params.JobID)), nil
 }
 
-func stopBackgroundJob(job *backgroundJob) error {
+func stopBackgroundJob(job *backgroundJob, shutdown bool) error {
 	job.stopMu.Lock()
 	defer job.stopMu.Unlock()
-	if job.status.Load() != statusRunning {
-		return fmt.Errorf("job %s is not running (current status: %s)", job.id, statusToString(job.status.Load()))
+	if status := job.status.Load(); status != statusRunning {
+		// A finished shell can still have live descendants in its Windows job.
+		if job.processGroup.Close() || shutdown {
+			return nil
+		}
+		return fmt.Errorf("job %s is not running (current status: %s)", job.id, statusToString(status))
 	}
 
-	if err := terminateProcess(job.process, job.processGroup, false); err != nil {
+	if err := processgroup.Terminate(job.process, job.processGroup, false); err != nil {
 		if job.status.Load() == statusRunning {
 			return fmt.Errorf("error stopping job %s: %w", job.id, err)
 		}
@@ -465,7 +469,7 @@ func stopBackgroundJob(job *backgroundJob) error {
 	}
 	job.stopRequested.Store(true)
 	if !waitForJob(job.done, gracefulStopTimeout) {
-		if err := terminateProcess(job.process, job.processGroup, true); err != nil && job.status.Load() == statusRunning {
+		if err := processgroup.Terminate(job.process, job.processGroup, true); err != nil && job.status.Load() == statusRunning {
 			return fmt.Errorf("error force-stopping job %s: %w", job.id, err)
 		}
 		if !waitForJob(job.done, forcedStopTimeout) {
@@ -501,25 +505,6 @@ func formatBackgroundJobRecall(job *backgroundJob, status int32, exitCode int, o
 		}
 	}
 	return builtins.BoundToolResult("background_jobs", ToolNameViewBackgroundJob, result.String(), "The retained output is available through view_background_job while this job exists.")
-}
-
-func reapSpawnedChild(cmd *exec.Cmd, pg *processGroup) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = terminateProcess(cmd.Process, pg, false)
-
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = terminateProcess(cmd.Process, pg, true)
-		<-done
-	}
 }
 
 // CreateToolSet builds the background_jobs toolset from config.
@@ -667,13 +652,11 @@ func (t *ToolSet) Stop(context.Context) error {
 	var wg sync.WaitGroup
 	errs := make(chan error)
 	t.handler.jobs.Range(func(_ string, job *backgroundJob) bool {
-		if job.status.Load() == statusRunning {
-			wg.Go(func() {
-				if err := stopBackgroundJob(job); err != nil {
-					errs <- err
-				}
-			})
-		}
+		wg.Go(func() {
+			if err := stopBackgroundJob(job, true); err != nil {
+				errs <- err
+			}
+		})
 		return true
 	})
 	go func() {

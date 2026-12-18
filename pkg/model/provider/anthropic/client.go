@@ -20,6 +20,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
+	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
@@ -58,6 +59,8 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 		return nil, errors.New("environment provider is required")
 	}
 
+	globalOptions := options.Apply(opts...)
+	cfg = withoutRejectedSampling(cfg, globalOptions.AuxiliaryNoThinking())
 	if err := validateThinkingOptions(cfg); err != nil {
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
@@ -70,7 +73,6 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
 	}
-	globalOptions := options.Apply(opts...)
 	if err := validateFallbackHost(cfg, globalOptions.Gateway()); err != nil {
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
@@ -279,7 +281,7 @@ func (c *Client) CreateChatCompletionStream(
 		!c.ModelConfig.TaskBudget.IsZero() || c.thinkingBindingBehavior() != "" ||
 		c.progressUpdatesEnabled() ||
 		cacheDiagnosticsEnabled(c.ModelConfig.ProviderOpts) || cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) || c.hasNativeCompaction(messages) ||
-		fallbacksEnabled(c.ModelConfig.ProviderOpts) ||
+		c.serverSideFallbacksEnabled() ||
 		fastModeEnabled(c.ModelConfig.ProviderOpts) {
 		return c.createBetaStream(ctx, client, messages, requestTools, maxTokens)
 	}
@@ -333,7 +335,7 @@ func (c *Client) CreateChatCompletionStream(
 	}
 
 	// Forward top_k from provider_opts (Anthropic natively supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !rejectsSampling(c.ModelConfig.Model) {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !thinkingEnabled && !rejectsSampling(c.ModelConfig.Model) {
 		params.TopK = param.NewOpt(topK)
 		slog.DebugContext(ctx, "Anthropic provider_opts: set top_k", "value", topK)
 	}
@@ -353,23 +355,31 @@ func (c *Client) CreateChatCompletionStream(
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to marshal Anthropic request", "error", err)
 		}
-		slog.DebugContext(ctx, "Request", "request", string(b))
+		slog.DebugContext(ctx, "Request", "request", string(attachment.RedactRequest(ctx, b, messages)))
 	}
 
 	// Add fine-grained tool streaming beta header; the standard Messages API
 	// composes the anthropic-beta header manually (no params.Betas field).
 	betas := "fine-grained-tool-streaming-2025-05-14"
 	requestOpts := []option.RequestOption{option.WithHeader("anthropic-beta", betas)}
+	requestOpts = append(requestOpts, contentModeOptions(ctx)...)
 
+	if c.ModelOptions.GeneratingTitle() {
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
 	stream := client.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newStreamAdapter(stream, trackUsage)
+
+	if c.ModelOptions.GeneratingTitle() {
+		return ad, nil
+	}
 
 	// Set up single retry for context length errors
 	ad.retryFn = func() *ssestream.Stream[anthropic.MessageStreamEventUnion] {
 		used, err := countAnthropicTokens(ctx, client, c.ModelConfig.Model, converted, sys, allTools)
 		if err != nil {
-			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", "error", err)
+			slog.WarnContext(ctx, "Failed to count tokens for retry, skipping", genai.ErrorLogAttr(ctx, err))
 			return nil
 		}
 		newMaxTokens := clampMaxTokens(c.contextLimit(ctx), used, maxTokens)
@@ -434,7 +444,7 @@ func (c *Client) convertMessagesWithDeferred(ctx context.Context, messages []cha
 				pendingAssistantToolUse = len(msg.ToolCalls) > 0
 				continue
 			}
-			if blocks, ok := recoveredParams(msg); ok {
+			if blocks, ok := recoveredParams(msg, c.requiresRecordedThinking(i, loopStart)); ok {
 				anthropicMessages = append(anthropicMessages, anthropic.NewAssistantMessage(blocks...))
 				pendingAssistantToolUse = len(msg.ToolCalls) > 0
 				continue
@@ -903,6 +913,16 @@ func clampMaxTokens(limit, used, configured int64) int64 {
 	return configured
 }
 
+// contentModeOptions keeps request content off the SDK's own spans, whatever
+// ANTHROPIC_OPEN_TELEMETRY_TRACES_CONTENT_MODE says, when ctx turns content
+// capture off.
+func contentModeOptions(ctx context.Context) []option.RequestOption {
+	if !genai.ContentCaptureOff(ctx) {
+		return nil
+	}
+	return []option.RequestOption{option.WithOpenTelemetryTracesContentMode(option.OpenTelemetryContentModeMetadataOnly)}
+}
+
 // countAnthropicTokens calls Anthropic's Count Tokens API for the provided payload
 // and returns the number of input tokens.
 func countAnthropicTokens(
@@ -927,8 +947,13 @@ func countAnthropicTokens(
 	)
 	defer func() {
 		if err != nil {
-			span.RecordError(err)
-			span.SetStatus(codes.Error, err.Error())
+			if genai.ContentCaptureOff(ctx) {
+				// The error can quote the request.
+				span.SetStatus(codes.Error, genai.ClassifyError(err))
+			} else {
+				span.RecordError(err)
+				span.SetStatus(codes.Error, err.Error())
+			}
 		}
 		if count > 0 {
 			span.SetAttributes(attribute.Int64("cagent.anthropic.tokens.counted", count))
@@ -958,7 +983,7 @@ func countAnthropicTokens(
 		params.Tools = toolParams
 	}
 
-	result, err := client.Messages.CountTokens(ctx, params)
+	result, err := client.Messages.CountTokens(ctx, params, contentModeOptions(ctx)...)
 	if err != nil {
 		return 0, err
 	}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/docker/docker-agent/pkg/evaluator"
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
@@ -34,7 +36,8 @@ type evaluatorClient struct {
 	modelOpts       options.ModelOptions
 }
 
-func (p *evaluatorClient) connection(ctx context.Context) (*http.Client, string, string, error) {
+// connection returns the HTTP client, endpoint and credential; apiKey reports a provider API key rather than a bearer token.
+func (p *evaluatorClient) connection(ctx context.Context) (client *http.Client, endpoint, token string, apiKey bool, err error) {
 	if gateway := p.modelOpts.Gateway(); gateway != "" {
 		u, _ := url.Parse(p.endpoint)
 		gatewayURL, _ := url.Parse(gateway)
@@ -43,29 +46,31 @@ func (p *evaluatorClient) connection(ctx context.Context) (*http.Client, string,
 		cfg := &latest.ModelConfig{Provider: p.provider, Model: p.model, BaseURL: p.baseURL}
 		connection, err := base.NewGatewayClient(ctx, p.env, gatewayURL.String(), p.baseURL, u.EscapedPath(), cfg, &p.modelOpts, httpclient.WithHeader("X-Cagent-Evaluator", "1"))
 		if err != nil {
-			return nil, "", "", requestError(ctx, "failed to authenticate evaluator gateway")
+			return nil, "", "", false, requestError(ctx, "failed to authenticate evaluator gateway")
 		}
 		connection.HTTPClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		return connection.HTTPClient, connection.BaseURL, connection.AuthToken, nil
+		return connection.HTTPClient, connection.BaseURL, connection.AuthToken, false, nil
 	}
 	if source := p.modelOpts.TokenSource(); source != nil {
 		token, err := source(ctx)
 		if err != nil {
-			return nil, "", "", requestError(ctx, "failed to resolve evaluator credentials")
+			return nil, "", "", false, requestError(ctx, "failed to resolve evaluator credentials")
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, "", "", err
+			return nil, "", "", false, err
 		}
-		return p.client, p.endpoint, token, nil
+		return p.client, p.endpoint, token, false, nil
 	}
-	token, ok := p.env.Get(ctx, p.tokenKey)
-	if err := ctx.Err(); err != nil {
-		return nil, "", "", err
+	for _, key := range catalog.TokenKeys(p.provider, p.tokenKey) {
+		token, _ := p.env.Get(ctx, key)
+		if err := ctx.Err(); err != nil {
+			return nil, "", "", false, err
+		}
+		if strings.TrimSpace(token) != "" {
+			return p.client, p.endpoint, token, true, nil
+		}
 	}
-	if !ok || strings.TrimSpace(token) == "" {
-		return nil, "", "", errors.New("evaluator API key is missing")
-	}
-	return p.client, p.endpoint, token, nil
+	return nil, "", "", false, errors.New("evaluator API key is missing")
 }
 
 func (p *evaluatorClient) evaluate(ctx context.Context, state any, encode func(json.RawMessage) ([]byte, error), result func(json.RawMessage, evaluator.UsageRecord) (*evaluator.Result, error)) (*evaluator.Result, error) {
@@ -89,7 +94,7 @@ func (p *evaluatorClient) evaluate(ctx context.Context, state any, encode func(j
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	client, endpoint, token, err := p.connection(ctx)
+	client, endpoint, token, apiKey, err := p.connection(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +102,11 @@ func (p *evaluatorClient) evaluate(ctx context.Context, state any, encode func(j
 	if err != nil {
 		return nil, errors.New("failed to construct evaluator request")
 	}
-	if token != "" {
+	switch {
+	case token == "":
+	case apiKey && p.provider == "google":
+		req.Header.Set("X-Goog-Api-Key", token)
+	default:
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -121,19 +130,28 @@ func (p *evaluatorClient) evaluate(ctx context.Context, state any, encode func(j
 	decodeErr := json.Unmarshal(body, &response)
 	var model string
 	modelErr := json.Unmarshal(response.Model, &model)
+	if strings.TrimSpace(model) == "" && p.provider == "google" {
+		model = p.model
+	}
 	if strings.TrimSpace(model) != "" {
 		record.Model = model
 	}
 	var usageErr error
 	if decodeErr == nil {
-		if p.provider == "openai" {
+		switch p.provider {
+		case "openai":
 			record.Usage, usageErr = reportedOpenAIUsage(response.Usage)
-		} else {
+		case "google":
+			record.Usage, usageErr = reportedGoogleUsage(response.Usage)
+		default:
 			record.Usage, usageErr = reportedUsage(response.Usage)
 		}
 		record.Cost = p.estimateCost(model, record.Usage)
 	}
 	if resp.StatusCode != http.StatusOK {
+		if reason := p.blockedStatus(resp.StatusCode, body); reason != "" {
+			return nil, blockedError(reason)
+		}
 		return nil, fmt.Errorf("evaluator returned HTTP status %d", resp.StatusCode)
 	}
 	if decodeErr != nil || (len(response.Model) != 0 && modelErr != nil) {
@@ -146,7 +164,36 @@ func (p *evaluatorClient) evaluate(ctx context.Context, state any, encode func(j
 		// Untrustworthy accounting must stop the run, not select a fallback.
 		return nil, &evaluator.TerminalError{Err: usageErr}
 	}
+	if response.PromptFeedback != nil && p.provider == "google" && response.PromptFeedback.BlockReason != "" {
+		return nil, blockedError(response.PromptFeedback.BlockReason)
+	}
 	return result(response.Answers, record)
+}
+
+// Decisions input-safety reasons; anything else is not echoed back.
+var blockReasons = []string{"safety", "other", "blocklist", "prohibited_content", "image_safety", "content_blocked"}
+
+func blockedError(reason string) error {
+	if !slices.Contains(blockReasons, reason) {
+		return errors.New("evaluator input was blocked by provider filters")
+	}
+	return fmt.Errorf("evaluator input was blocked by provider filters (%s)", reason)
+}
+
+// blockedStatus returns the documented safety code of a Google 400, or "".
+func (p *evaluatorClient) blockedStatus(status int, body []byte) string {
+	if p.provider != "google" || status != http.StatusBadRequest {
+		return ""
+	}
+	var failure struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(body, &failure) != nil || !slices.Contains(blockReasons, failure.Error.Code) {
+		return ""
+	}
+	return failure.Error.Code
 }
 
 // Preserve cancellation identity without exposing transport errors or URLs.

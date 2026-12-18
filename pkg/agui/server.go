@@ -29,18 +29,18 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
+	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -50,13 +50,14 @@ const (
 	Path = "/ag-ui"
 
 	// sessionOrigin marks the sessions this server may resume.
-	sessionOrigin = "ag-ui"
+	sessionOrigin = session.OriginAGUI
 	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
 
-	// maxRequestBytes bounds a RunAgentInput: clients resend their history.
-	maxRequestBytes = 8 << 20
+	// defaultMaxRequestBytes bounds a RunAgentInput, history included; the
+	// attachments of messages the thread holds need not be resent.
+	defaultMaxRequestBytes int64 = 32 << 20
 
 	// runDrainTimeout bounds how long shutdown waits for canceled runs.
 	runDrainTimeout = 10 * time.Second
@@ -85,36 +86,21 @@ type RunOptions struct {
 	// Elicitation lets the client answer the elicitations of the thread's
 	// tools, through an interrupt; otherwise they are declined.
 	Elicitation bool
+	// MaxRequestBytes bounds a request body; zero or less means 32 MiB.
+	MaxRequestBytes int64
+	// SharedState gives the thread's agents the client's state and tools to
+	// change it; otherwise the state is ignored, with a warning.
+	SharedState bool
 }
 
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
 	slog.DebugContext(ctx, "Starting AG-UI server", "source", agentFilename, "agent", agentName, "addr", ln.Addr().String())
 
-	agentSource, err := sources.Resolve(agentFilename, nil)
+	loaded, err := serveteam.Load(ctx, agentFilename, agentName, runConfig, options.CLISafety, options.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return fmt.Errorf("failed to load agents: %w", err)
-	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	selectedAgent, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(options.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if options.OnSafetyPolicy != nil {
-		options.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
 
 	expandedSessionDB, err := pathx.ExpandHomeDir(sessionDB)
 	if err != nil {
@@ -139,9 +125,10 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return err
 	}
 
-	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
+	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -159,6 +146,7 @@ type server struct {
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
 	approvals    *approvals
+	sharedState  bool
 	drainTimeout time.Duration
 	// runtimeOpts adds options to the runtime of each run.
 	runtimeOpts func() []runtime.Opt
@@ -188,6 +176,11 @@ func newServer(t *team.Team, agentName string, store session.Store, safety serve
 
 // handler serves the endpoint for a listener bound to addr.
 func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
+	return routeHandler(options, addr, s.handleRun)
+}
+
+// routeHandler serves run behind the middlewares of the endpoint.
+func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
@@ -204,9 +197,13 @@ func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error
 		e.Use(echo.WrapMiddleware(httpsec.BearerAuth(options.AuthToken)))
 	}
 	e.Use(echolog.RedactedRequestLogger())
-	e.Use(middleware.BodyLimit(strconv.Itoa(maxRequestBytes)))
+	limit := options.MaxRequestBytes
+	if limit <= 0 {
+		limit = defaultMaxRequestBytes
+	}
+	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
 
-	e.POST(Path, s.handleRun, requireJSON)
+	e.POST(Path, run, requireJSON)
 
 	var handler http.Handler = e
 	// Without a token, only the Host check stops a DNS-rebinding page.
@@ -295,8 +292,15 @@ func (s *server) handleRun(c echo.Context) error {
 		}
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
+	// A server that ignores the state accepts any: the client sends it anyway.
+	if s.sharedState && in.stateSize > maxStateBytes {
+		return writeError(c, http.StatusBadRequest, fmt.Sprintf("state: the state is larger than %d bytes", maxStateBytes))
+	}
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
+	}
+	if status, err := s.checkToolNames(c.Request().Context(), in.tools); err != nil {
+		return writeError(c, status, err.Error())
 	}
 
 	if !s.beginRun() {
@@ -348,34 +352,46 @@ func (s *server) handleRun(c echo.Context) error {
 	var abandoned pausedCalls
 	if abandoning {
 		var unknown []string
-		abandoned, unknown = s.approvals.takeAbandoned(in.threadID, in.resume)
+		abandoned, unknown = s.approvals.abandonedOf(in.threadID, in.resume)
 		for _, id := range unknown {
 			// Lost in a restart, or already abandoned: nothing waits for it.
 			slog.WarnContext(ctx, "Ignoring a cancelled AG-UI interrupt the server does not know", "thread_id", in.threadID, "interrupt_id", id)
 		}
 	}
 
-	if abandoning && len(in.newMessages) == 0 {
-		writeAbandoned(c, in, sessionID, abandoned)
+	if abandoning && len(in.newMessages) == 0 && len(in.toolResults) == 0 {
+		s.approvals.dropAbandoned(in.threadID, in.resume)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	}
-	sess, err := s.resolveSession(ctx, sessionID, in)
+	sess, answered, err := s.resolveSession(ctx, sessionID, in)
 	switch {
 	case errors.Is(err, errThreadUnavailable):
 		return writeError(c, http.StatusConflict, err.Error())
 	case errors.Is(err, errNoNewMessage) && abandoning:
-		writeAbandoned(c, in, sessionID, abandoned)
+		s.approvals.dropAbandoned(in.threadID, in.resume)
+		s.writeAbandoned(c, in, sessionID, abandoned)
 		return nil
 	case errors.Is(err, errNoNewMessage):
 		return writeError(c, http.StatusBadRequest, err.Error())
+	case errors.As(err, new(*inputError)):
+		return writeError(c, http.StatusBadRequest, err.Error())
+	case errors.Is(err, errStoreAnswers):
+		return writeError(c, http.StatusInternalServerError, err.Error())
 	case err != nil:
 		slog.ErrorContext(ctx, "Failed to resolve AG-UI session", "thread_id", in.threadID, "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to load the thread")
 	}
 
+	var state *sharedState
+	if s.sharedState {
+		state = newSharedState(in.state, in.stateUnset)
+		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
+	}
 	gate := &pauseGate{sessionID: sess.ID}
+	appContext := newRunContext(in.context)
 	opts := []runtime.Opt{
-		runtime.WithCurrentAgent(s.agentName),
+		runtime.WithCurrentAgent(s.runAgent(answered)),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
 		runtime.WithSessionStore(s.store),
 		// Same tracer scope as the CLI, or runtime spans are no-ops.
@@ -383,6 +399,12 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
+		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
+		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
+	}
+	if state != nil {
+		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
@@ -393,15 +415,45 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
-	owned = false
-	run := s.startRun(ctx, rt, sess, release)
-	run.gate = gate
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
+		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
+	s.withInput(tr, state, in)
+	// Snapshot history before RunStream can append this run's own calls.
+	s.trackCalls(ctx, tr, sess, in.callIDs)
+	tr.stored(answered)
+
+	owned = false
+	run := s.startRun(ctx, rt, sess, release)
+	run.gate, run.state, run.context = gate, state, appContext
 	s.stream(c, run, tr, in)
 	return nil
+}
+
+// withInput gives tr the warnings about the input and the run's shared state
+// to stream, or warns that the server ignores the state the client sent.
+func (s *server) withInput(tr *translator, state *sharedState, in *runInput) {
+	for _, w := range in.warnings.list {
+		tr.warnInput(w)
+	}
+	tr.omittedWarnings += in.warnings.omitted
+	tr.state = state
+	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
+		tr.warn(stateDisabledWarning)
+	}
+}
+
+// runAgent returns the agent a run starts with: the entry agent, or the agent
+// whose turn the run continues.
+func (s *server) runAgent(a *answers) string {
+	if a.agent != "" {
+		if _, err := s.team.Agent(a.agent); err == nil {
+			return a.agent
+		}
+	}
+	return s.agentName
 }
 
 // startRun starts the run of sess. It keeps the values of the request (trace)
@@ -440,6 +492,14 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if err := s.checkNoNewMessage(ctx, in); err != nil {
 		return false, writeResumeError(c, err)
 	}
+	if err := checkMedia(run.sess, in); err != nil {
+		return false, writeError(c, http.StatusBadRequest, err.Error())
+	}
+	// The parked session recorded the calls of its run when it paused.
+	answered, err := matchToolResults(run.sess, in.toolResults)
+	if err != nil {
+		return false, writeError(c, http.StatusBadRequest, err.Error())
+	}
 	if taken, expired := s.approvals.take(run, time.Now()); !taken {
 		if expired {
 			run.cancelAndDrain()
@@ -448,7 +508,25 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return s.noPendingInterrupt(c, in)
 	}
 
-	// Before the grant: a resume rejected here changes nothing.
+	// First: the only step a replay of this resume finds done (the results
+	// are then history), so a failure leaves nothing acted on.
+	if err := s.storeAnswers(ctx, run.sess, in.threadID, answered); err != nil {
+		if !s.approvals.park(run) {
+			run.cancelAndDrain()
+		}
+		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
+	}
+
+	// Either an elicitation answer or an approval can unblock the runtime.
+	resumed := ""
+	if run.approval != nil {
+		resumed = run.approval.toolCallID
+	}
+	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.trackCalls(ctx, tr, run.sess, in.callIDs)
+
+	// Before the grant: a resume rejected here leaves only the answers stored,
+	// which its replay finds as history.
 	lost, delivered := run.answerElicitations(in.resume)
 	if len(lost) > 0 && !delivered {
 		if !s.approvals.park(run) {
@@ -475,12 +553,23 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		run.sess.AppendPermissionAllow(run.approval.grant)
 	}
-	resumed := ""
+	// The input is the baseline of the resumed run: the application may have
+	// changed the state while the run was paused.
+	dropped := 0
+	if run.state != nil {
+		dropped = run.state.reset(in.state, in.stateUnset)
+	}
+	if run.context != nil {
+		run.context.set(in.context)
+	}
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
-		resumed = run.approval.toolCallID
 	}
-	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.withInput(tr, run.state, in)
+	if dropped > 0 {
+		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
+	}
+	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an
 		// entry it cannot use, and warn. The tool reports its own result.
@@ -520,7 +609,12 @@ func (s *server) checkNoNewMessage(ctx context.Context, in *runInput) error {
 		slog.ErrorContext(ctx, "Failed to load AG-UI session", "thread_id", in.threadID, "error", err)
 		return &resumeError{status: http.StatusInternalServerError, message: "failed to load the thread"}
 	}
-	if _, err := nextPrompt(stored.Clone(), in.newMessages); !errors.Is(err, errNoNewMessage) {
+	sess := stored.Clone()
+	// Checked first: nextPrompt would materialize the new messages.
+	if len(freshMessages(sess, in.newMessages)) > 0 {
+		return badResume("messages: a resume cannot send a new user message")
+	}
+	if _, _, err := nextPrompt(sess, in.newMessages); !errors.Is(err, errNoNewMessage) {
 		return badResume("messages: a resume cannot send a new user message")
 	}
 	return nil
@@ -546,10 +640,10 @@ func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID 
 
 // resolveSession returns the session of the thread, ending on the prompt of
 // the run, and creates it for an unknown threadId.
-func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, error) {
+func (s *server) resolveSession(ctx context.Context, sessionID string, in *runInput) (*session.Session, *answers, error) {
 	a, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	limits := []session.Opt{
 		session.WithMaxIterations(a.MaxIterations()),
@@ -563,11 +657,41 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 	case err == nil:
 		// Some stores hand out their own object: never append to it directly.
 		sess := stored.Clone()
-		prompt, err := nextPrompt(sess, in.newMessages)
-		if err != nil {
-			return nil, err
+		if err := checkMedia(sess, in); err != nil {
+			return nil, nil, &inputError{err}
 		}
-		hideRejectedPrompts(sess)
+		answered, err := matchToolResults(sess, in.toolResults)
+		if err != nil {
+			return nil, nil, &inputError{err}
+		}
+		prompt, warnings, err := nextPrompt(sess, in.newMessages)
+		switch {
+		case err == nil:
+		case !errors.Is(err, errNoNewMessage):
+			return nil, nil, err
+		case answered.given > 0:
+			// The results are what the run answers.
+		case answered.history && len(answered.results) == 0 && endsOnToolResult(sess):
+			// A retry of a run that stored its results but no output.
+		default:
+			return nil, nil, err
+		}
+		if prompt == nil && answered.given == 0 {
+			// A retry: nothing to store, and nothing left unanswered.
+			answered = &answers{restream: answered.restream}
+		}
+		if prompt == nil {
+			// A handoff moved only the previous runtime's agent.
+			answered.agent = turnAgent(sess)
+			sess.ContinuesTurn = true
+		}
+		answered.warnings = append(answered.warnings, warnings...)
+		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
+			return nil, nil, err
+		}
+		// Associate stored hook errors with their prompts before moving a retry.
+		hideRejectedPrompts(sess, prompt)
+		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -577,21 +701,33 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.NonInteractive = true
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
-		sess.AddMessage(prompt)
-		return sess, nil
+		sess.ClientTools = in.tools
+		if prompt != nil && !reusedPrompt {
+			sess.AddMessage(prompt)
+		}
+		return sess, answered, nil
 
 	case !errors.Is(err, session.ErrNotFound):
-		return nil, fmt.Errorf("look up AG-UI session: %w", err)
+		return nil, nil, fmt.Errorf("look up AG-UI session: %w", err)
 	}
 
 	// The ID may belong to a session created through another entry point.
 	switch _, err := s.store.GetSession(ctx, sessionID); {
 	case err == nil:
-		return nil, errThreadUnavailable
+		return nil, nil, errThreadUnavailable
 	case !errors.Is(err, session.ErrNotFound):
-		return nil, fmt.Errorf("check AG-UI threadId: %w", err)
+		return nil, nil, fmt.Errorf("check AG-UI threadId: %w", err)
 	}
 
+	if len(in.toolResults) > 0 {
+		return nil, nil, &inputError{fmt.Errorf("messages: tool call %q is unknown on this thread", in.toolResults[0].toolCallID)}
+	}
+	if len(in.newMessages) == 0 {
+		return nil, nil, errNoNewMessage
+	}
+	if err := checkMedia(nil, in); err != nil {
+		return nil, nil, &inputError{err}
+	}
 	sess := session.New(append(limits,
 		session.WithID(sessionID),
 		session.WithOrigin(sessionOrigin),
@@ -600,15 +736,55 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		session.WithToolApproval(s.approvals.enabled),
 		session.WithWorkingDir(s.workingDir),
 	)...)
+	sess.ClientTools = in.tools
+	markRecorded(sess)
 	rememberBatch(sess, in.newMessages)
-	sess.AddMessage(promptOf(in.newMessages))
-	return sess, nil
+	prompt, warnings := promptOf(in.newMessages)
+	sess.AddMessage(prompt)
+	return sess, &answers{warnings: warnings}, nil
 }
 
-// nextPrompt returns the prompt of a run on a stored thread. The runtime
-// announces and stores it, and submits it to the user_prompt_submit hooks:
-// every user text reaches the model through a prompt.
-func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, error) {
+// inputError is input the thread's state refuses.
+type inputError struct{ error }
+
+func (e *inputError) Unwrap() error { return e.error }
+
+// endsOnToolResult reports whether the last message of the thread is a tool
+// result.
+func endsOnToolResult(sess *session.Session) bool {
+	msgs := sess.OwnMessages()
+	return len(msgs) > 0 && msgs[len(msgs)-1].Message.Role == chat.MessageRoleTool
+}
+
+// nextPrompt returns the prompt of a run on a stored thread, and warnings
+// about the parts it skips. The runtime announces and stores it, and submits
+// it to the user_prompt_submit hooks: every user text reaches the model
+// through a prompt.
+func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message, []string, error) {
+	if fresh := freshMessages(sess, trailing); len(fresh) > 0 {
+		rememberBatch(sess, fresh)
+		prompt, warnings := promptOf(fresh)
+		return prompt, warnings, nil
+	}
+
+	// A retry reuses the stored prompt, including its attachments and identity.
+	for _, item := range slices.Backward(sess.Messages) {
+		switch {
+		case item.IsSubSession():
+			return nil, nil, errNoNewMessage
+		case item.IsMessage():
+			m := item.Message
+			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
+				return nil, nil, errNoNewMessage
+			}
+			return m, nil, nil
+		}
+	}
+	return nil, nil, errNoNewMessage
+}
+
+// freshMessages returns the trailing user messages the thread does not hold.
+func freshMessages(sess *session.Session, trailing []userMessage) []userMessage {
 	batches := storedBatches(sess)
 	known := make(map[string]bool)
 	for _, m := range sess.GetAllMessages() {
@@ -626,25 +802,32 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			fresh = trailing[i+1:]
 		}
 	}
-	if len(fresh) > 0 {
-		rememberBatch(sess, fresh)
-		return promptOf(fresh), nil
-	}
+	return fresh
+}
 
-	// A retry resends a prompt whose run stored no output: submit it again.
-	for _, item := range slices.Backward(sess.Messages) {
-		switch {
-		case item.IsSubSession():
-			return nil, errNoNewMessage
-		case item.IsMessage():
-			m := item.Message
-			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
-				return nil, errNoNewMessage
-			}
-			return promptOf([]userMessage{{id: m.Message.MessageID, text: m.Message.Content}}), nil
+// checkMedia bounds the media parts a request adds to the thread, before any
+// is materialized. History is not counted: clients resend it as it was. A
+// nil sess is a new thread.
+func checkMedia(sess *session.Session, in *runInput) error {
+	fresh := in.newMessages
+	var pending []pendingCall
+	if sess != nil {
+		fresh = freshMessages(sess, in.newMessages)
+		pending, _, _ = pendingFrontendCalls(sess)
+	}
+	n := 0
+	for _, m := range fresh {
+		n += countMedia(m.parts)
+	}
+	for _, m := range in.toolResults {
+		if slices.ContainsFunc(pending, func(p pendingCall) bool { return p.wire == m.toolCallID }) {
+			n += countMedia(m.parts)
 		}
 	}
-	return nil, errNoNewMessage
+	if n > maxMediaParts {
+		return fmt.Errorf("messages: at most %d media parts are accepted per request", maxMediaParts)
+	}
+	return nil
 }
 
 // storedBatches returns the batches of the thread: an ID counts only once
@@ -683,33 +866,58 @@ func rememberBatch(sess *session.Session, messages []userMessage) {
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
 // history. Only this run's copy changes: the store keeps them.
-func hideRejectedPrompts(sess *session.Session) {
+func hideRejectedPrompts(sess *session.Session, retry *session.Message) {
 	for i, item := range sess.Messages {
-		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		m := item.Message
+		if m == nil || m == retry || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
+		blocked := false
+		accepted := sess.PromptAccepted(m)
 		for _, next := range sess.Messages[i+1:] {
-			if next.IsMessage() || next.IsSubSession() {
+			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
+				accepted = true
+				break
+			}
+			if next.IsMessage() {
 				break
 			}
 			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
-				sess.Messages[i].Message = nil
-				break
+				blocked = true
 			}
+		}
+		if blocked && !accepted {
+			sess.Messages[i].Message = nil
 		}
 	}
 }
 
-// promptOf merges user messages into one prompt, so the hooks see all of it.
-func promptOf(messages []userMessage) *session.Message {
-	texts := make([]string, len(messages))
-	for i, m := range messages {
-		texts[i] = m.text
+// movePromptToEnd reuses the prompt already present in a private session clone
+// for a retry. Moving it behind the failed run's error makes it the live turn
+// without adding a second copy to the model conversation.
+func movePromptToEnd(sess *session.Session, prompt *session.Message) bool {
+	for i, item := range sess.Messages {
+		if item.Message != prompt {
+			continue
+		}
+		sess.Messages = append(slices.Delete(sess.Messages, i, i+1), item)
+		return true
 	}
-	prompt := session.UserMessage(strings.Join(texts, "\n\n"))
+	return false
+}
+
+// promptOf merges user messages into one prompt, so the hooks see all of its
+// text. Their parts keep the wire order. It returns warnings about the parts
+// it skips.
+func promptOf(messages []userMessage) (*session.Message, []string) {
+	var a attachments
+	for _, m := range messages {
+		a.add(m.index, m.parts)
+	}
+	prompt := session.UserMessage(strings.Join(a.texts, "\n\n"), a.multiContent()...)
 	// Keeps the client ID so a resent message is recognised.
 	prompt.Message.MessageID = messages[len(messages)-1].id
-	return prompt
+	return prompt, a.warnings
 }
 
 type runner interface {
@@ -730,8 +938,6 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	reqCtx := c.Request().Context()
 	unbind := context.AfterFunc(reqCtx, run.cancel)
 
-	// The SDK writer refuses a canceled context and logs every failed write.
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	writeCtx := context.WithoutCancel(reqCtx)
 	writable, parked := true, false
 	write := func(evts []events.Event) {
@@ -742,16 +948,19 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 			// Not a write failure: the client is still there.
 			if err := ev.Validate(); err != nil {
 				slog.ErrorContext(reqCtx, "Dropped an invalid AG-UI event", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+				tr.delivered(ev)
 				continue
 			}
-			if err := writer.WriteEvent(writeCtx, w, ev); err != nil {
-				slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
-				writable = false
-				// The client is gone: stop the run, keep draining it. A parked
-				// run waits for a resume, which may come from another client.
-				if !parked {
-					run.cancel()
-				}
+			err := deliver(writeCtx, w, tr, ev)
+			if err == nil {
+				continue
+			}
+			slog.DebugContext(reqCtx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
+			writable = false
+			// The client is gone: stop the run, keep draining it. A parked
+			// run waits for a resume, which may come from another client.
+			if !parked {
+				run.cancel()
 			}
 		}
 	}
@@ -849,20 +1058,61 @@ func (s *server) stream(c echo.Context, run *liveRun, tr *translator, in *runInp
 	}
 }
 
-func openStream(c echo.Context) *echo.Response {
+func openStream(c echo.Context) sseStream {
 	w := c.Response()
 	w.Header().Set(echo.HeaderContentType, "text/event-stream")
 	w.Header().Set(echo.HeaderCacheControl, "no-cache")
 	w.Header().Set(echo.HeaderConnection, "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	w.Flush()
-	return w
+	// The SDK writer logs every failed write.
+	return sseStream{w: w, flusher: errFlusher(w.Writer), writer: sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))}
+}
+
+// errFlusher flushes the innermost writer: echo's Response (also added by
+// WrapMiddleware) and otelhttp's wrapper, even its FlushError, drop flush
+// errors. Neither buffers.
+func errFlusher(w http.ResponseWriter) *http.ResponseController {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return http.NewResponseController(w)
+		}
+		w = u.Unwrap()
+	}
+}
+
+// sseStream is a response the SDK writer flushes with an error: echo's Flush
+// drops it, and a frame left in the buffer did not reach the client.
+type sseStream struct {
+	w       *echo.Response
+	flusher *http.ResponseController
+	writer  *sse.SSEWriter
+}
+
+func (s sseStream) Write(p []byte) (int, error) { return s.w.Write(p) }
+
+func (s sseStream) Flush() error { return s.flusher.Flush() }
+
+// send writes ev and flushes it. The SDK writer refuses a canceled context.
+func (s sseStream) send(ctx context.Context, ev events.Event) error {
+	return s.writer.WriteEvent(ctx, s, ev)
+}
+
+// deliver sends ev and, once it is flushed, confirms its state change.
+func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) error {
+	if err := w.send(ctx, ev); err != nil {
+		return err
+	}
+	tr.delivered(ev)
+	return nil
 }
 
 // writeAbandoned answers the calls an abandoned interrupt left pending, in a
 // run with nothing else to do.
-func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
+func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
+	s.withInput(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 
@@ -870,9 +1120,8 @@ func writeAbandoned(c echo.Context, in *runInput, sessionID string, pending paus
 func writeStream(c echo.Context, in *runInput, evts []events.Event) {
 	w := openStream(c)
 	ctx := c.Request().Context()
-	writer := sse.NewSSEWriter().WithLogger(slog.New(slog.DiscardHandler))
 	for _, ev := range evts {
-		if err := writer.WriteEvent(context.WithoutCancel(ctx), w, ev); err != nil {
+		if err := w.send(context.WithoutCancel(ctx), ev); err != nil {
 			slog.DebugContext(ctx, "AG-UI stream closed", "thread_id", in.threadID, "event_type", ev.Type(), "error", err)
 			return
 		}

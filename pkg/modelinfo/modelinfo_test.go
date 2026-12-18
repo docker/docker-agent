@@ -372,6 +372,8 @@ func TestIsOpenAIVendor(t *testing.T) {
 		{"case-insensitive provider", "OpenAI", "gpt-5.6", true},
 		{"xai is not openai even with a gpt-5.6-shaped model", "xai", "gpt-5.6", false},
 		{"mistral is not openai even with a gpt-5.6-shaped model", "mistral", "gpt-5.6-sol", false},
+		{"gateway with qualified model", "openrouter", "openai/gpt-5.6", true},
+		{"gateway with unqualified model", "openrouter", "gpt-5.6", false},
 		{"vercel with openai/ qualified model is openai", "vercel", "openai/gpt-5.6-sol", true},
 		{"vercel without the qualifier is not openai", "vercel", "gpt-5.6", false},
 		{"vercel with an unrelated vendor's model is not openai", "vercel", "anthropic/claude-sonnet-5.5", false},
@@ -655,31 +657,6 @@ func TestUsesThinkingLevel(t *testing.T) {
 		t.Run("no:"+m, func(t *testing.T) {
 			t.Parallel()
 			assert.Falsef(t, UsesThinkingLevel(m), "%q should not match", m)
-		})
-	}
-}
-
-func TestGeminiRejectsThinkingBudget(t *testing.T) {
-	t.Parallel()
-
-	match := []string{
-		"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon",
-		"gemini-4.1-neon", "gemini-4-hydrogen@eu", "google/gemini-4-neon", "gemini-5-foo",
-	}
-	noMatch := []string{
-		"gemini-3-pro", "gemini-3-flash-preview", "gemini-3.8-flash",
-		"gemini-2.5-flash", "gemini-2.5-pro", "openai/gemini-4-hydrogen", "",
-	}
-	for _, m := range match {
-		t.Run(m, func(t *testing.T) {
-			t.Parallel()
-			assert.Truef(t, GeminiRejectsThinkingBudget(m), "%q should reject thinkingBudget", m)
-		})
-	}
-	for _, m := range noMatch {
-		t.Run("no:"+m, func(t *testing.T) {
-			t.Parallel()
-			assert.Falsef(t, GeminiRejectsThinkingBudget(m), "%q should not reject thinkingBudget", m)
 		})
 	}
 }

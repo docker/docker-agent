@@ -26,6 +26,8 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/push"
+
+	"github.com/docker/docker-agent/pkg/httpclient"
 )
 
 const (
@@ -47,9 +49,6 @@ var (
 	errRequestFailed       = errors.New("request failed")
 
 	tokenHeader = http.CanonicalHeaderKey("A2A-Notification-Token")
-
-	// RFC 6598 shared address space; some clouds expose metadata services there.
-	sharedAddressSpace = netip.MustParsePrefix("100.64.0.0/10")
 )
 
 // Config configures a Sender.
@@ -189,14 +188,7 @@ func guardDial(blocked func(netip.Addr) bool) func(string, string, syscall.RawCo
 }
 
 func isBlockedIP(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	return ip.IsLoopback() ||
-		ip.IsPrivate() ||
-		ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() ||
-		ip.IsMulticast() ||
-		sharedAddressSpace.Contains(ip)
+	return !httpclient.IsPublicIP(net.IP(ip.Unmap().AsSlice()))
 }
 
 // checkRedirect keeps deliveries on the registered origin. Elsewhere Go would

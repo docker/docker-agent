@@ -11,7 +11,7 @@ models:
 
   gemini:
     provider: google
-    model: gemini-2.5-flash
+    model: gemini-4-hydrogen
     max_tokens: 8000
 
 agents:

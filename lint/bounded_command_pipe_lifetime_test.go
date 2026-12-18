@@ -154,25 +154,11 @@ func TestBoundedCommandPipeLifetime(t *testing.T) {
 	files := coptest.ProgramFiles{
 		"go.mod":                     "module github.com/docker/docker-agent\n\ngo 1.27\n",
 		"pkg/shellpath/shellpath.go": `package shellpath; func DetectShell() (string, []string) { return "sh", []string{"-c"} }`,
-	}
-	for i, tc := range tests {
-		files[fmt.Sprintf("case%d/sample.go", i)] = `package p
+		"cases/helpers.go": `package p
 import (
     "context"
     "io"
-    "os"
-    ex "os/exec"
-    "syscall"
-    "time"
-    sp "github.com/docker/docker-agent/pkg/shellpath"
 )
-var _ = os.Open
-var _ = time.Second
-var _ = syscall.SIGKILL
-var _ = sp.DetectShell
-var _ = ex.CommandContext
-var _ = io.Discard
-
 func invoke(stop func() bool) { stop() }
 func mustRead(b []byte, _ error) []byte { return b }
 
@@ -189,8 +175,28 @@ func (fakeShell) DetectShell() (string, []string) { return "sh", nil }
 type fakeContext struct{}
 func (fakeContext) Close() error { return nil }
 func (fakeContext) Done() <-chan struct{} { return nil }
-func run(ctx, other context.Context, script string, done <-chan struct{}, fake fakeContext, enabled bool) { ` + tc.body + ` }
-`
+`,
+	}
+	for i, tc := range tests {
+		files[fmt.Sprintf("cases/case%d.go", i)] = fmt.Sprintf(`package p
+import (
+    "context"
+    "io"
+    "os"
+    ex "os/exec"
+    "syscall"
+    "time"
+    sp "github.com/docker/docker-agent/pkg/shellpath"
+)
+var _ = os.Open
+var _ = time.Second
+var _ = syscall.SIGKILL
+var _ = sp.DetectShell
+var _ = ex.CommandContext
+var _ = io.Discard
+
+func run%d(ctx, other context.Context, script string, done <-chan struct{}, fake fakeContext, enabled bool) { %s }
+`, i, tc.body)
 	}
 	dir := t.TempDir()
 	for name, source := range files {
@@ -211,10 +217,10 @@ func run(ctx, other context.Context, script string, done <-chan struct{}, fake f
 	for _, offense := range offenses {
 		assert.Equal(t, "Lint/BoundedCommandPipeLifetime", offense.CopName)
 		assert.Contains(t, offense.Message, "descendants keep the pipe open")
-		got[filepath.Base(filepath.Dir(offense.Pos.Filename))]++
+		got[filepath.Base(offense.Pos.Filename)]++
 	}
 	for i, tc := range tests {
-		assert.Equal(t, tc.want, got[fmt.Sprintf("case%d", i)], tc.name)
+		assert.Equal(t, tc.want, got[fmt.Sprintf("case%d.go", i)], tc.name)
 	}
 }
 

@@ -324,9 +324,9 @@ func truncateDir(dir string, contentWidth int) string {
 	return toolcommon.TruncateTextLeft(dir, contentWidth-4)
 }
 
-// pathEscaper renders line breaks visible instead of letting them split the
-// one-line header.
-var pathEscaper = strings.NewReplacer("\n", `\n`, "\r", `\r`)
+// pathEscaper renders line breaks and tabs visible instead of letting them
+// split or widen the one-line header.
+var pathEscaper = strings.NewReplacer("\n", `\n`, "\r", `\r`, "\t", `\t`)
 
 func (d *filePickerDialog) View() string {
 	dialogWidth, _, contentWidth := d.dialogSize()

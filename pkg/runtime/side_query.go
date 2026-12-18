@@ -50,9 +50,9 @@ func (r *LocalRuntime) PrepareSideQuery(ctx context.Context, sess *session.Sessi
 	if !ok {
 		return nil, errors.New("session store does not support /btw usage accounting")
 	}
-	// Keep item positions intact: compaction summaries refer to history indexes.
 	snapshot := session.New()
-	snapshot.Messages = sess.MessagesSnapshot()
+	snapshot.Messages = session.ConversationItems(sess.MessagesSnapshot())
+	// An unfinished reply still has a conversation position referenced by summaries.
 	for i, item := range snapshot.Messages {
 		if item.Message != nil && item.Message.Message.Role == chat.MessageRoleAssistant && item.Message.Message.FinishReason == "" && item.Message.Message.Usage == nil {
 			snapshot.Messages[i].Message = nil

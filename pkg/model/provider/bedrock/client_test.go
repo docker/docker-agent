@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -34,7 +35,7 @@ func TestConvertMessages_UserText(t *testing.T) {
 		Content: "Hello, world!",
 	}}
 
-	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	assert.Empty(t, system)
@@ -54,7 +55,7 @@ func TestConvertMessages_SystemExtraction(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "Hi"},
 	}
 
-	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	require.Len(t, bedrockMsgs, 1) // Only user message
 	require.Len(t, system, 1)      // System extracted
@@ -79,7 +80,7 @@ func TestConvertMessages_AssistantWithToolCalls(t *testing.T) {
 		}},
 	}}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	require.Len(t, bedrockMsgs[0].Content, 1)
@@ -101,7 +102,7 @@ func TestConvertMessages_ToolResult(t *testing.T) {
 		Content:    "Weather is sunny",
 	}}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	assert.Equal(t, types.ConversationRoleUser, bedrockMsgs[0].Role)
@@ -125,7 +126,7 @@ func TestConvertMessages_EmptyContent(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "   "},
 	}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 	// Both messages now produce user turns with empty or whitespace content blocks.
 	assert.Len(t, bedrockMsgs, 2)
 }
@@ -191,7 +192,7 @@ func TestConvertMessages_MultiContent(t *testing.T) {
 		},
 	}}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	require.Len(t, bedrockMsgs[0].Content, 2)
@@ -215,7 +216,7 @@ func TestConvertMessages_ConsecutiveToolResults(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "Continue"},
 	}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	// Expect: user, assistant, user (grouped tool results), user
 	require.Len(t, bedrockMsgs, 4)
@@ -276,6 +277,46 @@ func TestNewClient_BearerTokenRequest(t *testing.T) {
 	assert.Equal(t, "bedrock-runtime.eu-west-1.amazonaws.com", got.URL.Host)
 	assert.Equal(t, "Bearer test-api-key-12345", got.Header.Get("Authorization"))
 	assert.Empty(t, got.Header.Get("X-Amz-Date"), "no SigV4 signing")
+}
+
+// Sequential on purpose: it swaps the default logger. A model hook's request
+// can hold a hidden tool input, and Bedrock's error can quote it.
+func TestCreateChatCompletionStream_ContentCaptureOffLogsTheErrorTypeAlone(t *testing.T) {
+	const hiddenInput = "plain-sensitive-value-4821"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	cfg := &latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-v2", ProviderOpts: map[string]any{"region": "eu-west-1"}}
+	client, err := NewClient(t.Context(), cfg, environment.NewMapEnvProvider(map[string]string{"AWS_BEARER_TOKEN_BEDROCK": "test-token"}),
+		options.WithHTTPTransportWrapper(func(http.RoundTripper) http.RoundTripper {
+			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}, "X-Amzn-Errortype": []string{"ValidationException"}},
+					Body:       io.NopCloser(strings.NewReader(`{"message":"bad text: ` + hiddenInput + `"}`)), Request: req,
+				}, nil
+			})
+		}))
+	require.NoError(t, err)
+
+	for _, off := range []bool{true, false} {
+		logs.Reset()
+		ctx := t.Context()
+		if off {
+			ctx = genai.WithoutContentCapture(ctx)
+		}
+		_, err := client.CreateChatCompletionStream(ctx, []chat.Message{{Role: chat.MessageRoleUser, Content: "review " + hiddenInput}}, nil)
+		require.ErrorContains(t, err, hiddenInput, "the provider error quotes the request")
+
+		logged := logs.String()
+		assert.Contains(t, logged, "Bedrock ConverseStream failed")
+		if off {
+			assert.NotContains(t, logged, hiddenInput)
+		} else {
+			assert.Contains(t, logged, hiddenInput)
+		}
+	}
 }
 
 func TestNewClient_EndpointResolution(t *testing.T) {
@@ -922,6 +963,29 @@ func TestBuildInferenceConfig_SetsTempTopPWhenThinkingNotConfigured(t *testing.T
 	assert.InDelta(t, 0.9, *cfg.TopP, 0.01)
 }
 
+func TestBuildAdditionalModelRequestFields_TopKOnlyWithThinkingOff(t *testing.T) {
+	t.Parallel()
+
+	for name, budget := range map[string]*latest.ThinkingBudget{
+		"thinking off": nil,
+		"thinking on":  {Tokens: 16384},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client := bedrockThinkingClient("global.anthropic.claude-sonnet-4-6", budget)
+			client.ModelConfig.ProviderOpts = map[string]any{"top_k": 5}
+
+			fields := decodeRequestFields(t, client.buildAdditionalModelRequestFields())
+			if budget == nil {
+				assert.InDelta(t, 5, fields["top_k"], 0)
+			} else {
+				assert.Contains(t, fields, "thinking")
+				assert.NotContains(t, fields, "top_k")
+			}
+		})
+	}
+}
+
 func TestBuildInferenceConfig_SetsTempTopPWhenThinkingBudgetInvalid(t *testing.T) {
 	t.Parallel()
 
@@ -1083,7 +1147,7 @@ func TestConvertAssistantContent_WithThinkingBlocks(t *testing.T) {
 		ThinkingSignature: "sig_abc123",
 	}
 
-	blocks := convertAssistantContent(msg)
+	blocks := convertAssistantContent(msg, false)
 
 	// Should have thinking block first, then text block
 	require.Len(t, blocks, 2)
@@ -1113,7 +1177,7 @@ func TestConvertAssistantContent_WithoutThinkingBlocks(t *testing.T) {
 		// No ReasoningContent or ThinkingSignature
 	}
 
-	blocks := convertAssistantContent(msg)
+	blocks := convertAssistantContent(msg, false)
 
 	// Should only have text block
 	require.Len(t, blocks, 1)
@@ -1135,7 +1199,7 @@ func TestConvertAssistantContent_MissingSignature(t *testing.T) {
 		ThinkingSignature: "", // Missing signature
 	}
 
-	blocks := convertAssistantContent(msg)
+	blocks := convertAssistantContent(msg, false)
 
 	// Should only have text block (no thinking block without signature)
 	require.Len(t, blocks, 1)
@@ -1156,7 +1220,7 @@ func TestConvertAssistantContent_SignedEmptyIsNotRedacted(t *testing.T) {
 		ThinkingSignature: "sig_abc123",
 	}
 
-	blocks := convertAssistantContent(msg)
+	blocks := convertAssistantContent(msg, false)
 
 	require.Len(t, blocks, 2)
 	reasoningBlock, ok := blocks[0].(*types.ContentBlockMemberReasoningContent)
@@ -1247,7 +1311,7 @@ func TestConvertMessages_WithCaching(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "How are you?"},
 	}
 
-	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true)
+	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true, false)
 
 	// System should have text block + cache point
 	require.Len(t, system, 2)
@@ -1278,7 +1342,7 @@ func TestConvertMessages_WithoutCaching(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "Hello"},
 	}
 
-	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false)
+	bedrockMsgs, system := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, false)
 
 	// System should only have text block, no cache point
 	require.Len(t, system, 1)
@@ -1375,7 +1439,7 @@ func TestConvertMessages_EmptyWithCaching(t *testing.T) {
 	t.Parallel()
 
 	// Empty message list should not panic with caching enabled
-	bedrockMsgs, system := convertMessages(t.Context(), []chat.Message{}, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true)
+	bedrockMsgs, system := convertMessages(t.Context(), []chat.Message{}, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true, false)
 
 	assert.Empty(t, bedrockMsgs)
 	assert.Empty(t, system)
@@ -1388,7 +1452,7 @@ func TestConvertMessages_SingleMessageWithCaching(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "Hello"},
 	}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	// Single message should get a cache point appended
@@ -1408,7 +1472,7 @@ func TestConvertMessages_MultiContentWithCaching(t *testing.T) {
 		},
 	}}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true, false)
 
 	require.Len(t, bedrockMsgs, 1)
 	// 2 text blocks + cache point = 3 content blocks
@@ -1431,7 +1495,7 @@ func TestConvertMessages_ToolResultWithCaching(t *testing.T) {
 		{Role: chat.MessageRoleTool, ToolCallID: "tool-1", Content: "Result"},
 	}
 
-	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true)
+	bedrockMsgs, _ := convertMessages(t.Context(), msgs, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, true, false)
 
 	// Expect: user, assistant, user (tool result)
 	require.Len(t, bedrockMsgs, 3)

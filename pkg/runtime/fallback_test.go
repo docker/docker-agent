@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -62,6 +64,44 @@ func (p *countingProvider) BaseConfig() base.Config {
 	return cfg
 }
 func (p *countingProvider) MaxTokens() int { return 0 }
+
+// retryAfterProvider records when each attempt starts and fails the first
+// attempt with a mid-stream structured error carrying a Retry-After hint.
+type retryAfterProvider struct {
+	id     string
+	err    error
+	stream chat.MessageStream
+	calls  []time.Time
+	mu     sync.Mutex
+}
+
+func (p *retryAfterProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero(p.id) }
+func (p *retryAfterProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, time.Now())
+	n := len(p.calls)
+	p.mu.Unlock()
+	if n == 1 {
+		return &errorStream{err: p.err}, nil
+	}
+	return p.stream, nil
+}
+
+// errorStream returns err from Recv, modeling a failure that surfaces after the
+// provider has created the stream.
+type errorStream struct{ err error }
+
+func (s *errorStream) Recv() (chat.MessageStreamResponse, error) {
+	return chat.MessageStreamResponse{}, s.err
+}
+func (*errorStream) Close() {}
+
+func (p *retryAfterProvider) BaseConfig() base.Config {
+	cfg := base.Config{}
+	cfg.RebuildProvider = func(context.Context, *latest.ModelConfig, ...options.Opt) (provider.Provider, error) { return p, nil }
+	return cfg
+}
+func (p *retryAfterProvider) MaxTokens() int { return 0 }
 
 // Verify interface compliance
 var (
@@ -503,6 +543,56 @@ func TestFallback429WithoutFallbacksExhaustsRetries(t *testing.T) {
 	})
 }
 
+func TestFallbackHonorsRetryAfter(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		hint time.Duration
+		want time.Duration
+	}{
+		{name: "below cap", hint: 5 * time.Second, want: 5 * time.Second},
+		{name: "reported 330s is capped", hint: 330 * time.Second, want: 60 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				successStream := newStreamBuilder().
+					AddContent("Success after Retry-After").
+					AddStopWithUsage(10, 5).
+					Build()
+				primary := &retryAfterProvider{
+					id:     "primary/retry-after",
+					err:    &modelerrors.StatusError{StatusCode: http.StatusServiceUnavailable, RetryAfter: tc.hint, Err: errors.New("overloaded")},
+					stream: successStream,
+				}
+
+				root := agent.New("root", "test",
+					agent.WithModel(primary),
+					agent.WithFallbackRetries(1),
+				)
+				tm := team.New(team.WithAgents(root))
+				rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+				require.NoError(t, err)
+
+				sess := session.New(session.WithUserMessage("test"))
+				var gotContent bool
+				for ev := range rt.RunStream(t.Context(), sess) {
+					if choice, ok := ev.(*AgentChoiceEvent); ok && choice.Content == "Success after Retry-After" {
+						gotContent = true
+					}
+				}
+				assert.True(t, gotContent, "should receive content after retrying")
+				primary.mu.Lock()
+				calls := slices.Clone(primary.calls)
+				primary.mu.Unlock()
+				require.Len(t, calls, 2, "primary should be called twice")
+				assert.Equal(t, tc.want, calls[1].Sub(calls[0]), "retry should start after the Retry-After hint (capped)")
+			})
+		})
+	}
+}
+
 func TestFallback500RetryableWithBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -682,7 +772,7 @@ func TestFallbackExecutor_IdleWithoutAdmissionUsesOrdinaryClassification(t *test
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}, nil,
 	)
 
 	require.Error(t, err)
@@ -724,7 +814,7 @@ func TestFallbackExecutor_IdleRetryIsAdditionalImmediateRequest(t *testing.T) {
 	sink := &collectSink{}
 	allowance := &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}
 	result, used, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, allowance,
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error { return nil },
 	)
 
@@ -759,7 +849,7 @@ func TestFallbackExecutor_DeniedIdleRetryPreservesAllowanceAndEmitsNothing(t *te
 	admissionErr := errors.New("not admitted")
 
 	_, _, err := executor.execute(
-		t.Context(), a, modelProvider, nil, nil, session.New(), sink, allowance,
+		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error { return admissionErr },
 	)
 
@@ -792,7 +882,7 @@ func TestFallbackExecutor_CancellationBeforeIdleRetryAdmission(t *testing.T) {
 
 	_, _, err := executor.execute(
 		ctx, a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
 		func() error {
 			admissionChecks++
 			return nil
@@ -816,7 +906,7 @@ func TestFallbackExecutor_CancellationAfterIdleRetryAdmission(t *testing.T) {
 	admissionChecks := 0
 
 	_, _, err := executor.execute(
-		ctx, a, modelProvider, nil, nil, session.New(), sink, allowance,
+		ctx, a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
 		func() error {
 			admissionChecks++
 			cancel()
@@ -843,7 +933,7 @@ func TestFallbackExecutor_IdleRetryStopsForBudget(t *testing.T) {
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
-		&collectSink{}, &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
+		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
 		func() error {
 			admissionChecks++
 			return admissionErr

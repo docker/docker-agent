@@ -1,6 +1,6 @@
 ---
 title: "Coding Harnesses"
-description: "Delegate coding tasks to external AI coding CLIs (Claude Code, Codex, opencode, pi, Command Code) as sub-agents."
+description: "Delegate coding tasks to external AI coding CLIs (Claude Code, Codex, opencode, pi, Command Code, Antigravity) as sub-agents."
 keywords: docker agent, ai agents, features, coding harnesses
 weight: 50
 canonical: https://docs.docker.com/ai/docker-agent/features/harnesses/
@@ -8,7 +8,7 @@ canonical: https://docs.docker.com/ai/docker-agent/features/harnesses/
 
 ## Overview
 
-A **harness** agent delegates its work to an external coding CLI — `claude` (Claude Code), `codex` (OpenAI Codex), `opencode`, `pi`, or `cmd` (Command Code) — instead of calling a model API directly. The external CLI drives the coding loop while Docker Agent provides orchestration, hooks, permissions, and distribution.
+A **harness** agent delegates its work to an external coding CLI — `claude` (Claude Code), `codex` (OpenAI Codex), `opencode`, `pi`, `cmd` (Command Code), or `agy` (Antigravity) — instead of calling a model API directly. The external CLI drives the coding loop while Docker Agent provides orchestration, hooks, permissions, and distribution.
 
 ## Prerequisites
 
@@ -21,6 +21,7 @@ The external CLI must be installed and available on `PATH` before starting Docke
 | `opencode` | `opencode` | [opencode.ai](https://opencode.ai) |
 | `pi` | `pi` | Refer to the `pi` CLI documentation for installation instructions. |
 | `command-code` | `cmd` | [commandcode.ai](https://commandcode.ai) |
+| `antigravity` | `agy` | Refer to the Antigravity CLI (`agy`) documentation for installation instructions. |
 
 Docker Agent will report an error at session start if the required binary is not found. The `claude-code` harness additionally needs the CLI to be logged in — see [Authentication](#authentication-claude-subscription-no-api-key) below.
 
@@ -42,9 +43,9 @@ Harness agents do **not** need a `model:` field — the external CLI manages its
 
 | Field | Applies to | Type | Description |
 | --- | --- | --- | --- |
-| `type` | all | string | **Required.** One of `claude-code`, `codex`, `opencode`, `pi`, `command-code` |
+| `type` | all | string | **Required.** One of `claude-code`, `codex`, `opencode`, `pi`, `command-code`, `antigravity` |
 | `model` | all | string | Optional model override forwarded to the CLI. When omitted, the CLI uses its own default model. |
-| `effort` | `claude-code`, `command-code` | string | Reasoning effort: `low` \| `medium` \| `high` \| `xhigh` \| `max` — forwarded as `--effort`. When omitted, the CLI uses its own default. |
+| `effort` | `claude-code`, `command-code`, `codex`, `pi`, `antigravity` | string | Reasoning effort level: `low` \| `medium` \| `high` \| `xhigh` \| `max` (`codex` supports `low`–`xhigh`; `pi` supports `none`, `minimal`, `low`–`max`). When omitted, the CLI uses its own default. |
 | `agent` | `opencode` | string | opencode agent profile name |
 | `thinking` | `opencode` | boolean | Enable extended thinking — forwarded as `--thinking` |
 
@@ -68,7 +69,7 @@ agents:
 - `effort` is forwarded as `--effort` and must be one of `low`, `medium`,
   `high`, `xhigh`, or `max`. Omit it to use Claude Code's own default. In the
   TUI, `/effort` and <kbd>Shift</kbd>+<kbd>Tab</kbd> change it for the
-  following turns of the session (`command-code` harnesses too).
+  following turns of the session (`command-code` and `antigravity` harnesses too).
 - Session titles come from the CLI as well, since a harness agent has no
   model: Docker Agent runs `claude --print` once on the `haiku` model, with
   no tools, MCP servers or saved session, to title a new session.
@@ -154,6 +155,7 @@ agents:
     harness:
       type: codex
       model: o4-mini     # optional model override
+      effort: high       # optional: low | medium | high | xhigh
 ```
 
 Codex runs through its documented `codex exec --json` interface. A successful
@@ -194,6 +196,38 @@ agents:
 
 The `command-code` harness runs the `cmd` binary non-interactively. `model`
 and `effort` are optional; when omitted, the CLI uses its own defaults.
+
+### Antigravity
+
+```yaml
+agents:
+  coder:
+    description: Antigravity coding agent
+    harness:
+      type: antigravity
+      model: gemini-4-hydrogen # optional: base model family or variant ID from `agy models`
+      effort: high             # optional: low | medium | high | xhigh | max (model-dependent)
+```
+
+The `antigravity` harness runs the `agy` binary non-interactively with
+`--dangerously-skip-permissions --output-format stream-json`. `model` and
+`effort` are optional; when omitted, the CLI uses its own defaults.
+
+Available effort levels vary by model and account. Docker Agent discovers the
+confirmed tiers for a configured `model` via `agy models`:
+
+- Interactive effort switching (`/effort` and <kbd>Shift</kbd>+<kbd>Tab</kbd>)
+  is enabled when `model` matches a multi-tier model family (such as
+  `gemini-4-hydrogen`) or one of its tier-suffixed variants (such as
+  `gemini-4-hydrogen-high`) reported by `agy models`.
+- When an explicit `effort` is configured or switched on a confirmed
+  tier-suffixed model ID, Docker Agent normalizes `--model` to its base family
+  before passing `--effort` so `agy` does not reject a conflicting tier suffix.
+  When `effort` is omitted, the configured model ID is passed verbatim.
+- When `model` is omitted, does not expose multiple effort tiers (for example
+  `gemini-pro-orchestrator`), or `agy models` cannot be queried, interactive
+  effort switching is disabled rather than offering tiers the CLI would reject.
+  Any `effort` set directly in YAML is still forwarded as `--effort`.
 
 ## What Does NOT Work
 

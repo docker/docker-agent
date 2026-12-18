@@ -41,12 +41,6 @@ type Validator interface {
 	Validate(body []byte, query url.Values) (RequestInfo, error)
 }
 
-// StreamObserver inspects SSE data fields and verifies stream completion.
-type StreamObserver interface {
-	Observe(data []byte)
-	Complete() bool
-}
-
 // Target resolves a trusted upstream base URL for a request. Implementations
 // must not return unvalidated user input.
 type Target func(*http.Request) (*url.URL, error)
@@ -72,7 +66,6 @@ type Relay struct {
 	timeout         time.Duration
 	requestHeaders  []string
 	responseHeaders []string
-	newObserver     func() StreamObserver
 	streamError     []byte
 	credentials     Credentials
 }
@@ -149,11 +142,6 @@ func WithCredentials(credentials Credentials) Option {
 	return func(r *Relay) { r.credentials = credentials }
 }
 
-// WithStreamObserver enables SSE observation and completion validation.
-func WithStreamObserver(newObserver func() StreamObserver) Option {
-	return func(r *Relay) { r.newObserver = newObserver }
-}
-
 // WithStreamInterruptedEvent sets bytes appended when a streamed response is incomplete.
 func WithStreamInterruptedEvent(event []byte) Option {
 	return func(r *Relay) { r.streamError = slices.Clone(event) }
@@ -220,11 +208,7 @@ func (r *Relay) Serve(w http.ResponseWriter, req *http.Request) (Result, error) 
 	w.WriteHeader(resp.StatusCode)
 
 	if result.Info.Stream && resp.StatusCode == http.StatusOK {
-		var observer StreamObserver
-		if r.newObserver != nil {
-			observer = r.newObserver()
-		}
-		err = r.relayStream(w, resp.Body, observer)
+		err = r.relayStream(w, resp.Body)
 		if err != nil && len(r.streamError) != 0 {
 			_, _ = w.Write(r.streamError)
 			flush(w)
@@ -301,7 +285,7 @@ func (r *Relay) do(ctx context.Context, incoming *http.Request, base *url.URL, b
 	return resp, nil
 }
 
-func (r *Relay) relayStream(w http.ResponseWriter, body io.Reader, observer StreamObserver) error {
+func (r *Relay) relayStream(w http.ResponseWriter, body io.Reader) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64<<10), r.maxStreamLine)
 	for scanner.Scan() {
@@ -311,20 +295,10 @@ func (r *Relay) relayStream(w http.ResponseWriter, body io.Reader, observer Stre
 		}
 		if len(line) == 0 {
 			flush(w)
-		} else if observer != nil {
-			if data, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-				observer.Observe(bytes.TrimSpace(data))
-			}
 		}
 	}
 	flush(w)
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	if observer != nil && !observer.Complete() {
-		return errors.New("gateway stream ended before completion")
-	}
-	return nil
+	return scanner.Err()
 }
 
 func validTarget(target *url.URL) bool {

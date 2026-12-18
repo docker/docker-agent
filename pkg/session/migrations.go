@@ -515,6 +515,36 @@ func getAllMigrations() []Migration {
 			`,
 			DownSQL: `DROP TABLE IF EXISTS session_runs`,
 		},
+		{
+			ID:          33,
+			Name:        "033_add_todo_lists",
+			Description: "Retain conversation-scoped todo lists under their root session",
+			UpSQL: `
+				CREATE TABLE todo_lists (
+					root_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+					session_id TEXT NOT NULL,
+					agent_name TEXT NOT NULL,
+					toolset_key TEXT NOT NULL,
+					last_id INTEGER NOT NULL,
+					todos TEXT NOT NULL,
+					PRIMARY KEY (session_id, agent_name, toolset_key)
+				);
+				CREATE INDEX idx_todo_lists_root ON todo_lists(root_id);
+			`,
+			DownSQL: `DROP TABLE IF EXISTS todo_lists`,
+		},
+		{
+			ID:          34,
+			Name:        "034_add_session_title_metadata",
+			Description: "Persist session title provenance, version, automatic attempt count, and refinement state",
+			UpSQL: `
+				ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT '';
+				ALTER TABLE sessions ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_auto_attempts INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_refined BOOLEAN NOT NULL DEFAULT 0;
+				UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '';
+			`,
+		},
 	}
 }
 

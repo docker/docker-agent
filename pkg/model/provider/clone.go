@@ -115,6 +115,10 @@ func mergeCloneOptions(cfg base.Config, opts []options.Opt) (latest.ModelConfig,
 	} else if baseOptions.MaxTokensInheritable() && baseOptions.MaxTokens() != 0 {
 		mergedOpts = append(mergedOpts, options.WithAuxiliaryMaxTokens(baseOptions.MaxTokens()))
 	}
+	// Tell providers the clone, not the configuration, turned thinking off.
+	if requested.NoThinking() {
+		mergedOpts = append(mergedOpts, options.WithAuxiliaryNoThinking())
+	}
 
 	// Snapshot overrides too: option setters can carry caller-owned maps.
 	merged := options.Apply(mergedOpts...)

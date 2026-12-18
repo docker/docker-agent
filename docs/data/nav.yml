@@ -177,6 +177,8 @@
   items:
     - title: Overview
       url: /providers/overview/
+    - title: airub
+      url: /providers/airub/
     - title: Anthropic
       url: /providers/anthropic/
     - title: API Route
@@ -187,6 +189,8 @@
       url: /providers/bedrock/
     - title: Baseten
       url: /providers/baseten/
+    - title: BF16
+      url: /providers/bf16/
     - title: Cerebras
       url: /providers/cerebras/
     - title: Cloudflare AI Gateway
@@ -215,10 +219,16 @@
       url: /providers/hopbase/
     - title: Hugging Face
       url: /providers/huggingface/
+    - title: Infer
+      url: /providers/infer/
+    - title: Inference.net
+      url: /providers/inference/
     - title: Local Models
       url: /providers/local/
     - title: Lunaroute
       url: /providers/lunaroute/
+    - title: Lunomi
+      url: /providers/lunomi/
     - title: MiniMax
       url: /providers/minimax/
     - title: Mistral
@@ -231,6 +241,8 @@
       url: /providers/nativ/
     - title: Nebius
       url: /providers/nebius/
+    - title: Nodecode
+      url: /providers/nodecode/
     - title: NVIDIA
       url: /providers/nvidia/
     - title: Obscurify.ai
@@ -261,6 +273,8 @@
       url: /providers/together/
     - title: UncensoredLabs
       url: /providers/uncensoredlabs/
+    - title: TrustedRouter
+      url: /providers/trustedrouter/
     - title: Vercel AI Gateway
       url: /providers/vercel/
     - title: "xAI (Grok)"

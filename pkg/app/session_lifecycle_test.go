@@ -235,16 +235,13 @@ func TestGenerateTitleKeepsOriginalSession(t *testing.T) {
 			titleGen: generator,
 		}
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			app.generateTitle(t.Context(), oldSession, []string{"hello"})
-		}()
+		oldSession.AddMessage(session.UserMessage("hello"))
+		app.maybeStartAutoTitle(t.Context(), oldSession)
 		<-generator.started
 		newSession := session.New()
 		app.ReplaceSession(t.Context(), newSession)
 		close(generator.release)
-		<-done
+		synctest.Wait()
 
 		assert.Equal(t, "Original title", oldSession.TitleSnapshot())
 		assert.Empty(t, newSession.TitleSnapshot())

@@ -50,7 +50,7 @@
 models:
   gemini-image:
     provider: google
-    model: gemini-2.5-flash-image
+    model: gemini-3.1-flash-image
 
 agents:
   root:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -21,6 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/tui"
+	tuibanner "github.com/docker/docker-agent/pkg/tui/banner"
 	tuiimage "github.com/docker/docker-agent/pkg/tui/image"
 	tuiinput "github.com/docker/docker-agent/pkg/tui/input"
 	"github.com/docker/docker-agent/pkg/tui/styles"
@@ -163,18 +165,6 @@ func runTUIWrapped(ctx context.Context, rt runtime.Runtime, sess *session.Sessio
 
 	a := app.New(ctx, rt, sess, opts...)
 
-	coalescer := tuiinput.NewWheelCoalescer()
-	filter := func(model tea.Model, msg tea.Msg) tea.Msg {
-		wheelMsg, ok := msg.(tea.MouseWheelMsg)
-		if !ok {
-			return msg
-		}
-		if coalescer.Handle(wheelMsg) {
-			return nil
-		}
-		return msg
-	}
-
 	if cleanup == nil {
 		cleanup = func() {}
 	}
@@ -192,13 +182,30 @@ func runTUIWrapped(ctx context.Context, rt runtime.Runtime, sess *session.Sessio
 	tuiOpts = append(tuiOpts, tui.WithImageWriter(imageWriter))
 	if bannerAnimationSupported(os.Stdout) {
 		tuiOpts = append(tuiOpts, tui.WithStartupBannerAnimation())
+		if tuibanner.Season(time.Now()) {
+			tuiOpts = append(tuiOpts, tui.WithBannerSnow())
+		}
 	}
 	if isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd()) {
 		reporter := &programstatus.Reporter{}
 		tuiOpts = append(tuiOpts, tui.WithProgramStatusProbe(reporter))
 		defer reporter.Finish(os.Stdout)
 	}
-	model := tui.New(ctx, spawner, a, wd, cleanup, tuiOpts...)
+	fullscreenModel := tui.New(ctx, spawner, a, wd, cleanup, tuiOpts...)
+	coalescer := tuiinput.NewWheelCoalescer()
+	filter := func(_ tea.Model, msg tea.Msg) tea.Msg {
+		msg = tui.FilterTerminalHandoff(fullscreenModel, msg)
+		wheelMsg, ok := msg.(tea.MouseWheelMsg)
+		if !ok {
+			return msg
+		}
+		if coalescer.Handle(wheelMsg) {
+			return nil
+		}
+		return msg
+	}
+
+	model := fullscreenModel
 	if wrap != nil {
 		model = wrap(model)
 	}

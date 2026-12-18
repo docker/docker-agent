@@ -184,9 +184,21 @@ func TestValidateFallbackRequestShape(t *testing.T) {
 			cfg:     latest.ModelConfig{Model: "claude-opus-4-6", ProviderOpts: map[string]any{"top_k": 5}},
 			wantErr: "sends top_k",
 		},
-		// With thinking on, the request builder doesn't send temperature.
+		// With thinking on, the request builder doesn't send temperature or top_k.
 		"temperature with thinking on": {
 			cfg: latest.ModelConfig{Model: "claude-opus-4-6", Temperature: new(0.7), ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
+		},
+		"top_k with thinking on": {
+			cfg: latest.ModelConfig{Model: "claude-opus-4-6", ProviderOpts: map[string]any{"top_k": 5}, ThinkingBudget: &latest.ThinkingBudget{Effort: "high"}},
+		},
+		// The request builder drops a token budget below 1024 and sends sampling.
+		"top_k with an invalid budget": {
+			cfg:     latest.ModelConfig{Model: "claude-sonnet-4-6", ProviderOpts: map[string]any{"top_k": 5}, ThinkingBudget: &latest.ThinkingBudget{Tokens: -1}},
+			wantErr: "sends top_k",
+		},
+		"temperature with a budget below the minimum": {
+			cfg:     latest.ModelConfig{Model: "claude-sonnet-4-6", Temperature: new(0.7), ThinkingBudget: &latest.ThinkingBudget{Tokens: 512}},
+			wantErr: "sends temperature or top_p",
 		},
 		// Haiku 4.5 has no adaptive thinking: its effort level goes out as a
 		// token budget, which a Claude 5.x fallback refuses.

@@ -1,6 +1,6 @@
 agents:
   root:
-    model: google/gemini-2.5-flash
+    model: google/gemini-4-hydrogen
     description: Create a biography of the user based on internet searches.
     instruction: |
       Your goal is to present the user with a concise and informative biography based on their online presence.

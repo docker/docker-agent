@@ -99,6 +99,14 @@ type (
 	// AskSideQuestionMsg opens the /btw dialog for an isolated, non-persisted question.
 	AskSideQuestionMsg struct{ Question string }
 
+	// OpenLoginDialogMsg opens the provider-aware /login dialog. Provider is
+	// optional; when non-empty it targets that provider directly.
+	OpenLoginDialogMsg struct{ Provider string }
+
+	// OpenLogoutDialogMsg opens the provider-aware /logout dialog. Provider is
+	// optional; when non-empty it targets that provider directly.
+	OpenLogoutDialogMsg struct{ Provider string }
+
 	// StreamCancelledMsg notifies components that the stream has been cancelled.
 	StreamCancelledMsg struct{ ShowMessage bool }
 
@@ -110,6 +118,14 @@ type (
 
 	// ToggleSplitDiffMsg toggles split diff view mode.
 	ToggleSplitDiffMsg struct{}
+
+	// StartupPromptsMsg keeps command-line arguments on their original session.
+	StartupPromptsMsg struct {
+		SessionID       string
+		Prompts         []string
+		FirstAttachment *session.Message
+		Err             error
+	}
 
 	// SendMsg contains the content sent to the agent.
 	SendMsg struct {

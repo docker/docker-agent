@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -718,4 +719,65 @@ func TestWebSocketDisabledWithGateway(t *testing.T) {
 		Model:    "gpt-4.1",
 	}
 	assert.Equal(t, "sse", getTransport(cfgNoTransport))
+}
+
+// A WebSocket response is chained to the next one on the connection, with
+// its input: a request with an unstored message goes over SSE instead.
+func TestUnstoredMessageSkipsWebSocket(t *testing.T) {
+	t.Parallel()
+
+	completed := map[string]any{
+		"type":     "response.completed",
+		"response": map[string]any{"id": "resp_1", "output": []any{}, "usage": map[string]any{"input_tokens": 5, "output_tokens": 1, "total_tokens": 6}},
+	}
+	var upgrades, posts atomic.Int32
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, _ := json.Marshal(completed)
+		if !websocket.IsWebSocketUpgrade(r) {
+			posts.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: response.completed\ndata: " + string(data) + "\n\n"))
+			return
+		}
+		upgrades.Add(1)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err == nil {
+			_ = conn.WriteMessage(websocket.TextMessage, data)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(t.Context(), &latest.ModelConfig{
+		Provider:     "openai",
+		Model:        "gpt-4.1",
+		BaseURL:      srv.URL,
+		ProviderOpts: map[string]any{"api_type": "openai_responses", "transport": "websocket"},
+	}, environment.NewMapEnvProvider(map[string]string{}))
+	require.NoError(t, err)
+
+	drain := func(messages ...chat.Message) {
+		stream, err := client.CreateChatCompletionStream(t.Context(), messages, nil)
+		require.NoError(t, err)
+		defer stream.Close()
+		for {
+			if _, err := stream.Recv(); err != nil {
+				require.ErrorIs(t, err, io.EOF)
+				return
+			}
+		}
+	}
+	user := chat.Message{Role: chat.MessageRoleUser, Content: "hello"}
+
+	drain(chat.Message{Role: chat.MessageRoleSystem, Content: "request only", Unstored: true}, user)
+	assert.Equal(t, int32(1), posts.Load())
+	assert.Zero(t, upgrades.Load())
+
+	drain(user)
+	assert.Equal(t, int32(1), posts.Load())
+	assert.Equal(t, int32(1), upgrades.Load())
 }

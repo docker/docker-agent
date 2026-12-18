@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/docker/docker-agent/pkg/input"
 	"github.com/docker/docker-agent/pkg/leantui"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/profiling"
 	"github.com/docker/docker-agent/pkg/runregistry"
@@ -93,6 +95,7 @@ type runExecFlags struct {
 	memProfile        string
 	forceTUI          bool
 	tour              bool
+	interactiveLogin  bool
 	sandbox           bool
 	sandboxTemplate   string
 	sandboxOptions    sandbox.Options
@@ -521,6 +524,8 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		statusOut.Println("Recording mode enabled, cassette: " + cassettePath)
 	}
 
+	f.interactiveLogin = f.canDeferChatGPTAuth(useTUI, args)
+
 	b, err := f.selectBackend(agentFileName)
 	if err != nil {
 		return err
@@ -568,7 +573,7 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		}
 	}
 
-	loadResult, createdWorktree, wd, err := f.loadTeamInWorktree(ctx, b, baseDir)
+	loadResult, createdWorktree, wd, err := f.loadTeamInWorktree(ctx, b, baseDir, args)
 	if err != nil {
 		return err
 	}
@@ -636,6 +641,9 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	tuiOptions := f.tuiOpts(args)
 	if f.sessionID != "" {
 		tuiOptions = append(tuiOptions, tui.WithExplicitSession())
+	}
+	if cassettePath != "" || f.fakeResponses != "" {
+		tuiOptions = append(tuiOptions, tui.WithCassetteMode())
 	}
 	if resume := programResumeFromContext(ctx); resume != nil && !f.lean && cassettePath == "" && f.fakeResponses == "" {
 		if err := resume.openStore(); err == nil {
@@ -784,7 +792,7 @@ func printWorktreeStatus(out *cli.Printer, wt *worktree.Worktree) {
 	}
 }
 
-func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd string) (*teamloader.LoadResult, *worktree.Worktree, string, error) {
+func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd string, args []string) (*teamloader.LoadResult, *worktree.Worktree, string, error) {
 	createdWorktree, err := f.setupWorktree(ctx, wd)
 	if err != nil {
 		return nil, nil, wd, err
@@ -795,6 +803,11 @@ func (f *runExecFlags) loadTeamInWorktree(ctx context.Context, b backend, wd str
 	}
 
 	loadResult, err := b.LoadTeam(ctx, b.LoadTeamRequest())
+	if err == nil && loadResult != nil && f.interactiveLogin && setupOfferAvailable(f.exec, os.Getenv) {
+		if err = f.startupLoginError(ctx, loadResult.Team, args); err != nil {
+			stopToolSets(ctx, loadResult.Team)
+		}
+	}
 	if err != nil {
 		// The worktree was created before the load; tear it down so a load
 		// failure doesn't leave an orphaned worktree behind. A fresh context
@@ -962,8 +975,32 @@ func (f *runExecFlags) dispatchWorktreeCreate(ctx context.Context, out *cli.Prin
 	return nil
 }
 
+func (f *runExecFlags) canDeferChatGPTAuth(useTUI bool, args []string) bool {
+	if !useTUI || f.lean || f.dryRun || f.recordPath != "" || f.fakeResponses != "" {
+		return false
+	}
+	disabled := func(name string) bool {
+		return slices.ContainsFunc(f.disabledCommands, func(key string) bool {
+			return strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(key), "/"), name)
+		})
+	}
+	// Startup logout must be able to remove corrupt credentials even without /login.
+	return !disabled("login") || (startupCommand(args) == "/logout" && !disabled("logout"))
+}
+
+func startupCommand(args []string) string {
+	if len(args) < 2 {
+		return ""
+	}
+	name, _, _ := strings.Cut(strings.TrimSpace(args[1]), " ")
+	return name
+}
+
 func (f *runExecFlags) loadAgentFrom(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error) {
 	opts := append(loaderdefaults.Opts(), teamloader.WithModelOverrides(req.ModelOverrides))
+	if f.interactiveLogin {
+		opts = append(opts, teamloader.WithModelOptions(options.WithDeferredChatGPTAuth()))
+	}
 	if len(req.PromptFiles) > 0 {
 		opts = append(opts, teamloader.WithPromptFiles(req.PromptFiles))
 	}
@@ -981,6 +1018,9 @@ func (f *runExecFlags) runtimeOpts(loadResult *teamloader.LoadResult, runConfig 
 		runtime.WithCurrentAgent(agentName),
 		runtime.WithWorkingDir(runConfig.WorkingDir),
 		runtime.WithTracer(otel.Tracer(AppName)),
+	}
+	if f.interactiveLogin {
+		opts = append(opts, runtime.WithDeferredChatGPTAuth())
 	}
 	return append(opts, loadedOpts...)
 }
@@ -1154,7 +1194,7 @@ func readInitialMessage(args []string) (*string, error) {
 // tuiOpts returns the TUI options derived from the current flags. args are
 // the run command's positional arguments, used to detect an initial message.
 func (f *runExecFlags) tuiOpts(args []string) []tui.Option {
-	opts := []tui.Option{tui.WithEnvProvider(f.runConfig.EnvProvider())}
+	var opts []tui.Option
 	if f.lean {
 		opts = append(opts, tui.WithLeanMode())
 	}

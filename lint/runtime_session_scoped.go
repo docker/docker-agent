@@ -11,19 +11,17 @@ import (
 // SessionID field also implements the SessionScoped interface, i.e. exposes
 // a `GetSessionID() string` method on its pointer receiver.
 //
-// SessionScoped is the discriminator the persistence pipeline uses to keep
-// sub-agent events out of the parent session's transcript:
+// SessionScoped is the discriminator consumers use to tell a session's own
+// events from sub-agent events forwarded into its stream:
 //
 //	if scoped, ok := event.(SessionScoped); ok && scoped.GetSessionID() != sess.ID {
-//	    return // forwarded sub-agent event for a different session — drop
+//	    return // forwarded sub-agent event for a different session
 //	}
 //
 // An event that carries SessionID but skips the method silently bypasses the
-// filter — the type assertion fails, the conditional short-circuits, and
-// the event is persisted into whatever session happens to be on the parent
-// observer when it arrives. That contaminates transcripts with sub-agent
-// chatter and there is no signal at the call site to suggest the rule was
-// missed.
+// check — the type assertion fails and the event is attributed to whatever
+// session's stream it arrives on, with no signal at the call site to suggest
+// the rule was missed.
 //
 // The cop runs on pkg/runtime/event.go and reports any *Event struct with
 // a SessionID field whose pointer type lacks GetSessionID().
@@ -45,7 +43,7 @@ var RuntimeSessionScoped = &cop.Func{
 			if !implementsScoped[typeName] {
 				p.Reportf(typeSpec.Name,
 					"%s carries a SessionID field but does not implement GetSessionID() (SessionScoped); "+
-						"sub-agent events of this type would bypass the persistence-observer session filter",
+						"sub-agent events of this type would bypass session filters",
 					typeName)
 			}
 		}

@@ -45,6 +45,18 @@ func TestEmbeddedProviders(t *testing.T) {
 				assert.NotEmpty(t, key)
 				assert.NotEmpty(t, param)
 			}
+			assert.Len(t, slices.Compact(slices.Sorted(slices.Values(alias.UnsupportedInputModalities))), len(alias.UnsupportedInputModalities))
+			for _, modality := range alias.UnsupportedInputModalities {
+				switch modality {
+				case "image", "pdf", "audio", "video":
+				default:
+					t.Errorf("unknown unsupported_input_modalities entry %q", modality)
+				}
+			}
+			assert.Len(t, slices.Compact(slices.Sorted(slices.Values(alias.ExcludedCatalogModels))), len(alias.ExcludedCatalogModels))
+			for _, modelID := range alias.ExcludedCatalogModels {
+				assert.NotEmpty(t, modelID)
+			}
 			switch alias.APIFlavor {
 			case "", APIFlavorOpenAI, APIFlavorOpenAICompatible, APIFlavorGateway:
 			default:
@@ -76,17 +88,6 @@ func TestProviderAPIFlavor(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tt.want, provider.APIFlavor)
 		})
-	}
-}
-
-func TestOpenAIVendorProvidersUseOpenAIFlavor(t *testing.T) {
-	t.Parallel()
-
-	for _, provider := range Ordered() {
-		if provider.OpenAIVendor {
-			assert.Equal(t, APIFlavorOpenAI, provider.APIFlavor,
-				"%s is openai_vendor but has api_flavor %q", provider.Name, provider.APIFlavor)
-		}
 	}
 }
 

@@ -150,6 +150,10 @@ type Model interface {
 	IsEditingTitle() bool
 	// CommitTitleEdit commits the current title edit and returns the new title
 	CommitTitleEdit() string
+	// PendingTitleEditID returns the monotonic ID of the latest pending inline title edit (0 if none)
+	PendingTitleEditID() uint64
+	// RollbackTitleEdit reverts an optimistic inline title edit if persistence fails
+	RollbackTitleEdit(editID uint64)
 	// CancelTitleEdit cancels the current title edit
 	CancelTitleEdit()
 	// UpdateTitleInput passes a key message to the title input
@@ -351,6 +355,9 @@ type model struct {
 	spinnerActive     bool // true when spinner is registered with animation coordinator
 	mode              Mode
 	sessionTitle      string
+	titleOrder        session.TitleOrder
+	pendingTitleEdit  *pendingTitleEdit
+	nextTitleEditID   uint64
 	sessionStarred    bool
 	sessionHasContent bool // true when session has been used (has messages)
 	currentAgent      string
@@ -398,8 +405,8 @@ type model struct {
 	// dot while any transfer_task hop is in flight. The frame counts shared
 	// coordinator ticks since the visible (innermost) hop appeared and is
 	// divided down to the rail phase (see transferPhase).
-	transferAnimation      animation.Subscription
-	transferAnimationFrame int
+	transferAnimation animation.Subscription
+	transferStartedAt time.Duration
 
 	ctx func() context.Context
 
@@ -795,12 +802,12 @@ func (m *model) resyncTransferPresentation(prev transferPresentation, prevOK boo
 	m.invalidateCache()
 	cur, ok := m.visibleTransfer()
 	if !ok {
-		m.transferAnimationFrame = 0
+		m.transferStartedAt = 0
 		m.transferAnimation.Stop()
 		return nil
 	}
 	if !prevOK || cur != prev {
-		m.transferAnimationFrame = 0
+		m.transferStartedAt = m.ar.Now()
 	}
 	return m.transferAnimation.Start()
 }
@@ -819,7 +826,7 @@ func (m *model) clearTransferPresentation() {
 	m.agentTransfers = nil
 	m.agentReturn = nil
 	m.transferAnimation.Stop()
-	m.transferAnimationFrame = 0
+	m.transferStartedAt = 0
 }
 
 // SetToolsetInfo sets the number of available tools and loading state
@@ -1128,9 +1135,16 @@ func (m *model) LoadFromSession(sess *session.Session) {
 	m.clearTransferPresentation()
 
 	// Load session title
-	if sess.Title != "" {
-		m.sessionTitle = sess.Title
+	m.titleOrder = session.TitleOrder{}
+	m.pendingTitleEdit = nil
+	if st := sess.TitleState(); st.Title != "" {
+		m.sessionTitle = st.Title
 		m.titleGenerated = true // Mark as generated since session already has a title
+		m.titleOrder = session.TitleOrder{
+			Version: st.Version,
+			Source:  st.Source,
+			Title:   st.Title,
+		}
 	}
 
 	// Load starred status
@@ -1148,6 +1162,8 @@ func (m *model) LoadFromSession(sess *session.Session) {
 
 	// Session has content if it has messages or token usage
 	m.sessionHasContent = len(sess.Messages) > 0 || sess.InputTokens > 0 || sess.OutputTokens > 0
+
+	m.todoComp.LoadFromSession(sess)
 
 	m.invalidateCache()
 }
@@ -1421,6 +1437,20 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		cmd := m.startSpinner()
 		return m, cmd
 	case *runtime.SessionTitleEvent:
+		if msg.Title != "" && !m.titleOrder.Accept(msg.Title, msg.Version, msg.Source) {
+			// Keep display pinned to the optimistic inline edit, but advance the
+			// rollback target so a failed edit restores the latest confirmed title.
+			if m.pendingTitleEdit != nil && m.pendingTitleEdit.confirmedOrder.Accept(msg.Title, msg.Version, msg.Source) {
+				m.pendingTitleEdit.confirmedTitle = msg.Title
+				m.pendingTitleEdit.confirmedGenerated = true
+				if m.titleRegenerating {
+					m.titleRegenerating = false
+					m.stopSpinner()
+					m.invalidateCache()
+				}
+			}
+			return m, nil
+		}
 		// Clear regenerating state now that title generation is done
 		if m.titleRegenerating {
 			m.titleRegenerating = false
@@ -1430,6 +1460,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		if msg.Title != "" {
 			m.sessionTitle = msg.Title
 			m.titleGenerated = true
+			m.pendingTitleEdit = nil
 		}
 		m.invalidateCache()
 		return m, nil
@@ -1440,12 +1471,14 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		// Track the active session via a stack: the outermost stream owns the
 		// main session; nested sub-agent streams are pushed on top so their
 		// usage is shown while they run, then popped when they stop.
-		if len(m.sessionStack) == 0 {
+		isRootStart := len(m.sessionStack) == 0
+		if isRootStart {
 			m.rootSessionID = cmp.Or(msg.SessionID, m.rootSessionID)
 		}
 		m.sessionStack = append(m.sessionStack, streamIdentity{cmp.Or(msg.SessionID, m.activeSessionID()), msg.AgentName})
-		// If title hasn't been generated yet, show the title generation spinner
-		if !m.titleGenerated {
+		// Only the outermost root stream triggers automatic title generation;
+		// nested sub-agent streams must not rearm the root title spinner.
+		if isRootStart && !m.titleGenerated {
 			m.titleRegenerating = true
 		}
 		m.invalidateCache()
@@ -1538,16 +1571,15 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		m.invalidateCache()
 		return m, nil
 	default:
-		var cmds []tea.Cmd
+		tick, isTick := msg.(animation.TickMsg)
+		if !isTick {
+			return m, nil
+		}
 		needsInvalidate := false
 
-		// Advance the transfer-box rail on the shared animation tick while a
-		// transfer is in flight; the phase math divides the coordinator's
-		// 14 FPS down to a sober dot movement (see transferPhase).
-		if tick, isTick := msg.(animation.TickMsg); isTick && m.transferAnimation.IsActive() {
-			before := m.transferPhase()
-			m.transferAnimationFrame++
-			if before != m.transferPhase() {
+		if m.transferAnimation.IsActive() {
+			before, after := tick.ElapsedBounds()
+			if m.transferPhaseAt(before) != m.transferPhaseAt(after) {
 				needsInvalidate = true
 				tick.MarkDirty()
 			}
@@ -1555,18 +1587,16 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		// Update main spinner when tools are loading, agent is working, or title is regenerating
 		if m.toolsLoading || m.workingAgent != "" || m.titleRegenerating {
-			model, cmd := m.spinner.Update(msg)
-			m.spinner = model.(spinner.Spinner)
-			cmds = append(cmds, cmd)
-			needsInvalidate = true
+			if m.spinner.UpdateTick(tick) {
+				needsInvalidate = true
+			}
 		}
 
 		// Update each RAG indexing spinner
 		for _, state := range m.ragIndexing {
-			model, cmd := state.spinner.Update(msg)
-			state.spinner = model.(spinner.Spinner)
-			cmds = append(cmds, cmd)
-			needsInvalidate = true
+			if state.spinner.UpdateTick(tick) {
+				needsInvalidate = true
+			}
 		}
 
 		// Invalidate cache when animations advance to show their new frames.
@@ -1576,7 +1606,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			m.invalidateAnimation()
 		}
 
-		return m, tea.Batch(cmds...)
+		return m, nil
 	}
 }
 
@@ -2807,15 +2837,18 @@ const (
 	transferDot            = "●"
 	transferArrowHead      = "►"
 	transferRailCells      = 3
-
-	// transferFramesPerStep divides the shared 14 FPS animation tick down to
-	// a sober ~7 FPS dot movement.
-	transferFramesPerStep = 2
 )
 
 // transferPhase returns the rail cell currently occupied by the dot.
 func (m *model) transferPhase() int {
-	return m.transferAnimationFrame / transferFramesPerStep % transferRailCells
+	if !m.transferAnimation.IsActive() {
+		return 0
+	}
+	return m.transferPhaseAt(m.ar.Now())
+}
+
+func (m *model) transferPhaseAt(elapsed time.Duration) int {
+	return animation.TimedStep(elapsed-m.transferStartedAt, animation.TransferRailStepDuration) % transferRailCells
 }
 
 // transferRailView renders the animated rail: three track cells with the
@@ -3185,16 +3218,57 @@ func (m *model) IsEditingTitle() bool {
 	return m.editingTitle
 }
 
+type pendingTitleEdit struct {
+	confirmedTitle     string
+	confirmedGenerated bool
+	confirmedOrder     session.TitleOrder
+	latestID           uint64
+}
+
 // CommitTitleEdit commits the current title edit and returns the new title
 func (m *model) CommitTitleEdit() string {
 	newTitle := strings.TrimSpace(m.titleInput.Value())
 	if newTitle != "" {
+		m.nextTitleEditID++
+		if m.pendingTitleEdit == nil {
+			m.pendingTitleEdit = &pendingTitleEdit{
+				confirmedTitle:     m.sessionTitle,
+				confirmedGenerated: m.titleGenerated,
+				confirmedOrder:     m.titleOrder,
+				latestID:           m.nextTitleEditID,
+			}
+		} else {
+			m.pendingTitleEdit.latestID = m.nextTitleEditID
+		}
 		m.sessionTitle = newTitle
+		m.titleOrder.RecordManual(newTitle, 0)
 	}
 	m.editingTitle = false
 	m.titleInput.Blur()
 	m.invalidateCache()
 	return m.sessionTitle
+}
+
+// PendingTitleEditID returns the monotonic ID of the latest pending inline
+// title edit, or 0 when no optimistic edit is pending.
+func (m *model) PendingTitleEditID() uint64 {
+	if m.pendingTitleEdit == nil {
+		return 0
+	}
+	return m.pendingTitleEdit.latestID
+}
+
+// RollbackTitleEdit restores the last confirmed title and ordering state when
+// persisting the latest optimistic inline title edit fails.
+func (m *model) RollbackTitleEdit(editID uint64) {
+	if m.pendingTitleEdit == nil || m.pendingTitleEdit.latestID != editID {
+		return
+	}
+	m.sessionTitle = m.pendingTitleEdit.confirmedTitle
+	m.titleGenerated = m.pendingTitleEdit.confirmedGenerated
+	m.titleOrder = m.pendingTitleEdit.confirmedOrder
+	m.pendingTitleEdit = nil
+	m.invalidateCache()
 }
 
 // CancelTitleEdit cancels the current title edit

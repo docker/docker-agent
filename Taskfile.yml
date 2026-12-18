@@ -5,6 +5,8 @@ vars:
   GIT_TAG:
     sh: echo "${GIT_TAG:-$(git describe --tags --exact-match 2>/dev/null || echo dev)}"
   GIT_COMMIT:
+    sh: echo "${GIT_COMMIT:-dev}"
+  RELEASE_GIT_COMMIT:
     sh: echo "${GIT_COMMIT:-$(git rev-parse HEAD 2>/dev/null || echo dev)}"
 
   # The small browser profile and the companion tags it needs; see cmd/wasm/README.md.
@@ -16,12 +18,21 @@ env:
 
 tasks:
   default:
-    desc: Run lint, test, and build
+    desc: Run lint, test, and build sequentially
     aliases: [dev]
-    deps: [lint, test, build]
+    cmds:
+      - task: lint
+      - task: test
+      - task: build
+
+  quick:
+    desc: Fast local feedback loop on changed Go packages (lint + test)
+    deps: [build-lint-runner]
+    cmds:
+      - bash ./scripts/quick-check.sh {{.CLI_ARGS}}
 
   build:
-    desc: Build the application binary
+    desc: Build the application binary (stripped for fast linking)
     aliases: [b]
     sources:
       - "**/*.go"
@@ -36,6 +47,11 @@ tasks:
       - bin/docker-agent
     cmds:
       - ./scripts/build.sh
+
+  build-debug:
+    desc: Build the application binary with DWARF debug symbols
+    cmds:
+      - DEBUG_BUILD=1 ./scripts/build.sh
 
   clean:
     desc: Remove the generated binary
@@ -118,8 +134,31 @@ tasks:
       - mkdir -p "${HOME}/.docker/cli-plugins"
       - /bin/ln -sf "$(pwd)/bin/docker-agent" "${HOME}/.docker/cli-plugins/docker-agent"
 
+  build-lint-runner:
+    internal: true
+    sources:
+      - lint/**/*.go
+      - go.mod
+      - go.sum
+    generates:
+      - .cache/bin/lint{{exeExt}}
+    cmds:
+      - go build -ldflags="-s -w" -o .cache/bin/lint{{exeExt}} ./lint
+
+  build-gotestreport:
+    internal: true
+    sources:
+      - scripts/gotestreport/**/*.go
+      - go.mod
+      - go.sum
+    generates:
+      - .cache/bin/gotestreport{{exeExt}}
+    cmds:
+      - go build -ldflags="-s -w" -o .cache/bin/gotestreport{{exeExt}} ./scripts/gotestreport
+
   lint:
     desc: Run the linters
+    deps: [build-lint-runner]
     sources:
       - "**/*.go"
       - .golangci.yml
@@ -127,7 +166,7 @@ tasks:
       - go.sum
     cmds:
       - GOLANGCI_LINT_CACHE={{.TASKFILE_DIR}}/.cache/lint golangci-lint run --allow-parallel-runners
-      - go run ./lint .
+      - ./.cache/bin/lint{{exeExt}} .
       - go mod tidy --diff >/dev/null || (echo 'go.mod/go.sum files are not tidy' && exit 1)
 
   format:
@@ -142,13 +181,27 @@ tasks:
     desc: Run tests
     dotenv: [.env.test]
     cmds:
-      - go test ./...
+      - go test -ldflags="-w" ./... {{.CLI_ARGS}}
 
   test-ci:
     desc: Run tests with CI timing reports
+    deps: [build-gotestreport]
     dotenv: [.env.test]
     cmds:
-      - set -o pipefail; go test -json ./... | go run ./scripts/gotestreport -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+      - set -o pipefail; go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+
+  test-windows-pr:
+    desc: Run Windows CI timing tests on OS-sensitive packages
+    cmds:
+      - task: test-ci
+        vars:
+          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
+
+  check-tag-variants:
+    desc: Run tests for optional build-tag variants (no hook templates, no JS expansion)
+    cmds:
+      - go test -ldflags="-w" -count=1 -tags docker_agent_no_hook_templates -run HookTemplatesDisabled ./pkg/hooks ./pkg/hooks/builtins
+      - go test -ldflags="-w" -count=1 -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
 
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
@@ -168,17 +221,28 @@ tasks:
       - task: test-wasm-js
       - go test ./e2e -run '^TestWasmProviderDependencies$'
 
+  prepare-wasm-small:
+    internal: true
+    sources:
+      - go.mod
+      - go.sum
+      - scripts/wasmsmall/**/*.go
+    generates:
+      - bin/wasm-small/small.mod
+    cmds:
+      - go run ./scripts/wasmsmall bin/wasm-small
+
   # The GOOS=js half of test-wasm-providers; the e2e check above already runs
   # under `task test`, so CI calls this to avoid recompiling the e2e package.
   test-wasm-js:
     desc: Run portable runtime, tool and provider tests under GOOS=js (requires Node)
+    deps: [prepare-wasm-small]
     cmds:
       - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
       - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - go run ./scripts/wasmsmall bin/wasm-small/test
-      - go test -mod=readonly -modfile=bin/wasm-small/test/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
-      - go test -mod=readonly -modfile=bin/wasm-small/test/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
-      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/test/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
+      - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
+      - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
+      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
       - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" pkg/model/provider/factory_js_openai_vendor_test.go
       - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
       - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
@@ -201,11 +265,11 @@ tasks:
 
   build-wasm-small:
     desc: Build the size-optimised browser binary (requires Binaryen's wasm-opt)
+    deps: [prepare-wasm-small]
     preconditions:
       - sh: command -v wasm-opt
         msg: Install Binaryen to build the small WASM profile (CI uses version 132).
     cmds:
-      - go run ./scripts/wasmsmall bin/wasm-small
       - GOOS=js GOARCH=wasm go build -mod=readonly -modfile=bin/wasm-small/small.mod -trimpath -gcflags=all=-l -ldflags="-s -w" -tags {{.WASM_SMALL_TAGS}} -o bin/wasm-small/unpacked.wasm ./cmd/wasm
       - go run ./scripts/wasmpack -o bin/wasm-small/packed.wasm bin/wasm-small/unpacked.wasm
       - >-
@@ -227,7 +291,7 @@ tasks:
   build-local:
     desc: Build binaries for local host platform
     cmds:
-      - docker build --target=local --build-arg GIT_TAG --build-arg GIT_COMMIT --platform local --output=./dist .
+      - docker build --target=local --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} --platform local --output=./dist .
       - |
         if [[ "$OSTYPE" == "msys" || "$OSTYPE" == "cygwin" ]]; then
           mv ./dist/docker-agent ./dist/docker-agent.exe
@@ -236,22 +300,22 @@ tasks:
   cross:
     desc: Build binaries for multiple platforms
     cmds:
-      - docker buildx build --target=cross --build-arg GIT_TAG --build-arg GIT_COMMIT --platform linux/amd64,linux/arm64,linux/riscv64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64 --output=./dist .
+      - docker buildx build --target=cross --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} --platform linux/amd64,linux/arm64,linux/riscv64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64 --output=./dist .
 
   build-image:
     desc: Build Docker image
     cmds:
-      - docker build -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT .
+      - docker build -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} .
 
   push-image:
     desc: Build and Push Docker image
     cmds:
-      - docker buildx build --push --platform linux/amd64,linux/arm64 -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT .
+      - docker buildx build --push --platform linux/amd64,linux/arm64 -t docker/docker-agent --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} .
 
   template:
     desc: Build the sandbox template image with the locally-built binary
     cmds:
-      - docker buildx build --load --target=template --build-arg GIT_TAG --build-arg GIT_COMMIT -t docker/docker-agent-sbx-templates .
+      - docker buildx build --load --target=template --build-arg GIT_TAG --build-arg GIT_COMMIT={{.RELEASE_GIT_COMMIT}} -t docker/docker-agent-sbx-templates .
 
   docs-serve:
     desc: Preview the documentation site locally with Hugo

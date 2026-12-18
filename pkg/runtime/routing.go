@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strconv"
@@ -104,6 +105,59 @@ func (r *LocalRuntime) beginRouting(sess *session.Session) *routeState {
 	return newRouteState(sess)
 }
 
+// routeAttribute keeps the routing activation of a session that offers
+// client-executed tools: the run that continues the turn with their answers
+// takes it up instead of starting a new invocation.
+const routeAttribute = "runtime.route"
+
+// savedRoute is a routing activation as a later run takes it up.
+type savedRoute struct {
+	Route *routeState `json:"route"`
+	// Agent is the session's route agent, "" at the entry agent.
+	Agent string `json:"agent,omitempty"`
+}
+
+// startRouting returns the routing state a starting run begins with: the
+// saved activation for a run that continues the turn, otherwise a new
+// invocation, which drops any saved one.
+func (r *LocalRuntime) startRouting(ctx context.Context, sess *session.Session) *routeState {
+	raw, saved := sess.AttributesSnapshot()[routeAttribute]
+	if saved && sess.ContinuesTurn {
+		var s savedRoute
+		if err := json.Unmarshal([]byte(raw), &s); err == nil && s.Route != nil {
+			sess.SetRouted()
+			sess.SetRouteAgent(s.Agent)
+			return s.Route
+		}
+		slog.WarnContext(ctx, "Ignoring unreadable routing activation", "session_id", sess.ID)
+	}
+	if saved {
+		sess.DeleteAttribute(routeAttribute)
+		r.persistRoute(ctx, sess)
+	}
+	return r.beginRouting(sess)
+}
+
+// saveRoute keeps the activation of a session whose turn may end on calls the
+// client answers in a later run, as soon as it changes.
+func (r *LocalRuntime) saveRoute(ctx context.Context, sess *session.Session, route *routeState) {
+	if route == nil || len(sess.ClientTools) == 0 || sess.IsSubSession() {
+		return
+	}
+	raw, err := json.Marshal(savedRoute{Route: route, Agent: sess.RouteAgent()})
+	if err != nil || sess.AttributesSnapshot()[routeAttribute] == string(raw) {
+		return
+	}
+	sess.SetAttribute(routeAttribute, string(raw))
+	r.persistRoute(ctx, sess)
+}
+
+func (r *LocalRuntime) persistRoute(ctx context.Context, sess *session.Session) {
+	if err := r.sessionStore.UpdateSession(context.WithoutCancel(ctx), sess); err != nil {
+		slog.WarnContext(ctx, "Failed to persist the routing activation", "session_id", sess.ID, "error", err)
+	}
+}
+
 // restartRouting starts a new invocation at the entry agent for input that
 // arrived while the previous one was running.
 func (r *LocalRuntime) restartRouting(sess *session.Session, ls *loopState) {
@@ -135,17 +189,18 @@ func (r *LocalRuntime) activateAgent(ctx context.Context, sess *session.Session,
 		result := r.dispatchControlHook(ctx, sess, a, hooks.EventBeforeAgentRun, route, "", events)
 		next, stop := r.resolveTransition(a, result, route)
 		if next == nil {
-			r.recordUnroutedDecision(sess, a, route, string(hooks.EventBeforeAgentRun), result, stop, events)
+			r.recordUnroutedDecision(ctx, sess, a, route, string(hooks.EventBeforeAgentRun), result, stop, events)
 		}
 		if stop != nil {
 			return a, stop
 		}
 		if next == nil {
-			return a, nil
+			break
 		}
 		r.applyRoute(ctx, sess, a, next, route, string(hooks.EventBeforeAgentRun), result, events)
 		a = next
 	}
+	r.saveRoute(ctx, sess, route)
 	return a, nil
 }
 
@@ -165,7 +220,7 @@ func (r *LocalRuntime) routeCompletion(ctx context.Context, sess *session.Sessio
 		var stop *routeStop
 		next, stop = r.resolveTransition(a, result, route)
 		if next == nil {
-			r.recordUnroutedDecision(sess, a, route, phase, result, stop, events)
+			r.recordUnroutedDecision(ctx, sess, a, route, phase, result, stop, events)
 		}
 		if stop != nil {
 			return routeStopped, stop
@@ -240,14 +295,12 @@ func (r *LocalRuntime) applyRoute(ctx context.Context, sess *session.Session, fr
 	r.executeOnAgentSwitchHooks(ctx, from, sess.ID, from.Name(), next.Name(), action)
 	r.switchSessionAgent(ctx, sess, next, events)
 	if phase != string(hooks.EventBeforeAgentRun) {
-		note := session.ImplicitUserMessage(forcedHandoffNote(from.Name()))
-		sess.AddMessage(note)
 		// The note is part of what the next agent answers: it is stored
 		// with the conversation, like any other message.
-		events.Emit(MessageAdded(sess.ID, note, from.Name()))
+		r.addMessage(ctx, sess, session.ImplicitUserMessage(forcedHandoffNote(from.Name())), from.Name(), events)
 	}
 
-	decision := r.recordRoutingDecision(sess, from.Name(), next.Name(), route, phase, action, "", result, events)
+	decision := r.recordRoutingDecision(ctx, sess, from.Name(), next.Name(), route, phase, action, "", result, events)
 	slog.InfoContext(ctx, "Routing conversation", "from_agent", from.Name(), "to_agent", next.Name(),
 		"session_id", sess.ID, "invocation_id", decision.InvocationID, "step_id", decision.StepID, "phase", phase)
 	event := &AgentRouteEvent{
@@ -271,7 +324,7 @@ const (
 
 // recordRoutingDecision stores the decision as a session item, so it survives
 // reloads and exports. toAgent is empty when no route was taken.
-func (r *LocalRuntime) recordRoutingDecision(sess *session.Session, fromAgent, toAgent string, route *routeState, phase, action, reason string, result *hooks.Result, events EventSink) *session.RoutingDecision {
+func (r *LocalRuntime) recordRoutingDecision(ctx context.Context, sess *session.Session, fromAgent, toAgent string, route *routeState, phase, action, reason string, result *hooks.Result, events EventSink) *session.RoutingDecision {
 	decision := &session.RoutingDecision{
 		ID: uuid.NewV4().String(), CreatedAt: r.now(),
 		Phase: phase, FromAgent: fromAgent, ToAgent: toAgent, Action: action, Reason: reason,
@@ -289,6 +342,9 @@ func (r *LocalRuntime) recordRoutingDecision(sess *session.Session, fromAgent, t
 		}
 	}
 	sess.AddRoutingDecision(decision)
+	r.persist(ctx, sess, "routing decision", func(ctx context.Context, store session.Store) error {
+		return store.AddRoutingDecision(ctx, sess.ID, decision)
+	})
 	events.Emit(&RoutingDecisionEvent{
 		Type: "routing_decision", SessionID: sess.ID, Decision: decision,
 		AgentContext: newAgentContext(fromAgent),
@@ -297,7 +353,7 @@ func (r *LocalRuntime) recordRoutingDecision(sess *session.Session, fromAgent, t
 }
 
 // recordUnroutedDecision records a control hook that ran but did not change the agent.
-func (r *LocalRuntime) recordUnroutedDecision(sess *session.Session, a *agent.Agent, route *routeState, phase string, result *hooks.Result, stop *routeStop, events EventSink) {
+func (r *LocalRuntime) recordUnroutedDecision(ctx context.Context, sess *session.Session, a *agent.Agent, route *routeState, phase string, result *hooks.Result, stop *routeStop, events EventSink) {
 	if result == nil {
 		return
 	}
@@ -305,7 +361,7 @@ func (r *LocalRuntime) recordUnroutedDecision(sess *session.Session, a *agent.Ag
 	if stop != nil {
 		action, reason = routingActionBlocked, stop.message
 	}
-	r.recordRoutingDecision(sess, a.Name(), "", route, phase, action, reason, result, events)
+	r.recordRoutingDecision(ctx, sess, a.Name(), "", route, phase, action, reason, result, events)
 }
 
 // switchSessionAgent makes next the active agent. Routed sessions switch only
@@ -342,7 +398,7 @@ func (r *LocalRuntime) stopRouting(ctx context.Context, sess *session.Session, a
 		r.emitHookDrivenShutdown(ctx, a, sess, stop.message, events)
 		return turnEndReasonHookBlocked
 	}
-	events.Emit(ErrorWithCodeForSession(sess.ID, ErrorCodeRoutingFailed, stop.message))
+	r.emitError(ctx, sess, ErrorCodeRoutingFailed, stop.message, events)
 	r.notifyError(ctx, a, sess.ID, stop.message)
 	return turnEndReasonError
 }
