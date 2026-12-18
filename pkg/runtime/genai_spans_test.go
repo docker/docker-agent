@@ -463,3 +463,54 @@ func TestGenAISpans_CanceledModelCallIsNotAnError(t *testing.T) {
 	_, finished := spanAttr(run, genai.AttrResponseFinishReasons)
 	assert.False(t, finished, "the tool turn's finish reason is not the canceled call's")
 }
+
+// A run ended by a switch to another agent keeps its own finish reason.
+func TestGenAISpans_EachRunHasItsOwnFinishReason(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		first chat.MessageStream
+		opts  func(reviewer *agent.Agent) []agent.Opt
+		want  string
+	}{
+		{
+			name:  "force_handoff",
+			first: newStreamBuilder().AddContent("drafted").AddStopWithUsage(1, 1).Build(),
+			opts:  func(reviewer *agent.Agent) []agent.Opt { return []agent.Opt{agent.WithForceHandoff(reviewer)} },
+			want:  "stop",
+		},
+		{
+			name: "handoff",
+			first: newStreamBuilder().AddToolCallName("tc_handoff", handoff.ToolNameHandoff).
+				AddToolCallArguments("tc_handoff", `{"agent":"reviewer"}`).AddToolCallStopWithUsage(1, 1).Build(),
+			opts: func(reviewer *agent.Agent) []agent.Opt {
+				return []agent.Opt{agent.WithHandoffs(reviewer), agent.WithToolSets(handoff.New())}
+			},
+			want: "tool_calls",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			tracer, spans := newSpanRecorder(t)
+			reviewer := agent.New("reviewer", "reviewer agent", agent.WithModel(&queueProvider{id: "test/reviewer", streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("cut").AddLengthWithUsage(1, 1).Build(),
+			}}))
+			root := agent.New("root", "root agent", append(tc.opts(reviewer),
+				agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{tc.first}}))...)
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, reviewer)),
+				WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+			runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+			got := spans()
+
+			rootFinish, _ := spanAttr(got.named(t, "invoke_agent root"), genai.AttrResponseFinishReasons)
+			reviewerFinish, _ := spanAttr(got.named(t, "invoke_agent reviewer"), genai.AttrResponseFinishReasons)
+			assert.Equal(t, []string{tc.want}, rootFinish.AsStringSlice())
+			assert.Equal(t, []string{"length"}, reviewerFinish.AsStringSlice())
+		})
+	}
+}

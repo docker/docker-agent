@@ -951,6 +951,7 @@ type modelAnswer struct {
 func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answer *modelAnswer) turnControl {
 	sess, a, ls, events := t.sess, t.a, t.ls, t.events
 	ls.finishReason = ""
+	agentRunFrom(ctx).noteFinish("")
 	t.takenUp = from != phaseModel
 
 	// endReason is set by every exit branch below and read by the
@@ -981,6 +982,7 @@ func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answ
 			return ctrl
 		}
 		answer.Messages = sess.OwnMessageCount()
+		agentRunFrom(ctx).noteFinish(answer.FinishReason)
 		if err := t.rec.commit(ctx, phaseTools, ls, answer); err != nil {
 			endReason = r.stopUnrecorded(ctx, sess, a, err, events)
 			return turnExit
@@ -1435,6 +1437,12 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		events.Emit(Warning(missingGeneratedImageWarning, a.Name()))
 	}
 
+	finishReason := answer.FinishReason
+	if answer.Validated {
+		finishReason = chat.FinishReasonStop
+	}
+	agentRunFrom(ctx).noteFinish(finishReason)
+
 	slog.DebugContext(ctx, "Conversation stopped", "agent", a.Name())
 	r.executeStopHooks(ctx, sess, a, answer.Content, events)
 
@@ -1493,10 +1501,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		return r.continueSteered(ctx, t, sr, messageCountBefore)
 	}
 
-	ls.finishReason = answer.FinishReason
-	if answer.Validated {
-		ls.finishReason = chat.FinishReasonStop
-	}
+	ls.finishReason = finishReason
 	return turnExit, turnEndReasonNormal
 }
 
