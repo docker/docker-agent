@@ -474,14 +474,10 @@ func (c *Client) convertMessagesWithDeferred(ctx context.Context, messages []cha
 					offset = 1
 				}
 				for j, toolCall := range msg.ToolCalls {
-					var inpts map[string]any
-					if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &inpts); err != nil {
-						inpts = map[string]any{}
-					}
 					toolUseBlocks[len(contentBlocks)+j+offset] = anthropic.ContentBlockParamUnion{
 						OfToolUse: &anthropic.ToolUseBlockParam{
 							ID:    toolCall.ID,
-							Input: inpts,
+							Input: toolUseInput(toolCall.Function.Arguments),
 							Name:  toolCall.Function.Name,
 						},
 					}

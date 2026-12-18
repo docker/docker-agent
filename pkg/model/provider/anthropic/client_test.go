@@ -632,3 +632,48 @@ func TestExtractSystemBlocks_EmptyContentWithCacheControl(t *testing.T) {
 	blocks := extractSystemBlocks(msgs)
 	assert.Empty(t, blocks)
 }
+
+func TestConvertMessages_ToolUseInputKeepsLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, arguments, want string
+	}{
+		{"large integers", `{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`, `{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`},
+		{"not an object", `[1]`, `{}`},
+		{"trailing data", `{"a":1} x`, `{}`},
+		{"null", `null`, `{}`},
+		{"empty", ``, `{}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			msgs := []chat.Message{
+				{Role: chat.MessageRoleUser, Content: "go"},
+				{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{
+					ID:       "call_1",
+					Function: tools.FunctionCall{Name: "get", Arguments: tt.arguments},
+				}}},
+				{Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "ok"},
+			}
+
+			out, err := testClient().convertMessages(t.Context(), msgs)
+			require.NoError(t, err)
+			require.Len(t, out, 3)
+			beta, err := testClient().convertBetaMessages(t.Context(), msgs)
+			require.NoError(t, err)
+			require.Len(t, beta, 3)
+
+			for _, block := range []any{out[1].Content[0], beta[1].Content[0]} {
+				data, err := json.Marshal(block)
+				require.NoError(t, err)
+				var got struct {
+					Input json.RawMessage `json:"input"`
+				}
+				require.NoError(t, json.Unmarshal(data, &got))
+				assert.Equal(t, tt.want, string(got.Input))
+			}
+		})
+	}
+}

@@ -2,7 +2,6 @@ package anthropic
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -101,14 +100,10 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 			// Add tool calls
 			if len(msg.ToolCalls) > 0 {
 				for _, toolCall := range msg.ToolCalls {
-					var inpts map[string]any
-					if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &inpts); err != nil {
-						inpts = map[string]any{}
-					}
 					contentBlocks = append(contentBlocks, anthropic.BetaContentBlockParamUnion{
 						OfToolUse: &anthropic.BetaToolUseBlockParam{
 							ID:    toolCall.ID,
-							Input: inpts,
+							Input: toolUseInput(toolCall.Function.Arguments),
 							Name:  toolCall.Function.Name,
 						},
 					})
