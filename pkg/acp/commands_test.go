@@ -528,6 +528,7 @@ func TestCommandDiscoveryFailureDoesNotFailSessionSetup(t *testing.T) {
 
 type skillCommandRuntime struct {
 	commandRuntime
+
 	skillsets map[string]*skillstool.ToolSet
 	reads     []string
 }

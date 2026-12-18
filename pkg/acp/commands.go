@@ -30,9 +30,9 @@ func commandInput(hint string) *acp.AvailableCommandInput {
 }
 
 type sessionCommandRuntime interface {
-	SessionAgentCommands(context.Context, *session.Session) types.Commands
-	SessionAgentSkillsToolset(*session.Session) *skillstool.ToolSet
-	ReadSessionAgentInlineSkillContent(context.Context, *session.Session, string) (string, error)
+	SessionAgentCommands(ctx context.Context, sess *session.Session) types.Commands
+	SessionAgentSkillsToolset(sess *session.Session) *skillstool.ToolSet
+	ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name string) (string, error)
 }
 
 func configuredCommands(ctx context.Context, s *Session) types.Commands {
