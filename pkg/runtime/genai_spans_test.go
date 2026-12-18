@@ -340,17 +340,26 @@ func TestGenAISpans_NoTracerLeavesTheCallerSpanAlone(t *testing.T) {
 	}
 }
 
-// A refused transfer or handoff is no transfer: its tool span must not say one happened.
-func TestGenAISpans_RefusedTransferIsNotATransfer(t *testing.T) {
+// A refused transfer or handoff names what was asked for, and starts no run.
+func TestGenAISpans_RefusedTransferKeepsItsTarget(t *testing.T) {
 	t.Parallel()
 
+	pinned := func() *session.Session {
+		return session.New(session.WithUserMessage("go"), session.WithToolsApproved(true), session.WithAgentName("root"))
+	}
+	inCycle := func() *session.Session {
+		return session.New(session.WithUserMessage("go"), session.WithToolsApproved(true), session.WithDelegationLineage([]string{"child"}))
+	}
 	for _, tc := range []struct {
-		tool, args string
+		name, tool, args, mode, target string
+		sess                           func() *session.Session
 	}{
-		{transfertask.ToolNameTransferTask, `{"agent":"ghost","task":"inspect"}`},
-		{handoff.ToolNameHandoff, `{"agent":"ghost"}`},
+		{"transfer to an unknown agent", transfertask.ToolNameTransferTask, `{"agent":"ghost","task":"inspect"}`, genai.TransferModeReturnToCaller, "ghost", nil},
+		{"transfer back into the chain", transfertask.ToolNameTransferTask, `{"agent":"child","task":"inspect"}`, genai.TransferModeReturnToCaller, "child", inCycle},
+		{"handoff to an unknown agent", handoff.ToolNameHandoff, `{"agent":"ghost"}`, genai.TransferModePassControl, "ghost", nil},
+		{"handoff from a pinned session", handoff.ToolNameHandoff, `{"agent":"child"}`, genai.TransferModePassControl, "child", pinned},
 	} {
-		t.Run(tc.tool, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			tracer, spans := newSpanRecorder(t)
@@ -369,15 +378,20 @@ func TestGenAISpans_RefusedTransferIsNotATransfer(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
-			runToEnd(rt.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))))
+			sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
+			if tc.sess != nil {
+				sess = tc.sess()
+			}
+			runToEnd(rt.RunStream(t.Context(), sess))
 			got := spans()
 
 			call := got.named(t, "execute_tool "+tc.tool)
+			assert.Equal(t, tc.mode, spanString(call, genai.AttrTransferMode))
+			assert.Equal(t, tc.target, spanString(call, genai.AttrTransferTargetName))
 			for _, attr := range call.Attributes() {
-				assert.NotContains(t, string(attr.Key), "gen_ai.transfer.")
-				assert.NotContains(t, string(attr.Key), "cagent.delegation.")
+				assert.NotContains(t, string(attr.Key), "cagent.delegation.", "the delegation did not happen")
 			}
-			assert.Equal(t, []string{"invoke_agent root"}, got.operation(genai.OperationInvokeAgent))
+			assert.Equal(t, []string{"invoke_agent root"}, got.operation(genai.OperationInvokeAgent), "no target run starts")
 		})
 	}
 }
