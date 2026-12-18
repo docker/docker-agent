@@ -97,6 +97,7 @@ type appModel struct {
 	isolateTabState  bool
 	instanceTabs     []InstanceTab
 	instanceActiveID string
+	exitSnapshot     func(ProgramResumeSnapshot)
 	resumeUpdate     func(ProgramResumeSnapshot)
 	resumeClear      func()
 	resumeContinued  func()
@@ -369,6 +370,11 @@ func WithInstanceTabs(extraTabs []InstanceTab, activeSessionID string) Option {
 		m.isolateTabState = true
 		m.explicitSession = true
 	}
+}
+
+// WithExitSnapshot reports open tabs before an intentional quit tears down the supervisor.
+func WithExitSnapshot(report func(ProgramResumeSnapshot)) Option {
+	return func(m *appModel) { m.exitSnapshot = report }
 }
 
 // WithProgramResume wires terminal resume reporting to the TUI tab lifecycle.
@@ -927,6 +933,14 @@ func (m *appModel) autoThemeInitCmd() tea.Cmd {
 	}
 	m.lightDarkModeSet = true
 	return tea.Raw(ansi.SetModeLightDark)
+}
+
+func (m *appModel) prepareExit() {
+	if m.exitSnapshot != nil {
+		m.exitSnapshot(m.programResumeSnapshot())
+	}
+	m.clearProgramResume()
+	m.cleanupAll()
 }
 
 // quitCmd returns tea.Quit, first resetting DEC mode 2031 when the auto
@@ -1494,8 +1508,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.forwardDialog(msg)
 
 	case dialog.ExitConfirmedMsg:
-		m.clearProgramResume()
-		m.cleanupAll()
+		m.prepareExit()
 		quit := m.quitCmd()
 		return m, quit
 
@@ -1589,8 +1602,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.supervisor != nil && m.supervisor.Count() > 1 {
 			return m.handleCloseTab(m.supervisor.ActiveID())
 		}
-		m.clearProgramResume()
-		m.cleanupAll()
+		m.prepareExit()
 		quit := m.quitCmd()
 		return m, quit
 

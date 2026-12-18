@@ -809,3 +809,19 @@ func TestExitSafetyNet_GracefulShutdown(t *testing.T) {
 	mu.Unlock()
 	assert.False(t, exitCalled.Load(), "exitFunc must not fire on graceful shutdown")
 }
+
+func TestExitSnapshot(t *testing.T) {
+	m := newTabLifecycleModel(t)
+	first := m.application.Session().ID
+	m.Update(messages.SpawnSessionMsg{WorkingDir: t.TempDir()})
+	second := m.application.Session().ID
+	var snapshots []ProgramResumeSnapshot
+	WithExitSnapshot(func(s ProgramResumeSnapshot) { snapshots = append(snapshots, s) })(m)
+	m.Update(messages.ExitSessionMsg{})
+	require.Empty(t, snapshots)
+	m.Update(messages.ExitSessionMsg{})
+	require.Len(t, snapshots, 1)
+	require.Len(t, snapshots[0].Tabs, 1)
+	assert.Equal(t, first, snapshots[0].Tabs[0].SessionID)
+	assert.NotEqual(t, first, second)
+}

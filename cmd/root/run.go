@@ -107,6 +107,7 @@ type runExecFlags struct {
 	worktreeBase      string
 	sessionReadOnly   bool
 	resumeInstanceID  string
+	exitResumeOpts    exitResumeOptions
 
 	// Exec only
 	exec          bool
@@ -381,6 +382,7 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 		args = prependAgentRef(chosen, args)
 	}
 
+	f.exitResumeOpts = captureExitResumeOptions(cmd, firstArg(args))
 	var discoveredProjectConfig bool
 	if !f.sandboxOptions.Cloud {
 		args, discoveredProjectConfig = f.discoverRunAgentArgs(args)
@@ -655,15 +657,17 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 		tuiOptions = append(tuiOptions, tui.WithDefaultWorkingDir(dir))
 	}
 
+	var candidates exitSessions
 	var runErr error
 	switch {
 	case f.lean:
-		runErr = f.runLeanTUI(ctx, rt, sess, cleanup, args, opts...)
+		candidates, runErr = f.runLeanTUI(ctx, rt, sess, cleanup, args, opts...)
 	case cassettePath != "":
 		wrap, finish := recordTUITest(ctx, out, cassettePath, agentFileName)
 		runErr = runTUIWrapped(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, wrap, opts...)
 		finish()
 	default:
+		tuiOptions = append(tuiOptions, tui.WithExitSnapshot(candidates.capture))
 		runErr = runTUI(ctx, rt, sess, b.Spawner(rt), cleanup, tuiOptions, opts...)
 	}
 	if runErr != nil {
@@ -681,9 +685,13 @@ func (f *runExecFlags) runOrExec(ctx context.Context, out *cli.Printer, args []s
 	// A fresh context is used because the TUI may have exited via a
 	// canceled ctx (Ctrl-C), which would otherwise abort the prompt and
 	// the git commands.
+	worktreeRemoved := false
 	if createdWorktree != nil {
 		cleanup()
-		f.cleanupWorktree(context.WithoutCancel(ctx), out, createdWorktree)
+		worktreeRemoved = f.cleanupWorktree(context.WithoutCancel(ctx), out, createdWorktree)
+	}
+	if f.shouldPrintExitResume(useTUI, cassettePath, worktreeRemoved) {
+		printExitResumeNotice(ctx, out, rt.SessionStore(), f.exitResumeOpts, candidates)
 	}
 	return nil
 }
@@ -877,26 +885,27 @@ func (f *runExecFlags) setupWorktree(ctx context.Context, wd string) (*worktree.
 // explicitly asks to remove it, so work is never discarded silently.
 // Failures are reported but never abort the command — the run already
 // succeeded.
-func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt *worktree.Worktree) {
+func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt *worktree.Worktree) bool {
 	st, err := wt.Status(ctx)
 	if err != nil {
 		out.Println("Could not inspect git worktree " + wt.Dir + ": " + err.Error())
 		out.Println("Leaving it in place. Remove it manually with: git -C " + wt.SourceDir + " worktree remove " + wt.Dir)
-		return
+		return false
 	}
 
 	if st.IsDirty() {
 		if !promptRemoveDirtyWorktree(ctx, out, wt, st) {
 			out.Println("Keeping git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
-			return
+			return false
 		}
 	}
 
 	if err := wt.Remove(ctx); err != nil {
 		out.Println("Failed to remove git worktree " + wt.Dir + ": " + err.Error())
-		return
+		return false
 	}
 	out.Println("Removed git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
+	return true
 }
 
 // promptRemoveDirtyWorktree asks the user whether to discard a worktree that
@@ -1254,7 +1263,7 @@ func (f *runExecFlags) shouldOfferTour(args []string) bool {
 // --lean is set. Unlike the full TUI it renders to the normal terminal buffer
 // (no alternate screen) and sends the first/queued messages itself rather than
 // through the App's bubbletea command pipeline.
-func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, cleanup func(), args []string, opts ...app.Opt) error {
+func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, cleanup func(), args []string, opts ...app.Opt) (exitSessions, error) {
 	if gen := rt.TitleGenerator(ctx); gen != nil {
 		opts = append(opts, app.WithTitleGenerator(gen))
 	}
@@ -1262,7 +1271,7 @@ func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess 
 
 	firstMessage, err := readInitialMessage(args)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var queued []string
 	if len(args) > 2 {
@@ -1281,7 +1290,7 @@ func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess 
 	}
 	renderImages := userconfig.Get().GetRenderImages() && tuiimage.SupportsKittyGraphics(os.Stdin, os.Stdout)
 	showBanner := userconfig.Get().GetShowBanner()
-	return leantui.Run(ctx, leantui.Config{
+	err = leantui.Run(ctx, leantui.Config{
 		App:                    a,
 		WorkingDir:             wd,
 		Cleanup:                cleanup,
@@ -1293,6 +1302,7 @@ func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess 
 		RenderImages:           &renderImages,
 		ShowBanner:             &showBanner,
 	})
+	return exitSessions{a.Session().ID}, err
 }
 
 func (f *runExecFlags) buildAppOpts(args []string) ([]app.Opt, error) {
