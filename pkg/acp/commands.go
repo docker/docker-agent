@@ -15,6 +15,8 @@ import (
 
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
 var executableCommand = regexp.MustCompile("!([a-zA-Z0-9_]+\\(|`)")
@@ -27,22 +29,70 @@ func commandInput(hint string) *acp.AvailableCommandInput {
 	return &acp.AvailableCommandInput{Unstructured: &acp.UnstructuredCommandInput{Hint: hint}}
 }
 
-func availableCommands(ctx context.Context, rt runtime.Runtime) []acp.AvailableCommand {
+type sessionCommandRuntime interface {
+	SessionAgentCommands(context.Context, *session.Session) types.Commands
+	SessionAgentSkillsToolset(*session.Session) *skillstool.ToolSet
+	ReadSessionAgentInlineSkillContent(context.Context, *session.Session, string) (string, error)
+}
+
+func configuredCommands(ctx context.Context, s *Session) types.Commands {
+	if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
+		return rt.SessionAgentCommands(ctx, s.sess)
+	}
+	return s.rt.CurrentAgentInfo(ctx).Commands
+}
+
+func availableCommands(ctx context.Context, s *Session) []acp.AvailableCommand {
 	commands := []acp.AvailableCommand{
 		{Name: "compact", Description: "Summarize and compact session history", Input: commandInput("Optional compaction instructions")},
 		{Name: "usage", Description: "Display current context token usage and session cost"},
 	}
-	configured := rt.CurrentAgentInfo(ctx).Commands
-	names := make([]string, 0, len(configured))
+	configured := configuredCommands(ctx, s)
+	skills := inlineSkillCommands(ctx, s)
+	for name := range configured {
+		delete(skills, name)
+	}
+	names := make([]string, 0, len(configured)+len(skills))
 	for name, cmd := range configured {
 		if name == "" || (strings.Contains(name, "/") || strings.IndexFunc(name, unicode.IsSpace) >= 0) || name == "new" || name == "compact" || name == "usage" || !supportedCommand(cmd) {
 			continue
 		}
 		names = append(names, name)
 	}
+	for name := range skills {
+		names = append(names, name)
+	}
 	slices.Sort(names)
 	for _, name := range names {
-		commands = append(commands, acp.AvailableCommand{Name: name, Description: configured[name].DisplayText(), Input: commandInput("Optional arguments")})
+		description := skills[name]
+		if cmd, ok := configured[name]; ok {
+			description = cmd.DisplayText()
+		}
+		commands = append(commands, acp.AvailableCommand{Name: name, Description: description, Input: commandInput("Optional arguments")})
+	}
+	return commands
+}
+
+func inlineSkillCommands(ctx context.Context, s *Session) map[string]string {
+	var st *skillstool.ToolSet
+	if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
+		st = rt.SessionAgentSkillsToolset(s.sess)
+	} else {
+		st = s.rt.CurrentAgentSkillsToolset()
+	}
+	if st == nil {
+		return nil
+	}
+	commands := make(map[string]string)
+	for _, skill := range st.Skills(ctx) {
+		if skill.IsFork() || skill.Name == "" || strings.Contains(skill.Name, "/") || strings.IndexFunc(skill.Name, unicode.IsSpace) >= 0 {
+			continue
+		}
+		switch skill.Name {
+		case "new", "compact", "usage":
+			continue
+		}
+		commands[skill.Name] = skill.Description
 	}
 	return commands
 }
@@ -54,7 +104,7 @@ func (a *Agent) emitAvailableCommands(ctx context.Context, s *Session) error {
 	s.commandMu.Lock()
 	defer s.commandMu.Unlock()
 	return a.sendUpdate(ctx, s.id, acp.SessionUpdate{AvailableCommandsUpdate: &acp.SessionAvailableCommandsUpdate{
-		SessionUpdate: "available_commands_update", AvailableCommands: availableCommands(ctx, s.rt),
+		SessionUpdate: "available_commands_update", AvailableCommands: availableCommands(ctx, s),
 	}})
 }
 
@@ -104,7 +154,10 @@ func isCommand(ctx context.Context, s *Session, prompt []acp.ContentBlock) bool 
 	case "new", "usage", "compact":
 		return true
 	}
-	_, ok = s.rt.CurrentAgentInfo(ctx).Commands[parsed.name]
+	if _, ok := configuredCommands(ctx, s)[parsed.name]; ok {
+		return true
+	}
+	_, ok = inlineSkillCommands(ctx, s)[parsed.name]
 	return ok
 }
 
@@ -128,9 +181,27 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 		return nil, true, a.compactSession(ctx, s, strings.TrimSpace(args))
 	}
 
-	cmd, ok := s.rt.CurrentAgentInfo(ctx).Commands[name]
+	cmd, ok := configuredCommands(ctx, s)[name]
 	if !ok {
-		return prompt, false, nil
+		if _, ok := inlineSkillCommands(ctx, s)[name]; !ok {
+			return prompt, false, nil
+		}
+		var content string
+		var err error
+		if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
+			content, err = rt.ReadSessionAgentInlineSkillContent(ctx, s.sess, name)
+		} else {
+			content, err = s.rt.ReadSkillContent(ctx, s.sess, name)
+		}
+		if err != nil {
+			return nil, true, fmt.Errorf("reading skill %q: %w", name, err)
+		}
+		request := "Use the following skill.\n\n"
+		if args = strings.TrimSpace(args); args != "" {
+			request += "User's request: " + args + "\n\n"
+		}
+		resolved := fmt.Sprintf("%s<skill name=%q>\n%s\n</skill>", request, name, content)
+		return append([]acp.ContentBlock{acp.TextBlock(resolved)}, attachments...), false, nil
 	}
 	if !supportedCommand(cmd) {
 		return nil, true, acp.NewInvalidParams("this command requires URL opening or dynamic expansion, which ACP does not support")

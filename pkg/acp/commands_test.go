@@ -29,10 +29,12 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
 type commandRuntime struct {
@@ -80,7 +82,7 @@ func TestCommandDiscoveryIsMetadataOnly(t *testing.T) {
 		"usage": {Instruction: "collision"}, "new": {Instruction: "collision"}, "compact": {Instruction: "collision"},
 		"script": {Instruction: "${shell({cmd: 'touch marker'})}"}, "bang": {Instruction: "!shell(cmd='touch marker')"}, "url": {URL: "https://example.com"},
 	}}}
-	commands := availableCommands(t.Context(), rt)
+	commands := availableCommands(t.Context(), &Session{rt: rt})
 	var names []string
 	for _, cmd := range commands {
 		names = append(names, cmd.Name)
@@ -347,7 +349,7 @@ func TestCommandUnicodeWhitespace(t *testing.T) {
 		assert.Equal(t, []string{"Explain argument"}, sessionUserMessages(s.sess))
 		_, err = a.Prompt(t.Context(), promptRequest("/usage"+separator))
 		require.NoError(t, err)
-		assert.Len(t, availableCommands(t.Context(), rt), 3)
+		assert.Len(t, availableCommands(t.Context(), &Session{rt: rt}), 3)
 	}
 }
 
@@ -522,4 +524,121 @@ func TestCommandDiscoveryFailureDoesNotFailSessionSetup(t *testing.T) {
 	require.NotNil(t, s)
 	assert.Empty(t, s.sess.OwnMessages())
 	assert.Empty(t, out.lines())
+}
+
+type skillCommandRuntime struct {
+	commandRuntime
+	skillsets map[string]*skillstool.ToolSet
+	reads     []string
+}
+
+func (r *skillCommandRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
+	return r.skillsets[r.current]
+}
+
+func (r *skillCommandRuntime) ReadSkillContent(_ context.Context, _ *session.Session, name string) (string, error) {
+	r.reads = append(r.reads, name)
+	return "Skill body", nil
+}
+
+func TestInlineSkillCommands(t *testing.T) {
+	rt := &skillCommandRuntime{
+		commandRuntime: commandRuntime{current: "root", commands: map[string]types.Commands{
+			"root":  {"collision": {Instruction: "Configured wins"}, "switch": {Agent: "other"}},
+			"other": {},
+		}},
+		skillsets: map[string]*skillstool.ToolSet{
+			"root": skillstool.New([]skills.Skill{
+				{Name: "summarize", Description: "Summarize a passage"},
+				{Name: "collision", Description: "Hidden"},
+				{Name: "usage", Description: "Hidden built-in collision"},
+				{Name: "isolated", Context: "fork"},
+			}, t.TempDir()),
+			"other": skillstool.New([]skills.Skill{{Name: "other-skill"}}, t.TempDir()),
+		},
+	}
+	ctx := t.Context()
+	s := &Session{rt: rt}
+	a := &Agent{}
+	cmds := availableCommands(ctx, s)
+	names := func(commands []acpsdk.AvailableCommand) []string {
+		out := make([]string, 0, len(commands))
+		for _, command := range commands {
+			out = append(out, command.Name)
+		}
+		return out
+	}
+	require.Equal(t, []string{"compact", "usage", "collision", "summarize", "switch"}, names(cmds))
+	require.Equal(t, "Summarize a passage", cmds[3].Description)
+
+	for _, name := range []string{"collision", "summarize", "isolated"} {
+		prompt := []acpsdk.ContentBlock{acpsdk.TextBlock("/" + name + " short")}
+		assert.Equal(t, name != "isolated", isCommand(ctx, s, prompt))
+		out, handled, err := a.dispatchCommand(ctx, s, prompt)
+		require.NoError(t, err)
+		require.False(t, handled)
+		require.Len(t, out, 1)
+		switch name {
+		case "collision":
+			assert.Equal(t, "Configured wins short", out[0].Text.Text)
+		case "summarize":
+			assert.Contains(t, out[0].Text.Text, "User's request: short")
+			assert.Contains(t, out[0].Text.Text, "<skill name=\"summarize\">\nSkill body\n</skill>")
+		case "isolated":
+			assert.Equal(t, prompt, out)
+		}
+	}
+	require.Equal(t, []string{"summarize"}, rt.reads)
+
+	_, handled, err := a.dispatchCommand(ctx, s, []acpsdk.ContentBlock{acpsdk.TextBlock("/switch")})
+	require.NoError(t, err)
+	require.True(t, handled)
+	assert.Equal(t, []string{"compact", "usage", "other-skill"}, names(availableCommands(ctx, s)))
+	assert.False(t, isCommand(ctx, s, []acpsdk.ContentBlock{acpsdk.TextBlock("/summarize")}))
+}
+
+func TestInlineSkillCommandsUseNextRequestAgent(t *testing.T) {
+	ctx := t.Context()
+	newAgent := func(name, body string, fork bool) *agent.Agent {
+		skill := skills.Skill{Name: "shared", InlineContent: body}
+		if fork {
+			skill.Context = "fork"
+		}
+		return agent.New(name, "test", agent.WithModel(&mockProvider{id: modelsdev.NewID("test", name)}),
+			agent.WithToolSets(skillstool.New([]skills.Skill{skill}, t.TempDir())))
+	}
+	root := newAgent("root", "entry skill body", false)
+	worker := newAgent("worker", "isolated skill body", true)
+	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root, worker)))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	a := &Agent{}
+	prompt := []acpsdk.ContentBlock{acpsdk.TextBlock("/shared")}
+
+	// A routed conversation's next prompt starts at the entry agent, even
+	// when its previous turn ended at a session-local worker.
+	routed := session.New()
+	routed.SetRouted()
+	routed.SetRouteAgent("worker")
+	s := &Session{rt: rt, sess: routed}
+	assert.True(t, isCommand(ctx, s, prompt))
+	out, handled, err := a.dispatchCommand(ctx, s, prompt)
+	require.NoError(t, err)
+	require.False(t, handled)
+	require.Len(t, out, 1)
+	assert.Contains(t, out[0].Text.Text, "entry skill body")
+	assert.NotContains(t, out[0].Text.Text, "isolated skill body")
+
+	// A pinned worker really does start on the worker. The same name must
+	// not make its fork skill visible or executable as an inline command.
+	s.sess = session.New(session.WithAgentName("worker"))
+	assert.False(t, isCommand(ctx, s, prompt))
+	out, handled, err = a.dispatchCommand(ctx, s, prompt)
+	require.NoError(t, err)
+	assert.False(t, handled)
+	assert.Equal(t, prompt, out)
+
+	require.NoError(t, rt.SetCurrentAgent(ctx, "worker"))
+	s.sess = routed
+	assert.False(t, isCommand(ctx, s, prompt))
 }

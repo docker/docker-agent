@@ -10,6 +10,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
 // skillRuntime keeps embedded commands disabled while enforcing the caller's policy.
@@ -30,9 +31,29 @@ func (r *LocalRuntime) ReadSkillContent(ctx context.Context, sess *session.Sessi
 	if sess != nil {
 		a = r.resolveSessionAgent(sess)
 	}
+	return r.readAgentSkillContent(ctx, sess, a, name, false)
+}
+
+// SessionAgentSkillsToolset returns the toolset of the next request's agent.
+func (r *LocalRuntime) SessionAgentSkillsToolset(sess *session.Session) *skillstool.ToolSet {
+	return agentSkillsToolset(r.requestAgent(sess))
+}
+
+// ReadSessionAgentInlineSkillContent resolves against the same agent as
+// SessionAgentSkillsToolset, without expanding fork skills in the parent.
+func (r *LocalRuntime) ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name string) (string, error) {
+	return r.readAgentSkillContent(ctx, sess, r.requestAgent(sess), name, true)
+}
+
+func (r *LocalRuntime) readAgentSkillContent(ctx context.Context, sess *session.Session, a *agent.Agent, name string, inlineOnly bool) (string, error) {
 	st := agentSkillsToolset(a)
 	if st == nil {
 		return "", errors.New("no skills available")
+	}
+	if inlineOnly {
+		if skill := st.FindSkill(name); skill != nil && skill.IsFork() {
+			return "", errors.New("fork skills cannot be invoked inline")
+		}
 	}
 	var sessionID string
 	if sess != nil {
