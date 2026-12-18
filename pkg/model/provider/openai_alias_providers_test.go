@@ -215,6 +215,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
 	},
 	{
+		provider:        "niceai",
+		envVar:          "NICEAI_API_KEY",
+		testKey:         "test-niceai-key",
+		model:           "gpt-6.2-sol",
+		greeting:        "Hello from NiceAI",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_NICEAI_LIVE_TEST",
+	},
+	{
 		provider: "deepseek",
 		envVar:   "DEEPSEEK_API_KEY",
 		testKey:  "sk-test-deepseek-key",
