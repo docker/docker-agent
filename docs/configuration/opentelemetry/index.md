@@ -110,7 +110,7 @@ runtime.session                    one stream (a request, or a sub-agent's sessi
 ```
 
 - **`invoke_agent {agent}`** — one span per run of an agent, whoever calls it (CLI, API, A2A, AG-UI, a transfer). It carries `gen_ai.agent.name`, `gen_ai.agent.description`, `gen_ai.conversation.id`, the run's `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` and `gen_ai.response.finish_reasons`. A run that fails has status `Error` and an `error.type`; a run stopped while its model answers does not.
-- **`execute_tool {tool}`** — one span per tool call that runs. `gen_ai.agent.name` is the agent that called the tool. A call that is denied or handed to the client has a `runtime.tool.call` span only.
+- **`execute_tool {tool}`** — one span per tool call that runs. `gen_ai.agent.name` is the agent that called the tool. A call that is denied, rejected without running (a structured output call that is not alone in its batch) or handed to the client has a `runtime.tool.call` span only.
 - **Transfers** — `transfer_task` and `handoff` are their tool call: the `execute_tool` span carries `gen_ai.transfer.mode` (`return_to_caller` or `pass_control`) and `gen_ai.transfer.target.name`, also when the transfer is refused. After a `handoff`, or when a conversation is routed, the caller's `invoke_agent` span ends and the target's opens next to it, under the same `runtime.session`.
 - **Skills** — `run_skill` names its span `execute_tool run_skill {skill}` and sets `gen_ai.skill.name`. A skill started by a slash command has no tool call: it gets a `runtime.skill` span.
 - **AG-UI** — the HTTP server span is named `POST /ag-ui` and carries `http.route`, per the HTTP semantic conventions.
