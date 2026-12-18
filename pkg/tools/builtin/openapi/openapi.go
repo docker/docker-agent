@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -42,7 +44,7 @@ func CreateToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 	if toolset.AllowPrivateIPsEnabled() {
 		opts = append(opts, WithAllowPrivateIPs(true))
 	}
-	opts = append(opts, WithExpander(expander))
+	opts = append(opts, WithAllowedHeaderOrigins(toolset.AllowedHeaderOrigins), WithExpander(expander))
 
 	return New(specURL, toolset.Headers, opts...), nil
 }
@@ -56,6 +58,7 @@ type ToolSet struct {
 	maxOutputBytes  int
 	allowPrivateIPs bool
 	expander        headerExpander
+	headerOrigins   []string
 }
 
 // Verify interface compliance.
@@ -86,6 +89,12 @@ func WithMaxOutputBytes(limit int) Option {
 // target internal services. Tests use this to talk to httptest.NewServer.
 func WithAllowPrivateIPs(allow bool) Option {
 	return func(t *ToolSet) { t.allowPrivateIPs = allow }
+}
+
+// WithAllowedHeaderOrigins names the origins, besides the spec URL's, that
+// may receive the headers read from the caller's request.
+func WithAllowedHeaderOrigins(origins []string) Option {
+	return func(t *ToolSet) { t.headerOrigins = origins }
 }
 
 func WithExpander(expander headerExpander) Option {
@@ -233,6 +242,7 @@ func (t *ToolSet) operationToTool(baseURL, path, method string, op *openAPIOpera
 			maxOutputBytes:  t.maxOutputBytes,
 			allowPrivateIPs: t.allowPrivateIPs,
 			expander:        t.expander,
+			headerOrigins:   append([]string{t.specURL}, t.headerOrigins...),
 		}).callTool),
 		Annotations: tools.ToolAnnotations{
 			ReadOnlyHint: readOnly,
@@ -338,6 +348,30 @@ func headerClient(timeout time.Duration, allowPrivateIPs bool, rawURL string, he
 	return client
 }
 
+// callerHeaders drops the headers that read the caller's request unless target
+// is one of origins: the fetched spec, not the operator, picks the API server.
+func callerHeaders(ctx context.Context, logger *slog.Logger, headers map[string]string, origins []string, target *url.URL) map[string]string {
+	if slices.ContainsFunc(origins, func(o string) bool { return upstream.SameOrigin(o, target) }) {
+		return headers
+	}
+
+	kept := make(map[string]string, len(headers))
+	var withheld []string
+	for name, value := range headers {
+		if upstream.HasPlaceholder(value) {
+			withheld = append(withheld, name)
+			continue
+		}
+		kept[name] = value
+	}
+	if len(withheld) > 0 {
+		slices.Sort(withheld)
+		logger.WarnContext(ctx, "OpenAPI server is not on the spec's origin: headers read from the request are not sent to it; list its origin in allowed_header_origins to send them",
+			"origin", target.Scheme+"://"+target.Host, "headers", withheld)
+	}
+	return kept
+}
+
 // openAPIHandler executes HTTP requests for an OpenAPI operation.
 type openAPIHandler struct {
 	baseURL string
@@ -349,6 +383,8 @@ type openAPIHandler struct {
 	maxOutputBytes  int
 	allowPrivateIPs bool
 	expander        headerExpander
+	// headerOrigins may receive the headers read from the caller's request.
+	headerOrigins []string
 }
 
 type openAPICallArgs map[string]any
@@ -386,7 +422,8 @@ func (h *openAPIHandler) callTool(ctx context.Context, params openAPICallArgs) (
 	}
 	useragent.SetIdentity(req)
 
-	resp, err := headerClient(h.timeout, h.allowPrivateIPs, fullURL, expander.ExpandMap(ctx, h.headers)).Do(req)
+	headers := callerHeaders(ctx, slog.Default(), expander.ExpandMap(ctx, h.headers), h.headerOrigins, req.URL)
+	resp, err := headerClient(h.timeout, h.allowPrivateIPs, fullURL, headers).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}

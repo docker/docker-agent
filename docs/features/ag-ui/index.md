@@ -400,7 +400,11 @@ X-Forwarded-Access-Token: <person's token>
   (`${headers['X-' + 'Token']}`) makes every request header available to
   them.
 - A toolset sends the value to the origin of its own URL only: a redirect to
-  another origin, or from `https` to `http`, does not get it.
+  another origin, or from `https` to `http`, does not get it. An `openapi`
+  toolset sends it to the origin of its specification URL only, whatever
+  server the specification names, unless
+  [`allowed_header_origins`](../../tools/openapi/index.md#forwarding-a-request-header-to-another-origin)
+  lists that server's origin.
 - When a toolset reads a request header, each run gets toolsets of its own,
   connected with the headers of its request and closed when the run ends. A
   shared toolset would keep the first caller's credential on its connection
