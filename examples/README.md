@@ -244,6 +244,7 @@ remote MCP endpoints.
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
 | [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
+| [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

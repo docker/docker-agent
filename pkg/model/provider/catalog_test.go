@@ -85,6 +85,7 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 		"lunomi":         "model IDs come from Lunomi's /v1/models endpoint, not models.dev",
 		"airub":          "model IDs come from airub's /v1/models endpoint, not models.dev",
 		"bf16":           "model IDs come from bf16.ai's /v1/models endpoint, not models.dev",
+		"hopscotch":      "model IDs come from Hopscotch's /v1/models endpoint, not models.dev",
 		"lunaroute":      "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
 		"dmr":            "local Docker Model Runner",
 		"ollama":         "local Ollama server",
