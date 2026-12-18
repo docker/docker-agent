@@ -31,6 +31,7 @@ type agentRun struct {
 	inputTokens  int64
 	outputTokens int64
 	errorType    string
+	canceled     bool
 }
 
 // withAgentRun gives the stream's own code its agent run. Every stream sets
@@ -106,6 +107,16 @@ func (ar *agentRun) noteError(code string) {
 	ar.errorType = code
 }
 
+// noteCanceled marks the run as stopped by its caller: not a failure.
+func (ar *agentRun) noteCanceled() {
+	if ar == nil {
+		return
+	}
+	ar.mu.Lock()
+	defer ar.mu.Unlock()
+	ar.canceled = true
+}
+
 // finish ends the span of the agent running as the stream stops.
 func (ar *agentRun) finish(reason string, finishReason chat.FinishReason) {
 	ar.mu.Lock()
@@ -116,7 +127,8 @@ func (ar *agentRun) finish(reason string, finishReason chat.FinishReason) {
 	if finishReason != "" {
 		ar.span.SetAttributes(attribute.StringSlice(genai.AttrResponseFinishReasons, []string{string(finishReason)}))
 	}
-	if ar.errorType != "" || reason == turnEndReasonError || reason == turnEndReasonLoopDetected {
+	failed := ar.errorType != "" || reason == turnEndReasonError || reason == turnEndReasonLoopDetected
+	if failed && !ar.canceled {
 		errorType := ar.errorType
 		if errorType == "" {
 			errorType = genai.ErrorTypeOther
@@ -140,7 +152,7 @@ func (ar *agentRun) end() {
 	}
 	ar.span.End()
 	ar.span = nil
-	ar.agent, ar.errorType = "", ""
+	ar.agent, ar.errorType, ar.canceled = "", "", false
 	ar.inputTokens, ar.outputTokens = 0, 0
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -411,4 +412,54 @@ func TestGenAISpans_CrashedRunIsAnError(t *testing.T) {
 	run := spans().named(t, "invoke_agent root")
 	assert.Equal(t, codes.Error, run.Status().Code)
 	assert.Equal(t, genai.ErrorTypeOther, spanString(run, "error.type"))
+}
+
+// Stopping a run while its model streams is not a failure of the run.
+func TestGenAISpans_CanceledModelCallIsNotAnError(t *testing.T) {
+	t.Parallel()
+
+	tracer, spans := newSpanRecorder(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	lookup := newStubToolSet(nil, []tools.Tool{{
+		Name:       "lookup",
+		Parameters: map[string]any{"type": "object"},
+		Handler: func(context.Context, tools.ToolCall, tools.Runtime) (*tools.ToolCallResult, error) {
+			return tools.ResultSuccess("found"), nil
+		},
+	}}, nil)
+	calls := 0
+	provider := &transcriptProvider{answer: func(ctx context.Context) chat.MessageStream {
+		calls++
+		if calls == 1 {
+			return newStreamBuilder().AddToolCallName("tc_lookup", "lookup").AddToolCallArguments("tc_lookup", `{}`).AddToolCallStopWithUsage(1, 1).Build()
+		}
+		return &cutOffStream{cancelled: ctx.Done()}
+	}}
+	root := agent.New("root", "root agent", agent.WithModel(provider), agent.WithToolSets(lookup))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tracer))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	events := rt.RunStream(ctx, session.New(session.WithUserMessage("go"), session.WithToolsApproved(true)))
+	deadline := time.After(30 * time.Second)
+	for open := true; open; {
+		select {
+		case event, ok := <-events:
+			open = ok
+			if choice, isChoice := event.(*AgentChoiceEvent); isChoice && choice.Content == "The answer is" {
+				cancel()
+			}
+		case <-deadline:
+			require.FailNow(t, "the canceled run did not stop")
+		}
+	}
+
+	run := spans().named(t, "invoke_agent root")
+	assert.Equal(t, codes.Unset, run.Status().Code)
+	_, failed := spanAttr(run, "error.type")
+	assert.False(t, failed)
+	_, finished := spanAttr(run, genai.AttrResponseFinishReasons)
+	assert.False(t, finished, "the tool turn's finish reason is not the canceled call's")
 }

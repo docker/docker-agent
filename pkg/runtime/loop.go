@@ -1121,6 +1121,10 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		return nil, turnExit, turnEndReasonBudgetExceeded
 	}
 	if err != nil {
+		// A stopped stream ends the turn as an error; the run did not fail.
+		if errors.Is(err, context.Canceled) {
+			agentRunFrom(ctx).noteCanceled()
+		}
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
