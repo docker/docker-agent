@@ -32,6 +32,7 @@ type agentRun struct {
 	outputTokens int64
 	errorType    string
 	canceled     bool
+	finishReason chat.FinishReason
 }
 
 // withAgentRun gives the stream's own code its agent run. Every stream sets
@@ -107,6 +108,17 @@ func (ar *agentRun) noteError(code string) {
 	ar.errorType = code
 }
 
+// noteFinish keeps the finish reason of the turn's answer, so a run ended by
+// a switch to another agent reports its own. An empty reason clears it.
+func (ar *agentRun) noteFinish(reason chat.FinishReason) {
+	if ar == nil {
+		return
+	}
+	ar.mu.Lock()
+	defer ar.mu.Unlock()
+	ar.finishReason = reason
+}
+
 // noteCanceled marks the run as stopped by its caller: not a failure.
 func (ar *agentRun) noteCanceled() {
 	if ar == nil {
@@ -124,9 +136,7 @@ func (ar *agentRun) finish(reason string, finishReason chat.FinishReason) {
 	if ar.span == nil {
 		return
 	}
-	if finishReason != "" {
-		ar.span.SetAttributes(attribute.StringSlice(genai.AttrResponseFinishReasons, []string{string(finishReason)}))
-	}
+	ar.finishReason = finishReason
 	failed := ar.errorType != "" || reason == turnEndReasonError || reason == turnEndReasonLoopDetected
 	if failed && !ar.canceled {
 		errorType := ar.errorType
@@ -144,6 +154,9 @@ func (ar *agentRun) end() {
 	if ar.span == nil {
 		return
 	}
+	if ar.finishReason != "" {
+		ar.span.SetAttributes(attribute.StringSlice(genai.AttrResponseFinishReasons, []string{string(ar.finishReason)}))
+	}
 	if ar.inputTokens > 0 || ar.outputTokens > 0 {
 		ar.span.SetAttributes(
 			attribute.Int64(genai.AttrUsageInputTokens, ar.inputTokens),
@@ -152,7 +165,7 @@ func (ar *agentRun) end() {
 	}
 	ar.span.End()
 	ar.span = nil
-	ar.agent, ar.errorType, ar.canceled = "", "", false
+	ar.agent, ar.errorType, ar.canceled, ar.finishReason = "", "", false, ""
 	ar.inputTokens, ar.outputTokens = 0, 0
 }
 
