@@ -268,6 +268,19 @@ settings:
 
 Set it to `false` or omit it to keep the default collapsed behavior. See [User Settings](../../configuration/user-settings/index.md) for the full settings reference.
 
+#### Compact Work Log
+
+Set `compact_work_log: true` (or use the **Compact work log** toggle on the **Behavior** tab of `/settings`) to group an exchange's reasoning and tool calls into one collapsible **Work** block. While the agent is running the header reads `Working`; afterwards it shows `Work`, the tool count, and the elapsed time. Click the header to expand or collapse it.
+
+With the compact work log on, `visible_replies` controls how many regular assistant replies stay visible in the transcript: `latest`, `3` (default), `5`, or `all`. Older replies of an exchange fold into its Work block.
+
+```yaml
+# ~/.config/cagent/config.yaml
+settings:
+  compact_work_log: true
+  visible_replies: "5"
+```
+
 ### Mermaid Diagrams
 
 The TUI renders Mermaid diagram blocks inline rather than displaying raw syntax. When an assistant message contains a fenced code block tagged ` ```mermaid `, the TUI parses the diagram and draws an ASCII representation directly in the conversation:
