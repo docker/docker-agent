@@ -33,6 +33,7 @@ type PendingUserMessage struct {
 	Display string
 	Content string
 	Kind    PendingUserKind
+	Recall  bool
 }
 
 // pendingBlock accumulates the text of the block currently being streamed.

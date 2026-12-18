@@ -1658,7 +1658,7 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
 	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		inject(ctx, msg.Content)
+		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
 		return nil
 	}
 
@@ -1692,7 +1692,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			return err
 		}
 	}
-	sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
+	recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+	recalled.Message.Recall = msg.Recall
+	sess.AddMessage(recalled)
 	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
 		rt.modelSwitch.Unlock()
 		rt.unlockStream(sm, sessionID)

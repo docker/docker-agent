@@ -645,12 +645,13 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 			return
 		}
 
+		var multiContent []chat.MessagePart
 		if len(attachments) > 0 {
-			multiContent := a.buildUserMultiContent(ctx, sess, message, attachments)
-			sess.AddMessage(session.UserMessage(message, multiContent...))
-		} else {
-			sess.AddMessage(session.UserMessage(message))
+			multiContent = a.buildUserMultiContent(ctx, sess, message, attachments)
 		}
+		msg := session.UserMessage(message, multiContent...)
+		msg.Message.Recall = runtime.IsRecall(ctx)
+		sess.AddMessage(msg)
 		stream := a.runtime.RunStream(ctx, sess)
 		a.maybeStartAutoTitle(ctx, sess)
 		a.forwardRunStreamEvents(ctx, sess, stream, nil)
@@ -1141,7 +1142,7 @@ func (w *commandOutputWriter) String() string {
 // SendMsg is a TUI message, not a runtime.Event, so SSE subscribers (which
 // forward only runtime.Events) ignore it; it reaches the TUI program alone.
 func (a *App) InjectUserMessage(ctx context.Context, content string) {
-	a.sendEvent(ctx, messages.SendMsg{Content: content})
+	a.sendEvent(ctx, messages.SendMsg{Content: content, Recall: runtime.IsRecall(ctx)})
 }
 
 // SubscribeWith subscribes to app events using a custom send function.
@@ -1314,11 +1315,13 @@ func (a *App) Resume(req runtime.ResumeRequest) {
 
 // Steer queues a user message for mid-turn injection into the running agent.
 func (a *App) Steer(ctx context.Context, msg runtime.QueuedMessage) error {
+	msg.Recall = msg.Recall || runtime.IsRecall(ctx)
 	return a.runtime.Steer(ctx, msg)
 }
 
 // FollowUp queues a user message for a separate turn after the current turn.
 func (a *App) FollowUp(ctx context.Context, msg runtime.QueuedMessage) error {
+	msg.Recall = msg.Recall || runtime.IsRecall(ctx)
 	return a.runtime.FollowUp(ctx, msg)
 }
 
@@ -1378,7 +1381,7 @@ func (a *App) QueueFollowUpMessageForSession(ctx context.Context, sess *session.
 }
 
 func (a *App) prepareQueuedMessage(ctx context.Context, sess *session.Session, content string, attachments []messages.Attachment) (runtime.QueuedMessage, error) {
-	msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content}
+	msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content, Recall: runtime.IsRecall(ctx)}
 	if err := ctx.Err(); err != nil {
 		return msg, err
 	}

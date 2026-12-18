@@ -39,6 +39,7 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.screen.Autocomplete.SetFiles(e)
 		m.screen.Autocomplete.Sync(m.screen.Editor.Text())
 	case msgtypes.SendMsg:
+		ctx := runtime.WithRecall(ctx, e.Recall)
 		if e.BypassQueue {
 			m.submit(ctx, e.Content, submitOptions{busyMode: busySubmitSteer})
 		} else {
@@ -293,7 +294,7 @@ func (m *model) finishBusy(ctx context.Context) bool {
 		}
 		m.addUserEcho(next.Display)
 		m.ignoreUserEcho(next.Content)
-		m.startRun(ctx, next.Content, nil)
+		m.startRun(runtime.WithRecall(ctx, next.Recall), next.Content, nil)
 		return true
 	}
 	return false
