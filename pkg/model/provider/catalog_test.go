@@ -73,6 +73,7 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 	t.Parallel()
 	db := embedded.Snapshot()
 	absent := map[string]string{
+		"synap402":       "model IDs come from Synap402's /v1/models endpoint, not models.dev",
 		"api-route":      "model IDs come from API Route's /v1/models endpoint, not models.dev",
 		"atlascloud":     "model IDs come from Atlas Cloud's /v1/models endpoint, not models.dev",
 		"popnow":         "model IDs come from PopNow's /v1/models endpoint, not models.dev",
