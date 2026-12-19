@@ -31,7 +31,7 @@ func (r *LocalRuntime) ReadSkillContent(ctx context.Context, sess *session.Sessi
 	if sess != nil {
 		a = r.resolveSessionAgent(sess)
 	}
-	return r.readAgentSkillContent(ctx, sess, a, name, false)
+	return r.readAgentSkillContent(ctx, sess, a, name, name, false)
 }
 
 // SessionAgentSkillsToolset returns the toolset of the next request's agent.
@@ -41,11 +41,11 @@ func (r *LocalRuntime) SessionAgentSkillsToolset(sess *session.Session) *skillst
 
 // ReadSessionAgentInlineSkillContent resolves against the same agent as
 // SessionAgentSkillsToolset, without expanding fork skills in the parent.
-func (r *LocalRuntime) ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name string) (string, error) {
-	return r.readAgentSkillContent(ctx, sess, r.requestAgent(sess), name, true)
+func (r *LocalRuntime) ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name, ref string) (string, error) {
+	return r.readAgentSkillContent(ctx, sess, r.requestAgent(sess), name, ref, true)
 }
 
-func (r *LocalRuntime) readAgentSkillContent(ctx context.Context, sess *session.Session, a *agent.Agent, name string, inlineOnly bool) (string, error) {
+func (r *LocalRuntime) readAgentSkillContent(ctx context.Context, sess *session.Session, a *agent.Agent, name, ref string, inlineOnly bool) (string, error) {
 	st := agentSkillsToolset(a)
 	if st == nil {
 		return "", errors.New("no skills available")
@@ -60,7 +60,11 @@ func (r *LocalRuntime) readAgentSkillContent(ctx context.Context, sess *session.
 		sessionID = sess.ID
 		ctx = httpclient.ContextWithSessionID(ctx, sess.ID)
 	}
-	return st.ReadSkillContent(ctx, name, skillRuntime{runtime: r, agent: a, sessionID: sessionID})
+	rt := skillRuntime{runtime: r, agent: a, sessionID: sessionID}
+	if inlineOnly {
+		return st.ReadCommandSkillContent(ctx, name, ref, rt)
+	}
+	return st.ReadSkillContent(ctx, name, rt)
 }
 
 // Bind the policy to the same agent snapshot that supplied these standalone tools.

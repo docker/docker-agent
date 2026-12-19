@@ -34,7 +34,7 @@ func commandInput(hint string) *acp.AvailableCommandInput {
 type sessionCommandRuntime interface {
 	SessionAgentCommands(ctx context.Context, sess *session.Session) types.Commands
 	SessionAgentSkillsToolset(sess *session.Session) *skillstool.ToolSet
-	ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name string) (string, error)
+	ReadSessionAgentInlineSkillContent(ctx context.Context, sess *session.Session, name, ref string) (string, error)
 }
 
 func configuredCommands(ctx context.Context, s *Session) types.Commands {
@@ -219,15 +219,20 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 
 	cmd, ok := configuredCommands(ctx, s)[name]
 	if !ok {
-		if _, ok := inlineSkillCommands(commandSkillToolset(s))[name]; !ok {
+		st := commandSkillToolset(s)
+		if st == nil || name == "" || strings.Contains(name, "/") || strings.IndexFunc(name, unicode.IsSpace) >= 0 {
+			return prompt, false, nil
+		}
+		ref, ok := st.CommandSkillRef(name)
+		if !ok {
 			return prompt, false, nil
 		}
 		var content string
 		var err error
 		if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
-			content, err = rt.ReadSessionAgentInlineSkillContent(ctx, s.sess, name)
+			content, err = rt.ReadSessionAgentInlineSkillContent(ctx, s.sess, name, ref)
 		} else {
-			content, err = s.rt.ReadSkillContent(ctx, s.sess, name)
+			content, err = s.rt.ReadSkillContent(ctx, s.sess, ref)
 		}
 		if err != nil {
 			return nil, true, fmt.Errorf("reading skill %q: %w", name, err)

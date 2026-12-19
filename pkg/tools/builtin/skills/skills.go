@@ -304,6 +304,25 @@ func (s *ToolSet) CommandSkills() []skills.Skill {
 	return out
 }
 
+// CommandSkillRef maps a command to its advertised reference without listing providers.
+func (s *ToolSet) CommandSkillRef(name string) (string, bool) {
+	if skill := s.FindSkill(name); skill != nil {
+		return name, !skill.IsFork()
+	}
+	s.mcpMu.Lock()
+	defer s.mcpMu.Unlock()
+	for _, rp := range s.mcpProviders {
+		if state := s.commandDiscovery[rp.origin]; state != nil {
+			for _, skill := range state.snapshot {
+				if skill.slashName == name {
+					return skill.ref, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 type commandDiscoveryState struct {
 	inFlight bool
 	last     time.Time
@@ -324,6 +343,10 @@ func (s *ToolSet) RefreshCommandSkills(ctx context.Context, sessionID string, up
 	generation := s.commandDiscoveryGeneration
 	pending := false
 	for _, rp := range s.mcpProviders {
+		// Readiness is local metadata; don't start the cooldown before provider startup.
+		if !rp.provider.SupportsMCPSkills() {
+			continue
+		}
 		state := s.commandDiscovery[rp.origin]
 		if state == nil {
 			state = &commandDiscoveryState{}
@@ -351,11 +374,7 @@ func (s *ToolSet) RefreshCommandSkills(ctx context.Context, sessionID string, up
 func (s *ToolSet) refreshProviderCommandSkills(ctx context.Context, rp registeredMCPProvider, generation uint64) {
 	ctx, cancel := context.WithTimeout(ctx, commandDiscoveryTimeout)
 	defer cancel()
-	var remote []discoveredMCPSkill
-	var err error
-	if rp.provider.SupportsMCPSkills() {
-		remote, err = s.discoverProviderSkills(ctx, rp)
-	}
+	remote, err := s.discoverProviderSkills(ctx, rp)
 
 	s.mcpMu.Lock()
 	if generation != s.commandDiscoveryGeneration {
@@ -413,14 +432,7 @@ func (s *ToolSet) ReadSkillContent(ctx context.Context, name string, rt tools.Ru
 		if err != nil {
 			return "", err
 		}
-		content, err := provider.ReadMCPSkill(ctx, uri)
-		if err != nil {
-			return "", err
-		}
-		if err := checkMCPContent(ctx, rt, name, origin, uri, content); err != nil {
-			return "", err
-		}
-		return content, nil
+		return readRemoteSkillContent(ctx, rt, name, provider, origin, uri)
 	}
 
 	skill := s.FindSkill(name)
@@ -449,6 +461,30 @@ func (s *ToolSet) ReadSkillContent(ctx context.Context, name string, rt tools.Ru
 		rt = tools.NopRuntime{}
 	}
 	return skills.ExpandCommandsWithError(ctx, content, s.confirmedRunner(rt, skill.Name))
+}
+
+// ReadCommandSkillContent keeps the advertised name in policy checks while
+// reading a remote command by its captured provider and URI.
+func (s *ToolSet) ReadCommandSkillContent(ctx context.Context, name, ref string, rt tools.Runtime) (string, error) {
+	if _, _, ok := skills.ParseMCPSkillRef(ref); ok {
+		provider, origin, uri, _, err := s.resolveMCPSkill(ctx, ref)
+		if err != nil {
+			return "", err
+		}
+		return readRemoteSkillContent(ctx, rt, name, provider, origin, uri)
+	}
+	return s.ReadSkillContent(ctx, name, rt)
+}
+
+func readRemoteSkillContent(ctx context.Context, rt tools.Runtime, name string, provider skills.MCPSkillProvider, origin, uri string) (string, error) {
+	content, err := provider.ReadMCPSkill(ctx, uri)
+	if err != nil {
+		return "", err
+	}
+	if err := checkMCPContent(ctx, rt, name, origin, uri, content); err != nil {
+		return "", err
+	}
+	return content, nil
 }
 
 // confirmedRunner returns the [skills.Runner] used to expand a local or inline

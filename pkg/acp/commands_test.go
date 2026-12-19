@@ -530,16 +530,20 @@ func TestCommandDiscoveryFailureDoesNotFailSessionSetup(t *testing.T) {
 type skillCommandRuntime struct {
 	commandRuntime
 
-	skillsets map[string]*skillstool.ToolSet
-	reads     []string
+	skillsets     map[string]*skillstool.ToolSet
+	reads         []string
+	realSkillRead bool
 }
 
 func (r *skillCommandRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
 	return r.skillsets[r.current]
 }
 
-func (r *skillCommandRuntime) ReadSkillContent(_ context.Context, _ *session.Session, name string) (string, error) {
+func (r *skillCommandRuntime) ReadSkillContent(ctx context.Context, _ *session.Session, name string) (string, error) {
 	r.reads = append(r.reads, name)
+	if r.realSkillRead {
+		return r.CurrentAgentSkillsToolset().ReadSkillContent(ctx, name, nil)
+	}
 	return "Skill body", nil
 }
 
@@ -550,10 +554,18 @@ type commandMCPProvider struct {
 	started  chan struct{}
 	release  chan struct{}
 	finished chan error
+	notReady atomic.Bool
 }
 
-func (p *commandMCPProvider) SkillOrigin() string   { return p.origin }
-func (*commandMCPProvider) SupportsMCPSkills() bool { return true }
+func (p *commandMCPProvider) SkillOrigin() string     { return p.origin }
+func (p *commandMCPProvider) SupportsMCPSkills() bool { return !p.notReady.Load() }
+
+func (p *commandMCPProvider) ReadMCPSkill(_ context.Context, uri string) (string, error) {
+	if uri != "skill://remote/review" {
+		return "", fmt.Errorf("unexpected skill URI %s", uri)
+	}
+	return "Skill body", nil
+}
 
 func (p *commandMCPProvider) ListMCPSkills(ctx context.Context) ([]skills.MCPSkillSummary, error) {
 	p.started <- struct{}{}
@@ -577,6 +589,7 @@ func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
 		rt := &skillCommandRuntime{
 			commandRuntime: commandRuntime{current: "root"},
 			skillsets:      map[string]*skillstool.ToolSet{"root": st},
+			realSkillRead:  true,
 		}
 		a, s, peer := newPromptTestAgent(t, rt)
 		done := make(chan error, 1)
@@ -598,6 +611,22 @@ func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
 		require.NoError(t, <-healthy.finished)
 		assert.True(t, isCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/local-skill")}))
 		assert.False(t, isCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/remote:review")}))
+		readDone := make(chan error, 1)
+		go func() {
+			out, handled, err := a.dispatchCommand(t.Context(), s, []acpsdk.ContentBlock{acpsdk.TextBlock("/healthy:review")})
+			if err == nil && (handled || len(out) != 1 || !strings.Contains(out[0].Text.Text, "Skill body")) {
+				err = errors.New("healthy skill body not returned")
+			}
+			readDone <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-readDone:
+			require.NoError(t, err)
+		default:
+			close(p.release)
+			t.Fatal("healthy command waited for an unrelated provider")
+		}
 		require.NoError(t, a.emitAvailableCommands(t.Context(), s))
 		require.Len(t, p.started, 1)
 		synctest.Wait()
@@ -616,8 +645,31 @@ func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
 		require.NoError(t, err)
 		assert.False(t, handled)
 		assert.Contains(t, resolved[0].Text.Text, "Skill body")
-		assert.Equal(t, []string{"remote:review"}, rt.reads)
+		assert.Equal(t, []string{skills.FormatMCPSkillRef("healthy", "skill://remote/review"), skills.FormatMCPSkillRef("remote", "skill://remote/review")}, rt.reads)
 		require.Len(t, p.started, 2)
+	})
+}
+
+func TestRemoteSkillDiscoveryStartsWhenProviderBecomesReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &commandMCPProvider{origin: "remote", started: make(chan struct{}, 2), release: make(chan struct{}), finished: make(chan error, 2)}
+		close(p.release)
+		p.notReady.Store(true)
+		st := skillstool.New(nil, t.TempDir())
+		st.SetMCPProviders([]skills.MCPSkillProvider{p})
+		rt := &skillCommandRuntime{
+			commandRuntime: commandRuntime{current: "root"},
+			skillsets:      map[string]*skillstool.ToolSet{"root": st},
+		}
+		a, s, peer := newPromptTestAgent(t, rt)
+		require.NoError(t, a.emitAvailableCommands(t.Context(), s))
+		synctest.Wait()
+		require.Empty(t, p.started)
+		p.notReady.Store(false)
+		require.NoError(t, a.emitAvailableCommands(t.Context(), s))
+		synctest.Wait()
+		require.Len(t, p.started, 1)
+		assert.Contains(t, strings.Join(peer.out.(*captureWriter).lines(), "\\n"), "remote:review")
 	})
 }
 
