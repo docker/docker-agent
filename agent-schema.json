@@ -2544,6 +2544,14 @@
           "minimum": 0,
           "default": 30000
         },
+        "allowed_header_origins": {
+          "type": "array",
+          "description": "Origins (scheme://host[:port]), besides the spec URL's, that receive the headers whose value reads a request header with ${headers.NAME} (only valid for type 'openapi'). By default such headers are sent to the origin of 'url' only, whatever server the fetched specification names.",
+          "items": {
+            "type": "string",
+            "pattern": "^https?://[^/?#@\\s:][^/?#@\\s]*/?$"
+          }
+        },
         "escape_html": {
           "type": "boolean",
           "description": "Restore legacy HTML escaping of <, > and & in multi-URL JSON results (only valid for type 'fetch'). Defaults to false to reduce token usage. Decoded content and single-URL results are unchanged.",
@@ -2669,8 +2677,17 @@
       },
       "additionalProperties": false,
       "if": {
-        "required": [
-          "max_output_bytes"
+        "anyOf": [
+          {
+            "required": [
+              "max_output_bytes"
+            ]
+          },
+          {
+            "required": [
+              "allowed_header_origins"
+            ]
+          }
         ]
       },
       "then": {
