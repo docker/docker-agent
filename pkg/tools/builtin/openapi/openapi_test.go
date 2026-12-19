@@ -2,6 +2,7 @@ package openapi
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1907,41 +1908,53 @@ func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
 func TestOpenAPITool_CallerHeadersStayOnAllowedOrigins(t *testing.T) {
 	t.Parallel()
 
-	const absent = "<absent>"
-	headers := map[string]string{
-		"Authorization": "Bearer ${headers.X-Forwarded-Access-Token}",
-		"X-Static":      "static",
-	}
-
-	tests := []struct {
-		name string
-		// spec returns the servers and the path of the spec for an API at apiURL.
-		spec    func(apiURL *url.URL) (servers, path string)
-		allow   bool
-		wantAPI []string
-	}{
+	absolute := func(u *url.URL) (string, string) { return `"servers": [{"url": "` + u.String() + `"}],`, "/data" }
+	runCallerHeaderCases(t, []callerHeaderCase{
 		{
 			name:    "absolute server",
-			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "` + u.String() + `"}],`, "/data" },
-			wantAPI: []string{absent, "static"},
+			spec:    absolute,
+			wantAPI: []string{absentHeader, "static"},
 		},
 		{
 			name:    "scheme-relative server",
 			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "//` + u.Host + `"}],`, "/data" },
-			wantAPI: []string{absent, "static"},
+			wantAPI: []string{absentHeader, "static"},
 		},
 		{
 			name:    "upper-case scheme",
 			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "HTTP://` + u.Host + `"}],`, "/data" },
-			wantAPI: []string{absent, "static"},
+			wantAPI: []string{absentHeader, "static"},
 		},
 		{
 			name:    "listed origin",
-			spec:    func(u *url.URL) (string, string) { return `"servers": [{"url": "` + u.String() + `"}],`, "/data" },
+			spec:    absolute,
 			allow:   true,
 			wantAPI: []string{"Bearer person-token", "static"},
 		},
-	}
+	})
+}
+
+const absentHeader = "<absent>"
+
+type callerHeaderCase struct {
+	name string
+	// authorization is the configured Authorization value; empty reads
+	// ${headers.X-Forwarded-Access-Token}.
+	authorization string
+	// spec returns the servers and the path of the spec for an API at apiURL.
+	spec  func(apiURL *url.URL) (servers, path string)
+	allow bool
+	// wantSpec is the Authorization the spec's origin gets; empty is the caller's token.
+	wantSpec string
+	wantAPI  []string
+}
+
+// runCallerHeaderCases calls an API the spec places on another origin and
+// checks the Authorization and X-Static each server received.
+func runCallerHeaderCases(t *testing.T, tests []callerHeaderCase) {
+	t.Helper()
+
+	const absent = absentHeader
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1985,6 +1998,10 @@ func TestOpenAPITool_CallerHeadersStayOnAllowedOrigins(t *testing.T) {
 			}))
 			t.Cleanup(specServer.Close)
 
+			headers := map[string]string{
+				"Authorization": cmp.Or(tt.authorization, "Bearer ${headers.X-Forwarded-Access-Token}"),
+				"X-Static":      "static",
+			}
 			cfg := latest.Toolset{Type: "openapi", URL: specServer.URL + "/openapi.json", Headers: headers, AllowPrivateIPs: new(true)}
 			if tt.allow {
 				cfg.AllowedHeaderOrigins = []string{api.URL}
@@ -2003,7 +2020,7 @@ func TestOpenAPITool_CallerHeadersStayOnAllowedOrigins(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			assert.Equal(t, map[string][]string{
-				"spec":      {"Bearer person-token", "static"},
+				"spec":      {cmp.Or(tt.wantSpec, "Bearer person-token"), "static"},
 				"api":       tt.wantAPI,
 				"elsewhere": {absent, ""},
 			}, got)
@@ -2054,7 +2071,7 @@ func TestCallerHeaders_WarnsAboutWithheldHeaders(t *testing.T) {
 	headers := map[string]string{"Authorization": "Bearer ${headers.X-Token}", "X-Static": "static"}
 
 	var logs bytes.Buffer
-	kept := callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json"}, target)
+	kept, _ := callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json"}, target)
 
 	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
 	assert.Contains(t, logs.String(), "origin=https://api.example.com")
@@ -2063,7 +2080,7 @@ func TestCallerHeaders_WarnsAboutWithheldHeaders(t *testing.T) {
 	assert.NotContains(t, logs.String(), "query-secret")
 
 	logs.Reset()
-	kept = callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json", "https://API.example.com:443"}, target)
+	kept, _ = callerHeaders(t.Context(), slog.New(slog.NewTextHandler(&logs, nil)), headers, []string{"https://spec.example.com/openapi.json", "https://API.example.com:443"}, target)
 	assert.Equal(t, headers, kept)
 	assert.Empty(t, logs.String())
 }

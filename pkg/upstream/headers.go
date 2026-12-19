@@ -107,6 +107,29 @@ func ResolveHeaders(ctx context.Context, headers map[string]string) map[string]s
 	return js.ExpandMapFunc(headers, "headers", upstream.Get, rewriteBracketNotation)
 }
 
+// ResolveHeadersWithoutCaller resolves headers for a destination that must
+// learn nothing of the caller's request: lookups return nothing, and a header
+// that reads one, by name or through the JS global object, is withheld.
+func ResolveHeadersWithoutCaller(ctx context.Context, headers map[string]string) (kept map[string]string, withheld []string) {
+	caller := HeadersFromContext(ctx) != nil
+	kept = make(map[string]string, len(headers))
+	for name, value := range headers {
+		read := HasPlaceholder(value)
+		if !read && caller {
+			// One VM per value: none sees what another stored.
+			lookup := func(string) string { read = true; return "" }
+			value = js.ExpandMapFunc(map[string]string{name: value}, "headers", lookup, rewriteBracketNotation)[name]
+		}
+		if read {
+			withheld = append(withheld, name)
+			continue
+		}
+		kept[name] = value
+	}
+	slices.Sort(withheld)
+	return kept, withheld
+}
+
 // HasPlaceholder reports whether an expression of value may read a request
 // header, whatever the expression around it.
 func HasPlaceholder(value string) bool {

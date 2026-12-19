@@ -384,3 +384,23 @@ func TestPlaceholderNames(t *testing.T) {
 		assert.False(t, exact, value)
 	}
 }
+
+func TestResolveHeadersWithoutCaller(t *testing.T) {
+	t.Parallel()
+
+	caller := http.Header{}
+	caller.Set("X-Token", "secret")
+	headers := map[string]string{
+		"Authorization": "Bearer ${headers.X-Token}",
+		"X-Static":      "static",
+	}
+
+	kept, withheld := ResolveHeadersWithoutCaller(WithHeaders(t.Context(), caller), headers)
+	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
+	assert.Equal(t, []string{"Authorization"}, withheld)
+
+	// Without a caller the values are left as ResolveHeaders leaves them.
+	kept, withheld = ResolveHeadersWithoutCaller(t.Context(), headers)
+	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
+	assert.Equal(t, []string{"Authorization"}, withheld)
+}

@@ -46,7 +46,7 @@ toolsets:
       - https://api.example.com
 ```
 
-Without the entry, calls to `https://api.example.com` go out without `Authorization`, and a warning names the origin. Headers that read no request header (`${env.VAR}`, literal values) are sent to the server the specification names, as before.
+Without the entry, calls to `https://api.example.com` go out without `Authorization`, and a warning names the origin. For such an origin the headers are resolved without the caller's request, so an expression that reaches it another way gets nothing either. Headers that read no request header (`${env.VAR}`, literal values) are sent to the server the specification names, as before.
 
 ### Custom timeout
 
