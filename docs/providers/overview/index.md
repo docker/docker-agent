@@ -85,9 +85,11 @@ Use this table to find a built-in provider's config key and authentication metho
 | TrustedRouter  | [`trustedrouter`](../trustedrouter/index.md) | `TRUSTEDROUTER_API_KEY`        |
 | Lunomi         | [`lunomi`](../lunomi/index.md) | `LUNOMI_API_KEY`                    |
 | Nodecode       | [`nodecode`](../nodecode/index.md) | `NODECODE_API_KEY`                  |
+| Scrokroad      | [`scrokroad`](../scrokroad/index.md) | `SCROKROAD_API_KEY`                 |
 | airub          | [`airub`](../airub/index.md) | `AIRUB_API_KEY`                     |
 | Inference.net  | [`inference`](../inference/index.md) | `INFERENCE_API_KEY`            |
 | BF16           | [`bf16`](../bf16/index.md) | `BF16_API_KEY`                      |
+| NiceAI         | [`niceai`](../niceai/index.md) | `NICEAI_API_KEY`                    |
 | Azure OpenAI   | `azure`          | `AZURE_API_KEY` + `base_url` (override the key with `token_key`) |
 | [Ollama](../local/index.md) | `ollama` | None (local; optional `base_url`) |
 | GitHub Copilot | `github-copilot` | `GITHUB_TOKEN` or `GH_TOKEN` (PAT with `copilot` scope) |

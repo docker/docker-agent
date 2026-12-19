@@ -322,6 +322,7 @@ func dockerAgentArgs(cmd *cobra.Command, args []string, configDir string, alias 
 		"models-gateway": true,
 		"cache-dir":      true,
 		"data-dir":       true,
+		"log-file":       true, // Keep --debug, but let the guest open its own log.
 		"working-dir":    true,
 	}
 

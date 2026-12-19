@@ -36,6 +36,8 @@ You rarely need to hand-edit this file. Most fields are managed from the TUI's `
 | --- | --- | --- | --- |
 | `hide_tool_results` | boolean | `false` | Hide tool call results in the TUI by default. Mirrors the `--hide-tool-results` flag and the <kbd>Ctrl</kbd>+<kbd>O</kbd> toggle. |
 | `expand_thinking` | boolean | `false` | Start new sessions with thinking/tool blocks expanded instead of collapsed. |
+| `compact_work_log` | boolean | `false` | Group each exchange's reasoning and tool activity into a single collapsible **Work** block in the full TUI, instead of showing separate thinking and tool rows. The block header shows the tool count (when any tools ran) and, for finished blocks, the elapsed time (when it is a second or longer); a click or keyboard toggle expands it. Managed from the **Compact work log** toggle on the **Behavior** tab of `/settings`; applies to open tabs immediately. |
+| `visible_replies` | string | `3` | How many regular assistant replies stay visible in the transcript when the compact work log is on; older replies of an exchange fold into its Work block. One of `latest`, `3`, `5`, or `all` (any other value falls back to `3`). Managed from the **Visible replies** selector on the **Behavior** tab of `/settings`, which previews the choice as you cycle. |
 | `split_diff_view` | boolean | `true` | Render file-edit diffs side-by-side instead of unified. |
 | `sticky_user_message` | boolean | `true` | Pin the first line of the current turn's user message to the top of the full TUI chat while it is scrolled out of view. It renders as a single highlighted row prefixed with `↑`, and disappears when the message is visible again or the next user message reaches the top. Managed from the **Pin user message** toggle on the **Appearance** tab of `/settings`; applies immediately. |
 | `render_images` | boolean | `true` | Render images in the TUI using the Kitty graphics protocol. Applies to both tool-result images and Markdown images in agent responses. Automatically disabled when the terminal does not support Kitty. |
@@ -140,6 +142,8 @@ settings:
   theme_light: default-light
   lean: false
   expand_thinking: false
+  compact_work_log: false
+  visible_replies: "3"
   split_diff_view: true
   sticky_user_message: true
   render_images: true

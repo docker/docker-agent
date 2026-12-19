@@ -18,6 +18,7 @@ export interface ChatMessage {
   content: string;
   multi_content?: MessagePart[];
   retry_of?: string;
+  recall?: boolean;
   reasoning_content?: string;
   thinking_signature?: string;
   thought_signature?: string;

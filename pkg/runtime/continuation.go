@@ -16,6 +16,7 @@ import (
 func (r *LocalRuntime) addUserMessage(ctx context.Context, sess *session.Session, qm QueuedMessage, events EventSink) {
 	msg := session.UserMessage(qm.Content, qm.MultiContent...)
 	msg.Message.MessageID = uuid.NewV4().String()
+	msg.Message.Recall = qm.Recall
 	pos := sess.AddMessage(msg)
 	r.storeMessage(ctx, sess, msg)
 	events.Emit(userMessageEvent(msg.Message, sess.ID, pos))

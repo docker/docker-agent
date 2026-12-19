@@ -776,7 +776,7 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		events:  events,
 	}
 
-	app.InjectUserMessage(t.Context(), "do the thing")
+	app.InjectUserMessage(runtime.WithRecall(t.Context(), true), "do the thing")
 
 	select {
 	case msg := <-events:
@@ -784,9 +784,35 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		sendMsg, ok := msg.(messages.SendMsg)
 		require.True(t, ok, "should emit a SendMsg, got %T", msg)
 		assert.Equal(t, "do the thing", sendMsg.Content)
+		assert.True(t, sendMsg.Recall)
 	default:
 		t.Fatal("expected a SendMsg to be emitted")
 	}
+}
+
+func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &mockRuntime{}
+		app := &App{runtime: rt, session: sess, events: make(chan tea.Msg, 16)}
+		ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
+		defer cancel()
+
+		app.Run(ctx, cancel, "job finished", nil)
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+
+		steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
+		require.NoError(t, err)
+		assert.True(t, steered.Recall)
+		typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
+		require.NoError(t, err)
+		assert.False(t, typed.Recall)
+	})
 }
 
 func TestApp_DropAttachedFile(t *testing.T) {

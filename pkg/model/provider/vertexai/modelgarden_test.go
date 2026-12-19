@@ -127,6 +127,24 @@ func TestNewClientWithTokenSource(t *testing.T) {
 	}
 }
 
+func TestOpenAIBaseURL(t *testing.T) {
+	t.Parallel()
+
+	for location, host := range map[string]string{
+		"us-central1": "us-central1-aiplatform.googleapis.com",
+		"global":      "aiplatform.googleapis.com",
+		"us":          "aiplatform.us.rep.googleapis.com",
+		"eu":          "aiplatform.eu.rep.googleapis.com",
+	} {
+		t.Run(location, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t,
+				"https://"+host+"/v1beta1/projects/my-project/locations/"+location+"/endpoints/openapi",
+				openAIBaseURL("my-project", location))
+		})
+	}
+}
+
 func TestIsModelGardenConfig(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

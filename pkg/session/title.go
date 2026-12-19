@@ -288,12 +288,13 @@ func (o *TitleOrder) RecordManual(title string, version int64) {
 
 // TitleConversationMessages returns non-implicit user and assistant messages
 // stripped to plain visible text (excluding tool outputs, tool calls, schemas,
-// reasoning, and binary parts), plus the count of non-empty user turns.
+// reasoning, binary parts, and tool-produced recalls), plus the count of
+// non-empty user turns.
 func (s *Session) TitleConversationMessages() (messages []chat.Message, userTurns int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, item := range ConversationItems(s.Messages) {
-		if !item.IsMessage() || item.Message.Implicit {
+		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Recall {
 			continue
 		}
 		role := item.Message.Message.Role

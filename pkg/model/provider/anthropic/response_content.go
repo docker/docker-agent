@@ -164,6 +164,19 @@ func toolUseMatches(call tools.ToolCall, b rawBlock) bool {
 	return call.ID == b.ID && call.Function.Name == b.Name && reflect.DeepEqual(toolInput(call.Function.Arguments), toolInput(string(b.Input)))
 }
 
+// toolUseInput is the input of a replayed tool_use block: the arguments object,
+// or an empty one when raw is not a JSON object. It is returned already encoded
+// so integers above 2^53 are not rounded (the SDK encoder would send a
+// json.Number as a string).
+func toolUseInput(raw string) json.RawMessage {
+	if v, ok := toolInput(raw).(map[string]any); ok && json.Valid([]byte(raw)) {
+		if data, err := json.Marshal(v); err == nil {
+			return data
+		}
+	}
+	return json.RawMessage(`{}`)
+}
+
 // toolInput decodes tool arguments the way the converters send them: invalid
 // or empty JSON becomes an empty object.
 func toolInput(raw string) any {

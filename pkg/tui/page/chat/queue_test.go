@@ -698,6 +698,38 @@ func TestSteerFlow_BusyAgent_SteersMessage(t *testing.T) {
 	assert.Equal(t, "extra context", steered[0].Content)
 }
 
+func TestRecallFlow_KeepsProvenance(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		rt := &steerRecordingRuntime{}
+		sess := session.New()
+		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
+		p.working = true
+		recall := messages.SendMsg{Content: "job finished", Recall: true}
+
+		_, cmd := p.handleSendMsg(recall)
+		require.IsType(t, steerSentMsg{}, cmd())
+		require.Len(t, rt.steered(), 1)
+		assert.True(t, rt.steered()[0].Recall)
+
+		followUp := recall
+		followUp.FollowUp = true
+		_, cmd = p.handleSendMsg(followUp)
+		require.IsType(t, followUpSentMsg{}, cmd())
+		require.Len(t, rt.followedUp(), 1)
+		assert.True(t, rt.followedUp()[0].Recall)
+
+		p.enqueueMessage(recall)
+		p.working = false
+		require.NotNil(t, p.processNextQueuedMessage())
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
 func TestOptionUpRecallsStartupPrompts(t *testing.T) {
 	t.Parallel()
 
@@ -737,7 +769,6 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	msgs := runTimerCmd(t, cmd)
 	assert.Contains(t, msgs, messages.RestorePendingMessagesMsg{Content: "first steer\nthen follow up\nstartup one\nstartup two\nlocally queued"})
 	assert.Zero(t, p.QueueLength())
-	assert.Contains(t, msgs, messages.RequestFocusMsg{Target: messages.PanelEditor})
 }
 
 func TestConsumedSteerIsNotRestored(t *testing.T) {

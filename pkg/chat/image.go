@@ -142,10 +142,18 @@ func ResizeImage(data []byte, mimeType string) (*ImageResizeResult, error) {
 	}, nil
 }
 
-func decodeImagePixels(r io.Reader, cfg image.Config) (image.Image, error) {
+// ValidateImageDimensions checks an image header against the pixel decoder's limits.
+func ValidateImageDimensions(cfg image.Config) error {
 	w, h := cfg.Width, cfg.Height
 	if w <= 0 || h <= 0 || w > maxDecodedDimension || h > maxDecodedDimension || w > maxDecodedPixels/h {
-		return nil, fmt.Errorf("%w: %dx%d (1..%d per axis, max %d pixels)", ErrImageDimensions, w, h, maxDecodedDimension, maxDecodedPixels)
+		return fmt.Errorf("%w: %dx%d (1..%d per axis, max %d pixels)", ErrImageDimensions, w, h, maxDecodedDimension, maxDecodedPixels)
+	}
+	return nil
+}
+
+func decodeImagePixels(r io.Reader, cfg image.Config) (image.Image, error) {
+	if err := ValidateImageDimensions(cfg); err != nil {
+		return nil, err
 	}
 	img, _, err := image.Decode(r)
 	if err != nil {

@@ -121,6 +121,8 @@ $ docker agent run config.yaml --debug --log-file ./debug.log
 $ docker agent run config.yaml --otel
 ```
 
+With `--sandbox` or `--cloud`, `--log-file` sets the host log path only. The agent inside the sandbox writes its own debug log to `cagent.debug.log` in its data directory (by default, `~/.cagent` inside the sandbox).
+
 > [!TIP]
 > Always enable `--debug` when reporting issues. The log file contains detailed traces of API calls, tool executions, and agent interactions.
 

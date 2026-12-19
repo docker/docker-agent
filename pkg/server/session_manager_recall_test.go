@@ -73,3 +73,40 @@ func TestRecallSession_RemoteRuntimeReceivesIdleRecallAfterTurnCancellation(t *t
 	}
 	assert.Empty(t, background, "foreground answer must not be delivered again")
 }
+
+func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
+	t.Parallel()
+
+	recall := runtime.QueuedMessage{Content: "job finished", Recall: true}
+
+	t.Run("headless session stores a flagged message", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			sess := session.New()
+			sm := newTestSessionManager(t, sess, &scriptedStreamRuntime{})
+			require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
+			waitSessionIdle(t, sm, sess.ID)
+
+			stored, err := sm.sessionStore.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			msgs := stored.GetAllMessages()
+			require.NotEmpty(t, msgs)
+			assert.True(t, msgs[len(msgs)-1].Message.Recall)
+		})
+	})
+
+	t.Run("attached session marks injector context as recall", func(t *testing.T) {
+		t.Parallel()
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &fakeRuntime{})
+		var gotContent string
+		var gotRecall bool
+		sm.RegisterFollowUpInjector(sess.ID, func(ctx context.Context, content string) {
+			gotContent = content
+			gotRecall = runtime.IsRecall(ctx)
+		})
+		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
+		assert.Equal(t, "job finished", gotContent)
+		assert.True(t, gotRecall)
+	})
+}
