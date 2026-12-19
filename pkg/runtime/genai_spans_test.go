@@ -2,7 +2,9 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -73,6 +75,24 @@ func (s recordedSpans) named(t *testing.T, name string) sdktrace.ReadOnlySpan {
 	}
 	require.Len(t, found, 1, "spans named %q", name)
 	return found[0]
+}
+
+// text returns everything the spans export as text.
+func (s recordedSpans) text() string {
+	var b strings.Builder
+	for _, span := range s {
+		fmt.Fprintln(&b, span.Name(), span.Status().Description)
+		for _, attr := range span.Attributes() {
+			fmt.Fprintln(&b, attr.Key, attr.Value.String())
+		}
+		for _, event := range span.Events() {
+			fmt.Fprintln(&b, event.Name)
+			for _, attr := range event.Attributes {
+				fmt.Fprintln(&b, attr.Key, attr.Value.String())
+			}
+		}
+	}
+	return b.String()
 }
 
 func (s recordedSpans) names() []string {
@@ -340,10 +360,13 @@ func TestGenAISpans_NoTracerLeavesTheCallerSpanAlone(t *testing.T) {
 	}
 }
 
-// A refused transfer or handoff names what was asked for, and starts no run.
+// A refused transfer or handoff names its target only when it is an agent of
+// the team, and starts no run: an unknown target is model input.
 func TestGenAISpans_RefusedTransferKeepsItsTarget(t *testing.T) {
-	t.Parallel()
+	t.Setenv(genai.EnvCaptureMessageContent, "false")
 
+	const unknown = "the customer's card number is 4111"
+	unknownArgs := `{"agent":"` + unknown + `","task":"inspect"}`
 	pinned := func() *session.Session {
 		return session.New(session.WithUserMessage("go"), session.WithToolsApproved(true), session.WithAgentName("root"))
 	}
@@ -354,14 +377,12 @@ func TestGenAISpans_RefusedTransferKeepsItsTarget(t *testing.T) {
 		name, tool, args, mode, target string
 		sess                           func() *session.Session
 	}{
-		{"transfer to an unknown agent", transfertask.ToolNameTransferTask, `{"agent":"ghost","task":"inspect"}`, genai.TransferModeReturnToCaller, "ghost", nil},
+		{"transfer to an unknown agent", transfertask.ToolNameTransferTask, unknownArgs, genai.TransferModeReturnToCaller, "", nil},
 		{"transfer back into the chain", transfertask.ToolNameTransferTask, `{"agent":"child","task":"inspect"}`, genai.TransferModeReturnToCaller, "child", inCycle},
-		{"handoff to an unknown agent", handoff.ToolNameHandoff, `{"agent":"ghost"}`, genai.TransferModePassControl, "ghost", nil},
+		{"handoff to an unknown agent", handoff.ToolNameHandoff, unknownArgs, genai.TransferModePassControl, "", nil},
 		{"handoff from a pinned session", handoff.ToolNameHandoff, `{"agent":"child"}`, genai.TransferModePassControl, "child", pinned},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
 			tracer, spans := newSpanRecorder(t)
 			child := agent.New("child", "child agent", agent.WithModel(&queueProvider{id: "test/child"}))
 			root := agent.New("root", "root agent",
@@ -387,11 +408,14 @@ func TestGenAISpans_RefusedTransferKeepsItsTarget(t *testing.T) {
 
 			call := got.named(t, "execute_tool "+tc.tool)
 			assert.Equal(t, tc.mode, spanString(call, genai.AttrTransferMode))
-			assert.Equal(t, tc.target, spanString(call, genai.AttrTransferTargetName))
+			target, named := spanAttr(call, genai.AttrTransferTargetName)
+			assert.Equal(t, tc.target != "", named)
+			assert.Equal(t, tc.target, target.AsString())
 			for _, attr := range call.Attributes() {
 				assert.NotContains(t, string(attr.Key), "cagent.delegation.", "the delegation did not happen")
 			}
 			assert.Equal(t, []string{"invoke_agent root"}, got.operation(genai.OperationInvokeAgent), "no target run starts")
+			assert.NotContains(t, got.text(), unknown, "model input is exported with content capture off")
 		})
 	}
 }
