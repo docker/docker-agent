@@ -711,10 +711,12 @@ func (r *LocalRuntime) RunAgent(ctx context.Context, params agenttool.RunParams)
 }
 
 // transferAttributes describes a transfer attempt on its execute_tool span.
-func transferAttributes(mode, target string) []attribute.KeyValue {
+// The target is model input, which may hold conversation text: it is named
+// only when it is one of the team's agents.
+func (r *LocalRuntime) transferAttributes(mode, target string) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{attribute.String(genai.AttrTransferMode, mode)}
-	if target != "" {
-		attrs = append(attrs, attribute.String(genai.AttrTransferTargetName, target))
+	if a, err := r.team.Agent(target); err == nil {
+		attrs = append(attrs, attribute.String(genai.AttrTransferTargetName, a.Name()))
 	}
 	return attrs
 }
@@ -735,9 +737,9 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 
 	// GenAI semconv models a transfer made through a tool as a refinement of
 	// its execute_tool span, with no span of its own; the target's run is
-	// the invoke_agent span of the sub-session. The mode and the requested
-	// target describe a refused transfer too.
-	r.toolSpan(ctx).SetAttributes(transferAttributes(genai.TransferModeReturnToCaller, params.Agent)...)
+	// the invoke_agent span of the sub-session. The mode and a known target
+	// describe a refused transfer too.
+	r.toolSpan(ctx).SetAttributes(r.transferAttributes(genai.TransferModeReturnToCaller, params.Agent)...)
 
 	if errResult := validateAgentInList(a.Name(), params.Agent, "transfer task to", "sub-agents list", a.SubAgents()); errResult != nil {
 		return errResult, nil
@@ -792,7 +794,7 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 	// A handoff swaps the agent in place: the tool span carries the
 	// transfer, refused or not, and the loop opens the target's invoke_agent
 	// span on the next turn.
-	r.toolSpan(ctx).SetAttributes(transferAttributes(genai.TransferModePassControl, params.Agent)...)
+	r.toolSpan(ctx).SetAttributes(r.transferAttributes(genai.TransferModePassControl, params.Agent)...)
 
 	if sess.AgentName != "" && !sess.AllowsAgentHandoffs() {
 		return tools.ResultError("handoffs are disabled for this pinned session"), nil
