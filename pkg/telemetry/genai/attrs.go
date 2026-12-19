@@ -14,7 +14,10 @@ const (
 	AttrAgentDescription = "gen_ai.agent.description"
 	AttrAgentVersion     = "gen_ai.agent.version"
 
-	AttrWorkflowName = "gen_ai.workflow.name"
+	AttrTransferMode       = "gen_ai.transfer.mode"
+	AttrTransferTargetName = "gen_ai.transfer.target.name"
+
+	AttrSkillName = "gen_ai.skill.name"
 
 	AttrRequestModel            = "gen_ai.request.model"
 	AttrRequestStream           = "gen_ai.request.stream"
@@ -78,6 +81,12 @@ const (
 	OperationInvokeWorkflow  = "invoke_workflow"
 	OperationExecuteTool     = "execute_tool"
 	OperationRetrieval       = "retrieval"
+)
+
+// Transfer modes — values for AttrTransferMode.
+const (
+	TransferModeReturnToCaller = "return_to_caller"
+	TransferModePassControl    = "pass_control"
 )
 
 // Token types — values for AttrTokenType when recording the token usage
