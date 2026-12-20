@@ -351,6 +351,17 @@ Explain what the code in @pkg/agent/agent.go does
 
 The agent receives the full file contents in a structured `<attachments>` block, while the UI shows just the reference.
 
+### Pasting Images and Files
+
+Press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste a screenshot or a copied file into the chat input. On macOS, <kbd>Cmd</kbd>+<kbd>V</kbd> also works when your terminal forwards the shortcut or sends an empty bracketed paste (for example, <kbd>Cmd</kbd>+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>4</kbd> to capture a screenshot, then <kbd>Ctrl</kbd>+<kbd>V</kbd>).
+
+- Pasted images appear in the input as `[image-1.png]` (numbered per paste) with a preview, which keeps them distinct from `@`-referenced files such as `@image-1.png`. Images are kept in memory and must fit within the 20 MiB inline size limit and the image decoder's dimension limits; otherwise the paste is rejected with a warning and your draft is preserved.
+- Copied files (for example from Finder) are matched against the clipboard's file URLs. A filename that doesn't match a copied file stays as plain text. On X11 and Wayland, bare filenames pasted by the terminal also stay as text.
+- On Linux, image and file paste requires `xclip` (X11) or `wl-paste` (Wayland). If neither is available, the paste is skipped with a warning and your draft is kept.
+- <kbd>Alt</kbd>+<kbd>↑</kbd> recalls pending (queued) messages together with their attachments. Up-arrow and <kbd>Ctrl</kbd>+<kbd>R</kbd> history store only the text and mark images that need to be pasted again.
+
+Clipboard reads have a three-second deadline and you can keep editing while they run. If you press <kbd>Enter</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd> during a read, the editor asks you to send again once the paste is ready.
+
 For large or frequently-reused documents, or for getting content to an agent over the API or chat server instead of the TUI, see [Choosing a Large-Input Strategy](../../guides/headless/index.md#choosing-a-large-input-strategy).
 
 Attached files are also recorded on the session so sub-agents spawned by task transfer can read them. To review what is attached, open `/context`: the dialog lists every attached file (and resolved prompt file) with a per-file token estimate and, when a compaction has occurred, displays the verbatim text of the most recent compaction summary. Use <kbd>↑</kbd>/<kbd>↓</kbd> to select an attached file and press <kbd>d</kbd> (or <kbd>x</kbd>/<kbd>Del</kbd>) to drop it, or run `/drop <path>` directly — press <kbd>Tab</kbd> after `/drop` and a space to complete the path from the currently attached files. Dropping stops sharing the file with sub-agents and skills; content already inlined in earlier messages stays in the conversation until compaction, and the file can always be re-attached with `@` or `/attach`.
