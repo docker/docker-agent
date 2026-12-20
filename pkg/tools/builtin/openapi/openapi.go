@@ -353,6 +353,14 @@ type openAPIHandler struct {
 
 type openAPICallArgs map[string]any
 
+// UnmarshalJSON keeps numbers as written: float64 rounds integers above 2^53
+// and prints large ones in scientific notation in URLs.
+func (a *openAPICallArgs) UnmarshalJSON(data []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode((*map[string]any)(a))
+}
+
 func (h *openAPIHandler) callTool(ctx context.Context, params openAPICallArgs) (*tools.ToolCallResult, error) {
 	resolvedPath, queryParams, bodyParams := h.classifyParams(params)
 
