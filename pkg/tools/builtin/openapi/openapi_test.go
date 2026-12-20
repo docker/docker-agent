@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -1934,4 +1935,32 @@ func TestOpenAPITool_PreservesLargeIntegers(t *testing.T) {
 	assert.Equal(t, "/users/1000000", receivedPath)
 	assert.Equal(t, "since=1766000000", receivedQuery)
 	assert.Equal(t, `{"id":9007199254740993}`, receivedBody)
+}
+
+func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, value, want string
+	}{
+		{name: "integer", value: `9007199254740993`, want: "9007199254740993"},
+		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
+		{name: "exponent", value: `1e6`, want: "1e6"},
+		// A null is not omitted: it is formatted like any other value.
+		{name: "null", value: `null`, want: "<nil>"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var args openAPICallArgs
+			require.NoError(t, json.Unmarshal([]byte(`{"id": `+tt.value+`, "since": `+tt.value+`}`), &args))
+
+			path, query, _ := (&openAPIHandler{path: "/items/{id}"}).classifyParams(args)
+
+			assert.Equal(t, "/items/"+url.PathEscape(tt.want), path)
+			assert.Equal(t, tt.want, query.Get("since"))
+		})
+	}
 }
