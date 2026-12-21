@@ -26,13 +26,18 @@ func (b *Backend) CheckAvailable(ctx context.Context) error {
 		return fmt.Errorf("--sandbox requires Docker Sandboxes (%s): %w\nInstall from https://docs.docker.com/ai/sandboxes/", sbx, err)
 	}
 	cmd := b.command(ctx, nil, "version")
-	if out, err := cmd.CombinedOutput(); err != nil {
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
 		mode := ""
 		if b.cloud {
 			mode = " with cloud support"
 		}
-		return fmt.Errorf("--sandbox requires a working sbx CLI%s: %w\n%s", mode, err, strings.TrimSpace(string(out)))
+		out := strings.TrimSpace(stdout.String() + stderr.String())
+		return fmt.Errorf("--sandbox requires a working sbx CLI%s: %w\n%s", mode, err, out)
 	}
+	b.setVersionOutput(stdout.String())
 	return nil
 }
 
@@ -92,6 +97,7 @@ func (b *Backend) Ensure(ctx context.Context, wd string, extras []string, config
 	if err != nil {
 		return "", fmt.Errorf("resolving config dir: %w", err)
 	}
+	extras = slices.Clone(extras)
 	if loginKit != "" {
 		extras = append(extras, loginKit)
 	}

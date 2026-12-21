@@ -3,9 +3,12 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gorilla/websocket"
@@ -249,4 +252,220 @@ func TestWSPool_ExplicitNullPreventsHistoryChaining(t *testing.T) {
 	drainStream(t, stream)
 	require.Len(t, *captured, 2)
 	assert.JSONEq(t, `null`, string((*captured)[1]["previous_response_id"]))
+}
+
+func TestWSPool_ReauthInvalidatesIdleConnectionAndLastResponseID(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu              sync.Mutex
+		dialHeaders     []http.Header
+		capturedByModel = make(map[string]map[string]json.RawMessage)
+	)
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		dialHeaders = append(dialHeaders, r.Header.Clone())
+		mu.Unlock()
+
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			t.Errorf("WebSocket upgrade failed: %v", err)
+			return
+		}
+		defer conn.Close()
+
+		for {
+			_, data, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var msg map[string]json.RawMessage
+			if err := json.Unmarshal(data, &msg); err != nil {
+				t.Errorf("Failed to unmarshal response.create: %v", err)
+				return
+			}
+			var model string
+			if err := json.Unmarshal(msg["model"], &model); err != nil {
+				t.Errorf("Failed to unmarshal model: %v", err)
+				return
+			}
+			mu.Lock()
+			capturedByModel[model] = msg
+			mu.Unlock()
+
+			eventData, _ := json.Marshal(completedEvent("resp_" + model))
+			if err := conn.WriteMessage(websocket.TextMessage, eventData); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	var token atomic.Value
+	token.Store("token-first")
+
+	pool := newWSPool(httpToWSURL(srv.URL), func(context.Context) (http.Header, error) {
+		return http.Header{
+			"Authorization": {"Bearer " + token.Load().(string)},
+		}, nil
+	})
+	defer pool.Close()
+
+	streamWithID := func(id string) responseEventStream {
+		t.Helper()
+		params := defaultTestParams()
+		params.Model = id
+		stream, err := pool.Stream(t.Context(), params)
+		require.NoError(t, err)
+		return stream
+	}
+
+	// Request 1 dials with token-first.
+	drainStream(t, streamWithID("req1"))
+
+	// Request 2 with unchanged token reuses the idle connection and chains previous_response_id.
+	drainStream(t, streamWithID("req2"))
+
+	// Start request 3 with token-first and hold it open while credentials change.
+	stream3 := streamWithID("req3")
+
+	// Simulate re-login switching to a new token/account.
+	token.Store("token-second")
+
+	// Request 4 must dial a fresh connection with token-second and must not carry over
+	// previous_response_id from token-first.
+	drainStream(t, streamWithID("req4"))
+
+	// Finishing the stale in-flight stream from token-first must not clobber
+	// lastResponseID or place its old-account connection back into the idle slot.
+	drainStream(t, stream3)
+
+	// Request 5 with token-second reuses req4's connection (no third dial) and
+	// chains req4's response ID rather than req3's stale response ID.
+	drainStream(t, streamWithID("req5"))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, dialHeaders, 2, "re-login must dial a new connection and reuse within each auth generation")
+	assert.Equal(t, "Bearer token-first", dialHeaders[0].Get("Authorization"))
+	assert.Equal(t, "Bearer token-second", dialHeaders[1].Get("Authorization"))
+
+	require.Len(t, capturedByModel, 5)
+	assertPreviousResponseID(t, capturedByModel["req1"], "")
+	assertPreviousResponseID(t, capturedByModel["req2"], "resp_req1")
+	assertPreviousResponseID(t, capturedByModel["req3"], "resp_req2")
+	assertPreviousResponseID(t, capturedByModel["req4"], "")
+	assertPreviousResponseID(t, capturedByModel["req5"], "resp_req4")
+}
+
+func TestWSPool_HeaderErrorClosesIdleConnection(t *testing.T) {
+	t.Parallel()
+
+	srv, _ := testWSServerCapture(t, []map[string]any{completedEvent("resp_1")})
+	defer srv.Close()
+
+	var failAuth atomic.Bool
+	pool := newWSPool(httpToWSURL(srv.URL), func(context.Context) (http.Header, error) {
+		if failAuth.Load() {
+			return nil, errors.New("not signed in")
+		}
+		return http.Header{"Authorization": {"Bearer active-token"}}, nil
+	})
+	defer pool.Close()
+
+	stream, err := pool.Stream(t.Context(), defaultTestParams())
+	require.NoError(t, err)
+	drainStream(t, stream)
+
+	failAuth.Store(true)
+	_, err = pool.Stream(t.Context(), defaultTestParams())
+	require.ErrorContains(t, err, "not signed in")
+
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	assert.Nil(t, pool.conn, "idle connection must be closed when header resolution fails")
+}
+
+func TestWSPool_CloseWhileResolvingHeaders(t *testing.T) {
+	t.Parallel()
+
+	srv, captured := testWSServerCapture(t, []map[string]any{completedEvent("resp_reconnected")})
+	defer srv.Close()
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	var calls atomic.Int32
+	pool := newWSPool(httpToWSURL(srv.URL), func(ctx context.Context) (http.Header, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+			select {
+			case <-resume:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return nil, nil
+	})
+	defer pool.Close()
+
+	firstErr := make(chan error, 1)
+	go func() {
+		stream, err := pool.Stream(t.Context(), defaultTestParams())
+		if stream != nil {
+			_ = stream.Close()
+		}
+		firstErr <- err
+	}()
+	<-started
+	pool.Close()
+	close(resume)
+	require.ErrorContains(t, <-firstErr, "closed during header resolution")
+
+	stream, err := pool.Stream(t.Context(), defaultTestParams())
+	require.NoError(t, err)
+	drainStream(t, stream)
+	require.Len(t, *captured, 1)
+}
+
+func TestWSPool_DelayedOldHeadersCannotReplaceNewAuth(t *testing.T) {
+	t.Parallel()
+	srv, _ := testWSServerCapture(t, []map[string]any{completedEvent("resp")})
+	defer srv.Close()
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	var lookups atomic.Int32
+	pool := newWSPool(httpToWSURL(srv.URL), func(context.Context) (http.Header, error) {
+		if lookups.Add(1) == 1 {
+			close(started)
+			<-release
+			return http.Header{"Authorization": {"Bearer old"}}, nil
+		}
+		return http.Header{"Authorization": {"Bearer new"}}, nil
+	})
+	defer pool.Close()
+
+	type result struct {
+		stream responseEventStream
+		err    error
+	}
+	delayed := make(chan result, 1)
+	go func() {
+		stream, err := pool.Stream(t.Context(), defaultTestParams())
+		delayed <- result{stream: stream, err: err}
+	}()
+	<-started
+	next, err := pool.Stream(t.Context(), defaultTestParams())
+	require.NoError(t, err)
+	drainStream(t, next)
+	unblock()
+
+	first := <-delayed
+	require.NoError(t, first.err)
+	drainStream(t, first.stream)
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	require.NotNil(t, pool.conn)
+	assert.Equal(t, "Bearer new", pool.conn.headers.Get("Authorization"))
+	assert.EqualValues(t, 3, lookups.Load())
 }

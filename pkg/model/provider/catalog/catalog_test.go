@@ -91,17 +91,6 @@ func TestProviderAPIFlavor(t *testing.T) {
 	}
 }
 
-func TestOpenAIVendorProvidersUseOpenAIFlavor(t *testing.T) {
-	t.Parallel()
-
-	for _, provider := range Ordered() {
-		if provider.OpenAIVendor {
-			assert.Equal(t, APIFlavorOpenAI, provider.APIFlavor,
-				"%s is openai_vendor but has api_flavor %q", provider.Name, provider.APIFlavor)
-		}
-	}
-}
-
 func TestCredentialProviders(t *testing.T) {
 	t.Parallel()
 

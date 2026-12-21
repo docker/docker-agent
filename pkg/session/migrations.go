@@ -533,6 +533,18 @@ func getAllMigrations() []Migration {
 			`,
 			DownSQL: `DROP TABLE IF EXISTS todo_lists`,
 		},
+		{
+			ID:          34,
+			Name:        "034_add_session_title_metadata",
+			Description: "Persist session title provenance, version, automatic attempt count, and refinement state",
+			UpSQL: `
+				ALTER TABLE sessions ADD COLUMN title_source TEXT NOT NULL DEFAULT '';
+				ALTER TABLE sessions ADD COLUMN title_version INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_auto_attempts INTEGER NOT NULL DEFAULT 0;
+				ALTER TABLE sessions ADD COLUMN title_refined BOOLEAN NOT NULL DEFAULT 0;
+				UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '';
+			`,
+		},
 	}
 }
 

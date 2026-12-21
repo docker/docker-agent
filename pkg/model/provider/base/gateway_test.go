@@ -254,6 +254,30 @@ func (f gatewayTokenEnv) Get(_ context.Context, name string) (string, bool) {
 	return f(), true
 }
 
+func TestNewGatewayClient_GeneratingTitleSkipsAuthRetry(t *testing.T) {
+	t.Parallel()
+
+	var attempts int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	env := gatewayTokenEnv(func() string { return "token-1" })
+	modelOpts := options.Apply(options.WithGeneratingTitle())
+	connection, err := NewGatewayClient(t.Context(), env, server.URL, "https://api.example.com", "/", &latest.ModelConfig{}, &modelOpts)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, connection.BaseURL, http.NoBody)
+	require.NoError(t, err)
+	resp, err := connection.HTTPClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+	assert.Equal(t, 1, attempts)
+}
+
 func TestNewGatewayClientRejectsRelativeURL(t *testing.T) {
 	t.Parallel()
 	_, err := NewGatewayClient(t.Context(), nil, "models", "https://api.example.com", "/", &latest.ModelConfig{}, nil)

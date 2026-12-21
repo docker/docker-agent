@@ -218,7 +218,14 @@ func (c *Client) CreateChatCompletionStream(
 	input := c.buildConverseStreamInput(ctx, messages, requestTools)
 
 	// Call ConverseStream
-	output, err := c.bedrockClient.ConverseStream(ctx, input)
+	var callOpts []func(*bedrockruntime.Options)
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		callOpts = append(callOpts, func(o *bedrockruntime.Options) {
+			o.RetryMaxAttempts = 1
+		})
+	}
+	output, err := c.bedrockClient.ConverseStream(ctx, input, callOpts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", genai.ErrorLogAttr(ctx, err))
 		return nil, wrapBedrockError(fmt.Errorf("bedrock converse stream failed: %w", err))
@@ -236,7 +243,7 @@ func (c *Client) buildConverseStreamInput(ctx context.Context, messages []chat.M
 	enableCaching := c.promptCachingEnabled()
 
 	// Convert and set messages (excluding system)
-	input.Messages, input.System = convertMessages(ctx, messages, c.ID(), c.ModelOptions.ModelsDevStore(), c.CapsOverride(), enableCaching)
+	input.Messages, input.System = convertMessages(ctx, messages, c.ID(), c.ModelOptions.ModelsDevStore(), c.CapsOverride(), enableCaching, c.requestThinks())
 
 	// Compute thinking fields first — its presence drives the inference config.
 	additionalFields := c.buildAdditionalModelRequestFields()

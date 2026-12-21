@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
@@ -52,7 +51,7 @@ type eventHTTPTransport struct {
 func (t *eventHTTPTransport) wrapEventStream(resp *http.Response) *http.Response {
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if resp.StatusCode == http.StatusOK && mediaType == "text/event-stream" {
-		resp.Body = &eventHTTPBody{ReadCloser: resp.Body, reader: bufio.NewReader(resp.Body), events: t.events}
+		resp.Body = newSSEBody(resp.Body, "event", t.events.inspectSSE)
 	}
 	return resp
 }
@@ -120,114 +119,13 @@ func (t *eventHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	return t.wrapEventStream(resp), nil
 }
 
-// Filtering is pull-driven, so Close directly closes the network body and no
-// pipe writer or background reader can outlive an aborted HTTP request.
-type eventHTTPBody struct {
-	io.ReadCloser
-
-	reader        *bufio.Reader
-	events        *eventClient
-	pending       []byte
-	skipLF        bool
-	seenFirstLine bool
-}
-
-const maxSSEFrameBytes = gomcp.DefaultMaxEventSize
-
-// readSSELine reads one SSE line terminated by \n or \r without peeking past
-// \r (which would block on a live CR-only stream). A trailing \n belonging to
-// a CRLF pair is skipped via skipLF on the next read.
-func (b *eventHTTPBody) readSSELine(remaining int) (text string, err error) {
-	var line []byte
-	for {
-		ch, readErr := b.reader.ReadByte()
-		if readErr != nil {
-			return string(line), readErr
-		}
-		if b.skipLF {
-			b.skipLF = false
-			if ch == '\n' {
-				continue
-			}
-		}
-		if ch == '\n' {
-			return string(line), nil
-		}
-		if ch == '\r' {
-			if b.reader.Buffered() > 0 {
-				if next, peekErr := b.reader.Peek(1); peekErr == nil && len(next) == 1 && next[0] == '\n' {
-					_, _ = b.reader.ReadByte()
-					return string(line), nil
-				}
-			}
-			b.skipLF = true
-			return string(line), nil
-		}
-		line = append(line, ch)
-		if len(line)+1 > remaining {
-			return "", errors.New("MCP event SSE frame exceeds maximum size")
-		}
+func (c *eventClient) inspectSSE(msg jsonrpc.Message) (jsonrpc.Message, bool, error) {
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok || req.IsCall() || !isEventNotification(req.Method) {
+		return msg, false, nil
 	}
-}
-
-func (b *eventHTTPBody) Read(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	for len(b.pending) == 0 {
-		var frame bytes.Buffer
-		var metaLines bytes.Buffer
-		var data []string
-		eventName := ""
-		for {
-			text, err := b.readSSELine(maxSSEFrameBytes - frame.Len())
-			if !b.seenFirstLine {
-				b.seenFirstLine = true
-				text = strings.TrimPrefix(text, "\uFEFF")
-			}
-			if err != nil {
-				if errors.Is(err, io.EOF) && (text != "" || frame.Len() > 0) {
-					frame.WriteString(text)
-					b.pending = frame.Bytes()
-					break
-				}
-				return 0, err
-			}
-			// Normalize all completed lines to LF so the SDK's LF-oriented SSE
-			// scanner handles CR-only streams and fragmented CRLF separators.
-			frame.WriteString(text)
-			frame.WriteByte('\n')
-			if text == "" {
-				payload := strings.Join(data, "\n")
-				msg, decodeErr := jsonrpc.DecodeMessage([]byte(payload))
-				req, ok := msg.(*jsonrpc.Request)
-				if decodeErr == nil && ok && !req.IsCall() && (eventName == "" || eventName == "message") && isEventNotification(req.Method) {
-					b.events.receive(req)
-					if metaLines.Len() > 0 {
-						metaLines.WriteByte('\n')
-						b.pending = metaLines.Bytes()
-					}
-				} else {
-					b.pending = frame.Bytes()
-				}
-				break
-			}
-			field, value, _ := strings.Cut(text, ":")
-			value = strings.TrimPrefix(value, " ")
-			switch field {
-			case "data":
-				data = append(data, value)
-			case "event":
-				eventName = value
-			case "id", "retry":
-				metaLines.WriteString(text)
-				metaLines.WriteByte('\n')
-			}
-		}
-	}
-	n := copy(p, b.pending)
-	b.pending = b.pending[n:]
-	return n, nil
+	c.receive(req)
+	return nil, true, nil
 }
 
 func (c *sessionClient) enableHTTPEvents(client *gomcp.Client, httpClient *http.Client) error {

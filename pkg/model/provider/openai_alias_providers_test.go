@@ -199,6 +199,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
 	},
 	{
+		provider:        "scrokroad",
+		envVar:          "SCROKROAD_API_KEY",
+		testKey:         "test-scrokroad-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from Scrokroad",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
+	},
+	{
 		provider:        "fluence",
 		envVar:          "FLUENCE_API_KEY",
 		testKey:         "test-fluence-key",
@@ -213,6 +221,22 @@ var openAIAliasProviders = []openAIAliasProvider{
 		model:           "glm-5.3",
 		greeting:        "Hello from Inference.net",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFERENCE_LIVE_TEST",
+	},
+	{
+		provider:        "bf16",
+		envVar:          "BF16_API_KEY",
+		testKey:         "test-bf16-key",
+		model:           "deepseek/deepseek-v4.1-flash-uncensored-fast",
+		greeting:        "Hello from BF16",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
+	},
+	{
+		provider:        "niceai",
+		envVar:          "NICEAI_API_KEY",
+		testKey:         "test-niceai-key",
+		model:           "gpt-6.2-sol",
+		greeting:        "Hello from NiceAI",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_NICEAI_LIVE_TEST",
 	},
 	{
 		provider: "deepseek",

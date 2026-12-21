@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -886,46 +887,42 @@ func TestOpenStoreRejectsUnusableConfigDir(t *testing.T) {
 	require.Error(t, r.openStore())
 }
 
-func TestResumeReporterRefreshesInstanceFileBeforePrune(t *testing.T) {
-	var unused bytes.Buffer
-	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
-	var out blockingResumeWriter
-	out.release = make(chan struct{})
-	close(out.release)
-	out.started = make(chan struct{})
-	r.out = &out
-	r.refreshInterval = 30 * time.Millisecond
-
-	store := session.NewInMemorySessionStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	sess := session.New(session.WithWorkingDir(dir))
-	require.NoError(t, store.AddSession(t.Context(), sess))
-
-	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
-	instancePath := filepath.Join(dir, "resume-instances", r.instanceID+".json")
-	old := time.Now().Add(-programresume.StaleInstanceMaxAge - time.Hour)
+// Filesystem timestamps use the wall clock, so capture now outside synctest.
+func requireIdleRefresh(t *testing.T, r *resumeReporter, now time.Time) {
+	t.Helper()
+	instancePath := filepath.Join(r.dataDir, "resume-instances", r.instanceID+".json")
+	old := now.Add(-programresume.StaleInstanceMaxAge - time.Hour)
 	require.NoError(t, os.Chtimes(instancePath, old, old))
-
-	// Idle periodic refresh updates mtime so another process's Prune does not delete it,
-	// without re-emitting redundant OSC sequences.
-	require.Eventually(t, func() bool {
-		info, err := os.Stat(instancePath)
-		return err == nil && time.Since(info.ModTime()) < time.Minute
-	}, time.Second, 5*time.Millisecond)
-	instStore.Prune(time.Now(), programresume.StaleInstanceMaxAge, "other")
-	_, err := instStore.Load(r.instanceID)
+	synctest.Sleep(defaultResumeRefresh)
+	r.store.Prune(now, programresume.StaleInstanceMaxAge, "other")
+	_, err := r.store.Load(r.instanceID)
 	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+}
 
-	// If the instance file was deleted externally while cached state is unchanged,
-	// the next unthrottled update recreates it instead of skipping Save.
-	require.NoError(t, instStore.Delete(r.instanceID))
-	r.mu.Lock()
-	r.lastCheck = time.Time{}
-	r.mu.Unlock()
-	updateResumeAndWait(t, r, singleTabSnapshot(store, sess, false))
-	_, err = instStore.Load(r.instanceID)
-	require.NoError(t, err)
+func TestResumeReporterRefreshesInstanceFileBeforePrune(t *testing.T) {
+	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r, instStore, dir := newTestResumeReporter(t, t.Context(), &out)
+		store := session.NewInMemorySessionStore()
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		sess := session.New(session.WithWorkingDir(dir))
+		require.NoError(t, store.AddSession(t.Context(), sess))
+
+		snapshot := singleTabSnapshot(store, sess, false)
+		r.update(snapshot)
+		synctest.Wait()
+		requireIdleRefresh(t, r, now)
+		assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+
+		// An ordinary update must recreate the file before the next refresh.
+		require.NoError(t, instStore.Delete(r.instanceID))
+		synctest.Sleep(defaultResumeThrottle)
+		r.update(snapshot)
+		synctest.Wait()
+		_, err := instStore.Load(r.instanceID)
+		require.NoError(t, err)
+	})
 }
 
 type blockingFirstLookupStore struct {
@@ -988,51 +985,31 @@ func TestResumeReporterCoalescesSameKeyUpdateDuringInFlightLookup(t *testing.T) 
 }
 
 func TestResumeReporterRearmsRefreshWhenUnchangedSnapshotBumpsGeneration(t *testing.T) {
-	var unused bytes.Buffer
-	r, instStore, dir := newTestResumeReporter(t, t.Context(), &unused)
-	var out blockingResumeWriter
-	out.release = make(chan struct{})
-	close(out.release)
-	out.started = make(chan struct{})
-	r.out = &out
-	r.refreshInterval = 10 * time.Second
+	now := time.Now()
+	synctest.Test(t, func(t *testing.T) {
+		var out bytes.Buffer
+		r, _, dir := newTestResumeReporter(t, t.Context(), &out)
+		store := session.NewInMemorySessionStore()
+		t.Cleanup(func() { require.NoError(t, store.Close()) })
+		persisted := session.New(session.WithWorkingDir(dir))
+		require.NoError(t, store.AddSession(t.Context(), persisted))
 
-	store := session.NewInMemorySessionStore()
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
-	persisted := session.New(session.WithWorkingDir(dir))
-	require.NoError(t, store.AddSession(t.Context(), persisted))
+		snapshot := singleTabSnapshot(store, persisted, false)
+		r.update(snapshot)
+		synctest.Wait()
 
-	updateResumeAndWait(t, r, singleTabSnapshot(store, persisted, false))
+		// An unpersisted background tab changes the generation but not the saved JSON.
+		unpersisted := session.New(session.WithWorkingDir(dir))
+		twoTabs := snapshot
+		twoTabs.Tabs = append(twoTabs.Tabs, tui.ProgramResumeTab{SessionID: unpersisted.ID, WorkingDir: dir, Safety: unpersisted.GetSafetyPolicy(), Store: store})
+		r.update(twoTabs)
+		synctest.Wait()
+		r.update(snapshot)
+		synctest.Wait()
 
-	// Open and close an unpersisted background tab so generation advances while saved JSON stays identical.
-	unpersisted := session.New(session.WithWorkingDir(dir))
-	twoTabs := tui.ProgramResumeSnapshot{
-		Tabs: []tui.ProgramResumeTab{
-			{SessionID: persisted.ID, WorkingDir: dir, Safety: persisted.GetSafetyPolicy(), Store: store},
-			{SessionID: unpersisted.ID, WorkingDir: dir, Safety: unpersisted.GetSafetyPolicy(), Store: store},
-		},
-		ActiveIndex: 0,
-	}
-	updateResumeAndWait(t, r, twoTabs)
-
-	instancePath := filepath.Join(dir, "resume-instances", r.instanceID+".json")
-	old := time.Now().Add(-programresume.StaleInstanceMaxAge - time.Hour)
-	require.NoError(t, os.Chtimes(instancePath, old, old))
-
-	r.mu.Lock()
-	r.refreshInterval = 50 * time.Millisecond
-	r.lastSavedAt = time.Now()
-	r.lastCheck = time.Time{}
-	r.mu.Unlock()
-	updateResumeAndWait(t, r, singleTabSnapshot(store, persisted, false))
-
-	require.Eventually(t, func() bool {
-		info, err := os.Stat(instancePath)
-		return err == nil && time.Since(info.ModTime()) < time.Minute
-	}, 2*time.Second, 5*time.Millisecond)
-	_, err := instStore.Load(r.instanceID)
-	require.NoError(t, err)
-	assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+		requireIdleRefresh(t, r, now)
+		assert.Equal(t, 1, strings.Count(out.String(), "\x1b]7577;"))
+	})
 }
 
 func TestResumeReporterClearDeletesInstanceDuringWedgedReportBeforeForcedExit(t *testing.T) {

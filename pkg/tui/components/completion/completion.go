@@ -2,6 +2,7 @@ package completion
 
 import (
 	"cmp"
+	"context"
 	"slices"
 	"strings"
 
@@ -41,22 +42,59 @@ type Item struct {
 	Disabled bool
 }
 
+// Session belongs to one popup, even when editors share a completion manager.
+type Session struct {
+	query   string
+	preview string
+	Load    func(context.Context, bool) []Item
+	cancel  context.CancelFunc
+	closed  bool
+}
+
+// Query remembers input typed before the open command reaches the manager.
+func (s *Session) Query(text string) QueryMsg {
+	s.query = text
+	return QueryMsg{Session: s, Query: text}
+}
+
+func (s *Session) Closed() bool { return s != nil && s.closed }
+
+// Close invalidates queued results as soon as the editor dismisses the popup.
+func (s *Session) Close() {
+	if s == nil {
+		return
+	}
+	s.closed = true
+	if s.cancel != nil {
+		s.cancel()
+	}
+}
+
+type loadedMsg struct {
+	session *Session
+	full    bool
+	items   []Item
+}
+
 type OpenMsg struct {
+	Session   *Session
 	Items     []Item
 	MatchMode MatchMode
 }
 
 type OpenedMsg struct{}
 
-type CloseMsg struct{}
+type CloseMsg struct{ Session *Session }
 
-type ClosedMsg struct{}
+type ClosedMsg struct{ Session *Session }
 
 type QueryMsg struct {
-	Query string
+	Session *Session
+	Query   string
 }
 
 type SelectedMsg struct {
+	Session    *Session
 	Value      string
 	Execute    func() tea.Cmd
 	AutoSubmit bool
@@ -64,7 +102,9 @@ type SelectedMsg struct {
 
 // SelectionChangedMsg is sent when the selected item changes (for preview in editor)
 type SelectionChangedMsg struct {
-	Value string
+	Query   string
+	Session *Session
+	Value   string
 }
 
 // AppendItemsMsg appends items to the current completion list without closing the popup.
@@ -129,6 +169,7 @@ type Manager interface {
 	layout.Model
 
 	GetLayers() []*lipgloss.Layer
+	HandleKey(msg tea.KeyPressMsg, send func(tea.Msg) tea.Cmd) tea.Cmd
 	Open() bool
 	// SetEditorBottom sets the height from the bottom of the screen where the editor ends.
 	// This is used to position the completion popup above the editor.
@@ -150,6 +191,8 @@ type manager struct {
 	scrollOffset         int
 	visible              bool
 	matchMode            MatchMode
+	session              *Session
+	full                 bool
 	loading              bool // true when async loading is in progress
 }
 
@@ -165,7 +208,31 @@ func (c *manager) Init() tea.Cmd {
 }
 
 func (c *manager) Open() bool {
-	return c.visible
+	return c.visible && !c.session.Closed()
+}
+
+func (c *manager) close() {
+	c.session.Close()
+	c.session = nil
+	c.loading = false
+	c.visible = false
+}
+
+func (c *manager) startLoad(full bool) tea.Cmd {
+	l := c.session
+	if l == nil || l.closed || l.Load == nil {
+		return nil
+	}
+	if l.cancel != nil {
+		l.cancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	l.cancel = cancel
+	c.loading = true
+	c.full = full
+	return func() tea.Msg {
+		return loadedMsg{session: l, full: full, items: l.Load(ctx, full)}
+	}
 }
 
 func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -176,32 +243,63 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return c, nil
 
 	case QueryMsg:
+		if s := msg.Session; s != nil && (s != c.session || s.closed || msg.Query != s.query) {
+			return c, nil
+		}
 		c.query = msg.Query
-		c.filterItems(c.query)
+		if c.session != nil {
+			c.session.query = msg.Query
+		}
+		c.filterItems()
 		// Keep the popup visible even with no results - user can backspace to broaden the query
 		cmd := c.notifySelectionChanged()
+		if msg.Query != "" && c.session != nil && !c.full {
+			return c, tea.Batch(cmd, c.startLoad(true))
+		}
 		return c, cmd
 
 	case OpenMsg:
+		if msg.Session != nil && msg.Session.closed {
+			return c, nil
+		}
+		c.close()
+		c.session = msg.Session
 		c.items = msg.Items
 		c.matchMode = msg.MatchMode
 		c.selected = 0
 		c.scrollOffset = 0
-		c.query = "" // Reset query when opening new completion
-		c.filterItems(c.query)
-		c.visible = len(c.filteredItems) > 0
-		if !c.visible {
-			return c, nil
+		c.query = ""
+		c.filterItems()
+		c.visible = len(c.items) > 0
+		load := c.startLoad(c.query != "")
+		if !c.Open() {
+			return c, load
 		}
 		return c, tea.Batch(
+			load,
 			core.CmdHandler(OpenedMsg{}),
 			c.notifySelectionChanged(),
 		)
 
 	case CloseMsg:
-		c.visible = false
-		c.loading = false
+		if msg.Session == nil || msg.Session == c.session {
+			c.close()
+		}
 		return c, nil
+
+	case loadedMsg:
+		if msg.session != c.session || msg.session.closed || msg.full != c.full {
+			return c, nil
+		}
+		c.loading = false
+		if msg.items == nil {
+			return c, nil
+		}
+		// Apply synchronously so a close cannot race a queued item update.
+		if msg.full {
+			return c.Update(ReplaceItemsMsg{Items: msg.items})
+		}
+		return c.Update(AppendItemsMsg{Items: msg.items})
 
 	case SetLoadingMsg:
 		c.loading = msg.Loading
@@ -210,14 +308,7 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	case AppendItemsMsg:
 		// Append new items to the existing list
 		c.items = append(c.items, msg.Items...)
-		// Re-filter with current query
-		c.filterItems(c.query)
-		// Make popup visible if we now have items
-		if len(c.filteredItems) > 0 && !c.visible {
-			c.visible = true
-		}
-		cmd := c.notifySelectionChanged()
-		return c, cmd
+		return c.itemsUpdated()
 
 	case ReplaceItemsMsg:
 		// Keep pinned items, replace everything else
@@ -229,90 +320,76 @@ func (c *manager) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		}
 		// Combine pinned items with new items
 		c.items = append(pinnedItems, msg.Items...)
-		// Re-filter with current query
-		c.filterItems(c.query)
-		// Make popup visible if we have items
-		if len(c.filteredItems) > 0 && !c.visible {
-			c.visible = true
-		}
-		cmd := c.notifySelectionChanged()
-		return c, cmd
+		return c.itemsUpdated()
 
 	case tea.KeyPressMsg:
-		switch {
-		case key.Matches(msg, c.keyMap.Up):
-			if c.selected > 0 {
-				c.selected--
-			} else if len(c.filteredItems) > 0 {
-				c.selected = len(c.filteredItems) - 1
-			}
-			if c.selected < c.scrollOffset {
-				c.scrollOffset = c.selected
-			}
-			if c.selected >= c.scrollOffset+maxItems {
-				c.scrollOffset = c.selected - maxItems + 1
-			}
-			cmd := c.notifySelectionChanged()
-			return c, cmd
-
-		case key.Matches(msg, c.keyMap.Down):
-			if c.selected < len(c.filteredItems)-1 {
-				c.selected++
-			} else if len(c.filteredItems) > 0 {
-				c.selected = 0
-				c.scrollOffset = 0
-			}
-			if c.selected >= c.scrollOffset+maxItems {
-				c.scrollOffset = c.selected - maxItems + 1
-			}
-			cmd := c.notifySelectionChanged()
-			return c, cmd
-
-		case key.Matches(msg, c.keyMap.Enter):
-			if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-				c.visible = false
-				return c, core.CmdHandler(ClosedMsg{})
-			}
-			selectedItem := c.filteredItems[c.selected]
-			if selectedItem.Disabled {
-				// No-op: the dimmed style already signals why this entry
-				// can't be submitted. Keep the popup open.
-				return c, nil
-			}
-			c.visible = false
-			return c, tea.Sequence(
-				core.CmdHandler(SelectedMsg{
-					Value:      selectedItem.Value,
-					Execute:    selectedItem.Execute,
-					AutoSubmit: true,
-				}),
-				core.CmdHandler(ClosedMsg{}),
-			)
-		case key.Matches(msg, c.keyMap.Tab):
-			if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-				c.visible = false
-				return c, core.CmdHandler(ClosedMsg{})
-			}
-			selectedItem := c.filteredItems[c.selected]
-			if selectedItem.Disabled {
-				return c, nil
-			}
-			c.visible = false
-			return c, tea.Sequence(
-				core.CmdHandler(SelectedMsg{
-					Value:      selectedItem.Value,
-					Execute:    selectedItem.Execute,
-					AutoSubmit: false,
-				}),
-				core.CmdHandler(ClosedMsg{}),
-			)
-		case key.Matches(msg, c.keyMap.Escape):
-			c.visible = false
-			return c, core.CmdHandler(ClosedMsg{})
-		}
+		cmd := c.HandleKey(msg, core.CmdHandler)
+		return c, cmd
 	}
-
 	return c, nil
+}
+
+// HandleKey lets the app apply selections before the next keystroke.
+func (c *manager) HandleKey(msg tea.KeyPressMsg, send func(tea.Msg) tea.Cmd) tea.Cmd {
+	if !c.Open() {
+		return nil
+	}
+	session := c.session
+	// A navigation key can arrive before the previous keystroke's QueryMsg.
+	if session != nil && c.query != session.query {
+		c.filterItems()
+	}
+	switch {
+	case key.Matches(msg, c.keyMap.Up):
+		if c.selected > 0 {
+			c.selected--
+		} else if len(c.filteredItems) > 0 {
+			c.selected = len(c.filteredItems) - 1
+		}
+		if c.selected < c.scrollOffset {
+			c.scrollOffset = c.selected
+		}
+		if c.selected >= c.scrollOffset+maxItems {
+			c.scrollOffset = c.selected - maxItems + 1
+		}
+		return send(c.selection())
+
+	case key.Matches(msg, c.keyMap.Down):
+		if c.selected < len(c.filteredItems)-1 {
+			c.selected++
+		} else if len(c.filteredItems) > 0 {
+			c.selected = 0
+			c.scrollOffset = 0
+		}
+		if c.selected >= c.scrollOffset+maxItems {
+			c.scrollOffset = c.selected - maxItems + 1
+		}
+		return send(c.selection())
+
+	case key.Matches(msg, c.keyMap.Enter, c.keyMap.Tab):
+		if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
+			c.close()
+			return send(ClosedMsg{Session: session})
+		}
+		item := c.filteredItems[c.selected]
+		if item.Disabled {
+			return nil
+		}
+		c.close()
+		return tea.Sequence(
+			send(SelectedMsg{
+				Session:    session,
+				Value:      item.Value,
+				Execute:    item.Execute,
+				AutoSubmit: key.Matches(msg, c.keyMap.Enter),
+			}),
+			send(ClosedMsg{Session: session}),
+		)
+	case key.Matches(msg, c.keyMap.Escape):
+		c.close()
+		return send(ClosedMsg{Session: session})
+	}
+	return nil
 }
 
 func (c *manager) SetSize(width, height int) tea.Cmd {
@@ -331,7 +408,7 @@ func (c *manager) SetAnchor(x, width, bottom int) {
 }
 
 func (c *manager) View() string {
-	if !c.visible {
+	if !c.Open() {
 		return ""
 	}
 
@@ -399,7 +476,7 @@ func (c *manager) labelColumnWidth() int {
 }
 
 func (c *manager) GetLayers() []*lipgloss.Layer {
-	if !c.visible {
+	if !c.Open() {
 		return nil
 	}
 
@@ -426,14 +503,23 @@ func (c *manager) GetLayers() []*lipgloss.Layer {
 // Disabled items report an empty value so the editor's ghost-suggestion
 // preview shows nothing for entries that can't be submitted.
 func (c *manager) notifySelectionChanged() tea.Cmd {
-	if len(c.filteredItems) == 0 || c.selected >= len(c.filteredItems) {
-		return core.CmdHandler(SelectionChangedMsg{Value: ""})
+	return core.CmdHandler(c.selection())
+}
+
+func (c *manager) selection() SelectionChangedMsg {
+	msg := SelectionChangedMsg{Session: c.session, Query: c.query}
+	if c.selected < len(c.filteredItems) && !c.filteredItems[c.selected].Disabled {
+		msg.Value = c.filteredItems[c.selected].Value
 	}
-	selectedItem := c.filteredItems[c.selected]
-	if selectedItem.Disabled {
-		return core.CmdHandler(SelectionChangedMsg{Value: ""})
+	if c.session != nil {
+		c.session.preview = msg.Value
 	}
-	return core.CmdHandler(SelectionChangedMsg{Value: selectedItem.Value})
+	return msg
+}
+
+// Current rejects previews overtaken by typing, navigation or a scan result.
+func (msg SelectionChangedMsg) Current(s *Session) bool {
+	return msg.Session == s && (s == nil || !s.closed && s.query == msg.Query && s.preview == msg.Value)
 }
 
 // FilterItems filters and ranks completion items using the same matching logic
@@ -488,7 +574,20 @@ func FilterItems(items []Item, query string, matchMode MatchMode) []Item {
 	return filtered
 }
 
-func (c *manager) filterItems(query string) {
+func (c *manager) itemsUpdated() (layout.Model, tea.Cmd) {
+	c.filterItems()
+	if len(c.filteredItems) > 0 {
+		c.visible = true
+	}
+	cmd := c.notifySelectionChanged()
+	return c, cmd
+}
+
+func (c *manager) filterItems() {
+	if c.session != nil {
+		c.query = c.session.query
+	}
+	query := c.query
 	c.filteredItems = FilterItems(c.items, query, c.matchMode)
 
 	if query == "" {

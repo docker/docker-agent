@@ -27,15 +27,10 @@ type Run struct {
 // process is running was cut off; the store cannot tell which those are when
 // processes share it.
 type RunStore interface {
-	// BeginRun records a new run of the session, replacing the record of
-	// any earlier one, and stores what the run starts from in the same
-	// write: the session itself, and its conversation. A session whose
-	// conversation the store holds nothing of is stored whole, with
-	// whatever conversation it was given; one it holds already gets input
-	// added, which is the run's prompt and the last message of sess, if the
-	// run has one. The usage of side requests is no part of a conversation:
-	// a store that holds only that of a session holds nothing of its
-	// conversation.
+	// BeginRun records a new run and stores its starting conversation in
+	// the same write. On a new session it saves the whole conversation;
+	// otherwise, only a prompt that is not already stored is appended.
+	// Side-request usage does not count toward the conversation.
 	BeginRun(ctx context.Context, sess *Session, input *Message, checkpoint []byte) error
 	// SaveRun replaces the run's checkpoint, which then stands for the
 	// transcript as it is stored now. The run has made progress: its crash
@@ -87,7 +82,15 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 		}
 		items, stored = sess.MessagesSnapshot(), 0
 	case input != nil:
-		items = []Item{NewMessageItem(input)}
+		var existing int64
+		if promptID, rowID := input.userMessageKey(); promptID != "" || rowID != 0 {
+			if err := tx.QueryRowContext(ctx, storedUserMessage, sess.ID, rowID, promptID).Scan(&existing); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("finding the run's prompt: %w", err)
+			}
+		}
+		if existing == 0 {
+			items = []Item{NewMessageItem(input)}
+		}
 	}
 	for i, item := range items {
 		if err := s.addItemTx(ctx, tx, sess.ID, stored+i, item); err != nil {

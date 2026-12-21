@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
@@ -239,12 +241,19 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
-	isolatedWorktree  bool
-	worktreePrompt    worktreePrompt
-	worktreeRoot      string
-	liveSessionParent *LocalRuntime
-	harnessFactory    *harness.Factory
-	commandEvaluator  *CommandEvaluatorFactory
+	apps *appRegistry
+	// opts configured the runtime. A background agent's runtime is
+	// configured with them too: see deriveBackground.
+	opts []Opt
+	// parent is the runtime a background runtime runs a task for. Live
+	// sessions, background tasks, questions to the user and /pause are
+	// its parent's.
+	parent           *LocalRuntime
+	isolatedWorktree bool
+	worktreePrompt   worktreePrompt
+	worktreeRoot     string
+	harnessFactory   *harness.Factory
+	commandEvaluator *CommandEvaluatorFactory
 
 	ctx           func() context.Context
 	toolMap       map[string]ToolHandlerFunc
@@ -288,6 +297,7 @@ type LocalRuntime struct {
 	workingDir       string   // Working directory for hooks execution
 	env              []string // Environment variables for hooks execution
 	modelSwitcherCfg *modelcatalog.Config
+	deferChatGPTAuth bool
 	providerRegistry *provider.Registry
 	catalogOnce      sync.Once
 	modelCatalog     *modelcatalog.Catalog
@@ -306,6 +316,10 @@ type LocalRuntime struct {
 	// hard-coding their wiring. Set via [WithAutoInjector].
 	autoInjectors []builtins.AutoInjector
 
+	// toolApproval is the embedder's addition to tool call approval. Set
+	// via [WithToolApproval].
+	toolApproval toolexec.Approval
+
 	// hooksExecByAgent holds the per-agent [hooks.Executor], keyed by
 	// agent name. Built once in [LocalRuntime.buildHooksExecutors]
 	// after team and runtime config are finalized; every agent has an entry
@@ -321,6 +335,10 @@ type LocalRuntime struct {
 	// [WithMessageTransform] (for embedder-supplied transforms).
 	// Read-only after construction.
 	transforms []registeredTransform
+
+	// responseCacheBypass reports the sessions kept out of the response
+	// cache; nil keeps none out.
+	responseCacheBypass func(sessionID string) bool
 
 	// fallback owns the model-fallback chain (primary + configured
 	// fallbacks), per-attempt retry/backoff for transient errors, and
@@ -396,6 +414,7 @@ type LocalRuntime struct {
 	bgAgents *agenttool.Handler
 
 	extraToolsetRuns extraToolsetRuns
+	recallRetries    recallRetries
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -482,6 +501,13 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
 	return func(r *LocalRuntime) { r.directElicitation = handler }
+}
+
+// WithResponseCacheBypass keeps the sessions bypass reports out of the
+// agents' response cache, lookup and storage alike: the cache keys on the
+// question alone, which does not determine their answers.
+func WithResponseCacheBypass(bypass func(sessionID string) bool) Opt {
+	return func(r *LocalRuntime) { r.responseCacheBypass = bypass }
 }
 
 // WithForegroundElicitationOnly keeps background agents' requests away from
@@ -718,6 +744,15 @@ func WithHooksRegistry(reg *hooks.Registry) Opt {
 	}
 }
 
+// WithToolApproval adds an embedder's rules to how tool calls are
+// approved, such as for tools that its client application runs: see
+// [toolexec.Approval].
+func WithToolApproval(approval toolexec.Approval) Opt {
+	return func(r *LocalRuntime) {
+		r.toolApproval = approval
+	}
+}
+
 // New creates a runtime ready to drive an agent loop. It is a thin
 // alias for [NewLocalRuntime] returning the [Runtime] interface.
 func New(ctx context.Context, agents *team.Team, opts ...Opt) (Runtime, error) {
@@ -733,6 +768,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
+		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
 		liveSessions:                 make(map[string]*liveSessionEntry),
@@ -842,7 +878,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	// Build cooldowns after opts so they pick up [WithClock].
-	r.fallback.cooldowns = newCooldownManager(r.now)
+	if r.fallback.cooldowns == nil {
+		r.fallback.cooldowns = newCooldownManager(r.now)
+	}
 
 	// Default the runtime's working directory to the process CWD when no
 	// caller supplied one. This matches the session's default and ensures
@@ -875,6 +913,10 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 
 	if defaultAgent.Model(ctx) == nil && !defaultAgent.HasHarness() {
 		return nil, fmt.Errorf("agent %s has no valid model", defaultAgent.Name())
+	}
+
+	if r.apps != nil && r.parent == nil {
+		r.enableMCPApps()
 	}
 
 	// Register runtime-managed tool handlers once during construction.
@@ -1301,18 +1343,21 @@ func (r *LocalRuntime) SessionStore() session.Store {
 // Embedders that own the store are responsible for closing it once
 // when their process is shutting down.
 func (r *LocalRuntime) Close() error {
-	r.bgAgents.StopAll()
+	if r.apps != nil {
+		r.apps.close()
+	}
+	if r.ownsBackgroundTasks() {
+		r.bgAgents.StopAll()
+	}
 	r.OnToolsChanged(nil)
+	r.recallRetries.close()
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
-// UpdateSessionTitle persists the session title via the session store.
+// UpdateSessionTitle persists the session title via the session store as manual.
 func (r *LocalRuntime) UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error {
-	sess.SetTitle(title)
-	if r.sessionStore != nil {
-		return r.sessionStore.UpdateSession(ctx, sess)
-	}
-	return nil
+	_, err := sess.RenameTitle(ctx, r.sessionStore, title)
+	return err
 }
 
 type agentsIgnorePatternProvider interface {
@@ -1534,16 +1579,20 @@ func (r *LocalRuntime) SetRecallHandler(handler RecallHandler) {
 }
 
 func (r *LocalRuntime) recall(ctx context.Context, msg QueuedMessage) error {
+	msg.Recall = true
 	if r.activeRootStreams.Load() > 0 {
 		return r.Steer(ctx, msg)
 	}
 
 	r.recallMu.RLock()
 	handler := r.recallHandler
-	r.recallMu.RUnlock()
 	if handler == nil {
+		// Steer under the lock so a background task's handOverRecalls
+		// cannot miss the message.
+		defer r.recallMu.RUnlock()
 		return r.Steer(ctx, msg)
 	}
+	r.recallMu.RUnlock()
 	if !handler(ctx, msg) {
 		return errors.New("recall handler rejected message")
 	}

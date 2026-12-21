@@ -56,6 +56,8 @@ type liveRun struct {
 	gate *pauseGate
 	// state is the shared state of the run; nil when the server has none.
 	state *sharedState
+	// context is the application context the run shows to the model.
+	context *runContext
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
 }

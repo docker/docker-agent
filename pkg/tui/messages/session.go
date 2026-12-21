@@ -10,6 +10,8 @@ import "github.com/docker/docker-agent/pkg/session"
 type Attachment struct {
 	// Name is the human-readable label (e.g. "paste-1", "main.go").
 	Name string
+	// Placeholder is the exact image marker or file reference in the draft.
+	Placeholder string
 	// FilePath is the resolved, absolute path to a file on disk.
 	// Empty when the content is supplied inline (paste attachments).
 	FilePath string
@@ -99,6 +101,14 @@ type (
 	// AskSideQuestionMsg opens the /btw dialog for an isolated, non-persisted question.
 	AskSideQuestionMsg struct{ Question string }
 
+	// OpenLoginDialogMsg opens the provider-aware /login dialog. Provider is
+	// optional; when non-empty it targets that provider directly.
+	OpenLoginDialogMsg struct{ Provider string }
+
+	// OpenLogoutDialogMsg opens the provider-aware /logout dialog. Provider is
+	// optional; when non-empty it targets that provider directly.
+	OpenLogoutDialogMsg struct{ Provider string }
+
 	// StreamCancelledMsg notifies components that the stream has been cancelled.
 	StreamCancelledMsg struct{ ShowMessage bool }
 
@@ -106,10 +116,21 @@ type (
 	ClearQueueMsg struct{}
 
 	// RestorePendingMessagesMsg restores canceled pending messages to the editor.
-	RestorePendingMessagesMsg struct{ Content string }
+	RestorePendingMessagesMsg struct {
+		Content     string
+		Attachments []Attachment
+	}
 
 	// ToggleSplitDiffMsg toggles split diff view mode.
 	ToggleSplitDiffMsg struct{}
+
+	// StartupPromptsMsg keeps command-line arguments on their original session.
+	StartupPromptsMsg struct {
+		SessionID       string
+		Prompts         []string
+		FirstAttachment *session.Message
+		Err             error
+	}
 
 	// SendMsg contains the content sent to the agent.
 	SendMsg struct {
@@ -118,6 +139,7 @@ type (
 		BypassQueue bool         // Process immediately even while the agent is working.
 		Queue       bool         // Force local end-of-turn queueing regardless of the configured send mode.
 		FollowUp    bool         // Enqueue as a runtime follow-up when the agent is working.
+		Recall      bool         // Tool-produced message; UIs propagate it via runtime.WithRecall.
 	}
 
 	// SendAttachmentMsg is a message for the first message with an attachment.

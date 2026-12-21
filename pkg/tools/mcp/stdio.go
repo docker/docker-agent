@@ -52,7 +52,7 @@ func (c *stdioMCPClient) getArgs() []string {
 	return slices.Clone(c.args)
 }
 
-func (c *stdioMCPClient) Initialize(ctx context.Context, _ *gomcp.InitializeRequest) (*gomcp.InitializeResult, error) {
+func (c *stdioMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeRequest) (*gomcp.InitializeResult, error) {
 	// First, let's see if DD is running. This will help produce a better error message
 	// Skip this check on Linux where Docker runs natively without Docker Desktop
 	if c.command == "docker" && runtime.GOOS != "linux" && !desktop.IsDockerDesktopRunning(ctx) {
@@ -64,7 +64,7 @@ func (c *stdioMCPClient) Initialize(ctx context.Context, _ *gomcp.InitializeRequ
 	// Create client options with elicitation and notification support.
 	// Override the SDK default that advertises deprecated roots support.
 	opts := &gomcp.ClientOptions{
-		Capabilities:             &gomcp.ClientCapabilities{},
+		Capabilities:             clientCapabilities(req),
 		ElicitationHandler:       c.handleElicitationRequest,
 		ToolListChangedHandler:   toolChanged,
 		PromptListChangedHandler: promptChanged,

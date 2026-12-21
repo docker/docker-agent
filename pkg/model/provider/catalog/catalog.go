@@ -48,9 +48,6 @@ type Provider struct {
 	MergeConsecutiveMessages bool `json:"merge_consecutive_messages,omitempty"`
 	// AutoResponses selects the Responses API for supported models unless api_type is explicit.
 	AutoResponses bool `json:"auto_responses,omitempty"`
-	// OpenAIVendor identifies genuine OpenAI model hosts, gating OpenAI-only wire fields.
-	// Speaking the OpenAI-compatible protocol alone does not qualify.
-	OpenAIVendor bool `json:"openai_vendor,omitempty"`
 	// UnsupportedInputModalities lists models.dev input modalities that requests to this
 	// provider cannot carry, such as video over Chat Completions; the model picker omits them.
 	UnsupportedInputModalities []string `json:"unsupported_input_modalities,omitempty"`
@@ -140,6 +137,11 @@ func Find(name string) (Provider, bool) {
 // IsDefaultEndpoint treats an omitted endpoint and the catalog endpoint equally.
 func IsDefaultEndpoint(name, endpoint string) bool {
 	return endpoint == "" || strings.TrimRight(endpoint, "/") == strings.TrimRight(Lookup(name).BaseURL, "/")
+}
+
+// IsChatGPTLoginEndpoint reports whether a resolved endpoint can use the stored login.
+func IsChatGPTLoginEndpoint(endpoint string) bool {
+	return IsDefaultEndpoint("chatgpt", endpoint) || IsDefaultEndpoint("openai", endpoint)
 }
 
 // TokenKeys returns credential sources in priority order. Alternatives only apply

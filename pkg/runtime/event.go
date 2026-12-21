@@ -519,6 +519,10 @@ type MessageUsage struct {
 	Cost         float64
 	Model        string
 	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	// Attempts lists each model that ran when a server fallback spread the
+	// response across models, Model being its provider-qualified ID. The
+	// embedded Usage then describes only the last one.
+	Attempts []chat.UsageAttempt `json:"attempts,omitempty"`
 }
 
 // NewTokenUsageEvent creates a TokenUsageEvent with the given usage data.
@@ -565,9 +569,11 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 type SessionTitleEvent struct {
 	AgentContext
 
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title"`
+	Type      string              `json:"type"`
+	SessionID string              `json:"session_id"`
+	Title     string              `json:"title"`
+	Version   int64               `json:"version,omitempty"`
+	Source    session.TitleSource `json:"source,omitempty"`
 }
 
 func SessionTitle(sessionID, title string) Event {
@@ -575,6 +581,16 @@ func SessionTitle(sessionID, title string) Event {
 		Type:      "session_title",
 		SessionID: sessionID,
 		Title:     title,
+	}
+}
+
+func SessionTitleVersioned(sessionID, title string, version int64, source session.TitleSource) Event {
+	return &SessionTitleEvent{
+		Type:      "session_title",
+		SessionID: sessionID,
+		Title:     title,
+		Version:   version,
+		Source:    source,
 	}
 }
 

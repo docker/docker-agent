@@ -431,6 +431,8 @@ func convertUsage(u *interactions.Usage) chat.Usage {
 		OutputTokens:      value(u.TotalOutputTokens) + value(u.TotalThoughtTokens),
 		CachedInputTokens: value(u.TotalCachedTokens),
 		ReasoningTokens:   value(u.TotalThoughtTokens),
+		InputUnreported:   u.TotalInputTokens == nil,
+		OutputUnreported:  u.TotalOutputTokens == nil,
 	}
 }
 
@@ -440,6 +442,8 @@ func addUsage(a, b chat.Usage) chat.Usage {
 		OutputTokens:      a.OutputTokens + b.OutputTokens,
 		CachedInputTokens: a.CachedInputTokens + b.CachedInputTokens,
 		ReasoningTokens:   a.ReasoningTokens + b.ReasoningTokens,
+		InputUnreported:   a.InputUnreported || b.InputUnreported,
+		OutputUnreported:  a.OutputUnreported || b.OutputUnreported,
 	}
 }
 

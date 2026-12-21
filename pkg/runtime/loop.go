@@ -132,6 +132,9 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	// telemetry down and exit.
 	trace.SpanFromContext(ctx).End()
 
+	if !sess.IsSubSession() && r.apps != nil {
+		r.apps.end()
+	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
 
@@ -171,6 +174,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
 	if rootStream {
+		if r.apps != nil {
+			if err := r.apps.begin(nil); err != nil {
+				events <- ErrorForSession(sess.ID, err.Error())
+				close(events)
+				return events
+			}
+		}
 		r.activeRootStreams.Add(1)
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
@@ -327,20 +337,20 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// announced it already.
 	var prompt chat.Message
 	var promptEvent *UserMessageEvent
+	var input *session.Message
 	if starting && sess.SendUserMessage {
-		if msg, position, ok := sess.Prompt(); ok {
-			prompt = msg
+		if item, position, ok := sess.PromptItem(); ok {
+			prompt = item.Message
 			if resume == nil {
 				promptEvent = userMessageEvent(prompt, sess.ID, position).(*UserMessageEvent)
+				input = promptEvent.sessionMessage()
+				// Older transcripts only have the database row ID.
+				input.ID = item.ID
+				if prompt.CreatedAt != "" {
+					input.Message.CreatedAt = prompt.CreatedAt
+				}
+				input.Message.Recall = prompt.Recall
 			}
-		}
-	}
-	var input *session.Message
-	if promptEvent != nil {
-		input = promptEvent.sessionMessage()
-		// Keep the in-memory prompt's creation time so stored and live transcripts agree.
-		if prompt.CreatedAt != "" {
-			input.Message.CreatedAt = prompt.CreatedAt
 		}
 	}
 	if resume == nil {
@@ -355,7 +365,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 		// A durable run stored its prompt as it began.
 		if rec == nil {
-			r.storeMessage(ctx, sess, input)
+			r.persist(ctx, sess, "run prompt", func(ctx context.Context, store session.Store) error {
+				if prompts, ok := store.(interface {
+					AddRunPrompt(ctx context.Context, sessionID string, msg *session.Message) (int64, error)
+				}); ok {
+					_, err := prompts.AddRunPrompt(ctx, sess.ID, input)
+					return err
+				}
+				_, err := store.AddMessage(ctx, sess.ID, input)
+				return err
+			})
 		}
 		sink.Emit(promptEvent)
 	}
@@ -473,13 +492,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			r.emitHookDrivenShutdown(ctx, a, sess, msg, sink)
 			return
 		}
+		if sess.Origin == session.OriginAGUI {
+			ls.pendingPromptAcceptance = input
+		}
 		ls.UserPromptMsgs = ctxMsgs
 	}
 
 	sink.Emit(StreamStarted(sess.ID, a.Name()))
 
 	if starting && a.HasHarness() && rec == nil {
-		streamReason = r.runHarnessAgent(ctx, sess, a, sink)
+		streamReason = r.runHarnessAgent(ctx, sess, a, ls.pendingPromptAcceptance, sink)
 		return
 	}
 
@@ -794,6 +816,8 @@ type loopState struct {
 	finishReason chat.FinishReason
 	// idleRetry is shared by every turn and fallback attempt in this child run.
 	idleRetry *idleStreamRetryAllowance
+	// Only the first model admission may mark this run's prompt accepted.
+	pendingPromptAcceptance *session.Message
 }
 
 // recordToolCalls counts a batch of tool calls and reports whether the model
@@ -1072,6 +1096,12 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		return nil
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
+	// A prompt may pass submission hooks but be denied before the model call.
+	// Record acceptance here so a provider failure still preserves its history.
+	if pending := ls.pendingPromptAcceptance; pending != nil && ctx.Err() == nil {
+		ls.pendingPromptAcceptance = nil
+		r.recordPromptAcceptance(ctx, sess, pending)
+	}
 	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
 	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
@@ -1180,6 +1210,9 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	}
 
 	msgUsage := r.recordAssistantMessage(ctx, sess, a, draft, res, agentTools, modelID.String(), msgCost, events)
+	if msgUsage != nil && usedModel != nil {
+		msgUsage.Attempts = reportedAttempts(res.UsageAttempts, dispatchedConfig(res, usedModel.BaseConfig()))
+	}
 
 	usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.LastMessage = msgUsage

@@ -30,6 +30,8 @@ type ToolView struct {
 	lastLines       []string
 	fullFilePreview bool
 	writeArgs       filesystem.WriteFileArgs
+	// blockID identifies the tool's transcript rows while live and committed.
+	blockID int
 }
 
 func (t *ToolView) Message() *tuitypes.Message {

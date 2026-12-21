@@ -1,16 +1,9 @@
 package dmr
 
-import (
-	"fmt"
-	"net/url"
-	"strings"
-)
+import "github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 
-// ProviderType is the canonical [latest.ModelConfig.Provider] value
-// for Docker Model Runner. Exported so callers outside the package
-// (e.g. the `unload` hook builtin) can dispatch on provider type
-// without hard-coding the literal.
-const ProviderType = "dmr"
+// ProviderType identifies Docker Model Runner in agent configurations.
+const ProviderType = dmrmodels.ProviderType
 
 // UnloadURL resolves the URL of the per-model unload endpoint for a
 // DMR-served model, given the resolved provider base URL and the
@@ -30,23 +23,5 @@ const ProviderType = "dmr"
 // Returns ("", nil) when neither baseURL nor unloadAPI is set, so the
 // caller can skip without erroring (in-process / test providers).
 func UnloadURL(baseURL, unloadAPI string) (string, error) {
-	if strings.HasPrefix(unloadAPI, "http://") || strings.HasPrefix(unloadAPI, "https://") {
-		return unloadAPI, nil
-	}
-	if baseURL == "" && unloadAPI == "" {
-		return "", nil
-	}
-	u, err := url.Parse(baseURL)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return "", fmt.Errorf("base_url %q is not absolute; cannot resolve unload endpoint", baseURL)
-	}
-	switch {
-	case unloadAPI == "":
-		u.Path = strings.TrimSuffix(strings.TrimSuffix(u.Path, "/"), "/v1") + "/_unload"
-	case strings.HasPrefix(unloadAPI, "/"):
-		u.Path = unloadAPI
-	default:
-		u.Path = "/" + unloadAPI
-	}
-	return u.String(), nil
+	return dmrmodels.UnloadURL(baseURL, unloadAPI)
 }

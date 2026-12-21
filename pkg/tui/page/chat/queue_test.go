@@ -25,6 +25,7 @@ import (
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/commands"
+	"github.com/docker/docker-agent/pkg/tui/commands/defaults"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
 	"github.com/docker/docker-agent/pkg/tui/core"
@@ -212,6 +213,23 @@ func TestQueueFlow_BusyAgent_ImmediateSlashCommandBypassesQueue(t *testing.T) {
 	require.Empty(t, p.messageQueue)
 	require.NotNil(t, cmd)
 	assert.Equal(t, immediateCommandMsg{arg: "please"}, cmd())
+}
+
+func TestEditorWaitsForStartupPromptsAfterShellCommand(t *testing.T) {
+	t.Parallel()
+	sess := session.New()
+	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
+	t.Cleanup(func() { Cleanup(p) })
+	p.shellCommands = map[string]bool{"running": true}
+	pending := messages.StartupPromptsMsg{SessionID: sess.ID, Prompts: []string{"/login", "task"}}
+	require.True(t, DeferStartupPrompts(p, pending))
+	_, _ = p.handleSendMsg(messages.SendMsg{Content: "editor"})
+	require.False(t, p.working)
+	require.Equal(t, 3, p.QueueLength())
+	_, _ = p.handleRuntimeEvent(runtime.ShellCommandFinished("running", "echo test", "test", nil))
+	require.True(t, p.startupDispatching)
+	require.Equal(t, pending, p.startupPrompts)
+	require.Len(t, p.messageQueue, 1)
 }
 
 func TestQueueFlow_BusyAgent_BangCommandBypassesQueue(t *testing.T) {
@@ -680,6 +698,51 @@ func TestSteerFlow_BusyAgent_SteersMessage(t *testing.T) {
 	assert.Equal(t, "extra context", steered[0].Content)
 }
 
+func TestRecallFlow_KeepsProvenance(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		rt := &steerRecordingRuntime{}
+		sess := session.New()
+		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
+		p.working = true
+		recall := messages.SendMsg{Content: "job finished", Recall: true}
+
+		_, cmd := p.handleSendMsg(recall)
+		require.IsType(t, steerSentMsg{}, cmd())
+		require.Len(t, rt.steered(), 1)
+		assert.True(t, rt.steered()[0].Recall)
+
+		followUp := recall
+		followUp.FollowUp = true
+		_, cmd = p.handleSendMsg(followUp)
+		require.IsType(t, followUpSentMsg{}, cmd())
+		require.Len(t, rt.followedUp(), 1)
+		assert.True(t, rt.followedUp()[0].Recall)
+
+		p.enqueueMessage(recall)
+		p.working = false
+		require.NotNil(t, p.processNextQueuedMessage())
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
+func TestOptionUpRecallsStartupPrompts(t *testing.T) {
+	t.Parallel()
+
+	p := newTestChatPage(t)
+	p.working = true
+	require.True(t, DeferStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"first", "second"}}))
+	_, recalled := p.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
+	assert.Contains(t, runTimerCmd(t, recalled), messages.RestorePendingMessagesMsg{Content: "first\nsecond"})
+	assert.Zero(t, p.QueueLength())
+	p.working = false
+	assert.Nil(t, p.processNextQueuedMessage())
+}
+
 func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	t.Parallel()
 
@@ -694,6 +757,7 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	_, followCmd := p.handleSendMsg(messages.SendMsg{Content: "then follow up", FollowUp: true})
 	followResult := followCmd()
 	_, _ = p.Update(followResult)
+	require.True(t, DeferStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"startup one", "startup two"}}))
 	p.enqueueMessage(messages.SendMsg{Content: "locally queued", Queue: true})
 
 	_, cmd := p.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
@@ -703,8 +767,8 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	assert.Empty(t, p.pendingMessages)
 	assert.Empty(t, p.messageQueue)
 	msgs := runTimerCmd(t, cmd)
-	assert.Contains(t, msgs, messages.RestorePendingMessagesMsg{Content: "first steer\nthen follow up\nlocally queued"})
-	assert.Contains(t, msgs, messages.RequestFocusMsg{Target: messages.PanelEditor})
+	assert.Contains(t, msgs, messages.RestorePendingMessagesMsg{Content: "first steer\nthen follow up\nstartup one\nstartup two\nlocally queued"})
+	assert.Zero(t, p.QueueLength())
 }
 
 func TestConsumedSteerIsNotRestored(t *testing.T) {
@@ -858,4 +922,25 @@ func TestHandleSendMsg_BypassQueueExecutesWhileWorking(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "resolved skill prompt", BypassQueue: true})
 	require.NotNil(t, cmd)
 	assert.Equal(t, 0, p.QueueLength(), "BypassQueue message must not be queued while working")
+}
+
+func TestHiddenSkillSubmission(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		rt := &skillDispatchRuntime{skillset: skillstool.New([]skills.Skill{{
+			Name: "services", Description: "List services", InlineContent: "List repository services.",
+		}}, t.TempDir())}
+		sess := session.New()
+		a := app.New(t.Context(), rt, sess)
+		parser := commands.NewParser(defaults.BuildCommandCategories(t.Context(), a)...)
+		p := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess), WithCommandParser(parser))
+		defer Cleanup(p)
+
+		// Resolved MCP prompts can reach an inactive page after a tab switch.
+		_, effects := p.UpdateEffects(messages.SendMsg{Content: "/services please"})
+		require.Nil(t, effects.Cmd(false))
+		synctest.Wait()
+		require.Equal(t, 1, rt.runStreamCallCount())
+		assert.Contains(t, rt.lastRunMessage(), `<skill name="services">`)
+	})
 }

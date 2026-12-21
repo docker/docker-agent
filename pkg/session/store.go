@@ -151,6 +151,9 @@ type Store interface {
 	// UpdateSessionTitle updates only the title
 	UpdateSessionTitle(ctx context.Context, sessionID, title string) error
 
+	// UpdateTitleState atomically changes an existing session's title metadata.
+	UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error)
+
 	// Close releases any resources held by the store (e.g., database connections).
 	Close() error
 }
@@ -159,6 +162,7 @@ type InMemorySessionStore struct {
 	sessions         *concurrent.Map[string, *Session]
 	generatedFiles   *concurrent.Map[string, GeneratedFile] // keyed by generatedFileKey
 	generatedBlobs   *concurrent.Map[string, []byte]        // keyed by generatedFileKey
+	titleMu          sync.Mutex
 	scratchpadMu     sync.Mutex
 	scratchpads      map[string]map[ScratchpadKey][]string
 	scratchpadOwners map[string]string
@@ -180,6 +184,7 @@ func (s *InMemorySessionStore) AddSession(_ context.Context, session *Session) e
 	if session.ID == "" {
 		return ErrEmptyID
 	}
+	session.normalizePromptIDs()
 	if _, loaded := s.sessions.LoadOrStore(session.ID, session); loaded {
 		return fmt.Errorf("add session %q: %w", session.ID, ErrAlreadyExists)
 	}
@@ -325,36 +330,14 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		return ErrEmptyID
 	}
 
-	// Snapshot the input session under its mu so the field copy
-	// doesn't race with concurrent writers (e.g. the runtime stream
-	// goroutine updating token counts via SetUsage).
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	newSession := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		Evals:               session.Evals,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		AttachedFiles:       slices.Clone(session.AttachedFiles),
-		ParentID:            session.ParentID,
-	}
+	newSession := session.storeSnapshotLocked(session.persistenceCostLocked())
+	newSession.Evals = session.Evals
+	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
 	session.mu.RUnlock()
+
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
 
 	// Preserve existing messages and reject origin changes if session already exists.
 	if existing, exists := s.sessions.Load(session.ID); exists {
@@ -363,6 +346,8 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 			existing.mu.RUnlock()
 			return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 		}
+		mergedTitle := mergeTitleState(existing.titleStateLocked(), newSession.titleStateLocked())
+		newSession.setTitleStateLocked(mergedTitle)
 		newSession.Messages = make([]Item, len(existing.Messages))
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
@@ -389,6 +374,14 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 // AddMessage adds a message to a session at the next position.
 // Returns the ID of the created message (for in-memory, this is a simple counter).
 func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, false)
+}
+
+func (s *InMemorySessionStore) AddRunPrompt(_ context.Context, sessionID string, msg *Message) (int64, error) {
+	return s.addMessage(sessionID, msg, true)
+}
+
+func (s *InMemorySessionStore) addMessage(sessionID string, msg *Message, runPrompt bool) (int64, error) {
 	if sessionID == "" {
 		return 0, ErrEmptyID
 	}
@@ -400,9 +393,21 @@ func (s *InMemorySessionStore) AddMessage(_ context.Context, sessionID string, m
 	// concurrently by another goroutine (snapshotItems → cloneMessage),
 	// and writing msg.ID directly races with those reads.
 	stored := cloneMessage(msg)
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if promptID, rowID := stored.userMessageKey(); runPrompt && (promptID != "" || rowID != 0) {
+		for _, item := range slices.Backward(session.Messages) {
+			if item.Message != nil {
+				storedPrompt, storedRow := item.Message.userMessageKey()
+				if (promptID != "" && promptID == storedPrompt) || (rowID != 0 && rowID == storedRow) {
+					return item.Message.ID, nil
+				}
+			}
+		}
+	}
 	id := s.messageID.Add(1)
 	stored.ID = id
-	session.AddMessage(stored)
+	session.addMessageLocked(stored)
 	return id, nil
 }
 
@@ -451,32 +456,45 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 	return nil
 }
 
+// storeSnapshotLocked copies persisted metadata while the caller holds s.mu.
+// Messages are stored separately. Compaction computes cost from the new summary.
+func (s *Session) storeSnapshotLocked(cost float64) *Session {
+	return &Session{
+		ID:                  s.ID,
+		Origin:              s.Origin,
+		Title:               s.Title,
+		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
+		titleVersion:        s.titleVersion,
+		titleAutoAttempts:   s.titleAutoAttempts,
+		titleRefined:        s.titleRefined,
+		CreatedAt:           s.CreatedAt,
+		ToolsApproved:       s.ToolsApproved,
+		SafetyPolicy:        s.SafetyPolicy,
+		HideToolResults:     s.HideToolResults,
+		WorkingDir:          s.WorkingDir,
+		SendUserMessage:     s.SendUserMessage,
+		MaxIterations:       s.MaxIterations,
+		Starred:             s.Starred,
+		InputTokens:         s.InputTokens,
+		OutputTokens:        s.OutputTokens,
+		Cost:                cost,
+		Permissions:         s.Permissions.Clone(),
+		Attributes:          maps.Clone(s.Attributes),
+		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
+		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
+		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		ParentID:            s.ParentID,
+	}
+}
+
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
 	resultingCost := session.totalCostLocked() + item.Cost
-	return &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         inputTokens,
-		OutputTokens:        outputTokens,
-		Cost:                resultingCost,
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}, resultingCost
+	snapshot := session.storeSnapshotLocked(resultingCost)
+	snapshot.InputTokens = inputTokens
+	snapshot.OutputTokens = outputTokens
+	return snapshot, resultingCost
 }
 
 // PersistCompaction atomically reflects a successful compaction in the stored
@@ -573,7 +591,7 @@ type SQLiteSessionStore struct {
 // sessionSelectColumns is the canonical SELECT list for the sessions table.
 // The column order matches what scanSession expects; all read paths use this
 // constant so that adding a column requires updating exactly one place.
-const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
+const sessionSelectColumns = `id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, title_source, title_version, title_auto_attempts, title_refined, cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes`
 
 // sessionPersistedFields holds the encoded form of a Session's JSON-bearing
 // columns plus the SQL representation of parent_id (nil for the empty
@@ -684,12 +702,27 @@ func (s *InMemorySessionStore) UpdateSessionTitle(_ context.Context, sessionID, 
 	if sessionID == "" {
 		return ErrEmptyID
 	}
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
 	session, exists := s.sessions.Load(sessionID)
 	if !exists {
 		return ErrNotFound
 	}
 	session.SetTitle(title)
 	return nil
+}
+
+func (s *InMemorySessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
+	stored, err := s.GetSession(ctx, id)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if stored.Origin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	return stored.changeTitle(change)
 }
 
 // Close is a no-op for in-memory stores.
@@ -764,8 +797,9 @@ func (s *SQLiteSessionStore) AddSession(ctx context.Context, session *Session) e
 		return err
 	}
 
-	// Insert all messages into session_items
-	for position, item := range session.Messages {
+	// Imported sessions can contain prompts that never passed through AddMessage.
+	session.normalizePromptIDs()
+	for position, item := range session.MessagesSnapshot() {
 		if err := s.addItemTx(ctx, tx, session.ID, position, item); err != nil {
 			return fmt.Errorf("adding item at position %d: %w", position, err)
 		}
@@ -785,6 +819,7 @@ func scanSession(scanner interface {
 	var (
 		sess                    Session
 		safetyPolicy            sql.NullString
+		titleSource             string
 		workingDir              sql.NullString
 		permissionsJSON         sql.NullString
 		parentID                sql.NullString
@@ -798,13 +833,16 @@ func scanSession(scanner interface {
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
+		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleRefined,
+		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
 		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
 	)
 	if err != nil {
 		return nil, err
 	}
+
+	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -872,6 +910,7 @@ func (s *SQLiteSessionStore) GetSession(ctx context.Context, id string) (*Sessio
 
 // sessionItemRow holds the raw data from a session_items row
 type sessionItemRow struct {
+	id             int64
 	position       int
 	itemType       string
 	agentName      sql.NullString
@@ -890,7 +929,7 @@ type sessionItemRow struct {
 // resolving sub-sessions (q is s.db in both cases today).
 func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, '')
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, '')
 		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
 	if err != nil {
 		return nil, err
@@ -902,7 +941,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 	var rawRows []sessionItemRow
 	for rows.Next() {
 		var row sessionItemRow
-		if err := rows.Scan(&row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON); err != nil {
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, row)
@@ -924,13 +963,11 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 			if err := json.Unmarshal([]byte(row.messageJSON.String), &chatMsg); err != nil {
 				return nil, fmt.Errorf("unmarshaling message at position %d: %w", row.position, err)
 			}
-			items = append(items, Item{
-				Message: &Message{
-					AgentName: row.agentName.String,
-					Message:   chatMsg,
-					Implicit:  row.implicit,
-				},
-			})
+			msg := &Message{AgentName: row.agentName.String, Message: chatMsg, Implicit: row.implicit}
+			if !row.implicit && chatMsg.Role == chat.MessageRoleUser && chatMsg.MessageID == "" {
+				msg.ID = row.id
+			}
+			items = append(items, NewMessageItem(msg))
 
 		case "subsession":
 			// Skip if subsession_id is NULL (can happen if the sub-session was deleted
@@ -1199,34 +1236,8 @@ func (s *SQLiteSessionStore) UpdateSession(ctx context.Context, session *Session
 }
 
 func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, session *Session) error {
-	// Snapshot the persisted fields under session.mu so the reads below
-	// don't race with concurrent writers on the runtime stream goroutine
-	// (SetUsage / ApplyCompaction update InputTokens/OutputTokens while a
-	// stream is running). Mirrors InMemorySessionStore.UpdateSession.
-	// MAINTENANCE: when adding new persisted fields to Session, add them here too.
 	session.mu.RLock()
-	snapshot := &Session{
-		ID:                  session.ID,
-		Origin:              session.Origin,
-		Title:               session.Title,
-		CreatedAt:           session.CreatedAt,
-		ToolsApproved:       session.ToolsApproved,
-		SafetyPolicy:        session.SafetyPolicy,
-		HideToolResults:     session.HideToolResults,
-		WorkingDir:          session.WorkingDir,
-		SendUserMessage:     session.SendUserMessage,
-		MaxIterations:       session.MaxIterations,
-		Starred:             session.Starred,
-		InputTokens:         session.InputTokens,
-		OutputTokens:        session.OutputTokens,
-		Cost:                session.persistenceCostLocked(),
-		Permissions:         session.Permissions.Clone(),
-		Attributes:          maps.Clone(session.Attributes),
-		AgentModelOverrides: cloneStringMap(session.AgentModelOverrides),
-		CustomModelsUsed:    slices.Clone(session.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(session.InstructionContext),
-		ParentID:            session.ParentID,
-	}
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
 	session.mu.RUnlock()
 
 	fields, err := sessionPersistedFieldsOf(snapshot)
@@ -1236,13 +1247,28 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
-		   title = excluded.title,
+		   title = CASE
+		     WHEN sessions.title_source = 'manual' AND excluded.title_source != 'manual' THEN sessions.title
+		     WHEN excluded.title_source = 'manual' AND sessions.title_source != 'manual' THEN excluded.title
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title
+		     WHEN sessions.title_version = excluded.title_version AND sessions.title_source = 'manual' AND TRIM(sessions.title) != '' AND TRIM(excluded.title) = '' THEN sessions.title
+		     ELSE excluded.title
+		   END,
+		   title_source = CASE
+		     WHEN sessions.title_source = 'manual' OR excluded.title_source = 'manual' THEN 'manual'
+		     WHEN sessions.title_version > excluded.title_version THEN sessions.title_source
+		     ELSE excluded.title_source
+		   END,
+		   title_version = MAX(sessions.title_version, excluded.title_version),
+		   title_auto_attempts = MAX(sessions.title_auto_attempts, excluded.title_auto_attempts),
+		   title_refined = MAX(sessions.title_refined, excluded.title_refined),
 		   tools_approved = excluded.tools_approved,
 		   safety_policy = excluded.safety_policy,
 		   input_tokens = excluded.input_tokens,
@@ -1261,7 +1287,8 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
@@ -1323,8 +1350,25 @@ func (s *SQLiteSessionStore) Close() error {
 	return err
 }
 
-// AddMessage adds a message to a session at the next position.
-// Returns the ID of the created message item.
+// Only explicit user messages are idempotent. Assistant stream attempts and
+// other internal messages have their own persistence rules.
+func (m *Message) userMessageKey() (promptID string, rowID int64) {
+	if m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		return "", 0
+	}
+	if m.Message.MessageID != "" {
+		return m.Message.MessageID, 0
+	}
+	return "", m.ID
+}
+
+const storedUserMessage = `SELECT id FROM session_items
+	WHERE session_id = ? AND item_type = 'message' AND NOT COALESCE(implicit, 0)
+	AND json_extract(message_json, '$.role') = 'user'
+	AND (id = ? OR NULLIF(json_extract(message_json, '$.message_id'), '') = ?)
+	ORDER BY position DESC LIMIT 1`
+
+// AddMessage adds a message to a session at the next position and returns its item ID.
 func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, msg *Message) (int64, error) {
 	if sessionID == "" {
 		return 0, ErrEmptyID
@@ -1350,6 +1394,39 @@ func (s *SQLiteSessionStore) AddMessage(ctx context.Context, sessionID string, m
 	}
 
 	slog.DebugContext(ctx, "[STORE] AddMessage", "session_id", sessionID, "message_id", id, "role", msg.Message.Role, "agent", msg.AgentName)
+	return id, nil
+}
+
+// AddRunPrompt records the initial prompt only once across repeated runs.
+func (s *SQLiteSessionStore) AddRunPrompt(ctx context.Context, sessionID string, msg *Message) (int64, error) {
+	if sessionID == "" {
+		return 0, ErrEmptyID
+	}
+	promptID, rowID := msg.userMessageKey()
+	if promptID == "" && rowID == 0 {
+		return s.AddMessage(ctx, sessionID, msg)
+	}
+	data, err := json.Marshal(msg.Message)
+	if err != nil {
+		return 0, fmt.Errorf("marshaling prompt: %w", err)
+	}
+	return s.addUserMessage(ctx, sessionID, promptID, rowID, string(data), msg.AgentName)
+}
+
+// Check and insert in one statement so writers cannot append the same prompt twice.
+func (s *SQLiteSessionStore) addUserMessage(ctx context.Context, sessionID, promptID string, rowID int64, messageJSON, agentName string) (int64, error) {
+	var id int64
+	err := s.db.QueryRowContext(ctx,
+		`INSERT INTO session_items (session_id, position, item_type, agent_name, message_json, implicit)
+		 SELECT ?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'message', ?, ?, 0
+		 WHERE NOT EXISTS (`+storedUserMessage+`) RETURNING id`,
+		sessionID, sessionID, agentName, messageJSON, sessionID, rowID, promptID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = s.db.QueryRowContext(ctx, storedUserMessage, sessionID, rowID, promptID).Scan(&id)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("storing user message: %w", err)
+	}
 	return id, nil
 }
 
@@ -1518,17 +1595,20 @@ func (s *SQLiteSessionStore) addSessionTx(ctx context.Context, tx *sql.Tx, sessi
 	}
 	session.mu.RLock()
 	cost := session.persistenceCostLocked()
+	titleState := session.titleStateLocked()
 	session.mu.RUnlock()
 
 	_, err = tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
 		)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		session.ID, session.Origin, session.ToolsApproved, string(session.SafetyPolicy), session.InputTokens, session.OutputTokens,
-		session.Title, cost, session.SendUserMessage, session.MaxIterations,
+		titleState.Title, string(titleState.Source), titleState.Version, titleState.AutoAttempts, titleState.Refined,
+		cost, session.SendUserMessage, session.MaxIterations,
 		session.WorkingDir, session.CreatedAt.Format(time.RFC3339), session.Starred,
 		fields.PermissionsJSON, fields.AgentModelOverridesJSON, fields.CustomModelsUsedJSON, false,
 		fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1657,17 +1737,19 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 
 	result, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (
-			id, origin, tools_approved, safety_policy, input_tokens, output_tokens, title, cost, send_user_message,
-			max_iterations, working_dir, created_at, starred, permissions, agent_model_overrides,
-			custom_models_used, thinking, parent_id, instruction_context, attributes
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			input_tokens = excluded.input_tokens,
 			output_tokens = excluded.output_tokens,
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
@@ -1789,13 +1871,55 @@ func (s *SQLiteSessionStore) UpdateSessionTokens(ctx context.Context, sessionID 
 	return err
 }
 
-// UpdateSessionTitle updates only the title.
+// UpdateSessionTitle updates only the title, marking it as manual and bumping version.
 func (s *SQLiteSessionStore) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
 	if sessionID == "" {
 		return ErrEmptyID
 	}
 	_, err := s.db.ExecContext(ctx,
-		"UPDATE sessions SET title = ? WHERE id = ?",
-		title, sessionID)
+		"UPDATE sessions SET title = ?, title_source = ?, title_version = title_version + 1 WHERE id = ?",
+		title, string(TitleSourceManual), sessionID)
 	return err
+}
+
+func (s *SQLiteSessionStore) UpdateTitleState(ctx context.Context, id, origin string, change TitleChange) (TitleState, bool, error) {
+	if id == "" {
+		return TitleState{}, false, ErrEmptyID
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var storedOrigin string
+	var state TitleState
+	err = tx.QueryRowContext(ctx,
+		`SELECT origin, title, title_source, title_version, title_auto_attempts, title_refined
+         FROM sessions WHERE id = ?`, id,
+	).Scan(&storedOrigin, &state.Title, &state.Source, &state.Version, &state.AutoAttempts, &state.Refined)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TitleState{}, false, ErrNotFound
+	}
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if storedOrigin != origin {
+		return TitleState{}, false, ErrOriginMismatch
+	}
+	state.Source = normalizeTitleSource(state.Title, state.Source)
+	next := state
+	if !change(&next) {
+		return state, false, nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`UPDATE sessions SET title = ?, title_source = ?, title_version = ?, title_auto_attempts = ?, title_refined = ? WHERE id = ?`,
+		next.Title, next.Source, next.Version, next.AutoAttempts, next.Refined, id)
+	if err != nil {
+		return TitleState{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return TitleState{}, false, err
+	}
+	return next, true, nil
 }

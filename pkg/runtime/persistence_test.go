@@ -95,6 +95,30 @@ func TestRunStreamPersistsPromptCreatedAt(t *testing.T) {
 	assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
 }
 
+func TestRunStreamPersistsPromptRecall(t *testing.T) {
+	t.Parallel()
+
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	model := &queueProvider{id: "test/main", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("reply").AddStopWithUsage(10, 5).Build(),
+	}}
+	root := agent.New("root", "test", agent.WithModel(model))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+	sess := session.New()
+	prompt := session.UserMessage("job finished")
+	prompt.Message.Recall = true
+	sess.AddMessage(prompt)
+
+	requireNoErrorEvents(t, drainRunStream(t, rt, sess))
+
+	reloaded, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.True(t, reloaded.GetAllMessages()[0].Message.Recall)
+}
+
 func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
 	t.Parallel()
 

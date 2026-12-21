@@ -29,19 +29,18 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -51,7 +50,7 @@ const (
 	Path = "/ag-ui"
 
 	// sessionOrigin marks the sessions this server may resume.
-	sessionOrigin = "ag-ui"
+	sessionOrigin = session.OriginAGUI
 	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
@@ -97,31 +96,11 @@ type RunOptions struct {
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
 	slog.DebugContext(ctx, "Starting AG-UI server", "source", agentFilename, "agent", agentName, "addr", ln.Addr().String())
 
-	agentSource, err := sources.Resolve(agentFilename, nil)
+	loaded, err := serveteam.Load(ctx, agentFilename, agentName, runConfig, options.CLISafety, options.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return fmt.Errorf("failed to load agents: %w", err)
-	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	selectedAgent, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(options.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if options.OnSafetyPolicy != nil {
-		options.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
 
 	expandedSessionDB, err := pathx.ExpandHomeDir(sessionDB)
 	if err != nil {
@@ -146,7 +125,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return err
 	}
 
-	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
+	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
@@ -410,6 +389,7 @@ func (s *server) handleRun(c echo.Context) error {
 		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
 	}
 	gate := &pauseGate{sessionID: sess.ID}
+	appContext := newRunContext(in.context)
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.runAgent(answered)),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
@@ -419,6 +399,9 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
+		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
+		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
 	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
@@ -432,24 +415,30 @@ func (s *server) handleRun(c echo.Context) error {
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
-	owned = false
-	run := s.startRun(ctx, rt, sess, release)
-	run.gate, run.state = gate, state
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
-	s.withState(tr, run.state, in)
+	s.withInput(tr, state, in)
+	// Snapshot history before RunStream can append this run's own calls.
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
+
+	owned = false
+	run := s.startRun(ctx, rt, sess, release)
+	run.gate, run.state, run.context = gate, state, appContext
 	s.stream(c, run, tr, in)
 	return nil
 }
 
-// withState gives tr the run's shared state to stream, or warns that the
-// server ignores the state the client sent.
-func (s *server) withState(tr *translator, state *sharedState, in *runInput) {
+// withInput gives tr the warnings about the input and the run's shared state
+// to stream, or warns that the server ignores the state the client sent.
+func (s *server) withInput(tr *translator, state *sharedState, in *runInput) {
+	for _, w := range in.warnings.list {
+		tr.warnInput(w)
+	}
+	tr.omittedWarnings += in.warnings.omitted
 	tr.state = state
 	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
 		tr.warn(stateDisabledWarning)
@@ -528,6 +517,14 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
 	}
 
+	// Either an elicitation answer or an approval can unblock the runtime.
+	resumed := ""
+	if run.approval != nil {
+		resumed = run.approval.toolCallID
+	}
+	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.trackCalls(ctx, tr, run.sess, in.callIDs)
+
 	// Before the grant: a resume rejected here leaves only the answers stored,
 	// which its replay finds as history.
 	lost, delivered := run.answerElicitations(in.resume)
@@ -562,17 +559,16 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if run.state != nil {
 		dropped = run.state.reset(in.state, in.stateUnset)
 	}
-	resumed := ""
+	if run.context != nil {
+		run.context.set(in.context)
+	}
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
-		resumed = run.approval.toolCallID
 	}
-	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
-	s.withState(tr, run.state, in)
+	s.withInput(tr, run.state, in)
 	if dropped > 0 {
 		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
 	}
-	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an
@@ -693,7 +689,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
-		hideRejectedPrompts(sess)
+		// Associate stored hook errors with their prompts before moving a retry.
+		hideRejectedPrompts(sess, prompt)
+		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -704,7 +702,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
 		sess.ClientTools = in.tools
-		if prompt != nil {
+		if prompt != nil && !reusedPrompt {
 			sess.AddMessage(prompt)
 		}
 		return sess, answered, nil
@@ -769,8 +767,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		return prompt, warnings, nil
 	}
 
-	// A retry resends a prompt whose run stored no output: submit it again,
-	// attachments included.
+	// A retry reuses the stored prompt, including its attachments and identity.
 	for _, item := range slices.Backward(sess.Messages) {
 		switch {
 		case item.IsSubSession():
@@ -780,9 +777,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
 				return nil, nil, errNoNewMessage
 			}
-			prompt := session.UserMessage(m.Message.Content, slices.Clone(m.Message.MultiContent)...)
-			prompt.Message.MessageID = m.Message.MessageID
-			return prompt, nil, nil
+			return m, nil, nil
 		}
 	}
 	return nil, nil, errNoNewMessage
@@ -871,21 +866,44 @@ func rememberBatch(sess *session.Session, messages []userMessage) {
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
 // history. Only this run's copy changes: the store keeps them.
-func hideRejectedPrompts(sess *session.Session) {
+func hideRejectedPrompts(sess *session.Session, retry *session.Message) {
 	for i, item := range sess.Messages {
-		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		m := item.Message
+		if m == nil || m == retry || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
+		blocked := false
+		accepted := sess.PromptAccepted(m)
 		for _, next := range sess.Messages[i+1:] {
-			if next.IsMessage() || next.IsSubSession() {
+			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
+				accepted = true
+				break
+			}
+			if next.IsMessage() {
 				break
 			}
 			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
-				sess.Messages[i].Message = nil
-				break
+				blocked = true
 			}
 		}
+		if blocked && !accepted {
+			sess.Messages[i].Message = nil
+		}
 	}
+}
+
+// movePromptToEnd reuses the prompt already present in a private session clone
+// for a retry. Moving it behind the failed run's error makes it the live turn
+// without adding a second copy to the model conversation.
+func movePromptToEnd(sess *session.Session, prompt *session.Message) bool {
+	for i, item := range sess.Messages {
+		if item.Message != prompt {
+			continue
+		}
+		sess.Messages = append(slices.Delete(sess.Messages, i, i+1), item)
+		return true
+	}
+	return false
 }
 
 // promptOf merges user messages into one prompt, so the hooks see all of its
@@ -1094,7 +1112,7 @@ func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) 
 // run with nothing else to do.
 func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
-	s.withState(tr, nil, in)
+	s.withInput(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 

@@ -19,9 +19,13 @@ import (
 // convertMessages handles Bedrock's Converse API constraints:
 // - Tool results must immediately follow the assistant message with tool_use
 // - Multiple consecutive tool results must be grouped into a single user message
-func convertMessages(ctx context.Context, messages []chat.Message, id modelsdev.ID, store *modelsdev.Store, override *modelinfo.CapsOverride, enableCaching bool) ([]types.Message, []types.SystemContentBlock) {
+//
+// thinks reports whether the request thinks, which makes the API require the
+// recorded reasoning of the active tool loop.
+func convertMessages(ctx context.Context, messages []chat.Message, id modelsdev.ID, store *modelsdev.Store, override *modelinfo.CapsOverride, enableCaching, thinks bool) ([]types.Message, []types.SystemContentBlock) {
 	var bedrockMessages []types.Message
 	var systemBlocks []types.SystemContentBlock
+	loopStart := chat.ActiveToolLoopStart(messages)
 
 	for i := 0; i < len(messages); i++ {
 		msg := &messages[i]
@@ -53,7 +57,7 @@ func convertMessages(ctx context.Context, messages []chat.Message, id modelsdev.
 			}
 
 		case chat.MessageRoleAssistant:
-			contentBlocks := convertAssistantContent(msg)
+			contentBlocks := convertAssistantContent(msg, thinks && i >= loopStart)
 			if len(contentBlocks) > 0 {
 				bedrockMessages = append(bedrockMessages, types.Message{
 					Role:    types.ConversationRoleAssistant,
@@ -246,7 +250,10 @@ func convertImageURL(imageURL *chat.MessageImageURL) types.ContentBlock {
 	}
 }
 
-func convertAssistantContent(msg *chat.Message) []types.ContentBlock {
+// convertAssistantContent converts an assistant turn. keepReasoning replays its
+// recorded reasoning even when the flattened copy changed; see
+// recoveredNativeBlocks.
+func convertAssistantContent(msg *chat.Message, keepReasoning bool) []types.ContentBlock {
 	if blocks, ok := replayNativeBlocks(msg); ok {
 		return blocks
 	}
@@ -256,7 +263,7 @@ func convertAssistantContent(msg *chat.Message) []types.ContentBlock {
 	// Flattened fallback (order: thinking, text, tool_use). A signature without
 	// text is signed thinking whose display was omitted, not redacted content.
 	// A turn whose reasoning changed since it was recorded loses it.
-	if recovered, ok := recoveredNativeBlocks(msg); ok {
+	if recovered, ok := recoveredNativeBlocks(msg, keepReasoning); ok {
 		return recovered
 	}
 	recorded := msg.HasOwnRawContent(providerName)

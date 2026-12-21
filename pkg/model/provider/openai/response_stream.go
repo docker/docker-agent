@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/oaistream"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -440,23 +442,6 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	case "response.done", "response.completed":
 		slog.Info("Response done received", "event_type", event.Type)
-		// Extract usage
-		u := event.Response.Usage
-		if u.TotalTokens > 0 {
-			// chat.Usage treats InputTokens, CachedInputTokens and
-			// CacheWriteTokens as mutually exclusive buckets, while the
-			// provider's input_tokens_details is a breakdown of input_tokens.
-			// Subtract both detail counts so InputTokens is only the fresh
-			// remainder and the three buckets sum back to input_tokens.
-			response.Usage = &chat.Usage{
-				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
-				OutputTokens:      u.OutputTokens,
-				CachedInputTokens: u.InputTokensDetails.CachedTokens,
-				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
-				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
-				ServiceTier:       a.serviceTier,
-			}
-		}
 		// Check if there were any tool calls in the output
 		hasToolCalls := false
 		for _, output := range event.Response.Output {
@@ -492,17 +477,6 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			"reasoning_tokens", event.Response.Usage.OutputTokensDetails.ReasoningTokens,
 			"response_raw", redactResponse(event.Response.RawJSON()),
 		)
-		u := event.Response.Usage
-		if u.TotalTokens > 0 {
-			response.Usage = &chat.Usage{
-				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
-				OutputTokens:      u.OutputTokens,
-				CachedInputTokens: u.InputTokensDetails.CachedTokens,
-				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
-				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
-				ServiceTier:       a.serviceTier,
-			}
-		}
 		finishReason := chat.FinishReasonLength
 		if reason == "content_filter" {
 			finishReason = chat.FinishReasonRefusal
@@ -515,14 +489,35 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		// empty turn.
 		e := event.Response.Error
 		slog.Error("Response failed", "code", e.Code, "message", e.Message, "response_id", event.Response.ID)
-		return chat.MessageStreamResponse{}, fmt.Errorf("openai response failed (%s): %s [response_id=%s]", e.Code, e.Message, event.Response.ID)
+		err := fmt.Errorf("openai response failed (%s): %s [response_id=%s]", e.Code, e.Message, event.Response.ID)
+		return chat.MessageStreamResponse{}, wrapFailedResponseError(event, err)
 
 	default:
 		slog.Info("Unhandled stream event type", "type", event.Type)
 		slog.Debug("Unhandled stream event payload", "type", event.Type, "raw", redactResponse(event.RawJSON()))
 	}
 
-	if a.responseState != nil && (event.Type == "response.completed" || event.Type == "response.done" || event.Type == "response.incomplete") {
+	complete := event.Type == "response.completed" || event.Type == "response.done"
+	terminal := complete || event.Type == "response.incomplete"
+	if terminal {
+		u := event.Response.Usage
+		if a.trackUsage && u.TotalTokens > 0 {
+			// chat.Usage treats InputTokens, CachedInputTokens and
+			// CacheWriteTokens as mutually exclusive buckets, while the
+			// provider's input_tokens_details is a breakdown of input_tokens.
+			// Subtract both detail counts so InputTokens is only the fresh
+			// remainder and the three buckets sum back to input_tokens.
+			response.Usage = &chat.Usage{
+				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
+				OutputTokens:      u.OutputTokens,
+				CachedInputTokens: u.InputTokensDetails.CachedTokens,
+				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
+				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
+				ServiceTier:       a.serviceTier,
+			}
+		}
+	}
+	if a.responseState != nil && terminal {
 		state := a.responseState.Clone()
 		state.ID = event.Response.ID
 		if a.preserveOutput && len(event.Response.Output) > 0 {
@@ -551,7 +546,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		}
 		response.Choices[0].Delta.OpenAIResponse = state
 	}
-	if a.onResponseDone != nil && (event.Type == "response.completed" || event.Type == "response.done") {
+	if complete && a.onResponseDone != nil {
 		a.onResponseDone(event.Response)
 	}
 	return response, nil
@@ -560,4 +555,36 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 // Close closes the stream
 func (a *ResponseStreamAdapter) Close() {
 	_ = a.stream.Close()
+}
+
+// wrapFailedResponseError turns an overloaded-server error delivered inside a
+// 200 Responses stream into a retryable *modelerrors.StatusError. The ChatGPT
+// backend reports overloads as a response.failed event with
+// code=server_is_overloaded / type=service_unavailable_error and puts the
+// retry interval in the error's headers map, so the HTTP wrapper never sees a
+// 503 or a Retry-After header. Without this, the retry loop sees a plain error
+// and gives up instead of honouring the hint.
+func wrapFailedResponseError(event responses.ResponseStreamEventUnion, base error) error {
+	var raw struct {
+		Response struct {
+			Error struct {
+				Code    string         `json:"code"`
+				Type    string         `json:"type"`
+				Headers map[string]any `json:"headers"`
+			} `json:"error"`
+		} `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(event.RawJSON()), &raw); err != nil {
+		return base
+	}
+	re := raw.Response.Error
+	if re.Code != "server_is_overloaded" && re.Code != "service_unavailable" &&
+		re.Type != "service_unavailable_error" {
+		return base
+	}
+	return &modelerrors.StatusError{
+		StatusCode: http.StatusServiceUnavailable,
+		RetryAfter: modelerrors.RetryAfterFromHeaders(re.Headers),
+		Err:        base,
+	}
 }

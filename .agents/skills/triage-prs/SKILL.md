@@ -1,282 +1,364 @@
 ---
 name: triage-prs
-description: Triage open pull requests on docker/docker-agent — apply area/* and kind/* labels, flag merge conflicts (draft + status/needs-rebase + author comment), clear the needs-rebase label once conflicts are resolved, flag unsigned commits (status/needs-signed-commits + author comment), and clear that flag once all commits are verified. Idempotent and API-frugal; designed to run on a recurring schedule.
+description: Triage open pull requests on docker/docker-agent — apply area/* and kind/* labels, flag confirmed merge conflicts or invalid/unverified commit signatures (draft + status label + comment) and clear them once resolved, and investigate failed required ci/gate checks with open flaky-test correlation. Defaults to PRs updated within 1h or runs a full sweep over all open PRs when requested.
 ---
 
 # Triage Pull Requests
 
-Triage open pull requests on the `docker/docker-agent` repository: classify them
-with `area/*` and `kind/*` labels, flag those with merge conflicts, clear the
-conflict flag once it is resolved, flag PRs with unsigned commits, and clear that
-flag once every commit is verified.
+Triage open pull requests on `docker/docker-agent`:
 
-This skill is designed to run **unattended on a recurring schedule** (every ~30
-minutes). It is written to be **agent-agnostic** — use whatever GitHub access you
-have (CLI, REST, GraphQL, an MCP server). Two properties matter more than the
-mechanism and must hold no matter how you talk to GitHub:
+- Classify PRs with `area/*` and `kind/*` labels using the repository taxonomy.
+- Flag confirmed merge conflicts (`status/needs-rebase`) and invalid/unverified commit
+  signatures (`status/needs-signed-commits`) by moving non-draft PRs to draft,
+  applying the status label, and commenting; clear those labels once resolved.
+- Investigate failed required `ci / gate` checks for the current PR head, correlate
+  exact failing tests with open `flaky-test` issues, and report evidence on the PR.
 
-1. **Idempotency is critical.** The skill runs repeatedly. A given PR must never be
-   re-drafted, re-labeled, or re-commented if it is already in the desired state.
-   Re-running over the same PRs must produce **zero** changes and, ideally, zero
-   write calls.
-2. **Minimize GitHub API calls.** Read once, decide everything in memory, then make
-   the smallest possible number of writes — see [API budget](#api-budget).
+This skill is **agent-agnostic** — use whatever GitHub access you have (`gh` CLI,
+REST, GraphQL, or an MCP server). Three invariants always hold:
+
+1. **Idempotent, safe writes.** Never replace a PR's entire label list (`PUT`); use
+   incremental adds and removals only. Re-running over already-triaged PRs must produce
+   zero duplicate comments, draft loops, or unnecessary writes.
+2. **Complete live reads & abstain on unknowns.** Paginate every dependent collection
+   and abstain on any rule whose required data is unavailable, truncated, or `UNKNOWN`.
+3. **Epistemic discipline on CI.** Link concrete evidence. Never claim a `flaky-test`
+   match proves a PR is unaffected, never blame the PR for an unmatched failure, and
+   never draft or label a PR solely for CI failures.
 
 ## Scope
 
-Process **open** pull requests (including author-created **drafts**) whose **last
-update was within the past 60 minutes**.
+Process **open** pull requests (including author-created **drafts**) in
+`docker/docker-agent`. Always skip closed and merged PRs.
 
-Out of scope — skip entirely:
-- Closed and merged PRs.
-- PRs untouched in the last 60 minutes.
-
-The 60-minute window against the ~30-minute cadence intentionally gives every PR
-**two** chances to be processed, so a single missed or failed run is harmless.
+- **Default (time-windowed):** open PRs whose live `updatedAt` is within the past **1
+  hour** (`1h`), or another caller-specified duration (e.g. `4h`, `24h`, `7d`).
+- **Explicit full sweep:** when asked for **all open PRs** / **full sweep**, paginate
+  and process every open PR regardless of `updatedAt`.
 
 > ⚠️ **Never trust GitHub's search index for decisions.** `is:pr label:…` search
-> filters (and the `gh --label` / `search/issues` APIs that back them) are **stale**:
-> they return PRs that no longer carry a label and miss PRs that do. Before acting on
-> any PR, read that PR's **live, per-item** fields (labels, draft state, mergeable
-> state). Use search only as a coarse pre-filter, never as the source of truth for a
-> mutation.
+> filters (`search/issues`) can be stale. List open PRs directly (sorted by `updated`
+> descending so windowed runs stop at the cutoff) and inspect each PR's live fields.
 
-## API budget
+## Data collection & safety
 
-1. **One read pass.** Fetch the in-scope candidate set in a single batched query
-   (GraphQL is ideal). For each PR retrieve everything all five rules need at once:
-   - `updatedAt`, `isDraft`, and `mergeable` state
-     (`MERGEABLE` / `CONFLICTING` / `UNKNOWN`)
-   - the current set of labels (live)
-   - `title`, `body`, and **linked issues** via `closingIssuesReferences`, including
-     each linked issue's labels and native **issue type**
-   - the changed files / paths (to infer `area/*`)
-   - per-commit signature verification data:
-     `commits(last: 100) { nodes { commit { oid signature { isValid } } } }`
-     (`signature` is `null` for unsigned commits; `isValid` is `false` for commits
-     signed with an unrecognised or invalid key)
-   - whether a previous run already posted the conflict comment **and** whether a
-     previous run already posted the unsigned-commits comment (two separate bot-comment
-     checks — one gate per rule)
-2. **Decide fully in memory.** For each PR, compute the complete set of mutations
-   for all five rules before issuing any write.
-3. **One grouped label mutation per PR.** Fold every label change for a PR — adding
-   `area/*`, adding `kind/*`, adding *or* removing `status/needs-rebase`, and adding
-   *or* removing `status/needs-signed-commits` — into a **single** label update call.
-   Never issue one call per label.
-4. **No-op means no call.** If a PR needs no change, make zero write calls for it.
-5. **`UNKNOWN` mergeable → do nothing this run.** GitHub computes mergeability
-   asynchronously. If the state is `UNKNOWN`, skip the conflict rules for that PR;
-   it will be re-evaluated next run once GitHub finishes. (You may still apply
-   Rule 1 labels and Rule 4/5 signed-commit checks, which do not depend on
-   mergeability.)
+### 1. Live paginated reads
+
+Paginate every collection (`pageInfo { hasNextPage endCursor }` in GraphQL or `Link`
+headers with `per_page=100` in REST) — never assume one page of 100 items is complete:
+
+- **Core PR fields:** `number`, `state` (`OPEN` / `CLOSED` / `MERGED`), `updatedAt`,
+  `title`, `body`, `isDraft`, `mergeable` (`MERGEABLE` / `CONFLICTING` / `UNKNOWN`),
+  `baseRefName`, `headRefOid`, `headRefName`, `headRepository` (ID and normalized
+  `owner/name`), and live `labels` (paginated if >100).
+- **Classification inputs (only when missing `area/*` or `kind/*`):**
+  `closingIssuesReferences` (linked issue's native **issue type**) and paginated changed
+  `files` paths.
+- **Commit signatures (paginated across all commits):** prefer GraphQL `commits`
+  (`oid`, `signature { isValid state }`). If using REST `/pulls/{n}/commits` and a PR
+  has ≥250 commits, treat commit data as truncated and **abstain** on Rules 4–5.
+- **Unified PR timeline (when Rules 2, 4, or fork-PR CI association apply):** paginate
+  GraphQL `timelineItems` (`ISSUE_COMMENT`, `LABELED_EVENT`, `UNLABELED_EVENT`,
+  `CONVERT_TO_DRAFT_EVENT`, `READY_FOR_REVIEW_EVENT`, `BASE_REF_CHANGED_EVENT`) or
+  REST `GET /repos/{owner}/{repo}/issues/{n}/timeline` (with `actor`, `label`,
+  `performed_via_github_app`, `created_at`, and comment `body`) so comments and
+  label/draft events share one exact server-side order.
+- **CI and `flaky-test` data (on demand):** fetch only when at least one in-scope PR
+  has a non-passing or active `ci / gate` status; see
+  [references/ci-investigation.md](references/ci-investigation.md).
+
+### 2. Serialization, write order, and revalidation
+
+- **Single-writer serialization:** run mutating sweeps through one serialized path (e.g.
+  a GitHub Actions `concurrency` group such as `group: triage-prs` with
+  `cancel-in-progress: false`, or a local `flock` / `mkdir` lock). If exclusivity
+  cannot be acquired at startup, remain **read-only** and report findings without
+  mutating; if lost mid-run (including after releasing a lock during a Rule 6 CI wait,
+  where it must be re-acquired before revalidating), halt all remaining writes
+  immediately and report.
+- **Decide in memory & write incrementally:** compute all changes per PR before writing.
+  Never use `PUT /repos/{owner}/{repo}/issues/{n}/labels`:
+  - Batch all label additions (Rules 1, 2, 4) into **one** additive call (`POST` /
+    `addLabelsToLabelable`).
+  - Issue label removals (Rules 3, 5) individually — prefer REST
+    `DELETE /repos/{owner}/{repo}/issues/{n}/labels/{name}` (returns `200`/`204` vs.
+    `404`).
+- **Pre-write revalidation & safe order:** immediately before each write (and after any
+  Rule 6 CI wait), re-verify `state == OPEN`, `headRefOid`, and that write's live
+  predicates (`labels`, `isDraft`, `mergeable`, commits, timeline, or CI state). Apply
+  in order: **(1) label removals → (2) batched label additions → (3) draft conversion →
+  (4) PR comments**. Never retry ambiguous/timed-out writes (`5xx`, timeout, dropped
+  connection) in the same run; report them as unconfirmed.
+- **Durable pending-comment tracking (across sweeps):** because GitHub comment creation
+  has no idempotency key, a timed-out `POST` can settle after the next sweep checks
+  for markers. Before posting any PR comment (Rules 2, 4, 6), persist a durable pending
+  entry keyed by `(pr, comment_kind)` (both blocker keys atomically for a combined
+  Rules 2+4 comment; `(pr, ci-failure, head_sha)` for Rule 6) in cross-run durable
+  state, clear it only on a definitive response (`201` created or deterministic `4xx`
+  refusal), and retain it on any timeout, network drop, or `5xx` to **block subsequent
+  comment creation for that PR/key across sweeps** until an operator reconciles it.
+  When running without durable cross-run state (or if pending-state reads/writes fail),
+  skip automated PR comment creation and surface the planned comments in the run report
+  instead (keeping idempotent label adds and draft conversions enabled).
+
+### 3. Triage identity, markers, and blocker episodes
+
+Resolve the authenticated triage actor (e.g. GraphQL `viewer`, `GET /user`, or GitHub
+App installation identity) and separate two identity levels:
+
+- **Trusted triage authors** (the authenticated actor plus any operator-configured
+  historical triage bot/app identities): used to recognize prior triage comments,
+  markers, and `ConvertToDraftEvent`s — never allow another user quoting a
+  `<!-- triage-prs:... -->` marker to suppress triage.
+- **Verified dedicated triage clearance identity** (required for automated Rules 3 & 5
+  label removals): a dedicated GitHub App bot (`actor.type == "Bot"` matching
+  `<triage-app>[bot]` and `performed_via_github_app` on REST, or `__typename == "Bot"`
+  and exact login on GraphQL) or an operator-designated dedicated non-human triage
+  automation account never used for manual UI/CLI label edits. Never treat generic
+  `github-actions[bot]` as dedicated unless positively verified that no other workflow
+  removes these status labels. When running under a personal or shared user token
+  (e.g. standard `gh` / `GET /user`), **do not auto-remove `status/needs-rebase` or
+  `status/needs-signed-commits`** — leave the label in place and report the PR as
+  **ready for manual removal** so automated clearances are never misclassified as manual
+  overrides on a later recurrence.
+
+| Purpose | Embedded HTML marker |
+|---|---|
+| Merge-conflict blocker | `<!-- triage-prs:needs-rebase -->` |
+| Unsigned/invalid-signature blocker | `<!-- triage-prs:needs-signed-commits -->` |
+| CI gate failure investigation | `<!-- triage-prs:ci-failure head=<head_sha> run=<run_id> attempt=<run_attempt> -->` |
+
+For each blocker (`needs-rebase` and `needs-signed-commits`, Rules 2–5), track episodes
+on the PR's paginated timeline:
+
+- **`U_last` & current episode:** let `U_last` be the latest `UnlabeledEvent` removing
+  that blocker's label (if any); the **current episode** is everything strictly after
+  `U_last`.
+- **Verified clearance vs. manual removal:** an `UnlabeledEvent` is **triage-cleared**
+  only when authored by the **verified dedicated triage clearance identity** above. If
+  `U_last` was manual (or by any non-dedicated / unproven actor), respect the override:
+  do not re-add the label, convert to draft, or comment.
+- **Draft-override guard:** if `ReadyForReviewEvent` occurred strictly after `U_last`
+  and after a current-episode blocker signal (`LabeledEvent`, trusted blocker comment,
+  or triage `ConvertToDraftEvent`), do not convert back to draft or post/repost a
+  comment; keep any existing status label in place.
+- **Independent targets for partial-write recovery:** evaluate label, draft conversion,
+  and comment independently so an interrupted run finishes missing steps without
+  duplicating already-posted comments.
+- **Zero clearance comment edits:** Rules 3 and 5 only remove the status label — never
+  edit prior comments during clearance.
 
 ## Label taxonomy
 
-Use **only labels that already exist in the repository.** Never invent a label. If
-the appropriate label does not exist or the correct value is genuinely ambiguous,
-leave that dimension alone (optionally apply `status/needs-triage`) rather than
-guessing.
+Use **only labels that already exist in the repository.** Never invent a label.
 
-### `kind/*` — the change type (exactly one on a PR)
+### `kind/*` (exactly one on a PR)
 
-- `kind/feat` — adds a new feature (Conventional-Commit `feat:`).
-- `kind/fix` — fixes a bug (Conventional-Commit `fix:`).
-- `kind/docs` — documentation-only change.
-- `kind/chore` — maintenance, deps, CI, tooling (`chore:`).
-- `kind/refactor` — refactor with no behavior change (`refactor:`).
-- `kind/test` — test-only change (`test:`).
-- `kind/security` — security fix or hardening.
+- `kind/feat` — new feature (`feat:`)
+- `kind/fix` — bug fix (`fix:`)
+- `kind/docs` — documentation-only change
+- `kind/chore` — maintenance, deps, CI, tooling (`chore:`)
+- `kind/refactor` — refactor without behavior change (`refactor:`)
+- `kind/test` — test-only change (`test:`)
+- `kind/security` — security fix or hardening
 
-> **`kind/feat` and `kind/fix` are the canonical labels** — they map to the repo's
-> `feat:` / `fix:` commit convention. The older `kind/feature` and `kind/bug` labels
-> have been **deleted**; never apply them.
->
-> **`kind/*` is for pull requests only.** Issues use GitHub's native **issue type**
-> field (`Task`, `Bug`, `Enhancement`, `Epic`, `Initiative`) and must never carry a
-> `kind/*` label. When a linked issue informs a PR's kind (see Rule 1), read its
-> native issue type, not a `kind/*` label.
+> Use `kind/feat` and `kind/fix` — the older `kind/feature` and `kind/bug` labels were
+> **deleted**. Issues use GitHub's native **issue type** (`Bug`, `Enhancement`, etc.),
+> never `kind/*` labels.
 
-### `area/*` — the part of the codebase touched (one or more on a PR)
+### `area/*` (one or more on a PR)
 
-Infer from the changed paths. Valid values (do not invent others):
+Valid values: `area/a2a`, `area/agent`, `area/api`, `area/ci`, `area/cli`, `area/config`,
+`area/core`, `area/deps`, `area/distribution`, `area/docs`, `area/gateway`, `area/mcp`,
+`area/models`, `area/providers`, `area/providers/anthropic`, `area/providers/bedrock`,
+`area/providers/docker-model-runner`, `area/providers/gemini`, `area/providers/openai`,
+`area/rag`, `area/registry`, `area/runtime`, `area/security`, `area/sessions`,
+`area/skills`, `area/telemetry`, `area/testing`, `area/tools`, `area/tui`.
 
-`area/a2a`, `area/agent`, `area/api`, `area/ci`, `area/cli`, `area/config`,
-`area/core`, `area/deps`, `area/distribution`, `area/docs`, `area/gateway`,
-`area/mcp`, `area/models`, `area/providers`, `area/providers/anthropic`,
-`area/providers/bedrock`, `area/providers/docker-model-runner`,
-`area/providers/gemini`, `area/providers/openai`, `area/rag`, `area/registry`,
-`area/runtime`, `area/security`, `area/sessions`, `area/skills`, `area/telemetry`,
-`area/testing`, `area/tools`, `area/tui`.
+> Use `area/providers/docker-model-runner` — the legacy `area/docker-model-runner` was
+> **deleted**. Path hints: `pkg/config/**` → `area/config`; TUI → `area/tui`;
+> `.github/workflows/**` → `area/ci`; `.agents/skills/**` → `area/skills`; MCP →
+> `area/mcp` / `area/tools`; docs/markdown → `area/docs`.
 
-> For Docker Model Runner work, use `area/providers/docker-model-runner`. The legacy
-> top-level `area/docker-model-runner` has been **deleted**; never apply it.
+### `status/*` and issue-only labels
 
-Path-hint examples: `pkg/config/**` → `area/config`; TUI code → `area/tui`;
-`.github/workflows/**` → `area/ci`; MCP server/tooling → `area/mcp` or `area/tools`;
-provider integrations → the matching `area/providers/*`; docs/markdown → `area/docs`.
+- **Managed:** `status/needs-rebase`, `status/needs-signed-commits`,
+  `status/needs-triage` (optional Rule 1 fallback).
+- **Read-only (never modify):** `status/blocked`, `status/in-progress`,
+  `status/needs-design`, `status/ready-for-review`, `status/stale`, and issue-only
+  `flaky-test`.
 
-### `status/*`
+## Rules
 
-- `status/needs-rebase` — the PR has merge conflicts / is out of date with the base
-  branch. Applied and removed by this skill (Rules 2 and 3).
-- `status/needs-signed-commits` — the PR contains one or more commits that are not
-  signed and verified by GitHub. Applied and removed by this skill (Rules 4 and 5).
-- `status/needs-triage` — optional fallback when a PR's `kind/*` or `area/*` cannot
-  be determined with confidence.
+### Rule 1 — Apply `area/*` and `kind/*`
 
-## Rule 1 — Apply `area/*` and `kind/*`
+**Trigger:** in-scope PR missing an `area/*` and/or `kind/*` label (skip dimensions
+already present; never overwrite human labels).
 
-**Trigger:** an in-scope PR missing an `area/*` label and/or a `kind/*` label.
+- **`kind/*`** (in priority order):
+  1. Linked issue's native **issue type** (`Bug` → `kind/fix`, `Enhancement` →
+     `kind/feat`), refined when the PR itself is narrower (e.g., docs-only →
+     `kind/docs`, security hardening → `kind/security`).
+  2. Conventional-Commit title prefix (`feat:`, `fix:`, `docs:`, `chore:`, `refactor:`,
+     `test:`), title/body intent, and changed files.
+- **`area/*`:** infer from paginated changed file paths (abstain if files are truncated).
 
-**Skip if:** the PR already has at least one `area/*` *and* one `kind/*` label
-(consider it triaged for those dimensions).
+If either dimension is genuinely ambiguous, leave it unset (optionally add
+`status/needs-triage`) rather than guessing.
 
-**Action — add only the missing dimension:**
+### Rule 2 — Flag merge conflicts
 
-- **`kind/*`** (a PR should have exactly one), inferred in this priority order:
-  1. If the PR closes/links an issue, use that **issue's native issue type** to guide
-     the kind: `Bug` → `kind/fix`; `Enhancement` → `kind/feat`. (Use the PR's own
-     signals below to refine, e.g. a docs-only PR closing an Enhancement is still
-     `kind/docs`.)
-  2. Otherwise infer from the **Conventional-Commit prefix** in the PR title
-     (`feat:` → `kind/feat`, `fix:` → `kind/fix`, `docs:` → `kind/docs`,
-     `chore:` → `kind/chore`, `refactor:` → `kind/refactor`, `test:` → `kind/test`),
-     and from the PR title/body intent.
-- **`area/*`** — infer one or more from the files/paths the PR changes.
+**Trigger:** in-scope PR with live `mergeable == CONFLICTING`. **Abstain** if `mergeable`
+is `UNKNOWN` or timeline/comments could not be paginated completely.
 
-**Guard rails:**
-- Add only the **missing** dimension. Never remove or overwrite an `area/*` or
-  `kind/*` label that a human already set.
-- Use only existing repository labels (see [taxonomy](#label-taxonomy)); never invent
-  one.
-- If `kind/*` or `area/*` is genuinely ambiguous, leave that dimension unset
-  (optionally add `status/needs-triage`) rather than guessing.
-- Fold these label additions into the PR's single grouped label mutation, together
-  with any `status/needs-rebase` or `status/needs-signed-commits` change from
-  Rules 2–5.
+Apply [blocker episode tracking](#3-triage-identity-markers-and-blocker-episodes) for
+`status/needs-rebase`:
 
-## Rule 2 — Flag merge conflicts
-
-**Trigger:** an in-scope PR whose live mergeable state is `CONFLICTING`.
-
-**Idempotency gate (critical):** if the PR **already** has `status/needs-rebase`, do
-**nothing** for this rule — do not re-draft, do not post another comment.
-
-**Action (first time only):**
-
-1. Convert the PR to **draft** — *skip this step if the PR is already a draft*
-   (the `isDraft` field from the read pass tells you; converting an already-draft PR
-   is a no-op write and violates the "no-op means no call" budget rule).
-2. Add `status/needs-rebase` (in the same grouped label mutation as any Rule 1 labels).
-3. Post **one** comment addressed to the author, for example:
+1. Add `status/needs-rebase` if missing.
+2. Convert to draft if `isDraft == false` and the draft-override guard does not apply.
+3. Post **one** comment (using Section 2's durable pending-comment tracking; surface in
+   the run report instead if durable cross-run state is unavailable or a pending entry
+   blocks it) if no trusted `<!-- triage-prs:needs-rebase -->` (or legacy
+   `status/needs-rebase` triage comment) exists strictly after `U_last` and the
+   draft-override guard does not apply:
 
    > 👋 This PR has merge conflicts with the base branch. Please rebase or merge the
-   > latest base branch and resolve them. I've moved it to draft and added
-   > `status/needs-rebase`; it'll be picked back up automatically once the conflicts
-   > are cleared.
-
-Because the label, the draft conversion, and the comment are always applied together,
-the presence of `status/needs-rebase` is a reliable signal that the comment was
-already posted — use it as the gate to avoid duplicate comments.
-
-## Rule 3 — Clear resolved conflicts
-
-**Trigger:** a PR that currently has `status/needs-rebase` whose live mergeable state
-is now `MERGEABLE`.
-
-**Action:** remove `status/needs-rebase` (fold into the PR's single grouped label
-mutation).
-
-**Do not:**
-- trigger on `UNKNOWN` mergeable state — only `MERGEABLE` clears the label. If the
-  state is `UNKNOWN`, leave `status/needs-rebase` in place and re-evaluate next run
-  (see the [API budget](#api-budget) `UNKNOWN` rule); never treat `UNKNOWN` as resolved,
-- mark the PR ready for review (leave the draft/ready state to the author), and
-- post any comment.
-
-## Rule 4 — Flag unsigned commits
-
-**Trigger:** an in-scope PR where at least one commit has `signature.isValid ≠ true`
-(either unsigned — `signature` is `null` — or signed with an unrecognised or invalid
-key).
-
-**Idempotency gate (critical):** if the PR **already** has
-`status/needs-signed-commits`, do **nothing** for this rule — do not post another
-comment.
-
-**Action (first time only):**
-
-1. Add `status/needs-signed-commits` (fold into the same grouped label mutation as any
-   Rule 1 / Rule 2 changes).
-2. Post **one** comment addressed to the author that:
-   - lists the short SHAs (7 chars) of the non-verified commits,
-   - explains what "signed and verified by GitHub" means (GPG or SSH key registered in
-     their GitHub account),
-   - links to <https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits>,
-   - notes that the label will be removed automatically once all commits carry a valid
-     GitHub-verified signature.
-
-   Example comment:
-
-   > 👋 Some commits in this PR are not signed and verified by GitHub. Please sign your
-   > commits with a GPG or SSH key registered in your GitHub account, then force-push.
+   > latest base branch and resolve them, then mark the PR ready for review when you're
+   > set. This PR is in draft and `status/needs-rebase` is applied; once the conflicts
+   > are resolved, the label can be cleared on a subsequent triage run or by a
+   > maintainer.
    >
-   > Commits that are not verified: `abc1234`, `def5678`
+   > <!-- triage-prs:needs-rebase -->
+
+   *(If live `isDraft == false` when posting — e.g., draft conversion failed or did not
+   apply — omit draft and ready-for-review wording; omit label-applied wording if
+   `status/needs-rebase` is not present.)*
+
+### Rule 3 — Clear resolved conflicts
+
+**Trigger:** in-scope PR carrying `status/needs-rebase` whose live `mergeable` is now
+**`MERGEABLE`** (never trigger on `UNKNOWN`).
+
+**Action:** if running under a **verified dedicated triage clearance identity**, remove
+`status/needs-rebase`; otherwise leave the label in place and report the PR as **ready
+for manual removal**. Do **not** mark the PR ready for review, edit any comment, or
+post a comment.
+
+### Rule 4 — Flag invalid or unverified commit signatures
+
+**Trigger:** in-scope PR whose complete paginated commits include at least one commit
+lacking a valid GitHub-verified signature (`signature == null` or
+`signature.isValid != true` / `verification.verified != true`). **Abstain** on truncated
+commits (including REST's 250-commit cap) or incomplete timeline.
+
+Apply [blocker episode tracking](#3-triage-identity-markers-and-blocker-episodes) for
+`status/needs-signed-commits`, plus the **same-SHA duplicate guard**: if any currently
+unverified SHA (7-char prefix or full SHA) was already listed in a prior trusted
+signed-commits comment on the PR:
+
+- **Always skip posting another signed-commits comment.**
+- **Skip draft conversion under this guard only** when the PR timeline evidences
+  either a prior trusted `ConvertToDraftEvent` in that signed-commits comment's
+  episode (not solely attributable to `needs-rebase`) **or** a `ReadyForReviewEvent`
+  strictly after that prior signed-commits comment. If draft conversion previously
+  failed and neither event occurred, still convert the PR to draft so partial-write
+  recovery completes.
+
+1. Add `status/needs-signed-commits` if missing.
+2. Convert to draft if `isDraft == false` and neither the draft-override guard nor the
+   same-SHA draft guard above applies.
+3. Post **one** comment (using Section 2's durable pending-comment tracking; surface in
+   the run report instead if durable cross-run state is unavailable or a pending entry
+   blocks it) if no trusted `<!-- triage-prs:needs-signed-commits -->` (or legacy
+   signed-commits triage comment) exists strictly after `U_last` and neither the
+   draft-override guard nor the same-SHA comment guard applies — listing up to 20 short
+   SHAs (7 chars, with `… and N more`), explaining GitHub-verified GPG/SSH signing +
+   DCO (`git commit -S -s`), and linking to GitHub's signing docs:
+
+   > 👋 Some commits in this PR do not have a valid GitHub-verified signature. Please
+   > sign your commits with a GPG or SSH key registered in your GitHub account (using
+   > `git commit -S -s` to also include the DCO sign-off), then force-push and mark the
+   > PR ready for review when you're set.
+   >
+   > Commits without a verified signature: `abc1234`, `def5678`
    >
    > See [GitHub's guide on signing commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits)
-   > for setup instructions. I've added `status/needs-signed-commits`; it will be
-   > removed automatically once every commit in this PR carries a valid
-   > GitHub-verified signature.
+   > for setup instructions. This PR is in draft and `status/needs-signed-commits` is
+   > applied; once every commit in this PR carries a valid GitHub-verified signature,
+   > the label can be cleared on a subsequent triage run or by a maintainer.
+   >
+   > <!-- triage-prs:needs-signed-commits -->
 
-Because the label and the comment are always applied together, the presence of
-`status/needs-signed-commits` is a reliable gate — use it to avoid duplicate comments.
+   *(If live `isDraft == false` when posting — e.g., draft conversion failed or did not
+   apply — omit draft and ready-for-review wording; omit label-applied wording if
+   `status/needs-signed-commits` is not present.)*
 
-## Rule 5 — Clear resolved signed-commits flag
+#### Combining Rules 2 and 4
 
-**Trigger:** a PR that currently has `status/needs-signed-commits` whose commits now
-**all** have `signature.isValid == true`.
+When both Rule 2 and Rule 4 need to comment on the same PR in the same run, post **one
+combined comment** (persisting both blocker pending-comment keys atomically per Section
+2, or surfacing in the run report if durable state is unavailable or blocked) covering
+both blockers (and draft status once, if `isDraft == true`) with both markers at the
+bottom:
 
-**Action:** remove `status/needs-signed-commits` (fold into the PR's single grouped
-label mutation).
+```html
+<!-- triage-prs:needs-rebase -->
+<!-- triage-prs:needs-signed-commits -->
+```
 
-**Do not:**
-- post any comment,
-- change draft/ready state.
+### Rule 5 — Clear resolved signed-commits flag
 
-## Execution summary
+**Trigger:** in-scope PR carrying `status/needs-signed-commits` where **every** commit
+across all paginated pages now has a valid GitHub-verified signature. **Abstain** on
+truncated commit lists.
 
-For each in-scope PR, in one read-then-write cycle:
+**Action:** if running under a **verified dedicated triage clearance identity**, remove
+`status/needs-signed-commits`; otherwise leave the label in place and report the PR as
+**ready for manual removal**. Do **not** mark the PR ready for review, edit any
+comment, or post a comment.
 
-1. Read its **live** fields (labels, `isDraft`, `mergeable`, linked-issue types,
-   changed paths, prior bot comments — one check for the conflict comment, one for the
-   unsigned-commits comment — and per-commit signature verification data).
-2. Compute the combined set of changes from Rules 1–5 in memory:
-   - missing `kind/*` / `area/*` to add (Rule 1),
-   - `status/needs-rebase` to add + draft + comment if newly `CONFLICTING` and not
-     already flagged (Rule 2),
-   - `status/needs-rebase` to remove if flagged and now `MERGEABLE` (Rule 3),
-   - `status/needs-signed-commits` to add + comment if any commit is unverified and
-     not already flagged (Rule 4),
-   - `status/needs-signed-commits` to remove if flagged and all commits are now
-     verified (Rule 5).
-3. Apply **one grouped label mutation** for all label changes, plus at most one draft
-   conversion (only if newly drafting a not-already-draft PR) and at most one comment
-   per rule that fires for the first time.
-   Skip every PR that needs nothing.
+### Rule 6 — Investigate failed required `ci / gate` and correlate flaky tests
+
+Follow [references/ci-investigation.md](references/ci-investigation.md) whenever an
+in-scope PR has an active or non-passing `ci / gate` check on its live `headRefOid`:
+
+- Match **only** verified PR-associated `event == "pull_request"` runs of
+  `.github/workflows/ci.yml` (abstain on unverifiable PR association).
+- Wait (bounded, e.g. up to 10 minutes) if an applicable run/attempt/job is active, then
+  re-read live PR fields before proceeding.
+- When `gate` failed, timed out, or failed startup on the latest completed attempt,
+  reconstruct effective `gate.needs` dependency results across `1..run_attempt` (retaining
+  `effective_attempt` for inherited jobs from "Re-run failed jobs"), inspect every
+  non-`success`/non-`skipped` dependency and log, and correlate exact failing top-level
+  Go test identifiers against open `flaky-test` issues.
+- **Guardrails:** never convert a PR to draft or add a label for CI failures; distinguish
+  known-flaky matches from unmatched/inconclusive failures; keep `<!-- triage-prs:ci-failure head=<head_sha> run=<run_id> attempt=<run_attempt> -->`
+  idempotent (follow Section 2's durable pending-comment tracking keyed by
+  `(pr, ci-failure, head_sha)` when creating a new comment; deduplicate identical
+  same-head reruns; never duplicate an exact-attempt comment — on standard GitHub,
+  leave an existing exact-attempt comment untouched and surface materially improved
+  findings in the run report only unless atomic comment-update CAS or exclusive control
+  over all possible editors is guaranteed).
 
 ## Report
 
-After the run, output a concise summary of what changed:
+Output a concise summary of the run:
 
-- PRs newly labeled, with the `area/*` / `kind/*` added per PR.
-- PRs newly flagged `status/needs-rebase` (drafted + commented).
-- PRs cleared of `status/needs-rebase`.
-- PRs newly flagged `status/needs-signed-commits` (with the list of unsigned commit
-  SHAs per PR).
-- PRs cleared of `status/needs-signed-commits`.
-- PRs skipped because mergeable state was `UNKNOWN` (to be retried next run).
-- Any PR left for human triage (ambiguous `kind/*` / `area/*`).
+- **Scope & mode:** window (`updated within <duration>` or `all open PRs`), execution
+  mode (`mutating` or `read-only` fallback), and count of open PRs inspected.
+- **Rule 1:** PRs labeled with added `area/*` / `kind/*` (or `status/needs-triage`).
+- **Rules 2–5:** blockers flagged (label / draft / comment, or notes surfaced
+  report-only when durable pending-comment state is unavailable) or cleared, PRs ready
+  for manual label removal (when running without a dedicated clearance identity), plus
+  manual label overrides and skipped re-drafts.
+- **Rule 6:** CI failure comments posted (or findings surfaced report-only when durable
+  pending-comment state is unavailable, plus improved findings reported without editing
+  existing exact-attempt comments on standard GitHub), noting known-flaky matches vs.
+  unmatched/inconclusive findings, active reruns deferred, and abstentions (unverifiable
+  run association, missing/expired logs).
+- **Skipped / unconfirmed:** `UNKNOWN` mergeability, truncated data, ambiguous writes,
+  pending-comment entries awaiting operator reconciliation, or PRs left for human
+  triage.
 
-If nothing changed, say so explicitly — for an idempotent run over already-triaged
-PRs, "no changes" is the expected and correct outcome.
+If nothing changed, state so explicitly — for an idempotent run over already-triaged
+PRs, "no changes" is the expected outcome.

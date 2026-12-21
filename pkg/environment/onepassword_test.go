@@ -201,3 +201,15 @@ func TestNewOnePasswordProvider_AlwaysWraps(t *testing.T) {
 	_, ok := provider.(*OnePasswordProvider)
 	assert.True(t, ok)
 }
+
+func TestGetExplicitCredentialDoesNotResolveOnePasswordReferences(t *testing.T) {
+	t.Parallel()
+	env := NewChain(NewMapEnvProvider(map[string]string{
+		EnvOverridePrefix + "TEST_TOKEN": "op://test/item/field",
+	}))
+	env.(*OnePasswordProvider).resolve = func(context.Context, string) (string, bool) {
+		t.Errorf("a credential presence check must not resolve the reference")
+		return "", false
+	}
+	assert.True(t, GetExplicitCredential(t.Context(), env, "TEST_TOKEN"))
+}

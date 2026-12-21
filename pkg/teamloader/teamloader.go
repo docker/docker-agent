@@ -381,7 +381,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 	// Resolve `first_available` model selectors into concrete provider/model
 	// definitions now that the environment is available, so the rest of the
 	// pipeline sees regular model definitions.
-	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env); err != nil {
+	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env, loadOpts.modelOpts...); err != nil {
 		return nil, err
 	}
 
@@ -809,16 +809,11 @@ func getFallbackModelsForAgent(ctx context.Context, cfg *latest.Config, a *lates
 }
 
 // getTitleModelForAgent resolves the dedicated title-generation model for an
-// agent, if any. It returns the model named by the `title_model` field of the
-// first of the agent's configured models that sets it, or nil when none do.
+// agent, if any. Precedence is resolved by [config.EffectiveTitleModelRef]: the
+// `title_model` of the first of the agent's configured models that sets it. It
+// returns nil when none set one.
 func getTitleModelForAgent(ctx context.Context, cfg *latest.Config, a *latest.AgentConfig, runConfig *config.RuntimeConfig, providerRegistry *provider.Registry, modelOpts []options.Opt) (provider.Provider, error) {
-	var titleRef string
-	for name := range strings.SplitSeq(a.Model, ",") {
-		if modelCfg, ok := cfg.Models[name]; ok && modelCfg.TitleModel != "" {
-			titleRef = modelCfg.TitleModel
-			break
-		}
-	}
+	titleRef := config.EffectiveTitleModelRef(cfg, a)
 	if titleRef == "" {
 		return nil, nil
 	}
@@ -1161,6 +1156,11 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 }
 
 func (o *loadOptions) wrapToolset(ctx context.Context, inner tools.ToolSet, cfg latest.Toolset, agentReadOnly bool, expander Expander) (tools.ToolSet, error) {
+	if apps, ok := tools.As[interface {
+		SetAppFilters(names []string, readOnly bool)
+	}](inner); ok {
+		apps.SetAppFilters(cfg.Tools, cfg.ReadOnly || agentReadOnly)
+	}
 	wrapped := WithToolsFilter(inner, cfg.Tools...)
 	wrapped = WithReadOnlyFilter(wrapped, cfg.ReadOnly || agentReadOnly)
 	wrapped = WithInstructions(wrapped, expander.Expand(ctx, cfg.Instruction, nil))

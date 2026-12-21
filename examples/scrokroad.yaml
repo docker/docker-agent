@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  scrokroad_model:
+    provider: scrokroad
+    model: deepseek-v4.1-flash
+
+agents:
+  root:
+    model: scrokroad_model
+    description: Assistant using DeepSeek V4.1 Flash on Scrokroad
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think
