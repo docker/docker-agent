@@ -119,6 +119,9 @@ type Settings struct {
 	Lean bool `yaml:"lean,omitempty"`
 	// LeanFullFilePreview shows entire written files instead of the last ten lines.
 	LeanFullFilePreview bool `yaml:"lean_full_file_preview,omitempty"`
+	// LeanSessionMessages limits how many messages are restored when opening a
+	// session in the lean TUI. Defaults to 200; 0 loads all messages.
+	LeanSessionMessages *int `yaml:"lean_session_messages,omitempty"`
 	// TabTitleMaxLength is the maximum display length for tab titles in the TUI.
 	// Titles longer than this are truncated with an ellipsis. Defaults to 20.
 	TabTitleMaxLength int `yaml:"tab_title_max_length,omitempty"`
@@ -272,6 +275,19 @@ const DefaultTabTitleMaxLength = 20
 
 // DefaultSoundThreshold is the default duration threshold for sound notifications.
 const DefaultSoundThreshold = 10
+
+// DefaultLeanSessionMessages is the default number of messages restored when
+// opening a session in the lean TUI.
+const DefaultLeanSessionMessages = 200
+
+// GetLeanSessionMessages returns the maximum number of messages to restore when
+// opening a session in the lean TUI. 0 means load all messages.
+func (s *Settings) GetLeanSessionMessages() int {
+	if s == nil || s.LeanSessionMessages == nil || *s.LeanSessionMessages < 0 {
+		return DefaultLeanSessionMessages
+	}
+	return *s.LeanSessionMessages
+}
 
 // GetTabTitleMaxLength returns the configured tab title max length, falling back to the default.
 func (s *Settings) GetTabTitleMaxLength() int {
