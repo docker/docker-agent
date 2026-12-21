@@ -82,8 +82,17 @@ PDF attachments are dropped, with a warning logged once per model. To send
 images to a model that accepts them, set `models.<name>.capabilities`; see
 [Attachment Capability Overrides](../../configuration/models/index.md#attachment-capability-overrides).
 
-Hopscotch does not serve embeddings. For [RAG](../../tools/rag/index.md),
-configure the embedding model with another provider.
+Hopscotch also serves embedding models, which [RAG](../../tools/rag/index.md)
+can use. Set `vector_dimensions` to the model's output size, for example 1024
+for `cohere/embed-english-v3.0`:
+
+```yaml
+strategies:
+  - type: chunked-embeddings
+    embedding_model: hopscotch/cohere/embed-english-v3.0
+    database: ./docs.db
+    vector_dimensions: 1024
+```
 
 ## How It Works
 
