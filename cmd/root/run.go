@@ -387,6 +387,9 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	if !f.sandboxOptions.Cloud {
 		args, discoveredProjectConfig = f.discoverRunAgentArgs(args)
 	}
+	if discoveredProjectConfig && f.workingDirChanged {
+		f.exitResumeOpts.workingDir = f.runConfig.WorkingDir
+	}
 
 	// Resolve alias / runtime-declared sandbox opt-in before dispatch.
 	// An explicit --sandbox=<bool> on the CLI always wins, so we only
@@ -902,7 +905,8 @@ func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt
 
 	if err := wt.Remove(ctx); err != nil {
 		out.Println("Failed to remove git worktree " + wt.Dir + ": " + err.Error())
-		return false
+		_, statErr := os.Stat(wt.Dir)
+		return errors.Is(statErr, os.ErrNotExist)
 	}
 	out.Println("Removed git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
 	return true
@@ -1290,10 +1294,16 @@ func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess 
 	}
 	renderImages := userconfig.Get().GetRenderImages() && tuiimage.SupportsKittyGraphics(os.Stdin, os.Stdout)
 	showBanner := userconfig.Get().GetShowBanner()
+	var candidates exitSessions
 	err = leantui.Run(ctx, leantui.Config{
-		App:                    a,
-		WorkingDir:             wd,
-		Cleanup:                cleanup,
+		App:        a,
+		WorkingDir: wd,
+		Cleanup:    cleanup,
+		OnExit: func() {
+			if s := a.Session(); s != nil {
+				candidates = exitSessions{s.ID}
+			}
+		},
 		FirstMessage:           firstMessage,
 		FirstMessageAttachment: f.attachmentPath,
 		QueuedMessages:         queued,
@@ -1302,7 +1312,7 @@ func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess 
 		RenderImages:           &renderImages,
 		ShowBanner:             &showBanner,
 	})
-	return exitSessions{a.Session().ID}, err
+	return candidates, err
 }
 
 func (f *runExecFlags) buildAppOpts(args []string) ([]app.Opt, error) {

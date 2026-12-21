@@ -1,6 +1,7 @@
 package root
 
 import (
+	"bytes"
 	"io"
 	"os"
 	"path/filepath"
@@ -53,6 +54,23 @@ func TestCleanupWorktreeRemovesDirtyOnConfirmation(t *testing.T) {
 	assert.True(t, f.cleanupWorktree(t.Context(), discardPrinter(), wt))
 
 	assert.NoDirExists(t, wt.Dir)
+}
+
+// TestCleanupWorktreePartialRemoveSuppressesWhenDirDeleted verifies that when
+// the directory is removed but branch deletion fails, cleanup still reports
+// the workspace as gone so the exit resume hint is suppressed.
+func TestCleanupWorktreePartialRemoveSuppressesWhenDirDeleted(t *testing.T) {
+	t.Parallel()
+
+	wt := createTestWorktree(t)
+	wt.Branch = "nonexistent-branch"
+
+	var buf bytes.Buffer
+	var f runExecFlags
+	assert.True(t, f.cleanupWorktree(t.Context(), cli.NewPrinter(&buf), wt))
+
+	assert.NoDirExists(t, wt.Dir)
+	assert.Contains(t, buf.String(), "deleting worktree branch")
 }
 
 func discardPrinter() *cli.Printer {

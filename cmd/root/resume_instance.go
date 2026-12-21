@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/hcl"
 	"github.com/docker/docker-agent/pkg/config/legacy"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/permissions"
@@ -80,11 +81,11 @@ func (f *runExecFlags) runResumeInstance(ctx context.Context, explicitDataDir bo
 	if err != nil {
 		return err
 	}
-	if exitResumeTTYCheck() {
+	if !environment.InSandbox() && exitResumeTTYCheck() {
 		opts := exitResumeOptions{
 			isPlugin: os.Getenv("DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND") != "",
 		}
-		if prepared.state.Agent != "" && prepared.state.Agent != "default" {
+		if prepared.state.Agent != "" {
 			opts.agentRef = prepared.state.Agent
 		}
 		if !sameResumeDirectory(originalConfigDir, prepared.state.ConfigDir) {
