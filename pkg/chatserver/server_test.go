@@ -18,6 +18,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 )
 
 func TestRun_RejectsAutonomousYAMLSafety(t *testing.T) {
@@ -28,7 +29,8 @@ func TestRun_RejectsAutonomousYAMLSafety(t *testing.T) {
 	require.NoError(t, err)
 	defer ln.Close()
 
-	err = Run(t.Context(), "testdata/autonomous.yaml", Options{RunConfig: &config.RuntimeConfig{}}, ln)
+	cfg := &config.RuntimeConfig{ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{})}
+	err = Run(t.Context(), "testdata/autonomous.yaml", Options{RunConfig: cfg}, ln)
 	require.ErrorContains(t, err, "--safety autonomous")
 }
 
@@ -148,7 +150,13 @@ func TestBuildSession_UnknownRoleTreatedAsUser(t *testing.T) {
 
 func TestAgentPolicy_Pick(t *testing.T) {
 	t.Parallel()
-	p := agentPolicy{exposed: []string{"root", "reviewer"}, fallback: "root"}
+	names := []string{"root", "reviewer"}
+	p := newAgentPolicy(names, "root", false)
+	assert.Equal(t, names, p.exposed)
+	pinned := newAgentPolicy(names, "reviewer", true)
+	assert.Equal(t, []string{"reviewer"}, pinned.exposed)
+	assert.Equal(t, "reviewer", pinned.pick("root"))
+	assert.Equal(t, "reviewer", pinned.pick(""))
 
 	assert.Equal(t, "reviewer", p.pick("reviewer"))
 	assert.Equal(t, "root", p.pick("root"))

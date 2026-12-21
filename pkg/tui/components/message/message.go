@@ -10,6 +10,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/markdown"
 	"github.com/docker/docker-agent/pkg/tui/components/spinner"
@@ -33,12 +34,23 @@ type Model interface {
 	AppendContent(content string) tea.Cmd
 	SetSelected(selected bool)
 	SetHovered(hovered bool)
+	// AssistantActionRow is the local row reserved for Copy, or -1 if absent.
+	AssistantActionRow() int
 	CodeBlocks() []markdown.CodeBlock
 	// Finalize releases per-message render state that is only needed while the
 	// message is actively streaming. The message content and code-block metadata
 	// are preserved; calling View() afterwards still produces correct output
 	// without retaining a per-view render cache or IncrementalRenderer.
 	Finalize()
+	// SetStreaming marks whether the logical reply is still being received;
+	// display transforms see it as is_streaming. Finalize does not change it:
+	// releasing render caches at a tool-call boundary is not completion.
+	SetStreaming(streaming bool)
+	Streaming() bool
+	// RefreshMarkdown reports whether the transformed Markdown changed since
+	// the last render, invalidating cached output when it did. The command
+	// loads images the transformed Markdown references.
+	RefreshMarkdown() (bool, tea.Cmd)
 	// HasLiveRenderState reports whether this view currently retains a
 	// populated renderCache or an IncrementalRenderer instance. Used by tests
 	// to assert that finalized views have actually released their per-message
@@ -61,7 +73,11 @@ type AssistantSegments struct {
 
 // messageModel implements Model
 type messageModel struct {
-	message *types.Message
+	markdown        *markdowntransform.Display
+	surface         markdowntransform.Surface
+	markdownVersion uint64
+	streaming       bool
+	message         *types.Message
 
 	width    int
 	height   int
@@ -87,11 +103,14 @@ type messageModel struct {
 	// mdRenderer is reused across renders of an assistant message so that
 	// streamed-in chunks only re-render the trailing block instead of the whole
 	// accumulated markdown each time.
-	mdRenderer        *markdown.IncrementalRenderer
-	streamLines       assistantStreamLines
-	segmentCodeBlocks []markdown.CodeBlock
-	contentBuf        strings.Builder
-	imageScanOffset   int
+	mdRenderer  *markdown.IncrementalRenderer
+	streamLines assistantStreamLines
+	// themeGeneration is the styles palette identity the cached renders were built with.
+	themeGeneration      uint64
+	agentColorGeneration uint64
+	segmentCodeBlocks    []markdown.CodeBlock
+	contentBuf           strings.Builder
+	imageScanOffset      int
 
 	// finalized is set by Finalize() once the message is no longer the active
 	// streaming view. After it is set, Render() still produces correct output,
@@ -122,6 +141,16 @@ type markdownImagesLoadedMsg struct {
 
 type markdownImageRenderedMsg struct{}
 
+// ImageLoadTarget returns the view a completed image load belongs to, so the
+// owner can update only that view and drop its cached rendering.
+func ImageLoadTarget(msg tea.Msg) (Model, bool) {
+	loaded, ok := msg.(markdownImagesLoadedMsg)
+	if !ok {
+		return nil, false
+	}
+	return loaded.target, true
+}
+
 type markdownImagePlaceholder struct {
 	token string
 	lines []string
@@ -143,14 +172,22 @@ type renderCache struct {
 	imageID  int
 }
 
-// New creates a new message view
-func New(ar *animation.Runtime, msg *types.Message) *messageModel {
+// Option configures a message view.
+type Option func(*messageModel)
+
+// WithMarkdownDisplay rewrites assistant Markdown before rendering.
+func WithMarkdownDisplay(display *markdowntransform.Display) Option {
+	return func(m *messageModel) { m.markdown = display }
+}
+
+// New creates a new message view.
+func New(ar *animation.Runtime, msg *types.Message, opts ...Option) *messageModel {
 	imageScanOffset := -1
 	if msg != nil && msg.Type == types.MessageTypeAssistant {
 		refs := tuiimage.MarkdownReferences(msg.Content)
 		imageScanOffset = nextUnresolvedImageOpener(msg.Content, 0, refs)
 	}
-	return &messageModel{
+	mv := &messageModel{
 		message:         msg,
 		width:           80, // Default width
 		height:          1,  // Will be calculated
@@ -158,6 +195,10 @@ func New(ar *animation.Runtime, msg *types.Message) *messageModel {
 		imageScanOffset: imageScanOffset,
 		spinner:         spinner.NewThemed(ar, spinner.ModeBoth, func() lipgloss.Style { return styles.SpinnerDotsAccentStyle }),
 	}
+	for _, opt := range opts {
+		opt(mv)
+	}
+	return mv
 }
 
 // Bubble Tea Model methods
@@ -210,6 +251,7 @@ func (mv *messageModel) AppendContent(content string) tea.Cmd {
 	if mv.contentBuf.Len() == 0 && mv.message.Content != "" {
 		mv.contentBuf.WriteString(mv.message.Content)
 	}
+	mv.streaming = true
 	oldLen := mv.contentBuf.Len()
 	mv.contentBuf.WriteString(content)
 	mv.message.Content = mv.contentBuf.String()
@@ -367,7 +409,27 @@ func (mv *messageModel) IsToggleLine(lineIdx int) bool {
 	return lineIdx >= height-3
 }
 
+// ensureTheme drops every cached render when the palette changes. Cached output
+// embeds colors, so a generation change must rebuild it.
+func (mv *messageModel) ensureTheme() {
+	theme, agent := styles.ThemeGeneration(), styles.AgentColorGeneration()
+	if mv.agentColorGeneration != agent {
+		mv.agentColorGeneration = agent
+		mv.renderCache = renderCache{}
+	}
+	if mv.themeGeneration == theme {
+		return
+	}
+	mv.themeGeneration = theme
+	mv.renderCache = renderCache{}
+	mv.streamLines = assistantStreamLines{}
+	if mv.mdRenderer != nil {
+		mv.mdRenderer.Reset()
+	}
+}
+
 func (mv *messageModel) RenderedSegments(width int) (AssistantSegments, bool) {
+	mv.ensureTheme()
 	msg := mv.message
 	if msg == nil || msg.Type != types.MessageTypeAssistant || msg.Content == "" || mv.selected || len(mv.markdownImages) != 0 || len(msg.AssistantMedia) != 0 {
 		return AssistantSegments{}, false
@@ -375,13 +437,16 @@ func (mv *messageModel) RenderedSegments(width int) (AssistantSegments, bool) {
 	messageStyle := styles.AssistantMessageStyle
 	innerWidth := width - messageStyle.GetHorizontalFrameSize()
 	if mv.mdRenderer == nil {
-		mv.mdRenderer = markdown.NewIncrementalRenderer(innerWidth)
+		mv.mdRenderer = mv.newMarkdownRenderer(innerWidth)
 	} else {
 		mv.mdRenderer.SetWidth(innerWidth)
 	}
-	parts, err := mv.mdRenderer.RenderParts(msg.Content)
+	parts, err := mv.mdRenderer.RenderParts(mv.displayMarkdown(innerWidth))
 	if err != nil {
 		return AssistantSegments{}, false
+	}
+	if mv.markdown != nil {
+		parts.CodeBlocks = nil
 	}
 	cache := &mv.streamLines
 	widthChanged := cache.width != width
@@ -433,6 +498,7 @@ func (mv *messageModel) View() string {
 // calls with the same inputs (very common during streaming, hover tracking,
 // and from Height()) skip the expensive markdown parse.
 func (mv *messageModel) Render(width int) string {
+	mv.ensureTheme()
 	msg := mv.message
 
 	// Spinner-driven types (MessageTypeSpinner, MessageTypeLoading, and an empty
@@ -554,7 +620,7 @@ func (mv *messageModel) render(width int) string {
 		}
 
 		innerRenderWidth := width - messageStyle.GetHorizontalFrameSize()
-		content, imagePlaceholders := mv.markdownImagePlaceholders(msg.Content, innerRenderWidth)
+		content, imagePlaceholders := mv.markdownImagePlaceholders(mv.displayMarkdown(innerRenderWidth), innerRenderWidth)
 		rendered, codeBlocks, err := mv.renderAssistantMarkdown(content, innerRenderWidth)
 		if err != nil {
 			rendered = content
@@ -599,7 +665,11 @@ func (mv *messageModel) render(width int) string {
 	case types.MessageTypeCancelled:
 		return styles.WarningStyle.Render("⚠ stream cancelled ⚠")
 	case types.MessageTypeAgentReturn:
-		return renderAgentReturn(msg.Sender, msg.Content, width)
+		return renderAgentTransition(msg.Sender, types.AgentReturnLabel, msg.Content, width)
+	case types.MessageTypeAgentHandoff:
+		return renderAgentTransition(msg.Sender, "─►", msg.Content, width)
+	case types.MessageTypeAgentDelegation:
+		return renderAgentTransition(msg.Sender, "calls", msg.Content, width)
 	case types.MessageTypeWelcome:
 		messageStyle := styles.WelcomeMessageStyle
 		// Convert explicit newlines to markdown hard line breaks (two trailing spaces)
@@ -779,16 +849,32 @@ func assistantMediaLines(media types.AssistantMedia, width int) []string {
 // that callers can map clicks on the per-block copy affordance back to the
 // underlying raw code.
 func (mv *messageModel) renderAssistantMarkdown(content string, width int) (string, []markdown.CodeBlock, error) {
-	if mv.finalized {
-		r := markdown.NewIncrementalRenderer(width)
-		return r.RenderWithCodeBlocks(content)
+	r := mv.mdRenderer
+	switch {
+	case mv.finalized:
+		r = mv.newMarkdownRenderer(width)
+	case r == nil:
+		r = mv.newMarkdownRenderer(width)
+		mv.mdRenderer = r
+	default:
+		r.SetWidth(width)
 	}
-	if mv.mdRenderer == nil {
-		mv.mdRenderer = markdown.NewIncrementalRenderer(width)
-	} else {
-		mv.mdRenderer.SetWidth(width)
+	rendered, blocks, err := r.RenderWithCodeBlocks(content)
+	if mv.markdown != nil {
+		blocks = nil
 	}
-	return mv.mdRenderer.RenderWithCodeBlocks(content)
+	return rendered, blocks, err
+}
+
+// newMarkdownRenderer renders transformed replies with the transformer's
+// styling and without code-block copy targets, because rewritten fences
+// cannot be mapped back to the source code.
+func (mv *messageModel) newMarkdownRenderer(width int) *markdown.IncrementalRenderer {
+	r := markdown.NewIncrementalRenderer(width)
+	if mv.markdown != nil {
+		r.HideCopyIcon().AllowSGR()
+	}
+	return r
 }
 
 // actionRow builds the right-aligned row of click affordances (edit, copy)
@@ -812,15 +898,20 @@ func actionRow(innerWidth int, show bool, labels ...string) string {
 	return strings.Repeat(" ", padding) + styles.MutedStyle.Render(joined)
 }
 
-// renderAgentReturn renders the delegation-return transition: the returning
-// child's badge, a muted "returned control to" connector, and the parent's
-// badge — the same visual language as the transfer_task/handoff headers, kept
-// visually light. The line is word-wrapped to the width and each wrapped line
+func (mv *messageModel) AssistantActionRow() int {
+	msg := mv.message
+	if msg == nil || msg.Type != types.MessageTypeAssistant || (msg.Content == "" && len(msg.AssistantMedia) == 0) {
+		return -1
+	}
+	return 0
+}
+
+// renderAgentTransition renders two agent badges joined by a muted connector. The line is word-wrapped to the width and each wrapped line
 // hard-capped, so narrow chat columns never overflow (the cap only ever trims
 // trailing wrap spaces).
-func renderAgentReturn(fromAgent, toAgent string, width int) string {
+func renderAgentTransition(fromAgent, connector, toAgent string, width int) string {
 	line := styles.AgentBadgeStyleFor(fromAgent).MarginLeft(2).Render(fromAgent) +
-		styles.MutedStyle.Render(" "+types.AgentReturnLabel+" ") +
+		styles.MutedStyle.Render(" "+connector+" ") +
 		styles.AgentBadgeStyleFor(toAgent).Render(toAgent)
 	if width <= 0 {
 		return line
@@ -902,6 +993,55 @@ func (mv *messageModel) Finalize() {
 		mv.mdRenderer = nil
 	}
 	mv.finalized = true
+}
+
+func (mv *messageModel) Streaming() bool { return mv.streaming }
+
+func (mv *messageModel) SetStreaming(streaming bool) {
+	if mv.streaming != streaming {
+		mv.renderCache.valid = false
+	}
+	mv.streaming = streaming
+}
+
+func (mv *messageModel) RefreshMarkdown() (bool, tea.Cmd) {
+	version := mv.markdown.Version(&mv.surface)
+	if version == mv.markdownVersion {
+		return false, nil
+	}
+	mv.markdownVersion = version
+	mv.renderCache.valid = false
+	return true, mv.loadTransformedImages()
+}
+
+// loadTransformedImages loads images that transformers added or rewrote; the
+// source content's images are loaded as it arrives.
+func (mv *messageModel) loadTransformedImages() tea.Cmd {
+	if mv.message == nil || mv.message.Type != types.MessageTypeAssistant {
+		return nil
+	}
+	transformed, ok := mv.markdown.Result(&mv.surface)
+	if !ok {
+		return nil
+	}
+	return mv.loadMarkdownImageReferences(tuiimage.MarkdownReferences(transformed))
+}
+
+// displayMarkdown returns the Markdown to render. Transformers receive the
+// reply without terminal controls, so only their own styling is trusted.
+func (mv *messageModel) displayMarkdown(width int) string {
+	msg := mv.message
+	if mv.markdown == nil {
+		return msg.Content
+	}
+	return mv.markdown.Markdown(&mv.surface, markdowntransform.Input{
+		Markdown:       markdown.StripTerminalControls(msg.Content),
+		MessageType:    "assistant",
+		IsStreaming:    mv.streaming,
+		AvailableWidth: max(width, 1),
+		SessionID:      msg.SessionID,
+		MessageID:      msg.MessageID,
+	})
 }
 
 // HasLiveRenderState reports whether this view still retains per-message

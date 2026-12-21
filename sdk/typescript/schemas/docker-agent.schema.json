@@ -723,6 +723,12 @@
           "$ref": "#/$defs/HookStartedEvent"
         },
         {
+          "$ref": "#/$defs/MCPAppEvent"
+        },
+        {
+          "$ref": "#/$defs/MCPAppResultEvent"
+        },
+        {
           "$ref": "#/$defs/MCPInitFinishedEvent"
         },
         {
@@ -1506,6 +1512,9 @@
         "retry_of": {
           "type": "string"
         },
+        "recall": {
+          "type": "boolean"
+        },
         "reasoning_content": {
           "type": "string"
         },
@@ -1566,6 +1575,9 @@
           "type": "boolean"
         },
         "turn_scoped": {
+          "type": "boolean"
+        },
+        "unstored": {
           "type": "boolean"
         }
       },
@@ -3660,6 +3672,76 @@
       },
       "$comment": "pkg/config/latest/lifecycle.go LifecycleConfig"
     },
+    "MCPAppEvent": {
+      "type": "object",
+      "properties": {
+        "agent_name": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "mcp_app"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "app_id": {
+          "type": "string"
+        },
+        "resource_uri": {
+          "type": "string"
+        },
+        "tool": true,
+        "arguments": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": true
+        },
+        "result": true
+      },
+      "$comment": "pkg/runtime/mcp_apps.go MCPAppEvent",
+      "required": [
+        "timestamp",
+        "type",
+        "tool_call_id",
+        "app_id",
+        "resource_uri",
+        "tool",
+        "arguments",
+        "result"
+      ]
+    },
+    "MCPAppResultEvent": {
+      "type": "object",
+      "properties": {
+        "agent_name": {
+          "type": "string"
+        },
+        "timestamp": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "type": {
+          "const": "mcp_app_result"
+        },
+        "tool_call_id": {
+          "type": "string"
+        },
+        "result": true
+      },
+      "$comment": "pkg/runtime/mcp_apps.go MCPAppResultEvent",
+      "required": [
+        "timestamp",
+        "type",
+        "tool_call_id",
+        "result"
+      ]
+    },
     "MCPCatalogToolset": {
       "type": "object",
       "properties": {
@@ -4218,6 +4300,12 @@
         "service_tier": {
           "type": "string"
         },
+        "input_unreported": {
+          "type": "boolean"
+        },
+        "output_unreported": {
+          "type": "boolean"
+        },
         "Cost": {
           "type": "number"
         },
@@ -4226,6 +4314,12 @@
         },
         "finish_reason": {
           "$ref": "#/$defs/FinishReason"
+        },
+        "attempts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/UsageAttempt"
+          }
         }
       },
       "$comment": "pkg/runtime/event.go MessageUsage",
@@ -6424,6 +6518,12 @@
         "title": {
           "type": "string"
         },
+        "title_version": {
+          "type": "integer"
+        },
+        "title_source": {
+          "type": "string"
+        },
         "created_at": {
           "type": "string",
           "format": "date-time"
@@ -6574,6 +6674,12 @@
           "type": "string"
         },
         "title": {
+          "type": "string"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "source": {
           "type": "string"
         }
       },
@@ -7704,6 +7810,12 @@
         },
         "title": {
           "type": "string"
+        },
+        "title_version": {
+          "type": "integer"
+        },
+        "title_source": {
+          "type": "string"
         }
       },
       "$comment": "pkg/api/types.go UpdateSessionTitleResponse",
@@ -7751,10 +7863,51 @@
         },
         "service_tier": {
           "type": "string"
+        },
+        "input_unreported": {
+          "type": "boolean"
+        },
+        "output_unreported": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/chat/chat.go Usage",
       "required": [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cached_write_tokens"
+      ]
+    },
+    "UsageAttempt": {
+      "type": "object",
+      "properties": {
+        "model": {
+          "type": "string"
+        },
+        "billed": {
+          "type": "boolean"
+        },
+        "dispatched": {
+          "type": "boolean"
+        },
+        "input_tokens": {
+          "type": "integer"
+        },
+        "output_tokens": {
+          "type": "integer"
+        },
+        "cached_input_tokens": {
+          "type": "integer"
+        },
+        "cached_write_tokens": {
+          "type": "integer"
+        }
+      },
+      "$comment": "pkg/chat/chat.go UsageAttempt",
+      "required": [
+        "model",
+        "billed",
         "input_tokens",
         "output_tokens",
         "cached_input_tokens",

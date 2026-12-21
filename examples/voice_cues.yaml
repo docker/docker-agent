@@ -1,0 +1,40 @@
+# Run on macOS with jq installed and OPENAI_API_KEY set:
+# docker agent run examples/voice_cues.yaml "Review this headline: Build faster"
+# Use 'say -v ?' to list installed voices. Replace say with another local
+# speech command on other platforms. Only fixed phrases are spoken.
+
+agents:
+  root:
+    model: openai/gpt-5.4-mini
+    description: Coordinates a headline review.
+    instruction: |
+      Delegate the headline to the reviewer using transfer_task.
+      Use the review to suggest a revised headline and explain the change.
+    sub_agents: [reviewer]
+    hooks:
+      session_start:
+        - type: command
+          command: say -v Samantha "Ready for a headline."
+      # Both the transfer and the return fire on the coordinator.
+      on_agent_switch:
+        - type: command
+          command: |
+            case "$(jq -r '.agent_switch_kind')" in
+              transfer_task) say -v Daniel "Starting the review." ;;
+              transfer_task_return) say -v Samantha "Back with the editor." ;;
+            esac
+      subagent_stop:
+        - type: command
+          command: say -v Daniel "Review ended."
+      on_error:
+        - type: command
+          command: say -v Samantha "The editor needs help."
+
+  reviewer:
+    model: openai/gpt-5.4-mini
+    description: Reviews a headline for clarity.
+    instruction: Identify the least specific phrase and suggest a clearer alternative.
+    hooks:
+      on_error:
+        - type: command
+          command: say -v Daniel "The reviewer needs help."

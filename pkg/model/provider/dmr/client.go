@@ -348,7 +348,12 @@ func (c *Client) CreateChatCompletionStream(ctx context.Context, messages []chat
 		}
 	}
 
-	stream := c.client.Chat.Completions.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := c.client.Chat.Completions.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "DMR chat completion stream created successfully", "model", c.ModelConfig.Model, "base_url", c.BaseURL)
 	return oaistream.NewStreamAdapter(stream, trackUsage), nil

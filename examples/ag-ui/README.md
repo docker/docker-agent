@@ -12,8 +12,8 @@ the event sequence the server sends.
 ## Files
 
 - `index.html`: the page. No build step, no dependency to install.
-- `replay/`: scripted replays of frontend tool runs, attachments and shared
-  state through the same client, see
+- `replay/`: scripted replays of frontend tool runs, attachments, shared
+  state and protocol conformance through the same client, see
   [Replay through `@ag-ui/client`](#replay-through-ag-uiclient).
 - `agent.yaml`: the agent served to the page. It is not in the repository
   (`agent.yaml` files are git-ignored): create it as shown below.
@@ -91,7 +91,8 @@ requests.
 
 | Try this | What you see |
 |----------|--------------|
-| Say hello | `TEXT_MESSAGE_START` / `CONTENT` / `END`: the answer is streamed. |
+| Say hello | `TEXT_MESSAGE_START` / `CONTENT` / `END`: the answer is streamed. `RUN_STARTED` declares `protocolVersion: "1.0"`, and the log shows the token usage `RUN_FINISHED` carries. |
+| Ask "What language and time zone am I in?" | The page sends them in `context` with every run: the agent answers without calling a tool. |
 | Ask something that needs several steps | A collapsed **Reasoning** block (`REASONING_*`) and a `think` tool call (`TOOL_CALL_*`). |
 | "Write a haiku about containers" | A `transfer_task` tool call, then `STEP_STARTED` / `STEP_FINISHED` around the poet's answer. |
 | With **Frontend tools** checked, "Book me a table for dinner" | The page offers `pick_date`, `confirm` and `get_browser_context` in `tools`. The run ends with `RUN_FINISHED` and `pendingToolCallIds`: the page answers `get_browser_context` itself, shows a date picker and Yes/No buttons, then sends the results in the next run, which the agent continues. |
@@ -140,6 +141,9 @@ Each one exits non-zero on the first failed assertion.
   included, that a second run carries the state the application changed
   with `setState`, and that after `setState(null)`, on a run and on a resume
   approved in the replay, the first change comes as a `STATE_SNAPSHOT`.
+- `conformance.mjs` runs one turn with a `context` entry. It checks that the
+  client accepts the server's `RUN_STARTED.protocolVersion` without a warning
+  and reads the token usage from `RUN_FINISHED`.
 - `patch-cases.mjs` applies the JSON Patch cases of
   `pkg/jsonpatch/testdata/cases.json` as the client's reducer does
   (`fast-json-patch`), and prints what the client ends up with. Its output is
@@ -159,10 +163,11 @@ $ npm ci --prefix examples/ag-ui/replay
 $ AGUI_TS_REPLAY=1 go test -run TestTSReplay ./pkg/agui/
 ```
 
-`TestTSReplay`, `TestTSReplayAttachments` and `TestTSReplayState`
-(`pkg/agui/ts_replay_test.go`) start the server, run the scripts with `node`
-and check what the model got: the image as a document of the prompt, before
-and after the second run, and the state the client sent and ended up with.
+`TestTSReplay`, `TestTSReplayAttachments`, `TestTSReplayState` and
+`TestTSReplayConformance` (`pkg/agui/ts_replay_test.go`) start the server,
+run the scripts with `node` and check what the model got: the image as a
+document of the prompt, before and after the second run, the state the client
+sent and ended up with, and the context entry.
 
 ## Without a browser
 

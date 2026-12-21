@@ -139,12 +139,16 @@ func replayNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
 }
 
 // recoveredNativeBlocks rebuilds msg's own recorded blocks in their original
-// order when its reasoning is unchanged, taking text, tool names and arguments
-// from msg. Runtime transforms (sanitized tool names, redacted arguments)
-// change only those, so the signed and redacted reasoning stays valid. ok is
-// false when the reasoning changed, the tool calls no longer line up, or the
-// state is from a format this build cannot read.
-func recoveredNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
+// order, taking text, tool names and arguments from msg. Runtime transforms
+// (sanitized tool names, redacted arguments) change only those, so the signed
+// and redacted reasoning stays valid. ok is false when the tool calls no longer
+// line up, the state is from a format this build cannot read, or the reasoning
+// changed and keepReasoning is false.
+//
+// keepReasoning replays the recorded reasoning even when the flattened copy was
+// rewritten (e.g. by redact_secrets): the API requires it in the active tool
+// loop, and it goes back only to the provider that produced it.
+func recoveredNativeBlocks(msg *chat.Message, keepReasoning bool) ([]types.ContentBlock, bool) {
 	state := msg.ProviderState
 	if !msg.HasOwnRawContent(providerName) || state.Version > chat.ProviderStateVersion {
 		return nil, false
@@ -178,7 +182,7 @@ func recoveredNativeBlocks(msg *chat.Message) ([]types.ContentBlock, bool) {
 			call++
 		}
 	}
-	if call != len(msg.ToolCalls) || reasoning.String() != msg.ReasoningContent {
+	if call != len(msg.ToolCalls) || (!keepReasoning && reasoning.String() != msg.ReasoningContent) {
 		return nil, false
 	}
 	// The visible text may have been rewritten as a whole: keep it in the first
@@ -303,7 +307,7 @@ func sameJSON(arguments string, input json.RawMessage) bool {
 }
 
 // checkReplayableThinking refuses a thinking request whose active tool loop
-// holds an assistant turn whose reasoning changed since it was recorded: the
+// holds an assistant turn that no longer maps onto its recorded blocks: the
 // API requires that turn's signed thinking, which can no longer be replayed.
 func checkReplayableThinking(model string, thinks bool, messages []chat.Message) error {
 	if !thinks {
@@ -317,8 +321,8 @@ func checkReplayableThinking(model string, thinks bool, messages []chat.Message)
 		if _, ok := replayNativeBlocks(msg); ok {
 			continue
 		}
-		if _, ok := recoveredNativeBlocks(msg); !ok {
-			return fmt.Errorf("%s: the thinking of an assistant turn in the current tool loop changed after it was recorded and cannot be replayed; start a new user turn to continue", model)
+		if _, ok := recoveredNativeBlocks(msg, true); !ok {
+			return fmt.Errorf("%s: an assistant turn in the current tool loop changed after it was recorded and its thinking cannot be replayed; start a new user turn to continue", model)
 		}
 	}
 	return nil

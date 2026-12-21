@@ -392,6 +392,8 @@ func (m *model) handleSlash(ctx context.Context, text string, mode busySubmitMod
 	case "btw":
 		m.handleSideQuestion(ctx, rest)
 		return true
+	case "login", "logout":
+		return m.handleLeanUnsupportedAuthSlash(text)
 	}
 
 	if skillName, task, ok := m.app.SkillCommandFork(ctx, text); ok {
@@ -524,6 +526,7 @@ func (m *model) resumeSession(ctx context.Context, sessionID string) {
 	m.app.ReplaceSession(ctx, sess)
 	m.resetConversation()
 	m.screen.Transcript = ui.NewTranscript()
+	m.startMarkdown(ctx)
 	m.sessionState = service.NewSessionState(sess)
 	m.applySessionTitle(sess.Title)
 	m.loadSessionTranscript(sess)
@@ -589,6 +592,8 @@ func (m *model) loadSessionTranscript(sess *session.Session) {
 			}
 		}
 	}
+	// Restored replies are complete; one pass keeps loading linear.
+	m.screen.Transcript.CompleteStream()
 }
 
 func modelCommands(models []modelcatalog.ModelChoice) []ui.Command {
@@ -676,7 +681,7 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 			m.addPendingUser(msg.ID, display, content, ui.PendingUserFollowUp)
 			return
 		default:
-			m.enqueueFollowUp(display, content)
+			m.enqueueFollowUp(ctx, display, content)
 			return
 		}
 	}
@@ -685,13 +690,74 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 	m.startRun(ctx, content, nil)
 }
 
-func (m *model) enqueueFollowUp(display, content string) {
-	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp}
+func (m *model) enqueueFollowUp(ctx context.Context, display, content string) {
+	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp, Recall: runtime.IsRecall(ctx)}
 	m.queue = append(m.queue, msg)
 	m.pendingUsers = append(m.pendingUsers, msg)
 }
 
+func (m *model) handleLeanUnsupportedAuthSlash(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	name, _ := splitCommand(trimmed)
+	switch name {
+	case "login":
+		m.addNotice("", "/login is not available in lean mode. Use `docker agent setup` or run without --lean.", ui.StMuted())
+		return true
+	case "logout":
+		m.addNotice("", "/logout is not available in lean mode. Run without --lean to sign out interactively.", ui.StMuted())
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *model) dispatchStartupMessages(ctx context.Context, firstMessage *string, firstAttachment string, queued []string) {
+	if m.app.IsReadOnly() && (firstMessage != nil || firstAttachment != "" || len(queued) > 0) {
+		m.addNotice("⚠ ", "This session is read-only.", ui.StWarning())
+		return
+	}
+	rejectAuth := func(text string, remaining int) bool {
+		if !m.handleLeanUnsupportedAuthSlash(text) {
+			return false
+		}
+		if remaining > 0 {
+			m.addNotice("", fmt.Sprintf("Skipped %d queued startup prompt(s).", remaining), ui.StMuted())
+		}
+		return true
+	}
+	if firstMessage != nil || firstAttachment != "" {
+		first := ""
+		if firstMessage != nil {
+			first = *firstMessage
+		}
+		if rejectAuth(first, len(queued)) {
+			return
+		}
+		m.sendFirstMessage(ctx, first, firstAttachment)
+	}
+	for i, msg := range queued {
+		if command, ok := strings.CutPrefix(strings.TrimSpace(msg), "!"); ok {
+			m.runBangCommand(ctx, command)
+			continue
+		}
+		if rejectAuth(msg, len(queued)-i-1) {
+			return
+		}
+		if !m.busy {
+			m.sendFirstMessage(ctx, msg, "")
+			continue
+		}
+		m.enqueueFollowUp(ctx, msg, msg)
+	}
+}
+
 func (m *model) sendFirstMessage(ctx context.Context, msg, attachPath string) {
+	if m.handleLeanUnsupportedAuthSlash(msg) {
+		return
+	}
 	var atts []messages.Attachment
 	if attachPath != "" {
 		if abs, err := filepath.Abs(attachPath); err == nil {
@@ -818,6 +884,7 @@ func (m *model) resetConversation() {
 	m.ignoredUsers = nil
 	m.busy = false
 	m.streamDepth = 0
+	m.sessionStreams.Reset()
 	m.streamStartTime = time.Time{}
 	m.cancelMarkerPending = false
 	m.screen.Confirm = nil

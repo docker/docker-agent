@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
 )
 
 func TestAttentionQueue(t *testing.T) {
@@ -160,4 +161,29 @@ func TestRecoveryPreservesDetachedRequests(t *testing.T) {
 	state.Apply(runtime.SessionRecovered("root"), false)
 	require.Same(t, detached, state.Consume())
 	require.False(t, state.RetiresAttention(runtime.SessionRecovered("root"), detached))
+}
+
+func TestSessionTitleSupersession(t *testing.T) {
+	t.Parallel()
+
+	state := New("root", "")
+	changed, _ := state.Apply(runtime.SessionTitleVersioned("root", "Manual V2", 2, session.TitleSourceManual), true)
+	require.True(t, changed)
+
+	// Delayed auto, unversioned, and child-session events must be ignored.
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("root", "Auto V1", 1, session.TitleSourceAuto), true)
+	assert.False(t, changed)
+	changed, _ = state.Apply(runtime.SessionTitle("root", "Legacy"), true)
+	assert.False(t, changed)
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("child", "Child", 5, session.TitleSourceManual), true)
+	assert.False(t, changed)
+
+	title, _, _ := state.Snapshot()
+	assert.Equal(t, "Manual V2", title)
+
+	state.ReplaceSession("new-root")
+	changed, _ = state.Apply(runtime.SessionTitleVersioned("new-root", "Fresh Auto V1", 1, session.TitleSourceAuto), true)
+	require.True(t, changed)
+	title, _, _ = state.Snapshot()
+	assert.Equal(t, "Fresh Auto V1", title)
 }

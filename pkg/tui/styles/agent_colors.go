@@ -2,7 +2,9 @@ package styles
 
 import (
 	"image/color"
+	"maps"
 	"sync"
+	"sync/atomic"
 
 	"charm.land/lipgloss/v2"
 )
@@ -39,16 +41,25 @@ var agentRegistry struct {
 	accentStyles []lipgloss.Style
 }
 
+var agentColorGeneration atomic.Uint64
+
+// AgentColorGeneration identifies the agent palette and name order used by cached renders.
+func AgentColorGeneration() uint64 { return agentColorGeneration.Load() }
+
 // SetAgentOrder updates the agent name → index mapping and rebuilds the style cache.
 // Call this when the team info changes (e.g., on TeamInfoEvent).
 func SetAgentOrder(agentNames []string) {
 	agentRegistry.Lock()
 	defer agentRegistry.Unlock()
 
-	agentRegistry.indices = make(map[string]int, len(agentNames))
+	indices := make(map[string]int, len(agentNames))
 	for i, name := range agentNames {
-		agentRegistry.indices[name] = i
+		indices[name] = i
 	}
+	if len(agentRegistry.badgeStyles) > 0 && maps.Equal(agentRegistry.indices, indices) {
+		return
+	}
+	agentRegistry.indices = indices
 
 	rebuildAgentColorCache()
 }
@@ -95,6 +106,7 @@ func rebuildAgentColorCache() {
 	for i, c := range accentColors {
 		agentRegistry.accentStyles[i] = BaseStyle.Foreground(c)
 	}
+	agentColorGeneration.Add(1)
 }
 
 // InvalidateAgentColorCache rebuilds the cached agent styles.

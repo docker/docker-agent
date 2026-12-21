@@ -217,16 +217,23 @@ func TestFireDueContinuesAfterRecallError(t *testing.T) {
 	require.Len(t, rt.messages(), 2)
 }
 
-func TestFireDueWithoutRuntimeKeepsSchedules(t *testing.T) {
+func TestFireDueRecallsEachScheduleToItsCreator(t *testing.T) {
 	t.Parallel()
 
 	ts := newTestToolSet()
-	_, err := ts.store.add("orphan", "do it", "in:10m", testNow)
-	require.NoError(t, err)
+	first, second := &fakeRuntime{recall: true}, &fakeRuntime{recall: true}
+	for name, rt := range map[string]*fakeRuntime{"first": first, "second": second} {
+		_, err := ts.createSchedule(t.Context(),
+			CreateScheduleArgs{Prompt: "do " + name, When: "in:10m", Name: name}, rt)
+		require.NoError(t, err)
+	}
 
-	ts.fireDue(t.Context(), testNow.Add(11*time.Minute))
+	ts.fireDue(t.Context(), testNow.Add(10*time.Minute))
 
-	require.Len(t, ts.store.list(), 1)
+	require.Len(t, first.messages(), 1)
+	require.Contains(t, first.messages()[0], "do first")
+	require.Len(t, second.messages(), 1)
+	require.Contains(t, second.messages()[0], "do second")
 }
 
 func TestCancelScheduleTool(t *testing.T) {

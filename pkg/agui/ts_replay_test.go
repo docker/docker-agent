@@ -59,6 +59,25 @@ func TestTSReplayAttachments(t *testing.T) {
 	assert.Equal(t, [][]string{prompt, nil}, prov.parts(1, chat.MessageRoleUser))
 }
 
+// TestTSReplayConformance replays a run through @ag-ui/client: version
+// declaration, token usage and context. See examples/ag-ui/README.md.
+func TestTSReplayConformance(t *testing.T) {
+	if os.Getenv("AGUI_TS_REPLAY") == "" {
+		t.Skip("set AGUI_TS_REPLAY=1 to replay through @ag-ui/client")
+	}
+	node, err := exec.LookPath("node")
+	require.NoError(t, err)
+
+	prov := script(text("Bonjour"))
+	server := startServer(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), RunOptions{})
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, node, filepath.Join("..", "..", "examples", "ag-ui", "replay", "conformance.mjs"), server.url).CombinedOutput()
+	require.NoError(t, err, string(out))
+	assert.Equal(t, []contextEntry{{"Locale", "fr-FR"}}, prov.contextShown(t, 0))
+}
+
 // TestTSReplayState replays shared state runs through @ag-ui/client: its
 // reducer ends up with the state the server holds. See
 // examples/ag-ui/README.md.

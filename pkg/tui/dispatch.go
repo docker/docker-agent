@@ -23,10 +23,37 @@ import (
 //     This avoids the gocritic evalOrder warning that fires on
 //     `return m, m.updateX(msg)` because m is mutated by the call.
 
+// updateAllChatsCmd forwards a message to every tab's chat page. Only the
+// active page's visible effects are kept; hidden pages still update state.
+func (m *appModel) updateAllChatsCmd(msg tea.Msg) tea.Cmd {
+	var cmds []tea.Cmd
+	activeUpdated := false
+	for _, tab := range m.tabs {
+		if tab.chatPage == nil {
+			continue
+		}
+		updated, effects := tab.chatPage.UpdateEffects(msg)
+		tab.chatPage = updated
+		visible := tab == m.activeTab
+		activeUpdated = activeUpdated || visible
+		cmds = append(cmds, effects.Cmd(visible))
+	}
+	if !activeUpdated && m.activeTab != nil && m.activeTab.chatPage != nil {
+		cmds = append(cmds, m.updateChatCmd(msg))
+	}
+	return tea.Batch(cmds...)
+}
+
 // updateChatCmd forwards a message to the chat page and returns its cmd.
 func (m *appModel) updateChatCmd(msg tea.Msg) tea.Cmd {
 	updated, effects := m.activeTab.chatPage.UpdateEffects(msg)
 	m.activeTab.chatPage = updated
+	if effects.Immediate != nil {
+		// A command such as /clear can replace the editor before the next key.
+		_, cmd := m.Update(effects.Immediate())
+		effects.Immediate = nil
+		return tea.Batch(cmd, effects.Cmd(true))
+	}
 	return effects.Cmd(true)
 }
 
@@ -38,8 +65,8 @@ func (m *appModel) updateEditorCmd(msg tea.Msg) tea.Cmd {
 	banner := ed.BannerHeight()
 	recall, ok := ed.(editor.HistoryRecall)
 	historyArrow := ok && recall.IsHistoryRecall(msg)
-	updated, cmd := ed.Update(msg)
-	m.activeTab.editor = updated.(editor.Editor)
+	updated, submission, cmd := editor.UpdateWithSubmission(ed, msg)
+	m.activeTab.editor = updated
 	after := m.activeTab.editor.Value()
 	searching := m.activeTab.editor.IsHistorySearchActive()
 	if after != before {
@@ -51,7 +78,11 @@ func (m *appModel) updateEditorCmd(msg tea.Msg) tea.Cmd {
 		}
 	}
 	if after != before || searching != wasSearching || banner != m.activeTab.editor.BannerHeight() {
-		return tea.Batch(cmd, m.syncComposerHeight())
+		cmd = tea.Batch(cmd, m.syncComposerHeight())
+	}
+	if submission != nil {
+		_, send := m.Update(*submission)
+		cmd = tea.Batch(cmd, send)
 	}
 	return cmd
 }
@@ -91,6 +122,24 @@ func (m *appModel) forwardEditor(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
+// A paste belongs to the original editor even after a tab switch or dialog.
+func (m *appModel) routeClipboard(msg editor.ClipboardMsg) (tea.Model, tea.Cmd) {
+	target := msg.Target
+	if target == nil {
+		return m, nil
+	}
+	if m.activeTab != nil && m.activeTab.editor == target {
+		return m.forwardEditor(msg)
+	}
+	for _, tab := range m.tabs {
+		if tab != nil && tab.editor == target {
+			_, cmd := target.Update(msg)
+			return m, cmd
+		}
+	}
+	return m, nil
+}
+
 // forwardDialog is a convenience for handlers whose entire response is to
 // forward the message to the dialog manager.
 func (m *appModel) forwardDialog(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -100,7 +149,7 @@ func (m *appModel) forwardDialog(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 // forwardCompletions is a convenience for handlers whose entire response is
 // to forward the message to the completion manager.
-func (m *appModel) forwardCompletions(msg tea.Msg) (tea.Model, tea.Cmd) {
-	cmd := m.updateCompletionsCmd(msg)
+func (m *appModel) forwardCompletions(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	cmd := m.completions.HandleKey(msg, m.updateEditorCmd)
 	return m, cmd
 }

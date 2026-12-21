@@ -22,7 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) string {
+func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, pendingPrompt *session.Message, events EventSink) string {
 	if r.isolatedWorktree {
 		r.emitError(ctx, sess, ErrorCodeModelError, "external harness agents do not support isolated background worktrees", events)
 		return turnEndReasonError
@@ -73,7 +73,12 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	}
 	// Harness labels are not models.dev identities and carry no resolved
 	// capabilities; capability-gated transforms skip on nil.
-	messages = r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID, nil, messages)
+	messages = r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID, nil, false, messages)
+	// A harness keeps its own conversation, where a prompt stays.
+	if chat.HasUnstored(messages) {
+		messages = slices.DeleteFunc(slices.Clone(messages), func(m chat.Message) bool { return m.Unstored })
+		events.Emit(Warning(fmt.Sprintf("Agent %s runs on an external harness, which keeps its own conversation: the context given for this request only was not sent to it.", a.Name()), a.Name()))
+	}
 	prompt := strings.TrimSpace(harnessPrompt(messages))
 	if prompt == "" {
 		msg := "cannot run external harness without a user prompt"
@@ -192,6 +197,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 			}
 		}
 	}
+	r.recordPromptAcceptance(ctx, sess, pendingPrompt)
 	if harnessSessionID == "" {
 		err = provider.Run(ctx, prompt, handleEvent)
 	} else {

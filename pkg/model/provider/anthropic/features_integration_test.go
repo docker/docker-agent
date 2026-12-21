@@ -928,21 +928,24 @@ func TestUnreplayableRawState(t *testing.T) {
 			}
 		})
 
-		t.Run(name+"/edited turn in the active loop is refused", func(t *testing.T) {
-			t.Parallel()
-			srv := newScriptedServer(t, textReply("msg_1", "ok"))
-			_, err := newScriptedClient(srv, cfg).CreateChatCompletionStream(t.Context(), []chat.Message{user("q"), editedToolTurn("t1"), toolResult("t1")}, nil)
-			require.ErrorContains(t, err, "changed after it was recorded and cannot be replayed")
-			assert.Zero(t, srv.count())
-		})
+		for _, ids := range [][]string{{"t1"}, {"t1", "t2"}} {
+			t.Run(fmt.Sprintf("%s/edited turn in the active loop replays recorded thinking/%d calls", name, len(ids)), func(t *testing.T) {
+				t.Parallel()
+				history := []chat.Message{user("q"), editedToolTurn(ids...)}
+				for _, id := range ids {
+					history = append(history, toolResult(id))
+				}
+				srv := newScriptedServer(t, textReply("msg_1", "ok"))
+				chatTurn(t, newScriptedClient(srv, cfg), history, nil)
 
-		t.Run(name+"/parallel tool calls in the active loop are refused", func(t *testing.T) {
-			t.Parallel()
-			srv := newScriptedServer(t, textReply("msg_1", "ok"))
-			_, err := newScriptedClient(srv, cfg).CreateChatCompletionStream(t.Context(),
-				[]chat.Message{user("q"), editedToolTurn("t1", "t2"), toolResult("t1"), toolResult("t2")}, nil)
-			require.ErrorContains(t, err, "current tool loop")
-		})
+				content, _ := srv.request(t, 0).messages()[1]["content"].([]any)
+				require.Len(t, content, 1+len(ids))
+				first, _ := content[0].(map[string]any)
+				assert.Equal(t, "thinking", first["type"])
+				assert.Equal(t, "t", first["thinking"])
+				assert.Equal(t, "s", first["signature"])
+			})
+		}
 
 		t.Run(name+"/content-less state keeps flattened thinking", func(t *testing.T) {
 			t.Parallel()

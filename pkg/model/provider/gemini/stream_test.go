@@ -285,6 +285,46 @@ func TestStreamAdapter_Usage(t *testing.T) {
 	}
 }
 
+// A count the API leaves out of its report is marked unreported: its zero is
+// not a reported zero. One hop without it makes the sum unreported.
+func TestStreamAdapter_PartialUsage(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		hops []map[string]any
+		want chat.Usage
+	}{
+		"output left out":      {[]map[string]any{{"total_input_tokens": 12}}, chat.Usage{InputTokens: 12, OutputUnreported: true}},
+		"output reported zero": {[]map[string]any{{"total_input_tokens": 12, "total_output_tokens": 0}}, chat.Usage{InputTokens: 12}},
+		"input left out":       {[]map[string]any{{"total_output_tokens": 3}}, chat.Usage{OutputTokens: 3, InputUnreported: true}},
+		"left out of one hop": {
+			[]map[string]any{{"total_input_tokens": 10, "total_output_tokens": 4}, {"total_input_tokens": 14}},
+			chat.Usage{InputTokens: 24, OutputTokens: 4, OutputUnreported: true},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var events []sseEvent
+			for i, usage := range tc.hops {
+				status := "requires_continuation"
+				if i == len(tc.hops)-1 {
+					status = "completed"
+				}
+				events = append(events,
+					interactionCreated(),
+					stepStart(0, map[string]any{"type": "model_output"}),
+					stepDelta(0, map[string]any{"type": "text", "text": "hi"}),
+					interactionCompleted(status, usage))
+			}
+			adapter, _ := newTestAdapter(t, true, events...)
+			responses, err := collect(t, adapter)
+			require.NoError(t, err)
+			assert.Equal(t, &tc.want, responses[len(responses)-1].Usage)
+		})
+	}
+}
+
 func TestStreamAdapter_ContinuationHops(t *testing.T) {
 	t.Parallel()
 	adapter, _ := newTestAdapter(t, true,

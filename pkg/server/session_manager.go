@@ -37,6 +37,7 @@ import (
 )
 
 type activeRuntimes struct {
+	mcpApps bool
 	runtime runtime.Runtime
 	// team is the team the server built for this runtime (RunSession), stopped on deletion.
 	// Nil for attached runtimes: their embedder owns the team.
@@ -46,16 +47,60 @@ type activeRuntimes struct {
 	session  *session.Session        // The actual session object used by the runtime
 	titleGen *sessiontitle.Generator // Title generator (includes fallback models)
 
-	snapshotBoundary sync.Mutex  // Separates idle snapshot ownership from live turn state.
-	streaming        sync.Mutex  // Held while a RunStream is in progress; serialises concurrent requests
-	modelSwitch      sync.Mutex  // Serialises model changes with manager-owned session persistence
+	snapshotBoundary sync.Mutex // Separates idle snapshot ownership from live turn state.
+	streaming        sync.Mutex // Held while a RunStream is in progress; serialises concurrent requests
+	modelSwitch      sync.Mutex // Serialises model changes with manager-owned session persistence
+	titleMu          sync.Mutex // Guards in-flight automatic title job state
+	titleJobID       uint64
+	titleJobCancel   context.CancelFunc
+	titleJobInitial  bool
 	deleting         atomic.Bool // Set before deletion waits for an in-flight model transaction
 	closing          atomic.Bool // Set when the owning view detached; the entry stays registered until the stream releases streaming (see RuntimeAttachment.Detach).
+}
+
+func (rs *activeRuntimes) startTitleJob(parentCtx context.Context, isInitial bool) (context.Context, uint64, bool) {
+	rs.titleMu.Lock()
+	defer rs.titleMu.Unlock()
+	if rs.titleJobCancel != nil {
+		return nil, 0, false
+	}
+	rs.titleJobID++
+	jobCtx, cancel := context.WithCancel(parentCtx)
+	rs.titleJobCancel = cancel
+	rs.titleJobInitial = isInitial
+	return jobCtx, rs.titleJobID, true
+}
+
+func (rs *activeRuntimes) finishTitleJob(jobID uint64) {
+	rs.titleMu.Lock()
+	defer rs.titleMu.Unlock()
+	if rs.titleJobID == jobID {
+		rs.titleJobCancel = nil
+		rs.titleJobInitial = false
+	}
+}
+
+func (rs *activeRuntimes) cancelTitleJob() {
+	rs.titleMu.Lock()
+	cancel := rs.titleJobCancel
+	rs.titleJobCancel = nil
+	rs.titleJobInitial = false
+	rs.titleMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (rs *activeRuntimes) hasInitialTitleJob() bool {
+	rs.titleMu.Lock()
+	defer rs.titleMu.Unlock()
+	return rs.titleJobCancel != nil && rs.titleJobInitial
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
 // control plane.
 type SessionManager struct {
+	mcpApps         bool
 	runtimeSessions *concurrent.Map[string, *activeRuntimes]
 	deletedSessions *concurrent.Map[string, *activeRuntimes]
 	eventLogs       *concurrent.Map[string, *pumpedEventLog]
@@ -372,6 +417,15 @@ func (sm *SessionManager) appendSessionEvent(sessionID string, event any) {
 	}
 }
 
+// Only API-owned runtimes may create a replay log. Attached views own their log's lifetime.
+func (sm *SessionManager) appendTitleEvent(rs *activeRuntimes, id string, event runtime.Event) {
+	if rs.done == nil {
+		sm.appendSessionEvent(id, event)
+	} else if pe, ok := sm.eventLogs.Load(id); ok {
+		pe.log.append(event)
+	}
+}
+
 // sessionElicitationSink returns the OnElicitationRequest handler that
 // runtimeForSession registers on every API/server-created runtime: it
 // appends the event to sessionID's (lazily created) event log, giving
@@ -546,6 +600,7 @@ func (a *RuntimeAttachment) Detach() {
 	if a.rs.cancel != nil {
 		a.rs.cancel()
 	}
+	a.rs.cancelTitleJob()
 	if setter, ok := a.rs.runtime.(recallHandlerSetter); ok {
 		setter.SetRecallHandler(nil)
 	}
@@ -768,11 +823,13 @@ func (sm *SessionManager) GetSessionSnapshot(ctx context.Context, id string) (*a
 		streaming = true
 	}
 
-	title := sess.TitleSnapshot()
+	titleState := sess.TitleState()
 	inputTokens, outputTokens := sess.Usage()
 	return &api.SessionSnapshotResponse{
 		ID:            sess.ID,
-		Title:         title,
+		Title:         titleState.Title,
+		TitleVersion:  titleState.Version,
+		TitleSource:   titleState.Source,
 		CreatedAt:     sess.CreatedAt,
 		WorkingDir:    sess.WorkingDir,
 		Messages:      sess.GetAllMessages(),
@@ -989,7 +1046,8 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 	for _, s := range siblings {
 		siblingTitles = append(siblingTitles, s.TitleSnapshot())
 	}
-	forked.SetTitle(session.NextForkTitle(parent.TitleSnapshot(), siblingTitles))
+	parentTitle := parent.TitleState()
+	forked.SetDerivedTitle(session.NextForkTitle(parentTitle.Title, siblingTitles), parentTitle)
 
 	if err := sm.sessionStore.AddSession(ctx, forked); err != nil {
 		return nil, err
@@ -1127,6 +1185,7 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		if sessionRuntime.cancel != nil {
 			sessionRuntime.cancel()
 		}
+		sessionRuntime.cancelTitleJob()
 		if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == sessionRuntime {
 			sm.runtimeSessions.Delete(sessionID)
 		}
@@ -1206,6 +1265,10 @@ var (
 // recorded so a bad ref does not leave an orphaned user message in the
 // history.
 func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string) (<-chan runtime.Event, error) {
+	return sm.runSession(ctx, sessionID, agentFilename, currentAgent, messages, modelOverride, false)
+}
+
+func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilename, currentAgent string, messages []api.Message, modelOverride string, apps bool) (<-chan runtime.Event, error) {
 	sm.mux.Lock()
 	runtimeSession, exists := sm.runtimeSessions.Load(sessionID)
 
@@ -1225,13 +1288,18 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 		var rt runtime.Runtime
 		var sessionTeam *team.Team
-		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig)
+		var opts []runtime.Opt
+		if apps {
+			opts = append(opts, runtime.WithMCPApps())
+		}
+		rt, titleGen, sessionTeam, err = sm.runtimeForSession(ctx, sess, agentFilename, currentAgent, sm.runConfig, opts...)
 		if err != nil {
 			sm.mux.Unlock()
 			cancel()
 			return nil, err
 		}
 		runtimeSession = &activeRuntimes{
+			mcpApps:  apps,
 			runtime:  rt,
 			team:     sessionTeam,
 			cancel:   cancel,
@@ -1277,7 +1345,14 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		sm.beforeRunModelSwitch()
 	}
 	runtimeSession.modelSwitch.Lock()
-	defer runtimeSession.modelSwitch.Unlock()
+	modelSwitchLocked := true
+	unlockModelSwitch := func() {
+		if modelSwitchLocked {
+			modelSwitchLocked = false
+			runtimeSession.modelSwitch.Unlock()
+		}
+	}
+	defer unlockModelSwitch()
 
 	if !sm.runtimeActive(sessionID, runtimeSession) {
 		runtimeSession.unlockStream(sm, sessionID)
@@ -1316,13 +1391,8 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 	}
 
 	// Now that we hold the streaming lock, it is safe to mutate the session.
-	// Collect user messages for potential title generation
-	var userMessages []string
 	for _, msg := range messages {
 		sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
-		if msg.Content != "" {
-			userMessages = append(userMessages, msg.Content)
-		}
 	}
 
 	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
@@ -1334,14 +1404,15 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 
 	// Update the session pointer so the runtime sees the latest messages.
 	runtimeSession.session = sess
+	unlockModelSwitch()
 
 	streamChan := make(chan runtime.Event)
 
-	// Snapshot the title under sess.mu before launching the goroutine: both
-	// UpdateSessionTitle and a previous run's still-in-flight generateTitle
-	// write sess.Title via SetTitle, concurrently with this read.
-	titleToEmit := sess.TitleSnapshot()
-	needsTitle := titleToEmit == "" && len(userMessages) > 0 && titleGen != nil
+	startState := sess.TitleState()
+	rootStarted := make(chan struct{})
+	// Room for an initial title and the refinement it can chain into.
+	titleEvents := make(chan runtime.Event, 2)
+	titleStarted := sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 
 	go func() {
 		// Defers run LIFO: close(streamChan) last, so by the time the
@@ -1352,19 +1423,14 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		defer close(streamChan)
 		defer cancel()
 		defer runtimeSession.unlockStream(sm, sessionID)
+		// A stream can end without a root start, including on cancellation.
+		releaseTitle := sync.OnceFunc(func() { close(rootStarted) })
+		defer releaseTitle()
 
-		var titleEvents <-chan runtime.Event
-		if needsTitle {
-			ch := make(chan runtime.Event, 1)
-			titleEvents = ch
-			go func() {
-				defer close(ch)
-				sm.generateTitle(ctx, sess, titleGen, userMessages, ch)
-			}()
-		} else if titleToEmit != "" {
+		if startState.Title != "" {
 			// Re-emit the existing title so late-joining SSE consumers
 			// and boards can pick it up without an extra API call.
-			if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitle(sess.ID, titleToEmit)) {
+			if !sendStreamEvent(streamCtx, streamChan, runtime.SessionTitleVersioned(sess.ID, startState.Title, startState.Version, startState.Source)) {
 				return
 			}
 		}
@@ -1378,9 +1444,8 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 		}(stream)
 		for stream != nil {
 			select {
-			case event, ok := <-titleEvents:
-				titleEvents = nil
-				if ok && !sendStreamEvent(streamCtx, streamChan, event) {
+			case event := <-titleEvents:
+				if !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
 			case event, ok := <-stream:
@@ -1388,20 +1453,39 @@ func (sm *SessionManager) RunSession(ctx context.Context, sessionID, agentFilena
 					stream = nil
 					continue
 				}
+				if _, isApp := event.(*runtime.MCPAppEvent); isApp && !apps {
+					continue
+				}
 				if streamCtx.Err() != nil || !sendStreamEvent(streamCtx, streamChan, event) {
 					return
 				}
+				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
+					releaseTitle()
+					if !titleStarted && (runtimeSession.done == nil || titleGen != nil) && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "" {
+						event := runtime.SessionTitle(sess.ID, "")
+						sm.appendTitleEvent(runtimeSession, sess.ID, event)
+						if !sendStreamEvent(streamCtx, streamChan, event) {
+							return
+						}
+					}
+				}
 			}
 		}
-
-		// Forward a title that completed alongside the runtime without waiting
-		// for a slow title provider before finalizing the stream.
-		select {
-		case event, ok := <-titleEvents:
-			if ok && !sendStreamEvent(streamCtx, streamChan, event) {
-				return
+		// Later results remain available on the session's replay log.
+	drain:
+		for {
+			select {
+			case event := <-titleEvents:
+				if !sendStreamEvent(streamCtx, streamChan, event) {
+					return
+				}
+			default:
+				break drain
 			}
-		default:
+		}
+		// Steer and follow-up messages can reach the refinement turn mid-stream.
+		if sess.TitleState().Source == session.TitleSourceAuto {
+			sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
 		}
 
 		if err := sm.persistActiveSession(ctx, sessionID, runtimeSession, sess); err != nil {
@@ -1574,7 +1658,7 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
 	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
-		inject(ctx, msg.Content)
+		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
 		return nil
 	}
 
@@ -1608,7 +1692,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			return err
 		}
 	}
-	sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
+	recalled := session.UserMessage(msg.Content, msg.MultiContent...)
+	recalled.Message.Recall = msg.Recall
+	sess.AddMessage(recalled)
 	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
 		rt.modelSwitch.Unlock()
 		rt.unlockStream(sm, sessionID)
@@ -1639,6 +1725,9 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 			// twice (#3584).
 			if _, isElicitation := event.(*runtime.ElicitationRequestEvent); isElicitation && skipMirroredElicitation {
 				continue
+			}
+			if _, app := event.(*runtime.MCPAppEvent); app {
+				continue // Host-only payloads never enter the replay log.
 			}
 			sm.appendSessionEvent(sessionID, event)
 		}
@@ -1761,67 +1850,120 @@ func (sm *SessionManager) updateActiveSession(ctx context.Context, sessionID str
 }
 
 // UpdateSessionTitle updates the title for a session.
-// If the session is actively running, it also updates the in-memory session
-// object to prevent subsequent runtime saves from overwriting the title.
 func (sm *SessionManager) UpdateSessionTitle(ctx context.Context, sessionID, title string) error {
+	_, err := sm.UpdateSessionTitleWithState(ctx, sessionID, title)
+	return err
+}
+
+// UpdateSessionTitleWithState updates the title for a session as manual and
+// returns the committed title state.
+func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessionID, title string) (session.TitleState, error) {
 	sm.mux.Lock()
 	rt, active := sm.runtimeSessions.Load(sessionID)
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
-		slog.DebugContext(ctx, "Updated title for active session", "session_id", sessionID, "title", title)
-		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
-			sess.SetTitle(title)
-		}, nil)
+
+		if sm.beforePersistActiveSession != nil {
+			sm.beforePersistActiveSession()
+		}
+		rt.modelSwitch.Lock()
+		defer rt.modelSwitch.Unlock()
+		if !sm.runtimeActive(sessionID, rt) || rt.session != sess {
+			return session.TitleState{}, ErrSessionNotRunning
+		}
+
+		st, err := sess.RenameTitle(ctx, sm.sessionStore, title)
+		if err != nil {
+			return session.TitleState{}, err
+		}
+		rt.cancelTitleJob()
+		sm.appendTitleEvent(rt, sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
+		return st, nil
 	}
 	defer sm.mux.Unlock()
 
-	// Session is not actively running, load from store and update
 	sess, err := sm.sessionStore.GetSession(ctx, sessionID)
 	if err != nil {
-		return err
+		return session.TitleState{}, err
 	}
-
-	sess.SetTitle(title)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	st, _, err := sess.SaveManualTitle(ctx, sm.sessionStore, title, -1)
+	return st, err
 }
 
-// generateTitle generates a title for a session using the sessiontitle package.
-// The generated title is stored in the session and persisted to the store.
-// A SessionTitleEvent is emitted to notify clients.
-func (sm *SessionManager) generateTitle(ctx context.Context, sess *session.Session, gen *sessiontitle.Generator, userMessages []string, events chan<- runtime.Event) {
-	if gen == nil || len(userMessages) == 0 {
-		return
+// startAutoTitle starts an eligible title job. API-owned sessions get their
+// replay log now so clients can tail /events while the job runs.
+func (sm *SessionManager) startAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) bool {
+	attempt := sessiontitle.Prepare(sess, rs.titleGen)
+	if attempt == nil {
+		return false
+	}
+	jobCtx, jobID, ok := rs.startTitleJob(context.WithoutCancel(ctx), attempt.Start.Source == session.TitleSourceUnset)
+	if !ok {
+		return false
+	}
+	if rs.done == nil {
+		sm.ensureEventLog(sess.ID)
+	}
+	go sm.runAutoTitle(jobCtx, rs, sess, attempt, jobID, rootStarted, events)
+	return true
+}
+
+func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session,
+	attempt *sessiontitle.Attempt, jobID uint64, rootStarted <-chan struct{}, events chan<- runtime.Event,
+) {
+	defer rs.finishTitleJob(jobID)
+	// Retire the job first: a turn starting after the event must not see it running.
+	publish := func(event runtime.Event) {
+		rs.finishTitleJob(jobID)
+		sm.appendTitleEvent(rs, sess.ID, event)
+		select {
+		case events <- event:
+		default: // No turn stream left to read it; the replay log has it.
+		}
+	}
+	claim, title := attempt.Generate(ctx, sess, sm.sessionStore)
+	if sm.beforePersistActiveSession != nil {
+		sm.beforePersistActiveSession()
 	}
 
-	title, err := gen.Generate(ctx, sess.ID, userMessages)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
+	rs.modelSwitch.Lock()
+	if ctx.Err() != nil || !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
+		rs.modelSwitch.Unlock()
 		return
 	}
+	if strings.TrimSpace(title) != "" {
+		state, applied, err := sess.SaveAutoTitle(ctx, sm.sessionStore, claim, title)
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
+		}
+		if applied && state.Version > claim.Version {
+			publish(runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
+			rs.modelSwitch.Unlock()
+			// The refinement turn may have arrived while this job ran.
+			sm.startAutoTitle(ctx, rs, sess, rootStarted, events)
+			return
+		}
+	}
+	rs.modelSwitch.Unlock()
 
-	if title == "" {
+	if attempt.Start.Source != session.TitleSourceUnset {
 		return
 	}
-
-	// Persist only while this exact live session remains active.
-	rs, ok := sm.runtimeSessions.Load(sess.ID)
-	if !ok || sm.updateActiveSession(ctx, sess.ID, rs, sess, func() {
-		sess.SetTitle(title)
-	}, nil) != nil {
-		return
-	}
-
-	// Emit the title event
+	// A clear sent before the root stream starts would leave its spinner running.
 	select {
-	case events <- runtime.SessionTitle(sess.ID, title):
-		slog.DebugContext(ctx, "Generated and emitted session title", "session_id", sess.ID, "title", title)
+	case <-rootStarted:
 	case <-ctx.Done():
-		slog.DebugContext(ctx, "Context cancelled while emitting title event", "session_id", sess.ID)
+		return
+	}
+	rs.modelSwitch.Lock()
+	defer rs.modelSwitch.Unlock()
+	if ctx.Err() == nil && sm.runtimeActive(sess.ID, rs) && rs.session == sess && sess.TitleSnapshot() == "" {
+		publish(runtime.SessionTitle(sess.ID, ""))
 	}
 }
 
-func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
+func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.Session, agentFilename, currentAgent string, rc *config.RuntimeConfig, extra ...runtime.Opt) (_ runtime.Runtime, _ *sessiontitle.Generator, _ *team.Team, err error) {
 	// Caller (RunSession) holds sm.mux and has already verified that no
 	// active runtime exists for this session. This function is purely a
 	// constructor: it must not touch sm.runtimeSessions, otherwise it would
@@ -1905,6 +2047,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		runtime.WithBudget(loadResult.Budget),
 		runtime.WithNamedBudgets(loadResult.Budgets, loadResult.AgentBudgets),
 	}
+	opts = append(opts, extra...)
 	newRuntime := runtime.New
 	if sm.newRuntime != nil {
 		newRuntime = sm.newRuntime
@@ -2252,14 +2395,16 @@ func (sm *SessionManager) AddMessage(ctx context.Context, sessionID string, msg 
 		}
 	}()
 
-	_, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
+	rowID, err := sm.sessionStore.AddMessage(ctx, sessionID, msg)
 	if err != nil {
 		return err
 	}
 
-	// If the session is actively running, update the in-memory session
 	if ok && rt.session != nil {
-		rt.session.AddMessage(msg)
+		// A prompt without a client ID is identified by its stored row on retry.
+		live := *msg
+		live.ID = rowID
+		rt.session.AddMessage(&live)
 	}
 
 	return nil

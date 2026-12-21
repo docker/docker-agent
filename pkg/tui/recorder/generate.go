@@ -116,10 +116,10 @@ import (
 	if needsTea {
 		b.WriteString("\n\ttea \"charm.land/bubbletea/v2\"\n")
 	}
-	b.WriteString("\n\t\"github.com/docker/docker-agent/pkg/tui/tuitest\"\n)\n\n")
+	b.WriteString("\n\t\"github.com/docker/docker-agent/pkg/tui\"\n\t\"github.com/docker/docker-agent/pkg/tui/tuitest\"\n)\n\n")
 
 	fmt.Fprintf(&b, "func %s(t *testing.T) {\n", testName)
-	fmt.Fprintf(&b, "\td := newTUI(t, %q, %d, %d)\n\n", agentPath, width, height)
+	fmt.Fprintf(&b, "\td := newTUI(t, %q, %d, %d, tui.WithCassetteMode())\n\n", agentPath, width, height)
 	fmt.Fprintf(&b, "\td.%s\n}\n", strings.Join(chain, ".\n\t\t"))
 
 	src := b.String()

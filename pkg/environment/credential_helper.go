@@ -16,6 +16,9 @@ func NewCredentialHelperProvider(command string, args ...string) *CredentialHelp
 }
 
 func (p *CredentialHelperProvider) Get(ctx context.Context, name string) (string, bool) {
+	if credentialPresenceOnly(ctx) {
+		return "", false
+	}
 	if name != DockerDesktopTokenEnv {
 		return "", false
 	}

@@ -245,8 +245,7 @@ func TestConvertParametersToSchema_JiraEditIssueFields(t *testing.T) {
 	// Schema-form additionalProperties => non-strict, schema preserved as-is.
 	assert.False(t, strict)
 	fields := result["properties"].(map[string]any)["fields"].(map[string]any)
-	_, isMap := fields["additionalProperties"].(map[string]any)
-	assert.True(t, isMap, "non-strict path must preserve schema-form additionalProperties")
+	assert.Equal(t, map[string]any{}, fields["additionalProperties"])
 }
 
 func TestRemoveFormatFields(t *testing.T) {
@@ -1026,7 +1025,7 @@ func TestEnsureTypeFields_EnumConstTakeValueType(t *testing.T) {
 		{"boolean enum", map[string]any{"enum": []any{true}}, "boolean"},
 		{"mixed enum", map[string]any{"enum": []any{"auto", float64(0), nil}}, []any{"string", "integer", "null"}},
 		{"string const", map[string]any{"const": "x"}, "string"},
-		{"no values", map[string]any{"description": "d"}, "object"},
+		{"no values", map[string]any{"description": "d"}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1299,6 +1298,13 @@ func TestConvertParametersToSchema_NullableContainers(t *testing.T) {
 			wantStrict: true,
 		},
 		{
+			name:       "optional Jira fields preserve unconstrained items",
+			schema:     rootWith(map[string]any{"type": "array", "items": map[string]any{}}),
+			property:   propertyOf,
+			want:       map[string]any{"anyOf": []any{map[string]any{"type": "array", "items": map[string]any{}}, nullVariant}},
+			wantStrict: false,
+		},
+		{
 			name:     "optional top-level array without items gets default items",
 			schema:   rootWith(map[string]any{"type": "array"}),
 			property: propertyOf,
@@ -1350,8 +1356,8 @@ func TestConvertParametersToSchema_NullableContainers(t *testing.T) {
 			require.NoError(t, err)
 
 			assert.Equal(t, tt.want, tt.property(out))
+			assert.Equal(t, tt.wantStrict, strict)
 			if tt.wantStrict {
-				assert.True(t, strict)
 				assert.True(t, isStrictCompatible(out))
 			}
 			assertNoNullableContainerTypePairs(t, out)

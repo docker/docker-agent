@@ -49,6 +49,10 @@ type Gate struct {
 	// May be nil.
 	Permissions func(*session.Session) []NamedChecker
 
+	// Approval is the runtime user's addition to approval, as the
+	// dispatcher applies it. The zero value adds none.
+	Approval Approval
+
 	// Mu serialises prompts with the ones the dispatcher raises for real
 	// tool calls: [ResumeRequest] carries no tool-call ID, so only one
 	// prompt may be outstanding at a time. May be nil when the caller has
@@ -67,6 +71,7 @@ func (g *Gate) ConfirmAndRun(ctx context.Context, run tools.ConfirmedRun, exec f
 		Resume:              g.Resume,
 		PrepareConfirmation: g.PrepareConfirmation,
 		Permissions:         g.Permissions,
+		Approval:            g.Approval,
 		confirmationMu:      g.Mu,
 	}
 	if d.confirmationMu == nil {

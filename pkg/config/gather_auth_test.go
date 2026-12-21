@@ -139,3 +139,34 @@ func TestGatherEnvVarsForModels_WIFAuth(t *testing.T) {
 		})
 	}
 }
+
+func TestDeferredChatGPTAuthRequiresExplicitTokenKeys(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, modelKey, providerKey, requiredKey string
+	}{
+		{name: "stored login"},
+		{name: "canonical stored login key", providerKey: "CHATGPT_OAUTH_TOKEN"},
+		{name: "model key", modelKey: "MODEL_TOKEN", providerKey: "PROVIDER_TOKEN", requiredKey: "MODEL_TOKEN"},
+		{name: "inherited key", providerKey: "PROVIDER_TOKEN", requiredKey: "PROVIDER_TOKEN"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &latest.Config{
+				Agents: []latest.AgentConfig{{Name: "agent", Model: "chat"}},
+				Models: map[string]latest.ModelConfig{
+					"chat": {Provider: "custom", Model: "gpt-5.2", TokenKey: tc.modelKey, BaseURL: "https://chatgpt.com/backend-api/codex"},
+				},
+				Providers: map[string]latest.ProviderConfig{
+					"custom": {Provider: "chatgpt", TokenKey: tc.providerKey},
+				},
+			}
+			required := gatherEnvVarsForModels(t.Context(), cfg, "", environment.NewNoEnvProvider(), true).names
+			if tc.requiredKey == "" {
+				assert.Empty(t, required)
+			} else {
+				assert.Equal(t, map[string]bool{tc.requiredKey: true}, required)
+			}
+		})
+	}
+}

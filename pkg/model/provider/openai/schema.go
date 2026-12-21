@@ -85,6 +85,10 @@ func isStrictCompatible(schema map[string]any) bool {
 }
 
 func hasIncompatibleNode(root, node map[string]any) bool {
+	if unconstrainedSchema(node) {
+		return true
+	}
+
 	for _, kw := range strictUnsupportedKeywords {
 		if _, ok := node[kw]; ok {
 			return true
@@ -357,18 +361,26 @@ func isCompositionNode(node map[string]any) bool {
 	return false
 }
 
-// ensureTypeFields ensures every schema node that is a map has a "type" key.
-// OpenAI Responses API requires all schema nodes to have an explicit type.
-// enum/const nodes get the type of their values (pydantic emits a typeless
-// enum for a mixed Literal); other nodes default to "object".
-// $ref/anyOf/oneOf/allOf nodes are left as leaves — see isCompositionNode.
+// A wildcard may describe scalars as well as containers. Never narrow it to an object.
+func unconstrainedSchema(node map[string]any) bool {
+	if isCompositionNode(node) {
+		return false
+	}
+	for _, key := range []string{"type", "enum", "const", "properties", "additionalProperties", "required"} {
+		if _, ok := node[key]; ok {
+			return false
+		}
+	}
+	return true
+}
+
 func ensureTypeFields(schema shared.FunctionParameters) shared.FunctionParameters {
 	if schema == nil {
 		return nil
 	}
 
 	walkSchema(schema, func(node map[string]any) {
-		if isCompositionNode(node) {
+		if unconstrainedSchema(node) || isCompositionNode(node) {
 			return
 		}
 		if _, hasType := node["type"]; !hasType {

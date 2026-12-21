@@ -87,7 +87,7 @@ func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 }
 
 func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
-	sess.Title = title
+	sess.SetTitle(title)
 	return nil
 }
 func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
@@ -561,7 +561,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		assert.Contains(t, err.Error(), "no active session")
 	})
 
-	t.Run("returns ErrTitleGenerating when generation in progress", func(t *testing.T) {
+	t.Run("supersedes in-flight auto title generation", func(t *testing.T) {
 		t.Parallel()
 
 		rt := &mockRuntime{}
@@ -573,14 +573,14 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 			events:  events,
 		}
 
-		// Simulate title generation in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, false)
+		require.NotNil(t, job)
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
-		require.ErrorIs(t, err, ErrTitleGenerating)
-
-		// Title should not be updated
-		assert.Empty(t, sess.Title)
+		require.NoError(t, err)
+		assert.Equal(t, "New Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.False(t, app.IsTitleGenerating())
 	})
 }
 
@@ -747,13 +747,14 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		sess := session.New()
 		events := make(chan tea.Msg, 16)
 		app := &App{
-			runtime: rt,
-			session: sess,
-			events:  events,
+			runtime:  rt,
+			session:  sess,
+			events:   events,
+			titleGen: &recordingTitleGenerator{},
 		}
 
-		// Simulate title generation already in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, true)
+		require.NotNil(t, job)
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
@@ -775,7 +776,7 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		events:  events,
 	}
 
-	app.InjectUserMessage(t.Context(), "do the thing")
+	app.InjectUserMessage(runtime.WithRecall(t.Context(), true), "do the thing")
 
 	select {
 	case msg := <-events:
@@ -783,9 +784,35 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		sendMsg, ok := msg.(messages.SendMsg)
 		require.True(t, ok, "should emit a SendMsg, got %T", msg)
 		assert.Equal(t, "do the thing", sendMsg.Content)
+		assert.True(t, sendMsg.Recall)
 	default:
 		t.Fatal("expected a SendMsg to be emitted")
 	}
+}
+
+func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &mockRuntime{}
+		app := &App{runtime: rt, session: sess, events: make(chan tea.Msg, 16)}
+		ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
+		defer cancel()
+
+		app.Run(ctx, cancel, "job finished", nil)
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+
+		steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
+		require.NoError(t, err)
+		assert.True(t, steered.Recall)
+		typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
+		require.NoError(t, err)
+		assert.False(t, typed.Recall)
+	})
 }
 
 func TestApp_DropAttachedFile(t *testing.T) {
@@ -1178,6 +1205,16 @@ func TestMustSkipMirroredElicitation_ConcreteRuntimeClassification(t *testing.T)
 		"LocalRuntime mirrors OnElicitationRequest sink deliveries onto RunStream; App must skip the duplicate RunStream copy")
 	assert.False(t, mustSkipMirroredElicitation((*remote.Runtime)(nil)),
 		"remote.Runtime delivers elicitations ONLY via RunStream (its OnElicitationRequest sink is a no-op); App must not skip that copy")
+}
+
+func TestApp_IsRemoteRuntime_ConcreteClassification(t *testing.T) {
+	t.Parallel()
+
+	localApp := &App{runtime: &runtime.LocalRuntime{}}
+	remoteApp := &App{runtime: &remote.Runtime{}}
+	assert.False(t, localApp.IsRemoteRuntime())
+	assert.True(t, remoteApp.IsRemoteRuntime())
+	assert.False(t, (*App)(nil).IsRemoteRuntime())
 }
 
 // elicitationEntryPoint names one of App's three RunStream-forwarding entry

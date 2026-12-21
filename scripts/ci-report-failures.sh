@@ -4,7 +4,6 @@ set -euo pipefail
 readonly REPORT_MARKER='<!-- ci-main-failure-run -->'
 readonly ISSUE_KEY_PREFIX='<!-- ci-main-failure-key: '
 readonly NEW_ISSUE_LABELS='flaky-test,automated,area/testing,status/needs-triage'
-readonly ASSIGNEE='dgageot'
 
 require_command() {
   command -v "$1" >/dev/null 2>&1 || {
@@ -407,7 +406,7 @@ main() {
       summary "DRY RUN: would create issue: $title"
     else
       gh issue create --repo "$GH_REPO" --title "$title" --body-file "$body_file" \
-        --type Bug --label "$labels" --assignee "$ASSIGNEE" >/dev/null
+        --type Bug --label "$labels" >/dev/null
       summary "Created issue: $title"
     fi
     created=$((created + 1))

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unicode"
@@ -122,6 +123,10 @@ func (s *Server) registerRoutes() {
 	group.DELETE("/sessions/:id", s.deleteSession)
 	group.POST("/sessions/:id/agent/:agent", s.runAgent, requireJSON)
 	group.POST("/sessions/:id/agent/:agent/:agent_name", s.runAgent, requireJSON)
+	if s.sm != nil && s.sm.mcpApps {
+		group.GET("/sessions/:id/mcp-apps/:app_id/resource", s.readMCPApp)
+		group.POST("/sessions/:id/mcp-apps/:app_id/tools/call", s.callMCPAppTool, requireJSON)
+	}
 	group.POST("/sessions/:id/elicitation", s.elicitation, requireJSON)
 	group.POST("/sessions/:id/steer", s.steerSession, requireJSON)
 	group.POST("/sessions/:id/followup", s.followUpSession, requireJSON)
@@ -478,13 +483,19 @@ func (s *Server) updateSessionTitle(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
-	if err := s.sm.UpdateSessionTitle(c.Request().Context(), sessionID, req.Title); err != nil {
+	if strings.TrimSpace(req.Title) == "" {
+		return echo.NewHTTPError(http.StatusBadRequest, "title must not be blank")
+	}
+	titleState, err := s.sm.UpdateSessionTitleWithState(c.Request().Context(), sessionID, req.Title)
+	if err != nil {
 		return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to update session title: %v", err))
 	}
 
 	return c.JSON(http.StatusOK, api.UpdateSessionTitleResponse{
-		ID:    sessionID,
-		Title: req.Title,
+		ID:           sessionID,
+		Title:        titleState.Title,
+		TitleVersion: titleState.Version,
+		TitleSource:  titleState.Source,
 	})
 }
 
@@ -531,7 +542,8 @@ func (s *Server) runAgent(c echo.Context) error {
 		return echo.NewHTTPError(http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 	}
 
-	runEvents, err := s.sm.RunSession(c.Request().Context(), sessionID, agentFilename, currentAgent, req.Messages, req.Model)
+	apps := s.sm.mcpApps && c.Request().Header.Get("X-MCP-Apps") == "1"
+	runEvents, err := s.sm.runSession(c.Request().Context(), sessionID, agentFilename, currentAgent, req.Messages, req.Model, apps)
 	if err != nil {
 		if errors.Is(err, ErrSessionBusy) {
 			return echo.NewHTTPError(http.StatusConflict, err.Error())
@@ -541,8 +553,10 @@ func (s *Server) runAgent(c echo.Context) error {
 		}
 		return agentSourceHTTPError("failed to run session", err)
 	}
-	streamChan := eventmerge.Coalesce(c.Request().Context(), runEvents, s.sm.streamCoalesceWindow)
+	return streamEvents(c, eventmerge.Coalesce(c.Request().Context(), runEvents, s.sm.streamCoalesceWindow))
+}
 
+func streamEvents(c echo.Context, streamChan <-chan runtime.Event) error {
 	c.Response().Header().Set("Content-Type", "text/event-stream")
 	c.Response().Header().Set("Cache-Control", "no-cache")
 	c.Response().Header().Set("Connection", "keep-alive")
@@ -557,10 +571,12 @@ func (s *Server) runAgent(c echo.Context) error {
 			if err != nil {
 				return echo.NewHTTPError(http.StatusInternalServerError, fmt.Sprintf("failed to marshal event: %v", err))
 			}
-			fmt.Fprintf(c.Response(), "data: %s\n\n", string(data))
+			if _, err := fmt.Fprintf(c.Response(), "data: %s\n\n", data); err != nil {
+				return err
+			}
 			c.Response().Flush()
 		case <-c.Request().Context().Done():
-			slog.DebugContext(c.Request().Context(), "Client disconnected from stream", "session_id", sessionID)
+			slog.DebugContext(c.Request().Context(), "Client disconnected from stream", "session_id", c.Param("id"))
 			return nil
 		}
 	}

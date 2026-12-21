@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/server"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/telemetry"
+	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 const (
@@ -153,6 +154,7 @@ func (f *apiFlags) runAPICommand(cmd *cobra.Command, args []string) (commandErr 
 
 	s, err := server.New(ctx, sessionStore, &f.runConfig, time.Duration(f.pullIntervalMins)*time.Minute, agentSources, f.authToken, f.maxRequestSize,
 		server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot),
+		server.WithMCPApps(userconfig.Get().MCPAppsEnabled()),
 		server.WithStreamCoalesceWindow(f.streamCoalesceWindow))
 	if err != nil {
 		return fmt.Errorf("creating server: %w", err)

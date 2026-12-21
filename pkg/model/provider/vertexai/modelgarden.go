@@ -256,7 +256,14 @@ func newOpenAIClient(ctx context.Context, cfg *latest.ModelConfig, env environme
 // openAIBaseURL is Vertex AI's OpenAI-compatible endpoint for a project.
 // https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/use-partner-models#openai_sdk
 func openAIBaseURL(project, location string) string {
-	return "https://" + location + "-aiplatform.googleapis.com/v1beta1/projects/" +
+	host := location + "-aiplatform.googleapis.com"
+	switch location {
+	case "global":
+		host = "aiplatform.googleapis.com"
+	case "us", "eu":
+		host = "aiplatform." + location + ".rep.googleapis.com"
+	}
+	return "https://" + host + "/v1beta1/projects/" +
 		url.PathEscape(project) + "/locations/" + url.PathEscape(location) + "/endpoints/openapi"
 }
 

@@ -188,6 +188,7 @@ func (f *runExecFlags) prepareResumeInstance(ctx context.Context) (*preparedResu
 	if f.lean {
 		return nil, errors.New("--resume-instance is not supported in lean mode")
 	}
+	f.interactiveLogin = f.canDeferChatGPTAuth(true, nil)
 	f.runConfig.GlobalHooks, err = resumeHooks()
 	if err != nil {
 		return nil, fmt.Errorf("resume security preflight: %w", err)

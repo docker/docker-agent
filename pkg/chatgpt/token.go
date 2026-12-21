@@ -32,14 +32,18 @@ type tokenResponse struct {
 	Scope        string `json:"scope"`
 }
 
+// Test seam (nil in production) fired after refreshCredentials succeeds and
+// immediately before saveIfUnchanged persists the refreshed credentials.
+var onBeforePersistRefresh func()
+
 // AccessToken returns a valid access token for the ChatGPT Codex backend,
 // transparently refreshing (and persisting) it when it is expired or close
 // to expiry. It returns ErrNotLoggedIn when no login is stored.
 func AccessToken(ctx context.Context) (string, error) {
-	storeMu.Lock()
-	defer storeMu.Unlock()
+	lockStore()
+	defer unlockStore()
 
-	creds, err := load()
+	creds, beforeRaw, err := loadWithRaw()
 	if err != nil {
 		return "", err
 	}
@@ -54,9 +58,16 @@ func AccessToken(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if onBeforePersistRefresh != nil {
+		onBeforePersistRefresh()
+	}
 	// A failed persist (e.g. a read-only config dir inside a sandbox) must
 	// not fail the request: the refreshed token is valid for this process.
-	if err := save(refreshed); err != nil {
+	// Persist only if the file on disk still matches what we loaded, so a
+	// cross-process sign-out or replacement login is never clobbered.
+	// Detach from caller cancellation so a rotated refresh token already issued
+	// by the server is still persisted within the bounded lock timeout.
+	if err := saveIfUnchanged(context.WithoutCancel(ctx), beforeRaw, refreshed); err != nil {
 		slog.WarnContext(ctx, "Failed to persist refreshed ChatGPT credentials", "error", err)
 	}
 	return refreshed.AccessToken, nil

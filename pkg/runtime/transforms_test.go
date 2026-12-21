@@ -363,7 +363,7 @@ func TestApplyBeforeLLMCallTransforms_NoTransformsIsCheap(t *testing.T) {
 	sess := session.New(session.WithUserMessage("hi"))
 	msgs := []chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}}
 
-	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "", nil, msgs)
+	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "", nil, false, msgs)
 	assert.Equal(t, msgs, got)
 }
 
@@ -397,7 +397,7 @@ func TestApplyBeforeLLMCallTransforms_OrderAndChain(t *testing.T) {
 	require.NoError(t, err)
 
 	sess := session.New(session.WithUserMessage("hi"))
-	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "test/mock-model", nil,
+	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "test/mock-model", nil, false,
 		[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}})
 
 	require.Len(t, calls, 2, "expected tag_a + tag_b to fire exactly once each")
@@ -439,7 +439,7 @@ func TestApplyBeforeLLMCallTransforms_ErrorsAreSwallowed(t *testing.T) {
 	require.NoError(t, err)
 
 	sess := session.New(session.WithUserMessage("hi"))
-	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "test/mock-model", nil,
+	got := r.applyBeforeLLMCallTransforms(t.Context(), sess, a, "test/mock-model", nil, false,
 		[]chat.Message{{Role: chat.MessageRoleUser, Content: "hi"}})
 
 	var contents []string

@@ -245,7 +245,6 @@ func (d *memoryVectorDB) SearchSimilarVectors(ctx context.Context, queryEmbeddin
 					FileHash:   file.hash,
 					CreatedAt:  file.indexedAt,
 				},
-				Embedding:      ch.embedding,
 				EmbeddingInput: ch.embeddingInput,
 				Similarity:     database.CosineSimilarity(queryEmbedding, ch.embedding),
 			})
@@ -310,12 +309,6 @@ func (d *memoryVectorDB) GetAllFileMetadata(ctx context.Context) ([]database.Fil
 		return cmp.Compare(a.SourcePath, b.SourcePath)
 	})
 	return all, nil
-}
-
-// DeleteFileMetadata drops the file and its chunks, matching the sqlite
-// schema where chunks cascade from the files row.
-func (d *memoryVectorDB) DeleteFileMetadata(ctx context.Context, sourcePath string) error {
-	return d.DeleteDocumentsByPath(ctx, sourcePath)
 }
 
 func (d *memoryVectorDB) Close() error {

@@ -79,8 +79,11 @@ func (c *call) runToolGuards(ctx context.Context, runTool func() CallOutcome) (C
 	preempt := c.preYoloResult
 
 	if c.toolGuardAsks() {
-		// A mandatory ask cannot turn an explicit policy denial into approval.
-		decision := c.permissionDecision()
+		// A mandatory ask cannot turn a denial into approval.
+		decision, canceled := c.decision(ctx)
+		if canceled {
+			return c.canceled(ctx), true
+		}
 		if decision.Outcome == OutcomeDeny {
 			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
 			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
@@ -105,7 +108,10 @@ func (c *call) recheckRewrittenInput(ctx context.Context, runTool func() CallOut
 	if outcome, handled := c.consultMandatoryHooks(ctx); handled {
 		return outcome, true
 	}
-	decision := c.permissionDecision()
+	decision, canceled := c.decision(ctx)
+	if canceled {
+		return c.canceled(ctx), true
+	}
 	if decision.Outcome == OutcomeDeny {
 		c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
 		c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
@@ -113,7 +119,7 @@ func (c *call) recheckRewrittenInput(ctx context.Context, runTool func() CallOut
 	}
 	c.rewrittenInputAsk = c.rewrittenInputAsk || c.toolGuardAsks() ||
 		(c.preYoloResult != nil && c.preYoloResult.Decision == hooks.DecisionAsk) ||
-		(decision.Outcome == OutcomeAsk && decision.Reason == ReasonChecker)
+		(decision.Outcome == OutcomeAsk && decision.Reason != ReasonMode)
 	if c.rewrittenInputAsk {
 		return c.askUser(ctx, runTool), true
 	}

@@ -192,6 +192,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "nodecode",
 		},
 		{
+			name: "scrokroad api key present",
+			envVars: map[string]string{
+				"SCROKROAD_API_KEY": "test-key",
+			},
+			expectedProvider: "scrokroad",
+		},
+		{
 			name: "airub api key present",
 			envVars: map[string]string{
 				"AIRUB_API_KEY": "test-key",
@@ -204,6 +211,20 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 				"INFERENCE_API_KEY": "test-key",
 			},
 			expectedProvider: "inference",
+		},
+		{
+			name: "bf16 api key present",
+			envVars: map[string]string{
+				"BF16_API_KEY": "test-key",
+			},
+			expectedProvider: "bf16",
+		},
+		{
+			name: "niceai api key present",
+			envVars: map[string]string{
+				"NICEAI_API_KEY": "test-key",
+			},
+			expectedProvider: "niceai",
 		},
 		{
 			name: "baseten api key present",
@@ -499,6 +520,15 @@ func TestAutoModelConfig(t *testing.T) {
 			expectedMaxTokens: 32000,
 		},
 		{
+			name: "scrokroad provider",
+			envVars: map[string]string{
+				"SCROKROAD_API_KEY": "test-key",
+			},
+			expectedProvider:  "scrokroad",
+			expectedModel:     "deepseek-v4.1-flash",
+			expectedMaxTokens: 32000,
+		},
+		{
 			name: "inference provider",
 			envVars: map[string]string{
 				"INFERENCE_API_KEY": "test-key",
@@ -584,6 +614,24 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "infer",
 			expectedModel:     "infer/claude-opus-5-5:low-cost",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "bf16 provider",
+			envVars: map[string]string{
+				"BF16_API_KEY": "test-key",
+			},
+			expectedProvider:  "bf16",
+			expectedModel:     "deepseek/deepseek-v4.1-flash-uncensored-fast",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "niceai provider",
+			envVars: map[string]string{
+				"NICEAI_API_KEY": "test-key",
+			},
+			expectedProvider:  "niceai",
+			expectedModel:     "gpt-6.2-sol",
 			expectedMaxTokens: 32000,
 		},
 		{
@@ -799,6 +847,7 @@ func TestDefaultModels(t *testing.T) {
 	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["cloudgpu"])
 	assert.Equal(t, "trustedrouter/auto", DefaultModels["trustedrouter"])
 	assert.Equal(t, "nodecode-cyber-v1", DefaultModels["nodecode"])
+	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["scrokroad"])
 	assert.Equal(t, "glm-5.3", DefaultModels["inference"])
 	assert.Equal(t, "qwen/qwen3.8-max", DefaultModels["atlascloud"])
 	assert.Equal(t, "deepseek/v4-flash/chat", DefaultModels["popnow"])
@@ -821,7 +870,7 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 	t.Parallel()
 
 	// Verify that AutoModelConfig always returns a model from DefaultModels
-	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "inference", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
+	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
 
 	for _, provider := range providers {
 		t.Run(provider, func(t *testing.T) {
@@ -857,6 +906,8 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 				envVars["TRUSTEDROUTER_API_KEY"] = "test-key"
 			case "nodecode":
 				envVars["NODECODE_API_KEY"] = "test-key"
+			case "scrokroad":
+				envVars["SCROKROAD_API_KEY"] = "test-key"
 			case "inference":
 				envVars["INFERENCE_API_KEY"] = "test-key"
 			case "baseten":

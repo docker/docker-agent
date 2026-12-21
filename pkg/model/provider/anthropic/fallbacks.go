@@ -50,6 +50,12 @@ func fallbacksEnabled(opts map[string]any) bool {
 	return spec.enabled()
 }
 
+// serverSideFallbacksEnabled disables Anthropic server-side fallbacks on
+// title-generation clones so server-side hops cannot exceed the call cap.
+func (c *Client) serverSideFallbacksEnabled() bool {
+	return !c.ModelOptions.GeneratingTitle() && fallbacksEnabled(c.ModelConfig.ProviderOpts)
+}
+
 // claudeAPIHost is the only host that serves server-side fallback.
 const claudeAPIHost = "api.anthropic.com"
 

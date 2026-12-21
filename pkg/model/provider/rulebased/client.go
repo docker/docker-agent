@@ -210,6 +210,11 @@ func getLastUserMessage(messages []chat.Message) string {
 	return ""
 }
 
+// ResolvedProviders includes the actual fallback and all named or inline targets.
+func (c *Client) ResolvedProviders() []Provider {
+	return slices.Concat([]Provider{c.fallback}, c.routes)
+}
+
 // BaseConfig returns the base configuration.
 func (c *Client) BaseConfig() base.Config {
 	return c.Config
