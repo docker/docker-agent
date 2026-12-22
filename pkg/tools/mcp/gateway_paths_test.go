@@ -3,6 +3,7 @@ package mcp
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -48,6 +49,26 @@ func TestResolveHostPathConfig(t *testing.T) {
 
 	assert.Equal(t, "./docs", original["paths"].([]any)[0], "shared config must not be mutated")
 	assert.Equal(t, "share/dir", original["volume"].(map[string]any)["host_share"])
+}
+
+func TestResolveHostPathConfig_KeepsLiteralDollar(t *testing.T) {
+	cwd := t.TempDir()
+	t.Setenv("draft", "")
+	t.Setenv("DA_TEST_REPORTS", filepath.Join(cwd, "reports"))
+
+	got, err := resolveHostPathConfig(map[string]any{"paths": []any{
+		filepath.Join(cwd, "reports", "$draft"),
+		filepath.Join(cwd, "reports", "${draft}"),
+		"${env.DA_TEST_REPORTS}/$draft",
+		"./$draft",
+	}}, []string{"paths"}, cwd)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"paths": []any{
+		filepath.Join(cwd, "reports", "$draft"),
+		filepath.Join(cwd, "reports", "${draft}"),
+		filepath.Join(cwd, "reports", "$draft"),
+		filepath.Join(cwd, "$draft"),
+	}}, got)
 }
 
 func TestIsNamedVolume(t *testing.T) {
@@ -98,9 +119,56 @@ func TestGatewayBindEnv(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{
-		gatewayBindAllowedPathsEnv + "=" + strings.Join([]string{"/inherited", filepath.Join(cwd, "docs"), cwd}, sep),
+		gatewayBindAllowedPathsEnv + "=" + strings.Join([]string{"/inherited", "", filepath.Join(cwd, "docs"), cwd}, sep),
 		gatewayBindWritablePathsEnv + "=" + filepath.Join(cwd, "out"),
 	}, env)
+}
+
+func TestGatewayBindEnv_RejectsPathsThatAreNotOneGrant(t *testing.T) {
+	cwd := t.TempDir()
+	sep := string(os.PathListSeparator)
+	t.Setenv("DA_TEST_PATH_LIST", filepath.Join(cwd, "a")+sep+filepath.Join(cwd, "b"))
+
+	paths := []string{"./a" + sep + "b", "./a" + sep, "${env.DA_TEST_PATH_LIST}"}
+	if runtime.GOOS != "windows" {
+		// Windows drops trailing spaces when it resolves the path.
+		paths = append(paths, "./trailing-space ")
+	}
+	for _, p := range paths {
+		for _, readOnly := range []bool{true, false} {
+			env, err := gatewayBindEnv([]latest.MCPAllowedPath{{Path: "."}, {Path: p, ReadOnly: &readOnly}}, cwd, func(string) string { return "" })
+			require.ErrorContainsf(t, err, "allowed_paths[1]", "%q", p)
+			require.ErrorContainsf(t, err, "cannot be passed to the MCP Gateway as one path", "%q", p)
+			assert.Empty(t, env)
+		}
+	}
+}
+
+func TestGatewayBindEnv_PreservesInheritedValue(t *testing.T) {
+	t.Parallel()
+
+	cwd := t.TempDir()
+	sep := string(os.PathListSeparator)
+	inherited := `/inherited/"quoted"` + sep + " /spaced " + sep + sep + "/last"
+	if runtime.GOOS == "windows" {
+		inherited = `"C:\data;archive"` + sep + `C:\last`
+	}
+
+	env, err := gatewayBindEnv([]latest.MCPAllowedPath{{Path: "."}, {Path: "./out", ReadOnly: new(false)}}, cwd, func(string) string { return inherited })
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		gatewayBindAllowedPathsEnv + "=" + inherited + sep + cwd,
+		gatewayBindWritablePathsEnv + "=" + inherited + sep + filepath.Join(cwd, "out"),
+	}, env)
+}
+
+func TestGatewayBindEnv_KeepsLiteralDollar(t *testing.T) {
+	t.Setenv("draft", "")
+	cwd := t.TempDir()
+
+	env, err := gatewayBindEnv([]latest.MCPAllowedPath{{Path: filepath.Join(cwd, "$draft")}}, cwd, func(string) string { return "" })
+	require.NoError(t, err)
+	assert.Equal(t, []string{gatewayBindAllowedPathsEnv + "=" + filepath.Join(cwd, "$draft")}, env)
 }
 
 func TestGatewayBindEnv_Empty(t *testing.T) {

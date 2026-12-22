@@ -65,16 +65,25 @@ toolsets:
       - path: ${env.HOME}/notes
 ```
 
-**Mount paths in `config`.** Config values that the catalog mounts into the container (the server's `volumes` entries, such as `{{markitdown.paths|volume|into}}`) accept `${env.VAR}`, `~` and relative paths. Relative paths are resolved against the toolset's `working_dir`, or the agent's working directory when it is not set. A bare name such as `data` is a Docker named volume and is passed through unchanged, so write `./data` for a relative directory. Other config values are passed through unchanged.
+**Mount paths in `config`.** Config values that the catalog mounts into the container (the server's `volumes` entries, such as `{{markitdown.paths|volume|into}}`) accept `${env.VAR}`, `~` and relative paths. Shell-style `$VAR` and `${VAR}` are not expanded, so a directory name can contain `$`. Relative paths are resolved against the toolset's `working_dir`, or the agent's working directory when it is not set. A bare name such as `data` is a Docker named volume and is passed through unchanged, so write `./data` for a relative directory. Other config values are passed through unchanged.
 
-**`allowed_paths`.** Each entry is resolved in the same way and is given only to this server's gateway process. Values already set in the environment are kept.
+**`allowed_paths`.** Each entry is resolved in the same way and is given only to this server's gateway process. Values already set in the environment are kept. An entry must be a single path: a path that contains the system's list separator (`:` on Linux and macOS, `;` on Windows) is an error.
+
+A toolset that uses a definition from `mcps` inherits its `allowed_paths` when the field is omitted. A list on the toolset replaces the inherited one, and `allowed_paths: []` drops all grants of the definition.
 
 | `read_only` | Gateway variable | Effect |
 | --- | --- | --- |
-| `true` (default) | `MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS` | The path and everything under it can be mounted, read-only. |
-| `false` | `MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS` | Exactly this path can be mounted writable. Subdirectories are not included. |
+| `true` (default) | `MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS` | This path, or any path under it, can be the source of a read-only mount. |
+| `false` | `MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS` | Exactly this path can be the source of a writable mount. A separate writable mount of a subdirectory is refused. |
 
-The gateway still applies its own checks, so system and credential paths (such as `/etc` or `~/.ssh`) are always refused. `allowed_paths` is not supported for remote catalog servers or for `command`/`remote` toolsets. See [`examples/mcp_docker_filesystem_access.yaml`](https://github.com/docker/docker-agent/blob/main/examples/mcp_docker_filesystem_access.yaml).
+The gateway checks only the source of each mount, not the files beneath it:
+
+- A mounted directory exposes everything in it. If you mount a parent directory, the container can read all its contents.
+- A writable mount of a directory lets the container change all files and subdirectories beneath it, although the subdirectories cannot be mounted separately as writable.
+
+Mount and allow the narrowest directory that the server needs.
+
+The gateway still applies its own checks to the mount source, so system and credential paths (such as `/etc` or `~/.ssh`) are always refused. `allowed_paths` is not supported for remote catalog servers or for `command`/`remote` toolsets. See [`examples/mcp_docker_filesystem_access.yaml`](https://github.com/docker/docker-agent/blob/main/examples/mcp_docker_filesystem_access.yaml).
 
 ## Local MCP (stdio)
 

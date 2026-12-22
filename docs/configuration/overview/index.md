@@ -208,8 +208,8 @@ Used for filesystem paths and process environment values. Backed by `os.ExpandEn
 Applies to:
 
 - `agents.<name>.toolsets[*].working_dir` (MCP, LSP)
-- `agents.<name>.toolsets[*].allowed_paths[*].path` (Docker MCP)
-- `agents.<name>.toolsets[*].config` values that the catalog mounts into the container (Docker MCP, e.g. `config.paths`; see [Filesystem access](../../tools/mcp/index.md#filesystem-access))
+- `agents.<name>.toolsets[*].allowed_paths[*].path` (Docker MCP; only `${env.VAR}` and `~`)
+- `agents.<name>.toolsets[*].config` values that the catalog mounts into the container (Docker MCP, e.g. `config.paths`; only `${env.VAR}` and `~`; see [Filesystem access](../../tools/mcp/index.md#filesystem-access))
 - `agents.<name>.toolsets[*].path` (memory, tasks)
 - `agents.<name>.toolsets[*].env` values (MCP, shell, script, LSP)
 - `agents.<name>.toolsets[*].shell.<tool>.working_dir` (script tools)

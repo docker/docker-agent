@@ -2293,7 +2293,7 @@
         },
         "allowed_paths": {
           "type": "array",
-          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
+          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. When omitted, the list of the referenced mcps definition is inherited; an empty list drops it. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
           "items": {
             "$ref": "#/definitions/MCPAllowedPath"
           }
@@ -2692,7 +2692,7 @@
         },
         "allowed_paths": {
           "type": "array",
-          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
+          "description": "Host paths the container of a Docker MCP server (ref: docker:<name>) may bind-mount. Each entry is passed only to that server's MCP Gateway process: read-only entries are added to MCP_GATEWAY_DOCKER_BIND_ALLOWED_PATHS (the path and everything under it), writable entries to MCP_GATEWAY_DOCKER_BIND_ALLOW_WRITABLE_PATHS (exactly that path). Values already set in the environment are kept. When omitted, the list of the referenced mcps definition is inherited; an empty list drops it. Only valid for type 'mcp' with a docker ref; not supported for remote servers.",
           "items": {
             "$ref": "#/definitions/MCPAllowedPath"
           }

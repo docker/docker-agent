@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"testing"
 
+	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -181,13 +183,48 @@ func TestMCPDefinitions_AllowedPaths(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, root.Toolsets, 1)
 	assert.Equal(t, "docker:markitdown", root.Toolsets[0].Ref)
-	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./docs"}}, root.Toolsets[0].AllowedPaths)
+	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./docs"}, {Path: "./shared", ReadOnly: new(false)}}, root.Toolsets[0].AllowedPaths, "an omitted list inherits the definition's grants")
 
 	// A toolset-level list replaces the definition's list.
 	override, ok := cfg.Agents.Lookup("override")
 	require.True(t, ok)
 	require.Len(t, override.Toolsets, 1)
 	assert.Equal(t, []latest.MCPAllowedPath{{Path: "./out", ReadOnly: new(false)}}, override.Toolsets[0].AllowedPaths)
+
+	optOut, ok := cfg.Agents.Lookup("opt_out")
+	require.True(t, ok)
+	require.Len(t, optOut.Toolsets, 1)
+	assert.Empty(t, optOut.Toolsets[0].AllowedPaths, "an explicit empty list drops the definition's grants")
+}
+
+func TestMCPAllowedPaths_EmptyListSurvivesMarshaling(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name  string
+		paths []latest.MCPAllowedPath
+	}{
+		{name: "omitted", paths: nil},
+		{name: "empty", paths: []latest.MCPAllowedPath{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			toolset := latest.Toolset{Type: "mcp", Ref: "markitdown", AllowedPaths: tt.paths}
+
+			data, err := yaml.Marshal(toolset)
+			require.NoError(t, err)
+			var fromYAML latest.Toolset
+			require.NoError(t, yaml.Unmarshal(data, &fromYAML))
+			assert.Equal(t, tt.paths, fromYAML.AllowedPaths)
+
+			data, err = json.Marshal(toolset)
+			require.NoError(t, err)
+			var fromJSON latest.Toolset
+			require.NoError(t, json.Unmarshal(data, &fromJSON))
+			assert.Equal(t, tt.paths, fromJSON.AllowedPaths)
+		})
+	}
 }
 
 func TestMCPDefinitions_AllowedPathsRequireDockerRef(t *testing.T) {

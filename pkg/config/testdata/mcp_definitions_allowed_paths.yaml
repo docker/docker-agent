@@ -11,6 +11,8 @@ mcps:
         - ./docs
     allowed_paths:
       - path: ./docs
+      - path: ./shared
+        read_only: false
 
 agents:
   root:
@@ -26,3 +28,9 @@ agents:
         allowed_paths:
           - path: ./out
             read_only: false
+  opt_out:
+    model: model
+    toolsets:
+      - type: mcp
+        ref: markitdown
+        allowed_paths: []

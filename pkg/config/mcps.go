@@ -82,7 +82,8 @@ func applyMCPDefaults(ts, def *latest.Toolset) {
 	if ts.AllowPrivateIPs == nil {
 		ts.AllowPrivateIPs = def.AllowPrivateIPs
 	}
-	if len(ts.AllowedPaths) == 0 {
+	// An explicit empty list opts out of the definition's grants.
+	if ts.AllowedPaths == nil {
 		ts.AllowedPaths = def.AllowedPaths
 	}
 	if ts.WorkingDir == "" {

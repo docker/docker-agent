@@ -1819,7 +1819,9 @@ type Toolset struct {
 	// For Docker MCP (`ref: docker:<name>`) toolsets - host paths the server's
 	// container may bind-mount. Each entry is passed to that server's gateway
 	// process only, as a read-only root (default) or an exact writable path.
-	AllowedPaths []MCPAllowedPath `json:"allowed_paths,omitempty" yaml:"allowed_paths,omitempty"`
+	// nil inherits the list of the referenced `mcps` definition; an empty list
+	// drops it, so omitzero must keep the two apart when marshaling.
+	AllowedPaths []MCPAllowedPath `json:"allowed_paths,omitzero"`
 
 	// For `mcp` and `lsp` tools — lifecycle policy controlling startup,
 	// restart, and backoff behaviour. nil means "use the resilient defaults"

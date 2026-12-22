@@ -122,6 +122,10 @@ func gatewayBindEnv(allowed []latest.MCPAllowedPath, cwd string, getenv func(str
 		if err != nil {
 			return nil, fmt.Errorf("allowed_paths[%d]: %w", i, err)
 		}
+		if !isSingleGrant(resolved) {
+			return nil, fmt.Errorf("allowed_paths[%d]: path %q cannot be passed to the MCP Gateway as one path: it contains a list separator (%q) or quote, or starts or ends with whitespace",
+				i, resolved, os.PathListSeparator)
+		}
 		if entry.IsReadOnly() {
 			readOnly = appendUnique(readOnly, resolved)
 		} else {
@@ -131,20 +135,50 @@ func gatewayBindEnv(allowed []latest.MCPAllowedPath, cwd string, getenv func(str
 
 	var env []string
 	if len(readOnly) > 0 {
-		env = append(env, pathListEnv(gatewayBindAllowedPathsEnv, getenv(gatewayBindAllowedPathsEnv), readOnly))
+		entry, err := pathListEnv(gatewayBindAllowedPathsEnv, getenv(gatewayBindAllowedPathsEnv), readOnly)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, entry)
 	}
 	if len(writable) > 0 {
-		env = append(env, pathListEnv(gatewayBindWritablePathsEnv, getenv(gatewayBindWritablePathsEnv), writable))
+		entry, err := pathListEnv(gatewayBindWritablePathsEnv, getenv(gatewayBindWritablePathsEnv), writable)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, entry)
 	}
 	return env, nil
 }
 
-func pathListEnv(name, inherited string, paths []string) string {
-	list := slices.DeleteFunc(filepath.SplitList(inherited), func(p string) bool { return strings.TrimSpace(p) == "" })
+// isSingleGrant reports whether the gateway, which splits the variable with
+// filepath.SplitList and trims each entry, reads p back as that one path.
+func isSingleGrant(p string) bool {
+	return slices.Equal(filepath.SplitList(p), []string{p}) && strings.TrimSpace(p) == p
+}
+
+// pathListEnv keeps inherited byte for byte: splitting and rejoining it would
+// drop the quotes that protect separators on Windows.
+func pathListEnv(name, inherited string, paths []string) (string, error) {
+	const sep = string(os.PathListSeparator)
+
+	want := filepath.SplitList(inherited)
+	value := inherited
 	for _, p := range paths {
-		list = appendUnique(list, p)
+		if slices.Contains(want, p) {
+			continue
+		}
+		want = append(want, p)
+		if value != "" {
+			value += sep
+		}
+		value += p
 	}
-	return name + "=" + strings.Join(list, string(os.PathListSeparator))
+	// An unbalanced quote in inherited would swallow the entries after it.
+	if !slices.Equal(filepath.SplitList(value), want) {
+		return "", fmt.Errorf("cannot add allowed_paths to %s: its current value %q is not a valid path list", name, inherited)
+	}
+	return name + "=" + value, nil
 }
 
 func appendUnique(list []string, p string) []string {
@@ -154,14 +188,16 @@ func appendUnique(list []string, p string) []string {
 	return append(list, p)
 }
 
-// expandHostPath rejects values that expand to nothing (typically an unset
-// variable), which would otherwise silently resolve to the working directory.
+// expandHostPath expands only ${env.VAR} and a leading ~: "$" is valid in
+// directory names, so shell-style $VAR and ${VAR} stay literal. It rejects
+// values that expand to nothing (typically an unset variable), which would
+// otherwise silently resolve to the working directory.
 func expandHostPath(p string) (string, error) {
-	expanded := path.ExpandPath(strings.TrimSpace(p))
-	if expanded == "" {
+	expanded := path.ExpandEnvRefs(p)
+	if strings.TrimSpace(expanded) == "" {
 		return "", fmt.Errorf("path %q expands to an empty string", p)
 	}
-	return expanded, nil
+	return path.ExpandHomeDir(expanded)
 }
 
 // absHostPath falls back to the process directory when cwd is empty, like
