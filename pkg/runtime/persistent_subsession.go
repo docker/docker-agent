@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"strings"
 	"sync"
 
@@ -53,13 +54,31 @@ func latestPersistentSubSession(parent *session.Session, agentName string) *sess
 	})
 }
 
-// resumeSubSession prepares prev to run cfg's task: it refreshes the
-// settings derived from the parent and the agent, some of which a reload
-// drops, and appends the task as a new user turn after the existing history.
-func resumeSubSession(parent, prev *session.Session, cfg SubSessionConfig, childAgent *agent.Agent) {
+// resumeSubSession returns a copy of prev that is ready to run cfg's task: it
+// has fresh settings derived from the parent and the agent, and the task as a
+// new user turn after the existing history. start is the index of that turn.
+// prev is attached to the parent and may have concurrent readers, so it is
+// left untouched.
+func resumeSubSession(parent, prev *session.Session, cfg SubSessionConfig, childAgent *agent.Agent) (s *session.Session, start int) {
 	attachedFiles := parent.AttachedFilesSnapshot()
-	prev.Apply(subSessionOpts(parent, cfg, childAgent, attachedFiles)...)
-	prev.AddMessage(session.UserMessage(buildFollowUpTaskMessage(cfg.Task, cfg.ExpectedOutput, attachedFiles)))
+	s = prev.ResumeCopy(subSessionOpts(parent, cfg, childAgent, attachedFiles)...)
+	start = s.AddMessage(session.UserMessage(buildFollowUpTaskMessage(cfg.Task, cfg.ExpectedOutput, attachedFiles)))
+	return s, start
+}
+
+// emitResumedUsage reports the usage of a resumed sub-session and then of its
+// parent. A restored parent counted the child's earlier cost as its own until
+// now; the two snapshots move that cost to the child, so consumers that sum
+// per-session snapshots do not count it twice.
+func (r *LocalRuntime) emitResumedUsage(ctx context.Context, parent, s *session.Session, caller, child *agent.Agent, evts EventSink) {
+	emit := func(sess *session.Session, a *agent.Agent) {
+		limit := r.contextLimitForAgentModel(ctx, a, r.getEffectiveModelID(ctx, a))
+		usage := SessionUsage(sess, limit, a.CompactionTrigger().EffectiveFraction(limit))
+		usage.SnapshotOnly = true
+		evts.Emit(NewTokenUsageEvent(sess.ID, a.Name(), usage))
+	}
+	emit(s, child)
+	emit(parent, caller)
 }
 
 // buildFollowUpTaskMessage is the user turn that hands a new task to a

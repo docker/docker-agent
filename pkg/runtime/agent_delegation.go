@@ -436,11 +436,13 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	}
 
 	req.worktreePrompt = r.worktreePrompt
-	s := req.resume
-	if s != nil {
-		resumeSubSession(parent, s, req.SubSessionConfig, child)
+	var s *session.Session
+	taskStart := 0
+	if req.resume != nil {
+		s, taskStart = resumeSubSession(parent, req.resume, req.SubSessionConfig, child)
 		// Its history now reports cost through live events again.
 		parent.AddLiveSubSession(s)
+		r.emitResumedUsage(ctx, parent, s, callerAgent, child, evts)
 	} else {
 		s = newSubSession(parent, req.SubSessionConfig, child)
 	}
@@ -455,7 +457,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	// failure. On failure, stop_response carries any assistant content the
 	// child produced before stopping; an empty value means no content existed.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
+		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.LastAssistantMessageContentFrom(taskStart))
 	}()
 
 	idleRetryPolicy := defaultIdleStreamRetryPolicy()
@@ -499,7 +501,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	}
 
 	span.SetStatus(codes.Ok, "sub-session completed")
-	return tools.ResultSuccess(s.GetLastAssistantMessageContent()), nil
+	return tools.ResultSuccess(s.LastAssistantMessageContentFrom(taskStart)), nil
 }
 
 // runCollecting runs a child session and collects its output via an

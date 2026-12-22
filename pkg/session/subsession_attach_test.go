@@ -70,13 +70,49 @@ func TestLatestSubSession(t *testing.T) {
 	assert.Nil(t, parent.LatestSubSession(func(s *Session) bool { return s.AttributesSnapshot()["agent"] == "reviewer" }))
 }
 
-func TestApply(t *testing.T) {
+func TestResumeCopy(t *testing.T) {
 	t.Parallel()
 
-	s := New(WithUserMessage("hi"))
-	s.Apply(WithAgentName("designer"), WithMaxIterations(7), WithSafetyPolicy(SafetyPolicyStrict))
-	assert.Equal(t, "designer", s.AgentName)
-	assert.Equal(t, 7, s.MaxIterations)
-	assert.Equal(t, SafetyPolicyStrict, s.SafetyPolicy)
-	assert.Len(t, s.Messages, 1)
+	s := New(
+		WithUserMessage("hi"),
+		WithAgentHandoffs(),
+		WithSafetyPolicy(SafetyPolicyAutonomous),
+		WithExcludedTools([]string{"run_skill"}),
+	)
+	require.True(t, s.TryAgentHandoff("specialist"))
+
+	resumed := s.ResumeCopy(WithAgentName("designer"), WithMaxIterations(7), WithToolsApproved(false), WithSafetyPolicy(""))
+	assert.Equal(t, s.ID, resumed.ID)
+	assert.Len(t, resumed.Messages, 1)
+	assert.Equal(t, "designer", resumed.AgentName)
+	assert.Equal(t, 7, resumed.MaxIterations)
+	assert.Empty(t, resumed.HandoffAgent())
+	assert.False(t, resumed.AllowsAgentHandoffs())
+	assert.Empty(t, resumed.GetSafetyPolicy())
+	assert.Empty(t, resumed.ExcludedTools)
+
+	assert.Equal(t, "specialist", s.HandoffAgent(), "the original must not change")
+	assert.Equal(t, SafetyPolicyAutonomous, s.GetSafetyPolicy())
+	assert.Equal(t, SafetyPolicyStrict, s.ResumeCopy(WithSafetyPolicy(SafetyPolicyStrict)).GetSafetyPolicy())
+}
+
+func TestLastAssistantMessageContentFrom(t *testing.T) {
+	t.Parallel()
+
+	assistant := func(content string) *Message {
+		return &Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: content, Usage: &chat.Usage{OutputTokens: 1}}}
+	}
+	s := New()
+	s.AddMessage(assistant("old answer"))
+	start := s.AddMessage(UserMessage("follow-up"))
+	assert.Empty(t, s.LastAssistantMessageContentFrom(start))
+
+	s.AddMessage(assistant(""))
+	assert.Empty(t, s.LastAssistantMessageContentFrom(start), "a usage-only record must not expose the old answer")
+	assert.Equal(t, "old answer", s.GetLastAssistantMessageContent())
+
+	s.AddMessage(assistant("new answer"))
+	s.AddMessage(assistant(""))
+	assert.Equal(t, "new answer", s.LastAssistantMessageContentFrom(start))
+	assert.Empty(t, s.LastAssistantMessageContentFrom(len(s.Messages)+1))
 }

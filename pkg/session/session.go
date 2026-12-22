@@ -1351,8 +1351,8 @@ func (s *Session) AddSubSession(subSession *Session) {
 // has its own TokenUsageEvent entry, having reported its own cost through
 // its own events, so EmbeddedSubSessionCost skips it to avoid double
 // counting in per-session aggregations. A sub-session that is already
-// attached, such as a resumed persistent one, keeps its position and is
-// only marked live.
+// attached, such as a resumed persistent one, is replaced in place and
+// marked live.
 func (s *Session) AddLiveSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1555,19 +1555,28 @@ func (s *Session) GetLastUserMessages(n int) []string {
 }
 
 func (s *Session) getLastMessageContentByRole(role chat.MessageRole) string {
-	content, _ := s.lastMessageContentByRole(role)
+	content, _ := s.lastMessageContentByRole(role, 0)
+	return content
+}
+
+// LastAssistantMessageContentFrom is GetLastAssistantMessageContent limited to
+// the items at index start (as returned by AddMessage) and later, so a resumed
+// session never reports the answer of an earlier task.
+func (s *Session) LastAssistantMessageContentFrom(start int) string {
+	content, _ := s.lastMessageContentByRole(chat.MessageRoleAssistant, start)
 	return content
 }
 
 // lastMessageContentByRole walks conversation messages newest-first under RLock,
 // including messages in sub-sessions. The bool distinguishes a
 // blank match (stops the search) from no match. Usage-only assistant records
-// must not mask the output returned to a delegating agent.
-func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool) {
+// must not mask the output returned to a delegating agent. Items before start
+// are not searched.
+func (s *Session) lastMessageContentByRole(role chat.MessageRole, start int) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var retries StreamRetryHistory
-	for _, item := range slices.Backward(s.Messages) {
+	for _, item := range slices.Backward(s.Messages[min(start, len(s.Messages)):]) {
 		switch {
 		case isNonSystemMessage(item):
 			msg := &item.Message.Message
@@ -1578,7 +1587,7 @@ func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool)
 				return strings.TrimSpace(msg.Content), true
 			}
 		case item.IsSubSession():
-			if content, ok := item.SubSession.lastMessageContentByRole(role); ok {
+			if content, ok := item.SubSession.lastMessageContentByRole(role, 0); ok {
 				return content, true
 			}
 		}
@@ -2420,13 +2429,27 @@ func (s *Session) newID() string {
 	return defaultNewID()
 }
 
-// Apply applies opts to an existing session, e.g. to refresh the runtime
-// settings of a sub-session before continuing it. Callers must not apply
-// options that add messages, and the session must not be running.
-func (s *Session) Apply(opts ...Opt) {
+// ResumeCopy returns a private copy of s that continues its history as a new
+// delegation. Handoffs, approvals and tool filters belong to the previous
+// delegation, so they are reset before opts apply; an option that treats an
+// empty value as "unset" therefore cannot keep the old one. The copy is not
+// shared yet, so opts need no lock; attach it to replace s for readers.
+func (s *Session) ResumeCopy(opts ...Opt) *Session {
+	c := s.Clone()
+	c.handoffAgent = ""
+	c.allowAgentHandoffs = false
+	c.routed = false
+	c.routeAgent = ""
+	c.ToolsApproved = false
+	c.SafetyPolicy = ""
+	c.PriorSafetyPolicy = ""
+	c.ExcludedTools = nil
+	c.AllowedTools = nil
+	c.ExtraToolSets = nil
 	for _, opt := range opts {
-		opt(s)
+		opt(c)
 	}
+	return c
 }
 
 // New creates a new agent session
