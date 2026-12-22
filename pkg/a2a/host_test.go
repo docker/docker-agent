@@ -83,6 +83,11 @@ func cardStatus(t *testing.T, addr, host, token string) int {
 // An unauthenticated loopback listener is reachable from any page the browser
 // can rebind onto 127.0.0.1, so the Host header is the only thing left to
 // check. See pkg/server, pkg/agui and pkg/ahphost for the same guard.
+//
+// This covers the wiring, not the guard: it only uses Host values net/http
+// transmits verbatim. Values the client rewrites (userinfo, empty) would pass
+// for the wrong reason here; TestLoopbackHost in pkg/httpsec sets Host
+// directly and owns those cases.
 func TestRun_UnauthenticatedLoopbackRejectsRebindingHost(t *testing.T) {
 	addr := runA2AForHostTest(t, RunOptions{})
 
@@ -90,12 +95,11 @@ func TestRun_UnauthenticatedLoopbackRejectsRebindingHost(t *testing.T) {
 		host string
 		want int
 	}{
-		"rebound domain":      {"rebind.attacker.example", http.StatusForbidden},
-		"rebound with port":   {"rebind.attacker.example:8082", http.StatusForbidden},
-		"credentials in host": {"user@127.0.0.1", http.StatusForbidden},
-		"localhost":           {"localhost", http.StatusOK},
-		"ipv4 loopback":       {addr, http.StatusOK},
-		"ipv6 loopback":       {"[::1]:8082", http.StatusOK},
+		"rebound domain":    {"rebind.attacker.example", http.StatusForbidden},
+		"rebound with port": {"rebind.attacker.example:8082", http.StatusForbidden},
+		"localhost":         {"localhost", http.StatusOK},
+		"ipv4 loopback":     {addr, http.StatusOK},
+		"ipv6 loopback":     {"[::1]:8082", http.StatusOK},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

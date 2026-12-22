@@ -79,6 +79,11 @@ func openAPIStatus(t *testing.T, addr, host string) int {
 // check. /openapi.json deliberately bypasses bearer auth, which makes it the
 // surface the Host guard has to cover. See pkg/server, pkg/agui and
 // pkg/ahphost for the same guard.
+//
+// This covers the wiring, not the guard: it only uses Host values net/http
+// transmits verbatim. Values the client rewrites (userinfo, empty) would pass
+// for the wrong reason here; TestLoopbackHost in pkg/httpsec sets Host
+// directly and owns those cases.
 func TestRun_UnauthenticatedLoopbackRejectsRebindingHost(t *testing.T) {
 	addr := runChatForHostTest(t, Options{})
 
@@ -86,12 +91,11 @@ func TestRun_UnauthenticatedLoopbackRejectsRebindingHost(t *testing.T) {
 		host string
 		want int
 	}{
-		"rebound domain":      {"rebind.attacker.example", http.StatusForbidden},
-		"rebound with port":   {"rebind.attacker.example:8083", http.StatusForbidden},
-		"credentials in host": {"user@127.0.0.1", http.StatusForbidden},
-		"localhost":           {"localhost", http.StatusOK},
-		"ipv4 loopback":       {addr, http.StatusOK},
-		"ipv6 loopback":       {"[::1]:8083", http.StatusOK},
+		"rebound domain":    {"rebind.attacker.example", http.StatusForbidden},
+		"rebound with port": {"rebind.attacker.example:8083", http.StatusForbidden},
+		"localhost":         {"localhost", http.StatusOK},
+		"ipv4 loopback":     {addr, http.StatusOK},
+		"ipv6 loopback":     {"[::1]:8083", http.StatusOK},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
