@@ -892,6 +892,7 @@ func (m *model) resetConversation() {
 	m.busy = false
 	m.streamDepth = 0
 	m.sessionStreams.Reset()
+	m.contentIdentity.Reset()
 	m.streamStartTime = time.Time{}
 	m.cancelMarkerPending = false
 	m.screen.Confirm = nil

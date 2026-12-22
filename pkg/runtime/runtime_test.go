@@ -373,8 +373,7 @@ func hasEventType(t *testing.T, events []Event, target Event) bool {
 	return false
 }
 
-// assertEventsEqual compares two event slices, ignoring timestamps.
-// Timestamps are inherently non-deterministic in tests.
+// assertEventsEqual compares events with nondeterministic fields normalized.
 func assertEventsEqual(t *testing.T, expected, actual []Event) {
 	t.Helper()
 
@@ -389,7 +388,17 @@ func assertEventsEqual(t *testing.T, expected, actual []Event) {
 		clearTimestamps(expected[i])
 		clearTimestamps(actual[i])
 
-		// IDs are random; compare chunk content while requiring identified streams.
+		// Stream IDs are generated per run and covered by the lifecycle tests.
+		if expectedType == actualType {
+			want := reflect.ValueOf(expected[i]).Elem().FieldByName("StreamID")
+			if want.IsValid() {
+				got := reflect.ValueOf(actual[i]).Elem().FieldByName("StreamID")
+				require.NotEmpty(t, got.String())
+				want.SetString(got.String())
+			}
+		}
+
+		// IDs are random; compare chunk content while requiring identified messages.
 		switch e := actual[i].(type) {
 		case *AgentChoiceEvent:
 			require.NotEmpty(t, e.MessageID)

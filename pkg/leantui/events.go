@@ -46,8 +46,8 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 			m.submitFollowUp(ctx, e.Content)
 		}
 	case *runtime.StreamStartedEvent:
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
-		m.sessionStreams.Start(m.contentSession(e.SessionID))
+		m.contentIdentity.FinishReply(m.contentSession(e.SessionID), e.StreamID)
+		m.sessionStreams.Start(m.contentSession(e.SessionID), e.StreamID)
 		if m.streamDepth == 0 {
 			m.streamStartTime = time.Now()
 		}
@@ -64,6 +64,7 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.screen.Transcript.FinalizeTools(tuitypes.ToolStatusError, m.sessionState)
 		m.streamDepth = 0
 		m.sessionStreams.Reset()
+		m.contentIdentity.Reset()
 		m.usage.RecoverIdle(m.contentSession(e.SessionID))
 		m.applyUsageSnapshot()
 		m.busy = false
@@ -73,12 +74,16 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.status.Compacting = false
 		m.contentIdentity.Finish(m.contentSession(e.SessionID))
 	case *runtime.StreamStoppedEvent:
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
-		// A session's replies complete when its last stream stops, so a nested
-		// stream completes its own replies while the parent's stay live. This
-		// also covers remote sessions, whose saved messages are not sent.
-		if m.sessionStreams.Stop(m.contentSession(e.SessionID)) {
-			m.screen.Transcript.CompleteSession(m.contentSession(e.SessionID))
+		sessionID := m.contentSession(e.SessionID)
+		replies := m.contentIdentity.FinishStream(sessionID, e.StreamID)
+		finished, handle := m.sessionStreams.Stop(sessionID, e.StreamID)
+		if !handle {
+			return
+		}
+		if finished {
+			m.screen.Transcript.CompleteSession(sessionID)
+		} else if len(replies) > 0 {
+			m.screen.Transcript.CompleteStreamReplies(sessionID, replies)
 		}
 		m.trackStreamStopped()
 		m.streamDepth = max(0, m.streamDepth-1)
@@ -89,20 +94,20 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.notifyStreamStopped(ctx, e.Reason)
 		m.handleStreamStopped(ctx)
 	case *runtime.AgentChoiceReasoningResetEvent:
-		m.screen.Transcript.ResetReasoningContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID))
+		m.screen.Transcript.ResetReasoningContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID))
 	case *runtime.AgentChoiceReasoningEvent:
-		m.screen.Transcript.AppendReasoningContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID), e.Content)
+		m.screen.Transcript.AppendReasoningContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID), e.Content)
 	case *runtime.AgentChoiceEvent:
-		m.screen.Transcript.AppendAssistantContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID), e.Content)
+		m.screen.Transcript.AppendAssistantContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID), e.Content)
 	case *runtime.MessageAddedEvent:
 		if e.Message == nil || e.Message.Implicit || e.Message.Message.Role != chat.MessageRoleAssistant {
 			return
 		}
 		sessionID := m.contentSession(e.SessionID)
-		identity := m.contentIdentity.Resolve(sessionID, e.Message.Message.MessageID)
+		identity := m.contentIdentity.ResolveStream(sessionID, e.StreamID, e.Message.Message.MessageID)
 		m.screen.Transcript.ReconcileAssistantContent(identity, chat.VisibleAssistantContent(e.Message.Message.Content))
 		m.screen.Transcript.CompleteMessage(identity)
-		m.contentIdentity.Finish(sessionID)
+		m.contentIdentity.FinishReply(sessionID, e.StreamID)
 	case *runtime.ToolCallsRetractedEvent:
 		for _, id := range e.ToolCallIDs {
 			m.screen.Transcript.RemoveTool(id)

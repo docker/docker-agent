@@ -17,6 +17,7 @@ export interface AgentBudgetUsage {
 export interface AgentChoiceEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'agent_choice';
   content: string;
   session_id?: string;
@@ -27,6 +28,7 @@ export interface AgentChoiceEvent {
 export interface AgentChoiceReasoningEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'agent_choice_reasoning';
   content: string;
   session_id?: string;
@@ -37,6 +39,7 @@ export interface AgentChoiceReasoningEvent {
 export interface AgentChoiceReasoningResetEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'agent_choice_reasoning_reset';
   session_id: string;
   message_id: string;
@@ -384,6 +387,7 @@ export interface MaxIterationsReachedEvent {
 export interface MessageAddedEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'message_added';
   session_id: string;
   assistant_message_empty?: boolean;
@@ -574,6 +578,7 @@ export interface ShellOutputEvent {
 export interface StreamStartedEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'stream_started';
   session_id?: string;
 }
@@ -582,6 +587,7 @@ export interface StreamStartedEvent {
 export interface StreamStoppedEvent {
   agent_name?: string;
   timestamp: string;
+  stream_id?: string;
   type: 'stream_stopped';
   session_id?: string;
   reason?: string;

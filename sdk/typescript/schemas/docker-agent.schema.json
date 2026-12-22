@@ -277,6 +277,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "agent_choice"
         },
@@ -307,6 +310,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "agent_choice_reasoning"
         },
@@ -336,6 +342,9 @@
         "timestamp": {
           "type": "string",
           "format": "date-time"
+        },
+        "stream_id": {
+          "type": "string"
         },
         "type": {
           "const": "agent_choice_reasoning_reset"
@@ -4197,6 +4206,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "message_added"
         },
@@ -6937,6 +6949,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "stream_started"
         },
@@ -6959,6 +6974,9 @@
         "timestamp": {
           "type": "string",
           "format": "date-time"
+        },
+        "stream_id": {
+          "type": "string"
         },
         "type": {
           "const": "stream_stopped"

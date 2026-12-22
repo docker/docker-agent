@@ -96,6 +96,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		p.streamDepth = 0
 		p.agentStack = nil
 		p.sessionStreams.Reset()
+		p.contentIdentity.Reset()
 		p.msgCancel = nil
 		p.streamCancelled = false
 		p.contentIdentity.Finish(p.contentSession(msg.SessionID))
@@ -116,7 +117,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleAgentChoice(msg)
 
 	case *runtime.AgentChoiceReasoningResetEvent:
-		identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+		identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 		return true, p.messages.ResetReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName)
 
 	case *runtime.AgentChoiceReasoningEvent:
@@ -356,8 +357,8 @@ func (p *chatPage) handleTokenUsage(msg *runtime.TokenUsageEvent) {
 
 func (p *chatPage) handleStreamStarted(msg *runtime.StreamStartedEvent) tea.Cmd {
 	slog.Debug("handleStreamStarted called", "agent", msg.AgentName, "session_id", msg.SessionID)
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
-	p.sessionStreams.Start(p.contentSession(msg.SessionID))
+	p.contentIdentity.FinishReply(p.contentSession(msg.SessionID), msg.StreamID)
+	p.sessionStreams.Start(p.contentSession(msg.SessionID), msg.StreamID)
 	if p.contentSessionID == p.contentSession(msg.SessionID) {
 		p.messages.BreakMessageGroup()
 	}
@@ -394,7 +395,7 @@ func (p *chatPage) handleAgentChoice(msg *runtime.AgentChoiceEvent) tea.Cmd {
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	// Track that we've received assistant content
 	p.hasReceivedAssistantContent = true
 	// Clear pending response indicator - first chunk has arrived
@@ -410,7 +411,7 @@ func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningE
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	p.setPendingResponse(false)
 	activityCmd := p.sidebar.SetAgentActivity(msg.AgentName)
 	return tea.Batch(activityCmd, p.messages.AppendReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName, msg.Content))
@@ -452,13 +453,17 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 		"has_content", p.hasReceivedAssistantContent,
 		"stream_depth", p.streamDepth)
 
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
-	// A session's replies complete when its last stream stops, so a nested
-	// stream completes its own replies while the parent's stay live. This
-	// also covers remote sessions, whose saved messages are not sent.
+	sessionID := p.contentSession(msg.SessionID)
+	replies := p.contentIdentity.FinishStream(sessionID, msg.StreamID)
 	var completeCmd tea.Cmd
-	if p.sessionStreams.Stop(p.contentSession(msg.SessionID)) {
-		completeCmd = p.messages.CompleteSession(p.contentSession(msg.SessionID))
+	finished, handle := p.sessionStreams.Stop(sessionID, msg.StreamID)
+	if !handle {
+		return nil
+	}
+	if finished {
+		completeCmd = p.messages.CompleteSession(sessionID)
+	} else if len(replies) > 0 {
+		completeCmd = p.messages.CompleteStreamReplies(sessionID, replies)
 	}
 	if p.contentSessionID == p.contentSession(msg.SessionID) {
 		p.messages.BreakMessageGroup()
