@@ -38,14 +38,14 @@ func TestToolUseInput_KeepsLargeIntegers(t *testing.T) {
 
 	t.Run("rebuilt from tool calls", func(t *testing.T) {
 		t.Parallel()
-		assert.Equal(t, largeIntArgs, toolUseInputJSON(t, convertAssistantContent(msg, true)))
+		assert.Equal(t, largeIntArgs, toolUseInputJSON(t, convertAssistantContent(msg, true))) //nolint:testifylint // JSONEq converts numbers to float64.
 	})
 
 	t.Run("replayed from recorded blocks", func(t *testing.T) {
 		t.Parallel()
 		blocks, ok := toContentBlocks(recorded)
 		require.True(t, ok)
-		assert.Equal(t, largeIntArgs, toolUseInputJSON(t, blocks))
+		assert.Equal(t, largeIntArgs, toolUseInputJSON(t, blocks)) //nolint:testifylint // JSONEq converts numbers to float64.
 	})
 
 	t.Run("edited argument is detected", func(t *testing.T) {
