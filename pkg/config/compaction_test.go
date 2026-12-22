@@ -89,6 +89,97 @@ func TestResolveFirstAvailableModels_AgentCompactionModel(t *testing.T) {
 	assert.Equal(t, "gpt-4o-mini", got.Model)
 }
 
+// A compaction_model on the candidate selected by a primary selector becomes
+// the effective compaction reference: a selector it names must be resolved,
+// while a compaction_model on an unused fallback model is not effective.
+func TestResolveFirstAvailableModels_CompactionModelFromSelectedCandidate(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{
+		Agents: []latest.AgentConfig{{Name: "root", Model: "smart,second"}},
+		Models: map[string]latest.ModelConfig{
+			"smart":             {FirstAvailable: []string{"fast"}},
+			"fast":              {Provider: "openai", Model: "gpt-4o-mini", CompactionModel: "compaction-fast"},
+			"second":            {Provider: "openai", Model: "gpt-4o", CompactionModel: "compaction-second"},
+			"compaction-fast":   {FirstAvailable: []string{"openai/gpt-4o-mini"}},
+			"compaction-second": {FirstAvailable: []string{"anthropic/claude-haiku-4-5"}},
+		},
+	}
+
+	env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+
+	assert.Equal(t, "openai", cfg.Models["compaction-fast"].Provider)
+	assert.Equal(t, "gpt-4o-mini", cfg.Models["compaction-fast"].Model)
+	unused := cfg.Models["compaction-second"]
+	assert.True(t, unused.IsFirstAvailable())
+}
+
+// A selector referenced only by the winning candidate's compaction_model must
+// be resolved even when no fallback model carries a compaction_model.
+func TestResolveFirstAvailableModels_CompactionModelOnWinningCandidate(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{
+		Agents: []latest.AgentConfig{{Name: "root", Model: "smart,second"}},
+		Models: map[string]latest.ModelConfig{
+			"smart":           {FirstAvailable: []string{"fast"}},
+			"fast":            {Provider: "openai", Model: "gpt-4o-mini", CompactionModel: "compaction-fast"},
+			"second":          {Provider: "openai", Model: "gpt-4o"},
+			"compaction-fast": {FirstAvailable: []string{"openai/gpt-4o-mini"}},
+		},
+	}
+
+	env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+
+	assert.Equal(t, "openai", cfg.Models["compaction-fast"].Provider)
+	assert.Equal(t, "gpt-4o-mini", cfg.Models["compaction-fast"].Model)
+}
+
+// A fallback model's compaction_model selector must not be resolved (or fail
+// the load) when the winning primary candidate brings its own compaction_model.
+func TestResolveFirstAvailableModels_UnusedFallbackCompactionModel(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{
+		Agents: []latest.AgentConfig{{Name: "root", Model: "smart,second"}},
+		Models: map[string]latest.ModelConfig{
+			"smart":             {FirstAvailable: []string{"fast"}},
+			"fast":              {Provider: "openai", Model: "gpt-4o-mini", CompactionModel: "openai/gpt-4o-mini"},
+			"second":            {Provider: "openai", Model: "gpt-4o", CompactionModel: "compaction-second"},
+			"compaction-second": {FirstAvailable: []string{"anthropic/claude-haiku-4-5"}},
+		},
+	}
+
+	env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+
+	unused := cfg.Models["compaction-second"]
+	assert.True(t, unused.IsFirstAvailable())
+}
+
+// A reference only to a compaction selector still counts as an agent model
+// reference, so unrelated selectors stay unresolved.
+func TestResolveFirstAvailableModels_CompactionReferenceOnly(t *testing.T) {
+	t.Parallel()
+
+	cfg := &latest.Config{
+		Agents: []latest.AgentConfig{{Name: "root", CompactionModel: "summarizer"}},
+		Models: map[string]latest.ModelConfig{
+			"summarizer": {FirstAvailable: []string{"openai/gpt-4o-mini"}},
+			"unused":     {FirstAvailable: []string{"anthropic/claude-haiku-4-5"}},
+		},
+	}
+
+	env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+
+	assert.Equal(t, "openai", cfg.Models["summarizer"].Provider)
+	unused := cfg.Models["unused"]
+	assert.True(t, unused.IsFirstAvailable())
+}
+
 // The credentials of the effective compaction model must surface in the same
 // consolidated preflight as the primary model's, for named references, inline
 // specs, and provider-level defaults alike.
