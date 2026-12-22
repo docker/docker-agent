@@ -227,6 +227,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "niceai",
 		},
 		{
+			name: "hopscotch api key present",
+			envVars: map[string]string{
+				"HOPSCOTCH_API_KEY": "test-key",
+			},
+			expectedProvider: "hopscotch",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -605,6 +612,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "airub",
 			expectedModel:     "claude-sonnet-5-5",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "hopscotch provider",
+			envVars: map[string]string{
+				"HOPSCOTCH_API_KEY": "test-key",
+			},
+			expectedProvider:  "hopscotch",
+			expectedModel:     "z-ai/glm-5.3",
 			expectedMaxTokens: 32000,
 		},
 		{

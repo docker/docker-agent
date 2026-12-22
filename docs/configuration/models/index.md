@@ -16,7 +16,7 @@ models:
     first_available: [list] # Optional: candidate model refs, tried in order by available credentials.
                             # Mutually exclusive with other model settings.
     provider: string # Required unless using first_available. One of: openai, anthropic, google, amazon-bedrock,
-                     # dmr, mistral, xai, nebius, nvidia, minimax, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, airub, nodecode, scrokroad, inference, bf16, niceai,
+                     # dmr, mistral, xai, nebius, nvidia, minimax, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, airub, nodecode, scrokroad, inference, bf16, niceai, hopscotch,
                      # azure, ollama, github-copilot, or a named provider defined
                      # under the top-level `providers:` section.
     model: string # Required: model identifier
@@ -450,7 +450,9 @@ The value can be a named entry from the `models` stanza or an inline
 wins, then the model-level value, then a provider-level default set in the
 `providers` section; when none is set, the primary model compacts. For an
 agent listing several models (`model: a,b`), the first listed model that sets
-a value (or whose provider sets a default) wins at that level.
+a value (or whose provider sets a default) wins at that level. The reference
+can itself be a `first_available` selector; the selector is resolved at load
+time like any other named model.
 
 ```yaml
 providers:
@@ -487,7 +489,9 @@ models:
 > [!WARNING]
 > **Constraint**
 >
-> `compaction_model` cannot be combined with `first_available` model selection — the combination is rejected at validation time.
+> A `first_available` selector cannot itself set `compaction_model` — the
+> combination is rejected at validation time. A selector defined in the
+> `models` stanza can still be used as the `compaction_model` reference.
 
 See [`examples/compaction_model.yaml`](https://github.com/docker/docker-agent/blob/main/examples/compaction_model.yaml)
 and [`examples/compaction_threshold.yaml`](https://github.com/docker/docker-agent/blob/main/examples/compaction_threshold.yaml)

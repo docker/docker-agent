@@ -174,6 +174,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
 	},
 	{
+		provider:        "hopscotch",
+		envVar:          "HOPSCOTCH_API_KEY",
+		testKey:         "test-hopscotch-key",
+		model:           "z-ai/glm-5.3",
+		greeting:        "Hello from Hopscotch",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",

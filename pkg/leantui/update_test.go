@@ -2,6 +2,7 @@ package leantui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
+	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 type cycleThinkingRuntime struct {
@@ -443,6 +445,47 @@ func TestLoadSessionTranscriptRestoresToolCalls(t *testing.T) {
 	assert.Contains(t, transcript, "pkg/leantui")
 	assert.Contains(t, transcript, "update.go")
 	assert.Zero(t, m.screen.Transcript.ToolCount())
+}
+
+func TestLoadSessionTranscriptRespectsMessageLimit(t *testing.T) {
+	setupLeanSettingsTest(t)
+
+	sess := session.New()
+	for i := 1; i <= 5; i++ {
+		sess.AddMessage(session.UserMessage(fmt.Sprintf("msg-%d", i)))
+	}
+
+	// Configured limit of 2 loads only the last 2 messages with an omission notice.
+	require.NoError(t, (&userconfig.Config{
+		Settings: &userconfig.Settings{LeanSessionMessages: new(2)},
+	}).Save())
+
+	m := bareModel(80)
+	m.sessionState = service.NewSessionState(sess)
+	m.loadSessionTranscript(sess)
+
+	transcript := strings.Join(m.screen.Transcript.Lines(80, 0, false, m.sessionState, nil), "\n")
+	assert.Contains(t, transcript, "Showing last 2 of 5 messages (3 earlier omitted).")
+	assert.NotContains(t, transcript, "msg-1")
+	assert.NotContains(t, transcript, "msg-2")
+	assert.NotContains(t, transcript, "msg-3")
+	assert.Contains(t, transcript, "msg-4")
+	assert.Contains(t, transcript, "msg-5")
+
+	// Setting 0 loads all messages without an omission notice.
+	require.NoError(t, (&userconfig.Config{
+		Settings: &userconfig.Settings{LeanSessionMessages: new(0)},
+	}).Save())
+
+	mAll := bareModel(80)
+	mAll.sessionState = service.NewSessionState(sess)
+	mAll.loadSessionTranscript(sess)
+
+	transcriptAll := strings.Join(mAll.screen.Transcript.Lines(80, 0, false, mAll.sessionState, nil), "\n")
+	assert.NotContains(t, transcriptAll, "earlier omitted")
+	for i := 1; i <= 5; i++ {
+		assert.Contains(t, transcriptAll, fmt.Sprintf("msg-%d", i))
+	}
 }
 
 func TestSessionsCommandReportsNoSessionsInCurrentDirectory(t *testing.T) {

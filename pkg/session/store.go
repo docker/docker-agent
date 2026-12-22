@@ -351,6 +351,12 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		newSession.Messages = make([]Item, len(existing.Messages))
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
+		// The offset was relative to the caller's history, which may lack items
+		// the store retains: rebase only the inherited portion onto the store's
+		// history so neither retained items nor pending charges are counted twice.
+		if newSession.inheritedCostOffset > 0 {
+			newSession.inheritedCostOffset = max(0, newSession.inheritedCost-newSession.totalCostLocked())
+		}
 	}
 
 	s.sessions.Store(session.ID, newSession)
@@ -478,6 +484,8 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		InputTokens:         s.InputTokens,
 		OutputTokens:        s.OutputTokens,
 		Cost:                cost,
+		inheritedCost:       s.inheritedCost,
+		inheritedCostOffset: s.inheritedCostOffset,
 		Permissions:         s.Permissions.Clone(),
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
@@ -490,7 +498,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
-	resultingCost := session.totalCostLocked() + item.Cost
+	resultingCost := session.totalCostLocked() + session.inheritedCostOffset + item.Cost
 	snapshot := session.storeSnapshotLocked(resultingCost)
 	snapshot.InputTokens = inputTokens
 	snapshot.OutputTokens = outputTokens

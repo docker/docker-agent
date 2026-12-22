@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -311,11 +312,11 @@ func (s *server) storeAnswers(ctx context.Context, sess *session.Session, thread
 // too: a frontend tool taking one is a client error, an agent tool a
 // configuration error.
 // Catalog tools count whether or not a model of the agent can search them.
-func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
+func (s *server) checkToolNames(ctx context.Context, tm *team.Team, frontend []tools.Tool) (int, error) {
 	if len(frontend) == 0 && !s.sharedState {
 		return 0, nil
 	}
-	taken, listErr := s.sessionToolNames(ctx)
+	taken, listErr := s.sessionToolNames(ctx, tm)
 	if taken == nil {
 		return http.StatusInternalServerError, listErr
 	}
@@ -351,8 +352,8 @@ var errListTools = errors.New("failed to list the tools of the agent")
 // session to the first agent that has each. When an agent's catalogs cannot
 // be listed, its regular tools still count and the map comes with
 // errListTools: it is nil only if the entry agent is unknown.
-func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error) {
-	entry, err := s.team.AgentOrDefault(s.agentName)
+func (s *server) sessionToolNames(ctx context.Context, tm *team.Team) (map[string]string, error) {
+	entry, err := tm.AgentOrDefault(s.agentName)
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +378,7 @@ func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error
 				taken[t.Name] = a.Name()
 			}
 		}
-		for _, h := range s.routeTargets(a) {
+		for _, h := range routeTargets(tm, a) {
 			if !seen[h] {
 				seen[h] = true
 				queue = append(queue, h)
@@ -389,7 +390,7 @@ func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error
 
 // routeTargets returns the agents a may switch the thread's session to:
 // handoffs, its forced handoff and its routing targets.
-func (s *server) routeTargets(a *agent.Agent) []*agent.Agent {
+func routeTargets(tm *team.Team, a *agent.Agent) []*agent.Agent {
 	targets := slices.Clone(a.Handoffs())
 	if f := a.ForceHandoff(); f != nil {
 		targets = append(targets, f)
@@ -399,7 +400,7 @@ func (s *server) routeTargets(a *agent.Agent) []*agent.Agent {
 		if name == "" {
 			continue
 		}
-		if t, err := s.team.Agent(name); err == nil {
+		if t, err := tm.Agent(name); err == nil {
 			targets = append(targets, t)
 		}
 	}

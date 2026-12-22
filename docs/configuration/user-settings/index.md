@@ -53,6 +53,7 @@ You rarely need to hand-edit this file. Most fields are managed from the TUI's `
 | `tab_title_max_length` | int | `20` | Maximum display length for tab titles; longer titles are truncated with an ellipsis. |
 | `hide_single_tab` | boolean | `false` | Hide the tab bar when only one tab is open (by default, the tab bar is shown even with a single tab). |
 | `lean_full_file_preview` | boolean | `false` | Show entire streamed file writes in the lean TUI instead of the last 10 file lines. Managed by **Written file preview** in the lean `/settings` panel. |
+| `lean_session_messages` | int | `200` | Maximum number of messages restored when opening a past session in the lean TUI (`0` loads all messages). Managed by **Restored session messages** in the lean `/settings` panel. |
 | `restore_tabs` | boolean | `false` | Restore previously open tabs when launching the TUI. |
 | `sound` | boolean | `false` | Play a notification sound on task success or failure. |
 | `sound_threshold` | int | `10` | Minimum duration in seconds a task must run before a success sound plays (failures always play). |
