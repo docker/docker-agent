@@ -691,6 +691,19 @@ an agent's toolset are ignored because model configurations can be shared.
 - The eligibility check is conservative (for example, regex patterns and recursive
   references are left non-strict). Limits cover 20 strict tools, 24 optional
   parameters and 16 union parameters, including a configured JSON output schema.
+- Opus 5.6 and Sonnet 5.6 accept 256 strict tools, with no limit on optional or
+  union parameters. The earlier limits still apply when `fallbacks` is
+  `default` or lists an earlier model.
+- Opus 5.6 and Sonnet 5.6 reject most keywords outside JSON Schema, such as
+  `nullable` or `x-order`, so tools that use them count as incompatible. Write
+  `type: [string, "null"]` instead of `nullable: true`.
+
+On Opus 5.6 and Sonnet 5.6, strict arguments or JSON output might never match
+the schema, and the response then stops with [`schema_enforcement_failed`](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches).
+Docker Agent discards that response, runs none of its tool calls and sends the
+request again, within the agent's `fallback.retries` (2 by default). Anthropic
+bills each attempt. If every attempt fails, check that the prompt and the schema
+ask for the same keys and values.
 
 Strict arguments are separate from structured JSON responses. Normal requests
 without `strict_tools` retain their existing tool schema representation.

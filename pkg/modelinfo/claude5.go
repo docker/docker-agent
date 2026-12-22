@@ -23,16 +23,20 @@ type Claude5Model struct {
 	// fallback for the model: `fallbacks: "default"` has no effect and a
 	// list is a 400.
 	NoServerSideFallback bool
+	// LaterStructuredOutputs reports that the model follows the structured
+	// output and strict tool rules for models later than Claude 5.5, see
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models.
+	LaterStructuredOutputs bool
 }
 
 var claude5Models = map[string]Claude5Model{
 	"claude-haiku-5-5":  {CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true},
 	"claude-opus-5":     {CanDisableThinking: true},
 	"claude-opus-5-5":   {ChecksThinkingPrefix: true},
-	"claude-opus-5-6":   {ChecksThinkingPrefix: true},
+	"claude-opus-5-6":   {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-sonnet-5":   {CanDisableThinking: true},
 	"claude-sonnet-5-5": {ChecksThinkingPrefix: true},
-	"claude-sonnet-5-6": {ChecksThinkingPrefix: true},
+	"claude-sonnet-5-6": {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-fable-5":    {},
 	"claude-fable-5-1":  {ChecksThinkingPrefix: true},
 	"claude-fable-5-2":  {ChecksThinkingPrefix: true},
