@@ -99,7 +99,6 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		p.contentIdentity.Reset()
 		p.msgCancel = nil
 		p.streamCancelled = false
-		p.contentIdentity.Finish(p.contentSession(msg.SessionID))
 		p.sidebar.ResetStreamTracking()
 		model, cleanup := p.messages.Update(msg)
 		p.messages = model.(messages.Model)

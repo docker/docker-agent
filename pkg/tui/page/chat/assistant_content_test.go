@@ -161,30 +161,33 @@ func TestNestedStreamWithSameSessionAndAgentCompletesOnlyItsReplies(t *testing.T
 		handled, _ := p.handleRuntimeEvent(event)
 		require.True(t, handled)
 	}
-	streaming := map[string]bool{}
-	expect := func(reply string, want bool) {
+	snapshots := map[string]markdowntransform.Input{}
+	expect := func(reply string, want bool, widerThan int) int {
 		t.Helper()
 		require.Eventually(t, func() bool {
 			_ = p.messages.View()
 			for {
 				select {
 				case in := <-inputs:
-					streaming[in.Markdown] = in.IsStreaming
+					snapshots[in.Markdown] = in
 				default:
-					got, seen := streaming[reply]
-					return seen && got == want
+					got := snapshots[reply]
+					return got.AvailableWidth > widerThan && got.IsStreaming == want
 				}
 			}
-		}, 5*time.Second, time.Millisecond, "%q streaming: %t", reply, want)
+		}, 5*time.Second, time.Millisecond, "%q streaming: %t at width > %d", reply, want, widerThan)
+		return snapshots[reply].AvailableWidth
 	}
-	expect("child reply", true)
-	expect("parent reply", true)
+	expect("child reply", true, 0)
+	parentWidth := expect("parent reply", true, 0)
 
 	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "child", AgentContext: runtime.AgentContext{AgentName: "root"}})
-	expect("child reply", false)
-	expect("parent reply", true)
+	expect("child reply", false, 0)
+	// A new render width requires a post-stop snapshot of the existing reply.
+	p.messages.SetSize(120, 40)
+	expect("parent reply", true, parentWidth)
 	require.Equal(t, 1, p.streamDepth)
 
 	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "parent", AgentContext: runtime.AgentContext{AgentName: "root"}})
-	expect("parent reply", false)
+	expect("parent reply", false, parentWidth)
 }

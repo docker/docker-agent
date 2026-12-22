@@ -72,7 +72,6 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.cancelMarkerPending = false
 		m.screen.Confirm = nil
 		m.status.Compacting = false
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
 	case *runtime.StreamStoppedEvent:
 		sessionID := m.contentSession(e.SessionID)
 		replies := m.contentIdentity.FinishStream(sessionID, e.StreamID)
