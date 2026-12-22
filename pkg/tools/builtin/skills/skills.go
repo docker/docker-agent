@@ -72,7 +72,7 @@ func BuildSkillSystemMessage(prepared *PreparedSkillFork, attachedFiles []string
 // block from a SKILL.md payload. Returns the input unchanged if no
 // leading fence or no closing fence is found.
 func stripFrontmatter(content string) string {
-	rest, ok := strings.CutPrefix(content, "---")
+	rest, ok := strings.CutPrefix(strings.TrimPrefix(content, "\ufeff"), "---")
 	if !ok {
 		return content
 	}
