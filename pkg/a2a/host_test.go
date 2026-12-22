@@ -27,10 +27,14 @@ func runA2AForHostTest(t *testing.T, options RunOptions) string {
 	require.NoError(t, err)
 	addr := ln.Addr().String()
 
+	// Register the temp dir before the shutdown cleanup: cleanups run LIFO, so
+	// this ordering removes session.db only after Run has closed its stores.
+	sessionDB := filepath.Join(t.TempDir(), "session.db")
+
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, "testdata/basic.yaml", "root", filepath.Join(t.TempDir(), "session.db"), &config.RuntimeConfig{}, ln, options)
+		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, options)
 	}()
 	t.Cleanup(func() {
 		cancel()
