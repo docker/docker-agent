@@ -184,6 +184,8 @@ func usageFromMessage(u anthropic.Usage) *chat.Usage {
 	}
 }
 
+const stopReasonSchemaEnforcementFailed anthropic.StopReason = "schema_enforcement_failed"
+
 // finishReason maps an Anthropic stop reason (received on message_delta) onto
 // the chat finish-reason vocabulary. model_context_window_exceeded means the
 // output filled the context window, so it is truncated just like max_tokens.
@@ -197,6 +199,8 @@ func finishReason(stopReason anthropic.StopReason, sawToolUse bool) chat.FinishR
 		return chat.FinishReasonLength
 	case anthropic.StopReasonRefusal:
 		return chat.FinishReasonRefusal
+	case stopReasonSchemaEnforcementFailed:
+		return chat.FinishReasonSchemaEnforcementFailed
 	}
 	if sawToolUse {
 		return chat.FinishReasonToolCalls

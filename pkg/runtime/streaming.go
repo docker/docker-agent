@@ -449,15 +449,15 @@ mainLoop:
 				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
-			if choice.FinishReason == chat.FinishReasonStop || choice.FinishReason == chat.FinishReasonLength || choice.FinishReason == chat.FinishReasonRefusal {
+			if choice.FinishReason == chat.FinishReasonStop || choice.FinishReason == chat.FinishReasonLength || choice.FinishReason == chat.FinishReasonRefusal || choice.FinishReason == chat.FinishReasonSchemaEnforcementFailed {
 				finishAssistantText()
 				recordUsage()
 				finishReason := choice.FinishReason
-				if finishReason == chat.FinishReasonRefusal || finishReason == chat.FinishReasonLength {
-					// A refusal voids tool calls streamed before the safety
-					// classifier ended the turn; a length turn was cut off by
+				if finishReason == chat.FinishReasonRefusal || finishReason == chat.FinishReasonLength || finishReason == chat.FinishReasonSchemaEnforcementFailed {
+					// A refusal or schema enforcement failure voids tool calls
+					// streamed before the turn ended; a length turn was cut off by
 					// the token limit, so a call streamed into it can carry half
-					// an argument object. Executing either would perform an
+					// an argument object. Executing any of these would perform an
 					// action the model did not complete, and replaying their
 					// tool_use blocks without results breaks the next request.
 					// The raw response still holds those blocks, so it goes too.
@@ -479,10 +479,10 @@ mainLoop:
 						thinkingSignature = ""
 						thoughtSignature = nil
 					}
-					if finishReason == chat.FinishReasonRefusal {
-						// A refusal voids the turn's provider state even when it
-						// carried no tool calls; a length turn keeps it unless the
-						// calls above were retracted.
+					if finishReason == chat.FinishReasonRefusal || finishReason == chat.FinishReasonSchemaEnforcementFailed {
+						// A refusal or schema enforcement failure voids the turn's
+						// provider state even when it carried no tool calls; a length
+						// turn keeps it unless the calls above were retracted.
 						providerState = nil
 					}
 				} else {

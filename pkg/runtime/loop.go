@@ -1194,6 +1194,9 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	case res.FinishReason == chat.FinishReasonRefusal:
 		slog.WarnContext(ctx, "Model refused to respond", "agent", a.Name(), "model", modelID.String(), "session_id", sess.ID)
 		events.Emit(Warning(fmt.Sprintf("Model %s refused to respond (stop reason: refusal).", modelID.String()), a.Name()))
+	case res.FinishReason == chat.FinishReasonSchemaEnforcementFailed:
+		slog.WarnContext(ctx, "Model failed schema enforcement", "agent", a.Name(), "model", modelID.String(), "session_id", sess.ID)
+		events.Emit(Warning(fmt.Sprintf("Model %s could not produce output matching the required schema (stop reason: schema_enforcement_failed).", modelID.String()), a.Name()))
 	case emptyTurn && len(res.Media) > 0:
 		slog.DebugContext(ctx, "Media-only assistant turn", "agent", a.Name(), "model", modelID.String(), "media_items", len(res.Media), "session_id", sess.ID)
 	case emptyTurn:

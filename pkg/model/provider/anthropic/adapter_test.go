@@ -78,6 +78,8 @@ func TestFinishReason(t *testing.T) {
 		{"model_context_window_exceeded with tool use seen", anthropic.StopReasonModelContextWindowExceeded, true, chat.FinishReasonLength},
 		{"refusal", anthropic.StopReasonRefusal, false, chat.FinishReasonRefusal},
 		{"refusal with tool use seen", anthropic.StopReasonRefusal, true, chat.FinishReasonRefusal},
+		{"schema_enforcement_failed", stopReasonSchemaEnforcementFailed, false, chat.FinishReasonSchemaEnforcementFailed},
+		{"schema_enforcement_failed with tool use seen", stopReasonSchemaEnforcementFailed, true, chat.FinishReasonSchemaEnforcementFailed},
 		{"missing stop reason without tool use", "", false, chat.FinishReasonStop},
 		{"missing stop reason with tool use", "", true, chat.FinishReasonToolCalls},
 		{"unknown stop reason falls back to tool use flag", "pause_turn", true, chat.FinishReasonToolCalls},

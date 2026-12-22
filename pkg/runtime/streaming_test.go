@@ -158,6 +158,64 @@ func TestHandleStream_RefusalDropsPartialToolCalls(t *testing.T) {
 	assert.True(t, res.Stopped, "a refusal ends the turn")
 }
 
+// TestHandleStream_SchemaEnforcementFailedDropsToolCallsAndProviderState verifies
+// that a turn ending with schema_enforcement_failed retracts streamed tool calls
+// and drops provider state, stopping the turn instead of executing partial calls.
+func TestHandleStream_SchemaEnforcementFailedDropsToolCallsAndProviderState(t *testing.T) {
+	t.Parallel()
+
+	const finishSchemaFailed = chat.FinishReasonSchemaEnforcementFailed
+
+	t.Run("with tool calls", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().
+			AddToolCallName("call_1", "write_file").
+			AddToolCallArguments("call_1", `{"path":"/tmp/x"`).
+			AddStopWithProviderState(finishSchemaFailed, testProviderState()).
+			Build()
+
+		a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+		sess := session.New(session.WithUserMessage("go"))
+
+		evCh := make(chan Event, 64)
+		res, err := handleStream(
+			t.Context(), nil, stream, a, nil, sess,
+			NewChannelSink(evCh), nil, testStreamIdleTimeout,
+		)
+		require.NoError(t, err)
+
+		assert.Equal(t, finishSchemaFailed, res.FinishReason)
+		assert.Empty(t, res.Calls, "tool calls from a schema_enforcement_failed turn must not be executed")
+		assert.Nil(t, res.ProviderState, "provider state from a schema_enforcement_failed turn must be dropped")
+		assert.True(t, res.Stopped, "schema_enforcement_failed ends the turn")
+	})
+
+	t.Run("without tool calls", func(t *testing.T) {
+		t.Parallel()
+
+		stream := newStreamBuilder().
+			AddContent(`{"partial":`).
+			AddStopWithProviderState(finishSchemaFailed, testProviderState()).
+			Build()
+
+		a := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: stream}))
+		sess := session.New(session.WithUserMessage("go"))
+
+		evCh := make(chan Event, 64)
+		res, err := handleStream(
+			t.Context(), nil, stream, a, nil, sess,
+			NewChannelSink(evCh), nil, testStreamIdleTimeout,
+		)
+		require.NoError(t, err)
+
+		assert.Equal(t, finishSchemaFailed, res.FinishReason)
+		assert.Empty(t, res.Calls)
+		assert.Nil(t, res.ProviderState, "provider state from a schema_enforcement_failed turn must be dropped")
+		assert.True(t, res.Stopped, "schema_enforcement_failed ends the turn")
+	})
+}
+
 // TestHandleStream_LengthDropsTruncatedToolCalls guards the turn that ends with
 // finish_reason "length" while a tool call is still streaming. The arguments are
 // cut off mid-object, so executing the call would run a tool with half an

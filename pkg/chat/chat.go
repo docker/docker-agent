@@ -197,6 +197,9 @@ const (
 	// FinishReasonRefusal means the model refused to answer (e.g. Anthropic's
 	// safety classifiers ended the turn with stop_reason "refusal")
 	FinishReasonRefusal FinishReason = "refusal"
+	// FinishReasonSchemaEnforcementFailed means the model could not produce
+	// output matching the requested JSON schema or strict tool schema.
+	FinishReasonSchemaEnforcementFailed FinishReason = "schema_enforcement_failed"
 	// FinishReasonNull means no finish reason was provided
 	FinishReasonNull FinishReason = "null"
 )
