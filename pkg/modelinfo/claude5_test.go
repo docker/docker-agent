@@ -19,8 +19,10 @@ func TestLookupClaude5(t *testing.T) {
 		{"claude-haiku-5-5", Claude5Model{CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true}},
 		{"claude-opus-5", Claude5Model{CanDisableThinking: true}},
 		{"claude-opus-5-5", Claude5Model{ChecksThinkingPrefix: true}},
+		{"claude-opus-5-6", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-sonnet-5", Claude5Model{CanDisableThinking: true}},
 		{"claude-sonnet-5-5", Claude5Model{ChecksThinkingPrefix: true}},
+		{"claude-sonnet-5-6", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-fable-5", Claude5Model{}},
 		{"claude-fable-5-1", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-fable-5-2", Claude5Model{ChecksThinkingPrefix: true}},
@@ -30,11 +32,13 @@ func TestLookupClaude5(t *testing.T) {
 
 		{"anthropic.claude-opus-5-5", Claude5Model{ChecksThinkingPrefix: true}},
 		{"us.anthropic.claude-sonnet-5-5-v1:0", Claude5Model{ChecksThinkingPrefix: true}},
+		{"us.anthropic.claude-sonnet-5-6-v1:0", Claude5Model{ChecksThinkingPrefix: true}},
 		{"global.anthropic.claude-fable-5-1", Claude5Model{ChecksThinkingPrefix: true}},
 		{"global.anthropic.claude-fable-5-2", Claude5Model{ChecksThinkingPrefix: true}},
 		{"us.anthropic.claude-mythos-5-2-v1:0", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-mythos-5-2@20261101", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-opus-5-5@20261001", Claude5Model{ChecksThinkingPrefix: true}},
+		{"claude-opus-5-6@20261201", Claude5Model{ChecksThinkingPrefix: true}},
 		{"vendor/claude-fable-5-1", Claude5Model{ChecksThinkingPrefix: true}},
 		{"CLAUDE-HAIKU-5-5", Claude5Model{CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true}},
 	}
@@ -52,7 +56,7 @@ func TestLookupClaude5(t *testing.T) {
 		"claude-haiku-5",
 		"claude-haiku-4-5",
 		"claude-mythos-5-preview",
-		"claude-opus-5-6",
+		"claude-opus-5-7",
 		"claude-opus-5-5-20261001",
 		"gpt-5",
 		"",
@@ -69,7 +73,7 @@ func TestClaude5Capabilities(t *testing.T) {
 	t.Parallel()
 
 	ids := []string{
-		"claude-haiku-5-5", "claude-opus-5", "claude-opus-5-5", "claude-sonnet-5", "claude-sonnet-5-5",
+		"claude-haiku-5-5", "claude-opus-5", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5", "claude-sonnet-5-5", "claude-sonnet-5-6",
 		"claude-fable-5", "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5", "claude-mythos-5-1", "claude-mythos-5-2",
 		"us.anthropic.claude-haiku-5-5",
 	}
