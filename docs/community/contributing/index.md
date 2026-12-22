@@ -43,10 +43,12 @@ export ANTHROPIC_API_KEY=your_key_here
 | Command            | Description                                     |
 | ------------------ | ----------------------------------------------- |
 | `task build`       | Build the binary to `./bin/docker-agent`        |
+| `task build-debug` | Build the binary with DWARF debug symbols       |
+| `task quick`       | Run lint and tests on changed Go packages only  |
 | `task test`        | Run all tests (clears API keys for determinism) |
 | `task lint`        | Run golangci-lint, custom checks, and module tidiness checks |
 | `task format`      | Format code                                     |
-| `task dev`         | Run lint, test, and build in parallel           |
+| `task dev`         | Run lint, test, and build sequentially          |
 | `task build-local` | Build for local platform via Docker             |
 | `task cross`       | Cross-platform builds (all architectures)       |
 | `task generate-ts` | Regenerate the TypeScript SDK from Go types     |
@@ -70,8 +72,11 @@ apply to the provider. Catalog order affects automatic provider selection. Check
 the [models.dev ID tests](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog_test.go)
 if the provider is absent from the embedded snapshot.
 
-A typical OpenAI-compatible provider uses the existing OpenAI implementation;
-it does not need a separate client or factory.
+For an OpenAI-compatible provider, `api_type: openai` selects the client.
+Set `api_flavor: openai-compatible` for third-party providers such as Mistral,
+or `api_flavor: gateway` for multi-vendor gateways such as OpenRouter. Reserve
+`api_flavor: openai` for OpenAI, ChatGPT and Azure OpenAI. A gateway can
+still select OpenAI-specific behavior for a model qualified with `openai/`.
 
 ### Native backends
 

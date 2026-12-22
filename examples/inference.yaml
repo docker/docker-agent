@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  inference_model:
+    provider: inference
+    model: glm-5.3
+
+agents:
+  root:
+    model: inference_model
+    description: Assistant using Inference.net
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

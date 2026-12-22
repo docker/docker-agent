@@ -33,9 +33,9 @@ func NewProvider(cfg *latest.HarnessConfig) (baseharness.Provider, error) {
 	case TypeClaudeCode:
 		return newClaudeCodeProvider(cfg), nil
 	case TypeCodex:
-		return codex.New(cfg.Model), nil
+		return newCodexProvider(cfg), nil
 	case TypePi:
-		return pi.New(cfg.Model), nil
+		return newPiProvider(cfg), nil
 	case TypeOpenCode:
 		return newOpenCodeProvider(cfg), nil
 	case TypeCommandCode:
@@ -53,6 +53,22 @@ func newClaudeCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {
 		opts = append(opts, claudecode.WithEffort(claudecode.Effort(cfg.Effort)))
 	}
 	return claudecode.New(cfg.Model, opts...)
+}
+
+func newCodexProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []codex.Option
+	if cfg.Effort != "" {
+		opts = append(opts, codex.WithEffort(baseharness.Effort(cfg.Effort)))
+	}
+	return codex.New(cfg.Model, opts...)
+}
+
+func newPiProvider(cfg *latest.HarnessConfig) baseharness.Provider {
+	var opts []pi.Option
+	if cfg.Effort != "" {
+		opts = append(opts, pi.WithEffort(baseharness.Effort(cfg.Effort)))
+	}
+	return pi.New(cfg.Model, opts...)
 }
 
 func newCommandCodeProvider(cfg *latest.HarnessConfig) baseharness.Provider {

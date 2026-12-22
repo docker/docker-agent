@@ -56,22 +56,30 @@ func (m *model) stickyUserMessageIndex(startLine int) int {
 	if len(m.lineOffsets) == 0 || len(m.messages) != len(m.lineOffsets) {
 		return -1
 	}
-	firstBelow := sort.Search(len(m.lineOffsets), func(i int) bool {
-		return m.lineOffsets[i] >= startLine
-	})
+	// Keep the Work disclosure visible and clickable when it occupies the top row.
+	if _, _, rows := m.stickyWorkAtOffset(startLine); rows.inset > 0 {
+		return -1
+	}
+	if item, ok := m.compactWorkRangeAt(startLine); ok && item.start == startLine {
+		return -1
+	}
+	offsets := m.displayOffsets()
+	firstBelow := sort.SearchInts(offsets, startLine)
 
 	idx := -1
-	for i := firstBelow - 1; i >= 0; i-- {
+	for pos := firstBelow - 1; pos >= 0; pos-- {
+		i := m.displaySource(pos)
 		if m.messages[i].Type == types.MessageTypeUser {
 			idx = i
 			break
 		}
 	}
-	if idx < 0 || m.messageEnd(idx) > startLine {
+	if idx < 0 || m.compactWorkSourceEnd(idx) > startLine {
 		return -1
 	}
 
-	for i := firstBelow; i < len(m.messages); i++ {
+	for pos := firstBelow; pos < len(m.messages); pos++ {
+		i := m.displaySource(pos)
 		if m.messages[i].Type == types.MessageTypeUser {
 			if m.lineOffsets[i] <= startLine+1 {
 				return -1
@@ -80,13 +88,6 @@ func (m *model) stickyUserMessageIndex(startLine int) int {
 		}
 	}
 	return idx
-}
-
-func (m *model) messageEnd(index int) int {
-	if index+1 < len(m.lineOffsets) {
-		return m.lineOffsets[index+1]
-	}
-	return m.totalHeight
 }
 
 func firstNonEmptyLine(s string) string {

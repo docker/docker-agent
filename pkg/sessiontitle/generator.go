@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -21,12 +23,20 @@ import (
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 )
 
 const (
 	systemPrompt     = "You are a helpful AI assistant that generates concise, descriptive titles for conversations. You will be given up to 2 recent user messages and asked to create a single-line title that captures the main topic. Never use newlines or line breaks in your response."
 	userPromptFormat = "Based on the following recent user messages from a conversation with an AI assistant, generate a short, descriptive title (maximum 50 characters) that captures the main topic or purpose of the conversation. Return ONLY the title text on a single line, nothing else. Do not include any newlines, explanations, or formatting.\n\nRecent user messages:\n%s\n\n"
+
+	refineSystemPrompt = "You are a helpful AI assistant that maintains concise, descriptive titles for conversations. Given the current title, the original user request, and recent user and assistant messages, decide whether the current title still accurately captures the main topic. If it is still accurate, reply with KEEP. Otherwise, reply with a single-line replacement title (maximum 50 characters) and nothing else. Never use newlines, quotes, or explanations."
+	refineKeepToken    = "KEEP"
+
+	// MaxAutoCandidates caps how many fallback candidates a single automatic
+	// generation or refinement attempt may invoke (3 attempts * 2 <= 6 calls).
+	MaxAutoCandidates = 2
 
 	// Gemini 3 may still consume a small hidden reasoning budget even when
 	// thinking is disabled. The visible title is capped separately at 50 chars.
@@ -36,6 +46,16 @@ const (
 	// Title generation should be quick since we disable thinking and use low max_tokens.
 	// If the API is slow or hanging (e.g., due to server-side thinking), we should timeout.
 	titleGenerationTimeout = 30 * time.Second
+
+	// Bounded prompt limits keep input token cost small even for long
+	// conversations or large pasted user messages.
+	maxInitialUserMessages  = 4
+	maxInitialMessageRunes  = 400
+	maxRefineTitleRunes     = 100
+	maxRefineAnchorRunes    = 400
+	maxRefineRecentMessages = 6
+	maxRefineMessageRunes   = 350
+	maxRefineTotalRunes     = 1600
 )
 
 // Completer answers a one-shot prompt outside docker-agent's model providers,
@@ -82,6 +102,28 @@ func NewFromCompleters(completers ...Completer) *Generator {
 	return &Generator{completers: usable}
 }
 
+// SupportsRefinement reports whether this generator can perform bounded
+// automatic title refinement. Only direct model providers are eligible;
+// external coding harness completers are excluded.
+func (g *Generator) SupportsRefinement() bool {
+	return g != nil && len(g.models) > 0
+}
+
+// BuildInitialMessages extracts trimmed plain-text user messages from a
+// conversation for initial title generation or manual regeneration.
+func BuildInitialMessages(messages []chat.Message) []string {
+	var out []string
+	for i := range messages {
+		if messages[i].Role != chat.MessageRoleUser {
+			continue
+		}
+		if text := session.TitleMessageText(&messages[i]); text != "" {
+			out = append(out, text)
+		}
+	}
+	return out
+}
+
 // Generate produces a title for a session based on the provided user messages.
 // It performs one-shot LLM calls directly via the provider's
 // CreateChatCompletionStream, avoiding the overhead of spinning up a nested
@@ -89,10 +131,25 @@ func NewFromCompleters(completers ...Completer) *Generator {
 // after models.
 // Returns an empty string if no candidates or messages are configured.
 func (g *Generator) Generate(ctx context.Context, sessionID string, userMessages []string) (title string, err error) {
-	if g == nil || g.candidateCount() == 0 || len(userMessages) == 0 {
+	return g.generate(ctx, sessionID, userMessages, g.candidateCount())
+}
+
+// GenerateAuto is like Generate but caps fallback candidates to MaxAutoCandidates
+// so automatic title attempts stay within the per-session call budget.
+func (g *Generator) GenerateAuto(ctx context.Context, sessionID string, userMessages []string) (title string, err error) {
+	return g.generate(ctx, sessionID, userMessages, min(g.candidateCount(), MaxAutoCandidates))
+}
+
+func (g *Generator) generate(ctx context.Context, sessionID string, userMessages []string, maxCandidates int) (title string, err error) {
+	bounded := boundInitialUserMessages(userMessages)
+	if maxCandidates == 0 || len(bounded) == 0 {
 		return "", nil
 	}
 
+	return g.runCandidates(ctx, sessionID, "sessiontitle.generate", maxCandidates, buildPrompt(bounded))
+}
+
+func (g *Generator) runCandidates(ctx context.Context, sessionID, spanName string, maxCandidates int, prompt []chat.Message) (title string, err error) {
 	// Title generation runs outside the run loop, so the session ID
 	// is not yet on ctx. Stamp it here so the gateway-bound LLM calls
 	// below carry `X-Cagent-Session-Id` and remain attributable to
@@ -105,11 +162,11 @@ func (g *Generator) Generate(ctx context.Context, sessionID string, userMessages
 	// the provider decorator.
 	ctx, span := otel.Tracer("github.com/docker/docker-agent/pkg/sessiontitle").Start(
 		ctx,
-		"sessiontitle.generate",
+		spanName,
 		trace.WithSpanKind(trace.SpanKindInternal),
 		trace.WithAttributes(
 			attribute.String(genai.AttrConversationID, sessionID),
-			attribute.Int("cagent.sessiontitle.candidate_count", g.candidateCount()),
+			attribute.Int("cagent.sessiontitle.candidate_count", maxCandidates),
 		),
 	)
 	defer func() {
@@ -124,18 +181,13 @@ func (g *Generator) Generate(ctx context.Context, sessionID string, userMessages
 	ctx, cancel := context.WithTimeout(ctx, titleGenerationTimeout)
 	defer cancel()
 
-	slog.DebugContext(ctx, "Generating title for session", "session_id", sessionID, "message_count", len(userMessages))
-
 	var errs []error
-	for idx := range g.candidateCount() {
-		// Assign to the named-return `err` so a context cancellation
-		// is observed by the deferred span closure as a recorded
-		// error rather than silently slipping through.
-		if err = ctx.Err(); err != nil { //nolint:gocritic // assigns to named return `err` for deferred span observability
+	for idx := range maxCandidates {
+		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 
-		title, name, err := g.attempt(ctx, idx, userMessages)
+		title, name, err := g.attempt(ctx, idx, prompt)
 		if err == nil {
 			slog.DebugContext(ctx, "Generated session title", "session_id", sessionID, "title", title, "model", name)
 			return title, nil
@@ -152,23 +204,64 @@ func (g *Generator) Generate(ctx context.Context, sessionID string, userMessages
 			"error", err)
 	}
 
-	return "", fmt.Errorf("all %d title model(s) failed: %w", g.candidateCount(), errors.Join(errs...))
+	return "", fmt.Errorf("all %d title model(s) failed: %w", maxCandidates, errors.Join(errs...))
+}
+
+// Refine evaluates whether an automatically generated title still matches the
+// conversation using bounded plain-text context (current title, original request,
+// and recent user/assistant turns). If still accurate, changed is false.
+func (g *Generator) Refine(ctx context.Context, sessionID, currentTitle string, messages []chat.Message) (title string, changed bool, err error) {
+	trimmedTitle := strings.TrimSpace(currentTitle)
+	if !g.SupportsRefinement() || trimmedTitle == "" {
+		return "", false, nil
+	}
+
+	var originalPrompt string
+	var recent []chat.Message
+	for i := range messages {
+		if messages[i].Role != chat.MessageRoleUser && messages[i].Role != chat.MessageRoleAssistant {
+			continue
+		}
+		text := session.TitleMessageText(&messages[i])
+		if text == "" {
+			continue
+		}
+		if messages[i].Role == chat.MessageRoleUser && originalPrompt == "" {
+			originalPrompt = truncateRunes(text, maxRefineAnchorRunes)
+		}
+		recent = append(recent, chat.Message{Role: messages[i].Role, Content: text})
+	}
+	boundedRecent := boundRefineMessages(recent)
+	if originalPrompt == "" && len(boundedRecent) == 0 {
+		return trimmedTitle, false, nil
+	}
+
+	prompt := buildRefinePrompt(truncateRunes(trimmedTitle, maxRefineTitleRunes), originalPrompt, boundedRecent)
+	candidate, err := g.runCandidates(ctx, sessionID, "sessiontitle.refine", min(len(g.models), MaxAutoCandidates), prompt)
+	if err != nil {
+		return "", false, err
+	}
+	title, changed = parseRefineResponse(trimmedTitle, candidate)
+	return title, changed, nil
 }
 
 func (g *Generator) candidateCount() int {
+	if g == nil {
+		return 0
+	}
 	return len(g.models) + len(g.completers)
 }
 
 // attempt asks the idx-th candidate for a title, models first, and returns
 // the candidate's name for logs.
-func (g *Generator) attempt(ctx context.Context, idx int, userMessages []string) (title, name string, err error) {
+func (g *Generator) attempt(ctx context.Context, idx int, prompt []chat.Message) (title, name string, err error) {
 	if idx < len(g.models) {
 		model := g.models[idx]
-		title, err = generateOnce(ctx, model, buildPrompt(userMessages))
+		title, err = generateOnce(ctx, model, prompt)
 		return title, model.ID().String(), err
 	}
 	c := g.completers[idx-len(g.models)]
-	title, err = completeOnce(ctx, c, buildUserPrompt(userMessages))
+	title, err = completeOnce(ctx, c, prompt[1].Content)
 	return title, c.Name(), err
 }
 
@@ -259,6 +352,92 @@ func buildUserPrompt(userMessages []string) string {
 		fmt.Fprintf(&formatted, "%d. %s\n", i+1, msg)
 	}
 	return fmt.Sprintf(userPromptFormat, formatted.String())
+}
+
+func buildRefinePrompt(currentTitle, originalPrompt string, recent []chat.Message) []chat.Message {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Current title: %s\n\n", currentTitle)
+	if originalPrompt != "" {
+		fmt.Fprintf(&b, "Original request:\n%s\n\n", originalPrompt)
+	}
+	if len(recent) > 0 {
+		b.WriteString("Recent conversation:\n")
+		for _, msg := range recent {
+			label := "User"
+			if msg.Role == chat.MessageRoleAssistant {
+				label = "Assistant"
+			}
+			fmt.Fprintf(&b, "%s: %s\n", label, msg.Content)
+		}
+		b.WriteString("\n")
+	}
+	fmt.Fprintf(&b, "If the current title is still accurate, respond with exactly: %s\n", refineKeepToken)
+	b.WriteString("Otherwise, return ONLY a new short, descriptive title (maximum 50 characters) on a single line.")
+	return []chat.Message{
+		{Role: chat.MessageRoleSystem, Content: refineSystemPrompt},
+		{Role: chat.MessageRoleUser, Content: b.String()},
+	}
+}
+
+func parseRefineResponse(currentTitle, candidate string) (string, bool) {
+	normalized := strings.TrimSpace(strings.Trim(candidate, `"'`+"`"+`.`))
+	if strings.EqualFold(normalized, refineKeepToken) || strings.TrimSpace(candidate) == strings.TrimSpace(currentTitle) {
+		return strings.TrimSpace(currentTitle), false
+	}
+	return candidate, true
+}
+
+func boundInitialUserMessages(userMessages []string) []string {
+	// Keep the original request and the most recent follow-ups.
+	selected := make([]string, 0, maxInitialUserMessages)
+	for _, msg := range userMessages {
+		text := strings.TrimSpace(msg)
+		if text == "" {
+			continue
+		}
+		if len(selected) == maxInitialUserMessages {
+			selected = slices.Delete(selected, 1, 2)
+		}
+		selected = append(selected, text)
+	}
+	for i, text := range selected {
+		selected[i] = truncateRunes(text, maxInitialMessageRunes)
+	}
+	return selected
+}
+
+func boundRefineMessages(messages []chat.Message) []chat.Message {
+	if len(messages) > maxRefineRecentMessages {
+		messages = messages[len(messages)-maxRefineRecentMessages:]
+	}
+	remaining := maxRefineTotalRunes
+	kept := make([]chat.Message, 0, len(messages))
+	for i := len(messages) - 1; i >= 0 && remaining > 0; i-- {
+		text := truncateRunes(messages[i].Content, min(maxRefineMessageRunes, remaining))
+		if text == "" {
+			continue
+		}
+		kept = append(kept, chat.Message{Role: messages[i].Role, Content: text})
+		remaining -= utf8.RuneCountInString(text)
+	}
+	slices.Reverse(kept)
+	return kept
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	// Stop scanning as soon as the limit is exceeded, even for large pasted inputs.
+	last := 0
+	for i := range s {
+		if maxRunes == 0 {
+			return s[:last] + "…"
+		}
+		last = i
+		maxRunes--
+	}
+	return s
 }
 
 // sanitizeTitle returns the first non-empty trimmed line of title, with any

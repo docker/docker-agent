@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/paths"
 )
 
@@ -1319,6 +1320,18 @@ func TestConfig_HooksRoundTrip(t *testing.T) {
 	assert.Contains(t, string(reloaded), "pre_compact:")
 }
 
+func TestConfig_MarkdownTransformersRoundTrip(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	configs := []markdowntransform.Config{{Command: "python3 emphasis.py", TimeoutMS: 250, WorkingDir: "/tmp", Env: map[string]string{"STYLE": "color"}}}
+	original := &Config{Settings: &Settings{MarkdownTransformers: configs}}
+	require.NoError(t, original.saveTo(path))
+	loaded, err := loadFrom(path, "")
+	require.NoError(t, err)
+	require.NotNil(t, loaded.Settings)
+	assert.Equal(t, configs, loaded.Settings.MarkdownTransformers)
+}
+
 func TestConfig_Settings_HooksEmpty(t *testing.T) {
 	t.Parallel()
 
@@ -1672,6 +1685,34 @@ func TestConfig_Settings_SafetyRestricted(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, latest.SafetyModeRestricted, cfg.GetSettings().Safety)
 	assert.Equal(t, latest.SafetyModeRestricted, cfg.GetSettings().GetSafety())
+}
+
+func TestConfig_Settings_LeanSessionMessages(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, DefaultLeanSessionMessages, (*Settings)(nil).GetLeanSessionMessages())
+	assert.Equal(t, DefaultLeanSessionMessages, (&Settings{}).GetLeanSessionMessages())
+	assert.Equal(t, DefaultLeanSessionMessages, (&Settings{LeanSessionMessages: new(-5)}).GetLeanSessionMessages())
+	assert.Equal(t, 0, (&Settings{LeanSessionMessages: new(0)}).GetLeanSessionMessages())
+	assert.Equal(t, 50, (&Settings{LeanSessionMessages: new(50)}).GetLeanSessionMessages())
+
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+
+	// Explicit 0 ("load all") must survive Save/Load round-trip.
+	cfg := &Config{Settings: &Settings{LeanSessionMessages: new(0)}}
+	require.NoError(t, cfg.saveTo(configFile))
+	loaded, err := loadFrom(configFile, "")
+	require.NoError(t, err)
+	require.NotNil(t, loaded.GetSettings().LeanSessionMessages)
+	assert.Equal(t, 0, loaded.GetSettings().GetLeanSessionMessages())
+
+	// Positive value round-trips.
+	cfg = &Config{Settings: &Settings{LeanSessionMessages: new(75)}}
+	require.NoError(t, cfg.saveTo(configFile))
+	loaded, err = loadFrom(configFile, "")
+	require.NoError(t, err)
+	assert.Equal(t, 75, loaded.GetSettings().GetLeanSessionMessages())
 }
 
 func TestConfig_Settings_InvalidSafetyFailsLoad(t *testing.T) {

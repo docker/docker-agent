@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
 	"uuid"
 
@@ -17,6 +18,12 @@ import (
 
 // customEventPrefix namespaces the runtime events forwarded as AG-UI CUSTOM.
 const customEventPrefix = "docker-agent."
+
+const (
+	// maxWarnings bounds the warnings about its input a run starts with.
+	maxWarnings     = 32
+	omittedWarnings = "%d more warning(s) omitted"
+)
 
 const (
 	errorCodeCanceled = "canceled"
@@ -75,8 +82,11 @@ type translator struct {
 	abandoning bool
 	// lastError is reported when the run stops: not every error ends a run.
 	lastError *runtime.ErrorEvent
-	// warnings are sent once the run starts.
-	warnings []*runtime.WarningEvent
+	// warnings are sent once the run starts: of those about the input, the
+	// first maxWarnings, then the count of the others.
+	warnings        []*runtime.WarningEvent
+	inputWarnings   int
+	omittedWarnings int
 
 	text      streamedMessage
 	reasoning streamedMessage
@@ -98,6 +108,12 @@ type translator struct {
 	// later run maps the wire IDs the client answers. Nil stores nothing.
 	saveCalls func([]callRecord) error
 	saved     bool
+
+	// state streams the shared state's changes; nil streams none.
+	state *sharedState
+
+	// usage sums the model responses of the run, for its terminal event.
+	usage runUsage
 }
 
 // callRecord is a tool call a run streamed, as the thread stores it.
@@ -202,7 +218,7 @@ func newAbandonTranslator(sessionID, threadID, runID string, paused pausedCalls)
 // result, the calls it left get theirs.
 func (t *translator) stored(a *answers) {
 	for _, w := range a.warnings {
-		t.warn(w)
+		t.warnInput(w)
 	}
 	for _, wire := range a.answered {
 		if idx := slices.IndexFunc(t.calls, func(c *invocation) bool { return c.id == wire }); idx >= 0 {
@@ -407,6 +423,12 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		if call == nil {
 			out, call = t.startToolCall(out, e.AgentName, id, e.ToolDefinition.Name)
 		}
+		out = t.endToolCall(out, call)
+		// A change streams before the result of the call that made it, after
+		// those applied before it.
+		if seq, ok := t.changeOf(id); ok {
+			out = t.flushState(out, seq)
+		}
 		out = t.answerToolCall(out, call, cmp.Or(e.Response, emptyToolResult))
 
 	case *runtime.AgentSwitchingEvent:
@@ -422,7 +444,12 @@ func (t *translator) translate(event runtime.Event) []events.Event {
 		out = t.finishStep(out, e.FromAgent)
 
 	case *runtime.TokenUsageEvent:
+		t.usage.add(e)
 		out = t.custom(e.Type, e)
+	case *runtime.SessionSummaryEvent:
+		t.usage.addCompaction(e)
+	case *runtime.EvaluationUsageEvent:
+		t.usage.addEvaluation(e)
 	case *runtime.WarningEvent:
 		out = t.custom(e.Type, e)
 	case *runtime.SessionTitleEvent:
@@ -478,7 +505,12 @@ func (t *translator) start(out []events.Event) []events.Event {
 		return out
 	}
 	t.started = true
-	out = append(out, events.NewRunStartedEvent(t.threadID, t.runID))
+	out = append(out, newRunStartedEvent(t.threadID, t.runID))
+	if t.omittedWarnings > 0 {
+		omitted := fmt.Sprintf(omittedWarnings, t.omittedWarnings)
+		t.warnings = append(t.warnings, &runtime.WarningEvent{Type: "warning", Message: omitted, SessionID: t.sessionID})
+		t.omittedWarnings = 0
+	}
 	for _, w := range t.warnings {
 		out = append(out, events.NewCustomEvent(customEventPrefix+w.Type, events.WithValue(w)))
 	}
@@ -497,7 +529,7 @@ func (t *translator) start(out []events.Event) []events.Event {
 }
 
 func (t *translator) finish() []events.Event {
-	out := t.closeMessages(t.start(nil))
+	out := t.flushState(t.closeMessages(t.start(nil)), math.MaxInt)
 	// A successful run leaves no call for the client to answer but its own.
 	var pending []string
 	for _, call := range t.calls {
@@ -517,13 +549,14 @@ func (t *translator) finish() []events.Event {
 		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
 	}
 	t.done = true
-	if len(pending) == 0 {
-		return append(out, events.NewRunFinishedEvent(t.threadID, t.runID))
+	opts := []events.RunFinishedOption{events.WithUsage(t.usage.entries())}
+	if len(pending) > 0 {
+		opts = append(opts, events.WithOutcome(events.RunFinishedOutcome{
+			Type:               events.RunFinishedOutcomeTypeSuccess,
+			PendingToolCallIDs: pending,
+		}))
 	}
-	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithOutcome(events.RunFinishedOutcome{
-		Type:               events.RunFinishedOutcomeTypeSuccess,
-		PendingToolCallIDs: pending,
-	})))
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, opts...))
 }
 
 // save stores the calls the run streamed, if it streamed any, once.
@@ -542,7 +575,7 @@ func (t *translator) save() error {
 // interrupt ends the run paused on in. Its pending tool calls are ended but
 // get no result: the resumed run sends them.
 func (t *translator) interrupt(interrupts []types.Interrupt) []events.Event {
-	out := t.closeAll(t.start(nil))
+	out := t.flushState(t.closeAll(t.start(nil)), math.MaxInt)
 	if err := t.save(); err != nil {
 		// The answers to its frontend calls could not be mapped after a restart.
 		slog.Warn("Failed to store the AG-UI tool calls of an interrupted run", "thread_id", t.threadID, "error", err)
@@ -551,7 +584,7 @@ func (t *translator) interrupt(interrupts []types.Interrupt) []events.Event {
 		out = append(out, events.NewCustomEvent(customEventPrefix+t.lastError.Type, events.WithValue(t.lastError)))
 	}
 	t.done = true
-	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome(interrupts)))
+	return append(out, events.NewRunFinishedEventWithOptions(t.threadID, t.runID, events.WithInterruptOutcome(interrupts), events.WithUsage(t.usage.entries())))
 }
 
 func (t *translator) fail(message, code string) []events.Event {
@@ -559,9 +592,9 @@ func (t *translator) fail(message, code string) []events.Event {
 	if err := t.save(); err != nil {
 		slog.Warn("Failed to store the AG-UI tool calls of a failed run", "thread_id", t.threadID, "error", err)
 	}
-	out := t.closeAll(t.start(nil))
+	out := t.flushState(t.closeAll(t.start(nil)), math.MaxInt)
 	t.done = true
-	return append(out, events.NewRunErrorEvent(message, events.WithErrorCode(code), events.WithRunID(t.runID)))
+	return append(out, events.NewRunErrorEvent(message, events.WithErrorCode(code), events.WithRunID(t.runID), events.WithErrorUsage(t.usage.entries())))
 }
 
 // failWithLastError prefers the runtime's own error over the defaults.
@@ -581,6 +614,45 @@ func (t *translator) closeAll(out []events.Event) []events.Event {
 		out = t.finishStep(out, t.steps[len(t.steps)-1])
 	}
 	return out
+}
+
+// changeOf returns the pending state change of the call id, if any.
+func (t *translator) changeOf(id string) (int, bool) {
+	if t.state == nil {
+		return 0, false
+	}
+	return t.state.changeOf(id)
+}
+
+// flushState streams the state changes up to the change upTo, in order.
+func (t *translator) flushState(out []events.Event, upTo int) []events.Event {
+	if t.state == nil {
+		return out
+	}
+	return append(out, stateEvents(t.state.take(upTo))...)
+}
+
+// delivered tells the state that ev, if it is one of its changes, was written:
+// a change that was not is streamed again by the resume of a paused run.
+func (t *translator) delivered(ev events.Event) {
+	if t.state == nil {
+		return
+	}
+	if kind := ev.Type(); kind == events.EventTypeStateDelta || kind == events.EventTypeStateSnapshot {
+		t.state.delivered()
+	}
+}
+
+// warnInput warns about the input. A client chooses how many messages and
+// parts are dropped: past the bound they are counted, and leave room for the
+// server's own notices.
+func (t *translator) warnInput(message string) {
+	if t.inputWarnings >= maxWarnings {
+		t.omittedWarnings++
+		return
+	}
+	t.inputWarnings++
+	t.warn(message)
 }
 
 func (t *translator) warn(message string) {

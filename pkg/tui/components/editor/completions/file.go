@@ -19,9 +19,8 @@ type fileCompletion struct {
 	ctx  func() context.Context
 	root string
 
-	mu     sync.Mutex
-	items  []completion.Item
-	loaded bool
+	mu    sync.Mutex
+	items []completion.Item
 }
 
 func NewFileCompletion(ctx context.Context) Completion {
@@ -45,179 +44,77 @@ func (c *fileCompletion) Trigger() string {
 }
 
 func (c *fileCompletion) Items() []completion.Item {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	return c.load(c.ctx(), true)
+}
 
-	// Return cached items if already loaded
-	if c.loaded {
-		return c.items
+// LoadFileItems runs in the caller's worker. Custom async loaders retain their channel API.
+func LoadFileItems(ctx context.Context, loader AsyncLoader, full bool) []completion.Item {
+	if c, ok := loader.(*fileCompletion); ok {
+		return c.load(ctx, full)
 	}
-
-	// Try to create VCS matcher for current directory
-	vcsMatcher, _ := fsx.NewVCSMatcher(c.root)
-
-	// Prepare shouldIgnore function
-	var shouldIgnore func(string) bool
-	if vcsMatcher != nil {
-		shouldIgnore = vcsMatcher.ShouldIgnore
+	if full {
+		return <-loader.LoadItemsAsync(ctx)
 	}
+	return <-loader.LoadInitialItemsAsync(ctx)
+}
 
-	// Use bounded walker to avoid scanning huge directories
-	files, err := fsx.WalkFiles(c.ctx(), c.root, fsx.WalkFilesOptions{
-		ShouldIgnore: shouldIgnore,
-	})
-	if err != nil {
-		// Do not mark as loaded on error, allow retry
+func (c *fileCompletion) load(ctx context.Context, full bool) []completion.Item {
+	if ctx.Err() != nil {
 		return nil
 	}
-
-	// Sort files by name
-	slices.Sort(files)
-
-	items := make([]completion.Item, len(files))
-	for i, f := range files {
-		items[i] = completion.Item{
-			Label: f,
-			Value: "@" + f,
-		}
+	c.mu.Lock()
+	cached := c.items
+	c.mu.Unlock()
+	if cached != nil {
+		return cached
 	}
 
-	c.items = items
-	c.loaded = true
+	var opts fsx.WalkFilesOptions
+	if !full {
+		opts.MaxFiles = initialMaxFiles
+		opts.MaxDepth = initialMaxDepth
+	}
+	if matcher, _ := fsx.NewVCSMatcher(c.root); matcher != nil {
+		opts.ShouldIgnore = matcher.ShouldIgnore
+	}
 
-	return c.items
-}
-
-// LoadInitialItemsAsync loads a shallow set of items quickly for immediate display.
-// It scans 2 levels deep with a max of 100 files for a snappy initial UX.
-func (c *fileCompletion) LoadInitialItemsAsync(ctx context.Context) <-chan []completion.Item {
-	ch := make(chan []completion.Item, 1)
-
-	go func() {
-		defer close(ch)
-
-		// Check if we already have full items cached
-		c.mu.Lock()
-		if c.loaded {
-			items := c.items
-			c.mu.Unlock()
-			select {
-			case ch <- items:
-			case <-ctx.Done():
-			}
-			return
-		}
-		c.mu.Unlock()
-
-		// Try to create VCS matcher for current directory
-		vcsMatcher, _ := fsx.NewVCSMatcher(c.root)
-
-		var shouldIgnore func(string) bool
-		if vcsMatcher != nil {
-			shouldIgnore = vcsMatcher.ShouldIgnore
-		}
-
-		// Shallow scan: 2 levels deep, max 100 files
-		files, err := fsx.WalkFiles(ctx, c.root, fsx.WalkFilesOptions{
-			MaxFiles:     initialMaxFiles,
-			MaxDepth:     initialMaxDepth,
-			ShouldIgnore: shouldIgnore,
-		})
-		if err != nil || ctx.Err() != nil {
-			select {
-			case ch <- nil:
-			case <-ctx.Done():
-			}
-			return
-		}
-
-		// Sort files by name
-		slices.Sort(files)
-
-		items := make([]completion.Item, len(files))
-		for i, f := range files {
-			items[i] = completion.Item{
-				Label: f,
-				Value: "@" + f,
-			}
-		}
-
-		// Don't cache initial items - we'll cache full items later
-		select {
-		case ch <- items:
-		case <-ctx.Done():
-		}
-	}()
-
-	return ch
-}
-
-// LoadItemsAsync loads all file items in a background goroutine with context support.
-// It returns a channel that receives the items when loading is complete.
-func (c *fileCompletion) LoadItemsAsync(ctx context.Context) <-chan []completion.Item {
-	ch := make(chan []completion.Item, 1)
-
-	go func() {
-		defer close(ch)
-
-		c.mu.Lock()
-		// Return cached items if already loaded
-		if c.loaded {
-			items := c.items
-			c.mu.Unlock()
-			select {
-			case ch <- items:
-			case <-ctx.Done():
-			}
-			return
-		}
-		c.mu.Unlock()
-
-		// Try to create VCS matcher for current directory
-		vcsMatcher, _ := fsx.NewVCSMatcher(c.root)
-
-		// Prepare shouldIgnore function
-		var shouldIgnore func(string) bool
-		if vcsMatcher != nil {
-			shouldIgnore = vcsMatcher.ShouldIgnore
-		}
-
-		// Full scan with default limits
-		files, err := fsx.WalkFiles(ctx, c.root, fsx.WalkFilesOptions{
-			ShouldIgnore: shouldIgnore,
-		})
-		if err != nil || ctx.Err() != nil {
-			// Return nil on error or cancellation
-			select {
-			case ch <- nil:
-			case <-ctx.Done():
-			}
-			return
-		}
-
-		// Sort files by name
-		slices.Sort(files)
-
-		items := make([]completion.Item, len(files))
-		for i, f := range files {
-			items[i] = completion.Item{
-				Label: f,
-				Value: "@" + f,
-			}
-		}
-
-		// Cache the results
+	files, err := fsx.WalkFiles(ctx, c.root, opts)
+	if err != nil || ctx.Err() != nil {
+		return nil
+	}
+	slices.Sort(files)
+	items := make([]completion.Item, len(files))
+	for i, f := range files {
+		items[i] = completion.Item{Label: f, Value: "@" + f}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	// A shallow scan cannot satisfy a later full search.
+	if full {
 		c.mu.Lock()
 		c.items = items
-		c.loaded = true
 		c.mu.Unlock()
+	}
+	return items
+}
 
-		select {
-		case ch <- items:
-		case <-ctx.Done():
+func (c *fileCompletion) LoadInitialItemsAsync(ctx context.Context) <-chan []completion.Item {
+	return c.loadAsync(ctx, false)
+}
+
+func (c *fileCompletion) LoadItemsAsync(ctx context.Context) <-chan []completion.Item {
+	return c.loadAsync(ctx, true)
+}
+
+func (c *fileCompletion) loadAsync(ctx context.Context, full bool) <-chan []completion.Item {
+	ch := make(chan []completion.Item, 1)
+	go func() {
+		defer close(ch)
+		if items := c.load(ctx, full); ctx.Err() == nil {
+			ch <- items
 		}
 	}()
-
 	return ch
 }
 

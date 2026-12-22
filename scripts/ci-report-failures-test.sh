@@ -283,7 +283,10 @@ if grep -q 'run view\|log-failed' "$TMP/capture/calls"; then
   exit 1
 fi
 grep -q -- '--type Bug' "$TMP/capture/calls"
-grep -q -- '--assignee dgageot' "$TMP/capture/calls"
+if grep -q -- '--assignee' "$TMP/capture/calls"; then
+  echo 'reporter must not assign flaky-test issues by default' >&2
+  exit 1
+fi
 grep -q -- '--label flaky-test\\,automated\\,area/testing\\,status/needs-triage\\,area/ci' "$TMP/capture/calls"
 
 rm -f "$TMP/capture"/*

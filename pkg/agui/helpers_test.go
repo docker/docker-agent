@@ -209,6 +209,7 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 	srv := newServer(tm, "root", store, servesafety.Resolved{Policy: policy}, testWorkspaceRoot)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 
@@ -392,9 +393,10 @@ func readEvents(r io.Reader, onEvent func(wireEvent)) ([]wireEvent, error) {
 }
 
 // render turns wire events into comparable lines such as
-// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events and timestamps
-// are dropped, and runtime-generated message IDs are replaced by m1, m2, ...
-// in order of appearance.
+// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events, timestamps,
+// the version declaration and token usage (see conformance_test.go) are
+// dropped, and runtime-generated message IDs are replaced by m1, m2, ... in
+// order of appearance.
 func render(events []wireEvent) []string {
 	aliases := map[string]string{}
 	alias := func(id string) string {
@@ -418,7 +420,7 @@ func render(events []wireEvent) []string {
 		}
 		keys := make([]string, 0, len(event))
 		for key := range event {
-			if key != "type" && key != "timestamp" {
+			if key != "type" && key != "timestamp" && key != "protocolVersion" && key != "usage" {
 				keys = append(keys, key)
 			}
 		}

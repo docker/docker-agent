@@ -351,7 +351,7 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 
 	iterateStart := time.Now()
 	var choices []ModelChoice
-	var providerCount, modelCount, skippedProvider, skippedNonText, skippedEmbedding, skippedDuplicate int
+	var providerCount, modelCount, skippedProvider, skippedExcluded, skippedNonText, skippedEmbedding, skippedDuplicate int
 	for providerID, prov := range db.Providers {
 		providerCount++
 		// Check if this provider is supported and user has credentials
@@ -367,6 +367,10 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 
 		for modelID, model := range prov.Models {
 			modelCount++
+			if catalog.IsCatalogModelExcluded(dockerAgentProvider, modelID) {
+				skippedExcluded++
+				continue
+			}
 			// Skip models that don't output text (not suitable for chat)
 			if !slices.Contains(model.Modalities.Output, "text") {
 				skippedNonText++
@@ -407,6 +411,7 @@ func (r *Catalog) buildCatalogChoices(ctx context.Context) []ModelChoice {
 		"models", len(choices),
 		"available_providers", len(availableProviders),
 		"skipped_provider", skippedProvider,
+		"skipped_excluded", skippedExcluded,
 		"skipped_non_text", skippedNonText,
 		"skipped_embedding", skippedEmbedding,
 		"skipped_duplicate", skippedDuplicate,

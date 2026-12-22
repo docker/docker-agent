@@ -29,6 +29,8 @@ import (
 	"github.com/docker/docker-agent/pkg/input"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr"
+	"github.com/docker/docker-agent/pkg/model/provider/rulebased"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/telemetry"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
@@ -903,13 +905,49 @@ func errorIndicatesNoUsableModel(err error) bool {
 // wizard: interactive terminal on both ends, not exec mode, not suppressed
 // via environment, and a failure the wizard can actually fix.
 func shouldOfferSetup(runErr error, execMode bool, getenv func(string) string) bool {
-	if runErr == nil || execMode || setupOfferDisabledByEnv(getenv) {
-		return false
+	return runErr != nil && setupOfferAvailable(execMode, getenv) && errorIndicatesNoUsableModel(runErr)
+}
+
+func setupOfferAvailable(execMode bool, getenv func(string) string) bool {
+	return !execMode && !setupOfferDisabledByEnv(getenv) &&
+		isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd())
+}
+
+// Check the selected agent after resolving aliases and first_available. Other
+// agents can still defer authentication until the user switches to them.
+func (f *runExecFlags) startupLoginError(ctx context.Context, t *team.Team, args []string) error {
+	if f.sessionID != "" || f.resumeInstanceID != "" || f.tour {
+		return nil
 	}
-	if !isatty.IsTerminal(os.Stdin.Fd()) || !isatty.IsTerminal(os.Stdout.Fd()) {
-		return false
+	switch startupCommand(args) {
+	case "/login", "/logout":
+		return nil
 	}
-	return errorIndicatesNoUsableModel(runErr)
+	agent, err := t.AgentOrDefault(f.agentName)
+	if err != nil {
+		return err
+	}
+	models := append(agent.EffectiveModels(), agent.FallbackModels()...)
+	if len(models) == 0 {
+		return nil
+	}
+	for len(models) > 0 {
+		model := models[0]
+		models = models[1:]
+		if router, ok := model.(*rulebased.Client); ok {
+			models = append(models, router.ResolvedProviders()...)
+			continue
+		}
+		cfg := model.BaseConfig()
+		if cfg.ModelConfig.Provider != chatgpt.ProviderName || cfg.ModelOptions.Gateway() != "" ||
+			cfg.ModelOptions.TokenSource() != nil || (cfg.ModelConfig.TokenKey != "" && cfg.ModelConfig.TokenKey != chatgpt.TokenEnvVar) {
+			return nil
+		}
+	}
+	if token, _ := f.runConfig.EnvProvider().Get(ctx, chatgpt.TokenEnvVar); strings.TrimSpace(token) != "" {
+		return nil
+	}
+	return &environment.RequiredEnvError{Missing: []string{chatgpt.TokenEnvVar}, MissingModelCredentials: true}
 }
 
 // offerSetupOnNoModel completes an interactive run that failed for lack of a

@@ -54,6 +54,10 @@ type liveRun struct {
 	elicitations *elicitations
 	// gate holds the run's model calls while it is parked.
 	gate *pauseGate
+	// state is the shared state of the run; nil when the server has none.
+	state *sharedState
+	// context is the application context the run shows to the model.
+	context *runContext
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
 }

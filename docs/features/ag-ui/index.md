@@ -21,10 +21,12 @@ TypeScript, Python, Go and more. You don't write protocol code.
 > [!WARNING]
 > **Early AG-UI support**
 >
-> This release covers a streaming chat with [attachments](#attachments),
-> [frontend tools](#frontend-tools) and, through interrupts, tool approval
-> (`--tool-approval`) and MCP elicitation (`--elicitation`). Shared state is
-> not implemented yet. See [Current limitations](#current-limitations).
+> This release speaks [AG-UI 1.0](#protocol-version) and covers a streaming
+> chat with [attachments](#attachments), [context](#context),
+> [frontend tools](#frontend-tools), [shared state](#shared-state)
+> (`--shared-state`) and, through interrupts, tool approval
+> (`--tool-approval`) and MCP elicitation (`--elicitation`). See
+> [Current limitations](#current-limitations).
 
 ## Usage
 
@@ -58,6 +60,7 @@ $ curl -N http://127.0.0.1:8084/ag-ui \
     -d '{
       "threadId": "thread-1",
       "runId": "run-1",
+      "protocolVersion": "1.0",
       "messages": [{"id": "msg-1", "role": "user", "content": "Hello"}],
       "tools": [], "context": [], "state": {}, "forwardedProps": {}
     }'
@@ -67,7 +70,7 @@ Each event is one SSE frame. Its `data` line is the AG-UI event as JSON:
 
 ```text
 id: RUN_STARTED_1764345600000
-data: {"type":"RUN_STARTED","timestamp":1764345600000,"threadId":"thread-1","runId":"run-1"}
+data: {"type":"RUN_STARTED","timestamp":1764345600000,"threadId":"thread-1","runId":"run-1","protocolVersion":"1.0"}
 
 id: TEXT_MESSAGE_START_1764345600120
 data: {"type":"TEXT_MESSAGE_START","timestamp":1764345600120,"messageId":"56738741-aa2b-4dba-a1be-7f0e005043ce","role":"assistant"}
@@ -79,7 +82,7 @@ id: TEXT_MESSAGE_END_1764345600300
 data: {"type":"TEXT_MESSAGE_END","timestamp":1764345600300,"messageId":"56738741-aa2b-4dba-a1be-7f0e005043ce"}
 
 id: RUN_FINISHED_1764345600301
-data: {"type":"RUN_FINISHED","timestamp":1764345600301,"threadId":"thread-1","runId":"run-1"}
+data: {"type":"RUN_FINISHED","timestamp":1764345600301,"threadId":"thread-1","runId":"run-1","usage":[{"provider":"openai","model":"gpt-5-mini","inputTokens":812,"outputTokens":9,"totalTokens":821}]}
 ```
 
 ### Use an AG-UI client SDK
@@ -115,7 +118,18 @@ Each AG-UI thread is a Docker Agent session.
   whole conversation on every run. The server reads only the messages that end
   `messages` (user messages, and the results of
   [frontend tools](#frontend-tools)) and ignores the rest of that history,
-  including system and assistant messages.
+  including system and assistant messages. This is a known deviation from
+  AG-UI 1.0, which has a producer treat `messages` as the complete history:
+  reading it whole would let a client forge assistant turns and tool results.
+- A message of a `role` AG-UI 1.0 does not define is dropped, wherever it
+  is: the others are read as if it were absent, and the run starts with a
+  `docker-agent.warning` that names its index and role
+  (`messages[2]: message of unknown role "robot" dropped`), never its
+  content.
+- A run starts with at most 32 `docker-agent.warning` events about its input.
+  One more then counts the others (`12 more warning(s) omitted`). The
+  server's own notices (an ignored `state`, a late interrupt answer) are
+  not part of that bound.
 - A user message is identified by its `id`. Among the user messages that end
   `messages`, those up to the last one the thread already holds are history;
   the ones after it are new.
@@ -150,6 +164,25 @@ Before each resumed run, Docker Agent reapplies the selected agent's
 `max_tool_result_tokens`. The safety policy of a thread is preserved or
 tightened to the server's policy, never relaxed.
 
+## Protocol version
+
+The server speaks AG-UI 1.0. Every `RUN_STARTED` it sends declares it:
+`"protocolVersion": "1.0"`, on a new run, a resumed run and the run that
+answers an abandoned interrupt alike. `@ag-ui/client` 1.0 accepts it without
+a warning.
+
+The `protocolVersion` of the `RunAgentInput` is the client's own declaration
+(`@ag-ui/client` sends `"1.0"`):
+
+| `protocolVersion`                         | What the server does                                               |
+| ----------------------------------------- | ------------------------------------------------------------------ |
+| Absent                                    | Serves the run: a client from before versions.                     |
+| `1.0`                                     | Serves the run.                                                    |
+| A newer minor (`1.7`)                     | Serves the run as 1.0. It starts with a `docker-agent.warning`.    |
+| Not `MAJOR.MINOR` (`next`, `1.0.1`)       | Serves the run as 1.0, with a `docker-agent.warning`.              |
+| Another major (`2.0`, `0.9`)              | `400 Bad Request`, before anything is stored.                      |
+| Not a string, `null` included             | `400 Bad Request`, before anything is stored.                      |
+
 ## Event mapping
 
 | Docker Agent runtime event              | AG-UI event                                                   |
@@ -161,6 +194,8 @@ tightened to the server's policy, never relaxed.
 | Tool call being streamed by the model   | `TOOL_CALL_START` / `TOOL_CALL_ARGS`                          |
 | Tool call dispatched / tool result      | `TOOL_CALL_END` / `TOOL_CALL_RESULT`                          |
 | Hand-over to a sub-agent and back       | `STEP_STARTED` / `STEP_FINISHED` (`stepName` is the agent name) |
+| Change of the [shared state](#shared-state) | `STATE_SNAPSHOT` / `STATE_DELTA`, before the `TOOL_CALL_RESULT` of the call that made it |
+| Token usage of the run                  | `usage` of `RUN_FINISHED` / `RUN_ERROR` (see [Token usage](#token-usage)) |
 | Token usage, warning, session title, model fallback | `CUSTOM`                                          |
 
 Notes:
@@ -201,6 +236,54 @@ Notes:
   [API server](../api-server/index.md). `docker-agent.error` reports an error
   the run recovered from; it is sent just before `RUN_FINISHED`.
 
+### Token usage
+
+`RUN_FINISHED` and `RUN_ERROR` carry the token usage of the run in `usage`,
+one entry per provider and model, as AG-UI 1.0 defines it:
+
+```json
+"usage": [
+  {"provider": "anthropic", "model": "claude-sonnet-4-5", "inputTokens": 5210, "outputTokens": 384, "totalTokens": 5594, "cachedInputTokens": 4800},
+  {"provider": "openai", "model": "gpt-5-mini", "inputTokens": 812, "outputTokens": 9, "totalTokens": 821}
+]
+```
+
+- It sums every model response of the run: its sub-agents' (`transfer_task`)
+  and the fallback models' included. A response reported after the terminal
+  event, by a background agent, is not counted.
+- A response that an Anthropic
+  [server-side fallback](../../providers/anthropic/index.md#server-side-fallbacks) spread across
+  models counts each hop on its own model. A hop the provider did not bill
+  charged no token and is left out.
+- A [compaction](../../guides/compaction/index.md) of the thread during the run is
+  counted, on the model that wrote the summary.
+- A hook evaluator's model call is counted when it reports its token counts,
+  in an entry of its own: evaluators report the model name alone, so the
+  entry has no `provider`.
+- A compaction that produced no summary is not counted.
+- `provider` is the provider of the model reference, lowercase, and `model`
+  its name: `openai/gpt-5-mini` gives `openai` and `gpt-5-mini`.
+- `inputTokens` counts every prompt token charged: cache reads and cache
+  writes are part of it. `outputTokens` includes reasoning tokens.
+  `totalTokens` is their sum.
+- A count a provider left out of its report is not sent, and neither is
+  `totalTokens` then: AG-UI forbids a zero without data. Gemini models can
+  report the input without the output, or the reverse. One response without
+  a count makes that count unknown for its model in the run; an entry left
+  with no count is not sent.
+- `cachedInputTokens`, `cacheWriteInputTokens` and `reasoningTokens` are the
+  parts of those totals the provider reported. They are sent only when they
+  are not zero: a provider that does not report a part cannot be told from
+  one that reports zero, and AG-UI forbids a zero without data.
+- A run paused on an [interrupt](#tool-approval-interrupts) reports its own
+  responses; the resumed run reports only those made after the resume.
+- A run without a model response (an abandoned interrupt, a cached answer)
+  has no `usage`.
+
+`CUSTOM` `docker-agent.token_usage` events are still sent after each
+response: they carry what AG-UI has no place for, such as the cost and the
+context window.
+
 ## Input validation
 
 The request is validated before anything is stored or run. An invalid request
@@ -211,16 +294,20 @@ nothing: the same `threadId` still accepts a valid request.
 | ---------------- | ------------------------------------------------------------------------- |
 | `threadId`       | Required, at most 256 bytes. Starts with a letter or digit and contains only letters, digits, `.`, `_` and `-` (a UUID qualifies). |
 | `runId`          | Required, at most 256 bytes.                                               |
-| `messages`       | Every message needs an `id` of at most 256 bytes and a known `role`. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty content: a string, or a list of AG-UI 1.0 content parts (`text`, `image`, `audio`, `video`, `document`) with some text or at least one media part. Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and content of the same form; `error`, when set, must be a string. See [Attachments](#attachments) for the rules on parts. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
+| `protocolVersion` | Absent, or a string: see [Protocol version](#protocol-version). Another major version is refused. |
+| `messages`       | An array of objects, each with a string `role`. A message of a role AG-UI 1.0 does not define is dropped, with a warning (see [Threads and sessions](#threads-and-sessions)). Every other message needs an `id` of at most 256 bytes. The history must end with at least one user message, or with tool results in the last turn. Trailing user messages need distinct `id`s and non-empty content: a string, or a list of AG-UI 1.0 content parts (`text`, `image`, `audio`, `video`, `document`) with some text or at least one media part; a part of any other `type` is skipped (see [Attachments](#attachments)). Tool results of the last turn (since the user messages that started it) need a `toolCallId` (distinct, at most 256 bytes) and content of the same form; `error`, when set, must be a string. See [Attachments](#attachments) for the rules on parts. The `toolCallId` must name a call of the thread. The content of earlier messages is not read. |
 | `tools`          | At most 128 tools, 256 KiB in all. Each tool is an object with a `name` of 1 to 64 letters, digits, `_` or `-`, distinct, not `__structured_output__` and not the name of a tool of an agent the thread's session can reach (the entry agent, its `handoffs`, `force_handoff` and `routing` targets, transitively), catalog tools included; a `description` of at most 8 KiB; and `parameters`, absent, empty (no parameters, as when absent) or a valid JSON schema with `"type": "object"` whose `$ref`s stay in the document. See [Frontend tools](#frontend-tools). |
-| `state`          | Must be empty (`null`, `{}`): shared state is not supported.               |
+| `state`          | Any JSON value; absent or `null` means `{}`. Read only with `--shared-state` (see [Shared state](#shared-state)), which accepts at most 256 KiB once encoded; otherwise a non-empty `state` of any size is ignored, and the run starts with a `docker-agent.warning`: `shared state is disabled on this server; the state was not given to the agent`. |
 | `resume`         | Only with `--tool-approval` or `--elicitation`, to resolve interrupts: see [Tool approval](#tool-approval-interrupts) and [Elicitation](#elicitation-interrupts). Each entry needs an `interruptId` (distinct, at most 256 bytes) and a `status` of `resolved`, with a `payload` matching the interrupt's `responseSchema`, or `cancelled`, without a `payload`. |
-| `context`, `forwardedProps` | Accepted and ignored.                                           |
+| `context`        | Absent, or an array of at most 64 objects, each with a string `description` and a string `value`, at most 8 KiB each and 64 KiB in all once encoded as JSON. Other properties of an entry are ignored. `null` is refused: AG-UI 1.0 makes it an array. The AG-UI Go SDK client writes an unset `Context` as `null`, so set it to an empty slice. See [Context](#context). |
+| `forwardedProps` | Accepted and ignored.                                                      |
 
-`state` is rejected rather than silently ignored, so a client finds out
-immediately that a feature it relies on is missing. So is `resume`
-when the server runs with neither `--tool-approval` nor `--elicitation`. A request with `resume` does
-not need to end with a user message.
+`resume` is rejected rather than silently ignored when the server runs with
+neither `--tool-approval` nor `--elicitation`, so a client finds out
+immediately that a feature it relies on is missing. `state` is not:
+`@ag-ui/client` sends it on every run, so rejecting it would lock out an
+application that sets any state. A request with `resume` does not need to end
+with a user message.
 
 Other responses:
 
@@ -299,6 +386,13 @@ The policy applies to the tools the server runs. Calls to
 asked for approval, but permission deny rules and `pre_tool_use` hooks apply
 to them under every policy. They are decided before the other calls of their
 batch, so a refusal streams before an approval of the batch pauses the run.
+
+The [shared state](#shared-state) tools are marked read-only: they change only
+the run's copy of the state, and touch no file, store or network. Every policy
+but `strict` runs them without asking; `strict` asks, so they need
+`--tool-approval` there. Permission deny rules and `pre_tool_use` hooks apply
+to them as to any tool: a refused call changes nothing and gets an error
+`TOOL_CALL_RESULT`.
 
 ## Tool approval (interrupts)
 
@@ -620,6 +714,156 @@ run lists it in `pendingToolCallIds`. A cancelling request that is rejected
 leaves the interrupt as it was, so its corrected retry still reports the
 calls the interrupt left without a result.
 
+## Shared state
+
+With `--shared-state`, the application and the agent share a JSON value, such
+as a plan, a form or a document being built: the application sends it in the
+`state` of `RunAgentInput`, the agent reads it and changes it, and the server
+streams each change.
+
+```bash
+$ docker agent serve ag-ui ./agent.yaml --shared-state
+```
+
+- **What the agent sees.** Every model call of the thread's agents gets the
+  current state as a system message after its instructions, introduced as
+  application data, not instructions. The message is built for the call: it
+  is not stored in the session, and a compaction of the thread does not get
+  it. Its value is the one the run holds at that
+  call, so the call after a change sees the new value.
+- **How the agent changes it.** Two built-in tools are offered:
+  - `set_shared_state` with `{"state": <any JSON value>}` replaces the state
+    (`null` means `{}`);
+  - `update_shared_state` with `{"patch": [<RFC 6902 operations>]}` patches it.
+    The operations apply in order, all or none, with strict RFC 6902
+    semantics: no negative array index or leading zero, no `remove` of a
+    missing path, no implicit parent on `add`, and a `test` compares numbers as
+    JavaScript does. Tokens `@ag-ui/client` refuses (`__proto__`,
+    `constructor/prototype`) are refused, and so is a `move` into its own
+    child or a `remove` of the whole state.
+- **What the client gets.** A change streams before the `TOOL_CALL_RESULT` of
+  the call that made it, and after the changes applied before it:
+  `set_shared_state` as a `STATE_SNAPSHOT`, `update_shared_state` as a
+  `STATE_DELTA` that holds exactly the operations applied, in order:
+
+  ```json
+  {"type": "STATE_DELTA", "delta": [{"op": "add", "path": "/plan/steps/-", "value": {"title": "Draft", "done": false}}]}
+  ```
+
+  A patch with an operation the AG-UI Go SDK cannot carry (a `null` `value`,
+  the root pointer `""`) streams as a `STATE_SNAPSHOT` of the result instead.
+  So does the first change of a run, or of a resume, whose input `state` is
+  absent or `null`: the server reads it as `{}`, but `@ag-ui/client` keeps
+  the `null` of `setState(null)`, which no delta patches.
+  Numbers and key order are kept as they came: the state is held as raw JSON.
+- **One state call per turn.** The calls of one turn run in parallel, so
+  their order is not the one the model wrote. When a turn has several calls
+  to the state tools, none of them changes the state: each gets a tool error
+  that asks the model for a single call, with every operation in one patch.
+- **A patch that does not apply** (missing path, failed `test`, index out of
+  range) is a tool error with the reason, for the model to fix. The reason
+  names the operation, never a value or a token of its path. The state is
+  unchanged and nothing streams. Malformed arguments (unknown `op`, missing
+  `value` or `from`, invalid JSON pointer, a `null` operation, more than 256
+  operations) are tool errors too: the model sent them, not the client.
+- **Bounds.** The state is at most 256 KiB once encoded, in the input and
+  after every change: a change that would grow it past that is refused, and
+  an input past it gets `400 Bad Request`. A patch is checked at every
+  operation, before it copies or inserts a value: one that passes the bound
+  midway is refused even if later operations would shrink the state again. Without `--shared-state` the
+  bound does not apply: the state is ignored whatever its size.
+- **Baseline.** The server keeps no state between runs: the input is the
+  only baseline, as the AG-UI specification says. `@ag-ui/client` sends its
+  `agent.state` on every run, so the next run starts from what the previous
+  one streamed, or from what the application set with `setState`. A client
+  that does not track state (the Go SDK client, `curl`) starts every run from
+  `{}`. A server restart loses nothing.
+- **Interrupts.** A run paused on an [interrupt](#tool-approval-interrupts)
+  keeps its state. The `state` of the resume replaces it, since the
+  application may have changed it meanwhile, after the same validation as a
+  new run. As for a new run, a resume without `state` starts from `{}`: a
+  client that resumes must send the state back. A change the client has not
+  seen, made by a call while the run was paused or lost with the connection
+  as the run paused, applies again on top of that state before it streams.
+  One that no longer applies is dropped: the resumed run starts with a
+  `docker-agent.warning`, and the state message tells the model which calls
+  lost their change, until the model changes the state again or the run
+  pauses again.
+- **Who gets it.** The entry agent and the agents the session moves to
+  through `handoffs`, `force_handoff` or `routing`, as for
+  [frontend tools](#frontend-tools). Sub-agents reached through
+  `transfer_task` and background agents neither see the state nor get the
+  tools.
+- **Names.** With `--shared-state`, a frontend tool named `set_shared_state`
+  or `update_shared_state` is rejected with `400 Bad Request`. An agent tool
+  with one of these names is a configuration error: every run is refused with
+  `500` and an error naming the agent and the tool, before anything changes.
+  The check covers the toolsets started when the request arrives, as for
+  frontend tools. When a toolset's catalog cannot be listed, a request
+  without frontend tools goes on without the check, as the runtime goes on
+  without that toolset.
+- **Hooks.** The state is application data, not what the user writes:
+  `user_prompt_submit` hooks don't receive it. The state message is added
+  after the `before_llm_call` hooks have run. Calls to the state tools go
+  through `pre_tool_use`, `post_tool_use` and the other tool hooks, with their
+  arguments.
+- **Logs.** State and patch values are never logged. A refused patch logs the
+  index and `op` of the operation that failed, at debug level. The request
+  dumps of the model providers (`--debug`) replace the state message's value
+  and the arguments of the state tools' calls with `[redacted]`.
+- **Security.** State events are writes into the application's state: the
+  application must validate what it reads from it, as the AG-UI specification
+  requires. The agent's instructions should describe the shape of the state,
+  and not ask the agent to put secrets in it: the client sees every value.
+
+## Context
+
+The entries of `RunAgentInput.context` are application data the client
+gives the agent, such as the page the user is on or their locale:
+
+```json
+"context": [
+  {"description": "The user's locale and time zone", "value": "fr-FR, Europe/Paris"},
+  {"description": "The page open in the application", "value": "/orders/1234"}
+]
+```
+
+With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
+
+- The server shows them to the thread's agent on every model call of the run,
+  as a system message after its instructions: the entries as JSON, introduced
+  as application data, not instructions. It is always on: AG-UI asks every
+  server to make the context available to the model.
+- The message is not stored in the session, and a compaction of the thread
+  does not get it either, so the stored summary cannot keep it. Each run shows
+  the context of its own input: a run without `context` shows none, and a
+  [resume](#tool-approval-interrupts) shows the context it carries, not the
+  paused run's.
+- A model call that shows a context leaves out what would keep it for later
+  calls. With Anthropic
+  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates),
+  which stores the request prefix and its updates with the answer and
+  replays them, the call is sent as a plain request and stores nothing. With
+  OpenAI `transport: websocket`, which chains each response to the previous
+  one on the connection, the call goes over SSE.
+- A run that carries a context goes around the agent's
+  [response cache](../../configuration/agents/index.md#response-cache): the cache keys on
+  the question alone, and would replay in another thread an answer drawn
+  from this context. Such a run neither reads the cache nor stores its
+  answer, also after a resume without context.
+- Sub-agents and background agents don't get it.
+- An agent that runs on an external [harness](../harnesses/index.md) doesn't get it
+  either: a harness keeps its own conversation and resumes it on later runs,
+  so a context sent to it would stay there. Each harness turn of such a run
+  sends a `docker-agent.warning` saying the context was not sent.
+- `user_prompt_submit` hooks don't see it: it is application data, not what
+  the user writes.
+- The context is never logged, and stays out of the provider request dumps
+  of `--debug`, like attachments and the shared state.
+
+A client controls the context as it controls its messages: an entry reaches
+the model, which reads it as data from the application.
+
 ## Attachments
 
 User messages, and the results of [frontend tools](#frontend-tools), may carry
@@ -677,11 +921,16 @@ instead, and the run starts with a `docker-agent.warning` custom event that
 names the message and part (`messages[0].content[2]: image part skipped: URL
 sources are not fetched`), never its source.
 
+A part of a `type` AG-UI 1.0 does not define is skipped the same way, as the
+spec requires of a reader: so is the `binary` part of earlier AG-UI versions,
+retired in 1.0. Its fields are not read. The model gets
+`[Attachment: unknown <index> (content unavailable)]`, and the warning names
+the type (`messages[0].content[1]: unknown part skipped: type "sticker" is
+unknown`).
+
 Rejected with `400 Bad Request`, before anything is stored:
 
-- a part that is not an object, or whose `type` is not one of `text`, `image`,
-  `audio`, `video`, `document`;
-- the `binary` part of earlier AG-UI versions, retired in 1.0;
+- a part that is not an object, or whose `type` is not a string;
 - a media part without a `source` object, with a `source.type` other than
   `data`, `url` or `file`, or without a string `source.value`;
 - a `mimeType` that is not a string or not a MIME type, or a `data` source
@@ -725,8 +974,25 @@ refused request must carry them again.
   agents don't get them, and a call is answered by the next run only.
 - **Tool call records grow with the thread.** The thread keeps the wire ID of
   every call it streamed, so that IDs stay unique; they are never pruned.
-- **No shared state.** `STATE_SNAPSHOT` and `STATE_DELTA` are never sent, and a
-  non-empty `state` is rejected.
+- **Shared state is for the thread's agent.** Sub-agents and background
+  agents neither see the state nor change it. The state has no schema: the
+  agent's instructions describe its shape. State is not streamed from tool
+  arguments as the model writes them (predictive state updates).
+- **A state or context change resets the prompt cache.** The state and
+  context messages come before the conversation, so the model call after a
+  change reads the history, the state (up to 256 KiB) and the context (up to
+  64 KiB), uncached. An unchanged state or context keeps the cache.
+  Anthropic models with
+  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates)
+  get the state message after the conversation and keep the cache, but only
+  on runs without a context: a model call that shows a context does not use
+  cache-preserving updates (see [Context](#context)).
+- **`messages` is not the complete history.** The server keeps its session
+  as the source of truth and reads only the end of `messages` (see
+  [Threads and sessions](#threads-and-sessions)), where AG-UI 1.0 has a
+  producer treat `messages` as the complete history.
+- **No cancelled outcome.** A run is never stopped on purpose while its
+  stream is open: a canceled run ends with `RUN_ERROR`, code `canceled`.
 - **Dropped modalities are not reported.** A media part the model does not
   support is dropped with a debug log line, without a `docker-agent.warning`.
 - **Inline attachments only.** URL (other than `data:`) and `file` sources are

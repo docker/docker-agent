@@ -61,7 +61,21 @@ func (m *model) applyCopiedFlash(lines []string, viewportStartLine int) []string
 	if f == nil || f.msgIdx < 0 || f.msgIdx >= len(m.lineOffsets) {
 		return lines
 	}
-	idx := m.lineOffsets[f.msgIdx] + f.localLine - viewportStartLine
+	lineIndex := m.lineOffsets[f.msgIdx] + f.localLine
+	if owner, grouped := m.compactWorkAnchor(f.msgIdx); grouped {
+		found := false
+		for _, row := range m.work.blocks[owner].Rows() {
+			if row.SourceIndex == f.msgIdx && f.localLine < row.End-row.Start {
+				lineIndex = m.lineOffsets[owner] + row.Start + f.localLine
+				found = true
+				break
+			}
+		}
+		if !found {
+			return lines
+		}
+	}
+	idx := lineIndex - viewportStartLine
 	if idx < 0 || idx >= len(lines) {
 		return lines
 	}

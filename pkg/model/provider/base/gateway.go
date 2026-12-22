@@ -93,7 +93,9 @@ func NewGatewayClient(ctx context.Context, env environment.Provider, gateway, de
 	}
 	baseURL := target.String()
 	httpOptions := GatewayHTTPOptions(gatewayURL, defaultBaseURL, cfg, modelOpts)
-	httpOptions = append(httpOptions, GatewayAuthRetry(env, gateway)...)
+	if modelOpts == nil || !modelOpts.GeneratingTitle() {
+		httpOptions = append(httpOptions, GatewayAuthRetry(env, gateway)...)
+	}
 	httpOptions = append(httpOptions, extra...)
 
 	client := httpclient.NewHTTPClient(ctx, httpOptions...)

@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -23,7 +24,8 @@ import (
 // instead of an API key and requires Codex-specific request headers. See
 // pkg/chatgpt for the login flow and token refresh.
 const (
-	chatgptBetaHeader = "responses=experimental"
+	chatgptBetaHeader   = "responses=experimental"
+	chatgptWSBetaHeader = "responses_websockets=2026-02-06"
 
 	// chatgptDefaultInstructions is sent when the conversation carries no
 	// system message: the Codex backend rejects requests without an
@@ -37,65 +39,93 @@ func isChatGPTProvider(cfg *latest.ModelConfig) bool {
 	return cfg != nil && cfg.Provider == chatgpt.ProviderName
 }
 
-// chatgptTokenSource resolves the access token for every request: the
-// configured env var wins (the default chain serves the stored login through
-// it, and an explicit CHATGPT_OAUTH_TOKEN overrides it), with a direct
-// fallback to the stored login for embedders whose environment chain does
-// not include the chatgpt-login source.
-func chatgptTokenSource(env environment.Provider, tokenKey string) func(context.Context) (string, error) {
-	if tokenKey == "" {
-		tokenKey = chatgpt.TokenEnvVar
-	}
+func usesCustomChatGPTTokenKey(key string) bool {
+	return key != "" && key != chatgpt.TokenEnvVar
+}
+
+// chatgptTokenSource resolves the access token for every request.
+func chatgptTokenSource(env environment.Provider, tokenKey string, interactiveLogin, allowStored bool) func(context.Context) (string, error) {
+	tokenKey = cmp.Or(tokenKey, chatgpt.TokenEnvVar)
 	return func(ctx context.Context) (string, error) {
-		if token, _ := env.Get(ctx, tokenKey); token != "" {
+		if !allowStored {
+			ctx = environment.WithoutChatGPTLogin(ctx)
+		}
+		if token, _ := env.Get(ctx, tokenKey); strings.TrimSpace(token) != "" {
 			return token, nil
+		}
+		if !allowStored {
+			return "", fmt.Errorf("chatgpt provider: set %s explicitly for this configuration", tokenKey)
 		}
 		token, err := chatgpt.AccessToken(ctx)
 		if err != nil {
+			if interactiveLogin {
+				return "", fmt.Errorf("chatgpt provider: %w; use /login in the TUI, run `docker agent setup`, or set %s", err, tokenKey)
+			}
 			return "", fmt.Errorf("chatgpt provider: %w; sign in with `docker agent setup` or set %s", err, tokenKey)
 		}
 		return token, nil
 	}
 }
 
+// chatgptHeaderInjector resolves a fresh ChatGPT OAuth token and applies the
+// Codex backend auth headers to an http.Header. Shared by the HTTP middleware
+// and the WebSocket handshake so both transports authenticate identically.
+type chatgptHeaderInjector struct {
+	tokenSource func(context.Context) (string, error)
+	sessionID   string
+
+	// The account id lives in the JWT and only changes when the token does,
+	// so memoize the parse instead of decoding on every request.
+	mu            sync.Mutex
+	lastToken     string
+	lastAccountID string
+}
+
+func newChatGPTHeaderInjector(tokenSource func(context.Context) (string, error)) *chatgptHeaderInjector {
+	return &chatgptHeaderInjector{
+		tokenSource: tokenSource,
+		sessionID:   uuid.NewV4().String(),
+	}
+}
+
+func (i *chatgptHeaderInjector) accountID(token string) string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if token != i.lastToken {
+		i.lastToken, i.lastAccountID = token, chatgpt.AccountIDFromToken(token)
+	}
+	return i.lastAccountID
+}
+
+func (i *chatgptHeaderInjector) apply(ctx context.Context, header http.Header, betaHeader string) error {
+	token, err := i.tokenSource(ctx)
+	if err != nil {
+		return err
+	}
+	header.Set("Authorization", "Bearer "+token)
+	if id := i.accountID(token); id != "" && header.Get("chatgpt-account-id") == "" {
+		header.Set("chatgpt-account-id", id)
+	}
+	if betaHeader != "" && header.Get("OpenAI-Beta") == "" {
+		header.Set("OpenAI-Beta", betaHeader)
+	}
+	if header.Get("originator") == "" {
+		header.Set("originator", chatgpt.Originator)
+	}
+	if header.Get("session_id") == "" {
+		header.Set("session_id", i.sessionID)
+	}
+	return nil
+}
+
 // chatgptAuthMiddleware injects the Codex backend auth headers on every
 // request, re-resolving the token so a long session survives access-token
 // expiry. Headers already set by the user (provider_opts.http_headers) win,
 // except Authorization, which must always carry a fresh token.
-func chatgptAuthMiddleware(tokenSource func(context.Context) (string, error)) option.Middleware {
-	sessionID := uuid.NewV4().String()
-
-	// The account id lives in the JWT and only changes when the token does,
-	// so memoize the parse instead of decoding on every request.
-	var mu sync.Mutex
-	var lastToken, lastAccountID string
-
-	accountID := func(token string) string {
-		mu.Lock()
-		defer mu.Unlock()
-		if token != lastToken {
-			lastToken, lastAccountID = token, chatgpt.AccountIDFromToken(token)
-		}
-		return lastAccountID
-	}
-
+func chatgptAuthMiddleware(auth *chatgptHeaderInjector) option.Middleware {
 	return func(req *http.Request, next option.MiddlewareNext) (*http.Response, error) {
-		token, err := tokenSource(req.Context())
-		if err != nil {
+		if err := auth.apply(req.Context(), req.Header, chatgptBetaHeader); err != nil {
 			return nil, err
-		}
-		req.Header.Set("Authorization", "Bearer "+token)
-		if id := accountID(token); id != "" && req.Header.Get("chatgpt-account-id") == "" {
-			req.Header.Set("chatgpt-account-id", id)
-		}
-		if req.Header.Get("OpenAI-Beta") == "" {
-			req.Header.Set("OpenAI-Beta", chatgptBetaHeader)
-		}
-		if req.Header.Get("originator") == "" {
-			req.Header.Set("originator", chatgpt.Originator)
-		}
-		if req.Header.Get("session_id") == "" {
-			req.Header.Set("session_id", sessionID)
 		}
 		return next(req)
 	}

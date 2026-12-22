@@ -307,16 +307,56 @@ func (s *server) storeAnswers(ctx context.Context, sess *session.Session, thread
 
 // checkToolNames rejects a frontend tool named like a tool of an agent that
 // runs in the thread's session: the entry agent and every agent it may hand
-// the session to.
+// the session to. With shared state, the state tools' names are reserved
+// too: a frontend tool taking one is a client error, an agent tool a
+// configuration error.
 // Catalog tools count whether or not a model of the agent can search them.
 func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int, error) {
-	if len(frontend) == 0 {
+	if len(frontend) == 0 && !s.sharedState {
 		return 0, nil
 	}
+	taken, listErr := s.sessionToolNames(ctx)
+	if taken == nil {
+		return http.StatusInternalServerError, listErr
+	}
+	if s.sharedState {
+		for _, name := range stateToolNames {
+			if owner, ok := taken[name]; ok {
+				slog.ErrorContext(ctx, "An agent tool takes the name of a shared state tool", "agent", owner, "tool", name)
+				return http.StatusInternalServerError, fmt.Errorf("agent %q has a tool named %q, which --shared-state reserves: rename or remove it", owner, name)
+			}
+		}
+	}
+	if listErr != nil {
+		if len(frontend) > 0 {
+			return http.StatusInternalServerError, listErr
+		}
+		// The runtime goes on without a failing catalog's tools: so does the run.
+		slog.WarnContext(ctx, "Could not check the shared state tool names against the agents' catalog tools")
+	}
+	for i, t := range frontend {
+		if s.sharedState && slices.Contains(stateToolNames, t.Name) {
+			return http.StatusBadRequest, fmt.Errorf("tools[%d]: name %q is reserved for the shared state", i, t.Name)
+		}
+		if owner, ok := taken[t.Name]; ok {
+			return http.StatusBadRequest, fmt.Errorf("tools[%d]: name %q is a tool of agent %q", i, t.Name, owner)
+		}
+	}
+	return 0, nil
+}
+
+var errListTools = errors.New("failed to list the tools of the agent")
+
+// sessionToolNames maps the tools of the agents that run in the thread's
+// session to the first agent that has each. When an agent's catalogs cannot
+// be listed, its regular tools still count and the map comes with
+// errListTools: it is nil only if the entry agent is unknown.
+func (s *server) sessionToolNames(ctx context.Context) (map[string]string, error) {
 	entry, err := s.team.AgentOrDefault(s.agentName)
 	if err != nil {
-		return http.StatusInternalServerError, err
+		return nil, err
 	}
+	var listErr error
 	taken := make(map[string]string)
 	seen := map[*agent.Agent]bool{entry: true}
 	queue := []*agent.Agent{entry}
@@ -325,8 +365,12 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 		queue = queue[1:]
 		list, err := a.ToolsWithCatalog(ctx)
 		if err != nil {
-			slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
-			return http.StatusInternalServerError, errors.New("failed to list the tools of the agent")
+			slog.ErrorContext(ctx, "Failed to list agent catalog tools", "agent", a.Name(), "error", err)
+			listErr = errListTools
+			// The regular tools, which the runtime still offers.
+			if list, err = a.Tools(ctx); err != nil {
+				slog.ErrorContext(ctx, "Failed to list agent tools", "agent", a.Name(), "error", err)
+			}
 		}
 		for _, t := range list {
 			if _, ok := taken[t.Name]; !ok {
@@ -340,12 +384,7 @@ func (s *server) checkToolNames(ctx context.Context, frontend []tools.Tool) (int
 			}
 		}
 	}
-	for i, t := range frontend {
-		if owner, ok := taken[t.Name]; ok {
-			return http.StatusBadRequest, fmt.Errorf("tools[%d]: name %q is a tool of agent %q", i, t.Name, owner)
-		}
-	}
-	return 0, nil
+	return taken, listErr
 }
 
 // routeTargets returns the agents a may switch the thread's session to:

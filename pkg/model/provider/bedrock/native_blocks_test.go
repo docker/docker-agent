@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -55,7 +55,7 @@ func TestConvertAssistantContent_ReplaysNativeBlocks(t *testing.T) {
 	t.Parallel()
 
 	msg := sealedMessage(t, interleaved)
-	blocks := convertAssistantContent(&msg)
+	blocks := convertAssistantContent(&msg, false)
 
 	require.Len(t, blocks, 4)
 	first, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)
@@ -90,7 +90,7 @@ func TestConvertAssistantContent_RedactedBytesSurvive(t *testing.T) {
 	var reloaded chat.Message
 	require.NoError(t, json.Unmarshal(raw, &reloaded))
 
-	blocks := convertAssistantContent(&reloaded)
+	blocks := convertAssistantContent(&reloaded, false)
 	require.Len(t, blocks, 2)
 	redacted, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberRedactedContent)
 	require.True(t, ok)
@@ -105,7 +105,7 @@ func TestConvertAssistantContent_RecoversWhenTextEdited(t *testing.T) {
 
 	// The reasoning is unchanged, so the recorded blocks are replayed in their
 	// original order with the edited text substituted.
-	blocks := convertAssistantContent(&msg)
+	blocks := convertAssistantContent(&msg, false)
 	require.Len(t, blocks, 4)
 	_, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)
 	require.True(t, ok)
@@ -129,7 +129,7 @@ func TestConvertAssistantContent_SkipsUnsignedReasoning(t *testing.T) {
 		{Type: "reasoning", Text: "cut"},
 		{Type: "text", Text: "hi"},
 	})
-	blocks := convertAssistantContent(&msg)
+	blocks := convertAssistantContent(&msg, false)
 
 	require.Len(t, blocks, 2)
 	signed, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)
@@ -188,17 +188,22 @@ func TestUnreplayableNativeBlocks(t *testing.T) {
 	t.Run("edited turn omits thinking", func(t *testing.T) {
 		t.Parallel()
 		msg := editedNativeTurn(t)
-		for _, b := range convertAssistantContent(&msg) {
+		for _, b := range convertAssistantContent(&msg, false) {
 			_, isReasoning := b.(*types.ContentBlockMemberReasoningContent)
 			assert.False(t, isReasoning)
 		}
 	})
 
-	t.Run("edited turn in the active loop is refused when thinking", func(t *testing.T) {
+	t.Run("edited turn in the active loop replays recorded reasoning when thinking", func(t *testing.T) {
 		t.Parallel()
-		client := bedrockThinkingClient("anthropic.claude-sonnet-5-5", &latest.ThinkingBudget{Effort: "high"})
-		_, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{user, editedNativeTurn(t), result}, nil)
-		require.ErrorContains(t, err, "changed after it was recorded and cannot be replayed")
+		history := []chat.Message{user, editedNativeTurn(t), result}
+		require.NoError(t, checkReplayableThinking("m", true, history))
+		msgs, _ := convertMessages(t.Context(), history, modelsdev.ID{}, modelsdev.NewDatabaseStore(&modelsdev.Database{}), nil, false, true)
+		require.Len(t, msgs, 3)
+		reasoning, ok := reasoningOf(t, msgs[1].Content[0]).(*types.ReasoningContentBlockMemberReasoningText)
+		require.True(t, ok)
+		assert.Equal(t, "t", *reasoning.Value.Text)
+		assert.Equal(t, "s", *reasoning.Value.Signature)
 	})
 
 	t.Run("earlier edited turn is not refused", func(t *testing.T) {
@@ -237,7 +242,7 @@ func TestIntactReasoningSurvivesRuntimeTransforms(t *testing.T) {
 			msg := turn(t, args)
 			require.NoError(t, checkReplayableThinking("m", true, []chat.Message{user, msg, result}))
 
-			blocks := convertAssistantContent(&msg)
+			blocks := convertAssistantContent(&msg, false)
 			require.Len(t, blocks, 2)
 			reasoning, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)
 			require.True(t, ok)
@@ -289,7 +294,7 @@ func TestRecordedReasoningRecovery(t *testing.T) {
 		msg := recorded(t, []nativeBlock{{Type: "reasoning", Text: "t", Signature: "s1s2"}, {Type: "tool_use", ID: "t1", Name: `read" x`, Input: json.RawMessage(`{}`)}}, 1,
 			chat.Message{ReasoningContent: "t", ThinkingSignature: "s2", ToolCalls: []tools.ToolCall{call("t1", `read" x`)}}, sanitize)
 		require.NoError(t, checkReplayableThinking("m", true, []chat.Message{user, msg, result("t1")}))
-		blocks := convertAssistantContent(&msg)
+		blocks := convertAssistantContent(&msg, false)
 		reasoning, ok := reasoningOf(t, blocks[0]).(*types.ReasoningContentBlockMemberReasoningText)
 		require.True(t, ok)
 		assert.Equal(t, "s1s2", *reasoning.Value.Signature)
@@ -304,7 +309,7 @@ func TestRecordedReasoningRecovery(t *testing.T) {
 			{Type: "tool_use", ID: "t2", Name: `read" y`, Input: json.RawMessage(`{}`)},
 		}, 1, chat.Message{ReasoningContent: "ab", ThinkingSignature: "s2", ToolCalls: []tools.ToolCall{call("t1", `read" x`), call("t2", `read" y`)}}, sanitize)
 		require.NoError(t, checkReplayableThinking("m", true, []chat.Message{user, msg, result("t1"), result("t2")}))
-		blocks := convertAssistantContent(&msg)
+		blocks := convertAssistantContent(&msg, false)
 		assert.Equal(t, []string{
 			"*types.ContentBlockMemberReasoningContent", "*types.ContentBlockMemberToolUse",
 			"*types.ContentBlockMemberReasoningContent", "*types.ContentBlockMemberToolUse",
@@ -326,7 +331,7 @@ func TestRecordedReasoningRecovery(t *testing.T) {
 		msg := recorded(t, []nativeBlock{{Type: "reasoning", Text: "t", Signature: "s"}, {Type: "tool_use", ID: "t1", Name: "read", Input: json.RawMessage(`{}`)}}, 1,
 			chat.Message{ReasoningContent: "t", ThinkingSignature: "s", ToolCalls: []tools.ToolCall{call("t1", "read")}}, func(m *chat.Message) { m.ThinkingSignature = "" })
 		require.NoError(t, checkReplayableThinking("m", true, []chat.Message{user, msg, result("t1")}))
-		reasoning, ok := reasoningOf(t, convertAssistantContent(&msg)[0]).(*types.ReasoningContentBlockMemberReasoningText)
+		reasoning, ok := reasoningOf(t, convertAssistantContent(&msg, false)[0]).(*types.ReasoningContentBlockMemberReasoningText)
 		require.True(t, ok)
 		assert.Equal(t, "s", *reasoning.Value.Signature)
 	})

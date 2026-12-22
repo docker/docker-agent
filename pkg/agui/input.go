@@ -12,6 +12,7 @@ import (
 	"github.com/ag-ui-protocol/ag-ui/sdks/community/go/pkg/core/types"
 	"github.com/google/jsonschema-go/jsonschema"
 
+	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/structuredoutput"
@@ -76,9 +77,43 @@ type runInput struct {
 	// callIDs are the tool call IDs of the client history: a new call must
 	// not reuse one, also one the thread never stored (a retracted call).
 	callIDs []string
+	// state is the shared state the run starts from: {} when absent or null.
+	state any
+	// stateUnset is an absent or null state: the client may hold null.
+	stateUnset bool
+	// stateSize is the size of state, encoded.
+	stateSize int
+	// context are the entries of RunAgentInput.context, shown to the model.
+	context []contextEntry
+	// warnings name the input the server serves without using it, never its
+	// content.
+	warnings inputWarnings
 }
 
-// decodeRunInput reads and validates a RunAgentInput; state is rejected.
+// inputWarnings are the first warnings an input earned and the count of the
+// others: the client chooses how many messages are dropped.
+type inputWarnings struct {
+	list    []string
+	omitted int
+}
+
+func (w *inputWarnings) addf(format string, args ...any) {
+	if len(w.list) >= maxWarnings {
+		w.omitted++
+		return
+	}
+	w.list = append(w.list, fmt.Sprintf(format, args...))
+}
+
+// wireMessage is a message of the input, with its index there: a dropped
+// message has none.
+type wireMessage struct {
+	types.Message
+
+	index int
+}
+
+// decodeRunInput reads and validates a RunAgentInput.
 func decodeRunInput(body io.Reader) (*runInput, error) {
 	dec := json.NewDecoder(body)
 	var raw json.RawMessage
@@ -98,9 +133,17 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		return nil, errors.New("request body must be a RunAgentInput object")
 	}
 
-	var in types.RunAgentInput
-	if err := json.Unmarshal(raw, &in); err != nil {
-		return nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	var warnings inputWarnings
+	versionWarning, err := checkProtocolVersion(raw)
+	if err != nil {
+		return nil, err
+	}
+	if versionWarning != "" {
+		warnings.addf("%s", versionWarning)
+	}
+	in, history, err := decodeEnvelope(raw, &warnings)
+	if err != nil {
+		return nil, err
 	}
 
 	if err := validateID("threadId", in.ThreadID); err != nil {
@@ -116,10 +159,15 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !isEmptyValue(in.State) {
-		return nil, errors.New("state: shared state is not supported")
+	state, stateSize, stateUnset, err := decodeState(raw)
+	if err != nil {
+		return nil, err
 	}
 	resume, err := decodeResume(in.Resume)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := decodeContext(raw)
 	if err != nil {
 		return nil, err
 	}
@@ -128,15 +176,14 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	// and the tool messages of the last turn, are read.
 	var tail, results []int
 	var callIDs []string
-	for i, m := range in.Messages {
+	// tail and results hold positions in history.
+	for pos, m := range history {
+		i := m.index
 		if m.ID == "" {
 			return nil, fmt.Errorf("messages[%d]: id is required", i)
 		}
 		if len(m.ID) > maxIDLength {
 			return nil, fmt.Errorf("messages[%d]: id is longer than %d bytes", i, maxIDLength)
-		}
-		if !slices.Contains(knownRoles, m.Role) {
-			return nil, fmt.Errorf("messages[%d]: unknown role %q", i, m.Role)
 		}
 		for _, tc := range m.ToolCalls {
 			callIDs = append(callIDs, tc.ID)
@@ -146,10 +193,10 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		}
 		switch m.Role {
 		case types.RoleUser:
-			tail = append(tail, i)
+			tail = append(tail, pos)
 		case types.RoleTool:
 			// The client adds its answers after the calls it ran.
-			results = append(results, i)
+			results = append(results, pos)
 		case types.RoleAssistant:
 			if len(tail) > 0 {
 				// User messages started a new turn.
@@ -167,8 +214,9 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 
 	messages := make([]userMessage, 0, len(tail))
 	seen := make(map[string]bool, len(tail))
-	for _, i := range tail {
-		m := in.Messages[i]
+	for _, pos := range tail {
+		m := history[pos]
+		i := m.index
 		if seen[m.ID] {
 			return nil, fmt.Errorf("messages[%d]: duplicate id %q", i, m.ID)
 		}
@@ -183,7 +231,7 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 		messages = append(messages, userMessage{id: m.ID, index: i, parts: parts})
 	}
 
-	toolResults, err := decodeToolMessages(in.Messages, results)
+	toolResults, err := decodeToolMessages(history, results)
 	if err != nil {
 		return nil, err
 	}
@@ -191,17 +239,162 @@ func decodeRunInput(body io.Reader) (*runInput, error) {
 	return &runInput{
 		threadID: in.ThreadID, runID: in.RunID,
 		newMessages: messages, toolResults: toolResults, tools: frontendTools, resume: resume,
-		callIDs: callIDs,
+		callIDs: callIDs, state: state, stateSize: stateSize, stateUnset: stateUnset,
+		context: entries, warnings: warnings,
 	}, nil
 }
 
-// decodeToolMessages validates the tool messages at indexes. Clients place a
+// decodeEnvelope decodes a RunAgentInput, its messages apart: one of an
+// unknown role is dropped, with a warning, as AG-UI has a reader drop a union
+// member it does not recognise, whatever its fields hold. The others keep
+// their index in the input.
+func decodeEnvelope(raw json.RawMessage, warnings *inputWarnings) (types.RunAgentInput, []wireMessage, error) {
+	var in types.RunAgentInput
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+	var items []json.RawMessage
+	if msgs := fields["messages"]; len(msgs) > 0 && string(msgs) != "null" {
+		if err := json.Unmarshal(msgs, &items); err != nil {
+			return in, nil, errors.New("messages must be an array")
+		}
+	}
+	// Read apart, with messages that name their fields.
+	delete(fields, "messages")
+	delete(fields, "context")
+	// Not read here, and decoded into any, which not every JSON value fits.
+	delete(fields, "state")
+	delete(fields, "forwardedProps")
+	rest, err := json.Marshal(fields)
+	if err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+	if err := json.Unmarshal(rest, &in); err != nil {
+		return in, nil, fmt.Errorf("invalid RunAgentInput: %w", err)
+	}
+
+	var messages []wireMessage
+	for i, item := range items {
+		var head map[string]json.RawMessage
+		if err := json.Unmarshal(item, &head); err != nil || head == nil {
+			return in, nil, fmt.Errorf("messages[%d]: must be an object", i)
+		}
+		var role types.Role
+		if err := json.Unmarshal(head["role"], &role); err != nil || string(head["role"]) == "null" {
+			return in, nil, fmt.Errorf("messages[%d]: role must be a string", i)
+		}
+		if !slices.Contains(knownRoles, role) {
+			// The role is the client's: bounded, quoted.
+			warnings.addf("messages[%d]: message of unknown role %.64q dropped", i, role)
+			continue
+		}
+		_, hasMetadata := head["metadata"]
+		if content, ok := head["content"]; ok || hasMetadata {
+			if ok {
+				head["content"] = readContent(role, content)
+			}
+			// Not read: only its being an object is checked.
+			var metadata map[string]json.RawMessage
+			if json.Unmarshal(head["metadata"], &metadata) == nil && metadata != nil {
+				head["metadata"] = json.RawMessage("{}")
+			}
+			encoded, err := json.Marshal(head)
+			if err != nil {
+				return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			item = encoded
+		}
+		message := wireMessage{index: i}
+		if err := json.Unmarshal(item, &message.Message); err != nil {
+			return in, nil, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		messages = append(messages, message)
+	}
+	return in, messages, nil
+}
+
+// readContent keeps of a message's content the fields the server reads. The
+// SDK decodes content into any, where a value an ignored field holds can fail
+// (a number float64 cannot hold) and refuse the input: the content of a role
+// the server does not read is dropped, a part of an unknown type keeps its
+// type, a known part its text and source.
+func readContent(role types.Role, content json.RawMessage) json.RawMessage {
+	if role != types.RoleUser && role != types.RoleTool {
+		return json.RawMessage("null")
+	}
+	var parts []json.RawMessage
+	if err := json.Unmarshal(content, &parts); err != nil || parts == nil {
+		return content
+	}
+	for i, part := range parts {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(part, &fields); err != nil || fields == nil {
+			continue
+		}
+		kept := map[string]json.RawMessage{}
+		keep(kept, fields, "type")
+		var kind string
+		if json.Unmarshal(fields["type"], &kind) == nil && (kind == types.InputContentTypeText || slices.Contains(mediaKinds, kind)) {
+			keep(kept, fields, "text")
+			var source map[string]json.RawMessage
+			if err := json.Unmarshal(fields["source"], &source); err == nil && source != nil {
+				read := map[string]json.RawMessage{}
+				keep(read, source, "type", "value", "mimeType")
+				if encoded, err := json.Marshal(read); err == nil {
+					fields["source"] = encoded
+				}
+			}
+			keep(kept, fields, "source")
+		}
+		if encoded, err := json.Marshal(kept); err == nil {
+			parts[i] = encoded
+		}
+	}
+	encoded, err := json.Marshal(parts)
+	if err != nil {
+		return content
+	}
+	return encoded
+}
+
+func keep(dst, src map[string]json.RawMessage, keys ...string) {
+	for _, key := range keys {
+		if value, ok := src[key]; ok {
+			dst[key] = value
+		}
+	}
+}
+
+// decodeState reads the state of a RunAgentInput as raw JSON, with its encoded
+// size: key order and numbers stay as the client sent them. unset reports an
+// absent or null state, which means {}.
+func decodeState(raw json.RawMessage) (state any, size int, unset bool, err error) {
+	var body struct {
+		State json.RawMessage `json:"state"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return nil, 0, false, fmt.Errorf("state: %w", err)
+	}
+	if len(body.State) > 0 {
+		if state, err = jsonpatch.Decode(body.State); err != nil {
+			return nil, 0, false, fmt.Errorf("state: %w", err)
+		}
+	}
+	if state == nil {
+		state, unset = jsonpatch.NewObject(), true
+	}
+	return state, len(jsonpatch.Encode(state)), unset, nil
+}
+
+// decodeToolMessages validates the tool messages at positions. Clients place a
 // result after the message of its call, not necessarily at the end.
-func decodeToolMessages(msgs []types.Message, indexes []int) ([]toolMessage, error) {
-	out := make([]toolMessage, 0, len(indexes))
-	seen := make(map[string]bool, len(indexes))
-	for _, i := range indexes {
-		m := msgs[i]
+func decodeToolMessages(msgs []wireMessage, positions []int) ([]toolMessage, error) {
+	out := make([]toolMessage, 0, len(positions))
+	seen := make(map[string]bool, len(positions))
+	for _, pos := range positions {
+		m := msgs[pos]
+		i := m.index
 		if err := validateID(fmt.Sprintf("messages[%d].toolCallId", i), m.ToolCallID); err != nil {
 			return nil, err
 		}
@@ -397,19 +590,4 @@ func validateID(field, value string) error {
 		return fmt.Errorf("%s is longer than %d bytes", field, maxIDLength)
 	}
 	return nil
-}
-
-// isEmptyValue reports whether a decoded JSON value carries no data.
-func isEmptyValue(v any) bool {
-	switch value := v.(type) {
-	case nil:
-		return true
-	case map[string]any:
-		return len(value) == 0
-	case []any:
-		return len(value) == 0
-	case string:
-		return value == ""
-	}
-	return false
 }

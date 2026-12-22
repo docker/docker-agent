@@ -30,6 +30,16 @@ func (r *LocalRuntime) persistMetadata(ctx context.Context, sess *session.Sessio
 	_ = r.writeStore(ctx, sess.ID, what, write)
 }
 
+// Record acceptance at model or harness dispatch, even if the provider fails.
+func (r *LocalRuntime) recordPromptAcceptance(ctx context.Context, sess *session.Session, prompt *session.Message) {
+	if prompt == nil || ctx.Err() != nil || !sess.MarkPromptAccepted(prompt) {
+		return
+	}
+	r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
+		return store.UpdateSession(ctx, sess)
+	})
+}
+
 // writeStore runs write against the session store and logs a failure. The
 // write is bounded but not cancelled with the run, so a stopped run keeps
 // what it did.

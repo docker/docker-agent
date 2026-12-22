@@ -241,8 +241,10 @@ func TestCloneDirectClaudeRetainsExplicitCapOnZero(t *testing.T) {
 	request(original, 8192)
 }
 
-// /btw and title clones turn thinking off: they keep their fallbacks and leave
-// out sampling a fallback rejects. A configured none still fails at startup.
+// /btw clones turn thinking off while keeping fallbacks (and leaving out
+// sampling a fallback rejects); title clones turn thinking off and omit
+// server-side fallbacks so title generation stays within its model-call budget.
+// A configured none still fails at startup.
 func TestCloneWithoutThinkingKeepsFallbacks(t *testing.T) {
 	t.Parallel()
 	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "fake"})
@@ -270,7 +272,7 @@ func TestCloneWithoutThinkingKeepsFallbacks(t *testing.T) {
 					return &http.Response{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"type":"invalid_request_error","message":"offline capture"}}`)), Request: req}, nil
 				})
 			})
-			request := func(p Provider) {
+			request := func(p Provider, wantFallbacks bool) {
 				t.Helper()
 				stream, err := p.CreateChatCompletionStream(t.Context(), []chat.Message{{Role: chat.MessageRoleUser, Content: "hello"}}, nil)
 				if err == nil {
@@ -278,11 +280,15 @@ func TestCloneWithoutThinkingKeepsFallbacks(t *testing.T) {
 					stream.Close()
 				}
 				require.Error(t, err)
-				assert.Equal(t, []any{map[string]any{"model": tc.fallback}}, body["fallbacks"])
+				if wantFallbacks {
+					assert.Equal(t, []any{map[string]any{"model": tc.fallback}}, body["fallbacks"])
+				} else {
+					assert.NotContains(t, body, "fallbacks")
+				}
 			}
 			original, err := fullTestRegistry().New(t.Context(), cfg, env, wrapper)
 			require.NoError(t, err)
-			request(original)
+			request(original, true)
 			assert.Contains(t, body, "thinking")
 			assert.NotContains(t, body, "temperature")
 			assert.NotContains(t, body, "top_k")
@@ -290,14 +296,15 @@ func TestCloneWithoutThinkingKeepsFallbacks(t *testing.T) {
 				"btw":   {options.WithStructuredOutput(nil), options.WithNoThinking(), options.WithMaxTokens(2048), options.WithTextOnly(), options.WithDisableAutoPull()},
 				"title": {options.WithStructuredOutput(nil), options.WithMaxTokens(128), options.WithNoThinking(), options.WithGeneratingTitle()},
 			} {
+				wantFallbacks := purpose != "title"
 				clone, err := Clone(t.Context(), original, opts...)
 				require.NoError(t, err, purpose)
-				request(clone)
+				request(clone, wantFallbacks)
 				assert.NotContains(t, body, "thinking", purpose)
-				if tc.sent {
+				if wantFallbacks && tc.sent {
 					assert.InDelta(t, 0.7, body["temperature"], 0, purpose)
 					assert.InDelta(t, float64(5), body["top_k"], 0, purpose)
-				} else {
+				} else if wantFallbacks {
 					assert.NotContains(t, body, "temperature", purpose)
 					assert.NotContains(t, body, "top_k", purpose)
 				}

@@ -3,14 +3,13 @@ package notification
 import (
 	"image"
 	"slices"
-	"time"
 
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/docker/docker-agent/pkg/tui/animation"
 )
 
-const avoidanceDuration = 350 * time.Millisecond
+const avoidanceDuration = animation.ShortDuration
 
 type avoidance struct {
 	runtime            *animation.Runtime

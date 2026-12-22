@@ -132,8 +132,9 @@ directories. Use a kit to clone a repository remotely or transfer files explicit
 may be explicit local paths, ZIPs, git references, or OCI artifacts. sbx owns
 builds, caching, composition order, argument validation, credential capabilities,
 and permission checks. All members of a composition must use the same kit grammar.
-The built-in sbx docker-agent workload is currently v2: select a v3 workload when
-adding v3 mixins.
+Starting with sbx v0.51, the default `docker-agent` workload is a v3 kit; on
+older sbx releases it is v2, so adding v3 mixins on sbx < v0.51 requires
+selecting a v3 workload with `--sandbox-kit`.
 
 ```bash
 docker agent run --sandbox --sandbox-kit ./my-workload \
@@ -152,8 +153,20 @@ and headless/resume session commands.
 With an explicit workload, Docker Agent disables its host auto-kit so it does
 not hide sbx-provided skills/context. It also leaves network policy to the kit
 instead of adding post-create allowances. Local Docker gateway authentication
-uses a v3 credential/network mixin; legacy default launches retain their v2
-login kit. Cloud gateway credentials are never forwarded from the host.
+uses a v3 credential/network mixin for explicit `--sandbox-kit` workloads and
+default launches on sbx >= v0.51, and retains the v2 login kit on older sbx
+releases. For untagged, dirty, or development `sbx` builds, Docker Agent probes
+`sbx help create docker-agent` and fails with an error if the format cannot be
+determined (install a tagged `sbx` release or pass `--sandbox-kit`). Docker
+Agent does not inspect `kit.shortcuts.docker-agent` overrides:
+on `sbx >= v0.51`, creating a sandbox whose custom shortcut uses a different kit
+format than the default v3 workload fails closed in `sbx create` with a format
+mismatch error rather than running the agent or forwarding host gateway tokens.
+On `sbx v0.50.x` (before `sbx v0.51` enforced single-format composition at
+create time), custom v3 `kit.shortcuts.docker-agent` overrides are not supported
+with Docker gateway authentication; pass `--sandbox-kit` to launch an explicit
+v3 workload or upgrade `sbx`. Cloud gateway credentials are never forwarded from
+the host.
 
 > [!NOTE]
 > Current sbx cloud uploaded/assembled-kit paths reject required credential
@@ -342,7 +355,7 @@ docker agent run --sandbox agent.yaml
 4. The [auto-kit](#auto-kit) is staged on the host and bind-mounted read-only into the VM, so the agent sees its skills and prompt files inside the sandbox.
 5. The default-deny network proxy is opened for the configured [models gateway](../../features/cli/index.md#runtime-configuration-flags) and any package hosts the auto-installer needs for the agent's MCP/LSP toolsets.
 6. All tools (shell, filesystem, background jobs, etc.) run inside the VM.
-7. Docker Agent leaves local sandbox lifecycle management to sbx. Named sandboxes are reused only for the same launch configuration (workspace, exact mount modes, template, ordered kits and arguments, and local kit contents). A changed configuration gets a new name; previous sandboxes are never deleted automatically. Remove unused ones explicitly with `sbx rm --force NAME`.
+7. Docker Agent leaves local sandbox lifecycle management to sbx. Before calling `sbx create`, Docker Agent checks `sbx ls` and reuses an existing sandbox only when the derived launch name and exact mount set match (workspace, mount modes, template, ordered kits and arguments, login kit descriptor, and local kit contents). A changed configuration gets a new name; previous sandboxes are never deleted automatically. Inspect sandboxes with `sbx ls` and confirm before removing unused ones — removing a sandbox permanently discards its in-VM state.
 
 ### What the default template includes
 
@@ -401,6 +414,7 @@ docker agent run --sandbox --no-kit agent.yaml
 > **Limitations**
 >
 > - Legacy/user-created sandboxes are neither adopted nor removed merely because they share a workspace. Changed launch configurations leave the previous sandbox intact. Pin remote kits/images by digest for reproducibility; mutable tags are not refreshed on reuse.
+> - Docker Agent launches default sandboxes with the `docker-agent` alias and selects an existing sandbox to reuse by its derived launch name and exact mount set before calling `sbx create`, without inspecting `kit.shortcuts.docker-agent` (consistent with `sbx`'s name-based reuse semantics). As a result, changing `kit.shortcuts.docker-agent` alone can still reuse an already-created sandbox running the previous workload. On `sbx >= v0.51`, creating a new sandbox whose custom shortcut uses a different kit format than the default v3 workload fails closed in `sbx create`; on `sbx v0.50.x`, pass `--sandbox-kit` for v3 workloads or upgrade `sbx`. If you want a fresh sandbox after changing a shortcut, inspect existing sandboxes with `sbx ls` first and confirm before removing any sandbox, as removal permanently discards its in-VM state.
 > - Only the working directory, the agent config directory, and (when staged) the kit directory are mounted; other host files are not visible to the agent.
 > - Network egress is constrained by the sandbox backend's default-deny policy plus the per-run allowlist described above.
 

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 type Schedule struct {
@@ -19,23 +21,31 @@ type Schedule struct {
 
 func (s Schedule) Recurring() bool { return s.Interval > 0 }
 
+// scheduled is a schedule and the runtime that created it, which its
+// reminders are recalled to.
+type scheduled struct {
+	Schedule
+
+	rt tools.Runtime
+}
+
 type store struct {
 	mu       sync.Mutex
 	seq      int
-	byID     map[string]*Schedule
+	byID     map[string]*scheduled
 	inFlight map[string]time.Time
 	retryDue map[string]time.Time
 }
 
 func newStore() *store {
 	return &store{
-		byID:     make(map[string]*Schedule),
+		byID:     make(map[string]*scheduled),
 		inFlight: make(map[string]time.Time),
 		retryDue: make(map[string]time.Time),
 	}
 }
 
-func (s *store) add(name, prompt, when string, now time.Time) (Schedule, error) {
+func (s *store) add(name, prompt, when string, now time.Time, rt tools.Runtime) (Schedule, error) {
 	next, interval, err := parseWhen(when, now)
 	if err != nil {
 		return Schedule{}, err
@@ -45,16 +55,16 @@ func (s *store) add(name, prompt, when string, now time.Time) (Schedule, error) 
 	defer s.mu.Unlock()
 
 	s.seq++
-	sc := &Schedule{
+	sc := &scheduled{Schedule: Schedule{
 		ID:       fmt.Sprintf("sched-%d", s.seq),
 		Name:     name,
 		Prompt:   prompt,
 		Spec:     strings.TrimSpace(when),
 		Interval: interval,
 		NextFire: next,
-	}
+	}, rt: rt}
 	s.byID[sc.ID] = sc
-	return *sc, nil
+	return sc.Schedule, nil
 }
 
 func (s *store) list() []Schedule {
@@ -63,7 +73,7 @@ func (s *store) list() []Schedule {
 
 	out := make([]Schedule, 0, len(s.byID))
 	for _, sc := range s.byID {
-		out = append(out, *sc)
+		out = append(out, sc.Schedule)
 	}
 	sortSchedules(out)
 	return out
@@ -82,11 +92,11 @@ func (s *store) cancel(id string) bool {
 	return true
 }
 
-func (s *store) claimDue(now time.Time) []Schedule {
+func (s *store) claimDue(now time.Time) []scheduled {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var due []Schedule
+	var due []scheduled
 	for id, sc := range s.byID {
 		if sc.NextFire.After(now) {
 			continue
@@ -101,7 +111,7 @@ func (s *store) claimDue(now time.Time) []Schedule {
 		}
 		s.inFlight[id] = logicalDue
 	}
-	sortSchedules(due)
+	slices.SortFunc(due, func(a, b scheduled) int { return compareSchedules(a.Schedule, b.Schedule) })
 	return due
 }
 
@@ -162,13 +172,15 @@ func (s *store) untilNext(now time.Time) (time.Duration, bool) {
 }
 
 func sortSchedules(list []Schedule) {
-	slices.SortFunc(list, func(a, b Schedule) int {
-		if a.NextFire.Equal(b.NextFire) {
-			return strings.Compare(a.ID, b.ID)
-		}
-		if a.NextFire.Before(b.NextFire) {
-			return -1
-		}
-		return 1
-	})
+	slices.SortFunc(list, compareSchedules)
+}
+
+func compareSchedules(a, b Schedule) int {
+	if a.NextFire.Equal(b.NextFire) {
+		return strings.Compare(a.ID, b.ID)
+	}
+	if a.NextFire.Before(b.NextFire) {
+		return -1
+	}
+	return 1
 }

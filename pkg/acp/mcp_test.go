@@ -455,7 +455,8 @@ func TestClientMCPToolsReachRuntime(t *testing.T) {
 	require.NoError(t, err)
 	s := a.sessions[string(created.SessionId)]
 	s.sess.ToolsApproved = true
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	// Allow for the stdio subprocess and two model turns under race instrumentation.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	response, err := a.Prompt(ctx, acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("inspect environment")}})
 	require.NoError(t, err)

@@ -9,9 +9,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/internal/portcullistest"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
@@ -118,4 +120,60 @@ func TestRenderCacheBounded(t *testing.T) {
 		_ = c.Render()
 	}
 	assert.LessOrEqual(t, len(c.renderCache), renderCacheCap)
+}
+
+func TestLoadFromSessionShowsLastTodoList(t *testing.T) {
+	t.Parallel()
+	todoTool := tools.Tool{Name: todo.ToolNameUpdateTodos, Category: "todo"}
+	call := func(id string, tool tools.Tool) session.Item {
+		return session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role:            chat.MessageRoleAssistant,
+			ToolCalls:       []tools.ToolCall{{ID: id, Function: tools.FunctionCall{Name: tool.Name}}},
+			ToolDefinitions: []tools.Tool{tool},
+		}))
+	}
+	// An unknown tool has no definition, which shifts the others.
+	unknownThenTodo := session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+		Role: chat.MessageRoleAssistant,
+		ToolCalls: []tools.ToolCall{
+			{ID: "unknown", Function: tools.FunctionCall{Name: "hallucinated"}},
+			{ID: "last", Function: tools.FunctionCall{Name: todoTool.Name}},
+		},
+		ToolDefinitions: []tools.Tool{todoTool},
+	}))
+	// A restored result carries its metadata as decoded JSON.
+	result := func(id string, isError bool, descriptions ...string) session.Item {
+		raw, err := json.Marshal(todoResult(descriptions...).Meta)
+		require.NoError(t, err)
+		var meta any
+		require.NoError(t, json.Unmarshal(raw, &meta))
+		return session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleTool, ToolCallID: id, IsError: isError, ToolResultMeta: meta}))
+	}
+	child := session.New(session.WithMessages([]session.Item{call("child", todoTool), result("child", false, "delegated")}))
+	sess := session.New(session.WithMessages([]session.Item{
+		call("first", todoTool), result("first", false, "first"),
+		session.NewSubSessionItem(child),
+		call("second", todoTool), result("second", false, "plan", "ship"),
+		call("failed", todoTool), result("failed", true),
+		call("other", tools.Tool{Name: "shell", Category: "shell"}), result("other", false, "not a todo"),
+	}))
+
+	c := NewSidebarComponent()
+	c.SetSize(100)
+	c.LoadFromSession(sess)
+	_, total := c.Counts()
+	assert.Equal(t, 2, total)
+	assert.Contains(t, c.Render(), "ship")
+
+	c.LoadFromSession(session.New(session.WithMessages([]session.Item{call("first", todoTool), result("first", false, "first"), session.NewSubSessionItem(child)})))
+	assert.Contains(t, c.Render(), "delegated", "a sub-agent's later update is the one shown last")
+
+	c.LoadFromSession(session.New(session.WithMessages([]session.Item{
+		call("first", todoTool), result("first", false, "first"),
+		unknownThenTodo, result("unknown", false, "not a todo either"), result("last", false, "after an unknown tool"),
+	})))
+	assert.Contains(t, c.Render(), "after an unknown tool")
+
+	c.LoadFromSession(session.New())
+	assert.Empty(t, c.Render())
 }

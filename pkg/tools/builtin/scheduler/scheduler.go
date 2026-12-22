@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/tools"
@@ -29,9 +28,6 @@ type ToolSet struct {
 	store *store
 	now   func() time.Time
 	wake  chan struct{}
-
-	mu sync.Mutex
-	rt tools.Runtime
 }
 
 var (
@@ -68,9 +64,7 @@ func (t *ToolSet) createSchedule(_ context.Context, args CreateScheduleArgs, rt 
 		return tools.ResultError("Error: scheduling requires host recall support, which is unavailable in this session."), nil
 	}
 
-	t.setRuntime(rt)
-
-	sc, err := t.store.add(args.Name, args.Prompt, args.When, t.now())
+	sc, err := t.store.add(args.Name, args.Prompt, args.When, t.now(), rt)
 	if err != nil {
 		return tools.ResultError("Error: " + err.Error()), nil
 	}
@@ -91,12 +85,8 @@ func (t *ToolSet) cancelSchedule(_ context.Context, args CancelScheduleArgs) (*t
 }
 
 func (t *ToolSet) fireDue(ctx context.Context, now time.Time) {
-	rt := t.runtime()
-	if rt == nil {
-		return
-	}
 	for _, sc := range t.store.claimDue(now) {
-		err := rt.Recall(ctx, formatFire(sc))
+		err := sc.rt.Recall(ctx, formatFire(sc.Schedule))
 		t.store.finishFire(sc.ID, now, err == nil)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to enqueue scheduled recall",
@@ -134,18 +124,6 @@ func (t *ToolSet) signalWake() {
 	case t.wake <- struct{}{}:
 	default:
 	}
-}
-
-func (t *ToolSet) setRuntime(rt tools.Runtime) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.rt = rt
-}
-
-func (t *ToolSet) runtime() tools.Runtime {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.rt
 }
 
 func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {

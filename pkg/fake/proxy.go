@@ -189,7 +189,7 @@ func startStreamingRecordingProxy(
 // APIKeyHeaderUpdater injects API keys from environment variables into request headers.
 // This is used when recording API interactions to ensure real API calls succeed.
 func APIKeyHeaderUpdater(host string, req *http.Request) {
-	if req.Header.Get("X-Cagent-Evaluator-Recording") == "1" && req.Header.Get("Authorization") != "" {
+	if req.Header.Get("X-Cagent-Evaluator-Recording") == "1" && (req.Header.Get("Authorization") != "" || req.Header.Get("X-Goog-Api-Key") != "") {
 		return
 	}
 	key := envAPIKeyForHost(host)
@@ -252,7 +252,7 @@ func gatewayAuthHeaderUpdater(gateway string) func(host string, req *http.Reques
 
 func isEvaluatorRequest(req *http.Request) bool {
 	return req.Header.Get("X-Cagent-Evaluator") == "1" ||
-		(req.Method == http.MethodPost && (strings.HasSuffix(req.URL.Path, "/v1/systemone") || strings.HasSuffix(req.URL.Path, "/v1/decisions")))
+		(req.Method == http.MethodPost && (strings.HasSuffix(req.URL.Path, "/v1/systemone") || strings.HasSuffix(req.URL.Path, "/v1/decisions") || strings.HasSuffix(req.URL.Path, "/v1beta/decisions")))
 }
 
 // RecordingTransport routes already-authenticated evaluator calls through a

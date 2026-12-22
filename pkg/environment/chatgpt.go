@@ -24,8 +24,30 @@ func NewChatGPTLoginProvider() Provider {
 	return chatGPTLoginProvider{}
 }
 
+type (
+	credentialPresenceKey struct{}
+	skipChatGPTLoginKey   struct{}
+)
+
+// WithoutChatGPTLogin skips the virtual token while still resolving explicit
+// credentials, including secret references.
+func WithoutChatGPTLogin(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipChatGPTLoginKey{}, true)
+}
+
+func credentialPresenceOnly(ctx context.Context) bool {
+	return ctx.Value(credentialPresenceKey{}) != nil
+}
+
+// GetExplicitCredential reports whether a local source configures a value.
+// It skips stored login and external credential resolution.
+func GetExplicitCredential(ctx context.Context, env Provider, name string) bool {
+	value, _ := env.Get(context.WithValue(ctx, credentialPresenceKey{}, true), name)
+	return value != ""
+}
+
 func (chatGPTLoginProvider) Get(ctx context.Context, name string) (string, bool) {
-	if name != chatgpt.TokenEnvVar {
+	if name != chatgpt.TokenEnvVar || credentialPresenceOnly(ctx) || ctx.Value(skipChatGPTLoginKey{}) != nil {
 		return "", false
 	}
 	token, err := chatgpt.AccessToken(ctx)
