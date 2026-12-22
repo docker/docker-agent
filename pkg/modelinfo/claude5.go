@@ -7,7 +7,9 @@ import "strings"
 // rejects token budgets and sampling parameters, and accepts effort
 // low/medium/high/xhigh/max.
 //
-// Source: the per-model matrix in https://github.com/docker/docker-agent/issues/4583.
+// Sources: the per-model matrix in https://github.com/docker/docker-agent/issues/4583
+// and, for 5.6, https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+// and https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide.
 type Claude5Model struct {
 	// CanDisableThinking reports whether `thinking: disabled` is accepted.
 	CanDisableThinking bool
@@ -27,8 +29,10 @@ var claude5Models = map[string]Claude5Model{
 	"claude-haiku-5-5":  {CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true},
 	"claude-opus-5":     {CanDisableThinking: true},
 	"claude-opus-5-5":   {ChecksThinkingPrefix: true},
+	"claude-opus-5-6":   {ChecksThinkingPrefix: true},
 	"claude-sonnet-5":   {CanDisableThinking: true},
 	"claude-sonnet-5-5": {ChecksThinkingPrefix: true},
+	"claude-sonnet-5-6": {ChecksThinkingPrefix: true},
 	"claude-fable-5":    {},
 	"claude-fable-5-1":  {ChecksThinkingPrefix: true},
 	"claude-fable-5-2":  {ChecksThinkingPrefix: true},

@@ -145,6 +145,32 @@ func TestClaude5FinalRequests(t *testing.T) {
 		assert.NotContains(t, req.body, "temperature")
 	})
 
+	// The 5.6 models reject edited history by default, so the opt-out must
+	// be sent even when the user configures no thinking.
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		t.Run("direct default binding on "+model, func(t *testing.T) {
+			t.Parallel()
+			req := captureFinalRequest(t, latest.ModelConfig{Provider: "anthropic", Model: model}, anthropicEnv)
+			assert.Contains(t, req.header.Get("anthropic-beta"), "thinking-binding-controls")
+			assert.Equal(t, "adaptive", field(req.body, "thinking", "type"))
+			assert.Equal(t, "summarized", field(req.body, "thinking", "display"))
+			assert.Equal(t, "drop_block", field(req.body, "thinking", "block_binding", "prefix_mismatch_behavior"))
+			assert.Nil(t, field(req.body, "output_config", "effort"), "the model default applies")
+		})
+
+		t.Run("bedrock none on "+model, func(t *testing.T) {
+			t.Parallel()
+			req := captureFinalRequest(t, latest.ModelConfig{
+				Provider: "amazon-bedrock", Model: "global.anthropic." + model,
+				ThinkingBudget: &latest.ThinkingBudget{Effort: "none"},
+			}, bedrockEnv)
+			fields := []string{"additionalModelRequestFields"}
+			assert.Equal(t, "adaptive", field(req.body, append(fields, "thinking", "type")...), "5.6 cannot disable thinking")
+			assert.Equal(t, "low", field(req.body, append(fields, "output_config", "effort")...))
+			assert.Equal(t, "drop_block", field(req.body, append(fields, "thinking", "block_binding", "prefix_mismatch_behavior")...))
+		})
+	}
+
 	t.Run("direct beta", func(t *testing.T) {
 		t.Parallel()
 		req := captureFinalRequest(t, latest.ModelConfig{
