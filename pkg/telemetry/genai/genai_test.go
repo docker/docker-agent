@@ -4,16 +4,20 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 func TestProviderNameForConfig(t *testing.T) {
@@ -158,6 +162,120 @@ func installRecordingTracer(t *testing.T) *tracetest.InMemoryExporter {
 		otel.SetTracerProvider(prev)
 	})
 	return exp
+}
+
+func TestWithoutContentCaptureKeepsContentOffTheChatSpan(t *testing.T) {
+	// Not parallel: it sets the environment and the global tracer.
+	t.Setenv(EnvCaptureMessageContent, "true")
+	spans := installRecordingTracer(t)
+	const secret = "plain-sensitive-value-4821"
+	for _, off := range []bool{true, false} {
+		spans.Reset()
+		ctx := t.Context()
+		if off {
+			ctx = WithoutContentCapture(ctx)
+		}
+		_, span := StartChat(ctx, ChatRequest{Provider: ProviderAnthropic, Model: "judge", Stream: true})
+		SetInputMessages(span, []chat.Message{
+			{Role: chat.MessageRoleSystem, Content: "policy " + secret},
+			{Role: chat.MessageRoleUser, Content: "review " + secret},
+		})
+		SetToolDefinitions(span, []tools.Tool{{Name: "lookup", Description: "find " + secret}})
+		stream := WrapStream(span, &fakeStream{chunks: []chat.MessageStreamResponse{
+			{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: "deny " + secret}}}},
+		}})
+		for {
+			_, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			require.NoError(t, err)
+		}
+		stream.Close()
+
+		recorded := spans.GetSpans()
+		require.Len(t, recorded, 1)
+		var attrs strings.Builder
+		for _, attr := range recorded[0].Attributes {
+			attrs.WriteString(string(attr.Key) + "=" + attr.Value.String() + "\n")
+		}
+		assert.Contains(t, attrs.String(), AttrRequestModel+"=judge\n", "the span keeps the request")
+		for _, key := range []string{AttrSystemInstructions, AttrInputMessages, AttrToolDefinitions, AttrOutputMessages} {
+			if off {
+				assert.NotContains(t, attrs.String(), key+"=")
+			} else {
+				assert.Contains(t, attrs.String(), key+"=")
+			}
+		}
+		if off {
+			assert.NotContains(t, attrs.String(), secret)
+		}
+	}
+}
+
+func TestErrorLogAttrKeepsTheTypeAloneWithoutContentCapture(t *testing.T) {
+	t.Parallel()
+	err := errors.New("invalid request: plain-sensitive-value-4821")
+
+	attr := ErrorLogAttr(t.Context(), err)
+	assert.Equal(t, "error", attr.Key)
+	assert.Equal(t, err.Error(), attr.Value.String())
+
+	attr = ErrorLogAttr(WithoutContentCapture(t.Context()), err)
+	assert.Equal(t, "error_type", attr.Key)
+	assert.Equal(t, ErrorTypeOther, attr.Value.String())
+	assert.Equal(t, slog.KindString, attr.Value.Kind())
+}
+
+func TestWithoutContentCaptureKeepsErrorTextOffTheChatSpan(t *testing.T) {
+	// Not parallel: it sets the global tracer.
+	spans := installRecordingTracer(t)
+	const secret = "plain-sensitive-value-4821"
+	providerErr := errors.New(`invalid request: "review ` + secret + `"`)
+	for _, failure := range []struct {
+		name string
+		fail func(*ChatSpan)
+	}{
+		{"start", func(span *ChatSpan) {
+			span.RecordError(providerErr, ClassifyError(providerErr))
+			span.End()
+		}},
+		{"recv", func(span *ChatSpan) {
+			stream := WrapStream(span, &errorStream{err: providerErr})
+			_, err := stream.Recv()
+			require.ErrorIs(t, err, providerErr)
+			stream.Close()
+		}},
+	} {
+		for _, off := range []bool{true, false} {
+			spans.Reset()
+			ctx := t.Context()
+			if off {
+				ctx = WithoutContentCapture(ctx)
+			}
+			_, span := StartChat(ctx, ChatRequest{Provider: ProviderAnthropic, Model: "judge", Stream: true})
+			failure.fail(span)
+
+			recorded := spans.GetSpans()
+			require.Len(t, recorded, 1, failure.name)
+			assert.Equal(t, codes.Error, recorded[0].Status.Code, failure.name)
+			assert.Contains(t, recorded[0].Attributes, attribute.String("error.type", ErrorTypeOther), failure.name)
+			var events strings.Builder
+			for _, event := range recorded[0].Events {
+				events.WriteString(event.Name + "\n")
+				for _, attr := range event.Attributes {
+					events.WriteString(attr.Value.String() + "\n")
+				}
+			}
+			if off {
+				assert.Equal(t, ErrorTypeOther, recorded[0].Status.Description, failure.name)
+				assert.NotContains(t, events.String(), secret, failure.name)
+			} else {
+				assert.Contains(t, recorded[0].Status.Description, secret, failure.name)
+				assert.Contains(t, events.String(), secret, failure.name)
+			}
+		}
+	}
 }
 
 // errorStream yields an optional finish-reason chunk then returns a

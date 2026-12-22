@@ -74,7 +74,7 @@ func TestLoadTeamInWorktreeSetsWorkingDirBeforeLoad(t *testing.T) {
 	f := &runExecFlags{worktree: true}
 	b := &workdirRecordingBackend{flags: f}
 
-	loadResult, wt, wd, err := f.loadTeamInWorktree(t.Context(), b, repo)
+	loadResult, wt, wd, err := f.loadTeamInWorktree(t.Context(), b, repo, nil)
 	require.NoError(t, err)
 	require.Nil(t, loadResult)
 	require.NotNil(t, wt)
@@ -105,7 +105,7 @@ func TestLoadTeamInWorktreeBranchesFromBaseDir(t *testing.T) {
 	f := &runExecFlags{worktree: true}
 	b := &workdirRecordingBackend{flags: f}
 
-	loadResult, wt, _, err := f.loadTeamInWorktree(t.Context(), b, baseRepo)
+	loadResult, wt, _, err := f.loadTeamInWorktree(t.Context(), b, baseRepo, nil)
 	require.NoError(t, err)
 	require.Nil(t, loadResult)
 	require.NotNil(t, wt)
@@ -144,7 +144,7 @@ func TestLoadTeamInWorktreeDestinationIgnore(t *testing.T) {
 				f = &runExecFlags{worktreePR: "123"}
 			}
 			b := &workdirRecordingBackend{flags: f}
-			_, wt, _, err := f.loadTeamInWorktree(t.Context(), b, repo)
+			_, wt, _, err := f.loadTeamInWorktree(t.Context(), b, repo, nil)
 			require.NoError(t, err)
 			require.NotNil(t, wt)
 			t.Cleanup(func() { _ = wt.Remove(context.WithoutCancel(t.Context())) })

@@ -33,6 +33,17 @@ type ModelOptions struct {
 	transportWrapper     func(http.RoundTripper) http.RoundTripper
 	tokenSource          TokenSource
 	openAIVendor         bool
+	deferChatGPTAuth     bool
+}
+
+func (c *ModelOptions) DeferChatGPTAuth() bool { return c.deferChatGPTAuth }
+
+// WithDeferredChatGPTAuth lets interactive clients construct models before the
+// user signs in. Requests still require a usable ChatGPT credential.
+func WithDeferredChatGPTAuth() Opt {
+	return func(cfg *ModelOptions) {
+		cfg.deferChatGPTAuth = true
+	}
 }
 
 func (c *ModelOptions) Gateway() string {
@@ -363,6 +374,9 @@ func FromModelOptions(m ModelOptions) []Opt {
 	}
 	if m.tokenSource != nil {
 		out = append(out, WithTokenSource(m.tokenSource))
+	}
+	if m.deferChatGPTAuth {
+		out = append(out, WithDeferredChatGPTAuth())
 	}
 	if m.openAIVendor {
 		out = append(out, WithOpenAIVendor(true))

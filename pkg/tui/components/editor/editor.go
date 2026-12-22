@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -15,7 +16,6 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
-	"github.com/atotto/clipboard"
 	"github.com/docker/go-units"
 	"github.com/mattn/go-runewidth"
 	"github.com/rivo/uniseg"
@@ -25,6 +25,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/completion"
 	"github.com/docker/docker-agent/pkg/tui/components/editor/completions"
+	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
@@ -49,8 +50,9 @@ const (
 
 type attachment struct {
 	path        string // Path to file (temp for pastes, real for file refs)
-	placeholder string // @paste-1 or @filename
-	label       string // Display label like "paste-1 (21.1 KB)"
+	placeholder string // @paste-1, [image-1.png], or @filename
+	label       string // Display label like "paste-1 (21.1 KB)" or "image-1.png (142.3 KB)"
+	image       *messages.Attachment
 	sizeBytes   int
 	isTemp      bool // True for paste temp files that need cleanup
 }
@@ -88,13 +90,6 @@ type Editor interface {
 	IsHistorySearchActive() bool
 	// EnterHistorySearch activates incremental history search
 	EnterHistorySearch() (layout.Model, tea.Cmd)
-}
-
-// fileLoadResultMsg is sent when async file loading completes.
-type fileLoadResultMsg struct {
-	loadID     uint64
-	items      []completion.Item
-	isFullLoad bool // true for full load, false for initial shallow load
 }
 
 // historySearchState holds the state for incremental history search.
@@ -144,14 +139,14 @@ type editor struct {
 	// attachments tracks all file attachments (pastes and file refs).
 	attachments []attachment
 	// pasteCounter tracks the next paste number for display purposes.
-	pasteCounter int
+	pasteCounter       int
+	imageCounter       int
+	readClipboardImage clipboardImageReader
+	readClipboardFiles clipboardFilesReader
+	nextPasteID        uint64
+	pendingPastes      []pendingPaste
 
-	// fileLoadID is incremented each time we start a new file load to ignore stale results
-	fileLoadID uint64
-	// fileFullLoadStarted tracks whether we've started full file loading (triggered by typing)
-	fileFullLoadStarted bool
-	// fileLoadCancel cancels any in-progress file loading
-	fileLoadCancel context.CancelFunc
+	popup *completion.Session
 
 	// historySearch holds state for history search mode
 	historySearch historySearchState
@@ -161,6 +156,13 @@ type editor struct {
 
 // Option configures the Editor.
 type Option func(*editor)
+
+// WithAnimationRuntime binds attachment hover to the program's animation clock.
+func WithAnimationRuntime(ar *animation.Runtime) Option {
+	return func(e *editor) {
+		e.banner.hoverFade = animation.NewHoverFade[string](ar, animation.FastDuration, animation.EaseOutCubic)
+	}
+}
 
 // WithCompletions sets the available completions for the editor.
 func WithCompletions(comps ...completions.Completion) Option {
@@ -185,6 +187,14 @@ const defaultPlaceholder = "Type your message here…"
 func WithPlaceholder(placeholder string) Option {
 	return func(e *editor) {
 		e.textarea.Placeholder = placeholder
+	}
+}
+
+// WithClipboardReaders overrides the clipboard image and file readers (e.g. for tests).
+func WithClipboardReaders(readImage func(context.Context) ([]byte, error), readFiles func(context.Context) ([]string, error)) Option {
+	return func(e *editor) {
+		e.readClipboardImage = readImage
+		e.readClipboardFiles = readFiles
 	}
 }
 
@@ -224,6 +234,8 @@ func New(hist *history.History, opts ...Option) Editor {
 		hist:                          hist,
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		banner:                        newAttachmentBanner(),
+		readClipboardImage:            readSystemClipboardImage,
+		readClipboardFiles:            readSystemClipboardFiles,
 	}
 
 	e.banner.loadPreview = e.previewBannerItem
@@ -551,6 +563,9 @@ func (e *editor) isCursorAtEnd() bool {
 // AcceptSuggestion applies the current suggestion into the textarea value and
 // returns a command to update the completion query, or nil if no suggestion was applied.
 func (e *editor) AcceptSuggestion() tea.Cmd {
+	if e.popup.Closed() {
+		e.endCompletion()
+	}
 	if !e.hasSuggestion || e.suggestion == "" {
 		return nil
 	}
@@ -561,7 +576,10 @@ func (e *editor) AcceptSuggestion() tea.Cmd {
 
 	e.clearSuggestion()
 
-	// Update the completion query to reflect the new editor content
+	if e.popup == nil {
+		// A non-nil command tells switchFocus that Tab accepted a history entry.
+		return core.CmdHandler(nil)
+	}
 	return e.updateCompletionQuery()
 }
 
@@ -584,13 +602,7 @@ func (e *editor) ScrollByWheel(delta int) {
 	}
 }
 
-// resetAndSend prepares a message for sending: processes pending file refs,
-// collects attachments, resets editor state, and returns the SendMsg command.
-func (e *editor) resetAndSend(content string) tea.Cmd {
-	return e.resetAndSendMode(content, false)
-}
-
-func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
+func (e *editor) prepareSend(content string, followUp bool) messages.SendMsg {
 	e.tryAddFileRef(e.pendingFileRef)
 	e.pendingFileRef = ""
 	attachments := e.collectAttachments(content)
@@ -617,10 +629,11 @@ func (e *editor) resetAndSendMode(content string, followUp bool) tea.Cmd {
 	}
 
 	e.textarea.Reset()
+	e.pendingPastes = nil
 	e.updateAttachmentBanner()
 	e.userTyped = false
-	e.clearSuggestion()
-	return core.CmdHandler(messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp})
+	e.endCompletion()
+	return messages.SendMsg{Content: content, Attachments: finalAttachments, FollowUp: followUp}
 }
 
 // configureNewlineKeybinding sets up the newline keybinding from the
@@ -643,6 +656,7 @@ var (
 	editorHistoryDown  = key.NewBinding(key.WithKeys("down"))
 	editorSpace        = key.NewBinding(key.WithKeys("space"))
 	editorFollowUp     = key.NewBinding(key.WithKeys("alt+enter"))
+	editorSuperPaste   = key.NewBinding(key.WithKeys("super+v"))
 	historySearchApply = key.NewBinding(key.WithKeys("enter"))
 	historySearchClose = key.NewBinding(key.WithKeys("esc", "ctrl+g"))
 )
@@ -657,26 +671,47 @@ func (e *editor) IsHistoryRecall(msg tea.Msg) bool {
 	return ok && e.hist != nil && !e.userTyped && !e.historySearch.active && key.Matches(k, editorHistoryUp, editorHistoryDown)
 }
 
-// Update handles messages and updates the component state
+// UpdateWithSubmission lets the host deliver input before a tab switch or another key.
+func UpdateWithSubmission(ed Editor, msg tea.Msg) (Editor, *messages.SendMsg, tea.Cmd) {
+	if e, ok := ed.(*editor); ok {
+		var submission *messages.SendMsg
+		_, cmd := e.update(msg, func(input messages.SendMsg) tea.Cmd {
+			submission = &input
+			return nil
+		})
+		return e, submission, cmd
+	}
+	updated, cmd := ed.Update(msg)
+	return updated.(Editor), nil, cmd
+}
+
 func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
+	return e.update(msg, func(input messages.SendMsg) tea.Cmd { return core.CmdHandler(input) })
+}
+
+func (e *editor) update(msg tea.Msg, send func(messages.SendMsg) tea.Cmd) (layout.Model, tea.Cmd) {
 	defer e.updateAttachmentBanner()
+	// Input following a dismissal can overtake the popup's ClosedMsg.
+	if e.popup.Closed() {
+		switch msg.(type) {
+		case tea.KeyPressMsg, tea.PasteMsg:
+			e.endCompletion()
+		}
+	}
 
 	var cmds []tea.Cmd
 	switch msg := msg.(type) {
 	case tea.PasteMsg:
-		content, handled := e.handlePaste(msg.Content)
-		if handled {
-			e.textarea.WakeCursor()
-			return e, nil
+		if msg.Content == "" {
+			return e.handleClipboardPaste(nil)
 		}
-		// Forward the normalized content explicitly; falling through would
-		// hand the textarea the raw message, whose CR/CRLF line endings
-		// corrupt the rendered layout.
-		msg.Content = content
-		var cmd tea.Cmd
-		e.textarea, cmd = e.textarea.Update(msg)
-		e.refreshSuggestion()
+		return e.insertPaste(msg.Content)
+	case ClipboardMsg:
+		cmd := e.applyClipboard(msg)
 		return e, cmd
+	case messages.RestorePendingMessagesMsg:
+		e.restorePending(msg)
+		return e, nil
 	case tea.KeyboardEnhancementsMsg:
 		// Track keyboard enhancement support and configure newline keybinding accordingly
 		e.keyboardEnhancementsSupported = msg.Flags != 0 || termfeatures.SupportsModifiedEnter(os.Getenv)
@@ -701,12 +736,18 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return e, cmd
 
 	case completion.SelectedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
+			return e, nil
+		}
+		if len(e.pendingPastes) > 0 {
+			return e, clipboardBusy()
+		}
 		if e.argumentPrefix != "" {
 			// Argument-mode selection: Value is the FULL command line (e.g.
 			// "/toolset-restart github"), not a single word, so it replaces
 			// the editor content wholesale rather than splicing a trigger word.
 			if msg.AutoSubmit {
-				cmd := e.resetAndSend(msg.Value)
+				cmd := send(e.prepareSend(msg.Value, false))
 				return e, cmd
 			}
 			e.textarea.SetValue(msg.Value)
@@ -741,7 +782,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			if idx >= 0 {
 				extraText = currentValue[idx+len(triggerWord):]
 			}
-			cmd := e.resetAndSend(msg.Value + extraText)
+			cmd := send(e.prepareSend(msg.Value+extraText, false))
 			return e, cmd
 		}
 
@@ -753,7 +794,7 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		}
 
 		// Track valid file references
-		if atCompletion {
+		if atCompletion && !e.hasAttachmentPlaceholder(msg.Value) {
 			if err := e.addFileAttachment(msg.Value); err != nil {
 				slog.Warn("failed to add file attachment from completion", "value", msg.Value, "error", err)
 			}
@@ -761,42 +802,22 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 		e.clearSuggestion()
 		return e, nil
-	case completion.ClosedMsg:
-		e.completionWord = ""
-		e.currentCompletion = nil
-		e.argumentPrefix = ""
-		e.refreshSuggestion()
-		// Reset file loading state
-		e.fileFullLoadStarted = false
-		if e.fileLoadCancel != nil {
-			e.fileLoadCancel()
-			e.fileLoadCancel = nil
+	case completion.CloseMsg:
+		if msg.Session == nil || msg.Session == e.popup {
+			e.endCompletion()
 		}
-		cmd := e.Focus()
-		return e, cmd
-
-	case fileLoadResultMsg:
-		// Ignore stale results from older loads.
-		if msg.loadID != e.fileLoadID {
+		return e, nil
+	case completion.ClosedMsg:
+		if msg.Session != nil && msg.Session != e.popup {
 			return e, nil
 		}
-
-		// Always stop the loading indicator for the active load, even if it was cancelled/errored.
-		if msg.items == nil {
-			return e, core.CmdHandler(completion.SetLoadingMsg{Loading: false})
-		}
-		// For full load, replace items (keeping pinned); for initial, append
-		var itemsCmd tea.Cmd
-		if msg.isFullLoad {
-			itemsCmd = core.CmdHandler(completion.ReplaceItemsMsg{Items: msg.items})
-		} else {
-			itemsCmd = core.CmdHandler(completion.AppendItemsMsg{Items: msg.items})
-		}
-		return e, tea.Batch(
-			core.CmdHandler(completion.SetLoadingMsg{Loading: false}),
-			itemsCmd,
-		)
+		e.endCompletion()
+		cmd := e.Focus()
+		return e, cmd
 	case completion.SelectionChangedMsg:
+		if !msg.Current(e.popup) {
+			return e, nil
+		}
 		// Show the selected completion item as a suggestion in the editor.
 		e.clearSuggestion()
 		if msg.Value != "" && e.currentCompletion != nil {
@@ -812,69 +833,33 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return e.handleHistorySearchKey(msg)
 		}
 
-		if key.Matches(msg, e.textarea.KeyMap.Paste) {
-			return e.handleClipboardPaste(clipboard.ReadAll)
+		if key.Matches(msg, e.textarea.KeyMap.Paste, editorSuperPaste) {
+			return e.handleClipboardPaste(readSystemClipboardText)
+		}
+
+		if len(e.pendingPastes) > 0 {
+			defer e.trackPasteEdit()()
 		}
 
 		// Handle backspace with grapheme cluster awareness.
 		// The default textarea.Model only deletes a single rune, which breaks
 		// multi-codepoint characters like emoji (e.g., ⚠️ = U+26A0 + U+FE0F).
-		if key.Matches(msg, e.textarea.KeyMap.DeleteCharacterBackward) {
+		if key.Matches(msg, e.textarea.KeyMap.DeleteCharacterBackward) && !e.textarea.HasSelection() {
 			return e.handleGraphemeBackspace()
 		}
 
-		// Alt+Enter submits an end-of-turn follow-up. It is handled before the
-		// configurable newline binding so the two delivery modes are always
-		// available independently.
-		if key.Matches(msg, editorFollowUp) {
+		followUp := key.Matches(msg, editorFollowUp)
+		if followUp || key.Matches(msg, core.GetKeys().EditorSend) {
 			if !e.textarea.Focused() {
 				return e, nil
+			}
+			if len(e.pendingPastes) > 0 {
+				return e, clipboardBusy()
 			}
 			if value := e.textarea.Value(); value != "" {
-				cmd := e.resetAndSendMode(value, true)
+				cmd := send(e.prepareSend(value, followUp))
 				return e, cmd
 			}
-			return e, nil
-		}
-
-		// Handle send/newline keys (both user-configurable, see issue #1626):
-		// - EditorSend (enter by default): submit the current input.
-		// - EditorNewline (ctrl+j by default) / shift+enter: insert a newline,
-		//   handled by the textarea's InsertNewline binding.
-		isSend := key.Matches(msg, core.GetKeys().EditorSend)
-		if isSend || key.Matches(msg, e.textarea.KeyMap.InsertNewline) {
-			if !e.textarea.Focused() {
-				return e, nil
-			}
-
-			// Let textarea process the key - it handles newlines via InsertNewline binding
-			prev := e.textarea.Value()
-			e.textarea, _ = e.textarea.Update(msg)
-			value := e.textarea.Value()
-
-			// If textarea inserted a newline, just refresh and return
-			if value != prev && !isSend {
-				e.refreshSuggestion()
-				return e, nil
-			}
-
-			// If the send key also inserted a newline, submit the previous value
-			if value != prev && isSend {
-				if prev != "" {
-					e.textarea.SetValue(prev)
-					e.textarea.MoveToEnd()
-					cmd := e.resetAndSend(prev)
-					return e, cmd
-				}
-				return e, nil
-			}
-
-			// Normal send: send current value
-			if value != "" {
-				cmd := e.resetAndSend(value)
-				return e, cmd
-			}
-
 			return e, nil
 		}
 
@@ -883,6 +868,8 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		case key.Matches(msg, editorHistoryUp):
 			// Only navigate history if the user hasn't manually typed content
 			if e.IsHistoryRecall(msg) {
+				e.pendingPastes = nil
+				e.retainDraftImages("")
 				e.textarea.SetValue(e.hist.Previous())
 				e.textarea.MoveToEnd()
 				e.refreshSuggestion()
@@ -892,6 +879,8 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		case key.Matches(msg, editorHistoryDown):
 			// Only navigate history if the user hasn't manually typed content
 			if e.IsHistoryRecall(msg) {
+				e.pendingPastes = nil
+				e.retainDraftImages("")
 				e.textarea.SetValue(e.hist.Next())
 				e.textarea.MoveToEnd()
 				e.refreshSuggestion()
@@ -955,21 +944,50 @@ func (e *editor) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 	return e, tea.Batch(cmds...)
 }
 
-func (e *editor) handleClipboardPaste(read func() (string, error)) (layout.Model, tea.Cmd) {
-	content, err := read()
-	e.textarea.WakeCursor()
-	if err != nil {
-		slog.Warn("failed to read clipboard", "error", err)
-		return e, nil
-	}
+func clipboardBusy() tea.Cmd {
+	return notification.InfoCmd("Reading clipboard… Send again when the paste is ready.")
+}
 
-	// Insert the normalized content returned by handlePaste so the inserted
-	// text always matches what was classified.
-	normalized, handled := e.handlePaste(content)
-	if !handled {
-		e.textarea.InsertString(normalized)
+func (e *editor) hasAttachmentPlaceholder(placeholder string) bool {
+	for _, att := range e.attachments {
+		if att.placeholder == placeholder {
+			return true
+		}
 	}
-	return e, nil
+	return false
+}
+
+// stageFileAttachments validates and registers all supported paths atomically;
+// if any path is unsupported or fails validation, e.attachments is restored.
+func (e *editor) stageFileAttachments(filePaths []string) ([]string, error) {
+	prevAttachments := e.attachments
+	placeholders := make([]string, 0, len(filePaths))
+	for _, p := range filePaths {
+		if !IsSupportedFileType(p) {
+			e.attachments = prevAttachments
+			return nil, fmt.Errorf("unsupported file type: %s", filepath.Base(p))
+		}
+		placeholder := "@" + p
+		if err := e.addFileAttachment(placeholder); err != nil {
+			slog.Debug("paste path not attachable, treating as text", "path", p, "error", err)
+			e.attachments = prevAttachments
+			return nil, err
+		}
+		placeholders = append(placeholders, placeholder)
+	}
+	return placeholders, nil
+}
+
+func (e *editor) insertPaste(content string) (layout.Model, tea.Cmd) {
+	text := normalizePasteNewlines(content)
+	// Linux middle-click may paste PRIMARY while CLIPBOARD holds a different file.
+	primary := runtime.GOOS == "linux" && (os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "")
+	if !primary && e.readClipboardFiles != nil && looksLikeBareSupportedFilenames(text) {
+		return e.startClipboardPaste(nil, text)
+	}
+	start, end := e.pasteRange()
+	cmd := e.insertClipboard(pendingPaste{start: start, end: end}, ClipboardMsg{text: text})
+	return e, cmd
 }
 
 // handleGraphemeBackspace implements backspace with grapheme cluster awareness.
@@ -1084,15 +1102,11 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.argumentPrefix != "" {
 		value := e.textarea.Value()
 		if query, ok := strings.CutPrefix(value, e.argumentPrefix); ok {
-			return core.CmdHandler(completion.QueryMsg{Query: query})
+			return core.CmdHandler(e.popup.Query(query))
 		}
 		// Value no longer starts with the argument prefix (e.g. the command
 		// name itself was edited) - end the argument-completion session.
-		e.argumentPrefix = ""
-		e.currentCompletion = nil
-		e.completionWord = ""
-		e.clearSuggestion()
-		return core.CmdHandler(completion.CloseMsg{})
+		return e.closeCompletion()
 	}
 
 	currentWord := e.textarea.Word()
@@ -1100,65 +1114,27 @@ func (e *editor) updateCompletionQuery() tea.Cmd {
 	if e.currentCompletion != nil && strings.HasPrefix(currentWord, e.currentCompletion.Trigger()) {
 		e.completionWord = strings.TrimPrefix(currentWord, e.currentCompletion.Trigger())
 
-		// For @ completion, start full file loading when user starts typing (if not already started)
-		var loadCmd tea.Cmd
-		if e.currentCompletion.Trigger() == "@" && e.completionWord != "" && !e.fileFullLoadStarted {
-			loadCmd = e.startFullFileLoad()
-		}
-
-		queryCmd := core.CmdHandler(completion.QueryMsg{Query: e.completionWord})
-		if loadCmd != nil {
-			return tea.Batch(queryCmd, loadCmd)
-		}
-		return queryCmd
+		return core.CmdHandler(e.popup.Query(e.completionWord))
 	}
-
-	e.completionWord = ""
-	e.clearSuggestion()
-	return core.CmdHandler(completion.CloseMsg{})
+	return e.closeCompletion()
 }
 
-// startFullFileLoad starts full background file loading and returns a command that will
-// emit a fileLoadResultMsg when complete. This is triggered when the user starts typing.
-func (e *editor) startFullFileLoad() tea.Cmd {
-	e.fileFullLoadStarted = true
-	e.fileLoadID++
-	loadID := e.fileLoadID
+func (e *editor) endCompletion() {
+	e.popup.Close()
+	e.popup = nil
+	e.currentCompletion = nil
+	e.completionWord = ""
+	e.argumentPrefix = ""
+	e.refreshSuggestion()
+}
 
-	// Cancel any previous load
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
+func (e *editor) closeCompletion() tea.Cmd {
+	if e.popup == nil {
 		return nil
 	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start full async load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: true}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
+	popup := e.popup
+	e.endCompletion()
+	return core.CmdHandler(completion.CloseMsg{Session: popup})
 }
 
 func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
@@ -1176,12 +1152,7 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 			Pinned: true,
 		})
 
-		openCmd := e.openCompletion(c, items)
-
-		// Start initial shallow file loading immediately
-		loadCmd := e.startInitialFileLoad()
-
-		return tea.Batch(openCmd, loadCmd)
+		return e.openCompletion(c, items)
 	}
 
 	return e.openCompletion(c, c.Items())
@@ -1192,8 +1163,16 @@ func (e *editor) startCompletion(c completions.Completion) tea.Cmd {
 // and argument-mode (TryStartArgumentCompletion), which supply different
 // item sets for the same completion source.
 func (e *editor) openCompletion(c completions.Completion, items []completion.Item) tea.Cmd {
+	e.popup.Close()
+	e.popup = &completion.Session{}
+	if loader, ok := c.(completions.AsyncLoader); ok && c.Trigger() == "@" {
+		e.popup.Load = func(ctx context.Context, full bool) []completion.Item {
+			return completions.LoadFileItems(ctx, loader, full)
+		}
+	}
 	e.currentCompletion = c
 	return core.CmdHandler(completion.OpenMsg{
+		Session:   e.popup,
 		Items:     items,
 		MatchMode: c.MatchMode(),
 	})
@@ -1224,64 +1203,18 @@ func (e *editor) TryStartArgumentCompletion() tea.Cmd {
 		slashCommand, query, _ := strings.Cut(value, " ")
 		e.argumentPrefix = slashCommand + " "
 
-		// Sequenced (not batched) so the popup opens with the full item set
-		// before the query narrows it, regardless of scheduling order.
-		return tea.Sequence(
-			e.openCompletion(c, items),
-			core.CmdHandler(completion.QueryMsg{Query: query}),
-		)
+		open := e.openCompletion(c, items)
+		return tea.Sequence(open, core.CmdHandler(e.popup.Query(query)))
 	}
 
 	return nil
-}
-
-// startInitialFileLoad starts a shallow file scan for immediate display.
-// It loads ~100 files from 2 levels deep for a snappy initial UX.
-func (e *editor) startInitialFileLoad() tea.Cmd {
-	e.fileLoadID++
-	loadID := e.fileLoadID
-
-	// Cancel any previous load
-	if e.fileLoadCancel != nil {
-		e.fileLoadCancel()
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	e.fileLoadCancel = cancel
-
-	// Find the file completion that supports async loading
-	var asyncLoader completions.AsyncLoader
-	for _, c := range e.completions {
-		if c.Trigger() == "@" {
-			if al, ok := c.(completions.AsyncLoader); ok {
-				asyncLoader = al
-				break
-			}
-		}
-	}
-
-	if asyncLoader == nil {
-		return nil
-	}
-
-	// Set loading state
-	loadingCmd := core.CmdHandler(completion.SetLoadingMsg{Loading: true})
-
-	// Start initial shallow load
-	asyncCmd := func() tea.Msg {
-		ch := asyncLoader.LoadInitialItemsAsync(ctx)
-		items := <-ch
-		return fileLoadResultMsg{loadID: loadID, items: items, isFullLoad: false}
-	}
-
-	return tea.Batch(loadingCmd, asyncCmd)
 }
 
 // getPasteCompletionItems returns completion items for paste attachments only.
 func (e *editor) getPasteCompletionItems() []completion.Item {
 	var items []completion.Item
 	for _, att := range e.attachments {
-		if !att.isTemp {
+		if !att.isTemp && att.image == nil {
 			continue // Only show pastes, not file refs
 		}
 		name := strings.TrimPrefix(att.placeholder, "@")
@@ -1403,6 +1336,9 @@ func (e *editor) AttachmentAt(x int) (AttachmentPreview, bool) {
 func (e *editor) previewBannerItem(item bannerItem) (AttachmentPreview, bool) {
 	for _, att := range e.attachments {
 		if att.placeholder == item.placeholder {
+			if att.image != nil {
+				return AttachmentPreview{Title: safePreviewLabel(item.label), MIME: att.image.MimeType, ImageData: att.image.Data, IsImage: true}, true
+			}
 			return loadAttachmentPreview(item.label, att.path), true
 		}
 	}
@@ -1429,13 +1365,6 @@ type AttachmentBar interface {
 
 // Banner returns the attachment bar surface for composer layout and input routing.
 func (e *editor) Banner() AttachmentBar { return e.banner }
-
-// WithAnimationRuntime binds attachment hover to the owning program clock.
-func WithAnimationRuntime(ar *animation.Runtime) Option {
-	return func(e *editor) {
-		e.banner.hoverFade = animation.NewHoverFade[string](ar, animation.ShortDuration, animation.Linear)
-	}
-}
 
 // Focus gives focus to the component
 func (e *editor) Focus() tea.Cmd {
@@ -1472,15 +1401,19 @@ func (e *editor) Value() string {
 
 // SetValue updates the editor content and moves cursor to end
 func (e *editor) SetValue(content string) {
+	e.pendingPastes = nil
 	e.textarea.SetValue(content)
 	e.textarea.MoveToEnd()
 	e.updateAttachmentBanner()
 	e.userTyped = content != ""
-	e.refreshSuggestion()
+	e.endCompletion()
 }
 
 // InsertText inserts text at the current cursor position
 func (e *editor) InsertText(text string) {
+	if len(e.pendingPastes) > 0 {
+		defer e.trackPasteEdit()()
+	}
 	e.textarea.InsertString(text)
 	e.updateAttachmentBanner()
 	e.userTyped = true
@@ -1510,7 +1443,7 @@ func (e *editor) tryAddFileRef(word string) {
 	}
 
 	// Don't track paste placeholders as file refs
-	if strings.HasPrefix(word, "@paste-") {
+	if strings.HasPrefix(word, "@paste-") || e.hasAttachmentPlaceholder(word) {
 		return
 	}
 
@@ -1528,8 +1461,10 @@ func (e *editor) tryAddFileRef(word string) {
 // The path is resolved to an absolute path so downstream consumers
 // (e.g. processFileAttachment) always receive a fully qualified path.
 func (e *editor) addFileAttachment(placeholder string) error {
-	path := strings.TrimPrefix(placeholder, "@")
+	return e.registerFile(placeholder, strings.TrimPrefix(placeholder, "@"))
+}
 
+func (e *editor) registerFile(placeholder, path string) error {
 	// Resolve to absolute path so the attachment carries a fully qualified
 	// path regardless of the working directory at send time.
 	absPath, err := filepath.Abs(path)
@@ -1550,11 +1485,8 @@ func (e *editor) addFileAttachment(placeholder string) error {
 		return fmt.Errorf("file too large: %s (%s)", absPath, units.HumanSize(float64(info.Size())))
 	}
 
-	// Avoid duplicates
-	for _, att := range e.attachments {
-		if att.placeholder == placeholder {
-			return nil
-		}
+	if e.hasAttachmentPlaceholder(placeholder) {
+		return nil
 	}
 
 	e.attachments = append(e.attachments, attachment{
@@ -1567,11 +1499,7 @@ func (e *editor) addFileAttachment(placeholder string) error {
 	return nil
 }
 
-// collectAttachments returns structured attachments for all items referenced in
-// content. For paste attachments the content is read into memory (the backing
-// temp file is removed). For file-reference attachments the path is preserved
-// so the consumer can read and classify the file (e.g. detect MIME type).
-// Unreferenced attachments are cleaned up.
+// Keep file references lazy, but read buffered text before deleting its temp file.
 func (e *editor) collectAttachments(content string) []messages.Attachment {
 	if len(e.attachments) == 0 {
 		return nil
@@ -1586,8 +1514,10 @@ func (e *editor) collectAttachments(content string) []messages.Attachment {
 			continue
 		}
 
-		if att.isTemp {
-			// Paste attachment: read into memory and remove the temp file.
+		switch {
+		case att.image != nil:
+			result = append(result, *att.image)
+		case att.isTemp:
 			data, err := os.ReadFile(att.path)
 			_ = os.Remove(att.path)
 			if err != nil {
@@ -1598,11 +1528,11 @@ func (e *editor) collectAttachments(content string) []messages.Attachment {
 				Name:    strings.TrimPrefix(att.placeholder, "@"),
 				Content: string(data),
 			})
-		} else {
-			// File-reference attachment: keep the path for later processing.
+		default:
 			result = append(result, messages.Attachment{
-				Name:     filepath.Base(att.path),
-				FilePath: att.path,
+				Name:        filepath.Base(att.path),
+				Placeholder: att.placeholder,
+				FilePath:    att.path,
 			})
 		}
 	}
@@ -1613,6 +1543,8 @@ func (e *editor) collectAttachments(content string) []messages.Attachment {
 
 // Cleanup removes any temporary paste files that haven't been sent yet.
 func (e *editor) Cleanup() {
+	e.pendingPastes = nil
+	e.popup.Close()
 	if e.banner != nil {
 		e.banner.ClearHover()
 	}
@@ -1638,91 +1570,16 @@ func normalizePasteNewlines(content string) string {
 	return strings.ReplaceAll(content, "\r", "\n")
 }
 
-// handlePaste processes pasted content: file paths become attachments and
-// large text is buffered to a temp file attachment. It returns the
-// line-ending-normalized content and whether the paste was fully handled.
-// When handled is false the caller must insert the returned content, which
-// guarantees classification and insertion agree on the same string.
-func (e *editor) handlePaste(content string) (normalized string, handled bool) {
-	content = normalizePasteNewlines(content)
-
-	// First, try to parse as file paths (drag-and-drop)
-	filePaths := ParsePastedFiles(content)
-	if len(filePaths) > 0 {
-		var attached int
-		for _, path := range filePaths {
-			if !IsSupportedFileType(path) {
-				break
-			}
-			if err := e.AttachFile(path); err != nil {
-				slog.Debug("paste path not attachable, treating as text", "path", path, "error", err)
-				break
-			}
-			attached++
-		}
-		if attached == len(filePaths) {
-			return content, true
-		}
-		// Not all files could be attached; undo partial attachments and fall through to text paste
-		e.removeLastNAttachments(attached)
-	}
-
-	// Not file paths, handle as text paste
-	// Count lines (newlines + 1 for content without trailing newline)
-	lines := strings.Count(content, "\n") + 1
-	if strings.HasSuffix(content, "\n") {
-		lines-- // Don't count trailing newline as extra line
-	}
-
-	// Allow inline if within both limits
-	if lines <= maxInlinePasteLines && len(content) <= maxInlinePasteChars {
-		return content, false
-	}
-
-	e.pasteCounter++
-	att, err := createPasteAttachment(content, e.pasteCounter)
-	if err != nil {
-		slog.Warn("failed to buffer paste", "error", err)
-		// Still report handled to prevent the large paste from falling
-		// through to textarea.Update(), which would block the UI for seconds.
-		return content, true
-	}
-
-	e.textarea.InsertString(att.placeholder)
-	e.attachments = append(e.attachments, att)
-
-	return content, true
-}
-
-// removeLastNAttachments removes the last n non-temp attachments and their
-// placeholder text from the textarea. Used to roll back partial file-drop
-// attachments when not all files in a paste are valid.
-func (e *editor) removeLastNAttachments(n int) {
-	if n <= 0 {
-		return
-	}
-	value := e.textarea.Value()
-	removed := 0
-	for i := len(e.attachments) - 1; i >= 0 && removed < n; i-- {
-		if !e.attachments[i].isTemp {
-			// Strip the placeholder text ("@/path/file.png ") that AttachFile inserted
-			value = strings.Replace(value, e.attachments[i].placeholder+" ", "", 1)
-			e.attachments = slices.Delete(e.attachments, i, i+1)
-			removed++
-		}
-	}
-	e.textarea.SetValue(value)
-	e.textarea.MoveToEnd()
-}
-
 func (e *editor) updateAttachmentBanner() {
+	value := e.textarea.Value()
+	if !e.historySearch.active {
+		e.retainDraftImages(value)
+	}
 	if e.banner == nil {
 		return
 	}
 
-	value := e.textarea.Value()
 	var items []bannerItem
-
 	for _, att := range e.attachments {
 		if strings.Contains(value, att.placeholder) {
 			items = append(items, bannerItem{
@@ -1735,33 +1592,60 @@ func (e *editor) updateAttachmentBanner() {
 	e.banner.SetItems(items)
 }
 
+func (e *editor) retainDraftImages(value string) {
+	e.attachments = slices.DeleteFunc(e.attachments, func(att attachment) bool {
+		return att.image != nil && !strings.Contains(value, att.placeholder)
+	})
+}
+
+func (e *editor) addImage(att messages.Attachment) {
+	e.attachments = append(e.attachments, attachment{
+		placeholder: att.Placeholder,
+		label:       fmt.Sprintf("%s (%s)", att.Name, units.HumanSize(float64(len(att.Data)))),
+		sizeBytes:   len(att.Data),
+		image:       &att,
+	})
+}
+
+func (e *editor) bufferPaste(content string) (string, error) {
+	e.pasteCounter++
+	att, err := createPasteAttachment(content, e.pasteCounter)
+	if err != nil {
+		return "", err
+	}
+	e.attachments = append(e.attachments, att)
+	return att.placeholder, nil
+}
+
 func createPasteAttachment(content string, num int) (attachment, error) {
-	pasteDir := filepath.Join(paths.GetDataDir(), "pastes")
-	if err := os.MkdirAll(pasteDir, 0o700); err != nil {
+	name := fmt.Sprintf("paste-%d", num)
+	dir := filepath.Join(paths.GetDataDir(), "pastes")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return attachment{}, fmt.Errorf("create paste dir: %w", err)
 	}
-
-	file, err := os.CreateTemp(pasteDir, "paste-*.txt")
+	file, err := os.CreateTemp(dir, "paste-*.txt")
 	if err != nil {
 		return attachment{}, fmt.Errorf("create paste file: %w", err)
 	}
-	defer file.Close()
-
-	if _, err := file.WriteString(content); err != nil {
+	_, err = file.WriteString(content)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(file.Name())
 		return attachment{}, fmt.Errorf("write paste file: %w", err)
 	}
-
-	displayName := fmt.Sprintf("paste-%d", num)
 	return attachment{
 		path:        file.Name(),
-		placeholder: "@" + displayName,
-		label:       fmt.Sprintf("%s (%s)", displayName, units.HumanSize(float64(len(content)))),
+		placeholder: "@" + name,
+		label:       fmt.Sprintf("%s (%s)", name, units.HumanSize(float64(len(content)))),
 		sizeBytes:   len(content),
 		isTemp:      true,
 	}, nil
 }
 
 func (e *editor) EnterHistorySearch() (layout.Model, tea.Cmd) {
+	e.pendingPastes = nil
 	e.historySearch = historySearchState{
 		active:                   true,
 		origTextValue:            e.textarea.Value(),
@@ -1778,7 +1662,7 @@ func (e *editor) EnterHistorySearch() (layout.Model, tea.Cmd) {
 	e.setTextareaHeight(e.textareaHeight())
 	return e, tea.Batch(
 		e.searchInput.Focus(),
-		core.CmdHandler(completion.CloseMsg{}),
+		e.closeCompletion(),
 	)
 }
 
@@ -1797,6 +1681,8 @@ func (e *editor) handleHistorySearchKey(msg tea.KeyPressMsg) (layout.Model, tea.
 		matchIdx := e.historySearch.matchIndex
 		cmd := e.exitHistorySearch()
 		if value != "" {
+			// A history entry may reuse a placeholder from this draft.
+			e.retainDraftImages("")
 			e.textarea.SetValue(value)
 			e.textarea.MoveToEnd()
 			if matchIdx >= 0 {
@@ -1805,12 +1691,12 @@ func (e *editor) handleHistorySearchKey(msg tea.KeyPressMsg) (layout.Model, tea.
 			e.userTyped = false
 		}
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 
 	case key.Matches(msg, historySearchClose):
 		cmd := e.exitHistorySearch()
 		e.refreshSuggestion()
-		return e, tea.Batch(cmd, core.CmdHandler(completion.CloseMsg{}))
+		return e, tea.Batch(cmd, e.closeCompletion())
 	}
 
 	var cmd tea.Cmd

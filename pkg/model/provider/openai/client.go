@@ -48,6 +48,10 @@ type Client struct {
 	// It maintains a persistent WebSocket connection across requests.
 	wsPool *wsPool
 
+	// chatgptAuth is set for the ChatGPT provider so HTTP and WebSocket
+	// transports share per-request token resolution and Codex headers.
+	chatgptAuth *chatgptHeaderInjector
+
 	// warnThinkingBudgetIgnoredOnce dedupes the "thinking_budget has no
 	// effect on this model" diagnostic (see [Client.warnThinkingBudgetIgnored])
 	// so a long-lived client warns at most once instead of on every request.
@@ -68,6 +72,7 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 	}
 
 	var clientFn func(context.Context) (*openai.Client, error)
+	var chatgptAuth *chatgptHeaderInjector
 	if gateway := globalOptions.Gateway(); gateway == "" {
 		var clientOptions []option.RequestOption
 
@@ -77,15 +82,21 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 			// owns the Authorization and Codex headers so token refreshes
 			// apply mid-session. Fail fast with sign-in guidance when no
 			// credential is available at construction time.
-			tokenSource := chatgptTokenSource(env, cfg.TokenKey)
-			if _, err := tokenSource(ctx); err != nil {
-				slog.ErrorContext(ctx, "ChatGPT client creation failed", "error", err)
-				return nil, err
+			interactiveLogin := globalOptions.DeferChatGPTAuth()
+			trusted := catalog.IsChatGPTLoginEndpoint(resolvedBaseURL)
+			allowStored := trusted && (!interactiveLogin || !usesCustomChatGPTTokenKey(cfg.TokenKey))
+			tokenSource := chatgptTokenSource(env, cfg.TokenKey, interactiveLogin, allowStored)
+			if !interactiveLogin || !allowStored {
+				if _, err := tokenSource(ctx); err != nil {
+					slog.ErrorContext(ctx, "ChatGPT client creation failed", "error", err)
+					return nil, err
+				}
 			}
+			chatgptAuth = newChatGPTHeaderInjector(tokenSource)
 			// The empty API key disables the SDK's OPENAI_API_KEY fallback.
 			clientOptions = append(clientOptions,
 				option.WithAPIKey(""),
-				option.WithMiddleware(chatgptAuthMiddleware(tokenSource)),
+				option.WithMiddleware(chatgptAuthMiddleware(chatgptAuth)),
 			)
 		case globalOptions.TokenSource() != nil:
 			tokenSource := globalOptions.TokenSource()
@@ -125,8 +136,8 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 			// (OPENAI_API_KEY from the OS env).
 		}
 
-		if cfg.BaseURL != "" {
-			clientOptions = append(clientOptions, option.WithBaseURL(cfg.BaseURL))
+		if cfg.BaseURL != "" || chatgptAuth != nil {
+			clientOptions = append(clientOptions, option.WithBaseURL(resolvedBaseURL))
 		}
 		for key, name := range catalog.Lookup(cfg.Provider).QueryParams {
 			if value, ok := cfg.ProviderOpts[key].(string); ok {
@@ -190,7 +201,8 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 			Env:          env,
 			BaseURL:      resolvedBaseURL,
 		},
-		clientFn: clientFn,
+		clientFn:    clientFn,
+		chatgptAuth: chatgptAuth,
 	}
 
 	// Pre-create the WebSocket pool when the transport is configured.
@@ -560,7 +572,12 @@ func (c *Client) CreateChatCompletionStream(
 		return nil, err
 	}
 
-	stream := client.Chat.Completions.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Chat.Completions.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "OpenAI chat completion stream created successfully", "model", c.ModelConfig.Model)
 	return oaistream.NewStreamAdapter(stream, trackUsage), nil
@@ -818,6 +835,8 @@ func (c *Client) CreateResponseStream(
 	transport := getTransport(&c.ModelConfig)
 
 	switch {
+	case chat.HasUnstored(messages):
+		// A WebSocket response is chained to the next one, with its input.
 	case webSocketEnabled(&c.ModelConfig, &c.ModelOptions):
 		stream, err := c.createWebSocketStream(ctx, params)
 		if err != nil {
@@ -844,7 +863,12 @@ func (c *Client) CreateResponseStream(
 		slog.ErrorContext(ctx, "Failed to create OpenAI client", "error", err)
 		return nil, err
 	}
-	stream := client.Responses.NewStreaming(ctx, params)
+	var requestOpts []option.RequestOption
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
+	stream := client.Responses.NewStreaming(ctx, params, requestOpts...)
 
 	slog.DebugContext(ctx, "OpenAI responses stream created successfully", "model", c.ModelConfig.Model)
 	return c.responseAdapter(ctx, stream), nil
@@ -868,13 +892,21 @@ func (c *Client) createWebSocketStream(
 }
 
 // buildWSHeaderFn returns a function that produces the HTTP headers needed
-// for the WebSocket handshake, including the Authorization header.
-// buildWSHeaderFn returns a function that produces the HTTP headers needed
 // for the WebSocket handshake, including the Authorization header and any
 // custom headers from provider_opts.http_headers.
 func (c *Client) buildWSHeaderFn() func(ctx context.Context) (http.Header, error) {
 	return func(ctx context.Context) (http.Header, error) {
 		h := http.Header{}
+
+		if c.chatgptAuth != nil {
+			for name, value := range buildHeaderMap(&c.ModelConfig) {
+				h.Set(name, value)
+			}
+			if err := c.chatgptAuth.apply(ctx, h, chatgptWSBetaHeader); err != nil {
+				return nil, err
+			}
+			return h, nil
+		}
 
 		// Resolve the API key using the same logic as the HTTP client.
 		var apiKey string
@@ -887,7 +919,9 @@ func (c *Client) buildWSHeaderFn() func(ctx context.Context) (http.Header, error
 		} else if c.ModelConfig.TokenKey != "" {
 			apiKey, _ = authTokenForTokenKey(ctx, &c.ModelConfig, c.Env)
 		}
-		if apiKey == "" && !isKeylessAlias(&c.ModelConfig) {
+		// Match the HTTP client: custom providers without token_key send no auth,
+		// and keyless aliases must not receive the standard OpenAI key.
+		if apiKey == "" && !isKeylessAlias(&c.ModelConfig) && !isCustomProvider(&c.ModelConfig) {
 			// Fall back to the standard OPENAI_API_KEY env var via the
 			// environment provider so that secret resolution is
 			// consistent with the HTTP client path.
@@ -931,6 +965,7 @@ func webSocketEnabled(cfg *latest.ModelConfig, opts *options.ModelOptions) bool 
 	return getTransport(cfg) == "websocket" &&
 		opts.Gateway() == "" &&
 		opts.TransportWrapper() == nil &&
+		!opts.GeneratingTitle() &&
 		!base.IsOpenCodeProvider(cfg)
 }
 

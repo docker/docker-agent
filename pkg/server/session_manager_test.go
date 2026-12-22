@@ -38,6 +38,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -1245,6 +1246,80 @@ func TestUpdateSessionPermissionsConcurrentReads(t *testing.T) {
 	}
 }
 
+func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	model := &fixedModel{reply: "answer"}
+	root := agent.New("root", "test agent", agent.WithModel(model))
+	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root)),
+		runtime.WithSessionCompaction(false), runtime.WithModelStore(noPricing{}), runtime.WithSessionStore(store))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = rt.Close() })
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	second := &session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "second"}}
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+
+	events, err := sm.RunSession(ctx, sess.ID, "agent", "root", nil, "")
+	require.NoError(t, err)
+	var announced []string
+	for event := range events {
+		if prompt, ok := event.(*runtime.UserMessageEvent); ok {
+			announced = append(announced, prompt.Message)
+		}
+	}
+	require.Equal(t, []string{"second"}, announced)
+	require.Equal(t, int32(1), model.calls.Load())
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, history := range []*session.Session{sess, reloaded} {
+		var prompts []string
+		for _, msg := range history.GetAllMessages() {
+			if msg.Message.Role == chat.MessageRoleUser {
+				prompts = append(prompts, msg.Message.Content)
+			}
+		}
+		assert.Equal(t, []string{"first", "second"}, prompts)
+	}
+}
+
+func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	sess := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, sess))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+
+	second := session.UserMessage("second")
+	second.Message.MessageID = sess.GetAllMessages()[0].Message.MessageID
+	require.NoError(t, sm.AddMessage(ctx, sess.ID, second))
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	for _, history := range []*session.Session{sess, reloaded} {
+		messages := history.GetAllMessages()
+		require.Len(t, messages, 2)
+		assert.Equal(t, "first", messages[0].Message.Content)
+		assert.Equal(t, "second", messages[1].Message.Content)
+		assert.Equal(t, second.Message.MessageID, messages[1].Message.MessageID)
+	}
+}
+
 // TestAddMessage_SQLitePersistedToolResultCappedOnReload pins the read-time
 // backstop for the generic API path: SessionManager.AddMessage persists a
 // tool result through the store without Session.AddMessage's ingest-time
@@ -2349,7 +2424,7 @@ func TestApplyAgentSwitchCommands_SwitchesAndStripsPrefix(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2373,7 +2448,7 @@ func TestApplyAgentSwitchCommands_SkipsSetWhenAlreadyOnTarget(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan another step"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2397,7 +2472,7 @@ func TestApplyAgentSwitchCommands_LeavesInstructionCommandsAlone(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/help me"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls, "instruction-expansion commands must not switch agents")
 	assert.Equal(t, "root", rt.currentAgent)
@@ -2416,7 +2491,7 @@ func TestApplyAgentSwitchCommands_PassesThroughUnknownCommands(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/random-command with args"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/random-command with args", messages[0].Content)
@@ -2436,7 +2511,7 @@ func TestApplyAgentSwitchCommands_IgnoresNonUserRoles(t *testing.T) {
 		{Role: chat.MessageRoleAssistant, Content: "/plan should not switch"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Empty(t, rt.setCalls)
 	assert.Equal(t, "/plan should not switch", messages[0].Content)
@@ -2459,7 +2534,7 @@ func TestApplyAgentSwitchCommands_PropagatesSetCurrentAgentError(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "/plan explain X", messages[0].Content, "content must be untouched when the switch failed")
 }
@@ -2483,7 +2558,7 @@ func TestApplyAgentSwitchCommands_ResolvesUsingPreSwitchAgent(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/plan explain X"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, []string{"planner"}, rt.setCalls)
 	assert.Equal(t, "planner", rt.currentAgent)
@@ -2515,7 +2590,7 @@ func TestApplyAgentSwitchCommands_MultiBatchLookupUsesPreBatchAgent(t *testing.T
 		{Role: chat.MessageRoleUser, Content: "/build step two"},
 	}
 
-	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, messages))
+	require.NoError(t, sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages))
 
 	assert.Equal(t, "step one", messages[0].Content)
 	assert.Equal(t, "step two", messages[1].Content, "/build must be recognized against root's table even after /plan already switched the runtime")
@@ -2551,7 +2626,7 @@ func TestApplyAgentSwitchCommands_RollsBackOnBatchFailure(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "/bad step two"},
 	}
 
-	err := sm.applyAgentSwitchCommands(t.Context(), rt, messages)
+	err := sm.applyAgentSwitchCommands(t.Context(), rt, nil, messages)
 	require.ErrorIs(t, err, boom)
 	assert.Equal(t, "root", rt.currentAgent, "runtime must be restored to the pre-batch agent")
 	assert.Equal(t, []string{"planner", "nonexistent", "root"}, rt.setCalls)

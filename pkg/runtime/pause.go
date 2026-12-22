@@ -10,32 +10,36 @@ import "context"
 // service to flip the flag; LocalRuntime always returns nil.
 //
 // Internally, pauseCh is non-nil and open while paused; closing it on resume
-// wakes every goroutine waiting in waitIfPaused.
+// wakes every goroutine waiting in waitIfPaused. A background task's runtime
+// pauses with the runtime that started it (see root).
 func (r *LocalRuntime) TogglePause(context.Context) (bool, error) {
-	r.pauseMu.Lock()
-	defer r.pauseMu.Unlock()
-	if r.pauseCh != nil {
-		close(r.pauseCh)
-		r.pauseCh = nil
+	p := r.root()
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	if p.pauseCh != nil {
+		close(p.pauseCh)
+		p.pauseCh = nil
 		return false, nil
 	}
-	r.pauseCh = make(chan struct{})
+	p.pauseCh = make(chan struct{})
 	return true, nil
 }
 
 // isPaused reports whether /pause is currently armed (the run loop will
 // block at the next iteration boundary).
 func (r *LocalRuntime) isPaused() bool {
-	r.pauseMu.Lock()
-	defer r.pauseMu.Unlock()
-	return r.pauseCh != nil
+	p := r.root()
+	p.pauseMu.Lock()
+	defer p.pauseMu.Unlock()
+	return p.pauseCh != nil
 }
 
 // waitIfPaused blocks until the runtime is resumed or ctx is cancelled.
 func (r *LocalRuntime) waitIfPaused(ctx context.Context) error {
-	r.pauseMu.Lock()
-	ch := r.pauseCh
-	r.pauseMu.Unlock()
+	p := r.root()
+	p.pauseMu.Lock()
+	ch := p.pauseCh
+	p.pauseMu.Unlock()
 	if ch == nil {
 		return nil
 	}

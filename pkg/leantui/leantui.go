@@ -17,9 +17,11 @@ import (
 	"github.com/docker/docker-agent/pkg/gitbranch"
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/programstatus"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/sound"
+	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/completion"
 	"github.com/docker/docker-agent/pkg/tui/components/editor/completions"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -76,6 +78,8 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	m := newModel(term, cfg)
+	m.markdownConfigs = userconfig.Get().MarkdownTransformers
+	m.startMarkdown(loopCtx)
 	if isatty.IsTerminal(os.Stdin.Fd()) && isatty.IsTerminal(os.Stdout.Fd()) {
 		m.programStatus = &programstatus.Reporter{}
 		defer m.programStatus.Finish(os.Stdout)
@@ -102,7 +106,7 @@ func Run(ctx context.Context, cfg Config) error {
 	fileCompletion := completions.NewFileCompletionAt(loopCtx, cfg.WorkingDir)
 	if loader, ok := fileCompletion.(completions.AsyncLoader); ok {
 		go func() {
-			items := <-loader.LoadItemsAsync(loopCtx)
+			items := completions.LoadFileItems(loopCtx, loader, true)
 			select {
 			case events <- fileCompletionsLoaded(items):
 			case <-done:
@@ -139,26 +143,14 @@ func Run(ctx context.Context, cfg Config) error {
 	<-subscriptionReady
 	m.app.Start(loopCtx)
 
-	if cfg.FirstMessage != nil || cfg.FirstMessageAttachment != "" {
-		first := ""
-		if cfg.FirstMessage != nil {
-			first = *cfg.FirstMessage
-		}
-		m.sendFirstMessage(loopCtx, first, cfg.FirstMessageAttachment)
-	}
-	for _, msg := range cfg.QueuedMessages {
-		if command, ok := strings.CutPrefix(strings.TrimSpace(msg), "!"); ok {
-			m.runBangCommand(loopCtx, command)
-			continue
-		}
-		m.enqueueFollowUp(msg, msg)
-	}
+	m.dispatchStartupMessages(loopCtx, cfg.FirstMessage, cfg.FirstMessageAttachment, cfg.QueuedMessages)
 
-	animationTicker := time.NewTicker(100 * time.Millisecond)
+	animationTicker := time.NewTicker(animation.ChatSpinnerFrameDuration)
 	defer animationTicker.Stop()
 	resizeTicker := time.NewTicker(250 * time.Millisecond)
 	defer resizeTicker.Stop()
 	branchChanges := branchWatcher.Changes()
+	var refreshMarkdown <-chan time.Time
 
 	probeTimer := time.NewTimer(200 * time.Millisecond)
 	defer probeTimer.Stop()
@@ -188,11 +180,20 @@ func Run(ctx context.Context, cfg Config) error {
 			m.handleEvent(loopCtx, ev)
 			m.publishProgramStatus()
 			m.render()
+		case <-m.markdownChanged:
+			m.markdownChanged = m.markdown.Changed()
+			if refreshMarkdown == nil {
+				refreshMarkdown = time.After(markdowntransform.RefreshInterval)
+			}
+		case <-refreshMarkdown:
+			refreshMarkdown = nil
+			if m.screen.Transcript.RefreshMarkdown() {
+				m.render()
+			}
 		case <-resizeTicker.C:
 			m.resize(term.Size())
 		case <-animationTicker.C:
 			if m.busy || m.screen.Transcript.ToolCount() > 0 {
-				m.spinnerFrame++
 				m.render()
 			}
 		case branch, ok := <-branchChanges:
@@ -312,18 +313,25 @@ type model struct {
 	width  int
 	height int
 
-	screen *ui.Screen
+	screen          *ui.Screen
+	markdownConfigs []markdowntransform.Config
+	markdown        *markdowntransform.Display
+	markdownChanged <-chan struct{}
+	stopMarkdown    context.CancelFunc
 
 	status       ui.StatusModel
 	sessionState *service.SessionState
 	usage        *ui.UsageTracker
 
 	contentIdentity     streamcontent.Tracker
+	sessionStreams      streamcontent.Streams
 	streamDepth         int
 	streamStartTime     time.Time
 	playSound           func(context.Context, sound.Event)
 	busy                bool
-	spinnerFrame        int
+	spinnerElapsed      time.Duration
+	spinnerSampledAt    time.Time
+	spinnerActive       bool
 	runCancel           context.CancelFunc
 	cancelMarkerPending bool
 	queue               []ui.PendingUserMessage
@@ -437,16 +445,42 @@ func (m *model) resize(width, height int) {
 
 // render assembles the full frame and reconciles it with the terminal.
 func (m *model) render() {
+	m.sampleSpinner(time.Now())
 	lines, cursorLine, cursorCol := m.buildLines()
+	m.r.SetRowBlocks(m.screen.Transcript.RowBlocks())
 	m.r.Frame(lines, cursorLine, cursorCol, m.screen.Transcript.LiveToolRows())
+}
+
+// sampleSpinner accumulates animation time only while the busy UI is visible.
+func (m *model) sampleSpinner(now time.Time) {
+	if m.spinnerActive {
+		m.spinnerElapsed += now.Sub(m.spinnerSampledAt)
+	}
+	m.spinnerSampledAt = now
+	m.spinnerActive = m.busy || m.screen.Transcript.ToolCount() > 0
+}
+
+// startMarkdown gives the current transcript its own transform worker,
+// stopping the previous one so a replaced transcript's replies are dropped.
+func (m *model) startMarkdown(ctx context.Context) {
+	if m.stopMarkdown != nil {
+		m.stopMarkdown()
+	}
+	ctx, m.stopMarkdown = context.WithCancel(ctx)
+	m.markdown = markdowntransform.Start(ctx, m.markdownConfigs)
+	m.markdownChanged = m.markdown.Changed()
+	m.screen.Transcript.SetMarkdownDisplay(m.markdown)
 }
 
 // renderFinal repaints the current state, then erases the input box and footer
 // so only the conversation remains once the program exits.
 func (m *model) renderFinal() {
+	// Replies cut off by quitting keep their streaming input, so a result
+	// already transformed for their latest text stays current.
 	m.screen.Transcript.FlushPending()
+	m.screen.Transcript.SettleMarkdown()
 	m.render()
-	m.r.EraseBelow(len(m.screen.Transcript.Lines(m.width, m.spinnerFrame, m.busy, m.sessionState, m.pendingUsers)))
+	m.r.EraseBelow(len(m.screen.Transcript.Lines(m.width, m.spinnerElapsed, m.busy, m.sessionState, m.pendingUsers)))
 }
 
 func (m *model) commitWelcome() {

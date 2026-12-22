@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	base "github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -286,6 +287,35 @@ func TestNativeCompactionRejectsUnsupportedModel(t *testing.T) {
 	require.Len(t, got.errors, 1)
 	assert.Contains(t, got.errors[0], "does not support provider-native compaction")
 	assert.Len(t, sess.Messages, before, "an explicit opt-in must not silently fall back to the LLM strategy")
+}
+
+// A transform can tell the prompt of a native compaction, whose summary is
+// stored, from a model call.
+func TestNativeCompactionMarksMessageTransforms(t *testing.T) {
+	t.Parallel()
+
+	var seen []bool
+	record := func(_ context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+		seen = append(seen, in.Compaction)
+		if in.Compaction {
+			return msgs, nil
+		}
+		return append(msgs, chat.Message{Role: chat.MessageRoleSystem, Content: "transient"}), nil
+	}
+	comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: nativeResult()}
+	root := agent.New("root", "system instruction", agent.WithModel(comp))
+	rt := newNativeRuntime(t, root, WithMessageTransform("record", record))
+	sess := nativeTestSession()
+
+	got := runCompaction(t, rt, sess, "")
+	assert.Equal(t, CompactionOutcomeApplied, got.outcome)
+	for _, msg := range comp.messages {
+		assert.NotEqual(t, "transient", msg.Content)
+	}
+
+	msgs := rt.prepareMessagesForModel(t.Context(), sess, root, comp, sess.GetMessages(root))
+	assert.Equal(t, "transient", msgs[len(msgs)-1].Content)
+	assert.Equal(t, []bool{true, false}, seen)
 }
 
 func TestNativeCompactionRunsBeforeLLMCallHooks(t *testing.T) {

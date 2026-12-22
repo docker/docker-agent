@@ -329,6 +329,12 @@ type Input struct {
 	// JSON payload: cross-process hooks never see it.
 	ModelCapabilities *modelinfo.ModelCapabilities `json:"-"`
 
+	// Compaction marks the in-process before_llm_call message transforms
+	// of a provider-native compaction: the provider's summary of these
+	// messages is stored in the session, so a transform must not add there
+	// what the session must not keep. Excluded from the JSON payload.
+	Compaction bool `json:"-"`
+
 	// Iteration is the 1-based run-loop iteration counter for the
 	// model call this dispatch is gating. Populated for
 	// [EventBeforeLLMCall] (1 for the first call of the RunStream, 2
@@ -368,6 +374,12 @@ type Input struct {
 	ToolName     string         `json:"tool_name,omitempty"`
 	ToolUseID    string         `json:"tool_use_id,omitempty"`
 	ToolInput    map[string]any `json:"tool_input,omitempty"`
+	// ToolInputHidden marks a ToolInput its caller reports to nobody: a
+	// failed hook's error, which may quote it, is replaced with a generic one
+	// before it is logged, the hook span carries no hook text, a model hook's
+	// chat span no content or error text, and its provider's error logs the
+	// error's type alone. Not sent to hooks.
+	ToolInputHidden bool `json:"-"`
 
 	// SafetyPolicy mirrors the session's effective safety mode
 	// (strict / balanced / restricted / autonomous, empty for the

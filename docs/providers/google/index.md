@@ -300,7 +300,11 @@ Gemini SDK:
   `:rawPredict` / `:streamRawPredict` endpoints. Claude models on Vertex AI do
   not support the OpenAI `/chat/completions` path.
 - **Other publishers** (e.g. `meta`, `mistral`) use Vertex AI's
-  OpenAI-compatible `/chat/completions` endpoint.
+  OpenAI-compatible `/chat/completions` endpoint. The host depends on
+  `location`: a region such as `us-central1` uses
+  `<location>-aiplatform.googleapis.com`, `global` uses
+  `aiplatform.googleapis.com`, and the `us` and `eu` multi-regions use
+  `aiplatform.us.rep.googleapis.com` and `aiplatform.eu.rep.googleapis.com`.
 
 For Claude, the SDK puts the model in the URL and `anthropic_version` in the
 request body. ADC OAuth authenticates the request; `token_key` does not replace

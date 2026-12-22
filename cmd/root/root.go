@@ -117,17 +117,10 @@ We collect anonymous usage data to help improve docker agent. To disable:
 				fmt.Fprintln(cmd.ErrOrStderr())
 			}
 
-			// Initialize logging before anything else so logs don't break TUI
 			if err := flags.setupLogging(); err != nil {
-				// If logging setup fails, fall back to stderr so we still get logs
-				slog.SetDefault(slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), &slog.HandlerOptions{
-					Level: func() slog.Level {
-						if flags.debugMode {
-							return slog.LevelDebug
-						}
-						return slog.LevelInfo
-					}(),
-				})))
+				// Streaming debug records to stderr would overwrite the TUI.
+				slog.SetDefault(slog.New(slog.DiscardHandler))
+				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: debug logging disabled: %v\n", err)
 			}
 
 			telemetry.SetGlobalTelemetryDebugMode(flags.debugMode)
@@ -179,7 +172,7 @@ We collect anonymous usage data to help improve docker agent. To disable:
 	// Add persistent debug flag available to all commands
 	cmd.PersistentFlags().BoolVarP(&flags.debugMode, "debug", "d", false, "Enable debug logging")
 	cmd.PersistentFlags().BoolVarP(&flags.enableOtel, "otel", "o", false, "Enable OpenTelemetry tracing")
-	cmd.PersistentFlags().StringVar(&flags.logFilePath, "log-file", "", "Path to debug log file (default: ~/.cagent/cagent.debug.log; only used with --debug)")
+	cmd.PersistentFlags().StringVar(&flags.logFilePath, "log-file", "", "Path to debug log file (default: ~/.cagent/cagent.debug.log; only used with --debug, host only for sandbox runs)")
 	cmd.PersistentFlags().StringVar(&flags.cacheDir, "cache-dir", "", "Override the cache directory (default: ~/Library/Caches/cagent on macOS)")
 	cmd.PersistentFlags().StringVar(&flags.configDir, "config-dir", "", "Override the config directory (default: ~/.config/cagent)")
 	cmd.PersistentFlags().StringVar(&flags.dataDir, "data-dir", "", "Override the data directory (default: ~/.cagent; env: DOCKER_AGENT_DATA_DIR)")

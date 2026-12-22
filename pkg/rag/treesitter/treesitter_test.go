@@ -373,3 +373,32 @@ func C() int {
 	assert.Contains(t, chunks[0].Content, "// C is small.")
 	assert.Contains(t, chunks[0].Content, "func C() int {")
 }
+
+func TestTreeSitterPreProcessor_LineDirectiveUsesPhysicalLines(t *testing.T) {
+	t.Parallel()
+	processor := NewDocumentProcessor(1000, 0, false)
+
+	content := []byte("package main\n\n//line original.go:1000\nfunc Physical() int {\n\treturn 42\n}\n")
+
+	chunks, err := processor.Process(t.Context(), "generated.go", content)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+
+	assert.Equal(t, "4", chunks[0].Metadata["start_line"])
+	assert.Equal(t, "6", chunks[0].Metadata["end_line"])
+}
+
+func TestTreeSitterPreProcessor_CRLFBlockComment(t *testing.T) {
+	t.Parallel()
+	processor := NewDocumentProcessor(1000, 0, false)
+
+	content := []byte("package main\r\n\r\n/*\r\nLine 1.\r\nLine 2.\r\nLine 3.\r\n*/\r\nfunc WithCRLF() int {\r\n\treturn 1\r\n}\r\n")
+
+	chunks, err := processor.Process(t.Context(), "crlf.go", content)
+	require.NoError(t, err)
+	require.Len(t, chunks, 1)
+
+	assert.Contains(t, chunks[0].Content, "Line 1.")
+	assert.Contains(t, chunks[0].Content, "Line 3.")
+	assert.Contains(t, chunks[0].Metadata["doc"], "Line 1.")
+}

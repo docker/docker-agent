@@ -1,7 +1,7 @@
 # The agent chooses both inclusive bounds on each random_int call.
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: Assistant that rolls dice and makes random choices
     instruction: |
       Use random_int for dice rolls and random choices instead of inventing

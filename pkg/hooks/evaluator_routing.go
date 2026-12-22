@@ -122,7 +122,7 @@ func (h *routingEvaluatorHandler) decide(result *evaluator.Result, failed bool) 
 		}
 		total += p
 	}
-	if math.Abs(total-1) > probabilitySumTolerance {
+	if !evaluator.ProbabilitySumWithin(total, max(probabilitySumTolerance, result.ProbabilityTolerance)) {
 		d.fallback = FallbackInvalidResult
 		return d
 	}

@@ -128,3 +128,56 @@ func TestKitFlagsCSVContract(t *testing.T) {
 	assert.Equal(t, opts.Kits, *kits)
 	assert.Equal(t, opts.KitArgs, *args)
 }
+
+func TestLaunchNameLoginKitV2AndV3WithDefaultWorkload(t *testing.T) {
+	paths.SetCacheDir(t.TempDir())
+	t.Cleanup(func() { paths.SetCacheDir("") })
+
+	const gateway = "https://ai-backend-service-stage.docker.com/proxy"
+	v2Dir, err := LoginKit(gateway, false)
+	require.NoError(t, err)
+	v3Dir, err := LoginKit(gateway, true)
+	require.NoError(t, err)
+
+	opts := Options{Template: "docker/docker-agent-sbx-templates:latest"}
+
+	v2Name, err := launchName("/work", []string{v2Dir, "/cfg"}, v2Dir, opts)
+	require.NoError(t, err)
+	v3Name, err := launchName("/work", []string{v3Dir, "/cfg"}, v3Dir, opts)
+	require.NoError(t, err)
+	assert.NotEqual(t, v2Name, v3Name, "v2 and v3 login kits must not collide on sandbox name")
+
+	// Determinism for reuse.
+	v3Again, err := launchName("/work", []string{"/cfg", v3Dir}, v3Dir, opts)
+	require.NoError(t, err)
+	assert.Equal(t, v3Name, v3Again)
+
+	// Editing gateway.yaml must change the v3 launch name (proving gateway.yaml is hashed).
+	gatewayFile := filepath.Join(v3Dir, "gateway.yaml")
+	orig, err := os.ReadFile(gatewayFile)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(gatewayFile, append(orig, []byte("\n# edited\n")...), 0o600))
+	v3Edited, err := launchName("/work", []string{v3Dir, "/cfg"}, v3Dir, opts)
+	require.NoError(t, err)
+	assert.NotEqual(t, v3Name, v3Edited)
+
+	// Editing spec.yaml must change the v2 launch name.
+	specFile := filepath.Join(v2Dir, "spec.yaml")
+	origV2, err := os.ReadFile(specFile)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(specFile, append(origV2, []byte("\n# edited\n")...), 0o600))
+	v2Edited, err := launchName("/work", []string{v2Dir, "/cfg"}, v2Dir, opts)
+	require.NoError(t, err)
+	assert.NotEqual(t, v2Name, v2Edited)
+
+	// Missing or ambiguous login kit descriptors fail cleanly.
+	emptyDir := t.TempDir()
+	_, err = launchName("/work", []string{emptyDir}, emptyDir, opts)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	bothDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bothDir, "spec.yaml"), []byte("v2"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(bothDir, "gateway.yaml"), []byte("v3"), 0o600))
+	_, err = launchName("/work", []string{bothDir}, bothDir, opts)
+	require.ErrorContains(t, err, "ambiguous login kit")
+}

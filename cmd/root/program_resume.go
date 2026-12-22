@@ -46,20 +46,19 @@ const (
 )
 
 type resumeReporter struct {
-	ctx             context.Context //nolint:containedctx // Reporter is scoped to this invocation.
-	token           string
-	instanceID      string
-	command         []string
-	agent           string
-	agentCanonical  string
-	configDir       string
-	dataDir         string
-	sessionDB       string
-	out             io.Writer
-	throttleWindow  time.Duration
-	refreshInterval time.Duration
-	deleteTimeout   time.Duration
-	closeTimeout    time.Duration
+	ctx            context.Context //nolint:containedctx // Reporter is scoped to this invocation.
+	token          string
+	instanceID     string
+	command        []string
+	agent          string
+	agentCanonical string
+	configDir      string
+	dataDir        string
+	sessionDB      string
+	out            io.Writer
+	throttleWindow time.Duration
+	deleteTimeout  time.Duration
+	closeTimeout   time.Duration
 
 	// ioMu serializes persistence and stdout writes; never acquire ioMu while holding mu.
 	ioMu   sync.Mutex
@@ -471,13 +470,6 @@ func (r *resumeReporter) throttleDuration() time.Duration {
 	return defaultResumeThrottle
 }
 
-func (r *resumeReporter) refreshDuration() time.Duration {
-	if r.refreshInterval > 0 {
-		return r.refreshInterval
-	}
-	return defaultResumeRefresh
-}
-
 func (r *resumeReporter) clearDeleteDuration() time.Duration {
 	if r.deleteTimeout > 0 {
 		return r.deleteTimeout
@@ -518,7 +510,7 @@ func (r *resumeReporter) scheduleRefreshLocked() {
 		return
 	}
 	r.ensureCtxCancelStopLocked()
-	delay := r.refreshDuration()
+	delay := defaultResumeRefresh
 	if !r.lastSavedAt.IsZero() {
 		delay = max(delay-time.Since(r.lastSavedAt), time.Millisecond)
 	}
@@ -764,14 +756,13 @@ func (r *resumeReporter) executeReport(job *resumeLookup) {
 	stateJSON := string(encoded)
 	unchanged := stateJSON == r.lastStateJSON && !job.force && r.last != ""
 	lastSavedAt := r.lastSavedAt
-	refreshWindow := r.refreshDuration()
 	r.mu.Unlock()
 
 	if store == nil {
 		r.performClearIO(nil, false, needClear)
 		return
 	}
-	if !job.refresh && unchanged && !lastSavedAt.IsZero() && time.Since(lastSavedAt) < refreshWindow && store.Exists(r.instanceID) {
+	if !job.refresh && unchanged && !lastSavedAt.IsZero() && time.Since(lastSavedAt) < defaultResumeRefresh && store.Exists(r.instanceID) {
 		r.rearmRefreshForGeneration(job.generation)
 		return
 	}

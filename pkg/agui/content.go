@@ -20,6 +20,10 @@ const (
 	sourceFile = "file"
 )
 
+// unknownKind names a part of a type this version does not know, whose
+// content is never read.
+const unknownKind = "unknown"
+
 var mediaKinds = []string{
 	types.InputContentTypeImage, types.InputContentTypeAudio,
 	types.InputContentTypeVideo, types.InputContentTypeDocument,
@@ -95,9 +99,11 @@ func decodePart(item any) (contentPart, error) {
 		}
 		return contentPart{kind: kind, text: text}, nil
 	case kind == types.InputContentTypeBinary:
-		return contentPart{}, errors.New(`the "binary" part is retired in AG-UI 1.0: use image, audio, video or document`)
+		return contentPart{kind: unknownKind, skip: `the "binary" part is retired in AG-UI 1.0`}, nil
 	case !slices.Contains(mediaKinds, kind):
-		return contentPart{}, errors.New("type must be one of text, image, audio, video, document")
+		// Skipped, as AG-UI has a reader strip a union member it does not
+		// recognise. The type is the client's: bounded, quoted.
+		return contentPart{kind: unknownKind, skip: fmt.Sprintf("type %.64q is unknown", kind)}, nil
 	}
 
 	source, ok := fields["source"].(map[string]any)

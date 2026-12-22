@@ -70,10 +70,12 @@ is a quick reference.
 ## Build and Development
 
 - `task build` — Build the application binary (outputs to `./bin/docker-agent`)
+- `task build-debug` — Build the application binary with DWARF debug symbols
+- `task quick` — Run lint and tests on changed Go packages only (fast local loop)
 - `task test` — Run Go tests (clears API keys to ensure deterministic tests)
 - `task lint` — Run golangci-lint (uses `.golangci.yml` configuration)
 - `task format` — Format code using golangci-lint fmt
-- `task dev` — Run lint, test, and build in parallel
+- `task dev` — Run lint, test, and build sequentially
 - `task generate-ts` — Regenerate `sdk/typescript` after changing types the API
   serves (`pkg/api`, sessions, config, runtime events) or builtin tools;
   `task check-ts` is the CI check
@@ -152,9 +154,9 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   SHA already passed a merge-queue run; `gate` treats skipped as passed
 - `report-main-failures` runs after the test jobs on failed pushes to the
   canonical repository's `main` branch. It files deduplicated Bug issues using
-  the required `flaky-test` label, assigns them to `dgageot`, and throttles
-  repeat run-link comments to once per 24 hours. The job is diagnostic and
-  intentionally excluded from `gate.needs`
+  the required `flaky-test` label and throttles repeat run-link comments to
+  once per 24 hours. The job is diagnostic and intentionally excluded from
+  `gate.needs`
 - Every job sets `timeout-minutes`; every checkout sets
   `persist-credentials: false`. zizmor (`.github/zizmor.yml`) and Dependabot
   (`.github/dependabot.yml`, GitHub Actions only) keep both honest

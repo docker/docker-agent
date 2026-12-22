@@ -14,6 +14,24 @@ type QueuedMessage struct {
 	ID           string
 	Content      string
 	MultiContent []chat.MessagePart
+	// Recall is set on tool-produced messages; see [chat.Message.Recall].
+	Recall bool
+}
+
+type recallKey struct{}
+
+// WithRecall marks ctx as carrying (or not carrying) a tool-produced recall.
+func WithRecall(ctx context.Context, recall bool) context.Context {
+	if IsRecall(ctx) == recall {
+		return ctx
+	}
+	return context.WithValue(ctx, recallKey{}, recall)
+}
+
+// IsRecall reports whether ctx carries a tool-produced recall.
+func IsRecall(ctx context.Context) bool {
+	recall, _ := ctx.Value(recallKey{}).(bool)
+	return recall
 }
 
 // PendingMessageCanceler is implemented by runtimes that can withdraw queued

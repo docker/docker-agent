@@ -1,6 +1,6 @@
 agents:
   root:
-    model: openai/gpt-5-mini
+    model: openai/gpt-5.4-mini
     description: A helpful assistant with exact arithmetic
     instruction: |
       Help the user solve numerical problems. Use calculate for all arithmetic

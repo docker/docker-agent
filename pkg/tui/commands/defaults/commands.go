@@ -10,9 +10,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/docker/docker-agent/pkg/app"
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/feedback"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/toolcommon"
@@ -225,6 +227,30 @@ func builtInSessionCommands() []commands.Item {
 			Execute: func(arg string) tea.Cmd {
 				return core.CmdHandler(messages.ExportSessionMsg{Filename: arg})
 			},
+		},
+		{
+			ID:           "session.login",
+			Label:        "Login",
+			SlashCommand: "/login",
+			Description:  "Sign in to a supported model provider (usage: /login [provider])",
+			Category:     "Session",
+			Immediate:    true,
+			Execute: func(arg string) tea.Cmd {
+				return core.CmdHandler(messages.OpenLoginDialogMsg{Provider: strings.TrimSpace(arg)})
+			},
+			CompleteArgument: loginProviderCandidates,
+		},
+		{
+			ID:           "session.logout",
+			Label:        "Logout",
+			SlashCommand: "/logout",
+			Description:  "Sign out locally from a supported model provider (usage: /logout [provider])",
+			Category:     "Session",
+			Immediate:    true,
+			Execute: func(arg string) tea.Cmd {
+				return core.CmdHandler(messages.OpenLogoutDialogMsg{Provider: strings.TrimSpace(arg)})
+			},
+			CompleteArgument: loginProviderCandidates,
 		},
 		{
 			ID:           "session.model",
@@ -647,7 +673,9 @@ type effortLevelsSource interface {
 // no resolvable levels (remote runtime, non-reasoning model) yields no
 // candidates, and the popup simply doesn't open.
 func effortCandidates(ctx context.Context, source effortLevelsSource) []commands.ArgumentCandidate {
-	levels := source.CurrentAgentThinkingLevels(ctx)
+	// CompleteArgument runs synchronously on the TUI update loop; request
+	// non-blocking harness discovery so a cold cache never stalls keypresses.
+	levels := source.CurrentAgentThinkingLevels(harness.WithNonBlockingDiscovery(ctx))
 	candidates := make([]commands.ArgumentCandidate, 0, len(levels))
 	for _, level := range levels {
 		candidates = append(candidates, commands.ArgumentCandidate{Label: string(level)})
@@ -707,6 +735,18 @@ func attachDropCompletion(items []commands.Item, source attachedFilesSource) {
 			return dropCandidates(source)
 		}
 		return
+	}
+}
+
+// loginProviderCandidates returns the providers supported by /login for
+// slash-command argument completion. Today only ChatGPT (legacy Codex OAuth)
+// is implemented.
+func loginProviderCandidates() []commands.ArgumentCandidate {
+	return []commands.ArgumentCandidate{
+		{
+			Label:       chatgpt.ProviderName,
+			Description: "ChatGPT account (legacy Codex OAuth)",
+		},
 	}
 }
 
@@ -804,6 +844,10 @@ func BuildCommandCategories(ctx context.Context, application *app.App) []command
 	// Filter out hidden commands and sort by label in all categories.
 	for i := range categories {
 		categories[i].Commands = sortByLabel(visibleOnly(categories[i].Commands))
+		// All defaults use core.CmdHandler. Custom commands may perform I/O.
+		for j := range categories[i].Commands {
+			categories[i].Commands[j].MessageOnly = true
+		}
 	}
 
 	return categories

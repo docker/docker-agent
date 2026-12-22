@@ -18,6 +18,7 @@ import (
 	"github.com/docker/docker-agent/pkg/browser"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/evaluation"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
@@ -638,7 +639,20 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
 	}
-	return m, core.CmdHandler(messages.SendMsg{Content: promptContent})
+	// Start the turn before Bubble Tea delivers the next message in a sequence.
+	if result := m.commandResult(messages.SendMsg{Content: promptContent}); result != nil {
+		return m.Update(result)
+	}
+	return m, nil
+}
+
+// Resolved prompts can arrive after a tab switch or an in-place session reset.
+func (m *appModel) commandResult(input messages.SendMsg) tea.Msg {
+	runner := m.supervisor.ActiveRunner()
+	if runner == nil || runner.App != m.application {
+		return nil
+	}
+	return messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input}
 }
 
 // --- Model picker ---
@@ -732,7 +746,10 @@ func (m *appModel) handleCycleThinkingLevel() (tea.Model, tea.Cmd) {
 	if !m.application.SupportsModelSwitching() {
 		return m, notification.InfoCmd("Thinking levels can't be changed with remote runtimes")
 	}
-	if _, err := m.application.CycleAgentThinkingLevel(m.ctx()); err != nil {
+	if _, err := m.application.CycleAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx())); err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
 		if errors.Is(err, runtime.ErrUnsupported) {
 			return m, notification.InfoCmd("Current model does not support thinking levels")
 		}
@@ -756,8 +773,11 @@ func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
 	if !ok {
 		return m, notification.ErrorCmd(fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level))
 	}
-	applied, err := m.application.SetAgentThinkingLevel(m.ctx(), parsed)
+	applied, err := m.application.SetAgentThinkingLevel(harness.WithNonBlockingDiscovery(m.ctx()), parsed)
 	if err != nil {
+		if errors.Is(err, harness.ErrDiscoveryPending) {
+			return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+		}
 		if errors.Is(err, runtime.ErrUnsupported) {
 			return m, notification.InfoCmd("Current model does not support thinking levels")
 		}
@@ -768,18 +788,33 @@ func (m *appModel) handleSetThinkingLevel(level string) (tea.Model, tea.Cmd) {
 
 // openEffortPicker opens the effort picker dialog listing the thinking-effort
 // levels supported by the current agent's model (/effort without arguments).
-// The sidebar's thinking label doubles as the support signal: it is empty
-// exactly when the runtime reports no selectable thinking configuration.
+// For non-harness models, the sidebar's thinking label doubles as the support
+// signal: it is empty when the model exposes no thinking configuration.
 func (m *appModel) openEffortPicker() (tea.Model, tea.Cmd) {
 	agent := m.activeTab.sessionState.GetCurrentAgent()
-	if agent.Thinking == "" {
-		return m, notification.InfoCmd("Current model does not support thinking levels")
-	}
-	levels := modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
+	var levels []effort.Level
 	if caps := agent.ExecutionCapabilities; caps != nil && caps.Mode == inspection.ExecutionModeHarness {
 		// A harness has no provider/model to derive levels from; the runtime
-		// resolves its CLI's effort levels locally.
-		levels = m.application.CurrentAgentThinkingLevels(m.ctx())
+		// resolves its CLI's effort levels locally without blocking the UI.
+		var err error
+		levels, err = m.application.ResolveCurrentAgentThinkingLevels(harness.WithNonBlockingDiscovery(m.ctx()))
+		if err != nil {
+			if errors.Is(err, harness.ErrDiscoveryPending) {
+				return m, notification.InfoCmd("Loading supported thinking levels, please try again shortly")
+			}
+			if errors.Is(err, runtime.ErrUnsupported) {
+				return m, notification.InfoCmd("Current model does not support thinking levels")
+			}
+			return m, notification.ErrorCmd(fmt.Sprintf("Failed to load thinking levels: %v", err))
+		}
+	} else {
+		if agent.Thinking == "" {
+			return m, notification.InfoCmd("Current model does not support thinking levels")
+		}
+		levels = modelinfo.SupportedThinkingLevels(agent.Provider, agent.Model)
+	}
+	if len(levels) == 0 {
+		return m, notification.InfoCmd("Current model does not support thinking levels")
 	}
 	// "off" maps onto none; adaptive/token labels leave no level marked current.
 	current, ok := effort.Parse(agent.Thinking)
@@ -965,6 +1000,8 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 		SendMode:                      m.sendMode,
 		SplitDiffView:                 settings.GetSplitDiffView(),
 		ExpandThinking:                settings.GetExpandThinking(),
+		CompactWorkLog:                settings.GetCompactWorkLog(),
+		VisibleReplies:                messages.ParseVisibleReplies(settings.GetVisibleReplies()),
 		HideToolResults:               settings.HideToolResults,
 		StickyUserMessage:             settings.GetStickyUserMessage(),
 		RenderImages:                  settings.GetRenderImages(),
@@ -991,6 +1028,16 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 	})
 }
 
+// applyVisibleReplies sets the visible-replies policy on every tab's transcript.
+func (m *appModel) applyVisibleReplies(policy messages.VisibleReplies) {
+	m.visibleReplies = policy
+	for _, tab := range m.tabs {
+		if tab.chatPage != nil {
+			tab.chatPage.SetVisibleReplies(policy)
+		}
+	}
+}
+
 // handleApplySettings applies the settings chosen in the /settings dialog
 // and persists them to the user config.
 func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model, tea.Cmd) {
@@ -1002,6 +1049,8 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 	m.showBanner = preferences.ShowBanner
 	scrollview.SetEdgeFadeEnabled(preferences.FadeScrollEdges)
 	messagecomponents.SetStickyUserMessageEnabled(preferences.StickyUserMessage)
+	m.compactWorkLog = preferences.CompactWorkLog
+	m.applyVisibleReplies(preferences.VisibleReplies)
 	for _, tab := range m.tabs {
 		page := tab.chatPage
 		if page == nil {
@@ -1010,6 +1059,7 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 		page.SetSendMode(m.sendMode)
 		page.SetInterruptMode(m.interruptMode)
 		page.SetShowBanner(m.showBanner)
+		cmd = tea.Batch(cmd, page.SetCompactWorkLog(m.compactWorkLog))
 	}
 	if m.activeTab.sessionState.SplitDiffView() != preferences.SplitDiffView {
 		m.activeTab.sessionState.SetSplitDiffView(preferences.SplitDiffView)
@@ -1110,6 +1160,13 @@ func savePreferences(p messages.Preferences) error {
 		s.ExpandThinking = boolPreference(p.ExpandThinking, false)
 		s.RestoreTabs = boolPreference(p.RestoreTabs, false)
 		s.Snapshot = boolPreference(p.Snapshot, false)
+		s.CompactWorkLog = boolPreference(p.CompactWorkLog, false)
+		visibleReplies := messages.ParseVisibleReplies(string(p.VisibleReplies))
+		if visibleReplies == messages.VisibleRepliesThree {
+			s.VisibleReplies = ""
+		} else {
+			s.VisibleReplies = string(visibleReplies)
+		}
 		s.CacheStablePrompts = boolPreference(p.CacheStablePrompts, false)
 		s.BackgroundCompaction = p.BackgroundCompaction
 		s.BackgroundCompactionThreshold = p.BackgroundCompactionThreshold
@@ -1189,6 +1246,8 @@ func saveSettingsToUserConfig(layout messages.LayoutSettings, mode messages.Send
 		RenderImages:      settings.GetRenderImages(), ShowBanner: settings.GetShowBanner(),
 		HideSingleTab:   settings.GetHideSingleTab(),
 		TopMargin:       settings.GetTopMargin(),
+		CompactWorkLog:  settings.GetCompactWorkLog(),
+		VisibleReplies:  messages.ParseVisibleReplies(settings.GetVisibleReplies()),
 		FadeScrollEdges: settings.GetFadeScrollEdges(),
 		YOLO:            settings.YOLO, RestoreTabs: settings.GetRestoreTabs(), Snapshot: settings.SnapshotsEnabled(),
 		BackgroundCompaction:          settings.BackgroundCompaction,
@@ -1275,7 +1334,9 @@ func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	if resolved != "" && switchSucceeded {
-		cmds = append(cmds, core.CmdHandler(messages.SendMsg{Content: resolved, BypassQueue: true}))
+		// A deferred bypass could cancel a newer turn started by the next key.
+		_, send := m.Update(messages.SendMsg{Content: resolved, BypassQueue: true})
+		cmds = append(cmds, send)
 	}
 
 	return m, tea.Batch(cmds...)
@@ -1344,5 +1405,5 @@ func (m *appModel) startShell() (tea.Model, tea.Cmd) {
 	if runner := m.supervisor.GetRunner(m.supervisor.ActiveID()); runner != nil && runner.WorkingDir != "" {
 		cmd.Dir = runner.WorkingDir
 	}
-	return m, tea.ExecProcess(cmd, nil)
+	return m, execTerminalProcess(cmd, nil)
 }

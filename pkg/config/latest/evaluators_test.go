@@ -275,3 +275,47 @@ func TestEvaluatorResolveEndpoint(t *testing.T) {
 	assert.Equal(t, "laya", cfg.Provider)
 	assert.Empty(t, cfg.BaseURL)
 }
+
+func TestEvaluatorResolveGoogle(t *testing.T) {
+	t.Parallel()
+	cfg := EvaluatorConfig{Provider: "google", Model: "gemini-decision-1", Type: "boolean", Instructions: "Assess risk"}
+	resolved, err := cfg.Resolve(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "GOOGLE_API_KEY", resolved.TokenKey)
+
+	cfg.TokenKey = "CUSTOM_KEY"
+	resolved, err = cfg.Resolve(nil)
+	require.NoError(t, err)
+	assert.Equal(t, "CUSTOM_KEY", resolved.TokenKey)
+
+	cfg.Provider, cfg.TokenKey = "corp", ""
+	resolved, err = cfg.Resolve(map[string]ProviderConfig{"corp": {Provider: "google", TokenKey: "GEMINI_API_KEY"}})
+	require.NoError(t, err)
+	assert.Equal(t, "google", resolved.Provider)
+	assert.Equal(t, "GEMINI_API_KEY", resolved.TokenKey)
+}
+
+func TestEvaluatorResolveGoogleChoiceKeys(t *testing.T) {
+	t.Parallel()
+	for name, key := range map[string]string{
+		"too many runes":    strings.Repeat("a", 129),
+		"leading space":     " x",
+		"trailing space":    "x ",
+		"control character": "a\tb",
+		"non-ASCII space":   "a\u00a0b",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := EvaluatorConfig{Provider: "google", Model: "gemini-decision-1", Type: "choice", Instructions: "Pick", Choices: map[string]string{key: "", "ok": ""}}
+			_, err := cfg.Resolve(nil)
+			require.ErrorContains(t, err, "not a valid Gemini option key")
+			cfg.Provider = "openai"
+			_, err = cfg.Resolve(nil)
+			require.NoError(t, err)
+		})
+	}
+
+	cfg := EvaluatorConfig{Provider: "google", Model: "gemini-decision-1", Type: "choice", Instructions: "Pick", Choices: map[string]string{"two words": "", strings.Repeat("é", 128): ""}}
+	_, err := cfg.Resolve(nil)
+	require.NoError(t, err)
+}

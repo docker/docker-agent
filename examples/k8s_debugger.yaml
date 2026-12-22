@@ -1,6 +1,6 @@
 agents:
   root:
-    model: openai/gpt-5
+    model: openai/gpt-5.4
     description: An AI Assistant for Debugging Kubernetes Clusters
     instruction: |
       You are an AI assistant for debugging Kubernetes clusters. Your role is to identify and resolve issues by using diagnostic tools and analyzing cluster data.

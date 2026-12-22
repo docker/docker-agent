@@ -27,6 +27,8 @@ var eventTypes = map[string]reflect.Type{
 	"hook_finished":                reflect.TypeFor[HookFinishedEvent](),
 	"hook_started":                 reflect.TypeFor[HookStartedEvent](),
 	"max_iterations_reached":       reflect.TypeFor[MaxIterationsReachedEvent](),
+	"mcp_app":                      reflect.TypeFor[MCPAppEvent](),
+	"mcp_app_result":               reflect.TypeFor[MCPAppResultEvent](),
 	"mcp_init_finished":            reflect.TypeFor[MCPInitFinishedEvent](),
 	"mcp_init_started":             reflect.TypeFor[MCPInitStartedEvent](),
 	"message_added":                reflect.TypeFor[MessageAddedEvent](),

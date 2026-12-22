@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"slices"
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
@@ -19,12 +20,7 @@ func attemptsCost(ctx context.Context, attempts []chat.UsageAttempt, dispatched 
 		if !attempt.Billed {
 			continue
 		}
-		cfg := dispatched
-		if !attempt.Dispatched {
-			cfg.ModelConfig.Model = attempt.Model
-			cfg.ModelConfig.DisplayModel = ""
-			cfg.ModelConfig.Cost = nil
-		}
+		cfg := attemptConfig(attempt, dispatched)
 		id := cfg.ID()
 		m, err := store.GetModel(ctx, id)
 		if err != nil {
@@ -38,4 +34,31 @@ func attemptsCost(ctx context.Context, attempts []chat.UsageAttempt, dispatched 
 		total += *cost
 	}
 	return &total
+}
+
+// attemptConfig is the config of the model an attempt ran on: the requested
+// model's for the dispatched attempt, whose reported ID may be a resolved
+// form of the configured one.
+func attemptConfig(attempt chat.UsageAttempt, dispatched base.Config) base.Config {
+	cfg := dispatched
+	if !attempt.Dispatched {
+		cfg.ModelConfig.Model = attempt.Model
+		cfg.ModelConfig.DisplayModel = ""
+		cfg.ModelConfig.Cost = nil
+	}
+	return cfg
+}
+
+// reportedAttempts returns attempts with each model named by its
+// provider-qualified ID, as [MessageUsage.Attempts] reports them.
+func reportedAttempts(attempts []chat.UsageAttempt, dispatched base.Config) []chat.UsageAttempt {
+	if len(attempts) == 0 {
+		return nil
+	}
+	out := slices.Clone(attempts)
+	for i := range out {
+		cfg := attemptConfig(out[i], dispatched)
+		out[i].Model = cfg.ID().String()
+	}
+	return out
 }

@@ -189,6 +189,10 @@
       url: /providers/bedrock/
     - title: Baseten
       url: /providers/baseten/
+    - title: BF16
+      url: /providers/bf16/
+    - title: NiceAI
+      url: /providers/niceai/
     - title: Cerebras
       url: /providers/cerebras/
     - title: Cloudflare AI Gateway
@@ -219,6 +223,8 @@
       url: /providers/huggingface/
     - title: Infer
       url: /providers/infer/
+    - title: Inference.net
+      url: /providers/inference/
     - title: Local Models
       url: /providers/local/
     - title: Lunaroute
@@ -237,6 +243,8 @@
       url: /providers/nativ/
     - title: Nebius
       url: /providers/nebius/
+    - title: Nodecode
+      url: /providers/nodecode/
     - title: NVIDIA
       url: /providers/nvidia/
     - title: Obscurify.ai
@@ -261,6 +269,8 @@
       url: /providers/rapid-mlx/
     - title: Runcrate
       url: /providers/runcrate/
+    - title: Scrokroad
+      url: /providers/scrokroad/
     - title: Straitly
       url: /providers/straitly/
     - title: Together AI

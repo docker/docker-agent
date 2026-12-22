@@ -206,7 +206,14 @@ func (c *sessionClient) ListTools(ctx context.Context, request *gomcp.ListToolsP
 }
 
 func (c *sessionClient) CallTool(ctx context.Context, request *gomcp.CallToolParams) (*gomcp.CallToolResult, error) {
+	return c.callOnSession(ctx, nil, request)
+}
+
+func (c *sessionClient) callOnSession(ctx context.Context, expected *gomcp.ClientSession, request *gomcp.CallToolParams) (*gomcp.CallToolResult, error) {
 	s, tasks := c.getSessionAndTasks()
+	if expected != nil && s != expected {
+		return nil, tools.ErrMCPAppUnavailable
+	}
 	if s == nil {
 		return nil, errors.New("session not initialized")
 	}

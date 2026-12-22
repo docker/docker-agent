@@ -103,9 +103,10 @@ type DocumentContent struct {
 }
 
 type ToolCallResult struct {
-	Output  string `json:"output"`
-	IsError bool   `json:"isError,omitempty"`
-	Meta    any    `json:"meta,omitempty"`
+	MCPApp  *MCPApp `json:"-"`
+	Output  string  `json:"output"`
+	IsError bool    `json:"isError,omitempty"`
+	Meta    any     `json:"meta,omitempty"`
 	// Images contains optional image attachments returned by the tool.
 	Images []MediaContent `json:"images,omitempty"`
 	// Audios contains optional audio attachments returned by the tool.
@@ -184,7 +185,8 @@ type Tool struct { //nolint:recvcheck // JSON marshaling needs a value receiver 
 	Delegation bool `json:"-"`
 	// ClientExecuted marks a tool the client application runs: the runtime
 	// asks no approval, records no result and ends the turn once the calls
-	// of its batch have run, leaving the client to answer.
+	// of its batch have run, leaving the client to answer. A Handler, when
+	// set, waits for the client's result instead, and the turn goes on.
 	ClientExecuted bool `json:"-"`
 	// AllowRepeatedCalls exempts successful calls from duplicate-loop detection.
 	AllowRepeatedCalls      bool `json:"-"`

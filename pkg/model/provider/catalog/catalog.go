@@ -48,12 +48,12 @@ type Provider struct {
 	MergeConsecutiveMessages bool `json:"merge_consecutive_messages,omitempty"`
 	// AutoResponses selects the Responses API for supported models unless api_type is explicit.
 	AutoResponses bool `json:"auto_responses,omitempty"`
-	// OpenAIVendor identifies genuine OpenAI model hosts, gating OpenAI-only wire fields.
-	// Speaking the OpenAI-compatible protocol alone does not qualify.
-	OpenAIVendor bool `json:"openai_vendor,omitempty"`
 	// UnsupportedInputModalities lists models.dev input modalities that requests to this
 	// provider cannot carry, such as video over Chat Completions; the model picker omits them.
 	UnsupportedInputModalities []string `json:"unsupported_input_modalities,omitempty"`
+	// ExcludedCatalogModels lists stale or invalid models.dev model IDs for this
+	// provider that model discovery omits because the provider API rejects them.
+	ExcludedCatalogModels []string `json:"excluded_catalog_models,omitempty"`
 	// Headers supplies default HTTP headers; user http_headers override them case-insensitively.
 	Headers map[string]string `json:"headers,omitempty"`
 	// QueryParams maps string-valued provider_opts keys to URL query parameter names.
@@ -139,6 +139,11 @@ func IsDefaultEndpoint(name, endpoint string) bool {
 	return endpoint == "" || strings.TrimRight(endpoint, "/") == strings.TrimRight(Lookup(name).BaseURL, "/")
 }
 
+// IsChatGPTLoginEndpoint reports whether a resolved endpoint can use the stored login.
+func IsChatGPTLoginEndpoint(endpoint string) bool {
+	return IsDefaultEndpoint("chatgpt", endpoint) || IsDefaultEndpoint("openai", endpoint)
+}
+
 // TokenKeys returns credential sources in priority order. Alternatives only apply
 // to the built-in token key, never to an explicitly overridden credential.
 func TokenKeys(name, tokenKey string) []string {
@@ -165,4 +170,10 @@ func IsKnownProvider(name string) bool {
 func IsCatalogProvider(name string) bool {
 	p, exists := Find(name)
 	return exists && !p.RequiresConfiguration
+}
+
+// IsCatalogModelExcluded reports whether modelID in models.dev is excluded
+// from discovery listings for providerName.
+func IsCatalogModelExcluded(providerName, modelID string) bool {
+	return slices.Contains(Lookup(providerName).ExcludedCatalogModels, modelID)
 }

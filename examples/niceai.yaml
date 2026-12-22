@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  niceai_model:
+    provider: niceai
+    model: gpt-6.2-sol
+
+agents:
+  root:
+    model: niceai_model
+    description: Assistant using NiceAI
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

@@ -297,6 +297,54 @@ For anything beyond that, call `chat.Runtime()` to access the underlying `runtim
 > elicitations) — both are required interface methods, matching the existing
 > no-op-able pattern already used by `OnToolsChanged`/`OnBackgroundEvent`.
 
+### Experimental MCP Apps
+
+Opt in before the first connection. Use a dedicated team per client; do not share a live MCP connection between hosts with different capabilities. No user settings file is needed for the Go API.
+
+```go
+chat, err := embeddedchat.New(ctx, embeddedchat.Config{
+    AgentSource: dagentcfg.NewBytesSource("agent", []byte(agentYAML)),
+    LoadOpts: defaults.Opts(),
+    MCPApps: true,
+})
+if err != nil {
+    return err
+}
+defer chat.Close()
+```
+
+In the `Send` event loop, `ev.App` links a `ToolCallID` to an `AppID`, `ResourceURI`, `Arguments`, and the original MCP `Tool` and `Result` as JSON. Use `chat.ReadMCPApp(ctx, ev.App.AppID)` to fetch the page and its metadata. Only the page linked to this call is available. Keep the normal tool response as a fallback.
+
+After the turn finishes, handle a `tools/call` request from the view using its original MCP tool name. `askUser` below is your host's approval prompt:
+
+```go
+events, err := chat.CallMCPAppTool(ctx, appID, name, arguments)
+if err != nil {
+    return err
+}
+for ev := range events {
+    switch {
+    case ev.Tool != nil && ev.Tool.NeedsConfirmation:
+        decision := dagentruntime.ResumeReject("Not approved")
+        if askUser(ev.Tool.Call) {
+            decision = dagentruntime.ResumeApprove()
+        }
+        if err := chat.Confirm(ctx, decision); err != nil {
+            return err
+        }
+    case ev.AppResult != nil:
+        // Reply to the requesting view, not the model.
+        replyToView(ev.AppResult.Result)
+    case ev.Err != nil:
+        reportToView(ev.Err)
+    }
+}
+```
+
+For lower-level integrations, pass `runtime.WithMCPApps()` to `runtime.NewLocalRuntime`. Handle `*runtime.MCPAppEvent` and `*runtime.MCPAppResultEvent` on the stream. `ReadMCPApp` and `CallMCPAppTool` take the originating `*session.Session` after `ctx`; use `Resume` for confirmations. The optional `runtime.MCPApps` interface leaves other runtime implementations unchanged.
+
+Drain each stream before the next call. `Restart` starts a new conversation with no access to the previous handles. The [host responsibilities](../../features/api-server/index.md#host-responsibilities) for sandboxing, permissions and consent also apply to Go hosts. Submit user-approved messages with `Send`; app calls themselves never enter the model conversation.
+
 ### Direct runtime elicitation handler
 
 `runtime.WithElicitationHandler(tools.ElicitationHandler)` installs a synchronous request-context-aware handler on a local runtime. With this option, requests are handled directly rather than also emitting elicitation events or awaiting `ResumeElicitation`. The handler must honor cancellation and validate the response before returning it. Background requests retain their own operation lifetime. `WithNonInteractive(true)` still takes precedence and declines requests without invoking the handler. Runtimes without this option keep the existing event/waiter behavior.
@@ -305,7 +353,7 @@ For anything beyond that, call `chat.Runtime()` to access the underlying `runtim
 
 The RAG toolset (`type: rag`) is included in `NewDefaultToolsetRegistry()` (from `pkg/teamloader/toolsets`) and `loaderdefaults.Opts()` (from `pkg/teamloader/defaults`, using the conventional import alias `loaderdefaults`).
 
-The underlying tree-sitter code parser uses cgo, but build-tag guards in `pkg/rag/treesitter` mean importing the package is safe regardless of `CGO_ENABLED`: with `CGO_ENABLED=0` the parser stub compiles in and returns a runtime error on first use rather than failing at compile time.
+`pkg/rag/treesitter` uses pure-Go `go/ast` parsing for Go source files, so importing `pkg/rag` requires no Cgo (`CGO_ENABLED=0` works everywhere, including WASM).
 
 To disable the RAG toolset at runtime — surfacing a load-time warning rather than a deferred error from the `!cgo` stub — remove it from the registry before passing it to `teamloader.Load`. This does not remove its package dependencies; use a hand-picked registry without importing the full defaults for that:
 

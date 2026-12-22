@@ -140,3 +140,29 @@ func TestSQLitePersistCompactionRollsBackMetadataWhenSummaryInsertFails(t *testi
 	assert.Empty(t, reloaded.Messages)
 	assert.Empty(t, sess.Messages, "live state must not mutate before transaction commit")
 }
+
+func TestCompactionSnapshotKeepsIndependentMetadata(t *testing.T) {
+	t.Parallel()
+	sess := New(WithID("snapshot"))
+	sess.Attributes = map[string]string{"key": "value"}
+	sess.AgentModelOverrides = map[string]string{"root": "model"}
+	sess.CustomModelsUsed = []string{"model"}
+	sess.Permissions = &PermissionsConfig{Allow: []string{"read"}}
+	sess.InstructionContext = &InstructionContextState{Order: []string{"guide"}}
+	sess.SetTokensAndCost(100, 20, 99)
+	snapshot, _ := compactionSessionSnapshot(sess, 7, 2, Item{Cost: 0.5})
+	sess.Attributes["key"] = "other"
+	sess.AgentModelOverrides["root"] = "other"
+	sess.CustomModelsUsed[0] = "other"
+	sess.Permissions.Allow[0] = "other"
+	sess.InstructionContext.Order[0] = "other"
+	assert.Equal(t, "value", snapshot.Attributes["key"])
+	assert.Equal(t, "model", snapshot.AgentModelOverrides["root"])
+	assert.Equal(t, []string{"model"}, snapshot.CustomModelsUsed)
+	require.NotNil(t, snapshot.Permissions)
+	assert.Equal(t, []string{"read"}, snapshot.Permissions.Allow)
+	require.NotNil(t, snapshot.InstructionContext)
+	assert.Equal(t, []string{"guide"}, snapshot.InstructionContext.Order)
+	assert.Equal(t, int64(7), snapshot.InputTokens)
+	assert.Equal(t, int64(2), snapshot.OutputTokens)
+}

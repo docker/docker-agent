@@ -16,6 +16,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/leantui/ui"
 	"github.com/docker/docker-agent/pkg/modelpicker"
 	"github.com/docker/docker-agent/pkg/programstatus"
@@ -27,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
+	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 func (m *model) handleKey(ctx context.Context, k ui.Key) {
@@ -210,7 +212,7 @@ func (m *model) handleCycleThinkingLevel(ctx context.Context) {
 	if !m.thinkingLevelChangeable() {
 		return
 	}
-	level, err := m.app.CycleAgentThinkingLevel(ctx)
+	level, err := m.app.CycleAgentThinkingLevel(harness.WithNonBlockingDiscovery(ctx))
 	if err != nil {
 		m.reportThinkingLevelError("change", err)
 		return
@@ -233,7 +235,7 @@ func (m *model) handleSetThinkingLevel(ctx context.Context, level string) {
 		m.addNotice("✗ ", fmt.Sprintf("Unknown effort level %q (valid: none, minimal, low, medium, high, xhigh, max)", level), ui.StError())
 		return
 	}
-	applied, err := m.app.SetAgentThinkingLevel(ctx, parsed)
+	applied, err := m.app.SetAgentThinkingLevel(harness.WithNonBlockingDiscovery(ctx), parsed)
 	if err != nil {
 		m.reportThinkingLevelError("set", err)
 		return
@@ -256,8 +258,12 @@ func (m *model) thinkingLevelChangeable() bool {
 }
 
 // reportThinkingLevelError emits a notice for a failed thinking-level change,
-// distinguishing the unsupported-model case from other failures.
+// distinguishing pending discovery and unsupported models from other failures.
 func (m *model) reportThinkingLevelError(action string, err error) {
+	if errors.Is(err, harness.ErrDiscoveryPending) {
+		m.addNotice("", "Loading supported thinking levels, please try again shortly", ui.StMuted())
+		return
+	}
 	if errors.Is(err, runtime.ErrUnsupported) {
 		m.addNotice("", "Current model does not support thinking levels", ui.StMuted())
 		return
@@ -387,6 +393,8 @@ func (m *model) handleSlash(ctx context.Context, text string, mode busySubmitMod
 	case "btw":
 		m.handleSideQuestion(ctx, rest)
 		return true
+	case "login", "logout":
+		return m.handleLeanUnsupportedAuthSlash(text)
 	}
 
 	if skillName, task, ok := m.app.SkillCommandFork(ctx, text); ok {
@@ -519,6 +527,7 @@ func (m *model) resumeSession(ctx context.Context, sessionID string) {
 	m.app.ReplaceSession(ctx, sess)
 	m.resetConversation()
 	m.screen.Transcript = ui.NewTranscript()
+	m.startMarkdown(ctx)
 	m.sessionState = service.NewSessionState(sess)
 	m.applySessionTitle(sess.Title)
 	m.loadSessionTranscript(sess)
@@ -539,6 +548,12 @@ func (m *model) loadInitialSessionTranscript() {
 
 func (m *model) loadSessionTranscript(sess *session.Session) {
 	storedMessages := sess.OwnMessages()
+	total := len(storedMessages)
+	if limit := userconfig.Get().GetLeanSessionMessages(); limit > 0 && total > limit {
+		omitted := total - limit
+		storedMessages = storedMessages[omitted:]
+		m.addNotice("", fmt.Sprintf("Showing last %d of %d messages (%d earlier omitted).", len(storedMessages), total, omitted), ui.StMuted())
+	}
 	toolResults := make(map[string]chat.Message)
 	for _, msg := range storedMessages {
 		if msg.Message.Role == chat.MessageRoleTool && msg.Message.ToolCallID != "" {
@@ -584,6 +599,8 @@ func (m *model) loadSessionTranscript(sess *session.Session) {
 			}
 		}
 	}
+	// Restored replies are complete; one pass keeps loading linear.
+	m.screen.Transcript.CompleteStream()
 }
 
 func modelCommands(models []modelcatalog.ModelChoice) []ui.Command {
@@ -671,7 +688,7 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 			m.addPendingUser(msg.ID, display, content, ui.PendingUserFollowUp)
 			return
 		default:
-			m.enqueueFollowUp(display, content)
+			m.enqueueFollowUp(ctx, display, content)
 			return
 		}
 	}
@@ -680,13 +697,74 @@ func (m *model) dispatchUserMessage(ctx context.Context, display, content string
 	m.startRun(ctx, content, nil)
 }
 
-func (m *model) enqueueFollowUp(display, content string) {
-	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp}
+func (m *model) enqueueFollowUp(ctx context.Context, display, content string) {
+	msg := ui.PendingUserMessage{Display: display, Content: content, Kind: ui.PendingUserFollowUp, Recall: runtime.IsRecall(ctx)}
 	m.queue = append(m.queue, msg)
 	m.pendingUsers = append(m.pendingUsers, msg)
 }
 
+func (m *model) handleLeanUnsupportedAuthSlash(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if !strings.HasPrefix(trimmed, "/") {
+		return false
+	}
+	name, _ := splitCommand(trimmed)
+	switch name {
+	case "login":
+		m.addNotice("", "/login is not available in lean mode. Use `docker agent setup` or run without --lean.", ui.StMuted())
+		return true
+	case "logout":
+		m.addNotice("", "/logout is not available in lean mode. Run without --lean to sign out interactively.", ui.StMuted())
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *model) dispatchStartupMessages(ctx context.Context, firstMessage *string, firstAttachment string, queued []string) {
+	if m.app.IsReadOnly() && (firstMessage != nil || firstAttachment != "" || len(queued) > 0) {
+		m.addNotice("⚠ ", "This session is read-only.", ui.StWarning())
+		return
+	}
+	rejectAuth := func(text string, remaining int) bool {
+		if !m.handleLeanUnsupportedAuthSlash(text) {
+			return false
+		}
+		if remaining > 0 {
+			m.addNotice("", fmt.Sprintf("Skipped %d queued startup prompt(s).", remaining), ui.StMuted())
+		}
+		return true
+	}
+	if firstMessage != nil || firstAttachment != "" {
+		first := ""
+		if firstMessage != nil {
+			first = *firstMessage
+		}
+		if rejectAuth(first, len(queued)) {
+			return
+		}
+		m.sendFirstMessage(ctx, first, firstAttachment)
+	}
+	for i, msg := range queued {
+		if command, ok := strings.CutPrefix(strings.TrimSpace(msg), "!"); ok {
+			m.runBangCommand(ctx, command)
+			continue
+		}
+		if rejectAuth(msg, len(queued)-i-1) {
+			return
+		}
+		if !m.busy {
+			m.sendFirstMessage(ctx, msg, "")
+			continue
+		}
+		m.enqueueFollowUp(ctx, msg, msg)
+	}
+}
+
 func (m *model) sendFirstMessage(ctx context.Context, msg, attachPath string) {
+	if m.handleLeanUnsupportedAuthSlash(msg) {
+		return
+	}
 	var atts []messages.Attachment
 	if attachPath != "" {
 		if abs, err := filepath.Abs(attachPath); err == nil {
@@ -813,6 +891,7 @@ func (m *model) resetConversation() {
 	m.ignoredUsers = nil
 	m.busy = false
 	m.streamDepth = 0
+	m.sessionStreams.Reset()
 	m.streamStartTime = time.Time{}
 	m.cancelMarkerPending = false
 	m.screen.Confirm = nil
