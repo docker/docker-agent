@@ -271,10 +271,10 @@ func (c *Client) buildInferenceConfig(thinkingEnabled bool) *types.InferenceConf
 
 	// Temperature and TopP cannot be set when extended thinking is enabled
 	// (Claude requires temperature=1.0 which is the default when thinking is on).
-	// Claude 5.x rejects them in every mode.
-	if _, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model); isClaude5 {
+	// Opus 4.7+ and Claude 5.x reject them in every mode.
+	if modelinfo.RejectsSampling(c.ModelConfig.Model) {
 		if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {
-			slog.Debug("Bedrock: Claude 5.x rejects sampling parameters, ignoring temperature/top_p", "model", c.ModelConfig.Model)
+			slog.Debug("Bedrock: model rejects sampling parameters, ignoring temperature/top_p", "model", c.ModelConfig.Model)
 		}
 	} else if !thinkingEnabled {
 		if c.ModelConfig.Temperature != nil {
@@ -411,7 +411,7 @@ func (c *Client) buildAdditionalModelRequestFields() document.Interface {
 	claude5, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model)
 
 	// Forward top_k from provider_opts (Anthropic on Bedrock supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !isClaude5 && !c.isThinkingEnabled() {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !modelinfo.RejectsSampling(c.ModelConfig.Model) && !c.isThinkingEnabled() {
 		fields["top_k"] = topK
 		slog.Debug("Bedrock provider_opts: set top_k", "value", topK)
 	}
