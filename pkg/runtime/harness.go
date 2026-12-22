@@ -241,13 +241,12 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	// only when the harness reported a non-zero value and leave it nil
 	// (unpriced) otherwise. This keeps the wire contract honest: a
 	// present cost is always a real reported figure.
-	var hookCost *float64
+	var reportedCost *float64
 	if cost != 0 {
-		c := cost
-		hookCost = &c
+		reportedCost = &cost
 	}
-	r.executeAfterLLMCallHooks(ctx, sess, a, modelID, content, usage, hookCost)
-	r.recordHarnessAssistantMessage(ctx, sess, a, draft, content, reasoning.String(), messageID, modelID, usage, cost, events)
+	r.executeAfterLLMCallHooks(ctx, sess, a, modelID, content, usage, reportedCost)
+	r.recordHarnessAssistantMessage(ctx, sess, a, draft, content, reasoning.String(), messageID, modelID, usage, reportedCost, events)
 	r.executeStopHooks(ctx, sess, a, content, events)
 
 	span.SetAttributes(attribute.Int("content.length", len(content)))
@@ -400,11 +399,15 @@ func harnessUsage(u *harness.Usage) *chat.Usage {
 	}
 }
 
-func (r *LocalRuntime) recordHarnessAssistantMessage(ctx context.Context, sess *session.Session, a *agent.Agent, draft *answerDraft, content, reasoning, messageID, modelID string, usage *chat.Usage, cost float64, events EventSink) {
+func (r *LocalRuntime) recordHarnessAssistantMessage(ctx context.Context, sess *session.Session, a *agent.Agent, draft *answerDraft, content, reasoning, messageID, modelID string, usage *chat.Usage, reportedCost *float64, events EventSink) {
 	if strings.TrimSpace(content) == "" && reasoning == "" && usage == nil {
 		return
 	}
 
+	var cost float64
+	if reportedCost != nil {
+		cost = *reportedCost
+	}
 	msg := chat.Message{
 		MessageID:        messageID,
 		ReasoningContent: reasoning,
@@ -414,6 +417,7 @@ func (r *LocalRuntime) recordHarnessAssistantMessage(ctx context.Context, sess *
 		Usage:            usage,
 		Model:            modelID,
 		Cost:             cost,
+		Unpriced:         usage != nil && reportedCost == nil,
 		FinishReason:     chat.FinishReasonStop,
 	}
 	r.addAgentMessage(ctx, sess, a, draft, &msg, events)
