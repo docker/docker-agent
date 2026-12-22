@@ -154,6 +154,9 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			}
 		}
 		a.settled.Store(true)
+		if err := stopReasonError(string(a.stopReason)); err != nil {
+			return chat.MessageStreamResponse{}, err
+		}
 		if a.trackUsage {
 			response.Usage = betaUsageFromMessage(a.message.Usage)
 			terminal := a.message.StopDetails.JSON.Category

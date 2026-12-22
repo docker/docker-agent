@@ -95,6 +95,22 @@ func ThinkingTextReply(id, thinking, signature, text string, inputTokens int64) 
 	)
 }
 
+// SchemaFailureReply is a turn whose strict output never matched: a complete
+// call to tool, then a cut-off one whose block stays open.
+func SchemaFailureReply(id, tool string) string {
+	call := func(index int, input string) []sse {
+		return []sse{
+			event("content_block_start", map[string]any{"index": index, "content_block": map[string]any{"type": "tool_use", "id": fmt.Sprintf("%s_call_%d", id, index), "name": tool, "input": map[string]any{}}}),
+			event("content_block_delta", map[string]any{"index": index, "delta": map[string]any{"type": "input_json_delta", "partial_json": input}}),
+		}
+	}
+	events := append([]sse{messageStart(id, "claude-test", 10)}, call(0, "{}")...)
+	events = append(events, event("content_block_stop", map[string]any{"index": 0}))
+	events = append(events, call(1, `{"path":`)...)
+	events = append(events, messageDelta("schema_enforcement_failed", map[string]any{"output_tokens": 7}), event("message_stop", nil))
+	return body(events...)
+}
+
 // CompactionReply is a signed native compaction block. Each iteration is an
 // {input, output} token pair billed on its own.
 func CompactionReply(id, summary, signature string, iterations ...[2]int64) string {

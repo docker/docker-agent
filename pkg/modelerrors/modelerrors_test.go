@@ -806,6 +806,7 @@ func TestClassifyModelError(t *testing.T) {
 		{name: "context canceled", err: context.Canceled, wantRetryable: false, wantRateLimited: false},
 		{name: "context deadline exceeded", err: context.DeadlineExceeded, wantRetryable: false, wantRateLimited: false},
 		{name: "context overflow", err: errors.New("prompt is too long: 200000 tokens > 100000 maximum"), wantRetryable: false, wantRateLimited: false},
+		{name: "schema enforcement failed", err: fmt.Errorf("anthropic: %w", ErrSchemaEnforcementFailed), wantRetryable: true, wantRateLimited: false},
 		// 429 without StatusError (fallback message-pattern path)
 		{name: "429 message fallback, no RetryAfter", err: errors.New("POST /v1/chat: 429 Too Many Requests"), wantRetryable: false, wantRateLimited: true, wantRetryAfter: 0},
 		// 429 via StatusError (primary path) — no Retry-After
