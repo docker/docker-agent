@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/environment"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/paths"
 )
@@ -157,6 +158,24 @@ func TestRunWithTempHomeIsolatesPresetCache(t *testing.T) {
 	entries, err := os.ReadDir(preset)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "suite wrote into the preset cache root %q", preset)
+}
+
+// An override exported by the developer's shell would shadow the plain variable
+// a test sets, and could resolve a real op:// secret.
+func TestRunWithTempHomeUnsetsEnvOverrides(t *testing.T) {
+	useHome(t)
+	const name = "TESTUTIL_API_KEY"
+	t.Setenv(name, "dummy")
+	t.Setenv(environment.EnvOverridePrefix+name, "developer")
+
+	RunWithTempHome(func() int {
+		value, found := environment.NewPrefixedProvider(environment.NewOsEnvProvider()).Get(t.Context(), name)
+		assert.True(t, found)
+		assert.Equal(t, "dummy", value)
+		return 0
+	})
+
+	assert.Equal(t, "developer", os.Getenv(environment.EnvOverridePrefix+name))
 }
 
 func TestSetenvRestoresUnsetVariable(t *testing.T) {
