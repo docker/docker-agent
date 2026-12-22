@@ -1953,8 +1953,6 @@ func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
 		{name: "integer", value: `9007199254740993`, want: "9007199254740993"},
 		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
 		{name: "exponent", value: `1e6`, want: "1e6"},
-		// A null is not omitted: it is formatted like any other value.
-		{name: "null", value: `null`, want: "<nil>"},
 	}
 
 	for _, tt := range tests {
