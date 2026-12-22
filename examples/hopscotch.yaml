@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  hopscotch_model:
+    provider: hopscotch
+    model: google-aistudio/gemini-4-neon
+    context_window: 1048576
+
+agents:
+  root:
+    model: hopscotch_model
+    description: Assistant using Hopscotch
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
