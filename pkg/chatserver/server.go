@@ -134,22 +134,24 @@ func Run(ctx context.Context, agentFilename string, opts Options, ln net.Listene
 		return err
 	}
 
+	router := newRouter(&server{
+		policy:            policy,
+		safety:            loaded.Safety.Policy,
+		conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
+		conversationLocks: newConversationLockSet(),
+		runtimes:          newRuntimePool(ctx, loaded.Team, opts.MaxIdleRuntimes),
+		workingDir:        workingDir,
+	}, opts)
+	// Without a key, only the Host check stops a DNS-rebinding page.
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.IP.IsLoopback() && opts.APIKey == "" {
+		router = httpsec.LoopbackHost(router)
+	}
 	// Wrap with otelhttp so incoming /v1/chat/completions requests
 	// (including SSE streams) extract the caller's trace context.
 	// otelhttp ends the span when the response body is closed, so
 	// SSE streaming responses get a span that covers the full
 	// stream duration.
-	handler := otelhttp.NewHandler(
-		newRouter(&server{
-			policy:            policy,
-			safety:            loaded.Safety.Policy,
-			conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
-			conversationLocks: newConversationLockSet(),
-			runtimes:          newRuntimePool(ctx, loaded.Team, opts.MaxIdleRuntimes),
-			workingDir:        workingDir,
-		}, opts),
-		"chatserver",
-	)
+	handler := otelhttp.NewHandler(router, "chatserver")
 	httpServer := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 30 * time.Second,

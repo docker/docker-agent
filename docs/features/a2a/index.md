@@ -43,6 +43,10 @@ and JSON-RPC invocation. Configure browser access with `--cors-origin`; it accep
 comma-separated literal origins or `~`-prefixed regular expressions and permits
 credentials only for matching origins.
 
+A loopback listener without `--auth-token` only accepts a loopback `Host`
+(`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages. Other
+hosts are rejected with HTTP 403.
+
 ```bash
 $ docker agent serve a2a ./agent.yaml --auth-token "$A2A_TOKEN" \
     --cors-origin http://localhost:3000

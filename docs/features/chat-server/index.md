@@ -169,6 +169,11 @@ Clients must then send an `Authorization: Bearer <token>` header on every
 request to `/v1/*`. Both `/v1/models` and `/v1/chat/completions` are
 protected once a key is set.
 
+A loopback listener without an API key only accepts a loopback `Host`
+(`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages. Other
+hosts are rejected with HTTP 403. The check covers `/openapi.json` too, since
+that endpoint is reachable without a key.
+
 > [!WARNING]
 > **Public exposure**
 >
