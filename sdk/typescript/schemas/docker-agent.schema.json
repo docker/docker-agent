@@ -205,6 +205,9 @@
         "cost": {
           "type": "number"
         },
+        "unpriced": {
+          "type": "boolean"
+        },
         "model": {
           "type": "string"
         },
@@ -1567,6 +1570,9 @@
         },
         "cost": {
           "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         },
         "finish_reason": {
           "$ref": "#/$defs/FinishReason"
@@ -3557,6 +3563,9 @@
         },
         "cost": {
           "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         },
         "model": {
           "type": "string"
@@ -6515,6 +6524,12 @@
         },
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/api/types.go SessionResponse",
@@ -6584,6 +6599,9 @@
         },
         "cost": {
           "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/api/types.go SessionSnapshotResponse",
@@ -7296,6 +7314,9 @@
         },
         "last_message": {
           "$ref": "#/$defs/MessageUsage"
+        },
+        "unpriced": {
+          "type": "boolean"
         },
         "snapshot_only": {
           "type": "boolean"

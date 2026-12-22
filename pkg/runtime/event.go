@@ -502,6 +502,8 @@ type Usage struct {
 	ContextLimit  int64         `json:"context_limit"`
 	Cost          float64       `json:"cost"`
 	LastMessage   *MessageUsage `json:"last_message,omitempty"`
+	// Unpriced marks a reported cost that omits unpriced turns or compaction.
+	Unpriced bool `json:"unpriced,omitempty"`
 	// SnapshotOnly refreshes totals without reporting another chat response.
 	SnapshotOnly bool `json:"snapshot_only,omitempty"`
 	// CompactionThreshold is the fraction of the context window at which
@@ -559,6 +561,7 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 		ContextLength: input + output,
 		ContextLimit:  contextLimit,
 		Cost:          min(math.MaxFloat64, sess.OwnCost()+sess.EmbeddedSubSessionCost()),
+		Unpriced:      sess.HasUnpricedUsage(),
 	}
 	if len(compactionThreshold) > 0 {
 		u.CompactionThreshold = compactionThreshold[0]

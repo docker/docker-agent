@@ -122,6 +122,8 @@ type Message struct {
 
 	// Cost is the cost of this message in dollars (only set for assistant messages)
 	Cost float64 `json:"cost,omitempty"`
+	// Unpriced distinguishes missing pricing from a known zero cost.
+	Unpriced bool `json:"unpriced,omitempty"`
 
 	// FinishReason indicates why the model stopped generating for this message.
 	// "stop" = natural end, "tool_calls" = tool invocation, "length" = token limit.

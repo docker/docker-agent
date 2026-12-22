@@ -330,3 +330,26 @@ func TestComputeUsageStats_LiveSubSessionNotDoubleCounted(t *testing.T) {
 	assert.InDelta(t, 0.15, m.computeUsageStats().totalCost, 1e-9,
 		"$root own + $child own, not double-counted")
 }
+
+func TestTokenUsageLine_ShowsUnpricedSubtotal(t *testing.T) {
+	t.Parallel()
+	m := newTestSidebar(t)
+	sess := session.New(session.WithMessages([]session.Item{
+		sidebarCostItem("root", 1.25),
+		{Summary: "unpriced compaction", Unpriced: true},
+	}))
+	m.LoadFromSession(sess)
+	assert.Contains(t, ansi.Strip(m.tokenUsageLine()), "$1.25 + unpriced")
+	m.SetTokenUsage(&runtime.TokenUsageEvent{
+		SessionID:    sess.ID,
+		AgentContext: runtime.AgentContext{AgentName: "root"},
+		Usage:        runtime.SessionUsage(sess, 100_000),
+	})
+	assert.Contains(t, ansi.Strip(m.tokenUsageSummary()), "$1.25 + unpriced")
+
+	free := session.New(session.WithMessages([]session.Item{sidebarCostItem("root", 0)}))
+	free.SetUsage(5, 1)
+	m.LoadFromSession(free)
+	assert.Contains(t, ansi.Strip(m.tokenUsageLine()), "$0.00")
+	assert.NotContains(t, ansi.Strip(m.tokenUsageLine()), "unpriced")
+}
