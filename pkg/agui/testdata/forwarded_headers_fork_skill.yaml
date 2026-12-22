@@ -1,0 +1,20 @@
+toolsets:
+  remote_tools:
+    type: mcp
+    remote:
+      url: https://tools.example.com/mcp
+      transport_type: streamable
+      headers:
+        Authorization: Bearer ${headers.X-Forwarded-Access-Token}
+
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: You are a test agent
+    skills:
+      - name: lookup
+        description: Look things up in an isolated context.
+        context: fork
+        toolsets:
+          - remote_tools
+        instructions: Use the remote tools.
