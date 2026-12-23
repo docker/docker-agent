@@ -104,6 +104,10 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	// Handle different event types
 	switch eventVariant := event.AsAny().(type) {
+	case anthropic.MessageStartEvent:
+		if a.trackUsage {
+			response.StartUsage = usageFromMessage(a.message.Usage)
+		}
 	case anthropic.ContentBlockStartEvent:
 		switch block := eventVariant.ContentBlock.AsAny().(type) {
 		case anthropic.ToolUseBlock:

@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"io"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -13,9 +16,11 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // A failed attempt is billed like any other, so its usage counts toward the
@@ -78,12 +83,18 @@ func TestBudgetCountsFailedAttemptTimeOnce(t *testing.T) {
 	broken := func() chat.MessageStream {
 		return &failingReplyStream{mockStream: usage(newStreamBuilder().AddContent("partial")).Build(), err: io.ErrUnexpectedEOF}
 	}
+	brokenEarly := func() chat.MessageStream {
+		b := newStreamBuilder()
+		b.responses = append(b.responses, chat.MessageStreamResponse{StartUsage: &chat.Usage{InputTokens: 10}})
+		return &failingReplyStream{mockStream: b.AddContent("partial").Build(), err: io.ErrUnexpectedEOF}
+	}
 	for name, tc := range map[string]struct {
 		streams    []chat.MessageStream
 		wantTokens int64
 	}{
-		"recovers": {[]chat.MessageStream{broken(), newStreamBuilder().AddContent("done").AddStopWithUsage(10, 7).Build()}, 34},
-		"gives up": {[]chat.MessageStream{broken(), broken(), broken()}, 51},
+		"recovers":                  {[]chat.MessageStream{broken(), newStreamBuilder().AddContent("done").AddStopWithUsage(10, 7).Build()}, 34},
+		"gives up":                  {[]chat.MessageStream{broken(), broken(), broken()}, 51},
+		"breaks before final usage": {[]chat.MessageStream{brokenEarly(), newStreamBuilder().AddContent("done").AddStopWithUsage(10, 7).Build()}, 27},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -105,4 +116,45 @@ func TestBudgetCountsFailedAttemptTimeOnce(t *testing.T) {
 			})
 		})
 	}
+}
+
+type refusingProvider struct {
+	queueProvider
+
+	calls int
+}
+
+func (p *refusingProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+	p.calls++
+	return nil, &modelerrors.StatusError{StatusCode: http.StatusServiceUnavailable, Err: errors.New("overloaded")}
+}
+
+// The wait before a retry is working time: a request is not sent once the wait
+// has used up max_time, even when no attempt ever opened a stream.
+func TestBudgetTimeIsCheckedAfterRetryWait(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		model := &refusingProvider{queueProvider: queueProvider{id: "test/main"}}
+		rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(model)))),
+			WithModelStore(mockModelStoreWithLimit{limit: 100_000}), WithSessionCompaction(false),
+			WithBudget(&latest.BudgetConfig{MaxTime: latest.Duration{Duration: time.Millisecond}}))
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, rt.Close()) }()
+
+		var limit string
+		for _, ev := range drainRunStream(t, rt, session.New(session.WithUserMessage("go"))) {
+			if ev, ok := ev.(*BudgetExceededEvent); ok {
+				limit = ev.Limit
+			}
+		}
+		assert.Equal(t, "max_time", limit)
+		assert.Equal(t, 1, model.calls)
+	})
+}
+
+// Without usage there is nothing to price, so the catalogue, which may be
+// fetched over the network, is left alone.
+func TestFailedAttemptCostSkipsCatalogueWithoutUsage(t *testing.T) {
+	t.Parallel()
+	assert.Nil(t, (&LocalRuntime{}).failedAttemptCost(t.Context(), streamResult{}, &queueProvider{id: "test/main"}))
 }

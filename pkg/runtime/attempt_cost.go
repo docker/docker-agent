@@ -45,6 +45,9 @@ func (r *LocalRuntime) failedAttemptCost(ctx context.Context, failed streamResul
 	if len(failed.UsageAttempts) > 0 {
 		return attemptsCost(ctx, failed.UsageAttempts, dispatchedConfig(failed, model.BaseConfig()), r.modelsStore)
 	}
+	if failed.Usage == nil {
+		return nil
+	}
 	id, cfg := model.ID(), model.BaseConfig()
 	if failed.Serving != nil {
 		id, cfg = failed.Serving.ID, failed.Serving.Config

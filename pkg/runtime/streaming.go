@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -150,13 +151,13 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	var providerState *chat.ProviderState
 	var toolCalls []tools.ToolCall
 	var media []chat.MediaDelta
-	var messageUsage *chat.Usage
+	var messageUsage, startUsage *chat.Usage
 	var usageAttempts []chat.UsageAttempt
 	var providerFinishReason chat.FinishReason
 	var responseStarted bool
 
 	failedResult := func() streamResult {
-		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: messageUsage, UsageAttempts: usageAttempts}
+		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: cmp.Or(messageUsage, startUsage), UsageAttempts: usageAttempts}
 	}
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice
@@ -307,6 +308,9 @@ mainLoop:
 				// Gemini) emit updated usage on every chunk with cumulative
 				// token counts, so the last value is the most accurate.
 				messageUsage = response.Usage
+			}
+			if response.StartUsage != nil {
+				startUsage = response.StartUsage
 			}
 			if len(response.UsageAttempts) > 0 {
 				usageAttempts = response.UsageAttempts

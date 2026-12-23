@@ -63,3 +63,30 @@ func TestSchemaEnforcementFailedIsAnError(t *testing.T) {
 		})
 	}
 }
+
+// A stream that breaks before message_delta still reports the input that
+// message_start billed.
+func TestInterruptedStreamReportsStartUsage(t *testing.T) {
+	t.Parallel()
+
+	server := anthropictest.NewServer(t, anthropictest.Truncate(anthropictest.TextReply("msg_1", "partial", 10), "message_delta"))
+	client := anthropic.NewClient(option.WithBaseURL(server.URL()), option.WithAPIKey("test-key"))
+	for name, stream := range map[string]chat.MessageStream{
+		"standard": (&Client{}).newStreamAdapter(client.Messages.NewStreaming(t.Context(), anthropic.MessageNewParams{}), true),
+		"beta":     (&Client{}).newBetaStreamAdapter(client.Beta.Messages.NewStreaming(t.Context(), anthropic.BetaMessageNewParams{}), true),
+	} {
+		var start *chat.Usage
+		for {
+			response, err := stream.Recv()
+			if err != nil {
+				break
+			}
+			require.Nil(t, response.Usage, name)
+			if response.StartUsage != nil {
+				start = response.StartUsage
+			}
+		}
+		stream.Close()
+		require.Equal(t, &chat.Usage{InputTokens: 10}, start, name)
+	}
+}

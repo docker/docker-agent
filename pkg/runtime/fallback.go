@@ -390,6 +390,11 @@ func (e *fallbackExecutor) execute(
 					fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
 					return streamResult{}, nil, ctx.Err()
 				}
+				// The wait may have used up max_time.
+				if err := budget.admitNext(); err != nil {
+					fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
+					return streamResult{}, nil, err
+				}
 			}
 
 			// Emit fallback event when transitioning to a new model (but not when starting in cooldown)

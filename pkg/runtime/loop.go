@@ -1101,6 +1101,8 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 			r.recordBudget(sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
 		},
 		admit: func() error {
+			// Failed connections and retry waits are working time too.
+			r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
 			if r.enforceBudget(ctx, sess, a, events) == iterationStop {
 				return budgetAdmissionError{}
 			}

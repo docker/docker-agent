@@ -87,6 +87,9 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		if model != "" && model != a.config.ModelConfig.Model && slices.Contains(a.fallbackModels, model) {
 			a.provisional.Store(&model)
 		}
+		if a.trackUsage {
+			response.StartUsage = betaUsageFromMessage(a.message.Usage)
+		}
 	case anthropic.BetaRawContentBlockStartEvent:
 		switch block := eventVariant.ContentBlock.AsAny().(type) {
 		case anthropic.BetaToolUseBlock:
