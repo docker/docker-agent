@@ -464,6 +464,16 @@ func TestThinkingDisplayUpdates(t *testing.T) {
 		assert.Equal(t, "low", req.outputConfig()["effort"])
 	})
 
+	t.Run("accepted on Opus and Sonnet from 5.5", func(t *testing.T) {
+		t.Parallel()
+		for _, model := range []string{"claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5", "claude-sonnet-5-6"} {
+			assert.True(t, supportsProgressUpdates(model), model)
+		}
+		for _, model := range []string{"claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"} {
+			assert.False(t, supportsProgressUpdates(model), model)
+		}
+	})
+
 	t.Run("rejected on unsupported models and fallbacks", func(t *testing.T) {
 		t.Parallel()
 		env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "k"})

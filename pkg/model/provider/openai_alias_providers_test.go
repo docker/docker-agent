@@ -56,6 +56,14 @@ type openAIAliasProvider struct {
 
 var openAIAliasProviders = []openAIAliasProvider{
 	{
+		provider:        "synap402",
+		envVar:          "SYNAP_API_KEY",
+		testKey:         "test-synap402-key",
+		model:           "qwen3-coder-30b",
+		greeting:        "Hello from Synap402",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
+	},
+	{
 		provider:             "api-route",
 		envVar:               "API_ROUTE_API_KEY",
 		testKey:              "test-api-route-key",

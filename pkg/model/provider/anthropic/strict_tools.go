@@ -63,11 +63,12 @@ type strictToolsSelection struct {
 }
 
 // strictTools returns the configured selection with the policy of the
-// client's model.
-func (c *Client) strictTools() (strictToolsSelection, bool) {
+// client's model, its fallbacks and the models of replayed fallback markers.
+func (c *Client) strictTools(replayed ...string) (strictToolsSelection, bool) {
 	sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts)
 	if enabled {
 		fallbacks, _ := parseFallbacks(c.ModelConfig.ProviderOpts)
+		fallbacks.Models = slices.Concat(fallbacks.Models, replayed)
 		sel.policy = strictPolicyFor(c.ModelConfig.Model, fallbacks)
 	}
 	return sel, enabled

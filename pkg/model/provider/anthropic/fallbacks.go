@@ -128,6 +128,23 @@ func fallbackTargets(opts map[string]any) []string {
 	return spec.Models
 }
 
+// replayedFallbackTargets returns the models that replayed fallback markers
+// handed the conversation to. The server can keep routing to them.
+func replayedFallbackTargets(messages []anthropic.BetaMessageParam) []string {
+	var models []string
+	for _, message := range messages {
+		if message.Role != anthropic.BetaMessageParamRoleAssistant {
+			continue
+		}
+		for _, block := range message.Content {
+			if block.OfFallback != nil {
+				models = append(models, block.OfFallback.To.Model)
+			}
+		}
+	}
+	return models
+}
+
 // withoutRejectedSampling drops sampling a listed fallback rejects from a clone
 // that turned thinking off (a title, /btw). The config it copies never sent it.
 func withoutRejectedSampling(cfg *latest.ModelConfig, auxiliaryNoThinking bool) *latest.ModelConfig {

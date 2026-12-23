@@ -204,6 +204,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Atlassian  | `https://mcp.atlassian.com/v1/mcp/authv2` | streamable | Jira, Confluence integration          |
 | Linear     | `https://mcp.linear.app/mcp`       | streamable | Issue tracking and project management |
 | Monday.com | `https://mcp.monday.com/sse`       | sse       | Work management platform              |
+| Taskade    | `https://www.taskade.com/mcp`      | streamable | Projects, tasks, AI agents and automations |
 | Intercom   | `https://mcp.intercom.com/sse`     | sse       | Customer communication platform       |
 
 ## Development &amp; Infrastructure

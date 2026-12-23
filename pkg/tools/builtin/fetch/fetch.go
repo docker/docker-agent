@@ -274,8 +274,8 @@ func (h *fetchHandler) fetchURL(ctx context.Context, client *http.Client, urlStr
 }
 
 // fetchRobots fetches and parses robots.txt for the given URL's host.
-// Returns nil (allow all) if robots.txt is missing or unreachable.
-// Returns an error if the server returns a non-OK status or the content cannot be read/parsed.
+// Returns nil (allow all) if robots.txt is unreachable or unavailable (any 4xx status but 429).
+// Returns an error for any other non-OK status or if the content cannot be read/parsed.
 //
 // We deliberately reuse the caller-supplied client (rather than building a
 // separate one) so that robots.txt requests inherit the same CheckRedirect
@@ -319,8 +319,10 @@ func (h *fetchHandler) fetchRobots(ctx context.Context, client *http.Client, tar
 	}
 	defer resp.Body.Close()
 
-	// If robots.txt doesn't exist (404), allow the fetch
-	if resp.StatusCode == http.StatusNotFound {
+	// A 4xx status means robots.txt is unavailable, so there are no rules to
+	// apply and the fetch is allowed (RFC 9309, section 2.3.1.3). 429 is the
+	// exception: it asks the client to slow down and says nothing about the file.
+	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
 		return nil, nil
 	}
 

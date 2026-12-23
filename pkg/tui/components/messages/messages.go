@@ -114,6 +114,7 @@ type Model interface {
 	// CompleteSession ends streaming for the replies of a session whose last
 	// stream stopped.
 	CompleteSession(sessionID string) tea.Cmd
+	CompleteStreamReplies(sessionID string, messageIDs map[string]struct{}) tea.Cmd
 	AppendAssistantMediaContent(sessionID, messageID, agentName string, media []types.AssistantMedia) tea.Cmd
 	AdoptAssistantMediaIdentity(sessionID, messageID, agentName string, media []types.AssistantMedia)
 	// BreakMessageGroup prevents merging across streams without flushing deferred content.

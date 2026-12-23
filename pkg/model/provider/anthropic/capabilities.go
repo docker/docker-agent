@@ -90,5 +90,5 @@ func rejectsSampling(model string) bool {
 
 func supportsProgressUpdates(model string) bool {
 	m, ok := parseClaudeModel(model)
-	return ok && (m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 1))
+	return ok && (m.atLeast("opus", 5, 5) || m.atLeast("sonnet", 5, 5) || m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 1))
 }

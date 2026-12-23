@@ -18,6 +18,8 @@ type retryableStream[T any] struct {
 	// It should return a new stream to use, or nil to skip retrying.
 	retryFn func() *ssestream.Stream[T]
 	retried bool
+	// failure, when set, ends the stream after the current chunk.
+	failure error
 }
 
 // next moves the stream forward. If the stream is exhausted it returns
@@ -25,6 +27,9 @@ type retryableStream[T any] struct {
 // the error is a context-length error and a retryFn is configured.
 // On success it returns (true, nil).
 func (r *retryableStream[T]) next() (bool, error) {
+	if r.failure != nil {
+		return false, r.failure
+	}
 	if r.stream.Next() {
 		return true, nil
 	}

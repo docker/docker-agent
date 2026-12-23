@@ -9,6 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -486,6 +489,48 @@ func TestStrictTools_JSONSchemaOnly(t *testing.T) {
 				return
 			}
 			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// A replayed fallback marker can keep the conversation on an earlier model
+// after `fallbacks` stops listing it, so its limits still apply.
+func TestStrictTools_ReplayedFallbackKeepsEarlierLimits(t *testing.T) {
+	t.Parallel()
+
+	var reqTools []tools.Tool
+	for i := range maxStrictTools + 1 {
+		reqTools = append(reqTools, strictTool(fmt.Sprintf("t%02d", i), strictObject(map[string]any{})))
+	}
+	plain := chat.Message{Role: chat.MessageRoleAssistant, Content: "a"}
+	marked := fallbackTurn(t, `[`+fbMarker+`,{"type":"text","text":"a"}]`, "a", "", "")
+
+	for name, tc := range map[string]struct {
+		turn chat.Message
+		want int
+	}{
+		"no marker":                {plain, maxStrictTools + 1},
+		"marker to an earlier one": {marked, maxStrictTools},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := newScriptedServer(t, anthropictest.TextReply("m", "ok", 1))
+			client := newScriptedClient(srv, latest.ModelConfig{
+				Provider: "anthropic", Model: "claude-opus-5-6",
+				ProviderOpts: map[string]any{"strict_tools": true},
+			})
+			stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{user("q"), tc.turn, user("next")}, reqTools)
+			require.NoError(t, err)
+			drainMarkers(t, stream)
+			stream.Close()
+
+			strict := 0
+			for _, tool := range srv.request(t, 0).tools() {
+				if tool["strict"] == true {
+					strict++
+				}
+			}
+			assert.Equal(t, tc.want, strict)
 		})
 	}
 }

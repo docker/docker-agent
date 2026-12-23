@@ -169,6 +169,12 @@ Clients must then send an `Authorization: Bearer <token>` header on every
 request to `/v1/*`. Both `/v1/models` and `/v1/chat/completions` are
 protected once a key is set.
 
+Unauthenticated loopback TCP listeners accept only `localhost` and loopback IP
+addresses (such as `127.0.0.1` or `[::1]`) in the `Host` header to prevent DNS
+rebinding, returning `403 Forbidden` for any other host. If a reverse proxy
+forwards requests to an unauthenticated loopback listener, configure it to send
+a loopback `Host` header or enable `--api-key` or `--api-key-env`.
+
 > [!WARNING]
 > **Public exposure**
 >

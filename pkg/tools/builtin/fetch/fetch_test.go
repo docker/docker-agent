@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -525,6 +527,53 @@ func TestFetch_RobotsMissing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, result.Output, "Successfully fetched")
 	assert.Contains(t, result.Output, "Content without robots.txt")
+}
+
+func TestFetch_RobotsClientErrorStatus(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		status  int
+		allowed bool
+	}{
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusGone, true},
+		{http.StatusTooManyRequests, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			t.Parallel()
+
+			var pageRequests atomic.Int32
+			url := runHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/robots.txt" {
+					w.WriteHeader(tt.status)
+					return
+				}
+				pageRequests.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				fmt.Fprint(w, "Public page")
+			})
+
+			tool := newFetchToolForTest()
+			result, err := tool.handler.CallTool(t.Context(), ToolArgs{
+				URLs:   []string{url + "/page"},
+				Format: "text",
+			})
+			require.NoError(t, err)
+
+			if tt.allowed {
+				assert.Contains(t, result.Output, "Successfully fetched")
+				assert.Contains(t, result.Output, "Public page")
+				assert.Equal(t, int32(1), pageRequests.Load())
+				return
+			}
+			assert.Contains(t, result.Output, fmt.Sprintf("robots.txt check failed: unexpected status %d", tt.status))
+			assert.Zero(t, pageRequests.Load())
+		})
+	}
 }
 
 func TestFetch_RobotsCachePerHost_MultipleURLs(t *testing.T) {
