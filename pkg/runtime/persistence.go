@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"strings"
@@ -213,6 +214,19 @@ func (d *answerDraft) dropReasoning(ctx context.Context) {
 		return
 	}
 	d.pendingBytes = max(1, d.pendingBytes)
+	d.flushCheckpoint(ctx)
+}
+
+// discard withdraws an answer that must not be kept, partial or not. Its row
+// becomes an empty retry of itself, which the history skips.
+func (d *answerDraft) discard(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	d.content.Reset()
+	d.reasoning.Reset()
+	d.retryOf = cmp.Or(d.retryOf, d.messageID)
+	d.pendingBytes = 1
 	d.flushCheckpoint(ctx)
 }
 

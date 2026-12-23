@@ -19,7 +19,7 @@ import (
 func TestSchemaEnforcementFailedIsAnError(t *testing.T) {
 	t.Parallel()
 
-	server := anthropictest.NewServer(t, anthropictest.SchemaFailureReply("msg_1", "record"))
+	server := anthropictest.NewServer(t, anthropictest.SchemaFailureReply("msg_1", "partial", "record"))
 	client := anthropic.NewClient(option.WithBaseURL(server.URL()), option.WithAPIKey("test-key"))
 
 	drain := func(stream chat.MessageStream) error {

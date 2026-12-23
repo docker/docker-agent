@@ -68,18 +68,18 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	if err != nil {
 		return nil, err
 	}
-	if selection, ok := c.strictTools(); ok {
-		restoreBetaStrictToolSchemas(allTools, requestTools)
-		if err := selection.applyBeta(allTools); err != nil {
-			return nil, err
-		}
-	}
 	converted, err := c.convertBetaMessagesWithDeferred(ctx, messages, requestTools)
 	if err != nil {
 		return nil, err
 	}
 	if len(converted) == 0 {
 		return nil, nil
+	}
+	if selection, ok := c.strictTools(replayedFallbackTargets(converted)...); ok {
+		restoreBetaStrictToolSchemas(allTools, requestTools)
+		if err := selection.applyBeta(allTools); err != nil {
+			return nil, err
+		}
 	}
 	params := anthropic.BetaMessageNewParams{
 		Model: c.ModelConfig.Model, MaxTokens: 16000,

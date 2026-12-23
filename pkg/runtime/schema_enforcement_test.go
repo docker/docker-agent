@@ -17,11 +17,11 @@ import (
 
 // Output that never matched its schema is discarded and the same request is
 // sent again, up to the retry limit. No tool call it carried runs, complete
-// or not, and none reaches the history.
+// or not, and nothing from it reaches the history, live or reloaded.
 func TestSchemaEnforcementFailureIsRetriedWithoutRunningTools(t *testing.T) {
 	t.Parallel()
 
-	failure := anthropictest.SchemaFailureReply("msg_failed", "record")
+	failure := anthropictest.SchemaFailureReply("msg_failed", "partial answer", "record")
 	tests := []struct {
 		name         string
 		replies      []string
@@ -42,7 +42,8 @@ func TestSchemaEnforcementFailureIsRetriedWithoutRunningTools(t *testing.T) {
 				return tools.ResultSuccess("ok"), nil
 			}}
 			server := anthropictest.NewServer(t, tt.replies...)
-			rt := anthropicRuntime(t, server, "claude-sonnet-5-6", nil, openSessionStore(t, filepath.Join(t.TempDir(), "sessions.db")),
+			store := openSessionStore(t, filepath.Join(t.TempDir(), "sessions.db"))
+			rt := anthropicRuntime(t, server, "claude-sonnet-5-6", nil, store,
 				mockModelStoreWithCostAndLimit{limit: 1_000_000}, agent.WithToolSets(newStubToolSet(nil, []tools.Tool{record}, nil)))
 			sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
 
@@ -58,14 +59,22 @@ func TestSchemaEnforcementFailureIsRetriedWithoutRunningTools(t *testing.T) {
 			}
 
 			assert.Zero(t, ran.Load(), "no call of a failed response may run")
-			assert.Contains(t, retracted, "msg_failed_call_0")
 			assert.Contains(t, retracted, "msg_failed_call_1")
+			assert.Contains(t, retracted, "msg_failed_call_2")
 			assert.Equal(t, tt.wantAnswer, sess.GetLastAssistantMessageContent())
 			requests := server.Requests()
 			require.Len(t, requests, tt.wantRequests)
 			for _, req := range requests[1:] {
 				assert.Equal(t, requests[0].Body["messages"], req.Body["messages"], "the retry must not carry the failed response")
 			}
+
+			reloaded, err := store.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantAnswer, reloaded.GetLastAssistantMessageContent())
+			reloaded.AddMessage(session.UserMessage("next"))
+			drainRunStream(t, rt, reloaded)
+			assert.NotContains(t, server.Requests()[tt.wantRequests].Raw, "partial answer", "a later turn must not carry the failed response")
+
 			if tt.wantError == "" {
 				assert.Empty(t, failures)
 				return
