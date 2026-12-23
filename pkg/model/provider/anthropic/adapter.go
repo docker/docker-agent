@@ -150,9 +150,8 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		}
 	case anthropic.MessageDeltaEvent:
 		a.stopReason = eventVariant.Delta.StopReason
-		if err := stopReasonError(string(a.stopReason)); err != nil {
-			return chat.MessageStreamResponse{}, err
-		}
+		// The failed response is billed: report its usage first.
+		a.failure = stopReasonError(string(a.stopReason))
 		if a.trackUsage {
 			response.Usage = usageFromMessage(a.message.Usage)
 		}

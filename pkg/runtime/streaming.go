@@ -156,7 +156,7 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	var responseStarted bool
 
 	failedResult := func() streamResult {
-		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted}
+		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: messageUsage, UsageAttempts: usageAttempts}
 	}
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice

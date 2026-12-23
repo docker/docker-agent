@@ -15,32 +15,40 @@ import (
 )
 
 // Every reader of a response fails on schema_enforcement_failed: none may
-// report the calls or the text that came before it as usable.
+// report the calls or the text that came before it as usable. Streams report
+// the usage first, since the failed response is billed.
 func TestSchemaEnforcementFailedIsAnError(t *testing.T) {
 	t.Parallel()
 
 	server := anthropictest.NewServer(t, anthropictest.SchemaFailureReply("msg_1", "partial", "record"))
 	client := anthropic.NewClient(option.WithBaseURL(server.URL()), option.WithAPIKey("test-key"))
 
-	drain := func(stream chat.MessageStream) error {
+	drain := func(t *testing.T, stream chat.MessageStream) error {
+		t.Helper()
 		defer stream.Close()
+		var usage *chat.Usage
 		for {
-			if _, err := stream.Recv(); err != nil {
+			response, err := stream.Recv()
+			if err != nil {
+				require.Equal(t, &chat.Usage{InputTokens: 10, OutputTokens: 7}, usage)
 				if errors.Is(err, io.EOF) {
 					return nil
 				}
 				return err
+			}
+			if response.Usage != nil {
+				usage = response.Usage
 			}
 		}
 	}
 	readers := map[string]func(*testing.T) error{
 		"standard": func(t *testing.T) error {
 			t.Helper()
-			return drain((&Client{}).newStreamAdapter(client.Messages.NewStreaming(t.Context(), anthropic.MessageNewParams{}), true))
+			return drain(t, (&Client{}).newStreamAdapter(client.Messages.NewStreaming(t.Context(), anthropic.MessageNewParams{}), true))
 		},
 		"beta": func(t *testing.T) error {
 			t.Helper()
-			return drain((&Client{}).newBetaStreamAdapter(client.Beta.Messages.NewStreaming(t.Context(), anthropic.BetaMessageNewParams{}), true))
+			return drain(t, (&Client{}).newBetaStreamAdapter(client.Beta.Messages.NewStreaming(t.Context(), anthropic.BetaMessageNewParams{}), true))
 		},
 		"rerank": func(t *testing.T) error {
 			t.Helper()

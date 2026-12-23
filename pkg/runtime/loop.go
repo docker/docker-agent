@@ -1085,15 +1085,27 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// Runtime message transforms run inside fallback.execute so each attempt
 	// uses the capabilities of the provider that will receive it.
 
-	// Try primary model with fallback chain if configured. The idle retry
-	// admission callback belongs to this loop invocation so a denial can stop
-	// this exact session before generic model-error handling runs.
+	// Try primary model with fallback chain if configured. The attempt budget
+	// belongs to this loop invocation so a denial can stop this exact session
+	// before generic model-error handling runs.
 	agentTools = r.toolDeferrals.MarkAt(sess.ID, lastSuccessfulToolCallID(messages), agentTools)
-	admitIdleRetry := func() error {
-		if r.enforceBudget(ctx, sess, a, events) == iterationStop {
-			return budgetAdmissionError{}
-		}
-		return nil
+	charged := turnStart
+	sinceCharged := func() time.Duration {
+		last := charged
+		charged = r.now()
+		return charged.Sub(last)
+	}
+	budget := &attemptBudget{
+		charge: func(ctx context.Context, failed streamResult, model provider.Provider) {
+			cost := r.failedAttemptCost(ctx, failed, model)
+			r.recordBudget(sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
+		},
+		admit: func() error {
+			if r.enforceBudget(ctx, sess, a, events) == iterationStop {
+				return budgetAdmissionError{}
+			}
+			return nil
+		},
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
 	// A prompt may pass submission hooks but be denied before the model call.
@@ -1102,13 +1114,14 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		ls.pendingPromptAcceptance = nil
 		r.recordPromptAcceptance(ctx, sess, pending)
 	}
-	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
+	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, budget)
 	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
 		endStreamSpan()
 		return nil, turnExit, turnEndReasonBudgetExceeded
 	}
 	if err != nil {
+		r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
@@ -1169,7 +1182,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// bills or what after_llm_call reports. Sub-sessions reach the root
 	// run's tracker here, which is how delegated spend lands on the
 	// parent's budget. The turn's duration is attributed to this agent.
-	r.recordBudget(sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, r.now().Sub(turnStart), events)
+	r.recordBudget(sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, sinceCharged(), events)
 
 	// after_llm_call hooks fire on success only; failed calls
 	// fire on_error above. The assistant text content is passed

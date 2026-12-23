@@ -67,11 +67,29 @@ func newFallbackExecutor() *fallbackExecutor {
 	return &fallbackExecutor{}
 }
 
-type idleRetryAdmission func() error
+// attemptBudget charges failed attempts to the budget and admits the ones
+// that follow them. A nil attemptBudget does neither.
+type attemptBudget struct {
+	charge func(ctx context.Context, failed streamResult, model provider.Provider)
+	admit  func() error
+}
+
+func (b *attemptBudget) chargeFailed(ctx context.Context, failed streamResult, model provider.Provider) {
+	if b != nil && b.charge != nil {
+		b.charge(ctx, failed, model)
+	}
+}
+
+func (b *attemptBudget) admitNext() error {
+	if b == nil || b.admit == nil {
+		return nil
+	}
+	return b.admit()
+}
 
 type budgetAdmissionError struct{}
 
-func (budgetAdmissionError) Error() string { return "delegated idle retry stopped by budget" }
+func (budgetAdmissionError) Error() string { return "model retry stopped by budget" }
 
 func buildModelChain(primary provider.Provider, fallbacks []provider.Provider) []modelWithFallback {
 	chain := make([]modelWithFallback, 0, 1+len(fallbacks))
@@ -262,6 +280,9 @@ func (e *fallbackExecutor) classifyAttemptError(
 //   - During cooldown, subsequent calls skip the primary and start from the pinned fallback.
 //   - When cooldown expires, the primary is tried again; if it succeeds, cooldown is cleared.
 //
+// Budget behavior: a failed attempt is charged to budget, which must admit
+// any attempt that follows it.
+//
 // Returns the stream result, the model that was used, and any error.
 func (e *fallbackExecutor) execute(
 	ctx context.Context,
@@ -274,7 +295,7 @@ func (e *fallbackExecutor) execute(
 	draft *answerDraft,
 	retryOf string,
 	idleRetry *idleStreamRetryAllowance,
-	admitIdleRetry idleRetryAdmission,
+	budget *attemptBudget,
 ) (streamResult, provider.Provider, error) {
 	fallbackModels := a.FallbackModels()
 	fallbackRetries := getEffectiveRetries(a)
@@ -307,8 +328,11 @@ func (e *fallbackExecutor) execute(
 		res.Serving = servingModelFrom(stream)
 		res.Dispatched = dispatchedModelFrom(stream)
 		res.RetryOf = retryOf
-		if err != nil && res.ResponseStarted && retryOf == "" {
-			retryOf = res.MessageID
+		if err != nil {
+			budget.chargeFailed(ctx, res, model)
+			if res.ResponseStarted && retryOf == "" {
+				retryOf = res.MessageID
+			}
 		}
 		return res, err
 	}
@@ -345,6 +369,13 @@ func (e *fallbackExecutor) execute(
 			if ctx.Err() != nil {
 				fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
 				return streamResult{}, nil, ctx.Err()
+			}
+
+			if lastErr != nil {
+				if err := budget.admitNext(); err != nil {
+					fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
+					return streamResult{}, nil, err
+				}
 			}
 
 			// Apply the provider's Retry-After hint before the generic backoff,
@@ -416,12 +447,12 @@ func (e *fallbackExecutor) execute(
 			announceServing(stream)
 
 			res, err := readAttempt(streamCtx, streamCancel, stream, modelEntry.provider, attemptTools)
-			if err != nil && idleRetry.eligible(err, res) && admitIdleRetry != nil {
+			if err != nil && idleRetry.eligible(err, res) && budget != nil {
 				if ctx.Err() != nil {
 					fbSpan.SetOutcome(genai.FallbackOutcomeContextCanceled)
 					return streamResult{}, nil, ctx.Err()
 				}
-				if err := admitIdleRetry(); err != nil {
+				if err := budget.admitNext(); err != nil {
 					fbSpan.SetOutcome(genai.FallbackOutcomeFailed)
 					return streamResult{}, nil, err
 				}
