@@ -30,6 +30,25 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 	deferredByCallID := deferredToolNamesByCallID(requestTools)
 	loopStart := chat.ActiveToolLoopStart(messages)
 
+	// Updates wait for the next assistant turn: the API rejects a system
+	// message in front of a user message.
+	var updates []*chat.Message
+	flushUpdates := func() {
+		if len(updates) == 0 {
+			return
+		}
+		var previous anthropic.BetaMessageParamRole
+		if len(betaMessages) > 0 {
+			previous = betaMessages[len(betaMessages)-1].Role
+		}
+		betaMessages = append(betaMessages, promptUpdateMessages(updates, previous)...)
+		updates = nil
+	}
+	appendAssistant := func(blocks []anthropic.BetaContentBlockParamUnion) {
+		flushUpdates()
+		betaMessages = append(betaMessages, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
+	}
+
 	for i := 0; i < len(messages); i++ {
 		msg := &messages[i]
 		if compact, ok, err := c.compactionMessage(msg); err != nil {
@@ -43,6 +62,10 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 		}
 		if msg.Role == chat.MessageRoleSystem {
 			// System messages handled separately
+			continue
+		}
+		if msg.IsPromptUpdate() {
+			updates = append(updates, msg)
 			continue
 		}
 		if msg.Role == chat.MessageRoleUser {
@@ -72,11 +95,11 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 			if blocks, ok, err := betaReplayContent(msg); err != nil {
 				return nil, err
 			} else if ok {
-				betaMessages = append(betaMessages, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
+				appendAssistant(blocks)
 				continue
 			}
 			if blocks, ok := betaRecoveredParams(msg, c.requiresRecordedThinking(i, loopStart)); ok {
-				betaMessages = append(betaMessages, anthropic.BetaMessageParam{Role: anthropic.BetaMessageParamRoleAssistant, Content: blocks})
+				appendAssistant(blocks)
 				continue
 			}
 			contentBlocks := make([]anthropic.BetaContentBlockParamUnion, 0)
@@ -111,10 +134,7 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 			}
 
 			if len(contentBlocks) > 0 {
-				betaMessages = append(betaMessages, anthropic.BetaMessageParam{
-					Role:    anthropic.BetaMessageParamRoleAssistant,
-					Content: contentBlocks,
-				})
+				appendAssistant(contentBlocks)
 			}
 			continue
 		}
@@ -152,6 +172,7 @@ func (c *Client) convertBetaMessagesWithDeferred(ctx context.Context, messages [
 	}
 
 	applyBetaMessageCacheControl(betaMessages, messageCacheBreakpoints(requestTools))
+	flushUpdates()
 
 	return betaMessages, nil
 }

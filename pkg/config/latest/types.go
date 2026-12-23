@@ -1196,6 +1196,10 @@ type ModelConfig struct {
 	// ProviderOpts allows provider-specific options.
 	ProviderOpts map[string]any `json:"provider_opts,omitempty"`
 	TrackUsage   *bool          `json:"track_usage,omitempty"`
+	// CacheStablePrompts keeps the prompt prefix unchanged for the whole
+	// conversation: later changes to dynamic context, tools and effort are
+	// appended instead. Unset follows the user's cache_stable_prompts setting.
+	CacheStablePrompts *bool `json:"cache_stable_prompts,omitempty"`
 	// ThinkingBudget controls reasoning effort/budget.
 	// Accepts an integer token count or a string effort level.
 	// See [effort.ValidNames] for the full list of accepted strings.
@@ -1549,6 +1553,7 @@ func (f *FlexibleModelConfig) isShorthandOnly() bool {
 		!f.BypassModelsGateway &&
 		len(f.ProviderOpts) == 0 &&
 		f.TrackUsage == nil &&
+		f.CacheStablePrompts == nil &&
 		f.ThinkingBudget == nil &&
 		f.TaskBudget == nil &&
 		len(f.Routing) == 0 &&

@@ -558,13 +558,14 @@ because thinking counts toward that limit. An incomplete, unsigned
 or failed response never replaces the stored history. Compact before exceeding
 the model's context window.
 
-## Cache-Preserving Updates
+## Cache-Stable Prompts
 
 Anthropic hashes the request prefix in order: `tools`, then `system`, then
-`messages`. Any change to the system prompt, the tool list or the top-level
-`output_config.effort` therefore invalidates the prompt cache for the whole
-conversation. Set `cache_preserving_updates` in `provider_opts` to express
-those changes as
+`messages`. A change to the tools or the system prompt therefore invalidates
+the prompt cache for the whole conversation, and the earlier thinking on models
+that check it. Set
+[`cache_stable_prompts`](../../configuration/models/index.md#cache-stable-prompts)
+on the model to send such changes as
 [mid-conversation system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages)
 instead:
 
@@ -572,52 +573,25 @@ instead:
 models:
   opus:
     provider: anthropic
-    model: claude-opus-5
-    provider_opts:
-      cache_preserving_updates: true
+    model: claude-opus-5-6
+    cache_stable_prompts: true
 ```
 
-The first request of a conversation fixes a baseline: its `system` blocks,
-`tools` and effort. Later requests resend that baseline byte for byte and
-append a `role: system` message after the last user turn carrying only what
-changed since:
+- Changed context becomes a `role: system` message after the last user turn.
+- A tool that disappears or reappears becomes a `tool_removal` or
+  `tool_addition` block. A new tool is declared at the end of `tools` with
+  `defer_loading: true` and offered by a `tool_addition`.
+- An effort change becomes a per-message `output_config.effort` on Claude Opus
+  5+, Sonnet 5.6, Fable 5.1+ and Mythos 5.1+.
 
-- system blocks appended to the prompt become `text` blocks;
-- tools that disappear or reappear become `tool_removal` / `tool_addition`
-  blocks (the full definitions stay in `tools`); a tool never seen before is
-  declared at the end of `tools` with `defer_loading: true` and surfaced by a
-  `tool_addition`;
-- an effort change becomes a per-message `output_config.effort` on Claude
-  Opus 5/5.5/5.6, Sonnet 5.6, Fable 5.1/5.2 and Mythos 5.1/5.2;
-- per-call system extras (environment information, prompt files and hook
-  reminders) become text-only, turn-scoped system messages. They remain in
-  history verbatim but stop applying at the next user turn. If the prompt ends
-  with an assistant turn, reminders stay top-level instead of using an invalid
-  system-message position.
+Native updates need Claude Opus 4.8+, Sonnet 5.6+, Fable 5+ or Mythos 5+, for
+the model and its listed `fallbacks`. Sonnet 5.5 and Haiku 5.5
+[might ignore a system message that follows a tool result](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#relay-input-in-the-user-turn),
+so like other models they get context changes as user messages and the current
+tools with each request.
 
-Each assistant reply records the update that preceded it, so the next request
-replays every update at its original position and the cached prefix keeps
-matching. The record travels with the session (`provider_state.request_context`)
-and survives reloads, message edits and native compaction. Baselines persist
-system instructions and tool schemas in the session store; treat session
-exports with the same care as your configuration and conversation history.
-
-Changes that have no cache-preserving form restart the baseline from the
-current request (one cache miss, logged as a warning) rather than keeping stale
-instructions in effect: a system block rewritten or removed, a tool definition
-edited, an effort reset to the model default, or an effort change on Opus 4.8 / Fable 5. Only append-only system
-prompt changes are expressed as updates.
-
-Docker Agent attaches the `mid-conversation-tool-changes-2026-07-01`,
-`mid-conversation-output-config-2026-07-01` and
-`mid-conversation-system-clear-at-2026-08-21` beta headers only on requests
-that actually carry a tool change, a per-message effort or a turn-scoped
-reminder.
-
-Supported on Claude Opus 4.8, Opus 5/5.5/5.6, Sonnet 5.6, Fable 5/5.1/5.2 and
-Mythos 5/5.1/5.2 (and their server-side fallbacks); other models are rejected at
-configuration time. That includes Sonnet 5.5 and Haiku 5.5, which
-[might ignore a system message that follows a tool result](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#relay-input-in-the-user-turn). Fallback models must also support the request's per-message effort features. The option requires the Beta Messages API.
+This replaces `provider_opts.cache_preserving_updates`, which no longer has any
+effect and logs a warning.
 
 ## Thinking Display
 
@@ -673,7 +647,8 @@ request. Dropped blocks are reported in logs. Docker Agent does not default to
 compaction (on by default) and agent handoffs rewrite the history, or the system
 prompt and tools, often in the middle of a tool loop, and under `error` every
 later request in the session would then be rejected. To enforce append-only
-history strictly anyway, set `provider_opts.thinking_prefix_mismatch: error`, and
+history strictly anyway, set `cache_stable_prompts: true` and
+`provider_opts.thinking_prefix_mismatch: error`, and
 avoid compaction, handoffs, `num_history_items` and toolsets that start late. You can explicitly
 select `drop_block` on other supported Claude models too. Both modes attach
 `thinking-binding-controls-2026-08-01`; neither repairs corrupted signatures.

@@ -67,6 +67,9 @@ func (r *LocalRuntime) checkStoredPromptFiles(ctx context.Context, sess *session
 	}
 	// Older updates merge several sources and carry no file provenance.
 	for _, update := range state.Updates {
+		if update.Content == "" {
+			continue
+		}
 		if err := r.checkPromptFile(ctx, sess, a, "update", "", update.Content); err != nil {
 			return err
 		}

@@ -68,7 +68,7 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	if err != nil {
 		return nil, err
 	}
-	requestTools = c.toolsWithSupportedDeferral(ctx, requestTools, messages)
+	messages, requestTools, plan := c.prepareRequest(ctx, messages, requestTools)
 	allTools, err := convertBetaTools(requestTools)
 	if err != nil {
 		return nil, err
@@ -107,14 +107,7 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	}
 	c.applyThinkingBinding(&params)
 	applySpeed(&params, c.ModelConfig.ProviderOpts)
-	var requestContext json.RawMessage
-	if cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) {
-		updates, err := applyConversationUpdates(ctx, c.ModelConfig.Model, &params, messages, nil)
-		if err != nil {
-			return nil, err
-		}
-		requestContext = updates.CompactionContext
-	}
+	plan.apply(&params)
 	stream := client.Beta.Messages.NewStreaming(ctx, params)
 	defer stream.Close()
 	var response anthropic.BetaMessage
@@ -161,6 +154,6 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	}
 	return &chat.CompactionResult{
 		Summary: block.Content, Block: json.RawMessage(block.RawJSON()), Provider: providerStateName,
-		Model: response.Model, Usage: usage, Iterations: iterations, RequestContext: requestContext,
+		Model: response.Model, Usage: usage, Iterations: iterations,
 	}, nil
 }

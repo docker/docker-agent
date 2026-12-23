@@ -65,7 +65,6 @@ func TestCompactConversation_EmitsSignedBlock(t *testing.T) {
 	assert.Equal(t, "  Summary of the work.  ", result.Summary, "trimming is the runtime's job")
 	assert.Equal(t, providerStateName, result.Provider)
 	assert.Equal(t, "claude-fable-5-1-20260901", result.Model)
-	assert.Nil(t, result.RequestContext, "no cache-preserving baseline without the option")
 	assert.Equal(t, chat.Usage{InputTokens: 5000, OutputTokens: 300, CacheWriteTokens: 100, CachedInputTokens: 4000}, result.Usage,
 		"billed from usage.iterations, not the zero top-level totals")
 
@@ -335,7 +334,7 @@ func TestCompaction_OnlyBlockCanResume(t *testing.T) {
 	t.Parallel()
 	signed := &chat.CompactionResult{Provider: providerStateName, Summary: "S", Block: json.RawMessage(`{"type":"compaction","content":"S","signature":"s"}`)}
 	srv := newScriptedServer(t, textReply("msg_1", "continued"))
-	client := compactionClient(srv, map[string]any{cachePreservingUpdatesOpt: true, "native_compaction": true})
+	client := compactionClient(srv, map[string]any{"native_compaction": true})
 	chatTurn(t, client, []chat.Message{summaryMessage(signed)}, nil)
 	request := srv.request(t, 0)
 	assert.Equal(t, []string{"user"}, roles(request.body))

@@ -102,6 +102,16 @@ func SupportsDeferredTools(provider, modelID string) bool {
 	}
 }
 
+// SupportsAdditionalTools reports whether an OpenAI model takes tools and
+// developer messages in the middle of a conversation as additional_tools
+// items. Older models put such tools in a namespace of their own.
+func SupportsAdditionalTools(modelID string) bool { return atLeastGPT(modelID, 5, 6) }
+
+// SupportsConfigurationUpdate reports whether an OpenAI model takes effort
+// changes as configuration_update items, see
+// https://developers.openai.com/api/docs/guides/reasoning#change-reasoning-mid-conversation
+func SupportsConfigurationUpdate(modelID string) bool { return atLeastGPT(modelID, 6, 0) }
+
 // SupportsHostedToolSearch reports whether provider/model is verified to run
 // the Responses API server-executed tool_search tool. Only OpenAI's own API
 // qualifies: the ChatGPT backend and OpenAI-compatible endpoints are not.

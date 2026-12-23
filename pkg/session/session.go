@@ -2,8 +2,6 @@ package session
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"maps"
@@ -521,8 +519,8 @@ type Session struct {
 	// fresh delegation root.
 	DelegationLineage []string `json:"-"`
 
-	// InstructionContext keeps the cache-stable snapshot and chronological
-	// updates for dynamic system context.
+	// InstructionContext keeps the cache-stable starting prompt and the
+	// chronological updates to its instructions, tools and effort.
 	InstructionContext *InstructionContextState `json:"instruction_context,omitempty"`
 
 	// MessageUsageHistory stores per-message usage data for remote mode.
@@ -532,46 +530,6 @@ type Session struct {
 
 	// EvaluationUsageHistory includes remote child usage before its session is available locally.
 	EvaluationUsageHistory []*Evaluation `json:"-"`
-}
-
-// InstructionSource is one independently changing piece of trusted context.
-type InstructionSource struct {
-	Path           string
-	Key            string
-	Group          string
-	Label          string
-	Content        string
-	ChangedContent string
-	RemovedContent string
-	Removed        bool
-	Available      bool
-	CompleteGroup  bool
-	SetMarker      bool
-}
-
-// InstructionValue is a content-addressed instruction value.
-type InstructionValue struct {
-	Path           string `json:"path,omitempty"`
-	Hash           string `json:"hash"`
-	Group          string `json:"group,omitempty"`
-	Label          string `json:"label,omitempty"`
-	Content        string `json:"content"`
-	RemovedContent string `json:"removed_content,omitempty"`
-}
-
-// InstructionUpdate records an append-only context change at a [ConversationItems] boundary.
-type InstructionUpdate struct {
-	Position int    `json:"position"`
-	Content  string `json:"content"`
-}
-
-// InstructionContextState separates the frozen epoch snapshot from current values.
-type InstructionContextState struct {
-	EpochStart int                         `json:"epoch_start"`
-	Order      []string                    `json:"order,omitempty"`
-	Initial    map[string]InstructionValue `json:"initial,omitempty"`
-	Current    map[string]InstructionValue `json:"current,omitempty"`
-	Updates    []InstructionUpdate         `json:"updates,omitempty"`
 }
 
 // MessageUsageRecord stores usage data for a single assistant message.
@@ -1061,11 +1019,11 @@ func (s *Session) addMessageLocked(msg *Message) int {
 		msg = msg.withPromptID()
 		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
-		// chat.Message.CacheControl and TurnScoped); one slipping in here
+		// chat.Message.CacheControl and PromptUpdate); one slipping in here
 		// (e.g. echoed back by an API client) would resurface on every
 		// future prompt assembly.
 		msg.Message.CacheControl = false
-		msg.Message.TurnScoped = false
+		msg.Message.PromptUpdate = nil
 		msg.Message.Unstored = false
 	}
 	s.Messages = append(s.Messages, NewMessageItem(msg))
@@ -1233,168 +1191,6 @@ func (s *Session) applyCompactionLocked(inputTokens, outputTokens int64, resulti
 	s.OutputTokens = outputTokens
 	s.Cost = resultingCost
 	s.Messages = append(s.Messages, item)
-}
-
-// PrepareInstructionContext observes dynamic context before a model call. The
-// initial snapshot remains frozen until compaction; later changes become
-// append-only wrapped-user updates at the current history position.
-func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.InstructionContext == nil {
-		for _, source := range sources {
-			if !source.Available {
-				return false
-			}
-		}
-		state := &InstructionContextState{
-			EpochStart: -1,
-			Initial:    make(map[string]InstructionValue),
-			Current:    make(map[string]InstructionValue),
-		}
-		for _, source := range sources {
-			if !source.Available || source.SetMarker || source.Removed || strings.TrimSpace(source.Content) == "" {
-				continue
-			}
-			value := instructionValue(source)
-			state.Order = append(state.Order, source.Key)
-			state.Initial[source.Key] = value
-			state.Current[source.Key] = value
-		}
-		s.InstructionContext = state
-		return true
-	}
-
-	state := s.InstructionContext
-	if state.Initial == nil {
-		state.Initial = make(map[string]InstructionValue)
-	}
-	if state.Current == nil {
-		state.Current = make(map[string]InstructionValue)
-	}
-	items := ConversationItems(s.Messages)
-	latestSummary := -1
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			latestSummary = i
-			break
-		}
-	}
-	changed := false
-	if latestSummary > state.EpochStart {
-		state.EpochStart = latestSummary
-		state.Initial = maps.Clone(state.Current)
-		state.Updates = nil
-		changed = true
-	}
-
-	completeGroups := make(map[string]bool)
-	observedKeys := make(map[string]bool)
-	for _, source := range sources {
-		if source.Available && source.CompleteGroup && source.Group != "" {
-			completeGroups[source.Group] = true
-		}
-		if source.Available && !source.SetMarker && source.Key != "" {
-			observedKeys[source.Key] = true
-		}
-	}
-
-	var rendered []string
-	for _, source := range sources {
-		if !source.Available || source.SetMarker || source.Key == "" {
-			continue
-		}
-		previous, existed := state.Current[source.Key]
-		if source.Removed || strings.TrimSpace(source.Content) == "" {
-			if !existed {
-				continue
-			}
-			delete(state.Current, source.Key)
-			if source.RemovedContent != "" {
-				rendered = append(rendered, source.RemovedContent)
-			} else {
-				rendered = append(rendered, "The context under \""+sourceLabel(source)+"\" no longer applies. Disregard it.")
-			}
-			continue
-		}
-
-		current := instructionValue(source)
-		if existed && previous.Hash == current.Hash {
-			continue
-		}
-		switch {
-		case !existed:
-			state.Order = appendMissing(state.Order, source.Key)
-			rendered = append(rendered, "Additional context is now available under \""+sourceLabel(source)+"\":\n\n"+source.Content)
-		case source.ChangedContent != "":
-			rendered = append(rendered, source.ChangedContent)
-		default:
-			rendered = append(rendered, "The context under \""+sourceLabel(source)+"\" changed and supersedes the previous value:\n\n"+source.Content)
-		}
-		state.Current[source.Key] = current
-	}
-	for _, key := range state.Order {
-		previous, exists := state.Current[key]
-		if !exists || previous.Group == "" || !completeGroups[previous.Group] || observedKeys[key] {
-			continue
-		}
-		delete(state.Current, key)
-		if previous.RemovedContent != "" {
-			rendered = append(rendered, previous.RemovedContent)
-		} else {
-			rendered = append(rendered, "The context under \""+previous.Label+"\" no longer applies. Disregard it.")
-		}
-	}
-	if len(rendered) == 0 {
-		return changed
-	}
-
-	state.Updates = append(state.Updates, InstructionUpdate{
-		Position: len(items),
-		Content:  "<system-update>\n" + strings.Join(rendered, "\n\n") + "\n</system-update>",
-	})
-	return true
-}
-
-func instructionValue(source InstructionSource) InstructionValue {
-	encoded, _ := json.Marshal(source.Content)
-	sum := sha256.Sum256(encoded)
-	return InstructionValue{
-		Hash:           hex.EncodeToString(sum[:]),
-		Path:           source.Path,
-		Group:          source.Group,
-		Label:          sourceLabel(source),
-		Content:        source.Content,
-		RemovedContent: source.RemovedContent,
-	}
-}
-
-func sourceLabel(source InstructionSource) string {
-	if source.Label != "" {
-		return source.Label
-	}
-	return source.Key
-}
-
-func appendMissing(values []string, value string) []string {
-	if !slices.Contains(values, value) {
-		return append(values, value)
-	}
-	return values
-}
-
-func cloneInstructionContext(state *InstructionContextState) *InstructionContextState {
-	if state == nil {
-		return nil
-	}
-	return &InstructionContextState{
-		EpochStart: state.EpochStart,
-		Order:      slices.Clone(state.Order),
-		Initial:    maps.Clone(state.Initial),
-		Current:    maps.Clone(state.Current),
-		Updates:    slices.Clone(state.Updates),
-	}
 }
 
 // AddSubSession adds a sub-session to the session as embedded history,
@@ -2490,13 +2286,9 @@ func markLastMessageAsCacheControl(messages []chat.Message) {
 	}
 }
 
-// buildInvariantSystemMessages builds system messages that are identical
-// for all users of a given agent configuration. These messages can be
-// cached efficiently as they don't change between sessions, users, or projects.
-//
-// These messages are determined solely by the agent configuration and
-// remain constant across different sessions, users, and working directories.
-func buildInvariantSystemMessages(a *agent.Agent) []chat.Message {
+// buildAgentSystemMessages builds the system messages that come from the
+// agent's own configuration, without its toolsets' instructions.
+func buildAgentSystemMessages(a *agent.Agent) []chat.Message {
 	var messages []chat.Message
 
 	if a.HasSubAgents() {
@@ -2557,15 +2349,26 @@ func buildInvariantSystemMessages(a *agent.Agent) []chat.Message {
 		})
 	}
 
+	return messages
+}
+
+// buildInvariantSystemMessages builds system messages that are identical
+// for all users of a given agent configuration. These messages can be
+// cached efficiently as they don't change between sessions, users, or projects.
+//
+// These messages are determined solely by the agent configuration and
+// remain constant across different sessions, users, and working directories.
+func buildInvariantSystemMessages(a *agent.Agent) []chat.Message {
+	return append(buildAgentSystemMessages(a), toolsetInstructionMessages(a)...)
+}
+
+func toolsetInstructionMessages(a *agent.Agent) []chat.Message {
+	var messages []chat.Message
 	for _, toolSet := range a.ToolSets() {
 		if instructions := tools.GetInstructions(toolSet); instructions != "" {
-			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleSystem,
-				Content: instructions,
-			})
+			messages = append(messages, chat.Message{Role: chat.MessageRoleSystem, Content: instructions})
 		}
 	}
-
 	return messages
 }
 
@@ -2740,41 +2543,6 @@ func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
 	return messages, sessIndices, len(items)
 }
 
-// ClearInstructionContext removes a previously prepared cache-stable snapshot.
-// It returns whether persisted session metadata changed.
-func (s *Session) ClearInstructionContext() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.InstructionContext == nil {
-		return false
-	}
-	s.InstructionContext = nil
-	return true
-}
-
-// InstructionContextSnapshot copies retained instructions without holding a lock during checks.
-func (s *Session) InstructionContextSnapshot() *InstructionContextState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return cloneInstructionContext(s.InstructionContext)
-}
-
-func instructionMessages(state *InstructionContextState) ([]chat.Message, []InstructionUpdate) {
-	if state == nil {
-		return nil, nil
-	}
-
-	initial := make([]chat.Message, 0, len(state.Initial))
-	for _, key := range state.Order {
-		value, ok := state.Initial[key]
-		if !ok || strings.TrimSpace(value.Content) == "" {
-			continue
-		}
-		initial = append(initial, chat.Message{Role: chat.MessageRoleSystem, Content: value.Content})
-	}
-	return initial, slices.Clone(state.Updates)
-}
-
 func (s *Session) GetMessages(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message {
 	messages, _, _ := s.getMessages(a, s.InstructionContextSnapshot(), extraSystemMessages...)
 	return messages
@@ -2819,7 +2587,13 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 	slog.Debug("Getting messages for agent", "agent", a.Name(), "session_id", s.ID)
 
 	// Build invariant system messages (cacheable across sessions/users/projects)
-	invariantMessages := buildInvariantSystemMessages(a)
+	var invariantMessages []chat.Message
+	if state.tracks(a) {
+		// The snapshot below holds the toolset instructions.
+		invariantMessages = buildAgentSystemMessages(a)
+	} else {
+		invariantMessages = buildInvariantSystemMessages(a)
+	}
 	markLastMessageAsCacheControl(invariantMessages)
 
 	// Take a snapshot of Messages under the lock, copying Message structs
@@ -2828,7 +2602,7 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 	var instructionInitial []chat.Message
 	var instructionUpdates []InstructionUpdate
 	if state != nil {
-		instructionInitial, instructionUpdates = instructionMessages(state)
+		instructionInitial, instructionUpdates = instructionMessages(state, a)
 	}
 
 	// Build session summary messages (vary per session)
@@ -2836,6 +2610,12 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 
 	messages := slices.Concat(invariantMessages, instructionInitial)
 	markLastMessageAsCacheControl(messages)
+	if state.tracks(a) {
+		if len(messages) == 0 {
+			messages = append(messages, chat.Message{Role: chat.MessageRoleSystem})
+		}
+		messages[0].PromptUpdate = &chat.PromptUpdate{ToolsAdded: state.Tools, Effort: state.Effort}
+	}
 	// extraSystemMessages are caller-supplied transient system messages
 	// (e.g. turn_start hook output) inserted after the invariant cache
 	// checkpoint and before the conversation. The last extra carries a
@@ -2844,15 +2624,10 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 	// Volatile extras (the daily date) live behind the same marker, which
 	// is acceptable: the cache simply rotates when the date rolls over,
 	// matching the behavior of the previous inline
-	// buildContextSpecificSystemMessages path. The copies are marked
-	// TurnScoped so a provider that can keep them out of the cached
-	// prefix does; the caller's messages are left untouched.
+	// buildContextSpecificSystemMessages path.
 	if len(extraSystemMessages) > 0 {
 		start := len(messages)
 		messages = append(messages, extraSystemMessages...)
-		for i := start; i < len(messages); i++ {
-			messages[i].TurnScoped = true
-		}
 		markLastMessageAsCacheControl(messages[start:])
 	}
 	messages = append(messages, summaryMessages...)
@@ -2865,9 +2640,11 @@ func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, ex
 	}
 	for i := startIndex; i <= len(items); i++ {
 		for updateIndex < len(instructionUpdates) && instructionUpdates[updateIndex].Position == i {
+			update := instructionUpdates[updateIndex]
 			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleUser,
-				Content: instructionUpdates[updateIndex].Content,
+				Role:         chat.MessageRoleUser,
+				Content:      update.Content,
+				PromptUpdate: &update.PromptUpdate,
 			})
 			updateIndex++
 		}
@@ -3032,6 +2809,11 @@ func normalizeMessageContent(messages []chat.Message) []chat.Message {
 				continue
 			}
 			msg.MultiContent = filtered
+			out = append(out, msg)
+			continue
+		}
+
+		if msg.PromptUpdate != nil {
 			out = append(out, msg)
 			continue
 		}

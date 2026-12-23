@@ -673,6 +673,10 @@ func (c *Client) CreateResponseStream(
 		return nil, errors.New("at least one message is required")
 	}
 
+	messages, history := c.planPromptUpdates(messages)
+	if history != nil {
+		requestTools = history.StartTools
+	}
 	messages = c.withClaudeSchemaInstruction(ctx, messages)
 	allRequestTools := requestTools
 	requestTools, hostedTools, err := c.hostedToolSearchTools(ctx, requestTools)
@@ -718,22 +722,14 @@ func (c *Client) CreateResponseStream(
 			if deferredToolsEnabled && tool.Deferred {
 				continue
 			}
-			parameters, strict, err := ConvertParametersToSchema(tool.Parameters)
+			functionTool, err := responseFunctionTool(tool)
 			if err != nil {
 				slog.DebugContext(ctx, "Failed to convert tool parameters to OpenAI schema", "tool_name", tool.Name, "error", err)
 				return nil, err
 			}
-			tools.OrderedSchemaProperties(parameters)
-
-			functionTool := &responses.FunctionToolParam{
-				Name:        tool.Name,
-				Description: param.NewOpt(tool.Description),
-				Parameters:  parameters,
-				Strict:      param.NewOpt(strict),
-			}
 			toolsParam = append(toolsParam, responses.ToolUnionParam{OfFunction: functionTool})
 
-			if !strict {
+			if !functionTool.Strict.Value {
 				slog.DebugContext(ctx, "Tool not compatible with OpenAI strict mode, falling back", "tool_name", tool.Name)
 			}
 
@@ -756,6 +752,10 @@ func (c *Client) CreateResponseStream(
 		}
 	}
 
+	if choice, restricted := allowedTools(history); restricted {
+		params.ToolChoice = choice
+	}
+
 	// Configure reasoning for models that support it (o-series, gpt-5).
 	// Reasoning models always reason internally; omitting the reasoning param
 	// does NOT disable reasoning — it just uses the model's default effort.
@@ -768,39 +768,23 @@ func (c *Client) CreateResponseStream(
 	// visible output. The guard skips unset or zero MaxTokens so an omitted cap
 	// is not turned into an artificial limit.
 	if modelinfo.UsesReasoningEffort(c.ModelConfig.Model) {
-		if c.ModelOptions.NoThinking() {
-			// Send an explicit effort so the model spends as few output tokens
-			// as possible on reasoning, leaving room for visible text: "none"
-			// on a genuine OpenAI vendor endpoint whose model has a real off
-			// switch (see [sendsRealNoneEffort]), "low" otherwise —
-			// older models (o3-mini, o1) only accept low/medium/high.
-			reasoningEffort := "low"
-			if sendsRealNoneEffort(&c.ModelConfig, c.ModelOptions.OpenAIVendor()) {
-				reasoningEffort = "none"
-			}
-			params.Reasoning = shared.ReasoningParam{
-				Effort: shared.ReasoningEffort(reasoningEffort),
-			}
+		effortStr, err := c.responseEffort()
+		if err != nil {
+			slog.ErrorContext(ctx, "OpenAI responses request using thinking_budget failed", "error", err)
+			return nil, err
+		}
+		if history != nil {
+			effortStr = history.StartEffort
+		}
+		params.Reasoning.Effort = shared.ReasoningEffort(effortStr)
+		if !c.ModelOptions.NoThinking() {
+			params.Reasoning.Summary = shared.ReasoningSummaryDetailed
+		} else if c.ModelConfig.MaxTokens != nil && *c.ModelConfig.MaxTokens > 0 && *c.ModelConfig.MaxTokens < noThinkingMinOutputTokens {
 			// Hidden reasoning tokens count against max_output_tokens even
 			// with low effort. Enforce a floor so visible text isn't starved.
-			if c.ModelConfig.MaxTokens != nil && *c.ModelConfig.MaxTokens > 0 && *c.ModelConfig.MaxTokens < noThinkingMinOutputTokens {
-				params.MaxOutputTokens = param.NewOpt(noThinkingMinOutputTokens)
-			}
-			slog.DebugContext(ctx, "OpenAI responses request using reasoning effort (NoThinking)", "reasoning_effort", reasoningEffort)
-		} else {
-			params.Reasoning = shared.ReasoningParam{
-				Summary: shared.ReasoningSummaryDetailed,
-			}
-			if c.ModelConfig.ThinkingBudget != nil {
-				effortStr, err := openAIReasoningEffort(c.ModelConfig.ThinkingBudget)
-				if err != nil {
-					slog.ErrorContext(ctx, "OpenAI responses request using thinking_budget failed", "error", err)
-					return nil, err
-				}
-				params.Reasoning.Effort = shared.ReasoningEffort(effortStr)
-				slog.DebugContext(ctx, "OpenAI responses request using thinking_budget", "reasoning_effort", effortStr)
-			}
+			params.MaxOutputTokens = param.NewOpt(noThinkingMinOutputTokens)
 		}
+		slog.DebugContext(ctx, "OpenAI responses request using reasoning effort", "reasoning_effort", effortStr)
 	} else if c.ModelConfig.ThinkingBudget != nil && !c.ModelConfig.ThinkingBudget.IsDisabled() {
 		c.warnThinkingBudgetIgnored(ctx)
 	}
@@ -983,8 +967,13 @@ func getTransport(cfg *latest.ModelConfig) string {
 
 func (c *Client) convertMessagesToResponseInput(ctx context.Context, messages []chat.Message) []responses.ResponseInputItemUnionParam {
 	markBreakpoints := sendsExplicitCacheBreakpoints(c.endpointConfig(), c.ModelOptions.OpenAIVendor())
+	updates := newPromptUpdateRenderer(messages)
 	var input []responses.ResponseInputItemUnionParam
 	for _, msg := range messages {
+		if msg.IsPromptUpdate() {
+			input = append(input, updates.render(&msg)...)
+			continue
+		}
 		if replay := c.replayResponse(msg); len(replay) > 0 {
 			input = append(input, replay...)
 			continue

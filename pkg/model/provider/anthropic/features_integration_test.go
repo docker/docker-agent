@@ -672,95 +672,6 @@ func withoutCacheControl(v any) any {
 	return v
 }
 
-// TestCachePreservingUpdates_RawReplayThenCompaction drives the feature the
-// way the runtime does, over HTTP: two turns whose assistant replies are
-// replayed from their raw response, a native compaction of that history and
-// the continuation from the summary.
-func TestCachePreservingUpdates_RawReplayThenCompaction(t *testing.T) {
-	t.Parallel()
-	srv := newScriptedServer(t,
-		thinkingTextReply("msg_1", "think one", "a1"),
-		thinkingTextReply("msg_2", "think two", "a2"),
-		compactionReply("msg_c", "Summary of the work so far.", "sig-c"),
-		thinkingTextReply("msg_3", "think three", "a3"),
-	)
-	client := newScriptedClient(srv, latest.ModelConfig{
-		Provider: "anthropic", Model: "claude-fable-5-1",
-		ProviderOpts: map[string]any{cachePreservingUpdatesOpt: true, "native_compaction": true},
-	})
-	read, write := cuTool("read"), cuTool("write")
-
-	// Turn 1 fixes the baseline.
-	hist := []chat.Message{system("A"), user("u1")}
-	a1 := chatTurn(t, client, hist, []tools.Tool{read})
-	require.NotNil(t, a1.ProviderState)
-	assert.Equal(t, "msg_1", a1.ProviderState.MessageID)
-	assert.NotNil(t, decodeContext(t, a1.ProviderState.RequestContext).Baseline)
-	first := srv.request(t, 0)
-	assert.Equal(t, []string{"A"}, systemTexts(first.body))
-	assert.Equal(t, []string{"read"}, toolNames(first.body))
-	assert.Equal(t, []string{"user"}, roles(first.body))
-	assert.Equal(t, "drop_block", first.thinking()["block_binding"].(map[string]any)["prefix_mismatch_behavior"])
-
-	// Turn 2: a system block appended and a tool added become an update.
-	hist = append(hist, a1, user("u2"))
-	hist = slices.Insert(hist, 1, system("B"))
-	a2 := chatTurn(t, client, hist, []tools.Tool{read, write})
-	second := srv.request(t, 1)
-	assert.Equal(t, []string{"A"}, systemTexts(second.body), "baseline system resent verbatim")
-	assert.Equal(t, []string{"read", "write"}, toolNames(second.body))
-	assert.Equal(t, true, second.tools()[1]["defer_loading"], "a tool declared after the baseline is deferred")
-	assert.Equal(t, []string{"user", "assistant", "user", "system"}, roles(second.body))
-	assert.Equal(t, []string{"text:B", "add:write"}, blockSummary(second.messages()[3]))
-	assert.Contains(t, second.betas, anthropic.AnthropicBetaMidConversationToolChanges2026_07_01)
-	assert.JSONEq(t, `[{"type":"thinking","thinking":"think one","signature":"sig-msg_1"},{"type":"text","text":"a1"}]`,
-		rawJSON(t, withoutCacheControl(second.messages()[1]["content"])), "assistant turn replayed from its raw response")
-	update := decodeContext(t, a2.ProviderState.RequestContext).Update
-	require.NotNil(t, update)
-	assert.Equal(t, []string{"B"}, update.Texts)
-	assert.Equal(t, []string{"write"}, update.AddTools)
-
-	// Compaction replays the recorded update at its position.
-	hist = append(hist, a2)
-	before := rawJSON(t, hist)
-	result, err := client.CompactConversation(t.Context(), hist, []tools.Tool{read, write}, "")
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	assert.Equal(t, before, rawJSON(t, hist), "compaction leaves the history untouched")
-	compact := srv.request(t, 2)
-	assert.Contains(t, compact.betas, nativeCompactionBeta)
-	assert.Contains(t, compact.betas, anthropic.AnthropicBetaMidConversationToolChanges2026_07_01)
-	assert.Equal(t, map[string]any{"type": "summarize"}, compact.body["compaction"])
-	assert.Equal(t, []string{"A"}, systemTexts(compact.body))
-	assert.Equal(t, []string{"user", "assistant", "user", "system", "assistant"}, roles(compact.body))
-	assert.Equal(t, []string{"text:B", "add:write"}, blockSummary(compact.messages()[3]))
-	assert.Equal(t, "Summary of the work so far.", result.Summary)
-	baseline := decodeContext(t, result.RequestContext).Baseline
-	require.NotNil(t, baseline, "the compaction context is a fresh baseline")
-	assert.Len(t, baseline.System, 2)
-	assert.Len(t, baseline.Tools, 2)
-	for _, raw := range baseline.Tools {
-		assert.NotContains(t, string(raw), "defer_loading", "the folded baseline declares tools plainly")
-	}
-
-	// Continuation: the summary carries the compaction block and the baseline.
-	summary := user(chat.SummaryMessageContent(result.Summary))
-	summary.Compaction = result
-	hist = []chat.Message{system("A"), system("B"), summary, user("u3")}
-	a3 := chatTurn(t, client, hist, []tools.Tool{read, write})
-	assert.Equal(t, "a3", a3.Content)
-	cont := srv.request(t, 3)
-	assert.Contains(t, cont.betas, nativeCompactionBeta)
-	assert.NotContains(t, cont.betas, anthropic.AnthropicBetaMidConversationToolChanges2026_07_01)
-	assert.Equal(t, []string{"A", "B"}, systemTexts(cont.body), "the folded baseline is the new prefix")
-	assert.Equal(t, []string{"read", "write"}, toolNames(cont.body))
-	assert.NotContains(t, cont.tools()[1], "defer_loading")
-	assert.Equal(t, []string{"user", "user"}, roles(cont.body))
-	assert.JSONEq(t, string(result.Block), rawJSON(t, cont.messages()[0]["content"].([]any)[0]), "compaction block replayed verbatim")
-	assert.JSONEq(t, `[{"type":"text","text":"u3"}]`, rawJSON(t, withoutCacheControl(cont.messages()[1]["content"])))
-	assert.Nil(t, a3.ProviderState.RequestContext, "nothing new to record after the compaction baseline")
-}
-
 func TestProgressUpdatesNormalizedOption(t *testing.T) {
 	t.Parallel()
 	srv := newScriptedServer(t, thinkingTextReply("msg_1", "working", "done"))
@@ -963,7 +874,7 @@ func TestUnreplayableRawState(t *testing.T) {
 				Role: chat.MessageRoleAssistant, ReasoningContent: "t", ThinkingSignature: "s",
 				ToolCalls: []tools.ToolCall{{ID: "t1", Type: "function", Function: tools.FunctionCall{Name: "read", Arguments: `{}`}}},
 			}
-			turn.AttachProviderState(&chat.ProviderState{Provider: providerStateName, Content: json.RawMessage(`[]`), RequestContext: json.RawMessage(`{}`)})
+			turn.AttachProviderState(&chat.ProviderState{Provider: providerStateName, Content: json.RawMessage(`[]`)})
 			srv := newScriptedServer(t, textReply("msg_1", "ok"))
 			chatTurn(t, newScriptedClient(srv, cfg), []chat.Message{user("q"), turn, toolResult("t1")}, nil)
 

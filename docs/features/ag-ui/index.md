@@ -907,11 +907,9 @@ With `@ag-ui/client`, pass them to `agent.runAgent({ context: [...] })`.
   [resume](#tool-approval-interrupts) shows the context it carries, not the
   paused run's.
 - A model call that shows a context leaves out what would keep it for later
-  calls. With Anthropic
-  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates),
-  which stores the request prefix and its updates with the answer and
-  replays them, the call is sent as a plain request and stores nothing. With
-  OpenAI `transport: websocket`, which chains each response to the previous
+  calls.
+  [`cache_stable_prompts`](../../configuration/models/index.md#cache-stable-prompts)
+  does not record it. With OpenAI `transport: websocket`, which chains each response to the previous
   one on the connection, the call goes over SSE.
 - A run that carries a context goes around the agent's
   [response cache](../../configuration/agents/index.md#response-cache): the cache keys on
@@ -1049,11 +1047,12 @@ refused request must carry them again.
   context messages come before the conversation, so the model call after a
   change reads the history, the state (up to 256 KiB) and the context (up to
   64 KiB), uncached. An unchanged state or context keeps the cache.
-  Anthropic models with
-  [`cache_preserving_updates`](../../providers/anthropic/index.md#cache-preserving-updates)
-  get the state message after the conversation and keep the cache, but only
-  on runs without a context: a model call that shows a context does not use
-  cache-preserving updates (see [Context](#context)).
+  With
+  [`cache_stable_prompts`](../../configuration/models/index.md#cache-stable-prompts),
+  a changed state is appended to the conversation and keeps the cache. The
+  state is then stored in the session each time it changes, and a native
+  compaction can include it in its summary. A context still comes first, so a
+  run with one doesn't keep the cache.
 - **`messages` is not the complete history.** The server keeps its session
   as the source of truth and reads only the end of `messages` (see
   [Threads and sessions](#threads-and-sessions)), where AG-UI 1.0 has a

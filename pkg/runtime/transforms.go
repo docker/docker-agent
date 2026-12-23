@@ -111,7 +111,7 @@ func (r *LocalRuntime) prepareMessages(
 			caps = providerFallbackCaps(ctx, cfg.ModelConfig, modelID)
 		}
 	}
-	return r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID.String(), &caps, compaction, msgs)
+	return promptUpdatesFor(model, r.applyBeforeLLMCallTransforms(ctx, sess, a, modelID.String(), &caps, compaction, msgs))
 }
 
 func providerFallbackCaps(ctx context.Context, cfg latest.ModelConfig, id modelsdev.ID) modelinfo.ModelCapabilities {

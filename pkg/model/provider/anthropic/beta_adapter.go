@@ -29,9 +29,8 @@ type betaStreamAdapter struct {
 	// tool calls require per-block routing of input_json deltas).
 	toolIDByBlock map[int64]string
 	// message/rawLost: see streamAdapter.
-	message        anthropic.BetaMessage
-	rawLost        bool
-	requestContext json.RawMessage
+	message anthropic.BetaMessage
+	rawLost bool
 	// config is the dispatching client's; served is the model a server
 	// fallback handed the turn to, unset when the dispatched model served it.
 	// The runtime may read it while the reader goroutine still writes it
@@ -175,7 +174,7 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		if !a.rawLost {
 			response.Choices[0].Delta.ProviderState = newProviderState(a.message.ID, a.message.Model, a.message.Content)
 		}
-		state := withRequestContext(response.Choices[0].Delta.ProviderState, a.requestContext)
+		state := response.Choices[0].Delta.ProviderState
 		diagnosis := cacheDiagnostics(a.message.Diagnostics)
 		if state == nil && diagnosis != nil {
 			state = &chat.ProviderState{Provider: providerStateName, MessageID: a.message.ID, Content: json.RawMessage("[]")}

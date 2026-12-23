@@ -170,7 +170,7 @@ func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
 				Content:      "prompt",
 				CreatedAt:    "2020-01-02T03:04:05Z",
 				CacheControl: true,
-				TurnScoped:   true,
+				PromptUpdate: &chat.PromptUpdate{Effort: "high"},
 			},
 		}))
 
@@ -182,7 +182,7 @@ func TestRunStreamPersistsPromptCreatedAt_EdgeCases(t *testing.T) {
 		require.Len(t, msgs, 2)
 		assert.Equal(t, "2020-01-02T03:04:05Z", msgs[0].Message.CreatedAt)
 		assert.False(t, msgs[0].Message.CacheControl)
-		assert.False(t, msgs[0].Message.TurnScoped)
+		assert.Nil(t, msgs[0].Message.PromptUpdate)
 	})
 }
 

@@ -741,28 +741,28 @@ func anthropicModel(t *testing.T, api *anthropictest.Server, model string, opts 
 			return next.RoundTrip(req)
 		})
 	})
-	cfg := latest.ModelConfig{Provider: "anthropic", Model: model, ProviderOpts: opts}
+	cfg := latest.ModelConfig{Provider: "anthropic", Model: model, ProviderOpts: opts, CacheStablePrompts: new(true)}
 	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "test-key"})
 	client, err := providers.NewDefaultRegistry().New(t.Context(), &cfg, env, reroute)
 	require.NoError(t, err)
 	return client
 }
 
-// Anthropic cache_preserving_updates stores the request prefix and its
-// updates on the reply, and replays them: a run with a context goes around
-// it, so the next run, without one, neither stores nor sends the old value.
-func TestContext_NotInStoredProviderState(t *testing.T) {
+// cache_stable_prompts stores the prompt and its updates with the session. The
+// context of a run is not part of it: the next run, without one, neither
+// stores nor sends the old value.
+func TestContext_NotInStoredPrompt(t *testing.T) {
 	t.Parallel()
 
 	api := anthropictest.NewServer(t, anthropictest.TextReply("msg_1", "a1", 10), anthropictest.TextReply("msg_2", "a2", 10))
-	model := anthropicModel(t, api, "claude-opus-5", map[string]any{"cache_preserving_updates": true})
+	model := anthropicModel(t, api, "claude-opus-5", nil)
 	root := dagent.New("root", "You are terse.", dagent.WithModel(model))
 	server := startServer(t, team.New(team.WithAgents(root)), sqliteStore(t), RunOptions{})
 
 	stored := func() string {
 		sess, err := server.store.GetSession(t.Context(), sessionIDFor("thread-1"))
 		require.NoError(t, err)
-		encoded, err := json.Marshal(sess.GetAllMessages())
+		encoded, err := json.Marshal(sess)
 		require.NoError(t, err)
 		return string(encoded)
 	}
@@ -770,7 +770,6 @@ func TestContext_NotInStoredProviderState(t *testing.T) {
 	lines := server.run(t, contextInput(t, userInput("thread-1", "run-1", "u1:Hi"), entry("Locale", "context-secret")))
 	assert.Equal(t, "RUN_FINISHED runId=run-1 threadId=thread-1", lines[len(lines)-1])
 	assert.NotContains(t, stored(), "context-secret")
-	assert.NotContains(t, stored(), "request_context")
 
 	lines = server.run(t, userInput("thread-1", "run-2", "u1:Hi", "u2:Again"))
 	assert.Equal(t, "RUN_FINISHED runId=run-2 threadId=thread-1", lines[len(lines)-1])
@@ -779,7 +778,7 @@ func TestContext_NotInStoredProviderState(t *testing.T) {
 	assert.Contains(t, requests[0].Raw, "context-secret", "the model gets the context")
 	assert.NotContains(t, requests[1].Raw, "context-secret")
 	assert.NotContains(t, stored(), "context-secret")
-	assert.Contains(t, stored(), "request_context", "a run without a context records its request prefix")
+	assert.Contains(t, stored(), "agent_hash", "the prompt is recorded")
 }
 
 // recordingHarness is an external harness that keeps the prompts it gets.

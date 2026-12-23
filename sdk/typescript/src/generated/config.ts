@@ -634,6 +634,7 @@ export interface ModelConfig {
   bypass_models_gateway?: boolean;
   provider_opts?: Record<string, unknown>;
   track_usage?: boolean;
+  cache_stable_prompts?: boolean;
   thinking_budget?: ThinkingBudget;
   task_budget?: TaskBudget;
   auth?: AuthConfig;

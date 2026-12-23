@@ -25,10 +25,6 @@ type CompactionResult struct {
 	Summary string `json:"summary"`
 	// Block is the provider's opaque compaction payload, stored as-is.
 	Block json.RawMessage `json:"block,omitempty"`
-	// RequestContext is provider-private request state captured when the
-	// compaction ran; the producing provider uses it as the baseline for the
-	// requests that continue from the summary. See ProviderState.RequestContext.
-	RequestContext json.RawMessage `json:"request_context,omitempty"`
 	// Provider and Model identify who produced Block so other providers
 	// fall back to Summary instead of replaying foreign content.
 	Provider string `json:"provider"`
@@ -48,10 +44,6 @@ func (r *CompactionResult) Clone() *CompactionResult {
 	cp.Block = nil
 	if len(r.Block) > 0 {
 		cp.Block = slices.Clone(r.Block)
-	}
-	cp.RequestContext = nil
-	if len(r.RequestContext) > 0 {
-		cp.RequestContext = slices.Clone(r.RequestContext)
 	}
 	cp.Iterations = slices.Clone(r.Iterations)
 	return &cp

@@ -1574,8 +1574,8 @@
         "cache_control": {
           "type": "boolean"
         },
-        "turn_scoped": {
-          "type": "boolean"
+        "prompt_update": {
+          "$ref": "#/$defs/PromptUpdate"
         },
         "unstored": {
           "type": "boolean"
@@ -1612,7 +1612,6 @@
           "type": "string"
         },
         "block": true,
-        "request_context": true,
         "provider": {
           "type": "string"
         },
@@ -3460,9 +3459,24 @@
           "items": {
             "$ref": "#/$defs/InstructionUpdate"
           }
+        },
+        "agent": {
+          "type": "string"
+        },
+        "agent_hash": {
+          "type": "string"
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Tool"
+          }
+        },
+        "effort": {
+          "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go InstructionContextState",
+      "$comment": "pkg/session/instruction_context.go InstructionContextState",
       "required": [
         "epoch_start"
       ]
@@ -3484,6 +3498,21 @@
     "InstructionUpdate": {
       "type": "object",
       "properties": {
+        "tools_added": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Tool"
+          }
+        },
+        "tools_removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effort": {
+          "type": "string"
+        },
         "position": {
           "type": "integer"
         },
@@ -3491,7 +3520,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go InstructionUpdate",
+      "$comment": "pkg/session/instruction_context.go InstructionUpdate",
       "required": [
         "position",
         "content"
@@ -3519,7 +3548,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go InstructionValue",
+      "$comment": "pkg/session/instruction_context.go InstructionValue",
       "required": [
         "hash",
         "content"
@@ -4493,6 +4522,9 @@
         "track_usage": {
           "type": "boolean"
         },
+        "cache_stable_prompts": {
+          "type": "boolean"
+        },
         "thinking_budget": {
           "$ref": "#/$defs/ThinkingBudget"
         },
@@ -4950,6 +4982,27 @@
         "cmd"
       ]
     },
+    "PromptUpdate": {
+      "type": "object",
+      "properties": {
+        "tools_added": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Tool"
+          }
+        },
+        "tools_removed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "effort": {
+          "type": "string"
+        }
+      },
+      "$comment": "pkg/chat/prompt_update.go PromptUpdate"
+    },
     "ProviderConfig": {
       "type": "object",
       "properties": {
@@ -5029,8 +5082,7 @@
         "content": true,
         "content_hash": {
           "type": "string"
-        },
-        "request_context": true
+        }
       },
       "$comment": "pkg/chat/provider_message.go ProviderState",
       "required": [

@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
@@ -32,9 +33,8 @@ func claude5Runtime(t *testing.T, server *anthropictest.Server, providerOpts map
 		mockModelStoreWithCostAndLimit{limit: 40_000, cost: modelsdev.Cost{Input: 1, Output: 2}})
 }
 
-// anthropicRuntime runs a real Anthropic client for model, built by the
-// provider registry, against server, priced and sized by models.
-func anthropicRuntime(t *testing.T, server *anthropictest.Server, modelName string, providerOpts map[string]any, store session.Store, models ModelStore, agentOpts ...agent.Opt) *LocalRuntime {
+// anthropicModel is a real Anthropic client for cfg whose requests go to server.
+func anthropicModel(t *testing.T, server *anthropictest.Server, cfg latest.ModelConfig) provider.Provider {
 	t.Helper()
 	target, err := url.Parse(server.URL())
 	require.NoError(t, err)
@@ -45,11 +45,17 @@ func anthropicRuntime(t *testing.T, server *anthropictest.Server, modelName stri
 			return next.RoundTrip(req)
 		})
 	})
-	cfg := latest.ModelConfig{Provider: "anthropic", Model: modelName, ProviderOpts: providerOpts}
 	env := environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "test-key"})
 	model, err := providers.NewDefaultRegistry().New(t.Context(), &cfg, env, reroute)
 	require.NoError(t, err)
+	return model
+}
 
+// anthropicRuntime runs a real Anthropic client for model, built by the
+// provider registry, against server, priced and sized by models.
+func anthropicRuntime(t *testing.T, server *anthropictest.Server, modelName string, providerOpts map[string]any, store session.Store, models ModelStore, agentOpts ...agent.Opt) *LocalRuntime {
+	t.Helper()
+	model := anthropicModel(t, server, latest.ModelConfig{Provider: "anthropic", Model: modelName, ProviderOpts: providerOpts})
 	root := agent.New("root", "You are terse.", append([]agent.Opt{agent.WithModel(model)}, agentOpts...)...)
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
 		WithSessionStore(store),

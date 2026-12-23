@@ -274,11 +274,6 @@ func redactAny(v any) (any, bool) {
 //     (still sent by the OpenAI provider when set)
 //   - the JSON-encoded arguments of every entry in
 //     [chat.Message.ToolCalls]
-//   - the provider-private request log in
-//     [chat.ProviderState.RequestContext] and
-//     [chat.CompactionResult.RequestContext]: Anthropic replays
-//     recorded system and turn-scoped texts from it verbatim, with no
-//     check against the visible fields
 //
 // Other fields (image URLs, file references, ThinkingSignature,
 // ThoughtSignature) are not scanned: they're either opaque provider
@@ -331,22 +326,6 @@ func redactMessage(m chat.Message) chat.Message {
 		m.ToolCalls = slices.Clone(m.ToolCalls)
 		for i := range m.ToolCalls {
 			m.ToolCalls[i].Function.Arguments = portcullis.Redact(m.ToolCalls[i].Function.Arguments)
-		}
-	}
-
-	if m.ProviderState != nil {
-		if rc, changed := RedactJSON(m.ProviderState.RequestContext); changed {
-			state := *m.ProviderState
-			state.RequestContext = rc
-			m.ProviderState = &state
-		}
-	}
-
-	if m.Compaction != nil {
-		if rc, changed := RedactJSON(m.Compaction.RequestContext); changed {
-			c := *m.Compaction
-			c.RequestContext = rc
-			m.Compaction = &c
 		}
 	}
 
@@ -424,12 +403,6 @@ func messageChanged(orig, rewritten chat.Message) bool {
 		if orig.ToolCalls[i].Function.Arguments != rewritten.ToolCalls[i].Function.Arguments {
 			return true
 		}
-	}
-	if orig.ProviderState != nil && !bytes.Equal(orig.ProviderState.RequestContext, rewritten.ProviderState.RequestContext) {
-		return true
-	}
-	if orig.Compaction != nil && !bytes.Equal(orig.Compaction.RequestContext, rewritten.Compaction.RequestContext) {
-		return true
 	}
 	return false
 }

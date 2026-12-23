@@ -13,24 +13,20 @@ func TestCompactionResultClone(t *testing.T) {
 
 	assert.Nil(t, (*CompactionResult)(nil).Clone())
 
-	orig := &CompactionResult{Summary: "s", Block: json.RawMessage(`{"a":1}`), RequestContext: json.RawMessage(`{"b":2}`), Provider: "p"}
+	orig := &CompactionResult{Summary: "s", Block: json.RawMessage(`{"a":1}`), Provider: "p"}
 	cp := orig.Clone()
 	require.Equal(t, orig, cp)
 	cp.Block[0] = 'X'
 	assert.Equal(t, byte('{'), orig.Block[0], "clone must not alias the block")
-	cp.RequestContext[0] = 'X'
-	assert.Equal(t, byte('{'), orig.RequestContext[0], "clone must not alias the request context")
 }
 
 func TestCompactionResultCloneEmpty(t *testing.T) {
 	t.Parallel()
 	for _, block := range []json.RawMessage{nil, {}, make(json.RawMessage, 0, 8)} {
-		orig := &CompactionResult{Block: block, RequestContext: block}
+		orig := &CompactionResult{Block: block}
 		cloned := orig.Clone()
 		assert.Nil(t, cloned.Block)
-		assert.Nil(t, cloned.RequestContext)
 		assert.Equal(t, block, orig.Block)
-		assert.Equal(t, block, orig.RequestContext)
 	}
 }
 

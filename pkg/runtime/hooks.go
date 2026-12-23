@@ -12,11 +12,11 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/promptfiles"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 // buildHooksExecutors builds a [hooks.Executor] for every agent in the
@@ -303,26 +303,36 @@ func instructionSources(sessionStart, userPrompt []chat.Message, turnStart instr
 	return append(sources, turnStart.sources...)
 }
 
-func (r *LocalRuntime) messagesWithDynamicContext(
-	ctx context.Context,
-	sess *session.Session,
-	a *agent.Agent,
-	sources []session.InstructionSource,
-	legacyExtras []chat.Message,
-) ([]chat.Message, error) {
-	stable := userconfig.Get().CacheStablePromptsEnabled()
-	if err := r.checkPromptFiles(ctx, sess, a, sources, stable); err != nil {
+// promptRequest is what a model call puts before the conversation.
+type promptRequest struct {
+	// stable keeps the prefix unchanged and appends what changed since.
+	stable  bool
+	model   provider.Provider
+	tools   []tools.Tool
+	sources []session.InstructionSource
+	// legacyExtras are the sources as system messages, for a prompt that is
+	// built anew for each call.
+	legacyExtras []chat.Message
+}
+
+func (r *LocalRuntime) messagesWithDynamicContext(ctx context.Context, sess *session.Session, a *agent.Agent, prompt promptRequest) ([]chat.Message, error) {
+	if err := r.checkPromptFiles(ctx, sess, a, prompt.sources, prompt.stable); err != nil {
 		return nil, err
 	}
-	if !stable {
+	if !prompt.stable {
 		if sess.ClearInstructionContext() {
 			if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
 				slog.WarnContext(ctx, "Failed to clear instruction context", "session_id", sess.ID, "error", err)
 			}
 		}
-		return sess.GetMessagesWithoutInstructionContext(a, legacyExtras...), nil
+		return sess.GetMessagesWithoutInstructionContext(a, prompt.legacyExtras...), nil
 	}
-	if sess.PrepareInstructionContext(sources) {
+	if sess.PreparePrompt(session.PromptObservation{
+		Agent:   a,
+		Sources: prompt.sources,
+		Tools:   prompt.tools,
+		Effort:  observedEffort(prompt.model),
+	}) {
 		if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
 			slog.WarnContext(ctx, "Failed to persist instruction context", "session_id", sess.ID, "error", err)
 		}
