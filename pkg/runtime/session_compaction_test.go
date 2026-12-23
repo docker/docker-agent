@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	providerbase "github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
@@ -256,7 +258,7 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	logFile := dir + "/after.log"
+	logFile := dir + "/after.json"
 
 	const customSummary = "summary from the before hook"
 	beforeJSON := `{"hook_specific_output":{"hook_event_name":"before_compaction","summary":"` + customSummary + `"}}`
@@ -270,7 +272,7 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 			// regresses to passing post-compaction values we'll see
 			// input_tokens == EstimateMessageTokens(summary) instead of
 			// the pre-compaction 1234.
-			{Type: "command", Command: "cat | jq -r '\"\\(.summary)|\\(.input_tokens)|\\(.output_tokens)\"' > " + logFile, Timeout: 5},
+			{Type: "command", Command: "cat > " + logFile, Timeout: 5},
 		},
 	}
 
@@ -304,8 +306,11 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 
 	logged, readErr := os.ReadFile(logFile)
 	require.NoError(t, readErr, "after_compaction hook must have run and produced the log file")
-	assert.Equal(t, customSummary+"|1234|567\n", string(logged),
-		"after_compaction must receive the produced summary and the *pre-compaction* token counts")
+	var input hooks.Input
+	require.NoError(t, json.Unmarshal(logged, &input))
+	assert.Equal(t, customSummary, input.Summary, "after_compaction must receive the produced summary")
+	assert.EqualValues(t, 1234, input.InputTokens, "after_compaction must receive the *pre-compaction* input tokens")
+	assert.EqualValues(t, 567, input.OutputTokens, "after_compaction must receive the *pre-compaction* output tokens")
 }
 
 type failingCompactionStore struct {

@@ -293,7 +293,7 @@ func (c *Client) CreateChatCompletionStream(
 		return nil, err
 	}
 
-	if sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts); enabled {
+	if sel, enabled := c.strictTools(); enabled {
 		restoreStrictToolSchemas(allTools, requestTools)
 		if err := sel.apply(allTools); err != nil {
 			return nil, err

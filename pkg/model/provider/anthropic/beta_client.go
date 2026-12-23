@@ -44,7 +44,7 @@ func (c *Client) createBetaStream(
 		return nil, err
 	}
 
-	if sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts); enabled {
+	if sel, enabled := c.strictTools(); enabled {
 		restoreBetaStrictToolSchemas(allTools, requestTools)
 		var schema any
 		if output := c.ModelOptions.StructuredOutput(); output != nil {
@@ -444,6 +444,9 @@ func accumulateBetaStreamResponse(stream *ssestream.Stream[anthropic.BetaRawMess
 
 	if err := stream.Err(); err != nil {
 		return nil, fmt.Errorf("stream error: %w", err)
+	}
+	if err := stopReasonError(stopReason); err != nil {
+		return nil, err
 	}
 
 	// Build a BetaMessage using JSON marshaling to avoid union type issues

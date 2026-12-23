@@ -8,6 +8,8 @@ import "strings"
 // first ": ". This is more robust for the simple frontmatter format used by
 // skill files.
 func parseFrontmatter(content string) (Skill, bool) {
+	// Some Windows editors prepend a UTF-8 BOM, which would hide the fence.
+	content = strings.TrimPrefix(content, "\ufeff")
 	content = strings.ReplaceAll(content, "\r\n", "\n")
 	content = strings.ReplaceAll(content, "\r", "\n")
 
