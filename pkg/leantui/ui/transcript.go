@@ -194,6 +194,14 @@ func (t *Transcript) CompleteSession(sessionID string) {
 	t.complete(func(id streamcontent.Identity) bool { return id.SessionID == sessionID })
 }
 
+// CompleteStreamReplies ends streaming for the replies of one stopped stream.
+func (t *Transcript) CompleteStreamReplies(sessionID string, messageIDs map[string]struct{}) {
+	t.complete(func(id streamcontent.Identity) bool {
+		_, ok := messageIDs[id.MessageID]
+		return ok && id.SessionID == sessionID
+	})
+}
+
 // complete marks matching messages complete without flushing the pending
 // block, so chunk boundaries are the same with or without transformers.
 func (t *Transcript) complete(match func(streamcontent.Identity) bool) {

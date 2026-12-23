@@ -1,14 +1,17 @@
 package chat
 
 import (
+	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/app"
 	chatapi "github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/animation"
@@ -136,4 +139,55 @@ func TestReasoningResetRuntimeEventReachesMessageList(t *testing.T) {
 	}
 	require.Equal(t, 1, p.messages.MessageTypeCount(types.MessageTypeAssistantReasoningBlock))
 	require.NotContains(t, ansi.Strip(p.messages.View()), "DECLINED")
+}
+
+func TestNestedStreamWithSameSessionAndAgentCompletesOnlyItsReplies(t *testing.T) {
+	t.Parallel()
+	p, sess := newContentTestPage(t)
+	inputs := make(chan markdowntransform.Input, 20)
+	display := markdowntransform.NewDisplay(func(_ context.Context, in markdowntransform.Input) (string, error) {
+		inputs <- in
+		return in.Markdown, nil
+	})
+	display.Start(t.Context())
+	p.messages.SetMarkdownDisplay(display)
+
+	for _, event := range []runtime.Event{
+		&runtime.StreamStartedEvent{SessionID: sess.ID, StreamID: "parent", AgentContext: runtime.AgentContext{AgentName: "root"}},
+		&runtime.AgentChoiceEvent{SessionID: sess.ID, StreamID: "parent", MessageID: "p", AgentContext: runtime.AgentContext{AgentName: "root"}, Content: "parent reply"},
+		&runtime.StreamStartedEvent{SessionID: sess.ID, StreamID: "child", AgentContext: runtime.AgentContext{AgentName: "root"}},
+		&runtime.AgentChoiceEvent{SessionID: sess.ID, StreamID: "child", MessageID: "c", AgentContext: runtime.AgentContext{AgentName: "root"}, Content: "child reply"},
+	} {
+		handled, _ := p.handleRuntimeEvent(event)
+		require.True(t, handled)
+	}
+	snapshots := map[string]markdowntransform.Input{}
+	expect := func(reply string, want bool, widerThan int) int {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			_ = p.messages.View()
+			for {
+				select {
+				case in := <-inputs:
+					snapshots[in.Markdown] = in
+				default:
+					got := snapshots[reply]
+					return got.AvailableWidth > widerThan && got.IsStreaming == want
+				}
+			}
+		}, 5*time.Second, time.Millisecond, "%q streaming: %t at width > %d", reply, want, widerThan)
+		return snapshots[reply].AvailableWidth
+	}
+	expect("child reply", true, 0)
+	parentWidth := expect("parent reply", true, 0)
+
+	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "child", AgentContext: runtime.AgentContext{AgentName: "root"}})
+	expect("child reply", false, 0)
+	// A new render width requires a post-stop snapshot of the existing reply.
+	p.messages.SetSize(120, 40)
+	expect("parent reply", true, parentWidth)
+	require.Equal(t, 1, p.streamDepth)
+
+	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "parent", AgentContext: runtime.AgentContext{AgentName: "root"}})
+	expect("parent reply", false, parentWidth)
 }

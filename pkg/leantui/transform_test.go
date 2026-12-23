@@ -14,7 +14,7 @@ import (
 
 // transformInputs returns a check that the latest is_streaming value sent
 // for markdown becomes want.
-func transformInputs(t *testing.T, m *model) func(markdown string, want bool, msg string) {
+func transformInputs(t *testing.T, m *model) func(markdown string, want bool, msg string, renderWidth ...int) {
 	t.Helper()
 	inputs := make(chan markdowntransform.Input, 100)
 	display := markdowntransform.NewDisplay(func(_ context.Context, in markdowntransform.Input) (string, error) {
@@ -23,17 +23,25 @@ func transformInputs(t *testing.T, m *model) func(markdown string, want bool, ms
 	})
 	display.Start(t.Context())
 	m.screen.Transcript.SetMarkdownDisplay(display)
-	streaming := map[string]bool{}
-	return func(markdown string, want bool, msg string) {
+	type renderedInput struct {
+		markdown string
+		width    int
+	}
+	streaming := map[renderedInput]bool{}
+	return func(markdown string, want bool, msg string, renderWidth ...int) {
 		t.Helper()
-		leanTranscriptText(m)
+		width := 100
+		if len(renderWidth) > 0 {
+			width = renderWidth[0]
+		}
+		m.screen.Transcript.Lines(width, 0, false, m.sessionState, nil)
 		require.Eventually(t, func() bool {
 			for {
 				select {
 				case in := <-inputs:
-					streaming[in.Markdown] = in.IsStreaming
+					streaming[renderedInput{in.Markdown, in.AvailableWidth}] = in.IsStreaming
 				default:
-					got, seen := streaming[markdown]
+					got, seen := streaming[renderedInput{markdown, width}]
 					return seen && got == want
 				}
 			}

@@ -92,10 +92,20 @@ func (m *model) completeReply(sessionID, messageID, agentName string) {
 // stream stopped. A deferred tail is materialized first, so the completed
 // snapshot is the full reply.
 func (m *model) CompleteSession(sessionID string) tea.Cmd {
+	return m.completeStreamReplies(func(msg *types.Message) bool { return msg.SessionID == sessionID })
+}
+
+func (m *model) CompleteStreamReplies(sessionID string, messageIDs map[string]struct{}) tea.Cmd {
+	return m.completeStreamReplies(func(msg *types.Message) bool {
+		_, ok := messageIDs[msg.MessageID]
+		return ok && msg.SessionID == sessionID
+	})
+}
+
+func (m *model) completeStreamReplies(match func(*types.Message) bool) tea.Cmd {
 	if m.markdown == nil {
 		return nil
 	}
-	match := func(msg *types.Message) bool { return msg.SessionID == sessionID }
 	var cmd tea.Cmd
 	if m.deferredTailIndex >= 0 && m.deferredTailIndex < len(m.messages) && match(m.messages[m.deferredTailIndex]) {
 		cmd = m.materializeDeferredTailForInteraction()
