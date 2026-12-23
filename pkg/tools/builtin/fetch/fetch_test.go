@@ -392,6 +392,7 @@ func TestFetch_DecodesCharset(t *testing.T) {
 		{"meta charset", "text/html", "html", `<meta charset="windows-1251"><p>` + "\xcc\xe8\xf0</p>", `<meta charset="windows-1251"><p>Мир</p>`},
 		{"UTF-16 BOM", "text/plain", "text", "\xff\xfeh\x00\xe9\x00", "hé"},
 		{"undeclared legacy charset", "text/plain", "text", "caf\xe9", "café"},
+		{"plain text quoting a meta charset", "text/plain", "text", `<meta charset="utf-8"> caf` + "\xe9", `<meta charset="utf-8"> café`},
 		{"declared UTF-8", "text/plain; charset=utf-8", "text", "café", "café"},
 		{"undeclared UTF-8 after the sniffed prefix", "text/plain", "text", longASCII + "café", longASCII + "café"},
 		{"stale meta charset on UTF-8", "text/html", "html", `<meta charset="iso-8859-1">café`, `<meta charset="iso-8859-1">café`},
