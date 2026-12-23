@@ -125,33 +125,33 @@ func (s streamDisplaySink) Emit(e Event) {
 	switch event := e.(type) {
 	case *StreamStartedEvent:
 		if event.StreamID == "" {
-			copy := *event
-			copy.StreamID = s.id
-			e = &copy
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
 		}
 	case *AgentChoiceEvent:
 		if event.StreamID == "" {
-			copy := *event
-			copy.StreamID = s.id
-			e = &copy
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
 		}
 	case *AgentChoiceReasoningEvent:
 		if event.StreamID == "" {
-			copy := *event
-			copy.StreamID = s.id
-			e = &copy
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
 		}
 	case *AgentChoiceReasoningResetEvent:
 		if event.StreamID == "" {
-			copy := *event
-			copy.StreamID = s.id
-			e = &copy
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
 		}
 	case *MessageAddedEvent:
 		if event.StreamID == "" {
-			copy := *event
-			copy.StreamID = s.id
-			e = &copy
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
 		}
 	}
 	s.next.Emit(e)
