@@ -105,3 +105,72 @@ providers:
 		})
 	}
 }
+
+func TestRun_LoopbackHostGuard(t *testing.T) {
+	t.Parallel()
+
+	filename := filepath.Join(t.TempDir(), "team.yaml")
+	yaml := `agents:
+  root: {model: primary, instruction: Answer as root.}
+models:
+  primary: {provider: private, model: gpt-4o}
+providers:
+  private: {base_url: "http://127.0.0.1:1/v1", token_key: CHAT_TEST_TOKEN, api_type: openai_chatcompletions}
+`
+	require.NoError(t, os.WriteFile(filename, []byte(yaml), 0o600))
+
+	for _, tc := range []struct {
+		name       string
+		listenAddr string
+		apiKey     string
+		wantRebind int
+	}{
+		{name: "loopback_unauthenticated", listenAddr: "127.0.0.1:0", wantRebind: http.StatusForbidden},
+		{name: "loopback_authenticated", listenAddr: "127.0.0.1:0", apiKey: "secret", wantRebind: http.StatusOK},
+		{name: "non_loopback_unauthenticated", listenAddr: "0.0.0.0:0", wantRebind: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			var lc net.ListenConfig
+			ln, err := lc.Listen(ctx, "tcp4", tc.listenAddr)
+			require.NoError(t, err)
+
+			cfg := &config.RuntimeConfig{
+				Config:                 config.Config{WorkingDir: t.TempDir()},
+				EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"CHAT_TEST_TOKEN": "fixture"}),
+				ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+			}
+			done := make(chan error, 1)
+			go func() {
+				defer ln.Close()
+				done <- Run(ctx, filename, Options{APIKey: tc.apiKey, RunConfig: cfg}, ln)
+			}()
+			t.Cleanup(func() {
+				cancel()
+				assert.NoError(t, waitForChat(t, done))
+			})
+
+			modelsURL := fmt.Sprintf("http://127.0.0.1:%d/v1/models", ln.Addr().(*net.TCPAddr).Port)
+			client := &http.Client{}
+			doReq := func(host string) int {
+				t.Helper()
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, http.NoBody)
+				require.NoError(t, reqErr)
+				req.Host = host
+				if tc.apiKey != "" {
+					req.Header.Set("Authorization", "Bearer "+tc.apiKey)
+				}
+				resp, doErr := client.Do(req)
+				require.NoError(t, doErr)
+				defer resp.Body.Close()
+				return resp.StatusCode
+			}
+
+			assert.Equal(t, http.StatusOK, doReq("localhost:8083"))
+			assert.Equal(t, tc.wantRebind, doReq("rebind.attacker.example:8083"))
+		})
+	}
+}

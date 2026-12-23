@@ -43,6 +43,12 @@ and JSON-RPC invocation. Configure browser access with `--cors-origin`; it accep
 comma-separated literal origins or `~`-prefixed regular expressions and permits
 credentials only for matching origins.
 
+Unauthenticated loopback TCP listeners accept only `localhost` and loopback IP
+addresses (such as `127.0.0.1` or `[::1]`) in the `Host` header to prevent DNS
+rebinding, returning `403 Forbidden` for any other host. If a reverse proxy
+forwards requests to an unauthenticated loopback listener, configure it to send
+a loopback `Host` header or enable `--auth-token`.
+
 ```bash
 $ docker agent serve a2a ./agent.yaml --auth-token "$A2A_TOKEN" \
     --cors-origin http://localhost:3000
