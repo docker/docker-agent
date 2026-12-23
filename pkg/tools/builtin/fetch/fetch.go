@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	htmltomarkdown "github.com/JohannesKaufmann/html-to-markdown/v2"
 	"github.com/google/jsonschema-go/jsonschema"
@@ -18,6 +19,7 @@ import (
 	"github.com/temoto/robotstxt"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/html/charset"
 
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
@@ -34,6 +36,8 @@ type headerExpander interface {
 
 const (
 	ToolNameFetch = types.ToolNameFetch
+
+	maxBodySize = 1 << 20 // 1MB
 )
 
 type ToolSet struct {
@@ -256,20 +260,59 @@ func (h *fetchHandler) fetchURL(ctx context.Context, client *http.Client, urlStr
 	result.ContentType = resp.Header.Get("Content-Type")
 
 	// Read response body
-	maxSize := int64(1 << 20) // 1MB
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
 	if err != nil {
 		result.Error = fmt.Sprintf("failed to read response body: %v", err)
 		return result
 	}
 
-	result.Body = string(body)
+	result.Body = decodeBody(body, result.ContentType)
 	if fmtHandler.convertFromHTML != nil && strings.Contains(result.ContentType, "text/html") {
 		result.Body = fmtHandler.convertFromHTML(result.Body)
 	}
 	result.ContentLength = len(result.Body)
 
 	return result
+}
+
+// decodeBody converts a text/* body to UTF-8. Other media types are returned
+// unchanged.
+func decodeBody(body []byte, contentType string) string {
+	if !strings.HasPrefix(strings.ToLower(contentType), "text/") {
+		return string(body)
+	}
+
+	enc, name, certain := charset.DetermineEncoding(body, contentType)
+	// "replacement" would discard the whole body.
+	if name == "utf-8" || name == "replacement" {
+		return string(body)
+	}
+	// Without a BOM or a charset in the header, the encoding is a guess based
+	// on the first 1024 bytes: don't let it garble a body that is valid UTF-8.
+	if !certain && isUTF8(body) {
+		return string(body)
+	}
+
+	decoded, err := enc.NewDecoder().Bytes(body)
+	if err != nil {
+		return string(body)
+	}
+	return strings.TrimPrefix(string(decoded), "\ufeff")
+}
+
+func isUTF8(body []byte) bool {
+	if len(body) == maxBodySize {
+		// The size limit may have cut the last rune.
+		for i := 1; i < utf8.UTFMax; i++ {
+			if tail := body[len(body)-i:]; utf8.RuneStart(tail[0]) {
+				if !utf8.FullRune(tail) {
+					body = body[:len(body)-i]
+				}
+				break
+			}
+		}
+	}
+	return utf8.Valid(body)
 }
 
 // fetchRobots fetches and parses robots.txt for the given URL's host.
