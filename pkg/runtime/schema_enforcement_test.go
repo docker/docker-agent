@@ -17,7 +17,8 @@ import (
 
 // Output that never matched its schema is discarded and the same request is
 // sent again, up to the retry limit. No tool call it carried runs, complete
-// or not, and nothing from it reaches the history, live or reloaded.
+// or not, and none of its text is kept in the session or sent to the model.
+// The text may still have been streamed to the user.
 func TestSchemaEnforcementFailureIsRetriedWithoutRunningTools(t *testing.T) {
 	t.Parallel()
 
