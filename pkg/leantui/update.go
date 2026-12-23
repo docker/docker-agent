@@ -28,6 +28,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
+	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
 func (m *model) handleKey(ctx context.Context, k ui.Key) {
@@ -547,6 +548,12 @@ func (m *model) loadInitialSessionTranscript() {
 
 func (m *model) loadSessionTranscript(sess *session.Session) {
 	storedMessages := sess.OwnMessages()
+	total := len(storedMessages)
+	if limit := userconfig.Get().GetLeanSessionMessages(); limit > 0 && total > limit {
+		omitted := total - limit
+		storedMessages = storedMessages[omitted:]
+		m.addNotice("", fmt.Sprintf("Showing last %d of %d messages (%d earlier omitted).", len(storedMessages), total, omitted), ui.StMuted())
+	}
 	toolResults := make(map[string]chat.Message)
 	for _, msg := range storedMessages {
 		if msg.Message.Role == chat.MessageRoleTool && msg.Message.ToolCallID != "" {

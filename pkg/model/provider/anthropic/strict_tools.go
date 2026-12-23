@@ -13,16 +13,42 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/packages/param"
 
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
+	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // Request-wide grammar compilation limits, see
-// https://platform.claude.com/docs/en/build-with-claude/structured-outputs#schema-complexity-limits
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules#explicit-limits
 const (
 	maxStrictTools    = 20
 	maxStrictOptional = 24
 	maxStrictUnions   = 16
+
+	// maxStrictToolsLater is the only explicit limit after Claude 5.5.
+	maxStrictToolsLater = 256
 )
+
+// strictPolicy holds the rules that depend on the models a request can run
+// on. The zero value fits Claude 5.5 and earlier.
+type strictPolicy struct {
+	// laterLimits replaces the three limits with maxStrictToolsLater.
+	laterLimits bool
+	// jsonSchemaOnly rejects keywords outside the JSON Schema vocabulary.
+	jsonSchemaOnly bool
+}
+
+// strictPolicyFor combines the rules of the model and its server-side
+// fallbacks: the lowest limits and the strictest keyword check.
+func strictPolicyFor(model string, fallbacks fallbackSpec) strictPolicy {
+	// The server picks the default fallback, which can be an earlier model.
+	policy := strictPolicy{laterLimits: !fallbacks.Default}
+	for _, m := range append([]string{model}, fallbacks.Models...) {
+		info, _ := modelinfo.LookupClaude5(m)
+		policy.laterLimits = policy.laterLimits && info.LaterStructuredOutputs
+		policy.jsonSchemaOnly = policy.jsonSchemaOnly || info.LaterStructuredOutputs
+	}
+	return policy
+}
 
 // strictToolsSelection is the parsed `strict_tools` provider_opt.
 //
@@ -31,8 +57,20 @@ const (
 //   - list of names: each named tool present in the request must be
 //     eligible and fit the limits, otherwise the request fails fast.
 type strictToolsSelection struct {
-	all   bool
-	names []string
+	all    bool
+	names  []string
+	policy strictPolicy
+}
+
+// strictTools returns the configured selection with the policy of the
+// client's model.
+func (c *Client) strictTools() (strictToolsSelection, bool) {
+	sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts)
+	if enabled {
+		fallbacks, _ := parseFallbacks(c.ModelConfig.ProviderOpts)
+		sel.policy = strictPolicyFor(c.ModelConfig.Model, fallbacks)
+	}
+	return sel, enabled
 }
 
 // strictToolsOpt reads `strict_tools` from provider_opts. It accepts a bool
@@ -82,12 +120,12 @@ type strictCandidate struct {
 }
 
 func (s strictToolsSelection) mark(candidates []strictCandidate, outputSchema ...any) error {
-	var budget strictBudget
+	budget := strictBudget{laterLimits: s.policy.laterLimits}
 	for _, schema := range outputSchema {
 		if schema == nil {
 			continue
 		}
-		stats, err := analyzeStrictSchema(schema)
+		stats, err := analyzeStrictSchema(schema, s.policy.jsonSchemaOnly)
 		if err != nil {
 			if s.all {
 				slog.Debug("Anthropic strict_tools: skipped with incompatible output schema", "reason", err)
@@ -107,7 +145,7 @@ func (s strictToolsSelection) mark(candidates []strictCandidate, outputSchema ..
 		}
 		seen[c.name] = true
 
-		stats, err := analyzeStrictSchema(c.schema)
+		stats, err := analyzeStrictSchema(c.schema, s.policy.jsonSchemaOnly)
 		if err == nil {
 			err = budget.add(stats)
 		}
@@ -132,13 +170,19 @@ func (s strictToolsSelection) mark(candidates []strictCandidate, outputSchema ..
 
 // strictBudget tracks the request-wide limits across all strict tools.
 type strictBudget struct {
+	laterLimits             bool
 	tools, optional, unions int
 }
 
 func (b *strictBudget) add(s strictSchemaStats) error {
+	maxTools := maxStrictTools
+	if b.laterLimits {
+		maxTools = maxStrictToolsLater
+	}
 	switch {
-	case b.tools >= maxStrictTools:
-		return fmt.Errorf("request would exceed %d strict tools", maxStrictTools)
+	case b.tools >= maxTools:
+		return fmt.Errorf("request would exceed %d strict tools", maxTools)
+	case b.laterLimits:
 	case b.optional+s.optional > maxStrictOptional:
 		return fmt.Errorf("request would exceed %d optional parameters across strict tools", maxStrictOptional)
 	case b.unions+s.unions > maxStrictUnions:
@@ -165,6 +209,22 @@ var strictUnsupportedKeywords = []string{
 	"pattern", "oneOf", "not", "if", "then", "else", "dependentRequired", "dependentSchemas",
 }
 
+// strictKnownKeywords is the JSON Schema vocabulary left once
+// strictUnsupportedKeywords is rejected. After Claude 5.5, most other
+// keywords (nullable, x-order, ...) are a 400.
+var strictKnownKeywords = []string{
+	"$schema", "$id", "$anchor", "$ref", "$defs", "definitions", "$comment",
+	"title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly",
+	"type", "enum", "const", "format", "contentEncoding", "contentMediaType", "contentSchema",
+	"properties", "required", "additionalProperties", "items", "minItems", "anyOf", "allOf",
+}
+
+// strictLeafKeywords are accepted, unenforced, except on an object or next
+// to anyOf or $ref.
+var strictLeafKeywords = []string{
+	"example", "ge", "gt", "le", "lt", "multiple_of", "max_digits", "decimal_places",
+}
+
 var strictSupportedFormats = []string{
 	"date-time", "time", "date", "duration", "email", "hostname", "uri", "ipv4", "ipv6", "uuid",
 }
@@ -172,12 +232,12 @@ var strictSupportedFormats = []string{
 // analyzeStrictSchema reports whether schema fits Anthropic's strict subset
 // and counts the parameters that consume request-wide budget. It works on a
 // JSON copy, so the input is never mutated.
-func analyzeStrictSchema(schema any) (strictSchemaStats, error) {
+func analyzeStrictSchema(schema any, jsonSchemaOnly bool) (strictSchemaStats, error) {
 	root, ok := marshalToMap(schema)
 	if !ok {
 		return strictSchemaStats{}, errors.New("input_schema is not a JSON object")
 	}
-	w := &strictWalker{root: root}
+	w := &strictWalker{root: root, jsonSchemaOnly: jsonSchemaOnly}
 	if err := w.walk(root, "#", nil); err != nil {
 		return strictSchemaStats{}, err
 	}
@@ -185,8 +245,9 @@ func analyzeStrictSchema(schema any) (strictSchemaStats, error) {
 }
 
 type strictWalker struct {
-	root  map[string]any
-	stats strictSchemaStats
+	root           map[string]any
+	jsonSchemaOnly bool
+	stats          strictSchemaStats
 }
 
 // walk validates node and its sub-schemas. $ref targets are followed with
@@ -195,6 +256,11 @@ func (w *strictWalker) walk(node map[string]any, path string, refStack []string)
 	for _, kw := range strictUnsupportedKeywords {
 		if _, ok := node[kw]; ok {
 			return fmt.Errorf("%s: keyword %q is not supported in strict mode", path, kw)
+		}
+	}
+	if w.jsonSchemaOnly {
+		if kw, ok := unknownKeyword(node); ok {
+			return fmt.Errorf("%s: keyword %q is not part of JSON Schema and is not supported in strict mode", path, kw)
 		}
 	}
 	if v, ok := node["minItems"]; ok {
@@ -281,6 +347,21 @@ func (w *strictWalker) walk(node map[string]any, path string, refStack []string)
 		}
 	}
 	return nil
+}
+
+// unknownKeyword returns the first keyword of node, in sorted order, that
+// models later than Claude 5.5 reject.
+func unknownKeyword(node map[string]any) (string, bool) {
+	_, hasAnyOf := node["anyOf"]
+	_, hasRef := node["$ref"]
+	leaf := !hasAnyOf && !hasRef && !isObjectSchema(node)
+	for _, kw := range slices.Sorted(maps.Keys(node)) {
+		if slices.Contains(strictKnownKeywords, kw) || (leaf && slices.Contains(strictLeafKeywords, kw)) {
+			continue
+		}
+		return kw, true
+	}
+	return "", false
 }
 
 func (w *strictWalker) walkRef(ref any, path string, refStack []string) error {

@@ -4046,6 +4046,12 @@
         "max_output_bytes": {
           "type": "integer"
         },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "escape_html": {
           "type": "boolean"
         },
@@ -4698,6 +4704,12 @@
         },
         "max_output_bytes": {
           "type": "integer"
+        },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "allow_private_ips": {
           "type": "boolean"
@@ -5557,6 +5569,12 @@
         },
         "max_output_bytes": {
           "type": "integer"
+        },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "escape_html": {
           "type": "boolean"

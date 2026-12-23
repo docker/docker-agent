@@ -468,6 +468,76 @@ agents:
 	})
 }
 
+func TestCompactionModelResolutionFromSelectedCandidate(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	t.Run("selected candidate compaction selector is resolved", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+      - slow
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-fast
+  slow:
+    provider: anthropic
+    model: claude-haiku-4-5
+  second:
+    provider: openai
+    model: gpt-4o-mini
+  compaction-fast:
+    first_available:
+      - openai/gpt-4o-mini
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-selected.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
+	})
+
+	t.Run("unused fallback compaction selector needs no credentials", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: openai/gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-second
+  compaction-second:
+    first_available:
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-unused.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
+	})
+}
+
 func TestCompactionModelResolution(t *testing.T) {
 	t.Setenv("OPENAI_API_KEY", "dummy")
 	t.Setenv("ANTHROPIC_API_KEY", "dummy")

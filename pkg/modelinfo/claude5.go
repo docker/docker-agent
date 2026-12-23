@@ -7,7 +7,9 @@ import "strings"
 // rejects token budgets and sampling parameters, and accepts effort
 // low/medium/high/xhigh/max.
 //
-// Source: the per-model matrix in https://github.com/docker/docker-agent/issues/4583.
+// Sources: the per-model matrix in https://github.com/docker/docker-agent/issues/4583
+// and, for 5.6, https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+// and https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide.
 type Claude5Model struct {
 	// CanDisableThinking reports whether `thinking: disabled` is accepted.
 	CanDisableThinking bool
@@ -21,14 +23,20 @@ type Claude5Model struct {
 	// fallback for the model: `fallbacks: "default"` has no effect and a
 	// list is a 400.
 	NoServerSideFallback bool
+	// LaterStructuredOutputs reports that the model follows the structured
+	// output and strict tool rules for models later than Claude 5.5, see
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models.
+	LaterStructuredOutputs bool
 }
 
 var claude5Models = map[string]Claude5Model{
 	"claude-haiku-5-5":  {CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true},
 	"claude-opus-5":     {CanDisableThinking: true},
 	"claude-opus-5-5":   {ChecksThinkingPrefix: true},
+	"claude-opus-5-6":   {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-sonnet-5":   {CanDisableThinking: true},
 	"claude-sonnet-5-5": {ChecksThinkingPrefix: true},
+	"claude-sonnet-5-6": {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-fable-5":    {},
 	"claude-fable-5-1":  {ChecksThinkingPrefix: true},
 	"claude-fable-5-2":  {ChecksThinkingPrefix: true},

@@ -68,7 +68,7 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	if err != nil {
 		return nil, err
 	}
-	if selection, ok := strictToolsOpt(c.ModelConfig.ProviderOpts); ok {
+	if selection, ok := c.strictTools(); ok {
 		restoreBetaStrictToolSchemas(allTools, requestTools)
 		if err := selection.applyBeta(allTools); err != nil {
 			return nil, err

@@ -24,8 +24,11 @@ const (
 	settingShowBanner
 	settingSplitDiff
 	settingFullFilePreview
+	settingSessionMessages
 	settingCount
 )
+
+const sessionMessagesStep = 50
 
 type leanSettings struct {
 	values                      [settingCount]bool
@@ -34,6 +37,8 @@ type leanSettings struct {
 	originalThreshold           int
 	backgroundThreshold         int
 	originalBackgroundThreshold int
+	sessionMessages             int
+	originalSessionMessages     int
 }
 
 func (m *model) openSettings() {
@@ -57,6 +62,7 @@ func (m *model) openSettings() {
 		values: values, original: values,
 		soundThreshold: s.GetSoundThreshold(), originalThreshold: s.GetSoundThreshold(),
 		backgroundThreshold: s.GetBackgroundCompactionThreshold(), originalBackgroundThreshold: s.GetBackgroundCompactionThreshold(),
+		sessionMessages: s.GetLeanSessionMessages(), originalSessionMessages: s.GetLeanSessionMessages(),
 	}
 	m.screen.Settings = &ui.SettingsModel{}
 	m.screen.Autocomplete.Dismiss()
@@ -80,6 +86,7 @@ func (m *model) refreshSettingsRows() {
 		"Show startup banner (next launch)",
 		"Split diff view",
 		"Written file preview",
+		"Restored session messages",
 	}
 	rows := make([]ui.SettingRow, settingCount)
 	for i, label := range labels {
@@ -107,6 +114,13 @@ func (m *model) refreshSettingsRows() {
 		}
 		if i == settingBackgroundCompactionThreshold {
 			value = fmt.Sprintf("%d%%", m.settings.backgroundThreshold)
+		}
+		if i == settingSessionMessages {
+			if m.settings.sessionMessages == 0 {
+				value = "All"
+			} else {
+				value = fmt.Sprintf("Last %d", m.settings.sessionMessages)
+			}
 		}
 		rows[i] = ui.SettingRow{Label: label, Value: value}
 	}
@@ -140,7 +154,10 @@ func (m *model) handleSettingsKey(k ui.Key) {
 			m.changeSetting(1)
 		}
 	case ui.KeyEnter:
-		if m.settings.values != m.settings.original || m.settings.soundThreshold != m.settings.originalThreshold || m.settings.backgroundThreshold != m.settings.originalBackgroundThreshold {
+		if m.settings.values != m.settings.original ||
+			m.settings.soundThreshold != m.settings.originalThreshold ||
+			m.settings.backgroundThreshold != m.settings.originalBackgroundThreshold ||
+			m.settings.sessionMessages != m.settings.originalSessionMessages {
 			if err := saveLeanSettings(m.settings); err != nil {
 				m.addNotice("✗ ", "Failed to save settings: "+err.Error(), ui.StError())
 				return
@@ -174,6 +191,10 @@ func (m *model) changeSetting(delta int) {
 		if m.settings.values[settingSound] {
 			m.settings.soundThreshold = max(1, min(300, m.settings.soundThreshold+delta))
 		}
+		return
+	}
+	if row == settingSessionMessages {
+		m.settings.sessionMessages = max(0, m.settings.sessionMessages+delta*sessionMessagesStep)
 		return
 	}
 	if row == settingYOLO && !m.settings.values[row] && !panel.ConfirmYOLO {
@@ -241,6 +262,13 @@ func saveLeanSettings(p *leanSettings) error {
 			s.SoundThreshold = p.soundThreshold
 			if s.SoundThreshold == userconfig.DefaultSoundThreshold {
 				s.SoundThreshold = 0
+			}
+		}
+		if p.sessionMessages != p.originalSessionMessages {
+			if p.sessionMessages == userconfig.DefaultLeanSessionMessages {
+				s.LeanSessionMessages = nil
+			} else {
+				s.LeanSessionMessages = new(p.sessionMessages)
 			}
 		}
 		return nil

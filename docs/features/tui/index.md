@@ -72,7 +72,7 @@ Omit `lean` or set it to `false` to keep the full TUI as the default. You can st
 
 The lean TUI supports **steering** and **follow-ups** while the agent is running. Press <kbd>Enter</kbd> to steer the active turn, or <kbd>Alt</kbd>+<kbd>Enter</kbd> to queue the message as a separate turn after the current one finishes. Pending messages appear with muted styling at the end of the live stream, labeled `Steering:` or `Follow-up:` so it's clear which turn each one will land on. Press <kbd>Alt</kbd>+<kbd>Up</kbd> to withdraw every still-pending steer/follow-up (and any locally queued message) back into the editor, concatenated in the order they were sent, so you can edit and resend them; messages the agent has already picked up are left alone.
 
-The lean TUI supports a focused set of slash commands: `/new`, `/sessions`, `/compact`, `/model`, `/effort`, `/btw`, `/copy`, `/clear`, `/settings`, `/help`, `/exit` (alias: `/quit`), plus any agent-defined commands. Type `/model` (or `/model <provider/model>`) to switch the active model inline — the command opens a fuzzy-searchable list of available models. If what you type after `/` doesn't match any command, the autocomplete menu automatically falls back to fuzzy-matching it against available models (by name, provider, or ID) instead of dismissing — selecting a match switches the model just like `/model` would, without needing to type `/model` first; this fallback is unavailable when `/model` itself is disabled via `--disable-commands`. Type `/sessions` (or `/sessions <session-id>`) to browse and resume past sessions from the current working directory. Type `/copy` to copy the last assistant response to the clipboard. Type `/settings` to open the lean TUI's inline settings panel — see [User Settings](../../configuration/user-settings/index.md) for the fields it exposes.
+The lean TUI supports a focused set of slash commands: `/new`, `/sessions`, `/compact`, `/model`, `/effort`, `/btw`, `/copy`, `/clear`, `/settings`, `/help`, `/exit` (alias: `/quit`), plus any agent-defined commands. Type `/model` (or `/model <provider/model>`) to switch the active model inline — the command opens a fuzzy-searchable list of available models. If what you type after `/` doesn't match any command, the autocomplete menu automatically falls back to fuzzy-matching it against available models (by name, provider, or ID) instead of dismissing — selecting a match switches the model just like `/model` would, without needing to type `/model` first; this fallback is unavailable when `/model` itself is disabled via `--disable-commands`. Type `/sessions` (or `/sessions <session-id>`) to browse and resume past sessions from the current working directory. When resuming, only the last 200 messages are restored by default, with a notice showing how many earlier ones were omitted; change **Restored session messages** in `/settings` (or `settings.lean_session_messages`, where `0` loads everything). Type `/copy` to copy the last assistant response to the clipboard. Type `/settings` to open the lean TUI's inline settings panel — see [User Settings](../../configuration/user-settings/index.md) for the fields it exposes.
 
 MCP elicitations and OAuth prompts appear inline in the lean TUI, in place of the editor, so a tool that asks for input no longer blocks the run with nothing on screen:
 
@@ -350,6 +350,17 @@ Explain what the code in @pkg/agent/agent.go does
 ```
 
 The agent receives the full file contents in a structured `<attachments>` block, while the UI shows just the reference.
+
+### Pasting Images and Files
+
+Press <kbd>Ctrl</kbd>+<kbd>V</kbd> to paste a screenshot or a copied file into the chat input. On macOS, <kbd>Cmd</kbd>+<kbd>V</kbd> also works when your terminal forwards the shortcut or sends an empty bracketed paste (for example, <kbd>Cmd</kbd>+<kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>4</kbd> to capture a screenshot, then <kbd>Ctrl</kbd>+<kbd>V</kbd>).
+
+- Pasted images appear in the input as `[image-1.png]` (numbered per paste) with a preview, which keeps them distinct from `@`-referenced files such as `@image-1.png`. Images are kept in memory and must fit within the 20 MiB inline size limit and the image decoder's dimension limits; otherwise the paste is rejected with a warning and your draft is preserved.
+- Copied files (for example from Finder) are matched against the clipboard's file URLs. A filename that doesn't match a copied file stays as plain text. On X11 and Wayland, bare filenames pasted by the terminal also stay as text.
+- On Linux, image and file paste requires `xclip` (X11) or `wl-paste` (Wayland). If neither is available, the paste is skipped with a warning and your draft is kept.
+- <kbd>Alt</kbd>+<kbd>↑</kbd> recalls pending (queued) messages together with their attachments. Up-arrow and <kbd>Ctrl</kbd>+<kbd>R</kbd> history store only the text and mark images that need to be pasted again.
+
+Clipboard reads have a three-second deadline and you can keep editing while they run. If you press <kbd>Enter</kbd> or <kbd>Alt</kbd>+<kbd>Enter</kbd> during a read, the editor asks you to send again once the paste is ready.
 
 For large or frequently-reused documents, or for getting content to an agent over the API or chat server instead of the TUI, see [Choosing a Large-Input Strategy](../../guides/headless/index.md#choosing-a-large-input-strategy).
 
