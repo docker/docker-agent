@@ -182,7 +182,7 @@ budget:
 
 ### Limits are checked at turn boundaries
 
-A run is checked between turns, so it can overshoot by at most the turn already in flight. `max_time` in particular will not interrupt a model call or tool that has already started; the run stops at the first boundary after the limit is reached.
+A run is checked between turns, and before a failed model call is retried or handed to a fallback model, so it can overshoot by at most the model call or tools already in flight. `max_time` in particular will not interrupt a model call or tool that has already started; the run stops at the first boundary after the limit is reached.
 
 This is the same granularity [`max_iterations`](../agents/index.md) has, and it keeps the ceiling out of the streaming hot path. Set limits with a little headroom rather than at the exact number you cannot exceed.
 
@@ -191,6 +191,8 @@ This is the same granularity [`max_iterations`](../agents/index.md) has, and it 
 The `max_tokens` in a budget is a **cumulative** count of tokens across the whole run: fresh input, cache-read input, cache-write input, and output all count towards it. It is unrelated to the provider- or model-level [`max_tokens`](../models/index.md), which caps the output of a single response.
 
 When a server-side fallback (for example [Anthropic server-side fallbacks](../../providers/anthropic/index.md#server-side-fallbacks)) serves a turn, the token budgets count the tokens of every attempt, including declined ones, not just the final model's usage.
+
+A failed model call counts too, as far as the provider reported its usage before it failed. Providers bill such calls, but `/cost` leaves them out, because it covers the conversation that was kept.
 
 It is also not the session's context length: compaction resets that, while the budget keeps counting.
 

@@ -252,6 +252,9 @@ type MessageStreamResponse struct {
 	// UsageAttempts lists each model that ran when a server fallback spread
 	// the response across models; Usage describes only the last one.
 	UsageAttempts []UsageAttempt `json:"usage_attempts,omitempty"`
+	// StartUsage is what the provider billed before generating. It only
+	// matters when the stream fails before reporting Usage.
+	StartUsage *Usage `json:"start_usage,omitempty"`
 }
 
 type Usage struct {
