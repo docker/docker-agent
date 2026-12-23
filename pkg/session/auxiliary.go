@@ -49,7 +49,7 @@ func (s *Session) AddAuxiliaryUsage(record *AuxiliaryUsage) {
 		}
 	}
 	s.Messages = append(s.Messages, Item{AuxiliaryUsage: cloneAuxiliaryUsage(record)})
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.totalCostLocked() + s.inheritedCostOffset
 }
 
 // AuxiliaryUsageStore is implemented by session stores that support

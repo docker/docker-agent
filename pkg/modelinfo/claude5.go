@@ -7,7 +7,9 @@ import "strings"
 // rejects token budgets and sampling parameters, and accepts effort
 // low/medium/high/xhigh/max.
 //
-// Source: the per-model matrix in https://github.com/docker/docker-agent/issues/4583.
+// Sources: the per-model matrix in https://github.com/docker/docker-agent/issues/4583
+// and, for 5.6, https://platform.claude.com/docs/en/models/opus-5-6/migration-guide
+// and https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide.
 type Claude5Model struct {
 	// CanDisableThinking reports whether `thinking: disabled` is accepted.
 	CanDisableThinking bool
@@ -21,14 +23,20 @@ type Claude5Model struct {
 	// fallback for the model: `fallbacks: "default"` has no effect and a
 	// list is a 400.
 	NoServerSideFallback bool
+	// LaterStructuredOutputs reports that the model follows the structured
+	// output and strict tool rules for models later than Claude 5.5, see
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models.
+	LaterStructuredOutputs bool
 }
 
 var claude5Models = map[string]Claude5Model{
 	"claude-haiku-5-5":  {CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true},
 	"claude-opus-5":     {CanDisableThinking: true},
 	"claude-opus-5-5":   {ChecksThinkingPrefix: true},
+	"claude-opus-5-6":   {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-sonnet-5":   {CanDisableThinking: true},
 	"claude-sonnet-5-5": {ChecksThinkingPrefix: true},
+	"claude-sonnet-5-6": {ChecksThinkingPrefix: true, LaterStructuredOutputs: true},
 	"claude-fable-5":    {},
 	"claude-fable-5-1":  {ChecksThinkingPrefix: true},
 	"claude-fable-5-2":  {ChecksThinkingPrefix: true},
@@ -38,8 +46,8 @@ var claude5Models = map[string]Claude5Model{
 }
 
 // LookupClaude5 returns the policy of a Claude 5.x model. It accepts bare,
-// gateway-qualified ("vendor/claude-..."), Bedrock ("us.anthropic.claude-...-v1:0")
-// and Vertex ("claude-...@date") spellings. Other IDs, including OpenAI-qualified
+// gateway-qualified ("vendor/claude-..."), dotted ("claude-opus-5.6"), Bedrock
+// ("us.anthropic.claude-...-v1:0") and Vertex ("claude-...@date") spellings. Other IDs, including OpenAI-qualified
 // ones, report false so callers keep their existing behavior.
 func LookupClaude5(modelID string) (Claude5Model, bool) {
 	m := normalize(modelID)
@@ -53,6 +61,7 @@ func LookupClaude5(modelID string) (Claude5Model, bool) {
 			m = m[:i]
 		}
 	}
-	model, ok := claude5Models[m]
+	// Gateways such as OpenRouter write the minor version with a dot.
+	model, ok := claude5Models[strings.ReplaceAll(m, ".", "-")]
 	return model, ok
 }

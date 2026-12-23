@@ -44,6 +44,7 @@ var modelsDevAbsentProviders = map[string]bool{
 	"bf16":                  true, // bf16.ai model IDs come from its own /v1/models endpoint, not models.dev.
 	"niceai":                true, // NiceAI model IDs come from its own /v1/models endpoint, not models.dev.
 	"scrokroad":             true, // Scrokroad model IDs come from its own /v1/models endpoint until its models.dev entry is in the snapshot.
+	"hopscotch":             true, // Hopscotch model IDs come from its own /v1/models endpoint, not models.dev.
 	"dmr":                   true, // Docker Model Runner (local, not in catalog)
 	"cloudflare-workers-ai": true, // example uses an @cf/... model id not present in the models.dev snapshot (only variant ids like -fp8 are listed)
 	"inference":             true, // live /v1/models IDs (e.g. glm-5.3, moonshotai/kimi-k3.1-pro) differ from the models.dev snapshot

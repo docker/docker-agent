@@ -44,7 +44,17 @@ func (c *Client) createBetaStream(
 		return nil, err
 	}
 
-	if sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts); enabled {
+	converted, err := c.convertBetaMessagesWithDeferred(ctx, messages, requestTools)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to convert messages for Anthropic Beta request", "error", err)
+		return nil, err
+	}
+	if len(converted) == 0 {
+		return nil, errors.New("no messages to send after conversion: all messages were filtered out")
+	}
+
+	replayed := replayedFallbackTargets(converted)
+	if sel, enabled := c.strictTools(replayed...); enabled {
 		restoreBetaStrictToolSchemas(allTools, requestTools)
 		var schema any
 		if output := c.ModelOptions.StructuredOutput(); output != nil {
@@ -53,15 +63,6 @@ func (c *Client) createBetaStream(
 		if err := sel.applyBeta(allTools, schema); err != nil {
 			return nil, err
 		}
-	}
-
-	converted, err := c.convertBetaMessagesWithDeferred(ctx, messages, requestTools)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to convert messages for Anthropic Beta request", "error", err)
-		return nil, err
-	}
-	if len(converted) == 0 {
-		return nil, errors.New("no messages to send after conversion: all messages were filtered out")
 	}
 
 	sys, transient := c.betaSystemContext(messages)
@@ -163,16 +164,7 @@ func (c *Client) createBetaStream(
 	if c.serverSideFallbacksEnabled() {
 		ad.fallbackModels = fallbackTargets(c.ModelConfig.ProviderOpts)
 	}
-	for _, message := range params.Messages {
-		if message.Role != anthropic.BetaMessageParamRoleAssistant {
-			continue
-		}
-		for _, block := range message.Content {
-			if block.OfFallback != nil {
-				ad.fallbackModels = append(ad.fallbackModels, block.OfFallback.To.Model)
-			}
-		}
-	}
+	ad.fallbackModels = append(ad.fallbackModels, replayed...)
 
 	if c.ModelOptions.GeneratingTitle() {
 		return ad, nil
@@ -444,6 +436,9 @@ func accumulateBetaStreamResponse(stream *ssestream.Stream[anthropic.BetaRawMess
 
 	if err := stream.Err(); err != nil {
 		return nil, fmt.Errorf("stream error: %w", err)
+	}
+	if err := stopReasonError(stopReason); err != nil {
+		return nil, err
 	}
 
 	// Build a BetaMessage using JSON marshaling to avoid union type issues

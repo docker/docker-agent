@@ -14,6 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -293,6 +294,9 @@ mainLoop:
 			}
 			if res.err != nil {
 				retractStreamed()
+				if errors.Is(res.err, modelerrors.ErrSchemaEnforcementFailed) {
+					draft.discard(ctx)
+				}
 				return failedResult(), fmt.Errorf("error receiving from stream: %w", res.err)
 			}
 
