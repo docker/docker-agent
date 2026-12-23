@@ -2215,14 +2215,16 @@ func (s *Session) TotalCost() float64 {
 	return s.totalCostLocked()
 }
 
-// HasUnpricedUsage reports whether the numeric total omits any recorded turns
-// or compactions with unknown pricing, including in sub-sessions.
+// HasUnpricedUsage reports whether the numeric total omits any recorded usage
+// with unknown pricing, including in sub-sessions.
 func (s *Session) HasUnpricedUsage() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	for _, item := range s.Messages {
 		if item.Unpriced || (item.IsMessage() && item.Message.Message.Unpriced) ||
+			(item.AuxiliaryUsage != nil && item.AuxiliaryUsage.Cost == nil) ||
+			(item.Evaluation != nil && item.Evaluation.Cost == nil) ||
 			(item.IsSubSession() && item.SubSession.HasUnpricedUsage()) {
 			return true
 		}

@@ -26,6 +26,7 @@ type StatusModel struct {
 	Tokens        int64 // input + output tokens used so far
 	Cost          float64
 	CostKnown     bool
+	Unpriced      bool
 
 	// CompactionThreshold is the auto-compaction trigger fraction for the
 	// active agent (0 when unknown); the context percentage colors against it.
@@ -99,7 +100,11 @@ func renderCostSuffix(d StatusModel) string {
 	if !d.CostKnown {
 		return ""
 	}
-	return StMuted().Render(" · ") + StAccent().Render(toolcommon.FormatCostUSD(d.Cost))
+	suffix := StMuted().Render(" · ") + StAccent().Render(toolcommon.FormatCostUSD(d.Cost))
+	if d.Unpriced {
+		suffix += " " + StWarning().Render("+ unpriced")
+	}
+	return suffix
 }
 
 // contextStyle escalates the context usage color as usage approaches the

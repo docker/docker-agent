@@ -100,3 +100,36 @@ func TestSQLiteUnpricedCompactionUpgradesAndForks(t *testing.T) {
 	assert.True(t, forked.HasUnpricedUsage())
 	assert.InDelta(t, 1.25, forked.TotalCost(), 1e-9)
 }
+
+func TestSideUsageCostKnownness(t *testing.T) {
+	t.Parallel()
+	zero, paid := 0.0, 0.25
+	for _, kind := range []string{"auxiliary", "evaluation"} {
+		for _, tc := range []struct {
+			name     string
+			cost     *float64
+			unpriced bool
+			total    float64
+		}{
+			{"unknown", nil, true, 0},
+			{"free", &zero, false, 0},
+			{"paid", &paid, false, paid},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				root := New()
+				child := New(WithParentID(root.ID))
+				switch kind {
+				case "auxiliary":
+					child.AddAuxiliaryUsage(&AuxiliaryUsage{ID: "side", Cost: tc.cost})
+				case "evaluation":
+					child.AddEvaluation(&Evaluation{ID: "eval", Cost: tc.cost})
+				}
+				assert.Equal(t, tc.unpriced, child.HasUnpricedUsage())
+				assert.Equal(t, tc.total, child.TotalCost())
+				root.AddLiveSubSession(child)
+				assert.Equal(t, tc.unpriced, root.HasUnpricedUsage())
+				assert.Equal(t, tc.total, root.TotalCost())
+			})
+		}
+	}
+}

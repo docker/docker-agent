@@ -27,13 +27,14 @@ func (m *model) setTokenUsage(sessionID string, usage *runtime.Usage) {
 		ContextLimit:        usage.ContextLimit,
 		Tokens:              usage.InputTokens + usage.OutputTokens,
 		Cost:                usage.Cost,
+		Unpriced:            usage.Unpriced,
 		CompactionThreshold: usage.CompactionThreshold,
 	}
 	if sessionID == "" {
 		// Once session-scoped usage exists, it is authoritative for the chat
 		// footer. Empty-session usage comes from side work such as RAG indexing.
 		if m.usage.Empty() {
-			m.applyStatusUsage(snapshot, usage.Cost, true)
+			m.applyStatusUsage(snapshot, usage.Cost, snapshot.Unpriced)
 		}
 		return
 	}
@@ -49,20 +50,23 @@ func (m *model) applyUsageSnapshot() {
 	}
 
 	totalCost := m.usage.TotalCost()
+	unpriced := m.usage.HasUnpricedUsage()
 	if usage, ok := m.usage.Active(); ok {
-		m.applyStatusUsage(usage, totalCost, true)
+		m.applyStatusUsage(usage, totalCost, unpriced)
 		return
 	}
 
 	m.status.Cost = totalCost
 	m.status.CostKnown = true
+	m.status.Unpriced = unpriced
 }
 
-func (m *model) applyStatusUsage(usage ui.UsageSnapshot, cost float64, costKnown bool) {
+func (m *model) applyStatusUsage(usage ui.UsageSnapshot, cost float64, unpriced bool) {
 	m.status.ContextLength = usage.ContextLength
 	m.status.ContextLimit = usage.ContextLimit
 	m.status.CompactionThreshold = usage.CompactionThreshold
 	m.status.Tokens = usage.Tokens
 	m.status.Cost = cost
-	m.status.CostKnown = costKnown
+	m.status.CostKnown = true
+	m.status.Unpriced = unpriced
 }
