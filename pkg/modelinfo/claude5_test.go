@@ -39,6 +39,9 @@ func TestLookupClaude5(t *testing.T) {
 		{"claude-mythos-5-2@20261101", Claude5Model{ChecksThinkingPrefix: true}},
 		{"claude-opus-5-5@20261001", Claude5Model{ChecksThinkingPrefix: true}},
 		{"vendor/claude-fable-5-1", Claude5Model{ChecksThinkingPrefix: true}},
+		{"claude-opus-5.6", Claude5Model{ChecksThinkingPrefix: true, LaterStructuredOutputs: true}},
+		{"anthropic/claude-sonnet-5.6", Claude5Model{ChecksThinkingPrefix: true, LaterStructuredOutputs: true}},
+		{"anthropic/claude-haiku-5.5", Claude5Model{CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true}},
 		{"CLAUDE-HAIKU-5-5", Claude5Model{CanDisableThinking: true, ChecksThinkingPrefix: true, NoServerSideFallback: true}},
 	}
 	for _, tc := range known {
@@ -52,6 +55,8 @@ func TestLookupClaude5(t *testing.T) {
 
 	for _, id := range []string{
 		"openai/claude-opus-5-5",
+		"openai/claude-opus-5.5",
+		"claude-opus-5.7",
 		"claude-haiku-5",
 		"claude-haiku-4-5",
 		"claude-mythos-5-preview",

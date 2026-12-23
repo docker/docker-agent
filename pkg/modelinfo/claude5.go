@@ -46,8 +46,8 @@ var claude5Models = map[string]Claude5Model{
 }
 
 // LookupClaude5 returns the policy of a Claude 5.x model. It accepts bare,
-// gateway-qualified ("vendor/claude-..."), Bedrock ("us.anthropic.claude-...-v1:0")
-// and Vertex ("claude-...@date") spellings. Other IDs, including OpenAI-qualified
+// gateway-qualified ("vendor/claude-..."), dotted ("claude-opus-5.6"), Bedrock
+// ("us.anthropic.claude-...-v1:0") and Vertex ("claude-...@date") spellings. Other IDs, including OpenAI-qualified
 // ones, report false so callers keep their existing behavior.
 func LookupClaude5(modelID string) (Claude5Model, bool) {
 	m := normalize(modelID)
@@ -61,6 +61,7 @@ func LookupClaude5(modelID string) (Claude5Model, bool) {
 			m = m[:i]
 		}
 	}
-	model, ok := claude5Models[m]
+	// Gateways such as OpenRouter write the minor version with a dot.
+	model, ok := claude5Models[strings.ReplaceAll(m, ".", "-")]
 	return model, ok
 }

@@ -552,7 +552,8 @@ but Docker Agent's Vertex client rejects `native_compaction` at construction:
 **not integrated**, not unsupported by Google. AWS documents
 [both compaction mechanisms as requiring InvokeModel, not Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-compaction.html);
 Docker Agent uses `ConverseStream`, so it has no Bedrock compaction path.
-Summarization uses the conversation model and charges its normal rates. Compaction usage is read from `usage.iterations`. An incomplete, unsigned
+Summarization uses the conversation model and charges its normal rates. Compaction usage is read from `usage.iterations`. The request allows 16,000 output tokens, or 64,000 at `xhigh` or `max` effort,
+because thinking counts toward that limit. An incomplete, unsigned
 or failed response never replaces the stored history. Compact before exceeding
 the model's context window.
 
@@ -586,7 +587,7 @@ changed since:
   declared at the end of `tools` with `defer_loading: true` and surfaced by a
   `tool_addition`;
 - an effort change becomes a per-message `output_config.effort` on Claude
-  Opus 5, Fable 5.1/5.2 and Mythos 5.1/5.2;
+  Opus 5/5.5/5.6, Sonnet 5.6, Fable 5.1/5.2 and Mythos 5.1/5.2;
 - per-call system extras (environment information, prompt files and hook
   reminders) become text-only, turn-scoped system messages. They remain in
   history verbatim but stop applying at the next user turn. If the prompt ends
@@ -612,9 +613,10 @@ Docker Agent attaches the `mid-conversation-tool-changes-2026-07-01`,
 that actually carry a tool change, a per-message effort or a turn-scoped
 reminder.
 
-Supported on Claude Opus 4.8, Opus 5, Fable 5/5.1/5.2 and Mythos 5/5.1/5.2
-(and their server-side fallbacks); Sonnet 5 and older models are
-rejected at configuration time. Fallback models must also support the request's per-message effort features. The option requires the Beta Messages API.
+Supported on Claude Opus 4.8, Opus 5/5.5/5.6, Sonnet 5.6, Fable 5/5.1/5.2 and
+Mythos 5/5.1/5.2 (and their server-side fallbacks); other models are rejected at
+configuration time. That includes Sonnet 5.5 and Haiku 5.5, which
+[might ignore a system message that follows a tool result](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#relay-input-in-the-user-turn). Fallback models must also support the request's per-message effort features. The option requires the Beta Messages API.
 
 ## Thinking Display
 
@@ -634,7 +636,7 @@ Valid values:
 
 - `summarized`: thinking blocks are returned with summarized thinking text (Docker Agent's default for adaptive/effort-based budgets).
 - `display`: thinking blocks are returned for display. Only accepted by pre-4.6 token-thinking models (e.g. Haiku 4.5); models from the adaptive-thinking generation onward (Opus/Sonnet 4.6+, Sonnet 5, Fable 5) reject it, and Docker Agent fails fast with a configuration error instead of sending a request the API would refuse.
-- `updates`: short progress updates between tool calls, with reasoning text omitted. Available on Fable 5/5.1/5.2 and Mythos 5.1/5.2; automatically enables `thinking-display-updates-2026-08-18`. No explicit budget is required, and an unset effort keeps the model default. Other models (including configured fallbacks) are rejected locally.
+- `updates`: short progress updates between tool calls, with reasoning text omitted. Available on Opus 5.5/5.6, Sonnet 5.5/5.6, Fable 5/5.1/5.2 and Mythos 5.1/5.2; automatically enables `thinking-display-updates-2026-08-18`. No explicit budget is required, and an unset effort keeps the model default. Other models (including configured fallbacks) are rejected locally.
 - `omitted`: thinking blocks are returned with an empty thinking field; the signature is still returned for multi-turn continuity. Useful to reduce time-to-first-text-token when streaming.
 
 Note: `thinking_display` applies to both `thinking_budget` with token counts and adaptive/effort-based budgets. For token-count budgets no default is applied (the API already defaults to `summarized`). Full thinking tokens are billed regardless of the `thinking_display` value.

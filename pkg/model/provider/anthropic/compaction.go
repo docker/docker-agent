@@ -18,6 +18,11 @@ import (
 
 const nativeCompactionBeta anthropic.AnthropicBeta = "compact-2026-09-04"
 
+// highEffortCompactionTokens is the least max_tokens Anthropic recommends for
+// compaction at xhigh or max effort:
+// https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand
+const highEffortCompactionTokens = 64000
+
 // nativeCompactionEnabled reports whether this client may send compaction
 // blocks. Vertex rejects the option, so it never replays a block recorded on
 // the Claude API and sends the summary text instead.
@@ -96,6 +101,10 @@ func (c *Client) CompactConversation(ctx context.Context, messages []chat.Messag
 	}
 	params.MaxTokens = adjusted
 	c.applyBetaThinkingConfig(&params, params.MaxTokens)
+	switch params.OutputConfig.Effort {
+	case anthropic.BetaOutputConfigEffortXhigh, anthropic.BetaOutputConfigEffortMax:
+		params.MaxTokens = max(params.MaxTokens, highEffortCompactionTokens)
+	}
 	c.applyThinkingBinding(&params)
 	applySpeed(&params, c.ModelConfig.ProviderOpts)
 	var requestContext json.RawMessage
