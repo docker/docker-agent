@@ -1902,6 +1902,74 @@ func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
 	return val, found
 }
 
+func TestOpenAPITool_PreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var receivedPath, receivedQuery, receivedBody string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		receivedPath, receivedQuery, receivedBody = r.URL.Path, r.URL.RawQuery, string(body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(apiServer.Close)
+
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Test", "version": "1.0.0" },
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/users/{userId}": {
+				"post": {
+					"operationId": "updateUser",
+					"parameters": [
+						{"name": "userId", "in": "path", "required": true, "schema": {"type": "integer"}},
+						{"name": "since", "in": "query", "schema": {"type": "integer"}}
+					],
+					"responses": { "200": {"description": "ok"} }
+				}
+			}
+		}
+	}`
+
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	result := callTool(t, toolsList[0], `{"userId": 1000000, "since": 1766000000, "body_id": 9007199254740993}`)
+
+	assert.False(t, result.IsError)
+	assert.Equal(t, "/users/1000000", receivedPath)
+	assert.Equal(t, "since=1766000000", receivedQuery)
+	assert.Equal(t, `{"id":9007199254740993}`, receivedBody)
+}
+
+func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, value, want string
+	}{
+		{name: "integer", value: `9007199254740993`, want: "9007199254740993"},
+		{name: "decimal", value: `1766000000.25`, want: "1766000000.25"},
+		{name: "exponent", value: `1e6`, want: "1e6"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var args openAPICallArgs
+			require.NoError(t, json.Unmarshal([]byte(`{"id": `+tt.value+`, "since": `+tt.value+`}`), &args))
+
+			path, query, _ := (&openAPIHandler{path: "/items/{id}"}).classifyParams(args)
+
+			assert.Equal(t, "/items/"+url.PathEscape(tt.want), path)
+			assert.Equal(t, tt.want, query.Get("since"))
+		})
+	}
+}
+
 // The fetched spec picks the API server: a header read from the caller's
 // request reaches another origin than the spec's only when the operator lists
 // it, and never the origin a redirect leads to.
