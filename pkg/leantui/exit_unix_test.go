@@ -88,7 +88,7 @@ func TestRun_OnExitOnlyOnIntentionalQuit(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("timed out waiting for initial lean TUI output")
 			}
-			_, writeErr := in.Write([]byte("/exit\r"))
+			_, writeErr := in.WriteString("/exit\r")
 			require.NoError(t, writeErr)
 		})
 		require.NoError(t, err)

@@ -56,7 +56,9 @@ func TestBuildExitResumeCommand_WindowsShellRoundTrip(t *testing.T) {
 	require.True(t, ok)
 
 	quotedExe := shellQuoteForOS(exe, "windows")
-	inner := quotedExe + " -test.run=^TestExitResumeArgsHelper$ -- " + argLine
+	cmdInner := quotedExe + " -test.run=^TestExitResumeArgsHelper$ -- " + argLine
+	// Quote -test.run and -- so PowerShell neither splits on the dot nor consumes --.
+	psInner := quotedExe + " '-test.run=^TestExitResumeArgsHelper$' '--' " + argLine
 
 	t.Run("cmd.exe", func(t *testing.T) {
 		t.Parallel()
@@ -65,12 +67,14 @@ func TestBuildExitResumeCommand_WindowsShellRoundTrip(t *testing.T) {
 		cmd.Env = append(os.Environ(), "DOCKER_AGENT_EXIT_RESUME_HELPER=1")
 		// Wrap the full /c payload in quotes so cmd.exe preserves quotes on exe and args.
 		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CmdLine: `"` + cmdExe + `" /d /c "` + inner + `"`,
+			CmdLine: `"` + cmdExe + `" /d /c "` + cmdInner + `"`,
 		}
-		out, err := cmd.Output()
-		require.NoError(t, err)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		require.NoError(t, cmd.Run(), "stderr: %s", stderr.String())
 		var got []string
-		require.NoError(t, json.Unmarshal(bytes.TrimSpace(out), &got))
+		require.NoError(t, json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &got), "stdout: %s, stderr: %s", stdout.String(), stderr.String())
 		assert.Equal(t, want, got)
 	})
 
@@ -81,12 +85,14 @@ func TestBuildExitResumeCommand_WindowsShellRoundTrip(t *testing.T) {
 		}
 		t.Run(psName, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), psPath, "-NoProfile", "-NonInteractive", "-Command", "& "+inner)
+			cmd := exec.CommandContext(t.Context(), psPath, "-NoProfile", "-NonInteractive", "-Command", "& "+psInner)
 			cmd.Env = append(os.Environ(), "DOCKER_AGENT_EXIT_RESUME_HELPER=1")
-			out, err := cmd.Output()
-			require.NoError(t, err)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			require.NoError(t, cmd.Run(), "stderr: %s", stderr.String())
 			var got []string
-			require.NoError(t, json.Unmarshal(bytes.TrimSpace(out), &got))
+			require.NoError(t, json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &got), "stdout: %s, stderr: %s", stdout.String(), stderr.String())
 			assert.Equal(t, want, got)
 		})
 	}
