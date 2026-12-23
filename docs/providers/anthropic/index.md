@@ -105,7 +105,8 @@ platform-specific IDs, evidence and compatibility limits.
 | ------------------- | --------------------------------------------------- |
 | `claude-opus-5`     | Highest-capability Opus model; full effort ladder (low–max) |
 | `claude-opus-4-8`   | Previous Opus flagship; supports task budget        |
-| `claude-sonnet-5`   | Most capable Sonnet; supports extended thinking     |
+| `claude-sonnet-5-6` | Current Sonnet; the default for `auto` and the built-in agents |
+| `claude-sonnet-5`   | Earlier Claude 5 Sonnet; thinking can be disabled   |
 | `claude-sonnet-4-6` | Previous Sonnet generation, still supported         |
 | `claude-haiku-4-5`  | Fast and inexpensive, good for tight loops          |
 

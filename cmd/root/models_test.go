@@ -586,7 +586,7 @@ func TestModelsListCommand_GatewayNormalizesAndSorts(t *testing.T) {
 	gateway, _ := newGatewayServer(t, `{"object":"list","data":[
 		{"id":"openai/mock-b"},
 		{"id":"openai/mock-b"},
-		{"id":"anthropic/claude-sonnet-5"},
+		{"id":"anthropic/claude-sonnet-5-6"},
 		{"id":"openai/text-embedding-3"},
 		{"id":"google/vector-model"},
 		{"id":"openai/image-only"},
@@ -618,10 +618,10 @@ func TestModelsListCommand_GatewayNormalizesAndSorts(t *testing.T) {
 	var rows []modelRow
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &rows))
 
-	// anthropic/claude-sonnet-5 is the gateway auto-selection default and
+	// anthropic/claude-sonnet-5-6 is the gateway auto-selection default and
 	// is genuinely served, so it is marked and sorted first.
 	assert.Equal(t, []modelRow{
-		{Provider: "anthropic", Model: "claude-sonnet-5", Default: true},
+		{Provider: "anthropic", Model: "claude-sonnet-5-6", Default: true},
 		{Provider: "openai", Model: "bare-model"},
 		{Provider: "openai", Model: "mock-a"},
 		{Provider: "openai", Model: "mock-b"},
@@ -682,7 +682,7 @@ func TestModelsListCommand_GatewayKeepsCustomProviders(t *testing.T) {
 
 	assert.Contains(t, refs, "openai/mock-gpt")
 	assert.Contains(t, refs, "myprovider/corp-model-a", "custom providers serve their own endpoints and stay listed")
-	assert.NotContains(t, refs, "anthropic/claude-sonnet-5", "live gateway results replace the static defaults")
+	assert.NotContains(t, refs, "anthropic/claude-sonnet-5-6", "live gateway results replace the static defaults")
 	assert.NotContains(t, refs, "anthropic/"+catalogOnlyModel, "live gateway results replace the catalog")
 }
 
