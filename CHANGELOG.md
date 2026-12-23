@@ -3,6 +3,11 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.174.0] - 2026-12-23
+
+Maintenance release with dependency updates.
+
+
 ## [v1.172.0] - 2026-12-18
 
 This release adds major new features including AG-UI 1.0 conformance, Agent Host Protocol serving, multimodal attachments, shared state, session title refinement, and numerous new built-in providers, alongside many bug fixes and internal improvements.
@@ -8217,3 +8222,5 @@ This release improves the terminal user interface with better error handling and
 [v1.171.0]: https://github.com/docker/docker-agent/releases/tag/v1.171.0
 
 [v1.172.0]: https://github.com/docker/docker-agent/releases/tag/v1.172.0
+
+[v1.174.0]: https://github.com/docker/docker-agent/releases/tag/v1.174.0
