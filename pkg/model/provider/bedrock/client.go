@@ -272,18 +272,19 @@ func (c *Client) buildInferenceConfig(thinkingEnabled bool) *types.InferenceConf
 	// Temperature and TopP cannot be set when extended thinking is enabled
 	// (Claude requires temperature=1.0 which is the default when thinking is on).
 	// Opus 4.7+ and Claude 5.x reject them in every mode.
-	if modelinfo.RejectsSampling(c.ModelConfig.Model) {
+	switch {
+	case modelinfo.RejectsSampling(c.ModelConfig.Model):
 		if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {
 			slog.Debug("Bedrock: model rejects sampling parameters, ignoring temperature/top_p", "model", c.ModelConfig.Model)
 		}
-	} else if !thinkingEnabled {
+	case !thinkingEnabled:
 		if c.ModelConfig.Temperature != nil {
 			cfg.Temperature = new(float32(*c.ModelConfig.Temperature))
 		}
 		if c.ModelConfig.TopP != nil {
 			cfg.TopP = new(float32(*c.ModelConfig.TopP))
 		}
-	} else if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {
+	case c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil:
 		slog.Debug("Bedrock extended thinking enabled, ignoring temperature/top_p settings")
 	}
 
