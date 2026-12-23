@@ -87,6 +87,9 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		if model != "" && model != a.config.ModelConfig.Model && slices.Contains(a.fallbackModels, model) {
 			a.provisional.Store(&model)
 		}
+		if a.trackUsage {
+			response.StartUsage = betaUsageFromMessage(a.message.Usage)
+		}
 	case anthropic.BetaRawContentBlockStartEvent:
 		switch block := eventVariant.ContentBlock.AsAny().(type) {
 		case anthropic.BetaToolUseBlock:
@@ -154,9 +157,8 @@ func (a *betaStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 			}
 		}
 		a.settled.Store(true)
-		if err := stopReasonError(string(a.stopReason)); err != nil {
-			return chat.MessageStreamResponse{}, err
-		}
+		// The failed response is billed: report its usage first.
+		a.failure = stopReasonError(string(a.stopReason))
 		if a.trackUsage {
 			response.Usage = betaUsageFromMessage(a.message.Usage)
 			terminal := a.message.StopDetails.JSON.Category

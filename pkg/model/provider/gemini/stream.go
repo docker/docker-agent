@@ -34,6 +34,8 @@ type streamAdapter struct {
 
 	turn     turn
 	finished bool
+	// failure, when set, is returned once before the stream ends.
+	failure error
 }
 
 // newStreamAdapter sends the request with a child of ctx that Close cancels,
@@ -50,6 +52,10 @@ func newStreamAdapter(ctx context.Context, open func(context.Context) (*eventStr
 }
 
 func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if err := a.failure; err != nil {
+		a.failure = nil
+		return chat.MessageStreamResponse{}, err
+	}
 	if a.finished {
 		return chat.MessageStreamResponse{}, io.EOF
 	}
@@ -62,8 +68,7 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 	for events.Next() {
 		delta, done, err := a.turn.handle(events.Value().Data)
 		if err != nil {
-			a.finished = true
-			return chat.MessageStreamResponse{}, err
+			return a.fail(err)
 		}
 		if done {
 			return a.finish()
@@ -78,11 +83,11 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		return chat.MessageStreamResponse{}, io.EOF
 	}
 	if err := events.Err(); err != nil {
-		return chat.MessageStreamResponse{}, wrapGeminiError(err)
+		return a.fail(wrapGeminiError(err))
 	}
 	if !a.turn.ended() {
 		// Finishing here would run tool calls whose arguments never arrived.
-		return chat.MessageStreamResponse{}, fmt.Errorf("gemini: stream ended before the interaction finished: %w", io.ErrUnexpectedEOF)
+		return a.fail(fmt.Errorf("gemini: stream ended before the interaction finished: %w", io.ErrUnexpectedEOF))
 	}
 	return a.finish()
 }
@@ -136,7 +141,7 @@ func (a *streamAdapter) finish() (chat.MessageStreamResponse, error) {
 	a.finished = true
 	delta, reason, err := a.turn.finish()
 	if err != nil {
-		return chat.MessageStreamResponse{}, err
+		return a.fail(err)
 	}
 	delta.Role = string(chat.MessageRoleAssistant)
 	resp := a.response(delta)
@@ -145,6 +150,19 @@ func (a *streamAdapter) finish() (chat.MessageStreamResponse, error) {
 		resp.Usage = a.turn.finalUsage()
 	}
 	return resp, nil
+}
+
+// fail ends the stream with err. The failed interaction is billed, so the usage
+// it reported, if any, comes first.
+func (a *streamAdapter) fail(err error) (chat.MessageStreamResponse, error) {
+	a.finished = true
+	if a.trackUsage {
+		if usage := a.turn.finalUsage(); usage != nil {
+			a.failure = err
+			return chat.MessageStreamResponse{Usage: usage}, nil
+		}
+	}
+	return chat.MessageStreamResponse{}, err
 }
 
 func (a *streamAdapter) response(delta chat.MessageDelta) chat.MessageStreamResponse {

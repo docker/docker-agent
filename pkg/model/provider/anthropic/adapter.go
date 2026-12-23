@@ -104,6 +104,10 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	// Handle different event types
 	switch eventVariant := event.AsAny().(type) {
+	case anthropic.MessageStartEvent:
+		if a.trackUsage {
+			response.StartUsage = usageFromMessage(a.message.Usage)
+		}
 	case anthropic.ContentBlockStartEvent:
 		switch block := eventVariant.ContentBlock.AsAny().(type) {
 		case anthropic.ToolUseBlock:
@@ -150,9 +154,8 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		}
 	case anthropic.MessageDeltaEvent:
 		a.stopReason = eventVariant.Delta.StopReason
-		if err := stopReasonError(string(a.stopReason)); err != nil {
-			return chat.MessageStreamResponse{}, err
-		}
+		// The failed response is billed: report its usage first.
+		a.failure = stopReasonError(string(a.stopReason))
 		if a.trackUsage {
 			response.Usage = usageFromMessage(a.message.Usage)
 		}
