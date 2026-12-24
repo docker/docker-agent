@@ -35,6 +35,7 @@ var modelsDevAbsentProviders = map[string]bool{
 	"atlascloud":            true, // Atlas Cloud model IDs come from its own /v1/models endpoint, not models.dev.
 	"popnow":                true, // PopNow model IDs come from its own /v1/models endpoint, not models.dev.
 	"synap402":              true, // Synap402 model IDs come from its own /v1/models endpoint, not models.dev.
+	"martllm":               true, // MartLLM model IDs come from its own /v1/models endpoint, not models.dev.
 	"cloudgpu":              true, // CloudGPU model IDs come from its own /v1/models endpoint, not models.dev.
 	"hopbase":               true, // HopBase model IDs come from its own /v1/models endpoint, not models.dev.
 	"straitly":              true, // Straitly model IDs come from its own /v1/models endpoint, not models.dev.

@@ -64,6 +64,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
 	},
 	{
+		provider:        "martllm",
+		envVar:          "MARTLLM_API_KEY",
+		testKey:         "test-martllm-key",
+		model:           "deepseek/deepseek-v4-flash",
+		greeting:        "Hello from MartLLM",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_MARTLLM_LIVE_TEST",
+	},
+	{
 		provider:             "api-route",
 		envVar:               "API_ROUTE_API_KEY",
 		testKey:              "test-api-route-key",
