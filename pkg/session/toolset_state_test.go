@@ -1,11 +1,14 @@
 package session
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/chat"
 )
 
 func TestAgentToolsetAttributeKeys_DotNameIsolation(t *testing.T) {
@@ -52,4 +55,59 @@ func TestAgentToolsetAttributeKeys_DotNameIsolation(t *testing.T) {
 			assert.JSONEq(t, `[{"name":"k8s_tool"}]`, loaded.Attributes[ToolsetAttributeKey("ops.k8s", "deferred")])
 		})
 	}
+}
+
+func TestMergeToolsetHistoryFrom_AuthoritativeTieBreakOnEqualAt(t *testing.T) {
+	t.Parallel()
+
+	histKey := ToolsetHistoryAttributeKey("root", "deferred")
+	stateKey := ToolsetAttributeKey("root", "deferred")
+
+	m2 := &Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "m2", MessageID: "m2-id"}}
+	fresh := New(WithUserMessage("m1"))
+	fresh.AddMessage(m2)
+	fresh.Attributes = map[string]string{
+		stateKey: `[{"name":"fresh_tool"}]`,
+	}
+	freshHist, err := json.Marshal([]ToolsetHistoryEntry{
+		{
+			At:          2,
+			AnchorMsgID: "m2-id",
+			AnchorOccur: 1,
+			AfterAnchor: 0,
+			State:       `[{"name":"fresh_tool"}]`,
+		},
+	})
+	require.NoError(t, err)
+	fresh.Attributes[histKey] = string(freshHist)
+
+	stale := New(WithUserMessage("m1"))
+	stale.AddMessage(m2)
+	staleHist, err := json.Marshal([]ToolsetHistoryEntry{
+		{
+			At:    1,
+			State: `[{"name":"early_tool"}]`,
+		},
+		{
+			At:    2,
+			State: `[{"name":"stale_tool"}]`,
+		},
+	})
+	require.NoError(t, err)
+	stale.Attributes = map[string]string{
+		stateKey: `[{"name":"stale_tool"}]`,
+		histKey:  string(staleHist),
+	}
+
+	fresh.MergeToolsetHistoryFrom(stale)
+
+	forkAt2, err := ForkSession(fresh, 2)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"fresh_tool"}]`, forkAt2.Attributes[stateKey],
+		"fresh entry at equal At must win over stale different-anchor entry")
+
+	forkAt1, err := ForkSession(fresh, 1)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"early_tool"}]`, forkAt1.Attributes[stateKey],
+		"earlier distinct-At entry from other session must still be preserved")
 }

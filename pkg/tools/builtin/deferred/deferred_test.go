@@ -976,7 +976,7 @@ func TestDeferredToolset_RebaseStateKeepsDirectActivationsOnly(t *testing.T) {
 	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "from_checkpoint"}, catalogNames(listed))
 	altSnap, err := alt.SnapshotState(ctx)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"name":"from_checkpoint","source":"source-b#0","direct":true}]`, altSnap)
+	assert.JSONEq(t, `[{"name":"from_checkpoint","source":"source-b#0","direct":true,"rev":1}]`, altSnap)
 
 	// When the newer direct activation is itself still pending (unlisted
 	// source-b after a restart), rebasing onto a direct checkpoint from
@@ -1274,7 +1274,108 @@ func TestDeferredToolset_DiscardedCallKeepsTheRestoreItTookUp(t *testing.T) {
 	dt.CommitCallState(ctx, "call_3")
 	snap, err = dt.SnapshotState(ctx)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"name":"x","source":"same#0"}]`, snap)
+	assert.JSONEq(t, `[{"name":"x","source":"same#0","rev":1}]`, snap)
+}
+
+// Reversing the precedence case: a slash command saved x on source-a (direct),
+// then after restarting with only source-b, a journaled run call replaced
+// pending source-a with active source-b and committed. RebaseState(cp) must
+// preserve source-b instead of letting the older pending source-a win.
+func TestDeferredToolset_RebaseStateKeepsNewerRecordedActivationOverOlderDirectPending(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dtA := New()
+	dtA.AddSource(&describedMockToolSet{
+		desc:        "source-a",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from A"}}},
+	}, true, nil)
+	_, err := dtA.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	rowSnap, err := dtA.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	dtB := New()
+	dtB.AddSource(&describedMockToolSet{
+		desc:        "source-b",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from B"}}},
+	}, true, nil)
+	require.NoError(t, dtB.RestoreState(ctx, rowSnap))
+	callCtx := tools.WithStateCallID(ctx, "call_b")
+	_, err = dtB.handleAddTool(callCtx, AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	dtB.CommitCallState(callCtx, "call_b")
+	cpSnap, err := dtB.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	resumed := New()
+	resumed.AddSource(&describedMockToolSet{
+		desc:        "source-b",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from B"}}},
+	}, true, nil)
+	require.NoError(t, resumed.RestoreState(ctx, rowSnap))
+	require.NoError(t, resumed.RebaseState(ctx, cpSnap))
+
+	listed, err := resumed.Tools(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, []string{ToolNameSearchTool, ToolNameAddTool, "x"}, catalogNames(listed))
+}
+
+// Re-confirming an already-direct tool with a slash command after a checkpoint
+// recorded another source bumps Rev so RebaseState keeps the fresh slash command.
+func TestDeferredToolset_RebaseStateKeepsReconfirmedDirectOverCheckpoint(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dtA := New()
+	dtA.AddSource(&describedMockToolSet{
+		desc:        "source-a",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from A"}}},
+	}, true, nil)
+	_, err := dtA.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	rowSnap, err := dtA.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	dtB := New()
+	dtB.AddSource(&describedMockToolSet{
+		desc:        "source-b",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from B"}}},
+	}, true, nil)
+	require.NoError(t, dtB.RestoreState(ctx, rowSnap))
+	callCtx := tools.WithStateCallID(ctx, "call_b")
+	_, err = dtB.handleAddTool(callCtx, AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	dtB.CommitCallState(callCtx, "call_b")
+	cpSnap, err := dtB.SnapshotState(ctx)
+	require.NoError(t, err)
+
+	// Source A comes back online alongside B; user confirms x with /activate on rowSnap,
+	// hitting outcomeAlreadyActive with wasDirect == true before ContinueStream rebases.
+	dtReconfirm := New()
+	dtReconfirm.AddSource(&describedMockToolSet{
+		desc:        "source-a",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from A"}}},
+	}, true, nil)
+	dtReconfirm.AddSource(&describedMockToolSet{
+		desc:        "source-b",
+		mockToolSet: &mockToolSet{toolList: []tools.Tool{{Name: "x", Description: "from B"}}},
+	}, true, nil)
+	require.NoError(t, dtReconfirm.RestoreState(ctx, rowSnap))
+	res, err := dtReconfirm.handleAddTool(tools.WithDirectActivation(ctx), AddToolArgs{Name: "x"})
+	require.NoError(t, err)
+	require.Contains(t, res.Output, "already active")
+	require.NoError(t, dtReconfirm.RebaseState(ctx, cpSnap))
+
+	listed, err := dtReconfirm.Tools(ctx)
+	require.NoError(t, err)
+	for _, tl := range listed {
+		if tl.Name == "x" {
+			assert.Equal(t, "from A", tl.Description)
+			return
+		}
+	}
+	t.Fatal("expected tool x to remain active from source A")
 }
 
 // Removing one declaration that shared an identity with another (e.g. two

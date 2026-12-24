@@ -183,20 +183,33 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	// the whole lifetime of its stream.
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
-	// Persist the root before tools can append root-owned state.
-	persistRoot := func(bool) error {
+	// Acquire the scope before persisting so any store-side toolset activations
+	// (e.g. slash commands run against another row) are hydrated into the scope
+	// and mirrored onto sess rather than overwritten by UpdateSession, carrying
+	// the store's toolset-history forward rather than re-anchoring on a stale
+	// sess snapshot. For a resumed run (continuing), keep the checkpoint
+	// authoritative while keeping any slash-command activations made since the
+	// session was read.
+	agents := r.teamAgents()
+	fresh, freshSeq := r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, agents, resume != nil)
+	persistRoot := func(changed bool) error {
+		// When fresh was loaded from store on a non-resumed stream, the session row
+		// already exists; persist only runtime-managed toolset attributes so a stale
+		// caller snapshot cannot overwrite concurrent Starred/Title/daw.* metadata.
+		if resume == nil && fresh != nil {
+			if changed {
+				r.persistMetadata(ctx, sess, "session", func(ctx context.Context, _ session.Store) error {
+					return r.persistToolsetAttributes(ctx, sess)
+				})
+			}
+			return nil
+		}
 		r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 			return store.UpdateSession(ctx, sess)
 		})
 		return nil
 	}
-	// Acquire the scope before persisting so any store-side toolset activations
-	// (e.g. slash commands run against another row) are hydrated into the scope
-	// and mirrored onto sess rather than overwritten by UpdateSession. For a
-	// resumed run (continuing), keep the checkpoint authoritative while keeping
-	// any slash-command activations made since the session was read.
-	r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, r.teamAgents(), resume != nil)
-	_ = r.storeWithLiveToolsetState(ctx, sess, false, persistRoot)
+	_ = r.storeWithLiveToolsetStateWithBase(ctx, sess, fresh, freshSeq, resume == nil, resume == nil, false, persistRoot)
 	go func() {
 		if rootStream {
 			defer r.activeRootStreams.Add(-1)

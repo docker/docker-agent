@@ -1,6 +1,7 @@
 package session
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"maps"
@@ -256,6 +257,138 @@ func (s *Session) AgentToolsetStateSnapshot(agentName string) (origin string, at
 		attrs[k] = v
 	}
 	return s.Origin, attrs
+}
+
+// MergeToolsetHistoryFrom copies any runtime-managed toolset-history entries
+// from other that are not yet present in s, preserving s's current snapshots
+// and existing history entries without truncating them.
+func (s *Session) MergeToolsetHistoryFrom(other *Session) {
+	if s == nil || other == nil || s == other {
+		return
+	}
+	_, otherAttrs := other.ToolsetStateSnapshot()
+	if len(otherAttrs) == 0 {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for k, rawOther := range otherAttrs {
+		if !strings.HasPrefix(k, ToolsetHistoryAttributePrefix) || rawOther == "" {
+			continue
+		}
+		var otherEntries []ToolsetHistoryEntry
+		if err := json.Unmarshal([]byte(rawOther), &otherEntries); err != nil || len(otherEntries) == 0 {
+			continue
+		}
+		if s.Attributes == nil {
+			s.Attributes = make(map[string]string)
+		}
+		var existing []ToolsetHistoryEntry
+		if rawSelf := s.Attributes[k]; rawSelf != "" {
+			_ = json.Unmarshal([]byte(rawSelf), &existing)
+		}
+		type historyPosKey struct {
+			At           int
+			AnchorMsgID  string
+			AnchorCallID string
+			AnchorOccur  int
+			AfterAnchor  int
+		}
+		posOf := func(e ToolsetHistoryEntry) historyPosKey {
+			return historyPosKey{
+				At:           e.At,
+				AnchorMsgID:  e.AnchorMsgID,
+				AnchorCallID: e.AnchorCallID,
+				AnchorOccur:  e.AnchorOccur,
+				AfterAnchor:  e.AfterAnchor,
+			}
+		}
+		type taggedEntry struct {
+			entry    ToolsetHistoryEntry
+			fromSelf int // 0 = from other, 1 = from s (authoritative on At ties)
+		}
+		seen := make(map[historyPosKey]struct{}, len(existing))
+		merged := make([]taggedEntry, 0, len(existing)+len(otherEntries))
+		for _, e := range existing {
+			seen[posOf(e)] = struct{}{}
+			merged = append(merged, taggedEntry{entry: e, fromSelf: 1})
+		}
+		added := false
+		for _, e := range otherEntries {
+			kPos := posOf(e)
+			if _, ok := seen[kPos]; ok {
+				continue
+			}
+			seen[kPos] = struct{}{}
+			merged = append(merged, taggedEntry{entry: e, fromSelf: 0})
+			added = true
+		}
+		if !added {
+			continue
+		}
+		slices.SortStableFunc(merged, func(a, b taggedEntry) int {
+			if c := cmp.Compare(a.entry.At, b.entry.At); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.fromSelf, b.fromSelf)
+		})
+		sorted := make([]ToolsetHistoryEntry, len(merged))
+		for i, t := range merged {
+			sorted[i] = t.entry
+		}
+		if encoded, err := json.Marshal(sorted); err == nil {
+			s.Attributes[k] = string(encoded)
+		}
+	}
+}
+
+// PreserveStoreMetadataFrom copies persisted non-toolset metadata (such as
+// Title, Starred, token/cost totals, and host-owned attributes like daw.*) from
+// an authoritative store snapshot onto s, so starting a stream or run
+// transaction from a stale caller copy does not overwrite or resurrect store metadata.
+func (s *Session) PreserveStoreMetadataFrom(other *Session) {
+	if s == nil || other == nil || s == other {
+		return
+	}
+
+	other.mu.RLock()
+	otherTitle := other.Title
+	otherStarred := other.Starred
+	otherInput, otherOutput := other.InputTokens, other.OutputTokens
+	otherCost := other.Cost
+	var otherAttrs map[string]string
+	if len(other.Attributes) > 0 {
+		otherAttrs = make(map[string]string, len(other.Attributes))
+		for k, v := range other.Attributes {
+			if !IsToolsetAttributeKey(k) {
+				otherAttrs[k] = v
+			}
+		}
+	}
+	other.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.Starred = otherStarred
+	s.Title = otherTitle
+	s.InputTokens = max(s.InputTokens, otherInput)
+	s.OutputTokens = max(s.OutputTokens, otherOutput)
+	s.Cost = max(s.Cost, otherCost)
+
+	for k := range s.Attributes {
+		if !IsToolsetAttributeKey(k) {
+			delete(s.Attributes, k)
+		}
+	}
+	for k, v := range otherAttrs {
+		if s.Attributes == nil {
+			s.Attributes = make(map[string]string, len(otherAttrs))
+		}
+		s.Attributes[k] = v
+	}
 }
 
 // ToolsetAttributeUpdater persists runtime-managed toolset attributes for a

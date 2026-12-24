@@ -97,6 +97,11 @@ type activationState struct {
 	// tools.WithDirectActivation, as a slash command does. RebaseState keeps
 	// them over a run checkpoint that predates them.
 	direct map[string]struct{}
+	// rev records the causal revision of each tool's binding (bumped when a
+	// direct command activates/claims it or a journaled call commits it) so
+	// RebaseState can tell whether a stored pending direct entry predates or
+	// follows the checkpoint's activation.
+	rev map[string]uint64
 }
 
 func newActivationState() *activationState {
@@ -106,6 +111,7 @@ func newActivationState() *activationState {
 		pendingRestore:   make(map[string]string),
 		uncommittedCalls: make(map[string]map[string]struct{}),
 		direct:           make(map[string]struct{}),
+		rev:              make(map[string]uint64),
 	}
 }
 
@@ -133,6 +139,8 @@ type persistedActivation struct {
 	Source string `json:"source,omitempty"`
 	// Direct marks an activation made outside a run's tool calls.
 	Direct bool `json:"direct,omitempty"`
+	// Rev tracks the binding revision across checkpoints and saved rows.
+	Rev uint64 `json:"rev,omitempty"`
 }
 
 func New() *ToolSet {
@@ -214,6 +222,7 @@ func (d *ToolSet) SnapshotState(ctx context.Context) (string, error) {
 			Name:   name,
 			Source: byName[name],
 			Direct: direct,
+			Rev:    state.rev[name],
 		})
 	}
 
@@ -265,6 +274,9 @@ func stateFromActivations(entries []persistedActivation) *activationState {
 		if entry.Direct {
 			state.direct[entry.Name] = struct{}{}
 		}
+		if entry.Rev > 0 {
+			state.rev[entry.Name] = entry.Rev
+		}
 	}
 	return state
 }
@@ -289,11 +301,15 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 	next := stateFromActivations(entries)
 	if prev := d.stateLocked(ctx); prev != nil {
 		for name := range prev.direct {
+			if next.rev[name] > prev.rev[name] {
+				continue
+			}
 			if tool, ok := prev.activatedTools[name]; ok && len(prev.uncommittedCalls[name]) == 0 {
 				delete(next.pendingRestore, name)
 				next.activatedTools[name] = tool
 				next.activatedBy[name] = prev.activatedBy[name]
 				next.direct[name] = struct{}{}
+				next.rev[name] = max(next.rev[name], prev.rev[name])
 				continue
 			}
 			if source, ok := prev.pendingRestore[name]; ok {
@@ -301,10 +317,12 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 					next.pendingRestore[name] = source
 				}
 				next.direct[name] = struct{}{}
+				next.rev[name] = max(next.rev[name], prev.rev[name])
 				continue
 			}
-			if _, pending := next.pendingRestore[name]; pending {
+			if _, pending := next.pendingRestore[name]; pending && len(prev.uncommittedCalls[name]) == 0 {
 				next.direct[name] = struct{}{}
+				next.rev[name] = max(next.rev[name], prev.rev[name])
 			}
 		}
 	}
@@ -804,6 +822,8 @@ func (d *ToolSet) CommitCallState(ctx context.Context, callID string) {
 		if _, ok := callers[callID]; ok {
 			delete(state.uncommittedCalls, name)
 			delete(state.pendingRestore, name)
+			delete(state.direct, name)
+			state.rev[name]++
 		}
 	}
 }
@@ -858,6 +878,7 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 		tool    tools.Tool
 	)
 	if state != nil {
+		_, wasDirect := state.direct[args.Name]
 		outcome, tool = d.activateFromLocked(state, args.Name, "")
 		switch {
 		case callID == "":
@@ -866,6 +887,9 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 			}
 			if outcome == outcomeAlreadyActive {
 				delete(state.uncommittedCalls, args.Name)
+			}
+			if outcome == outcomeActivated || (outcome == outcomeAlreadyActive && (!wasDirect || tools.IsDirectActivation(ctx))) {
+				state.rev[args.Name]++
 			}
 		case outcome == outcomeActivated || (outcome == outcomeAlreadyActive && len(state.uncommittedCalls[args.Name]) > 0):
 			// A run's call keeps any pending restore until a call for this
@@ -879,6 +903,9 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 		state.activatedTools[args.Name] = found
 		state.activatedBy[args.Name] = sourceID
 		state.addUncommittedCall(args.Name, callID)
+		if callID == "" {
+			state.rev[args.Name]++
+		}
 		outcome = outcomeActivated
 		tool = found
 	} else {

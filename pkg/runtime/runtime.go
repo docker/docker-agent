@@ -279,10 +279,11 @@ type LocalRuntime struct {
 	sessionStore         session.Store
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
-	runs           session.RunStore
-	toolsetScopeMu sync.Mutex
-	toolsetScopes  map[string]*sessionToolsetScope
-	toolsetSaveSeq atomic.Uint64
+	runs               session.RunStore
+	toolsetScopeMu     sync.Mutex
+	toolsetScopes      map[string]*sessionToolsetScope
+	toolsetSaveSeq     atomic.Uint64
+	beforeScopeAcquire func() // test hook between needsFreshHydration and toolsetScopeMu.Lock
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
