@@ -33,7 +33,7 @@ func TestTemplateExpanderAtEachAttempt(t *testing.T) {
 	tool.client = client
 	assert.Empty(t, expander.calls)
 	for range 2 {
-		verdict, _, _ := tool.attempt(t.Context(), SendArgs{Message: "hello"})
+		verdict, _, _, _ := tool.attempt(t.Context(), SendArgs{Message: "hello"})
 		assert.Equal(t, delivered, verdict)
 	}
 	assert.Equal(t, []string{"url", "headers", "url", "headers"}, expander.calls)
@@ -53,7 +53,7 @@ func TestNilTemplateExpander(t *testing.T) {
 			t.Parallel()
 			tool := New(latest.WebhookToolConfig{URL: "https://example.com"}, tc.expander, time.Second)
 			tool.client = &fakeDoer{}
-			verdict, _, _ := tool.attempt(t.Context(), SendArgs{Message: "hello"})
+			verdict, _, _, _ := tool.attempt(t.Context(), SendArgs{Message: "hello"})
 			assert.Equal(t, delivered, verdict)
 			t.Run("nil receiver panics", func(t *testing.T) {
 				if runtime.GOOS == "windows" {
