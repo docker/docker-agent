@@ -199,12 +199,7 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 		return store.UpdateSession(ctx, sess)
 	})
-	go func() {
-		if rootStream {
-			defer r.activeRootStreams.Add(-1)
-		}
-		r.runStreamLoop(ctx, sess, entry, resume, events)
-	}()
+	go r.runStreamLoop(ctx, sess, entry, resume, events)
 	return events
 }
 
@@ -299,6 +294,12 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				// did not end as far as the store knows.
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
+		}
+		// Idle from here on, before StreamStopped says so: nothing reads the
+		// steer queue any more, and session-end hooks can hold up the
+		// teardown. A recall must wake the embedder instead.
+		if !sess.IsSubSession() {
+			r.activeRootStreams.Add(-1)
 		}
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {

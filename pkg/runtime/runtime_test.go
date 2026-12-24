@@ -686,6 +686,69 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
 }
 
+// A recall that arrives once the consumer has seen StreamStopped must wake it,
+// even while a session-end hook still holds up the teardown: nothing reads the
+// steer queue until the next run.
+func TestRecallWakesEmbedderDuringStreamTeardown(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build()}
+	root := agent.New("root", "You are a test agent",
+		agent.WithModel(prov),
+		agent.WithHooks(&hooks.Config{
+			SessionEnd: []hooks.Hook{{Type: hooks.HookTypeBuiltin, Command: "test_block_session_end"}},
+		}),
+	)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	inHook, release := make(chan struct{}), make(chan struct{})
+	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_block_session_end",
+		func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			close(inHook)
+			<-release
+			return nil, nil
+		}))
+	rt.buildHooksExecutors()
+
+	var woken []QueuedMessage
+	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		woken = append(woken, msg)
+		return true
+	})
+
+	var stopped bool
+	for ev := range rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi"))) {
+		if _, ok := ev.(*StreamStoppedEvent); !ok {
+			continue
+		}
+		stopped = true
+		<-inHook
+		err = rt.recall(t.Context(), QueuedMessage{Content: "job finished"})
+		close(release)
+	}
+
+	require.True(t, stopped)
+	require.NoError(t, err)
+	assert.Equal(t, []QueuedMessage{{Content: "job finished", Recall: true}}, woken)
+	assert.Zero(t, rt.QueueStatus().SteerDepth, "the recall must not wait in the steer queue")
+}
+
+// The end of a sub-session must not make its root look idle.
+func TestSubSessionEndKeepsRootStreamActive(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build()}
+	root := agent.New("root", "You are a test agent", agent.WithModel(prov))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	rt.activeRootStreams.Store(1)
+
+	for range rt.RunStream(t.Context(), session.New(session.WithUserMessage("hi"), session.WithParentID("parent"))) {
+	}
+	assert.Equal(t, int32(1), rt.activeRootStreams.Load())
+}
+
 func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
 	t.Parallel()
 
