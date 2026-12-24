@@ -63,41 +63,33 @@ func (r *LocalRuntime) runSkillFork(ctx context.Context, sess *session.Session, 
 		return errResult, nil
 	}
 
-	// Open the span before any pre-delegation work so model resolution
-	// (inside WithAgentModel) is recorded under the invoke_workflow span
-	// rather than the parent session span.
-	//
-	// Skills are workflow-shaped (a coordinated process the agent
-	// orchestrates), so the GenAI semconv `invoke_workflow` operation
-	// applies. Emit it via gen_ai.* attrs alongside the legacy keys
-	// for back-compat.
-	skillAttrs := []attribute.KeyValue{
-		attribute.String(genai.AttrOperationName, genai.OperationInvokeWorkflow),
-		attribute.String(genai.AttrWorkflowName, prepared.SkillName),
-		attribute.String(genai.AttrAgentNameRuntime, ca),
-		attribute.String(genai.AttrConversationID, sess.ID),
-	}
+	// GenAI semconv describes a skill as a refinement of the tool call that
+	// uses it: run_skill names its execute_tool span after the skill. A
+	// slash command has no tool call, so it gets a span of its own, opened
+	// before model resolution (inside WithAgentModel) so that is under it.
+	skillAttrs := []attribute.KeyValue{attribute.String(genai.AttrSkillName, prepared.SkillName)}
 	if genai.EmitLegacyAttributes() {
+		skillAttrs = append(skillAttrs, attribute.String("skill", prepared.SkillName))
+	}
+	if toolRuntime != nil {
+		span := r.toolSpan(ctx)
+		span.SetName(genai.OperationExecuteTool + " " + skills.ToolNameRunSkill + " " + prepared.SkillName)
+		span.SetAttributes(skillAttrs...)
+	} else {
 		skillAttrs = append(skillAttrs,
-			attribute.String("agent", ca),
-			attribute.String("skill", prepared.SkillName),
-			attribute.String("session.id", sess.ID),
+			attribute.String(genai.AttrAgentNameRuntime, ca),
+			attribute.String(genai.AttrConversationID, sess.ID),
 		)
+		if genai.EmitLegacyAttributes() {
+			skillAttrs = append(skillAttrs,
+				attribute.String("agent", ca),
+				attribute.String("session.id", sess.ID),
+			)
+		}
+		var span trace.Span
+		ctx, span = r.startSpan(ctx, "runtime.skill", trace.WithAttributes(skillAttrs...))
+		defer span.End()
 	}
-	// Span name follows the GenAI agent semconv pattern
-	// `invoke_workflow {workflow.name}` so spec-aware backends
-	// classify the span as a workflow invocation. SpanKindInternal is
-	// passed explicitly per spec rather than relying on the SDK
-	// default — keeps intent clear and immune to default changes.
-	spanName := genai.OperationInvokeWorkflow
-	if prepared.SkillName != "" {
-		spanName = genai.OperationInvokeWorkflow + " " + prepared.SkillName
-	}
-	ctx, span := r.startSpan(ctx, spanName,
-		trace.WithSpanKind(trace.SpanKindInternal),
-		trace.WithAttributes(skillAttrs...),
-	)
-	defer span.End()
 
 	if err := confirmForkStartup(ctx, sess, prepared, toolRuntime); err != nil {
 		return tools.ResultError(err.Error()), nil

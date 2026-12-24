@@ -562,15 +562,15 @@ func (c *call) note(err error) {
 
 // process takes the call through approval and runs its tool.
 func (c *call) process(ctx context.Context) CallOutcome {
-	// gen_ai.* attributes are always emitted (spec-compliant). Legacy
-	// attribute names are added only when the OTel stability flag is
-	// at its default — `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental`
-	// drops the legacy keys. Tool type is "function" because every tool
-	// presented here is an LLM-callable function (transfer_task /
-	// handoff are runtime-managed but still appear as functions to the
-	// model).
+	// This span covers approval and hooks around the call. It carries no
+	// gen_ai.operation.name: the execute_tool span is the one invoke opens
+	// when the tool runs, so a call is counted once. Legacy attribute
+	// names are added only when the OTel stability flag is at its default —
+	// `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental` drops the
+	// legacy keys. Tool type is "function" because every tool presented
+	// here is an LLM-callable function (transfer_task / handoff are
+	// runtime-managed but still appear as functions to the model).
 	attrs := []attribute.KeyValue{
-		attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
 		attribute.String(genai.AttrToolName, c.tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, c.tc.ID),
@@ -1339,7 +1339,7 @@ func (d *Dispatcher) RunOutOfBand(ctx context.Context, sess *session.Session, tc
 // returned [CallOutcome].
 func (c *call) runToolset(ctx context.Context) (*tools.ToolCallResult, CallOutcome) {
 	c.hookFollows = c.d.Hooks != nil
-	res, nestedStop := c.invoke(ctx, "runtime.tool.handler", func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
+	res, nestedStop := c.invoke(ctx, func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
 		res, err := c.tool.Handler(ctx, c.tc, callRuntime{c})
 		return res, 0, err
 	})
@@ -1356,7 +1356,7 @@ func (c *call) runToolset(ctx context.Context) (*tools.ToolCallResult, CallOutco
 // configurable tools. The approval-phase hooks and tool_response_transform
 // still do.
 func (c *call) runHandler(ctx context.Context, handler ToolHandler) CallOutcome {
-	_, stop := c.invoke(ctx, "runtime.tool.handler.runtime", func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
+	_, stop := c.invoke(ctx, func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
 		start := time.Now()
 		res, err := handler(ctx, c.sess, c.tc, callRuntime{c})
 		return res, time.Since(start), err
@@ -1501,19 +1501,23 @@ func (r callRuntime) Supports(capability tools.Capability) bool {
 // translation, and session message persistence. It is the only place a
 // model-requested tool call runs; nested RunTool invocations and Gate
 // actions run outside it.
-func (c *call) invoke(ctx context.Context, spanName string, exec func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error)) (*tools.ToolCallResult, *StopRunError) {
+func (c *call) invoke(ctx context.Context, exec func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error)) (*tools.ToolCallResult, *StopRunError) {
 	attrs := []attribute.KeyValue{
 		attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
 		attribute.String(genai.AttrToolName, c.tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, c.tc.ID),
+		attribute.String(genai.AttrAgentName, c.a.Name()),
 		attribute.String(genai.AttrAgentNameRuntime, c.a.Name()),
 		attribute.String(genai.AttrConversationID, c.sess.ID),
 	}
 	attrs = append(attrs, genai.LegacyToolAttributes(
 		c.tc.Function.Name, string(c.tc.Type), c.a.Name(), c.sess.ID, c.tc.ID,
 	)...)
-	ctx, span := c.d.startSpan(ctx, spanName, trace.WithAttributes(attrs...))
+	ctx, span := c.d.startSpan(ctx, genai.OperationExecuteTool+" "+c.tc.Function.Name,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attrs...),
+	)
 	defer span.End()
 
 	// gen_ai.tool.call.arguments capture is gated on the same opt-in as

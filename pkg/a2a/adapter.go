@@ -54,19 +54,11 @@ func newDockerAgentAdapter(t *team.Team, agentName string, sessStore session.Sto
 // runDockerAgent executes a docker agent and returns ADK session events
 func runDockerAgent(ctx agent.InvocationContext, t *team.Team, agentName string, a *dagent.Agent, sessStore session.Store, safety servesafety.Resolved, workingDir string, reg *approvalRegistry) iter.Seq2[*adksession.Event, error] {
 	return func(yield func(*adksession.Event, error) bool) {
-		// Decorate the inbound `a2a.message` SERVER span (created by
-		// otelhttp.NewHandler in server.go) with the GenAI semconv
-		// invoke_agent shape so dashboards can recognise A2A traffic as
-		// agent invocations rather than generic JSON-RPC POSTs. The
-		// runtime.session span we open below is the child that records
-		// the actual work; this annotation makes the parent searchable
-		// via gen_ai.operation.name="invoke_agent".
+		// Name the agent on the inbound SERVER span (otelhttp.NewHandler in
+		// server.go). The run itself is the invoke_agent span the runtime
+		// opens: marking this one invoke_agent too would count it twice.
 		if span := trace.SpanFromContext(ctx); span.IsRecording() {
-			span.SetAttributes(
-				attribute.String(cgenai.AttrOperationName, cgenai.OperationInvokeAgent),
-				attribute.String(cgenai.AttrAgentName, agentName),
-				attribute.String(cgenai.AttrAgentNameRuntime, agentName),
-			)
+			span.SetAttributes(attribute.String(cgenai.AttrAgentNameRuntime, agentName))
 		}
 
 		// Extract user message from the ADK context

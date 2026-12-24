@@ -826,6 +826,17 @@ func TestRouting_FollowUpStreamStartRecordsEntryAgent(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 	assert.Equal(t, []string{"root", "root"}, sessionSpanAgents, "both runtime.session spans must be attributed to root")
 
+	// The run is the agent the route picked, not the entry agent.
+	var runs []string
+	for _, sp := range exporter.GetSpans() {
+		for _, attr := range sp.Attributes {
+			if string(attr.Key) == genai.AttrOperationName && attr.Value.AsString() == genai.OperationInvokeAgent {
+				runs = append(runs, sp.Name)
+			}
+		}
+	}
+	assert.Equal(t, []string{"invoke_agent specialist", "invoke_agent clarifier"}, runs)
+
 	// Pinned children still keep their own session-local attribution.
 	pinned := session.New(session.WithAgentName("specialist"))
 	assert.Equal(t, "specialist", f.rt.streamStartAgentName(pinned))

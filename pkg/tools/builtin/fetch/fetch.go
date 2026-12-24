@@ -90,7 +90,7 @@ func (h *fetchHandler) CallTool(ctx context.Context, params ToolArgs) (*tools.To
 		return nil, errors.New("at least one URL is required")
 	}
 
-	// Decorate the active runtime.tool.handler span with the requested
+	// Decorate the active execute_tool span with the requested
 	// URLs. Strip query params and userinfo first: query strings often
 	// carry signed-URL tokens, OAuth codes, or session IDs, and userinfo
 	// carries credentials inline. The path stays intact so dashboards
