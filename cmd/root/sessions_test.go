@@ -139,6 +139,35 @@ func TestSessionsDiff_FailOnDivergence(t *testing.T) {
 	assert.Contains(t, out, "First divergence")
 }
 
+func TestSessionsDiff_RelativeRefsOnCommandLine(t *testing.T) {
+	t.Parallel()
+
+	dbPath, _, _ := diffFixture(t)
+	for _, tt := range []struct {
+		args    []string
+		wantErr string
+	}{
+		{args: []string{"-1", "-2", "--session-db", dbPath}},
+		{args: []string{"--session-db", dbPath, "-2", "-1"}},
+		{args: []string{"-1", "-2", "-x"}, wantErr: "unknown flag: -x"},
+		{args: []string{"-1", "-2", "--nope"}, wantErr: "unknown flag: --nope"},
+		{args: []string{"-1"}, wantErr: "accepts 2 arg(s), received 1"},
+	} {
+		var out bytes.Buffer
+		cmd := newSessionsDiffCmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(tt.args)
+		err := cmd.ExecuteContext(t.Context())
+		if tt.wantErr != "" {
+			require.EqualError(t, err, tt.wantErr)
+			continue
+		}
+		require.NoError(t, err)
+		assert.Contains(t, out.String(), "First divergence")
+	}
+}
+
 // References go through ResolveSessionID like every other session command, so
 // "compare my last two runs" works.
 func TestSessionsDiff_ResolvesRelativeAndPrefixRefs(t *testing.T) {
