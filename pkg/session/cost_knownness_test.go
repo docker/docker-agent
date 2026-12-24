@@ -125,10 +125,10 @@ func TestSideUsageCostKnownness(t *testing.T) {
 					child.AddEvaluation(&Evaluation{ID: "eval", Cost: tc.cost})
 				}
 				assert.Equal(t, tc.unpriced, child.HasUnpricedUsage())
-				assert.Equal(t, tc.total, child.TotalCost())
+				assert.InDelta(t, tc.total, child.TotalCost(), 1e-9)
 				root.AddLiveSubSession(child)
 				assert.Equal(t, tc.unpriced, root.HasUnpricedUsage())
-				assert.Equal(t, tc.total, root.TotalCost())
+				assert.InDelta(t, tc.total, root.TotalCost(), 1e-9)
 			})
 		}
 	}
