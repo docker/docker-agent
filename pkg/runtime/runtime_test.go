@@ -373,8 +373,7 @@ func hasEventType(t *testing.T, events []Event, target Event) bool {
 	return false
 }
 
-// assertEventsEqual compares two event slices, ignoring timestamps.
-// Timestamps are inherently non-deterministic in tests.
+// assertEventsEqual compares events with nondeterministic fields normalized.
 func assertEventsEqual(t *testing.T, expected, actual []Event) {
 	t.Helper()
 
@@ -389,7 +388,17 @@ func assertEventsEqual(t *testing.T, expected, actual []Event) {
 		clearTimestamps(expected[i])
 		clearTimestamps(actual[i])
 
-		// IDs are random; compare chunk content while requiring identified streams.
+		// Stream IDs are generated per run and covered by the lifecycle tests.
+		if expectedType == actualType {
+			want := reflect.ValueOf(expected[i]).Elem().FieldByName("StreamID")
+			if want.IsValid() {
+				got := reflect.ValueOf(actual[i]).Elem().FieldByName("StreamID")
+				require.NotEmpty(t, got.String())
+				want.SetString(got.String())
+			}
+		}
+
+		// IDs are random; compare chunk content while requiring identified messages.
 		switch e := actual[i].(type) {
 		case *AgentChoiceEvent:
 			require.NotEmpty(t, e.MessageID)
@@ -436,6 +445,16 @@ func mockTurnInfo(sessionID string) *AgentInfoEvent {
 	return &AgentInfoEvent{Type: "agent_info", SessionID: sessionID, AgentName: "root", Model: "test/mock-model", AgentContext: newAgentContext("root")}
 }
 
+func initialUserMessageEvent(t *testing.T, sess *session.Session, content string) Event {
+	t.Helper()
+	messages := sess.GetAllMessages()
+	require.NotEmpty(t, messages)
+	event := UserMessage(content, sess.ID, nil, 0).(*UserMessageEvent)
+	event.MessageID = messages[0].Message.MessageID
+	require.NotEmpty(t, event.MessageID)
+	return event
+}
+
 func TestSimple(t *testing.T) {
 	t.Parallel()
 
@@ -459,13 +478,13 @@ func TestSimple(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
 		AgentChoice("root", sess.ID, "Hello"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 3, OutputTokens: 2},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -501,7 +520,7 @@ func TestMultipleContentChunks(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Please greet me", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Please greet me"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -511,7 +530,7 @@ func TestMultipleContentChunks(t *testing.T) {
 		AgentChoice("root", sess.ID, "are "),
 		AgentChoice("root", sess.ID, "you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 8, OutputTokens: 12},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -545,7 +564,7 @@ func TestWithReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -553,7 +572,7 @@ func TestWithReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should respond politely."),
 		AgentChoice("root", sess.ID, "Hello, how can I help you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 10, OutputTokens: 15},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -588,7 +607,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 	expectedEvents := []Event{
 		TeamInfo([]AgentDetails{{Name: "root", Provider: "test", Model: "mock-model", ExecutionCapabilities: nativeExecutionProfile()}}, "root"),
 		ToolsetInfo(0, false, "root"),
-		UserMessage("Hi there", sess.ID, nil, 0),
+		initialUserMessageEvent(t, sess, "Hi there"),
 		StreamStarted(sess.ID, "root"),
 		ToolsetInfo(0, false, "root"),
 		mockTurnInfo(sess.ID),
@@ -597,7 +616,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should be friendly"),
 		AgentChoice("root", sess.ID, " How can I help you today?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 15, OutputTokens: 20},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -659,13 +678,30 @@ func TestRecallUsesSteerWhileRootStreamActive(t *testing.T) {
 		return true
 	})
 
-	recall := QueuedMessage{Content: "job finished"}
-	require.NoError(t, rt.recall(t.Context(), recall))
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
 	assert.False(t, handlerCalled)
 
 	got, ok := rt.steerQueue.Dequeue(t.Context())
 	require.True(t, ok)
-	assert.Equal(t, recall, got)
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+}
+
+func TestRecallHandlerReceivesRecallProvenance(t *testing.T) {
+	t.Parallel()
+
+	rt := &LocalRuntime{steerQueue: NewInMemoryMessageQueue(1)}
+	var got QueuedMessage
+	rt.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+		got = msg
+		return true
+	})
+
+	require.NoError(t, rt.recall(t.Context(), QueuedMessage{Content: "job finished"}))
+	assert.Equal(t, QueuedMessage{Content: "job finished", Recall: true}, got)
+
+	ctx := WithRecall(t.Context(), true)
+	assert.True(t, IsRecall(ctx))
+	assert.False(t, IsRecall(WithRecall(ctx, false)))
 }
 
 func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
@@ -710,6 +746,8 @@ func TestProcessToolCallsRecallEnqueuesSteeringMessage(t *testing.T) {
 		}
 	}
 	assert.True(t, sawRecall, "recall message should be emitted as a steered user message")
+	msgs := sess.GetAllMessages()
+	assert.True(t, msgs[len(msgs)-1].Message.Recall, "steered recall must keep its provenance in the session")
 }
 
 // TestXMLToolCallFallback verifies that <tool_call> blocks in text content
@@ -5271,4 +5309,16 @@ func TestEmptyTurnWarning(t *testing.T) {
 		got := emptyTurnWarning(res, true, "test/model", chat.FinishReasonNull)
 		assert.Contains(t, got, "empty response")
 	})
+}
+
+func TestUpdateSessionTitleBeforeFirstTurn(t *testing.T) {
+	t.Parallel()
+	store := session.NewInMemorySessionStore()
+	rt := &LocalRuntime{sessionStore: store}
+	sess := session.New()
+	require.NoError(t, rt.UpdateSessionTitle(t.Context(), sess, "New task"))
+	got, err := store.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	assert.Equal(t, session.TitleState{Title: "New task", Source: session.TitleSourceManual, Version: 1}, got.TitleState())
+	assert.Equal(t, got.TitleState(), sess.TitleState())
 }

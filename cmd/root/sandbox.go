@@ -137,7 +137,7 @@ func runInSandbox(ctx context.Context, cmd *cobra.Command, args []string, runCon
 	// sandbox proxy's sbx-login injection instead of forwarding a token.
 	// Without the kit those requests cannot authenticate at all, so a
 	// write failure is fatal.
-	loginKit, err := sandbox.LoginKit(runConfig.ModelsGateway, opts.Workload != "")
+	loginKit, err := backend.LoginKit(ctx, runConfig.ModelsGateway, opts)
 	if err != nil {
 		return fmt.Errorf("configuring gateway authentication for the sandbox: %w", err)
 	}
@@ -322,6 +322,7 @@ func dockerAgentArgs(cmd *cobra.Command, args []string, configDir string, alias 
 		"models-gateway": true,
 		"cache-dir":      true,
 		"data-dir":       true,
+		"log-file":       true, // Keep --debug, but let the guest open its own log.
 		"working-dir":    true,
 	}
 

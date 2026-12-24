@@ -22,6 +22,7 @@ export interface AddSummaryRequest {
   tokens?: number;
   first_kept_entry?: number;
   cost?: number;
+  unpriced?: boolean;
   model?: string;
   usage?: Usage;
 }
@@ -227,12 +228,16 @@ export interface SessionResponse {
   output_tokens: number;
   working_dir?: string;
   permissions?: PermissionsConfig;
+  cost?: number;
+  unpriced?: boolean;
 }
 
 /** Go: pkg/api/types.go SessionSnapshotResponse */
 export interface SessionSnapshotResponse {
   id: string;
   title: string;
+  title_version?: number;
+  title_source?: string;
   created_at: string;
   working_dir?: string;
   messages: SessionMessage[] | null;
@@ -245,6 +250,7 @@ export interface SessionSnapshotResponse {
   agent?: string;
   last_event_seq: number;
   cost: number;
+  unpriced?: boolean;
 }
 
 /** Go: pkg/api/types.go SessionStatusResponse */
@@ -304,6 +310,8 @@ export interface UpdateSessionTitleRequest {
 export interface UpdateSessionTitleResponse {
   id: string;
   title: string;
+  title_version?: number;
+  title_source?: string;
 }
 
 /** Go: pkg/api/types.go UpdateSessionTokensRequest */

@@ -18,6 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/app/export"
 	"github.com/docker/docker-agent/pkg/app/transcript"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -25,6 +26,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/artifacts"
 	"github.com/docker/docker-agent/pkg/runtime/eventmerge"
@@ -40,8 +42,11 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
-type titleGenerator interface {
-	Generate(ctx context.Context, sessionID string, userMessages []string) (string, error)
+type activeTitleJob struct {
+	cancel   context.CancelFunc
+	showSpin bool
+	manual   bool
+	version  int64
 }
 
 type App struct {
@@ -61,10 +66,13 @@ type App struct {
 	currentAgentModel      string                      // Tracks the current agent's model ID from AgentInfoEvent
 	exitAfterFirstResponse bool                        // Exit TUI after first assistant response completes
 	readOnly               bool                        // When true, no new messages can be sent to the LLM
-	titleGenerating        atomic.Bool                 // True when title generation is in progress
-	titleGen               titleGenerator              // Title generator for local runtime (nil for remote)
+	titleGen               sessiontitle.Source         // Title generator for local runtime (nil for remote)
+	titleMu                sync.Mutex                  // Guards job replacement and title commits
+	titleJobs              map[string]*activeTitleJob  // Active local title generation/refinement jobs by session ID
 	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
-	streamGuard            sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	streamGuardMu          sync.RWMutex
+	streamGuard            sync.Locker                                   // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	onSessionChange        func(context.Context, *App, *session.Session) // Invoked when NewSession/ReplaceSession switches a.session so an attached SessionManager can rebind its RuntimeAttachment
 
 	eventGeneration atomic.Uint64
 	startOnce       sync.Once
@@ -97,9 +105,7 @@ func WithExitAfterFirstResponse() Opt {
 	}
 }
 
-// WithQueuedMessages sets messages to be queued after the first message is sent.
-// These messages will be delivered to the TUI as SendMsg events, which the
-// chat page will queue and process sequentially after each agent response.
+// WithQueuedMessages supplies the remaining startup prompts in command-line order.
 func WithQueuedMessages(msgs []string) Opt {
 	return func(a *App) {
 		a.queuedMessages = msgs
@@ -108,7 +114,7 @@ func WithQueuedMessages(msgs []string) Opt {
 
 // WithTitleGenerator sets the title generator for local title generation.
 // If not set, title generation will be handled by the runtime (for remote) or skipped.
-func WithTitleGenerator(gen titleGenerator) Opt {
+func WithTitleGenerator(gen sessiontitle.Source) Opt {
 	if concrete, ok := gen.(*sessiontitle.Generator); ok && concrete == nil {
 		gen = nil
 	}
@@ -149,7 +155,37 @@ func WithSnapshotController(c builtins.SnapshotController) Opt {
 // is safe.
 func WithStreamGuard(l sync.Locker) Opt {
 	return func(a *App) {
-		a.streamGuard = l
+		a.SetStreamGuard(l)
+	}
+}
+
+// WithOnSessionChange registers a hook called whenever NewSession or
+// ReplaceSession switches the App's active session. Callers that attach the
+// App to a SessionManager use it to rebind the RuntimeAttachment, stream
+// guard, and control-plane registrations to the new session.
+func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
+	return func(a *App) {
+		a.onSessionChange = fn
+	}
+}
+
+// SetStreamGuard replaces the stream guard held around direct RunStream calls
+// and title persistence.
+func (a *App) SetStreamGuard(l sync.Locker) {
+	a.streamGuardMu.Lock()
+	defer a.streamGuardMu.Unlock()
+	a.streamGuard = l
+}
+
+func (a *App) currentStreamGuard() sync.Locker {
+	a.streamGuardMu.RLock()
+	defer a.streamGuardMu.RUnlock()
+	return a.streamGuard
+}
+
+func (a *App) notifySessionChange(ctx context.Context, sess *session.Session) {
+	if a.onSessionChange != nil {
+		a.onSessionChange(ctx, a, sess)
 	}
 }
 
@@ -254,51 +290,40 @@ func (a *App) Start(ctx context.Context) {
 	})
 }
 
+// StartupInput lets the TUI capture a local command before tab restoration replaces the session.
+func (a *App) StartupInput() (input, attachment string, queued []string) {
+	if a.firstMessage == nil {
+		return "", "", nil
+	}
+	return *a.firstMessage, a.firstMessageAttach, a.queuedMessages
+}
+
 func (a *App) SendFirstMessage() tea.Cmd {
 	if a.firstMessage == nil {
 		return nil
 	}
 
-	cmds := []tea.Cmd{
-		func() tea.Msg {
-			// Use the shared PrepareSessionUserMessage function for consistent attachment and session state handling
-			userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, a.session, *a.firstMessage, a.firstMessageAttach)
-			if err != nil {
-				slog.Error("Failed to prepare first message", "error", err)
-				return nil
-			}
-			if userMsg == nil {
-				// Agent-only command with no content - agent switched but no message to send
-				return nil
-			}
-			// Inherit the attachment in any sub-session created by this turn.
-			a.session.AddAttachedFile(attachedPath)
-
-			// If the message has multi-content (attachments), we need to handle it specially
-			if len(userMsg.Message.MultiContent) > 0 {
-				return messages.SendAttachmentMsg{
-					Content: userMsg,
-				}
-			}
-
-			return messages.SendMsg{
-				Content: userMsg.Message.Content,
-			}
-		},
+	input, attachment, queued := a.StartupInput()
+	sess := a.session
+	return func() tea.Msg {
+		pending := messages.StartupPromptsMsg{SessionID: sess.ID, Prompts: queued}
+		userMsg, attachedPath, err := cli.PrepareSessionUserMessage(a.ctx(), a.runtime, sess, input, attachment)
+		if err != nil {
+			slog.Error("Failed to prepare first message", "error", err)
+			pending.Err = err
+			return pending
+		}
+		if userMsg == nil {
+			// An agent-only command switches agents without sending a message.
+			return pending
+		}
+		sess.AddAttachedFile(attachedPath)
+		pending.Prompts = append([]string{userMsg.Message.Content}, queued...)
+		if len(userMsg.Message.MultiContent) > 0 {
+			pending.FirstAttachment = userMsg
+		}
+		return pending
 	}
-
-	// Queue additional messages to be sent after the first one.
-	// The TUI's message queue will hold them until the agent finishes
-	// processing the previous message.
-	for _, msg := range a.queuedMessages {
-		cmds = append(cmds, func() tea.Msg {
-			return messages.SendMsg{
-				Content: msg,
-			}
-		})
-	}
-
-	return tea.Sequence(cmds...)
 }
 
 // CurrentAgentTools returns the tools available to the current agent for the
@@ -569,6 +594,24 @@ func (a *App) ResolveInputForSession(ctx context.Context, sess *session.Session,
 	return runtime.ResolveSessionCommand(ctx, a.runtime, sess, input)
 }
 
+// CurrentModelConfigs returns the configurations of the local agent's effective models.
+func (a *App) CurrentModelConfigs() []contracts.Config {
+	rt, ok := a.runtime.(interface{ CurrentAgent() *agent.Agent })
+	if !ok {
+		return nil
+	}
+	current := rt.CurrentAgent()
+	if current == nil {
+		return nil
+	}
+	models := current.EffectiveModels()
+	configs := make([]contracts.Config, 0, len(models))
+	for _, model := range models {
+		configs = append(configs, model.BaseConfig())
+	}
+	return configs
+}
+
 // CurrentAgentModel returns the model ID for the current agent.
 // Returns the tracked model from AgentInfoEvent, or falls back to session overrides.
 // Returns empty string if no model information is available (fail-open scenario).
@@ -627,27 +670,29 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
-
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
-		a.titleGenerating.Store(true)
-		go a.generateTitle(ctx, sess, []string{message})
-	}
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
 		}
 
+		var multiContent []chat.MessagePart
 		if len(attachments) > 0 {
-			multiContent := a.buildUserMultiContent(ctx, sess, message, attachments)
-			sess.AddMessage(session.UserMessage(message, multiContent...))
-		} else {
-			sess.AddMessage(session.UserMessage(message))
+			multiContent = a.buildUserMultiContent(ctx, sess, message, attachments)
 		}
-		a.forwardRunStreamEvents(ctx, sess, a.runtime.RunStream(ctx, sess), nil)
+		msg := session.UserMessage(message, multiContent...)
+		msg.Message.Recall = runtime.IsRecall(ctx)
+		sess.AddMessage(msg)
+		stream := a.runtime.RunStream(ctx, sess)
+		a.maybeStartAutoTitle(ctx, sess)
+		a.forwardRunStreamEvents(ctx, sess, stream, nil)
 	}()
 }
 
@@ -882,17 +927,24 @@ func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session,
 	// a sub-session (delegation/fork) stop leaves the root stream running.
 	var (
 		sawRootStop  bool
+		sawRootStart bool
 		sawRootError bool
 		agentName    string
 	)
 
 	for event := range ch {
 		isRoot := isRootSessionEvent(event, sess.ID)
+		isRootStart := false
 		if isRoot {
 			if name := event.GetAgentName(); name != "" {
 				agentName = name
 			}
 			switch event.(type) {
+			case *runtime.StreamStartedEvent:
+				if !sawRootStart {
+					sawRootStart = true
+					isRootStart = true
+				}
 			case *runtime.StreamStoppedEvent:
 				// Tracked here — before the cancellation/filter/dedupe checks
 				// below — so a filter that happens to veto a genuine root stop
@@ -929,17 +981,16 @@ func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session,
 			continue
 		}
 
-		// Clear titleGenerating flag when title is generated (from server for remote runtime)
-		if _, ok := event.(*runtime.SessionTitleEvent); ok {
-			a.titleGenerating.Store(false)
-		}
-
 		a.sendEvent(ctx, event)
+		if isRootStart && a.titleGen != nil && !a.hasActiveSpinnerTitleJob(sess.ID) && sess.TitleSnapshot() == "" {
+			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+		}
 	}
 
 	if !sawRootStop {
 		a.synthesizeStreamStopped(ctx, sess.ID, agentName, sawRootError)
 	}
+	a.maybeRefineTitle(ctx, sess)
 }
 
 // isRootSessionEvent reports whether event belongs to the given root
@@ -983,20 +1034,76 @@ func (a *App) synthesizeStreamStopped(ctx context.Context, sessionID, agentName 
 	a.sendEvent(context.WithoutCancel(ctx), runtime.StreamStopped(sessionID, agentName, reason))
 }
 
+// deletableStreamGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment so direct runs abort when the attachment was torn
+// down by a session deletion (including one inherited from a handoff).
+type deletableStreamGuard interface {
+	Deleted() bool
+}
+
 // acquireStreamGuard locks a.streamGuard (set via WithStreamGuard) and
-// returns the matching release func, or a no-op release when no guard is
-// attached (a bare App with no SessionManager to race against). Callers must
-// hold the lock for the entire direct RunStream call — acquire it before
-// mutating the session and defer the release only after the stream ends —
-// mirroring the order SessionManager.RunSession already uses so a concurrent
-// AddMessage/UpdateMessage/RunSession sees this stream as busy the same way
-// (#3590).
-func (a *App) acquireStreamGuard() func() {
-	if a.streamGuard == nil {
-		return func() {}
+// returns the matching release func and whether the run may proceed, or a
+// no-op release and true when no guard is attached (a bare App with no
+// SessionManager to race against). Callers must hold the lock for the entire
+// direct RunStream call — acquire it before mutating the session and defer the
+// release only after the stream ends — mirroring the order
+// SessionManager.RunSession already uses so a concurrent AddMessage/
+// UpdateMessage/RunSession sees this stream as busy the same way (#3590).
+func (a *App) acquireStreamGuard() (func(), bool) {
+	return a.acquireStreamGuardFor(a.currentStreamGuard())
+}
+
+func (a *App) acquireStreamGuardFor(guard sync.Locker) (func(), bool) {
+	if guard == nil {
+		return func() {}, true
 	}
-	a.streamGuard.Lock()
-	return a.streamGuard.Unlock
+	guard.Lock()
+	if g, ok := guard.(deletableStreamGuard); ok && g.Deleted() {
+		guard.Unlock()
+		return func() {}, false
+	}
+	return guard.Unlock, true
+}
+
+// rejectDirectRun finishes a Run, Retry or RunWithMessage whose stream guard
+// was refused because the session was deleted. The runtime is never started,
+// so the terminal event is emitted here: consumers clear their "Working…"
+// state and advance their message queue only on a StreamStoppedEvent.
+func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session) {
+	ctx = context.WithoutCancel(ctx)
+	a.sendEvent(ctx, runtime.StreamStopped(sess.ID, a.runtime.CurrentAgentName(ctx), runtime.TurnEndReasonError))
+}
+
+// titlePersistenceGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment. PersistIfLive runs persist serialized with
+// session deletion, and not at all once the session has been deleted or the
+// attachment detached.
+type titlePersistenceGuard interface {
+	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
+}
+
+func (a *App) persistGeneratedTitle(guard sync.Locker, persist func() (session.TitleState, bool, error)) (session.TitleState, bool, error) {
+	var state session.TitleState
+	var applied bool
+	if g, ok := guard.(titlePersistenceGuard); ok {
+		persisted, err := g.PersistIfLive(
+			func() error {
+				var persistErr error
+				state, applied, persistErr = persist()
+				return persistErr
+			},
+			func(s *session.Session) {
+				if applied {
+					s.MergeTitleState(state)
+				}
+			},
+		)
+		if !persisted {
+			return session.TitleState{}, false, nil
+		}
+		return state, applied, err
+	}
+	return persist()
 }
 
 // processInlineAttachment handles content that is already in memory (e.g. pasted
@@ -1024,9 +1131,14 @@ func (a *App) Retry(ctx context.Context, cancel context.CancelFunc) {
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -1054,41 +1166,32 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
-
-	// If this is the first message and no title exists, start local title generation
-	if sess.TitleSnapshot() == "" && a.titleGen != nil {
-		a.titleGenerating.Store(true)
-		// Extract text content from the message for title generation
-		userMessage := msg.Message.Content
-		if userMessage == "" && len(msg.Message.MultiContent) > 0 {
-			for _, part := range msg.Message.MultiContent {
-				if part.Type == chat.MessagePartTypeText {
-					userMessage = part.Text
-					break
-				}
-			}
-		}
-		go a.generateTitle(ctx, sess, []string{userMessage})
-	}
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
 		}
 
 		sess.AddMessage(msg)
-		a.forwardRunStreamEvents(ctx, sess, a.runtime.RunStream(ctx, sess), nil)
+		stream := a.runtime.RunStream(ctx, sess)
+		a.maybeStartAutoTitle(ctx, sess)
+		a.forwardRunStreamEvents(ctx, sess, stream, nil)
 	}()
 }
 
-func (a *App) RunBangCommand(ctx context.Context, command string) {
+func (a *App) RunBangCommand(ctx context.Context, command string) string {
 	ctx = a.ensureEventContext(ctx)
 	command = strings.TrimSpace(command)
 	if command == "" {
 		a.sendEvent(ctx, runtime.ShellOutput("Error: empty command"))
-		return
+		return ""
 	}
 
 	commandID := uuid.NewV4().String()
@@ -1105,6 +1208,7 @@ func (a *App) RunBangCommand(ctx context.Context, command string) {
 		err := cmd.Run()
 		a.sendEvent(ctx, runtime.ShellCommandFinished(commandID, command, writer.String(), err))
 	}()
+	return commandID
 }
 
 type commandOutputWriter struct {
@@ -1142,7 +1246,7 @@ func (w *commandOutputWriter) String() string {
 // SendMsg is a TUI message, not a runtime.Event, so SSE subscribers (which
 // forward only runtime.Events) ignore it; it reaches the TUI program alone.
 func (a *App) InjectUserMessage(ctx context.Context, content string) {
-	a.sendEvent(ctx, messages.SendMsg{Content: content})
+	a.sendEvent(ctx, messages.SendMsg{Content: content, Recall: runtime.IsRecall(ctx)})
 }
 
 // SubscribeWith subscribes to app events using a custom send function.
@@ -1315,11 +1419,13 @@ func (a *App) Resume(req runtime.ResumeRequest) {
 
 // Steer queues a user message for mid-turn injection into the running agent.
 func (a *App) Steer(ctx context.Context, msg runtime.QueuedMessage) error {
+	msg.Recall = msg.Recall || runtime.IsRecall(ctx)
 	return a.runtime.Steer(ctx, msg)
 }
 
 // FollowUp queues a user message for a separate turn after the current turn.
 func (a *App) FollowUp(ctx context.Context, msg runtime.QueuedMessage) error {
+	msg.Recall = msg.Recall || runtime.IsRecall(ctx)
 	return a.runtime.FollowUp(ctx, msg)
 }
 
@@ -1379,7 +1485,7 @@ func (a *App) QueueFollowUpMessageForSession(ctx context.Context, sess *session.
 }
 
 func (a *App) prepareQueuedMessage(ctx context.Context, sess *session.Session, content string, attachments []messages.Attachment) (runtime.QueuedMessage, error) {
-	msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content}
+	msg := runtime.QueuedMessage{ID: uuid.NewV4().String(), Content: content, Recall: runtime.IsRecall(ctx)}
 	if err := ctx.Err(); err != nil {
 		return msg, err
 	}
@@ -1444,6 +1550,7 @@ func (a *App) NewSession() {
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
 	a.session = sess
+	a.notifySessionChange(a.ctx(), sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -1843,6 +1950,20 @@ func (a *App) SupportsModelSwitching() bool {
 	return a.runtime.SupportsModelSwitching()
 }
 
+type remoteRuntimeMarker interface {
+	IsRemoteRuntime() bool
+}
+
+// IsRemoteRuntime reports whether this App is backed by a remote runtime whose
+// model calls and credentials live on a remote server rather than the local host.
+func (a *App) IsRemoteRuntime() bool {
+	if a == nil || a.runtime == nil {
+		return false
+	}
+	r, ok := a.runtime.(remoteRuntimeMarker)
+	return ok && r.IsRemoteRuntime()
+}
+
 // ShouldExitAfterFirstResponse returns true if the app is configured to exit
 // after the first assistant response completes.
 func (a *App) ShouldExitAfterFirstResponse() bool {
@@ -1916,6 +2037,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel = nil
 	}
 	a.session = sess
+	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -2063,100 +2185,148 @@ func (a *App) ExportHTML(ctx context.Context, filename string) (string, error) {
 var ErrTitleGenerating = errors.New("title generation in progress, please wait")
 
 // UpdateSessionTitle updates the current session's title and persists it.
-// It works with both local and remote runtimes.
+// It works with both local and remote runtimes, and supersedes any in-flight
+// automatic title job once persistence succeeds.
 func (a *App) UpdateSessionTitle(ctx context.Context, title string) error {
 	if a.session == nil {
 		return errors.New("no active session")
 	}
+	sess := a.session
 
-	// Prevent manual title edits while generation is in progress
-	if a.titleGenerating.Load() {
-		return ErrTitleGenerating
-	}
-
-	// Persist the title through the runtime
-	if err := a.runtime.UpdateSessionTitle(ctx, a.session, title); err != nil {
+	// Persist BEFORE cancelling any in-flight job so a failed save never strands
+	// a running initial title spinner without a completion event.
+	a.titleMu.Lock()
+	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
+		a.titleMu.Unlock()
 		return fmt.Errorf("failed to update session title: %w", err)
 	}
 
-	// Emit a SessionTitleEvent to update the UI consistently
-	a.sendEvent(ctx, runtime.SessionTitle(a.session.ID, title))
+	if job := a.titleJobs[sess.ID]; job != nil {
+		job.cancel()
+		delete(a.titleJobs, sess.ID)
+	}
+	st := sess.TitleState()
+	a.titleMu.Unlock()
+	a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, st.Title, st.Version, st.Source))
 	return nil
 }
 
-// IsTitleGenerating returns true if title generation is currently in progress.
+// IsTitleGenerating returns true if a visible title generation job is running
+// for the current session.
 func (a *App) IsTitleGenerating() bool {
-	return a.titleGenerating.Load()
-}
-
-// generateTitle generates a title using the local title generator.
-// This method always clears the titleGenerating flag when done (success or failure).
-// It should be called in a goroutine.
-func (a *App) generateTitle(ctx context.Context, sess *session.Session, userMessages []string) {
-	// Always clear the flag when done, whether success or failure
-	defer a.titleGenerating.Store(false)
-
-	if a.titleGen == nil {
-		slog.DebugContext(ctx, "No title generator available, skipping title generation")
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
-		return
-	}
-
-	title, err := a.titleGen.Generate(ctx, sess.ID, userMessages)
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
-		return
-	}
-
-	if title == "" {
-		// Emit empty title event so the UI clears any title-generation spinner
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
-		return
-	}
-
-	// Persist the title
-	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
-		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
-	}
-
-	// Emit the title event to update the UI
-	a.sendEvent(ctx, runtime.SessionTitle(sess.ID, title))
-}
-
-// RegenerateSessionTitle triggers AI-based title regeneration for the current session.
-// Returns ErrTitleGenerating if a title generation is already in progress.
-func (a *App) RegenerateSessionTitle(ctx context.Context) error {
-	ctx = a.eventContext(ctx)
 	if a.session == nil {
+		return false
+	}
+	return a.hasActiveSpinnerTitleJob(a.session.ID)
+}
+
+func (a *App) hasActiveSpinnerTitleJob(sessionID string) bool {
+	a.titleMu.Lock()
+	defer a.titleMu.Unlock()
+	job := a.titleJobs[sessionID]
+	return job != nil && job.showSpin
+}
+
+func (a *App) startTitleJob(ctx context.Context, sess *session.Session, showSpin, manual bool) (context.Context, *activeTitleJob) {
+	a.titleMu.Lock()
+	defer a.titleMu.Unlock()
+	if prev := a.titleJobs[sess.ID]; prev != nil {
+		if !manual || prev.manual {
+			return nil, nil
+		}
+		prev.cancel()
+	}
+	if a.titleJobs == nil {
+		a.titleJobs = make(map[string]*activeTitleJob)
+	}
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	job := &activeTitleJob{cancel: cancel, showSpin: showSpin, manual: manual, version: sess.TitleState().Version}
+	a.titleJobs[sess.ID] = job
+	return ctx, job
+}
+
+func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
+	if a.titleGen == nil {
+		return
+	}
+	attempt := sessiontitle.Prepare(sess, a.titleGen)
+	if attempt == nil {
+		return
+	}
+	ctx, job := a.startTitleJob(ctx, sess, attempt.Start.Source == session.TitleSourceUnset, false)
+	if job == nil {
+		return
+	}
+	guard := a.currentStreamGuard()
+	go func() {
+		claim, title := attempt.Generate(ctx, sess, a.SessionStore())
+		a.finishTitleJob(ctx, sess, job, guard, claim, title)
+	}()
+}
+
+// maybeRefineTitle catches the refinement turn when steer or follow-up messages
+// reached it mid-stream, or when the initial title job was still running.
+func (a *App) maybeRefineTitle(ctx context.Context, sess *session.Session) {
+	if sess.TitleState().Source == session.TitleSourceAuto {
+		a.maybeStartAutoTitle(ctx, sess)
+	}
+}
+
+// RegenerateSessionTitle supersedes automatic generation but never another manual request.
+func (a *App) RegenerateSessionTitle(ctx context.Context) error {
+	sess := a.session
+	if sess == nil {
 		return errors.New("no active session")
 	}
-
-	// Check if title generation is already in progress
-	if a.titleGenerating.Load() {
+	if a.titleGen == nil {
+		return errors.New("title regeneration not available")
+	}
+	// Stamp the job so a result landing after the session is replaced is discarded.
+	ctx, job := a.startTitleJob(a.ensureEventContext(ctx), sess, true, true)
+	if job == nil {
 		return ErrTitleGenerating
 	}
-
-	// For local runtime with title generator, use it directly
-	if a.titleGen != nil {
-		a.titleGenerating.Store(true)
-
-		// Collect user messages for title generation
-		var userMessages []string
-		for _, msg := range a.session.GetAllMessages() {
-			if msg.Message.Role == chat.MessageRoleUser {
-				userMessages = append(userMessages, msg.Message.Content)
-			}
+	guard := a.currentStreamGuard()
+	conversation, _ := sess.TitleConversationMessages()
+	go func() {
+		title, err := a.titleGen.Generate(ctx, sess.ID, sessiontitle.BuildInitialMessages(conversation))
+		if err != nil {
+			slog.ErrorContext(ctx, "Failed to regenerate session title", "session_id", sess.ID, "error", err)
+			title = ""
 		}
+		a.finishTitleJob(ctx, sess, job, guard, session.TitleState{}, title)
+	}()
+	return nil
+}
 
-		go a.generateTitle(ctx, a.session, userMessages)
-		return nil
+func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, guard sync.Locker, claim session.TitleState, title string) {
+	a.titleMu.Lock()
+	if a.titleJobs[sess.ID] != job {
+		a.titleMu.Unlock()
+		return
 	}
+	defer job.cancel()
+	var state session.TitleState
+	var applied bool
+	var err error
+	if strings.TrimSpace(title) != "" {
+		state, applied, err = a.persistGeneratedTitle(guard, func() (session.TitleState, bool, error) {
+			if job.manual {
+				return sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
+			}
+			return sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
+		})
+	}
+	delete(a.titleJobs, sess.ID)
+	a.titleMu.Unlock()
 
-	// For remote runtime, title regeneration is not yet supported
-	// (the server would need to implement this)
-	slog.DebugContext(ctx, "Title regeneration not available for remote runtime", "session_id", a.session.ID)
-	return errors.New("title regeneration not available")
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
+	}
+	if applied && state.Version > job.version {
+		a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
+		a.maybeRefineTitle(ctx, sess)
+	} else if job.showSpin && sess.TitleState().Version == job.version {
+		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
+	}
 }

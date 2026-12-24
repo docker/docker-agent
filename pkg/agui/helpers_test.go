@@ -202,7 +202,8 @@ func startServer(t *testing.T, tm *team.Team, store session.Store, options RunOp
 	return startServerWithSafety(t, tm, store, session.SafetyPolicyAutonomous, options)
 }
 
-func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions) *testServer {
+// setup adjusts the server before its handler is built.
+func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions, setup ...func(*server)) *testServer {
 	t.Helper()
 
 	ln := listen(t)
@@ -210,6 +211,9 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
+	for _, f := range setup {
+		f(srv)
+	}
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 
@@ -393,9 +397,10 @@ func readEvents(r io.Reader, onEvent func(wireEvent)) ([]wireEvent, error) {
 }
 
 // render turns wire events into comparable lines such as
-// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events and timestamps
-// are dropped, and runtime-generated message IDs are replaced by m1, m2, ...
-// in order of appearance.
+// "TEXT_MESSAGE_CONTENT delta=Hi messageId=m1". CUSTOM events, timestamps,
+// the version declaration and token usage (see conformance_test.go) are
+// dropped, and runtime-generated message IDs are replaced by m1, m2, ... in
+// order of appearance.
 func render(events []wireEvent) []string {
 	aliases := map[string]string{}
 	alias := func(id string) string {
@@ -419,7 +424,7 @@ func render(events []wireEvent) []string {
 		}
 		keys := make([]string, 0, len(event))
 		for key := range event {
-			if key != "type" && key != "timestamp" {
+			if key != "type" && key != "timestamp" && key != "protocolVersion" && key != "usage" {
 				keys = append(keys, key)
 			}
 		}

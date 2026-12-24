@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	base "github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -288,6 +289,35 @@ func TestNativeCompactionRejectsUnsupportedModel(t *testing.T) {
 	assert.Len(t, sess.Messages, before, "an explicit opt-in must not silently fall back to the LLM strategy")
 }
 
+// A transform can tell the prompt of a native compaction, whose summary is
+// stored, from a model call.
+func TestNativeCompactionMarksMessageTransforms(t *testing.T) {
+	t.Parallel()
+
+	var seen []bool
+	record := func(_ context.Context, in *hooks.Input, msgs []chat.Message) ([]chat.Message, error) {
+		seen = append(seen, in.Compaction)
+		if in.Compaction {
+			return msgs, nil
+		}
+		return append(msgs, chat.Message{Role: chat.MessageRoleSystem, Content: "transient"}), nil
+	}
+	comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: nativeResult()}
+	root := agent.New("root", "system instruction", agent.WithModel(comp))
+	rt := newNativeRuntime(t, root, WithMessageTransform("record", record))
+	sess := nativeTestSession()
+
+	got := runCompaction(t, rt, sess, "")
+	assert.Equal(t, CompactionOutcomeApplied, got.outcome)
+	for _, msg := range comp.messages {
+		assert.NotEqual(t, "transient", msg.Content)
+	}
+
+	msgs := rt.prepareMessagesForModel(t.Context(), sess, root, comp, sess.GetMessages(root))
+	assert.Equal(t, "transient", msgs[len(msgs)-1].Content)
+	assert.Equal(t, []bool{true, false}, seen)
+}
+
 func TestNativeCompactionRunsBeforeLLMCallHooks(t *testing.T) {
 	t.Parallel()
 	if runtime.GOOS == "windows" {
@@ -519,4 +549,42 @@ func TestCompactionCostUnpricedIteration(t *testing.T) {
 
 	res := &chat.CompactionResult{Iterations: []chat.Usage{{InputTokens: 10}, {InputTokens: 10}}}
 	assert.Nil(t, compactionCost(res, nil, modelsdev.ParseIDOrZero("test/unknown"), base.Config{}), "an unpriced iteration leaves the compaction unpriced, not free")
+}
+
+func TestNativeCompactionCostKnownnessSurvivesSQLiteReload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		models   ModelStore
+		unpriced bool
+	}{
+		{name: "missing pricing", models: mockModelStore{}, unpriced: true},
+		{name: "explicit zero pricing", models: mockModelStoreWithCost{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dbPath := filepath.Join(t.TempDir(), "sessions.db")
+			store, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			result := nativeResult()
+			result.Usage = chat.Usage{}
+			comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: result}
+			root := agent.New("root", "test", agent.WithModel(comp))
+			rt := newNativeRuntime(t, root, WithSessionStore(store), WithModelStore(tc.models))
+			sess := nativeTestSession()
+			require.NoError(t, store.AddSession(t.Context(), sess))
+			require.Equal(t, CompactionOutcomeApplied, runCompaction(t, rt, sess, "").outcome)
+			require.NoError(t, store.Close())
+
+			reopened, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			loaded, err := reopened.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			require.Len(t, loaded.Messages, 4)
+			assert.Equal(t, tc.unpriced, loaded.Messages[3].Unpriced)
+			assert.Equal(t, tc.unpriced, loaded.HasUnpricedUsage())
+			assert.Zero(t, loaded.TotalCost())
+		})
+	}
 }

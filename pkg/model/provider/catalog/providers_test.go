@@ -60,3 +60,33 @@ func TestIsCatalogModelExcluded(t *testing.T) {
 	assert.False(t, IsCatalogModelExcluded("inference", "glm-5.3"))
 	assert.False(t, IsCatalogModelExcluded("unknown", "google/gemma-3"))
 }
+
+func TestSynap402Catalog(t *testing.T) {
+	t.Parallel()
+
+	synap := Lookup("synap402")
+	assert.Equal(t, "openai", synap.APIType)
+	assert.Equal(t, APIFlavorOpenAICompatible, synap.APIFlavor)
+	assert.Equal(t, "https://synap402.com/v1", synap.BaseURL)
+	assert.Equal(t, []string{"SYNAP_API_KEY"}, synap.TokenEnvVars)
+	assert.Equal(t, "qwen3-coder-30b", DefaultModels()["synap402"])
+	assert.False(t, synap.AutoResponses)
+	assert.True(t, slices.ContainsFunc(CredentialProviders(), func(p Provider) bool {
+		return p.Name == "synap402"
+	}))
+}
+
+func TestMartLLMCatalog(t *testing.T) {
+	t.Parallel()
+
+	martllm := Lookup("martllm")
+	assert.Equal(t, "openai", martllm.APIType)
+	assert.Equal(t, APIFlavorOpenAICompatible, martllm.APIFlavor)
+	assert.Equal(t, "https://api.martllm.com/v1", martllm.BaseURL)
+	assert.Equal(t, []string{"MARTLLM_API_KEY"}, martllm.TokenEnvVars)
+	assert.Equal(t, "deepseek/deepseek-v4-flash", DefaultModels()["martllm"])
+	assert.False(t, martllm.AutoResponses)
+	assert.True(t, slices.ContainsFunc(CredentialProviders(), func(p Provider) bool {
+		return p.Name == "martllm"
+	}))
+}

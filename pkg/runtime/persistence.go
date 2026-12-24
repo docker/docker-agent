@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"strings"
@@ -28,6 +29,16 @@ func (r *LocalRuntime) persistMetadata(ctx context.Context, sess *session.Sessio
 		return
 	}
 	_ = r.writeStore(ctx, sess.ID, what, write)
+}
+
+// Record acceptance at model or harness dispatch, even if the provider fails.
+func (r *LocalRuntime) recordPromptAcceptance(ctx context.Context, sess *session.Session, prompt *session.Message) {
+	if prompt == nil || ctx.Err() != nil || !sess.MarkPromptAccepted(prompt) {
+		return
+	}
+	r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
+		return store.UpdateSession(ctx, sess)
+	})
 }
 
 // writeStore runs write against the session store and logs a failure. The
@@ -206,6 +217,19 @@ func (d *answerDraft) dropReasoning(ctx context.Context) {
 	d.flushCheckpoint(ctx)
 }
 
+// discard withdraws an answer that must not be kept, partial or not. Its row
+// becomes an empty retry of itself, which the history skips.
+func (d *answerDraft) discard(ctx context.Context) {
+	if d == nil {
+		return
+	}
+	d.content.Reset()
+	d.reasoning.Reset()
+	d.retryOf = cmp.Or(d.retryOf, d.messageID)
+	d.pendingBytes = 1
+	d.flushCheckpoint(ctx)
+}
+
 func (d *answerDraft) save(ctx context.Context) error {
 	msg := session.NewAgentMessage(d.agentName, &chat.Message{
 		Role:             chat.MessageRoleAssistant,
@@ -246,6 +270,7 @@ func (r *LocalRuntime) storeAnswer(ctx context.Context, sess *session.Session, d
 // emitError records an agent failure in sess, so it survives a reload and
 // travels with an export, and reports it.
 func (r *LocalRuntime) emitError(ctx context.Context, sess *session.Session, code, msg string, events EventSink) {
+	agentRunFrom(ctx).noteError(code)
 	r.persist(ctx, sess, "error", func(ctx context.Context, store session.Store) error {
 		return store.AddError(ctx, sess.ID, &session.Error{Message: msg, Code: code, CreatedAt: r.now().Format(time.RFC3339)})
 	})

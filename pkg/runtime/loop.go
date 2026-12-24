@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"uuid"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -99,7 +100,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // is bounded rather than unbounded). Consumers must still rely on the channel
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
-func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event) {
+func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event) {
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -110,6 +111,7 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	// forever (#3070), but a live one draining past cancellation must still
 	// get this event (#4136) — so this never selects on ctx.Done().
 	stopped := StreamStopped(sess.ID, a.Name(), reason).(*StreamStoppedEvent)
+	stopped.StreamID = streamID
 	stopped.FinishReason = finishReason
 	bounded(&channelSink{ch: events}, r.streamStoppedTimeout()).Emit(stopped)
 
@@ -132,6 +134,9 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	// telemetry down and exit.
 	trace.SpanFromContext(ctx).End()
 
+	if !sess.IsSubSession() && r.apps != nil {
+		r.apps.end()
+	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
 
@@ -171,6 +176,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
 	if rootStream {
+		if r.apps != nil {
+			if err := r.apps.begin(nil); err != nil {
+				events <- ErrorForSession(sess.ID, err.Error())
+				close(events)
+				return events
+			}
+		}
 		r.activeRootStreams.Add(1)
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
@@ -223,7 +235,8 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 // goroutine so it has a real name in stack traces and is easier to navigate
 // in editors.
 func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
-	sink := &channelSink{ch: events}
+	streamID := uuid.NewV4().String()
+	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
 
@@ -276,6 +289,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		)
 	}
 	ctx, sessionSpan := r.startSpan(ctx, "runtime.session", trace.WithAttributes(sessionAttrs...))
+	ar := &agentRun{r: r, sess: sess, parent: sessionSpan}
+	ctx = withAgentRun(ctx, ar)
 
 	// Swap in this stream's events channel for elicitation and save the
 	// previous one so it can be restored on teardown. This allows nested
@@ -312,7 +327,12 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			}
 		}
 		r.releaseSessionToolsetScope(ctx, sess)
-		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamReason, streamFinishReason, prevElicitationCh, events)
+		spanReason := streamReason
+		if crash != nil {
+			spanReason = turnEndReasonError
+		}
+		ar.finish(spanReason, streamFinishReason)
+		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
 		}
@@ -352,20 +372,20 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	// announced it already.
 	var prompt chat.Message
 	var promptEvent *UserMessageEvent
+	var input *session.Message
 	if starting && sess.SendUserMessage {
-		if msg, position, ok := sess.Prompt(); ok {
-			prompt = msg
+		if item, position, ok := sess.PromptItem(); ok {
+			prompt = item.Message
 			if resume == nil {
 				promptEvent = userMessageEvent(prompt, sess.ID, position).(*UserMessageEvent)
+				input = promptEvent.sessionMessage()
+				// Older transcripts only have the database row ID.
+				input.ID = item.ID
+				if prompt.CreatedAt != "" {
+					input.Message.CreatedAt = prompt.CreatedAt
+				}
+				input.Message.Recall = prompt.Recall
 			}
-		}
-	}
-	var input *session.Message
-	if promptEvent != nil {
-		input = promptEvent.sessionMessage()
-		// Keep the in-memory prompt's creation time so stored and live transcripts agree.
-		if prompt.CreatedAt != "" {
-			input.Message.CreatedAt = prompt.CreatedAt
 		}
 	}
 	if resume == nil {
@@ -380,7 +400,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		}
 		// A durable run stored its prompt as it began.
 		if rec == nil {
-			r.storeMessage(ctx, sess, input)
+			r.persist(ctx, sess, "run prompt", func(ctx context.Context, store session.Store) error {
+				if prompts, ok := store.(interface {
+					AddRunPrompt(ctx context.Context, sessionID string, msg *session.Message) (int64, error)
+				}); ok {
+					_, err := prompts.AddRunPrompt(ctx, sess.ID, input)
+					return err
+				}
+				_, err := store.AddMessage(ctx, sess.ID, input)
+				return err
+			})
 		}
 		sink.Emit(promptEvent)
 	}
@@ -397,6 +426,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 		return
 	}
+	ctx = ar.enter(ctx, a)
 
 	ls := &loopState{
 		idleRetry:  liveEntry.idleRetry,
@@ -498,13 +528,16 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			r.emitHookDrivenShutdown(ctx, a, sess, msg, sink)
 			return
 		}
+		if sess.Origin == session.OriginAGUI {
+			ls.pendingPromptAcceptance = input
+		}
 		ls.UserPromptMsgs = ctxMsgs
 	}
 
 	sink.Emit(StreamStarted(sess.ID, a.Name()))
 
 	if starting && a.HasHarness() && rec == nil {
-		streamReason = r.runHarnessAgent(ctx, sess, a, sink)
+		streamReason = r.runHarnessAgent(ctx, sess, a, ls.pendingPromptAcceptance, sink)
 		return
 	}
 
@@ -557,6 +590,9 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		// a model's tool calls and their results.
 		entering := from == phaseModel
 
+		// What precedes the turn's agent belongs to the agent still running.
+		ctx := ar.current(ctx)
+
 		// Pause the loop here if /pause has been toggled on. Any in-flight
 		// LLM request and its tool calls have already completed. Emit a
 		// RuntimePaused event right before blocking so the TUI can flip its
@@ -589,6 +625,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 			return
 		}
+		ctx = ar.enter(ctx, a)
 		if rec != nil && a.HasHarness() {
 			// A harness does its work outside the conversation: there
 			// would be no step to take the run up at. This holds for the
@@ -821,6 +858,8 @@ type loopState struct {
 	finishReason chat.FinishReason
 	// idleRetry is shared by every turn and fallback attempt in this child run.
 	idleRetry *idleStreamRetryAllowance
+	// Only the first model admission may mark this run's prompt accepted.
+	pendingPromptAcceptance *session.Message
 }
 
 // recordToolCalls counts a batch of tool calls and reports whether the model
@@ -939,6 +978,7 @@ type modelAnswer struct {
 func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answer *modelAnswer) turnControl {
 	sess, a, ls, events := t.sess, t.a, t.ls, t.events
 	ls.finishReason = ""
+	agentRunFrom(ctx).noteFinish("")
 	t.takenUp = from != phaseModel
 
 	// endReason is set by every exit branch below and read by the
@@ -969,6 +1009,7 @@ func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answ
 			return ctrl
 		}
 		answer.Messages = sess.OwnMessageCount()
+		agentRunFrom(ctx).noteFinish(answer.FinishReason)
 		if err := t.rec.commit(ctx, phaseTools, ls, answer); err != nil {
 			endReason = r.stopUnrecorded(ctx, sess, a, err, events)
 			return turnExit
@@ -1088,24 +1129,49 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// Runtime message transforms run inside fallback.execute so each attempt
 	// uses the capabilities of the provider that will receive it.
 
-	// Try primary model with fallback chain if configured. The idle retry
-	// admission callback belongs to this loop invocation so a denial can stop
-	// this exact session before generic model-error handling runs.
+	// Try primary model with fallback chain if configured. The attempt budget
+	// belongs to this loop invocation so a denial can stop this exact session
+	// before generic model-error handling runs.
 	agentTools = r.toolDeferrals.MarkAt(sess.ID, lastSuccessfulToolCallID(messages), agentTools)
-	admitIdleRetry := func() error {
-		if r.enforceBudget(ctx, sess, a, events) == iterationStop {
-			return budgetAdmissionError{}
-		}
-		return nil
+	charged := turnStart
+	sinceCharged := func() time.Duration {
+		last := charged
+		charged = r.now()
+		return charged.Sub(last)
+	}
+	budget := &attemptBudget{
+		charge: func(ctx context.Context, failed streamResult, model provider.Provider) {
+			cost := r.failedAttemptCost(ctx, failed, model)
+			r.recordBudget(sess, a, budgetUsage(failed.Usage, failed.UsageAttempts), cost, sinceCharged(), events)
+		},
+		admit: func() error {
+			// Failed connections and retry waits are working time too.
+			r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
+			if r.enforceBudget(ctx, sess, a, events) == iterationStop {
+				return budgetAdmissionError{}
+			}
+			return nil
+		},
 	}
 	draft := r.newAnswerDraft(sess, a.Name())
-	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, admitIdleRetry)
+	// A prompt may pass submission hooks but be denied before the model call.
+	// Record acceptance here so a provider failure still preserves its history.
+	if pending := ls.pendingPromptAcceptance; pending != nil && ctx.Err() == nil {
+		ls.pendingPromptAcceptance = nil
+		r.recordPromptAcceptance(ctx, sess, pending)
+	}
+	res, usedModel, err := r.fallback.execute(streamCtx, a, model, messages, agentTools, sess, events, draft, ls.RetryOf, ls.idleRetry, budget)
 	ls.RetryOf = ""
 	if _, ok := errors.AsType[budgetAdmissionError](err); ok {
 		endStreamSpan()
 		return nil, turnExit, turnEndReasonBudgetExceeded
 	}
 	if err != nil {
+		// A stopped stream ends the turn as an error; the run did not fail.
+		if errors.Is(err, context.Canceled) {
+			agentRunFrom(ctx).noteCanceled()
+		}
+		r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
 		if outcome == streamErrorRetry {
@@ -1159,6 +1225,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 			cost = *msgCost
 		}
 		r.telemetry.RecordTokenUsage(ctx, modelName, res.Usage.PromptTokens(), res.Usage.OutputTokens, cost)
+		agentRunFrom(ctx).addUsage(res.Usage.PromptTokens(), res.Usage.OutputTokens)
 	}
 
 	// Fold this turn into the run budget from the same computed value, so
@@ -1166,7 +1233,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// bills or what after_llm_call reports. Sub-sessions reach the root
 	// run's tracker here, which is how delegated spend lands on the
 	// parent's budget. The turn's duration is attributed to this agent.
-	r.recordBudget(sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, r.now().Sub(turnStart), events)
+	r.recordBudget(sess, a, budgetUsage(res.Usage, res.UsageAttempts), msgCost, sinceCharged(), events)
 
 	// after_llm_call hooks fire on success only; failed calls
 	// fire on_error above. The assistant text content is passed
@@ -1207,6 +1274,9 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	}
 
 	msgUsage := r.recordAssistantMessage(ctx, sess, a, draft, res, agentTools, modelID.String(), msgCost, events)
+	if msgUsage != nil && usedModel != nil {
+		msgUsage.Attempts = reportedAttempts(res.UsageAttempts, dispatchedConfig(res, usedModel.BaseConfig()))
+	}
 
 	usage := SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))
 	usage.LastMessage = msgUsage
@@ -1397,6 +1467,12 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		events.Emit(Warning(missingGeneratedImageWarning, a.Name()))
 	}
 
+	finishReason := answer.FinishReason
+	if answer.Validated {
+		finishReason = chat.FinishReasonStop
+	}
+	agentRunFrom(ctx).noteFinish(finishReason)
+
 	slog.DebugContext(ctx, "Conversation stopped", "agent", a.Name())
 	r.executeStopHooks(ctx, sess, a, answer.Content, events)
 
@@ -1455,10 +1531,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		return r.continueSteered(ctx, t, sr, messageCountBefore)
 	}
 
-	ls.finishReason = answer.FinishReason
-	if answer.Validated {
-		ls.finishReason = chat.FinishReasonStop
-	}
+	ls.finishReason = finishReason
 	return turnExit, turnEndReasonNormal
 }
 
@@ -1576,6 +1649,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// silently 0 even though tokens were spent; warn so the otherwise-
 	// invisible "uncatalogued model bills $0" leak is at least observable
 	// in logs and any spend guardrail built on top of it.
+	unpriced := cost == nil && (res.Usage != nil || len(res.UsageAttempts) > 0)
 	var messageCost float64
 	if cost != nil {
 		messageCost = *cost
@@ -1606,6 +1680,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 		Usage:             res.Usage,
 		Model:             messageModel,
 		Cost:              messageCost,
+		Unpriced:          unpriced,
 		FinishReason:      res.FinishReason,
 	}
 	if len(res.Media) > 0 {

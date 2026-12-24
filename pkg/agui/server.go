@@ -26,22 +26,22 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	"github.com/docker/docker-agent/pkg/jsonpatch"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/version"
 )
@@ -51,7 +51,7 @@ const (
 	Path = "/ag-ui"
 
 	// sessionOrigin marks the sessions this server may resume.
-	sessionOrigin = "ag-ui"
+	sessionOrigin = session.OriginAGUI
 	// batchesAttribute maps the ID a merged prompt keeps to the IDs of the
 	// messages merged before it.
 	batchesAttribute = "ag-ui.batches"
@@ -97,31 +97,11 @@ type RunOptions struct {
 func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runConfig *config.RuntimeConfig, ln net.Listener, options RunOptions) error {
 	slog.DebugContext(ctx, "Starting AG-UI server", "source", agentFilename, "agent", agentName, "addr", ln.Addr().String())
 
-	agentSource, err := sources.Resolve(agentFilename, nil)
+	loaded, err := serveteam.Load(ctx, agentFilename, agentName, runConfig, options.CLISafety, options.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	t, err := teamloader.Load(ctx, agentSource, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return fmt.Errorf("failed to load agents: %w", err)
-	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	selectedAgent, err := t.AgentOrDefault(agentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(options.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if options.OnSafetyPolicy != nil {
-		options.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
 
 	expandedSessionDB, err := pathx.ExpandHomeDir(sessionDB)
 	if err != nil {
@@ -146,7 +126,10 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return err
 	}
 
-	srv := newServer(t, selectedAgent.Name(), sessStore, resolvedSafety, workingDir)
+	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
+	srv.headers = forwardedHeaders(loaded.Team)
+	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
+	warnIgnoredCache(ctx, slog.Default(), loaded.Team, srv.headers)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
@@ -163,6 +146,10 @@ type server struct {
 	store      session.Store
 	safety     servesafety.Resolved
 	workingDir string
+	// headers is what the toolsets read of a request's headers. When they
+	// read some, each run gets toolsets of its own: a shared toolset would
+	// keep the first caller's headers on its connection and cache.
+	headers headerUse
 
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
@@ -197,17 +184,17 @@ func newServer(t *team.Team, agentName string, store session.Store, safety serve
 
 // handler serves the endpoint for a listener bound to addr.
 func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
-	return routeHandler(options, addr, s.handleRun)
+	return routeHandler(options, addr, s.headers, s.handleRun)
 }
 
 // routeHandler serves run behind the middlewares of the endpoint.
-func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http.Handler, error) {
+func routeHandler(options RunOptions, addr net.Addr, headers headerUse, run echo.HandlerFunc) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
 
 	if options.CORSOrigin != "" {
-		cfg, err := corsMiddlewareConfig(options.CORSOrigin)
+		cfg, err := corsMiddlewareConfig(options.CORSOrigin, headers.names)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CORS origin: %w", err)
 		}
@@ -223,6 +210,8 @@ func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http
 		limit = defaultMaxRequestBytes
 	}
 	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
+	// Toolsets resolve ${headers.NAME} from the run's context.
+	e.Use(echo.WrapMiddleware(forwardHeaders(headers, options.AuthToken)))
 
 	e.POST(Path, run, requireJSON)
 
@@ -232,7 +221,19 @@ func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http
 		handler = httpsec.LoopbackHost(handler)
 	}
 	// otelhttp extracts the caller's trace context; the span covers the stream.
-	return otelhttp.NewHandler(handler, "agui.run"), nil
+	return withRoute(otelhttp.NewHandler(handler, "agui.run")), nil
+}
+
+// withRoute tells otelhttp the route of the request: it names the server
+// span "{method} {route}" and sets http.route from the request's Pattern,
+// which only http.ServeMux fills in.
+func withRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == Path {
+			r.Pattern = Path
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireJSON makes a cross-origin browser request need a CORS preflight.
@@ -283,7 +284,7 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	return nil
 }
 
-func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
+func corsMiddlewareConfig(spec string, forwarded []string) (middleware.CORSConfig, error) {
 	origins, err := httpsec.ParseOrigins(spec)
 	if err != nil {
 		return middleware.CORSConfig{}, err
@@ -291,7 +292,7 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 	cfg := middleware.CORSConfig{
 		AllowOrigins: origins.Literals(),
 		AllowMethods: []string{http.MethodPost, http.MethodOptions},
-		AllowHeaders: []string{"Authorization", "Content-Type", "Accept"},
+		AllowHeaders: corsHeaders(forwarded),
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {
@@ -320,10 +321,6 @@ func (s *server) handleRun(c echo.Context) error {
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
-	if status, err := s.checkToolNames(c.Request().Context(), in.tools); err != nil {
-		return writeError(c, status, err.Error())
-	}
-
 	if !s.beginRun() {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
 	}
@@ -338,6 +335,7 @@ func (s *server) handleRun(c echo.Context) error {
 		abandoning = true
 	}
 
+	// Claimed before the run's toolsets start: a busy thread costs none.
 	sessionID := sessionIDFor(in.threadID)
 	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
 		s.runs.Done()
@@ -351,13 +349,18 @@ func (s *server) handleRun(c echo.Context) error {
 	ctx := c.Request().Context()
 	var (
 		once sync.Once
+		tm   *team.Team
 		rt   runtime.Runtime
 	)
+	// The team is dropped before the shutdown slot is given back, on every return.
 	release := func() {
 		once.Do(func() {
 			// Only once the run has ended: a parked run still needs its runtime.
-			if rt != nil {
-				s.closeRuntime(ctx, rt, in.threadID)
+			switch {
+			case rt != nil:
+				s.closeRuntime(ctx, rt, tm, in.threadID)
+			case tm != nil:
+				s.dropTeam(ctx, tm)
 			}
 			s.active.Delete(sessionID)
 			s.runs.Done()
@@ -369,6 +372,16 @@ func (s *server) handleRun(c echo.Context) error {
 			release()
 		}
 	}()
+
+	// Only a new run gets a team: a resumed one keeps its own.
+	tm, err = s.runTeam(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to build the toolsets of the run", "error", err)
+		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
+	}
+	if status, err := s.checkToolNames(ctx, tm, in.tools); err != nil {
+		return writeError(c, status, err.Error())
+	}
 
 	var abandoned pausedCalls
 	if abandoning {
@@ -410,6 +423,7 @@ func (s *server) handleRun(c echo.Context) error {
 		sess.ExtraToolSets = []tools.ToolSet{&stateToolSet{state: state, sess: sess}}
 	}
 	gate := &pauseGate{sessionID: sess.ID}
+	appContext := newRunContext(in.context)
 	opts := []runtime.Opt{
 		runtime.WithCurrentAgent(s.runAgent(answered)),
 		runtime.WithModelsDevFallback(embedded.Snapshot),
@@ -419,6 +433,9 @@ func (s *server) handleRun(c echo.Context) error {
 		// Background agents' requests are declined by the runtime, which tells the model why.
 		runtime.WithForegroundElicitationOnly(),
 		runtime.WithMessageTransform("ag-ui-pause", gate.hold),
+		runtime.WithToolApproval(toolexec.ClientExecutedApproval),
+		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
+		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
 	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
@@ -426,30 +443,37 @@ func (s *server) handleRun(c echo.Context) error {
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
 	}
-	rt, err = runtime.New(ctx, s.team, opts...)
+	rt, err = runtime.New(ctx, tm, opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create runtime", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
 	}
 
-	owned = false
-	run := s.startRun(ctx, rt, sess, release)
-	run.gate, run.state = gate, state
 	tr := newTranslator(sess.ID, in.threadID, in.runID)
 	if abandoning {
 		s.approvals.dropAbandoned(in.threadID, in.resume)
 		tr = newAbandonTranslator(sess.ID, in.threadID, in.runID, abandoned)
 	}
-	s.withState(tr, run.state, in)
+	s.withInput(tr, state, in)
+	// Snapshot history before RunStream can append this run's own calls.
 	s.trackCalls(ctx, tr, sess, in.callIDs)
 	tr.stored(answered)
+
+	owned = false
+	run := s.startRun(ctx, rt, sess, release)
+	run.team = tm
+	run.gate, run.state, run.context = gate, state, appContext
 	s.stream(c, run, tr, in)
 	return nil
 }
 
-// withState gives tr the run's shared state to stream, or warns that the
-// server ignores the state the client sent.
-func (s *server) withState(tr *translator, state *sharedState, in *runInput) {
+// withInput gives tr the warnings about the input and the run's shared state
+// to stream, or warns that the server ignores the state the client sent.
+func (s *server) withInput(tr *translator, state *sharedState, in *runInput) {
+	for _, w := range in.warnings.list {
+		tr.warnInput(w)
+	}
+	tr.omittedWarnings += in.warnings.omitted
 	tr.state = state
 	if !s.sharedState && !jsonpatch.IsEmpty(in.state) {
 		tr.warn(stateDisabledWarning)
@@ -497,6 +521,10 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if !parked {
 		return s.noPendingInterrupt(c, in)
 	}
+	// Against the toolsets the run goes on with, listed as its start saw them.
+	if status, err := s.checkToolNames(run.ctx, run.team, in.tools); err != nil {
+		return false, writeError(c, status, err.Error())
+	}
 	if err := checkResume(run, in.resume); err != nil {
 		return false, writeResumeError(c, err)
 	}
@@ -527,6 +555,14 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		}
 		return false, writeError(c, http.StatusInternalServerError, "failed to store the tool results: the interrupt is still pending, retry the resume")
 	}
+
+	// Either an elicitation answer or an approval can unblock the runtime.
+	resumed := ""
+	if run.approval != nil {
+		resumed = run.approval.toolCallID
+	}
+	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
+	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 
 	// Before the grant: a resume rejected here leaves only the answers stored,
 	// which its replay finds as history.
@@ -562,17 +598,16 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	if run.state != nil {
 		dropped = run.state.reset(in.state, in.stateUnset)
 	}
-	resumed := ""
+	if run.context != nil {
+		run.context.set(in.context)
+	}
 	if run.approval != nil {
 		run.rt.Resume(ctx, req)
-		resumed = run.approval.toolCallID
 	}
-	tr := newResumeTranslator(run.sess.ID, in.threadID, in.runID, *run.pendingCalls, resumed)
-	s.withState(tr, run.state, in)
+	s.withInput(tr, run.state, in)
 	if dropped > 0 {
 		tr.warn(fmt.Sprintf(stateDroppedWarning, dropped))
 	}
-	s.trackCalls(ctx, tr, run.sess, in.callIDs)
 	tr.stored(answered)
 	for _, id := range lost {
 		// Other answers were delivered: AG-UI has the run go on without an
@@ -632,14 +667,55 @@ func writeResumeError(c echo.Context, err error) error {
 }
 
 // closeRuntime stops the run's background agents, which ignore the request's
-// cancellation. It runs off the response path, and shutdown waits for it.
-func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID string) {
+// cancellation, then disposes of its team. It runs off the response path, and
+// shutdown waits for it.
+func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, tm *team.Team, threadID string) {
 	ctx = context.WithoutCancel(ctx)
 	s.runs.Go(func() {
 		if err := rt.Close(); err != nil {
 			slog.WarnContext(ctx, "Failed to close AG-UI runtime", "thread_id", threadID, "error", err)
 		}
+		s.disposeTeam(ctx, tm)
 	})
+}
+
+// runTeam returns the team a request runs: the server's, or a copy with
+// toolsets of its own when they read the request's headers.
+func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
+	if !s.headers.forwards {
+		return s.team, nil
+	}
+	// As at startup, a toolset that cannot be created is skipped.
+	tm, err := s.team.ForWorkingDir(agent.WithBestEffortTools(ctx), s.workingDir)
+	if err != nil {
+		return nil, err
+	}
+	// The response cache keys on the question, not on who asks it.
+	for _, a := range teamAgents(tm) {
+		agent.WithCache(nil)(a)
+	}
+	return tm, nil
+}
+
+// dropTeam disposes of the team of a request that started no runtime. Like
+// closeRuntime, it runs off the response path and shutdown waits for it: call
+// it while the request still holds its slot of s.runs.
+func (s *server) dropTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.runs.Go(func() { s.disposeTeam(ctx, tm) })
+}
+
+// disposeTeam releases the toolsets of a team runTeam copied.
+func (s *server) disposeTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	if err := tm.Dispose(context.WithoutCancel(ctx)); err != nil {
+		slog.WarnContext(ctx, "Failed to dispose of the toolsets of an AG-UI run", "error", err)
+	}
 }
 
 // resolveSession returns the session of the thread, ending on the prompt of
@@ -693,7 +769,9 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		if err := s.storeAnswers(ctx, sess, in.threadID, answered); err != nil {
 			return nil, nil, err
 		}
-		hideRejectedPrompts(sess)
+		// Associate stored hook errors with their prompts before moving a retry.
+		hideRejectedPrompts(sess, prompt)
+		reusedPrompt := prompt != nil && movePromptToEnd(sess, prompt)
 
 		// Limits follow the current agent config, not the stored session.
 		for _, opt := range limits {
@@ -704,7 +782,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.ToolApproval = s.approvals.enabled
 		sess.SendUserMessage = true
 		sess.ClientTools = in.tools
-		if prompt != nil {
+		if prompt != nil && !reusedPrompt {
 			sess.AddMessage(prompt)
 		}
 		return sess, answered, nil
@@ -769,8 +847,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 		return prompt, warnings, nil
 	}
 
-	// A retry resends a prompt whose run stored no output: submit it again,
-	// attachments included.
+	// A retry reuses the stored prompt, including its attachments and identity.
 	for _, item := range slices.Backward(sess.Messages) {
 		switch {
 		case item.IsSubSession():
@@ -780,9 +857,7 @@ func nextPrompt(sess *session.Session, trailing []userMessage) (*session.Message
 			if m.Implicit || m.Message.Role != chat.MessageRoleUser {
 				return nil, nil, errNoNewMessage
 			}
-			prompt := session.UserMessage(m.Message.Content, slices.Clone(m.Message.MultiContent)...)
-			prompt.Message.MessageID = m.Message.MessageID
-			return prompt, nil, nil
+			return m, nil, nil
 		}
 	}
 	return nil, nil, errNoNewMessage
@@ -871,21 +946,44 @@ func rememberBatch(sess *session.Session, messages []userMessage) {
 
 // hideRejectedPrompts keeps the prompts a hook rejected out of the model's
 // history. Only this run's copy changes: the store keeps them.
-func hideRejectedPrompts(sess *session.Session) {
+func hideRejectedPrompts(sess *session.Session, retry *session.Message) {
 	for i, item := range sess.Messages {
-		if m := item.Message; m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser {
+		m := item.Message
+		if m == nil || m == retry || m.Implicit || m.Message.Role != chat.MessageRoleUser {
 			continue
 		}
+		blocked := false
+		accepted := sess.PromptAccepted(m)
 		for _, next := range sess.Messages[i+1:] {
-			if next.IsMessage() || next.IsSubSession() {
+			if next.IsMessage() && next.Message.Message.Role == chat.MessageRoleAssistant {
+				accepted = true
+				break
+			}
+			if next.IsMessage() {
 				break
 			}
 			if next.Error != nil && next.Error.Code == runtime.ErrorCodeHookBlocked {
-				sess.Messages[i].Message = nil
-				break
+				blocked = true
 			}
 		}
+		if blocked && !accepted {
+			sess.Messages[i].Message = nil
+		}
 	}
+}
+
+// movePromptToEnd reuses the prompt already present in a private session clone
+// for a retry. Moving it behind the failed run's error makes it the live turn
+// without adding a second copy to the model conversation.
+func movePromptToEnd(sess *session.Session, prompt *session.Message) bool {
+	for i, item := range sess.Messages {
+		if item.Message != prompt {
+			continue
+		}
+		sess.Messages = append(slices.Delete(sess.Messages, i, i+1), item)
+		return true
+	}
+	return false
 }
 
 // promptOf merges user messages into one prompt, so the hooks see all of its
@@ -1094,7 +1192,7 @@ func deliver(ctx context.Context, w sseStream, tr *translator, ev events.Event) 
 // run with nothing else to do.
 func (s *server) writeAbandoned(c echo.Context, in *runInput, sessionID string, pending pausedCalls) {
 	tr := newAbandonTranslator(sessionID, in.threadID, in.runID, pending)
-	s.withState(tr, nil, in)
+	s.withInput(tr, nil, in)
 	writeStream(c, in, append(tr.start(nil), tr.finish()...))
 }
 

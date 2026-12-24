@@ -43,6 +43,12 @@ and JSON-RPC invocation. Configure browser access with `--cors-origin`; it accep
 comma-separated literal origins or `~`-prefixed regular expressions and permits
 credentials only for matching origins.
 
+Unauthenticated loopback TCP listeners accept only `localhost` and loopback IP
+addresses (such as `127.0.0.1` or `[::1]`) in the `Host` header to prevent DNS
+rebinding, returning `403 Forbidden` for any other host. If a reverse proxy
+forwards requests to an unauthenticated loopback listener, configure it to send
+a loopback `Host` header or enable `--auth-token`.
+
 ```bash
 $ docker agent serve a2a ./agent.yaml --auth-token "$A2A_TOKEN" \
     --cors-origin http://localhost:3000
@@ -105,7 +111,12 @@ server (mode `0700` on Unix, an owner-only ACL on Windows). Each session
 database has its own directory, so servers using different `--session-db`
 files never share tasks. A server holds an exclusive lock on that directory
 while it runs: a second `serve a2a` with the same `--session-db` fails to
-start instead of failing the first server's running tasks.
+start instead of failing the first server's running tasks. First initialization
+requires filesystem hard-link support (normally available on Linux, macOS, and
+Windows NTFS) and fails closed otherwise. The `a2a.lock` file is a persistent
+sentinel that must not be deleted; if it is missing while no server is running,
+recreate it as an empty file (mode `0600` on Unix) or remove the store directory
+to reinitialize.
 
 A task still submitted or working when the server stops cannot finish. On the
 next start it is marked failed, and its webhooks are sent that final status on

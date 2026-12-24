@@ -50,6 +50,12 @@ func fallbacksEnabled(opts map[string]any) bool {
 	return spec.enabled()
 }
 
+// serverSideFallbacksEnabled disables Anthropic server-side fallbacks on
+// title-generation clones so server-side hops cannot exceed the call cap.
+func (c *Client) serverSideFallbacksEnabled() bool {
+	return !c.ModelOptions.GeneratingTitle() && fallbacksEnabled(c.ModelConfig.ProviderOpts)
+}
+
 // claudeAPIHost is the only host that serves server-side fallback.
 const claudeAPIHost = "api.anthropic.com"
 
@@ -120,6 +126,23 @@ func parseFallbacks(opts map[string]any) (fallbackSpec, error) {
 func fallbackTargets(opts map[string]any) []string {
 	spec, _ := parseFallbacks(opts)
 	return spec.Models
+}
+
+// replayedFallbackTargets returns the models that replayed fallback markers
+// handed the conversation to. The server can keep routing to them.
+func replayedFallbackTargets(messages []anthropic.BetaMessageParam) []string {
+	var models []string
+	for _, message := range messages {
+		if message.Role != anthropic.BetaMessageParamRoleAssistant {
+			continue
+		}
+		for _, block := range message.Content {
+			if block.OfFallback != nil {
+				models = append(models, block.OfFallback.To.Model)
+			}
+		}
+	}
+	return models
 }
 
 // withoutRejectedSampling drops sampling a listed fallback rejects from a clone

@@ -56,6 +56,22 @@ type openAIAliasProvider struct {
 
 var openAIAliasProviders = []openAIAliasProvider{
 	{
+		provider:        "synap402",
+		envVar:          "SYNAP_API_KEY",
+		testKey:         "test-synap402-key",
+		model:           "qwen3-coder-30b",
+		greeting:        "Hello from Synap402",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
+	},
+	{
+		provider:        "martllm",
+		envVar:          "MARTLLM_API_KEY",
+		testKey:         "test-martllm-key",
+		model:           "deepseek/deepseek-v4-flash",
+		greeting:        "Hello from MartLLM",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_MARTLLM_LIVE_TEST",
+	},
+	{
 		provider:             "api-route",
 		envVar:               "API_ROUTE_API_KEY",
 		testKey:              "test-api-route-key",
@@ -174,6 +190,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
 	},
 	{
+		provider:        "hopscotch",
+		envVar:          "HOPSCOTCH_API_KEY",
+		testKey:         "test-hopscotch-key",
+		model:           "z-ai/glm-5.3",
+		greeting:        "Hello from Hopscotch",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",
@@ -199,12 +223,36 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
 	},
 	{
+		provider:        "scrokroad",
+		envVar:          "SCROKROAD_API_KEY",
+		testKey:         "test-scrokroad-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from Scrokroad",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
+	},
+	{
 		provider:        "inference",
 		envVar:          "INFERENCE_API_KEY",
 		testKey:         "test-inference-key",
 		model:           "glm-5.3",
 		greeting:        "Hello from Inference.net",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFERENCE_LIVE_TEST",
+	},
+	{
+		provider:        "bf16",
+		envVar:          "BF16_API_KEY",
+		testKey:         "test-bf16-key",
+		model:           "deepseek/deepseek-v4.1-flash-uncensored-fast",
+		greeting:        "Hello from BF16",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
+	},
+	{
+		provider:        "niceai",
+		envVar:          "NICEAI_API_KEY",
+		testKey:         "test-niceai-key",
+		model:           "gpt-6.2-sol",
+		greeting:        "Hello from NiceAI",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_NICEAI_LIVE_TEST",
 	},
 	{
 		provider: "deepseek",

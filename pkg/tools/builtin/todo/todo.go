@@ -19,7 +19,7 @@ import (
 )
 
 // annotateTodoSpan stamps the operation kind, batch size, and the
-// resulting list size onto the active runtime.tool.handler span so a
+// resulting list size onto the active execute_tool span so a
 // glance at a session shows when the agent was actually managing
 // progress vs. just chatting.
 func annotateTodoSpan(ctx context.Context, op string, batch, total, completed int) {

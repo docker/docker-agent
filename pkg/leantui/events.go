@@ -2,6 +2,7 @@ package leantui
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/chat"
@@ -38,13 +39,15 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.screen.Autocomplete.SetFiles(e)
 		m.screen.Autocomplete.Sync(m.screen.Editor.Text())
 	case msgtypes.SendMsg:
+		ctx := runtime.WithRecall(ctx, e.Recall)
 		if e.BypassQueue {
 			m.submit(ctx, e.Content, submitOptions{busyMode: busySubmitSteer})
 		} else {
 			m.submitFollowUp(ctx, e.Content)
 		}
 	case *runtime.StreamStartedEvent:
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
+		m.contentIdentity.FinishReply(m.contentSession(e.SessionID), e.StreamID)
+		m.sessionStreams.Start(m.contentSession(e.SessionID), e.StreamID)
 		if m.streamDepth == 0 {
 			m.streamStartTime = time.Now()
 		}
@@ -57,9 +60,11 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		if e.SessionID != "" && e.SessionID != m.contentSession("") {
 			return
 		}
-		m.screen.Transcript.FlushPending()
+		m.screen.Transcript.CompleteStream()
 		m.screen.Transcript.FinalizeTools(tuitypes.ToolStatusError, m.sessionState)
 		m.streamDepth = 0
+		m.sessionStreams.Reset()
+		m.contentIdentity.Reset()
 		m.usage.RecoverIdle(m.contentSession(e.SessionID))
 		m.applyUsageSnapshot()
 		m.busy = false
@@ -67,9 +72,18 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.cancelMarkerPending = false
 		m.screen.Confirm = nil
 		m.status.Compacting = false
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
 	case *runtime.StreamStoppedEvent:
-		m.contentIdentity.Finish(m.contentSession(e.SessionID))
+		sessionID := m.contentSession(e.SessionID)
+		replies := m.contentIdentity.FinishStream(sessionID, e.StreamID)
+		finished, handle := m.sessionStreams.Stop(sessionID, e.StreamID)
+		if !handle {
+			return
+		}
+		if finished {
+			m.screen.Transcript.CompleteSession(sessionID)
+		} else if len(replies) > 0 {
+			m.screen.Transcript.CompleteStreamReplies(sessionID, replies)
+		}
 		m.trackStreamStopped()
 		m.streamDepth = max(0, m.streamDepth-1)
 		if m.streamDepth > 0 {
@@ -79,19 +93,20 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 		m.notifyStreamStopped(ctx, e.Reason)
 		m.handleStreamStopped(ctx)
 	case *runtime.AgentChoiceReasoningResetEvent:
-		m.screen.Transcript.ResetReasoningContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID))
+		m.screen.Transcript.ResetReasoningContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID))
 	case *runtime.AgentChoiceReasoningEvent:
-		m.screen.Transcript.AppendReasoningContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID), e.Content)
+		m.screen.Transcript.AppendReasoningContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID), e.Content)
 	case *runtime.AgentChoiceEvent:
-		m.screen.Transcript.AppendAssistantContent(m.contentIdentity.Resolve(m.contentSession(e.SessionID), e.MessageID), e.Content)
+		m.screen.Transcript.AppendAssistantContent(m.contentIdentity.ResolveStream(m.contentSession(e.SessionID), e.StreamID, e.MessageID), e.Content)
 	case *runtime.MessageAddedEvent:
 		if e.Message == nil || e.Message.Implicit || e.Message.Message.Role != chat.MessageRoleAssistant {
 			return
 		}
 		sessionID := m.contentSession(e.SessionID)
-		identity := m.contentIdentity.Resolve(sessionID, e.Message.Message.MessageID)
+		identity := m.contentIdentity.ResolveStream(sessionID, e.StreamID, e.Message.Message.MessageID)
 		m.screen.Transcript.ReconcileAssistantContent(identity, chat.VisibleAssistantContent(e.Message.Message.Content))
-		m.contentIdentity.Finish(sessionID)
+		m.screen.Transcript.CompleteMessage(identity)
+		m.contentIdentity.FinishReply(sessionID, e.StreamID)
 	case *runtime.ToolCallsRetractedEvent:
 		for _, id := range e.ToolCallIDs {
 			m.screen.Transcript.RemoveTool(id)
@@ -151,7 +166,10 @@ func (m *model) handleEvent(ctx context.Context, ev any) {
 	case *runtime.ToolsetInfoEvent:
 		m.refreshCommands(ctx)
 	case *runtime.SessionTitleEvent:
-		if m.isSubSessionEvent(e.SessionID) {
+		if m.isSubSessionEvent(e.SessionID) || strings.TrimSpace(e.Title) == "" {
+			return
+		}
+		if m.sessionState != nil && !m.sessionState.ApplyTitleEvent(e) {
 			return
 		}
 		m.applySessionTitle(e.Title)
@@ -254,7 +272,12 @@ func (m *model) handleSessionCompaction(ctx context.Context, e *runtime.SessionC
 // finishBusy clears the busy state at the end of a run and starts the next
 // queued message, if any. It reports whether a queued run was started.
 func (m *model) finishBusy(ctx context.Context) bool {
-	m.screen.Transcript.FlushPending()
+	// Compaction can finish inside a live stream, whose replies stay live.
+	if m.streamDepth == 0 {
+		m.screen.Transcript.CompleteStream()
+	} else {
+		m.screen.Transcript.FlushPending()
+	}
 	m.screen.Transcript.FinalizeTools(tuitypes.ToolStatusError, m.sessionState)
 	if m.cancelMarkerPending {
 		m.screen.Transcript.AddBlock(func(int) []string { return []string{ui.StWarning().Render("⏹ Cancelled")} })
@@ -263,16 +286,19 @@ func (m *model) finishBusy(ctx context.Context) bool {
 	m.busy = false
 	m.runCancel = nil
 
-	if len(m.queue) > 0 {
+	for len(m.queue) > 0 {
 		next := m.queue[0]
 		m.queue[0] = ui.PendingUserMessage{}
 		m.queue = m.queue[1:]
 		if pending, ok := m.consumePendingUser(ui.PendingUserFollowUp, next.Content); ok {
 			next.Display = pending.Display
 		}
+		if m.handleLeanUnsupportedAuthSlash(next.Display) {
+			continue
+		}
 		m.addUserEcho(next.Display)
 		m.ignoreUserEcho(next.Content)
-		m.startRun(ctx, next.Content, nil)
+		m.startRun(runtime.WithRecall(ctx, next.Recall), next.Content, nil)
 		return true
 	}
 	return false

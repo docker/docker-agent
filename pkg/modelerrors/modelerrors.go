@@ -23,6 +23,12 @@ import (
 // Its diagnostic text must not be classified as a transport or context error.
 var ErrInvalidFunctionCall = errors.New("model produced an invalid function call")
 
+// ErrSchemaEnforcementFailed indicates the model's output never matched the
+// schema of a strict tool or structured output. The request itself is valid,
+// so sending it again can succeed.
+var ErrSchemaEnforcementFailed = errors.New("model output did not match the required schema; " +
+	"if this persists, check that the prompt and the schema ask for the same keys and values")
+
 // StatusError wraps an HTTP API error with structured metadata for retry decisions.
 // Providers wrap SDK errors in this type so the retry loop can use errors.As
 // to extract status code and Retry-After without importing provider-specific SDKs.
@@ -66,6 +72,55 @@ func WrapHTTPError(statusCode int, resp *http.Response, err error) error {
 		RetryAfter: retryAfter,
 		Err:        err,
 	}
+}
+
+// RetryAfterFromHeaders parses retry hints embedded in provider error headers.
+// Values may be JSON numbers or numeric strings. retry-after-ms wins when valid,
+// so an invalid retry-after does not mask a usable millisecond hint.
+func RetryAfterFromHeaders(headers map[string]any) time.Duration {
+	var seconds, millis time.Duration
+	for name, value := range headers {
+		switch strings.ToLower(name) {
+		case "retry-after-ms":
+			if d := parseRetryDuration(value, time.Millisecond); d > 0 {
+				millis = d
+			}
+		case "retry-after":
+			if d := parseRetryDuration(value, time.Second); d > 0 {
+				seconds = d
+			}
+		}
+	}
+	if millis > 0 {
+		return millis
+	}
+	return seconds
+}
+
+func parseRetryDuration(value any, unit time.Duration) time.Duration {
+	var text string
+	switch v := value.(type) {
+	case string:
+		text = strings.TrimSpace(v)
+	case json.Number:
+		text = v.String()
+	case float64:
+		text = strconv.FormatFloat(v, 'f', -1, 64)
+	case int:
+		text = strconv.Itoa(v)
+	case int64:
+		text = strconv.FormatInt(v, 10)
+	default:
+		text = strings.TrimSpace(fmt.Sprint(v))
+	}
+	n, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if n > int64((1<<63-1))/int64(unit) {
+		return 0
+	}
+	return time.Duration(n) * unit
 }
 
 // Default fallback configuration.
@@ -596,6 +651,10 @@ func ClassifyModelError(err error) (retryable, rateLimited bool, retryAfter time
 	// Context cancellation and deadline are never retryable.
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false, false, 0
+	}
+
+	if errors.Is(err, ErrSchemaEnforcementFailed) {
+		return true, false, 0
 	}
 
 	// Context overflow errors are never retryable — retrying the same oversized

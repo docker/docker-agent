@@ -2,7 +2,7 @@
   {
     "name": "anthropic",
     "api_type": "anthropic",
-    "default_model": "claude-sonnet-5",
+    "default_model": "claude-sonnet-5-6",
     "base_url": "https://api.anthropic.com",
     "token_env_vars": [
       "ANTHROPIC_API_KEY"
@@ -13,7 +13,6 @@
     "api_type": "openai",
     "api_flavor": "openai",
     "auto_responses": true,
-    "openai_vendor": true,
     "default_model": "gpt-5.6",
     "base_url": "https://api.openai.com/v1",
     "token_env_vars": [
@@ -23,7 +22,6 @@
   {
     "name": "chatgpt",
     "auto_responses": true,
-    "openai_vendor": true,
     "api_type": "openai",
     "api_flavor": "openai",
     "base_url": "https://chatgpt.com/backend-api/codex",
@@ -224,6 +222,15 @@
     ]
   },
   {
+    "name": "hopscotch",
+    "api_type": "openai",
+    "base_url": "https://api.hopscotchlabs.ai/v1",
+    "default_model": "z-ai/glm-5.3",
+    "token_env_vars": [
+      "HOPSCOTCH_API_KEY"
+    ]
+  },
+  {
     "name": "infer",
     "api_type": "openai",
     "base_url": "https://infer.flow7.org/v1",
@@ -255,6 +262,16 @@
     ]
   },
   {
+    "name": "scrokroad",
+    "api_type": "openai",
+    "api_flavor": "openai-compatible",
+    "base_url": "https://api.scrokroad.com/v1",
+    "default_model": "deepseek-v4.1-flash",
+    "token_env_vars": [
+      "SCROKROAD_API_KEY"
+    ]
+  },
+  {
     "name": "inference",
     "api_type": "openai",
     "base_url": "https://api.inference.net/v1",
@@ -266,6 +283,24 @@
       "google/gemma-3",
       "meta/llama-3.2-1b-instruct",
       "meta/llama-3.2-3b-instruct"
+    ]
+  },
+  {
+    "name": "bf16",
+    "api_type": "openai",
+    "base_url": "https://api.bf16.ai/v1",
+    "default_model": "deepseek/deepseek-v4.1-flash-uncensored-fast",
+    "token_env_vars": [
+      "BF16_API_KEY"
+    ]
+  },
+  {
+    "name": "niceai",
+    "api_type": "openai",
+    "base_url": "https://api.niceai.dev/v1",
+    "default_model": "gpt-6.2-sol",
+    "token_env_vars": [
+      "NICEAI_API_KEY"
     ]
   },
   {
@@ -302,7 +337,7 @@
     "name": "groq",
     "api_type": "openai",
     "base_url": "https://api.groq.com/openai/v1",
-    "default_model": "llama-3.3-70b-versatile",
+    "default_model": "openai/gpt-oss-120b",
     "token_env_vars": [
       "GROQ_API_KEY"
     ]
@@ -341,7 +376,7 @@
     "merge_consecutive_messages": true,
     "api_type": "openai",
     "base_url": "https://api.together.xyz/v1",
-    "default_model": "Qwen/Qwen3.7-Plus",
+    "default_model": "deepseek-ai/DeepSeek-V4.1-Flash",
     "token_env_vars": [
       "TOGETHER_API_KEY"
     ]
@@ -407,7 +442,6 @@
   {
     "name": "azure",
     "requires_configuration": true,
-    "openai_vendor": true,
     "api_flavor": "openai",
     "query_params": {
       "api_version": "api-version"
@@ -487,5 +521,25 @@
     "api_type": "dmr",
     "default_model": "ai/qwen3:latest",
     "base_url": "http://model-runner.docker.internal/engines/v1/"
+  },
+  {
+    "name": "synap402",
+    "api_type": "openai",
+    "api_flavor": "openai-compatible",
+    "base_url": "https://synap402.com/v1",
+    "token_env_vars": [
+      "SYNAP_API_KEY"
+    ],
+    "default_model": "qwen3-coder-30b"
+  },
+  {
+    "name": "martllm",
+    "api_type": "openai",
+    "api_flavor": "openai-compatible",
+    "base_url": "https://api.martllm.com/v1",
+    "token_env_vars": [
+      "MARTLLM_API_KEY"
+    ],
+    "default_model": "deepseek/deepseek-v4-flash"
   }
 ]

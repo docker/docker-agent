@@ -353,6 +353,24 @@ Run the hola command.
 	assert.Equal(t, "Say hello in Spanish", skills[0].Description)
 }
 
+func TestLoadSkillsFromDir_UTF8BOM(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+
+	skillDir := filepath.Join(tmpDir, "notepad")
+	require.NoError(t, os.MkdirAll(skillDir, 0o755))
+
+	// Windows editors may prepend a UTF-8 byte order mark when saving.
+	skillContent := "\ufeff---\r\nname: notepad\r\ndescription: Saved with a BOM\r\n---\r\n\r\nBody.\r\n"
+	require.NoError(t, os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0o644))
+
+	skills := loadSkillsFromDir(tmpDir, false)
+
+	require.Len(t, skills, 1)
+	assert.Equal(t, "notepad", skills[0].Name)
+	assert.Equal(t, "Saved with a BOM", skills[0].Description)
+}
+
 func TestLoadSkillsFromDir_SkipHiddenAndSymlinks(t *testing.T) {
 	t.Parallel()
 	tmpDir := t.TempDir()

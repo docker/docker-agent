@@ -188,6 +188,12 @@ const frontendTools = {
   },
 };
 
+// Application context: shown to the model on every call of the run, as data.
+function pageContext() {
+  const { timeZone } = Intl.DateTimeFormat().resolvedOptions();
+  return [{ description: "The user's browser language and time zone", value: `${navigator.language}, ${timeZone}` }];
+}
+
 function offeredTools() {
   if (!$("offer-tools").checked) return [];
   return Object.entries(frontendTools).map(([name, { description, parameters }]) => ({ name, description, parameters }));
@@ -343,11 +349,12 @@ async function run() {
   let pending = [];
   const render = renderer();
   try {
-    await agent.runAgent({ runId, tools: offeredTools() }, {
+    await agent.runAgent({ runId, tools: offeredTools(), context: pageContext() }, {
       onStateChanged: ({ state }) => showState(state),
       onEvent: ({ event }) => {
         if (event.type === "RUN_ERROR") outcome = event.code ?? "failed";
         if (event.type === "RUN_FINISHED") pending = event.outcome?.pendingToolCallIds ?? [];
+        for (const u of event.usage ?? []) logLine("", "usage", `${u.provider}/${u.model}: ${u.inputTokens} in, ${u.outputTokens} out`);
         render(event);
       },
     });

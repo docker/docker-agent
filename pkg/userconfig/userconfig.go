@@ -19,6 +19,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/atomicfile"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/paths"
 )
 
@@ -63,11 +64,19 @@ func (a *Alias) GetSafety() latest.SafetyMode {
 
 // Settings represents global user settings
 type Settings struct {
+	// MarkdownTransformers rewrites assistant Markdown for terminal display only.
+	MarkdownTransformers []markdowntransform.Config `yaml:"markdown_transformers,omitempty"`
 	// HideToolResults hides tool call results in the TUI by default
 	HideToolResults bool `yaml:"hide_tool_results,omitempty"`
 	// ExpandThinking expands reasoning/tool blocks in the TUI by default.
 	// Defaults to false when not set.
 	ExpandThinking *bool `yaml:"expand_thinking,omitempty"`
+	// CompactWorkLog groups agent activity into compact Work blocks in the TUI.
+	// Defaults to false when not set, so upstream behaviour is unchanged.
+	CompactWorkLog *bool `yaml:"compact_work_log,omitempty"`
+	// VisibleReplies limits regular assistant replies retained in the transcript.
+	// Empty means the default of three.
+	VisibleReplies string `yaml:"visible_replies,omitempty"`
 	// SplitDiffView enables side-by-side split diff rendering for file edits.
 	// Defaults to true when not set.
 	SplitDiffView *bool `yaml:"split_diff_view,omitempty"`
@@ -110,6 +119,9 @@ type Settings struct {
 	Lean bool `yaml:"lean,omitempty"`
 	// LeanFullFilePreview shows entire written files instead of the last ten lines.
 	LeanFullFilePreview bool `yaml:"lean_full_file_preview,omitempty"`
+	// LeanSessionMessages limits how many messages are restored when opening a
+	// session in the lean TUI. Defaults to 200; 0 loads all messages.
+	LeanSessionMessages *int `yaml:"lean_session_messages,omitempty"`
 	// TabTitleMaxLength is the maximum display length for tab titles in the TUI.
 	// Titles longer than this are truncated with an ellipsis. Defaults to 20.
 	TabTitleMaxLength int `yaml:"tab_title_max_length,omitempty"`
@@ -169,6 +181,7 @@ type Settings struct {
 
 // ExperimentalSettings enables opt-in experimental features.
 type ExperimentalSettings struct {
+	MCPApps bool `yaml:"mcp_apps,omitempty"`
 	// MCPEvents enables experimental SEP-3415 event discovery and push
 	// subscriptions over stdio and Streamable HTTP.
 	MCPEvents bool `yaml:"mcp_events,omitempty"`
@@ -178,6 +191,10 @@ type ExperimentalSettings struct {
 	// MCPTasks enables experimental SEP-2663 MCP Tasks asynchronous tool
 	// execution over stdio and Streamable HTTP.
 	MCPTasks bool `yaml:"mcp_tasks,omitempty"`
+}
+
+func (s *Settings) MCPAppsEnabled() bool {
+	return s != nil && s.Experimental != nil && s.Experimental.MCPApps
 }
 
 // MCPEventsEnabled reports whether experimental MCP Events push subscriptions are enabled.
@@ -259,6 +276,19 @@ const DefaultTabTitleMaxLength = 20
 // DefaultSoundThreshold is the default duration threshold for sound notifications.
 const DefaultSoundThreshold = 10
 
+// DefaultLeanSessionMessages is the default number of messages restored when
+// opening a session in the lean TUI.
+const DefaultLeanSessionMessages = 200
+
+// GetLeanSessionMessages returns the maximum number of messages to restore when
+// opening a session in the lean TUI. 0 means load all messages.
+func (s *Settings) GetLeanSessionMessages() int {
+	if s == nil || s.LeanSessionMessages == nil || *s.LeanSessionMessages < 0 {
+		return DefaultLeanSessionMessages
+	}
+	return *s.LeanSessionMessages
+}
+
 // GetTabTitleMaxLength returns the configured tab title max length, falling back to the default.
 func (s *Settings) GetTabTitleMaxLength() int {
 	if s == nil || s.TabTitleMaxLength <= 0 {
@@ -294,6 +324,27 @@ func (s *Settings) GetExpandThinking() bool {
 		return false
 	}
 	return *s.ExpandThinking
+}
+
+// GetVisibleReplies returns the normalized visible-replies policy, defaulting to three.
+func (s *Settings) GetVisibleReplies() string {
+	if s == nil {
+		return "3"
+	}
+	switch s.VisibleReplies {
+	case "latest", "5", "all":
+		return s.VisibleReplies
+	default:
+		return "3"
+	}
+}
+
+// GetCompactWorkLog returns whether agent activity is grouped into Work blocks. Defaults to false.
+func (s *Settings) GetCompactWorkLog() bool {
+	if s == nil || s.CompactWorkLog == nil {
+		return false
+	}
+	return *s.CompactWorkLog
 }
 
 // GetSplitDiffView returns whether split diff view is enabled, defaulting to true.

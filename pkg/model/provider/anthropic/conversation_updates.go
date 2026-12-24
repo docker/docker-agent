@@ -51,7 +51,7 @@ func validateCachePreservingUpdates(cfg *latest.ModelConfig) error {
 	fallbacks := fallbackTargets(cfg.ProviderOpts)
 	for _, model := range append([]string{cfg.Model}, fallbacks...) {
 		if !supportsConversationUpdates(model) {
-			return fmt.Errorf("anthropic: model %q does not support %s (requires Claude Opus 4.8+, Fable 5+ or Mythos 5+)", model, cachePreservingUpdatesOpt)
+			return fmt.Errorf("anthropic: model %q does not support %s (requires Claude Opus 4.8+, Sonnet 5.6+, Fable 5+ or Mythos 5+)", model, cachePreservingUpdatesOpt)
 		}
 	}
 	for _, model := range fallbacks {
@@ -62,22 +62,24 @@ func validateCachePreservingUpdates(cfg *latest.ModelConfig) error {
 	return nil
 }
 
-// supportsConversationUpdates reports whether the model accepts
-// mid-conversation system messages and tool changes: Claude Opus 4.8 and
-// 5, Fable 5 and 5.1, Mythos 5 and 5.1. Sonnet 5 and Haiku do not.
+// supportsConversationUpdates reports whether the model accepts and follows
+// mid-conversation system messages and tool changes: Claude Opus 4.8+, Sonnet
+// 5.6+, Fable 5+ and Mythos 5+. Sonnet 5.5 and Haiku 5.5 accept them but might
+// ignore one that follows a tool result, so they are left out:
+// https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#relay-input-in-the-user-turn
 func supportsConversationUpdates(model string) bool {
 	m, ok := parseClaudeModel(model)
-	return ok && (m.atLeast("opus", 4, 8) || m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 0))
+	return ok && (m.atLeast("opus", 4, 8) || m.atLeast("sonnet", 5, 6) || m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 0))
 }
 
 // supportsPerMessageEffort reports whether the model accepts
-// `output_config.effort` on a system message: Claude Opus 5, Fable 5.1 and
-// Mythos 5.1. Other models get a top-level effort change (a baseline reset).
+// `output_config.effort` on a system message: Claude Opus 5+, Sonnet 5.5+,
+// Fable 5.1+ and Mythos 5.1+. Other models get a top-level effort change (a baseline reset).
 // An unset effort is the model's own default, which differs between models
 // and is never assumed to equal a named level.
 func supportsPerMessageEffort(model string) bool {
 	m, ok := parseClaudeModel(model)
-	return ok && (m.atLeast("opus", 5, 0) || m.atLeast("fable", 5, 1) || m.atLeast("mythos", 5, 1))
+	return ok && (m.atLeast("opus", 5, 0) || m.atLeast("sonnet", 5, 5) || m.atLeast("fable", 5, 1) || m.atLeast("mythos", 5, 1))
 }
 
 // conversationContextVersion is bumped when the persisted layout changes;

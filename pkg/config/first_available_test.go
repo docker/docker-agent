@@ -1,13 +1,17 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
 func TestResolveFirstAvailableModels_SelectsFirstWithCredentials(t *testing.T) {
@@ -538,4 +542,74 @@ func TestResolveFirstAvailableModels_SelectsUnauthenticatedCustomProvider(t *tes
 	got := cfg.Models["smart"]
 	assert.Equal(t, "local_openai", got.Provider)
 	assert.Equal(t, "qwen3", got.Model)
+}
+
+func TestFirstAvailableChatGPTRequiresExplicitTokenForCustomEndpoint(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chatgpt-auth.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"access_token":"stored"}`), 0o600))
+	t.Cleanup(chatgpt.SetCredentialsPathForTests(path))
+	t.Setenv("OPENAI_BASE_URL", "https://custom.invalid")
+
+	for _, tc := range []struct {
+		name, modelURL, providerURL, token, want string
+	}{
+		{name: "model URL", modelURL: "https://custom.invalid", want: "openai"},
+		{name: "provider URL", providerURL: "https://custom.invalid", want: "openai"},
+		{name: "provider inherits SDK override", want: "openai"},
+		{name: "explicit token", providerURL: "https://custom.invalid", token: "explicit", want: "work"},
+		{name: "blank token", providerURL: "https://custom.invalid", token: "  ", want: "openai"},
+		{name: "model overrides provider", modelURL: "${env.CODEX_URL}", providerURL: "https://custom.invalid", want: "work"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &latest.Config{
+				Models: map[string]latest.ModelConfig{
+					"smart":  {FirstAvailable: []string{"custom", "openai/gpt-5"}},
+					"custom": {Provider: "work", Model: "gpt-5.2", BaseURL: tc.modelURL},
+				},
+				Providers: map[string]latest.ProviderConfig{"work": {Provider: "chatgpt", BaseURL: tc.providerURL}},
+				Agents:    []latest.AgentConfig{{Name: "agent", Model: "custom"}},
+			}
+			values := map[string]string{"OPENAI_API_KEY": "fallback", "CODEX_URL": "https://chatgpt.com/backend-api/codex/"}
+			if tc.token != "" {
+				values[chatgpt.TokenEnvVar] = tc.token
+			}
+			env := environment.NewChain(environment.NewMapEnvProvider(values), environment.NewChatGPTLoginProvider())
+			missing, _, err := gatherMissingEnvVars(t.Context(), cfg, "", env, options.WithDeferredChatGPTAuth())
+			require.NoError(t, err)
+			if tc.want == "openai" {
+				assert.Equal(t, []string{chatgpt.TokenEnvVar}, missing)
+			} else {
+				assert.Empty(t, missing)
+			}
+			chosen, _, err := selectFirstAvailable(t.Context(), cfg, cfg.Models["smart"].FirstAvailable, nil, "", env, true)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, chosen.Provider)
+			if tc.want == "openai" {
+				_, _, err = selectFirstAvailable(t.Context(), cfg, []string{"custom"}, nil, "", environment.NewMapEnvProvider(values), true)
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+func TestResolveFirstAvailableModels_InteractiveLoginComesAfterAvailableCandidates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, selected string
+		env            map[string]string
+	}{
+		{name: "other provider has credentials", selected: "openai", env: map[string]string{"OPENAI_API_KEY": "test-key"}},
+		{name: "first candidate has credentials", selected: "chatgpt", env: map[string]string{"CHATGPT_OAUTH_TOKEN": "test-key", "OPENAI_API_KEY": "test-key"}},
+		{name: "interactive login is last resort", selected: "chatgpt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &latest.Config{Models: map[string]latest.ModelConfig{
+				"smart": {FirstAvailable: []string{"chatgpt/gpt-5.2", "openai/gpt-5"}},
+			}}
+			err := ResolveFirstAvailableModels(t.Context(), cfg, "", environment.NewMapEnvProvider(tc.env), options.WithDeferredChatGPTAuth())
+			require.NoError(t, err)
+			assert.Equal(t, tc.selected, cfg.Models["smart"].Provider)
+		})
+	}
 }

@@ -76,28 +76,33 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		return r.handleRunSkill(ctx, sess, tc, events, rt, caller)
 	}
 
-	d := &toolexec.Dispatcher{
-		AppendThought:       r.thoughtAppender(ctx, sess, caller),
-		TodoLists:           r.todoLists(ctx, sess, caller),
-		Tracer:              r.tracer,
-		Hooks:               &hookDispatcher{r: r, events: events},
-		Resume:              r.resumeChan,
-		PrepareConfirmation: r.armResume,
-		AgentFor:            func(*session.Session) *agent.Agent { return caller },
-		Permissions:         r.permissionCheckers,
-		Handlers:            handlers,
-		Journal:             journal,
-		Recall: func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
-			return r.recall(ctx, QueuedMessage{Content: message})
-		},
+	d := r.toolDispatcher(caller, events)
+	d.AppendThought = r.thoughtAppender(ctx, sess, caller)
+	d.TodoLists = r.todoLists(ctx, sess, caller)
+	d.Handlers = handlers
+	d.Journal = journal
+	d.Recall = func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
+		return r.recall(ctx, QueuedMessage{Content: message})
 	}
-	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events})
+	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events, session: sess, caller: caller})
 	if accounting.used {
 		if breach := r.currentBudget().exceededFor(caller.Name()); breach != nil {
 			return true, breach.Message()
 		}
 	}
 	return stopRun, stopMessage
+}
+
+func (r *LocalRuntime) toolDispatcher(caller *agent.Agent, events EventSink) *toolexec.Dispatcher {
+	return &toolexec.Dispatcher{
+		Tracer:              r.tracer,
+		Hooks:               &hookDispatcher{r: r, events: events},
+		Resume:              r.resumeChan,
+		PrepareConfirmation: r.armResume,
+		AgentFor:            func(*session.Session) *agent.Agent { return caller },
+		Permissions:         r.permissionCheckers,
+		Approval:            r.toolApproval,
+	}
 }
 
 // permissionCheckers returns the ordered list of permission checkers to
@@ -132,8 +137,10 @@ func (r *LocalRuntime) permissionCheckers(sess *session.Session) []toolexec.Name
 // runtime's EventSink; new dispatcher events grow this type in
 // lockstep with the [toolexec.Emitter] interface.
 type sinkEmitter struct {
-	r      *LocalRuntime
-	events EventSink
+	session *session.Session
+	caller  *agent.Agent
+	r       *LocalRuntime
+	events  EventSink
 }
 
 func (e *sinkEmitter) EmitToolCall(toolCall tools.ToolCall, tool tools.Tool, agentName string) {
@@ -145,7 +152,19 @@ func (e *sinkEmitter) EmitToolCallOutput(toolCallID string, tool tools.Tool, out
 }
 
 func (e *sinkEmitter) EmitToolCallResponse(toolCallID string, tool tools.Tool, result *tools.ToolCallResult, output, agentName string) {
+	var app *MCPAppEvent
+	if result != nil && result.MCPApp != nil {
+		if e.r.apps != nil && e.session != nil && !e.session.IsSubSession() && !e.session.NonInteractive && e.r.parent == nil && result.MCPApp.Source != nil {
+			app = e.r.apps.register(e.session, e.caller, toolCallID, result.MCPApp)
+		}
+		public := *result
+		public.MCPApp = nil
+		result = &public
+	}
 	e.events.Emit(ToolCallResponse(toolCallID, tool, result, output, agentName))
+	if app != nil {
+		e.events.Emit(app)
+	}
 }
 
 func (e *sinkEmitter) EmitToolCallConfirmation(toolCall tools.ToolCall, tool tools.Tool, agentName string, metadata map[string]string) {

@@ -281,7 +281,7 @@ func (c *Client) CreateChatCompletionStream(
 		!c.ModelConfig.TaskBudget.IsZero() || c.thinkingBindingBehavior() != "" ||
 		c.progressUpdatesEnabled() ||
 		cacheDiagnosticsEnabled(c.ModelConfig.ProviderOpts) || cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) || c.hasNativeCompaction(messages) ||
-		fallbacksEnabled(c.ModelConfig.ProviderOpts) ||
+		c.serverSideFallbacksEnabled() ||
 		fastModeEnabled(c.ModelConfig.ProviderOpts) {
 		return c.createBetaStream(ctx, client, messages, requestTools, maxTokens)
 	}
@@ -293,7 +293,7 @@ func (c *Client) CreateChatCompletionStream(
 		return nil, err
 	}
 
-	if sel, enabled := strictToolsOpt(c.ModelConfig.ProviderOpts); enabled {
+	if sel, enabled := c.strictTools(); enabled {
 		restoreStrictToolSchemas(allTools, requestTools)
 		if err := sel.apply(allTools); err != nil {
 			return nil, err
@@ -364,9 +364,16 @@ func (c *Client) CreateChatCompletionStream(
 	requestOpts := []option.RequestOption{option.WithHeader("anthropic-beta", betas)}
 	requestOpts = append(requestOpts, contentModeOptions(ctx)...)
 
+	if c.ModelOptions.GeneratingTitle() {
+		requestOpts = append(requestOpts, option.WithMaxRetries(0))
+	}
 	stream := client.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newStreamAdapter(stream, trackUsage)
+
+	if c.ModelOptions.GeneratingTitle() {
+		return ad, nil
+	}
 
 	// Set up single retry for context length errors
 	ad.retryFn = func() *ssestream.Stream[anthropic.MessageStreamEventUnion] {
@@ -467,14 +474,10 @@ func (c *Client) convertMessagesWithDeferred(ctx context.Context, messages []cha
 					offset = 1
 				}
 				for j, toolCall := range msg.ToolCalls {
-					var inpts map[string]any
-					if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &inpts); err != nil {
-						inpts = map[string]any{}
-					}
 					toolUseBlocks[len(contentBlocks)+j+offset] = anthropic.ContentBlockParamUnion{
 						OfToolUse: &anthropic.ToolUseBlockParam{
 							ID:    toolCall.ID,
-							Input: inpts,
+							Input: toolUseInput(toolCall.Function.Arguments),
 							Name:  toolCall.Function.Name,
 						},
 					}

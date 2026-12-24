@@ -218,7 +218,14 @@ func (c *Client) CreateChatCompletionStream(
 	input := c.buildConverseStreamInput(ctx, messages, requestTools)
 
 	// Call ConverseStream
-	output, err := c.bedrockClient.ConverseStream(ctx, input)
+	var callOpts []func(*bedrockruntime.Options)
+	if c.ModelOptions.GeneratingTitle() {
+		// Disable SDK retries so one-shot title generation stays within its call budget.
+		callOpts = append(callOpts, func(o *bedrockruntime.Options) {
+			o.RetryMaxAttempts = 1
+		})
+	}
+	output, err := c.bedrockClient.ConverseStream(ctx, input, callOpts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Bedrock ConverseStream failed", genai.ErrorLogAttr(ctx, err))
 		return nil, wrapBedrockError(fmt.Errorf("bedrock converse stream failed: %w", err))
@@ -264,19 +271,20 @@ func (c *Client) buildInferenceConfig(thinkingEnabled bool) *types.InferenceConf
 
 	// Temperature and TopP cannot be set when extended thinking is enabled
 	// (Claude requires temperature=1.0 which is the default when thinking is on).
-	// Claude 5.x rejects them in every mode.
-	if _, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model); isClaude5 {
+	// Opus 4.7+ and Claude 5.x reject them in every mode.
+	switch {
+	case modelinfo.RejectsSampling(c.ModelConfig.Model):
 		if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {
-			slog.Debug("Bedrock: Claude 5.x rejects sampling parameters, ignoring temperature/top_p", "model", c.ModelConfig.Model)
+			slog.Debug("Bedrock: model rejects sampling parameters, ignoring temperature/top_p", "model", c.ModelConfig.Model)
 		}
-	} else if !thinkingEnabled {
+	case !thinkingEnabled:
 		if c.ModelConfig.Temperature != nil {
 			cfg.Temperature = new(float32(*c.ModelConfig.Temperature))
 		}
 		if c.ModelConfig.TopP != nil {
 			cfg.TopP = new(float32(*c.ModelConfig.TopP))
 		}
-	} else if c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil {
+	case c.ModelConfig.Temperature != nil || c.ModelConfig.TopP != nil:
 		slog.Debug("Bedrock extended thinking enabled, ignoring temperature/top_p settings")
 	}
 
@@ -404,7 +412,7 @@ func (c *Client) buildAdditionalModelRequestFields() document.Interface {
 	claude5, isClaude5 := modelinfo.LookupClaude5(c.ModelConfig.Model)
 
 	// Forward top_k from provider_opts (Anthropic on Bedrock supports it)
-	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !isClaude5 && !c.isThinkingEnabled() {
+	if topK, ok := providerutil.GetProviderOptInt64(c.ModelConfig.ProviderOpts, "top_k"); ok && !modelinfo.RejectsSampling(c.ModelConfig.Model) && !c.isThinkingEnabled() {
 		fields["top_k"] = topK
 		slog.Debug("Bedrock provider_opts: set top_k", "value", topK)
 	}

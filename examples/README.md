@@ -215,6 +215,8 @@ remote MCP endpoints.
 | [`api-route.yaml`](api-route.yaml) | API Route multi-model gateway provider. |
 | [`atlascloud.yaml`](atlascloud.yaml) | Atlas Cloud open-model host (`atlascloud`). |
 | [`popnow.yaml`](popnow.yaml) | PopNow multi-vendor model API (`popnow`). |
+| [`synap402.yaml`](synap402.yaml) | Synap402 OpenAI-compatible multi-model API (`synap402`). |
+| [`martllm.yaml`](martllm.yaml) | MartLLM OpenAI-compatible multi-model API (`martllm`). |
 | [`baseten.yaml`](baseten.yaml) | Baseten cloud provider. |
 | [`daoxe.yaml`](daoxe.yaml) | DaoXE multi-model gateway provider. |
 | [`opper.yaml`](opper.yaml) | Opper multi-model gateway provider. |
@@ -241,8 +243,12 @@ remote MCP endpoints.
 | [`trustedrouter.yaml`](trustedrouter.yaml) | TrustedRouter OpenAI-compatible router (`trustedrouter`). |
 | [`lunomi.yaml`](lunomi.yaml) | Lunomi 1M-context uncensored FP8 model provider (`lunomi`). |
 | [`nodecode.yaml`](nodecode.yaml) | Nodecode Cyber v1 security and coding model provider (`nodecode`). |
+| [`scrokroad.yaml`](scrokroad.yaml) | Scrokroad open-weight and uncensored model API (`scrokroad`). |
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
 | [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
+| [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
+| [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |
+| [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |
@@ -292,6 +298,7 @@ and `opencode-zen` remain accepted for existing configurations.
 | File | What it shows |
 |------|---------------|
 | [`hooks.yaml`](hooks.yaml) | Comprehensive tour of every hook event (`pre_tool_use`, `post_tool_use`, `before_llm_call`, `after_llm_call`, `transform`, `notification`, `session_*`, …). |
+| [`voice_cues.yaml`](voice_cues.yaml) | Use macOS `say` and `jq` to hear different voices for delegation, completion, return and errors. |
 | [`unload_on_switch.yaml`](unload_on_switch.yaml) | `on_agent_switch` builtin (`command: unload`) that unloads the previous agent's models (DMR `_unload`) so two heavy local models can share a single GPU. |
 | [`lifecycle.yaml`](lifecycle.yaml) | Per-toolset lifecycle policies (`strict`, `resilient`, `best-effort`) and restart/back-off tuning. |
 | [`post_edit.yaml`](post_edit.yaml) | Filesystem `post_edit` actions running after every file edit. |

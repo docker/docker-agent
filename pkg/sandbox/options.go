@@ -59,11 +59,11 @@ func launchName(wd string, extras []string, loginKit string, opts Options) (stri
 		return "", err
 	}
 	if loginKit != "" {
-		filename := "spec.yaml"
-		if opts.Workload != "" {
-			filename = "gateway.yaml"
+		specPath, err := loginKitSpecPath(loginKit)
+		if err != nil {
+			return "", err
 		}
-		if err := hashKitFile(h, filepath.Join(loginKit, filename)); err != nil {
+		if err := hashKitFile(h, specPath); err != nil {
 			return "", err
 		}
 	}

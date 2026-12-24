@@ -285,6 +285,46 @@ func TestStreamAdapter_Usage(t *testing.T) {
 	}
 }
 
+// A count the API leaves out of its report is marked unreported: its zero is
+// not a reported zero. One hop without it makes the sum unreported.
+func TestStreamAdapter_PartialUsage(t *testing.T) {
+	t.Parallel()
+
+	for name, tc := range map[string]struct {
+		hops []map[string]any
+		want chat.Usage
+	}{
+		"output left out":      {[]map[string]any{{"total_input_tokens": 12}}, chat.Usage{InputTokens: 12, OutputUnreported: true}},
+		"output reported zero": {[]map[string]any{{"total_input_tokens": 12, "total_output_tokens": 0}}, chat.Usage{InputTokens: 12}},
+		"input left out":       {[]map[string]any{{"total_output_tokens": 3}}, chat.Usage{OutputTokens: 3, InputUnreported: true}},
+		"left out of one hop": {
+			[]map[string]any{{"total_input_tokens": 10, "total_output_tokens": 4}, {"total_input_tokens": 14}},
+			chat.Usage{InputTokens: 24, OutputTokens: 4, OutputUnreported: true},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			var events []sseEvent
+			for i, usage := range tc.hops {
+				status := "requires_continuation"
+				if i == len(tc.hops)-1 {
+					status = "completed"
+				}
+				events = append(events,
+					interactionCreated(),
+					stepStart(0, map[string]any{"type": "model_output"}),
+					stepDelta(0, map[string]any{"type": "text", "text": "hi"}),
+					interactionCompleted(status, usage))
+			}
+			adapter, _ := newTestAdapter(t, true, events...)
+			responses, err := collect(t, adapter)
+			require.NoError(t, err)
+			assert.Equal(t, &tc.want, responses[len(responses)-1].Usage)
+		})
+	}
+}
+
 func TestStreamAdapter_ContinuationHops(t *testing.T) {
 	t.Parallel()
 	adapter, _ := newTestAdapter(t, true,
@@ -384,6 +424,33 @@ func TestStreamAdapter_ErrorEvent(t *testing.T) {
 
 	_, err = adapter.Recv()
 	require.ErrorIs(t, err, io.EOF, "the stream ends after an error")
+}
+
+// A failed interaction is billed: its usage comes before the error, without a
+// finish reason or the calls it left pending.
+func TestStreamAdapter_FailureReportsUsageFirst(t *testing.T) {
+	t.Parallel()
+	usage := map[string]any{"total_input_tokens": 10, "total_output_tokens": 7}
+	for name, events := range map[string][]sseEvent{
+		"failed interaction": {functionCallStart(0, "native-1", "lookup", map[string]any{"q": "x"}), interactionCompleted("failed", usage)},
+		"error event": {
+			sseEvent{"event_type": "interaction.status_update", "interaction_id": "interaction-1", "status": "in_progress", "usage": usage},
+			sseEvent{"event_type": "error", "error": map[string]any{"code": "UNAVAILABLE", "message": "backend overloaded"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, _ := newTestAdapter(t, true, events...)
+			responses, err := collect(t, adapter)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, io.EOF)
+			require.NotEmpty(t, responses)
+			assert.Equal(t, chat.MessageStreamResponse{Usage: &chat.Usage{InputTokens: 10, OutputTokens: 7}}, responses[len(responses)-1])
+
+			_, err = adapter.Recv()
+			require.ErrorIs(t, err, io.EOF, "the stream ends after an error")
+		})
+	}
 }
 
 func TestStreamAdapter_IgnoresUnknownEventsAndServerSideSteps(t *testing.T) {

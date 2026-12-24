@@ -10,6 +10,7 @@ import (
 	"math"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +32,11 @@ const (
 	// toolResultTruncationMarker replaces the removed middle of a tool result
 	// that exceeds MaxToolResultTokens.
 	toolResultTruncationMarker = "\n[...tool result truncated: middle omitted...]\n"
+
+	acceptedPromptAttributePrefix = "runtime.model_admitted_prompt."
+
+	// OriginAGUI identifies sessions whose model history filters rejected prompts.
+	OriginAGUI = "ag-ui"
 )
 
 // SafetyPolicy is the per-session safety mode. The runtime routes
@@ -174,6 +180,8 @@ type Item struct {
 	// Cost tracks the cost of operations associated with this item that
 	// don't produce a regular message (e.g., compaction/summarization).
 	Cost float64 `json:"cost,omitempty"`
+	// Unpriced reports that some or all of this item's cost is unknown.
+	Unpriced bool `json:"unpriced,omitempty"`
 
 	// Model names the model behind Cost for items that don't carry a
 	// regular message (e.g., compaction summaries), so cost-per-model
@@ -302,6 +310,14 @@ type Session struct {
 	clock func() time.Time `json:"-"`
 	idgen func() string    `json:"-"`
 
+	// inheritedCost holds the committed total inherited across a same-ID
+	// attachment handoff; inheritedCostOffset holds the portion of that total
+	// not represented in this session's current item history, so
+	// persistenceCostLocked preserves both the inherited total and any new
+	// costs billed after handoff. Protected by mu.
+	inheritedCost       float64 `json:"-"`
+	inheritedCostOffset float64 `json:"-"`
+
 	// ID is the unique identifier for the session
 	ID string `json:"id"`
 
@@ -316,6 +332,12 @@ type Session struct {
 	// Title is the title of the session, set by the runtime. Protected by
 	// mu: shared-session callers must go through SetTitle/TitleSnapshot.
 	Title string `json:"title"`
+
+	// Title provenance and automatic-generation state, protected by mu.
+	titleSource       TitleSource
+	titleVersion      int64
+	titleAutoAttempts int
+	titleRefined      bool
 
 	// Evals contains evaluation criteria for this session (used by eval framework)
 	Evals *EvalCriteria `json:"evals,omitempty"`
@@ -627,9 +649,7 @@ func ImplicitUserMessage(content string) *Message {
 // ImplicitUserMessageAt is like ImplicitUserMessage but stamps the message with
 // an explicit creation time, letting callers (and tests) avoid the wall clock.
 func ImplicitUserMessageAt(createdAt time.Time, content string) *Message {
-	msg := UserMessageAt(createdAt, content)
-	msg.Implicit = true
-	return msg
+	return newUserMessageAt(createdAt, content, true, nil)
 }
 
 func UserMessage(content string, multiContent ...chat.MessagePart) *Message {
@@ -639,9 +659,19 @@ func UserMessage(content string, multiContent ...chat.MessagePart) *Message {
 // UserMessageAt is like UserMessage but stamps the message with an explicit
 // creation time, letting callers (and tests) avoid the wall clock.
 func UserMessageAt(createdAt time.Time, content string, multiContent ...chat.MessagePart) *Message {
+	return newUserMessageAt(createdAt, content, false, multiContent)
+}
+
+func newUserMessageAt(createdAt time.Time, content string, implicit bool, multiContent []chat.MessagePart) *Message {
+	var id string
+	if !implicit {
+		id = uuid.NewV4().String()
+	}
 	return &Message{
+		Implicit: implicit,
 		Message: chat.Message{
 			Role:         chat.MessageRoleUser,
+			MessageID:    id,
 			Content:      content,
 			MultiContent: multiContent,
 			CreatedAt:    createdAt.Format(time.RFC3339),
@@ -958,7 +988,79 @@ func cloneSchemaValue(v any) any {
 func (s *Session) AddMessage(msg *Message) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.addMessageLocked(msg)
+}
+
+// withPromptID gives a new explicit prompt a stable identity while preserving
+// the row identity of messages loaded from older transcripts.
+func (m *Message) withPromptID() *Message {
+	if m == nil || m.Implicit || m.Message.Role != chat.MessageRoleUser || m.Message.MessageID != "" || m.ID != 0 {
+		return m
+	}
+	cloned := *m
+	cloned.Message.MessageID = uuid.NewV4().String()
+	return &cloned
+}
+
+func promptIdentity(m *Message) string {
+	if m == nil {
+		return ""
+	}
+	if m.Message.MessageID != "" {
+		return "message:" + m.Message.MessageID
+	}
+	if m.ID != 0 {
+		return "row:" + strconv.FormatInt(m.ID, 10)
+	}
+	return ""
+}
+
+// MarkPromptAccepted records that the runtime admitted a user prompt to the model.
+// The marker survives a provider failure, so later runs do not confuse an
+// older hook_blocked error with the outcome of the accepted retry.
+func (s *Session) MarkPromptAccepted(msg *Message) bool {
+	id := promptIdentity(msg)
+	if id == "" {
+		return false
+	}
+	key := acceptedPromptAttributePrefix + id
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Attributes != nil && s.Attributes[key] == "true" {
+		return false
+	}
+	if s.Attributes == nil {
+		s.Attributes = make(map[string]string)
+	}
+	s.Attributes[key] = "true"
+	return true
+}
+
+// PromptAccepted reports whether a user prompt was previously admitted to the
+// model. Message IDs are preferred, with legacy row IDs kept as
+// a fallback for old transcripts.
+func (s *Session) PromptAccepted(msg *Message) bool {
+	id := promptIdentity(msg)
+	if id == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Attributes[acceptedPromptAttributePrefix+id] == "true"
+}
+
+func (s *Session) normalizePromptIDs() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.Messages {
+		item := &s.Messages[i]
+		item.Message = item.Message.withPromptID()
+	}
+}
+
+func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
+		msg = msg.withPromptID()
 		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
 		// chat.Message.CacheControl and TurnScoped); one slipping in here
@@ -966,6 +1068,7 @@ func (s *Session) AddMessage(msg *Message) int {
 		// future prompt assembly.
 		msg.Message.CacheControl = false
 		msg.Message.TurnScoped = false
+		msg.Message.Unstored = false
 	}
 	s.Messages = append(s.Messages, NewMessageItem(msg))
 	return len(s.Messages) - 1
@@ -1025,24 +1128,82 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 	s.Cost = cost
 }
 
+// InheritPersistedMetadata copies the metadata UpdateSession writes from src
+// onto s. A same-ID replacement cloned before those writes committed must not
+// persist its stale snapshot over them. Messages and identity stay put.
+func (s *Session) InheritPersistedMetadata(src *Session) {
+	if s == nil || src == nil || s == src {
+		return
+	}
+
+	src.mu.RLock()
+	titleState := src.titleStateLocked()
+	toolsApproved := src.ToolsApproved
+	safety := src.SafetyPolicy
+	prior := src.PriorSafetyPolicy
+	hideToolResults := src.HideToolResults
+	workingDir := src.WorkingDir
+	sendUserMessage := src.SendUserMessage
+	maxIterations := src.MaxIterations
+	inputTokens := src.InputTokens
+	outputTokens := src.OutputTokens
+	cost := src.persistenceCostLocked()
+	perms := src.Permissions.Clone()
+	attrs := maps.Clone(src.Attributes)
+	overrides := cloneStringMap(src.AgentModelOverrides)
+	customModels := slices.Clone(src.CustomModelsUsed)
+	evals := cloneEvalCriteria(src.Evals)
+	attached := slices.Clone(src.AttachedFiles)
+	instruction := cloneInstructionContext(src.InstructionContext)
+	parentID := src.ParentID
+	src.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), titleState))
+	s.ToolsApproved = toolsApproved
+	s.SafetyPolicy = safety
+	s.PriorSafetyPolicy = prior
+	s.HideToolResults = hideToolResults
+	s.WorkingDir = workingDir
+	s.SendUserMessage = sendUserMessage
+	s.MaxIterations = maxIterations
+	// Starred is updated directly in the store (SetSessionStarred) rather than
+	// on the live session, so preserve the replacement's loaded value.
+	s.InputTokens = inputTokens
+	s.OutputTokens = outputTokens
+	s.Cost = cost
+	s.inheritedCost = cost
+	s.inheritedCostOffset = max(0, cost-s.totalCostLocked())
+	s.Permissions = perms
+	s.Attributes = attrs
+	s.AgentModelOverrides = overrides
+	s.CustomModelsUsed = customModels
+	s.Evals = evals
+	s.AttachedFiles = attached
+	s.InstructionContext = instruction
+	s.ParentID = parentID
+}
+
 // SyncCost records the session's total cost, sub-sessions included, in the
 // session-level field under s.mu and returns it, so that rows written from
 // this session carry the same cost the store was last told.
 func (s *Session) SyncCost() float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.totalCostLocked() + s.inheritedCostOffset
 	return s.Cost
 }
 
-// SetTitle updates the session title under s.mu. Title writers (title
-// generation, HTTP title updates, granular store updates) run on
-// different goroutines than readers like the UpdateSession snapshot,
-// so direct field writes would race.
+// SetTitle updates the session title manually under s.mu, marking it as
+// manual and bumping the title version so in-flight or future automatic
+// title jobs cannot overwrite it.
 func (s *Session) SetTitle(title string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Title = title
+	s.titleSource = TitleSourceManual
+	s.titleVersion++
 }
 
 // TitleSnapshot returns the session title under s.mu, the read-side
@@ -1665,6 +1826,9 @@ func WithWorkingDir(workingDir string) Opt {
 
 func WithTitle(title string) Opt {
 	return func(s *Session) {
+		if strings.TrimSpace(title) == "" {
+			return
+		}
 		s.SetTitle(title)
 	}
 }
@@ -1781,9 +1945,15 @@ func (s *Session) VisibleExchanges() []chat.Message {
 // tool result, a summary, a note the runtime left) has no prompt: it is run
 // again without new input. The usage of a side request is no part of the
 // conversation, and can land behind a prompt before its run starts.
-func (s *Session) Prompt() (prompt chat.Message, position int, ok bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+func (s *Session) Prompt() (chat.Message, int, bool) {
+	item, position, ok := s.PromptItem()
+	return item.Message, position, ok
+}
+
+// PromptItem returns the prompt with its database identity, if it was loaded from a store.
+func (s *Session) PromptItem() (Message, int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for position, item := range slices.Backward(s.Messages) {
 		if item.AuxiliaryUsage != nil {
 			continue
@@ -1791,9 +1961,11 @@ func (s *Session) Prompt() (prompt chat.Message, position int, ok bool) {
 		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Role != chat.MessageRoleUser {
 			break
 		}
-		return item.Message.Message, position, true
+		normalized := item.Message.withPromptID()
+		s.Messages[position].Message = normalized
+		return *normalized, position, true
 	}
-	return chat.Message{}, -1, false
+	return Message{}, -1, false
 }
 
 // NewestRequest splits the visible conversation at the newest user request.
@@ -2043,6 +2215,23 @@ func (s *Session) TotalCost() float64 {
 	return s.totalCostLocked()
 }
 
+// HasUnpricedUsage reports whether the numeric total omits any recorded usage
+// with unknown pricing, including in sub-sessions.
+func (s *Session) HasUnpricedUsage() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, item := range s.Messages {
+		if item.Unpriced || (item.IsMessage() && item.Message.Message.Unpriced) ||
+			(item.AuxiliaryUsage != nil && item.AuxiliaryUsage.Cost == nil) ||
+			(item.Evaluation != nil && item.Evaluation.Cost == nil) ||
+			(item.IsSubSession() && item.SubSession.HasUnpricedUsage()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) totalCostLocked() float64 {
 	var cost float64
 	for _, item := range s.Messages {
@@ -2223,6 +2412,16 @@ func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.PriorSafetyPolicy
+}
+
+// RestoreSafetyState sets the safety policy and yolo-toggle memory atomically,
+// keeping ToolsApproved in sync.
+func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SafetyPolicy = policy.Normalize()
+	s.PriorSafetyPolicy = prior.Normalize()
+	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
 }
 
 // ToggleYolo flips the session between Autonomous and the mode that was
@@ -2552,6 +2751,7 @@ func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
 		// rows may still carry) would pin a provider cache checkpoint on
 		// the wrong request.
 		msg.Cost = 0
+		msg.Unpriced = false
 		msg.CacheControl = false
 		msg.RetryOf = ""
 		messages = append(messages, msg)

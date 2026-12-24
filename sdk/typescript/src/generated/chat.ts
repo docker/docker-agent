@@ -18,6 +18,7 @@ export interface ChatMessage {
   content: string;
   multi_content?: MessagePart[];
   retry_of?: string;
+  recall?: boolean;
   reasoning_content?: string;
   thinking_signature?: string;
   thought_signature?: string;
@@ -34,9 +35,11 @@ export interface ChatMessage {
   usage?: Usage;
   model?: string;
   cost?: number;
+  unpriced?: boolean;
   finish_reason?: FinishReason;
   cache_control?: boolean;
   turn_scoped?: boolean;
+  unstored?: boolean;
 }
 
 /** Go: pkg/chat/compaction.go CompactionResult */
@@ -129,4 +132,17 @@ export interface Usage {
   cached_write_tokens: number;
   reasoning_tokens?: number;
   service_tier?: string;
+  input_unreported?: boolean;
+  output_unreported?: boolean;
+}
+
+/** Go: pkg/chat/chat.go UsageAttempt */
+export interface UsageAttempt {
+  model: string;
+  billed: boolean;
+  dispatched?: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  cached_write_tokens: number;
 }

@@ -38,14 +38,11 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
 	"github.com/docker/docker-agent/pkg/config"
-	"github.com/docker/docker-agent/pkg/config/sources"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
+	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/teamloader"
-	loaderdefaults "github.com/docker/docker-agent/pkg/teamloader/defaults"
 )
 
 // Options configures the chat completions server. Future improvements
@@ -118,31 +115,12 @@ const (
 func Run(ctx context.Context, agentFilename string, opts Options, ln net.Listener) error {
 	slog.DebugContext(ctx, "Starting chat completions server", "agent", agentFilename, "addr", ln.Addr())
 
-	t, err := loadTeam(ctx, agentFilename, opts.RunConfig)
+	loaded, err := serveteam.Load(ctx, agentFilename, opts.AgentName, opts.RunConfig, opts.CLISafety, opts.OnSafetyPolicy)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if err := t.StopToolSets(ctx); err != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
-		}
-	}()
-
-	policy, err := newAgentPolicy(t, opts.AgentName)
-	if err != nil {
-		return err
-	}
-	selectedAgent, err := t.AgentOrDefault(opts.AgentName)
-	if err != nil {
-		return fmt.Errorf("failed to get agent: %w", err)
-	}
-	resolvedSafety, err := servesafety.Resolve(opts.CLISafety, string(selectedAgent.Safety()), string(t.RuntimeSafety()))
-	if err != nil {
-		return fmt.Errorf("resolve serve safety policy: %w", err)
-	}
-	if opts.OnSafetyPolicy != nil {
-		opts.OnSafetyPolicy(resolvedSafety)
-	}
+	defer loaded.Stop(ctx)
+	policy := newAgentPolicy(loaded.Team.AgentNames(), loaded.AgentName, opts.AgentName != "")
 
 	// Clients are remote, but tools run against the server's own local
 	// workspace; capture it once so per-request sessions don't depend on a
@@ -156,24 +134,25 @@ func Run(ctx context.Context, agentFilename string, opts Options, ln net.Listene
 		return err
 	}
 
+	handler := newRouter(&server{
+		policy:            policy,
+		safety:            loaded.Safety.Policy,
+		conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
+		conversationLocks: newConversationLockSet(),
+		runtimes:          newRuntimePool(ctx, loaded.Team, opts.MaxIdleRuntimes),
+		workingDir:        workingDir,
+	}, opts)
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.IP.IsLoopback() && opts.APIKey == "" {
+		handler = httpsec.LoopbackHost(handler)
+	}
+
 	// Wrap with otelhttp so incoming /v1/chat/completions requests
 	// (including SSE streams) extract the caller's trace context.
 	// otelhttp ends the span when the response body is closed, so
 	// SSE streaming responses get a span that covers the full
 	// stream duration.
-	handler := otelhttp.NewHandler(
-		newRouter(&server{
-			policy:            policy,
-			safety:            resolvedSafety.Policy,
-			conversations:     newConversationStore(opts.ConversationsMaxSessions, conversationTTL(opts)),
-			conversationLocks: newConversationLockSet(),
-			runtimes:          newRuntimePool(ctx, t, opts.MaxIdleRuntimes),
-			workingDir:        workingDir,
-		}, opts),
-		"chatserver",
-	)
 	httpServer := &http.Server{
-		Handler:           handler,
+		Handler:           otelhttp.NewHandler(handler, "chatserver"),
 		ReadHeaderTimeout: 30 * time.Second,
 	}
 	return serve(ctx, httpServer, ln)
@@ -184,19 +163,6 @@ func conversationTTL(opts Options) time.Duration {
 		return opts.ConversationTTL
 	}
 	return defaultConversationTTL
-}
-
-// loadTeam resolves and loads the team referenced by agentFilename.
-func loadTeam(ctx context.Context, agentFilename string, runConfig *config.RuntimeConfig) (*team.Team, error) {
-	src, err := sources.Resolve(agentFilename, nil)
-	if err != nil {
-		return nil, err
-	}
-	t, err := teamloader.Load(ctx, src, runConfig, loaderdefaults.Opts()...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load agents: %w", err)
-	}
-	return t, nil
 }
 
 // serve runs httpServer on ln until ctx is cancelled, then triggers a

@@ -13,6 +13,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/shared"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -103,6 +104,10 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 
 	// Handle different event types
 	switch eventVariant := event.AsAny().(type) {
+	case anthropic.MessageStartEvent:
+		if a.trackUsage {
+			response.StartUsage = usageFromMessage(a.message.Usage)
+		}
 	case anthropic.ContentBlockStartEvent:
 		switch block := eventVariant.ContentBlock.AsAny().(type) {
 		case anthropic.ToolUseBlock:
@@ -149,6 +154,8 @@ func (a *streamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		}
 	case anthropic.MessageDeltaEvent:
 		a.stopReason = eventVariant.Delta.StopReason
+		// The failed response is billed: report its usage first.
+		a.failure = stopReasonError(string(a.stopReason))
 		if a.trackUsage {
 			response.Usage = usageFromMessage(a.message.Usage)
 		}
@@ -202,6 +209,19 @@ func finishReason(stopReason anthropic.StopReason, sawToolUse bool) chat.FinishR
 		return chat.FinishReasonToolCalls
 	}
 	return chat.FinishReasonStop
+}
+
+// stopReasonSchemaEnforcementFailed is not in the SDK yet.
+const stopReasonSchemaEnforcementFailed = "schema_enforcement_failed"
+
+// stopReasonError reports a stop reason that voids the whole response: tool
+// calls streamed before it must not run.
+// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches
+func stopReasonError(stopReason string) error {
+	if stopReason == stopReasonSchemaEnforcementFailed {
+		return fmt.Errorf("anthropic: %w", modelerrors.ErrSchemaEnforcementFailed)
+	}
+	return nil
 }
 
 // Close closes the stream

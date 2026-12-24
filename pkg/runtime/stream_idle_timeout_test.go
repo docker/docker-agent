@@ -249,7 +249,7 @@ func TestRoutedRetryRecomputesStreamTimeout(t *testing.T) {
 				e.cooldowns = newCooldownManager(time.Now)
 				result := make(chan error, 1)
 				go func() {
-					_, _, err := e.execute(t.Context(), a, p, nil, nil, session.New(), &collectSink{}, nil, "", allowance, func() error { return nil })
+					_, _, err := e.execute(t.Context(), a, p, nil, nil, session.New(), &collectSink{}, nil, "", allowance, &attemptBudget{admit: func() error { return nil }})
 					result <- err
 				}()
 				if !ordinary {

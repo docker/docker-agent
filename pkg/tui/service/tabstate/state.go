@@ -8,6 +8,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
@@ -17,6 +18,7 @@ type State struct {
 	mu             sync.Mutex
 	sessionID      string
 	title          string
+	titleOrder     session.TitleOrder
 	running        bool
 	needsAttention bool
 	pending        []tea.Msg
@@ -39,6 +41,7 @@ func (s *State) ReplaceSession(sessionID string) {
 		return
 	}
 	s.sessionID = sessionID
+	s.titleOrder = session.TitleOrder{}
 	s.running = false
 	s.needsAttention = false
 	s.pending = nil
@@ -115,6 +118,12 @@ func (s *State) Apply(msg tea.Msg, active bool) (changed, bell bool) {
 		})
 		s.needsAttention = len(s.pending) > 0 && !active
 	case *runtime.SessionTitleEvent:
+		if !isTopLevelStream(s.sessionID, ev.SessionID) {
+			return false, false
+		}
+		if !s.titleOrder.Accept(ev.Title, ev.Version, ev.Source) {
+			return false, false
+		}
 		s.title = ev.Title
 	case *runtime.ToolCallConfirmationEvent, *runtime.MaxIterationsReachedEvent, *runtime.ElicitationRequestEvent:
 		s.pending = append(s.pending, msg)

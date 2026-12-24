@@ -639,7 +639,20 @@ func (m *appModel) handleMCPPrompt(promptName string, arguments map[string]strin
 	if err != nil {
 		return m, notification.ErrorCmd(fmt.Sprintf("Error executing MCP prompt '%s': %v", promptName, err))
 	}
-	return m, core.CmdHandler(messages.SendMsg{Content: promptContent})
+	// Start the turn before Bubble Tea delivers the next message in a sequence.
+	if result := m.commandResult(messages.SendMsg{Content: promptContent}); result != nil {
+		return m.Update(result)
+	}
+	return m, nil
+}
+
+// Resolved prompts can arrive after a tab switch or an in-place session reset.
+func (m *appModel) commandResult(input messages.SendMsg) tea.Msg {
+	runner := m.supervisor.ActiveRunner()
+	if runner == nil || runner.App != m.application {
+		return nil
+	}
+	return messages.RoutedMsg{SessionID: runner.ID, Scope: runner.Scope, Inner: input}
 }
 
 // --- Model picker ---
@@ -987,6 +1000,8 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 		SendMode:                      m.sendMode,
 		SplitDiffView:                 settings.GetSplitDiffView(),
 		ExpandThinking:                settings.GetExpandThinking(),
+		CompactWorkLog:                settings.GetCompactWorkLog(),
+		VisibleReplies:                messages.ParseVisibleReplies(settings.GetVisibleReplies()),
 		HideToolResults:               settings.HideToolResults,
 		StickyUserMessage:             settings.GetStickyUserMessage(),
 		RenderImages:                  settings.GetRenderImages(),
@@ -1013,6 +1028,16 @@ func (m *appModel) handleOpenSettingsDialog() (tea.Model, tea.Cmd) {
 	})
 }
 
+// applyVisibleReplies sets the visible-replies policy on every tab's transcript.
+func (m *appModel) applyVisibleReplies(policy messages.VisibleReplies) {
+	m.visibleReplies = policy
+	for _, tab := range m.tabs {
+		if tab.chatPage != nil {
+			tab.chatPage.SetVisibleReplies(policy)
+		}
+	}
+}
+
 // handleApplySettings applies the settings chosen in the /settings dialog
 // and persists them to the user config.
 func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model, tea.Cmd) {
@@ -1024,6 +1049,8 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 	m.showBanner = preferences.ShowBanner
 	scrollview.SetEdgeFadeEnabled(preferences.FadeScrollEdges)
 	messagecomponents.SetStickyUserMessageEnabled(preferences.StickyUserMessage)
+	m.compactWorkLog = preferences.CompactWorkLog
+	m.applyVisibleReplies(preferences.VisibleReplies)
 	for _, tab := range m.tabs {
 		page := tab.chatPage
 		if page == nil {
@@ -1032,6 +1059,7 @@ func (m *appModel) handleApplySettings(msg messages.ApplySettingsMsg) (tea.Model
 		page.SetSendMode(m.sendMode)
 		page.SetInterruptMode(m.interruptMode)
 		page.SetShowBanner(m.showBanner)
+		cmd = tea.Batch(cmd, page.SetCompactWorkLog(m.compactWorkLog))
 	}
 	if m.activeTab.sessionState.SplitDiffView() != preferences.SplitDiffView {
 		m.activeTab.sessionState.SetSplitDiffView(preferences.SplitDiffView)
@@ -1132,6 +1160,13 @@ func savePreferences(p messages.Preferences) error {
 		s.ExpandThinking = boolPreference(p.ExpandThinking, false)
 		s.RestoreTabs = boolPreference(p.RestoreTabs, false)
 		s.Snapshot = boolPreference(p.Snapshot, false)
+		s.CompactWorkLog = boolPreference(p.CompactWorkLog, false)
+		visibleReplies := messages.ParseVisibleReplies(string(p.VisibleReplies))
+		if visibleReplies == messages.VisibleRepliesThree {
+			s.VisibleReplies = ""
+		} else {
+			s.VisibleReplies = string(visibleReplies)
+		}
 		s.CacheStablePrompts = boolPreference(p.CacheStablePrompts, false)
 		s.BackgroundCompaction = p.BackgroundCompaction
 		s.BackgroundCompactionThreshold = p.BackgroundCompactionThreshold
@@ -1211,6 +1246,8 @@ func saveSettingsToUserConfig(layout messages.LayoutSettings, mode messages.Send
 		RenderImages:      settings.GetRenderImages(), ShowBanner: settings.GetShowBanner(),
 		HideSingleTab:   settings.GetHideSingleTab(),
 		TopMargin:       settings.GetTopMargin(),
+		CompactWorkLog:  settings.GetCompactWorkLog(),
+		VisibleReplies:  messages.ParseVisibleReplies(settings.GetVisibleReplies()),
 		FadeScrollEdges: settings.GetFadeScrollEdges(),
 		YOLO:            settings.YOLO, RestoreTabs: settings.GetRestoreTabs(), Snapshot: settings.SnapshotsEnabled(),
 		BackgroundCompaction:          settings.BackgroundCompaction,
@@ -1297,7 +1334,9 @@ func (m *appModel) handleAgentCommand(command string) (tea.Model, tea.Cmd) {
 	}
 
 	if resolved != "" && switchSucceeded {
-		cmds = append(cmds, core.CmdHandler(messages.SendMsg{Content: resolved, BypassQueue: true}))
+		// A deferred bypass could cancel a newer turn started by the next key.
+		_, send := m.Update(messages.SendMsg{Content: resolved, BypassQueue: true})
+		cmds = append(cmds, send)
 	}
 
 	return m, tea.Batch(cmds...)

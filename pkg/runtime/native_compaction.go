@@ -103,7 +103,7 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 	if rewritten != nil {
 		messages = rewritten
 	}
-	messages = r.prepareMessagesForModel(ctx, sess, a, native, messages)
+	messages = r.prepareMessagesForCompaction(ctx, sess, a, native, messages)
 
 	agentTools = toolsForProvider(ctx, native, agentTools)
 	r.ensureBudget()
@@ -145,6 +145,7 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 		Summary:        summary,
 		FirstKeptEntry: itemCount,
 		Cost:           cost,
+		Unpriced:       messageCost == nil,
 		Model:          modelID.String(),
 		Usage:          res.Usage,
 		InputTokens: compaction.EstimateMessageTokens(&chat.Message{

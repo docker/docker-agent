@@ -86,8 +86,10 @@ type Session struct {
 	lastConfig      *sessionConfiguration
 	modelSelections map[string]modelSelection
 
-	mu        sync.Mutex
-	commandMu sync.Mutex
+	mu                sync.Mutex
+	commandMu         sync.Mutex
+	commandGeneration uint64
+	titleOrder        session.TitleOrder
 
 	turns       chan struct{}
 	cancel      context.CancelFunc
@@ -975,6 +977,21 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.SessionTitleEvent:
+			if strings.TrimSpace(e.Title) == "" {
+				continue
+			}
+			acpSess.mu.Lock()
+			if acpSess.titleOrder == (session.TitleOrder{}) && acpSess.sess != nil {
+				st := acpSess.sess.TitleState()
+				if st.Title != "" {
+					acpSess.titleOrder = session.TitleOrder{Version: st.Version, Source: st.Source, Title: st.Title}
+				}
+			}
+			accepted := acpSess.titleOrder.Accept(e.Title, e.Version, e.Source)
+			acpSess.mu.Unlock()
+			if !accepted {
+				continue
+			}
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",

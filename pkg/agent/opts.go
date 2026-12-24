@@ -54,6 +54,14 @@ func WithOwnedToolSets(toolsets ...*tools.StartableToolSet) Opt {
 	}
 }
 
+// WithToolsetConfigs records the configs of the toolsets the agent and its
+// fork skills load, for callers that inspect what they are configured with.
+func WithToolsetConfigs(configs []latest.Toolset) Opt {
+	return func(a *Agent) {
+		a.toolsetConfigs = configs
+	}
+}
+
 // WithAdditionalToolSets appends toolsets without replacing existing lifecycle wrappers.
 // Like other options, apply it before the agent is used by a runtime.
 func WithAdditionalToolSets(toolsets ...tools.ToolSet) Opt {

@@ -381,7 +381,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 	// Resolve `first_available` model selectors into concrete provider/model
 	// definitions now that the environment is available, so the rest of the
 	// pipeline sees regular model definitions.
-	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env); err != nil {
+	if err := config.ResolveFirstAvailableModels(ctx, cfg, runConfig.ModelsGateway, env, loadOpts.modelOpts...); err != nil {
 		return nil, err
 	}
 
@@ -580,7 +580,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			workspaceConfig := runConfig.Clone()
 			workspaceConfig.WorkingDir = dir
 			workspaceExpander := loadOpts.newExpander(workspaceConfig.EnvProvider())
-			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, true)
+			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, !agent.BestEffortTools(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -809,16 +809,11 @@ func getFallbackModelsForAgent(ctx context.Context, cfg *latest.Config, a *lates
 }
 
 // getTitleModelForAgent resolves the dedicated title-generation model for an
-// agent, if any. It returns the model named by the `title_model` field of the
-// first of the agent's configured models that sets it, or nil when none do.
+// agent, if any. Precedence is resolved by [config.EffectiveTitleModelRef]: the
+// `title_model` of the first of the agent's configured models that sets it. It
+// returns nil when none set one.
 func getTitleModelForAgent(ctx context.Context, cfg *latest.Config, a *latest.AgentConfig, runConfig *config.RuntimeConfig, providerRegistry *provider.Registry, modelOpts []options.Opt) (provider.Provider, error) {
-	var titleRef string
-	for name := range strings.SplitSeq(a.Model, ",") {
-		if modelCfg, ok := cfg.Models[name]; ok && modelCfg.TitleModel != "" {
-			titleRef = modelCfg.TitleModel
-			break
-		}
-	}
+	titleRef := config.EffectiveTitleModelRef(cfg, a)
 	if titleRef == "" {
 		return nil, nil
 	}
@@ -907,6 +902,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		return nil, nil, fmt.Errorf("workspace tool creation failed: %s", strings.Join(warnings, "; "))
 	}
 	var skillSet *skillstool.ToolSet
+	var skillToolsets []latest.Toolset
 	// A build without skill loading rejects skills before reaching tool creation.
 	if skillLoadingEnabled && agentConfig.Skills.Enabled() {
 		skillDir := runConfig.WorkingDir
@@ -936,6 +932,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 			if len(forkToolSets) > 0 {
 				skillSet.SetForkToolSets(forkToolSets)
 			}
+			skillToolsets = forkSkillToolsetConfigs(cfg, loadedSkills)
 			warnings = append(warnings, forkWarnings...)
 			agentTools = append(agentTools, skillSet)
 		}
@@ -955,7 +952,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		}
 	}
 
-	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...))
+	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...), agent.WithToolsetConfigs(slices.Concat(agentConfig.Toolsets, skillToolsets)))
 	return toolOpts, warnings, nil
 }
 
@@ -1106,6 +1103,23 @@ func overrideWithInlineSkills(loaded, inline []skills.Skill) []skills.Skill {
 	return append(merged, inline...)
 }
 
+// forkSkillToolsetConfigs returns the configs of the toolsets forkSkillToolSets
+// builds, for callers that inspect what an agent's toolsets are configured with.
+func forkSkillToolsetConfigs(cfg *latest.Config, loadedSkills []skills.Skill) []latest.Toolset {
+	var configs []latest.Toolset
+	for i := range loadedSkills {
+		if !loadedSkills[i].IsFork() {
+			continue
+		}
+		for _, ref := range loadedSkills[i].Toolsets {
+			if toolset, ok := cfg.Toolsets[ref]; ok {
+				configs = append(configs, toolset)
+			}
+		}
+	}
+	return configs
+}
+
 // forkSkillToolSets builds, for each fork skill that declares toolsets, the
 // list of toolsets to expose while the skill runs in its sub-session. Toolset
 // names are resolved against the top-level `toolsets` section and instantiated
@@ -1161,6 +1175,11 @@ func forkSkillToolSets(ctx context.Context, cfg *latest.Config, a *latest.AgentC
 }
 
 func (o *loadOptions) wrapToolset(ctx context.Context, inner tools.ToolSet, cfg latest.Toolset, agentReadOnly bool, expander Expander) (tools.ToolSet, error) {
+	if apps, ok := tools.As[interface {
+		SetAppFilters(names []string, readOnly bool)
+	}](inner); ok {
+		apps.SetAppFilters(cfg.Tools, cfg.ReadOnly || agentReadOnly)
+	}
 	wrapped := WithToolsFilter(inner, cfg.Tools...)
 	wrapped = WithReadOnlyFilter(wrapped, cfg.ReadOnly || agentReadOnly)
 	wrapped = WithInstructions(wrapped, expander.Expand(ctx, cfg.Instruction, nil))

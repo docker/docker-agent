@@ -138,10 +138,15 @@ func (t *ToolTracker) Finish(id string, result ToolResult) *ToolView {
 	tv.message.ToolResult = result.Result.WithoutPayload()
 	tv.images = result.Images
 
-	msg := *tv.message
-	snapshot := &ToolView{message: &msg, images: tv.images, renderers: tv.renderers, writeArgs: tv.writeArgs, fullFilePreview: tv.fullFilePreview}
+	snapshot := tv.snapshot()
 	t.Remove(id)
 	return snapshot
+}
+
+// snapshot copies the view with its message, keeping its transcript block ID.
+func (t *ToolView) snapshot() *ToolView {
+	msg := *t.message
+	return &ToolView{message: &msg, images: t.images, renderers: t.renderers, writeArgs: t.writeArgs, fullFilePreview: t.fullFilePreview, blockID: t.blockID}
 }
 
 func (t *ToolTracker) Complete(id string, result ToolResult) {
@@ -186,8 +191,7 @@ func (t *ToolTracker) FinalizeAll(status tuitypes.ToolStatus) []*ToolView {
 		if tv.message.ToolStatus == tuitypes.ToolStatusError && tv.message.Content == "" {
 			tv.message.Content = "Tool call ended before a result was received."
 		}
-		msg := *tv.message
-		views = append(views, &ToolView{message: &msg, images: tv.images, renderers: tv.renderers, writeArgs: tv.writeArgs, fullFilePreview: tv.fullFilePreview})
+		views = append(views, tv.snapshot())
 	})
 	t.Reset()
 	return views

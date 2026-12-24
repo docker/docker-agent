@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/toolapproval"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -45,7 +46,9 @@ const (
 // liveRun is a runtime and the event stream of its run. Whoever holds it owns
 // the run: the request streaming it, or the registry while it is parked.
 type liveRun struct {
-	rt     runner
+	rt runner
+	// team holds the run's toolsets: the server's, or a copy of its own.
+	team   *team.Team
 	sess   *session.Session
 	ctx    context.Context //nolint:containedctx // the run's own context, detached from the request
 	cancel context.CancelFunc
@@ -56,6 +59,8 @@ type liveRun struct {
 	gate *pauseGate
 	// state is the shared state of the run; nil when the server has none.
 	state *sharedState
+	// context is the application context the run shows to the model.
+	context *runContext
 	// release frees the thread and the shutdown slot of the run, once.
 	release func()
 }

@@ -46,7 +46,7 @@ func branchSessionWithTitle(parent *Session, branchAtPosition int, titleFn func(
 	}
 
 	branched := New()
-	copySessionMetadata(branched, parent, titleFn(parent.TitleSnapshot()))
+	copySessionMetadata(branched, parent, titleFn)
 	reconcileBranchedToolsetAttributes(branched, items[:branchAtPosition])
 
 	branched.Messages = make([]Item, 0, branchAtPosition)
@@ -83,6 +83,10 @@ func (s *Session) Clone() *Session {
 		Origin:                  s.Origin,
 		InputID:                 s.InputID,
 		Title:                   s.Title,
+		titleSource:             s.titleSource,
+		titleVersion:            s.titleVersion,
+		titleAutoAttempts:       s.titleAutoAttempts,
+		titleRefined:            s.titleRefined,
 		Evals:                   cloneEvalCriteria(s.Evals),
 		EvalResult:              cloneEvalResult(s.EvalResult),
 		CreatedAt:               s.CreatedAt,
@@ -102,6 +106,8 @@ func (s *Session) Clone() *Session {
 		InputTokens:             s.InputTokens,
 		OutputTokens:            s.OutputTokens,
 		Cost:                    s.Cost,
+		inheritedCost:           s.inheritedCost,
+		inheritedCostOffset:     s.inheritedCostOffset,
 		Permissions:             s.Permissions.Clone(),
 		Attributes:              maps.Clone(s.Attributes),
 		AgentModelOverrides:     cloneStringMap(s.AgentModelOverrides),
@@ -173,7 +179,7 @@ func cloneSessionItem(item Item) (Item, error) {
 		}
 		return Item{SubSession: clonedSub}, nil
 	case item.Summary != "":
-		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Model: item.Model, Compaction: item.Compaction.Clone()}
+		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
 		if item.Usage != nil {
 			usageCopy := *item.Usage
 			cloned.Usage = &usageCopy
@@ -202,7 +208,7 @@ func cloneSubSession(src *Session) (*Session, error) {
 	}
 
 	cloned := New()
-	copySessionMetadata(cloned, src, src.TitleSnapshot())
+	copySessionMetadata(cloned, src, nil)
 	cloned.CreatedAt = src.CreatedAt
 
 	// Snapshot under src.mu: a sub-session created by a background agent
@@ -222,7 +228,7 @@ func cloneSubSession(src *Session) (*Session, error) {
 	return cloned, nil
 }
 
-func copySessionMetadata(dst, src *Session, title string) {
+func copySessionMetadata(dst, src *Session, titleFn func(string) string) {
 	if src == nil || dst == nil {
 		return
 	}
@@ -231,7 +237,12 @@ func copySessionMetadata(dst, src *Session, title string) {
 	// session, not a pinned sub-session, so transient delegation state must
 	// not carry over. Clone() keeps them because it reproduces the session
 	// verbatim.
-	dst.SetTitle(title)
+	parent := src.TitleState()
+	title := parent.Title
+	if titleFn != nil {
+		title = titleFn(title)
+	}
+	dst.SetDerivedTitle(title, parent)
 	dst.ToolsApproved = src.ToolsApproved
 	dst.SafetyPolicy = src.SafetyPolicy
 	dst.PriorSafetyPolicy = src.PriorSafetyPolicy

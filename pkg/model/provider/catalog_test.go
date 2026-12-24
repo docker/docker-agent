@@ -73,6 +73,8 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 	t.Parallel()
 	db := embedded.Snapshot()
 	absent := map[string]string{
+		"synap402":       "model IDs come from Synap402's /v1/models endpoint, not models.dev",
+		"martllm":        "model IDs come from MartLLM's /v1/models endpoint, not models.dev",
 		"api-route":      "model IDs come from API Route's /v1/models endpoint, not models.dev",
 		"atlascloud":     "model IDs come from Atlas Cloud's /v1/models endpoint, not models.dev",
 		"popnow":         "model IDs come from PopNow's /v1/models endpoint, not models.dev",
@@ -84,6 +86,10 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 		"uncensoredlabs": "model IDs come from UncensoredLabs' /v1/models endpoint, not models.dev",
 		"lunomi":         "model IDs come from Lunomi's /v1/models endpoint, not models.dev",
 		"airub":          "model IDs come from airub's /v1/models endpoint, not models.dev",
+		"bf16":           "model IDs come from bf16.ai's /v1/models endpoint, not models.dev",
+		"niceai":         "model IDs come from NiceAI's /v1/models endpoint, not models.dev",
+		"scrokroad":      "model IDs come from Scrokroad's /v1/models endpoint until its models.dev entry is in the snapshot",
+		"hopscotch":      "model IDs come from Hopscotch's /v1/models endpoint, not models.dev",
 		"lunaroute":      "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
 		"dmr":            "local Docker Model Runner",
 		"ollama":         "local Ollama server",

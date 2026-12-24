@@ -2,6 +2,7 @@ package root
 
 import (
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,8 @@ import (
 	collectormetrics "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collectortrace "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/docker/docker-agent/pkg/paths"
 )
 
 // otlpCollector records the names of the spans and metrics it receives.
@@ -91,6 +94,17 @@ agents:
 	return agentFile
 }
 
+func otelDataDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	logger := slog.Default()
+	t.Cleanup(func() {
+		paths.SetDataDir("")
+		slog.SetDefault(logger)
+	})
+	return dir
+}
+
 // main calls os.Exit as soon as Execute returns, so the spans of a run must
 // have been exported by then.
 func TestExecuteExportsSpansBeforeReturning(t *testing.T) {
@@ -101,7 +115,7 @@ func TestExecuteExportsSpansBeforeReturning(t *testing.T) {
 
 	var stdout, stderr strings.Builder
 	err := Execute(t.Context(), strings.NewReader(""), &stdout, &stderr,
-		"--otel", "--data-dir", t.TempDir(), "run", "--exec", agentFile, "hello")
+		"--otel", "--data-dir", otelDataDir(t), "run", "--exec", agentFile, "hello")
 	require.NoError(t, err, stderr.String())
 
 	assert.Contains(t, stdout.String(), "hi")
@@ -117,7 +131,7 @@ func TestExecuteFlushesTelemetryWhenPreRunFails(t *testing.T) {
 	t.Setenv("TELEMETRY_ENABLED", "false")
 
 	err := Execute(t.Context(), strings.NewReader(""), io.Discard, io.Discard,
-		"--otel", "--data-dir", t.TempDir(), "run", "--exec",
+		"--otel", "--data-dir", otelDataDir(t), "run", "--exec",
 		"--env-from-file", filepath.Join(t.TempDir(), "missing.env"), "agent.yaml")
 	require.ErrorContains(t, err, "--env-from-file")
 

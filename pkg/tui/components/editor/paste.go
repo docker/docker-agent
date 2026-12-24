@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // validateFilePath checks that a path is safe: no path traversal, no symlinks.
@@ -52,6 +54,11 @@ func ParsePastedFiles(s string) []string {
 
 	// NOTE: Rio terminal on Windows adds NULL chars for some reason.
 	s = strings.ReplaceAll(s, "\x00", "")
+
+	// Recognize local file:// URI lists (e.g. Linux file managers pasting text/uri-list)
+	if uriPaths := parseURIList(s, false); len(uriPaths) > 0 {
+		return uriPaths
+	}
 
 	// Try simple stat first - if all lines are valid files, use them
 	if attemptStatAll(s) {
@@ -251,4 +258,64 @@ func unixParsePastedFiles(s string) []string {
 func IsSupportedFileType(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
 	return slices.Contains(supportedFileExtensions, ext)
+}
+
+// Finder copies file URLs, but terminals may paste only their basenames.
+func looksLikeBareSupportedFilenames(s string) bool {
+	lines := nonEmptyTrimmedLines(s)
+	if len(lines) == 0 {
+		return false
+	}
+	for _, line := range lines {
+		if strings.ContainsAny(line, `/\`) || !IsSupportedFileType(line) {
+			return false
+		}
+	}
+	return true
+}
+
+// File-only clipboards have no text. Otherwise every basename must match.
+func matchClipboardFiles(pasted string, paths []string) bool {
+	lines := nonEmptyTrimmedLines(pasted)
+	if len(paths) == 0 || (pasted != "" && len(lines) != len(paths)) {
+		return false
+	}
+	for i, p := range paths {
+		if !IsSupportedFileType(p) || (pasted != "" && !sameClipboardName(filepath.Base(p), lines[i])) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameClipboardName(a, b string) bool {
+	// AppKit can decompose accents that the terminal pastes in composed form.
+	if runtime.GOOS == "darwin" {
+		return norm.NFC.String(a) == norm.NFC.String(b)
+	}
+	return a == b
+}
+
+func nonEmptyTrimmedLines(s string) []string {
+	var lines []string
+	for line := range strings.SplitSeq(strings.TrimSpace(s), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// A terminal paste must consist entirely of local URLs. Only a typed
+// text/uri-list clipboard may contain comments or non-file entries.
+func parseURIList(s string, typed bool) []string {
+	var paths []string
+	for _, line := range nonEmptyTrimmedLines(s) {
+		if path, ok := parseFileURI(line); ok {
+			paths = append(paths, path)
+		} else if !typed {
+			return nil
+		}
+	}
+	return paths
 }

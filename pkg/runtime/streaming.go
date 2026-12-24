@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -149,13 +151,13 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	var providerState *chat.ProviderState
 	var toolCalls []tools.ToolCall
 	var media []chat.MediaDelta
-	var messageUsage *chat.Usage
+	var messageUsage, startUsage *chat.Usage
 	var usageAttempts []chat.UsageAttempt
 	var providerFinishReason chat.FinishReason
 	var responseStarted bool
 
 	failedResult := func() streamResult {
-		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted}
+		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: cmp.Or(messageUsage, startUsage), UsageAttempts: usageAttempts}
 	}
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice
@@ -293,6 +295,9 @@ mainLoop:
 			}
 			if res.err != nil {
 				retractStreamed()
+				if errors.Is(res.err, modelerrors.ErrSchemaEnforcementFailed) {
+					draft.discard(ctx)
+				}
 				return failedResult(), fmt.Errorf("error receiving from stream: %w", res.err)
 			}
 
@@ -303,6 +308,9 @@ mainLoop:
 				// Gemini) emit updated usage on every chunk with cumulative
 				// token counts, so the last value is the most accurate.
 				messageUsage = response.Usage
+			}
+			if response.StartUsage != nil {
+				startUsage = response.StartUsage
 			}
 			if len(response.UsageAttempts) > 0 {
 				usageAttempts = response.UsageAttempts

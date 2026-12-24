@@ -95,13 +95,14 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		}
 		p.streamDepth = 0
 		p.agentStack = nil
+		p.sessionStreams.Reset()
+		p.contentIdentity.Reset()
 		p.msgCancel = nil
 		p.streamCancelled = false
-		p.contentIdentity.Finish(p.contentSession(msg.SessionID))
 		p.sidebar.ResetStreamTracking()
 		model, cleanup := p.messages.Update(msg)
 		p.messages = model.(messages.Model)
-		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.setWorking(false), p.setPendingResponse(false))
+		return true, tea.Batch(cleanup, p.forwardToSidebar(msg), p.finishWorkTurn(), p.setPendingResponse(false))
 	case *runtime.StreamStoppedEvent:
 		return true, p.handleStreamStopped(msg)
 
@@ -115,7 +116,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleAgentChoice(msg)
 
 	case *runtime.AgentChoiceReasoningResetEvent:
-		identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+		identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 		return true, p.messages.ResetReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName)
 
 	case *runtime.AgentChoiceReasoningEvent:
@@ -125,6 +126,12 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		return true, p.handleMessageAdded(msg)
 
 	case *runtime.ShellOutputEvent:
+		if msg.Done && p.shellCommands[msg.CommandID] {
+			delete(p.shellCommands, msg.CommandID)
+			if p.readyForNextTurn() {
+				return true, tea.Batch(p.handleShellCommand(msg), p.processNextQueuedMessage())
+			}
+		}
 		return true, p.handleShellCommand(msg)
 
 	// ===== Tool Events =====
@@ -221,7 +228,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 			p.msgCancel = nil
 			return true, tea.Batch(
 				sidebarCmd,
-				p.setWorking(false),
+				p.finishWorkTurn(),
 				p.setPendingResponse(false),
 				p.processNextQueuedMessage(),
 				p.messages.ScrollToBottom(),
@@ -349,7 +356,8 @@ func (p *chatPage) handleTokenUsage(msg *runtime.TokenUsageEvent) {
 
 func (p *chatPage) handleStreamStarted(msg *runtime.StreamStartedEvent) tea.Cmd {
 	slog.Debug("handleStreamStarted called", "agent", msg.AgentName, "session_id", msg.SessionID)
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
+	p.contentIdentity.FinishReply(p.contentSession(msg.SessionID), msg.StreamID)
+	p.sessionStreams.Start(p.contentSession(msg.SessionID), msg.StreamID)
 	if p.contentSessionID == p.contentSession(msg.SessionID) {
 		p.messages.BreakMessageGroup()
 	}
@@ -386,7 +394,7 @@ func (p *chatPage) handleAgentChoice(msg *runtime.AgentChoiceEvent) tea.Cmd {
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	// Track that we've received assistant content
 	p.hasReceivedAssistantContent = true
 	// Clear pending response indicator - first chunk has arrived
@@ -402,7 +410,7 @@ func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningE
 		return nil
 	}
 	p.trackContentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(p.contentSession(msg.SessionID), msg.MessageID)
+	identity := p.contentIdentity.ResolveStream(p.contentSession(msg.SessionID), msg.StreamID, msg.MessageID)
 	p.setPendingResponse(false)
 	activityCmd := p.sidebar.SetAgentActivity(msg.AgentName)
 	return tea.Batch(activityCmd, p.messages.AppendReasoningContent(identity.SessionID, identity.MessageID, msg.AgentName, msg.Content))
@@ -414,8 +422,8 @@ func (p *chatPage) handleAgentChoiceReasoning(msg *runtime.AgentChoiceReasoningE
 // accepted (it closed the exact inverse hop of a recorded start) additionally
 // adds the delegation-return transition to the chat ("child returned control
 // to parent"); a stale stop — no matching hop — stays silent everywhere, and
-// a start adds nothing to the chat: the transfer_task tool call already
-// narrates the outbound direction. Boundaries arriving after the user
+// an accepted start records the compact-only outbound transition. In the
+// ordinary transcript the transfer_task tool already narrates it. Boundaries arriving after the user
 // cancelled the stream are dropped entirely: the delegation they belong to
 // was already torn down visually.
 func (p *chatPage) handleAgentSwitching(msg *runtime.AgentSwitchingEvent) tea.Cmd {
@@ -424,7 +432,11 @@ func (p *chatPage) handleAgentSwitching(msg *runtime.AgentSwitchingEvent) tea.Cm
 	}
 	res := p.sidebar.SetAgentSwitching(msg.Switching, msg.FromAgent, msg.ToAgent)
 	cmd := tea.Batch(res.Cmd, p.scheduleTransferTimers(res.Timers))
-	if msg.Switching || !res.Accepted {
+	if !res.Accepted {
+		return cmd
+	}
+	if msg.Switching {
+		p.messages.AddAgentDelegation(msg.FromAgent, msg.ToAgent)
 		return cmd
 	}
 	returnCmd := p.messages.AddAgentReturn(msg.FromAgent, msg.ToAgent)
@@ -440,7 +452,18 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 		"has_content", p.hasReceivedAssistantContent,
 		"stream_depth", p.streamDepth)
 
-	p.contentIdentity.Finish(p.contentSession(msg.SessionID))
+	sessionID := p.contentSession(msg.SessionID)
+	replies := p.contentIdentity.FinishStream(sessionID, msg.StreamID)
+	var completeCmd tea.Cmd
+	finished, handle := p.sessionStreams.Stop(sessionID, msg.StreamID)
+	if !handle {
+		return nil
+	}
+	if finished {
+		completeCmd = p.messages.CompleteSession(sessionID)
+	} else if len(replies) > 0 {
+		completeCmd = p.messages.CompleteStreamReplies(sessionID, replies)
+	}
 	if p.contentSessionID == p.contentSession(msg.SessionID) {
 		p.messages.BreakMessageGroup()
 	}
@@ -465,7 +488,7 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 	// updated delegation state.
 	if p.streamDepth > 0 {
 		p.setPendingResponse(false)
-		return tea.Batch(p.messages.ScrollToBottom(), sidebarCmd, p.setPendingResponse(true))
+		return tea.Batch(completeCmd, p.messages.ScrollToBottom(), sidebarCmd, p.setPendingResponse(true))
 	}
 
 	// Outermost stream stopped — fully clean up. This is the exact-content
@@ -487,7 +510,7 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 	}
 	p.msgCancel = nil
 	p.streamCancelled = false
-	spinnerCmd := p.setWorking(false)
+	spinnerCmd := p.finishWorkTurn()
 	p.setPendingResponse(false)
 	queueCmd := p.processNextQueuedMessage()
 
@@ -503,7 +526,7 @@ func (p *chatPage) handleStreamStopped(msg *runtime.StreamStoppedEvent) tea.Cmd 
 		}))
 	}
 
-	return tea.Batch(finalizeCmd, p.messages.ScrollToBottom(), spinnerCmd, sidebarCmd, queueCmd, exitCmd)
+	return tea.Batch(completeCmd, finalizeCmd, p.messages.ScrollToBottom(), spinnerCmd, sidebarCmd, queueCmd, exitCmd)
 }
 
 // handlePartialToolCall processes partial tool call events by rendering each

@@ -40,6 +40,7 @@ func clearResumeTargetEnvVars(t *testing.T) {
 
 func TestResumeInstanceEndToEndMultiTabRestore(t *testing.T) {
 	clearResumeTargetEnvVars(t)
+	t.Setenv("SANDBOX_VM_ID", "")
 	dataDir := testResumeDataDir(t)
 	instStore := requireTestInstanceStore(t, dataDir)
 
@@ -132,6 +133,7 @@ settings:
 	_ = f.runConfig.EnvProvider()
 	prepared, err := f.prepareResumeInstance(t.Context())
 	require.NoError(t, err)
+	assert.True(t, f.interactiveLogin)
 	t.Cleanup(func() {
 		_ = prepared.instanceStore.Close()
 		prepared.cleanupAll()

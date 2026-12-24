@@ -231,6 +231,8 @@ func (e *BackgroundAgentStatusEvent) GetSessionID() string { return e.SessionID 
 type StreamStartedEvent struct {
 	AgentContext
 
+	StreamID string `json:"stream_id,omitempty"`
+
 	Type      string `json:"type"`
 	SessionID string `json:"session_id,omitempty"`
 }
@@ -247,6 +249,8 @@ func (e *StreamStartedEvent) GetSessionID() string { return e.SessionID }
 
 type AgentChoiceEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	Content   string `json:"content"`
@@ -272,6 +276,8 @@ func AgentChoice(agentName, sessionID, content string, messageID ...string) Even
 
 type AgentChoiceReasoningEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	Content   string `json:"content"`
@@ -299,6 +305,8 @@ func AgentChoiceReasoning(agentName, sessionID, content string, messageID ...str
 // Text and tool calls are unaffected; later reasoning starts from an empty buffer.
 type AgentChoiceReasoningResetEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	SessionID string `json:"session_id"`
@@ -502,6 +510,8 @@ type Usage struct {
 	ContextLimit  int64         `json:"context_limit"`
 	Cost          float64       `json:"cost"`
 	LastMessage   *MessageUsage `json:"last_message,omitempty"`
+	// Unpriced marks a reported cost that omits unpriced turns or compaction.
+	Unpriced bool `json:"unpriced,omitempty"`
 	// SnapshotOnly refreshes totals without reporting another chat response.
 	SnapshotOnly bool `json:"snapshot_only,omitempty"`
 	// CompactionThreshold is the fraction of the context window at which
@@ -519,6 +529,10 @@ type MessageUsage struct {
 	Cost         float64
 	Model        string
 	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
+	// Attempts lists each model that ran when a server fallback spread the
+	// response across models, Model being its provider-qualified ID. The
+	// embedded Usage then describes only the last one.
+	Attempts []chat.UsageAttempt `json:"attempts,omitempty"`
 }
 
 // NewTokenUsageEvent creates a TokenUsageEvent with the given usage data.
@@ -555,6 +569,7 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 		ContextLength: input + output,
 		ContextLimit:  contextLimit,
 		Cost:          min(math.MaxFloat64, sess.OwnCost()+sess.EmbeddedSubSessionCost()),
+		Unpriced:      sess.HasUnpricedUsage(),
 	}
 	if len(compactionThreshold) > 0 {
 		u.CompactionThreshold = compactionThreshold[0]
@@ -565,9 +580,11 @@ func SessionUsage(sess *session.Session, contextLimit int64, compactionThreshold
 type SessionTitleEvent struct {
 	AgentContext
 
-	Type      string `json:"type"`
-	SessionID string `json:"session_id"`
-	Title     string `json:"title"`
+	Type      string              `json:"type"`
+	SessionID string              `json:"session_id"`
+	Title     string              `json:"title"`
+	Version   int64               `json:"version,omitempty"`
+	Source    session.TitleSource `json:"source,omitempty"`
 }
 
 func SessionTitle(sessionID, title string) Event {
@@ -575,6 +592,16 @@ func SessionTitle(sessionID, title string) Event {
 		Type:      "session_title",
 		SessionID: sessionID,
 		Title:     title,
+	}
+}
+
+func SessionTitleVersioned(sessionID, title string, version int64, source session.TitleSource) Event {
+	return &SessionTitleEvent{
+		Type:      "session_title",
+		SessionID: sessionID,
+		Title:     title,
+		Version:   version,
+		Source:    source,
 	}
 }
 
@@ -706,6 +733,8 @@ const StreamStopReasonMaxIterations = "max_iterations"
 // have finished when this event arrives: it is emitted before they run.
 type StreamStoppedEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string `json:"type"`
 	SessionID string `json:"session_id,omitempty"`
@@ -1300,6 +1329,8 @@ func HookBlocked(toolCall tools.ToolCall, toolDefinition tools.Tool, message, ag
 // MessageAddedEvent is emitted when a message is added to the session.
 type MessageAddedEvent struct {
 	AgentContext
+
+	StreamID string `json:"stream_id,omitempty"`
 
 	Type      string           `json:"type"`
 	SessionID string           `json:"session_id"`

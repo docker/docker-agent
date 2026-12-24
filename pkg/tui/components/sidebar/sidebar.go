@@ -150,6 +150,10 @@ type Model interface {
 	IsEditingTitle() bool
 	// CommitTitleEdit commits the current title edit and returns the new title
 	CommitTitleEdit() string
+	// PendingTitleEditID returns the monotonic ID of the latest pending inline title edit (0 if none)
+	PendingTitleEditID() uint64
+	// RollbackTitleEdit reverts an optimistic inline title edit if persistence fails
+	RollbackTitleEdit(editID uint64)
 	// CancelTitleEdit cancels the current title edit
 	CancelTitleEdit()
 	// UpdateTitleInput passes a key message to the title input
@@ -351,6 +355,9 @@ type model struct {
 	spinnerActive     bool // true when spinner is registered with animation coordinator
 	mode              Mode
 	sessionTitle      string
+	titleOrder        session.TitleOrder
+	pendingTitleEdit  *pendingTitleEdit
+	nextTitleEditID   uint64
 	sessionStarred    bool
 	sessionHasContent bool // true when session has been used (has messages)
 	currentAgent      string
@@ -547,6 +554,7 @@ func (m *model) SetTokenUsage(event *runtime.TokenUsageEvent) {
 			snapshot.ContextLimit = prev.ContextLimit
 			snapshot.CompactionThreshold = prev.CompactionThreshold
 			snapshot.restored = prev.restored
+			snapshot.Unpriced = snapshot.Unpriced || prev.Unpriced
 		}
 	}
 	m.sessionUsage[event.SessionID] = snapshot
@@ -1109,14 +1117,16 @@ func (m *model) LoadFromSession(sess *session.Session) {
 	// Use TotalCost to include sub-session costs (handles older sessions
 	// where the parent's Cost field did not include sub-session costs).
 	totalCost := sess.TotalCost()
+	unpriced := sess.HasUnpricedUsage()
 
 	// Load token usage from session
-	if sess.InputTokens > 0 || sess.OutputTokens > 0 || totalCost > 0 {
+	if sess.InputTokens > 0 || sess.OutputTokens > 0 || totalCost > 0 || unpriced {
 		m.sessionUsage[sess.ID] = &sessionUsage{restored: true, Usage: runtime.Usage{
 			InputTokens:   sess.InputTokens,
 			OutputTokens:  sess.OutputTokens,
 			ContextLength: sess.InputTokens + sess.OutputTokens,
 			Cost:          totalCost,
+			Unpriced:      unpriced,
 		}}
 	}
 
@@ -1128,9 +1138,16 @@ func (m *model) LoadFromSession(sess *session.Session) {
 	m.clearTransferPresentation()
 
 	// Load session title
-	if sess.Title != "" {
-		m.sessionTitle = sess.Title
+	m.titleOrder = session.TitleOrder{}
+	m.pendingTitleEdit = nil
+	if st := sess.TitleState(); st.Title != "" {
+		m.sessionTitle = st.Title
 		m.titleGenerated = true // Mark as generated since session already has a title
+		m.titleOrder = session.TitleOrder{
+			Version: st.Version,
+			Source:  st.Source,
+			Title:   st.Title,
+		}
 	}
 
 	// Load starred status
@@ -1423,6 +1440,20 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		cmd := m.startSpinner()
 		return m, cmd
 	case *runtime.SessionTitleEvent:
+		if msg.Title != "" && !m.titleOrder.Accept(msg.Title, msg.Version, msg.Source) {
+			// Keep display pinned to the optimistic inline edit, but advance the
+			// rollback target so a failed edit restores the latest confirmed title.
+			if m.pendingTitleEdit != nil && m.pendingTitleEdit.confirmedOrder.Accept(msg.Title, msg.Version, msg.Source) {
+				m.pendingTitleEdit.confirmedTitle = msg.Title
+				m.pendingTitleEdit.confirmedGenerated = true
+				if m.titleRegenerating {
+					m.titleRegenerating = false
+					m.stopSpinner()
+					m.invalidateCache()
+				}
+			}
+			return m, nil
+		}
 		// Clear regenerating state now that title generation is done
 		if m.titleRegenerating {
 			m.titleRegenerating = false
@@ -1432,6 +1463,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		if msg.Title != "" {
 			m.sessionTitle = msg.Title
 			m.titleGenerated = true
+			m.pendingTitleEdit = nil
 		}
 		m.invalidateCache()
 		return m, nil
@@ -1442,12 +1474,14 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		// Track the active session via a stack: the outermost stream owns the
 		// main session; nested sub-agent streams are pushed on top so their
 		// usage is shown while they run, then popped when they stop.
-		if len(m.sessionStack) == 0 {
+		isRootStart := len(m.sessionStack) == 0
+		if isRootStart {
 			m.rootSessionID = cmp.Or(msg.SessionID, m.rootSessionID)
 		}
 		m.sessionStack = append(m.sessionStack, streamIdentity{cmp.Or(msg.SessionID, m.activeSessionID()), msg.AgentName})
-		// If title hasn't been generated yet, show the title generation spinner
-		if !m.titleGenerated {
+		// Only the outermost root stream triggers automatic title generation;
+		// nested sub-agent streams must not rearm the root title spinner.
+		if isRootStart && !m.titleGenerated {
 			m.titleRegenerating = true
 		}
 		m.invalidateCache()
@@ -2015,6 +2049,7 @@ type usageStats struct {
 	contextPct   string
 	contextLevel styles.ContextGaugeLevel
 	totalCost    float64
+	unpriced     bool
 	sessionCount int
 }
 
@@ -2022,6 +2057,7 @@ func (m *model) computeUsageStats() usageStats {
 	var s usageStats
 	for _, usage := range m.sessionUsage {
 		s.totalCost += usage.Cost
+		s.unpriced = s.unpriced || usage.Unpriced
 		s.sessionCount++
 	}
 	s.tokens, _ = m.activeSessionTokens()
@@ -2065,6 +2101,9 @@ func (m *model) tokenUsageLine() string {
 	m.usageContextSegWidth = lipgloss.Width(line)
 
 	line += " " + styles.TabAccentStyle.Render(toolcommon.FormatCostUSD(s.totalCost))
+	if s.unpriced {
+		line += " " + styles.WarningStyle.Render("+ unpriced")
+	}
 	if s.sessionCount > 1 {
 		line += " " + styles.MutedStyle.Render(fmt.Sprintf("(%d sub-sessions)", s.sessionCount-1))
 	}
@@ -3187,16 +3226,57 @@ func (m *model) IsEditingTitle() bool {
 	return m.editingTitle
 }
 
+type pendingTitleEdit struct {
+	confirmedTitle     string
+	confirmedGenerated bool
+	confirmedOrder     session.TitleOrder
+	latestID           uint64
+}
+
 // CommitTitleEdit commits the current title edit and returns the new title
 func (m *model) CommitTitleEdit() string {
 	newTitle := strings.TrimSpace(m.titleInput.Value())
 	if newTitle != "" {
+		m.nextTitleEditID++
+		if m.pendingTitleEdit == nil {
+			m.pendingTitleEdit = &pendingTitleEdit{
+				confirmedTitle:     m.sessionTitle,
+				confirmedGenerated: m.titleGenerated,
+				confirmedOrder:     m.titleOrder,
+				latestID:           m.nextTitleEditID,
+			}
+		} else {
+			m.pendingTitleEdit.latestID = m.nextTitleEditID
+		}
 		m.sessionTitle = newTitle
+		m.titleOrder.RecordManual(newTitle, 0)
 	}
 	m.editingTitle = false
 	m.titleInput.Blur()
 	m.invalidateCache()
 	return m.sessionTitle
+}
+
+// PendingTitleEditID returns the monotonic ID of the latest pending inline
+// title edit, or 0 when no optimistic edit is pending.
+func (m *model) PendingTitleEditID() uint64 {
+	if m.pendingTitleEdit == nil {
+		return 0
+	}
+	return m.pendingTitleEdit.latestID
+}
+
+// RollbackTitleEdit restores the last confirmed title and ordering state when
+// persisting the latest optimistic inline title edit fails.
+func (m *model) RollbackTitleEdit(editID uint64) {
+	if m.pendingTitleEdit == nil || m.pendingTitleEdit.latestID != editID {
+		return
+	}
+	m.sessionTitle = m.pendingTitleEdit.confirmedTitle
+	m.titleGenerated = m.pendingTitleEdit.confirmedGenerated
+	m.titleOrder = m.pendingTitleEdit.confirmedOrder
+	m.pendingTitleEdit = nil
+	m.invalidateCache()
 }
 
 // CancelTitleEdit cancels the current title edit

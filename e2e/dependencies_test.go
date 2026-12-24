@@ -243,6 +243,7 @@ func TestWasmSmallBinaryDependencies(t *testing.T) {
 		"github.com/aws/aws-sdk-go-v2",
 		"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp",
 		"golang.org/x/image/webp",
+		"golang.org/x/net/html/charset",
 		"image/jpeg",
 		"image/png",
 		"google.golang.org/genai",

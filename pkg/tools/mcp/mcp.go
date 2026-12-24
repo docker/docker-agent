@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -215,6 +216,7 @@ type mcpClient interface {
 type Toolset struct {
 	name           string
 	mcpClient      mcpClient
+	apps           appPolicy
 	logID          string
 	description    string // user-visible description, set by constructors
 	sourceIdentity string // stable non-secret identity for state persistence
@@ -237,6 +239,7 @@ type Toolset struct {
 	// invalidation so that a concurrent Tools()/ListPrompts() call can
 	// detect that its result is stale and drop it.
 	cachedTools   []tools.Tool
+	appTools      map[string]*mcp.Tool
 	cachedPrompts []PromptInfo
 	cacheGen      uint64
 
@@ -248,6 +251,7 @@ type Toolset struct {
 // generation counter. The caller must hold ts.mu.
 func (ts *Toolset) invalidateCache() {
 	ts.cachedTools = nil
+	ts.appTools = nil
 	ts.cachedPrompts = nil
 	ts.cacheGen++
 }
@@ -794,6 +798,10 @@ func (c *clientConnector) Connect(ctx context.Context) (lifecycle.Session, error
 		},
 	}
 
+	if ts.apps.enabled.Load() {
+		initRequest.Params.Capabilities.AddExtension(appsExtension, map[string]any{"mimeTypes": []string{appMIMEType}})
+	}
+
 	// Note: a retry loop for "failed to send initialized notification" used
 	// to live here. Its predicate matched an error string only the retired
 	// mark3labs/mcp-go client produced; neither transport in the official
@@ -904,6 +912,10 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 	resp := ts.mcpClient.ListTools(ctx, &mcp.ListToolsParams{})
 
 	var toolsList []tools.Tool
+	var appTools map[string]*mcp.Tool
+	if ts.apps.enabled.Load() {
+		appTools = make(map[string]*mcp.Tool)
+	}
 	for t, err := range resp {
 		if err != nil {
 			var rpcErr *jsonrpc.Error
@@ -913,25 +925,17 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 			return nil, err
 		}
 
-		name := t.Name
-		if ts.name != "" {
-			name = fmt.Sprintf("%s_%s", ts.name, name)
+		if appTools != nil {
+			appTools[t.Name] = t
+			if !visibleTo(t, "model") {
+				continue
+			}
 		}
 
-		tool := tools.Tool{
-			Name:         name,
-			Category:     "mcp",
-			Description:  t.Description,
-			Parameters:   t.InputSchema,
-			OutputSchema: t.OutputSchema,
-			Handler:      ts.callTool,
-		}
-		if t.Annotations != nil {
-			tool.Annotations = tools.ToolAnnotations(*t.Annotations)
-		}
+		tool := ts.definition(t)
 		toolsList = append(toolsList, tool)
 
-		slog.DebugContext(ctx, "Added MCP tool", "tool", name)
+		slog.DebugContext(ctx, "Added MCP tool", "tool", tool.Name)
 	}
 
 	toolsList = append(toolsList, eventToolsList...)
@@ -945,9 +949,25 @@ func (ts *Toolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 	// caller re-fetches with the latest data.
 	if ts.cacheGen == gen {
 		ts.cachedTools = toolsList
+		ts.appTools = appTools
 	}
 
 	return toolsList, nil
+}
+
+func (ts *Toolset) definition(t *mcp.Tool) tools.Tool {
+	tool := tools.Tool{
+		Name:         ts.exposedName(t.Name),
+		Category:     "mcp",
+		Description:  t.Description,
+		Parameters:   t.InputSchema,
+		OutputSchema: t.OutputSchema,
+		Handler:      ts.callTool,
+	}
+	if t.Annotations != nil {
+		tool.Annotations = tools.ToolAnnotations(*t.Annotations)
+	}
+	return tool
 }
 
 // refreshToolCache fetches the tool list from the server and populates the
@@ -977,7 +997,16 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 
 	toolCall.Function.Arguments = cmp.Or(toolCall.Function.Arguments, "{}")
 	var args map[string]any
-	if err := tools.UnmarshalToolArguments(ctx, toolCall, &args); err != nil {
+	dec := json.NewDecoder(strings.NewReader(toolCall.Function.Arguments))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
+		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
+		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			err = errors.New("unexpected trailing data after JSON object")
+		}
 		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
 		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
 	}
@@ -1018,6 +1047,7 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 		defer cancel()
 	}
 
+	origin := ts.appSource(serverToolName)
 	resp, err := ts.mcpClient.CallTool(callCtx, request)
 
 	// If the call failed with a connection or session error (e.g. the
@@ -1029,6 +1059,7 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 		if waitErr := ts.supervisor.RestartAndWait(callCtx, sessionMissingRetryTimeout); waitErr != nil {
 			return nil, ts.classifyCallToolError(ctx, callCtx, toolCall, start, fmt.Errorf("failed to reconnect after call failure: %w", waitErr))
 		}
+		origin = ts.appSource(serverToolName)
 		resp, err = ts.mcpClient.CallTool(callCtx, request)
 	}
 	if err != nil {
@@ -1036,6 +1067,9 @@ func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tool
 	}
 
 	result := processMCPContent(resp)
+	if origin != nil && origin.live() && ctx.Err() == nil {
+		result.MCPApp = &tools.MCPApp{Source: origin, URI: origin.uri, Tool: origin.tool, Arguments: args, Result: resp}
+	}
 	slog.DebugContext(ctx, "MCP tool call completed", "tool", toolCall.Function.Name, "output_length", len(result.Output))
 	slog.DebugContext(ctx, result.Output)
 	return result, nil

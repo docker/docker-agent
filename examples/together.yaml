@@ -3,7 +3,7 @@
 models:
   together_model:
     provider: togetherai
-    model: Qwen/Qwen3.7-Plus
+    model: deepseek-ai/DeepSeek-V4.1-Flash
 
 agents:
   root:

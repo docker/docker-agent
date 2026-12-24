@@ -189,6 +189,10 @@
       url: /providers/bedrock/
     - title: Baseten
       url: /providers/baseten/
+    - title: BF16
+      url: /providers/bf16/
+    - title: NiceAI
+      url: /providers/niceai/
     - title: Cerebras
       url: /providers/cerebras/
     - title: Cloudflare AI Gateway
@@ -215,6 +219,8 @@
       url: /providers/groq/
     - title: HopBase
       url: /providers/hopbase/
+    - title: Hopscotch
+      url: /providers/hopscotch/
     - title: Hugging Face
       url: /providers/huggingface/
     - title: Infer
@@ -231,6 +237,8 @@
       url: /providers/minimax/
     - title: Mistral
       url: /providers/mistral/
+    - title: MartLLM
+      url: /providers/martllm/
     - title: Moonshot AI
       url: /providers/moonshot/
     - title: Morse
@@ -265,8 +273,12 @@
       url: /providers/rapid-mlx/
     - title: Runcrate
       url: /providers/runcrate/
+    - title: Scrokroad
+      url: /providers/scrokroad/
     - title: Straitly
       url: /providers/straitly/
+    - title: Synap402
+      url: /providers/synap402/
     - title: Together AI
       url: /providers/together/
     - title: UncensoredLabs

@@ -87,7 +87,7 @@ func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 }
 
 func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
-	sess.Title = title
+	sess.SetTitle(title)
 	return nil
 }
 func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
@@ -216,7 +216,8 @@ func TestApp_AcquireStreamGuard_NoopWhenUnset(t *testing.T) {
 	t.Parallel()
 
 	app := &App{}
-	release := app.acquireStreamGuard()
+	release, ok := app.acquireStreamGuard()
+	require.True(t, ok)
 	require.NotPanics(t, release)
 }
 
@@ -561,7 +562,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		assert.Contains(t, err.Error(), "no active session")
 	})
 
-	t.Run("returns ErrTitleGenerating when generation in progress", func(t *testing.T) {
+	t.Run("supersedes in-flight auto title generation", func(t *testing.T) {
 		t.Parallel()
 
 		rt := &mockRuntime{}
@@ -573,14 +574,14 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 			events:  events,
 		}
 
-		// Simulate title generation in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, false)
+		require.NotNil(t, job)
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
-		require.ErrorIs(t, err, ErrTitleGenerating)
-
-		// Title should not be updated
-		assert.Empty(t, sess.Title)
+		require.NoError(t, err)
+		assert.Equal(t, "New Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.False(t, app.IsTitleGenerating())
 	})
 }
 
@@ -747,13 +748,14 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		sess := session.New()
 		events := make(chan tea.Msg, 16)
 		app := &App{
-			runtime: rt,
-			session: sess,
-			events:  events,
+			runtime:  rt,
+			session:  sess,
+			events:   events,
+			titleGen: &recordingTitleGenerator{},
 		}
 
-		// Simulate title generation already in progress
-		app.titleGenerating.Store(true)
+		_, job := app.startTitleJob(ctx, sess, true, true)
+		require.NotNil(t, job)
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
@@ -775,7 +777,7 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		events:  events,
 	}
 
-	app.InjectUserMessage(t.Context(), "do the thing")
+	app.InjectUserMessage(runtime.WithRecall(t.Context(), true), "do the thing")
 
 	select {
 	case msg := <-events:
@@ -783,9 +785,35 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		sendMsg, ok := msg.(messages.SendMsg)
 		require.True(t, ok, "should emit a SendMsg, got %T", msg)
 		assert.Equal(t, "do the thing", sendMsg.Content)
+		assert.True(t, sendMsg.Recall)
 	default:
 		t.Fatal("expected a SendMsg to be emitted")
 	}
+}
+
+func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		sess := session.New()
+		rt := &mockRuntime{}
+		app := &App{runtime: rt, session: sess, events: make(chan tea.Msg, 16)}
+		ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
+		defer cancel()
+
+		app.Run(ctx, cancel, "job finished", nil)
+		synctest.Wait()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 1)
+		assert.True(t, msgs[0].Message.Recall)
+
+		steered, err := app.QueueSteerMessage(runtime.WithRecall(t.Context(), true), "job finished", nil)
+		require.NoError(t, err)
+		assert.True(t, steered.Recall)
+		typed, err := app.QueueFollowUpMessage(runtime.WithRecall(t.Context(), false), "typed", nil)
+		require.NoError(t, err)
+		assert.False(t, typed.Recall)
+	})
 }
 
 func TestApp_DropAttachedFile(t *testing.T) {
@@ -1180,6 +1208,16 @@ func TestMustSkipMirroredElicitation_ConcreteRuntimeClassification(t *testing.T)
 		"remote.Runtime delivers elicitations ONLY via RunStream (its OnElicitationRequest sink is a no-op); App must not skip that copy")
 }
 
+func TestApp_IsRemoteRuntime_ConcreteClassification(t *testing.T) {
+	t.Parallel()
+
+	localApp := &App{runtime: &runtime.LocalRuntime{}}
+	remoteApp := &App{runtime: &remote.Runtime{}}
+	assert.False(t, localApp.IsRemoteRuntime())
+	assert.True(t, remoteApp.IsRemoteRuntime())
+	assert.False(t, (*App)(nil).IsRemoteRuntime())
+}
+
 // elicitationEntryPoint names one of App's three RunStream-forwarding entry
 // points and how to invoke it, so the delivery coverage below can drive all
 // three through one table instead of duplicating the drive/drain logic.
@@ -1492,3 +1530,65 @@ func unwrappedTestEvent(msg tea.Msg) tea.Msg {
 	}
 	return msg
 }
+
+type deletedStreamGuard struct{ sync.Mutex }
+
+func (*deletedStreamGuard) Deleted() bool { return true }
+
+// A direct run refused because its session was deleted must still end with a
+// StreamStoppedEvent, otherwise the chat page stays on "Working…".
+func TestApp_DirectRunOnDeletedSessionEmitsStreamStopped(t *testing.T) {
+	t.Parallel()
+
+	for name, start := range map[string]func(context.Context, context.CancelFunc, *App){
+		"Run": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Run(ctx, cancel, "hello", nil)
+		},
+		"Retry": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Retry(ctx, cancel)
+		},
+		"RunWithMessage": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.RunWithMessage(ctx, cancel, session.UserMessage("hello"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				events := make(chan tea.Msg, 16)
+				sess := session.New()
+				// A nil-embedded Runtime panics if the run reaches RunStream.
+				a := &App{
+					runtime:     &namedOnlyRuntime{},
+					session:     sess,
+					events:      events,
+					streamGuard: &deletedStreamGuard{},
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start(ctx, cancel, a)
+				synctest.Wait()
+
+				var stopped []*runtime.StreamStoppedEvent
+				for draining := true; draining; {
+					select {
+					case msg := <-events:
+						if ev, ok := unwrappedTestEvent(msg).(*runtime.StreamStoppedEvent); ok {
+							stopped = append(stopped, ev)
+						}
+					default:
+						draining = false
+					}
+				}
+				require.Len(t, stopped, 1)
+				assert.Equal(t, sess.ID, stopped[0].SessionID)
+				assert.Empty(t, sess.Messages)
+			})
+		})
+	}
+}
+
+type namedOnlyRuntime struct{ runtime.Runtime }
+
+func (*namedOnlyRuntime) CurrentAgentName(context.Context) string { return "mock" }

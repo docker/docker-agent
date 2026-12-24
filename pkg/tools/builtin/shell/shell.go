@@ -24,6 +24,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/shellpath"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/internal/processgroup"
 	"github.com/docker/docker-agent/pkg/tools/builtin/shell/types"
 )
 
@@ -152,7 +153,7 @@ func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tool
 	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, command)...) //nolint:noctx // see comment above
 	cmd.Env = cmdEnv
 	cmd.Dir = cwd
-	cmd.SysProcAttr = platformSpecificSysProcAttr()
+	cmd.SysProcAttr = processgroup.SysProcAttr()
 	cmd.WaitDelay = waitDelayAfterShellExit
 
 	output := newCommandOutput(ctx, rt)
@@ -163,13 +164,12 @@ func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tool
 		return tools.ResultError(fmt.Sprintf("Error starting command: %s", err))
 	}
 
-	pg, err := createProcessGroup(cmd.Process)
+	pg, err := processgroup.Attach(cmd)
 	if err != nil {
-		// Successfully started the child but couldn't install it in its own
-		// process group: clean it up before bailing out.
-		reapSpawnedChild(cmd, pg)
 		return tools.ResultError(fmt.Sprintf("Error creating process group: %s", err))
 	}
+
+	defer pg.Release()
 
 	done := make(chan error, 1)
 	go func() {
@@ -179,7 +179,7 @@ func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tool
 	var cmdErr error
 	select {
 	case <-timeoutCtx.Done():
-		_ = kill(cmd.Process, pg)
+		_ = processgroup.Terminate(cmd.Process, pg, false)
 		// Wait for cmd.Wait() to complete so that the internal pipe-copy
 		// goroutines finish writing to output before we read it.
 		// Use a grace period: if SIGTERM is ignored, escalate to SIGKILL.
@@ -194,29 +194,6 @@ func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tool
 
 	formattedOutput := formatCommandOutput(timeoutCtx, ctx, cmdErr, output.String(), h.shell, timeout)
 	return tools.ResultSuccess(formattedOutput)
-}
-
-// reapSpawnedChild terminates a child that we've started but decided not
-// to run (e.g. follow-up setup failed) and waits for it so we don't leak a
-// zombie or its stdout/stderr pipes. SIGTERM is sent first; if the child
-// hasn't exited after a short grace period we escalate to SIGKILL.
-func reapSpawnedChild(cmd *exec.Cmd, pg *processGroup) {
-	if cmd == nil || cmd.Process == nil {
-		return
-	}
-	_ = kill(cmd.Process, pg)
-
-	done := make(chan struct{})
-	go func() {
-		_ = cmd.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
-	}
 }
 
 // CreateToolSet is used by the tools registry.

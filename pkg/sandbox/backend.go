@@ -1,12 +1,14 @@
 package sandbox
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 )
 
 const sbx = "sbx"
@@ -14,6 +16,10 @@ const sbx = "sbx"
 // Backend invokes the standalone sbx CLI in local or cloud mode.
 type Backend struct {
 	cloud bool
+
+	versionMu      sync.Mutex
+	versionChecked bool
+	versionOut     string
 }
 
 func NewBackend(cloud bool) *Backend {
@@ -74,4 +80,40 @@ func (b *Backend) command(ctx context.Context, env []string, args ...string) *ex
 	// Docker Agent can itself be running as a Docker CLI plugin.
 	cmd.Env = append(cmd.Env, "DOCKER_CLI_PLUGIN_ORIGINAL_CLI_COMMAND=")
 	return cmd
+}
+
+func (b *Backend) setVersionOutput(out string) {
+	b.versionMu.Lock()
+	defer b.versionMu.Unlock()
+	b.versionOut = out
+	b.versionChecked = true
+}
+
+func (b *Backend) versionOutput(ctx context.Context) (string, error) {
+	b.versionMu.Lock()
+	if b.versionChecked {
+		out := b.versionOut
+		b.versionMu.Unlock()
+		return out, nil
+	}
+	b.versionMu.Unlock()
+
+	cmd := b.command(ctx, nil, "version")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("querying sbx version: %w", ctx.Err())
+		}
+		errMsg := firstNonEmptyLine(stderr.String())
+		slog.DebugContext(ctx, "Failed to query sbx version", "error", err, "stderr", errMsg)
+		if errMsg != "" {
+			return "", fmt.Errorf("querying sbx version: %w (%s)", err, errMsg)
+		}
+		return "", fmt.Errorf("querying sbx version: %w", err)
+	}
+	versionOut := stdout.String()
+	b.setVersionOutput(versionOut)
+	return versionOut, nil
 }

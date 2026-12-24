@@ -58,9 +58,9 @@ require (
 	github.com/labstack/echo/v4 v4.16.6
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-runewidth v0.0.31
+	github.com/microsoft/agent-host-protocol/clients/go v1.1.0
 	github.com/modelcontextprotocol/go-sdk v1.8.0
 	github.com/muesli/cancelreader v0.2.2
-	github.com/natefinch/atomic v1.0.1
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/rivo/uniseg v0.4.7
 	github.com/rumpl/harness v0.0.0-20261215112732-6e33551774d5
@@ -92,6 +92,7 @@ require (
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
 	golang.org/x/term v0.48.0
+	golang.org/x/text v0.44.0
 	golang.org/x/tools v0.53.0
 	google.golang.org/adk/v2 v2.4.0
 	google.golang.org/genai v1.81.0
@@ -227,7 +228,6 @@ require (
 	go.yaml.in/yaml/v3 v3.0.6 // indirect
 	go.yaml.in/yaml/v4 v4.0.0 // indirect
 	golang.org/x/mod v0.43.0 // indirect
-	golang.org/x/text v0.44.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	google.golang.org/api v0.295.0 // indirect
 	google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc // indirect

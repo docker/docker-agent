@@ -101,8 +101,8 @@ func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, p
 		idleRetry: policy.allowance(),
 		compactCh: make(chan liveCompactionRequest, 1),
 	}
-	if r.liveSessionParent != nil {
-		parent := r.liveSessionParent
+	if r.parent != nil {
+		parent := r.parent
 		parent.liveSessionsMu.Lock()
 		entry.treeRootID = parent.treeRootIDLocked(sess)
 		parent.liveSessions[sess.ID] = entry
@@ -110,7 +110,7 @@ func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, p
 	}
 	r.liveSessionsMu.Lock()
 	defer r.liveSessionsMu.Unlock()
-	if r.liveSessionParent == nil {
+	if r.parent == nil {
 		entry.treeRootID = r.treeRootIDLocked(sess)
 	}
 	r.liveSessions[sess.ID] = entry
@@ -149,7 +149,7 @@ func (r *LocalRuntime) finishLiveSession(ctx context.Context, entry *liveSession
 		delete(r.liveSessions, entry.sess.ID)
 	}
 	r.liveSessionsMu.Unlock()
-	if parent := r.liveSessionParent; parent != nil {
+	if parent := r.parent; parent != nil {
 		parent.liveSessionsMu.Lock()
 		if parent.liveSessions[entry.sess.ID] == entry {
 			delete(parent.liveSessions, entry.sess.ID)
@@ -257,7 +257,7 @@ func (r *LocalRuntime) CompactLiveSession(_ context.Context, sessionID, addition
 	if !ok {
 		return fmt.Errorf("session %s is not live (unknown or already finished)", sessionID)
 	}
-	if _, running := r.activeCompactions.Load(sessionID); running {
+	if _, running := entry.owner.activeCompactions.Load(sessionID); running {
 		return ErrCompactionInProgress
 	}
 	select {

@@ -291,15 +291,12 @@ func convertAssistantContent(msg *chat.Message, keepReasoning bool) []types.Cont
 	// Add tool use blocks for tool calls
 	for _, tc := range msg.ToolCalls {
 		var input map[string]any
-		if tc.Function.Arguments != "" {
-			_ = json.Unmarshal([]byte(tc.Function.Arguments), &input)
-		}
-		if input == nil {
+		if err := decodeJSON([]byte(tc.Function.Arguments), &input); err != nil || input == nil {
 			input = make(map[string]any)
 		}
 
 		// Convert input map to document (required by Bedrock)
-		inputDoc := document.NewLazyDocument(input)
+		inputDoc := toolInputDocument(input)
 
 		blocks = append(blocks, &types.ContentBlockMemberToolUse{
 			Value: types.ToolUseBlock{

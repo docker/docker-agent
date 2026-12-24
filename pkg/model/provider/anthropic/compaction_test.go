@@ -77,6 +77,24 @@ func TestCompactConversation_EmitsSignedBlock(t *testing.T) {
 	assert.Equal(t, "enc-msg_c", block["encrypted_content"])
 }
 
+// Thinking counts toward max_tokens, and a cut-off call returns no summary.
+func TestCompactConversation_OutputLimitFollowsEffort(t *testing.T) {
+	t.Parallel()
+	for effort, want := range map[string]float64{"": 16000, "medium": 16000, "high": 16000, "xhigh": 64000, "max": 64000} {
+		t.Run("effort "+effort, func(t *testing.T) {
+			t.Parallel()
+			srv := newScriptedServer(t, compactionReply("msg_c", "Summary.", "sig-c"))
+			cfg := latest.ModelConfig{Provider: "anthropic", Model: "claude-opus-5-6"}
+			if effort != "" {
+				cfg.ThinkingBudget = &latest.ThinkingBudget{Effort: effort}
+			}
+			_, err := newScriptedClient(srv, cfg).CompactConversation(t.Context(), compactableHistory(), cuTools("read"), "")
+			require.NoError(t, err)
+			assert.InDelta(t, want, srv.request(t, 0).body["max_tokens"], 0)
+		})
+	}
+}
+
 func TestCompactConversation_UsageAccounting(t *testing.T) {
 	t.Parallel()
 	twoIterations := sseBody(

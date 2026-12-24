@@ -77,9 +77,6 @@ const (
 	// this guard the dispatcher would block on the Resume channel
 	// forever.
 	ApprovalSourceNonInteractiveDeny = "non_interactive_deny"
-	// ApprovalSourceClientExecuted is recorded when a call the safety mode
-	// asks about is handed to the client application that runs it.
-	ApprovalSourceClientExecuted = "client_executed"
 )
 
 // CallOutcome captures the verdicts of a single tool invocation as
@@ -254,6 +251,10 @@ type Dispatcher struct {
 	// nil: every call then runs.
 	Journal Journal
 
+	// Approval adds the runtime user's rules to the approval of calls.
+	// The zero value adds none.
+	Approval Approval
+
 	confirmationMu         *sync.Mutex
 	fallbackConfirmationMu sync.Mutex
 	// todoOrder keeps todo results in the order their lists changed.
@@ -403,9 +404,13 @@ func (d *Dispatcher) Process(ctx context.Context, sess *session.Session, calls [
 	return false, ""
 }
 
+// deferredToClient reports whether a call to t is left for the client to
+// answer in a later run. A client tool with a handler waits for its result.
+func deferredToClient(t tools.Tool) bool { return t.ClientExecuted && t.Handler == nil }
+
 func splitClientCalls(calls []tools.ToolCall, toolByName map[string]tools.Tool) (client, server []tools.ToolCall) {
 	for _, tc := range calls {
-		if toolByName[tc.Function.Name].ClientExecuted {
+		if deferredToClient(toolByName[tc.Function.Name]) {
 			client = append(client, tc)
 		} else {
 			server = append(server, tc)
@@ -565,15 +570,15 @@ func (c *call) note(err error) {
 
 // process takes the call through approval and runs its tool.
 func (c *call) process(ctx context.Context) CallOutcome {
-	// gen_ai.* attributes are always emitted (spec-compliant). Legacy
-	// attribute names are added only when the OTel stability flag is
-	// at its default — `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental`
-	// drops the legacy keys. Tool type is "function" because every tool
-	// presented here is an LLM-callable function (transfer_task /
-	// handoff are runtime-managed but still appear as functions to the
-	// model).
+	// This span covers approval and hooks around the call. It carries no
+	// gen_ai.operation.name: the execute_tool span is the one invoke opens
+	// when the tool runs, so a call is counted once. Legacy attribute
+	// names are added only when the OTel stability flag is at its default —
+	// `OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental` drops the
+	// legacy keys. Tool type is "function" because every tool presented
+	// here is an LLM-callable function (transfer_task / handoff are
+	// runtime-managed but still appear as functions to the model).
 	attrs := []attribute.KeyValue{
-		attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
 		attribute.String(genai.AttrToolName, c.tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, c.tc.ID),
@@ -607,7 +612,7 @@ func (c *call) process(ctx context.Context) CallOutcome {
 	// model-facing identifiers and never grant access to host-owned handlers.
 	var runTool func() CallOutcome
 	switch {
-	case c.tool.ClientExecuted:
+	case deferredToClient(c.tool):
 		runTool = c.deferToClient
 	case c.tool.RuntimeHandler != "":
 		handler, ok := c.d.Handlers[c.tool.RuntimeHandler]
@@ -627,7 +632,8 @@ func (c *call) process(ctx context.Context) CallOutcome {
 		return CallOutcome{}
 	default:
 		runTool = func() CallOutcome {
-			return c.runToolset(ctx)
+			_, outcome := c.runToolset(ctx)
+			return outcome
 		}
 	}
 
@@ -672,12 +678,11 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 		return outcome
 	}
 
-	// Stage 1: custom rules + (mode × label) table.
-	decision := c.permissionDecision()
-	if c.tool.ClientExecuted && decision.Reason == ReasonMode {
-		// The mode weighs what the server runs; the client runs this call.
-		// Explicit rules and pre_tool_use hooks still apply.
-		decision.Outcome = OutcomeAsk
+	// Stage 1: custom rules + (mode × label) table, then the runtime
+	// user's approval.
+	decision, canceled := c.decision(ctx)
+	if canceled {
+		return c.canceled(ctx)
 	}
 
 	switch decision.Outcome {
@@ -717,12 +722,25 @@ func (c *call) approveAndRun(ctx context.Context, runTool func() CallOutcome) Ca
 	// Stage 3: legacy default only — read-only tools never prompted
 	// before safety modes existed, and sessions that never chose a
 	// mode keep that contract. Explicit Strict deliberately does not
-	// take this path: the user asked to be prompted for everything.
-	if legacyReadOnlyAutoApprove(c.sess.GetSafetyPolicy(), c.safetyLabel()) {
+	// take this path: the user asked to be prompted for everything, and
+	// neither does an Ask from the runtime user's approval.
+	if decision.Reason == ReasonMode && legacyReadOnlyAutoApprove(c.sess.GetSafetyPolicy(), c.safetyLabel()) {
 		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceReadOnlyHint)
 		return runTool()
 	}
 	return c.askUser(ctx, runTool)
+}
+
+// decision is what the permission rules and the safety mode decide for
+// the call, as the runtime user's approval amends it. It reports whether
+// the context was canceled meanwhile: the verdict must not apply then.
+func (c *call) decision(ctx context.Context) (PermissionDecision, bool) {
+	d := c.d.Approval.decide(ctx, c.approvalRequest(c.permissionDecision()))
+	return d, ctx.Err() != nil
+}
+
+func (c *call) approvalRequest(d PermissionDecision) ApprovalRequest {
+	return ApprovalRequest{Session: c.sess, Tool: c.tool, Call: c.tc, Decision: d}
 }
 
 func (c *call) permissionDecision() PermissionDecision {
@@ -757,11 +775,10 @@ func (c *call) permissionArgs() map[string]any {
 	return normalized
 }
 
-func (c *call) autoApprovalAfterConfirmationWait() (PermissionDecision, bool) {
-	if c.mandatoryAsk() {
-		return PermissionDecision{}, false
-	}
-	if c.preYoloResult != nil && c.preYoloResult.Decision == hooks.DecisionAsk {
+// decisionAfterConfirmationWait reports whether a decision settled the
+// call while it waited for the confirmation lock, sparing the prompt.
+func (c *call) decisionAfterConfirmationWait(ctx context.Context) (PermissionDecision, bool) {
+	if !c.mandatoryAsk() && c.preYoloResult != nil && c.preYoloResult.Decision == hooks.DecisionAsk {
 		// Even under a preempt-yolo Ask, a session-scoped allow grant that
 		// landed while we were blocked on the resume channel (e.g. a
 		// concurrent "always allow this tool" decision) is an informed
@@ -772,13 +789,22 @@ func (c *call) autoApprovalAfterConfirmationWait() (PermissionDecision, bool) {
 		}
 		return PermissionDecision{}, false
 	}
-	// A mode escalation or allow grant may have landed while this call
-	// was queued behind another confirmation. The legacy read-only
-	// fast path is deliberately NOT rechecked here: it is static, so a
-	// call that reached askUser despite it was explicitly asked about
-	// (a hook or ask rule), and that prompt must be honored.
-	decision := c.permissionDecision()
-	return decision, decision.Outcome == OutcomeAllow
+	// A mode escalation, grant or denial may have landed while this call
+	// was queued behind another confirmation; a mandatory ask still
+	// needs the user unless denied. The legacy read-only fast path is
+	// deliberately NOT rechecked here: it is static, so a call that
+	// reached askUser despite it was explicitly asked about (a hook or
+	// ask rule), and that prompt must be honored.
+	decision, canceled := c.decision(ctx)
+	switch {
+	case canceled:
+		return decision, false
+	case decision.Outcome == OutcomeDeny:
+		return decision, true
+	case decision.Outcome == OutcomeAllow:
+		return decision, !c.mandatoryAsk()
+	}
+	return decision, false
 }
 
 // sessionPermissionsAllow reports whether the session-scoped permission
@@ -991,6 +1017,8 @@ func (c *call) logAllow(d PermissionDecision) {
 		slog.Debug("Tool auto-approved by safety mode", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
 	case ReasonChecker:
 		slog.Debug("Tool auto-approved by permissions", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
+	case ReasonApprover:
+		slog.Debug("Tool auto-approved by the runtime's approval", "tool", c.tc.Function.Name, "source", d.Source, "session_id", c.sess.ID)
 	}
 }
 
@@ -998,7 +1026,7 @@ func (c *call) logAllow(d PermissionDecision) {
 // onto the corresponding ApprovalSource* constant. Mode decisions
 // already carry the constant in Source.
 func allowSourceForDecision(d PermissionDecision) string {
-	if d.Reason == ReasonMode {
+	if d.Reason == ReasonMode || d.Reason == ReasonApprover {
 		return d.Source
 	}
 	return allowSourceForChecker(d.Source)
@@ -1032,7 +1060,7 @@ func denySourceForChecker(checkerSource string) string {
 // path: mode decisions (only Restricted denies) already carry the
 // ApprovalSource* constant in Source.
 func denySourceForDecision(d PermissionDecision) string {
-	if d.Reason == ReasonMode {
+	if d.Reason == ReasonMode || d.Reason == ReasonApprover {
 		return d.Source
 	}
 	return denySourceForChecker(d.Source)
@@ -1068,17 +1096,20 @@ func (c *call) confirmationMutex() *sync.Mutex {
 // preempting --yolo, and letting a policy-level permission_request
 // hook auto-allow the call would unwind that protection.
 func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutcome {
-	if c.tool.ClientExecuted {
-		// The client application runs the call: nobody is asked twice. A
-		// mandatory ask reaches here before the rules: an explicit deny still
-		// wins, the mode does not weigh it (see approveAndRun).
-		if decision := c.permissionDecision(); decision.Outcome == OutcomeDeny && decision.Reason == ReasonChecker {
-			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
-			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
-			return CallOutcome{}
+	// The runtime user's approval may answer instead. A mandatory ask
+	// reaches here before the rules: they come with the request.
+	answer, answered := c.d.Approval.answer(ctx, c.approvalRequest(c.permissionDecision()))
+	if ctx.Err() != nil {
+		return c.canceled(ctx)
+	}
+	if answered {
+		if answer.Outcome == OutcomeAllow {
+			c.notifyApproval(ctx, ApprovalDecisionAllow, allowSourceForDecision(answer))
+			return runTool()
 		}
-		c.notifyApproval(ctx, ApprovalDecisionAllow, ApprovalSourceClientExecuted)
-		return runTool()
+		c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(answer))
+		c.errorResponse(ctx, denyErrorMessage(answer, c.tc.Function.Name))
+		return CallOutcome{}
 	}
 	var hookMeta map[string]string
 	if !c.mandatoryAsk() && (c.preYoloResult == nil || c.preYoloResult.Decision != hooks.DecisionAsk) {
@@ -1113,6 +1144,7 @@ func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutc
 	confirmationMu := c.confirmationMutex()
 	confirmationMu.Lock()
 
+	decision, settled := c.decisionAfterConfirmationWait(ctx)
 	if ctx.Err() != nil {
 		confirmationMu.Unlock()
 		slog.DebugContext(ctx, "Context cancelled before confirmation", "tool", c.tc.Function.Name, "session_id", c.sess.ID)
@@ -1121,8 +1153,13 @@ func (c *call) askUser(ctx context.Context, runTool func() CallOutcome) CallOutc
 		return c.cancellationOutcome(ctx)
 	}
 
-	if decision, ok := c.autoApprovalAfterConfirmationWait(); ok {
+	if settled {
 		confirmationMu.Unlock()
+		if decision.Outcome == OutcomeDeny {
+			c.notifyApproval(ctx, ApprovalDecisionDeny, denySourceForDecision(decision))
+			c.errorResponse(ctx, denyErrorMessage(decision, c.tc.Function.Name))
+			return CallOutcome{}
+		}
 		c.logAllow(decision)
 		c.notifyApproval(ctx, ApprovalDecisionAllow, allowSourceForDecision(decision))
 		return runTool()
@@ -1279,6 +1316,28 @@ func resumeVerdict(ctx context.Context, sess *session.Session, req ResumeRequest
 	return false, ""
 }
 
+// RunOutOfBand uses the same approval and hook pipeline as a model call,
+// without writing an unmatched tool response into the conversation.
+func (d *Dispatcher) RunOutOfBand(ctx context.Context, sess *session.Session, tc tools.ToolCall, tool tools.Tool, em Emitter) (*tools.ToolCallResult, error) {
+	c := &call{d: d, sess: sess, em: em, a: d.AgentFor(sess), tc: tc, tool: tool, available: true, outOfBand: true}
+	var result *tools.ToolCallResult
+	outcome := c.approveAndRun(ctx, func() CallOutcome {
+		var ran CallOutcome
+		result, ran = c.runToolset(ctx)
+		return ran
+	})
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if outcome.StopRun {
+		return nil, errors.New("tool call stopped by hook")
+	}
+	if result == nil {
+		return nil, tools.ErrConfirmationDenied
+	}
+	return result, nil
+}
+
 // runToolset executes a tool from an agent's toolset (MCP, filesystem, ...),
 // surrounding the call with the post-tool-use hook. The pre-tool-use
 // hook fires earlier in [call.approveAndRun] (so an LLM-judge can
@@ -1286,18 +1345,18 @@ func resumeVerdict(ctx context.Context, sess *session.Session, req ResumeRequest
 // argument rewrite the hook requested has already been applied to
 // c.tc. The post-tool-use hook may signal run termination via its
 // returned [CallOutcome].
-func (c *call) runToolset(ctx context.Context) CallOutcome {
+func (c *call) runToolset(ctx context.Context) (*tools.ToolCallResult, CallOutcome) {
 	c.hookFollows = c.d.Hooks != nil
-	res, nestedStop := c.invoke(ctx, "runtime.tool.handler", func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
+	res, nestedStop := c.invoke(ctx, func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
 		res, err := c.tool.Handler(ctx, c.tc, callRuntime{c})
 		return res, 0, err
 	})
 	if nestedStop != nil {
-		return CallOutcome{StopRun: true, StopMessage: nestedStop.Message}
+		return res, CallOutcome{StopRun: true, StopMessage: nestedStop.Message}
 	}
 
 	stop, msg := c.postHook(ctx, res)
-	return CallOutcome{StopRun: stop, StopMessage: msg}
+	return res, CallOutcome{StopRun: stop, StopMessage: msg}
 }
 
 // runHandler executes a runtime-managed tool handler. post_tool_use does not
@@ -1305,7 +1364,7 @@ func (c *call) runToolset(ctx context.Context) CallOutcome {
 // configurable tools. The approval-phase hooks and tool_response_transform
 // still do.
 func (c *call) runHandler(ctx context.Context, handler ToolHandler) CallOutcome {
-	_, stop := c.invoke(ctx, "runtime.tool.handler.runtime", func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
+	_, stop := c.invoke(ctx, func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error) {
 		start := time.Now()
 		res, err := handler(ctx, c.sess, c.tc, callRuntime{c})
 		return res, time.Since(start), err
@@ -1428,6 +1487,7 @@ func (r callRuntime) gate() *Gate {
 		PrepareConfirmation: r.c.d.PrepareConfirmation,
 		Hooks:               r.c.d.Hooks,
 		Permissions:         r.c.d.Permissions,
+		Approval:            r.c.d.Approval,
 		Mu:                  r.c.confirmationMutex(),
 	}
 }
@@ -1449,19 +1509,23 @@ func (r callRuntime) Supports(capability tools.Capability) bool {
 // translation, and session message persistence. It is the only place a
 // model-requested tool call runs; nested RunTool invocations and Gate
 // actions run outside it.
-func (c *call) invoke(ctx context.Context, spanName string, exec func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error)) (*tools.ToolCallResult, *StopRunError) {
+func (c *call) invoke(ctx context.Context, exec func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error)) (*tools.ToolCallResult, *StopRunError) {
 	attrs := []attribute.KeyValue{
 		attribute.String(genai.AttrOperationName, genai.OperationExecuteTool),
 		attribute.String(genai.AttrToolName, c.tc.Function.Name),
 		attribute.String(genai.AttrToolType, "function"),
 		attribute.String(genai.AttrToolCallID, c.tc.ID),
+		attribute.String(genai.AttrAgentName, c.a.Name()),
 		attribute.String(genai.AttrAgentNameRuntime, c.a.Name()),
 		attribute.String(genai.AttrConversationID, c.sess.ID),
 	}
 	attrs = append(attrs, genai.LegacyToolAttributes(
 		c.tc.Function.Name, string(c.tc.Type), c.a.Name(), c.sess.ID, c.tc.ID,
 	)...)
-	ctx, span := c.d.startSpan(ctx, spanName, trace.WithAttributes(attrs...))
+	ctx, span := c.d.startSpan(ctx, genai.OperationExecuteTool+" "+c.tc.Function.Name,
+		trace.WithSpanKind(trace.SpanKindInternal),
+		trace.WithAttributes(attrs...),
+	)
 	defer span.End()
 
 	// gen_ai.tool.call.arguments capture is gated on the same opt-in as
@@ -1509,7 +1573,9 @@ func (c *call) invoke(ctx context.Context, spanName string, exec func(ctx contex
 	}
 
 	c.em.EmitToolCallResponse(c.tc.ID, c.tool, res, res.Output, c.a.Name())
-	c.recordToolResponse(ctx, res)
+	if !c.outOfBand {
+		c.recordToolResponse(ctx, res)
+	}
 	return res, stop
 }
 

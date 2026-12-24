@@ -49,6 +49,7 @@ func newTestEditor(value, completionWord string) *editor {
 		textarea:          ta,
 		completions:       []completions.Completion{slashCompletion},
 		currentCompletion: slashCompletion,
+		popup:             &completion.Session{},
 		completionWord:    completionWord,
 		userTyped:         true,
 	}

@@ -312,3 +312,95 @@ func TestNewHeaderTransport_RejectsHTTPSDowngradeRedirect(t *testing.T) {
 	require.ErrorContains(t, err, "refusing HTTPS downgrade redirect")
 	assert.Empty(t, capture.seen)
 }
+
+func TestHasPlaceholder(t *testing.T) {
+	t.Parallel()
+
+	for value, want := range map[string]bool{
+		"Bearer ${headers.Authorization}":      true,
+		`${ headers["X-Token"] }`:              true,
+		"${headers.A || env.B}":                true,
+		"${env.TOKEN}":                         false,
+		"headers.Authorization":                false,
+		"Bearer static":                        false,
+		"${env.HEADERS}":                       false,
+		"${request_headers.X}":                 false,
+		"${env.A} and ${headers.X-Request-Id}": true,
+		// Nested braces, strings and regex literals do not end the expression.
+		`${({enabled: true}).enabled && headers["X-Token"]}`: true,
+		`${"}" + headers["X-Token"]}`:                        true,
+		`${/}/.test("a") && headers["X-Token"]}`:             true,
+		"${`${headers.X}`}":                                  true,
+		// Text outside the expressions is not read.
+		`<https://${env.DOCS_HOST}/headers>; rel="help"`: false,
+		"${env.A} headers ${env.B}":                      false,
+		"${env.A}/headers/${headers.X}":                  true,
+	} {
+		assert.Equal(t, want, HasPlaceholder(value), value)
+	}
+}
+
+func TestPlaceholderNames(t *testing.T) {
+	t.Parallel()
+
+	names, exact := PlaceholderNames(map[string]string{
+		"Authorization": "Bearer ${headers.x-forwarded-access-token}",
+		"X-Bracket":     `${headers["b-c"]}`,
+		"X-Env":         "${env.TOKEN}",
+		"X-Again":       "${headers.X-Forwarded-Access-Token}",
+		"X-Word":        `${headers['x-headers']}`,
+	})
+	assert.ElementsMatch(t, []string{"X-Forwarded-Access-Token", "B-C", "X-Headers"}, names)
+	assert.True(t, exact)
+
+	names, exact = PlaceholderNames(map[string]string{"X": "static"})
+	assert.Empty(t, names)
+	assert.True(t, exact)
+
+	// Every operand is named, whichever one evaluation would stop at.
+	names, exact = PlaceholderNames(map[string]string{"X": `${headers["X-Primary"] || headers["X-Backup"]}`})
+	assert.ElementsMatch(t, []string{"X-Primary", "X-Backup"}, names)
+	assert.True(t, exact)
+	names, exact = PlaceholderNames(map[string]string{"X": `${headers["a"] ? headers["b"] : headers["c"]}`})
+	assert.ElementsMatch(t, []string{"A", "B", "C"}, names)
+	assert.True(t, exact)
+	names, exact = PlaceholderNames(map[string]string{"X": `${({enabled: true}).enabled && headers["X-Token"]}`})
+	assert.Equal(t, []string{"X-Token"}, names)
+	assert.True(t, exact)
+
+	names, exact = PlaceholderNames(map[string]string{"Link": `<https://${headers.Host}/headers>; rel="help"`})
+	assert.Equal(t, []string{"Host"}, names)
+	assert.True(t, exact)
+
+	// A header read by a computed name, or through an alias, may be any.
+	for _, value := range []string{
+		"${headers[env.NAME]}",
+		"${headers['X-' + 'Token']}",
+		`${headers["X-Primary"] || headers[env.NAME]}`,
+		`${(h => h["X-Token"])(headers)}`,
+		"${Object.values(headers)}",
+	} {
+		_, exact = PlaceholderNames(map[string]string{"X": value})
+		assert.False(t, exact, value)
+	}
+}
+
+func TestResolveHeadersWithoutCaller(t *testing.T) {
+	t.Parallel()
+
+	caller := http.Header{}
+	caller.Set("X-Token", "secret")
+	headers := map[string]string{
+		"Authorization": "Bearer ${headers.X-Token}",
+		"X-Static":      "static",
+	}
+
+	kept, withheld := ResolveHeadersWithoutCaller(WithHeaders(t.Context(), caller), headers)
+	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
+	assert.Equal(t, []string{"Authorization"}, withheld)
+
+	// Without a caller the values are left as ResolveHeaders leaves them.
+	kept, withheld = ResolveHeadersWithoutCaller(t.Context(), headers)
+	assert.Equal(t, map[string]string{"X-Static": "static"}, kept)
+	assert.Equal(t, []string{"Authorization"}, withheld)
+}

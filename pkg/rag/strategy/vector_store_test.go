@@ -144,14 +144,6 @@ func (db *fakeVectorDB) GetAllFileMetadata(context.Context) ([]database.FileMeta
 	return all, nil
 }
 
-func (db *fakeVectorDB) DeleteFileMetadata(_ context.Context, sourcePath string) error {
-	db.mu.Lock()
-	defer db.mu.Unlock()
-	delete(db.metadata, sourcePath)
-	delete(db.docs, sourcePath)
-	return nil
-}
-
 func (db *fakeVectorDB) Close() error { return nil }
 
 // writeTestDocs creates n small text files under dir and returns their paths.

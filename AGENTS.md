@@ -154,9 +154,9 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   SHA already passed a merge-queue run; `gate` treats skipped as passed
 - `report-main-failures` runs after the test jobs on failed pushes to the
   canonical repository's `main` branch. It files deduplicated Bug issues using
-  the required `flaky-test` label, assigns them to `dgageot`, and throttles
-  repeat run-link comments to once per 24 hours. The job is diagnostic and
-  intentionally excluded from `gate.needs`
+  the required `flaky-test` label and throttles repeat run-link comments to
+  once per 24 hours. The job is diagnostic and intentionally excluded from
+  `gate.needs`
 - Every job sets `timeout-minutes`; every checkout sets
   `persist-credentials: false`. zizmor (`.github/zizmor.yml`) and Dependabot
   (`.github/dependabot.yml`, GitHub Actions only) keep both honest

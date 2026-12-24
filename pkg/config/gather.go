@@ -1,14 +1,17 @@
 package config
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/docker/docker-agent/pkg/chatgpt"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/gateway"
@@ -16,13 +19,32 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
+type modelEnvVars struct {
+	names    map[string]bool
+	explicit map[string]bool
+}
+
+func newModelEnvVars() *modelEnvVars {
+	return &modelEnvVars{names: make(map[string]bool), explicit: make(map[string]bool)}
+}
+
+func (vars *modelEnvVars) value(ctx context.Context, env environment.Provider, name string) string {
+	if vars.explicit[name] {
+		token, _ := env.Get(environment.WithoutChatGPTLogin(ctx), name)
+		return strings.TrimSpace(token)
+	}
+	value, _ := env.Get(ctx, name)
+	return value
+}
+
 // gatherMissingEnvVars finds out which environment variables are required by the models and tools.
 // It returns the missing variables, whether any of them is a model-provider
 // credential (as opposed to a tool secret), and any non-fatal error
 // encountered during tool discovery.
 func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider, evaluatorOpts ...options.Opt) (missing []string, missingModelCreds bool, toolErr error) {
-	modelEnv := gatherEnvVarsForModels(ctx, cfg, modelsGateway, env)
-	requiredEnv := maps.Clone(modelEnv)
+	modelOpts := options.Apply(evaluatorOpts...)
+	modelEnv := gatherEnvVarsForModels(ctx, cfg, modelsGateway, env, modelOpts.DeferChatGPTAuth())
+	requiredEnv := maps.Clone(modelEnv.names)
 
 	// The gateway supplies evaluator credentials unless explicitly bypassed.
 	opts := append([]options.Opt{options.WithGateway(modelsGateway)}, evaluatorOpts...)
@@ -47,9 +69,9 @@ func gatherMissingEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway
 
 	for _, e := range sortedKeys(requiredEnv) {
 		// Evaluators reject whitespace-only credentials at runtime.
-		if v, _ := env.Get(ctx, e); v == "" || (evaluatorEnv[e] && strings.TrimSpace(v) == "") {
+		if v := modelEnv.value(ctx, env, e); v == "" || (evaluatorEnv[e] && strings.TrimSpace(v) == "") {
 			missing = append(missing, e)
-			missingModelCreds = missingModelCreds || modelEnv[e]
+			missingModelCreds = missingModelCreds || modelEnv.names[e]
 		}
 	}
 
@@ -66,13 +88,20 @@ func GatherEnvVarsForModels(ctx context.Context, cfg *latest.Config, env environ
 // models that bypass the gateway otherwise (the gateway supplies credentials
 // for routed models).
 func RequiredModelEnvVars(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider) []string {
-	return sortedKeys(gatherEnvVarsForModels(ctx, cfg, modelsGateway, env))
+	names, _ := ModelEnvRequirements(ctx, cfg, modelsGateway, env)
+	return names
+}
+
+// ModelEnvRequirements also identifies credentials that cannot use a stored login.
+func ModelEnvRequirements(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider) (names []string, explicit map[string]bool) {
+	required := gatherEnvVarsForModels(ctx, cfg, modelsGateway, env, false)
+	return sortedKeys(required.names), required.explicit
 }
 
 // gatherEnvVarsForModels collects the env vars required by model-backed agents.
 // When a gateway is configured, only models that bypass it need credentials.
-func gatherEnvVarsForModels(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider) map[string]bool {
-	requiredEnv := map[string]bool{}
+func gatherEnvVarsForModels(ctx context.Context, cfg *latest.Config, modelsGateway string, env environment.Provider, deferChatGPTAuth bool) *modelEnvVars {
+	requiredEnv := newModelEnvVars()
 	bypassOnly := modelsGateway != ""
 
 	// Inspect only the models that are actually used by docker-agent model-backed agents.
@@ -83,9 +112,9 @@ func gatherEnvVarsForModels(ctx context.Context, cfg *latest.Config, modelsGatew
 		modelNames := strings.SplitSeq(agent.Model, ",")
 		for modelName := range modelNames {
 			modelName = strings.TrimSpace(modelName)
-			gatherEnvVarsForModel(ctx, cfg, modelName, requiredEnv, env, bypassOnly)
+			gatherEnvVarsForModel(ctx, cfg, modelName, requiredEnv, env, bypassOnly, deferChatGPTAuth)
 		}
-		gatherEnvVarsForCompactionModel(ctx, cfg, &agent, requiredEnv, env, bypassOnly)
+		gatherEnvVarsForCompactionModel(ctx, cfg, &agent, requiredEnv, env, bypassOnly, deferChatGPTAuth)
 	}
 
 	return requiredEnv
@@ -98,13 +127,13 @@ func gatherEnvVarsForModels(ctx context.Context, cfg *latest.Config, modelsGatew
 // through the regular per-model path (which also covers routing rules); an
 // inline "provider/model" spec is parsed directly. Invalid references are
 // ignored here — they fail with a dedicated error when the model is built.
-func gatherEnvVarsForCompactionModel(ctx context.Context, cfg *latest.Config, agent *latest.AgentConfig, requiredEnv map[string]bool, env environment.Provider, bypassOnly bool) {
+func gatherEnvVarsForCompactionModel(ctx context.Context, cfg *latest.Config, agent *latest.AgentConfig, requiredEnv *modelEnvVars, env environment.Provider, bypassOnly, deferChatGPTAuth bool) {
 	ref := EffectiveCompactionModelRef(cfg, agent)
 	if ref == "" {
 		return
 	}
 	if _, exists := cfg.Models[ref]; exists {
-		gatherEnvVarsForModel(ctx, cfg, ref, requiredEnv, env, bypassOnly)
+		gatherEnvVarsForModel(ctx, cfg, ref, requiredEnv, env, bypassOnly, deferChatGPTAuth)
 		return
 	}
 	inline, err := latest.ParseModelRef(ref)
@@ -112,7 +141,7 @@ func gatherEnvVarsForCompactionModel(ctx context.Context, cfg *latest.Config, ag
 		return
 	}
 	if !bypassOnly || latest.HasCustomBaseURL(inline, cfg.Providers) {
-		addEnvVarsForModelConfig(ctx, &inline, cfg.Providers, requiredEnv, env)
+		addEnvVarsForModelConfig(ctx, &inline, cfg.Providers, requiredEnv, env, deferChatGPTAuth)
 	}
 }
 
@@ -123,7 +152,7 @@ func gatherEnvVarsForCompactionModel(ctx context.Context, cfg *latest.Config, ag
 // leaf effectively bypasses the gateway. A routing model bypasses its whole
 // subtree (the runtime propagates the flag to the fallback and every routed
 // target), and a routed named model can additionally opt in on its own.
-func gatherEnvVarsForModel(ctx context.Context, cfg *latest.Config, modelName string, requiredEnv map[string]bool, env environment.Provider, bypassOnly bool) {
+func gatherEnvVarsForModel(ctx context.Context, cfg *latest.Config, modelName string, requiredEnv *modelEnvVars, env environment.Provider, bypassOnly, deferChatGPTAuth bool) {
 	model := cfg.Models[modelName]
 	rootBypassed := model.BypassModelsGateway
 
@@ -139,7 +168,7 @@ func gatherEnvVarsForModel(ctx context.Context, cfg *latest.Config, modelName st
 		leaf = routerFallbackLeaf(cfg, model)
 	}
 	if !bypassOnly || rootBypassed || leaf.BypassModelsGateway || latest.HasCustomBaseURL(leaf, cfg.Providers) {
-		addEnvVarsForModelConfig(ctx, &leaf, cfg.Providers, requiredEnv, env)
+		addEnvVarsForModelConfig(ctx, &leaf, cfg.Providers, requiredEnv, env, deferChatGPTAuth)
 	}
 
 	// If the model has routing rules, also check all referenced models.
@@ -150,7 +179,7 @@ func gatherEnvVarsForModel(ctx context.Context, cfg *latest.Config, modelName st
 			// does (propagation), when it sets its own flag, or when it dials a
 			// custom base_url (implied bypass).
 			if !bypassOnly || rootBypassed || ruleModel.BypassModelsGateway || latest.HasCustomBaseURL(ruleModel, cfg.Providers) {
-				addEnvVarsForModelConfig(ctx, &ruleModel, cfg.Providers, requiredEnv, env)
+				addEnvVarsForModelConfig(ctx, &ruleModel, cfg.Providers, requiredEnv, env, deferChatGPTAuth)
 			}
 		} else if providerName, _, ok := strings.Cut(ruleModelName, "/"); ok {
 			// Inline spec (e.g., "openai/gpt-4o") - infer env vars from provider.
@@ -158,7 +187,7 @@ func gatherEnvVarsForModel(ctx context.Context, cfg *latest.Config, modelName st
 			// router's propagated bypass or a custom provider's base_url.
 			inlineModel := latest.ModelConfig{Provider: providerName}
 			if !bypassOnly || rootBypassed || latest.HasCustomBaseURL(inlineModel, cfg.Providers) {
-				addEnvVarsForModelConfig(ctx, &inlineModel, cfg.Providers, requiredEnv, env)
+				addEnvVarsForModelConfig(ctx, &inlineModel, cfg.Providers, requiredEnv, env, deferChatGPTAuth)
 			}
 		}
 	}
@@ -178,7 +207,8 @@ func routerFallbackLeaf(cfg *latest.Config, router latest.ModelConfig) latest.Mo
 
 // addEnvVarsForModelConfig adds required environment variables for a model config.
 // It checks custom providers first, then built-in aliases, then hardcoded fallbacks.
-func addEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, customProviders map[string]latest.ProviderConfig, requiredEnv map[string]bool, env environment.Provider) {
+func addEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, customProviders map[string]latest.ProviderConfig, vars *modelEnvVars, env environment.Provider, deferChatGPTAuth bool) {
+	requiredEnv := vars.names
 	// The model and base_url fields support ${env.X}/${X} substitution, so any
 	// variable they reference must be set for the provider to be built (issue
 	// #2261). Collect these regardless of the credential logic below, which can
@@ -205,6 +235,26 @@ func addEnvVarsForModelConfig(ctx context.Context, model *latest.ModelConfig, cu
 	if auth := latest.EffectiveAuth(*model, customProviders); auth != nil {
 		for _, name := range auth.EnvVars() {
 			requiredEnv[name] = true
+		}
+		return
+	}
+
+	if provider, custom := customProviders[model.Provider]; cmp.Or(provider.Provider, model.Provider) == chatgpt.ProviderName {
+		tokenKey := cmp.Or(model.TokenKey, provider.TokenKey, chatgpt.TokenEnvVar)
+		// Built-in aliases get the catalog URL before expansion. Named
+		// providers without a URL use the OpenAI client's endpoint defaults.
+		baseURL := cmp.Or(model.BaseURL, provider.BaseURL)
+		if !custom && baseURL == "" {
+			baseURL = catalog.Lookup(chatgpt.ProviderName).BaseURL
+		}
+		endpoint, err := environment.Expand(ctx, baseURL, env)
+		if err != nil || tokenKey != chatgpt.TokenEnvVar || !catalog.IsChatGPTLoginEndpoint(cmp.Or(endpoint, os.Getenv("OPENAI_BASE_URL"))) {
+			requiredEnv[tokenKey] = true
+			vars.explicit[tokenKey] = true
+			return
+		}
+		if !deferChatGPTAuth {
+			requiredEnv[chatgpt.TokenEnvVar] = true
 		}
 		return
 	}

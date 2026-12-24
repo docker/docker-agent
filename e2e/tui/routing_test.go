@@ -6,7 +6,9 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -82,15 +84,19 @@ func newRoutedTUI(t *testing.T, policy session.SafetyPolicy, specialistScripts .
 
 	wd, _ := os.Getwd()
 	application := app.New(t.Context(), rt, session.New(session.WithSafetyPolicy(policy)))
-	return tuitest.New(t, tui.New(t.Context(), nil, application, wd, func() {}), 120, 40), judge
+	model := tui.New(t.Context(), nil, application, wd, func() {})
+	return tuitest.New(t, model, 120, 40, tuitest.WithTimeout(30*time.Second)), judge
 }
 
 func TestRouting_EachRequestReentersTheEntryAgent(t *testing.T) {
 	d, judge := newRoutedTUI(t, session.SafetyPolicyBalanced,
 		contentScript("Specialist analysis.", 10, 5))
 
-	d.Type("What does EXPOSE do?").Enter().WaitFor(tuitest.Contains("Quick answer."))
-	d.Type("Diagnose this deadlock").Enter().WaitFor(tuitest.Contains("Specialist analysis."))
+	// Visible text can precede stream completion. A busy send would steer the first run.
+	d.Send(tea.PasteMsg{Content: "What does EXPOSE do?"}).Enter().
+		WaitFor(tuitest.Contains("Quick answer.")).WaitForIdle()
+	d.Send(tea.PasteMsg{Content: "Diagnose this deadlock"}).Enter().
+		WaitFor(tuitest.Contains("Specialist analysis.")).WaitForIdle()
 
 	d.Assert(tuitest.Absent("router must not answer"))
 	assert.EqualValues(t, 2, judge.calls.Load(), "each request reruns the entry selector")
