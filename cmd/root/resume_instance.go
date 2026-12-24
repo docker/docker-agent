@@ -366,6 +366,7 @@ func (f *runExecFlags) buildInstanceTabRuntime(
 	}
 
 	sess.HideToolResults = f.hideToolResults
+	session.WithAgentLimits(agt)(sess)
 	applyStoredModelOverrides(ctx, localRt, sess)
 	return localRt, ctrl, nil
 }

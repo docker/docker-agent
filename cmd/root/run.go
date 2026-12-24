@@ -1104,6 +1104,7 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 				session.WithSafetyPolicy(req.SafetyPolicy)(sess)
 			}
 			sess.HideToolResults = req.HideToolResults
+			session.WithAgentLimits(agt)(sess)
 
 			// Apply any stored model overrides from the session
 			applyStoredModelOverrides(ctx, localRt, sess)
@@ -1333,10 +1334,7 @@ func (f *runExecFlags) buildAppOpts(args []string) ([]app.Opt, error) {
 // sessions use this method so their options never drift apart.
 func (f *runExecFlags) buildSessionOpts(agt *agent.Agent, t *team.Team, req runtime.CreateSessionRequest) []session.Opt {
 	return []session.Opt{
-		session.WithMaxIterations(agt.MaxIterations()),
-		session.WithMaxConsecutiveToolCalls(agt.MaxConsecutiveToolCalls()),
-		session.WithMaxOldToolCallTokens(agt.MaxOldToolCallTokens()),
-		session.WithMaxToolResultTokens(agt.MaxToolResultTokens()),
+		session.WithAgentLimits(agt),
 		// WithToolsApproved before WithSafetyPolicy so a resolved safety
 		// policy wins over the legacy yolo boolean; an empty policy is a
 		// no-op and leaves the yolo-derived state alone.

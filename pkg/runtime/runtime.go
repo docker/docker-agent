@@ -1137,6 +1137,12 @@ func (r *LocalRuntime) CurrentAgent() *agent.Agent {
 	return r.agents.Current()
 }
 
+// SelectedAgent returns the agent that new turns run on. During a delegation,
+// CurrentAgent returns the subagent instead.
+func (r *LocalRuntime) SelectedAgent() *agent.Agent {
+	return r.agents.Selected()
+}
+
 // resolveSessionAgent returns the agent for the given session. Delegates to
 // agentRouter.ResolveSession; kept on LocalRuntime for the existing callsites
 // in loop.go and elsewhere.
