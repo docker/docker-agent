@@ -33,6 +33,7 @@ type budgetTracker struct {
 	active    time.Duration
 	unpriced  bool
 	perAgent  map[string]*agentSpend
+	warned    map[budgetLimit]bool
 }
 
 type agentSpend struct {
@@ -186,10 +187,14 @@ func (br budgetBreach) Message() string {
 }
 
 func (br budgetBreach) configPath() string {
-	if br.Budget == "" || br.Budget == runBudgetName {
-		return "budget." + string(br.Limit)
+	return budgetConfigPath(br.Budget, br.Limit)
+}
+
+func budgetConfigPath(name string, limit budgetLimit) string {
+	if name == "" || name == runBudgetName {
+		return "budget." + string(limit)
 	}
-	return "budgets." + br.Budget + "." + string(br.Limit)
+	return "budgets." + name + "." + string(limit)
 }
 
 func (b *budgetTracker) exceeded() *budgetBreach {
@@ -221,6 +226,48 @@ func (b *budgetTracker) exceeded() *budgetBreach {
 		}
 	}
 	return nil
+}
+
+const (
+	budgetWarningRemainingDivisor = 5
+	budgetWarningPercent          = 100 - 100/budgetWarningRemainingDivisor
+)
+
+func budgetCostWarningThreshold(maxCost float64) float64 {
+	threshold := maxCost - maxCost/budgetWarningRemainingDivisor
+	// A decimal 80% spend can round one float64 step below the computed
+	// threshold. Allow that step for normal values, without expanding
+	// the tolerance into the large relative gaps between subnormals.
+	if threshold >= math.SmallestNonzeroFloat64*(1<<52) {
+		return math.Nextafter(threshold, 0)
+	}
+	return threshold
+}
+
+func (b *budgetTracker) takeWarningLimits() []budgetLimit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// limit - limit/5 rounds 80% up to the next whole token or nanosecond.
+	var limits []budgetLimit
+	for _, candidate := range []struct {
+		limit budgetLimit
+		near  bool
+	}{
+		{budgetLimitCost, b.maxCost > 0 && b.cost >= budgetCostWarningThreshold(b.maxCost) && b.cost < b.maxCost},
+		{budgetLimitTokens, b.maxTokens > 0 && b.tokens >= b.maxTokens-b.maxTokens/budgetWarningRemainingDivisor && b.tokens < b.maxTokens},
+		{budgetLimitTime, b.maxTime > 0 && b.active >= b.maxTime-b.maxTime/budgetWarningRemainingDivisor && b.active < b.maxTime},
+	} {
+		if !candidate.near || b.warned[candidate.limit] {
+			continue
+		}
+		if b.warned == nil {
+			b.warned = make(map[budgetLimit]bool)
+		}
+		b.warned[candidate.limit] = true
+		limits = append(limits, candidate.limit)
+	}
+	return limits
 }
 
 func (b *budgetTracker) unpricedSpend() bool {
@@ -408,6 +455,19 @@ func (s *budgetSet) exceededFor(agentName string) *budgetBreach {
 		}
 	}
 	return nil
+}
+
+// emitBudgetWarnings reports newly crossed warning thresholds before a model turn.
+func (r *LocalRuntime) emitBudgetWarnings(sess *session.Session, a *agent.Agent, events EventSink) bool {
+	warned := false
+	for _, nt := range r.currentBudget().budgetsFor(a.Name()) {
+		for _, limit := range nt.Tracker.takeWarningLimits() {
+			message := fmt.Sprintf("Approaching the configured %s limit (at least %d%% used).", budgetConfigPath(nt.Name, limit), budgetWarningPercent)
+			events.Emit(WarningForSession(sess.ID, message, a.Name()))
+			warned = true
+		}
+	}
+	return warned
 }
 
 const unpricedSpendWarning = "This run has a max_cost limit, but some model or evaluator spend is unknown and the runtime cannot price it, " +

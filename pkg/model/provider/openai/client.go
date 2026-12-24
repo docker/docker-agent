@@ -821,6 +821,17 @@ func (c *Client) CreateResponseStream(
 		applyChatGPTResponsesPolicy(ctx, &params)
 	}
 
+	transport := getTransport(&c.ModelConfig)
+	if providerutil.BudgetWarning(ctx) && (transport == "sse" || transport == "websocket") &&
+		c.ModelConfig.Provider == "openai" && c.Endpoint() != "" && c.firstPartyResponses() &&
+		c.ModelOptions.Gateway() == "" && c.ModelOptions.TransportWrapper() == nil &&
+		modelinfo.OpenAISupportsTurnScopedInstructions(c.ModelConfig.Model) &&
+		param.IsOmitted(params.Instructions) {
+		// These models append instructions after input, and they are not
+		// inherited through previous_response_id.
+		params.Instructions = param.NewOpt("The run is approaching its configured budget. Aim to finish within the remaining budget.")
+	}
+
 	// Keep prompt and tool diagnostics without logging opaque reasoning blobs
 	// or attachment content.
 	if slog.Default().Enabled(ctx, slog.LevelDebug) {
@@ -832,7 +843,6 @@ func (c *Client) CreateResponseStream(
 	}
 
 	// Choose transport: WebSocket or SSE (default).
-	transport := getTransport(&c.ModelConfig)
 
 	switch {
 	case chat.HasUnstored(messages):
