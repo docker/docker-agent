@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/openai/openai-go/v3"
@@ -16,20 +18,24 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/httpclient"
+	"github.com/docker/docker-agent/pkg/model/provider/options"
 )
 
-func TestResponseFeaturesAreOptIn(t *testing.T) {
+func TestResponseFeatureOptions(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name             string
 		opts             map[string]any
 		metadata, output bool
 	}{
-		{name: "defaults"},
+		{name: "defaults", metadata: true, output: true},
+		{name: "websocket defaults", opts: map[string]any{"transport": "websocket"}},
 		{name: "explicitly disabled", opts: map[string]any{"preserve_reasoning": false, "native_tool_search": false, "cache_diagnostics": false}},
-		{name: "invalid values", opts: map[string]any{"preserve_reasoning": "true", "native_tool_search": "true", "cache_diagnostics": "true"}},
-		{name: "cache diagnostics only", opts: map[string]any{"cache_diagnostics": true}, metadata: true},
+		{name: "invalid values", opts: map[string]any{"preserve_reasoning": "true", "native_tool_search": "true", "cache_diagnostics": "true"}, metadata: true, output: true},
+		{name: "cache diagnostics only", opts: map[string]any{"cache_diagnostics": true, "preserve_reasoning": false}, metadata: true},
 		{name: "preserve reasoning", opts: map[string]any{"preserve_reasoning": true}, metadata: true, output: true},
 		{name: "native search", opts: map[string]any{"native_tool_search": true}, metadata: true, output: true},
 	} {
@@ -59,7 +65,7 @@ func TestResponseFeaturesAreOptIn(t *testing.T) {
 	}
 }
 
-func TestDefaultResponsesWireIgnoresStoredReplayMetadata(t *testing.T) {
+func TestResponsesWireIgnoresStoredReplayMetadataWhenDisabled(t *testing.T) {
 	t.Parallel()
 	requests := make(chan map[string]json.RawMessage, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -75,7 +81,7 @@ func TestDefaultResponsesWireIgnoresStoredReplayMetadata(t *testing.T) {
 	t.Cleanup(server.Close)
 	sdk := openai.NewClient(option.WithBaseURL(server.URL), option.WithAPIKey("test"))
 	client := responseStateClient()
-	client.ModelConfig.ProviderOpts = nil
+	client.ModelConfig.ProviderOpts = map[string]any{"preserve_reasoning": false}
 	client.clientFn = func(context.Context) (*openai.Client, error) { return &sdk, nil }
 	stream, err := client.CreateResponseStream(t.Context(), []chat.Message{responseStateMessage(), {Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "ok"}}, nil)
 	require.NoError(t, err)
@@ -133,7 +139,7 @@ func TestDefaultWebSocketContinuationIsUnchanged(t *testing.T) {
 	server, captured := testWSServerCapture(t, []map[string]any{completedEvent("resp_previous")})
 	defer server.Close()
 	client := responseStateClient()
-	client.ModelConfig.ProviderOpts = nil
+	client.ModelConfig.ProviderOpts = map[string]any{"transport": "websocket"}
 	client.wsPool = newWSPool(httpToWSURL(server.URL), func(context.Context) (http.Header, error) { return http.Header{}, nil })
 	defer client.Close()
 	for range 2 {
@@ -145,10 +151,79 @@ func TestDefaultWebSocketContinuationIsUnchanged(t *testing.T) {
 	assertPreviousResponseID(t, (*captured)[0], "")
 	assertPreviousResponseID(t, (*captured)[1], "resp_previous")
 
-	client.ModelConfig.ProviderOpts = map[string]any{"preserve_reasoning": true}
+	client.ModelConfig.ProviderOpts = map[string]any{"transport": "websocket", "preserve_reasoning": true}
 	stream, err := client.createWebSocketStream(t.Context(), defaultTestParams())
 	require.NoError(t, err)
 	drainStream(t, stream)
 	require.Len(t, *captured, 3)
 	assert.JSONEq(t, `null`, string((*captured)[2]["previous_response_id"]))
+}
+
+func TestPreserveReasoningDefault(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, provider, model, baseURL, gateway string
+		want                                    bool
+	}{
+		{name: "gpt-6", provider: "openai", model: "gpt-6.2-sol", want: true},
+		{name: "o-series", provider: "openai", model: "o3", want: true},
+		{name: "no reasoning", provider: "openai", model: "gpt-4.1"},
+		{name: "custom endpoint", provider: "openai", model: "gpt-6.2-sol", baseURL: "https://example.com/v1"},
+		{name: "chatgpt", provider: "chatgpt", model: "gpt-6.2-sol"},
+		{name: "azure", provider: "azure", model: "gpt-6.2-sol"},
+		{name: "docker gateway", provider: "openai", model: "gpt-6.2-sol", gateway: "https://models.docker.com", want: true},
+		{name: "third-party gateway", provider: "openai", model: "gpt-6.2-sol", gateway: "https://gateway.example.com"},
+		{name: "docker lookalike gateway", provider: "openai", model: "gpt-6.2-sol", gateway: "https://docker.com.example.com"},
+		{name: "loopback gateway", provider: "openai", model: "gpt-6.2-sol", gateway: "http://127.0.0.1:4000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := responseStateClient()
+			client.ModelConfig = latest.ModelConfig{Provider: tc.provider, Model: tc.model, BaseURL: tc.baseURL}
+			client.ModelOptions = options.Apply(options.WithGateway(tc.gateway))
+			assert.Equal(t, tc.want, client.preservesResponseState())
+		})
+	}
+}
+
+func TestThirdPartyGatewayGetsReasoningOnlyWhenAsked(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+		want bool
+	}{
+		{name: "default"},
+		{name: "opted in", opts: map[string]any{"preserve_reasoning": true}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			requests := make(chan string, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+				}
+				requests <- string(body)
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_new\",\"output\":[]}}\n\n")
+			}))
+			t.Cleanup(server.Close)
+			client, err := NewClient(t.Context(), &latest.ModelConfig{Provider: "openai", Model: "gpt-5.6", ProviderOpts: tc.opts},
+				environment.NewMapEnvProvider(map[string]string{environment.DockerDesktopTokenEnv: "test"}), options.WithGateway(server.URL))
+			require.NoError(t, err)
+
+			// The stored message comes from a session that talked to OpenAI directly.
+			stream, err := client.CreateResponseStream(t.Context(), []chat.Message{
+				responseStateMessage(), {Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "ok"},
+			}, nil)
+			require.NoError(t, err)
+			defer stream.Close()
+			drainReasoningTestStream(t, stream)
+
+			body := <-requests
+			assert.Equal(t, tc.want, strings.Contains(body, `"reasoning.encrypted_content"`), "asks for encrypted reasoning")
+			assert.Equal(t, tc.want, strings.Contains(body, `"encrypted_content":"opaque"`), "replays stored reasoning")
+		})
+	}
 }
