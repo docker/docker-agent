@@ -1482,7 +1482,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		}
 
 		// Create cleanup function
-		cleanup := detachOnClose(func() { stopToolSets(spawnCtx, t) }, detachRuntime)
+		cleanup := detachOnClose(func() { closeRuntime(spawnCtx, t, localRt) }, detachRuntime)
 
 		a := app.New(spawnCtx, localRt, newSess, appOpts...)
 
@@ -1504,6 +1504,17 @@ func stopToolSets(ctx context.Context, t toolStopper) {
 	defer cancel()
 	if err := t.StopToolSets(ctx); err != nil {
 		slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
+	}
+}
+
+// closeRuntime stops the tools while the runtime closes. Only Close stops the
+// background agents, which must not go on while a slow tool shuts down.
+func closeRuntime(ctx context.Context, t toolStopper, rt io.Closer) {
+	closed := make(chan error, 1)
+	go func() { closed <- rt.Close() }()
+	stopToolSets(ctx, t)
+	if err := <-closed; err != nil {
+		slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
 	}
 }
 
