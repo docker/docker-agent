@@ -513,6 +513,9 @@
         },
         "cache": {
           "$ref": "#/$defs/CacheConfig"
+        },
+        "session": {
+          "$ref": "#/$defs/AgentSessionConfig"
         }
       },
       "$comment": "pkg/config/latest/types.go AgentConfig",
@@ -676,6 +679,15 @@
         }
       },
       "$comment": "pkg/config/latest/routing.go AgentRouting"
+    },
+    "AgentSessionConfig": {
+      "type": "object",
+      "properties": {
+        "persistent": {
+          "type": "boolean"
+        }
+      },
+      "$comment": "pkg/config/latest/types.go AgentSessionConfig"
     },
     "AgentStreamingEvent": {
       "description": "Any event streamed by a session, discriminated by `type`.",

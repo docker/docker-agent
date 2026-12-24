@@ -89,12 +89,18 @@ export interface AgentConfig {
   use_toolsets?: string[];
   hooks?: HooksConfig;
   cache?: CacheConfig;
+  session?: AgentSessionConfig;
 }
 
 /** Go: pkg/config/latest/routing.go AgentRouting */
 export interface AgentRouting {
   allowed_agents?: string[];
   default_agent?: string;
+}
+
+/** Go: pkg/config/latest/types.go AgentSessionConfig */
+export interface AgentSessionConfig {
+  persistent?: boolean;
 }
 
 /** Go: pkg/config/latest/auth.go AuthConfig */

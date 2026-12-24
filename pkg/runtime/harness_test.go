@@ -290,6 +290,50 @@ func TestHarnessSubSessionIDSurvivesReconstruction(t *testing.T) {
 	assert.Equal(t, "child-thread", harnessSessionIDFor(reconstructed, rt.CurrentAgent()))
 }
 
+func TestHarnessPersistentSubAgentResumesThread(t *testing.T) {
+	if stdruntime.GOOS == "windows" {
+		t.Skip("shell script shim test")
+	}
+
+	designer := agent.New("designer", "Designs pages.",
+		agent.WithHarness(&latest.HarnessConfig{Type: "codex"}),
+		agent.WithPersistentSession(true))
+	root := agent.New("root", "Coordinates.", agent.WithModel(&mockProvider{id: "test/mock-model", stream: &mockStream{}}))
+	agent.WithSubAgents(designer)(root)
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, designer)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	parent := session.New(session.WithUserMessage("build the site"), session.WithToolsApproved(true))
+
+	transfer := func(task string) *tools.ToolCallResult {
+		t.Helper()
+		call := tools.ToolCall{ID: task, Type: "function", Function: tools.FunctionCall{
+			Name: "transfer_task", Arguments: fmt.Sprintf(`{"agent":"designer","task":%q}`, task),
+		}}
+		result, err := rt.handleTaskTransfer(t.Context(), parent, call, NewChannelSink(make(chan Event, 256)), rt.resolveSessionAgent(parent))
+		require.NoError(t, err)
+		require.False(t, result.IsError, result.Output)
+		return result
+	}
+
+	useHarnessShim(t, "codex", `{"type":"thread.started","thread_id":"designer-thread"}
+{"type":"item.completed","item":{"type":"agent_message","text":"landing page drafted"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
+`)
+	assert.Equal(t, "landing page drafted", transfer("draft the landing page").Output)
+	assert.NotContains(t, harnessShimArgs(t), "resume")
+
+	useHarnessShim(t, "codex", `{"type":"item.completed","item":{"type":"agent_message","text":"header is blue"}}
+{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
+`)
+	assert.Equal(t, "header is blue", transfer("make the header blue").Output)
+
+	args := harnessShimArgs(t)
+	assert.Contains(t, args, "exec\nresume\ndesigner-thread\n")
+	assert.Contains(t, args, "make the header blue")
+	assert.NotContains(t, args, "draft the landing page", "only the follow-up task is sent on resume")
+	assert.Len(t, subSessions(parent), 1)
+}
+
 func TestHarnessToolCallCompletes(t *testing.T) {
 	if stdruntime.GOOS == "windows" {
 		t.Skip("shell script shim test")

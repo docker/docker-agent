@@ -186,6 +186,60 @@ func TestAgentCardCostRestoredThenLive(t *testing.T) {
 	assert.InDelta(t, 0.21, m.computeUsageStats().totalCost, 1e-9)
 }
 
+// TestAgentCardCostRestoredSubSessionResumes verifies that a restored
+// sub-session which resumes shows its restored cost once, on its agent and in
+// the aggregate, and that its ancestors keep their own new spend.
+func TestAgentCardCostRestoredSubSessionResumes(t *testing.T) {
+	t.Parallel()
+
+	m := newAgentPanelSidebar(t, 40,
+		runtime.AgentDetails{Name: "root", Provider: "anthropic", Model: "opus"},
+		runtime.AgentDetails{Name: "developer", Provider: "openai", Model: "gpt-5.4"},
+		runtime.AgentDetails{Name: "writer", Provider: "google", Model: "gemini-flash"},
+	)
+
+	// Restored: root $0.10, developer sub-session $0.05 with a nested writer
+	// sub-session $0.01.
+	sess := session.New()
+	writer := session.New()
+	writer.Messages = append(writer.Messages, restoredItem("writer", 0.01))
+	developer := session.New(session.WithParentID(sess.ID))
+	developer.Messages = append(developer.Messages, restoredItem("developer", 0.05), session.Item{SubSession: writer})
+	sess.Messages = append(sess.Messages, restoredItem("root", 0.10), session.Item{SubSession: developer})
+	m.LoadFromSession(sess)
+
+	assertCosts := func(root, dev, wri string, total float64) {
+		t.Helper()
+		assert.Contains(t, agentMetrics(m, "root"), "Cost "+root)
+		assert.Contains(t, agentMetrics(m, "developer"), "Cost "+dev)
+		assert.Contains(t, agentMetrics(m, "writer"), "Cost "+wri)
+		assert.InDelta(t, total, m.computeUsageStats().totalCost, 1e-9)
+	}
+	assertCosts("$0.10", "$0.05", "$0.01", 0.16)
+
+	// Root spends $0.01, still counting the restored sub-session as its own.
+	recordAgentUsageWithCost(m, sess.ID, "root", 40_000, 100_000, 0.17)
+	assertCosts("$0.11", "$0.05", "$0.01", 0.17)
+
+	// The developer sub-session resumes: it reports first, then root drops it.
+	recordAgentUsageWithCost(m, developer.ID, "developer", 8_000, 200_000, 0.06)
+	recordAgentUsageWithCost(m, sess.ID, "root", 40_000, 100_000, 0.11)
+	assertCosts("$0.11", "$0.05", "$0.01", 0.17)
+
+	recordAgentUsageWithCost(m, developer.ID, "developer", 9_000, 200_000, 0.08)
+	assertCosts("$0.11", "$0.07", "$0.01", 0.19)
+
+	// The nested writer sub-session resumes as well.
+	recordAgentUsageWithCost(m, writer.ID, "writer", 1_000, 200_000, 0.01)
+	recordAgentUsageWithCost(m, developer.ID, "developer", 9_000, 200_000, 0.07)
+	recordAgentUsageWithCost(m, writer.ID, "writer", 2_000, 200_000, 0.04)
+	assertCosts("$0.11", "$0.07", "$0.04", 0.22)
+
+	// Root continues with $0.02 of new spend.
+	recordAgentUsageWithCost(m, sess.ID, "root", 41_000, 100_000, 0.13)
+	assertCosts("$0.13", "$0.07", "$0.04", 0.24)
+}
+
 // TestAgentCardCostRepeatedRestoreAndSwitch verifies the replace semantics of
 // LoadFromSession: a repeated load of the same session doubles nothing, and
 // loading a different session drops every trace of the previous one — cards

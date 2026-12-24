@@ -66,7 +66,8 @@ type SessionState struct {
 	// the sidebar roster and the agent-details dialog.
 	agentUsage map[string]runtime.Usage
 
-	// sessionCost holds the latest cumulative cost snapshot per session ID,
+	// sessionCost holds, per session ID, the latest cumulative cost snapshot
+	// less any restored cost it includes (see restoredCostIn),
 	// and sessionAgent attributes each of those sessions to the agent that
 	// most recently emitted usage for it. Together they back AgentCost:
 	// summing the latest snapshot per distinct session adds multiple
@@ -78,13 +79,19 @@ type SessionState struct {
 	// Restored-session cost baseline, seeded by SeedRestoredCosts:
 	// restoredAgentCost holds the per-agent historical totals reconstructed
 	// from the restored session tree, restoredBaseline the tree's full cost
-	// (attributed and unattributed alike), and restoredSessionID the restored
-	// root session. Live cumulative snapshots of that root subsume the whole
-	// restored tree, so AgentCost counts them only beyond the baseline; every
-	// other live session counts in full.
-	restoredSessionID string
-	restoredBaseline  float64
+	// (attributed and unattributed alike) for each session in it. A live
+	// cumulative snapshot of a restored session subsumes its restored subtree,
+	// so only the cost beyond the baseline is new; every other live session
+	// counts in full.
+	restoredBaseline  map[string]restoredSession
 	restoredAgentCost map[string]float64
+}
+
+// restoredSession is one session of a restored tree: its parent in that tree
+// (empty for the root) and its full cost, sub-sessions included.
+type restoredSession struct {
+	parentID string
+	cost     float64
 }
 
 func NewSessionState(s *session.Session) *SessionState {
@@ -252,8 +259,36 @@ func (s *SessionState) SetAgentUsage(sessionID, agentName string, usage runtime.
 		s.sessionCost = make(map[string]float64)
 		s.sessionAgent = make(map[string]string)
 	}
-	s.sessionCost[sessionID] = usage.Cost
 	s.sessionAgent[sessionID] = agentName
+	s.sessionCost[sessionID] = max(0, usage.Cost-s.restoredCostIn(sessionID))
+}
+
+// restoredCostIn returns the restored cost that a live snapshot of sessionID
+// includes. A resumed sub-session reports its own subtree, so its ancestors no
+// longer include that part.
+func (s *SessionState) restoredCostIn(sessionID string) float64 {
+	restored, ok := s.restoredBaseline[sessionID]
+	if !ok {
+		return 0
+	}
+	cost := restored.cost
+	for id := range s.sessionCost {
+		if id != sessionID && s.nearestLiveAncestor(id, sessionID) == sessionID {
+			cost -= s.restoredBaseline[id].cost
+		}
+	}
+	return cost
+}
+
+// nearestLiveAncestor returns the closest restored ancestor of id that is
+// target or has reported live usage, or "".
+func (s *SessionState) nearestLiveAncestor(id, target string) string {
+	for parent := s.restoredBaseline[id].parentID; parent != ""; parent = s.restoredBaseline[parent].parentID {
+		if _, live := s.sessionCost[parent]; live || parent == target {
+			return parent
+		}
+	}
+	return ""
 }
 
 // AgentUsage returns the latest token-usage snapshot recorded for the named
@@ -276,14 +311,7 @@ func (s *SessionState) AgentCost(agentName string) (float64, bool) {
 		if owner != agentName {
 			continue
 		}
-		cost := s.sessionCost[id]
-		if id == s.restoredSessionID {
-			// Live snapshots of the restored root are cumulative over the
-			// whole restored tree (own + embedded sub-session costs): only
-			// the spend beyond the restored baseline is new.
-			cost = max(0, cost-s.restoredBaseline)
-		}
-		total += cost
+		total += s.sessionCost[id]
 		attributed = true
 	}
 	return total, attributed
@@ -302,17 +330,25 @@ func (s *SessionState) SeedRestoredCosts(sess *session.Session) {
 	s.agentUsage = nil
 	s.sessionCost = nil
 	s.sessionAgent = nil
-	s.restoredSessionID = ""
-	s.restoredBaseline = 0
+	s.restoredBaseline = nil
 	s.restoredAgentCost = nil
 	if sess == nil {
 		return
 	}
 	costs := make(map[string]float64)
 	collectAgentCosts(sess, costs)
-	s.restoredSessionID = sess.ID
-	s.restoredBaseline = sess.TotalCost()
+	s.restoredBaseline = make(map[string]restoredSession)
+	s.collectBaselines(sess, "")
 	s.restoredAgentCost = costs
+}
+
+func (s *SessionState) collectBaselines(sess *session.Session, parentID string) {
+	s.restoredBaseline[sess.ID] = restoredSession{parentID: parentID, cost: sess.TotalCost()}
+	for _, item := range sess.MessagesSnapshot() {
+		if item.IsSubSession() {
+			s.collectBaselines(item.SubSession, sess.ID)
+		}
+	}
 }
 
 // collectAgentCosts sums the persisted per-message costs by agent name across

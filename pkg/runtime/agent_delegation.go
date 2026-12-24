@@ -94,19 +94,23 @@ const delegationPathInstructions = "\n\nIf the task references files, treat any 
 func buildTaskSystemMessage(task, expectedOutput string, attachedFiles []string) string {
 	var b strings.Builder
 	b.WriteString("You are a member of a team of agents. Your goal is to complete the following task:")
-	fmt.Fprintf(&b, "\n\n<task>\n%s\n</task>", task)
+	writeTaskDetails(&b, task, expectedOutput, attachedFiles)
+	b.WriteString(delegationPathInstructions)
+	return b.String()
+}
+
+func writeTaskDetails(b *strings.Builder, task, expectedOutput string, attachedFiles []string) {
+	fmt.Fprintf(b, "\n\n<task>\n%s\n</task>", task)
 	if expectedOutput != "" {
-		fmt.Fprintf(&b, "\n\n<expected_output>\n%s\n</expected_output>", expectedOutput)
+		fmt.Fprintf(b, "\n\n<expected_output>\n%s\n</expected_output>", expectedOutput)
 	}
 	if len(attachedFiles) > 0 {
 		b.WriteString("\n\nThe user attached these files in the original conversation. They are available for you to read at these absolute paths; prefer them over any bare filenames mentioned in <task>:\n<attached_files>")
 		for _, p := range attachedFiles {
-			fmt.Fprintf(&b, "\n- %s", p)
+			fmt.Fprintf(b, "\n- %s", p)
 		}
 		b.WriteString("\n</attached_files>")
 	}
-	b.WriteString(delegationPathInstructions)
-	return b.String()
 }
 
 // SubSessionConfig describes the shape of a child session: system prompt,
@@ -181,6 +185,9 @@ type SubSessionConfig struct {
 	// parent session's lineage unchanged, so non-delegation sub-sessions
 	// (e.g. skills) preserve ancestry without adding an edge.
 	DelegationLineage []string
+	// Persistent marks the child as the agent's persistent sub-session, which
+	// later transfers to the same agent continue (see agents.<name>.session).
+	Persistent bool
 }
 
 // delegationRequest bundles a [SubSessionConfig] with the single
@@ -209,6 +216,9 @@ type delegationRequest struct {
 	// directNativeTransfer enables the idle-stream recovery reserved for the
 	// native transfer_task handler. Other runForwarding callers leave it false.
 	directNativeTransfer bool
+	// resume, when set, is an existing persistent sub-session to continue
+	// instead of building a new one.
+	resume *session.Session
 }
 
 // newSubSession builds a *session.Session from a SubSessionConfig and a parent
@@ -227,13 +237,7 @@ func newSubSession(parent *session.Session, cfg SubSessionConfig, childAgent *ag
 		sysMsg = buildTaskSystemMessage(cfg.Task, cfg.ExpectedOutput, attachedFiles)
 	}
 
-	workingDir := parent.WorkingDir
-	prompt := cfg.worktreePrompt
-	if cfg.workspace != nil {
-		workingDir = cfg.workspace.tree.Dir
-		prompt = cfg.workspace.prompt()
-	}
-	if prompt.isolationInstructions != "" {
+	if prompt := subSessionWorktreePrompt(cfg); prompt.isolationInstructions != "" {
 		sysMsg = strings.TrimSuffix(sysMsg, delegationPathInstructions)
 		sysMsg = joinPrompts(prompt.setupContext, sysMsg)
 		sysMsg += "\n\n" + prompt.isolationInstructions
@@ -244,14 +248,51 @@ func newSubSession(parent *session.Session, cfg SubSessionConfig, childAgent *ag
 		userMsg = "Please proceed."
 	}
 
+	attributes := parent.AttributesSnapshot()
+	// A persistent marker belongs to one sub-session, never to its descendants.
+	delete(attributes, persistentSubSessionAttribute)
+
+	opts := []session.Opt{
+		session.WithSystemMessage(sysMsg),
+		session.WithImplicitUserMessage(userMsg),
+		session.WithAttributes(attributes),
+	}
+	opts = append(opts, subSessionOpts(parent, cfg, childAgent, attachedFiles)...)
+	s := session.New(opts...)
+	if cfg.Persistent {
+		s.SetAttribute(persistentSubSessionAttribute, cfg.AgentName)
+	}
+	if cfg.workspace != nil {
+		wt := cfg.workspace.tree
+		s.SetAttribute("worktree.path", wt.Dir)
+		s.SetAttribute("worktree.branch", wt.Branch)
+		s.SetAttribute("worktree.base_commit", wt.BaseCommit)
+	}
+	return s
+}
+
+func subSessionWorktreePrompt(cfg SubSessionConfig) worktreePrompt {
+	if cfg.workspace != nil {
+		return cfg.workspace.prompt()
+	}
+	return cfg.worktreePrompt
+}
+
+// subSessionOpts are the child session settings derived from the parent, the
+// config and the child agent. They add no messages, so a resumed sub-session
+// reapplies them to pick up the current settings, including unpersisted ones.
+func subSessionOpts(parent *session.Session, cfg SubSessionConfig, childAgent *agent.Agent, attachedFiles []string) []session.Opt {
+	workingDir := parent.WorkingDir
+	if cfg.workspace != nil {
+		workingDir = cfg.workspace.tree.Dir
+	}
+
 	lineage := cfg.DelegationLineage
 	if lineage == nil {
 		lineage = parent.DelegationLineageSnapshot()
 	}
 
 	opts := []session.Opt{
-		session.WithSystemMessage(sysMsg),
-		session.WithImplicitUserMessage(userMsg),
 		session.WithMaxIterations(childAgent.MaxIterations()),
 		session.WithMaxConsecutiveToolCalls(childAgent.MaxConsecutiveToolCalls()),
 		session.WithMaxOldToolCallTokens(childAgent.MaxOldToolCallTokens()),
@@ -267,7 +308,6 @@ func newSubSession(parent *session.Session, cfg SubSessionConfig, childAgent *ag
 		// Preserve workspace provenance, including an isolated checkout override.
 		session.WithWorkingDir(workingDir),
 		session.WithAttachedFiles(attachedFiles),
-		session.WithAttributes(parent.AttributesSnapshot()),
 	}
 	if cfg.AllowHandoffs {
 		opts = append(opts, session.WithAgentHandoffs())
@@ -292,14 +332,7 @@ func newSubSession(parent *session.Session, cfg SubSessionConfig, childAgent *ag
 	if len(cfg.ExtraToolSets) > 0 {
 		opts = append(opts, session.WithExtraToolSets(cfg.ExtraToolSets))
 	}
-	s := session.New(opts...)
-	if cfg.workspace != nil {
-		wt := cfg.workspace.tree
-		s.SetAttribute("worktree.path", wt.Dir)
-		s.SetAttribute("worktree.branch", wt.Branch)
-		s.SetAttribute("worktree.base_commit", wt.BaseCommit)
-	}
-	return s
+	return opts
 }
 
 // mergeExcludedTools combines two excluded-tool lists, deduplicating entries.
@@ -403,7 +436,16 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	}
 
 	req.worktreePrompt = r.worktreePrompt
-	s := newSubSession(parent, req.SubSessionConfig, child)
+	var s *session.Session
+	taskStart := 0
+	if req.resume != nil {
+		s, taskStart = resumeSubSession(parent, req.resume, req.SubSessionConfig, child)
+		// Its history now reports cost through live events again.
+		parent.AddLiveSubSession(s)
+		r.emitResumedUsage(ctx, parent, s, callerAgent, child, evts)
+	} else {
+		s = newSubSession(parent, req.SubSessionConfig, child)
+	}
 
 	if switchCurrent {
 		defer r.swapCurrentAgent(ctx, parent, s.ID, callerAgent, child, evts)()
@@ -415,7 +457,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	// failure. On failure, stop_response carries any assistant content the
 	// child produced before stopping; an empty value means no content existed.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
+		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.LastAssistantMessageContentFrom(taskStart))
 	}()
 
 	idleRetryPolicy := defaultIdleStreamRetryPolicy()
@@ -459,7 +501,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	}
 
 	span.SetStatus(codes.Ok, "sub-session completed")
-	return tools.ResultSuccess(s.GetLastAssistantMessageContent()), nil
+	return tools.ResultSuccess(s.LastAssistantMessageContentFrom(taskStart)), nil
 }
 
 // runCollecting runs a child session and collects its output via an
@@ -732,7 +774,24 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 		return tools.ResultError(guardErr), nil
 	}
 
-	slog.DebugContext(ctx, "Transferring task to agent", "from_agent", a.Name(), "to_agent", params.Agent, "task", params.Task)
+	child, err := r.team.Agent(params.Agent)
+	if err != nil {
+		return nil, err
+	}
+	var resume *session.Session
+	if child.PersistentSession() {
+		release, ok := r.persistentTransfers.claim(sess.ID, params.Agent)
+		if !ok {
+			return tools.ResultError(fmt.Sprintf(
+				"Agent %s is already working on a task in its persistent session. Wait for that task to finish before transferring another one to %s.",
+				params.Agent, params.Agent,
+			)), nil
+		}
+		defer release()
+		resume = latestPersistentSubSession(sess, params.Agent)
+	}
+
+	slog.DebugContext(ctx, "Transferring task to agent", "from_agent", a.Name(), "to_agent", params.Agent, "task", params.Task, "resumed_session", resume != nil)
 
 	delegationAttrs := []attribute.KeyValue{
 		attribute.String(genai.AttrOperationName, genai.OperationInvokeAgent),
@@ -746,6 +805,7 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 		attribute.String("cagent.delegation.kind", "transfer_task"),
 		attribute.String(genai.AttrConversationID, sess.ID),
 		attribute.String(genai.AttrAgentNameRuntime, params.Agent),
+		attribute.Bool("cagent.delegation.resumed", resume != nil),
 	}
 	if params.Task != "" {
 		// Task length is bounded enough to be useful as a span
@@ -774,8 +834,10 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 		Permissions:          sess.ClonePermissions(),
 		NonInteractive:       sess.NonInteractive,
 		DelegationLineage:    childLineage,
+		Persistent:           child.PersistentSession(),
 		SwitchCurrentAgent:   true,
 		directNativeTransfer: true,
+		resume:               resume,
 	})
 }
 
