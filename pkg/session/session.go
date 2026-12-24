@@ -2253,7 +2253,7 @@ func (s *Session) totalCostLocked() float64 {
 }
 
 // OwnCost returns only this session's direct cost: its own messages and
-// item-level costs (e.g. compaction and evaluations). It excludes sub-session costs.
+// item-level costs (e.g. compaction, evaluations and side requests). It excludes sub-session costs.
 // This is used for live event emissions where sub-sessions report their
 // own costs separately.
 func (s *Session) OwnCost() float64 {
@@ -2267,6 +2267,9 @@ func (s *Session) OwnCost() float64 {
 		}
 		if item.Evaluation != nil && item.Evaluation.Cost != nil {
 			cost += *item.Evaluation.Cost
+		}
+		if item.AuxiliaryUsage != nil && item.AuxiliaryUsage.Cost != nil {
+			cost += *item.AuxiliaryUsage.Cost
 		}
 		cost += item.Cost
 	}

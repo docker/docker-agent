@@ -644,7 +644,7 @@ $ docker agent eval <agent-file>|<registry-ref> [<eval-dir>|./evals] [flags]
 | `--judge-model`     | Depends on `--judge-type` | Judge model (`provider/model`) or named evaluator; defaults to `openai/gpt-5.6-terra` for `llm`, `typesafe/jev-latest` for `evaluator`      |
 | `--judge-type`      | `llm` | Judge backend: `llm` or `evaluator` |
 | `--output <dir>`    | `<eval-dir>/results`                 | Directory for results, logs, and session databases                         |
-| `--only <pattern>`  | (all)                                | Only run evals with file names matching these patterns (repeatable)        |
+| `--only <pattern>`  | (all)                                | Only run evals whose file name contains this text or matches this pattern, such as `"auth*"` (repeatable). Fails when nothing matches |
 | `--base-image`      | (default)                            | Custom base image for eval containers                                      |
 | `--agent-image`     | (this CLI's version)                 | docker-agent image injected into eval containers; `none` skips injection   |
 | `--container-runtime` | `docker`                           | Container runtime executable for building and running evaluations (e.g. `podman`) |

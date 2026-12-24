@@ -604,14 +604,16 @@ func TestParseContainerEvents(t *testing.T) {
 			name: "token usage events",
 			events: []map[string]any{
 				{
-					"type": "token_usage",
+					"type":       "token_usage",
+					"session_id": "root",
 					"usage": map[string]any{
 						"cost":          0.005,
 						"output_tokens": float64(100),
 					},
 				},
 				{
-					"type": "token_usage",
+					"type":       "token_usage",
+					"session_id": "root",
 					"usage": map[string]any{
 						"cost":          0.008,
 						"output_tokens": float64(50),
@@ -624,6 +626,16 @@ func TestParseContainerEvents(t *testing.T) {
 			wantToolCalls:    nil,
 		},
 		{
+			name: "sub-agent costs are added, not RAG indexing",
+			events: []map[string]any{
+				{"type": "token_usage", "session_id": "root", "usage": map[string]any{"cost": 0.005}},
+				{"type": "token_usage", "session_id": "child", "usage": map[string]any{"cost": 0.02}},
+				{"type": "token_usage", "usage": map[string]any{"cost": 5.0}}, // RAG indexing
+				{"type": "token_usage", "session_id": "root", "usage": map[string]any{"cost": 0.01}},
+			},
+			wantCost: 0.03,
+		},
+		{
 			name: "mixed events",
 			events: []map[string]any{
 				{"type": "agent_choice", "content": "Let me help."},
@@ -634,7 +646,8 @@ func TestParseContainerEvents(t *testing.T) {
 					},
 				},
 				{
-					"type": "token_usage",
+					"type":       "token_usage",
+					"session_id": "root",
 					"usage": map[string]any{
 						"cost":          0.01,
 						"output_tokens": float64(200),
@@ -1142,6 +1155,18 @@ func TestMatchesAnyPattern(t *testing.T) {
 			patterns: []string{"test-session"},
 			want:     true,
 		},
+		{
+			name:     "file pattern",
+			fileName: "Auth-login.json",
+			patterns: []string{"auth*"},
+			want:     true,
+		},
+		{
+			name:     "character class",
+			fileName: "a-login.json",
+			patterns: []string{"[ab]-login.json"},
+			want:     true,
+		},
 	}
 
 	for _, tt := range tests {
@@ -1149,6 +1174,127 @@ func TestMatchesAnyPattern(t *testing.T) {
 			t.Parallel()
 			got := matchesAnyPattern(tt.fileName, tt.patterns)
 			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestLoadEvalSessionsOnlyWithoutMatch(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "search.json"), []byte(`{}`), 0o600))
+
+	_, err := newRunner(nil, nil, Config{EvalsDir: dir, Only: []string{"auth*"}}).loadEvalSessions(t.Context())
+
+	require.ErrorContains(t, err, "matches --only auth*")
+}
+
+func TestGetUserMessages(t *testing.T) {
+	t.Parallel()
+	sess := session.New(session.WithUserMessage("first"), session.WithImplicitUserMessage("handoff note"))
+	recall := session.UserMessage("background job done")
+	recall.Message.Recall = true
+	sess.AddMessage(recall)
+	sess.AddSubSession(session.New(session.WithUserMessage("sub-agent task")))
+	sess.AddMessage(session.UserMessage("second"))
+
+	assert.Equal(t, []string{"first", "second"}, getUserMessages(sess))
+}
+
+// A run that fails after some output is an error, not an answer to score.
+func TestRunnerKeepsPartialOutputOfFailedRun(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake container runtime executable is a POSIX shell script")
+	}
+	t.Parallel()
+
+	result := runFailingEval(t, `echo '{"type":"stream_started","session_id":"root"}'
+echo '{"type":"agent_choice","content":"answer, "}'
+echo '{"type":"stream_stopped","session_id":"root"}'
+echo '{"type":"stream_started","session_id":"root"}'
+echo '{"type":"agent_choice","content":"partial"}'
+echo '{"type":"stream_stopped","session_id":"root","reason":"error"}'
+echo '{"type":"token_usage","session_id":"root","usage":{"cost":0.01}}'
+echo '{"type":"token_usage","session_id":"child","usage":{"cost":0.02}}'
+echo 'rate limited' >&2
+exit 1`)
+	assert.Contains(t, result.Error, "container failed: exit status 1 (stderr: rate limited)")
+	assert.Equal(t, "answer, partial", result.Response)
+	assert.Zero(t, result.AssertionsPassed)
+	assert.InDelta(t, 0.03, result.Session.Cost, 1e-9)
+	assert.InDelta(t, 0.03, result.Session.TotalCost(), 1e-9, "the store saves the cost of the items")
+	assert.InDelta(t, 0.03, result.Session.OwnCost(), 1e-9, "the terminal UI shows this cost once the session is resumed")
+	var messages []string
+	for _, item := range result.Session.Messages {
+		if item.IsMessage() {
+			messages = append(messages, item.Message.Message.Content)
+		}
+	}
+	assert.Equal(t, []string{"first", "answer, ", "second", "partial"}, messages, "the third question was never asked")
+}
+
+func TestRunnerReportsOutputItCannotRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fake container runtime executable is a POSIX shell script")
+	}
+	t.Parallel()
+
+	// A line over the 10 MB limit, then more output than a pipe holds.
+	result := runFailingEval(t, `echo '{"type":"agent_choice","content":"answer"}'
+head -c 12000000 /dev/zero | tr '\0' a`)
+	assert.Contains(t, result.Error, "reading container output: bufio.Scanner: token too long")
+	assert.Equal(t, "answer", result.Response)
+	assert.Zero(t, result.AssertionsPassed)
+}
+
+// runFailingEval runs an evaluation of three questions with a script as the container runtime.
+func runFailingEval(t *testing.T, script string) Result {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "eval.json"), []byte(`{
+		"messages": [
+			{"message": {"message": {"role": "user", "content": "first"}}},
+			{"message": {"message": {"role": "user", "content": "second"}}},
+			{"message": {"message": {"role": "user", "content": "third"}}}
+		],
+		"evals": {"size": "S", "assertions": [{"type": "not_contains", "value": "error"}]}
+	}`), 0o600))
+	fakeRuntime := filepath.Join(dir, "runtime")
+	writeMockCLI(t, fakeRuntime, script)
+	runner := newRunner(config.NewFileSource(filepath.Join(dir, "agent.yaml")),
+		&config.RuntimeConfig{EnvProviderForTests: environment.NewNoEnvProvider()},
+		Config{EvalsDir: dir, Concurrency: 1, ContainerRuntime: fakeRuntime})
+	runner.imageCache[imageKey{}] = "cached-image"
+
+	results, err := runner.Run(t.Context(), &bytes.Buffer{}, &bytes.Buffer{}, false)
+
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	result := results[0]
+	return result
+}
+
+func TestAskedQuestions(t *testing.T) {
+	t.Parallel()
+
+	event := func(kind, session, reason string) map[string]any {
+		return map[string]any{"type": kind, "session_id": session, "reason": reason}
+	}
+	started, stopped := event("stream_started", "root", ""), event("stream_stopped", "root", "normal")
+	child := event("stream_started", "child", "")
+	for name, tc := range map[string]struct {
+		events []map[string]any
+		want   int
+	}{
+		"failed before the first answer":  {[]map[string]any{event("user_message", "root", "")}, 1},
+		"failed while answering":          {[]map[string]any{started, stopped, started, child}, 2},
+		"failed before the second answer": {[]map[string]any{started, stopped}, 2},
+		"canceled":                        {[]map[string]any{started, stopped, started, event("stream_stopped", "root", "canceled")}, 2},
+		"malformed session IDs":           {[]map[string]any{{"type": "stream_started", "session_id": map[string]any{}}, {"type": "stream_stopped", "session_id": map[string]any{}}}, 1},
+		"iteration limit, no stop event":  {[]map[string]any{started, started}, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, askedQuestions(tc.events))
 		})
 	}
 }
@@ -1734,9 +1880,9 @@ func TestComputeSummary_Assertions(t *testing.T) {
 func TestParseContainerEventsEvaluatorSnapshot(t *testing.T) {
 	t.Parallel()
 	events := []map[string]any{
-		{"type": "token_usage", "usage": map[string]any{"cost": 0.1, "output_tokens": float64(50)}},
+		{"type": "token_usage", "session_id": "root", "usage": map[string]any{"cost": 0.1, "output_tokens": float64(50)}},
 		{"type": "evaluation_usage", "evaluation": map[string]any{"cost": 0.01, "usage": map[string]any{"output_tokens": float64(3)}}},
-		{"type": "token_usage", "usage": map[string]any{"cost": 0.11, "output_tokens": float64(50), "snapshot_only": true}},
+		{"type": "token_usage", "session_id": "root", "usage": map[string]any{"cost": 0.11, "output_tokens": float64(50), "snapshot_only": true}},
 	}
 	_, cost, tokens, _ := parseContainerEvents(events)
 	assert.InDelta(t, 0.11, cost, 1e-12)
