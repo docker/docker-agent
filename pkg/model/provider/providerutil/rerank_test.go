@@ -73,6 +73,19 @@ func TestParseRerankScores(t *testing.T) {
 		assert.Equal(t, []float64{0.3, 0.7}, scores)
 	})
 
+	t.Run("scores nested in an object after the answer", func(t *testing.T) {
+		t.Parallel()
+		scores, err := ParseRerankScores(`Result: {"scores":[0.3,0.7]}. Details: {"draft":{"scores":[0.7,0.3]}}`, 2)
+		require.NoError(t, err)
+		assert.Equal(t, []float64{0.3, 0.7}, scores)
+	})
+
+	t.Run("scores nested in an object with invalid scores", func(t *testing.T) {
+		t.Parallel()
+		_, err := ParseRerankScores(`{"scores":"n/a","draft":{"scores":[0.7,0.3]}}`, 2)
+		assert.ErrorContains(t, err, "invalid rerank JSON")
+	})
+
 	t.Run("wrong score count in prose with braces", func(t *testing.T) {
 		t.Parallel()
 		_, err := ParseRerankScores(`{"scores":[0.9]} for {doc1}`, 2)

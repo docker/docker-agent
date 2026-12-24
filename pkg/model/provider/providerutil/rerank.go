@@ -9,7 +9,7 @@ import (
 // ParseRerankScores parses a JSON payload of the form {"scores":[...]} and
 // validates that it holds exactly expected scores. If the whole payload is
 // not valid JSON (e.g. the model added prose around it), the last JSON
-// object in it that holds scores is used as a fallback. A payload that parses
+// object in it with top-level scores is used as a fallback. A payload that parses
 // but carries the wrong number of scores fails with a count-specific error.
 func ParseRerankScores(raw string, expected int) ([]float64, error) {
 	type rerankResponse struct {
@@ -38,11 +38,16 @@ func ParseRerankScores(raw string, expected int) ([]float64, error) {
 		if raw[i] != '{' {
 			continue
 		}
-		var rr rerankResponse
+		var obj json.RawMessage
 		dec := json.NewDecoder(strings.NewReader(raw[i:]))
-		if err := dec.Decode(&rr); err == nil && rr.Scores != nil {
+		if err := dec.Decode(&obj); err != nil {
+			continue
+		}
+		i += int(dec.InputOffset()) - 1 // skip the whole object: scores nested in it are not the answer
+
+		var rr rerankResponse
+		if err := json.Unmarshal(obj, &rr); err == nil && rr.Scores != nil {
 			scores = rr.Scores
-			i += int(dec.InputOffset()) - 1 // don't look for scores nested in this object
 		}
 	}
 	if scores != nil {
