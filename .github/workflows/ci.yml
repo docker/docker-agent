@@ -90,6 +90,28 @@ jobs:
             echo "tested=false" >> "$GITHUB_OUTPUT"
           fi
 
+  # The main ruleset also requires signatures, but only blocks at merge time and
+  # leaves `gate` green. Nothing else checks the DCO sign-off.
+  commits:
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Signatures and DCO sign-off
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: ./scripts/ci-check-commits.sh
+
   lint:
     needs: changes
     if: needs.changes.outputs.tested != 'true'
@@ -116,6 +138,7 @@ jobs:
       - name: Shell scripts
         run: |
           shellcheck scripts/*.sh
+          ./scripts/ci-check-commits-test.sh
           ./scripts/ci-report-failures-test.sh
           ./scripts/test-race-ci-test.sh
           ./scripts/models-delta-test.sh
@@ -549,7 +572,7 @@ jobs:
   # Single required status check; see the header comment.
   gate:
     if: always()
-    needs: [ changes, lint, lint-cops, test-linux, test-windows, cross-compile, typescript, licenses, image ]
+    needs: [ changes, commits, lint, lint-cops, test-linux, test-windows, cross-compile, typescript, licenses, image ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

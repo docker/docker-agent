@@ -152,6 +152,9 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   `.github/workflows/ci.yml` — the ruleset does not change. Docs-only PRs
   (only `docs/**` changed) skip the Go jobs, and so does a `main` push whose
   SHA already passed a merge-queue run; `gate` treats skipped as passed
+- The `commits` job blocks PRs containing a commit without a verified signature or
+  a DCO sign-off; merge commits and bots need no sign-off. The rules live in
+  `scripts/ci-check-commits.sh`
 - `report-main-failures` runs after the test jobs on failed pushes to the
   canonical repository's `main` branch. It files deduplicated Bug issues using
   the required `flaky-test` label and throttles repeat run-link comments to

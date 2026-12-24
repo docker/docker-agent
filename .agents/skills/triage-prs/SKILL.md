@@ -1,6 +1,6 @@
 ---
 name: triage-prs
-description: Triage open pull requests on docker/docker-agent — apply area/* and kind/* labels, flag confirmed merge conflicts or invalid/unverified commit signatures (draft + status label + comment) and clear them once resolved, and investigate failed required ci/gate checks with open flaky-test correlation. Defaults to PRs updated within 1h or runs a full sweep over all open PRs when requested.
+description: Triage open pull requests on docker/docker-agent — apply area/* and kind/* labels, flag confirmed merge conflicts (draft + status label + comment), label invalid/unverified commit signatures, clear those labels once resolved, and investigate failed required ci/gate checks with open flaky-test correlation. Defaults to PRs updated within 1h or runs a full sweep over all open PRs when requested.
 ---
 
 # Triage Pull Requests
@@ -8,9 +8,11 @@ description: Triage open pull requests on docker/docker-agent — apply area/* a
 Triage open pull requests on `docker/docker-agent`:
 
 - Classify PRs with `area/*` and `kind/*` labels using the repository taxonomy.
-- Flag confirmed merge conflicts (`status/needs-rebase`) and invalid/unverified commit
-  signatures (`status/needs-signed-commits`) by moving non-draft PRs to draft,
-  applying the status label, and commenting; clear those labels once resolved.
+- Flag confirmed merge conflicts (`status/needs-rebase`) by moving non-draft PRs to
+  draft, applying the status label, and commenting; clear the label once resolved.
+- Keep `status/needs-signed-commits` in line with the PR's commit signatures. The
+  `commits` job of `ci / gate` already tells authors what to fix, so triage only
+  manages the label, which `stale-prs.yml` relies on.
 - Investigate failed required `ci / gate` checks for the current PR head, correlate
   exact failing tests with open `flaky-test` issues, and report evidence on the PR.
 
@@ -91,11 +93,10 @@ headers with `per_page=100` in REST) — never assume one page of 100 items is c
   connection) in the same run; report them as unconfirmed.
 - **Durable pending-comment tracking (across sweeps):** because GitHub comment creation
   has no idempotency key, a timed-out `POST` can settle after the next sweep checks
-  for markers. Before posting any PR comment (Rules 2, 4, 6), persist a durable pending
-  entry keyed by `(pr, comment_kind)` (both blocker keys atomically for a combined
-  Rules 2+4 comment; `(pr, ci-failure, head_sha)` for Rule 6) in cross-run durable
-  state, clear it only on a definitive response (`201` created or deterministic `4xx`
-  refusal), and retain it on any timeout, network drop, or `5xx` to **block subsequent
+  for markers. Before posting any PR comment (Rules 2 and 6), persist a durable
+  pending entry keyed by `(pr, needs-rebase)` for Rule 2 or
+  `(pr, ci-failure, head_sha)` for Rule 6 in cross-run durable state, clear it only on
+  a definitive response (`201` created or deterministic `4xx` refusal), and retain it on any timeout, network drop, or `5xx` to **block subsequent
   comment creation for that PR/key across sweeps** until an operator reconciles it.
   When running without durable cross-run state (or if pending-state reads/writes fail),
   skip automated PR comment creation and surface the planned comments in the run report
@@ -125,7 +126,6 @@ App installation identity) and separate two identity levels:
 | Purpose | Embedded HTML marker |
 |---|---|
 | Merge-conflict blocker | `<!-- triage-prs:needs-rebase -->` |
-| Unsigned/invalid-signature blocker | `<!-- triage-prs:needs-signed-commits -->` |
 | CI gate failure investigation | `<!-- triage-prs:ci-failure head=<head_sha> run=<run_id> attempt=<run_attempt> -->` |
 
 For each blocker (`needs-rebase` and `needs-signed-commits`, Rules 2–5), track episodes
@@ -138,12 +138,12 @@ on the PR's paginated timeline:
   only when authored by the **verified dedicated triage clearance identity** above. If
   `U_last` was manual (or by any non-dedicated / unproven actor), respect the override:
   do not re-add the label, convert to draft, or comment.
-- **Draft-override guard:** if `ReadyForReviewEvent` occurred strictly after `U_last`
-  and after a current-episode blocker signal (`LabeledEvent`, trusted blocker comment,
+- **Draft-override guard (Rule 2 only):** if `ReadyForReviewEvent` occurred strictly
+  after `U_last` and after a current-episode blocker signal (`LabeledEvent`, trusted blocker comment,
   or triage `ConvertToDraftEvent`), do not convert back to draft or post/repost a
   comment; keep any existing status label in place.
-- **Independent targets for partial-write recovery:** evaluate label, draft conversion,
-  and comment independently so an interrupted run finishes missing steps without
+- **Independent targets for partial-write recovery (Rule 2 only):** evaluate label,
+  draft conversion, and comment independently so an interrupted run finishes missing steps without
   duplicating already-posted comments.
 - **Zero clearance comment edits:** Rules 3 and 5 only remove the status label — never
   edit prior comments during clearance.
@@ -244,67 +244,22 @@ Apply [blocker episode tracking](#3-triage-identity-markers-and-blocker-episodes
 for manual removal**. Do **not** mark the PR ready for review, edit any comment, or
 post a comment.
 
-### Rule 4 — Flag invalid or unverified commit signatures
+### Rule 4 — Label invalid or unverified commit signatures
 
 **Trigger:** in-scope PR whose complete paginated commits include at least one commit
 lacking a valid GitHub-verified signature (`signature == null` or
 `signature.isValid != true` / `verification.verified != true`). **Abstain** on truncated
 commits (including REST's 250-commit cap) or incomplete timeline.
 
-Apply [blocker episode tracking](#3-triage-identity-markers-and-blocker-episodes) for
-`status/needs-signed-commits`, plus the **same-SHA duplicate guard**: if any currently
-unverified SHA (7-char prefix or full SHA) was already listed in a prior trusted
-signed-commits comment on the PR:
+**Action:** apply [blocker episode tracking](#3-triage-identity-markers-and-blocker-episodes)
+and add `status/needs-signed-commits` if it is missing and `U_last` was not a manual
+removal. Do **not** convert the PR to draft or comment: the `commits` job of `ci / gate`
+fails on these commits and lists them, with the fix, in its job summary.
 
-- **Always skip posting another signed-commits comment.**
-- **Skip draft conversion under this guard only** when the PR timeline evidences
-  either a prior trusted `ConvertToDraftEvent` in that signed-commits comment's
-  episode (not solely attributable to `needs-rebase`) **or** a `ReadyForReviewEvent`
-  strictly after that prior signed-commits comment. If draft conversion previously
-  failed and neither event occurred, still convert the PR to draft so partial-write
-  recovery completes.
+That job only runs on a fork PR once a maintainer approves its workflows, so report
+labeled PRs whose `ci` run is still `action_required`.
 
-1. Add `status/needs-signed-commits` if missing.
-2. Convert to draft if `isDraft == false` and neither the draft-override guard nor the
-   same-SHA draft guard above applies.
-3. Post **one** comment (using Section 2's durable pending-comment tracking; surface in
-   the run report instead if durable cross-run state is unavailable or a pending entry
-   blocks it) if no trusted `<!-- triage-prs:needs-signed-commits -->` (or legacy
-   signed-commits triage comment) exists strictly after `U_last` and neither the
-   draft-override guard nor the same-SHA comment guard applies — listing up to 20 short
-   SHAs (7 chars, with `… and N more`), explaining GitHub-verified GPG/SSH signing +
-   DCO (`git commit -S -s`), and linking to GitHub's signing docs:
-
-   > 👋 Some commits in this PR do not have a valid GitHub-verified signature. Please
-   > sign your commits with a GPG or SSH key registered in your GitHub account (using
-   > `git commit -S -s` to also include the DCO sign-off), then force-push and mark the
-   > PR ready for review when you're set.
-   >
-   > Commits without a verified signature: `abc1234`, `def5678`
-   >
-   > See [GitHub's guide on signing commits](https://docs.github.com/en/authentication/managing-commit-signature-verification/signing-commits)
-   > for setup instructions. This PR is in draft and `status/needs-signed-commits` is
-   > applied; once every commit in this PR carries a valid GitHub-verified signature,
-   > the label can be cleared on a subsequent triage run or by a maintainer.
-   >
-   > <!-- triage-prs:needs-signed-commits -->
-
-   *(If live `isDraft == false` when posting — e.g., draft conversion failed or did not
-   apply — omit draft and ready-for-review wording; omit label-applied wording if
-   `status/needs-signed-commits` is not present.)*
-
-#### Combining Rules 2 and 4
-
-When both Rule 2 and Rule 4 need to comment on the same PR in the same run, post **one
-combined comment** (persisting both blocker pending-comment keys atomically per Section
-2, or surfacing in the run report if durable state is unavailable or blocked) covering
-both blockers (and draft status once, if `isDraft == true`) with both markers at the
-bottom:
-
-```html
-<!-- triage-prs:needs-rebase -->
-<!-- triage-prs:needs-signed-commits -->
-```
+A missing DCO sign-off fails the same job but gets no label.
 
 ### Rule 5 — Clear resolved signed-commits flag
 
@@ -331,6 +286,9 @@ in-scope PR has an active or non-passing `ci / gate` check on its live `headRefO
   `effective_attempt` for inherited jobs from "Re-run failed jobs"), inspect every
   non-`success`/non-`skipped` dependency and log, and correlate exact failing top-level
   Go test identifiers against open `flaky-test` issues.
+- **Skip the `commits` job** only when its log has a `Commits to fix` table: its
+  summary already tells the author what to do. Any other failure of that job is
+  unmatched / inconclusive.
 - **Guardrails:** never convert a PR to draft or add a label for CI failures; distinguish
   known-flaky matches from unmatched/inconclusive failures; keep `<!-- triage-prs:ci-failure head=<head_sha> run=<run_id> attempt=<run_attempt> -->`
   idempotent (follow Section 2's durable pending-comment tracking keyed by
