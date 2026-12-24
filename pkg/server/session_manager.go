@@ -1250,6 +1250,7 @@ func (sm *SessionManager) GetSessionSnapshot(ctx context.Context, id string) (*a
 		Agent:         agentName,
 		LastEventSeq:  lastSeq,
 		Cost:          sess.TotalCost(),
+		Unpriced:      sess.HasUnpricedUsage(),
 	}, nil
 }
 

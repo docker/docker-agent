@@ -133,6 +133,8 @@ func TestFallbackPricing(t *testing.T) {
 				require.NotNil(t, message)
 				assert.Equal(t, wantID, message.Model)
 				assert.InDelta(t, tc.wantCost, message.Cost, 1e-9)
+				assert.Equal(t, tc.unpriced, message.Unpriced)
+				assert.Equal(t, tc.unpriced, sess.HasUnpricedUsage())
 				require.NotNil(t, usage)
 				assert.Equal(t, wantID, usage.Model)
 				assert.InDelta(t, tc.wantCost, usage.Cost, 1e-9)

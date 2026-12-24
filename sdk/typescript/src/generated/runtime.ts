@@ -620,6 +620,7 @@ export interface TokenUsage {
   context_limit: number;
   cost: number;
   last_message?: MessageUsage;
+  unpriced?: boolean;
   snapshot_only?: boolean;
   compaction_threshold?: number;
 }

@@ -1597,6 +1597,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// silently 0 even though tokens were spent; warn so the otherwise-
 	// invisible "uncatalogued model bills $0" leak is at least observable
 	// in logs and any spend guardrail built on top of it.
+	unpriced := cost == nil && (res.Usage != nil || len(res.UsageAttempts) > 0)
 	var messageCost float64
 	if cost != nil {
 		messageCost = *cost
@@ -1627,6 +1628,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 		Usage:             res.Usage,
 		Model:             messageModel,
 		Cost:              messageCost,
+		Unpriced:          unpriced,
 		FinishReason:      res.FinishReason,
 	}
 	if len(res.Media) > 0 {

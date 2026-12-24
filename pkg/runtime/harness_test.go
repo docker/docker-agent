@@ -600,3 +600,61 @@ func (p canceledHarnessProvider) Run(ctx context.Context, _ string, handle func(
 func (p canceledHarnessProvider) Resume(ctx context.Context, _, prompt string, handle func(harness.Event)) error {
 	return p.Run(ctx, prompt, handle)
 }
+
+type usageReportingHarness struct{ usage *harness.Usage }
+
+func (usageReportingHarness) Name() string { return "codex" }
+
+func (h usageReportingHarness) Run(_ context.Context, _ string, handle func(harness.Event)) error {
+	handle(harness.Event{Type: harness.EventResult, Result: "done", Usage: h.usage})
+	return nil
+}
+
+func (h usageReportingHarness) Resume(ctx context.Context, _, prompt string, handle func(harness.Event)) error {
+	return h.Run(ctx, prompt, handle)
+}
+
+func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		usage    *harness.Usage
+		wantCost float64
+		unpriced bool
+	}{
+		{name: "missing cost", usage: &harness.Usage{InputTokens: 120, OutputTokens: 30}, unpriced: true},
+		{name: "reported cost", usage: &harness.Usage{InputTokens: 120, OutputTokens: 30, TotalCostUSD: 0.125}, wantCost: 0.125},
+		{name: "no usage"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dbPath := filepath.Join(t.TempDir(), "sessions.db")
+			store, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
+				WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store),
+				WithHarnessFactory(func(*latest.HarnessConfig) (harness.Provider, error) {
+					return usageReportingHarness{usage: tc.usage}, nil
+				}))
+			require.NoError(t, err)
+			sess := session.New(session.WithUserMessage("hello"), session.WithTitle("Harness cost"))
+			for event := range rt.RunStream(t.Context(), sess) {
+				if e, ok := event.(*ErrorEvent); ok {
+					t.Fatalf("runtime error: %s", e.Error)
+				}
+			}
+			require.NoError(t, store.Close())
+			reopened, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			loaded, err := reopened.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			messages := loaded.OwnMessages()
+			require.Len(t, messages, 2)
+			assert.Equal(t, tc.unpriced, messages[1].Message.Unpriced)
+			assert.Equal(t, tc.unpriced, loaded.HasUnpricedUsage())
+			assert.InDelta(t, tc.wantCost, loaded.TotalCost(), 1e-9)
+		})
+	}
+}

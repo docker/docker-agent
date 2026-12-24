@@ -906,6 +906,7 @@ func (m *model) resetConversation() {
 	m.status.Tokens = 0
 	m.status.Cost = 0
 	m.status.CostKnown = false
+	m.status.Unpriced = false
 }
 
 func (m *model) clearScreen() {
