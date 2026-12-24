@@ -223,7 +223,7 @@ func buildDirectAuthOptions(ctx context.Context, cfg *latest.ModelConfig, env en
 		if err != nil {
 			return nil, fmt.Errorf("anthropic workload identity federation: %w", err)
 		}
-		return opts, nil
+		return append(environmentWithoutCredentials(), opts...), nil
 	}
 	tokenKey := cmp.Or(cfg.TokenKey, "ANTHROPIC_API_KEY")
 	apiKey, _ := env.Get(ctx, tokenKey)
@@ -232,6 +232,23 @@ func buildDirectAuthOptions(ctx context.Context, cfg *latest.ModelConfig, env en
 	}
 	slog.DebugContext(ctx, "Anthropic API key found", "token_key", tokenKey)
 	return []option.RequestOption{option.WithAPIKey(apiKey)}, nil
+}
+
+// environmentWithoutCredentials replaces the SDK's environment defaults, whose
+// API key, auth token or profile would silently win over federation, and keeps
+// the settings that carry no credential.
+func environmentWithoutCredentials() []option.RequestOption {
+	opts := []option.RequestOption{option.WithoutEnvironmentDefaults()}
+	if baseURL := os.Getenv("ANTHROPIC_BASE_URL"); baseURL != "" {
+		opts = append(opts, option.WithBaseURL(baseURL))
+	}
+	for line := range strings.Lines(os.Getenv("ANTHROPIC_CUSTOM_HEADERS")) {
+		if name, value, ok := strings.Cut(line, ":"); ok {
+			opts = append(opts, option.WithHeader(strings.TrimSpace(name), strings.TrimSpace(value)))
+		}
+	}
+	// The SDK skips federation when either header is already set.
+	return append(opts, option.WithHeaderDel("Authorization"), option.WithHeaderDel("X-Api-Key"))
 }
 
 // CreateChatCompletionStream creates a streaming chat completion request

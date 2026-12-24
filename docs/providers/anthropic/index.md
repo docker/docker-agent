@@ -68,6 +68,9 @@ identity_token:
   response_field: value
 ```
 
+With `auth:`, Docker Agent ignores `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+`ANTHROPIC_PROFILE`. `ANTHROPIC_BASE_URL` still applies when `base_url` is not set.
+
 `auth:` is mutually exclusive with `--models-gateway`. Token-refresh failures are
 surfaced through the normal error path with a clear `anthropic workload
 identity federation: failed to refresh identity token from <kind> source
