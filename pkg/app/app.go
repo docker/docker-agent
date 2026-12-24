@@ -421,6 +421,10 @@ func (a *App) CurrentAgentSkills(ctx context.Context) []skills.Skill {
 // Fork-mode skills are NOT resolved here; chat dispatches them via
 // SkillCommandFork + RunSkillFork to keep the parent transcript clean.
 func (a *App) ResolveSkillCommand(ctx context.Context, input string) (string, error) {
+	return a.resolveSkillCommandForSession(ctx, a.session, input)
+}
+
+func (a *App) resolveSkillCommandForSession(ctx context.Context, sess *session.Session, input string) (string, error) {
 	if !strings.HasPrefix(input, "/") {
 		return "", nil
 	}
@@ -450,7 +454,7 @@ func (a *App) ResolveSkillCommand(ctx context.Context, input string) (string, er
 		// no way to raise an approval prompt here. Each refusal is inlined in
 		// the content the agent receives, and the agent can still run the
 		// command itself through its own (gated) shell tool.
-		content, err := a.runtime.ReadSkillContent(ctx, a.session, skill.Name)
+		content, err := a.runtime.ReadSkillContent(ctx, sess, skill.Name)
 		if err != nil {
 			return "", fmt.Errorf("reading skill %q: %w", skill.Name, err)
 		}
@@ -585,7 +589,7 @@ func (a *App) ResolveInput(ctx context.Context, input string) string {
 // ResolveInputForSession is ResolveInput for input typed in sess, which the
 // app may have left by the time the input is resolved.
 func (a *App) ResolveInputForSession(ctx context.Context, sess *session.Session, input string) string {
-	if resolved, err := a.ResolveSkillCommand(ctx, input); err != nil {
+	if resolved, err := a.resolveSkillCommandForSession(ctx, sess, input); err != nil {
 		return fmt.Sprintf("Error loading skill: %v", err)
 	} else if resolved != "" {
 		return resolved

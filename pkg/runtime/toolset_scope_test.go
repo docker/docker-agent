@@ -1895,6 +1895,10 @@ func TestDurableRuntime_RunStreamFromStaleSessionPreservesHistoryAcrossToolAndCo
 		require.NoError(t, err)
 		assert.Contains(t, ResolveSessionCommand(ctx, rt, freshRow, "/activate_extra"), "root_extra")
 
+		// Simulate a stale client handle sending a new prompt ("msg-4") after msg-2/msg-3
+		// and root_extra were persisted elsewhere; BeginRun appends "msg-4" at pos 4.
+		staleSess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleUser, Content: "msg-4"}})
+
 		runDone := make(chan struct{})
 		go func() {
 			defer close(runDone)
@@ -1905,6 +1909,7 @@ func TestDurableRuntime_RunStreamFromStaleSessionPreservesHistoryAcrossToolAndCo
 		// Run a slash command against a row snapshot while the stream is open (before rec.end).
 		midRow, err := store.GetSession(ctx, sess.ID)
 		require.NoError(t, err)
+		require.Len(t, session.ConversationItems(midRow.Messages), 4)
 		assert.Contains(t, ResolveSessionCommand(ctx, rt, midRow, "/activate_cmd"), "root_cmd")
 		close(stalled.release)
 		<-runDone
