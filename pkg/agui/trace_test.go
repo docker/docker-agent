@@ -23,7 +23,7 @@ func TestRouteHandler_ServerSpanFollowsHTTPSemconv(t *testing.T) {
 	otel.SetTracerProvider(sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder)))
 	t.Cleanup(func() { otel.SetTracerProvider(previous) })
 
-	handler, err := routeHandler(RunOptions{}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, func(c echo.Context) error {
+	handler, err := routeHandler(RunOptions{}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, headerUse{}, func(c echo.Context) error {
 		return c.NoContent(http.StatusNoContent)
 	})
 	require.NoError(t, err)
