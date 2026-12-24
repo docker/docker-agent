@@ -44,7 +44,7 @@ toolsets:
 `read_session` accepts either form:
 
 - A concrete id returned by `list_sessions`, e.g. `read_session("a1b2c3...")`.
-- A relative reference: `-1` is the most recent session, `-2` the second most recent, and so on. Relative references resolve against the same ordering `list_sessions` uses (most recent first), excluding sub-sessions.
+- A relative reference: `-1` is the most recent session, `-2` the second most recent, and so on. Relative references resolve against the same ordering `list_sessions` uses (most recent first), excluding sub-sessions and the current session.
 
 ## Transcript size
 
