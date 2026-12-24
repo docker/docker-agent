@@ -237,6 +237,8 @@
       url: /providers/minimax/
     - title: Mistral
       url: /providers/mistral/
+    - title: MartLLM
+      url: /providers/martllm/
     - title: Moonshot AI
       url: /providers/moonshot/
     - title: Morse

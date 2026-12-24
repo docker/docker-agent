@@ -95,6 +95,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | [Ollama](../local/index.md) | `ollama` | None (local; optional `base_url`) |
 | GitHub Copilot | `github-copilot` | `GITHUB_TOKEN` or `GH_TOKEN` (PAT with `copilot` scope) |
 | [Synap402](../synap402/index.md) | `synap402` | `SYNAP_API_KEY` |
+| [MartLLM](../martllm/index.md) | `martllm` | `MARTLLM_API_KEY` |
 
 ## Additional Built-in Providers
 
