@@ -3,11 +3,14 @@ package strategy
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/rag/database"
 	"github.com/docker/docker-agent/pkg/rag/embed"
 	"github.com/docker/docker-agent/pkg/rag/types"
 )
@@ -80,6 +83,59 @@ collectEvents:
 		remaining = append(remaining, meta.SourcePath)
 	}
 	assert.Equal(t, []string{"cats.md", "empty.md"}, remaining)
+	assert.InEpsilon(t, 4.0, s.avgDocLength, 1e-9, "only the four terms of cats.md are left")
+}
+
+func TestBM25QuerySkipsDocumentsWithoutQueryTerms(t *testing.T) {
+	t.Parallel()
+	s := newBM25Strategy("bm25", newMemoryBM25DB(), nil, 1.5, 0.75, ChunkingConfig{Size: 1024}, nil)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+	docs := map[string][]byte{
+		"cats.md":  []byte("cats purr"),
+		"dogs.md":  []byte("dogs bark"),
+		"birds.md": []byte("birds sing"),
+	}
+	require.NoError(t, s.InitializeDocuments(t.Context(), docs, ChunkingConfig{Size: 1024}))
+
+	results, _, err := s.Query(t.Context(), "cats", 5, 0)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"cats.md"}, sourcePaths(results))
+
+	results, _, err = s.Query(t.Context(), "kubernetes", 5, 0)
+	require.NoError(t, err)
+	assert.Empty(t, sourcePaths(results))
+}
+
+func TestBM25RankingSurvivesRestart(t *testing.T) {
+	t.Parallel()
+	dbPath := filepath.Join(t.TempDir(), "bm25.db")
+	docs := map[string][]byte{
+		"long.md":  []byte("timeout timeout " + strings.Repeat("filler words about other subjects ", 24)),
+		"short.md": []byte("set the timeout here"),
+		"other.md": []byte("nothing relevant lives in this note"),
+	}
+	query := func() []string {
+		db, err := newBM25DB(t.Context(), dbPath, "bm25")
+		require.NoError(t, err)
+		s := newBM25Strategy("bm25", db, nil, 1.5, 0.75, ChunkingConfig{Size: 4096}, nil)
+		defer func() { require.NoError(t, s.Close()) }()
+		require.NoError(t, s.InitializeDocuments(t.Context(), docs, ChunkingConfig{Size: 4096}))
+		results, _, err := s.Query(t.Context(), "timeout", 5, 0.01)
+		require.NoError(t, err)
+		return sourcePaths(results)
+	}
+
+	assert.Equal(t, []string{"short.md", "long.md"}, query())
+	assert.Equal(t, []string{"short.md", "long.md"}, query(), "nothing to index on the second start")
+}
+
+func sourcePaths(results []database.SearchResult) []string {
+	var paths []string
+	for _, result := range results {
+		paths = append(paths, result.Document.SourcePath)
+	}
+	return paths
 }
 
 func TestVectorStoreInitializeDocuments(t *testing.T) {
