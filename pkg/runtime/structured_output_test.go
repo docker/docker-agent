@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
@@ -19,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/builtin/structuredoutput"
@@ -378,6 +380,11 @@ func TestStructuredOutputToolMode_MultiOutputBatchNeverTerminal(t *testing.T) {
 // recordingTelemetry injected, so tests can assert on tool-call records.
 func telemetryRuntime(t *testing.T, streams ...chat.MessageStream) (*LocalRuntime, *recordingTelemetry) {
 	t.Helper()
+	return telemetryRuntimeWith(t, nil, streams...)
+}
+
+func telemetryRuntimeWith(t *testing.T, opts []Opt, streams ...chat.MessageStream) (*LocalRuntime, *recordingTelemetry) {
+	t.Helper()
 
 	prov := &queueProvider{id: "test/mock-model", streams: streams}
 	root := agent.New("root", "You are a test agent",
@@ -386,7 +393,7 @@ func telemetryRuntime(t *testing.T, streams ...chat.MessageStream) (*LocalRuntim
 	)
 	rec := &recordingTelemetry{}
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
-		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTelemetry(rec))
+		append(opts, WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTelemetry(rec))...)
 	require.NoError(t, err)
 	return rt, rec
 }
@@ -421,7 +428,8 @@ func TestStructuredOutputToolMode_TelemetryPerOutputCall(t *testing.T) {
 
 // TestStructuredOutputToolMode_TelemetryOnBatchRejection proves rejected
 // non-exclusive output calls are still instrumented: each rejection records
-// a failed tool-call entry, the later exclusive call a successful one.
+// a failed tool-call entry, the later exclusive call a successful one. Only
+// the call whose handler runs is an execute_tool span.
 func TestStructuredOutputToolMode_TelemetryOnBatchRejection(t *testing.T) {
 	t.Parallel()
 
@@ -433,7 +441,8 @@ func TestStructuredOutputToolMode_TelemetryOnBatchRejection(t *testing.T) {
 		AddToolCallStopWithUsage(5, 5).
 		Build()
 
-	rt, rec := telemetryRuntime(t,
+	tracer, spans := newSpanRecorder(t)
+	rt, rec := telemetryRuntimeWith(t, []Opt{WithTracer(tracer)},
 		multi,
 		outputCallStream("call_final", `{"answer":"done"}`),
 	)
@@ -452,7 +461,18 @@ func TestStructuredOutputToolMode_TelemetryOnBatchRejection(t *testing.T) {
 	require.Error(t, calls[0].Err, "rejected call_a must be recorded as a failure")
 	require.Error(t, calls[1].Err, "rejected call_b must be recorded as a failure")
 	assert.Contains(t, calls[0].Err.Error(), "only tool call")
-	assert.NoError(t, calls[2].Err, "the exclusive retry must be recorded as a success")
+	require.NoError(t, calls[2].Err, "the exclusive retry must be recorded as a success")
+
+	got := spans()
+	assert.Equal(t, []string{"execute_tool " + structuredoutput.ToolName}, got.operation(genai.OperationExecuteTool), "the tool ran once")
+	assert.Equal(t, "call_final", spanString(got.named(t, "execute_tool "+structuredoutput.ToolName), genai.AttrToolCallID))
+	rejected := map[string]codes.Code{}
+	for _, span := range got {
+		if span.Name() == "runtime.tool.call" {
+			rejected[spanString(span, genai.AttrToolCallID)] = span.Status().Code
+		}
+	}
+	assert.Equal(t, map[string]codes.Code{"call_a": codes.Error, "call_b": codes.Error}, rejected, "rejections stay visible")
 }
 
 // TestStructuredOutputToolMode_TextStopTriggersRemindersThenError verifies a
