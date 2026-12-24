@@ -68,6 +68,32 @@ func TestGatherEnvVarsForModels_WIFAuth(t *testing.T) {
 			wantAbsent:  []string{"ANTHROPIC_API_KEY"},
 		},
 		{
+			name: "URL source with header expansion surfaces ${env.VAR} references",
+			cfg: &latest.Config{
+				Agents: []latest.AgentConfig{{Name: "a", Model: "claude"}},
+				Models: map[string]latest.ModelConfig{
+					"claude": {
+						Provider: "anthropic",
+						Model:    "claude-x",
+						Auth: &latest.AuthConfig{
+							Type: latest.AuthTypeWorkloadIdentityFederation,
+							Federation: &latest.FederationAuthConfig{
+								FederationRuleID: "fdrl_abc",
+								OrganizationID:   "org",
+								IdentityToken: &latest.IdentityTokenSourceConfig{
+									URL:           "${env.ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://api.anthropic.com",
+									Headers:       map[string]string{"Authorization": "bearer ${env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}"},
+									ResponseField: "value",
+								},
+							},
+						},
+					},
+				},
+			},
+			wantPresent: []string{"ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"},
+			wantAbsent:  []string{"ANTHROPIC_API_KEY", "env.ACTIONS_ID_TOKEN_REQUEST_URL", "env.ACTIONS_ID_TOKEN_REQUEST_TOKEN"},
+		},
+		{
 			name: "provider-level WIF is inherited by models that don't override",
 			cfg: &latest.Config{
 				Agents: []latest.AgentConfig{{Name: "a", Model: "claude"}},

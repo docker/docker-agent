@@ -7,6 +7,8 @@ import (
 	"os"
 	"slices"
 	"strings"
+
+	"github.com/docker/docker-agent/pkg/path"
 )
 
 // AuthConfig configures a non-API-key authentication method for a model
@@ -121,8 +123,8 @@ type IdentityTokenSourceConfig struct {
 // EnvVars returns the environment variables that the auth configuration
 // references at runtime. Today this is only meaningful for Workload Identity
 // Federation, whose identity-token source may either name an env var
-// directly (env source) or reference one through ${VAR} expansion in URL
-// or header values.
+// directly (env source) or reference one through ${env.VAR} or ${VAR}
+// expansion in URL or header values.
 func (a *AuthConfig) EnvVars() []string {
 	if a == nil || a.Type != AuthTypeWorkloadIdentityFederation || a.Federation == nil {
 		return nil
@@ -137,7 +139,7 @@ func (a *AuthConfig) EnvVars() []string {
 		// function records the name and returns "" so the resulting string
 		// is discarded. This intentionally does not understand the $$ escape
 		// (literal dollar), which doesn't occur in any real URL we expect.
-		os.Expand(s, func(name string) string {
+		os.Expand(path.NormalizeEnvRefs(s), func(name string) string {
 			if name != "" {
 				seen[name] = true
 			}
