@@ -2535,7 +2535,7 @@
         },
         "timeout": {
           "type": "integer",
-          "description": "HTTP timeout in seconds (valid for type 'fetch', 'api', and 'openapi'). Defaults to 30 seconds when omitted.",
+          "description": "HTTP timeout in seconds (valid for type 'fetch', 'api', 'openapi', and 'a2a'). Defaults to 30 seconds when omitted. For 'a2a', it limits how long the agent may send nothing during a call.",
           "minimum": 1
         },
         "max_output_bytes": {
