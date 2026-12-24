@@ -447,6 +447,25 @@ func TestHarnessAgentTurnUsesEffortOverride(t *testing.T) {
 	assert.NotContains(t, string(args), "--effort\nlow\n")
 }
 
+func TestHarnessAgentCannotReceiveHandoff(t *testing.T) {
+	t.Parallel()
+
+	coder := agent.New("coder", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
+	for _, opt := range []agent.Opt{agent.WithHandoffs(coder), agent.WithForceHandoff(coder)} {
+		root := agent.New("root", "", agent.WithModel(&mockProvider{id: "test/mock-model"}), opt)
+		_, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, coder)), WithModelStore(mockModelStore{}))
+		require.ErrorContains(t, err, "agent root cannot hand off to harness agent coder")
+	}
+
+	// Agents of an external team are only reachable through their links, which can form a cycle.
+	model := agent.WithModel(&mockProvider{id: "test/mock-model"})
+	worker := agent.New("worker", "", model, agent.WithForceHandoff(coder))
+	root := agent.New("root", "", model, agent.WithSubAgents(worker))
+	agent.WithSubAgents(root)(worker)
+	_, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStore{}))
+	require.ErrorContains(t, err, "agent worker cannot hand off to harness agent coder")
+}
+
 func newHarnessRuntime(t *testing.T, harnessType string) *LocalRuntime {
 	t.Helper()
 	return newHarnessRuntimeWithStore(t, harnessType, session.NewInMemorySessionStore())
