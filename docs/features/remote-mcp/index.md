@@ -230,6 +230,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Miro       | `https://mcp.miro.com/`                           | streamable | Collaborative whiteboard platform (Enterprise plan required; see [official docs](https://developers.miro.com/docs/miro-mcp)) |
 | Cloudinary | `https://asset-management.mcp.cloudinary.com/sse` | sse        | Media management and optimization |
 | InVideo    | `https://mcp.invideo.io/sse`                      | sse        | Video creation platform           |
+| Magic Hour | `https://mcp.magichour.ai/`                       | streamable | AI video, image, and audio creation (generation uses account credits; see [official docs](https://docs.magichour.ai/integration/model-context-protocol)) |
 | Webflow    | `https://mcp.webflow.com/sse`                     | sse        | Website builder and CMS           |
 | Wix        | `https://mcp.wix.com/sse`                         | sse        | Website builder platform          |
 | Notion     | `https://mcp.notion.com/mcp`                      | streamable | Documentation and knowledge base  |
