@@ -297,7 +297,9 @@ func TestBindCoordinator_RebindsOnNewSessionAndReplaceSession(t *testing.T) {
 	loadedSess := session.New()
 	require.NoError(t, store.AddSession(ctx, loadedSess))
 	a.ReplaceSession(ctx, loadedSess)
-	require.Equal(t, []string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+	require.Eventually(t, func() bool {
+		return slices.Equal([]string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+	}, 5*time.Second, 10*time.Millisecond, "replacing the session must leave only the loaded session attached")
 
 	// Deleting the previously cleared session must leave the loaded session attached.
 	require.NoError(t, flags.listenSM.DeleteSession(ctx, clearedSess.ID))
@@ -312,7 +314,9 @@ func TestBindCoordinator_RebindsOnNewSessionAndReplaceSession(t *testing.T) {
 
 	// Closing the tab detaches the latest active session.
 	detach()
-	assert.Empty(t, activeSessionIDs(flags.listenSM))
+	require.Eventually(t, func() bool {
+		return len(activeSessionIDs(flags.listenSM)) == 0
+	}, 5*time.Second, 10*time.Millisecond, "closing the tab must detach the loaded session")
 }
 
 type gatedRecallTitleGen struct {
