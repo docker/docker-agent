@@ -240,6 +240,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Service     | URL                                 | Transport  | Description                 |
 | ----------- | ----------------------------------- | ---------- | --------------------------- |
 | Fireflies   | `https://api.fireflies.ai/mcp`      | streamable | Meeting transcription       |
+| Roam Virtual Office | `https://api.ro.am/mcp` | streamable | Meetings, transcripts, chat, and calendar |
 | Listenetic  | `https://mcp.listenetic.com/v1/mcp` | streamable | Audio intelligence platform |
 | Carbonvoice | `https://mcp.carbonvoice.app`       | sse        | Voice communication tools   |
 | Telnyx      | `https://api.telnyx.com/v2/mcp`     | streamable | Communications platform     |
