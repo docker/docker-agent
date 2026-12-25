@@ -1447,13 +1447,9 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 
 	// Sibling-aware title so repeated forks of the same parent get
 	// (fork 1), (fork 2), … instead of colliding on (fork 1).
-	siblings, err := sm.sessionStore.GetSessions(ctx)
+	siblingTitles, err := sm.forkSiblingTitles(ctx)
 	if err != nil {
 		return nil, err
-	}
-	siblingTitles := make([]string, 0, len(siblings))
-	for _, s := range siblings {
-		siblingTitles = append(siblingTitles, s.TitleSnapshot())
 	}
 	parentTitle := parent.TitleState()
 	forked.SetDerivedTitle(session.NextForkTitle(parentTitle.Title, siblingTitles), parentTitle)
@@ -1462,6 +1458,31 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 		return nil, err
 	}
 	return forked, nil
+}
+
+func (sm *SessionManager) forkSiblingTitles(ctx context.Context) ([]string, error) {
+	summaries, err := sm.sessionStore.GetSessionSummaries(ctx)
+	if errors.Is(err, runtime.ErrUnsupported) {
+		sessions, err := sm.sessionStore.GetSessions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		titles := make([]string, 0, len(sessions))
+		for _, sess := range sessions {
+			if sess.ParentID == "" {
+				titles = append(titles, sess.TitleSnapshot())
+			}
+		}
+		return titles, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]string, 0, len(summaries))
+	for _, summary := range summaries {
+		titles = append(titles, summary.Title)
+	}
+	return titles, nil
 }
 
 // userMessageOrdinalToItemIndex maps a 0-based user-message ordinal

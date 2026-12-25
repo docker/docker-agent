@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -911,6 +912,108 @@ func TestFollowUpSession_IdempotencyKeyDedupes(t *testing.T) {
 		"the deduplicated follow-up must be delivered exactly once")
 }
 
+type forkTitleStore struct {
+	session.Store
+
+	summaryErr   error
+	summaryCalls int
+	fullCalls    int
+}
+
+func (store *forkTitleStore) GetSessionSummaries(ctx context.Context) ([]session.Summary, error) {
+	store.summaryCalls++
+	if store.summaryErr != nil {
+		return nil, store.summaryErr
+	}
+	return store.Store.GetSessionSummaries(ctx)
+}
+
+func (store *forkTitleStore) GetSessions(ctx context.Context) ([]*session.Session, error) {
+	store.fullCalls++
+	return store.Store.GetSessions(ctx)
+}
+
+func TestForkSession_SiblingTitles(t *testing.T) {
+	t.Parallel()
+
+	db, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	for _, tc := range []struct {
+		name          string
+		store         session.Store
+		summaryErr    error
+		wantFullCalls int
+	}{
+		{name: "in-memory", store: session.NewInMemorySessionStore()},
+		{name: "sqlite", store: db},
+		{name: "unsupported", store: session.NewInMemorySessionStore(), summaryErr: runtime.ErrUnsupported, wantFullCalls: 1},
+		{name: "wrapped unsupported", store: session.NewInMemorySessionStore(), summaryErr: fmt.Errorf("summaries: %w", runtime.ErrUnsupported), wantFullCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := t.Context()
+			store := &forkTitleStore{Store: tc.store, summaryErr: tc.summaryErr}
+			parent := session.New(session.WithTitle("Board"), session.WithUserMessage("first"))
+			parent.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "answer"}))
+			parent.AddMessage(session.UserMessage("second"))
+			sibling := session.New(session.WithTitle("Board (fork 2)"), session.WithUserMessage("first"))
+			child := session.New(session.WithParentID(parent.ID), session.WithTitle("Board (fork 3)"))
+			require.NoError(t, store.AddSession(ctx, parent))
+			require.NoError(t, store.AddSession(ctx, sibling))
+			require.NoError(t, store.AddSession(ctx, child))
+
+			sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+			forked, err := sm.ForkSession(ctx, parent.ID, 1)
+			require.NoError(t, err)
+			assert.Equal(t, 1, store.summaryCalls)
+			assert.Equal(t, tc.wantFullCalls, store.fullCalls)
+			assert.Equal(t, "Board (fork 3)", forked.Title)
+			messages := forked.GetAllMessages()
+			require.Len(t, messages, 2)
+			assert.Equal(t, "first", messages[0].Message.Content)
+			assert.Equal(t, "answer", messages[1].Message.Content)
+		})
+	}
+}
+
+func TestForkSession_SummaryError(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := &forkTitleStore{Store: session.NewInMemorySessionStore(), summaryErr: errors.New("read failed")}
+	parent := session.New(session.WithTitle("Board"), session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, parent))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+	forked, err := sm.ForkSession(ctx, parent.ID, 0)
+	require.ErrorIs(t, err, store.summaryErr)
+	assert.Nil(t, forked)
+	assert.Equal(t, 1, store.summaryCalls)
+	assert.Zero(t, store.fullCalls)
+	summaries, err := store.Store.GetSessionSummaries(ctx)
+	require.NoError(t, err)
+	require.Len(t, summaries, 1)
+	assert.Equal(t, parent.ID, summaries[0].ID)
+}
+
+func TestForkSession_UntitledParent(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	parent := session.New(session.WithUserMessage("first"))
+	require.NoError(t, store.AddSession(ctx, parent))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+
+	forked, err := sm.ForkSession(ctx, parent.ID, 0)
+	require.NoError(t, err)
+	assert.Empty(t, forked.Title)
+	assert.Equal(t, 1, forked.TitleState().AutoTitleTurn(false))
+}
+
 // TestForkSession_CopiesHistoryBeforeUserMessage exercises the happy path:
 // forking at the second user message keeps the first user/assistant pair
 // and drops everything from the fork point onwards.
@@ -982,17 +1085,23 @@ func TestForkSession_ConcurrentWithLiveSessionMutation(t *testing.T) {
 	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
 
 	var wg sync.WaitGroup
-	for range 50 {
+	titles := make([]string, 50)
+	for index := range titles {
 		wg.Go(func() {
 			parent.AddMessage(session.UserMessage("concurrent"))
 		})
 		wg.Go(func() {
-			if _, err := sm.ForkSession(ctx, parent.ID, 0); err != nil {
+			forked, err := sm.ForkSession(ctx, parent.ID, 0)
+			if err != nil {
 				t.Errorf("ForkSession: %v", err)
+				return
 			}
+			titles[index] = forked.Title
 		})
 	}
 	wg.Wait()
+	slices.Sort(titles)
+	assert.Len(t, slices.Compact(titles), len(titles))
 }
 
 // Regression: repeated forks of the same parent must pick (fork 1),
