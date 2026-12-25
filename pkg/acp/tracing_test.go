@@ -159,6 +159,13 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 		var created acpsdk.NewSessionResponse
 		require.NoError(t, json.Unmarshal(r.Result, &created))
 		ids = append(ids, created.SessionId)
+
+		var initialCommands response
+		require.NoError(t, decoder.Decode(&initialCommands))
+		require.Nil(t, initialCommands.ID)
+		assert.Equal(t, created.SessionId, initialCommands.Params.SessionId)
+		require.NotNil(t, initialCommands.Params.Update.AvailableCommandsUpdate)
+		assert.Contains(t, initialCommands.Params.Meta["traceparent"], strings.Split(testTraceParent, "-")[1])
 	}
 	parents := []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"}
 	for i, id := range ids {

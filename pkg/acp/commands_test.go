@@ -818,3 +818,80 @@ func TestInlineSkillCommandsUseNextRequestAgent(t *testing.T) {
 	s.sess = routed
 	assert.False(t, isCommand(ctx, s, prompt))
 }
+
+func TestNewSessionAdvertisesCommandsAfterResponse(t *testing.T) {
+	t.Parallel()
+	wd := t.TempDir()
+	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
+		root := agent.New("root", "test",
+			agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "commands")}),
+			agent.WithToolSets(skillstool.New([]skills.Skill{{Name: "demo", Description: "Demo skill"}}, wd)),
+		)
+		return &teamloader.LoadResult{Team: team.New(team.WithAgents(root))}, nil
+	}
+
+	input, send := io.Pipe()
+	out := &captureWriter{}
+	conn := a.NewConnection(out, input)
+	t.Cleanup(func() {
+		_ = send.Close()
+		select {
+		case <-conn.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for ACP connection shutdown")
+		}
+		require.NoError(t, a.Stop(t.Context()))
+	})
+
+	encoder := json.NewEncoder(send)
+	require.NoError(t, encoder.Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params":  map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}},
+	}))
+	require.Eventually(t, func() bool { return len(out.lines()) >= 1 }, 5*time.Second, 10*time.Millisecond)
+
+	require.NoError(t, encoder.Encode(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/new",
+		"params":  map[string]any{"cwd": wd, "mcpServers": []any{}},
+	}))
+	require.Eventually(t, func() bool { return len(out.lines()) >= 3 }, 5*time.Second, 10*time.Millisecond)
+
+	lines := out.lines()
+	require.Len(t, lines, 3)
+	type wireMessage struct {
+		Method string          `json:"method"`
+		Result json.RawMessage `json:"result"`
+		Params json.RawMessage `json:"params"`
+	}
+	messages := make([]wireMessage, 0, len(lines))
+	for _, line := range lines {
+		var message wireMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &message))
+		messages = append(messages, message)
+	}
+
+	var initialized acpsdk.InitializeResponse
+	require.NoError(t, json.Unmarshal(messages[0].Result, &initialized))
+	assert.Equal(t, acpsdk.ProtocolVersion(acpsdk.ProtocolVersionNumber), initialized.ProtocolVersion)
+
+	assert.Empty(t, messages[1].Method, "session/new response must precede command advertisement")
+	var created acpsdk.NewSessionResponse
+	require.NoError(t, json.Unmarshal(messages[1].Result, &created))
+	require.NotEmpty(t, created.SessionId)
+
+	assert.Equal(t, "session/update", messages[2].Method)
+	var notification acpsdk.SessionNotification
+	require.NoError(t, json.Unmarshal(messages[2].Params, &notification))
+	assert.Equal(t, created.SessionId, notification.SessionId)
+	require.NotNil(t, notification.Update.AvailableCommandsUpdate)
+	var names []string
+	for _, command := range notification.Update.AvailableCommandsUpdate.AvailableCommands {
+		names = append(names, command.Name)
+	}
+	assert.Equal(t, []string{"compact", "usage", "demo"}, names)
+}
