@@ -8,6 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	neturl "net/url"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -373,6 +376,67 @@ func TestFetch_Text(t *testing.T) {
 	assert.Contains(t, result.Output, "Hello docker agent")
 }
 
+func TestFetch_DecodesCharset(t *testing.T) {
+	t.Parallel()
+
+	longASCII := strings.Repeat("a", 2048)
+	tests := []struct {
+		name        string
+		contentType string
+		format      string
+		body        string
+		want        string
+	}{
+		{"header charset as text", "text/html; charset=iso-8859-1", "text", "<p>caf\xe9</p>", "café"},
+		{"header charset as markdown", "text/html; charset=iso-8859-1", "markdown", "<p>caf\xe9</p>", "café"},
+		{"header charset as html", "text/html; charset=iso-8859-1", "html", "<p>caf\xe9</p>", "<p>café</p>"},
+		{"plain text", "text/plain; charset=Shift_JIS", "text", "\x93\xfa\x96\x7b", "日本"},
+		{"meta charset", "text/html", "html", `<meta charset="windows-1251"><p>` + "\xcc\xe8\xf0</p>", `<meta charset="windows-1251"><p>Мир</p>`},
+		{"UTF-16 BOM", "text/plain", "text", "\xff\xfeh\x00\xe9\x00", "hé"},
+		{"undeclared legacy charset", "text/plain", "text", "caf\xe9", "café"},
+		{"plain text quoting a meta charset", "text/plain", "text", `<meta charset="utf-8"> caf` + "\xe9", `<meta charset="utf-8"> café`},
+		{"declared UTF-8", "text/plain; charset=utf-8", "text", "café", "café"},
+		{"undeclared UTF-8 after the sniffed prefix", "text/plain", "text", longASCII + "café", longASCII + "café"},
+		{"stale meta charset on UTF-8", "text/html", "html", `<meta charset="iso-8859-1">café`, `<meta charset="iso-8859-1">café`},
+		{"unsupported charset", "text/plain; charset=hz-gb-2312", "text", "hello", "hello"},
+		{"not text", "application/octet-stream", "text", "caf\xe9", "caf\xe9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			url := runHTTPServer(t, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				fmt.Fprint(w, tt.body)
+			})
+
+			result, err := newFetchToolForTest().handler.CallTool(t.Context(), ToolArgs{
+				URLs:   []string{url},
+				Format: tt.format,
+			})
+			require.NoError(t, err)
+
+			_, body, found := strings.Cut(result.Output, "\n\n")
+			require.True(t, found)
+			assert.Equal(t, tt.want, body)
+		})
+	}
+}
+
+func TestFetch_KeepsUTF8CutBySizeLimit(t *testing.T) {
+	t.Parallel()
+	url := runHTTPServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, strings.Repeat("a", 1<<20-3)+"é€")
+	})
+
+	result, err := newFetchToolForTest().handler.CallTool(t.Context(), ToolArgs{
+		URLs:   []string{url},
+		Format: "text",
+	})
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(result.Output, "aé\xe2"))
+}
+
 func runHTTPServer(t *testing.T, handler http.HandlerFunc) string {
 	t.Helper()
 
@@ -463,6 +527,53 @@ func TestFetch_RobotsMissing(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, result.Output, "Successfully fetched")
 	assert.Contains(t, result.Output, "Content without robots.txt")
+}
+
+func TestFetch_RobotsClientErrorStatus(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		status  int
+		allowed bool
+	}{
+		{http.StatusUnauthorized, true},
+		{http.StatusForbidden, true},
+		{http.StatusGone, true},
+		{http.StatusTooManyRequests, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(strconv.Itoa(tt.status), func(t *testing.T) {
+			t.Parallel()
+
+			var pageRequests atomic.Int32
+			url := runHTTPServer(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/robots.txt" {
+					w.WriteHeader(tt.status)
+					return
+				}
+				pageRequests.Add(1)
+				w.Header().Set("Content-Type", "text/plain")
+				fmt.Fprint(w, "Public page")
+			})
+
+			tool := newFetchToolForTest()
+			result, err := tool.handler.CallTool(t.Context(), ToolArgs{
+				URLs:   []string{url + "/page"},
+				Format: "text",
+			})
+			require.NoError(t, err)
+
+			if tt.allowed {
+				assert.Contains(t, result.Output, "Successfully fetched")
+				assert.Contains(t, result.Output, "Public page")
+				assert.Equal(t, int32(1), pageRequests.Load())
+				return
+			}
+			assert.Contains(t, result.Output, fmt.Sprintf("robots.txt check failed: unexpected status %d", tt.status))
+			assert.Zero(t, pageRequests.Load())
+		})
+	}
 }
 
 func TestFetch_RobotsCachePerHost_MultipleURLs(t *testing.T) {

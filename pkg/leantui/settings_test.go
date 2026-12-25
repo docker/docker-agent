@@ -316,3 +316,35 @@ func TestCtrlOTogglesFilePreview(t *testing.T) {
 	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyCtrlO})
 	assert.False(t, m.screen.Transcript.FullFilePreview())
 }
+
+func TestSettingsRestoredSessionMessages(t *testing.T) {
+	setupLeanSettingsTest(t)
+	m := bareModel(80)
+	m.openSettings()
+	assert.Equal(t, "Last 200", m.screen.Settings.Rows[settingSessionMessages].Value)
+
+	m.screen.Settings.Selected = settingSessionMessages
+	for range 4 {
+		m.handleSettingsKey(ui.Key{Typ: ui.KeyLeft})
+	}
+	assert.Equal(t, "All", m.screen.Settings.Rows[settingSessionMessages].Value)
+	// Clamps at 0.
+	m.handleSettingsKey(ui.Key{Typ: ui.KeyLeft})
+	assert.Equal(t, "All", m.screen.Settings.Rows[settingSessionMessages].Value)
+
+	m.handleSettingsKey(ui.Key{Typ: ui.KeyEnter})
+	assert.Equal(t, 0, userconfig.Get().GetLeanSessionMessages())
+	require.NotNil(t, userconfig.Get().LeanSessionMessages)
+
+	// Reopening shows "All"; stepping back to 200 clears the explicit override.
+	m.openSettings()
+	assert.Equal(t, "All", m.screen.Settings.Rows[settingSessionMessages].Value)
+	m.screen.Settings.Selected = settingSessionMessages
+	for range 4 {
+		m.handleSettingsKey(ui.Key{Typ: ui.KeyRight})
+	}
+	assert.Equal(t, "Last 200", m.screen.Settings.Rows[settingSessionMessages].Value)
+	m.handleSettingsKey(ui.Key{Typ: ui.KeyEnter})
+	assert.Equal(t, userconfig.DefaultLeanSessionMessages, userconfig.Get().GetLeanSessionMessages())
+	assert.Nil(t, userconfig.Get().LeanSessionMessages)
+}

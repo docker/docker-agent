@@ -2,7 +2,7 @@
   {
     "name": "anthropic",
     "api_type": "anthropic",
-    "default_model": "claude-sonnet-5",
+    "default_model": "claude-sonnet-5-6",
     "base_url": "https://api.anthropic.com",
     "token_env_vars": [
       "ANTHROPIC_API_KEY"
@@ -222,6 +222,15 @@
     ]
   },
   {
+    "name": "hopscotch",
+    "api_type": "openai",
+    "base_url": "https://api.hopscotchlabs.ai/v1",
+    "default_model": "z-ai/glm-5.3",
+    "token_env_vars": [
+      "HOPSCOTCH_API_KEY"
+    ]
+  },
+  {
     "name": "infer",
     "api_type": "openai",
     "base_url": "https://infer.flow7.org/v1",
@@ -337,7 +346,7 @@
     "name": "groq",
     "api_type": "openai",
     "base_url": "https://api.groq.com/openai/v1",
-    "default_model": "llama-3.3-70b-versatile",
+    "default_model": "openai/gpt-oss-120b",
     "token_env_vars": [
       "GROQ_API_KEY"
     ]
@@ -376,7 +385,7 @@
     "merge_consecutive_messages": true,
     "api_type": "openai",
     "base_url": "https://api.together.xyz/v1",
-    "default_model": "Qwen/Qwen3.7-Plus",
+    "default_model": "deepseek-ai/DeepSeek-V4.1-Flash",
     "token_env_vars": [
       "TOGETHER_API_KEY"
     ]
@@ -521,5 +530,25 @@
     "api_type": "dmr",
     "default_model": "ai/qwen3:latest",
     "base_url": "http://model-runner.docker.internal/engines/v1/"
+  },
+  {
+    "name": "synap402",
+    "api_type": "openai",
+    "api_flavor": "openai-compatible",
+    "base_url": "https://synap402.com/v1",
+    "token_env_vars": [
+      "SYNAP_API_KEY"
+    ],
+    "default_model": "qwen3-coder-30b"
+  },
+  {
+    "name": "martllm",
+    "api_type": "openai",
+    "api_flavor": "openai-compatible",
+    "base_url": "https://api.martllm.com/v1",
+    "token_env_vars": [
+      "MARTLLM_API_KEY"
+    ],
+    "default_model": "deepseek/deepseek-v4-flash"
   }
 ]

@@ -373,8 +373,7 @@ func hasEventType(t *testing.T, events []Event, target Event) bool {
 	return false
 }
 
-// assertEventsEqual compares two event slices, ignoring timestamps.
-// Timestamps are inherently non-deterministic in tests.
+// assertEventsEqual compares events with nondeterministic fields normalized.
 func assertEventsEqual(t *testing.T, expected, actual []Event) {
 	t.Helper()
 
@@ -389,7 +388,17 @@ func assertEventsEqual(t *testing.T, expected, actual []Event) {
 		clearTimestamps(expected[i])
 		clearTimestamps(actual[i])
 
-		// IDs are random; compare chunk content while requiring identified streams.
+		// Stream IDs are generated per run and covered by the lifecycle tests.
+		if expectedType == actualType {
+			want := reflect.ValueOf(expected[i]).Elem().FieldByName("StreamID")
+			if want.IsValid() {
+				got := reflect.ValueOf(actual[i]).Elem().FieldByName("StreamID")
+				require.NotEmpty(t, got.String())
+				want.SetString(got.String())
+			}
+		}
+
+		// IDs are random; compare chunk content while requiring identified messages.
 		switch e := actual[i].(type) {
 		case *AgentChoiceEvent:
 			require.NotEmpty(t, e.MessageID)
@@ -475,7 +484,7 @@ func TestSimple(t *testing.T) {
 		mockTurnInfo(sess.ID),
 		AgentChoice("root", sess.ID, "Hello"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 3, OutputTokens: 2, ContextLength: 5, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 3, OutputTokens: 2},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -521,7 +530,7 @@ func TestMultipleContentChunks(t *testing.T) {
 		AgentChoice("root", sess.ID, "are "),
 		AgentChoice("root", sess.ID, "you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 8, OutputTokens: 12, ContextLength: 20, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 8, OutputTokens: 12},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -563,7 +572,7 @@ func TestWithReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should respond politely."),
 		AgentChoice("root", sess.ID, "Hello, how can I help you?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 10, OutputTokens: 15, ContextLength: 25, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 10, OutputTokens: 15},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,
@@ -607,7 +616,7 @@ func TestMixedContentAndReasoning(t *testing.T) {
 		AgentChoiceReasoning("root", sess.ID, " I should be friendly"),
 		AgentChoice("root", sess.ID, " How can I help you today?"),
 		MessageAdded(sess.ID, msgAdded.Message, "root"),
-		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, LastMessage: &MessageUsage{
+		NewTokenUsageEvent(sess.ID, "root", &Usage{InputTokens: 15, OutputTokens: 20, ContextLength: 35, Unpriced: true, LastMessage: &MessageUsage{
 			Usage:        chat.Usage{InputTokens: 15, OutputTokens: 20},
 			Model:        "test/mock-model",
 			FinishReason: chat.FinishReasonStop,

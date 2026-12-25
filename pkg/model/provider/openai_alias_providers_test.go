@@ -56,6 +56,22 @@ type openAIAliasProvider struct {
 
 var openAIAliasProviders = []openAIAliasProvider{
 	{
+		provider:        "synap402",
+		envVar:          "SYNAP_API_KEY",
+		testKey:         "test-synap402-key",
+		model:           "qwen3-coder-30b",
+		greeting:        "Hello from Synap402",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
+	},
+	{
+		provider:        "martllm",
+		envVar:          "MARTLLM_API_KEY",
+		testKey:         "test-martllm-key",
+		model:           "deepseek/deepseek-v4-flash",
+		greeting:        "Hello from MartLLM",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_MARTLLM_LIVE_TEST",
+	},
+	{
 		provider:             "api-route",
 		envVar:               "API_ROUTE_API_KEY",
 		testKey:              "test-api-route-key",
@@ -172,6 +188,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		model:           "claude-sonnet-5-5",
 		greeting:        "Hello from airub",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
+	},
+	{
+		provider:        "hopscotch",
+		envVar:          "HOPSCOTCH_API_KEY",
+		testKey:         "test-hopscotch-key",
+		model:           "z-ai/glm-5.3",
+		greeting:        "Hello from Hopscotch",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
 	},
 	{
 		provider:        "infer",

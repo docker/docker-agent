@@ -501,6 +501,14 @@ func TestClipboardPaste_RelativePathRecall(t *testing.T) {
 	require.Equal(t, sent.Attachments, resent.Attachments)
 }
 
+func TestClipboardFileMatch(t *testing.T) {
+	t.Parallel()
+	files := []string{"/tmp/re\u0301sume\u0301.png"}
+	assert.Equal(t, runtime.GOOS == "darwin", matchClipboardFiles("résumé.png", files))
+	assert.False(t, matchClipboardFiles("resume.png", files))
+	assert.False(t, matchClipboardFiles("résumé.png\nextra.png", files))
+}
+
 func TestClipboardURIs(t *testing.T) {
 	t.Parallel()
 	local := "file:///tmp/a%20b.png\nfile://localhost/tmp/c.jpg"

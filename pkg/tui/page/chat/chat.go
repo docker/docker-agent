@@ -1177,6 +1177,7 @@ func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.setPendingResponse(false)
 	// Send StreamCancelledMsg to all components to handle cleanup
 	return tea.Batch(
@@ -1786,6 +1787,7 @@ func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.sidebar.ResetStreamTracking()
 
 	ctx, cancel := context.WithCancel(p.ctx())
@@ -1839,6 +1841,7 @@ func (p *chatPage) handleRetry() (layout.Model, tea.Cmd) {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.sidebar.ResetStreamTracking()
 
 	var ctx context.Context

@@ -89,3 +89,50 @@ func TestRenderStatusFitsWidth(t *testing.T) {
 		assert.LessOrEqual(t, DisplayWidth(l), 80)
 	}
 }
+
+func TestRenderStatusKeepsUnpricedSubtotal(t *testing.T) {
+	t.Parallel()
+	d := StatusModel{
+		Model:         "anthropic/claude-sonnet-4-6",
+		Thinking:      "high",
+		ContextLength: 24_000,
+		ContextLimit:  200_000,
+		Cost:          0.05,
+		CostKnown:     true,
+		Unpriced:      true,
+	}
+	for width := 35; width <= 80; width++ {
+		line := ansi.Strip(RenderStatus(d, width)[1])
+		assert.LessOrEqual(t, DisplayWidth(line), width)
+		if strings.Contains(line, "$") || width == 62 {
+			assert.Contains(t, line, "$0.05", "width %d", width)
+			assert.Contains(t, line, "+ unpriced", "width %d", width)
+		}
+	}
+}
+
+func TestRenderStatusKeepsCompactingIndicator(t *testing.T) {
+	t.Parallel()
+	d := StatusModel{
+		Model:         "anthropic/claude-sonnet-4-6",
+		Thinking:      "high",
+		ContextLength: 24_000,
+		ContextLimit:  200_000,
+		Cost:          0.05,
+		CostKnown:     true,
+		Unpriced:      true,
+		Compacting:    true,
+	}
+	for _, width := range []int{55, 60} {
+		line := ansi.Strip(RenderStatus(d, width)[1])
+		assert.LessOrEqual(t, DisplayWidth(line), width)
+		assert.Contains(t, line, "compacting…")
+		assert.NotContains(t, line, "$")
+	}
+	for _, width := range []int{66, 80} {
+		line := ansi.Strip(RenderStatus(d, width)[1])
+		assert.LessOrEqual(t, DisplayWidth(line), width)
+		assert.Contains(t, line, "compacting…")
+		assert.Contains(t, line, "$0.05 + unpriced")
+	}
+}

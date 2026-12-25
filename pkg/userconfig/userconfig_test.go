@@ -1687,6 +1687,34 @@ func TestConfig_Settings_SafetyRestricted(t *testing.T) {
 	assert.Equal(t, latest.SafetyModeRestricted, cfg.GetSettings().GetSafety())
 }
 
+func TestConfig_Settings_LeanSessionMessages(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, DefaultLeanSessionMessages, (*Settings)(nil).GetLeanSessionMessages())
+	assert.Equal(t, DefaultLeanSessionMessages, (&Settings{}).GetLeanSessionMessages())
+	assert.Equal(t, DefaultLeanSessionMessages, (&Settings{LeanSessionMessages: new(-5)}).GetLeanSessionMessages())
+	assert.Equal(t, 0, (&Settings{LeanSessionMessages: new(0)}).GetLeanSessionMessages())
+	assert.Equal(t, 50, (&Settings{LeanSessionMessages: new(50)}).GetLeanSessionMessages())
+
+	tmpDir := t.TempDir()
+	configFile := filepath.Join(tmpDir, "config.yaml")
+
+	// Explicit 0 ("load all") must survive Save/Load round-trip.
+	cfg := &Config{Settings: &Settings{LeanSessionMessages: new(0)}}
+	require.NoError(t, cfg.saveTo(configFile))
+	loaded, err := loadFrom(configFile, "")
+	require.NoError(t, err)
+	require.NotNil(t, loaded.GetSettings().LeanSessionMessages)
+	assert.Equal(t, 0, loaded.GetSettings().GetLeanSessionMessages())
+
+	// Positive value round-trips.
+	cfg = &Config{Settings: &Settings{LeanSessionMessages: new(75)}}
+	require.NoError(t, cfg.saveTo(configFile))
+	loaded, err = loadFrom(configFile, "")
+	require.NoError(t, err)
+	assert.Equal(t, 75, loaded.GetSettings().GetLeanSessionMessages())
+}
+
 func TestConfig_Settings_InvalidSafetyFailsLoad(t *testing.T) {
 	t.Parallel()
 

@@ -205,6 +205,9 @@
         "cost": {
           "type": "number"
         },
+        "unpriced": {
+          "type": "boolean"
+        },
         "model": {
           "type": "string"
         },
@@ -277,6 +280,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "agent_choice"
         },
@@ -307,6 +313,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "agent_choice_reasoning"
         },
@@ -336,6 +345,9 @@
         "timestamp": {
           "type": "string",
           "format": "date-time"
+        },
+        "stream_id": {
+          "type": "string"
         },
         "type": {
           "const": "agent_choice_reasoning_reset"
@@ -1567,6 +1579,9 @@
         },
         "cost": {
           "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         },
         "finish_reason": {
           "$ref": "#/$defs/FinishReason"
@@ -3558,6 +3573,9 @@
         "cost": {
           "type": "number"
         },
+        "unpriced": {
+          "type": "boolean"
+        },
         "model": {
           "type": "string"
         },
@@ -4046,6 +4064,12 @@
         "max_output_bytes": {
           "type": "integer"
         },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
         "escape_html": {
           "type": "boolean"
         },
@@ -4190,6 +4214,9 @@
         "timestamp": {
           "type": "string",
           "format": "date-time"
+        },
+        "stream_id": {
+          "type": "string"
         },
         "type": {
           "const": "message_added"
@@ -4698,6 +4725,12 @@
         },
         "max_output_bytes": {
           "type": "integer"
+        },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "allow_private_ips": {
           "type": "boolean"
@@ -5557,6 +5590,12 @@
         },
         "max_output_bytes": {
           "type": "integer"
+        },
+        "allowed_header_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "escape_html": {
           "type": "boolean"
@@ -6497,6 +6536,12 @@
         },
         "permissions": {
           "$ref": "#/$defs/PermissionsConfig"
+        },
+        "cost": {
+          "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/api/types.go SessionResponse",
@@ -6566,6 +6611,9 @@
         },
         "cost": {
           "type": "number"
+        },
+        "unpriced": {
+          "type": "boolean"
         }
       },
       "$comment": "pkg/api/types.go SessionSnapshotResponse",
@@ -6919,6 +6967,9 @@
           "type": "string",
           "format": "date-time"
         },
+        "stream_id": {
+          "type": "string"
+        },
         "type": {
           "const": "stream_started"
         },
@@ -6941,6 +6992,9 @@
         "timestamp": {
           "type": "string",
           "format": "date-time"
+        },
+        "stream_id": {
+          "type": "string"
         },
         "type": {
           "const": "stream_stopped"
@@ -7278,6 +7332,9 @@
         },
         "last_message": {
           "$ref": "#/$defs/MessageUsage"
+        },
+        "unpriced": {
+          "type": "boolean"
         },
         "snapshot_only": {
           "type": "boolean"

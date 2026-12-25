@@ -104,6 +104,11 @@ func TestStripFrontmatter(t *testing.T) {
 			in:   "---\nname: x\n---\n\n# Heading\n",
 			want: "\n# Heading\n",
 		},
+		{
+			name: "frontmatter after a UTF-8 BOM",
+			in:   "\ufeff---\nname: x\n---\nbody\n",
+			want: "body\n",
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

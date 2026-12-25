@@ -23,6 +23,12 @@ import (
 // Its diagnostic text must not be classified as a transport or context error.
 var ErrInvalidFunctionCall = errors.New("model produced an invalid function call")
 
+// ErrSchemaEnforcementFailed indicates the model's output never matched the
+// schema of a strict tool or structured output. The request itself is valid,
+// so sending it again can succeed.
+var ErrSchemaEnforcementFailed = errors.New("model output did not match the required schema; " +
+	"if this persists, check that the prompt and the schema ask for the same keys and values")
+
 // StatusError wraps an HTTP API error with structured metadata for retry decisions.
 // Providers wrap SDK errors in this type so the retry loop can use errors.As
 // to extract status code and Retry-After without importing provider-specific SDKs.
@@ -645,6 +651,10 @@ func ClassifyModelError(err error) (retryable, rateLimited bool, retryAfter time
 	// Context cancellation and deadline are never retryable.
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false, false, 0
+	}
+
+	if errors.Is(err, ErrSchemaEnforcementFailed) {
+		return true, false, 0
 	}
 
 	// Context overflow errors are never retryable — retrying the same oversized

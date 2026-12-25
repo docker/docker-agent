@@ -3,6 +3,154 @@
 All notable changes to this project will be documented in this file.
 
 
+## [v1.174.0] - 2026-12-23
+
+Maintenance release with dependency updates.
+
+
+## [v1.172.0] - 2026-12-18
+
+This release adds major new features including AG-UI 1.0 conformance, Agent Host Protocol serving, multimodal attachments, shared state, session title refinement, and numerous new built-in providers, alongside many bug fixes and internal improvements.
+
+## What's New
+
+- Adds `docker agent serve ahp` command to serve agents over the Agent Host Protocol (AHP), enabling VS Code and other clients to connect via WebSocket, create sessions, run turns, approve tool calls, browse files, and open terminals
+- Adds AG-UI 1.0 conformance: `serve ag-ui` now declares `protocolVersion: "1.0"` on every `RUN_STARTED` event and enforces MUST-level rules from the frozen AG-UI 1.0 specification
+- Adds multimodal attachment support to `serve ag-ui`, accepting `text`, `image`, `audio`, `video`, and `document` content parts in user messages and frontend tool results
+- Adds shared state between the application and the agent via `serve ag-ui --shared-state`, allowing `RunAgentInput.context` and `state` to be read and modified by agents
+- Adds automatic session title refinement after three user turns, while preserving manually set names; keeps tool output and schemas out of title prompts
+- Adds `/login` command to the TUI for interactive ChatGPT OAuth authentication
+- Adds `/logout` command to the TUI for removing local ChatGPT credentials
+- Adds support for pasting clipboard images and copied image files into TUI chat with Ctrl+V
+- Adds Gemini Decisions (google) evaluator backend
+- Adds Inference.net as a built-in OpenAI-compatible provider
+- Adds Lunomi to the built-in provider catalog
+- Adds Nodecode to the built-in provider catalog
+- Adds airub to the built-in provider catalog
+- Adds BF16 to the built-in provider catalog
+- Adds NiceAI to the built-in provider catalog
+- Adds display-only Markdown transformers via `settings.markdown_transformers`, applied in both the TUI and lean TUI
+- Adds SGR styling support to the Markdown renderer, replaying active styling across line wraps
+- Adds a compact Work block per turn that groups all reasoning and tool calls (disabled by default, user-configurable)
+- Exposes experimental MCP Apps to Go hosts and native API clients
+- Adds `triage-prs` skill expansion with CI investigation and blocker episode tracking
+- Lets embedders extend tool approval through the runtime's approval mechanism
+- Adds an Agent Host Protocol engine (`ahphost`) with workspace trust, file system serving, terminal support, and telemetry relay
+
+## Improvements
+
+- Coalesces streamed answer persistence writes: checkpoints pending text and reasoning after 250 ms or 16 KiB of new output instead of rewriting on every delta
+- Replaces Cgo tree-sitter and pb33f/libopenapi with pure-Go parsers, enabling static Linux builds with `CGO_ENABLED=0`
+- Drives TUI visual animations by elapsed time rather than raw ticks
+- Delegates harness effort capabilities to rumpl/harness, adding effort configuration and `/effort` switching for `codex` and `pi`
+- Keeps tool recalls (background job completions, MCP event notices, webhook notifications) out of session title prompts
+- Runs every background agent on its own runtime so it inherits all parent options including `WithToolApproval` and `WithModelsDevFallback`
+
+## Bug Fixes
+
+- Fixes crash when a session is reloaded from SQLite and a nil `InstructionContext` map is encountered on a subsequent turn
+- Fixes duplicate prompt being saved when retrying or resuming a run that already has the prompt in the transcript
+- Fixes AG-UI tool call IDs being renamed when a fast model's new call was counted as part of thread history
+- Fixes replay of recorded thinking when `redact_secrets` rewrote it in the tool loop, causing Claude 5.5 models to fail with a "thinking changed" error
+- Fixes `OPENAI_API_KEY` being incorrectly sent to custom providers over WebSocket
+- Fixes ChatGPT overload stream errors not being retried: in-stream `response.failed` overload events are now converted to retryable 503 with `Retry-After`
+- Fixes OpenAI `track_usage` not being honored for terminal Responses events
+- Fixes unconstrained MCP array item schemas being defaulted to objects, narrowing valid inputs and producing invalid strict Responses requests
+- Fixes large integer precision loss in MCP tool call arguments (integers above 2^53 were rounded via `float64`)
+- Fixes large integer precision loss when replaying Anthropic tool call inputs converted from history produced by another provider
+- Fixes `first_available` title model selectors not being resolved at load time
+- Fixes Vertex AI Model Garden using the wrong base URL for `location: global` and multi-region endpoints
+- Fixes sandbox inheriting the host's `--log-file` path and streaming debug records to stderr, overwriting the TUI
+- Fixes the default agent not being reported correctly in the `GET /api/agents` API listing
+- Fixes desktop authorization to wait for a pending authorization when no token source works, and to drop a remembered session on sign-out or when unusable
+- Fixes todo lists being shared across conversations; they are now scoped per conversation, calling agent, and toolset in the session store
+- Fixes `serve ag-ui` to keep context and shared state out of native compaction and out of stored provider state
+- Fixes session title generation to guard against concurrent edits and deletion
+- Fixes sandbox gateway login kit format to match the resolved sbx workload version
+- Fixes OpenAI tool call arguments being included in stream debug logs (now redacted)
+- Fixes attachment content being included in request debug logs (now redacted)
+
+## Technical Changes
+
+- Refactors RAG to share a single SQLite backend for both chunked and semantic embeddings, stop retaining raw vectors in ranked results, and delete each orphaned vector file only once
+- Refactors MCP to share SSE framing across event and task streams with a single pull-driven reader
+- Refactors session store to share persisted metadata snapshots under the session read lock
+- Refactors serve to share HTTP team loading and safety resolution across A2A, AG-UI, MCP over HTTP, and chat completions
+- Refactors tools to share process group handling for shell and background jobs across platforms
+- Refactors TUI to share cancellable file scans across completion modes
+- Refactors catalog to use API flavor to identify OpenAI providers, removing the duplicate `openai_vendor` field
+- Moves prompt attachment helpers to `pkg/promptattach`
+- Refreshes the models.dev catalog snapshot (+357 added, -144 removed, ~681 updated)
+### Pull Requests
+
+- [#4949](https://github.com/docker/docker-agent/pull/4949) - feat(markdown): render trusted SGR styling and replay it across wraps
+- [#4952](https://github.com/docker/docker-agent/pull/4952) - feat: add display-only Markdown transformers
+- [#4953](https://github.com/docker/docker-agent/pull/4953) - feat(leantui): apply display-only Markdown transformers
+- [#4987](https://github.com/docker/docker-agent/pull/4987) - TUI - drive all visual animations by elapsed time
+- [#5002](https://github.com/docker/docker-agent/pull/5002) - TUI - single block for reasoning and tools
+- [#5093](https://github.com/docker/docker-agent/pull/5093) - fix(todo): keep todo lists with the conversation
+- [#5155](https://github.com/docker/docker-agent/pull/5155) - feat: add Inference.net as a built-in OpenAI-compatible provider
+- [#5156](https://github.com/docker/docker-agent/pull/5156) - feat: add Lunomi to the built-in provider catalog
+- [#5158](https://github.com/docker/docker-agent/pull/5158) - feat: serve agents over the Agent Host Protocol (serve ahp)
+- [#5159](https://github.com/docker/docker-agent/pull/5159) - fix(mcp): preserve large integer precision in tool call arguments
+- [#5162](https://github.com/docker/docker-agent/pull/5162) - feat(ag-ui): accept multimodal attachments
+- [#5165](https://github.com/docker/docker-agent/pull/5165) - feat(runtime): let embedders extend tool approval
+- [#5168](https://github.com/docker/docker-agent/pull/5168) - refactor(runtime): run every background agent on its own runtime
+- [#5170](https://github.com/docker/docker-agent/pull/5170) - feat: add BF16 to the built-in provider catalog
+- [#5171](https://github.com/docker/docker-agent/pull/5171) - fix(runtime): avoid saving the same prompt twice on retry
+- [#5174](https://github.com/docker/docker-agent/pull/5174) - feat: add Nodecode to the built-in provider catalog
+- [#5177](https://github.com/docker/docker-agent/pull/5177) - feat(skills): expand triage-prs with CI investigation and blocker episode tracking
+- [#5178](https://github.com/docker/docker-agent/pull/5178) - fix(desktop): authorize with the secrets engine before reading the Docker Desktop session
+- [#5179](https://github.com/docker/docker-agent/pull/5179) - feat(codingharness,runtime): delegate harness effort capabilities to rumpl/harness
+- [#5182](https://github.com/docker/docker-agent/pull/5182) - perf(runtime): coalesce streamed answer persistence writes
+- [#5184](https://github.com/docker/docker-agent/pull/5184) - feat: add airub to the built-in provider catalog
+- [#5185](https://github.com/docker/docker-agent/pull/5185) - docs(community): add Agent Chat and Agent Factory to community resources
+- [#5187](https://github.com/docker/docker-agent/pull/5187) - build(deps): bump github.com/klauspost/compress from 1.19.2 to 1.20.2 in the go_modules group across 1 directory
+- [#5188](https://github.com/docker/docker-agent/pull/5188) - fix(openai): honour retry-after from ChatGPT overload stream errors
+- [#5190](https://github.com/docker/docker-agent/pull/5190) - feat(ag-ui): share state between the application and the agent
+- [#5191](https://github.com/docker/docker-agent/pull/5191) - perf(ci,build,test): speed up local and CI build, test, lint, and Docker pipelines
+- [#5192](https://github.com/docker/docker-agent/pull/5192) - feat(evaluator): add Gemini Decisions (google) evaluator backend
+- [#5196](https://github.com/docker/docker-agent/pull/5196) - chore: refresh models.dev snapshot (+357 -144 ~681)
+- [#5198](https://github.com/docker/docker-agent/pull/5198) - test(agui): exercise oversized attachments at the decoder boundary
+- [#5199](https://github.com/docker/docker-agent/pull/5199) - fix(agui): reserve historical tool IDs before starting the runtime
+- [#5202](https://github.com/docker/docker-agent/pull/5202) - fix(openai): omit OPENAI_API_KEY for custom providers over WebSocket
+- [#5203](https://github.com/docker/docker-agent/pull/5203) - fix(server): report default agent in API listing
+- [#5204](https://github.com/docker/docker-agent/pull/5204) - test(tui): wait for the routed turn to finish before sending again
+- [#5208](https://github.com/docker/docker-agent/pull/5208) - fix(session): initialize nil InstructionContext maps on reload
+- [#5209](https://github.com/docker/docker-agent/pull/5209) - feat(tui,chatgpt): add /login command for interactive ChatGPT OAuth
+- [#5210](https://github.com/docker/docker-agent/pull/5210) - fix(sandbox): match gateway login kit format to resolved sbx workload
+- [#5211](https://github.com/docker/docker-agent/pull/5211) - Keep session titles relevant and preserve manual names
+- [#5212](https://github.com/docker/docker-agent/pull/5212) - fix(openai): honor track_usage for terminal Responses events
+- [#5213](https://github.com/docker/docker-agent/pull/5213) - refactor(rag): stop retaining raw vectors in ranked search results
+- [#5214](https://github.com/docker/docker-agent/pull/5214) - refactor(rag): delete each orphaned vector file once
+- [#5215](https://github.com/docker/docker-agent/pull/5215) - refactor(rag): share SQLite storage for chunked and semantic embeddings
+- [#5216](https://github.com/docker/docker-agent/pull/5216) - refactor(dmr): share unload URL resolution with the agent switch hook
+- [#5217](https://github.com/docker/docker-agent/pull/5217) - refactor(session): share persisted metadata snapshots across stores
+- [#5218](https://github.com/docker/docker-agent/pull/5218) - refactor(mcp): share SSE framing across event and task streams
+- [#5219](https://github.com/docker/docker-agent/pull/5219) - refactor(tui): share cancellable file scans across completion modes
+- [#5220](https://github.com/docker/docker-agent/pull/5220) - refactor(serve): share HTTP team loading and safety resolution
+- [#5221](https://github.com/docker/docker-agent/pull/5221) - refactor(tools): share process group handling for shell and background jobs
+- [#5222](https://github.com/docker/docker-agent/pull/5222) - docs: auto-update for merged PRs (2026-12-16)
+- [#5223](https://github.com/docker/docker-agent/pull/5223) - feat(ag-ui): AG-UI 1.0 conformance and context (step 7)
+- [#5227](https://github.com/docker/docker-agent/pull/5227) - fix: replay recorded thinking when redaction rewrote it in the tool loop
+- [#5232](https://github.com/docker/docker-agent/pull/5232) - feat: add provider-aware TUI logout
+- [#5235](https://github.com/docker/docker-agent/pull/5235) - fix(agui): preserve tool call IDs and stabilize flaky tests
+- [#5236](https://github.com/docker/docker-agent/pull/5236) - fix(config): resolve first_available title_model selectors
+- [#5238](https://github.com/docker/docker-agent/pull/5238) - fix(openai): preserve unconstrained MCP array items in non-strict tools
+- [#5242](https://github.com/docker/docker-agent/pull/5242) - feat: expose experimental MCP Apps to Go hosts and native API clients
+- [#5244](https://github.com/docker/docker-agent/pull/5244) - Keep tool recalls out of session titles
+- [#5246](https://github.com/docker/docker-agent/pull/5246) - refactor(catalog): use API flavor to identify OpenAI providers
+- [#5247](https://github.com/docker/docker-agent/pull/5247) - docs(hooks): demonstrate agent voice cues with macOS speech
+- [#5248](https://github.com/docker/docker-agent/pull/5248) - test(acp): allow more time for the MCP subprocess under race detection
+- [#5249](https://github.com/docker/docker-agent/pull/5249) - ci: remove default assignee from flaky-test issue reports
+- [#5252](https://github.com/docker/docker-agent/pull/5252) - fix(vertexai): use the global and multi-region hosts for Model Garden
+- [#5253](https://github.com/docker/docker-agent/pull/5253) - docs: auto-update for merged PRs (2026-12-18)
+- [#5257](https://github.com/docker/docker-agent/pull/5257) - feat: add NiceAI to the built-in provider catalog
+- [#5258](https://github.com/docker/docker-agent/pull/5258) - fix(anthropic): preserve large integers in replayed tool call inputs
+- [#5259](https://github.com/docker/docker-agent/pull/5259) - feat(tui): support pasting clipboard images and copied image files
+- [#5261](https://github.com/docker/docker-agent/pull/5261) - fix(sandbox): keep debug logs out of the terminal
+
+
 ## [v1.171.0] - 2026-12-10
 
 This release adds new built-in providers (Infer and TrustedRouter), frontend tool support for AG-UI, and switches the Gemini provider to the Interactions API, alongside numerous bug fixes and TUI improvements.
@@ -8072,3 +8220,7 @@ This release improves the terminal user interface with better error handling and
 [v1.170.1]: https://github.com/docker/docker-agent/releases/tag/v1.170.1
 
 [v1.171.0]: https://github.com/docker/docker-agent/releases/tag/v1.171.0
+
+[v1.172.0]: https://github.com/docker/docker-agent/releases/tag/v1.172.0
+
+[v1.174.0]: https://github.com/docker/docker-agent/releases/tag/v1.174.0

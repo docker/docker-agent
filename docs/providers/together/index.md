@@ -31,7 +31,7 @@ Use the provider ID `togetherai`. The legacy ID `together` is also accepted.
 ```yaml
 agents:
   root:
-    model: togetherai/Qwen/Qwen3.7-Plus
+    model: togetherai/deepseek-ai/DeepSeek-V4.1-Flash
     description: Assistant using Together AI
     instruction: You are a helpful assistant.
 ```
@@ -42,7 +42,7 @@ agents:
 models:
   together_model:
     provider: togetherai
-    model: Qwen/Qwen3.7-Plus
+    model: deepseek-ai/DeepSeek-V4.1-Flash
     temperature: 0.7
     max_tokens: 8192
 
@@ -61,7 +61,6 @@ current model IDs, context limits, and pricing.
 
 | Model | Description |
 | --- | --- |
-| `Qwen/Qwen3.7-Plus` | Qwen3.7 Plus, general-purpose chat and tool calling |
 | `zai-org/GLM-5.3` | GLM-5.3, strong coding and reasoning |
 | `deepseek-ai/DeepSeek-V4.1-Flash` | DeepSeek V4.1 Flash, fast coding and reasoning with vision |
 
@@ -85,8 +84,8 @@ system messages into a single one for this provider.
 ```yaml
 agents:
   coder:
-    model: togetherai/Qwen/Qwen3-235B-A22B-Instruct-2507-tput
-    description: Code assistant using Qwen3 on Together AI
+    model: togetherai/deepseek-ai/DeepSeek-V4.1-Flash
+    description: Code assistant using DeepSeek on Together AI
     instruction: |
       You are an expert programmer.
       Write clean, well-documented code and follow language best practices.

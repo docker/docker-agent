@@ -215,6 +215,8 @@ remote MCP endpoints.
 | [`api-route.yaml`](api-route.yaml) | API Route multi-model gateway provider. |
 | [`atlascloud.yaml`](atlascloud.yaml) | Atlas Cloud open-model host (`atlascloud`). |
 | [`popnow.yaml`](popnow.yaml) | PopNow multi-vendor model API (`popnow`). |
+| [`synap402.yaml`](synap402.yaml) | Synap402 OpenAI-compatible multi-model API (`synap402`). |
+| [`martllm.yaml`](martllm.yaml) | MartLLM OpenAI-compatible multi-model API (`martllm`). |
 | [`baseten.yaml`](baseten.yaml) | Baseten cloud provider. |
 | [`daoxe.yaml`](daoxe.yaml) | DaoXE multi-model gateway provider. |
 | [`opper.yaml`](opper.yaml) | Opper multi-model gateway provider. |
@@ -247,6 +249,7 @@ remote MCP endpoints.
 | [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
 | [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |
+| [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

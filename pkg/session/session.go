@@ -180,6 +180,8 @@ type Item struct {
 	// Cost tracks the cost of operations associated with this item that
 	// don't produce a regular message (e.g., compaction/summarization).
 	Cost float64 `json:"cost,omitempty"`
+	// Unpriced reports that some or all of this item's cost is unknown.
+	Unpriced bool `json:"unpriced,omitempty"`
 
 	// Model names the model behind Cost for items that don't carry a
 	// regular message (e.g., compaction summaries), so cost-per-model
@@ -307,6 +309,14 @@ type Session struct {
 	// the now() and newID() accessors which fall back to real implementations.
 	clock func() time.Time `json:"-"`
 	idgen func() string    `json:"-"`
+
+	// inheritedCost holds the committed total inherited across a same-ID
+	// attachment handoff; inheritedCostOffset holds the portion of that total
+	// not represented in this session's current item history, so
+	// persistenceCostLocked preserves both the inherited total and any new
+	// costs billed after handoff. Protected by mu.
+	inheritedCost       float64 `json:"-"`
+	inheritedCostOffset float64 `json:"-"`
 
 	// ID is the unique identifier for the session
 	ID string `json:"id"`
@@ -1118,13 +1128,70 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 	s.Cost = cost
 }
 
+// InheritPersistedMetadata copies the metadata UpdateSession writes from src
+// onto s. A same-ID replacement cloned before those writes committed must not
+// persist its stale snapshot over them. Messages and identity stay put.
+func (s *Session) InheritPersistedMetadata(src *Session) {
+	if s == nil || src == nil || s == src {
+		return
+	}
+
+	src.mu.RLock()
+	titleState := src.titleStateLocked()
+	toolsApproved := src.ToolsApproved
+	safety := src.SafetyPolicy
+	prior := src.PriorSafetyPolicy
+	hideToolResults := src.HideToolResults
+	workingDir := src.WorkingDir
+	sendUserMessage := src.SendUserMessage
+	maxIterations := src.MaxIterations
+	inputTokens := src.InputTokens
+	outputTokens := src.OutputTokens
+	cost := src.persistenceCostLocked()
+	perms := src.Permissions.Clone()
+	attrs := maps.Clone(src.Attributes)
+	overrides := cloneStringMap(src.AgentModelOverrides)
+	customModels := slices.Clone(src.CustomModelsUsed)
+	evals := cloneEvalCriteria(src.Evals)
+	attached := slices.Clone(src.AttachedFiles)
+	instruction := cloneInstructionContext(src.InstructionContext)
+	parentID := src.ParentID
+	src.mu.RUnlock()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), titleState))
+	s.ToolsApproved = toolsApproved
+	s.SafetyPolicy = safety
+	s.PriorSafetyPolicy = prior
+	s.HideToolResults = hideToolResults
+	s.WorkingDir = workingDir
+	s.SendUserMessage = sendUserMessage
+	s.MaxIterations = maxIterations
+	// Starred is updated directly in the store (SetSessionStarred) rather than
+	// on the live session, so preserve the replacement's loaded value.
+	s.InputTokens = inputTokens
+	s.OutputTokens = outputTokens
+	s.Cost = cost
+	s.inheritedCost = cost
+	s.inheritedCostOffset = max(0, cost-s.totalCostLocked())
+	s.Permissions = perms
+	s.Attributes = attrs
+	s.AgentModelOverrides = overrides
+	s.CustomModelsUsed = customModels
+	s.Evals = evals
+	s.AttachedFiles = attached
+	s.InstructionContext = instruction
+	s.ParentID = parentID
+}
+
 // SyncCost records the session's total cost, sub-sessions included, in the
 // session-level field under s.mu and returns it, so that rows written from
 // this session carry the same cost the store was last told.
 func (s *Session) SyncCost() float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.totalCostLocked() + s.inheritedCostOffset
 	return s.Cost
 }
 
@@ -2148,6 +2215,23 @@ func (s *Session) TotalCost() float64 {
 	return s.totalCostLocked()
 }
 
+// HasUnpricedUsage reports whether the numeric total omits any recorded usage
+// with unknown pricing, including in sub-sessions.
+func (s *Session) HasUnpricedUsage() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, item := range s.Messages {
+		if item.Unpriced || (item.IsMessage() && item.Message.Message.Unpriced) ||
+			(item.AuxiliaryUsage != nil && item.AuxiliaryUsage.Cost == nil) ||
+			(item.Evaluation != nil && item.Evaluation.Cost == nil) ||
+			(item.IsSubSession() && item.SubSession.HasUnpricedUsage()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) totalCostLocked() float64 {
 	var cost float64
 	for _, item := range s.Messages {
@@ -2328,6 +2412,16 @@ func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.PriorSafetyPolicy
+}
+
+// RestoreSafetyState sets the safety policy and yolo-toggle memory atomically,
+// keeping ToolsApproved in sync.
+func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.SafetyPolicy = policy.Normalize()
+	s.PriorSafetyPolicy = prior.Normalize()
+	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
 }
 
 // ToggleYolo flips the session between Autonomous and the mode that was
@@ -2657,6 +2751,7 @@ func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
 		// rows may still carry) would pin a provider cache checkpoint on
 		// the wrong request.
 		msg.Cost = 0
+		msg.Unpriced = false
 		msg.CacheControl = false
 		msg.RetryOf = ""
 		messages = append(messages, msg)

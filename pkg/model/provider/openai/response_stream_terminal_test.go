@@ -89,6 +89,29 @@ func TestResponseStream_FailedReturnsError(t *testing.T) {
 	assert.Contains(t, err.Error(), "resp_789")
 }
 
+// A failed response is billed: its usage comes before the error, without a
+// finish reason that would make it look complete.
+func TestResponseStream_FailedReportsUsageFirst(t *testing.T) {
+	t.Parallel()
+
+	events := decodeEvents(t, []map[string]any{{
+		"type": "response.failed",
+		"response": map[string]any{
+			"id":     "resp_789",
+			"status": "failed",
+			"error":  map[string]any{"code": "server_error", "message": "upstream exploded"},
+			"usage":  map[string]any{"input_tokens": 10, "output_tokens": 7, "total_tokens": 17},
+		},
+	}})
+
+	a := newResponseStreamAdapter(&fakeEventStream{events: events}, true)
+	response, err := a.Recv()
+	require.NoError(t, err)
+	assert.Equal(t, chat.MessageStreamResponse{Usage: &chat.Usage{InputTokens: 10, OutputTokens: 7}}, response)
+	_, err = a.Recv()
+	require.ErrorContains(t, err, "upstream exploded")
+}
+
 func TestResponseStream_FailedOverloadedIsRetryable(t *testing.T) {
 	t.Parallel()
 

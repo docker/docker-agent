@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/docker/docker-agent/pkg/paths"
@@ -12,6 +13,10 @@ import (
 
 // tempHomeEnv marks a process tree that already runs with a temporary home.
 const tempHomeEnv = "TESTUTIL_TEMP_HOME"
+
+// envOverridePrefix is environment.EnvOverridePrefix, which cannot be imported
+// here: the tests of pkg/environment import this package.
+const envOverridePrefix = "DOCKER_AGENT_ENV_"
 
 // envValue is one environment variable assignment RunWithTempHome makes while
 // a suite runs.
@@ -22,8 +27,9 @@ type envValue struct {
 
 // RunWithTempHome runs a test suite with the home directory and the effective
 // cache root pointing at an empty temporary directory, so tests neither read
-// nor write the developer's configuration, data, or cache. Call it from
-// TestMain.
+// nor write the developer's configuration, data, or cache. It also unsets the
+// developer's DOCKER_AGENT_ENV_<NAME> overrides, which would win over the <NAME>
+// a test sets. Call it from TestMain.
 func RunWithTempHome(run func() int) int {
 	// A test binary re-executed as a helper keeps the home its parent gave it:
 	// helpers often exit without returning, which would leak their own.
@@ -52,6 +58,11 @@ func RunWithTempHome(run func() int) int {
 	}
 	for _, variable := range cacheVariables(runtime.GOOS, home) {
 		restores = append(restores, setenv(variable.name, variable.value))
+	}
+	for _, entry := range os.Environ() {
+		if name, _, _ := strings.Cut(entry, "="); strings.HasPrefix(name, envOverridePrefix) {
+			restores = append(restores, unsetenv(name))
+		}
 	}
 	defer func() {
 		for _, restore := range restores {
@@ -138,4 +149,13 @@ func setenv(name, value string) (restore func()) {
 			_ = os.Unsetenv(name)
 		}
 	}
+}
+
+// unsetenv unsets an environment variable and returns a function that restores it.
+func unsetenv(name string) (restore func()) {
+	restore = setenv(name, "")
+	if err := os.Unsetenv(name); err != nil {
+		panic(err)
+	}
+	return restore
 }

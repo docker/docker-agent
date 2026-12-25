@@ -1754,6 +1754,10 @@ type Toolset struct {
 	// MaxOutputBytes caps OpenAPI text output in bytes; nil defaults to 30000, 0 disables the cutoff.
 	MaxOutputBytes *int `json:"max_output_bytes,omitempty" yaml:"max_output_bytes,omitempty"`
 
+	// For the `openapi` tool - origins (scheme://host[:port]), besides the
+	// spec URL's, that receive the headers reading `${headers.NAME}`.
+	AllowedHeaderOrigins []string `json:"allowed_header_origins,omitempty" yaml:"allowed_header_origins,omitempty"`
+
 	// EscapeHTML restores legacy HTML escaping in fetch's multi-URL JSON results.
 	// Defaults to false; single-URL results are unaffected.
 	EscapeHTML *bool `json:"escape_html,omitempty" yaml:"escape_html,omitempty"`

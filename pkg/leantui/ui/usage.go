@@ -7,6 +7,7 @@ type UsageSnapshot struct {
 	ContextLimit        int64
 	Tokens              int64
 	Cost                float64
+	Unpriced            bool
 	CompactionThreshold float64
 }
 
@@ -77,6 +78,16 @@ func (u *UsageTracker) TotalCost() float64 {
 		total += usage.Cost
 	}
 	return total
+}
+
+// HasUnpricedUsage reports whether the aggregate cost omits any unpriced usage.
+func (u *UsageTracker) HasUnpricedUsage() bool {
+	for _, usage := range u.bySession {
+		if usage.Unpriced {
+			return true
+		}
+	}
+	return false
 }
 
 // Active returns the usage of the session whose context the footer should show:

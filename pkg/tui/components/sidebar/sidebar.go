@@ -554,6 +554,7 @@ func (m *model) SetTokenUsage(event *runtime.TokenUsageEvent) {
 			snapshot.ContextLimit = prev.ContextLimit
 			snapshot.CompactionThreshold = prev.CompactionThreshold
 			snapshot.restored = prev.restored
+			snapshot.Unpriced = snapshot.Unpriced || prev.Unpriced
 		}
 	}
 	m.sessionUsage[event.SessionID] = snapshot
@@ -1116,14 +1117,16 @@ func (m *model) LoadFromSession(sess *session.Session) {
 	// Use TotalCost to include sub-session costs (handles older sessions
 	// where the parent's Cost field did not include sub-session costs).
 	totalCost := sess.TotalCost()
+	unpriced := sess.HasUnpricedUsage()
 
 	// Load token usage from session
-	if sess.InputTokens > 0 || sess.OutputTokens > 0 || totalCost > 0 {
+	if sess.InputTokens > 0 || sess.OutputTokens > 0 || totalCost > 0 || unpriced {
 		m.sessionUsage[sess.ID] = &sessionUsage{restored: true, Usage: runtime.Usage{
 			InputTokens:   sess.InputTokens,
 			OutputTokens:  sess.OutputTokens,
 			ContextLength: sess.InputTokens + sess.OutputTokens,
 			Cost:          totalCost,
+			Unpriced:      unpriced,
 		}}
 	}
 
@@ -2046,6 +2049,7 @@ type usageStats struct {
 	contextPct   string
 	contextLevel styles.ContextGaugeLevel
 	totalCost    float64
+	unpriced     bool
 	sessionCount int
 }
 
@@ -2053,6 +2057,7 @@ func (m *model) computeUsageStats() usageStats {
 	var s usageStats
 	for _, usage := range m.sessionUsage {
 		s.totalCost += usage.Cost
+		s.unpriced = s.unpriced || usage.Unpriced
 		s.sessionCount++
 	}
 	s.tokens, _ = m.activeSessionTokens()
@@ -2096,6 +2101,9 @@ func (m *model) tokenUsageLine() string {
 	m.usageContextSegWidth = lipgloss.Width(line)
 
 	line += " " + styles.TabAccentStyle.Render(toolcommon.FormatCostUSD(s.totalCost))
+	if s.unpriced {
+		line += " " + styles.WarningStyle.Render("+ unpriced")
+	}
 	if s.sessionCount > 1 {
 		line += " " + styles.MutedStyle.Render(fmt.Sprintf("(%d sub-sessions)", s.sessionCount-1))
 	}

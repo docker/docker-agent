@@ -203,6 +203,36 @@ func TestMergeAcceptsUntypedSlices(t *testing.T) {
 	assert.Equal(t, other{}, merged[1])
 }
 
+func TestMergePreservesContentStreamIDs(t *testing.T) {
+	t.Parallel()
+
+	for _, kind := range []string{"text", "reasoning"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+
+			makeEvent := func(streamID, content string) runtime.Event {
+				agent := runtime.AgentContext{AgentName: "agent"}
+				if kind == "reasoning" {
+					return &runtime.AgentChoiceReasoningEvent{StreamID: streamID, Content: content, SessionID: "session", AgentContext: agent}
+				}
+				return &runtime.AgentChoiceEvent{StreamID: streamID, Content: content, SessionID: "session", AgentContext: agent}
+			}
+
+			got := Merge([]runtime.Event{
+				makeEvent("child", "child "), makeEvent("child", "reply"),
+				makeEvent("parent", "parent "), makeEvent("parent", "continues"),
+				makeEvent("", "legacy "), makeEvent("", "reply"),
+			})
+
+			require.Equal(t, []runtime.Event{
+				makeEvent("child", "child reply"),
+				makeEvent("parent", "parent continues"),
+				makeEvent("", "legacy reply"),
+			}, got)
+		})
+	}
+}
+
 // BenchmarkMergeAgentChoice measures merging a typical window's worth of
 // streaming chunks. Repeated `merged.Content + next.Content` would be O(N^2)
 // in the chunk count; the strings.Builder version is O(N).

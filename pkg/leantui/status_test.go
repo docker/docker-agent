@@ -194,3 +194,83 @@ func TestSessionCompactionDrivesGaugeState(t *testing.T) {
 	assert.NotContains(t, out, "compacting…")
 	assert.Contains(t, out, "90%")
 }
+
+func TestTokenUsageFooterRetainsUnpriced(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	ctx := t.Context()
+	record := func(id string, cost float64, unpriced bool) {
+		m.handleEvent(ctx, runtime.NewTokenUsageEvent(id, "agent", &runtime.Usage{
+			Cost: cost, Unpriced: unpriced,
+		}))
+	}
+	check := func(cost float64, unpriced bool) {
+		t.Helper()
+		assert.InDelta(t, cost, m.status.Cost, 0.0001)
+		assert.Equal(t, unpriced, strings.Contains(ui.RenderContext(m.status), "+ unpriced"))
+	}
+
+	// Before session usage exists, side work supplies the footer.
+	record("", 0, true)
+	check(0, true)
+
+	m.handleEvent(ctx, runtime.StreamStarted("root", "root"))
+	record("root", 0.10, true)
+	check(0.10, true)
+
+	// Starting a child before its first usage event must retain the root marker.
+	m.handleEvent(ctx, runtime.StreamStarted("child", "developer"))
+	check(0.10, true)
+	record("child", 0.05, false)
+	check(0.15, true)
+
+	record("root", 0.10, false)
+	check(0.15, false)
+	record("child", 0.05, true)
+	check(0.15, true)
+	m.handleEvent(ctx, runtime.StreamStopped("child", "developer", "normal"))
+	check(0.15, true)
+
+	// Empty-session usage cannot override the recorded session totals.
+	record("", 0, false)
+	check(0.15, true)
+	record("child", 0.05, false)
+	check(0.15, false)
+	record("root", 0.10, true)
+	check(0.15, true)
+
+	m.resetConversation()
+	check(0, false)
+	record("new", 0, false)
+	check(0, false)
+}
+
+func TestSessionUsageFooterIncludesSideUsageKnownness(t *testing.T) {
+	t.Parallel()
+	zero := 0.0
+	for _, kind := range []string{"auxiliary", "evaluation"} {
+		for _, tc := range []struct {
+			name     string
+			cost     *float64
+			unpriced bool
+		}{
+			{"unknown", nil, true},
+			{"free", &zero, false},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				m := bareModel(24)
+				sess := session.New()
+				sess.Messages = append(sess.Messages, leantuiCostItem("root", 0.25))
+				switch kind {
+				case "auxiliary":
+					sess.AddAuxiliaryUsage(&session.AuxiliaryUsage{ID: "side", Cost: tc.cost})
+				case "evaluation":
+					sess.AddEvaluation(&session.Evaluation{ID: "eval", Cost: tc.cost})
+				}
+				m.handleEvent(t.Context(), runtime.NewTokenUsageEvent(sess.ID, "root", runtime.SessionUsage(sess, 10_000)))
+				assert.InDelta(t, 0.25, m.status.Cost, 0.0001)
+				assert.Equal(t, tc.unpriced, strings.Contains(ui.RenderContext(m.status), "+ unpriced"))
+			})
+		}
+	}
+}

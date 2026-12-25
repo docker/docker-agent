@@ -10,10 +10,10 @@ import (
 
 const protectedDACL = windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION
 
-// preparePrivate gives dir a protected DACL granting access to the current
+// preparePrivateDir gives dir a protected DACL granting access to the current
 // user only. os.Chmod only toggles the read-only attribute on Windows; files
 // SQLite creates in dir inherit this DACL instead of the parent's.
-func preparePrivate(dir, dbPath string) error {
+func preparePrivateDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -31,6 +31,14 @@ func preparePrivate(dir, dbPath string) error {
 	}
 	if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT, protectedDACL, nil, nil, acl, nil); err != nil {
 		return fmt.Errorf("set directory ACL: %w", err)
+	}
+	return nil
+}
+
+func preparePrivateFiles(dbPath string) error {
+	acl, err := ownerOnlyACL()
+	if err != nil {
+		return err
 	}
 	// Files from an earlier run may carry explicit ACEs that inheritance doesn't replace.
 	for _, p := range sqliteFiles(dbPath) {

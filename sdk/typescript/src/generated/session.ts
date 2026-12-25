@@ -112,6 +112,7 @@ export interface Item {
   summary?: string;
   first_kept_entry?: number;
   cost?: number;
+  unpriced?: boolean;
   model?: string;
   usage?: Usage;
   compaction?: CompactionResult;

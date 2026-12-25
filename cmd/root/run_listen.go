@@ -41,24 +41,65 @@ func (f *runExecFlags) recallCoordinatorOpt(ctx context.Context, rt runtime.Runt
 	if !exposed {
 		sm = server.NewSessionManager(ctx, nil, rt.SessionStore(), 0, &f.runConfig, server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot))
 	}
-	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
-	return withCoordinator(sm, attachment, sess, exposed), attachment.Detach
+	return bindCoordinator(ctx, sm, rt, sess, exposed)
 }
 
-func withCoordinator(sm *server.SessionManager, attachment *server.RuntimeAttachment, sess *session.Session, exposed bool) app.Opt {
-	return func(a *app.App) {
-		app.WithStreamGuard(attachment)(a)
+func bindCoordinator(ctx context.Context, sm *server.SessionManager, rt runtime.Runtime, sess *session.Session, exposed bool) (app.Opt, func()) {
+	var mu sync.Mutex
+	current := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+
+	wire := func(attachment *server.RuntimeAttachment, a *app.App) {
+		a.SetStreamGuard(attachment)
 		if exposed {
-			registerAppEventSource(sm, sess.ID, a)
+			registerAppEventSource(attachment, a)
 		}
-		sm.RegisterFollowUpInjector(sess.ID, a.InjectUserMessage)
+		attachment.RegisterFollowUpInjector(a.InjectUserMessage)
 	}
+
+	opt := func(a *app.App) {
+		mu.Lock()
+		att := current
+		mu.Unlock()
+		if att != nil {
+			wire(att, a)
+		}
+		app.WithOnSessionChange(func(changeCtx context.Context, a *app.App, newSess *session.Session) {
+			if newSess == nil {
+				return
+			}
+			mu.Lock()
+			prev := current
+			current = nil
+			mu.Unlock()
+			if prev != nil {
+				prev.Detach()
+			}
+			// The cancelled turn may still be unwinding on this runtime.
+			next := sm.AttachRuntimeAfter(changeCtx, newSess.ID, rt, newSess, prev)
+			mu.Lock()
+			current = next
+			mu.Unlock()
+			wire(next, a)
+		})(a)
+	}
+
+	detach := func() {
+		mu.Lock()
+		att := current
+		current = nil
+		mu.Unlock()
+		if att != nil {
+			att.Detach()
+		}
+	}
+
+	return opt, detach
 }
 
 // registerAppEventSource exposes an App's runtime events on the control
 // plane's per-session event log (GET /api/sessions/:id/events).
-func registerAppEventSource(sm *server.SessionManager, sessionID string, a *app.App) {
-	sm.RegisterEventSource(sessionID, func(ctx context.Context, send func(any)) {
+func registerAppEventSource(attachment *server.RuntimeAttachment, a *app.App) {
+	attachment.RegisterEventSource(func(ctx context.Context, send func(any)) {
 		a.SubscribeReliable(ctx, func(msg tea.Msg) {
 			if ev, ok := msg.(runtime.Event); ok {
 				send(ev)
@@ -79,11 +120,11 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 	}
 
 	sm := server.NewSessionManager(ctx, nil, rt.SessionStore(), 0, &f.runConfig, server.WithSessionWorkingDirRoot(f.sessionWorkingDirRoot))
-	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
 	// Publish the serving manager so sessions spawned later (TUI tabs) attach
 	// to it too (see recallCoordinatorOpt). Set before the TUI starts, so no
 	// spawn can race it.
 	f.listenSM = sm
+	opt, detach := bindCoordinator(ctx, sm, rt, sess, true)
 
 	ln, err := server.Listen(ctx, f.listenAddr)
 	if err != nil {
@@ -117,7 +158,7 @@ func (f *runExecFlags) startSessionCoordinator(ctx context.Context, out *cli.Pri
 		}
 	}()
 
-	return withCoordinator(sm, attachment, sess, true), attachment.Detach, nil
+	return opt, detach, nil
 }
 
 // detachOnClose runs detach before cleanup, once, so a closed tab stops being
