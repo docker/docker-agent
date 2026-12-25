@@ -35,7 +35,9 @@ type Config struct {
 	App        *app.App
 	WorkingDir string
 	Cleanup    func()
-	History    *history.History
+	// OnExit is called once before Cleanup on an intentional quit, never on ctx cancellation.
+	OnExit  func()
+	History *history.History
 
 	FirstMessage           *string
 	FirstMessageAttachment string
@@ -156,9 +158,11 @@ func Run(ctx context.Context, cfg Config) error {
 	defer probeTimer.Stop()
 	m.publishProgramStatus()
 	m.render()
+	var canceled bool
 	for !m.quitting {
 		select {
 		case <-loopCtx.Done():
+			canceled = true
 			m.quitting = true
 		case <-probeTimer.C:
 			m.programStatusProbe = false
@@ -206,6 +210,9 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 	}
 
+	if !canceled && cfg.OnExit != nil {
+		cfg.OnExit()
+	}
 	m.renderFinal()
 	if cfg.Cleanup != nil {
 		cfg.Cleanup()
