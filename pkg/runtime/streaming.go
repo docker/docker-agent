@@ -428,12 +428,6 @@ mainLoop:
 						}
 					}
 				}
-				// Short-circuit only when the chunk carried nothing but tool call
-				// deltas. If it also carries a terminal finish reason, fall through
-				// so the early return below sees the freshly accumulated call.
-				if choice.FinishReason == "" {
-					continue
-				}
 			}
 
 			// Text in a terminal chunk belongs to the answer too: some

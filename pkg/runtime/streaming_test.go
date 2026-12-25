@@ -2,22 +2,159 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/fake"
+	"github.com/docker/docker-agent/pkg/model/provider/openai"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
+
+func TestRunStream_ChatCompletionsMixedToolDelta(t *testing.T) {
+	t.Parallel()
+
+	const (
+		text  = `"content":"BODYXYZ","reasoning_content":"THINKXYZ"`
+		call  = `"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]`
+		mixed = text + "," + call
+		tail  = `data: {"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}` + "\n\ndata: [DONE]\n\n"
+	)
+	chunk := func(delta, finish string) string {
+		return `data: {"object":"chat.completion.chunk","choices":[{"index":0,"delta":{` + delta + `},"finish_reason":` + finish + `}]}` + "\n\n"
+	}
+	finish := chunk("", `"tool_calls"`)
+	for _, tc := range []struct {
+		name string
+		sse  string
+		want chat.FinishReason
+	}{
+		{"split", chunk(text, "null") + chunk(call, "null") + finish, chat.FinishReasonToolCalls},
+		{"mixed", chunk(mixed, "null") + finish, chat.FinishReasonToolCalls},
+		{"explicit tool_calls", chunk(mixed, `"tool_calls"`), chat.FinishReasonToolCalls},
+		{"held stop", chunk(mixed, `"stop"`), chat.FinishReasonToolCalls},
+		{"held length", chunk(mixed, `"length"`), chat.FinishReasonLength},
+		{"held refusal", chunk(mixed, `"content_filter"`), chat.FinishReasonRefusal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var requests, runs atomic.Int32
+			var next struct {
+				Messages []chat.Message `json:"messages"`
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+				sse := chunk(`"content":"ENDXYZ"`, `"stop"`)
+				switch requests.Add(1) {
+				case 1:
+					sse = tc.sse
+				case 2:
+					assert.NoError(t, json.NewDecoder(req.Body).Decode(&next))
+				}
+				writer.Header().Set("Content-Type", "text/event-stream")
+				resp := &http.Response{Body: io.NopCloser(strings.NewReader(sse + tail))}
+				assert.NoError(t, fake.SimulatedStreamCopy(echo.New().NewContext(req, writer), resp, 0))
+			}))
+			t.Cleanup(srv.Close)
+
+			ctx := t.Context()
+			client, err := openai.NewClient(ctx, &latest.ModelConfig{
+				Provider: "openai", Model: "gpt-4o", BaseURL: srv.URL,
+				ProviderOpts: map[string]any{"api_type": "openai_chatcompletions"},
+			}, environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}))
+			require.NoError(t, err)
+			lookup := tools.Tool{
+				Name: "lookup",
+				Handler: func(_ context.Context, call tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+					runs.Add(1)
+					assert.Equal(t, "call_1", call.ID)
+					assert.Equal(t, "{}", call.Function.Arguments)
+					return tools.ResultSuccess("TOOLXYZ"), nil
+				},
+			}
+			root := agent.New("root", "test", agent.WithModel(client), agent.WithToolSets(newStubToolSet(nil, []tools.Tool{lookup}, nil)))
+			store := durableStore(t)
+			rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root)), WithSessionStore(store),
+				WithModelStore(mockModelStore{}), WithSessionCompaction(false))
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
+
+			sess := session.New(session.WithUserMessage("hi"), session.WithToolsApproved(true))
+			events := drainRunStream(t, rt, sess)
+			srv.Close()
+			requireNoErrorEvents(t, events)
+			var content, reasoning, partial, retracted []string
+			for _, event := range events {
+				switch ev := event.(type) {
+				case *AgentChoiceEvent:
+					content = append(content, ev.Content)
+				case *AgentChoiceReasoningEvent:
+					reasoning = append(reasoning, ev.Content)
+				case *PartialToolCallEvent:
+					partial = append(partial, ev.ToolCall.ID)
+				case *ToolCallsRetractedEvent:
+					assert.Equal(t, partial, ev.ToolCallIDs)
+					retracted = append(retracted, ev.ToolCallIDs...)
+				}
+			}
+			assert.Equal(t, []string{"THINKXYZ"}, reasoning)
+			assert.Equal(t, []string{"call_1"}, partial)
+
+			reloaded, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			messages := reloaded.GetAllMessages()
+			require.GreaterOrEqual(t, len(messages), 2)
+			first := messages[1].Message
+			assert.Equal(t, chat.MessageRoleAssistant, first.Role)
+			assert.Equal(t, "BODYXYZ", first.Content)
+			assert.Equal(t, "THINKXYZ", first.ReasoningContent)
+			assert.Equal(t, tc.want, first.FinishReason)
+			require.NotNil(t, first.Usage)
+			assert.Equal(t, int64(3), first.Usage.OutputTokens)
+			if tc.want != chat.FinishReasonToolCalls {
+				assert.Equal(t, []string{"BODYXYZ"}, content)
+				assert.Equal(t, []string{"call_1"}, retracted)
+				assert.Empty(t, first.ToolCalls)
+				assert.Zero(t, runs.Load())
+				assert.Equal(t, int32(1), requests.Load())
+				return
+			}
+
+			assert.Equal(t, []string{"BODYXYZ", "ENDXYZ"}, content)
+			assert.Empty(t, retracted)
+			assert.Equal(t, int32(1), runs.Load())
+			require.Len(t, first.ToolCalls, 1)
+			assert.Equal(t, "call_1", first.ToolCalls[0].ID)
+			assert.Equal(t, "{}", first.ToolCalls[0].Function.Arguments)
+			require.Equal(t, int32(2), requests.Load())
+			require.GreaterOrEqual(t, len(next.Messages), 2)
+			assistant, result := next.Messages[len(next.Messages)-2], next.Messages[len(next.Messages)-1]
+			assert.Equal(t, chat.MessageRoleAssistant, assistant.Role)
+			assert.Equal(t, "BODYXYZ", assistant.Content)
+			assert.Equal(t, chat.MessageRoleTool, result.Role)
+			assert.Equal(t, "call_1", result.ToolCallID)
+			assert.Equal(t, "TOOLXYZ", result.Content)
+		})
+	}
+}
 
 // AddMedia appends a chunk carrying a generated-media delta (e.g. an inline
 // image blob), the way the Gemini adapter surfaces InlineData parts. name may
