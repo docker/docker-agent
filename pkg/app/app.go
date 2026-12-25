@@ -263,6 +263,14 @@ func (a *App) Start(ctx context.Context) {
 			a.runtime.OnBackgroundEvent(func(event runtime.Event) { a.sendEvent(backgroundCtx, event) })
 		}
 
+		if sink, ok := a.runtime.(interface {
+			OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent))
+		}); ok {
+			sink.OnBackgroundBudgetWarning(func(origin context.Context, event *runtime.WarningEvent) {
+				a.sendEvent(context.WithoutCancel(origin), event)
+			})
+		}
+
 		// Forward elicitation requests raised anywhere in the runtime —
 		// including background-job (run_background_agent) sub-sessions whose
 		// RunStream has no live UI reading its own events channel — so they

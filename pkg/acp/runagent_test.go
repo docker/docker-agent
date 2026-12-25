@@ -24,6 +24,7 @@ import (
 
 	agentpkg "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -33,6 +34,7 @@ import (
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
@@ -1386,4 +1388,48 @@ func TestRunAgent_ContextCancellationStopsEventLoop(t *testing.T) {
 
 func (f *fakeRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
 	return "", nil
+}
+
+func TestRunAgentBackgroundBudgetWarning(t *testing.T) {
+	t.Parallel()
+	f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+	provider := func(id string, tokens int64) *mockProvider {
+		return &mockProvider{id: modelsdev.NewID("test", id), stream: &mockStream{responses: []chat.MessageStreamResponse{
+			{Choices: []chat.MessageStreamChoice{{Index: 0, Delta: chat.MessageDelta{Content: "reply"}}}},
+			{Choices: []chat.MessageStreamChoice{{Index: 0, FinishReason: chat.FinishReasonStop}}, Usage: &chat.Usage{InputTokens: tokens}},
+		}}}
+	}
+	worker := agentpkg.New("worker", "Worker", agentpkg.WithModel(provider("worker", 20)))
+	root := agentpkg.New("root", "Root", agentpkg.WithModel(provider("root", 80)), agentpkg.WithSubAgents(worker))
+	tm := team.New(team.WithAgents(root, worker))
+	rt, err := runtime.NewLocalRuntime(t.Context(), tm, runtime.WithSessionCompaction(false), runtime.WithBudget(&latest.BudgetConfig{MaxTokens: 100}), runtime.WithModelStore(budgetWarningModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	f.sess.rt = rt
+	f.sess.team = tm
+	// Exactly the detached callback ACP installs on a loaded session.
+	rt.OnBackgroundEvent(f.sess.retainUsage)
+	f.sess.sess.AddMessage(session.UserMessage("start"))
+	require.NoError(t, f.runAgent(t.Context(), f.sess))
+	result := rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "worker", Task: "do work", ParentSession: f.sess.sess})
+	require.Empty(t, result.ErrMsg)
+	f.sess.sess.AddMessage(session.UserMessage("continue"))
+	require.ErrorContains(t, f.runAgent(t.Context(), f.sess), "budget_exceeded")
+	var warnings int
+	for _, update := range f.sessionUpdates(t) {
+		if update.AgentMessageChunk != nil && update.AgentMessageChunk.Content.Text != nil && strings.Contains(agentMessageText(t, update), "Warning: Approaching the configured budget.max_tokens limit") {
+			warnings++
+		}
+	}
+	assert.Equal(t, 1, warnings)
+}
+
+type budgetWarningModelStore struct{ runtime.ModelStore }
+
+func (budgetWarningModelStore) GetModel(context.Context, modelsdev.ID) (*modelsdev.Model, error) {
+	return &modelsdev.Model{Limit: modelsdev.Limit{Context: 100_000}, Cost: &modelsdev.Cost{}}, nil
+}
+
+func (budgetWarningModelStore) GetDatabase(context.Context) (*modelsdev.Database, error) {
+	return &modelsdev.Database{}, nil
 }

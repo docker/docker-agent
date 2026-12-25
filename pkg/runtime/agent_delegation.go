@@ -473,6 +473,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 // runtime never mutates the shared currentAgent state.
 func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
 	ctx = withBackgroundAgent(ctx)
+	ctx = context.WithValue(ctx, backgroundBudgetOwnerKey{}, backgroundBudgetOwner{runtime: r.root(), sessionID: parent.Root().ID})
 	var s *session.Session
 	defer func() {
 		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)

@@ -25,11 +25,13 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 const testWorkspaceRoot = "/srv/agui-workspace"
@@ -441,4 +443,52 @@ func render(events []wireEvent) []string {
 		out = append(out, line.String())
 	}
 	return out
+}
+
+func TestAGUIBackgroundBudgetWarning(t *testing.T) {
+	t.Parallel()
+	replies := func(tokens int64) []chat.MessageStreamResponse {
+		res := text("reply")
+		res[len(res)-1].Usage = &chat.Usage{InputTokens: tokens}
+		return res
+	}
+	worker := dagent.New("worker", "Worker", dagent.WithModel(script(replies(20))))
+	root := dagent.New("root", "Root", dagent.WithModel(script(replies(80))), dagent.WithSubAgents(worker))
+	rt, err := runtime.NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), runtime.WithSessionCompaction(false), runtime.WithBudget(&latest.BudgetConfig{MaxTokens: 100}), runtime.WithModelStore(budgetWarningModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	sess := session.New(session.WithUserMessage("start"))
+	srv := &server{}
+	initial := srv.startRun(t.Context(), rt, sess, func() {})
+	for range initial.events {
+	}
+	initial.cancel()
+	// startRun installed AG-UI's real onClosed filter. It must not own warnings.
+	result := rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "worker", Task: "do work", ParentSession: sess})
+	require.Empty(t, result.ErrMsg)
+	sess.AddMessage(session.UserMessage("continue"))
+	run := srv.startRun(t.Context(), rt, sess, func() {})
+	defer run.cancel()
+	translator := newTranslator(sess.ID, "thread", "run")
+	warnings := 0
+	for event := range run.events {
+		for _, translated := range translator.translate(event) {
+			data, err := json.Marshal(translated)
+			require.NoError(t, err)
+			if bytes.Contains(data, []byte("docker-agent.warning")) && bytes.Contains(data, []byte("budget.max_tokens")) {
+				warnings++
+			}
+		}
+	}
+	require.Equal(t, 1, warnings)
+}
+
+type budgetWarningModelStore struct{ runtime.ModelStore }
+
+func (budgetWarningModelStore) GetModel(context.Context, modelsdev.ID) (*modelsdev.Model, error) {
+	return &modelsdev.Model{Limit: modelsdev.Limit{Context: 100_000}, Cost: &modelsdev.Cost{}}, nil
+}
+
+func (budgetWarningModelStore) GetDatabase(context.Context) (*modelsdev.Database, error) {
+	return &modelsdev.Database{}, nil
 }

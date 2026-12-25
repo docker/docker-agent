@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,10 +22,12 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 type budgetObservingProvider struct {
 	soRecordingProvider
+
 	flags []bool
 }
 
@@ -250,4 +253,238 @@ func TestBudgetCostWarningThresholdRounding(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBudgetWarningCompactionFirst(t *testing.T) {
+	t.Parallel()
+	primary := &queueProvider{id: "test/primary", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("initial reply").AddStopWithUsage(80, 0).Build(),
+	}}
+	summary := &queueProvider{id: "test/summary", streams: []chat.MessageStream{
+		newStreamBuilder().AddContent("summary").AddStopWithUsage(20, 0).Build(),
+	}}
+	root := agent.New("root", "test", agent.WithModel(primary), agent.WithCompactionModel(summary))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("hi"))
+	require.Empty(t, budgetWarnings(runAndCollect(t, rt, sess)))
+	sink := &collectSink{}
+	rt.Summarize(t.Context(), sess, "", sink)
+	warnings := budgetWarnings(sink.events)
+	if assert.Len(t, warnings, 1) {
+		assert.Equal(t, sess.ID, warnings[0].SessionID)
+	}
+	sess.AddMessage(session.UserMessage("continue"))
+	events := runAndCollect(t, rt, sess)
+	assert.Empty(t, budgetWarnings(events))
+	assert.True(t, slices.ContainsFunc(events, func(event Event) bool { _, ok := event.(*BudgetExceededEvent); return ok }))
+	assert.Empty(t, primary.streams)
+	assert.Empty(t, summary.streams)
+}
+
+func TestBudgetWarningBackgroundFirst(t *testing.T) {
+	t.Parallel()
+	for _, callback := range []bool{false, true} {
+		name := "foreground stream"
+		if callback {
+			name = "background callback"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			primary := &queueProvider{id: "test/primary", streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("initial reply").AddStopWithUsage(80, 0).Build(),
+			}}
+			workerModel := &queueProvider{id: "test/worker", streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("worker reply").AddStopWithUsage(20, 0).Build(),
+			}}
+			worker := agent.New("worker", "Worker", agent.WithModel(workerModel))
+			root := agent.New("root", "Root", agent.WithModel(primary), agent.WithSubAgents(worker))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+			sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("hi"))
+			require.Empty(t, budgetWarnings(runAndCollect(t, rt, sess)))
+			var forwarded []Event
+			if callback {
+				rt.OnBackgroundBudgetWarning(func(_ context.Context, warning *WarningEvent) { forwarded = append(forwarded, warning) })
+			}
+			result := rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "worker", Task: "do work", ParentSession: sess})
+			require.Empty(t, result.ErrMsg)
+			sess.AddMessage(session.UserMessage("continue"))
+			events := runAndCollect(t, rt, sess)
+			var warnings []*WarningEvent
+			if callback {
+				warnings = budgetWarnings(forwarded)
+				assert.Empty(t, budgetWarnings(events))
+			} else {
+				warnings = budgetWarnings(events)
+			}
+			if assert.Len(t, warnings, 1) {
+				assert.Equal(t, sess.ID, warnings[0].SessionID)
+			}
+			assert.True(t, slices.ContainsFunc(events, func(event Event) bool { _, ok := event.(*BudgetExceededEvent); return ok }))
+			assert.Empty(t, primary.streams)
+			assert.Empty(t, workerModel.streams)
+		})
+	}
+}
+
+func budgetWarnings(events []Event) []*WarningEvent {
+	var warnings []*WarningEvent
+	for _, event := range events {
+		if warning, ok := event.(*WarningEvent); ok && strings.Contains(warning.Message, "budget.max_tokens") {
+			warnings = append(warnings, warning)
+		}
+	}
+	return warnings
+}
+
+func TestBudgetWarningFilteredBackgroundCallback(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"acp usage", "agui closure"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			primary := &queueProvider{id: "test/primary", streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("initial reply").AddStopWithUsage(80, 0).Build(),
+			}}
+			workerModel := &queueProvider{id: "test/worker", streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("worker reply").AddStopWithUsage(20, 0).Build(),
+			}}
+			worker := agent.New("worker", "Worker", agent.WithModel(workerModel))
+			root := agent.New("root", "Root", agent.WithModel(primary), agent.WithSubAgents(worker))
+			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, rt.Close()) })
+			sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("hi"))
+			require.Empty(t, budgetWarnings(runAndCollect(t, rt, sess)))
+			var retained []Event
+			// These are the event-type filters in ACP retainUsage and AG-UI onClosed.
+			rt.OnBackgroundEvent(func(event Event) {
+				if kind == "acp usage" {
+					if _, ok := event.(*TokenUsageEvent); ok {
+						retained = append(retained, event)
+					}
+				} else if _, ok := event.(*ElicitationClosedEvent); ok {
+					retained = append(retained, event)
+				}
+			})
+			require.Empty(t, rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "worker", Task: "do work", ParentSession: sess}).ErrMsg)
+			sess.AddMessage(session.UserMessage("continue"))
+			events := runAndCollect(t, rt, sess)
+			assert.Empty(t, budgetWarnings(retained))
+			warnings := budgetWarnings(events)
+			if assert.Len(t, warnings, 1) {
+				assert.Equal(t, sess.ID, warnings[0].SessionID)
+			}
+			assert.True(t, slices.ContainsFunc(events, func(event Event) bool { _, ok := event.(*BudgetExceededEvent); return ok }))
+		})
+	}
+}
+
+func TestBudgetWarningBeforeBackgroundCollector(t *testing.T) {
+	t.Parallel()
+	primary := &queueProvider{id: "test/primary", streams: []chat.MessageStream{newStreamBuilder().AddContent("initial reply").AddStopWithUsage(79, 0).Build()}}
+	workerModel := &queueProvider{id: "test/worker", streams: []chat.MessageStream{
+		newStreamBuilder().AddToolCallName("call1", "unknown_tool").AddToolCallArguments("call1", "{}").AddToolCallStopWithUsage(1, 0).Build(),
+		newStreamBuilder().AddContent("worker reply").AddStopWithUsage(20, 0).Build(),
+	}}
+	worker := agent.New("worker", "Worker", agent.WithModel(workerModel))
+	root := agent.New("root", "Root", agent.WithModel(primary), agent.WithSubAgents(worker))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("hi"))
+	require.Empty(t, budgetWarnings(runAndCollect(t, rt, sess)))
+	collectorBlocked := make(chan struct{})
+	releaseCollector := make(chan struct{})
+	var blockOnce sync.Once
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCollector) }) }
+	defer release()
+	rt.OnBackgroundEvent(func(event Event) {
+		if _, ok := event.(*TokenUsageEvent); ok {
+			blockOnce.Do(func() { close(collectorBlocked); <-releaseCollector })
+		}
+	})
+	done := make(chan *agenttool.RunResult, 1)
+	go func() {
+		done <- rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "worker", Task: "do work", ParentSession: sess})
+	}()
+	select {
+	case <-collectorBlocked:
+	case <-time.After(10 * time.Second):
+		t.Fatal("collector did not block")
+	}
+	require.Eventually(t, func() bool { return rt.currentBudget().trackers[runBudgetName].snapshot().Tokens == 100 }, 10*time.Second, 10*time.Millisecond, "background model completes while collector is blocked before delivering its warning")
+	sess.AddMessage(session.UserMessage("continue"))
+	events := runAndCollect(t, rt, sess)
+	warnings := budgetWarnings(events)
+	if assert.Len(t, warnings, 1) {
+		assert.Equal(t, sess.ID, warnings[0].SessionID)
+	}
+	assert.True(t, slices.ContainsFunc(events, func(event Event) bool { _, ok := event.(*BudgetExceededEvent); return ok }))
+	release()
+	select {
+	case result := <-done:
+		require.Empty(t, result.ErrMsg)
+	case <-time.After(10 * time.Second):
+		t.Fatal("child did not finish")
+	}
+	sess.AddMessage(session.UserMessage("continue again"))
+	assert.Empty(t, budgetWarnings(runAndCollect(t, rt, sess)), "collector cannot duplicate already delivered warning")
+}
+
+// The CLI --exec consumer has one foreground stream and no detached callback.
+// Let a real asynchronous run_background_agent take the threshold while the
+// foreground's final model call is in flight, then finish without another turn.
+func TestBudgetWarningSingleForegroundStream(t *testing.T) {
+	t.Parallel()
+	rootStarted := make(chan struct{})
+	releaseRoot := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRoot) }) }
+	defer release()
+	rootModel := &stepProvider{id: "test/root", steps: []providerStep{
+		{stream: newStreamBuilder().AddToolCallName("dispatch", agenttool.ToolNameRunBackgroundAgent).AddToolCallArguments("dispatch", `{"agent":"worker","task":"work"}`).AddToolCallStopWithUsage(79, 0).Build()},
+		{started: rootStarted, release: releaseRoot, stream: newStreamBuilder().AddContent("foreground reply").AddStopWithUsage(0, 0).Build()},
+	}}
+	workerModel := &stepProvider{id: "test/worker", steps: []providerStep{
+		{release: rootStarted, stream: newStreamBuilder().AddToolCallName("call1", "unknown_tool").AddToolCallArguments("call1", "{}").AddToolCallStopWithUsage(1, 0).Build()},
+		{stream: newStreamBuilder().AddContent("worker reply").AddStopWithUsage(20, 0).Build()},
+	}}
+	worker := agent.New("worker", "Worker", agent.WithModel(workerModel))
+	root := agent.New("root", "Root", agent.WithModel(rootModel), agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+	sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("start"), session.WithToolsApproved(true))
+	eventsDone := make(chan []Event, 1)
+	go func() {
+		var events []Event
+		for event := range rt.RunStream(t.Context(), sess) {
+			events = append(events, event)
+		}
+		eventsDone <- events
+	}()
+	select {
+	case <-rootStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("foreground model did not start")
+	}
+	require.Eventually(t, func() bool { return rt.currentBudget().trackers[runBudgetName].snapshot().Tokens == 100 }, 10*time.Second, 10*time.Millisecond, "background spent 100 before the final foreground turn ends")
+	release()
+	var events []Event
+	select {
+	case events = <-eventsDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("foreground stream did not finish")
+	}
+	warnings := budgetWarnings(events)
+	if assert.Len(t, warnings, 1) {
+		assert.Equal(t, sess.ID, warnings[0].SessionID)
+	}
+	require.NotEmpty(t, events)
+	_, stopped := events[len(events)-1].(*StreamStoppedEvent)
+	assert.True(t, stopped, "warning arrives before the terminal event, with no next stream")
 }

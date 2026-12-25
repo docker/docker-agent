@@ -96,10 +96,15 @@ type contextualEventsRuntime struct {
 
 	background  func(context.Context, runtime.Event)
 	elicitation func(context.Context, runtime.Event)
+	warning     func(context.Context, *runtime.WarningEvent)
 }
 
 func (r *contextualEventsRuntime) OnBackgroundEventWithContext(handler func(context.Context, runtime.Event)) {
 	r.background = handler
+}
+
+func (r *contextualEventsRuntime) OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent)) {
+	r.warning = handler
 }
 
 func (r *contextualEventsRuntime) OnElicitationRequestWithContext(handler func(context.Context, runtime.Event)) {
@@ -121,12 +126,15 @@ func TestDetachedCallbacksKeepOriginAcrossReplacement(t *testing.T) {
 		old := a.eventContext(ctx)
 		a.ReplaceSession(ctx, session.New())
 		rt.background(old, runtime.StreamStopped("old-child", "root", "normal"))
+		rt.warning(old, runtime.WarningForSession("old", "old budget warning", "worker").(*runtime.WarningEvent))
 		rt.elicitation(old, runtime.ElicitationRequest("OLD REQUEST", "form", nil, "", "old", "", "old-child", nil, "root"))
 		current := a.eventContext(ctx)
 		request := runtime.ElicitationRequest("CURRENT REQUEST", "form", nil, "", "new", "", "new-child", nil, "root")
 		rt.elicitation(current, request)
+		warning := runtime.WarningForSession("new", "current budget warning", "worker").(*runtime.WarningEvent)
+		rt.warning(current, warning)
 		synctest.Wait()
-		require.Equal(t, []tea.Msg{request}, got)
+		require.Equal(t, []tea.Msg{request, warning}, got)
 	})
 }
 

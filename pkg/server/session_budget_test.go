@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 const apiBudgetModelsYAML = `models:
@@ -446,4 +447,66 @@ func TestAPISessionBudget_ActiveTimeAccumulatesWithoutChargingIdle(t *testing.T)
 			assert.EqualValues(t, 2, model.calls.Load())
 		})
 	}
+}
+
+func TestAPISessionBackgroundBudgetWarning(t *testing.T) {
+	t.Parallel()
+	const agentsYAML = `agents:
+  root:
+    model: offline
+    instruction: Reply briefly.
+    sub_agents: [child]
+  child:
+    model: offline
+    instruction: Reply briefly.
+budget:
+  max_tokens: 180
+`
+	rc, requests := newAPIRuntimeConfig(t)
+	sm := newAPIRuntimeConfigManager(t, rc, agentsYAML+fmt.Sprintf(apiBudgetModelsYAML, rc.ModelsGateway))
+	cleanupAPIBudgetRuntimes(t, sm)
+	sm.newRuntime = func(ctx context.Context, tm *team.Team, opts ...runtime.Opt) (runtime.Runtime, error) {
+		for _, name := range []string{"root", "child"} {
+			a, err := tm.Agent(name)
+			if err != nil {
+				return nil, err
+			}
+			a.SetModelOverride(&apiBudgetDelegatingModel{Provider: a.Model(ctx)})
+		}
+		return runtime.New(ctx, tm, opts...)
+	}
+	sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("Detached warning")))
+	require.NoError(t, err)
+	runAPIBudgetTurn(t, sm, sess.ID, "root")
+	cached, ok := sm.runtimeSessions.Load(sess.ID)
+	require.True(t, ok)
+	rt, ok := cached.runtime.(*runtime.LocalRuntime)
+	require.True(t, ok)
+	stored, err := sm.sessionStore.GetSession(t.Context(), sess.ID)
+	require.NoError(t, err)
+	result := rt.RunAgent(t.Context(), agenttool.RunParams{AgentName: "child", Task: "do work", ParentSession: stored})
+	require.Empty(t, result.ErrMsg)
+	foreground := runAPIBudgetTurn(t, sm, sess.ID, "root")
+	requireAPIBudgetStop(t, foreground, "root", "run", "max_tokens")
+	for _, event := range foreground {
+		if warning, ok := event.(*runtime.WarningEvent); ok {
+			assert.NotContains(t, warning.Message, "Approaching the configured budget.max_tokens limit")
+		}
+	}
+	last, ok := sm.LastEventSeq(sess.ID)
+	require.True(t, ok)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	warnings := 0
+	require.True(t, sm.StreamEvents(ctx, sess.ID, nil, func(seq uint64, event any) {
+		if warning, ok := event.(*runtime.WarningEvent); ok && warning.Message == "Approaching the configured budget.max_tokens limit (at least 80% used)." {
+			warnings++
+			assert.Equal(t, sess.ID, warning.SessionID)
+		}
+		if seq == last {
+			cancel()
+		}
+	}))
+	assert.Equal(t, 1, warnings, "exactly one replayable API warning, not a duplicate on the foreground stream")
+	assert.Empty(t, requests, "all calls use scripted models")
 }

@@ -302,6 +302,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
+		r.flushPendingBudgetWarnings(sess, bounded(&channelSink{ch: events}, r.streamStoppedTimeout()))
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
@@ -1055,7 +1056,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	legacyExtras := slices.Concat(ls.SessionStartLegacyMsgs, ls.UserPromptMsgs, turnStartMsgs.legacyMessages(), reminderMsgs)
 	sources := instructionSources(ls.SessionStartMsgs, ls.UserPromptMsgs, turnStartMsgs, ls.SessionStartSources...)
 	sources = append(sources, instructionSource("runtime/structured-output", "structured-output reminder", reminderMsgs))
-	budgetWarning := r.emitBudgetWarnings(sess, a, events)
+	budgetWarning := r.emitBudgetWarnings(ctx, sess, a, events)
 	messages, err := r.messagesWithDynamicContext(ctx, sess, a, sources, legacyExtras)
 	if err != nil {
 		if ctx.Err() != nil {

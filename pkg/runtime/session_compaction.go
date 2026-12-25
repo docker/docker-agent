@@ -420,6 +420,10 @@ func (r *LocalRuntime) runCompactionAgent(ctx context.Context, a *agent.Agent, s
 	var runErr error
 	for event := range rt.RunStream(ctx, sess) {
 		switch e := event.(type) {
+		case *WarningEvent:
+			if e.budgetWarning {
+				events.Emit(budgetWarningForSession(e, parent.ID))
+			}
 		case *BudgetExceededEvent:
 			// Never let the child's synthetic stop message replace the conversation.
 			runErr = errCompactionBudgetExceeded

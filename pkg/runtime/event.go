@@ -445,6 +445,8 @@ type WarningEvent struct {
 	Type      string `json:"type"`
 	Message   string `json:"message"`
 	SessionID string `json:"session_id,omitempty"`
+
+	budgetWarning bool // Internal marker for forwarding budget warnings through child streams.
 }
 
 func Warning(message, agentName string) Event {
