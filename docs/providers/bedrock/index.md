@@ -169,6 +169,8 @@ Docker Agent recognizes these models (including Bedrock-style IDs) and transpare
 > **Temperature, top_p and top_k**
 >
 > Bedrock Claude suppresses `temperature`, `top_p` and `top_k` while extended thinking is active — Anthropic requires `temperature=1.0` internally.
+>
+> Claude Opus 4.7 and 4.8 reject these parameters in every mode, so they are never sent for those models. Disabling thinking does not restore them.
 
 ### Claude 5.x models
 

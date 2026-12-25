@@ -550,3 +550,41 @@ func TestCompactionCostUnpricedIteration(t *testing.T) {
 	res := &chat.CompactionResult{Iterations: []chat.Usage{{InputTokens: 10}, {InputTokens: 10}}}
 	assert.Nil(t, compactionCost(res, nil, modelsdev.ParseIDOrZero("test/unknown"), base.Config{}), "an unpriced iteration leaves the compaction unpriced, not free")
 }
+
+func TestNativeCompactionCostKnownnessSurvivesSQLiteReload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		models   ModelStore
+		unpriced bool
+	}{
+		{name: "missing pricing", models: mockModelStore{}, unpriced: true},
+		{name: "explicit zero pricing", models: mockModelStoreWithCost{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dbPath := filepath.Join(t.TempDir(), "sessions.db")
+			store, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			result := nativeResult()
+			result.Usage = chat.Usage{}
+			comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: result}
+			root := agent.New("root", "test", agent.WithModel(comp))
+			rt := newNativeRuntime(t, root, WithSessionStore(store), WithModelStore(tc.models))
+			sess := nativeTestSession()
+			require.NoError(t, store.AddSession(t.Context(), sess))
+			require.Equal(t, CompactionOutcomeApplied, runCompaction(t, rt, sess, "").outcome)
+			require.NoError(t, store.Close())
+
+			reopened, err := sqlitestore.New(t.Context(), dbPath)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			loaded, err := reopened.GetSession(t.Context(), sess.ID)
+			require.NoError(t, err)
+			require.Len(t, loaded.Messages, 4)
+			assert.Equal(t, tc.unpriced, loaded.Messages[3].Unpriced)
+			assert.Equal(t, tc.unpriced, loaded.HasUnpricedUsage())
+			assert.Zero(t, loaded.TotalCost())
+		})
+	}
+}

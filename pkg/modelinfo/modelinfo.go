@@ -209,6 +209,49 @@ func RejectsTokenThinking(modelID string) bool {
 	return isAdaptiveOnlyOpus(modelID)
 }
 
+// RejectsSampling reports whether an Anthropic Claude model rejects sampling
+// parameters (temperature, top_p, top_k) in every mode, even when extended
+// thinking is disabled.
+//
+// Applies to every model in the Claude 5.x table ([LookupClaude5]), Claude
+// Opus 4.7+, and the Claude 5+ families (Opus/Sonnet/Haiku 5+, Fable, Mythos).
+// Bare, gateway-qualified, Bedrock, and Vertex identifiers are all recognised.
+func RejectsSampling(modelID string) bool {
+	if _, ok := LookupClaude5(modelID); ok {
+		return true
+	}
+	m := normalize(modelID)
+	if bare, ok := bedrockClaudeModelName(m); ok {
+		m = bare
+	}
+	m, _, _ = strings.Cut(m, "@")
+	rest, ok := strings.CutPrefix(m, "claude-")
+	if !ok {
+		return false
+	}
+	family, rest, _ := strings.Cut(rest, "-")
+	major, w := leadingInt(rest)
+	if w == 0 || w > 2 {
+		return false
+	}
+	var minor int
+	if rest = rest[w:]; rest != "" && (rest[0] == '-' || rest[0] == '.') {
+		if n, mw := leadingInt(rest[1:]); mw > 0 && mw <= 2 {
+			minor = n
+		}
+	}
+	switch family {
+	case "opus":
+		return major > 4 || (major == 4 && minor >= 7)
+	case "sonnet", "haiku":
+		return major >= 5
+	case "fable", "mythos":
+		return true
+	default:
+		return false
+	}
+}
+
 // SupportsAdaptiveThinking reports whether an Anthropic Claude model accepts
 // adaptive extended thinking (`thinking.type=adaptive`) together with the
 // `output_config.effort` parameter.

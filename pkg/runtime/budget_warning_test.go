@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
@@ -440,6 +441,7 @@ func TestBudgetWarningBeforeBackgroundCollector(t *testing.T) {
 // foreground's final model call is in flight, then finish without another turn.
 func TestBudgetWarningSingleForegroundStream(t *testing.T) {
 	t.Parallel()
+	tracer, spans := newSpanRecorder(t)
 	rootStarted := make(chan struct{})
 	releaseRoot := make(chan struct{})
 	var releaseOnce sync.Once
@@ -455,7 +457,7 @@ func TestBudgetWarningSingleForegroundStream(t *testing.T) {
 	}}
 	worker := agent.New("worker", "Worker", agent.WithModel(workerModel))
 	root := agent.New("root", "Root", agent.WithModel(rootModel), agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
-	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}))
+	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root, worker)), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxTokens: 100}), WithModelStore(mockModelStoreWithCostAndLimit{limit: 100_000}), WithTracer(tracer))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	sess := session.New(session.WithTitle("Budget test"), session.WithUserMessage("start"), session.WithToolsApproved(true))
@@ -487,4 +489,10 @@ func TestBudgetWarningSingleForegroundStream(t *testing.T) {
 	require.NotEmpty(t, events)
 	_, stopped := events[len(events)-1].(*StreamStoppedEvent)
 	assert.True(t, stopped, "warning arrives before the terminal event, with no next stream")
+
+	rootRun := spans().named(t, "invoke_agent root")
+	input, _ := spanAttr(rootRun, genai.AttrUsageInputTokens)
+	assert.Equal(t, int64(79), input.AsInt64())
+	finish, _ := spanAttr(rootRun, genai.AttrResponseFinishReasons)
+	assert.Equal(t, []string{"stop"}, finish.AsStringSlice())
 }

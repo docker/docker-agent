@@ -34,6 +34,8 @@ type headerExpander interface {
 
 const (
 	ToolNameFetch = types.ToolNameFetch
+
+	maxBodySize = 1 << 20 // 1MB
 )
 
 type ToolSet struct {
@@ -88,7 +90,7 @@ func (h *fetchHandler) CallTool(ctx context.Context, params ToolArgs) (*tools.To
 		return nil, errors.New("at least one URL is required")
 	}
 
-	// Decorate the active runtime.tool.handler span with the requested
+	// Decorate the active execute_tool span with the requested
 	// URLs. Strip query params and userinfo first: query strings often
 	// carry signed-URL tokens, OAuth codes, or session IDs, and userinfo
 	// carries credentials inline. The path stays intact so dashboards
@@ -256,14 +258,13 @@ func (h *fetchHandler) fetchURL(ctx context.Context, client *http.Client, urlStr
 	result.ContentType = resp.Header.Get("Content-Type")
 
 	// Read response body
-	maxSize := int64(1 << 20) // 1MB
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSize))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize))
 	if err != nil {
 		result.Error = fmt.Sprintf("failed to read response body: %v", err)
 		return result
 	}
 
-	result.Body = string(body)
+	result.Body = decodeBody(body, result.ContentType)
 	if fmtHandler.convertFromHTML != nil && strings.Contains(result.ContentType, "text/html") {
 		result.Body = fmtHandler.convertFromHTML(result.Body)
 	}

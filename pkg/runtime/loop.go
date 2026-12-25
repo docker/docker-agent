@@ -267,6 +267,8 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		)
 	}
 	ctx, sessionSpan := r.startSpan(ctx, "runtime.session", trace.WithAttributes(sessionAttrs...))
+	ar := &agentRun{r: r, sess: sess, parent: sessionSpan}
+	ctx = withAgentRun(ctx, ar)
 
 	// Swap in this stream's events channel for elicitation and save the
 	// previous one so it can be restored on teardown. This allows nested
@@ -302,6 +304,11 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 				streamReason = r.stopUnrecorded(ctx, sess, r.resolveSessionAgent(sess), err, sink)
 			}
 		}
+		spanReason := streamReason
+		if crash != nil {
+			spanReason = turnEndReasonError
+		}
+		ar.finish(spanReason, streamFinishReason)
 		r.flushPendingBudgetWarnings(sess, bounded(&channelSink{ch: events}, r.streamStoppedTimeout()))
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
@@ -397,6 +404,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 		return
 	}
+	ctx = ar.enter(ctx, a)
 
 	ls := &loopState{
 		idleRetry:  liveEntry.idleRetry,
@@ -560,6 +568,9 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		// a model's tool calls and their results.
 		entering := from == phaseModel
 
+		// What precedes the turn's agent belongs to the agent still running.
+		ctx := ar.current(ctx)
+
 		// Pause the loop here if /pause has been toggled on. Any in-flight
 		// LLM request and its tool calls have already completed. Emit a
 		// RuntimePaused event right before blocking so the TUI can flip its
@@ -592,6 +603,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			streamReason = r.stopRouting(ctx, sess, a, stop, sink)
 			return
 		}
+		ctx = ar.enter(ctx, a)
 		if rec != nil && a.HasHarness() {
 			// A harness does its work outside the conversation: there
 			// would be no step to take the run up at. This holds for the
@@ -942,6 +954,7 @@ type modelAnswer struct {
 func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answer *modelAnswer) turnControl {
 	sess, a, ls, events := t.sess, t.a, t.ls, t.events
 	ls.finishReason = ""
+	agentRunFrom(ctx).noteFinish("")
 	t.takenUp = from != phaseModel
 
 	// endReason is set by every exit branch below and read by the
@@ -972,6 +985,7 @@ func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answ
 			return ctrl
 		}
 		answer.Messages = sess.OwnMessageCount()
+		agentRunFrom(ctx).noteFinish(answer.FinishReason)
 		if err := t.rec.commit(ctx, phaseTools, ls, answer); err != nil {
 			endReason = r.stopUnrecorded(ctx, sess, a, err, events)
 			return turnExit
@@ -1137,6 +1151,10 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 		return nil, turnExit, turnEndReasonBudgetExceeded
 	}
 	if err != nil {
+		// A stopped stream ends the turn as an error; the run did not fail.
+		if errors.Is(err, context.Canceled) {
+			agentRunFrom(ctx).noteCanceled()
+		}
 		r.recordBudget(sess, a, nil, nil, sinceCharged(), events)
 		outcome := r.handleStreamError(ctx, sess, a, err, contextLimit, &ls.OverflowCompactions, streamSpan, events)
 		endStreamSpan()
@@ -1191,6 +1209,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 			cost = *msgCost
 		}
 		r.telemetry.RecordTokenUsage(ctx, modelName, res.Usage.PromptTokens(), res.Usage.OutputTokens, cost)
+		agentRunFrom(ctx).addUsage(res.Usage.PromptTokens(), res.Usage.OutputTokens)
 	}
 
 	// Fold this turn into the run budget from the same computed value, so
@@ -1429,6 +1448,12 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		events.Emit(Warning(missingGeneratedImageWarning, a.Name()))
 	}
 
+	finishReason := answer.FinishReason
+	if answer.Validated {
+		finishReason = chat.FinishReasonStop
+	}
+	agentRunFrom(ctx).noteFinish(finishReason)
+
 	slog.DebugContext(ctx, "Conversation stopped", "agent", a.Name())
 	r.executeStopHooks(ctx, sess, a, answer.Content, events)
 
@@ -1487,10 +1512,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		return r.continueSteered(ctx, t, sr, messageCountBefore)
 	}
 
-	ls.finishReason = answer.FinishReason
-	if answer.Validated {
-		ls.finishReason = chat.FinishReasonStop
-	}
+	ls.finishReason = finishReason
 	return turnExit, turnEndReasonNormal
 }
 
@@ -1608,6 +1630,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 	// silently 0 even though tokens were spent; warn so the otherwise-
 	// invisible "uncatalogued model bills $0" leak is at least observable
 	// in logs and any spend guardrail built on top of it.
+	unpriced := cost == nil && (res.Usage != nil || len(res.UsageAttempts) > 0)
 	var messageCost float64
 	if cost != nil {
 		messageCost = *cost
@@ -1638,6 +1661,7 @@ func (r *LocalRuntime) recordAssistantMessage(
 		Usage:             res.Usage,
 		Model:             messageModel,
 		Cost:              messageCost,
+		Unpriced:          unpriced,
 		FinishReason:      res.FinishReason,
 	}
 	if len(res.Media) > 0 {

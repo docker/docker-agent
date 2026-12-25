@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  martllm_model:
+    provider: martllm
+    model: deepseek/deepseek-v4-flash
+
+agents:
+  root:
+    model: martllm_model
+    description: Assistant using MartLLM
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

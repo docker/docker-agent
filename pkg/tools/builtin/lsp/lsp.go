@@ -513,7 +513,7 @@ type WorkspaceArgs struct{}
 // lspTool is a shorthand for constructing a tools.Tool with common LSP defaults.
 func lspTool(name, title, description string, readOnly bool, params any, handler tools.ToolHandler) tools.Tool {
 	// Wrap the handler so every LSP RPC stamps the LSP method name on
-	// the active runtime.tool.handler span. Single tool name = single
+	// the active execute_tool span. Single tool name = single
 	// LSP operation, so the gen_ai.tool.name attribute on the parent
 	// span is enough for filtering by RPC kind in dashboards. The
 	// `cagent.tool.lsp.tool` is redundant with gen_ai.tool.name but

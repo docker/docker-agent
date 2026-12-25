@@ -180,6 +180,8 @@ type Item struct {
 	// Cost tracks the cost of operations associated with this item that
 	// don't produce a regular message (e.g., compaction/summarization).
 	Cost float64 `json:"cost,omitempty"`
+	// Unpriced reports that some or all of this item's cost is unknown.
+	Unpriced bool `json:"unpriced,omitempty"`
 
 	// Model names the model behind Cost for items that don't carry a
 	// regular message (e.g., compaction summaries), so cost-per-model
@@ -2213,6 +2215,23 @@ func (s *Session) TotalCost() float64 {
 	return s.totalCostLocked()
 }
 
+// HasUnpricedUsage reports whether the numeric total omits any recorded usage
+// with unknown pricing, including in sub-sessions.
+func (s *Session) HasUnpricedUsage() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	for _, item := range s.Messages {
+		if item.Unpriced || (item.IsMessage() && item.Message.Message.Unpriced) ||
+			(item.AuxiliaryUsage != nil && item.AuxiliaryUsage.Cost == nil) ||
+			(item.Evaluation != nil && item.Evaluation.Cost == nil) ||
+			(item.IsSubSession() && item.SubSession.HasUnpricedUsage()) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) totalCostLocked() float64 {
 	var cost float64
 	for _, item := range s.Messages {
@@ -2732,6 +2751,7 @@ func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
 		// rows may still carry) would pin a provider cache checkpoint on
 		// the wrong request.
 		msg.Cost = 0
+		msg.Unpriced = false
 		msg.CacheControl = false
 		msg.RetryOf = ""
 		messages = append(messages, msg)

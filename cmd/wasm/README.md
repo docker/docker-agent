@@ -110,6 +110,7 @@ task build-wasm-small  # writes cmd/wasm/web/docker-agent.wasm
 | `${...}` | JavaScript | `${env.NAME}` and bound `${name}` placeholders; any other expression stays as text |
 | `code_mode_tools` | yes | no |
 | Builtin hooks | see *Limits* | the same, without `add_context` |
+| `fetch` of non-UTF-8 text | converted to UTF-8 | returned as is |
 | Config versions | all | the current one |
 | models.dev catalog | embedded | none: context limits, costs and capabilities are unknown |
 
