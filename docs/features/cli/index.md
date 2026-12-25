@@ -170,7 +170,7 @@ When the interactive session ends, the worktree is cleaned up based on its state
 - **Has work** (uncommitted changes, untracked files, or new commits): you're prompted to keep or remove it. Keeping preserves the directory and branch so you can return later; removing discards the worktree, its branch, and all that work.
 - **Non-interactive runs** (`--exec`): the worktree is never cleaned up — it's left in place for inspection.
 
-A worktree is only ever removed if `--worktree` created it for this run; a pre-existing worktree is never touched.
+A worktree is only ever removed if `--worktree` or `--worktree-pr` created it for this run; a pre-existing worktree is never touched. With `--worktree-pr`, removing the worktree keeps the pull request's branch and its commits.
 
 A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't re-pass `--worktree` on resume — that would try to create a new worktree and fail because it already exists.
 

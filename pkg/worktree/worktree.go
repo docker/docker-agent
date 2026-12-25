@@ -77,6 +77,8 @@ type Worktree struct {
 	// BaseCommit is the commit the worktree's branch was created at. It is
 	// used to detect commits added during the session (see [Status]).
 	BaseCommit string
+	// KeepBranch makes [Worktree.Remove] keep the branch.
+	KeepBranch bool
 	// Warnings reports files that could not be copied into the worktree.
 	Warnings []string
 }
@@ -279,7 +281,8 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 		return nil, fmt.Errorf("resolving pull request branch: %w", err)
 	}
 
-	wt := &Worktree{Dir: dest, Branch: branch, Name: name, SourceDir: root}
+	// The user may have had the branch, with unpushed commits, before this run.
+	wt := &Worktree{Dir: dest, Branch: branch, Name: name, SourceDir: root, KeepBranch: true}
 	if head, err := gitOutput(ctx, dest, "rev-parse", "HEAD"); err == nil {
 		wt.BaseCommit = head
 	}
@@ -318,7 +321,9 @@ func parsePRRef(ref string) (int, error) {
 // Status inspects the worktree and reports whether it holds uncommitted
 // changes, untracked files, or commits added since creation.
 func (wt *Worktree) Status(ctx context.Context) (Status, error) {
-	out, err := gitOutput(ctx, wt.Dir, "status", "--porcelain")
+	// The user's git settings can hide new files and submodule edits. Unlike
+	// --untracked-files, -c also applies inside submodules.
+	out, err := gitOutput(ctx, wt.Dir, "-c", "status.showUntrackedFiles=normal", "status", "--porcelain", "--ignore-submodules=none")
 	if err != nil {
 		return Status{}, fmt.Errorf("inspecting worktree: %w", err)
 	}
@@ -338,20 +343,30 @@ func (wt *Worktree) Status(ctx context.Context) (Status, error) {
 	// HEAD moving away from the recorded branch point means the session
 	// committed something. When BaseCommit is empty (worktree created in a
 	// repo without commits) any resolvable HEAD counts as new work.
-	if head, err := gitOutput(ctx, wt.Dir, "rev-parse", "HEAD"); err == nil {
-		st.NewCommits = head != wt.BaseCommit
+	refs := []string{"HEAD"}
+	if !wt.KeepBranch {
+		// Remove deletes this branch too, and HEAD may have left it.
+		refs = append(refs, "refs/heads/"+wt.Branch)
+	}
+	for _, ref := range refs {
+		if commit, err := gitOutput(ctx, wt.Dir, "rev-parse", "--verify", ref); err == nil && commit != wt.BaseCommit {
+			st.NewCommits = true
+		}
 	}
 
 	return st, nil
 }
 
 // Remove deletes the worktree's directory and its branch, discarding any
-// uncommitted changes, untracked files, and commits. Callers decide when
-// removal is appropriate (e.g. only for worktrees they created, never
-// pre-existing ones).
+// uncommitted changes, untracked files, and commits. With KeepBranch, the
+// branch and its commits stay. Callers decide when removal is appropriate
+// (e.g. only for worktrees they created, never pre-existing ones).
 func (wt *Worktree) Remove(ctx context.Context) error {
 	if err := git(ctx, wt.SourceDir, "worktree", "remove", "--force", wt.Dir); err != nil {
 		return fmt.Errorf("removing git worktree: %w", err)
+	}
+	if wt.KeepBranch {
+		return nil
 	}
 	// The branch can only be deleted once the worktree no longer occupies it;
 	// -D discards unmerged commits, which is the intended "remove and forget".

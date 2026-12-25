@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -243,6 +244,27 @@ func TestStatusDetectsUntracked(t *testing.T) {
 	assert.False(t, st.NewCommits)
 }
 
+// The user's git settings must not make a worktree with work look clean.
+func TestStatusIgnoresGitSettings(t *testing.T) {
+	t.Parallel()
+	dir := bootstrapRepo(t)
+	runGit(t, dir, "-c", "protocol.file.allow=always", "submodule", "add", bootstrapRepo(t), "sub")
+	runGit(t, dir, "commit", "-m", "add submodule")
+	runGit(t, dir, "config", "status.showUntrackedFiles", "no")
+	runGit(t, dir, "config", "submodule.sub.ignore", "all")
+
+	for _, file := range []string{"new.txt", "sub/new.txt"} {
+		wt, err := Create(t.Context(), dir, "", WithRoot(t.TempDir()))
+		require.NoError(t, err)
+		runGit(t, wt.Dir, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+		require.NoError(t, os.WriteFile(filepath.Join(wt.Dir, file), []byte("x"), 0o644))
+
+		st, err := wt.Status(t.Context())
+		require.NoError(t, err)
+		assert.True(t, st.IsDirty(), file)
+	}
+}
+
 func TestStatusDetectsModified(t *testing.T) {
 	t.Parallel()
 	dir := bootstrapRepo(t)
@@ -276,6 +298,12 @@ func TestStatusDetectsNewCommits(t *testing.T) {
 	// A committed change leaves a clean tree.
 	assert.False(t, st.Modified)
 	assert.False(t, st.Untracked)
+
+	// The commit is still only on the branch that Remove deletes.
+	runGit(t, wt.Dir, "switch", "--detach", wt.BaseCommit)
+	st, err = wt.Status(t.Context())
+	require.NoError(t, err)
+	assert.True(t, st.NewCommits)
 }
 
 func TestRemove(t *testing.T) {
@@ -433,6 +461,24 @@ func TestCreatePRValidatesRefBeforeGit(t *testing.T) {
 	t.Parallel()
 	_, err := CreatePR(t.Context(), t.TempDir(), "not-a-pr")
 	assert.ErrorIs(t, err, ErrInvalidPRRef)
+}
+
+func TestRemoveKeepsPRBranch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	dir := bootstrapRepo(t)
+	runGit(t, dir, "branch", "pr-branch")
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\ngit checkout pr-branch\n"), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	wt, err := CreatePR(t.Context(), dir, "123", WithRoot(t.TempDir()))
+	require.NoError(t, err)
+	require.NoError(t, wt.Remove(t.Context()))
+
+	assert.NoDirExists(t, wt.Dir)
+	assert.Equal(t, "pr-branch", gitOut(t, dir, "branch", "--list", "--format=%(refname:short)", "pr-branch"))
 }
 
 // TestCreateWaitsForInflightAdd pins the per-repository serialization of

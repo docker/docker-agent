@@ -896,7 +896,11 @@ func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt
 		out.Println("Failed to remove git worktree " + wt.Dir + ": " + err.Error())
 		return
 	}
-	out.Println("Removed git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
+	branch := "branch "
+	if wt.KeepBranch {
+		branch = "kept branch "
+	}
+	out.Println("Removed git worktree " + wt.Dir + " (" + branch + wt.Branch + ").")
 }
 
 // promptRemoveDirtyWorktree asks the user whether to discard a worktree that
@@ -915,7 +919,11 @@ func promptRemoveDirtyWorktree(ctx context.Context, out *cli.Printer, wt *worktr
 	}
 
 	out.Println("\nThe git worktree " + wt.Dir + " (branch " + wt.Branch + ") still has " + strings.Join(held, ", ") + ".")
-	out.Println("  y: delete the worktree, its branch, and all of this work")
+	if wt.KeepBranch {
+		out.Println("  y: delete the worktree and all work that is not committed to branch " + wt.Branch)
+	} else {
+		out.Println("  y: delete the worktree, its branch, and all of this work")
+	}
 	out.Println("  N: keep them so you can return later")
 	out.Print("Delete this worktree and discard the work? (y/N) ")
 
