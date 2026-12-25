@@ -298,6 +298,11 @@ need an unreleased fix or feature and can tolerate the occasional breakage.
 For reproducible runs, pin to a digest instead of a tag, e.g.
 `docker/docker-agent-sbx-templates@sha256:...`.
 
+> [!NOTE]
+> You may also see a `:ci-staging` tag in `docker/docker-agent-sbx-templates`
+> (and `docker/docker-agent`). It is an internal, moving, ungated tag used by CI
+> before tests finish and is unsupported; do not depend on it.
+
 Select one with `--template`:
 
 ```bash

@@ -119,6 +119,7 @@ jobs:
           ./scripts/ci-report-failures-test.sh
           ./scripts/test-race-ci-test.sh
           ./scripts/models-delta-test.sh
+          ./scripts/ci-image-test.sh
 
       - name: GitHub Actions
         uses: raven-actions/actionlint@b2c081142d48083ced1b35912160cab58b91b816 # v2.3.0
@@ -399,13 +400,13 @@ jobs:
 
   # Builds the image and the sandbox template, on Build Cloud whenever the run
   # can authenticate to Docker Hub: both platforms natively on one runner.
-  # main, v* tags and `image_mode: auto` dispatches on main push by digest,
-  # untagged; every other run builds into the cache only. Runs that cannot
-  # authenticate (PRs from forks, PRs opened by Dependabot and other bots
+  # main, v* tags and `image_mode: auto` dispatches on main push to the internal
+  # `:ci-staging` tag; every other run builds into the cache only. Runs that
+  # cannot authenticate (PRs from forks, PRs opened by Dependabot and other bots
   # running with a read-only token, CI in a fork of this repo) fall back to a
   # plain builder on the runner, linux/amd64 only, nothing pushed, so the
-  # Dockerfile is still exercised. Not gated on the test jobs: nothing
-  # user-visible moves until `publish`.
+  # Dockerfile is still exercised. Not gated on the test jobs: the public tags
+  # only move in `publish`.
   image:
     needs: changes
     if: >-
@@ -442,48 +443,7 @@ jobs:
                   (inputs.image_mode == '' || inputs.image_mode == 'auto'))) && 'true' || 'false' }}
           # Empty on fork PRs, Dependabot PRs and in forks of this repo.
           CONNECTION_ID: ${{ vars.DOCKERHUB_OIDC_CONNECTION_ID }}
-        run: |
-          # Build Cloud needs the Hub OIDC connection id and an OIDC token; the
-          # token endpoint is only exposed when id-token: write was granted.
-          if [[ -n "$CONNECTION_ID" && -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
-            builder=cloud
-          elif [[ "$PUBLISH" == true ]]; then
-            echo "publishing requires Build Cloud: DOCKERHUB_OIDC_CONNECTION_ID or the OIDC token is unavailable" >&2
-            exit 1
-          else
-            builder=local
-            echo "::notice::Build Cloud unavailable for this run; building linux/amd64 on the runner"
-          fi
-          echo "builder=$builder" >> "$GITHUB_OUTPUT"
-
-          if [[ "$PUBLISH" == true ]]; then
-            {
-              echo "publish=true"
-              echo "image-outputs=type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"
-              echo "template-outputs=type=image,name=${TEMPLATE},push-by-digest=true,name-canonical=true,push=true"
-              echo "provenance=mode=max"
-              echo "git-tag=${GITHUB_REF_NAME}"
-              echo "git-commit=${GITHUB_SHA}"
-              # Build records are useful on PRs; skip the upload for release builds.
-              echo "record-upload=false"
-            } >> "$GITHUB_OUTPUT"
-          else
-            {
-              echo "publish=false"
-              echo "image-outputs=type=cacheonly"
-              echo "template-outputs=type=cacheonly"
-              echo "provenance=false"
-              echo "git-tag=pr"
-              echo "git-commit=dev"
-              # A read-only token (the local case) cannot upload the record artifact.
-              echo "record-upload=$([[ "$builder" == cloud ]] && echo true || echo false)"
-            } >> "$GITHUB_OUTPUT"
-          fi
-          if [[ "$builder" == cloud ]]; then
-            echo "platforms=linux/amd64,linux/arm64" >> "$GITHUB_OUTPUT"
-          else
-            echo "platforms=linux/amd64" >> "$GITHUB_OUTPUT"
-          fi
+        run: ./scripts/ci-image-mode.sh
 
       - if: steps.mode.outputs.builder == 'cloud'
         uses: $/.github/actions/setup-buildx
@@ -537,6 +497,9 @@ jobs:
           context: .
           target: template
           platforms: ${{ steps.mode.outputs.platforms }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
           load: false
           github-token: ''
           sbom: ${{ steps.mode.outputs.publish }}
@@ -566,9 +529,11 @@ jobs:
 
   # Moves tags onto the digests pushed by `image` once the gate is green. On
   # main only edge moves; on a v* tag the version tag and the floating latest
-  # tag that sandboxes pull by default.
+  # tag that sandboxes pull by default. `!cancelled()` replaces the implicit
+  # `success()`, which is false when the merge queue already ran the tests and
+  # they are skipped here.
   publish:
-    if: needs.image.outputs.publish == 'true'
+    if: ${{ !cancelled() && needs.gate.result == 'success' && needs.image.result == 'success' && needs.image.outputs.publish == 'true' }}
     needs: [ gate, image ]
     permissions:
       contents: read
@@ -581,6 +546,10 @@ jobs:
       IMAGE_DIGEST: ${{ needs.image.outputs.image-digest }}
       TEMPLATE_DIGEST: ${{ needs.image.outputs.template-digest }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       # imagetools talks to the registry directly; no builder needed.
       - uses: $/.github/actions/setup-buildx
         with:
@@ -596,26 +565,7 @@ jobs:
             type=semver,pattern={{version}}
             type=edge
 
-      - name: Tag image
+      - name: Move the tags
         env:
           VERSION: ${{ steps.meta.outputs.version }}
-        run: |
-          : "${IMAGE_DIGEST:?image produced no digest}"
-          mapfile -t tags < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
-          args=()
-          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
-          docker buildx imagetools create "${args[@]}" "${IMAGE}@${IMAGE_DIGEST}"
-          docker buildx imagetools inspect "${IMAGE}:${VERSION}"
-
-      - name: Tag template
-        run: |
-          : "${TEMPLATE_DIGEST:?image produced no template digest}"
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            tags=(-t "${TEMPLATE}:${version}" -t "${TEMPLATE}:latest")
-          else
-            version=edge
-            tags=(-t "${TEMPLATE}:edge")
-          fi
-          docker buildx imagetools create "${tags[@]}" "${TEMPLATE}@${TEMPLATE_DIGEST}"
-          docker buildx imagetools inspect "${TEMPLATE}:${version}"
+        run: ./scripts/ci-publish-images.sh
