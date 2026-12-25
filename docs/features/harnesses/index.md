@@ -235,6 +235,7 @@ Harness agents bypass the Docker Agent model pipeline entirely. As a result:
 
 - **Docker Agent toolsets are inactive.** The external CLI provides its own tools — filesystem, shell, etc. Any `toolsets:` defined on a harness agent are silently ignored.
 - **`model:` routing is unavailable.** The harness CLI manages model selection; Docker Agent's `models:` configuration and routing rules do not apply to harness agents.
+- **A harness agent cannot receive a handoff.** An agent that names one in `handoffs` or `force_handoff` is refused at startup. List the harness agent in `sub_agents` instead.
 - **Token usage tracking depends on the external CLI.** Docker Agent records usage when the CLI reports it (Claude Code and Codex both report usage data). If the CLI does not emit usage data, the session will show zero token usage.
 
 > [!WARNING]

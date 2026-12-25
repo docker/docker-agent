@@ -914,6 +914,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	if defaultAgent.Model(ctx) == nil && !defaultAgent.HasHarness() {
 		return nil, fmt.Errorf("agent %s has no valid model", defaultAgent.Name())
 	}
+	if err := rejectHarnessHandoffs(agents); err != nil {
+		return nil, err
+	}
 
 	if r.apps != nil && r.parent == nil {
 		r.enableMCPApps()
@@ -931,6 +934,19 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
 	return r, nil
+}
+
+// rejectHarnessHandoffs refuses harness agents as handoff targets: a handoff
+// continues in the run loop, which needs a model.
+func rejectHarnessHandoffs(t *team.Team) error {
+	for _, a := range t.ReachableAgents() {
+		for _, target := range append(slices.Clone(a.Handoffs()), a.ForceHandoff()) {
+			if target != nil && target.HasHarness() {
+				return fmt.Errorf("agent %s cannot hand off to harness agent %s: list it in sub_agents instead", a.Name(), target.Name())
+			}
+		}
+	}
+	return nil
 }
 
 func (r *LocalRuntime) CurrentAgentName(context.Context) string {
