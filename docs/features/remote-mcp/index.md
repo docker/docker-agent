@@ -231,6 +231,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Cloudinary | `https://asset-management.mcp.cloudinary.com/sse` | sse        | Media management and optimization |
 | InVideo    | `https://mcp.invideo.io/sse`                      | sse        | Video creation platform           |
 | Magic Hour | `https://mcp.magichour.ai/`                       | streamable | AI video, image, and audio creation (generation uses account credits; see [official docs](https://docs.magichour.ai/integration/model-context-protocol)) |
+| Mint       | `https://mcp.mint.gg/mcp`                         | streamable | 3D model, image, video and audio generation (generation uses paid Credits) |
 | Webflow    | `https://mcp.webflow.com/sse`                     | sse        | Website builder and CMS           |
 | Wix        | `https://mcp.wix.com/sse`                         | sse        | Website builder platform          |
 | Notion     | `https://mcp.notion.com/mcp`                      | streamable | Documentation and knowledge base  |
