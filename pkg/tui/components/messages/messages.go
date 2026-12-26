@@ -10,7 +10,6 @@ import (
 
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
@@ -30,7 +29,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/components/tool"
 	"github.com/docker/docker-agent/pkg/tui/components/workblock"
 	"github.com/docker/docker-agent/pkg/tui/core"
-	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	tuiimage "github.com/docker/docker-agent/pkg/tui/image"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -277,12 +275,7 @@ type model struct {
 	focused              bool // Whether the messages component is focused
 
 	// Inline editing state
-	inlineEditMsgIndex      int         // Index of message being edited (-1 = not editing)
-	inlineEditSessionPos    int         // Session position for branching
-	inlineEditTextarea      *input.Area // Textarea for inline editing
-	inlineEditPrevSelection int         // Previous selection index before entering inline edit (-1 = was not in selection mode)
-	inlineEditBlinkDirty    bool
-	inlineEditBlinkLines    []string // Caret-only overlay, sharing the cached edit's geometry.
+	inlineEdit inlineEditState
 
 	// Hover state for showing action labels (copy, edit) on messages
 	hoveredMessageIndex int // Index of message under mouse (-1 = none)
@@ -350,7 +343,7 @@ func newModel(ar *animation.Runtime, width, height int, sessionState SessionStat
 		sessionState:         sessionState,
 		scrollview:           sv,
 		selectedMessageIndex: -1,
-		inlineEditMsgIndex:   -1,
+		inlineEdit:           newInlineEditState(),
 		hoveredMessageIndex:  -1,
 		renderDirty:          true,
 	}
@@ -496,9 +489,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		// Theme changed - invalidate all render caches
 		m.invalidateAllItems()
 		m.toolRenderers.InvalidateCaches()
-		if m.inlineEditMsgIndex >= 0 {
-			m.inlineEditTextarea.SetStyles(inlineEditTextareaStyles())
-		}
+		m.inlineEdit.applyTheme()
 		for i, view := range m.views {
 			updatedView, cmd := view.Update(msg)
 			m.views[i] = updatedView
@@ -515,9 +506,8 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 	case tea.PasteMsg:
 		// Insert paste content into the inline edit textarea
-		if m.inlineEditMsgIndex >= 0 {
-			m.inlineEditTextarea.InsertString(msg.Content)
-			m.invalidateItem(m.inlineEditMsgIndex)
+		if m.inlineEdit.insertPaste(msg.Content) {
+			m.invalidateItem(m.inlineEdit.msgIndex)
 			m.renderDirty = true
 		}
 		return m, nil
@@ -866,35 +856,17 @@ var messageKeys = struct {
 
 func (m *model) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 	// Handle inline editing keys first
-	if m.inlineEditMsgIndex >= 0 {
-		// Check for newline insertion using key.Matches against the textarea's InsertNewline binding
-		// This properly handles shift+enter and ctrl+j based on the configured keymap
-		if key.Matches(msg, m.inlineEditTextarea.KeyMap.InsertNewline) {
-			// Forward to textarea for newline insertion
-			var cmd tea.Cmd
-			*m.inlineEditTextarea, cmd = m.inlineEditTextarea.Update(msg)
-			m.invalidateItem(m.inlineEditMsgIndex)
-			m.renderDirty = true
+	if m.inlineEdit.active() {
+		action, cmd := m.inlineEdit.updateKey(msg)
+		switch action {
+		case inlineEditKeyCommit:
+			cmd = m.commitInlineEdit()
 			return m, cmd
-		}
-
-		// The configured send key commits the edit (Enter by default), mirroring
-		// the composer so a remapped editor_send works here too.
-		if key.Matches(msg, core.GetKeys().EditorSend) {
-			cmd := m.commitInlineEdit()
-			return m, cmd
-		}
-
-		switch msg.Key().Code {
-		case tea.KeyEscape:
-			// Esc cancels the edit
-			cmd := m.CancelInlineEdit()
+		case inlineEditKeyCancel:
+			cmd = m.CancelInlineEdit()
 			return m, cmd
 		default:
-			// Forward all other keys to the textarea
-			var cmd tea.Cmd
-			*m.inlineEditTextarea, cmd = m.inlineEditTextarea.Update(msg)
-			m.invalidateItem(m.inlineEditMsgIndex)
+			m.invalidateItem(m.inlineEdit.msgIndex)
 			m.renderDirty = true
 			return m, cmd
 		}
@@ -1058,11 +1030,8 @@ func (m *model) renderedLine(global int) string {
 	if s := m.activeSegments; s != nil && global >= s.start && global < s.start+s.height() {
 		return s.line(global - s.start)
 	}
-	if len(m.inlineEditBlinkLines) > 0 {
-		local := global - m.lineOffsets[m.inlineEditMsgIndex]
-		if local >= 0 && local < len(m.inlineEditBlinkLines) {
-			return m.inlineEditBlinkLines[local]
-		}
+	if line, ok := m.inlineEdit.blinkLine(m.lineOffsets, global); ok {
+		return line
 	}
 	if global < len(m.renderedLines) {
 		return m.renderedLines[global]
@@ -1257,7 +1226,7 @@ func (m *model) FocusAt(x, y int) tea.Cmd {
 // Bindings returns key bindings for the component
 func (m *model) Bindings() []key.Binding {
 	// Return editing bindings when inline editing is active
-	if m.inlineEditMsgIndex >= 0 {
+	if m.inlineEdit.active() {
 		return m.InlineEditBindings()
 	}
 
@@ -1280,22 +1249,6 @@ func (m *model) Bindings() []key.Binding {
 	}
 
 	return bindings
-}
-
-// InlineEditBindings returns key bindings for inline edit mode
-func (m *model) InlineEditBindings() []key.Binding {
-	send := core.GetKeys().EditorSend
-	send.SetHelp(send.Help().Key, "save")
-	newline := m.inlineEditTextarea.KeyMap.InsertNewline
-	send.SetKeys(slices.DeleteFunc(slices.Clone(send.Keys()), func(k string) bool {
-		return slices.Contains(newline.Keys(), k)
-	})...)
-	newline.SetHelp(newline.Help().Key, "newline")
-	return []key.Binding{
-		send,
-		key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "cancel")),
-		newline,
-	}
 }
 
 // Help returns the help information
@@ -1706,8 +1659,8 @@ func (m *model) shouldCacheMessage(index int) bool {
 
 func (m *model) renderItem(index int, view layout.Model) renderedItem {
 	// If this message is being inline edited, render the textarea instead
-	if index == m.inlineEditMsgIndex {
-		rendered := m.renderInlineEditTextarea()
+	if m.inlineEdit.isEditing(index) {
+		rendered := m.inlineEdit.render(m.contentWidth())
 		var lines []string
 		if rendered != "" {
 			lines = strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
@@ -1757,61 +1710,6 @@ func (m *model) renderItem(index int, view layout.Model) renderedItem {
 	return item
 }
 
-func inlineEditTextareaStyles() textarea.Styles {
-	return textarea.Styles{
-		Focused: textarea.StyleState{
-			Base:        styles.BaseStyle.Background(styles.BackgroundAlt),
-			Placeholder: styles.BaseStyle.Background(styles.BackgroundAlt).Foreground(styles.PlaceholderColor),
-		},
-		Blurred: textarea.StyleState{
-			Base:        styles.BaseStyle.Background(styles.BackgroundAlt),
-			Placeholder: styles.BaseStyle.Background(styles.BackgroundAlt).Foreground(styles.PlaceholderColor),
-		},
-		Cursor: textarea.CursorStyle{
-			Color: styles.Accent,
-		},
-	}
-}
-
-// renderInlineEditTextarea renders the inline editing textarea with user message styling.
-func (m *model) renderInlineEditTextarea() string {
-	// Use the same style as user messages but with a highlight to indicate editing
-	editStyle := styles.UserMessageStyle.
-		BorderForeground(styles.Accent)
-
-	innerWidth := m.contentWidth() - editStyle.GetHorizontalFrameSize()
-	if innerWidth > 0 {
-		m.inlineEditTextarea.SetWidth(innerWidth)
-	}
-
-	// The textarea is set to a large height to prevent internal viewport scrolling
-	// which causes cursor positioning bugs in multi-line content. We trim the
-	// end-of-buffer padding lines from the rendered output.
-	view := m.inlineEditTextarea.View()
-	view = trimEndOfBufferLines(view)
-
-	// Add a minimal edit indicator at the bottom left with extra padding
-	editHint := styles.MutedStyle.Render("[editing]")
-
-	content := view + "\n\n" + editHint
-	return editStyle.Width(m.contentWidth()).Render(content)
-}
-
-// trimEndOfBufferLines removes trailing end-of-buffer padding lines from a
-// textarea's rendered View output. The textarea pads its view to fill its
-// configured height; these padding lines contain only whitespace (after
-// stripping ANSI sequences) and appear after the actual content.
-func trimEndOfBufferLines(view string) string {
-	for {
-		before, last, found := strings.CutLast(view, "\n")
-		// Keep the first line even when it is visually empty.
-		if !found || strings.TrimSpace(ansi.Strip(last)) != "" {
-			return view
-		}
-		view = before
-	}
-}
-
 func (m *model) needsSeparator(index int) bool {
 	next := m.nextOrdinarySource(index)
 	if next >= len(m.messages) {
@@ -1856,12 +1754,11 @@ func (m *model) refreshPaletteGenerations() {
 func (m *model) ensureAllItemsRendered() {
 	m.refreshPaletteGenerations()
 	if !m.renderDirty && (len(m.renderedLines) > 0 || m.activeSegments != nil) {
-		if !m.inlineEditBlinkDirty || m.refreshInlineEditBlink() {
+		if !m.inlineEdit.blinkDirty || m.refreshInlineEditBlink() {
 			return
 		}
 	}
-	m.inlineEditBlinkDirty = false
-	m.inlineEditBlinkLines = nil
+	m.inlineEdit.clearBlink()
 
 	// A cache smaller than the item count would evict every entry during the
 	// sequential scan below, making each rebuild a full re-render.
@@ -1980,7 +1877,7 @@ func (m *model) ensureAllItemsRendered() {
 // A caret phase changes styling, not text or geometry. Keep the flattened
 // transcript immutable so the scrollview retains its memoized line widths.
 func (m *model) refreshInlineEditBlink() bool {
-	index := m.inlineEditMsgIndex
+	index := m.inlineEdit.msgIndex
 	if index < 0 || index >= len(m.lineOffsets) {
 		return false
 	}
@@ -1996,8 +1893,8 @@ func (m *model) refreshInlineEditBlink() bool {
 	if item.height != end-start {
 		return false
 	}
-	m.inlineEditBlinkLines = item.lines
-	m.inlineEditBlinkDirty = false
+	m.inlineEdit.blinkLines = item.lines
+	m.inlineEdit.blinkDirty = false
 	return true
 }
 
@@ -2026,9 +1923,8 @@ func (m *model) refreshRenderedItem(index int) bool {
 	}
 	m.renderedItems.Delete(index)
 	item := m.renderItem(index, m.views[index])
-	if index == m.inlineEditMsgIndex {
-		m.inlineEditBlinkDirty = false
-		m.inlineEditBlinkLines = nil
+	if m.inlineEdit.isEditing(index) {
+		m.inlineEdit.clearBlink()
 	}
 	if work := m.workBeforeReply(position); work >= 0 {
 		workEnd := m.work.ends[work]
@@ -3279,170 +3175,6 @@ func (m *model) hasAnimatedContent() bool {
 		}
 	}
 	return false
-}
-
-// StartInlineEdit begins inline editing for the specified message.
-func (m *model) StartInlineEdit(msgIndex, sessionPosition int, content string) tea.Cmd {
-	if msgIndex < 0 || msgIndex >= len(m.messages) {
-		return nil
-	}
-
-	msg := m.messages[msgIndex]
-	if msg.Type != types.MessageTypeUser {
-		return nil
-	}
-
-	// Save the current selection state before entering inline edit
-	// This allows restoring when the edit is cancelled
-	m.inlineEditPrevSelection = m.selectedMessageIndex
-
-	// Set focused state but clear any message selection to prevent highlight
-	m.focused = true
-	m.selectedMessageIndex = -1
-
-	m.inlineEditMsgIndex = msgIndex
-	m.inlineEditSessionPos = sessionPosition
-
-	// Create and configure the textarea
-	ta := input.NewArea()
-	ta.SetValue(content)
-
-	// Configure appearance - use a style similar to user message
-	innerWidth := m.contentWidth() - styles.UserMessageStyle.GetHorizontalFrameSize()
-	if innerWidth > 0 {
-		ta.SetWidth(innerWidth)
-	}
-
-	// Set a generous height so the textarea's internal viewport never scrolls.
-	// This prevents cursor positioning bugs with multi-line content. The actual
-	// rendered output is trimmed in renderInlineEditTextarea to remove padding.
-	ta.SetHeight(max(1, m.height))
-
-	// Remove the default prompt/placeholder styling for a cleaner look
-	ta.Prompt = ""
-	ta.ShowLineNumbers = false
-	ta.CharLimit = 0 // No limit
-
-	ta.SetStyles(inlineEditTextareaStyles())
-
-	// Mirror the composer's configurable newline keys (ctrl+j by default),
-	// always offering shift+enter for terminals with keyboard enhancements.
-	// Clone so the keymap never aliases the cached KeyMap slice.
-	newlineKeys := slices.Clone(core.GetKeys().EditorNewline.Keys())
-	if !slices.Contains(newlineKeys, "shift+enter") {
-		newlineKeys = append([]string{"shift+enter"}, newlineKeys...)
-	}
-	ta.KeyMap.InsertNewline.SetKeys(newlineKeys...)
-	ta.KeyMap.InsertNewline.SetEnabled(true)
-
-	ta.Focus()
-	ta.OnCursorChange(func() {
-		if m.inlineEditTextarea == &ta {
-			m.inlineEditBlinkDirty = true
-			m.invalidateView()
-		}
-	})
-	m.inlineEditTextarea = &ta
-	m.invalidateItem(msgIndex)
-	m.renderDirty = true
-
-	// Invalidate statusbar cache since bindings have changed
-	return core.CmdHandler(messages.InvalidateStatusBarMsg{})
-}
-
-// CancelInlineEdit cancels the current inline edit and restores the original content.
-func (m *model) CancelInlineEdit() tea.Cmd {
-	if m.inlineEditMsgIndex < 0 {
-		return nil
-	}
-
-	msgIndex := m.inlineEditMsgIndex
-	prevSelection := m.inlineEditPrevSelection
-
-	m.inlineEditMsgIndex = -1
-	m.inlineEditSessionPos = -1
-	m.inlineEditTextarea = nil
-	m.inlineEditPrevSelection = -1
-
-	// Restore the previous selection state if we were in keyboard selection mode
-	if prevSelection >= 0 {
-		m.selectedMessageIndex = prevSelection
-		m.focused = true
-	} else {
-		// We weren't in selection mode, blur the messages component
-		m.focused = false
-		m.selectedMessageIndex = -1
-	}
-
-	m.invalidateItem(msgIndex)
-	m.invalidateAllItems() // Invalidate all to update selection highlight
-	m.renderDirty = true
-
-	// Invalidate statusbar cache since bindings have changed
-	return tea.Batch(
-		core.CmdHandler(InlineEditCancelledMsg{WasInSelectionMode: prevSelection >= 0}),
-		core.CmdHandler(messages.InvalidateStatusBarMsg{}),
-	)
-}
-
-func (m *model) CursorInput() input.Cursor {
-	if m.IsInlineEditing() {
-		return m.inlineEditTextarea
-	}
-	return nil
-}
-
-// IsInlineEditing returns true if inline editing is currently active.
-func (m *model) IsInlineEditing() bool {
-	return m.inlineEditMsgIndex >= 0
-}
-
-// InlineEditCancelledMsg is sent when inline editing is cancelled.
-type InlineEditCancelledMsg struct {
-	WasInSelectionMode bool // True if we were in keyboard selection mode before editing
-}
-
-// commitInlineEdit commits the inline edit and sends the message.
-func (m *model) commitInlineEdit() tea.Cmd {
-	if m.inlineEditMsgIndex < 0 {
-		return nil
-	}
-
-	content := strings.TrimSpace(m.inlineEditTextarea.Value())
-	sessionPos := m.inlineEditSessionPos
-
-	// Reset editing state
-	m.inlineEditMsgIndex = -1
-	m.inlineEditSessionPos = -1
-	m.inlineEditTextarea = nil
-
-	m.invalidateAllItems()
-
-	// Invalidate statusbar cache since bindings have changed
-	invalidateCmd := core.CmdHandler(messages.InvalidateStatusBarMsg{})
-
-	if content == "" {
-		// Empty content is treated as cancellation - notify the chat page
-		return tea.Batch(
-			core.CmdHandler(InlineEditCancelledMsg{}),
-			invalidateCmd,
-		)
-	}
-
-	// Emit InlineEditCommittedMsg with the edited content - the chat page handles branching
-	return tea.Batch(
-		core.CmdHandler(InlineEditCommittedMsg{
-			SessionPosition: sessionPos,
-			Content:         content,
-		}),
-		invalidateCmd,
-	)
-}
-
-// InlineEditCommittedMsg is sent when inline editing is committed.
-type InlineEditCommittedMsg struct {
-	SessionPosition int
-	Content         string
 }
 
 func (m *model) StopAnimations() {
