@@ -55,6 +55,18 @@ type releasableNote struct {
 
 func (n releasableNote) Release() { n.released.Store(true) }
 
+// countingNote counts its snapshots.
+type countingNote struct {
+	*note
+
+	snapshots atomic.Int32
+}
+
+func (n *countingNote) Snapshot() ahptypes.SnapshotState {
+	n.snapshots.Add(1)
+	return n.note.Snapshot()
+}
+
 func readAction(read bool) ahptypes.StateAction {
 	return ahptypes.StateAction{Value: &ahptypes.ChatIsReadChangedAction{Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: read}}
 }
@@ -268,6 +280,91 @@ func TestReconnectFallsBackToSnapshots(t *testing.T) {
 	require.True(t, ok, "got %T", result.Value)
 	require.Len(t, snapshots.Snapshots, 1)
 	assert.Equal(t, leader, snapshots.Snapshots[0].Resource)
+}
+
+func serveCounted(t *testing.T) (*ahptest.Host, *countingNote) {
+	t.Helper()
+	counted := &countingNote{note: newNote(leader)}
+	h := ahptest.Serve(t, func(s *protocol.Server) {
+		s.Hub().Do(func(tx *protocol.Tx) { _ = tx.Add(leader, counted) })
+	})
+	return h, counted
+}
+
+func TestReconnectReplaySkipsSnapshots(t *testing.T) {
+	for name, missed := range map[string][]bool{
+		"nothing missed": {},
+		"actions missed": {true, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, counted := serveCounted(t)
+			_, init := h.Connect(t, leader)
+			require.Equal(t, int32(1), counted.snapshots.Load(), "initialize snapshots")
+			for _, read := range missed {
+				h.Server.Hub().Dispatch(leader, readAction(read))
+			}
+
+			client := h.Dial(t)
+			sub := client.AttachSubscription(leader)
+			result, err := client.Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{leader, "ahp-chat:/gone"})
+			require.NoError(t, err)
+			replay, ok := result.Value.(*ahptypes.ReconnectReplayResult)
+			require.True(t, ok, "got %T", result.Value)
+			assert.Len(t, replay.Actions, len(missed))
+			assert.Equal(t, []string{"ahp-chat:/gone"}, replay.Missing)
+			assert.Equal(t, int32(1), counted.snapshots.Load(), "replay does not snapshot")
+
+			h.Server.Hub().Dispatch(leader, readAction(true))
+			assert.Equal(t, init.ServerSeq+int64(len(missed))+1, next(t, sub).ServerSeq, "the peer is subscribed")
+		})
+	}
+}
+
+func TestReconnectFallbackSnapshotsCurrentState(t *testing.T) {
+	const replayCapacity = 4096
+	markRead := func(h *ahptest.Host, times int) {
+		h.Server.Hub().Do(func(tx *protocol.Tx) {
+			for i := range times {
+				tx.Dispatch(leader, readAction((times-i)%2 == 1))
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		actions  int
+		recreate bool
+		lastSeen int64
+	}{
+		"unknown sequence":  {actions: 1, lastSeen: 1 << 40},
+		"log gap":           {actions: replayCapacity + 1, lastSeen: 0},
+		"recreated channel": {actions: 1, recreate: true, lastSeen: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, counted := serveCounted(t)
+			markRead(h, tc.actions)
+			if tc.recreate {
+				counted = &countingNote{note: newNote(leader)}
+				counted.state.Title = "recreated"
+				counted.state.Status = ahptypes.SessionStatusIsRead
+				h.Server.Hub().Do(func(tx *protocol.Tx) {
+					tx.Remove(leader)
+					assert.NoError(t, tx.Add(leader, counted))
+				})
+			}
+
+			result, err := h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, tc.lastSeen, []string{leader})
+			require.NoError(t, err)
+			fallback, ok := result.Value.(*ahptypes.ReconnectSnapshotResult)
+			require.True(t, ok, "got %T", result.Value)
+			require.Len(t, fallback.Snapshots, 1)
+			snapshot := fallback.Snapshots[0]
+			assert.Equal(t, leader, snapshot.Resource)
+			assert.Equal(t, int64(tc.actions), snapshot.FromSeq)
+			require.NotNil(t, snapshot.State.Chat)
+			assert.Equal(t, counted.state.Title, snapshot.State.Chat.Title)
+			assert.NotZero(t, snapshot.State.Chat.Status&ahptypes.SessionStatusIsRead, "the last action is in")
+			assert.Equal(t, int32(1), counted.snapshots.Load())
+		})
+	}
 }
 
 func TestQueriesDoNotHoldUpWhatFollows(t *testing.T) {
