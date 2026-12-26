@@ -23,7 +23,7 @@ const goldenDir = "testdata"
 // product": any unintended visual drift in a covered screen turns into a diff.
 func (d *Driver) AssertGolden(name string) *Driver {
 	d.tb.Helper()
-	assertGolden(d.tb, name, d.frames.latest())
+	assertGolden(d.tb, name, d.Frame())
 	return d
 }
 
