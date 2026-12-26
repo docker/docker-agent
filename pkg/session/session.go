@@ -841,13 +841,18 @@ func cloneMessage(m *Message) *Message {
 	return &cp
 }
 
-// snapshotItems copies mutable message, usage, and evaluation fields under
-// s.mu. Sub-sessions remain live references with their own locking.
 func (s *Session) snapshotItems() []Item {
+	return s.MessagesSnapshotFrom(0)
+}
+
+// MessagesSnapshotFrom copies items starting at the given item index under
+// s.mu. Sub-sessions remain live references with their own locking.
+func (s *Session) MessagesSnapshotFrom(start int) []Item {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	items := make([]Item, len(s.Messages))
-	for i, item := range s.Messages {
+	source := s.Messages[start:]
+	items := make([]Item, len(source))
+	for i, item := range source {
 		items[i] = item
 		if item.Message != nil {
 			items[i].Message = cloneMessage(item.Message)
