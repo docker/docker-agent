@@ -91,6 +91,10 @@ type CallOutcome struct {
 	Canceled    bool   `json:"canceled,omitempty"`
 	StopRun     bool   `json:"stop_run,omitempty"`
 	StopMessage string `json:"stop_message,omitempty"`
+	// ResultReplaced says the call's tool ran but the session holds the
+	// message that took its result's place when the run was cancelled. It
+	// is for the journal and is not kept.
+	ResultReplaced bool `json:"-"`
 }
 
 // Emitter receives the events the [Dispatcher] emits while processing a
@@ -479,6 +483,9 @@ type call struct {
 
 	// hookFollows says a post_tool_use hook follows the call's result.
 	hookFollows bool
+	// resultReplaced says the run was cancelled while hooks rewrote the
+	// tool's result, which the session then got a message in place of.
+	resultReplaced bool
 	// ranAs is the call as its tool was given it, when the call is run
 	// again after it was cut off mid-run.
 	ranAs *tools.ToolCall
@@ -543,6 +550,7 @@ func (c *call) run(ctx context.Context) CallOutcome {
 	case CallNotStarted:
 		outcome = c.process(ctx)
 	}
+	outcome.ResultReplaced = c.resultReplaced
 	c.note(journal.CallFinished(ctx, c.tc.ID, outcome, c.record))
 	c.record = nil
 	if c.journalErr != nil && ctx.Err() == nil {
@@ -1614,6 +1622,7 @@ func (c *call) transformToolResult(ctx context.Context, payload string, isError 
 	result := c.dispatchHook(ctx, hooks.EventToolResponseTransform, in)
 	// A canceled hook can discard its rewrite; never fall back to the untransformed payload.
 	if ctx.Err() != nil {
+		c.resultReplaced = true
 		return c.cancellationMessage(ctx), nil, nil
 	}
 	if result == nil {
@@ -1787,7 +1796,7 @@ func (c *call) journalStart(ctx context.Context, exec func(ctx context.Context) 
 		c.note(err)
 		return nil, 0, fmt.Errorf("the tool was not run: %w", err)
 	}
-	return exec(ctx)
+	return exec(tools.WithStateCallID(ctx, c.tc.ID))
 }
 
 // startSpan wraps Tracer.Start; a nil tracer is a no-op so callers don't

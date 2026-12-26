@@ -98,11 +98,15 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading the run record of session %q: %w", sessionID, err)
 	}
-	sess, err := r.sessionAt(ctx, sessionID, cp)
+	unpin := r.pinSessionToolsetScope(ctx, sessionID)
+	sess, stored, err := r.sessionAt(ctx, sessionID, cp)
 	if err != nil {
+		unpin(nil)
 		return nil, nil, err
 	}
+	defer unpin(sess)
 	if run.Crashes >= maxRunCrashes {
+		r.mergeStoredToolsetState(ctx, sess, stored)
 		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q died %d times in a row at the same step and was given up", sessionID, run.Crashes))
 	}
 	if retryOf := cp.State.RetryOf; retryOf != "" {
@@ -118,6 +122,10 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 	for _, opt := range opts {
 		opt(sess)
 	}
+	// After the retry rows are gone, so the history entry is anchored on what
+	// the run continues from, and after the options, so toolsets they add to
+	// the session take part.
+	r.mergeStoredToolsetState(ctx, sess, stored)
 	if err := r.restoreAgent(ctx, sess, cp); err != nil {
 		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q cannot be continued: %w", sessionID, err))
 	}
@@ -139,28 +147,35 @@ func (r *DurableRuntime) DiscardRun(ctx context.Context, sessionID string) error
 		// conversation is cut back all the same, and the record can go.
 		return r.runs.EndRun(ctx, sessionID)
 	}
-	sess, err := r.sessionAt(ctx, sessionID, cp)
+	unpin := r.pinSessionToolsetScope(ctx, sessionID)
+	sess, stored, err := r.sessionAt(ctx, sessionID, cp)
 	if err != nil {
+		unpin(nil)
 		return err
 	}
-	return r.endRun(ctx, sess)
+	defer unpin(sess)
+	r.mergeStoredToolsetState(ctx, sess, stored)
+	return r.endRunKeepingCommands(ctx, sess)
 }
 
 // sessionAt loads a session whose conversation the store has cut back to the
 // checkpoint, and takes what the session says of the conversation back with
-// it.
-func (r *DurableRuntime) sessionAt(ctx context.Context, sessionID string, cp *checkpoint) (*session.Session, error) {
+// it. It also returns the toolset attributes the store held, which the caller
+// passes to mergeStoredToolsetState before it stores the session, once the
+// conversation is final: the merge records a history entry anchored on it.
+func (r *DurableRuntime) sessionAt(ctx context.Context, sessionID string, cp *checkpoint) (*session.Session, map[string]string, error) {
 	sess, err := r.sessionStore.GetSession(ctx, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("loading session %q: %w", sessionID, err)
+		return nil, nil, fmt.Errorf("loading session %q: %w", sessionID, err)
 	}
+	stored := toolsetAttributesOf(sess.AttributesSnapshot())
 	cp.Session.restore(sess)
-	return sess, nil
+	return sess, stored, nil
 }
 
 // giveUp ends the run of sess, which cannot be continued, and returns why.
 func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why error) error {
-	if err := r.endRun(ctx, sess); err != nil {
+	if err := r.endRunKeepingCommands(ctx, sess); err != nil {
 		return errors.Join(why, err)
 	}
 	return why
@@ -169,8 +184,30 @@ func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why 
 // endRun stores sess, which stands at its run's last finished step, and
 // drops the run's record. The record goes last: until the store holds the
 // session, the record is all that says where it stood.
-func (r *DurableRuntime) endRun(ctx context.Context, sess *session.Session) error {
+func (r *LocalRuntime) endRun(ctx context.Context, sess *session.Session) error {
 	if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+		return fmt.Errorf("storing session %q: %w", sess.ID, err)
+	}
+	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
+		return fmt.Errorf("dropping the run record of session %q: %w", sess.ID, err)
+	}
+	return nil
+}
+
+// endRunKeepingCommands ends the run of sess, which holds the run's state as
+// its checkpoint left it, keeping what slash commands activated in the live
+// scope meanwhile.
+func (r *LocalRuntime) endRunKeepingCommands(ctx context.Context, sess *session.Session) error {
+	return r.storeWithLiveToolsetState(ctx, sess, true, func(bool) error {
+		return r.endRun(ctx, sess)
+	})
+}
+
+// endRunToolsetAttributes persists only runtime-managed toolset attributes
+// (without overwriting unrelated session columns such as Starred) before
+// dropping the run record.
+func (r *LocalRuntime) endRunToolsetAttributes(ctx context.Context, sess *session.Session) error {
+	if err := r.persistToolsetAttributes(ctx, sess); err != nil {
 		return fmt.Errorf("storing session %q: %w", sess.ID, err)
 	}
 	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
@@ -232,6 +269,22 @@ type sessionState struct {
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
+	Attributes         map[string]string                `json:"attributes,omitempty"`
+	HasToolsetState    bool                             `json:"has_toolset_state,omitempty"`
+}
+
+func toolsetAttributesOf(attrs map[string]string) map[string]string {
+	var filtered map[string]string
+	for k, v := range attrs {
+		if !session.IsToolsetAttributeKey(k) {
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string]string)
+		}
+		filtered[k] = v
+	}
+	return filtered
 }
 
 func sessionStateOf(sess *session.Session) sessionState {
@@ -239,6 +292,8 @@ func sessionStateOf(sess *session.Session) sessionState {
 		InstructionContext: sess.InstructionContextSnapshot(),
 		SafetyPolicy:       sess.GetSafetyPolicy(),
 		Permissions:        sess.ClonePermissions(),
+		Attributes:         toolsetAttributesOf(sess.AttributesSnapshot()),
+		HasToolsetState:    true,
 	}
 	state.InputTokens, state.OutputTokens = sess.Usage()
 	return state
@@ -249,6 +304,10 @@ func (state sessionState) restore(sess *session.Session) {
 	sess.SetUsage(state.InputTokens, state.OutputTokens)
 	sess.SetSafetyPolicy(state.SafetyPolicy)
 	sess.SetPermissions(state.Permissions)
+	toolsetAttrs := toolsetAttributesOf(state.Attributes)
+	if state.HasToolsetState || len(toolsetAttrs) > 0 {
+		sess.ReplaceToolsetAttributes(toolsetAttrs)
+	}
 }
 
 // agentState is what puts a conversation with an agent: the runtime's current
@@ -355,7 +414,8 @@ type runRecord struct {
 	cp checkpoint
 	// failed is why the record stopped following the run. From then on
 	// nothing more is saved, and the run stops.
-	failed error
+	failed       error
+	toolsetDirty bool
 }
 
 // newRunRecord returns the record this stream keeps of sess's run, or nil
@@ -372,6 +432,7 @@ func (r *LocalRuntime) newRunRecord(sess *session.Session, resume *checkpoint) *
 	}
 	if resume != nil {
 		rec.cp = *resume
+		rec.toolsetDirty = resume.Session.HasToolsetState || len(toolsetAttributesOf(resume.Session.Attributes)) > 0
 	}
 	return rec
 }
@@ -557,6 +618,43 @@ func (rec *runRecord) CallStarted(ctx context.Context, callID string, call tools
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallStarted, Call: &call})
 }
 
+func (rec *runRecord) commitToolsetCallLocked(ctx context.Context, callID string) {
+	if rec.r == nil || rec.sess == nil || callID == "" {
+		return
+	}
+	rec.r.commitToolsetCallState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), callID)
+}
+
+func (rec *runRecord) discardToolsetCallLocked(ctx context.Context, callID string) {
+	if rec.r == nil || rec.sess == nil || callID == "" {
+		return
+	}
+	rec.r.discardToolsetCallState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), callID)
+}
+
+func (rec *runRecord) saveToolsetStateLocked(ctx context.Context) {
+	if rec.r == nil || rec.sess == nil {
+		return
+	}
+	if rec.r.saveAgentToolsetState(ctx, rec.sess, rec.r.turnAgent(rec.sess, &rec.cp), false) {
+		rec.toolsetDirty = true
+	}
+}
+
+// end drops the record of a run that is over, storing the live scope's
+// toolset state so a slash command's later activation is not overwritten.
+func (rec *runRecord) end(ctx context.Context) error {
+	rec.mu.Lock()
+	dirty := rec.toolsetDirty
+	rec.mu.Unlock()
+	return rec.r.storeWithLiveToolsetState(ctx, rec.sess, false, func(changed bool) error {
+		if dirty || changed {
+			return rec.r.endRunToolsetAttributes(ctx, rec.sess)
+		}
+		return rec.r.runs.EndRun(ctx, rec.sess.ID)
+	})
+}
+
 // CallRecorded implements [toolexec.Journal]. The record is locked while the
 // result goes to the session, so every checkpoint holds the results of
 // exactly the calls it says have theirs.
@@ -564,6 +662,10 @@ func (rec *runRecord) CallRecorded(ctx context.Context, callID string, result *t
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	record()
+	if rec.failed == nil && ctx.Err() == nil {
+		rec.commitToolsetCallLocked(ctx, callID)
+		rec.saveToolsetStateLocked(ctx)
+	}
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{
 		Progress: toolexec.CallRecorded,
 		Call:     rec.cp.Calls[callID].Call,
@@ -577,6 +679,14 @@ func (rec *runRecord) CallFinished(ctx context.Context, callID string, outcome t
 	defer rec.mu.Unlock()
 	if record != nil {
 		record()
+	}
+	// What the call changed in a toolset stays if the session holds the
+	// tool's result, even from a run cancelled since.
+	if rec.failed != nil || outcome.Canceled || outcome.ResultReplaced {
+		rec.discardToolsetCallLocked(ctx, callID)
+	} else {
+		rec.commitToolsetCallLocked(ctx, callID)
+		rec.saveToolsetStateLocked(ctx)
 	}
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallFinished, Outcome: outcome})
 }
@@ -614,12 +724,12 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		return nil
 	case cancelled:
 		// A run its host cancelled is over, whatever of it reached the store.
-		err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+		err = rec.end(ctx)
 	default:
 		// Until the store holds the run's last words, the record is what
 		// lets the run be found again.
 		if err = rec.transcriptLost(); err == nil {
-			err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+			err = rec.end(ctx)
 		}
 		return err
 	}

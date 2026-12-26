@@ -1902,6 +1902,67 @@ func (p *testEnvProvider) Get(_ context.Context, name string) (string, bool) {
 	return val, found
 }
 
+func TestToolSet_SourceIdentity(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("credential query userinfo fragment and host case rotation stay stable", func(t *testing.T) {
+		t.Parallel()
+		env1 := testEnvProvider{"API_KEY": "secret-before", "PASS": "pass-before"}
+		env2 := testEnvProvider{"API_KEY": "secret-after", "PASS": "pass-after"}
+
+		ts1, err := CreateToolSet(ctx, latest.Toolset{
+			Type: "openapi",
+			URL:  "https://user:${env.PASS}@API.Example.com/v1/openapi.json?env=prod&api_key=${env.API_KEY}#frag1",
+		}, &config.RuntimeConfig{EnvProviderOverride: &env1})
+		require.NoError(t, err)
+
+		ts2, err := CreateToolSet(ctx, latest.Toolset{
+			Type: "openapi",
+			URL:  "HTTPS://other:${env.PASS}@api.example.com/v1/openapi.json?api_key=${env.API_KEY}&env=prod#frag2",
+		}, &config.RuntimeConfig{EnvProviderOverride: &env2})
+		require.NoError(t, err)
+
+		// Direct New calls without template override must also normalize.
+		direct1 := New("https://user:pass-before@API.Example.com/v1/openapi.json?env=prod&api_key=secret-before#a", nil)
+		direct2 := New("https://user:pass-after@api.example.com/v1/openapi.json?api_key=secret-after&env=prod#b", nil)
+		assert.Equal(t, direct1.SourceIdentity(), direct2.SourceIdentity())
+		assert.NotContains(t, direct1.SourceIdentity(), "secret-before")
+		assert.NotContains(t, direct1.SourceIdentity(), "pass-before")
+
+		// Identical templates with rotated env secrets keep identical identities.
+		ts1Rotated, err := CreateToolSet(ctx, latest.Toolset{
+			Type: "openapi",
+			URL:  "https://user:${env.PASS}@API.Example.com/v1/openapi.json?env=prod&api_key=${env.API_KEY}#frag1",
+		}, &config.RuntimeConfig{EnvProviderOverride: &env2})
+		require.NoError(t, err)
+		assert.Equal(t, tools.ToolSetSourceIdentity(ts1), tools.ToolSetSourceIdentity(ts1Rotated))
+		assert.NotContains(t, tools.ToolSetSourceIdentity(ts1), "secret-before")
+		assert.NotContains(t, tools.ToolSetSourceIdentity(ts1), "pass-before")
+		// Changing literal template prefix distinguishes distinct declarations.
+		assert.NotEqual(t, tools.ToolSetSourceIdentity(ts1), tools.ToolSetSourceIdentity(ts2))
+	})
+
+	t.Run("distinct env var templates and routing query params stay distinct", func(t *testing.T) {
+		t.Parallel()
+		sameHostEnv := testEnvProvider{"SPEC_A": "https://api.example.com/spec.json?tenant=a", "SPEC_B": "https://api.example.com/spec.json?tenant=b"}
+
+		tsA, err := CreateToolSet(ctx, latest.Toolset{Type: "openapi", URL: "${env.SPEC_A}"}, &config.RuntimeConfig{EnvProviderOverride: &sameHostEnv})
+		require.NoError(t, err)
+		tsB, err := CreateToolSet(ctx, latest.Toolset{Type: "openapi", URL: "${env.SPEC_B}"}, &config.RuntimeConfig{EnvProviderOverride: &sameHostEnv})
+		require.NoError(t, err)
+		assert.NotEqual(t, tools.ToolSetSourceIdentity(tsA), tools.ToolSetSourceIdentity(tsB))
+
+		// Even when both env vars point to the same URL right now, distinct templates stay separate.
+		dupEnv := testEnvProvider{"SPEC_A": "https://api.example.com/spec.json", "SPEC_B": "https://api.example.com/spec.json"}
+		tsDupA, err := CreateToolSet(ctx, latest.Toolset{Type: "openapi", URL: "${env.SPEC_A}"}, &config.RuntimeConfig{EnvProviderOverride: &dupEnv})
+		require.NoError(t, err)
+		tsDupB, err := CreateToolSet(ctx, latest.Toolset{Type: "openapi", URL: "${env.SPEC_B}"}, &config.RuntimeConfig{EnvProviderOverride: &dupEnv})
+		require.NoError(t, err)
+		assert.NotEqual(t, tools.ToolSetSourceIdentity(tsDupA), tools.ToolSetSourceIdentity(tsDupB))
+	})
+}
+
 func TestOpenAPITool_PreservesLargeIntegers(t *testing.T) {
 	t.Parallel()
 

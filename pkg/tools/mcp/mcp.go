@@ -3,7 +3,10 @@ package mcp
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,7 +134,12 @@ func createToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 		env = mergeChildEnv(env)
 		env = prependBinDirToEnv(env)
 
-		return NewToolsetCommand(toolset.Name, resolvedCommand, toolset.Args, env, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle)), nil
+		ts := NewToolsetCommand(toolset.Name, resolvedCommand, toolset.Args, env, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle))
+		// Identify the server by its configured command, not the path it
+		// resolved to: the same server resolves to the auto-install bin
+		// directory on one run and to its bare name on another.
+		ts.sourceIdentity = buildStdioIdentity(toolset.Name, toolset.Command, toolset.Args, cwd)
+		return ts, nil
 
 	case toolset.Remote.URL != "":
 		return remoteToolsetFromConfig(ctx, toolset, envProvider), nil
@@ -167,6 +175,12 @@ func remoteToolsetFromConfig(ctx context.Context, toolset latest.Toolset, envPro
 		lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle),
 	)
 	ts.SetStandaloneSSE(toolset.Remote.StandaloneSSE)
+	// Identify the server by its configured URL template and by the endpoint
+	// the template resolves to: rotating a ${env.X} credential in the query
+	// must not unbind saved activations, while a ${env.URL} that now points at
+	// another server, or selects another target through a query parameter,
+	// must.
+	ts.sourceIdentity = buildRemoteIdentity(toolset.Name, toolset.Remote.URL+"\x00"+remoteEndpoint(remoteURL), toolset.Remote.TransportType)
 	return ts
 }
 
@@ -200,12 +214,13 @@ type mcpClient interface {
 // historical watchConnection / tryRestart / forceReconnectAndWait helpers
 // have been replaced by the supervisor's Start / RestartAndWait / Stop.
 type Toolset struct {
-	name         string
-	mcpClient    mcpClient
-	apps         appPolicy
-	logID        string
-	description  string // user-visible description, set by constructors
-	instructions string
+	name           string
+	mcpClient      mcpClient
+	apps           appPolicy
+	logID          string
+	description    string // user-visible description, set by constructors
+	sourceIdentity string // stable non-secret identity for state persistence
+	instructions   string
 
 	supervisor *lifecycle.Supervisor
 
@@ -246,8 +261,9 @@ func (ts *Toolset) invalidateCache() {
 const sessionMissingRetryTimeout = 35 * time.Second
 
 var (
-	_ tools.ToolSet   = (*Toolset)(nil)
-	_ tools.Describer = (*Toolset)(nil)
+	_ tools.ToolSet          = (*Toolset)(nil)
+	_ tools.Describer        = (*Toolset)(nil)
+	_ tools.SourceIdentifier = (*Toolset)(nil)
 )
 
 // Verify that Toolset implements optional capability interfaces
@@ -270,11 +286,12 @@ func NewToolsetCommand(name, command string, args, env []string, cwd string, pol
 
 	desc := buildStdioDescription(command, args)
 	ts := &Toolset{
-		name:        name,
-		mcpClient:   newStdioCmdClient(command, args, env, cwd),
-		logID:       command,
-		description: desc,
-		callTimeout: firstOrZero(policy).CallTimeout,
+		name:           name,
+		mcpClient:      newStdioCmdClient(command, args, env, cwd),
+		logID:          command,
+		description:    desc,
+		sourceIdentity: buildStdioIdentity(name, command, args, cwd),
+		callTimeout:    firstOrZero(policy).CallTimeout,
 	}
 	ts.supervisor = newSupervisor(ts, firstOrZero(policy))
 	return ts
@@ -286,11 +303,12 @@ func NewSessionToolsetCommand(name, command string, args, env []string, cwd stri
 	client := newStdioCmdClient(command, slices.Clone(args), slices.Clone(env), cwd)
 	client.sessionOwned = true
 	ts := &Toolset{
-		name:         name,
-		mcpClient:    client,
-		logID:        command,
-		description:  buildStdioDescription(command, args),
-		sessionOwned: true,
+		name:           name,
+		mcpClient:      client,
+		logID:          command,
+		description:    buildStdioDescription(command, args),
+		sourceIdentity: buildStdioIdentity(name, command, args, cwd),
+		sessionOwned:   true,
 	}
 	ts.supervisor = newSupervisor(ts, lifecycle.Policy{Restart: lifecycle.RestartNever})
 	return ts
@@ -345,11 +363,12 @@ func newRemoteToolset(
 
 	desc := buildRemoteDescription(urlString, transport)
 	ts := &Toolset{
-		name:        name,
-		mcpClient:   newRemoteClient(urlString, transport, headers, tokenStore, oauthConfig, allowPrivateIPs, env),
-		logID:       sanitizeRemoteAddress(urlString),
-		description: desc,
-		callTimeout: firstOrZero(policy).CallTimeout,
+		name:           name,
+		mcpClient:      newRemoteClient(urlString, transport, headers, tokenStore, oauthConfig, allowPrivateIPs, env),
+		logID:          sanitizeRemoteAddress(urlString),
+		description:    desc,
+		sourceIdentity: buildRemoteIdentity(name, remoteEndpoint(urlString), transport),
+		callTimeout:    firstOrZero(policy).CallTimeout,
 	}
 	ts.supervisor = newSupervisor(ts, remotePolicy(firstOrZero(policy)))
 	return ts
@@ -451,6 +470,15 @@ func (ts *Toolset) Describe() string {
 	return ts.description
 }
 
+// SourceIdentity returns a stable, non-secret identifier suitable for
+// persisted tool activation bindings across restarts and config reordering.
+func (ts *Toolset) SourceIdentity() string {
+	if ts.sourceIdentity != "" {
+		return ts.sourceIdentity
+	}
+	return ts.description
+}
+
 // Name returns the user-facing identifier for this MCP toolset.
 //
 // When the YAML provides a `name:` field it always wins (it's also the
@@ -531,6 +559,29 @@ func buildStdioDescription(command string, args []string) string {
 	return fmt.Sprintf("mcp(stdio cmd=%s args_len=%d)", command, len(args))
 }
 
+func buildStdioIdentity(name, command string, args []string, cwd string) string {
+	h := sha256.New()
+	writeField := func(s string) {
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(s))
+	}
+	writeField(command)
+	var countBuf [8]byte
+	binary.BigEndian.PutUint64(countBuf[:], uint64(len(args)))
+	_, _ = h.Write(countBuf[:])
+	for _, arg := range args {
+		writeField(arg)
+	}
+	writeField(cwd)
+	digest := hex.EncodeToString(h.Sum(nil))
+	if name != "" {
+		return fmt.Sprintf("mcp(stdio name=%s digest=%s)", name, digest)
+	}
+	return fmt.Sprintf("mcp(stdio digest=%s)", digest)
+}
+
 // buildRemoteDescription produces a user-visible description for a remote MCP toolset,
 // exposing only the host (and port when present) from the URL.
 func buildRemoteDescription(rawURL, transport string) string {
@@ -539,6 +590,55 @@ func buildRemoteDescription(rawURL, transport string) string {
 		return "mcp(remote transport=" + transport + ")"
 	}
 	return "mcp(remote host=" + u.Host + " transport=" + transport + ")"
+}
+
+// buildGatewayIdentity identifies a catalog (ref: docker:...) toolset by its
+// server ref plus an opaque digest of target configuration and working directory
+// when set, distinguishing multiple declarations of the same ref (such as two
+// docker:kubernetes clusters) without persisting config paths or secrets.
+func buildGatewayIdentity(name, mcpServerName string, configData []byte, cwd string) string {
+	var parts []string
+	parts = append(parts, "ref="+mcpServerName)
+	if name != "" {
+		parts = append(parts, "name="+name)
+	}
+	if len(configData) > 0 || cwd != "" {
+		h := sha256.New()
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(cwd)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(cwd))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(configData)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(configData)
+		parts = append(parts, "cfg="+hex.EncodeToString(h.Sum(nil)))
+	}
+	return "mcp(" + strings.Join(parts, " ") + ")"
+}
+
+// remoteEndpoint returns what of a resolved remote URL names its server and
+// target: scheme, host, path and the non-credential query, in canonical order.
+func remoteEndpoint(rawURL string) string {
+	return tools.CanonicalEndpointURL(rawURL)
+}
+
+// buildRemoteIdentity constructs a stable, opaque identity for a remote
+// MCP toolset so persisted state distinguishes endpoints on the same host
+// across declaration reordering without copying expanded URL paths,
+// credentials, or query strings.
+func buildRemoteIdentity(name, rawURL, transport string) string {
+	if rawURL == "" {
+		if name == "" {
+			return ""
+		}
+		return fmt.Sprintf("mcp(remote name=%s transport=%s)", name, transport)
+	}
+	sum := sha256.Sum256([]byte(rawURL))
+	digest := hex.EncodeToString(sum[:])
+	if name != "" {
+		return fmt.Sprintf("mcp(remote name=%s digest=%s transport=%s)", name, digest, transport)
+	}
+	return fmt.Sprintf("mcp(remote digest=%s transport=%s)", digest, transport)
 }
 
 // Start performs the initial connect via the supervisor. If the connect fails
