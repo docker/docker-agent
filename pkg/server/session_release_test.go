@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
 // stopTrackingToolSet counts Start and Stop calls, standing in for an MCP toolset.
@@ -36,6 +37,21 @@ func (s *stopTrackingToolSet) Start(context.Context) error {
 func (s *stopTrackingToolSet) Stop(context.Context) error {
 	s.stopped.Add(1)
 	return nil
+}
+
+func TestGetAgentToolCountDisposesUnstartedSubAgentTools(t *testing.T) {
+	t.Parallel()
+
+	ts := &stopTrackingToolSet{}
+	research := agent.New("research", "research", agent.WithToolSets(ts))
+	root := agent.New("root", "root", agent.WithSubAgents(research), agent.WithToolSets(transfertask.New()))
+	tm := team.New(team.WithAgents(root, research))
+
+	count, err := countAgentToolsAndDisposeTeam(t.Context(), tm, "root")
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.Zero(t, ts.started.Load())
+	assert.EqualValues(t, 1, ts.stopped.Load())
 }
 
 // closeTrackingRuntime records Close and tolerates the sink resets finishSessionDeletion
