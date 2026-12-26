@@ -364,6 +364,27 @@ mainLoop:
 				media = append(media, choice.Delta.Media...)
 			}
 
+			// Text in a terminal chunk belongs to the answer too: some
+			// OpenAI-compatible providers send the last delta together with
+			// finish_reason, so accumulate it before the early return below.
+			if choice.Delta.ReasoningContent != "" {
+				responseStarted = true
+				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
+				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
+				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
+			}
+
+			// Capture thinking signature for Anthropic extended thinking
+			if choice.Delta.ThinkingSignature != "" {
+				responseStarted = true
+				thinkingSignature = choice.Delta.ThinkingSignature
+			}
+
+			if choice.Delta.Content != "" {
+				responseStarted = true
+				appendContent(markerFilter.Push(choice.Delta.Content))
+			}
+
 			// Accumulate tool call deltas from this chunk *before* evaluating the
 			// finish reason below. Some OpenAI-compatible providers (e.g. LiteLLM
 			// in front of Gemini) pack a complete tool call and a terminal
@@ -428,33 +449,6 @@ mainLoop:
 						}
 					}
 				}
-				// Short-circuit only when the chunk carried nothing but tool call
-				// deltas. If it also carries a terminal finish reason, fall through
-				// so the early return below sees the freshly accumulated call.
-				if choice.FinishReason == "" {
-					continue
-				}
-			}
-
-			// Text in a terminal chunk belongs to the answer too: some
-			// OpenAI-compatible providers send the last delta together with
-			// finish_reason, so accumulate it before the early return below.
-			if choice.Delta.ReasoningContent != "" {
-				responseStarted = true
-				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
-				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
-				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
-			}
-
-			// Capture thinking signature for Anthropic extended thinking
-			if choice.Delta.ThinkingSignature != "" {
-				responseStarted = true
-				thinkingSignature = choice.Delta.ThinkingSignature
-			}
-
-			if choice.Delta.Content != "" {
-				responseStarted = true
-				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
 			if choice.FinishReason == chat.FinishReasonStop || choice.FinishReason == chat.FinishReasonLength || choice.FinishReason == chat.FinishReasonRefusal {
