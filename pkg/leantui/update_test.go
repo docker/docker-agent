@@ -944,6 +944,49 @@ func TestOptionUpCancelsAllPendingMessagesAndConcatenatesThem(t *testing.T) {
 	assert.True(t, m.busy)
 }
 
+func TestOptionUpRestoresLocallyQueuedMessages(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("next task")
+	m.handleEnter(t.Context())
+	m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+	require.Len(t, m.queue, 2)
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "next task", m.screen.Editor.Text())
+	require.Len(t, m.queue, 1, "a message sent by a tool stays queued")
+	assert.Equal(t, "job finished", m.queue[0].Content)
+	assert.Equal(t, m.queue, m.pendingUsers)
+}
+
+func TestOptionUpRestoresQueuedMessageWithTheTextOfASentOne(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("same")
+	m.handleEnter(t.Context())
+	m.screen.Editor.SetText("same")
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltEnter})
+	m.screen.Editor.SetText("other")
+	m.handleEnter(t.Context())
+	// The runtime sends its own message, not the one with the same text that waits here.
+	rt.followUps = nil
+	m.handleEvent(t.Context(), runtime.UserMessage("same", "session", nil, 1))
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "same\nother", m.screen.Editor.Text())
+	assert.Empty(t, m.queue, "a restored message must not be sent too")
+	assert.Empty(t, m.pendingUsers)
+}
+
 func TestOptionUpRestoresOnlyMessagesStillCancelable(t *testing.T) {
 	t.Parallel()
 	rt := &cycleThinkingRuntime{}
@@ -994,7 +1037,7 @@ func TestSteeredUserEventConfirmsPendingAfterAssistant(t *testing.T) {
 	m := bareModel(24)
 	m.busy = true
 	m.screen.Transcript.AppendAssistant("assistant response")
-	m.addPendingUser("", "/change", "resolved steering prompt", ui.PendingUserSteer)
+	m.addPendingUser("steer", "/change", "resolved steering prompt", ui.PendingUserSteer)
 
 	m.handleEvent(t.Context(), runtime.UserMessage("resolved steering prompt\n", "session", nil, 1))
 
