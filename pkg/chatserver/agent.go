@@ -263,6 +263,20 @@ func runAgentLoop(ctx context.Context, rt runtimeRunner, sess *session.Session, 
 	return errors.Join(append(runErrs, completionErr)...)
 }
 
+func completionContent(items []session.Item) string {
+	for _, item := range slices.Backward(session.ConversationItems(items)) {
+		if !item.IsMessage() || item.Message.Message.Role == chat.MessageRoleSystem {
+			continue
+		}
+		msg := item.Message.Message
+		if msg.Role != chat.MessageRoleAssistant || len(msg.ToolCalls) > 0 || msg.FunctionCall != nil {
+			return ""
+		}
+		return strings.TrimSpace(msg.Content)
+	}
+	return ""
+}
+
 // sessionUsage extracts approximate token usage from a completed session
 func sessionUsage(sess *session.Session) *ChatCompletionUsage {
 	return &ChatCompletionUsage{

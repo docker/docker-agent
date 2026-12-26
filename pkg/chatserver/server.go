@@ -433,6 +433,7 @@ func (s *server) commitConversation(id string, sess *session.Session, runErr err
 // before finish commits the run and releases its runtime and conversation.
 // Transport errors do not roll back a successful run.
 func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.Session, model string, finish func(error)) {
+	start := sess.ItemCount()
 	var toolCalls []ToolCallReference
 	emit := agentEmit{
 		onToolCall: func(tc ToolCallReference) {
@@ -455,7 +456,7 @@ func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.
 			Index: 0,
 			Message: ChatCompletionMessage{
 				Role:      "assistant",
-				Content:   sess.GetLastAssistantMessageContent(),
+				Content:   completionContent(sess.MessagesSnapshot()[start:]),
 				ToolCalls: toolCalls,
 			},
 			FinishReason: "stop",
