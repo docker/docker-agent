@@ -138,3 +138,11 @@ func TestWithAttachedFiles(t *testing.T) {
 	s := New(WithAttachedFiles([]string{foo, "", "relative/path.go", bar, foo}))
 	assert.Equal(t, []string{foo, bar}, s.AttachedFilesSnapshot())
 }
+
+func TestInheritPersistedMetadataKeepsLimits(t *testing.T) {
+	t.Parallel()
+	replacement := New(WithMaxIterations(3))
+	replacement.InheritPersistedMetadata(New(WithMaxIterations(50), WithWorkingDir("/work")))
+	assert.Equal(t, 3, replacement.MaxIterations)
+	assert.Equal(t, "/work", replacement.WorkingDir)
+}

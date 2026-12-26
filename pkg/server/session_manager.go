@@ -2506,10 +2506,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		return nil, nil, nil, err
 	}
 	currentAgent = agt.Name()
-	sess.MaxIterations = agt.MaxIterations()
-	sess.MaxConsecutiveToolCalls = agt.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = agt.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = agt.MaxToolResultTokens()
+	session.WithAgentLimits(agt)(sess)
 
 	// Select (but do not yet commit) the author-declared safety default:
 	// the selected agent's safety first, then the config-wide
