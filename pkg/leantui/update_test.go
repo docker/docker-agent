@@ -944,6 +944,49 @@ func TestOptionUpCancelsAllPendingMessagesAndConcatenatesThem(t *testing.T) {
 	assert.True(t, m.busy)
 }
 
+func TestOptionUpRestoresLocallyQueuedMessages(t *testing.T) {
+	t.Parallel()
+	m := bareModel(24)
+	m.app = app.New(t.Context(), &cycleThinkingRuntime{}, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("next task")
+	m.handleEnter(t.Context())
+	m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+	require.Len(t, m.queue, 2)
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "next task", m.screen.Editor.Text())
+	require.Len(t, m.queue, 1, "a message sent by a tool stays queued")
+	assert.Equal(t, "job finished", m.queue[0].Content)
+	assert.Equal(t, m.queue, m.pendingUsers)
+}
+
+func TestOptionUpKeepsQueuedMessagesItDoesNotRestore(t *testing.T) {
+	t.Parallel()
+	rt := &cycleThinkingRuntime{}
+	m := bareModel(24)
+	m.app = app.New(t.Context(), rt, session.New())
+	m.busy = true
+	m.sendMode = msgtypes.SendModeQueue
+	m.screen.Editor.SetText("same")
+	m.handleEnter(t.Context())
+	m.screen.Editor.SetText("same")
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltEnter})
+	m.screen.Editor.SetText("other")
+	m.handleEnter(t.Context())
+	// The runtime sends its message: the local one with the same text leaves the pending list.
+	rt.followUps = nil
+	m.handleEvent(t.Context(), runtime.UserMessage("same", "session", nil, 1))
+
+	m.handleKey(t.Context(), ui.Key{Typ: ui.KeyAltUp})
+
+	assert.Equal(t, "other", m.screen.Editor.Text())
+	require.Len(t, m.queue, 1, "a message that is not restored is still sent")
+	assert.Equal(t, "same", m.queue[0].Content)
+}
+
 func TestOptionUpRestoresOnlyMessagesStillCancelable(t *testing.T) {
 	t.Parallel()
 	rt := &cycleThinkingRuntime{}

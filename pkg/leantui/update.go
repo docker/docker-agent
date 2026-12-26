@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"uuid"
@@ -132,8 +133,16 @@ func (m *model) cancelPendingMessages(ctx context.Context) bool {
 	cancelled := make([]string, 0, len(m.pendingUsers))
 	remaining := make([]ui.PendingUserMessage, 0, len(m.pendingUsers))
 	for _, pending := range m.pendingUsers {
-		followUp := pending.Kind == ui.PendingUserFollowUp
-		if pending.ID == "" || !m.app.CancelPendingMessage(ctx, runtime.QueuedMessage{ID: pending.ID}, followUp) {
+		ok := false
+		if pending.ID != "" {
+			followUp := pending.Kind == ui.PendingUserFollowUp
+			ok = m.app.CancelPendingMessage(ctx, runtime.QueuedMessage{ID: pending.ID}, followUp)
+		} else if i := slices.Index(m.queue, pending); i >= 0 && !pending.Recall {
+			// Queued here, not in the runtime. Messages of a tool stay queued.
+			m.queue = slices.Delete(m.queue, i, i+1)
+			ok = true
+		}
+		if !ok {
 			remaining = append(remaining, pending)
 			continue
 		}
