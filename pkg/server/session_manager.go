@@ -2850,9 +2850,13 @@ func (sm *SessionManager) GetAgentToolCount(ctx context.Context, agentFilename, 
 	if err != nil {
 		return 0, err
 	}
+	return countAgentToolsAndDispose(ctx, t, agentName)
+}
+
+func countAgentToolsAndDispose(ctx context.Context, t *team.Team, agentName string) (int, error) {
 	defer func() {
-		if stopErr := t.StopToolSets(ctx); stopErr != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", stopErr)
+		if err := t.Dispose(ctx); err != nil {
+			slog.ErrorContext(ctx, "Failed to dispose toolsets after counting agent tools", "error", err)
 		}
 	}()
 
