@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  droprouter_model:
+    provider: droprouter
+    model: deepseek-v4.1-flash
+    context_window: 128000
+
+agents:
+  root:
+    model: droprouter_model
+    description: Assistant using DropRouter
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

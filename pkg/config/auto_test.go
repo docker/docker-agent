@@ -185,6 +185,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "lunomi",
 		},
 		{
+			name: "droprouter api key present",
+			envVars: map[string]string{
+				"DROPROUTER_API_KEY": "test-key",
+			},
+			expectedProvider: "droprouter",
+		},
+		{
 			name: "nodecode api key present",
 			envVars: map[string]string{
 				"NODECODE_API_KEY": "test-key",
@@ -619,6 +626,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "lunomi",
 			expectedModel:     "deepseek-v4.1-flash-uncensored",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "droprouter provider",
+			envVars: map[string]string{
+				"DROPROUTER_API_KEY": "test-key",
+			},
+			expectedProvider:  "droprouter",
+			expectedModel:     "deepseek-v4.1-flash",
 			expectedMaxTokens: 32000,
 		},
 		{

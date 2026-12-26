@@ -84,6 +84,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | Infer          | [`infer`](../infer/index.md) | `INFER_API_KEY`                     |
 | TrustedRouter  | [`trustedrouter`](../trustedrouter/index.md) | `TRUSTEDROUTER_API_KEY`        |
 | Lunomi         | [`lunomi`](../lunomi/index.md) | `LUNOMI_API_KEY`                    |
+| DropRouter     | [`droprouter`](../droprouter/index.md) | `DROPROUTER_API_KEY`        |
 | Nodecode       | [`nodecode`](../nodecode/index.md) | `NODECODE_API_KEY`                  |
 | Scrokroad      | [`scrokroad`](../scrokroad/index.md) | `SCROKROAD_API_KEY`                 |
 | airub          | [`airub`](../airub/index.md) | `AIRUB_API_KEY`                     |

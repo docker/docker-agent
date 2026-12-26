@@ -182,6 +182,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
 	},
 	{
+		provider:        "droprouter",
+		envVar:          "DROPROUTER_API_KEY",
+		testKey:         "test-droprouter-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from DropRouter",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_DROPROUTER_LIVE_TEST",
+	},
+	{
 		provider:        "airub",
 		envVar:          "AIRUB_API_KEY",
 		testKey:         "test-airub-key",
