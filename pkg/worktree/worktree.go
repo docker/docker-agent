@@ -183,7 +183,8 @@ func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Workt
 	// The branch start-point: a user-chosen base ref, or the current HEAD.
 	// `git worktree add -b <branch> <dest> [<start-point>]` omits the
 	// start-point when none was requested, preserving the default behaviour.
-	addArgs := []string{"worktree", "add", "-b", branch, dest}
+	// --no-track: with a remote base as upstream, `git push` could target it.
+	addArgs := []string{"worktree", "add", "--no-track", "-b", branch, dest}
 	if cfg.base != "" {
 		if err := fetchBase(ctx, root, cfg.base); err != nil {
 			return nil, err

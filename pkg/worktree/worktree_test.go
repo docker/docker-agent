@@ -127,6 +127,9 @@ func TestCreateWithRemoteBaseFetches(t *testing.T) {
 	// The fetch pulled the latest remote commit, so the worktree starts there.
 	assert.Equal(t, newerHead, gitOut(t, wt.Dir, "rev-parse", "HEAD"))
 	assert.FileExists(t, filepath.Join(wt.Dir, "newer.txt"))
+
+	// With an upstream, "git push" could send the commits to the base branch.
+	assert.Empty(t, gitOut(t, wt.Dir, "for-each-ref", "--format=%(upstream)", "refs/heads/"+wt.Branch))
 }
 
 func TestCreateWithRemoteBaseUpdatesTrackingRefWithoutFetchConfig(t *testing.T) {
