@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/hooks"
 	providerbase "github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -61,7 +62,7 @@ func TestSessionGetMessages_WithFirstKeptEntry(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 	a := agent.New("test", "test instruction")
 
-	messages := sess.GetMessages(a)
+	messages := prompt.Messages(sess, a)
 
 	var conversationMessages []chat.Message
 	for _, msg := range messages {
@@ -98,7 +99,7 @@ func TestSessionGetMessages_SummaryWithoutFirstKeptEntry(t *testing.T) {
 	sess := session.New(session.WithMessages(items))
 	a := agent.New("test", "test instruction")
 
-	messages := sess.GetMessages(a)
+	messages := prompt.Messages(sess, a)
 
 	var conversationMessages []chat.Message
 	for _, msg := range messages {
@@ -438,7 +439,7 @@ func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
 	require.Len(t, reloaded.Messages, 3)
 	assert.Equal(t, "persisted summary", reloaded.Messages[2].Summary)
 
-	messages := reloaded.GetMessages(root)
+	messages := prompt.Messages(reloaded, root)
 	var continuation strings.Builder
 	for _, msg := range messages {
 		continuation.WriteString(msg.Content)

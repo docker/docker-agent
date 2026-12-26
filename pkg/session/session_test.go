@@ -2,26 +2,15 @@ package session
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"uuid"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 )
-
-func todoToolSet(t *testing.T) tools.ToolSet {
-	t.Helper()
-	toolSet, err := todo.CreateToolSet(latest.Toolset{})
-	require.NoError(t, err)
-	return toolSet
-}
 
 func TestNew_GeneratesV4UUID(t *testing.T) {
 	t.Parallel()
@@ -79,7 +68,7 @@ func TestTrimMessagesWithToolCalls(t *testing.T) {
 	// Use 3 as the limit to force trimming
 	maxItems := 3
 
-	result := trimMessages(messages, maxItems)
+	result := chat.TrimMessages(messages, maxItems)
 
 	// Both user messages are protected; the removals hit the oldest non-user
 	// messages and the orphaned tool result is dropped
@@ -96,98 +85,6 @@ func TestTrimMessagesWithToolCalls(t *testing.T) {
 	}
 }
 
-func TestGetMessagesWithToolCalls(t *testing.T) {
-	t.Parallel()
-
-	testAgent := &agent.Agent{}
-
-	s := New()
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleUser,
-		Content: "test message",
-	}))
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleAssistant,
-		Content: "using tool",
-		ToolCalls: []tools.ToolCall{
-			{
-				ID: "test-tool",
-			},
-		},
-	}))
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:       chat.MessageRoleTool,
-		ToolCallID: "test-tool",
-		Content:    "tool result",
-	}))
-
-	messages := s.GetMessages(testAgent)
-
-	toolCalls := make(map[string]bool)
-	for _, msg := range messages {
-		if msg.Role == chat.MessageRoleAssistant {
-			for _, tool := range msg.ToolCalls {
-				toolCalls[tool.ID] = true
-			}
-		}
-		if msg.Role == chat.MessageRoleTool {
-			assert.True(t, toolCalls[msg.ToolCallID], "tool result should have corresponding assistant message")
-		}
-	}
-}
-
-func TestGetMessagesWithSummary(t *testing.T) {
-	t.Parallel()
-
-	testAgent := &agent.Agent{}
-
-	s := New()
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleUser,
-		Content: "first message",
-	}))
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleAssistant,
-		Content: "first response",
-	}))
-
-	s.Messages = append(s.Messages, Item{Summary: "This is a summary of the conversation so far"})
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleUser,
-		Content: "message after summary",
-	}))
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleAssistant,
-		Content: "response after summary",
-	}))
-
-	messages := s.GetMessages(testAgent)
-
-	// Count non-system messages (user and assistant only)
-	userAssistantMessages := 0
-	summaryFound := false
-	for _, msg := range messages {
-		if msg.Role == chat.MessageRoleUser || msg.Role == chat.MessageRoleAssistant {
-			userAssistantMessages++
-		}
-		if msg.Role == chat.MessageRoleUser && msg.Content == "Session Summary: This is a summary of the conversation so far" {
-			summaryFound = true
-		}
-	}
-
-	// We should have:
-	// - 1 summary user message
-	// - 2 messages after the summary (user + assistant)
-	// - Various other system messages from agent setup
-	assert.True(t, summaryFound, "should include summary as user message")
-	assert.Equal(t, 3, userAssistantMessages, "should only include messages after summary")
-}
-
 func TestLastSummary(t *testing.T) {
 	t.Parallel()
 
@@ -200,71 +97,6 @@ func TestLastSummary(t *testing.T) {
 	s.Messages = append(s.Messages, Item{Summary: "second summary"})
 
 	assert.Equal(t, "second summary", s.LastSummary(), "most recent summary wins")
-}
-
-// TestSummaryMessageContentMatchesGetMessages pins the contract consumers
-// (e.g. the runtime context breakdown) rely on: the synthetic summary
-// message in GetMessages output equals SummaryMessageContent(LastSummary()).
-func TestSummaryMessageContentMatchesGetMessages(t *testing.T) {
-	t.Parallel()
-
-	s := New()
-	s.Messages = append(s.Messages, Item{Summary: "what happened before"})
-
-	messages := s.GetMessages(&agent.Agent{})
-	require.NotEmpty(t, messages)
-
-	want := SummaryMessageContent(s.LastSummary())
-	found := false
-	for _, msg := range messages {
-		if msg.Role == chat.MessageRoleUser && msg.Content == want {
-			found = true
-		}
-	}
-	assert.True(t, found, "GetMessages output must contain the exact SummaryMessageContent string")
-}
-
-// TestGetMessagesAndLastSummary pins the accessor's contract: messages and
-// summary come from the same history snapshot, the summary is exactly the
-// text behind the synthetic "Session Summary: ..." user message, and the
-// most recent summary item wins.
-func TestGetMessagesAndLastSummary(t *testing.T) {
-	t.Parallel()
-
-	s := New()
-	messages, summary := s.GetMessagesAndLastSummary(&agent.Agent{})
-	assert.Empty(t, messages)
-	assert.Empty(t, summary, "fresh session has no summary")
-
-	s.AddMessage(NewAgentMessage("", &chat.Message{Role: chat.MessageRoleUser, Content: "hi"}))
-	s.Messages = append(s.Messages, Item{Summary: "first summary"})
-	s.AddMessage(NewAgentMessage("", &chat.Message{Role: chat.MessageRoleUser, Content: "more"}))
-	s.Messages = append(s.Messages, Item{Summary: "second summary"})
-
-	messages, summary = s.GetMessagesAndLastSummary(&agent.Agent{})
-	assert.Equal(t, "second summary", summary, "most recent summary wins")
-
-	want := SummaryMessageContent(summary)
-	found := false
-	for _, msg := range messages {
-		if msg.Role == chat.MessageRoleUser && msg.Content == want {
-			found = true
-		}
-	}
-	assert.True(t, found, "returned summary must be exactly the synthetic summary message's text")
-}
-
-func TestGetMessages_Instructions(t *testing.T) {
-	t.Parallel()
-
-	testAgent := agent.New("root", "instructions")
-
-	s := New()
-	messages := s.GetMessages(testAgent)
-
-	assert.Len(t, messages, 1)
-	assert.Equal(t, "instructions", messages[0].Content)
-	assert.True(t, messages[0].CacheControl)
 }
 
 func TestAddMessage_StripsCacheControl(t *testing.T) {
@@ -283,96 +115,6 @@ func TestAddMessage_StripsCacheControl(t *testing.T) {
 
 	assert.False(t, s.Messages[0].Message.Message.CacheControl)
 	assert.False(t, s.Messages[0].Message.Message.TurnScoped)
-}
-
-func TestGetMessages_ExtrasAreTurnScoped(t *testing.T) {
-	t.Parallel()
-
-	testAgent := agent.New("root", "instructions")
-	s := New()
-	s.AddMessage(UserMessage("hi"))
-	extras := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "env"},
-		{Role: chat.MessageRoleSystem, Content: "date"},
-	}
-
-	messages := s.GetMessages(testAgent, extras...)
-
-	var scoped []string
-	for _, msg := range messages {
-		if msg.TurnScoped {
-			scoped = append(scoped, msg.Content)
-		}
-	}
-	assert.Equal(t, []string{"env", "date"}, scoped, "only the extras are turn-scoped")
-	assert.False(t, messages[0].TurnScoped, "agent instructions stay stable")
-	for _, extra := range extras {
-		assert.False(t, extra.TurnScoped, "the caller's messages are not mutated")
-	}
-}
-
-func TestGetMessages_CacheControl(t *testing.T) {
-	t.Parallel()
-
-	testAgent := agent.New("root", "instructions", agent.WithToolSets(todoToolSet(t)))
-
-	s := New()
-	messages := s.GetMessages(testAgent)
-
-	assert.Len(t, messages, 2)
-	assert.Equal(t, "instructions", messages[0].Content)
-	assert.False(t, messages[0].CacheControl)
-
-	assert.Contains(t, messages[1].Content, "Todo Tools")
-	assert.True(t, messages[1].CacheControl)
-}
-
-func TestGetMessages_CacheControlWithSummary(t *testing.T) {
-	t.Parallel()
-
-	// Caching contract pinned by this test:
-	//
-	//   - The last invariant system message gets a cache-control marker.
-	//   - The last caller-supplied extra (typically turn_start hook output)
-	//     ALSO gets a cache-control marker so stable per-session/per-day
-	//     extras (AddPromptFiles, AddEnvironmentInfo) participate in
-	//     prompt caching. This matches the prior
-	//     buildContextSpecificSystemMessages caching behavior.
-	//   - Summary and conversation messages are not cache-controlled.
-	testAgent := agent.New("root", "instructions",
-		agent.WithToolSets(todoToolSet(t)),
-	)
-
-	s := New()
-	s.Messages = append(s.Messages, Item{Summary: "Test summary"})
-
-	extra := chat.Message{
-		Role:    chat.MessageRoleSystem,
-		Content: "Today's date: 2026-04-25",
-	}
-	messages := s.GetMessages(testAgent, extra)
-
-	var checkpointIndices []int
-	for i, msg := range messages {
-		if msg.Role == chat.MessageRoleSystem && msg.CacheControl {
-			checkpointIndices = append(checkpointIndices, i)
-		}
-	}
-
-	require.Len(t, checkpointIndices, 2,
-		"invariant and last-extra messages should each be cache-controlled")
-
-	// Checkpoint #1: last invariant message (toolset instructions).
-	assert.Contains(t, messages[checkpointIndices[0]].Content, "Todo Tools",
-		"checkpoint #1 must land on the last invariant message")
-
-	// Checkpoint #2: last extra (the date system message).
-	assert.Equal(t, extra.Content, messages[checkpointIndices[1]].Content,
-		"checkpoint #2 must land on the last extra system message")
-
-	// The extra must come AFTER the invariant block.
-	assert.Greater(t, checkpointIndices[1], checkpointIndices[0],
-		"extras must come AFTER the invariant cache checkpoint")
 }
 
 func TestGetLastUserMessages(t *testing.T) {
@@ -604,7 +346,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleTool, ToolCallID: "tc1", Content: "ok"},
 			{Role: chat.MessageRoleAssistant, Content: "done"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 		assert.Equal(t, messages, result)
 	})
 
@@ -619,7 +361,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 				},
 			},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 3)
 		assert.Equal(t, chat.MessageRoleTool, result[2].Role)
@@ -643,7 +385,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleTool, ToolCallID: "tc1", Content: "file contents"},
 			// tc2 and tc3 are missing
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		// Original 3 messages + 2 synthetic results
 		require.Len(t, result, 5)
@@ -664,7 +406,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleUser, Content: "hello"},
 			{Role: chat.MessageRoleAssistant, Content: "hi there"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 		assert.Equal(t, messages, result)
 	})
 
@@ -683,7 +425,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			},
 			// tc2 result missing (crash)
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 5)
 		assert.Equal(t, "tc2", result[4].ToolCallID)
@@ -702,7 +444,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleUser, Content: "never mind"},
 			{Role: chat.MessageRoleAssistant, Content: "ok"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		// synthetic tc1 result should be injected before the second user message
 		require.Len(t, result, 5)
@@ -728,7 +470,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			},
 			{Role: chat.MessageRoleTool, ToolCallID: "tc2", Content: "ok"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 5)
 		// synthetic for tc1 inserted before the second assistant message
@@ -742,88 +484,12 @@ func TestSanitizeToolCalls(t *testing.T) {
 
 	t.Run("empty messages returns empty", func(t *testing.T) {
 		t.Parallel()
-		result := sanitizeToolCalls(nil)
+		result := chat.SanitizeToolCalls(nil)
 		assert.Nil(t, result)
 
-		result = sanitizeToolCalls([]chat.Message{})
+		result = chat.SanitizeToolCalls([]chat.Message{})
 		assert.Empty(t, result)
 	})
-}
-
-func TestGetMessages_SanitizesOrphanedToolCalls(t *testing.T) {
-	t.Parallel()
-
-	testAgent := &agent.Agent{}
-
-	s := New()
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role:    chat.MessageRoleUser,
-		Content: "do something",
-	}))
-	s.AddMessage(NewAgentMessage("", &chat.Message{
-		Role: chat.MessageRoleAssistant,
-		ToolCalls: []tools.ToolCall{
-			{ID: "orphan1", Function: tools.FunctionCall{Name: "shell"}},
-			{ID: "orphan2", Function: tools.FunctionCall{Name: "read_file"}},
-		},
-	}))
-	// No tool result messages — simulating a crash mid-run
-
-	messages := s.GetMessages(testAgent)
-
-	// Verify every tool call ID has a matching tool result
-	callIDs := make(map[string]bool)
-	resultIDs := make(map[string]bool)
-	for _, msg := range messages {
-		for _, tc := range msg.ToolCalls {
-			callIDs[tc.ID] = true
-		}
-		if msg.Role == chat.MessageRoleTool {
-			resultIDs[msg.ToolCallID] = true
-		}
-	}
-	for id := range callIDs {
-		assert.True(t, resultIDs[id], "tool call %s should have a matching result", id)
-	}
-}
-
-func TestTransferTaskPromptExcludesParents(t *testing.T) {
-	t.Parallel()
-
-	// Build hierarchy: planner -> root -> librarian
-	// root's sub-agents: [librarian]
-	// root's parents: [planner] (set by planner listing root as a sub-agent)
-	librarian := agent.New("librarian", "", agent.WithDescription("Library agent"))
-	root := agent.New("root", "You are the root agent",
-		agent.WithDescription("Root agent"),
-	)
-	planner := agent.New("planner", "",
-		agent.WithDescription("Planner agent"),
-	)
-	// Connect: root -> librarian (root has librarian as sub-agent)
-	agent.WithSubAgents(librarian)(root)
-	// Connect: planner -> root (planner has root as sub-agent, making root's parent = planner)
-	agent.WithSubAgents(root)(planner)
-
-	// Verify parent relationship was established
-	require.Len(t, root.Parents(), 1)
-	assert.Equal(t, "planner", root.Parents()[0].Name())
-
-	s := New()
-	messages := s.GetMessages(root)
-
-	// Find the system message about sub-agents
-	var subAgentMsg string
-	for _, msg := range messages {
-		if msg.Role == chat.MessageRoleSystem && strings.Contains(msg.Content, "transfer_task") {
-			subAgentMsg = msg.Content
-			break
-		}
-	}
-
-	require.NotEmpty(t, subAgentMsg, "should have a sub-agent system message")
-	assert.Contains(t, subAgentMsg, "librarian", "should list librarian as a valid sub-agent")
-	assert.NotContains(t, subAgentMsg, "planner", "should NOT list parent agent planner as a valid transfer target")
 }
 
 func TestNormalizeMessageContent(t *testing.T) {
@@ -939,7 +605,7 @@ func TestNormalizeMessageContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := normalizeMessageContent(tt.input)
+			got := chat.NormalizeMessages(tt.input)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -1103,25 +769,4 @@ func TestGetAllErrors(t *testing.T) {
 	for _, msg := range sess.GetAllMessages() {
 		assert.NotContains(t, msg.Message.Content, "failure", "errors must not leak into messages")
 	}
-}
-
-func TestGetMessagesUsageOnlyDoesNotConsumeHistoryLimit(t *testing.T) {
-	t.Parallel()
-
-	s := New(WithMessages([]Item{
-		NewMessageItem(UserMessage("question")),
-		NewMessageItem(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "answer"}}),
-		NewMessageItem(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Usage: &chat.Usage{InputTokens: 10}, Cost: 0.01}}),
-	}))
-	a := agent.New("root", "", agent.WithNumHistoryItems(2))
-	var conversation []chat.Message
-	for _, msg := range s.GetMessages(a) {
-		if msg.Role != chat.MessageRoleSystem {
-			conversation = append(conversation, msg)
-		}
-	}
-	require.Len(t, conversation, 2)
-	assert.Equal(t, "question", conversation[0].Content)
-	assert.Equal(t, "answer", conversation[1].Content)
-	assert.InDelta(t, 0.01, s.TotalCost(), 1e-9)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/promptfiles"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
@@ -237,7 +238,7 @@ func (r *LocalRuntime) executeTurnEndHooks(ctx context.Context, sess *session.Se
 
 // contextMessages converts a context-providing hook's AdditionalContext
 // into a one-element transient system-message slice ready to thread
-// through [session.Session.GetMessages]. Returns nil for empty results
+// through [sessionprompt.Messages]. Returns nil for empty results
 // so callers can pass it straight to [slices.Concat] without a guard.
 func contextMessages(result *hooks.Result) []chat.Message {
 	if result == nil || result.AdditionalContext == "" {
@@ -320,14 +321,14 @@ func (r *LocalRuntime) messagesWithDynamicContext(
 				slog.WarnContext(ctx, "Failed to clear instruction context", "session_id", sess.ID, "error", err)
 			}
 		}
-		return sess.GetMessagesWithoutInstructionContext(a, legacyExtras...), nil
+		return sessionprompt.Messages(sess, a, sessionprompt.WithoutInstructionContext(), sessionprompt.WithExtraSystemMessages(legacyExtras...)), nil
 	}
 	if sess.PrepareInstructionContext(sources) {
 		if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
 			slog.WarnContext(ctx, "Failed to persist instruction context", "session_id", sess.ID, "error", err)
 		}
 	}
-	return sess.GetMessages(a), nil
+	return sessionprompt.Messages(sess, a), nil
 }
 
 func instructionSource(key, label string, messages []chat.Message) session.InstructionSource {

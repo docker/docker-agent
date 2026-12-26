@@ -10,6 +10,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/compaction"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/promptfiles"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -117,7 +118,7 @@ func (b *ContextBreakdown) TotalTokens() int64 {
 
 // ContextBreakdown computes the estimated context-window composition for
 // sess, categorizing the output of
-// [session.Session.GetMessagesAndLastSummary] and adding the tool
+// [prompt.Build] and adding the tool
 // definitions and prompt files that accompany every model call.
 //
 // Tool listing failures and unreadable prompt files degrade gracefully: the
@@ -141,7 +142,8 @@ func (r *LocalRuntime) ContextBreakdown(ctx context.Context, sess *session.Sessi
 		}
 	}
 
-	messages, summary := sess.GetMessagesAndLastSummary(a)
+	built := prompt.Build(sess, a)
+	messages, summary := built.Messages, built.LastSummary
 	// Calibrate the heuristic against the provider-reported usage already
 	// recorded on this conversation, mirroring what the proactive
 	// compaction controller does (see addedContextTokens).

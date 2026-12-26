@@ -87,14 +87,14 @@ func TestSessionCopiesIsolateToolResultMetadata(t *testing.T) {
 
 func TestCloneToolResultMetadataPreservesJSONNumbersAndNil(t *testing.T) {
 	t.Parallel()
-	assert.Nil(t, cloneToolResultMeta(nil))
+	assert.Nil(t, (&chat.Message{}).Clone().ToolResultMeta)
 	value := map[string]any{"count": int64(9007199254740993), "nested": []any{map[string]any{"values": []string{"one"}}}}
-	copied := cloneToolResultMeta(value)
+	copied := (&chat.Message{ToolResultMeta: value}).Clone().ToolResultMeta
 	data, err := json.Marshal(copied)
 	require.NoError(t, err)
 	assert.Contains(t, string(data), "9007199254740993")
 	decoded, ok := tools.DecodeResultMeta[map[string]json.RawMessage](copied)
 	require.True(t, ok)
 	assert.Equal(t, "9007199254740993", string(decoded["count"]))
-	assert.Nil(t, cloneToolResultMeta(make(chan int)))
+	assert.Nil(t, (&chat.Message{ToolResultMeta: make(chan int)}).Clone().ToolResultMeta)
 }

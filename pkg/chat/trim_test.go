@@ -1,4 +1,4 @@
-package session
+package chat
 
 import (
 	"fmt"
@@ -6,108 +6,34 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
-	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/tools"
 )
-
-func TestSessionNumHistoryItems(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name                     string
-		numHistoryItems          int
-		messageCount             int
-		expectedConversationMsgs int
-	}{
-		{
-			name:            "limit to 3 conversation messages — user messages protected",
-			numHistoryItems: 3,
-			messageCount:    10,
-			// 10 user (all protected) + 10 assistant. Need to remove 17, but only 10 removable.
-			// Result: 10 users + 0 assistants = 10
-			expectedConversationMsgs: 10,
-		},
-		{
-			name:            "limit to 5 conversation messages — user messages protected",
-			numHistoryItems: 5,
-			messageCount:    8,
-			// 8 user (all protected) + 8 assistant. Need to remove 11, but only 8 removable.
-			// Result: 8 users + 0 assistants = 8
-			expectedConversationMsgs: 8,
-		},
-		{
-			name:                     "fewer messages than limit",
-			numHistoryItems:          10,
-			messageCount:             5,
-			expectedConversationMsgs: 10, // 5 user + 5 assistant = 10 total conversation messages
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			testAgent := agent.New("test-agent", "test instruction",
-				agent.WithNumHistoryItems(tt.numHistoryItems))
-
-			s := New()
-			for i := range tt.messageCount {
-				s.AddMessage(UserMessage(fmt.Sprintf("Message %d", i)))
-				s.AddMessage(&Message{
-					AgentName: "test-agent",
-					Message: chat.Message{
-						Role:    chat.MessageRoleAssistant,
-						Content: fmt.Sprintf("Response %d", i),
-					},
-				})
-			}
-
-			messages := s.GetMessages(testAgent)
-
-			// Count conversation messages (non-system)
-			conversationCount := 0
-			systemCount := 0
-			for _, msg := range messages {
-				if msg.Role == chat.MessageRoleSystem {
-					systemCount++
-				} else {
-					conversationCount++
-				}
-			}
-
-			// System messages should always be present (at least the instruction)
-			assert.Positive(t, systemCount, "Should have system messages")
-
-			assert.Equal(t, tt.expectedConversationMsgs, conversationCount,
-				"Conversation messages should match expected count")
-		})
-	}
-}
 
 func TestTrimMessagesPreservesSystemMessages(t *testing.T) {
 	t.Parallel()
 
-	messages := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "System instruction 1"},
-		{Role: chat.MessageRoleSystem, Content: "System instruction 2"},
-		{Role: chat.MessageRoleUser, Content: "User message 1"},
-		{Role: chat.MessageRoleAssistant, Content: "Assistant response 1"},
-		{Role: chat.MessageRoleSystem, Content: "Tool instruction"},
-		{Role: chat.MessageRoleUser, Content: "User message 2"},
-		{Role: chat.MessageRoleAssistant, Content: "Assistant response 2"},
-		{Role: chat.MessageRoleUser, Content: "User message 3"},
-		{Role: chat.MessageRoleAssistant, Content: "Assistant response 3"},
+	messages := []Message{
+		{Role: MessageRoleSystem, Content: "System instruction 1"},
+		{Role: MessageRoleSystem, Content: "System instruction 2"},
+		{Role: MessageRoleUser, Content: "User message 1"},
+		{Role: MessageRoleAssistant, Content: "Assistant response 1"},
+		{Role: MessageRoleSystem, Content: "Tool instruction"},
+		{Role: MessageRoleUser, Content: "User message 2"},
+		{Role: MessageRoleAssistant, Content: "Assistant response 2"},
+		{Role: MessageRoleUser, Content: "User message 3"},
+		{Role: MessageRoleAssistant, Content: "Assistant response 3"},
 	}
 
-	trimmed := trimMessages(messages, 1)
+	trimmed := TrimMessages(messages, 1)
 
 	// Count message types
 	systemCount := 0
 	userCount := 0
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleSystem {
+		if msg.Role == MessageRoleSystem {
 			systemCount++
 		}
-		if msg.Role == chat.MessageRoleUser {
+		if msg.Role == MessageRoleUser {
 			userCount++
 		}
 	}
@@ -121,16 +47,16 @@ func TestTrimMessagesPreservesSystemMessages(t *testing.T) {
 func TestTrimMessagesConversationLimit(t *testing.T) {
 	t.Parallel()
 
-	messages := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "System prompt"},
-		{Role: chat.MessageRoleUser, Content: "Message 1"},
-		{Role: chat.MessageRoleAssistant, Content: "Response 1"},
-		{Role: chat.MessageRoleUser, Content: "Message 2"},
-		{Role: chat.MessageRoleAssistant, Content: "Response 2"},
-		{Role: chat.MessageRoleUser, Content: "Message 3"},
-		{Role: chat.MessageRoleAssistant, Content: "Response 3"},
-		{Role: chat.MessageRoleUser, Content: "Message 4"},
-		{Role: chat.MessageRoleAssistant, Content: "Response 4"},
+	messages := []Message{
+		{Role: MessageRoleSystem, Content: "System prompt"},
+		{Role: MessageRoleUser, Content: "Message 1"},
+		{Role: MessageRoleAssistant, Content: "Response 1"},
+		{Role: MessageRoleUser, Content: "Message 2"},
+		{Role: MessageRoleAssistant, Content: "Response 2"},
+		{Role: MessageRoleUser, Content: "Message 3"},
+		{Role: MessageRoleAssistant, Content: "Response 3"},
+		{Role: MessageRoleUser, Content: "Message 4"},
+		{Role: MessageRoleAssistant, Content: "Response 4"},
 	}
 
 	// 8 conversation messages: 4 user + 4 assistant
@@ -153,16 +79,16 @@ func TestTrimMessagesConversationLimit(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(fmt.Sprintf("limit_%d", tc.limit), func(t *testing.T) {
-			trimmed := trimMessages(messages, tc.limit)
+			trimmed := TrimMessages(messages, tc.limit)
 
 			systemCount := 0
 			userCount := 0
 			conversationCount := 0
 			for _, msg := range trimmed {
 				switch msg.Role {
-				case chat.MessageRoleSystem:
+				case MessageRoleSystem:
 					systemCount++
-				case chat.MessageRoleUser:
+				case MessageRoleUser:
 					userCount++
 					conversationCount++
 				default:
@@ -180,42 +106,42 @@ func TestTrimMessagesConversationLimit(t *testing.T) {
 func TestTrimMessagesWithToolCallsPreservation(t *testing.T) {
 	t.Parallel()
 
-	messages := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "System prompt"},
-		{Role: chat.MessageRoleUser, Content: "Old message"},
+	messages := []Message{
+		{Role: MessageRoleSystem, Content: "System prompt"},
+		{Role: MessageRoleUser, Content: "Old message"},
 		{
-			Role:    chat.MessageRoleAssistant,
+			Role:    MessageRoleAssistant,
 			Content: "Old response with tool",
 			ToolCalls: []tools.ToolCall{
 				{ID: "old_tool_1", Function: tools.FunctionCall{Name: "test"}},
 			},
 		},
 		{
-			Role:       chat.MessageRoleTool,
+			Role:       MessageRoleTool,
 			Content:    "Old tool result",
 			ToolCallID: "old_tool_1",
 		},
-		{Role: chat.MessageRoleUser, Content: "Recent message"},
+		{Role: MessageRoleUser, Content: "Recent message"},
 		{
-			Role:    chat.MessageRoleAssistant,
+			Role:    MessageRoleAssistant,
 			Content: "Recent response with tool",
 			ToolCalls: []tools.ToolCall{
 				{ID: "recent_tool_1", Function: tools.FunctionCall{Name: "test"}},
 			},
 		},
 		{
-			Role:       chat.MessageRoleTool,
+			Role:       MessageRoleTool,
 			Content:    "Recent tool result",
 			ToolCallID: "recent_tool_1",
 		},
 	}
 
 	// Limit to 3 conversation messages
-	trimmed := trimMessages(messages, 3)
+	trimmed := TrimMessages(messages, 3)
 
 	toolCallIDs := make(map[string]bool)
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleAssistant {
+		if msg.Role == MessageRoleAssistant {
 			for _, tc := range msg.ToolCalls {
 				toolCallIDs[tc.ID] = true
 			}
@@ -223,7 +149,7 @@ func TestTrimMessagesWithToolCallsPreservation(t *testing.T) {
 	}
 
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleTool {
+		if msg.Role == MessageRoleTool {
 			assert.True(t, toolCallIDs[msg.ToolCallID],
 				"Tool result should have a corresponding tool call")
 		}
@@ -232,7 +158,7 @@ func TestTrimMessagesWithToolCallsPreservation(t *testing.T) {
 	// Both user messages should be preserved
 	userMessages := 0
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleUser {
+		if msg.Role == MessageRoleUser {
 			userMessages++
 		}
 	}
@@ -243,33 +169,33 @@ func TestTrimMessagesPreservesUserMessagesInAgenticLoop(t *testing.T) {
 	t.Parallel()
 
 	// Simulate a single-turn agentic loop: one user message followed by many tool calls
-	messages := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "System prompt"},
-		{Role: chat.MessageRoleUser, Content: "Analyze MR #123 and build an integration plan"},
+	messages := []Message{
+		{Role: MessageRoleSystem, Content: "System prompt"},
+		{Role: MessageRoleUser, Content: "Analyze MR #123 and build an integration plan"},
 	}
 
 	for i := range 30 {
 		toolID := fmt.Sprintf("tool_%d", i)
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleAssistant,
+		messages = append(messages, Message{
+			Role:    MessageRoleAssistant,
 			Content: fmt.Sprintf("Calling tool %d", i),
 			ToolCalls: []tools.ToolCall{
 				{ID: toolID, Function: tools.FunctionCall{Name: "shell"}},
 			},
-		}, chat.Message{
-			Role:       chat.MessageRoleTool,
+		}, Message{
+			Role:       MessageRoleTool,
 			Content:    fmt.Sprintf("Tool result %d", i),
 			ToolCallID: toolID,
 		})
 	}
 
 	// 61 conversation messages (1 user + 30 assistant + 30 tool), limit to 30
-	trimmed := trimMessages(messages, 30)
+	trimmed := TrimMessages(messages, 30)
 
 	// The user message must survive
 	var userMessages []string
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleUser {
+		if msg.Role == MessageRoleUser {
 			userMessages = append(userMessages, msg.Content)
 		}
 	}
@@ -280,14 +206,14 @@ func TestTrimMessagesPreservesUserMessagesInAgenticLoop(t *testing.T) {
 	// Tool call consistency: every tool result must have a matching assistant tool call
 	toolCallIDs := make(map[string]bool)
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleAssistant {
+		if msg.Role == MessageRoleAssistant {
 			for _, tc := range msg.ToolCalls {
 				toolCallIDs[tc.ID] = true
 			}
 		}
 	}
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleTool {
+		if msg.Role == MessageRoleTool {
 			assert.True(t, toolCallIDs[msg.ToolCallID],
 				"Tool result %s should have a corresponding assistant tool call", msg.ToolCallID)
 		}
@@ -298,43 +224,43 @@ func TestTrimMessagesPreservesAllUserMessages(t *testing.T) {
 	t.Parallel()
 
 	// Multiple user messages interspersed with tool calls
-	messages := []chat.Message{
-		{Role: chat.MessageRoleSystem, Content: "System prompt"},
-		{Role: chat.MessageRoleUser, Content: "First request"},
+	messages := []Message{
+		{Role: MessageRoleSystem, Content: "System prompt"},
+		{Role: MessageRoleUser, Content: "First request"},
 	}
 
 	for i := range 10 {
 		toolID := fmt.Sprintf("tool_%d", i)
-		messages = append(messages, chat.Message{
-			Role:      chat.MessageRoleAssistant,
+		messages = append(messages, Message{
+			Role:      MessageRoleAssistant,
 			ToolCalls: []tools.ToolCall{{ID: toolID}},
-		}, chat.Message{
-			Role:       chat.MessageRoleTool,
+		}, Message{
+			Role:       MessageRoleTool,
 			Content:    fmt.Sprintf("result %d", i),
 			ToolCallID: toolID,
 		})
 	}
 
-	messages = append(messages, chat.Message{Role: chat.MessageRoleUser, Content: "Follow-up request"})
+	messages = append(messages, Message{Role: MessageRoleUser, Content: "Follow-up request"})
 
 	for i := 10; i < 20; i++ {
 		toolID := fmt.Sprintf("tool_%d", i)
-		messages = append(messages, chat.Message{
-			Role:      chat.MessageRoleAssistant,
+		messages = append(messages, Message{
+			Role:      MessageRoleAssistant,
 			ToolCalls: []tools.ToolCall{{ID: toolID}},
-		}, chat.Message{
-			Role:       chat.MessageRoleTool,
+		}, Message{
+			Role:       MessageRoleTool,
 			Content:    fmt.Sprintf("result %d", i),
 			ToolCallID: toolID,
 		})
 	}
 
 	// 42 conversation messages (2 user + 20 assistant + 20 tool), limit to 10
-	trimmed := trimMessages(messages, 10)
+	trimmed := TrimMessages(messages, 10)
 
 	var userContents []string
 	for _, msg := range trimmed {
-		if msg.Role == chat.MessageRoleUser {
+		if msg.Role == MessageRoleUser {
 			userContents = append(userContents, msg.Content)
 		}
 	}

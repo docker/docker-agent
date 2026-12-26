@@ -466,13 +466,15 @@ func (s *InMemorySessionStore) AddSubSession(_ context.Context, parentSessionID 
 // Messages are stored separately. Compaction computes cost from the new summary.
 func (s *Session) storeSnapshotLocked(cost float64) *Session {
 	return &Session{
-		ID:                  s.ID,
-		Origin:              s.Origin,
-		Title:               s.Title,
-		titleSource:         normalizeTitleSource(s.Title, s.titleSource),
-		titleVersion:        s.titleVersion,
-		titleAutoAttempts:   s.titleAutoAttempts,
-		titleRefined:        s.titleRefined,
+		ID:     s.ID,
+		Origin: s.Origin,
+		Title:  s.Title,
+		titleMeta: titleMetadata{
+			source:       normalizeTitleSource(s.Title, s.titleMeta.source),
+			version:      s.titleMeta.version,
+			autoAttempts: s.titleMeta.autoAttempts,
+			refined:      s.titleMeta.refined,
+		},
 		CreatedAt:           s.CreatedAt,
 		ToolsApproved:       s.ToolsApproved,
 		SafetyPolicy:        s.SafetyPolicy,
@@ -490,7 +492,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
 		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		InstructionContext:  s.InstructionContext.Clone(),
 		ParentID:            s.ParentID,
 	}
 }
@@ -841,7 +843,7 @@ func scanSession(scanner interface {
 
 	err := scanner.Scan(
 		&sess.ID, &sess.Origin, &sess.ToolsApproved, &safetyPolicy, &sess.InputTokens, &sess.OutputTokens,
-		&sess.Title, &titleSource, &sess.titleVersion, &sess.titleAutoAttempts, &sess.titleRefined,
+		&sess.Title, &titleSource, &sess.titleMeta.version, &sess.titleMeta.autoAttempts, &sess.titleMeta.refined,
 		&sess.Cost, &sess.SendUserMessage, &sess.MaxIterations,
 		&workingDir, &createdAtStr, &sess.Starred, &permissionsJSON,
 		&agentModelOverridesJSON, &customModelsUsedJSON, &thinking, &parentID, &instructionContextJSON, &attributesJSON,
@@ -850,7 +852,7 @@ func scanSession(scanner interface {
 		return nil, err
 	}
 
-	sess.titleSource = normalizeTitleSource(sess.Title, TitleSource(titleSource))
+	sess.titleMeta.source = normalizeTitleSource(sess.Title, TitleSource(titleSource))
 
 	sess.CreatedAt = parseCreatedAt(createdAtStr)
 	sess.SafetyPolicy = SafetyPolicy(safetyPolicy.String)
@@ -1296,7 +1298,7 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 		   attributes = excluded.attributes
 		 WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
@@ -1757,7 +1759,7 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 			cost = excluded.cost
 		WHERE sessions.origin = excluded.origin`,
 		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
-		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Title, string(snapshot.titleMeta.source), snapshot.titleMeta.version, snapshot.titleMeta.autoAttempts, snapshot.titleMeta.refined,
 		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)

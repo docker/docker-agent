@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -46,7 +47,7 @@ func TestPersistentMessageIDsSeparateStreamAttempts(t *testing.T) {
 	assert.Equal(t, "attempt-three", msgs[2].Message.MessageID)
 	assert.Equal(t, "unfinished", msgs[2].Message.Content)
 
-	history := saved.GetMessages(root)
+	history := prompt.Messages(saved, root)
 	assert.Contains(t, history, msgs[0].Message, "a different message ID alone does not indicate a retry")
 	assert.Contains(t, history, msgs[2].Message, "an interrupted stream with no replacement remains available")
 }
@@ -72,7 +73,7 @@ func TestReloadedHistoryAfterStreamRetry(t *testing.T) {
 			assert.Equal(t, "another attempt", raw[2].Message.ReasoningContent)
 
 			a := agent.New("root", "test")
-			assert.Equal(t, live.GetMessages(a), reloaded.GetMessages(a))
+			assert.Equal(t, prompt.Messages(live, a), prompt.Messages(reloaded, a))
 			assert.Equal(t, live.VisibleExchanges(), reloaded.VisibleExchanges())
 			assert.Equal(t, live.OwnMessageCount(), reloaded.OwnMessageCount())
 			assert.Len(t, reloaded.OwnMessages(), live.OwnMessageCount())
@@ -113,8 +114,8 @@ func TestReloadedCompactionAfterStreamRetry(t *testing.T) {
 	a := agent.New("root", "test")
 	// The synthetic summary is timestamped when the prompt is built.
 	synctest.Test(t, func(t *testing.T) {
-		history := reloaded.GetMessages(a)
-		assert.Equal(t, live.GetMessages(a), history)
+		history := prompt.Messages(reloaded, a)
+		assert.Equal(t, prompt.Messages(live, a), history)
 		require.Len(t, history, 6)
 		assert.Equal(t, session.SummaryMessageContent(summary.Summary), history[2].Content)
 		assert.Equal(t, "the whole answer", history[3].Content)

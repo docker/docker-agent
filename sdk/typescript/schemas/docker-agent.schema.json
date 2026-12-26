@@ -882,7 +882,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go Assertion",
+      "$comment": "pkg/session/eval_types.go Assertion",
       "required": [
         "name",
         "type",
@@ -905,7 +905,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go AssertionResult",
+      "$comment": "pkg/session/eval_types.go AssertionResult",
       "required": [
         "name",
         "type",
@@ -934,7 +934,7 @@
           }
         }
       },
-      "$comment": "pkg/session/session.go AssertionsCheck",
+      "$comment": "pkg/session/eval_types.go AssertionsCheck",
       "required": [
         "passed",
         "passed_count",
@@ -2252,7 +2252,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go EvalCriteria",
+      "$comment": "pkg/session/eval_types.go EvalCriteria",
       "required": [
         "relevance"
       ]
@@ -2291,7 +2291,7 @@
           "$ref": "#/$defs/Termination"
         }
       },
-      "$comment": "pkg/session/session.go EvalResult",
+      "$comment": "pkg/session/eval_types.go EvalResult",
       "required": [
         "passed",
         "cost",
@@ -2315,7 +2315,7 @@
           "$ref": "#/$defs/AssertionsCheck"
         }
       },
-      "$comment": "pkg/session/session.go EvalResultChecks"
+      "$comment": "pkg/session/eval_types.go EvalResultChecks"
     },
     "Evaluation": {
       "type": "object",
@@ -3477,7 +3477,7 @@
           }
         }
       },
-      "$comment": "pkg/session/session.go InstructionContextState",
+      "$comment": "pkg/session/instruction_context.go InstructionContextState",
       "required": [
         "epoch_start"
       ]
@@ -3506,7 +3506,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go InstructionUpdate",
+      "$comment": "pkg/session/instruction_context.go InstructionUpdate",
       "required": [
         "position",
         "content"
@@ -3534,7 +3534,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go InstructionValue",
+      "$comment": "pkg/session/instruction_context.go InstructionValue",
       "required": [
         "hash",
         "content"
@@ -4873,7 +4873,7 @@
           }
         }
       },
-      "$comment": "pkg/session/session.go PermissionsConfig"
+      "$comment": "pkg/session/safety_policy.go PermissionsConfig"
     },
     "PlanChangedEvent": {
       "type": "object",
@@ -5737,7 +5737,7 @@
           }
         }
       },
-      "$comment": "pkg/session/session.go RelevanceCheck",
+      "$comment": "pkg/session/eval_types.go RelevanceCheck",
       "required": [
         "passed",
         "passed_count",
@@ -5761,7 +5761,7 @@
           "type": "number"
         }
       },
-      "$comment": "pkg/session/session.go RelevanceCriterionResult",
+      "$comment": "pkg/session/eval_types.go RelevanceCriterionResult",
       "required": [
         "criterion",
         "passed"
@@ -6053,7 +6053,7 @@
     },
     "SafetyPolicy": {
       "type": "string",
-      "$comment": "pkg/session/session.go SafetyPolicy",
+      "$comment": "pkg/session/safety_policy.go SafetyPolicy",
       "enum": [
         "strict",
         "balanced",
@@ -6891,7 +6891,7 @@
           "type": "string"
         }
       },
-      "$comment": "pkg/session/session.go SizeCheck",
+      "$comment": "pkg/session/eval_types.go SizeCheck",
       "required": [
         "passed",
         "actual",
@@ -7638,7 +7638,7 @@
           "type": "number"
         }
       },
-      "$comment": "pkg/session/session.go ToolCallsCheck",
+      "$comment": "pkg/session/eval_types.go ToolCallsCheck",
       "required": [
         "passed",
         "score"

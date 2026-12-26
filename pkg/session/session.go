@@ -1,9 +1,6 @@
 package session
 
 import (
-	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"maps"
@@ -14,10 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 	"uuid"
 
-	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -26,118 +21,11 @@ import (
 func defaultNewID() string { return uuid.NewV4().String() }
 
 const (
-	// toolContentPlaceholder is the text used to replace truncated tool content
-	toolContentPlaceholder = "[content truncated]"
-
-	// toolResultTruncationMarker replaces the removed middle of a tool result
-	// that exceeds MaxToolResultTokens.
-	toolResultTruncationMarker = "\n[...tool result truncated: middle omitted...]\n"
-
 	acceptedPromptAttributePrefix = "runtime.model_admitted_prompt."
 
 	// OriginAGUI identifies sessions whose model history filters rejected prompts.
 	OriginAGUI = "ag-ui"
 )
-
-// SafetyPolicy is the per-session safety mode. The runtime routes
-// tool calls to allow/ask/deny through the (mode × safety-label)
-// table in pkg/runtime/toolexec; custom permission rules always win
-// over the mode.
-//
-// Empty means "never explicitly chosen": tool calls behave like the
-// pre-modes default (read-only-annotated tools auto-approve, everything
-// else asks), except that ToolsApproved=true upgrades it to Autonomous.
-type SafetyPolicy string
-
-const (
-	// SafetyPolicyStrict prompts on every tool call, including
-	// read-only ones. Only custom allow rules silence a prompt.
-	SafetyPolicyStrict SafetyPolicy = "strict"
-	// SafetyPolicyBalanced auto-approves classifier-safe calls
-	// (safe-listed shell commands, read-only-annotated tools); asks
-	// on destructive and unknown.
-	SafetyPolicyBalanced SafetyPolicy = "balanced"
-	// SafetyPolicyRestricted is the fail-closed mode for unattended /
-	// headless runs: classifier-safe calls auto-approve, destructive
-	// and unknown calls are denied without ever prompting. Custom
-	// rules still win (an explicit allow can approve a destructive
-	// call, a deny always blocks, a session ask still prompts).
-	SafetyPolicyRestricted SafetyPolicy = "restricted"
-	// SafetyPolicyAutonomous auto-approves every call (legacy yolo).
-	// Only custom deny/ask rules and preempt hooks still gate.
-	SafetyPolicyAutonomous SafetyPolicy = "autonomous"
-)
-
-// Legacy safety-policy values accepted on input (API requests,
-// persisted sessions) and normalized by [SafetyPolicy.Normalize].
-// Never emitted by new code.
-const (
-	legacyPolicyUnsafe   SafetyPolicy = "unsafe"
-	legacyPolicySafer    SafetyPolicy = "safer"
-	legacyPolicySafeAuto SafetyPolicy = "safe-auto"
-)
-
-// Normalize maps legacy policy values onto the current mode
-// vocabulary: unsafe → autonomous, safer / safe-auto → balanced
-// (the cautious mapping: old "safer" also waved unknown calls
-// through, balanced asks about them). Current values and empty pass
-// through unchanged; unrecognised values collapse to strict so an
-// unknown input can never widen approval.
-func (p SafetyPolicy) Normalize() SafetyPolicy {
-	switch p {
-	case "", SafetyPolicyStrict, SafetyPolicyBalanced, SafetyPolicyRestricted, SafetyPolicyAutonomous:
-		return p
-	case legacyPolicyUnsafe:
-		return SafetyPolicyAutonomous
-	case legacyPolicySafer, legacyPolicySafeAuto:
-		return SafetyPolicyBalanced
-	default:
-		return SafetyPolicyStrict
-	}
-}
-
-// MinSafetyPolicy returns the more restrictive of two concrete safety modes.
-// Under NonInteractive, strict and balanced deny calls that need confirmation,
-// restricted permits only classifier-safe calls, and autonomous never asks.
-// Empty is an unset legacy mode rather than an ordered policy, so an empty input
-// yields empty; callers applying a policy ceiling must handle it explicitly.
-func MinSafetyPolicy(a, b SafetyPolicy) SafetyPolicy {
-	a = a.Normalize()
-	b = b.Normalize()
-	if a == "" || b == "" {
-		return ""
-	}
-
-	if safetyPolicyRank(a) <= safetyPolicyRank(b) {
-		return a
-	}
-	return b
-}
-
-func safetyPolicyRank(policy SafetyPolicy) int {
-	switch policy {
-	case SafetyPolicyStrict:
-		return 0
-	case SafetyPolicyBalanced:
-		return 1
-	case SafetyPolicyRestricted:
-		return 2
-	case SafetyPolicyAutonomous:
-		return 3
-	default:
-		return 0
-	}
-}
-
-// IsValid accepts current values, the legacy aliases, and empty.
-func (p SafetyPolicy) IsValid() bool {
-	switch p {
-	case "", SafetyPolicyStrict, SafetyPolicyBalanced, SafetyPolicyRestricted, SafetyPolicyAutonomous,
-		legacyPolicyUnsafe, legacyPolicySafer, legacyPolicySafeAuto:
-		return true
-	}
-	return false
-}
 
 // Item represents a conversation entry or a recorded runtime operation.
 type Item struct {
@@ -333,11 +221,8 @@ type Session struct {
 	// mu: shared-session callers must go through SetTitle/TitleSnapshot.
 	Title string `json:"title"`
 
-	// Title provenance and automatic-generation state, protected by mu.
-	titleSource       TitleSource
-	titleVersion      int64
-	titleAutoAttempts int
-	titleRefined      bool
+	// titleMeta tracks title provenance and automatic-generation state, protected by mu.
+	titleMeta titleMetadata
 
 	// Evals contains evaluation criteria for this session (used by eval framework)
 	Evals *EvalCriteria `json:"evals,omitempty"`
@@ -497,14 +382,8 @@ type Session struct {
 	// concurrently on different agents.
 	AgentName string `json:"-"`
 
-	// Skill forks route handoffs locally without changing their immutable initial pin.
-	allowAgentHandoffs bool
-	handoffAgent       string
-
-	// Hook-routed conversations switch agents per session, never through the
-	// shared runtime agent, so the shared entry agent survives every request.
-	routed     bool
-	routeAgent string
+	// routing tracks per-session handoff and hook-routing state.
+	routing routingState
 
 	// ParentID indicates this is a sub-session created by task transfer.
 	// Sub-sessions are not persisted as standalone entries; they are embedded
@@ -536,46 +415,6 @@ type Session struct {
 	EvaluationUsageHistory []*Evaluation `json:"-"`
 }
 
-// InstructionSource is one independently changing piece of trusted context.
-type InstructionSource struct {
-	Path           string
-	Key            string
-	Group          string
-	Label          string
-	Content        string
-	ChangedContent string
-	RemovedContent string
-	Removed        bool
-	Available      bool
-	CompleteGroup  bool
-	SetMarker      bool
-}
-
-// InstructionValue is a content-addressed instruction value.
-type InstructionValue struct {
-	Path           string `json:"path,omitempty"`
-	Hash           string `json:"hash"`
-	Group          string `json:"group,omitempty"`
-	Label          string `json:"label,omitempty"`
-	Content        string `json:"content"`
-	RemovedContent string `json:"removed_content,omitempty"`
-}
-
-// InstructionUpdate records an append-only context change at a [ConversationItems] boundary.
-type InstructionUpdate struct {
-	Position int    `json:"position"`
-	Content  string `json:"content"`
-}
-
-// InstructionContextState separates the frozen epoch snapshot from current values.
-type InstructionContextState struct {
-	EpochStart int                         `json:"epoch_start"`
-	Order      []string                    `json:"order,omitempty"`
-	Initial    map[string]InstructionValue `json:"initial,omitempty"`
-	Current    map[string]InstructionValue `json:"current,omitempty"`
-	Updates    []InstructionUpdate         `json:"updates,omitempty"`
-}
-
 // MessageUsageRecord stores usage data for a single assistant message.
 // Used in remote mode where messages aren't stored in the client-side session.
 type MessageUsageRecord struct {
@@ -584,30 +423,6 @@ type MessageUsageRecord struct {
 	Model     string     `json:"model"`
 	Cost      float64    `json:"cost"`
 	Usage     chat.Usage `json:"usage"`
-}
-
-// PermissionsConfig defines session-level tool permission overrides
-// using pattern-based rules (Allow/Ask/Deny arrays).
-type PermissionsConfig struct {
-	// Allow lists tool name patterns that are auto-approved without user confirmation.
-	Allow []string `json:"allow,omitempty"`
-	// Ask lists tool name patterns that always require user confirmation,
-	// even for tools that are normally auto-approved (e.g. read-only tools).
-	Ask []string `json:"ask,omitempty"`
-	// Deny lists tool name patterns that are always rejected.
-	Deny []string `json:"deny,omitempty"`
-}
-
-// Clone returns a deep copy of the permissions configuration.
-func (c *PermissionsConfig) Clone() *PermissionsConfig {
-	if c == nil {
-		return nil
-	}
-	return &PermissionsConfig{
-		Allow: slices.Clone(c.Allow),
-		Ask:   slices.Clone(c.Ask),
-		Deny:  slices.Clone(c.Deny),
-	}
 }
 
 // Message is a message from an agent
@@ -724,258 +539,6 @@ func NewTerminationItem(t *Termination) Item {
 	return Item{Termination: t}
 }
 
-// EvalResult contains the evaluation scoring outcome for a session.
-type EvalResult struct {
-	Passed       bool             `json:"passed"`
-	Successes    []string         `json:"successes,omitempty"`
-	Failures     []string         `json:"failures,omitempty"`
-	Error        string           `json:"error,omitempty"`
-	Cost         float64          `json:"cost"`
-	OutputTokens int64            `json:"output_tokens"`
-	Checks       EvalResultChecks `json:"checks"`
-	// Termination is the structured, non-error stop recorded for the run
-	// (e.g. budget exceeded), copied from the session items. It is
-	// informational only and does not affect Passed, Failures, or Error.
-	// Absent for runs that ended normally or with an error.
-	Termination *Termination `json:"termination,omitempty"`
-}
-
-// EvalResultChecks groups the individual check results.
-// Only checks that were evaluated will be present (omitted if nil).
-type EvalResultChecks struct {
-	Size       *SizeCheck       `json:"size,omitempty"`
-	ToolCalls  *ToolCallsCheck  `json:"tool_calls,omitempty"`
-	Relevance  *RelevanceCheck  `json:"relevance,omitempty"`
-	Assertions *AssertionsCheck `json:"assertions,omitempty"`
-}
-
-// SizeCheck contains the result of the response size check.
-type SizeCheck struct {
-	Passed   bool   `json:"passed"`
-	Actual   string `json:"actual"`
-	Expected string `json:"expected"`
-}
-
-// ToolCallsCheck contains the result of the tool calls F1 score check.
-type ToolCallsCheck struct {
-	Passed bool    `json:"passed"`
-	Score  float64 `json:"score"`
-}
-
-// RelevanceCheck contains the result of the judge relevance check.
-type RelevanceCheck struct {
-	Passed      bool                       `json:"passed"`
-	PassedCount float64                    `json:"passed_count"`
-	Total       float64                    `json:"total"`
-	Results     []RelevanceCriterionResult `json:"results"`
-}
-
-// RelevanceCriterionResult contains the judge's verdict on a single relevance criterion.
-type RelevanceCriterionResult struct {
-	Criterion   string   `json:"criterion"`
-	Passed      bool     `json:"passed"`
-	Reason      string   `json:"reason,omitempty"`
-	Probability *float64 `json:"probability,omitempty"`
-}
-
-// AssertionsCheck contains the results of code-based assertion evaluations.
-type AssertionsCheck struct {
-	Passed      bool              `json:"passed"`
-	PassedCount int               `json:"passed_count"`
-	Total       int               `json:"total"`
-	Results     []AssertionResult `json:"results"`
-}
-
-// AssertionResult records the outcome of a single assertion.
-type AssertionResult struct {
-	Name   string `json:"name"`
-	Type   string `json:"type"`
-	Passed bool   `json:"passed"`
-	Reason string `json:"reason,omitempty"`
-}
-
-// EvalCriteria contains the evaluation criteria for a session.
-type EvalCriteria struct {
-	Relevance  []string    `json:"relevance"`             // Statements that should be true about the response
-	Assertions []Assertion `json:"assertions,omitempty"`  // Code-based assertions evaluated against the agent output
-	WorkingDir string      `json:"working_dir,omitempty"` // Subdirectory under evals/working_dirs/
-	Size       string      `json:"size,omitempty"`        // Expected response size: S, M, L, XL
-	Setup      string      `json:"setup,omitempty"`       // Optional sh script to run in the container before docker agent run --exec
-	Image      string      `json:"image,omitempty"`       // Custom Docker image for this eval (overrides --base-image)
-}
-
-// Assertion defines a single code-based grading check evaluated against agent output.
-type Assertion struct {
-	// Name identifies this assertion in logs and results.
-	Name string `json:"name"`
-	// Type selects the evaluator: "contains", "not_contains", "equals",
-	// "starts_with", "ends_with", "regex", "json_path", "cost_threshold",
-	// or "tool_called".
-	Type string `json:"type"`
-	// Value is the expected string, regex pattern, JSONPath expression, or
-	// threshold against which the agent output is checked.
-	Value string `json:"value"`
-}
-
-// UnmarshalJSON implements custom JSON unmarshaling for EvalCriteria that
-// rejects unknown fields. This ensures eval JSON files don't contain typos
-// or unsupported fields that would be silently ignored.
-func (e *EvalCriteria) UnmarshalJSON(data []byte) error {
-	type evalCriteria EvalCriteria // alias to avoid infinite recursion
-	var v evalCriteria
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&v); err != nil {
-		return err
-	}
-	*e = EvalCriteria(v)
-	return nil
-}
-
-// cloneMessage returns a deep copy of a session Message.
-// It copies the inner chat.Message's slice and pointer fields so that the
-// returned value shares no mutable state with the original.
-func cloneMessage(m *Message) *Message {
-	cp := *m
-	cp.Message = cloneChatMessage(m.Message)
-	return &cp
-}
-
-// snapshotItems copies mutable message, usage, and evaluation fields under
-// s.mu. Sub-sessions remain live references with their own locking.
-func (s *Session) snapshotItems() []Item {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	items := make([]Item, len(s.Messages))
-	for i, item := range s.Messages {
-		items[i] = item
-		if item.Message != nil {
-			items[i].Message = cloneMessage(item.Message)
-		}
-		if item.Usage != nil {
-			usage := *item.Usage
-			items[i].Usage = &usage
-		}
-		items[i].Compaction = item.Compaction.Clone()
-		items[i].Evaluation = cloneEvaluation(item.Evaluation)
-		items[i].AuxiliaryUsage = cloneAuxiliaryUsage(item.AuxiliaryUsage)
-		items[i].RoutingDecision = cloneRoutingDecision(item.RoutingDecision)
-	}
-	return items
-}
-
-// cloneChatMessage returns a deep copy of a chat.Message, duplicating
-// all slice and pointer fields that would otherwise alias the original.
-func cloneChatMessage(m chat.Message) chat.Message {
-	m.ToolResultMeta = cloneToolResultMeta(m.ToolResultMeta)
-	m.OpenAIResponse = m.OpenAIResponse.Clone()
-	if m.MultiContent != nil {
-		orig := m.MultiContent
-		m.MultiContent = make([]chat.MessagePart, len(orig))
-		for i, part := range orig {
-			if part.ImageURL != nil {
-				imgCopy := *part.ImageURL
-				part.ImageURL = &imgCopy
-			}
-			if part.File != nil {
-				fileCopy := *part.File
-				part.File = &fileCopy
-			}
-			if part.Document != nil {
-				docCopy := *part.Document
-				if part.Document.Source.InlineData != nil {
-					docCopy.Source.InlineData = slices.Clone(part.Document.Source.InlineData)
-				}
-				part.Document = &docCopy
-			}
-			m.MultiContent[i] = part
-		}
-	}
-	if m.FunctionCall != nil {
-		fcCopy := *m.FunctionCall
-		m.FunctionCall = &fcCopy
-	}
-	if m.ToolCalls != nil {
-		m.ToolCalls = slices.Clone(m.ToolCalls)
-	}
-	if m.ToolDefinitions != nil {
-		m.ToolDefinitions = cloneToolDefinitions(m.ToolDefinitions)
-	}
-	if m.Usage != nil {
-		usageCopy := *m.Usage
-		m.Usage = &usageCopy
-	}
-	if m.ThoughtSignature != nil {
-		m.ThoughtSignature = slices.Clone(m.ThoughtSignature)
-	}
-	m.ProviderState = m.ProviderState.Clone()
-	m.Compaction = m.Compaction.Clone()
-	return m
-}
-
-// cloneToolResultMeta snapshots display data as JSON, matching persisted session metadata.
-func cloneToolResultMeta(meta any) any {
-	if meta == nil {
-		return nil
-	}
-	if raw, ok := meta.(json.RawMessage); ok {
-		return slices.Clone(raw)
-	}
-	data, err := json.Marshal(meta)
-	if err != nil {
-		// Invalid display metadata must not alias mutable state in the source session.
-		slog.Warn("Dropping unserializable tool result metadata from session snapshot", "error", err)
-		return nil
-	}
-	return json.RawMessage(data)
-}
-
-func cloneToolDefinitions(src []tools.Tool) []tools.Tool {
-	if src == nil {
-		return nil
-	}
-	out := make([]tools.Tool, len(src))
-	for i, tool := range src {
-		out[i] = tool
-		out[i].Parameters = cloneSchemaValue(tool.Parameters)
-		out[i].OutputSchema = cloneSchemaValue(tool.OutputSchema)
-		out[i].Annotations = cloneToolAnnotations(tool.Annotations)
-	}
-	return out
-}
-
-func cloneToolAnnotations(src tools.ToolAnnotations) tools.ToolAnnotations {
-	cp := src
-	if src.DestructiveHint != nil {
-		hint := *src.DestructiveHint
-		cp.DestructiveHint = &hint
-	}
-	if src.OpenWorldHint != nil {
-		hint := *src.OpenWorldHint
-		cp.OpenWorldHint = &hint
-	}
-	return cp
-}
-
-func cloneSchemaValue(v any) any {
-	switch x := v.(type) {
-	case map[string]any:
-		cp := make(map[string]any, len(x))
-		for k, v := range x {
-			cp[k] = cloneSchemaValue(v)
-		}
-		return cp
-	case []any:
-		cp := make([]any, len(x))
-		for i, v := range x {
-			cp[i] = cloneSchemaValue(v)
-		}
-		return cp
-	default:
-		return v
-	}
-}
-
 // Session helper methods
 
 // AddMessage adds a message to the session and returns the index the new
@@ -1061,7 +624,7 @@ func (s *Session) normalizePromptIDs() {
 func (s *Session) addMessageLocked(msg *Message) int {
 	if msg != nil {
 		msg = msg.withPromptID()
-		capToolResultContent(&msg.Message, s.MaxToolResultTokens)
+		chat.CapToolResultContent(&msg.Message, s.MaxToolResultTokens)
 		// Transcripts never carry request-assembly marks (see
 		// chat.Message.CacheControl and TurnScoped); one slipping in here
 		// (e.g. echoed back by an API client) would resurface on every
@@ -1154,7 +717,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	customModels := slices.Clone(src.CustomModelsUsed)
 	evals := cloneEvalCriteria(src.Evals)
 	attached := slices.Clone(src.AttachedFiles)
-	instruction := cloneInstructionContext(src.InstructionContext)
+	instruction := src.InstructionContext.Clone()
 	parentID := src.ParentID
 	src.mu.RUnlock()
 
@@ -1202,8 +765,8 @@ func (s *Session) SetTitle(title string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Title = title
-	s.titleSource = TitleSourceManual
-	s.titleVersion++
+	s.titleMeta.source = TitleSourceManual
+	s.titleMeta.version++
 }
 
 // TitleSnapshot returns the session title under s.mu, the read-side
@@ -1235,168 +798,6 @@ func (s *Session) applyCompactionLocked(inputTokens, outputTokens int64, resulti
 	s.OutputTokens = outputTokens
 	s.Cost = resultingCost
 	s.Messages = append(s.Messages, item)
-}
-
-// PrepareInstructionContext observes dynamic context before a model call. The
-// initial snapshot remains frozen until compaction; later changes become
-// append-only wrapped-user updates at the current history position.
-func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.InstructionContext == nil {
-		for _, source := range sources {
-			if !source.Available {
-				return false
-			}
-		}
-		state := &InstructionContextState{
-			EpochStart: -1,
-			Initial:    make(map[string]InstructionValue),
-			Current:    make(map[string]InstructionValue),
-		}
-		for _, source := range sources {
-			if !source.Available || source.SetMarker || source.Removed || strings.TrimSpace(source.Content) == "" {
-				continue
-			}
-			value := instructionValue(source)
-			state.Order = append(state.Order, source.Key)
-			state.Initial[source.Key] = value
-			state.Current[source.Key] = value
-		}
-		s.InstructionContext = state
-		return true
-	}
-
-	state := s.InstructionContext
-	if state.Initial == nil {
-		state.Initial = make(map[string]InstructionValue)
-	}
-	if state.Current == nil {
-		state.Current = make(map[string]InstructionValue)
-	}
-	items := ConversationItems(s.Messages)
-	latestSummary := -1
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			latestSummary = i
-			break
-		}
-	}
-	changed := false
-	if latestSummary > state.EpochStart {
-		state.EpochStart = latestSummary
-		state.Initial = maps.Clone(state.Current)
-		state.Updates = nil
-		changed = true
-	}
-
-	completeGroups := make(map[string]bool)
-	observedKeys := make(map[string]bool)
-	for _, source := range sources {
-		if source.Available && source.CompleteGroup && source.Group != "" {
-			completeGroups[source.Group] = true
-		}
-		if source.Available && !source.SetMarker && source.Key != "" {
-			observedKeys[source.Key] = true
-		}
-	}
-
-	var rendered []string
-	for _, source := range sources {
-		if !source.Available || source.SetMarker || source.Key == "" {
-			continue
-		}
-		previous, existed := state.Current[source.Key]
-		if source.Removed || strings.TrimSpace(source.Content) == "" {
-			if !existed {
-				continue
-			}
-			delete(state.Current, source.Key)
-			if source.RemovedContent != "" {
-				rendered = append(rendered, source.RemovedContent)
-			} else {
-				rendered = append(rendered, "The context under \""+sourceLabel(source)+"\" no longer applies. Disregard it.")
-			}
-			continue
-		}
-
-		current := instructionValue(source)
-		if existed && previous.Hash == current.Hash {
-			continue
-		}
-		switch {
-		case !existed:
-			state.Order = appendMissing(state.Order, source.Key)
-			rendered = append(rendered, "Additional context is now available under \""+sourceLabel(source)+"\":\n\n"+source.Content)
-		case source.ChangedContent != "":
-			rendered = append(rendered, source.ChangedContent)
-		default:
-			rendered = append(rendered, "The context under \""+sourceLabel(source)+"\" changed and supersedes the previous value:\n\n"+source.Content)
-		}
-		state.Current[source.Key] = current
-	}
-	for _, key := range state.Order {
-		previous, exists := state.Current[key]
-		if !exists || previous.Group == "" || !completeGroups[previous.Group] || observedKeys[key] {
-			continue
-		}
-		delete(state.Current, key)
-		if previous.RemovedContent != "" {
-			rendered = append(rendered, previous.RemovedContent)
-		} else {
-			rendered = append(rendered, "The context under \""+previous.Label+"\" no longer applies. Disregard it.")
-		}
-	}
-	if len(rendered) == 0 {
-		return changed
-	}
-
-	state.Updates = append(state.Updates, InstructionUpdate{
-		Position: len(items),
-		Content:  "<system-update>\n" + strings.Join(rendered, "\n\n") + "\n</system-update>",
-	})
-	return true
-}
-
-func instructionValue(source InstructionSource) InstructionValue {
-	encoded, _ := json.Marshal(source.Content)
-	sum := sha256.Sum256(encoded)
-	return InstructionValue{
-		Hash:           hex.EncodeToString(sum[:]),
-		Path:           source.Path,
-		Group:          source.Group,
-		Label:          sourceLabel(source),
-		Content:        source.Content,
-		RemovedContent: source.RemovedContent,
-	}
-}
-
-func sourceLabel(source InstructionSource) string {
-	if source.Label != "" {
-		return source.Label
-	}
-	return source.Key
-}
-
-func appendMissing(values []string, value string) []string {
-	if !slices.Contains(values, value) {
-		return append(values, value)
-	}
-	return values
-}
-
-func cloneInstructionContext(state *InstructionContextState) *InstructionContextState {
-	if state == nil {
-		return nil
-	}
-	return &InstructionContextState{
-		EpochStart: state.EpochStart,
-		Order:      slices.Clone(state.Order),
-		Initial:    maps.Clone(state.Initial),
-		Current:    maps.Clone(state.Current),
-		Updates:    slices.Clone(state.Updates),
-	}
 }
 
 // AddSubSession adds a sub-session to the session as embedded history,
@@ -1604,7 +1005,7 @@ func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool)
 		switch {
 		case isNonSystemMessage(item):
 			msg := &item.Message.Message
-			if retries.Skip(msg) || isUsageOnlyMessage(msg) {
+			if retries.Skip(msg) || chat.IsUsageOnlyMessage(msg) {
 				continue
 			}
 			if msg.Role == role {
@@ -1617,13 +1018,6 @@ func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool)
 		}
 	}
 	return "", false
-}
-
-// isUsageOnlyMessage identifies empty assistant turns retained only for accounting.
-func isUsageOnlyMessage(msg *chat.Message) bool {
-	return msg.Role == chat.MessageRoleAssistant && msg.Usage != nil &&
-		strings.TrimSpace(msg.Content) == "" && len(msg.MultiContent) == 0 &&
-		len(msg.ToolCalls) == 0 && msg.FunctionCall == nil
 }
 
 // AddMessageUsageRecord appends a usage record for remote mode where messages aren't stored locally.
@@ -1746,187 +1140,28 @@ func (s *Session) DelegationLineageSnapshot() []string {
 	return slices.Clone(s.DelegationLineage)
 }
 
-type Opt func(s *Session)
-
-// WithAttributes sets generic session metadata from an independent copy of
-// attributes. Empty keys are discarded; empty values are preserved.
-func WithAttributes(attributes map[string]string) Opt {
-	cloned := maps.Clone(attributes)
-	delete(cloned, "")
-	return func(s *Session) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.Attributes = maps.Clone(cloned)
-	}
-}
-
-func WithUserMessage(content string) Opt {
-	return func(s *Session) {
-		s.AddMessage(UserMessageAt(s.now(), content))
-	}
-}
-
-func WithImplicitUserMessage(content string) Opt {
-	return func(s *Session) {
-		s.AddMessage(ImplicitUserMessageAt(s.now(), content))
-	}
-}
-
-func WithSystemMessage(content string) Opt {
-	return func(s *Session) {
-		s.AddMessage(SystemMessageAt(s.now(), content))
-	}
-}
-
-func WithMaxIterations(maxIterations int) Opt {
-	return func(s *Session) {
-		s.MaxIterations = maxIterations
-	}
-}
-
-// WithMaxConsecutiveToolCalls sets the threshold for consecutive identical tool
-// call detection. 0 means "use runtime default of 5". Negative values are
-// ignored.
-func WithMaxConsecutiveToolCalls(n int) Opt {
-	return func(s *Session) {
-		if n >= 0 {
-			s.MaxConsecutiveToolCalls = n
-		}
-	}
-}
-
-// WithMaxOldToolCallTokens sets the maximum token budget for old tool call content.
-// Positive values enable truncation; 0 and -1 disable truncation (unlimited tool content).
-func WithMaxOldToolCallTokens(n int) Opt {
-	return func(s *Session) {
-		s.MaxOldToolCallTokens = n
-	}
-}
-
-// WithMaxToolResultTokens sets the per-tool-result token cap applied at
-// ingestion. Positive values enable middle-out truncation; 0 and -1 disable
-// the cap (unbounded tool results).
-func WithMaxToolResultTokens(n int) Opt {
-	return func(s *Session) {
-		s.MaxToolResultTokens = n
-	}
-}
-
-func WithOrigin(origin string) Opt {
-	return func(s *Session) {
-		s.Origin = origin
-	}
-}
-
-func WithWorkingDir(workingDir string) Opt {
-	return func(s *Session) {
-		s.WorkingDir = workingDir
-	}
-}
-
-func WithTitle(title string) Opt {
-	return func(s *Session) {
-		if strings.TrimSpace(title) == "" {
-			return
-		}
-		s.SetTitle(title)
-	}
-}
-
-func WithMessages(messages []Item) Opt {
-	return func(s *Session) {
-		s.Messages = messages
-	}
-}
-
-// WithToolsApproved is the legacy --yolo setter. Prefer
-// [WithSafetyPolicy]. With toolsApproved=true and no explicit
-// SafetyPolicy, pins the policy to [SafetyPolicyAutonomous].
-func WithToolsApproved(toolsApproved bool) Opt {
-	return func(s *Session) {
-		s.ToolsApproved = toolsApproved
-		if toolsApproved && s.SafetyPolicy == "" {
-			s.SafetyPolicy = SafetyPolicyAutonomous
-		}
-	}
-}
-
-// WithSafetyPolicy sets the session's safety mode. The input is
-// normalized (legacy aliases map onto the current mode vocabulary) and
-// ToolsApproved is kept in sync so legacy readers of that flag agree
-// with the mode. Empty means "no explicit choice" and is a no-op, so
-// the option composes with [WithToolsApproved] regardless of order
-// (--yolo callers pass ToolsApproved=true and an empty policy).
-func WithSafetyPolicy(policy SafetyPolicy) Opt {
-	return func(s *Session) {
-		policy = policy.Normalize()
-		if policy == "" {
-			return
-		}
-		s.SafetyPolicy = policy
-		s.ToolsApproved = policy == SafetyPolicyAutonomous
-	}
-}
-
-func WithNonInteractive(nonInteractive bool) Opt {
-	return func(s *Session) {
-		s.NonInteractive = nonInteractive
-	}
-}
-
-// WithToolApproval opts a NonInteractive session into out-of-band tool
-// confirmation. See [Session.ToolApproval].
-func WithToolApproval(toolApproval bool) Opt {
-	return func(s *Session) {
-		s.ToolApproval = toolApproval
-	}
-}
-
-func WithHideToolResults(hideToolResults bool) Opt {
-	return func(s *Session) {
-		s.HideToolResults = hideToolResults
-	}
-}
-
-func WithSendUserMessage(sendUserMessage bool) Opt {
-	return func(s *Session) {
-		s.SendUserMessage = sendUserMessage
-	}
-}
-
-func WithPermissions(perms *PermissionsConfig) Opt {
-	return func(s *Session) {
-		s.Permissions = perms.Clone()
-	}
-}
-
-// WithAgentHandoffs permits in-session routing for an otherwise pinned skill fork.
-func WithAgentHandoffs() Opt {
-	return func(s *Session) { s.allowAgentHandoffs = true }
-}
-
 // AllowsAgentHandoffs distinguishes routing-enabled forks from hard-pinned background tasks.
 func (s *Session) AllowsAgentHandoffs() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.allowAgentHandoffs
+	return s.routing.allowHandoffs
 }
 
 // HandoffAgent returns the session-local agent selected by an intentional handoff.
 func (s *Session) HandoffAgent() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.handoffAgent
+	return s.routing.handoffAgent
 }
 
 // TryAgentHandoff changes only opted-in session routing, never the initial pin.
 func (s *Session) TryAgentHandoff(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.allowAgentHandoffs || name == "" {
+	if !s.routing.allowHandoffs || name == "" {
 		return false
 	}
-	s.handoffAgent = name
+	s.routing.handoffAgent = name
 	return true
 }
 
@@ -2009,14 +1244,14 @@ func visibleExchanges(items []Item) []chat.Message {
 func (s *Session) Routed() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.routed
+	return s.routing.routed
 }
 
 // SetRouted opts the session into hook routing for its lifetime.
 func (s *Session) SetRouted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.routed = true
+	s.routing.routed = true
 }
 
 // RouteAgent returns the session-local agent selected by routing, or "" when
@@ -2024,110 +1259,19 @@ func (s *Session) SetRouted() {
 func (s *Session) RouteAgent() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.routeAgent
+	return s.routing.routeAgent
 }
 
 // SetRouteAgent selects the session-local active agent; "" returns to the entry agent.
 func (s *Session) SetRouteAgent(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.routeAgent = name
-}
-
-// WithAgentName pins this session to a specific agent. When set, RunStream
-// resolves the agent from the session rather than the shared runtime state,
-// which is required for concurrent background agent tasks.
-func WithAgentName(name string) Opt {
-	return func(s *Session) {
-		s.AgentName = name
-	}
-}
-
-// WithParentID marks this session as a sub-session of the given parent.
-// Sub-sessions are not persisted as standalone entries in the session store.
-func WithParentID(parentID string) Opt {
-	return func(s *Session) {
-		s.ParentID = parentID
-	}
-}
-
-// WithDelegationLineage records the chain of agents that delegated to produce
-// this sub-session (root caller first, excluding the session's own agent).
-// The slice is cloned so the session never shares backing storage with the
-// caller — required for concurrent delegation fan-out from one parent.
-func WithDelegationLineage(names []string) Opt {
-	return func(s *Session) {
-		s.DelegationLineage = slices.Clone(names)
-	}
-}
-
-// WithID sets the session ID. If not set, a UUID will be generated.
-func WithID(id string) Opt {
-	return func(s *Session) {
-		s.ID = id
-	}
-}
-
-// WithExcludedTools sets tool names that should be filtered out of the agent's
-// tool list for this session. This prevents recursive tool calls in skill
-// sub-sessions.
-func WithExcludedTools(names []string) Opt {
-	return func(s *Session) {
-		s.ExcludedTools = names
-	}
-}
-
-// WithAllowedTools restricts the session's agent tools to those whose names
-// match an entry (glob or exact). Used by fork-mode skill sub-sessions.
-// ExtraToolSets are exempt from this filter.
-func WithAllowedTools(names []string) Opt {
-	return func(s *Session) {
-		s.AllowedTools = names
-	}
-}
-
-// WithExtraToolSets injects additional toolsets into the session on top of
-// the agent's own toolsets. Used by fork-mode skill sub-sessions that declare
-// assistive toolsets. Raw Runnable workers are owned until runtime Close;
-// prewrapped toolsets remain owned by their team or embedder. Set extras before
-// execution. Shared workers require one owner: use an explicit NewStartable
-// wrapper to share across runtimes or for noncomparable runnable values.
-func WithExtraToolSets(toolSets []tools.ToolSet) Opt {
-	return func(s *Session) {
-		s.ExtraToolSets = toolSets
-	}
-}
-
-// WithStructuredOutputDisabled exempts the session from tool-mode
-// structured-output enforcement. Used by fork-mode skill sub-sessions whose
-// answers are free-form text for the calling agent.
-func WithStructuredOutputDisabled(disabled bool) Opt {
-	return func(s *Session) {
-		s.DisableStructuredOutput = disabled
-	}
-}
-
-// WithAttachedFiles seeds the session with absolute paths of files the user
-// attached. Used when creating sub-sessions so that delegated agents inherit
-// the parent's file context. Empty and duplicate paths are dropped.
-func WithAttachedFiles(paths []string) Opt {
-	return func(s *Session) {
-		for _, p := range paths {
-			s.AddAttachedFile(p)
-		}
-	}
+	s.routing.routeAgent = name
 }
 
 // IsSubSession returns true if this session is a sub-session (has a parent).
 func (s *Session) IsSubSession() bool {
 	return s.ParentID != ""
-}
-
-// WithRootOf links a sub-session to the top-level session above parent.
-func WithRootOf(parent *Session) Opt {
-	return func(s *Session) {
-		s.root = parent.Root()
-	}
 }
 
 // Root returns the top-level session set by WithRootOf, or s itself.
@@ -2295,28 +1439,6 @@ func (s *Session) EmbeddedSubSessionCost() float64 {
 	return min(math.MaxFloat64, cost)
 }
 
-// IsToolsApproved reports whether every tool call auto-approves. It is
-// derived from the effective safety mode — [SafetyPolicyAutonomous] —
-// so a mode downgrade takes effect even if the legacy ToolsApproved
-// flag was left behind by an older writer. Safe for concurrent use.
-func (s *Session) IsToolsApproved() bool {
-	return s.GetSafetyPolicy() == SafetyPolicyAutonomous
-}
-
-// GetSafetyPolicy returns the session's effective safety mode: the
-// normalized explicit policy or, when none was ever chosen,
-// [SafetyPolicyAutonomous] if the legacy ToolsApproved flag is set and
-// the empty legacy default otherwise. Safe for concurrent use.
-func (s *Session) GetSafetyPolicy() SafetyPolicy {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	policy := s.SafetyPolicy.Normalize()
-	if policy == "" && s.ToolsApproved {
-		return SafetyPolicyAutonomous
-	}
-	return policy
-}
-
 // ModelStateSnapshot returns independent copies of the session's model state.
 func (s *Session) ModelStateSnapshot() (map[string]string, []string) {
 	s.mu.RLock()
@@ -2357,112 +1479,10 @@ func (s *Session) ReplaceModelState(overrides map[string]string, customModels []
 	s.CustomModelsUsed = slices.Clone(customModels)
 }
 
-// ClonePermissions returns a deep copy of the session's PermissionsConfig.
-// This is safe to call concurrently with session mutations.
-func (s *Session) ClonePermissions() *PermissionsConfig {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.Permissions.Clone()
-}
-
-// SetPermissions safely updates the session's PermissionsConfig.
-func (s *Session) SetPermissions(perms *PermissionsConfig) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.Permissions = perms.Clone()
-}
-
-// SetToolsApproved is the legacy --yolo toggle. Prefer
-// [Session.SetSafetyPolicy]; this maps true → Autonomous (when no
-// explicit mode was chosen) so the two signals cannot disagree.
-func (s *Session) SetToolsApproved(approved bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ToolsApproved = approved
-	if approved && s.SafetyPolicy == "" {
-		s.SafetyPolicy = SafetyPolicyAutonomous
-	}
-}
-
-// SetSafetyPolicy updates the session's safety mode under s.mu,
-// normalizing legacy aliases. ToolsApproved is synced in the same
-// critical section (Autonomous → true, anything else → false) so a
-// mode downgrade genuinely revokes the blanket approval, serialized
-// state stays coherent for legacy readers, and no concurrent
-// GetSafetyPolicy can observe a half-updated combination.
-//
-// SetSafetyPolicy("") is NOT a no-op: it is a full reset to the legacy
-// default (read-only tools auto-approve, everything else asks) and
-// CLEARS ToolsApproved, demoting a --yolo session. Callers that want
-// to keep a blanket approval must pass [SafetyPolicyAutonomous]; the
-// [WithSafetyPolicy] option is the empty-means-unset variant.
-//
-// Runtime callers use this to persist a user's mid-session mode change
-// (e.g. opting into Balanced from a confirmation prompt).
-func (s *Session) SetSafetyPolicy(policy SafetyPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.SafetyPolicy = policy.Normalize()
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-	// An explicit choice invalidates the yolo-toggle memory: toggling
-	// off later must not resurrect a mode the user has since replaced.
-	s.PriorSafetyPolicy = ""
-}
-
-// GetPriorSafetyPolicy returns the yolo-toggle memory (see
-// [Session.ToggleYolo]). Safe for concurrent use.
-func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.PriorSafetyPolicy
-}
-
-// RestoreSafetyState sets the safety policy and yolo-toggle memory atomically,
-// keeping ToolsApproved in sync.
-func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.SafetyPolicy = policy.Normalize()
-	s.PriorSafetyPolicy = prior.Normalize()
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-}
-
-// ToggleYolo flips the session between Autonomous and the mode that was
-// active before the escalation, so an explicit Balanced/Strict choice
-// survives a toggle round-trip. A session that was never escalated from
-// a named mode drops back to the legacy default (""). The method is its
-// own inverse, which callers use to roll back a toggle whose
-// persistence failed.
-func (s *Session) ToggleYolo() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current := s.SafetyPolicy.Normalize()
-	if current == "" && s.ToolsApproved {
-		current = SafetyPolicyAutonomous
-	}
-	if current == SafetyPolicyAutonomous {
-		s.SafetyPolicy = s.PriorSafetyPolicy.Normalize()
-		s.PriorSafetyPolicy = ""
-	} else {
-		s.PriorSafetyPolicy = current
-		s.SafetyPolicy = SafetyPolicyAutonomous
-	}
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-}
-
-// AppendPermissionAllow adds toolName to the session's Allow list if not
-// already present, initializing Permissions when nil. Guarded by s.mu so
-// concurrent readers (ClonePermissions, permissionCheckers) see a
-// consistent snapshot.
-func (s *Session) AppendPermissionAllow(toolName string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.Permissions == nil {
-		s.Permissions = &PermissionsConfig{}
-	}
-	if !slices.Contains(s.Permissions.Allow, toolName) {
-		s.Permissions.Allow = append(s.Permissions.Allow, toolName)
-	}
+// Now returns the session's current time, falling back to time.Now for
+// sessions created without a clock (e.g. JSON deserialization).
+func (s *Session) Now() time.Time {
+	return s.now()
 }
 
 // now returns the session's current time, falling back to time.Now for
@@ -2472,6 +1492,50 @@ func (s *Session) now() time.Time {
 		return s.clock()
 	}
 	return time.Now()
+}
+
+// cloneMessage returns a deep copy of a session Message.
+func cloneMessage(m *Message) *Message {
+	cp := *m
+	cp.Message = m.Message.Clone()
+	return &cp
+}
+
+// snapshotItems copies mutable message, usage, and evaluation fields under
+// s.mu. Sub-sessions remain live references with their own locking.
+func (s *Session) snapshotItems() []Item {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	items := make([]Item, len(s.Messages))
+	for i, item := range s.Messages {
+		items[i] = item
+		if item.Message != nil {
+			items[i].Message = cloneMessage(item.Message)
+		}
+		if item.Usage != nil {
+			usage := *item.Usage
+			items[i].Usage = &usage
+		}
+		items[i].Compaction = item.Compaction.Clone()
+		items[i].Evaluation = cloneEvaluation(item.Evaluation)
+		items[i].AuxiliaryUsage = cloneAuxiliaryUsage(item.AuxiliaryUsage)
+		items[i].RoutingDecision = cloneRoutingDecision(item.RoutingDecision)
+	}
+	return items
+}
+
+type titleMetadata struct {
+	source       TitleSource
+	version      int64
+	autoAttempts int
+	refined      bool
+}
+
+type routingState struct {
+	allowHandoffs bool
+	handoffAgent  string
+	routed        bool
+	routeAgent    string
 }
 
 // newID returns a fresh session ID using the session's generator, falling back
@@ -2504,849 +1568,4 @@ func New(opts ...Opt) *Session {
 
 	slog.Debug("Creating new session", "session_id", s.ID)
 	return s
-}
-
-func markLastMessageAsCacheControl(messages []chat.Message) {
-	if len(messages) > 0 {
-		messages[len(messages)-1].CacheControl = true
-	}
-}
-
-// buildInvariantSystemMessages builds system messages that are identical
-// for all users of a given agent configuration. These messages can be
-// cached efficiently as they don't change between sessions, users, or projects.
-//
-// These messages are determined solely by the agent configuration and
-// remain constant across different sessions, users, and working directories.
-func buildInvariantSystemMessages(a *agent.Agent) []chat.Message {
-	var messages []chat.Message
-
-	if a.HasSubAgents() {
-		subAgents := a.SubAgents()
-
-		var text strings.Builder
-		var validAgentIDs []string
-		for _, subAgent := range subAgents {
-			text.WriteString("Name: ")
-			text.WriteString(subAgent.Name())
-			text.WriteString(" | Description: ")
-			text.WriteString(subAgent.Description())
-			text.WriteString("\n")
-
-			validAgentIDs = append(validAgentIDs, subAgent.Name())
-		}
-
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: "You are a multi-agent system, make sure to answer the user query in the most helpful way possible. You have access to these sub-agents:\n" + text.String() + "\nIMPORTANT: You can ONLY transfer tasks to the agents listed above using their ID. The valid agent names are: " + strings.Join(validAgentIDs, ", ") + ". You MUST NOT attempt to transfer to any other agent IDs - doing so will cause system errors.\n\nIf you are the best to answer the question according to your description, you can answer it.\n\nIf another agent is better for answering the question according to its description, call `transfer_task` function to transfer the question to that agent using the agent's ID. When transferring, do not generate any text other than the function call.\n\nWhen the task involves files, always include their absolute paths in the `task` description (never just bare filenames). Sub-agents start in a fresh session and do not see the conversation history or files attached by the user, so a non-absolute path may resolve to the wrong file or force the sub-agent to scan the filesystem.\n\n",
-		})
-	}
-
-	if handoffs := a.Handoffs(); len(handoffs) > 0 {
-		var text strings.Builder
-		var validAgentIDs []string
-		for _, agent := range handoffs {
-			text.WriteString("Name: ")
-			text.WriteString(agent.Name())
-			text.WriteString(" | Description: ")
-			text.WriteString(agent.Description())
-			text.WriteString("\n")
-
-			validAgentIDs = append(validAgentIDs, agent.Name())
-		}
-
-		handoffPrompt := "You are part of a multi-agent team. Your goal is to answer the user query in the most helpful way possible.\n\n" +
-			"Available agents in your team:\n" + text.String() + "\n" +
-			"You can hand off the conversation to any of these agents at any time by using the `handoff` function with their ID. " +
-			"The valid agent IDs are: " + strings.Join(validAgentIDs, ", ") + ".\n\n" +
-			"When to hand off:\n" +
-			"- If another agent's description indicates they are better suited for the current task or question\n" +
-			"- If the user explicitly asks for a specific agent\n" +
-			"- If you need specialized capabilities that another agent provides\n\n" +
-			"If you are the best agent to handle the current request based on your capabilities, respond directly. " +
-			"When handing off to another agent, only handoff without talking about the handoff."
-
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: handoffPrompt,
-		})
-	}
-
-	if instructions := a.Instruction(); instructions != "" {
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: instructions,
-		})
-	}
-
-	for _, toolSet := range a.ToolSets() {
-		if instructions := tools.GetInstructions(toolSet); instructions != "" {
-			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleSystem,
-				Content: instructions,
-			})
-		}
-	}
-
-	return messages
-}
-
-// SummaryMessageContent returns the content of the synthetic user message
-// that GetMessages emits to carry a compaction summary into the prompt.
-// Callers that need to recognize that message in GetMessages output (e.g.
-// the runtime's context-window breakdown) match against this exact string
-// instead of duplicating the prefix. The format is owned by [chat] so
-// [chat.Message.ReplayableCompaction] can verify it without this package.
-func SummaryMessageContent(summary string) string {
-	return chat.SummaryMessageContent(summary)
-}
-
-// LastSummary returns the most recent compaction summary stored in the
-// session history, or "" when the session has never been compacted.
-func (s *Session) LastSummary() string {
-	items := s.snapshotItems()
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			return items[i].Summary
-		}
-	}
-	return ""
-}
-
-// summaryMessage builds the synthetic user message that carries a summary
-// item into the prompt. A native compaction rides along so the producing
-// provider can replay its block; the text stays readable for all others.
-func (s *Session) summaryMessage(item Item) chat.Message {
-	return chat.Message{
-		Role:       chat.MessageRoleUser,
-		Content:    SummaryMessageContent(item.Summary),
-		CreatedAt:  s.now().Format(time.RFC3339),
-		Compaction: item.Compaction,
-	}
-}
-
-// buildSessionSummaryMessages builds the synthetic user message carrying the session summary
-// if one exists. Session summaries are context-specific per session and thus should not have a checkpoint (they will be cached alongside the first user message anyway)
-//
-// startIndex is the index in items from which conversation messages should be
-// emitted. When a summary with FirstKeptEntry is present, this points to the
-// first kept message so that recent context is preserved after compaction.
-// Otherwise it is lastSummaryIndex+1 (i.e. right after the summary item), or
-// 0 when there is no summary.
-//
-// summary is the raw text of the last summary item in items ("" when there
-// is none), i.e. exactly the text the synthetic message carries.
-func (s *Session) buildSessionSummaryMessages(items []Item) ([]chat.Message, int, string) {
-	var messages []chat.Message
-	// Find the last summary index to determine where conversation messages start
-	// and to include the summary in session summary messages
-	lastSummaryIndex := -1
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			lastSummaryIndex = i
-			break
-		}
-	}
-
-	summary := ""
-	if lastSummaryIndex >= 0 && lastSummaryIndex < len(items) {
-		summary = items[lastSummaryIndex].Summary
-		messages = append(messages, s.summaryMessage(items[lastSummaryIndex]))
-	}
-
-	// Determine where conversation messages should start.
-	// If the summary has a FirstKeptEntry, we start from there so that
-	// messages kept during compaction are included after the summary.
-	startIndex := lastSummaryIndex + 1
-	if lastSummaryIndex >= 0 {
-		kept := items[lastSummaryIndex].FirstKeptEntry
-		if kept > 0 && kept < lastSummaryIndex {
-			startIndex = kept
-		}
-	}
-
-	return messages, startIndex, summary
-}
-
-// CompactionInput returns the chat messages that the compactor should
-// summarize together with their origin indices in ConversationItems. The
-// returned messages are independent copies safe for the caller to
-// mutate (cloned via snapshotItems); the parallel sessIndices slice
-// maps each entry back to its source item so the caller can compute a
-// FirstKeptEntry that survives prior summaries in the history.
-//
-// When the session contains a prior summary, the result begins with a
-// synthetic "Session Summary: ..." user message whose origin index is
-// the prior summary item itself; subsequent entries are the prior
-// kept-tail and the post-summary conversation, mirroring what
-// buildSessionSummaryMessages produces for the runtime. System
-// messages stored on the session are filtered out (the compactor
-// supplies its own system/user prompt around this list).
-//
-// This method intentionally bypasses GetMessages's agent-level
-// transformations — invariant system prompts, NumHistoryItems
-// trimming, old-tool-content truncation, whitespace normalization,
-// orphan-tool-call sanitization, and cache_control marking. None of
-// those belong in compaction input: the compactor needs the full,
-// untrimmed history (so the LLM can summarize what trimming would
-// have hidden), supplies its own system/user prompt, and runs through
-// a sub-runtime that re-applies sanitization on its own session.
-//
-// The third return value is the number of items after [ConversationItems]
-// filtering. Callers that need an out-of-range sentinel for a split computed against messages/
-// sessIndices (i.e. "keep nothing of the tail") must use this value rather
-// than a fresh call to ItemCount(): the live count can already include an
-// append that happened after this snapshot, which would describe a longer
-// session than the one messages/sessIndices actually cover.
-//
-// All work is performed under s.mu.RLock via snapshotItems, so this
-// method is safe to call concurrently with AddMessage / ApplyCompaction
-// on the same session.
-func (s *Session) CompactionInput() ([]chat.Message, []int, int) {
-	items := ConversationItems(s.snapshotItems())
-
-	lastSummaryIndex := -1
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			lastSummaryIndex = i
-			break
-		}
-	}
-
-	var (
-		messages    []chat.Message
-		sessIndices []int
-	)
-
-	if lastSummaryIndex >= 0 {
-		summary := s.summaryMessage(items[lastSummaryIndex])
-		// The LLM strategy summarizes the readable text; a signed block
-		// replayed under the compaction prompt would be a foreign request.
-		summary.Compaction = nil
-		messages = append(messages, summary)
-		// The synthetic message stands in for the prior summary item;
-		// when this index lands inside the kept tail we want the
-		// summary item itself preserved so the next compaction round
-		// still sees it via buildSessionSummaryMessages.
-		sessIndices = append(sessIndices, lastSummaryIndex)
-	}
-
-	startIndex := lastSummaryIndex + 1
-	if lastSummaryIndex >= 0 {
-		kept := items[lastSummaryIndex].FirstKeptEntry
-		if kept > 0 && kept < lastSummaryIndex {
-			startIndex = kept
-		}
-	}
-
-	for i := startIndex; i < len(items); i++ {
-		if !items[i].IsMessage() {
-			continue
-		}
-		msg := items[i].Message.Message
-		if msg.Role == chat.MessageRoleSystem {
-			continue
-		}
-		// Clear per-request bookkeeping on the copy: callers feed these
-		// messages into a new LLM request, so per-message Cost (already
-		// folded into the session totals) would double-count, and
-		// CacheControl marks (request-assembly state that legacy persisted
-		// rows may still carry) would pin a provider cache checkpoint on
-		// the wrong request.
-		msg.Cost = 0
-		msg.Unpriced = false
-		msg.CacheControl = false
-		msg.RetryOf = ""
-		messages = append(messages, msg)
-		sessIndices = append(sessIndices, i)
-	}
-	return messages, sessIndices, len(items)
-}
-
-// ClearInstructionContext removes a previously prepared cache-stable snapshot.
-// It returns whether persisted session metadata changed.
-func (s *Session) ClearInstructionContext() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.InstructionContext == nil {
-		return false
-	}
-	s.InstructionContext = nil
-	return true
-}
-
-// InstructionContextSnapshot copies retained instructions without holding a lock during checks.
-func (s *Session) InstructionContextSnapshot() *InstructionContextState {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return cloneInstructionContext(s.InstructionContext)
-}
-
-func instructionMessages(state *InstructionContextState) ([]chat.Message, []InstructionUpdate) {
-	if state == nil {
-		return nil, nil
-	}
-
-	initial := make([]chat.Message, 0, len(state.Initial))
-	for _, key := range state.Order {
-		value, ok := state.Initial[key]
-		if !ok || strings.TrimSpace(value.Content) == "" {
-			continue
-		}
-		initial = append(initial, chat.Message{Role: chat.MessageRoleSystem, Content: value.Content})
-	}
-	return initial, slices.Clone(state.Updates)
-}
-
-func (s *Session) GetMessages(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message {
-	messages, _, _ := s.getMessages(a, s.InstructionContextSnapshot(), extraSystemMessages...)
-	return messages
-}
-
-// GetMessagesWithoutInstructionContext assembles the legacy prompt where
-// dynamic context is supplied directly as extra system messages.
-func (s *Session) GetMessagesWithoutInstructionContext(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message {
-	messages, _, _ := s.getMessages(a, nil, extraSystemMessages...)
-	return messages
-}
-
-// GetMessagesAndLastSummary is GetMessages plus the most recent compaction
-// summary that assembly used, both derived from the same snapshot of
-// s.Messages: the returned summary is exactly the text behind the synthetic
-// "Session Summary: ..." user message in the returned prompt ("" when the
-// snapshot holds no summary), even if a compaction lands concurrently.
-// Separate GetMessages and LastSummary calls cannot promise that. The
-// guarantee covers only the session-history snapshot, not the other state
-// read during assembly (instruction context, agent configuration).
-func (s *Session) GetMessagesAndLastSummary(a *agent.Agent, extraSystemMessages ...chat.Message) ([]chat.Message, string) {
-	messages, summary, _ := s.getMessages(a, s.InstructionContextSnapshot(), extraSystemMessages...)
-	return messages, summary
-}
-
-// GetMessagesAndItemCount is GetMessages plus the conversation item count at the instant
-// the prompt's history snapshot was taken. A compaction that replaces the
-// whole prompt must record this count as FirstKeptEntry rather than a fresh
-// ItemCount(): the live count can already include an append that landed
-// after the snapshot, which the summary does not cover.
-func (s *Session) GetMessagesAndItemCount(a *agent.Agent) ([]chat.Message, int) {
-	return s.GetMessagesWithInstructionContext(a, s.InstructionContextSnapshot())
-}
-
-// GetMessagesWithInstructionContext assembles from an explicitly checked instruction snapshot.
-func (s *Session) GetMessagesWithInstructionContext(a *agent.Agent, state *InstructionContextState) ([]chat.Message, int) {
-	messages, _, itemCount := s.getMessages(a, state)
-	return messages, itemCount
-}
-
-func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, extraSystemMessages ...chat.Message) ([]chat.Message, string, int) {
-	slog.Debug("Getting messages for agent", "agent", a.Name(), "session_id", s.ID)
-
-	// Build invariant system messages (cacheable across sessions/users/projects)
-	invariantMessages := buildInvariantSystemMessages(a)
-	markLastMessageAsCacheControl(invariantMessages)
-
-	// Take a snapshot of Messages under the lock, copying Message structs
-	// to avoid racing with UpdateMessage which may modify the pointed-to objects.
-	items := ConversationItems(s.snapshotItems())
-	var instructionInitial []chat.Message
-	var instructionUpdates []InstructionUpdate
-	if state != nil {
-		instructionInitial, instructionUpdates = instructionMessages(state)
-	}
-
-	// Build session summary messages (vary per session)
-	summaryMessages, startIndex, summary := s.buildSessionSummaryMessages(items)
-
-	messages := slices.Concat(invariantMessages, instructionInitial)
-	markLastMessageAsCacheControl(messages)
-	// extraSystemMessages are caller-supplied transient system messages
-	// (e.g. turn_start hook output) inserted after the invariant cache
-	// checkpoint and before the conversation. The last extra carries a
-	// cache_control marker so that stable per-session/per-day extras
-	// (AddPromptFiles, AddEnvironmentInfo) participate in prompt caching.
-	// Volatile extras (the daily date) live behind the same marker, which
-	// is acceptable: the cache simply rotates when the date rolls over,
-	// matching the behavior of the previous inline
-	// buildContextSpecificSystemMessages path. The copies are marked
-	// TurnScoped so a provider that can keep them out of the cached
-	// prefix does; the caller's messages are left untouched.
-	if len(extraSystemMessages) > 0 {
-		start := len(messages)
-		messages = append(messages, extraSystemMessages...)
-		for i := start; i < len(messages); i++ {
-			messages[i].TurnScoped = true
-		}
-		markLastMessageAsCacheControl(messages[start:])
-	}
-	messages = append(messages, summaryMessages...)
-
-	// Begin adding conversation messages, interleaving instruction changes at
-	// the history position where they were observed.
-	updateIndex := 0
-	for updateIndex < len(instructionUpdates) && instructionUpdates[updateIndex].Position < startIndex {
-		updateIndex++
-	}
-	for i := startIndex; i <= len(items); i++ {
-		for updateIndex < len(instructionUpdates) && instructionUpdates[updateIndex].Position == i {
-			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleUser,
-				Content: instructionUpdates[updateIndex].Content,
-			})
-			updateIndex++
-		}
-		if i < len(items) && items[i].IsMessage() && !isUsageOnlyMessage(&items[i].Message.Message) {
-			msg := items[i].Message.Message
-			msg.RetryOf = ""
-			messages = append(messages, msg)
-		}
-	}
-
-	maxItems := a.NumHistoryItems()
-	if maxItems > 0 {
-		messages = trimMessages(messages, maxItems)
-	}
-
-	// Truncation of old tool-call content is opt-in: only a positive token
-	// budget truncates. 0 (unset/omitted) and -1 both disable truncation.
-	if s.MaxOldToolCallTokens > 0 {
-		messages = truncateOldToolContent(messages, s.MaxOldToolCallTokens)
-	}
-
-	messages = normalizeMessageContent(messages)
-	messages = sanitizeToolCalls(messages)
-
-	// Read-time backstop: tool results that entered the history without
-	// passing through AddMessage (e.g. persisted via the API/SQLite path and
-	// reloaded) may still be unbounded, so reapply the cap to the assembled
-	// messages just before they reach a provider. These are snapshot copies
-	// (snapshotItems), so the stored history is never mutated by a read.
-	if s.MaxToolResultTokens > 0 {
-		for i := range messages {
-			capToolResultContent(&messages[i], s.MaxToolResultTokens)
-		}
-	}
-
-	systemCount := 0
-	conversationCount := 0
-	for i := range messages {
-		if messages[i].Role == chat.MessageRoleSystem {
-			systemCount++
-		} else {
-			conversationCount++
-		}
-	}
-
-	slog.Debug("Retrieved messages for agent",
-		"agent", a.Name(),
-		"session_id", s.ID,
-		"total_messages", len(messages),
-		"system_messages", systemCount,
-		"conversation_messages", conversationCount,
-		"max_history_items", maxItems)
-
-	return messages, summary, len(items)
-}
-
-// trimMessages ensures we don't exceed the maximum number of messages while maintaining
-// consistency between assistant messages and their tool call results.
-// System messages and user messages are always preserved and not counted against the limit.
-// User messages are protected from trimming to prevent the model from losing
-// track of what was asked in long agentic loops.
-func trimMessages(messages []chat.Message, maxItems int) []chat.Message {
-	// Separate system messages from conversation messages
-	var systemMessages []chat.Message
-	var conversationMessages []chat.Message
-
-	for i := range messages {
-		if messages[i].Role == chat.MessageRoleSystem {
-			systemMessages = append(systemMessages, messages[i])
-		} else {
-			conversationMessages = append(conversationMessages, messages[i])
-		}
-	}
-
-	// If conversation messages fit within limit, return all messages
-	if len(conversationMessages) <= maxItems {
-		return messages
-	}
-
-	// Identify user message indices — these are protected from trimming
-	protected := make(map[int]bool)
-	for i, msg := range conversationMessages {
-		if msg.Role == chat.MessageRoleUser {
-			protected[i] = true
-		}
-	}
-
-	// Keep track of tool call IDs that need to be removed
-	toolCallsToRemove := make(map[string]bool)
-
-	// Calculate how many conversation messages we need to remove
-	toRemove := len(conversationMessages) - maxItems
-
-	// Mark the oldest non-protected messages for removal
-	removed := make(map[int]bool)
-	for i := 0; i < len(conversationMessages) && len(removed) < toRemove; i++ {
-		if protected[i] {
-			continue
-		}
-		removed[i] = true
-		if conversationMessages[i].Role == chat.MessageRoleAssistant {
-			for _, toolCall := range conversationMessages[i].ToolCalls {
-				toolCallsToRemove[toolCall.ID] = true
-			}
-		}
-	}
-
-	// Combine system messages with trimmed conversation messages
-	result := make([]chat.Message, 0, len(systemMessages)+maxItems)
-
-	// Add all system messages first
-	result = append(result, systemMessages...)
-
-	// Add protected and non-removed conversation messages
-	for i, msg := range conversationMessages {
-		if removed[i] {
-			continue
-		}
-
-		// Skip orphaned tool results whose assistant message was removed
-		if msg.Role == chat.MessageRoleTool && toolCallsToRemove[msg.ToolCallID] {
-			continue
-		}
-
-		result = append(result, msg)
-	}
-
-	return result
-}
-
-// normalizeMessageContent strips purely-whitespace content from messages before
-// they reach any provider converter. Specifically:
-//
-//   - Non-tool messages whose Content is whitespace-only and have no MultiContent
-//     are dropped entirely. Tool-result messages are exempt: every tool_use must
-//     have a corresponding tool_result, so we cannot skip them even when empty.
-//   - Text parts inside MultiContent whose Text is whitespace-only are removed.
-//     A non-tool message that becomes part-less after this pruning is also dropped.
-//
-// This is the single authoritative guard; individual provider converters do not
-// need their own whitespace-skip guards for user/system/assistant messages.
-func normalizeMessageContent(messages []chat.Message) []chat.Message {
-	out := messages[:0:0]          // reuse underlying array, length 0
-	for _, msg := range messages { // Tool results must always be forwarded — even empty — because the API
-		// requires a tool_result for every preceding tool_use block.
-		if msg.Role == chat.MessageRoleTool {
-			out = append(out, msg)
-			continue
-		}
-
-		if len(msg.MultiContent) > 0 {
-			// Filter whitespace-only text parts; preserve image/file parts as-is.
-			filtered := msg.MultiContent[:0:0]
-			for _, part := range msg.MultiContent {
-				if part.Type == chat.MessagePartTypeText && strings.TrimSpace(part.Text) == "" {
-					continue
-				}
-				filtered = append(filtered, part)
-			}
-			if len(filtered) == 0 {
-				// All parts were whitespace-only text — drop the whole message.
-				continue
-			}
-			msg.MultiContent = filtered
-			out = append(out, msg)
-			continue
-		}
-
-		// Single-part: drop messages with whitespace-only Content, but only when
-		// there are no tool calls or function calls attached. An assistant message
-		// with an empty text body but tool_use blocks is valid and must be kept.
-		if strings.TrimSpace(msg.Content) == "" && len(msg.ToolCalls) == 0 && msg.FunctionCall == nil {
-			continue
-		}
-		out = append(out, msg)
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// sanitizeToolCalls ensures the tool_use/tool_result blocks sent to the
-// provider are always balanced, in both directions:
-//
-//   - Every tool call in an assistant message gets a corresponding tool-result
-//     message. It walks the message list tracking pending tool calls; when a
-//     tool-result message arrives its ID is marked fulfilled. When the next
-//     assistant or user message is encountered (or the end of the list is
-//     reached), any still-pending tool calls receive synthetic error results
-//     injected just before that boundary.
-//   - Every tool-result message has a matching tool_use in the preceding
-//     assistant message. Orphaned tool results — a tool-result whose
-//     ToolCallID was never issued by the preceding assistant message — are
-//     dropped. This happens when compaction's kept-tail boundary lands between
-//     an assistant tool_use and its result, leaving the result at the head of
-//     the resumed history with no matching tool_use. Providers such as AWS
-//     Bedrock reject the request outright in that case ("The number of
-//     toolResult blocks ... exceeds the number of toolUse blocks of previous
-//     turn"), so we must strip these before the request goes out.
-func sanitizeToolCalls(messages []chat.Message) []chat.Message {
-	var (
-		out              []chat.Message
-		pendingToolCalls []tools.ToolCall
-		pendingIDs       = make(map[string]bool)
-		resultIDs        = make(map[string]bool)
-	)
-
-	flushPending := func() {
-		for _, tc := range pendingToolCalls {
-			if tc.ID != "" && !resultIDs[tc.ID] {
-				out = append(out, chat.Message{
-					Role:       chat.MessageRoleTool,
-					ToolCallID: tc.ID,
-					Content:    "No result provided",
-					IsError:    true,
-				})
-			}
-		}
-		pendingToolCalls = nil
-		pendingIDs = make(map[string]bool)
-		resultIDs = make(map[string]bool)
-	}
-
-	for _, msg := range messages {
-		switch {
-		case msg.Role == chat.MessageRoleTool:
-			// Drop orphaned tool results: a tool_result with no matching
-			// tool_use in the preceding assistant message violates the
-			// provider contract.
-			if msg.ToolCallID == "" || !pendingIDs[msg.ToolCallID] {
-				continue
-			}
-			// Drop duplicate tool results: a second result for the same
-			// tool_use leaves more toolResult than toolUse blocks, which strict
-			// providers (AWS Bedrock) reject the same way as an orphaned result.
-			if resultIDs[msg.ToolCallID] {
-				continue
-			}
-			resultIDs[msg.ToolCallID] = true
-
-		case msg.Role == chat.MessageRoleAssistant && len(msg.ToolCalls) > 0:
-			flushPending()
-			out = append(out, msg)
-			pendingToolCalls = msg.ToolCalls
-			for _, tc := range msg.ToolCalls {
-				if tc.ID != "" {
-					pendingIDs[tc.ID] = true
-				}
-			}
-			continue
-
-		case msg.Role == chat.MessageRoleUser || msg.Role == chat.MessageRoleAssistant:
-			flushPending()
-		}
-
-		out = append(out, msg)
-	}
-
-	flushPending()
-	return out
-}
-
-// approximateTokens returns a coarse token count for a string, using the
-// industry rule-of-thumb of ~4 characters per token. The heuristic is good
-// enough for budgeting tool-content truncation; we do not need provider-exact
-// counts here. Centralised so tests can reason about budgets without
-// hard-coding the divisor.
-func approximateTokens(s string) int {
-	return len(s) / 4
-}
-
-// truncateOldToolContent replaces tool results with placeholders for older
-// messages that exceed the token budget. It processes messages from newest to
-// oldest, keeping recent tool content intact while truncating older content
-// once the budget is exhausted.
-func truncateOldToolContent(messages []chat.Message, maxTokens int) []chat.Message {
-	if len(messages) == 0 || maxTokens <= 0 {
-		return messages
-	}
-
-	result := slices.Clip(slices.Clone(messages))
-
-	tokenBudget := maxTokens
-
-	for i := range slices.Backward(result) {
-		msg := &result[i]
-
-		if msg.Role == chat.MessageRoleTool {
-			tokens := approximateTokens(msg.Content)
-			if tokenBudget >= tokens {
-				tokenBudget -= tokens
-			} else {
-				msg.Content = toolContentPlaceholder
-				tokenBudget = 0
-			}
-		}
-	}
-
-	return result
-}
-
-// capToolResultContent applies the opt-in MaxToolResultTokens middle-out cap
-// to a tool-result message, mutating msg in place. A single result-wide
-// budget covers every textual payload a provider can receive from the
-// message — Content plus MultiContent text parts and inline-text documents —
-// so a result carrying many documents stays bounded instead of claiming one
-// full cap per document. The budget is consumed in order — Content first,
-// then MultiContent parts left to right — so payloads past an exhausted
-// budget keep their metadata but lose their text (no proportional sharing).
-// The text part duplicating Content (see chat.BuildToolResultMultiContent)
-// is rewritten in lockstep and charged only once so providers cannot receive
-// the unbounded copy. Document names, MIME types, and non-text parts are
-// preserved; a truncated document's Size is updated to match the kept text.
-//
-// AddMessage applies the cap at ingestion (the primary path); GetMessages
-// reapplies it to its local copies as a read-time backstop for results that
-// entered the history without passing through AddMessage.
-func capToolResultContent(msg *chat.Message, maxTokens int) {
-	if maxTokens <= 0 || msg.Role != chat.MessageRoleTool {
-		return
-	}
-	// Results whose aggregate textual payload approximates within the cap
-	// stay untouched — this also makes the cap idempotent, so the read-time
-	// reapply is a no-op for results already capped at ingestion. Past this
-	// branch maxTokens*4 < aggregate bytes, so the byte conversions below
-	// cannot overflow.
-	if toolResultTextualBytes(msg)/4 <= maxTokens {
-		return
-	}
-
-	remaining := maxTokens * 4
-
-	original := msg.Content
-	msg.Content = truncateMiddleOut(original, maxTokens)
-	// Content may keep up to 3 bytes of len/4 rounding slack beyond the byte
-	// budget; the aggregate still approximates within the cap.
-	remaining = max(remaining-len(msg.Content), 0)
-
-	fit := func(text string) string {
-		kept := truncateMiddleOutBytes(text, remaining)
-		remaining -= len(kept)
-		return kept
-	}
-	contentDuplicateSynced := false
-	for i := range msg.MultiContent {
-		part := &msg.MultiContent[i]
-		switch {
-		case part.Type == chat.MessagePartTypeText && !contentDuplicateSynced && part.Text == original:
-			// The first matching text part is the duplicate emitted by
-			// BuildToolResultMultiContent. Rewrite it in lockstep and charge
-			// it once via Content above; later identical parts are distinct.
-			part.Text = msg.Content
-			contentDuplicateSynced = true
-		case part.Type == chat.MessagePartTypeText:
-			part.Text = fit(part.Text)
-		case part.Type == chat.MessagePartTypeDocument && part.Document != nil && part.Document.Source.InlineText != "":
-			kept := fit(part.Document.Source.InlineText)
-			if kept == part.Document.Source.InlineText {
-				continue
-			}
-			// Copy-on-write so a Document shared with the caller is not
-			// mutated behind its back.
-			doc := *part.Document
-			doc.Source.InlineText = kept
-			doc.Size = int64(len(kept))
-			part.Document = &doc
-		}
-	}
-}
-
-// toolResultTextualBytes sums the bytes of every textual payload a provider
-// can receive from a tool-result message: Content, MultiContent text parts,
-// and inline-text documents. The first text part equal to Content is the
-// duplicate emitted by chat.BuildToolResultMultiContent — providers send
-// either Content or the parts, never both — so it is counted once. Any later
-// identical text parts are distinct payloads and still consume budget.
-func toolResultTextualBytes(msg *chat.Message) int {
-	total := len(msg.Content)
-	contentDuplicateSeen := false
-	for i := range msg.MultiContent {
-		part := &msg.MultiContent[i]
-		switch part.Type {
-		case chat.MessagePartTypeText:
-			if !contentDuplicateSeen && part.Text == msg.Content {
-				contentDuplicateSeen = true
-			} else {
-				total += len(part.Text)
-			}
-		case chat.MessagePartTypeDocument:
-			if part.Document != nil {
-				total += len(part.Document.Source.InlineText)
-			}
-		}
-	}
-	return total
-}
-
-// truncateMiddleOut caps content at maxTokens approximate tokens
-// (approximateTokens, len/4) by keeping the head and the tail and dropping
-// the middle. Content already within the cap is returned unchanged.
-func truncateMiddleOut(content string, maxTokens int) string {
-	if maxTokens <= 0 || approximateTokens(content) <= maxTokens {
-		return content
-	}
-	// Reaching here implies maxTokens < len(content)/4, so the byte budget
-	// cannot overflow.
-	return truncateMiddleOutBytes(content, maxTokens*4)
-}
-
-// truncateMiddleOutBytes keeps content within budget bytes by preserving the
-// head and the tail and dropping the middle. Content within the budget is
-// returned unchanged; a truncated result is always strictly smaller than the
-// input, stays valid UTF-8 (cut points snap to rune starts), and flags the
-// removed middle as clearly as the budget allows:
-//
-//  1. toolResultTruncationMarker between head and tail, when the budget fits
-//     the marker plus at least one complete rune on each side;
-//  2. a bare "..." between whatever head/tail still fits, for budgets too
-//     small for the full marker;
-//  3. the empty string when not even "..." fits — any shorter fragment would
-//     read as complete output rather than as an elision.
-func truncateMiddleOutBytes(content string, budget int) string {
-	if len(content) <= budget {
-		return content
-	}
-
-	if keep := budget - len(toolResultTruncationMarker); keep >= 2 {
-		head, tailStart := middleOutCut(content, keep)
-		if head > 0 && tailStart < len(content) {
-			return content[:head] + toolResultTruncationMarker + content[tailStart:]
-		}
-	}
-
-	const ellipsis = "..."
-	keep := budget - len(ellipsis)
-	if keep < 0 {
-		return ""
-	}
-	head, tailStart := middleOutCut(content, keep)
-	return content[:head] + ellipsis + content[tailStart:]
-}
-
-// middleOutCut splits a keep-byte allowance between a head prefix and a tail
-// suffix of content, snapping both cut points to rune starts so the kept
-// pieces stay valid UTF-8. Snapping only shrinks the pieces, so
-// head + len(content) - tailStart never exceeds keep (either piece may snap
-// to empty). Callers must ensure 0 <= keep < len(content).
-func middleOutCut(content string, keep int) (head, tailStart int) {
-	head = (keep + 1) / 2
-	for head > 0 && !utf8.RuneStart(content[head]) {
-		head--
-	}
-	tailStart = len(content) - keep/2
-	for tailStart < len(content) && !utf8.RuneStart(content[tailStart]) {
-		tailStart++
-	}
-	return head, tailStart
 }
