@@ -143,6 +143,8 @@ The TUI sidebar's Agents section shows **Background: N running** while backgroun
 
 For remote sessions, the count tracks task lifecycle events received while connected; tasks already running before the connection or events lost during recovery may not be reflected. Use `list_background_agents` for the authoritative task list.
 
+Closing a TUI tab stops the background tasks started from it, except in a remote session, where they continue on the server.
+
 In the TUI, each background task's token usage is accounted for live: the sidebar's Agents panel shows the sub-agent's context usage percentage on its roster row, the Agent Inspector shows its exact token counts, and the task's cost joins the session total.
 
 ## Using Harness Sub-Agents

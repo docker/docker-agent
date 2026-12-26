@@ -120,12 +120,7 @@ func (b *localBackend) CreateSession(ctx context.Context, loaded *teamloader.Loa
 
 	var once sync.Once
 	cleanup := func() {
-		once.Do(func() {
-			stopToolSets(ctx, loaded.Team)
-			if err := rt.Close(); err != nil {
-				slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
-			}
-		})
+		once.Do(func() { closeRuntime(ctx, loaded.Team, rt) })
 	}
 	return rt, sess, cleanup, nil
 }
