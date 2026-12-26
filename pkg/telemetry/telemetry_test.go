@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -555,6 +556,51 @@ func TestTrackSkipsHTTP(t *testing.T) {
 			})
 		})
 	}
+}
+
+// silentTransport stands for a server that accepts requests and never answers.
+type silentTransport struct{ requests atomic.Int32 }
+
+func (s *silentTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.requests.Add(1)
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestSilentServerDoesNotBlock(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		transport := &silentTransport{}
+		client := &Client{
+			logger:     NewTelemetryLogger(slog.New(slog.DiscardHandler)),
+			httpClient: &http.Client{Transport: transport},
+			endpoint:   "https://telemetry.example.com/events",
+			apiKey:     "test-key",
+			enabled:    true,
+		}
+
+		for range 2 * maxAsyncSends {
+			client.Track(t.Context(), &CommandEvent{Action: "run"})
+		}
+		synctest.Wait()
+		assert.EqualValues(t, maxAsyncSends, transport.requests.Load())
+		// Recording an event takes this lock.
+		require.True(t, client.mu.TryLock(), "the client is locked while a request is in flight")
+		client.mu.Unlock()
+
+		start := time.Now()
+		client.TrackSynchronous(t.Context(), &CommandEvent{Action: "run"})
+		assert.Equal(t, 10*time.Second, time.Since(start), "a synchronous event must only wait for its own request")
+
+		// The first events timed out: there is room for new ones.
+		synctest.Wait()
+		sent := transport.requests.Load()
+		client.Track(t.Context(), &CommandEvent{Action: "run"})
+		synctest.Wait()
+		assert.Equal(t, sent+1, transport.requests.Load())
+		<-time.After(time.Minute) // let the last request time out
+	})
 }
 
 // TestCreateEventTelemetryTags tests the TELEMETRY_TAGS environment variable support in createEvent
