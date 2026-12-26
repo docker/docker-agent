@@ -1,12 +1,14 @@
 package config
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider"
 )
 
@@ -248,4 +250,52 @@ func (e *UnsupportedError) Error() string {
 		fmt.Fprintf(&b, "\n  feature %q at %s", f.Name, strings.Join(f.Locations, ", "))
 	}
 	return b.String()
+}
+
+// AgentModelsReady reports whether the agents of cfg surely run on the models
+// it names, without the automatic one. When in doubt it returns false: Docker
+// Model Runner, routing, and features that can bring another model. It assumes
+// that no models gateway is configured. Call it after
+// [ResolveFirstAvailableModels].
+func AgentModelsReady(ctx context.Context, cfg *latest.Config, providers *provider.Registry, env environment.Provider) bool {
+	features := Requires(cfg).Features
+	if len(features[FeatureExternalAgents])+len(features[FeatureHooks])+len(features[FeatureSkills]) > 0 {
+		return false
+	}
+	for _, a := range cfg.Agents {
+		for _, ts := range a.Toolsets {
+			if ts.Type == "rag" || ts.Model != "" || len(ts.Models) > 0 {
+				return false
+			}
+		}
+		if a.Harness != nil {
+			continue
+		}
+		refs := slices.Concat(strings.Split(a.Model, ","), a.GetFallbackModels())
+		for _, ref := range []string{EffectiveTitleModelRef(cfg, &a), EffectiveCompactionModelRef(cfg, &a)} {
+			if ref != "" {
+				refs = append(refs, ref)
+			}
+		}
+		slices.Sort(refs)
+		for _, ref := range slices.Compact(refs) {
+			model, named := cfg.Models[ref]
+			if !named {
+				model, _ = latest.ParseModelRef(ref) // empty for "auto" and invalid references
+			}
+			providerType := provider.ResolveType(&model, cfg.Providers)
+			if !isConcreteModelConfig(model) || providerType == "dmr" || !providers.Has(providerType) {
+				return false
+			}
+			// No key is required from a model with its own base_url: check it without one too.
+			withoutURL := model
+			withoutURL.BaseURL = ""
+			for _, m := range []*latest.ModelConfig{&model, &withoutURL} {
+				if missing, err := modelMissingCredentials(ctx, cfg, m, "", env); err != nil || len(missing) > 0 {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
