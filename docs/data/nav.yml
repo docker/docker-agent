@@ -211,6 +211,8 @@
       url: /providers/dmr/
     - title: Fireworks AI
       url: /providers/fireworks/
+    - title: Fluence
+      url: /providers/fluence/
     - title: GitHub Copilot
       url: /providers/github-copilot/
     - title: Google Gemini
