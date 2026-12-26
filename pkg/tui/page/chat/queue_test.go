@@ -794,7 +794,9 @@ func TestRecallFlow_BeforeStreamStopped_StartsNextTurn(t *testing.T) {
 }
 
 // With the local queue full a next turn is already due, so the recall is
-// steered into it instead of being rejected, whatever the send mode.
+// steered into it instead of being rejected, whatever the send mode. If the
+// runtime steer queue is also full, the rejected recall stays pending in the
+// local queue rather than spinning on steer retries.
 func TestRecallFlow_QueueFull_Steers(t *testing.T) {
 	t.Parallel()
 
@@ -815,6 +817,43 @@ func TestRecallFlow_QueueFull_Steers(t *testing.T) {
 		require.Len(t, rt.steered(), 1)
 		assert.True(t, rt.steered()[0].Recall)
 	}
+
+	t.Run("rejected steer stays pending without retrying", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &steerRecordingRuntime{steerErr: errors.New("steer queue full")}
+		sess := session.New()
+		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
+		p.working = true
+		for range maxQueuedMessages {
+			_, _ = p.handleSendMsg(messages.SendMsg{Content: "message", Queue: true})
+		}
+
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		require.NotNil(t, cmd)
+		failed, ok := cmd().(steerFailedMsg)
+		require.True(t, ok, "a rejected steer must come back as steerFailedMsg")
+
+		_, cmd = p.Update(failed)
+		require.NotNil(t, cmd)
+		// Run every command in the batch to confirm none retries steering.
+		if batch, ok := cmd().(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if sub != nil {
+					msg := sub()
+					_, isFailed := msg.(steerFailedMsg)
+					assert.False(t, isFailed, "rejected recall must not retry steering")
+					_, isSent := msg.(steerSentMsg)
+					assert.False(t, isSent, "rejected recall must not retry steering")
+				}
+			}
+		}
+
+		require.Len(t, p.messageQueue, maxQueuedMessages+1)
+		last := p.messageQueue[len(p.messageQueue)-1]
+		assert.Equal(t, "job finished", last.content)
+		assert.True(t, last.recall)
+	})
 }
 
 func TestOptionUpRecallsStartupPrompts(t *testing.T) {
