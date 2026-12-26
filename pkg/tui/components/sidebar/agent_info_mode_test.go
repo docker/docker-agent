@@ -23,13 +23,13 @@ func newCompactPanelSidebar(t *testing.T, width int, agents ...runtime.AgentDeta
 	ss.SetCurrentAgentName("root")
 	m := New(animation.NewRuntime(), t.Context(), ss).(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "root"
-	m.availableAgents = agents
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "root"
+	m.agents.available = agents
 	m.width = width
 	m.height = 200
-	t.Cleanup(m.transferAnimation.Stop)
+	t.Cleanup(m.transfer.anim.Stop)
 	return m
 }
 
@@ -188,7 +188,7 @@ func TestCompactRosterIsDefault(t *testing.T) {
 	assert.Contains(t, body, "30%", "context percent still shows on the model line")
 
 	counts := map[string]int{}
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner != "" {
 			counts[owner]++
 		}
@@ -256,10 +256,10 @@ func TestCompactClickZonesEveryLine(t *testing.T) {
 	sb := New(animation.NewRuntime(), t.Context(), ss)
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "root"
-	m.availableAgents = []runtime.AgentDetails{
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "root"
+	m.agents.available = []runtime.AgentDetails{
 		{Name: "first", Provider: "openai", Model: "gpt-5.4-mini", Thinking: "off"},
 		{Name: "root", Provider: "anthropic", Model: "claude-opus-4-8", Thinking: "high"},
 	}
@@ -269,7 +269,7 @@ func TestCompactClickZonesEveryLine(t *testing.T) {
 	_ = sb.View()
 
 	clicks := map[string]int{}
-	for y := range len(m.cachedLines) {
+	for y := range len(m.cache.lines) {
 		if result, name := sb.HandleClickType(m.layoutCfg.PaddingLeft+2, y); result == ClickAgent {
 			clicks[name]++
 		}
@@ -290,22 +290,22 @@ func TestSetAgentInfoMode_LiveSwitch(t *testing.T) {
 	require.NotContains(t, strings.Join(agentBody(m), "\n"), "Cost",
 		"compact mode shows no cost")
 	compactOwned := 0
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner == "root" {
 			compactOwned++
 		}
 	}
 	require.Equal(t, 2, compactOwned)
 
-	m.cacheDirty = false
+	m.cache.dirty = false
 	m.SetAgentInfoMode(AgentInfoDetailed)
-	assert.True(t, m.cacheDirty, "switching the mode must invalidate the cache")
+	assert.True(t, m.cache.dirty, "switching the mode must invalidate the cache")
 
 	body := strings.Join(agentBody(m), "\n")
 	assert.Contains(t, body, "Cost $0.13",
 		"costs tracked while compact surface immediately after switching to detailed")
 	detailedOwned := 0
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner == "root" {
 			detailedOwned++
 		}
@@ -325,11 +325,11 @@ func TestSetAgentInfoMode_NoopWhenUnchanged(t *testing.T) {
 
 	s := newTestSidebar(t)
 	s.renderSections(40)
-	s.cacheDirty = false
+	s.cache.dirty = false
 
 	s.SetAgentInfoMode(AgentInfoCompact)
-	assert.False(t, s.cacheDirty, "identical mode must not invalidate the cache")
+	assert.False(t, s.cache.dirty, "identical mode must not invalidate the cache")
 
 	s.SetAgentInfoMode(AgentInfoDetailed)
-	assert.True(t, s.cacheDirty)
+	assert.True(t, s.cache.dirty)
 }

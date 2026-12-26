@@ -31,30 +31,30 @@ func newAgentPanelSidebar(t *testing.T, width int, agents ...runtime.AgentDetail
 	ss.SetCurrentAgentName("root")
 	m := New(animation.NewRuntimeWithScheduler(&immediateScheduler{now: time.Unix(1, 0)}), t.Context(), ss).(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "root"
-	m.availableAgents = agents
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "root"
+	m.agents.available = agents
 	m.width = width
 	m.height = 200
 	m.SetAgentInfoMode(AgentInfoDetailed)
-	t.Cleanup(m.transferAnimation.Stop)
+	t.Cleanup(m.transfer.anim.Stop)
 	return m
 }
 
 // renderAgentPanel returns the ANSI-stripped lines of the Agents panel body.
 func renderAgentPanel(m *model) []string {
-	out := ansi.Strip(m.agentInfo(m.contentWidth(false)))
+	out := ansi.Strip(m.agents.renderSection(m.contentWidth(false), m.stream.workingAgent, m.spinner.RawFrame(), &m.transfer))
 	return strings.Split(out, "\n")
 }
 
 const tabHeaderLines = 2 // tab title + TabStyle top padding before the body
 
 // agentBody returns the ANSI-stripped panel body lines aligned 1:1 with
-// m.agentLineOwners (populated as a side effect of rendering).
+// m.agents.lineOwners (populated as a side effect of rendering).
 func agentBody(m *model) (body []string) {
 	lines := renderAgentPanel(m)
-	return lines[tabHeaderLines : tabHeaderLines+len(m.agentLineOwners)]
+	return lines[tabHeaderLines : tabHeaderLines+len(m.agents.lineOwners)]
 }
 
 // agentCard returns all ANSI-stripped content lines owned by the named agent:
@@ -62,7 +62,7 @@ func agentBody(m *model) (body []string) {
 func agentCard(m *model, name string) []string {
 	body := agentBody(m)
 	var lines []string
-	for j, owner := range m.agentLineOwners {
+	for j, owner := range m.agents.lineOwners {
 		if owner == name {
 			lines = append(lines, body[j])
 		}
@@ -164,7 +164,7 @@ func TestCurrentAgentMarker(t *testing.T) {
 	// Each agent owns exactly its card's content lines; separators are unowned.
 	counts := map[string]int{}
 	blanks := 0
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner == "" {
 			blanks++
 			continue
@@ -356,8 +356,8 @@ func TestDetailedCardWidthThreshold(t *testing.T) {
 
 			// The roster's own threshold: its widest preferred joined line.
 			widest := 0
-			for _, agent := range m.availableAgents {
-				widest = max(widest, lipgloss.Width(joinSegments(m.metricSegments(agent, false))))
+			for _, agent := range m.agents.available {
+				widest = max(widest, lipgloss.Width(joinSegments(m.agents.metricSegments(agent, false))))
 			}
 			require.Equal(t, 45, widest, "root's full joined metric line sets this roster's threshold")
 
@@ -430,7 +430,7 @@ func TestDetailedCardResizeAcrossThreshold(t *testing.T) {
 	}
 	cardLines := func() map[string]int {
 		counts := map[string]int{}
-		for _, owner := range m.agentLineOwners {
+		for _, owner := range m.agents.lineOwners {
 			if owner != "" {
 				counts[owner]++
 			}
@@ -479,10 +479,10 @@ func TestClickZonesEveryLine(t *testing.T) {
 	sb := New(animation.NewRuntime(), t.Context(), ss)
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "root"
-	m.availableAgents = []runtime.AgentDetails{
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "root"
+	m.agents.available = []runtime.AgentDetails{
 		{Name: "first", Provider: "openai", Model: "gpt-5.4-mini", Thinking: "off"},
 		{Name: "root", Provider: "anthropic", Model: "claude-opus-4-8", Thinking: "high"},
 	}
@@ -494,7 +494,7 @@ func TestClickZonesEveryLine(t *testing.T) {
 	paddingLeft := m.layoutCfg.PaddingLeft
 	foundCurrent := false
 	foundOther := false
-	for y := range len(m.cachedLines) {
+	for y := range len(m.cache.lines) {
 		result, name := sb.HandleClickType(paddingLeft+2, y)
 		if result != ClickAgent {
 			continue
@@ -527,7 +527,7 @@ func TestRosterSeparatesAgentsWithBlankLine(t *testing.T) {
 
 	counts := map[string]int{}
 	blanks := 0
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner == "" {
 			blanks++
 			continue
@@ -542,15 +542,15 @@ func TestRosterSeparatesAgentsWithBlankLine(t *testing.T) {
 
 	// The panel does not start with a separator, and a blank separator precedes
 	// the alpha entry.
-	require.NotEmpty(t, m.agentLineOwners)
-	assert.NotEmpty(t, m.agentLineOwners[0], "the panel does not start with a separator")
+	require.NotEmpty(t, m.agents.lineOwners)
+	assert.NotEmpty(t, m.agents.lineOwners[0], "the panel does not start with a separator")
 	alphaStart := -1
-	for i, owner := range m.agentLineOwners {
+	for i, owner := range m.agents.lineOwners {
 		if owner == "alpha" {
 			alphaStart = i
 			break
 		}
 	}
 	require.Positive(t, alphaStart, "alpha should own lines after root")
-	assert.Empty(t, m.agentLineOwners[alphaStart-1], "a blank separator precedes the alpha entry")
+	assert.Empty(t, m.agents.lineOwners[alphaStart-1], "a blank separator precedes the alpha entry")
 }
