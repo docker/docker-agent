@@ -1634,6 +1634,11 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		if sessionRuntime.done == nil {
 			sessionRuntime.runtime.OnElicitationRequest(nil)
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
+			if sink, ok := sessionRuntime.runtime.(interface {
+				OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent))
+			}); ok {
+				sink.OnBackgroundBudgetWarning(nil)
+			}
 		}
 		if sessionRuntime.cancel != nil {
 			sessionRuntime.cancel()
@@ -2588,6 +2593,11 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 	// route (#3584).
 	run.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
 	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
+	if sink, ok := run.(interface {
+		OnBackgroundBudgetWarning(handler func(context.Context, *runtime.WarningEvent))
+	}); ok {
+		sink.OnBackgroundBudgetWarning(func(_ context.Context, warning *runtime.WarningEvent) { sm.appendSessionEvent(sess.ID, warning) })
+	}
 
 	// Apply any stored per-agent model overrides so that a session
 	// resumed (or freshly created with overrides via CreateSession) uses

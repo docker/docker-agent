@@ -19,8 +19,10 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime/pricing"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
@@ -307,6 +309,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			spanReason = turnEndReasonError
 		}
 		ar.finish(spanReason, streamFinishReason)
+		r.flushPendingBudgetWarnings(sess, bounded(&channelSink{ch: events}, r.streamStoppedTimeout()))
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
@@ -1067,6 +1070,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	legacyExtras := slices.Concat(ls.SessionStartLegacyMsgs, ls.UserPromptMsgs, turnStartMsgs.legacyMessages(), reminderMsgs)
 	sources := instructionSources(ls.SessionStartMsgs, ls.UserPromptMsgs, turnStartMsgs, ls.SessionStartSources...)
 	sources = append(sources, instructionSource("runtime/structured-output", "structured-output reminder", reminderMsgs))
+	budgetWarning := r.emitBudgetWarnings(ctx, sess, a, events)
 	messages, err := r.messagesWithDynamicContext(ctx, sess, a, sources, legacyExtras)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -1097,6 +1101,13 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	}
 	if rewritten != nil {
 		messages = rewritten
+	}
+	if budgetWarning {
+		// A native request-only reminder is outside the message snapshot.
+		// Leave hooks in control of model inputs when they are configured.
+		if exec := r.hooksExec(a); exec == nil || !exec.Has(hooks.EventBeforeLLMCall) {
+			streamCtx = providerutil.WithBudgetWarning(streamCtx)
+		}
 	}
 
 	// Runtime message transforms run inside fallback.execute so each attempt

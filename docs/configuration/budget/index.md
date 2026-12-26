@@ -100,6 +100,13 @@ not use the native budget-enforcement loop.
 
 ## What stops a run
 
+Before the next model turn, the runtime emits a warning once for each
+applicable limit that is at least 80% used but not yet reached. With a direct
+OpenAI Responses connection over SSE or WebSocket using GPT-6.2 Sol, GPT-6.2 Astra or GPT-6.3 Astra,
+a model reminder is also included for that response only, unless
+`before_llm_call` hooks are configured. Other providers receive the user-facing
+warning without changing the model prompt. The warning does not change any limit.
+
 Crossing any limit — run-wide or named — stops the run and produces:
 
 - an assistant message in the transcript naming the limit and the amounts,

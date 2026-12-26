@@ -407,9 +407,10 @@ type LocalRuntime struct {
 	// background work (e.g. background agent tasks). Protected by
 	// backgroundEventMu because background tasks read it from their own
 	// goroutines.
-	backgroundEventMu   sync.RWMutex
-	onBackgroundEvent   func(Event)
-	onBackgroundContext func(context.Context, Event)
+	backgroundEventMu         sync.RWMutex
+	onBackgroundEvent         func(Event)
+	onBackgroundContext       func(context.Context, Event)
+	onBackgroundBudgetWarning func(context.Context, *WarningEvent)
 
 	bgAgents *agenttool.Handler
 
@@ -1483,6 +1484,14 @@ func (r *LocalRuntime) OnBackgroundEventWithContext(handler func(context.Context
 	defer r.backgroundEventMu.Unlock()
 	r.onBackgroundContext = handler
 	r.onBackgroundEvent = nil
+}
+
+// OnBackgroundBudgetWarning registers a user-facing sink for detached budget
+// warnings. Without one, warnings are delivered on the owning root stream.
+func (r *LocalRuntime) OnBackgroundBudgetWarning(handler func(context.Context, *WarningEvent)) {
+	r.backgroundEventMu.Lock()
+	defer r.backgroundEventMu.Unlock()
+	r.onBackgroundBudgetWarning = handler
 }
 
 // emitBackgroundEvent forwards an event from detached background work to the

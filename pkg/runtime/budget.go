@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type budgetTracker struct {
 	active    time.Duration
 	unpriced  bool
 	perAgent  map[string]*agentSpend
+	warned    map[budgetLimit]bool
 }
 
 type agentSpend struct {
@@ -186,10 +188,14 @@ func (br budgetBreach) Message() string {
 }
 
 func (br budgetBreach) configPath() string {
-	if br.Budget == "" || br.Budget == runBudgetName {
-		return "budget." + string(br.Limit)
+	return budgetConfigPath(br.Budget, br.Limit)
+}
+
+func budgetConfigPath(name string, limit budgetLimit) string {
+	if name == "" || name == runBudgetName {
+		return "budget." + string(limit)
 	}
-	return "budgets." + br.Budget + "." + string(br.Limit)
+	return "budgets." + name + "." + string(limit)
 }
 
 func (b *budgetTracker) exceeded() *budgetBreach {
@@ -223,6 +229,48 @@ func (b *budgetTracker) exceeded() *budgetBreach {
 	return nil
 }
 
+const (
+	budgetWarningRemainingDivisor = 5
+	budgetWarningPercent          = 100 - 100/budgetWarningRemainingDivisor
+)
+
+func budgetCostWarningThreshold(maxCost float64) float64 {
+	threshold := maxCost - maxCost/budgetWarningRemainingDivisor
+	// A decimal 80% spend can round one float64 step below the computed
+	// threshold. Allow that step for normal values, without expanding
+	// the tolerance into the large relative gaps between subnormals.
+	if threshold >= math.SmallestNonzeroFloat64*(1<<52) {
+		return math.Nextafter(threshold, 0)
+	}
+	return threshold
+}
+
+func (b *budgetTracker) takeWarningLimits() []budgetLimit {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	// limit - limit/5 rounds 80% up to the next whole token or nanosecond.
+	var limits []budgetLimit
+	for _, candidate := range []struct {
+		limit budgetLimit
+		near  bool
+	}{
+		{budgetLimitCost, b.maxCost > 0 && b.cost >= budgetCostWarningThreshold(b.maxCost) && b.cost < b.maxCost},
+		{budgetLimitTokens, b.maxTokens > 0 && b.tokens >= b.maxTokens-b.maxTokens/budgetWarningRemainingDivisor && b.tokens < b.maxTokens},
+		{budgetLimitTime, b.maxTime > 0 && b.active >= b.maxTime-b.maxTime/budgetWarningRemainingDivisor && b.active < b.maxTime},
+	} {
+		if !candidate.near || b.warned[candidate.limit] {
+			continue
+		}
+		if b.warned == nil {
+			b.warned = make(map[budgetLimit]bool)
+		}
+		b.warned[candidate.limit] = true
+		limits = append(limits, candidate.limit)
+	}
+	return limits
+}
+
 func (b *budgetTracker) unpricedSpend() bool {
 	if b == nil {
 		return false
@@ -251,6 +299,9 @@ type budgetSet struct {
 	trackers     map[string]*budgetTracker
 	agentBudgets map[string][]string
 	order        []string
+
+	warningMu       sync.Mutex
+	pendingWarnings map[string][]*WarningEvent
 }
 
 func (s *budgetSet) budgetsFor(agentName string) []namedTracker {
@@ -369,6 +420,7 @@ func (r *LocalRuntime) enforceBudget(
 	a *agent.Agent,
 	events EventSink,
 ) iterationDecision {
+	r.flushPendingBudgetWarnings(sess, events)
 	breach := r.currentBudget().exceededFor(a.Name())
 	if breach == nil {
 		return iterationContinue
@@ -408,6 +460,111 @@ func (s *budgetSet) exceededFor(agentName string) *budgetBreach {
 		}
 	}
 	return nil
+}
+
+// backgroundBudgetOwner identifies the foreground session even inside a detached
+// child's own compaction runtime or nested delegation.
+type backgroundBudgetOwner struct {
+	runtime   *LocalRuntime
+	sessionID string
+}
+
+type backgroundBudgetOwnerKey struct{}
+
+// emitBudgetWarnings reports newly crossed warning thresholds before a model turn.
+func (r *LocalRuntime) emitBudgetWarnings(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) bool {
+	budget := r.currentBudget()
+	if budget == nil {
+		return false
+	}
+	owner, detached := ctx.Value(backgroundBudgetOwnerKey{}).(backgroundBudgetOwner)
+	if detached {
+		budget.warningMu.Lock()
+	}
+	var warnings []*WarningEvent
+	for _, nt := range budget.budgetsFor(a.Name()) {
+		for _, limit := range nt.Tracker.takeWarningLimits() {
+			message := fmt.Sprintf("Approaching the configured %s limit (at least %d%% used).", budgetConfigPath(nt.Name, limit), budgetWarningPercent)
+			warning := WarningForSession(sess.ID, message, a.Name()).(*WarningEvent)
+			warning.budgetWarning = true
+			if detached {
+				warning.SessionID = owner.sessionID
+				if budget.pendingWarnings == nil {
+					budget.pendingWarnings = make(map[string][]*WarningEvent)
+				}
+				budget.pendingWarnings[owner.sessionID] = append(budget.pendingWarnings[owner.sessionID], warning)
+			}
+			warnings = append(warnings, warning)
+		}
+	}
+	if detached {
+		// Claim the shared threshold and publish the foreground-owned notice under
+		// one lock, before the detached turn can spend more or its collector drain.
+		budget.warningMu.Unlock()
+		owner.runtime.deliverBackgroundBudgetWarnings(ctx, budget, warnings)
+	} else {
+		for _, warning := range warnings {
+			events.Emit(warning)
+		}
+	}
+	return len(warnings) != 0
+}
+
+// Only an explicitly registered warning consumer may take detached notices
+// out of band. The foreground stream and callback race for the same pending
+// event, not for independent copies.
+func (r *LocalRuntime) deliverBackgroundBudgetWarnings(ctx context.Context, budget *budgetSet, warnings []*WarningEvent) {
+	r.backgroundEventMu.RLock()
+	handler := r.onBackgroundBudgetWarning
+	r.backgroundEventMu.RUnlock()
+	if handler == nil {
+		return
+	}
+	for _, warning := range warnings {
+		if budget.takePendingWarning(warning) {
+			handler(ctx, warning)
+		}
+	}
+}
+
+func (s *budgetSet) takePendingWarning(warning *WarningEvent) bool {
+	s.warningMu.Lock()
+	defer s.warningMu.Unlock()
+	pending := s.pendingWarnings[warning.SessionID]
+	index := slices.Index(pending, warning)
+	if index < 0 {
+		return false
+	}
+	pending = slices.Delete(pending, index, index+1)
+	if len(pending) == 0 {
+		delete(s.pendingWarnings, warning.SessionID)
+	} else {
+		s.pendingWarnings[warning.SessionID] = pending
+	}
+	return true
+}
+
+func budgetWarningForSession(warning *WarningEvent, sessionID string) *WarningEvent {
+	forwarded := *warning
+	forwarded.SessionID = sessionID
+	return &forwarded
+}
+
+func (r *LocalRuntime) flushPendingBudgetWarnings(sess *session.Session, events EventSink) {
+	if sess.IsSubSession() || r.parent != nil {
+		return
+	}
+	budget := r.currentBudget()
+	if budget == nil {
+		return
+	}
+	budget.warningMu.Lock()
+	pending := budget.pendingWarnings[sess.ID]
+	delete(budget.pendingWarnings, sess.ID)
+	budget.warningMu.Unlock()
+	for _, warning := range pending {
+		events.Emit(warning)
+	}
 }
 
 const unpricedSpendWarning = "This run has a max_cost limit, but some model or evaluator spend is unknown and the runtime cannot price it, " +
