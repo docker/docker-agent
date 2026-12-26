@@ -2,7 +2,6 @@ package chatserver
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -13,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -34,18 +32,17 @@ func TestChatCompletionReleasesStatelessSessions(t *testing.T) {
 
 	for _, tc := range []struct {
 		max    int
-		id     string
+		withID bool
 		stream bool
 	}{
-		{0, "", false},
-		{0, "ignored", true},
-		{2, "", true},
+		{},
+		{withID: true, stream: true},
+		{max: 2, stream: true},
 	} {
 		s.conversations = newConversationStore(tc.max, defaultConversationTTL)
 		req := chatRequest(t, "question", tc.stream)
-		req.Header.Del("X-Conversation-Id")
-		if tc.id != "" {
-			req.Header.Set("X-Conversation-Id", tc.id)
+		if !tc.withID {
+			req.Header.Del("X-Conversation-Id")
 		}
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
@@ -98,54 +95,19 @@ func TestCanceledStatelessSessionPreservesCachedConversation(t *testing.T) {
 	assert.Equal(t, "keep", kept.GetLastUserMessageContent())
 }
 
-type dispatchModel struct{ replyModel }
-
-func (m *dispatchModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
-	if m.calls.Add(1) == 1 {
-		return &dispatchStream{}, nil
-	}
-	return &replyStream{reply: "ok"}, nil
-}
-
-type dispatchStream struct{ replyStream }
-
-func (s *dispatchStream) Recv() (chat.MessageStreamResponse, error) {
-	resp, err := s.replyStream.Recv()
-	if err != nil {
-		return resp, io.EOF
-	}
-	switch s.step {
-	case 1:
-		resp.Choices[0].Delta.ToolCalls = []tools.ToolCall{{
-			ID: "run", Type: "function",
-			Function: tools.FunctionCall{Name: agenttool.ToolNameRunBackgroundAgent, Arguments: `{"agent":"worker","task":"work"}`},
-		}}
-	case 2:
-		resp.Choices[0].FinishReason = chat.FinishReasonToolCalls
-	}
-	return resp, nil
-}
-
-type blockedModel struct {
-	replyModel
-
-	release chan struct{}
-}
-
-func (m *blockedModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
-	<-m.release
-	return &replyStream{reply: "done"}, nil
-}
-
 func TestChatCompletionRetainsSessionUntilBackgroundAgentDrains(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
-		model := &blockedModel{release: make(chan struct{})}
-		unblock := sync.OnceFunc(func() { close(model.release) })
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
-		worker := agent.New("worker", "", agent.WithModel(model))
-		root := agent.New("root", "", agent.WithModel(&dispatchModel{}), agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
+		worker := agent.New("worker", "", agent.WithModel(&replyModel{reply: "done", wait: release}))
+		dispatch := &replyModel{reply: "ok", firstTool: &tools.ToolCall{
+			ID: "run", Type: "function",
+			Function: tools.FunctionCall{Name: agenttool.ToolNameRunBackgroundAgent, Arguments: `{"agent":"worker","task":"work"}`},
+		}}
+		root := agent.New("root", "", agent.WithModel(dispatch), agent.WithSubAgents(worker), agent.WithToolSets(agenttool.New()))
 		s := newConvServer(t)
 		s.safety = session.SafetyPolicyAutonomous
 		s.runtimes = newRuntimePool(ctx, team.New(team.WithAgents(root, worker)), 1)
