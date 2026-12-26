@@ -11,10 +11,14 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // drainEvents reads non-blocking from the events channel and returns
@@ -334,4 +338,257 @@ func TestHandleStreamError_GenericError_FatalAndEmitsError(t *testing.T) {
 		}
 	}
 	assert.True(t, sawError, "generic error should emit ErrorEvent")
+}
+
+// --- streamRun phase helper tests ---
+
+func TestStreamRun_CheckTurnGates(t *testing.T) {
+	t.Parallel()
+
+	t.Run("max iterations non-interactive stops with max_iterations reason", func(t *testing.T) {
+		t.Parallel()
+		rt, a := newTestRuntime(t)
+		sess := session.New()
+		sess.NonInteractive = true
+		events := make(chan Event, 8)
+		sr := &streamRun{
+			r:     rt,
+			sess:  sess,
+			agent: a,
+			sink:  NewChannelSink(events),
+			ls:    &loopState{runState: runState{Iteration: 3, MaxIterations: 3}},
+		}
+
+		assert.False(t, sr.checkTurnGates(t.Context(), true))
+		assert.Equal(t, StreamStopReasonMaxIterations, sr.streamReason)
+	})
+
+	t.Run("max iterations with canceled context reports canceled reason", func(t *testing.T) {
+		t.Parallel()
+		rt, a := newTestRuntime(t)
+		sess := session.New()
+		events := make(chan Event, 8)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		sr := &streamRun{
+			r:     rt,
+			sess:  sess,
+			agent: a,
+			sink:  NewChannelSink(events),
+			ls:    &loopState{runState: runState{Iteration: 3, MaxIterations: 3}},
+		}
+
+		assert.False(t, sr.checkTurnGates(ctx, true))
+		assert.Equal(t, turnEndReasonCanceled, sr.streamReason)
+	})
+
+	t.Run("budget exceeded stops with budget reason", func(t *testing.T) {
+		t.Parallel()
+		prov := &mockProvider{id: "test/mock-model"}
+		root := agent.New("root", "test", agent.WithModel(prov))
+		tm := team.New(team.WithAgents(root))
+		rt, err := NewLocalRuntime(t.Context(), tm,
+			WithModelStore(mockModelStore{}),
+			WithBudget(&latest.BudgetConfig{MaxTokens: 1}),
+		)
+		require.NoError(t, err)
+		rt.ensureBudget()
+		rt.currentBudget().trackers[runBudgetName].record("root", &chat.Usage{InputTokens: 10}, nil, 0)
+
+		sess := session.New()
+		events := make(chan Event, 8)
+		sr := &streamRun{
+			r:     rt,
+			sess:  sess,
+			agent: root,
+			sink:  NewChannelSink(events),
+			ls:    &loopState{},
+		}
+
+		assert.False(t, sr.checkTurnGates(t.Context(), true))
+		assert.Equal(t, turnEndReasonBudgetExceeded, sr.streamReason)
+	})
+
+	t.Run("entering false skips iteration and budget caps", func(t *testing.T) {
+		t.Parallel()
+		prov := &mockProvider{id: "test/mock-model"}
+		root := agent.New("root", "test", agent.WithModel(prov))
+		tm := team.New(team.WithAgents(root))
+		rt, err := NewLocalRuntime(t.Context(), tm,
+			WithModelStore(mockModelStore{}),
+			WithBudget(&latest.BudgetConfig{MaxTokens: 1}),
+		)
+		require.NoError(t, err)
+		rt.ensureBudget()
+		rt.currentBudget().trackers[runBudgetName].record("root", &chat.Usage{InputTokens: 10}, nil, 0)
+
+		sess := session.New()
+		sess.NonInteractive = true
+		events := make(chan Event, 8)
+		sr := &streamRun{
+			r:     rt,
+			sess:  sess,
+			agent: root,
+			sink:  NewChannelSink(events),
+			ls:    &loopState{runState: runState{Iteration: 3, MaxIterations: 3}},
+		}
+
+		assert.True(t, sr.checkTurnGates(t.Context(), false))
+		assert.Empty(t, sr.streamReason)
+	})
+
+	t.Run("canceled context stops even when entering is false", func(t *testing.T) {
+		t.Parallel()
+		rt, a := newTestRuntime(t)
+		sess := session.New()
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		sr := &streamRun{
+			r:     rt,
+			sess:  sess,
+			agent: a,
+			sink:  NewChannelSink(make(chan Event, 8)),
+			ls:    &loopState{},
+		}
+
+		assert.False(t, sr.checkTurnGates(ctx, false))
+	})
+}
+
+func TestStreamRun_PrepareIterationAgent_ResetsStateOnSwitch(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model"}
+	root := agent.New("root", "test", agent.WithModel(prov))
+	helper := agent.New("helper", "test", agent.WithModel(prov))
+	tm := team.New(team.WithAgents(root, helper))
+	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+
+	sess := session.New()
+	events := make(chan Event, 16)
+	_, sp := noop.NewTracerProvider().Tracer("t").Start(t.Context(), "runtime.session")
+	sr := &streamRun{
+		r:           rt,
+		sess:        sess,
+		sink:        NewChannelSink(events),
+		sessionSpan: sp,
+		ar:          &agentRun{r: rt, sess: sess, parent: sp},
+		ls: &loopState{
+			runState: runState{
+				PrevAgentName:             "root",
+				ToolModelOverride:         "cheap/model",
+				PrevTurnMadeToolCalls:     true,
+				StructuredOutputReminders: 2,
+				RetryOf:                   "prev-turn",
+			},
+		},
+	}
+
+	// Same agent: tool-derived state is preserved.
+	_, _, ok := sr.prepareIterationAgent(t.Context(), true)
+	require.True(t, ok)
+	assert.Equal(t, "root", sr.ls.PrevAgentName)
+	assert.Equal(t, "cheap/model", sr.ls.ToolModelOverride)
+	assert.True(t, sr.ls.PrevTurnMadeToolCalls)
+	assert.Equal(t, 2, sr.ls.StructuredOutputReminders)
+	assert.Equal(t, "prev-turn", sr.ls.RetryOf)
+
+	// Switch to helper: tool-derived state resets.
+	require.NoError(t, rt.SetCurrentAgent(t.Context(), "helper"))
+	_, _, ok = sr.prepareIterationAgent(t.Context(), true)
+	require.True(t, ok)
+	assert.Equal(t, "helper", sr.ls.PrevAgentName)
+	assert.Empty(t, sr.ls.ToolModelOverride)
+	assert.False(t, sr.ls.PrevTurnMadeToolCalls)
+	assert.Zero(t, sr.ls.StructuredOutputReminders)
+	assert.Empty(t, sr.ls.RetryOf)
+}
+
+type panickingElicitableToolSet struct{}
+
+func (panickingElicitableToolSet) Tools(context.Context) ([]tools.Tool, error) { return nil, nil }
+func (panickingElicitableToolSet) SetElicitationHandler(tools.ElicitationHandler) {
+	panic("boom")
+}
+
+func assertChannelClosed(t *testing.T, ch <-chan Event) []Event {
+	t.Helper()
+	var out []Event
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				return out
+			}
+			out = append(out, ev)
+		default:
+			t.Fatal("events channel was not closed after runStreamLoop returned")
+			return out
+		}
+	}
+}
+
+func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
+	t.Parallel()
+
+	reg := hooks.NewRegistry()
+	require.NoError(t, reg.RegisterBuiltin("notify_oauth", func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		tools.NotifyScopedOAuthSuccess(ctx)
+		return &hooks.Output{}, nil
+	}))
+
+	prov := &mockProvider{id: "test/mock-model"}
+	root := agent.New(
+		"root",
+		"test",
+		agent.WithModel(prov),
+		agent.WithToolSets(panickingElicitableToolSet{}),
+		agent.WithHooks(&latest.HooksConfig{
+			SessionEnd: []latest.HookDefinition{{Type: "builtin", Command: "notify_oauth"}},
+		}),
+	)
+	store := durableStore(t)
+	dr, err := NewDurableRuntime(
+		t.Context(),
+		team.New(team.WithAgents(root)),
+		WithSessionStore(store),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+		WithHooksRegistry(reg),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, dr.Close()) })
+
+	parentOAuthCalled := false
+	ctx := tools.WithHandlerScope(t.Context(), tools.HandlerScope{
+		OAuthSuccess: func() { parentOAuthCalled = true },
+	})
+
+	sess := session.New()
+	events := make(chan Event, 16)
+	entry := dr.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+
+	assert.PanicsWithValue(t, "boom", func() {
+		dr.runStreamLoop(ctx, sess, entry, nil, events)
+	})
+
+	// Channel must already be closed without blocking once runStreamLoop returns.
+	drained := assertChannelClosed(t, events)
+
+	// session_end must see this stream's HandlerScope rather than the parent's.
+	assert.False(t, parentOAuthCalled, "parent stream OAuthSuccess callback should not be invoked")
+	var gotAuth bool
+	for _, ev := range drained {
+		if _, ok := ev.(*AuthorizationEvent); ok {
+			gotAuth = true
+		}
+	}
+	assert.True(t, gotAuth, "expected session_end hook to notify this stream's HandlerScope")
+
+	// Durable run record must remain unsettled after a panic.
+	runs := store.(session.RunStore)
+	run, err := runs.ResumeRun(t.Context(), sess.ID, nil)
+	require.NoError(t, err)
+	assert.Equal(t, sess.ID, run.SessionID)
 }
