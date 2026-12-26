@@ -36,30 +36,30 @@ func TestSidebar_HandleClickType_Usage_Vertical(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
+	m.title.generated = true
+	m.title.title = "Test"
 	m.width = 40
 	m.height = 50
 
 	// Force a render to record the usage click zone
 	_ = sb.View()
 
-	require.GreaterOrEqual(t, m.usageReadingLine, 0, "the usage reading line must be recorded")
-	require.Less(t, m.usageReadingLine, m.usageSectionEnd)
+	require.GreaterOrEqual(t, m.usage.readingLine, 0, "the usage reading line must be recorded")
+	require.Less(t, m.usage.readingLine, m.usage.sectionEnd)
 
-	titleLine := m.usageReadingLine - 2 // tab title line + TabStyle top padding line
-	assert.Contains(t, ansi.Strip(m.cachedLines[titleLine]), "Token Usage")
+	titleLine := m.usage.readingLine - 2 // tab title line + TabStyle top padding line
+	assert.Contains(t, ansi.Strip(m.cache.lines[titleLine]), "Token Usage")
 
 	paddingLeft := m.layoutCfg.PaddingLeft
 
 	result, _ := sb.HandleClickType(paddingLeft+2, titleLine)
 	assert.Equal(t, ClickNone, result, "the Token Usage title line must not be a click target")
 
-	result, _ = sb.HandleClickType(paddingLeft+2, m.usageReadingLine)
+	result, _ = sb.HandleClickType(paddingLeft+2, m.usage.readingLine)
 	assert.Equal(t, ClickUsageContext, result, "a click on the token/context segment should report ClickUsageContext")
 
-	dollarX := dollarOffset(t, m.cachedLines[m.usageReadingLine])
-	result, _ = sb.HandleClickType(paddingLeft+dollarX, m.usageReadingLine)
+	dollarX := dollarOffset(t, m.cache.lines[m.usage.readingLine])
+	result, _ = sb.HandleClickType(paddingLeft+dollarX, m.usage.readingLine)
 	assert.Equal(t, ClickUsage, result, "a click on the cost segment should report ClickUsage")
 }
 
@@ -75,19 +75,19 @@ func TestSidebar_HandleClickType_Usage_Vertical_Compacting(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
+	m.title.generated = true
+	m.title.title = "Test"
 	m.width = 40
 	m.height = 50
-	m.compacting = true
+	m.usage.compacting = true
 
 	_ = sb.View()
 
-	require.GreaterOrEqual(t, m.usageReadingLine, 0)
-	assert.Contains(t, ansi.Strip(m.cachedLines[m.usageReadingLine]), "compacting")
+	require.GreaterOrEqual(t, m.usage.readingLine, 0)
+	assert.Contains(t, ansi.Strip(m.cache.lines[m.usage.readingLine]), "compacting")
 
 	paddingLeft := m.layoutCfg.PaddingLeft
-	result, _ := sb.HandleClickType(paddingLeft+2, m.usageReadingLine)
+	result, _ := sb.HandleClickType(paddingLeft+2, m.usage.readingLine)
 	assert.Equal(t, ClickUsageContext, result, "a click on the compacting marker should report ClickUsageContext")
 }
 
@@ -103,26 +103,26 @@ func TestSidebar_HandleClickType_Usage_Vertical_Capped(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
+	m.title.generated = true
+	m.title.title = "Test"
 	m.width = 40
 	m.height = 50
-	m.agentCompactionModel = "some/model"
+	m.usage.compactionModel = "some/model"
 
 	_ = sb.View()
 
-	require.GreaterOrEqual(t, m.usageReadingLine, 0)
-	line := ansi.Strip(m.cachedLines[m.usageReadingLine])
+	require.GreaterOrEqual(t, m.usage.readingLine, 0)
+	line := ansi.Strip(m.cache.lines[m.usage.readingLine])
 	require.Contains(t, line, "⚠ capped")
 
 	paddingLeft := m.layoutCfg.PaddingLeft
 	cappedX := strings.Index(line, "⚠")
 	require.GreaterOrEqual(t, cappedX, 0)
-	result, _ := sb.HandleClickType(paddingLeft+cappedX, m.usageReadingLine)
+	result, _ := sb.HandleClickType(paddingLeft+cappedX, m.usage.readingLine)
 	assert.Equal(t, ClickUsageContext, result, "a click on the ⚠ capped marker should report ClickUsageContext")
 
-	dollarX := dollarOffset(t, m.cachedLines[m.usageReadingLine])
-	result, _ = sb.HandleClickType(paddingLeft+dollarX, m.usageReadingLine)
+	dollarX := dollarOffset(t, m.cache.lines[m.usage.readingLine])
+	result, _ = sb.HandleClickType(paddingLeft+dollarX, m.usage.readingLine)
 	assert.Equal(t, ClickUsage, result, "a click on the cost segment should still report ClickUsage when capped")
 }
 
@@ -143,7 +143,7 @@ func TestSidebar_HandleClickType_Usage_Vertical_Hidden(t *testing.T) {
 	_ = sb.View()
 
 	paddingLeft := m.layoutCfg.PaddingLeft
-	for y := range len(m.cachedLines) {
+	for y := range len(m.cache.lines) {
 		result, _ := sb.HandleClickType(paddingLeft+2, y)
 		assert.NotEqualf(t, ClickUsage, result, "hidden usage must not be clickable (line %d)", y)
 	}
@@ -161,19 +161,19 @@ func TestSidebar_HandleClickType_Usage_Vertical_ScrollbarNotUsage(t *testing.T) 
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
+	m.title.generated = true
+	m.title.title = "Test"
 	m.width = 40
 	m.height = 4 // force overflow so the scrollbar renders
 
 	_ = sb.View()
 
-	require.True(t, m.cachedNeedsScrollbar, "the sidebar must overflow for this test")
-	require.GreaterOrEqual(t, m.usageReadingLine, 0)
+	require.True(t, m.cache.needsScrollbar, "the sidebar must overflow for this test")
+	require.GreaterOrEqual(t, m.usage.readingLine, 0)
 
 	paddingLeft := m.layoutCfg.PaddingLeft
 	scrollbarX := paddingLeft + m.contentWidth(true) // first non-content column
-	for y := m.usageReadingLine; y < m.usageSectionEnd; y++ {
+	for y := m.usage.readingLine; y < m.usage.sectionEnd; y++ {
 		result, _ := sb.HandleClickType(scrollbarX, y)
 		assert.Equalf(t, ClickNone, result, "scrollbar column beside usage line %d must not be clickable content", y)
 	}
@@ -192,10 +192,10 @@ func TestSidebar_HandleClickType_Usage_Collapsed_SharedLine(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 	m.width = 80
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = "~/projects/myapp"
 
 	vm := m.computeCollapsedViewModel(m.contentWidth(false))
@@ -229,10 +229,10 @@ func TestSidebar_HandleClickType_Usage_Collapsed_OwnLine(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = ""
 
 	vm := m.computeCollapsedViewModel(m.contentWidth(false))
@@ -261,12 +261,12 @@ func TestSidebar_HandleClickType_Usage_Collapsed_Capped(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = ""
-	m.agentCompactionModel = "some/model"
+	m.usage.compactionModel = "some/model"
 
 	vm := m.computeCollapsedViewModel(m.contentWidth(false))
 	require.NotEmpty(t, vm.UsageSummary)
@@ -297,7 +297,7 @@ func TestSidebar_HandleClickType_Usage_Collapsed_Hidden(t *testing.T) {
 	m := sb.(*model)
 	m.mode = ModeCollapsed
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.SetSectionVisibility(SectionVisibility{HideUsage: true})
 
 	paddingLeft := m.layoutCfg.PaddingLeft

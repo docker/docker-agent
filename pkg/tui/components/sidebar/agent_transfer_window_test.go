@@ -30,18 +30,18 @@ func TestTransferOutboundStaysUntilMinDespiteEarlyActivity(t *testing.T) {
 
 	m.SetAgentActivity("Coder")
 	assert.GreaterOrEqual(t, transferRelationIndex(m), 0, "early activity keeps the box perceptible until the minimum window")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	fireHopTimer(t, m, "Scout", "Coder", transferTimerMin)
 	assert.Equal(t, -1, transferRelationIndex(m), "the minimum window hides the box once activity was seen")
-	assert.False(t, m.transferAnimation.IsActive(), "nothing animated is left once the box hid")
-	require.Len(t, m.agentTransfers, 1, "the logical hop survives its hidden box")
+	assert.False(t, m.transfer.anim.IsActive(), "nothing animated is left once the box hid")
+	require.Len(t, m.transfer.transfers, 1, "the logical hop survives its hidden box")
 	assert.Contains(t, renderAgentPanel(m)[0], "↔", "the header keeps hinting at the in-flight delegation")
 
 	// The max cutoff of the acknowledged hop is a no-op.
 	fireHopTimer(t, m, "Scout", "Coder", transferTimerMax)
 	assert.Equal(t, -1, transferRelationIndex(m))
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.False(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferOutboundNoActivityHidesAtMax verifies a silent/slow destination
@@ -54,12 +54,12 @@ func TestTransferOutboundNoActivityHidesAtMax(t *testing.T) {
 
 	fireHopTimer(t, m, "Scout", "Coder", transferTimerMin)
 	assert.GreaterOrEqual(t, transferRelationIndex(m), 0, "without activity the box outlives the minimum window")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	fireHopTimer(t, m, "Scout", "Coder", transferTimerMax)
 	assert.Equal(t, -1, transferRelationIndex(m), "the max cutoff hides the box for silent destinations")
-	assert.False(t, m.transferAnimation.IsActive())
-	assert.Len(t, m.agentTransfers, 1, "the logical hop survives the cutoff")
+	assert.False(t, m.transfer.anim.IsActive())
+	assert.Len(t, m.transfer.transfers, 1, "the logical hop survives the cutoff")
 }
 
 // TestTransferOutboundActivityAfterMinHidesImmediately verifies activity
@@ -74,7 +74,7 @@ func TestTransferOutboundActivityAfterMinHidesImmediately(t *testing.T) {
 
 	m.SetAgentActivity("Coder")
 	assert.Equal(t, -1, transferRelationIndex(m), "post-min activity hides the box immediately")
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.False(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferActivityForOtherAgentIgnored verifies only the destination
@@ -91,7 +91,7 @@ func TestTransferActivityForOtherAgentIgnored(t *testing.T) {
 	m.SetAgentActivity("root")
 	m.SetAgentActivity("")
 	assert.GreaterOrEqual(t, transferRelationIndex(m), 0, "non-destination activity does not acknowledge the hop")
-	assert.False(t, m.agentTransfers[0].activity)
+	assert.False(t, m.transfer.transfers[0].activity)
 }
 
 // TestTransferStaleTimersOfPreviousHopIgnored verifies a dismissed hop's
@@ -102,7 +102,7 @@ func TestTransferStaleTimersOfPreviousHopIgnored(t *testing.T) {
 
 	m := newAgentPanelSidebar(t, 40, transferRoster()...)
 	m.SetAgentSwitching(true, "Scout", "Coder")
-	staleGen := m.agentTransfers[0].gen
+	staleGen := m.transfer.transfers[0].gen
 	m.SetAgentSwitching(false, "Coder", "Scout") // hop removed, Return live
 	require.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m))
 
@@ -110,14 +110,14 @@ func TestTransferStaleTimersOfPreviousHopIgnored(t *testing.T) {
 	_, _ = m.Update(transferTimerMsg{gen: staleGen, kind: transferTimerMax})
 	assert.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m), "the dismissed hop's timers do not touch the Return")
 
-	staleReturnGen := m.agentReturn.gen
+	staleReturnGen := m.transfer.ret.gen
 	m.SetAgentSwitching(true, "Scout", "Coder")
 	require.Equal(t, transferBoxTitle, visibleBoxTitle(m), "a new hop supersedes the Return")
 
 	_, _ = m.Update(transferTimerMsg{gen: staleReturnGen, kind: transferTimerReturn})
 	_, _ = m.Update(transferTimerMsg{gen: staleGen, kind: transferTimerMax})
 	assert.Equal(t, transferBoxTitle, visibleBoxTitle(m), "stale timers do not touch the new hop")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferReturnPresentationAndExpiry verifies a stop presents the
@@ -130,16 +130,16 @@ func TestTransferReturnPresentationAndExpiry(t *testing.T) {
 	m.SetAgentSwitching(true, "Scout", "Coder")
 	m.SetAgentSwitching(false, "Coder", "Scout") // immediate return, min never elapsed
 
-	assert.Empty(t, m.agentTransfers, "the stop removes the logical hop")
+	assert.Empty(t, m.transfer.transfers, "the stop removes the logical hop")
 	assert.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m), "the Return box carries its own title")
 	idx := transferRelationIndex(m)
 	require.GreaterOrEqual(t, idx, 0, "an immediate return still shows the Return box")
 	assert.Contains(t, agentBody(m)[idx], "Coder ●──► Scout", "the relation reads child → parent, dot on the left")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	expireReturn(t, m)
 	assert.Equal(t, -1, transferRelationIndex(m), "the Return expires on its own window")
-	assert.False(t, m.transferAnimation.IsActive(), "the subscription ends when nothing is animated")
+	assert.False(t, m.transfer.anim.IsActive(), "the subscription ends when nothing is animated")
 	assert.NotContains(t, renderAgentPanel(m)[0], "↔", "no delegation is left in flight")
 }
 
@@ -160,8 +160,8 @@ func TestTransferReturnDoesNotRestoreAckedOuter(t *testing.T) {
 
 	expireReturn(t, m)
 	assert.Equal(t, -1, transferRelationIndex(m), "the acknowledged outer hop is not restored")
-	assert.False(t, m.transferAnimation.IsActive())
-	require.Len(t, m.agentTransfers, 1, "the outer hop is still tracked logically")
+	assert.False(t, m.transfer.anim.IsActive())
+	require.Len(t, m.transfer.transfers, 1, "the outer hop is still tracked logically")
 	assert.Contains(t, renderAgentPanel(m)[0], "↔", "the header still hints at the outer delegation")
 }
 
@@ -174,7 +174,7 @@ func TestTransferCollapsedSummaryShowsRelation(t *testing.T) {
 	m := newAgentPanelSidebar(t, 40, transferRoster()...)
 	width := m.contentWidth(false)
 
-	assert.Empty(t, m.transferSummaryCollapsed(width), "no relation renders while idle")
+	assert.Empty(t, m.transfer.summaryCollapsed(width), "no relation renders while idle")
 
 	m.SetAgentSwitching(true, "Scout", "Coder")
 	line := ansi.Strip(m.collapsedInfoLine(width))
@@ -185,7 +185,7 @@ func TestTransferCollapsedSummaryShowsRelation(t *testing.T) {
 
 	m.SetAgentActivity("Coder")
 	fireHopTimer(t, m, "Scout", "Coder", transferTimerMin)
-	assert.Empty(t, m.transferSummaryCollapsed(width), "the acknowledged box leaves the band")
+	assert.Empty(t, m.transfer.summaryCollapsed(width), "the acknowledged box leaves the band")
 	assert.NotContains(t, ansi.Strip(m.collapsedInfoLine(width)), transferArrowHead)
 
 	m.SetAgentSwitching(false, "Coder", "Scout")
@@ -194,7 +194,7 @@ func TestTransferCollapsedSummaryShowsRelation(t *testing.T) {
 	assert.Contains(t, line, "Coder "+transferDot)
 
 	expireReturn(t, m)
-	assert.Empty(t, m.transferSummaryCollapsed(width))
+	assert.Empty(t, m.transfer.summaryCollapsed(width))
 }
 
 // TestTransferSwitchResultTimers verifies SetAgentSwitching returns the
@@ -224,7 +224,7 @@ func TestTransferSwitchResultTimers(t *testing.T) {
 	require.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m))
 	_, _ = m.Update(stop.Timers[0].Msg)
 	assert.Equal(t, -1, transferRelationIndex(m), "the Return payload clears the Return box")
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.False(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferTimerCmdDeliversPayload executes a real scheduled timer command
@@ -255,12 +255,12 @@ func TestTransferClearedWhenOutermostStreamStops(t *testing.T) {
 
 	_, _ = m.Update(runtime.StreamStopped("sub-session", "Coder", ""))
 	assert.GreaterOrEqual(t, transferRelationIndex(m), 0, "a nested stop leaves the presentation alone")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	m.SetAgentSwitching(false, "Coder", "Scout") // Return would normally expire on its timer
 	_, _ = m.Update(runtime.StreamStopped("root-session", "Scout", ""))
 	assert.Equal(t, -1, transferRelationIndex(m), "the outermost stop clears any lingering presentation")
-	assert.Empty(t, m.agentTransfers)
-	assert.Nil(t, m.agentReturn)
-	assert.False(t, m.transferAnimation.IsActive(), "no animation survives the run")
+	assert.Empty(t, m.transfer.transfers)
+	assert.Nil(t, m.transfer.ret)
+	assert.False(t, m.transfer.anim.IsActive(), "no animation survives the run")
 }

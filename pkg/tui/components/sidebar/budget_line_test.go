@@ -22,7 +22,7 @@ func TestBudgetLine_AbsentWhenUnbudgeted(t *testing.T) {
 	m.startStream("s1", "root")
 	m.recordUsageTokens("s1", "root", 5000, 3000)
 
-	assert.NotContains(t, ansi.Strip(m.tokenUsage(60)), "/$")
+	assert.NotContains(t, ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 60)), "/$")
 }
 
 func TestBudgetLine_ShowsCeilingsAtZero(t *testing.T) {
@@ -38,7 +38,7 @@ func TestBudgetLine_ShowsCeilingsAtZero(t *testing.T) {
 		}},
 	})
 
-	out := ansi.Strip(m.tokenUsage(60))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 60))
 	assert.Contains(t, out, "run")
 	assert.Contains(t, out, "$0.00/$0.50")
 	assert.Contains(t, out, "/100.0K")
@@ -78,7 +78,7 @@ func TestBudgetLine_ShowsEachBudgetByName(t *testing.T) {
 		},
 	})
 
-	out := ansi.Strip(m.tokenUsage(80))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 80))
 	assert.Contains(t, out, "run")
 	assert.Contains(t, out, "$0.12/$0.50")
 	assert.Contains(t, out, "shell-work")
@@ -104,7 +104,7 @@ func TestBudgetLine_OmitsPerAgentBreakdown(t *testing.T) {
 		}},
 	})
 
-	out := ansi.Strip(m.tokenUsage(80))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 80))
 	assert.Contains(t, out, "$0.12/$0.50", "the budget total still shows")
 	assert.NotContains(t, out, "solo-agent",
 		"per-agent rows are the Agents section's job, not the budget line's")
@@ -121,7 +121,7 @@ func TestBudgetLine_SubCentUsesPreciseFormat(t *testing.T) {
 		Budgets:      []runtime.BudgetStatus{{Name: "run", Cost: 0.0012, MaxCost: 0.05}},
 	})
 
-	out := ansi.Strip(m.tokenUsage(60))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 60))
 	assert.Contains(t, out, "$0.0012", "sub-cent spend must not read as $0.00")
 }
 
@@ -137,7 +137,7 @@ func TestBudgetLine_TokensOnlyBudgetOmitsCost(t *testing.T) {
 	})
 
 	var row string
-	for line := range strings.SplitSeq(ansi.Strip(m.tokenUsage(80)), "\n") {
+	for line := range strings.SplitSeq(ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 80)), "\n") {
 		if strings.Contains(line, "roomy") {
 			row = line
 			break
@@ -159,7 +159,7 @@ func TestBudgetLine_MarksUnpricedSpend(t *testing.T) {
 		Budgets:      []runtime.BudgetStatus{{Name: "run", Cost: 0, MaxCost: 0.50, Unpriced: true}},
 	})
 
-	assert.Contains(t, ansi.Strip(m.tokenUsage(80)), "unpriced spend")
+	assert.Contains(t, ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 80)), "unpriced spend")
 }
 
 func TestBudgetLine_UpdatesLive(t *testing.T) {
@@ -171,13 +171,13 @@ func TestBudgetLine_UpdatesLive(t *testing.T) {
 		SessionID: "s1", AgentContext: runtime.AgentContext{AgentName: "root"},
 		Budgets: []runtime.BudgetStatus{{Name: "run", Cost: 0.01, MaxCost: 0.50}},
 	})
-	assert.Contains(t, ansi.Strip(m.tokenUsage(60)), "$0.01/$0.50")
+	assert.Contains(t, ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 60)), "$0.01/$0.50")
 
 	m.feedBudget(&runtime.BudgetUsageEvent{
 		SessionID: "s1", AgentContext: runtime.AgentContext{AgentName: "root"},
 		Budgets: []runtime.BudgetStatus{{Name: "run", Cost: 0.44, MaxCost: 0.50}},
 	})
-	out := ansi.Strip(m.tokenUsage(60))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 60))
 	assert.Contains(t, out, "$0.44/$0.50")
 	assert.NotContains(t, out, "$0.01/$0.50", "stale reading must be replaced")
 }

@@ -38,7 +38,7 @@ func BenchmarkSidebarStreamingTodos(b *testing.B) {
 			m := New(animation.NewRuntime(), b.Context(), service.NewSessionState(session.New())).(*model)
 			m.SetMode(ModeVertical)
 			m.SetSize(40, 40) // small height so the long list overflows (two-pass)
-			m.workingAgent = "root"
+			m.stream.workingAgent = "root"
 			if err := m.SetTodos(makeTodos(n)); err != nil {
 				b.Fatal(err)
 			}
