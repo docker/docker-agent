@@ -339,7 +339,7 @@ func TestDurableRetrySurvivesCheckpointRollback(t *testing.T) {
 	assert.Equal(t, "uncheckpointed partial", before.GetLastAssistantMessageContent())
 	require.Len(t, before.OwnMessages(), 2)
 
-	_, err = store.(session.RunStore).ResumeRun(t.Context(), id)
+	_, err = store.(session.RunStore).ResumeRun(t.Context(), id, nil)
 	require.NoError(t, err)
 	rolledBack, err := store.GetSession(t.Context(), id)
 	require.NoError(t, err)

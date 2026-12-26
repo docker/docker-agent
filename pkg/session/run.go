@@ -41,7 +41,14 @@ type RunStore interface {
 	// finished and is removed, except what is not the run's to redo: the
 	// usage of a side request that was paid for in the meantime stays. A
 	// run that was not suspended counts one more crash.
-	ResumeRun(ctx context.Context, sessionID string) (Run, error)
+	//
+	// check, if not nil, is given the run as it would be returned, before
+	// anything is removed. An error from it is returned, wrapped or as it is,
+	// and leaves the run and its session exactly as they were: check, count
+	// and cut are one atomic step. check must not use the store, which may
+	// be locked while it runs. It is not called for a session without a run,
+	// which is ErrNotFound.
+	ResumeRun(ctx context.Context, sessionID string, check func(Run) error) (Run, error)
 	// SuspendRun marks the run as stopped on purpose.
 	SuspendRun(ctx context.Context, sessionID string) error
 	// EndRun removes the record of a run that is over.
@@ -117,7 +124,7 @@ func (s *SQLiteSessionStore) SaveRun(ctx context.Context, sessionID string, chec
 	return requireRow(result)
 }
 
-func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string) (Run, error) {
+func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string, check func(Run) error) (Run, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return Run{}, fmt.Errorf("resume run: %w", err)
@@ -138,6 +145,11 @@ func (s *SQLiteSessionStore) ResumeRun(ctx context.Context, sessionID string) (R
 		return Run{}, fmt.Errorf("resuming run: %w", err)
 	}
 	run.Checkpoint = []byte(checkpoint)
+	if check != nil {
+		if err := check(run); err != nil {
+			return Run{}, err
+		}
+	}
 
 	// Sub-sessions hang off the items that are about to go.
 	cut, err := subSessionsFrom(ctx, tx, sessionID, items)
