@@ -70,7 +70,7 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	}
 	m := newEditor("draft")
 	_, _ = m.Update(tea.PasteMsg{Content: " text"})
-	before := m.inlineEditTextarea.View()
+	before := m.inlineEdit.textarea.View()
 
 	theme := styles.DefaultTheme()
 	theme.Colors.TextPrimary = "#123456"
@@ -78,11 +78,11 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	styles.ApplyTheme(theme)
 	_, _ = m.Update(tuimessages.ThemeChangedMsg{})
 
-	require.Equal(t, "draft text", m.inlineEditTextarea.Value())
-	want := newEditor("draft text").inlineEditTextarea.View()
+	require.Equal(t, "draft text", m.inlineEdit.textarea.Value())
+	want := newEditor("draft text").inlineEdit.textarea.View()
 	require.NotEqual(t, want, before)
 	require.Equal(t, ansi.Strip(before), ansi.Strip(want))
-	assert.Equal(t, want, m.inlineEditTextarea.View())
+	assert.Equal(t, want, m.inlineEdit.textarea.View())
 }
 
 func TestViewDoesNotWrapWideLines(t *testing.T) {
@@ -106,9 +106,9 @@ func TestMouseClickOnURLOpensURL(t *testing.T) {
 	t.Parallel()
 
 	m := NewScrollableView(animation.NewRuntime(), 80, 24, &service.SessionState{}).(*model)
-	m.renderedLines = []string{"visit https://example.com for more"}
-	m.totalHeight = len(m.renderedLines)
-	m.renderDirty = false
+	m.render.lines = []string{"visit https://example.com for more"}
+	m.render.totalHeight = len(m.render.lines)
+	m.render.dirty = false
 
 	_, cmd := m.handleMouseClick(tea.MouseClickMsg{X: 10, Y: 0, Button: tea.MouseLeft})
 	require.NotNil(t, cmd)
@@ -133,7 +133,7 @@ func TestMouseClickOnRetryLabelEmitsRetryMsg(t *testing.T) {
 	// Locate the retry label within the rendered error message.
 	var line, col int
 	found := false
-	for i, rendered := range m.renderedLines {
+	for i, rendered := range m.render.lines {
 		plain := ansi.Strip(rendered)
 		if before, _, ok := strings.Cut(plain, types.ErrorRetryLabel); ok {
 			line = i
@@ -766,7 +766,7 @@ func TestRenderCacheInvalidatesOnChildUpdate(t *testing.T) {
 	msg := types.Spinner()
 	m.messages = append(m.messages, msg)
 	m.views = append(m.views, &dynamicView{frame: 0})
-	m.renderDirty = true
+	m.render.dirty = true
 
 	// First render - should show frame-0
 	view1 := m.View()
@@ -795,18 +795,18 @@ func TestRenderCacheInvalidatesOnAnimationTickWithAnimatedContent(t *testing.T) 
 	}, tools.Tool{Name: "running_tool", Description: "A running tool"}, types.ToolStatusRunning)
 	m.messages = append(m.messages, toolMsg)
 	m.views = append(m.views, m.createToolCallView(toolMsg))
-	m.renderDirty = true
+	m.render.dirty = true
 
 	// First render populates the cache.
 	require.Contains(t, m.View(), "running_tool")
-	m.renderDirty = false
+	m.render.dirty = false
 
 	// An animation tick must refresh the cache so the spinner frame advances.
 	// onAnimationTick now re-renders eagerly inside Update, so the resulting
 	// View() output stays consistent with the latest tick.
 	m.Update(animation.TickMsg{})
 
-	require.NotEmpty(t, m.renderedLines)
+	require.NotEmpty(t, m.render.lines)
 	require.Contains(t, m.View(), "running_tool")
 }
 
@@ -861,14 +861,14 @@ func TestRenderCacheNotInvalidatedOnAnimationTickWithoutAnimatedContent(t *testi
 	}, tools.Tool{Name: "completed_tool", Description: "A completed tool"}, types.ToolStatusCompleted)
 	m.messages = append(m.messages, toolMsg)
 	m.views = append(m.views, m.createToolCallView(toolMsg))
-	m.renderDirty = true
+	m.render.dirty = true
 
 	// First render
 	view1 := m.View()
 	require.Contains(t, view1, "completed_tool")
 
 	// Clear the dirty flag to simulate cached state
-	m.renderDirty = false
+	m.render.dirty = false
 
 	// An unrelated component may dirty the shared tick. Settled message content
 	// must still retain its cached transcript.
@@ -883,7 +883,7 @@ func TestRenderCacheNotInvalidatedOnAnimationTickWithoutAnimatedContent(t *testi
 	m.Update(tick)
 
 	// Cache should still be clean (not dirty)
-	assert.False(t, m.renderDirty, "renderDirty should remain false after animation tick without animated content")
+	assert.False(t, m.render.dirty, "renderDirty should remain false after animation tick without animated content")
 }
 
 func TestHasAnimatedContent(t *testing.T) {
@@ -1001,8 +1001,8 @@ func BenchmarkMessagesView_RenderWhileScrolling(b *testing.B) {
 	// Simulate scrolling by varying scroll offset
 	for i := range b.N {
 		// Vary scroll position to simulate wheel scrolling
-		m.scrollOffset = (i % 50) * 2
-		m.scrollview.SetScrollOffset(m.scrollOffset)
+		m.viewport.scrollOffset = (i % 50) * 2
+		m.viewport.scrollview.SetScrollOffset(m.viewport.scrollOffset)
 		_ = m.View()
 	}
 }
@@ -1028,8 +1028,8 @@ func BenchmarkMessagesView_LargeHistory(b *testing.B) {
 	b.ReportAllocs()
 
 	for i := range b.N {
-		m.scrollOffset = (i % 100) * 5
-		m.scrollview.SetScrollOffset(m.scrollOffset)
+		m.viewport.scrollOffset = (i % 100) * 5
+		m.viewport.scrollview.SetScrollOffset(m.viewport.scrollOffset)
 		_ = m.View()
 	}
 }
@@ -1152,7 +1152,7 @@ func TestKeyEEmitsEditUserMessageMsg(t *testing.T) {
 
 	// Focus and select the message
 	m.Focus()
-	m.selectedMessageIndex = 0
+	m.focus.selectedIndex = 0
 
 	// Press 'e' key
 	keyMsg := tea.KeyPressMsg{Code: 101} // 'e'
@@ -1189,7 +1189,7 @@ func TestKeyENoOpForNonEditableUserMessage(t *testing.T) {
 
 	// Focus and select the message
 	m.Focus()
-	m.selectedMessageIndex = 0
+	m.focus.selectedIndex = 0
 
 	// Press 'e' key
 	keyMsg := tea.KeyPressMsg{Code: 101} // 'e'
@@ -1213,7 +1213,7 @@ func TestKeyENoOpForAssistantMessage(t *testing.T) {
 
 	// Focus and select the message
 	m.Focus()
-	m.selectedMessageIndex = 0
+	m.focus.selectedIndex = 0
 
 	// Press 'e' key
 	keyMsg := tea.KeyPressMsg{Code: 101} // 'e'
@@ -1255,21 +1255,21 @@ func TestUserMessageNavigationWithArrowKeys(t *testing.T) {
 	m.Focus()
 
 	// Focus() selects the last assistant message (index 1)
-	assert.Equal(t, 1, m.selectedMessageIndex, "Focus should select last assistant message")
+	assert.Equal(t, 1, m.focus.selectedIndex, "Focus should select last assistant message")
 
 	// Press up to go back to first user message
 	upMsg := tea.KeyPressMsg{Code: tea.KeyUp}
 	m.Update(upMsg)
-	assert.Equal(t, 0, m.selectedMessageIndex, "should select first user message after up")
+	assert.Equal(t, 0, m.focus.selectedIndex, "should select first user message after up")
 
 	// Press down to go back to assistant message
 	downMsg := tea.KeyPressMsg{Code: tea.KeyDown}
 	m.Update(downMsg)
-	assert.Equal(t, 1, m.selectedMessageIndex, "should select assistant message after down")
+	assert.Equal(t, 1, m.focus.selectedIndex, "should select assistant message after down")
 
 	// Press down to go to second user message
 	m.Update(downMsg)
-	assert.Equal(t, 2, m.selectedMessageIndex, "should select second user message after down")
+	assert.Equal(t, 2, m.focus.selectedIndex, "should select second user message after down")
 }
 
 func TestBindingsIncludesEditKeyWhenUserMessageSelected(t *testing.T) {
@@ -1524,17 +1524,17 @@ func TestKeyGAndShiftGScrollMessagesView(t *testing.T) {
 
 	// Render once to compute layout (auto-scrolls to the bottom).
 	m.View()
-	require.Positive(t, m.scrollOffset, "precondition: should not start at the top")
+	require.Positive(t, m.viewport.scrollOffset, "precondition: should not start at the top")
 
 	// 'g' jumps to the very top of the view.
 	m.Update(tea.KeyPressMsg{Code: 'g'})
-	assert.Equal(t, 0, m.scrollOffset, "g should scroll to the top")
+	assert.Equal(t, 0, m.viewport.scrollOffset, "g should scroll to the top")
 
 	// 'G' jumps back to the very bottom of the view.
 	m.Update(tea.KeyPressMsg{Code: 'G'})
 	m.View() // apply scroll clamp
 	wantOffset := max(0, m.totalScrollableHeight()-m.height)
-	assert.Equal(t, wantOffset, m.scrollOffset, "G should scroll to the bottom")
+	assert.Equal(t, wantOffset, m.viewport.scrollOffset, "G should scroll to the bottom")
 }
 
 func TestKeyGAndGWithEmptyMessages(t *testing.T) {
@@ -1546,10 +1546,10 @@ func TestKeyGAndGWithEmptyMessages(t *testing.T) {
 
 	// No messages - should not panic
 	m.Update(tea.KeyPressMsg{Code: 'g'})
-	assert.Equal(t, 0, m.scrollOffset, "g with empty messages should set offset to 0")
+	assert.Equal(t, 0, m.viewport.scrollOffset, "g with empty messages should set offset to 0")
 
 	m.Update(tea.KeyPressMsg{Code: 'G'})
-	assert.Equal(t, 0, m.scrollOffset, "G with empty messages should set offset to 0")
+	assert.Equal(t, 0, m.viewport.scrollOffset, "G with empty messages should set offset to 0")
 }
 
 func TestKeyGAndGDuringInlineEdit(t *testing.T) {
@@ -1570,23 +1570,23 @@ func TestKeyGAndGDuringInlineEdit(t *testing.T) {
 
 	// Start inline edit
 	m.StartInlineEdit(0, 0, "test")
-	require.Equal(t, 0, m.inlineEditMsgIndex, "should be in inline edit mode")
+	require.Equal(t, 0, m.inlineEdit.msgIndex, "should be in inline edit mode")
 
-	initialValue := m.inlineEditTextarea.Value()
-	initialOffset := m.scrollOffset
+	initialValue := m.inlineEdit.textarea.Value()
+	initialOffset := m.viewport.scrollOffset
 
 	// 'g' should be forwarded to textarea, not trigger scroll
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'g', Text: "g"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "g", "g should be typed into textarea during inline edit")
-	assert.NotEqual(t, initialValue, m.inlineEditTextarea.Value(), "textarea value should change")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "g", "g should be typed into textarea during inline edit")
+	assert.NotEqual(t, initialValue, m.inlineEdit.textarea.Value(), "textarea value should change")
 
 	// Scroll offset should not change
-	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
+	assert.Equal(t, initialOffset, m.viewport.scrollOffset, "scroll offset should not change during inline edit")
 
 	// 'G' should also be forwarded to textarea
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'G', Text: "G"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "G", "G should be typed into textarea during inline edit")
-	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "G", "G should be typed into textarea during inline edit")
+	assert.Equal(t, initialOffset, m.viewport.scrollOffset, "scroll offset should not change during inline edit")
 }
 
 // hoverActionModel builds a single-message model, renders it, and returns it.
@@ -1596,7 +1596,7 @@ func hoverActionModel(t *testing.T, msg *types.Message) *model {
 	m.SetSize(80, 24)
 	m.messages = append(m.messages, msg)
 	m.views = append(m.views, m.createMessageView(msg))
-	m.renderDirty = true
+	m.render.dirty = true
 	m.View()
 	return m
 }
@@ -1605,7 +1605,7 @@ func hoverActionModel(t *testing.T, msg *types.Message) *model {
 // rendered lines.
 func findLabel(t *testing.T, m *model, label string) (line, col int) {
 	t.Helper()
-	for i, rendered := range m.renderedLines {
+	for i, rendered := range m.render.lines {
 		plain := ansi.Strip(rendered)
 		if before, _, ok := strings.Cut(plain, label); ok {
 			return i, ansi.StringWidth(before)
@@ -1689,7 +1689,7 @@ func TestClickCopyLabelOnHoveredUserMessageFlashesCopied(t *testing.T) {
 	line, col := findLabel(t, m, types.MessageCopyLabel)
 	_, cmd := m.handleMouseClick(tea.MouseClickMsg{X: col, Y: line, Button: tea.MouseLeft})
 	require.NotNil(t, cmd, "copy label click should produce a command")
-	require.NotNil(t, m.copiedFlash, "copy label click should start the copied flash")
+	require.NotNil(t, m.copyFeedback.flash, "copy label click should start the copied flash")
 
 	out := ansi.Strip(m.View())
 	assert.Contains(t, out, types.CopiedFeedbackLabel)
@@ -1721,7 +1721,7 @@ func TestEditLabelInContentIsNotClickable(t *testing.T) {
 	m.handleMouseMotion(tea.MouseMotionMsg{X: 5, Y: 1})
 	m.View()
 	contentLine := 1 // line 0 is the action row
-	plain := ansi.Strip(m.renderedLines[contentLine])
+	plain := ansi.Strip(m.render.lines[contentLine])
 	before, _, ok := strings.Cut(plain, types.UserMessageEditLabel)
 	require.True(t, ok)
 	_, cmd = m.handleMouseClick(tea.MouseClickMsg{X: ansi.StringWidth(before), Y: contentLine, Button: tea.MouseLeft})
@@ -1819,15 +1819,15 @@ func TestMessageCacheBoundsHistoricalRerender(t *testing.T) {
 	}
 	_ = m.LoadFromSession(sess, nil)
 	_ = m.View()
-	require.False(t, m.renderDirty)
-	before := m.renderedItems.Len()
+	require.False(t, m.render.dirty)
+	before := m.render.items.Len()
 	_, _ = m.Update(animation.TickMsg{})
 	_ = m.View()
-	require.Equal(t, before, m.renderedItems.Len(), "unchanged tick preserves bounded cache")
+	require.Equal(t, before, m.render.items.Len(), "unchanged tick preserves bounded cache")
 	_ = m.AppendToLastMessage("root", " small")
 	_ = m.View()
-	require.False(t, m.renderDirty)
-	require.Equal(t, before, m.renderedItems.Len(), "single append does not trigger history-wide cache growth")
+	require.False(t, m.render.dirty)
+	require.Equal(t, before, m.render.items.Len(), "single append does not trigger history-wide cache growth")
 }
 
 func assistantTestMedia(fallback string) []types.AssistantMedia {

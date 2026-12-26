@@ -63,7 +63,7 @@ func (m *model) displayOffsets() []int {
 	if len(m.work.order) != 0 {
 		return m.work.offsets
 	}
-	return m.lineOffsets
+	return m.render.lineOffsets
 }
 
 func (m *model) displayNeedsSeparator(position int) bool {
@@ -119,9 +119,9 @@ func (m *model) workPreviewGapReplyAt(line int) int {
 		return -1
 	}
 	position := m.offsetUpperBound(line)
-	if position < len(m.lineOffsets) {
+	if position < len(m.render.lineOffsets) {
 		reply := m.displaySource(position)
-		if m.lineOffsets[reply] == line+1 {
+		if m.render.lineOffsets[reply] == line+1 {
 			if work := m.workBeforeReply(position); work >= 0 && m.work.ends[work] == line {
 				return reply
 			}

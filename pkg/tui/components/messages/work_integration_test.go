@@ -54,7 +54,7 @@ func thinkingLine(t *testing.T, m *model) int {
 	t.Helper()
 	for i, line := range strings.Split(ansi.Strip(m.View()), "\n") {
 		if strings.Contains(line, "considering the options") {
-			return m.scrollOffset + i
+			return m.viewport.scrollOffset + i
 		}
 	}
 	t.Fatal("the reasoning line is not rendered")
@@ -67,13 +67,13 @@ func expandWork(t *testing.T, m *model) {
 	m.View()
 	require.NotEmpty(t, m.work.ranges)
 	m.work.ranges[0].block.SetExpandedImmediately(true)
-	m.renderDirty = true
+	m.render.dirty = true
 	m.invalidateView()
 	m.View()
 }
 
 func clickAt(m *model, global int) {
-	m.handleMouseClick(tea.MouseClickMsg{X: 2, Y: global - m.scrollOffset, Button: tea.MouseLeft})
+	m.handleMouseClick(tea.MouseClickMsg{X: 2, Y: global - m.viewport.scrollOffset, Button: tea.MouseLeft})
 }
 
 func TestCompactWorkIsOffByDefaultAndTranscriptStaysUngrouped(t *testing.T) {
@@ -112,7 +112,7 @@ func TestCompactWorkHeaderClickTogglesBlockAndChildClickDoesNotToggleHostedReaso
 	clickAt(m, m.work.ranges[0].start)
 	require.NotEqual(t, initial, block.IsExpanded(), "a header click toggles the Work block")
 	block.StopAnimation()
-	m.renderDirty = true
+	m.render.dirty = true
 	m.invalidateView()
 	m.View()
 
@@ -137,8 +137,8 @@ func TestCompactWorkRowsRouteToTheirOwnChildWithoutHoveringTheAnchor(t *testing.
 	require.True(t, ok)
 	require.Equal(t, 1, row.source, "the child row maps to the reasoning source")
 
-	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: childLine - m.scrollOffset})
-	require.Equal(t, -1, m.hoveredMessageIndex, "grouped rows never hover-reveal the anchor's actions")
+	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: childLine - m.viewport.scrollOffset})
+	require.Equal(t, -1, m.focus.hoveredIndex, "grouped rows never hover-reveal the anchor's actions")
 	require.Same(t, block, m.work.hoverBlock)
 }
 
@@ -205,7 +205,7 @@ func TestCompactWorkKeepsEachExchangeDurationOnItsOwnHeader(t *testing.T) {
 
 func TestCompactWorkWheelOnGroupedChildBodyScrollsBodyAndHeaderScrollsTranscript(t *testing.T) {
 	m, child := newDragWorkFixture(t)
-	require.Positive(t, m.totalHeight-m.height, "the transcript is scrollable around the child body")
+	require.Positive(t, m.render.totalHeight-m.height, "the transcript is scrollable around the child body")
 	x, y := workScreen(m, 4, 6)
 	row, ok := m.compactWorkRowAt(m.work.ranges[0].start + 4)
 	require.True(t, ok)
@@ -213,11 +213,11 @@ func TestCompactWorkWheelOnGroupedChildBodyScrollsBodyAndHeaderScrollsTranscript
 
 	before, _, ok := child.BodyScrollState()
 	require.True(t, ok)
-	transcript := m.scrollOffset
+	transcript := m.viewport.scrollOffset
 	m.Update(messages.WheelCoalescedMsg{X: x, Y: y, Delta: 1})
 	after, _, _ := child.BodyScrollState()
 	require.Greater(t, after, before, "wheel over the grouped child body moves the body")
-	require.Equal(t, transcript, m.scrollOffset, "the transcript does not scroll under the body")
+	require.Equal(t, transcript, m.viewport.scrollOffset, "the transcript does not scroll under the body")
 
 	for range 500 {
 		_, atBottom, _ := child.BodyScrollState()
@@ -229,17 +229,17 @@ func TestCompactWorkWheelOnGroupedChildBodyScrollsBodyAndHeaderScrollsTranscript
 	_, atBottom, _ := child.BodyScrollState()
 	require.True(t, atBottom, "repeated wheel reaches the end of the body")
 	end, _, _ := child.BodyScrollState()
-	transcript = m.scrollOffset
+	transcript = m.viewport.scrollOffset
 	// The child consumes wheel input even at its body boundary.
 	m.Update(messages.WheelCoalescedMsg{X: x, Y: y, Delta: 1})
 	afterEnd, _, _ := child.BodyScrollState()
 	require.Equal(t, end, afterEnd, "a wheel past the body end does not move the body further")
-	require.Equal(t, transcript, m.scrollOffset, "the card keeps wheel input at its boundary instead of scrolling the transcript")
+	require.Equal(t, transcript, m.viewport.scrollOffset, "the card keeps wheel input at its boundary instead of scrolling the transcript")
 
 	// The Work header row is outside the card, so the same wheel scrolls the transcript.
 	headerX, headerY := workScreen(m, 0, 6)
 	m.Update(messages.WheelCoalescedMsg{X: headerX, Y: headerY, Delta: 1})
-	require.Greater(t, m.scrollOffset, transcript, "a wheel over the Work header scrolls the transcript")
+	require.Greater(t, m.viewport.scrollOffset, transcript, "a wheel over the Work header scrolls the transcript")
 }
 
 func TestCompactWorkStartsAnimatingWhenActivityArrivesAfterTurnStart(t *testing.T) {
@@ -317,17 +317,17 @@ func TestCompactWorkVisibleRepliesPreservesRetainedReplyAnchor(t *testing.T) {
 			m.View()
 			source := assistantIndex(m)
 			const local = 7
-			m.userHasScrolled = true
-			m.setScrollOffset(m.lineOffsets[source] + local)
-			before := m.scrollOffset
-			require.Equal(t, local, before-m.lineOffsets[source])
+			m.viewport.userHasScrolled = true
+			m.setScrollOffset(m.render.lineOffsets[source] + local)
+			before := m.viewport.scrollOffset
+			require.Equal(t, local, before-m.render.lineOffsets[source])
 			require.Contains(t, ansi.Strip(m.renderedLine(before)), "Retained answer")
 
 			m.SetVisibleReplies(tc.to)
 			m.View()
 
-			require.NotEqual(t, before, m.lineOffsets[source]+local, "the fixture must move the retained reply")
-			require.Equal(t, m.lineOffsets[source]+local, m.scrollOffset, "keep the same row of the retained reply at the top")
+			require.NotEqual(t, before, m.render.lineOffsets[source]+local, "the fixture must move the retained reply")
+			require.Equal(t, m.render.lineOffsets[source]+local, m.viewport.scrollOffset, "keep the same row of the retained reply at the top")
 		})
 	}
 }
@@ -343,19 +343,19 @@ func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
 
 		source := assistantIndex(m)
 		const local = 7
-		m.userHasScrolled = true
-		m.setScrollOffset(m.lineOffsets[source] + local)
-		originalOffset := m.scrollOffset
+		m.viewport.userHasScrolled = true
+		m.setScrollOffset(m.render.lineOffsets[source] + local)
+		originalOffset := m.viewport.scrollOffset
 
 		// Preview Latest, then cancel back to All without calling View in between.
 		m.SetVisibleReplies(messages.VisibleRepliesLatest)
-		require.NotEqual(t, originalOffset, m.scrollOffset, "preview must shift the retained reply")
-		require.Equal(t, m.lineOffsets[source]+local, m.scrollOffset, "preview keeps the same local row")
+		require.NotEqual(t, originalOffset, m.viewport.scrollOffset, "preview must shift the retained reply")
+		require.Equal(t, m.render.lineOffsets[source]+local, m.viewport.scrollOffset, "preview keeps the same local row")
 
 		m.SetVisibleReplies(messages.VisibleRepliesAll)
 		m.View()
-		require.Equal(t, originalOffset, m.scrollOffset, "cancel restores the original offset")
-		require.Equal(t, m.lineOffsets[source]+local, m.scrollOffset, "cancel keeps the same local row")
+		require.Equal(t, originalOffset, m.viewport.scrollOffset, "cancel restores the original offset")
+		require.Equal(t, m.render.lineOffsets[source]+local, m.viewport.scrollOffset, "cancel keeps the same local row")
 	})
 
 	t.Run("expanded work folds and unfolds anchored reply", func(t *testing.T) {
@@ -368,20 +368,20 @@ func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
 		expandWork(t, m)
 
 		const local = 5
-		m.userHasScrolled = true
-		m.setScrollOffset(m.lineOffsets[earlierSource] + local)
-		originalOffset := m.scrollOffset
+		m.viewport.userHasScrolled = true
+		m.setScrollOffset(m.render.lineOffsets[earlierSource] + local)
+		originalOffset := m.viewport.scrollOffset
 
 		m.SetVisibleReplies(messages.VisibleRepliesLatest)
 		m.View()
-		row, ok := m.compactWorkRowAt(m.scrollOffset)
+		row, ok := m.compactWorkRowAt(m.viewport.scrollOffset)
 		require.True(t, ok, "earlier reply should fold into the expanded Work block")
 		require.Equal(t, earlierSource, row.source)
 		require.Equal(t, local, row.childLocal)
 
 		m.SetVisibleReplies(messages.VisibleRepliesAll)
 		m.View()
-		require.Equal(t, originalOffset, m.scrollOffset, "cancel unfolds back to the original source/local row")
+		require.Equal(t, originalOffset, m.viewport.scrollOffset, "cancel unfolds back to the original source/local row")
 	})
 
 	t.Run("bottom follow stays at bottom across preview and cancel", func(t *testing.T) {
@@ -391,17 +391,17 @@ func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
 		m.SetCompactWorkLog(true)
 		m.SetVisibleReplies(messages.VisibleRepliesAll)
 		m.View()
-		require.False(t, m.userHasScrolled)
+		require.False(t, m.viewport.userHasScrolled)
 		require.True(t, m.isAtBottom())
 
 		m.SetVisibleReplies(messages.VisibleRepliesLatest)
 		m.View()
-		require.False(t, m.userHasScrolled)
+		require.False(t, m.viewport.userHasScrolled)
 		require.True(t, m.isAtBottom())
 
 		m.SetVisibleReplies(messages.VisibleRepliesAll)
 		m.View()
-		require.False(t, m.userHasScrolled)
+		require.False(t, m.viewport.userHasScrolled)
 		require.True(t, m.isAtBottom())
 	})
 }
@@ -421,7 +421,7 @@ func TestCompactWorkCopyCodeInFoldedReply(t *testing.T) {
 
 	// Click the right edge of the icon so forgetting the Work inset misses it.
 	col += ansi.StringWidth(markdown.CodeBlockCopyIcon) - 1
-	y := line - m.scrollOffset + m.stickyWorkInset()
+	y := line - m.viewport.scrollOffset + m.stickyWorkInset()
 	_, cmd := m.handleMouseClick(tea.MouseClickMsg{X: col, Y: y, Button: tea.MouseLeft})
 	require.False(t, m.selection.mouseButtonDown, "copying code must not start selection")
 	require.NotNil(t, cmd, "the copy icon must issue a clipboard command")
@@ -443,7 +443,7 @@ func TestCompactWorkCopyCodeInFoldedReply(t *testing.T) {
 	require.Equal(t, "fmt.Println(42)", strings.TrimSuffix(copied, "\n"))
 	after := strings.Split(ansi.Strip(m.View()), "\n")
 	require.Contains(t, after[y], types.CopiedFeedbackLabel)
-	m.Update(copiedFlashExpiredMsg{Seq: m.copiedFlashSeq})
+	m.Update(copiedFlashExpiredMsg{Seq: m.copyFeedback.seq})
 	require.Contains(t, strings.Split(ansi.Strip(m.View()), "\n")[y], markdown.CodeBlockCopyIcon)
 }
 

@@ -57,7 +57,7 @@ func BenchmarkWorkScale(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for range b.N {
-					m.renderDirty = true
+					m.render.dirty = true
 					m.ensureAllItemsRendered()
 				}
 			})
@@ -68,7 +68,7 @@ func BenchmarkWorkScale(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := range b.N {
-					m.scrollOffset = (i * 7) % max(1, m.totalHeight-m.height)
+					m.viewport.scrollOffset = (i * 7) % max(1, m.render.totalHeight-m.height)
 					m.invalidateView()
 					_ = m.View()
 				}
@@ -112,7 +112,7 @@ func BenchmarkWorkToolLifecycle(b *testing.B) {
 				_ = m.View()
 				// Reuse the warm history without letting the fixture grow. The next
 				// call invalidates layout and supplies a fresh source at this slot.
-				m.renderedItems.Delete(tail)
+				m.render.items.Delete(tail)
 				m.messages, m.views = m.messages[:tail], m.views[:tail]
 			}
 		})

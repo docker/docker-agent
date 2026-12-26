@@ -45,7 +45,7 @@ func TestCancelledStreamEveryUTF8MarkdownBoundaryMatchesOneShot(t *testing.T) {
 			m.FinalizeStream()
 			m.scrollToBottom()
 			beforeClick := m.View()
-			beforeTotal, beforeOffset := m.totalHeight, m.scrollOffset
+			beforeTotal, beforeOffset := m.render.totalHeight, m.viewport.scrollOffset
 			beforeContent := m.messages[0].Content
 			beforeRendered := m.views[len(m.views)-1].View()
 			beforeBlocks := m.views[len(m.views)-1].(messagecomponent.Model).CodeBlocks()
@@ -64,8 +64,8 @@ func TestCancelledStreamEveryUTF8MarkdownBoundaryMatchesOneShot(t *testing.T) {
 			_, _ = m.Update(tea.MouseClickMsg{Button: tea.MouseRight, X: 1, Y: 1})
 			afterClick := m.View()
 			require.Equal(t, beforeClick, afterClick)
-			require.Equal(t, beforeTotal, m.totalHeight)
-			require.Equal(t, beforeOffset, m.scrollOffset)
+			require.Equal(t, beforeTotal, m.render.totalHeight)
+			require.Equal(t, beforeOffset, m.viewport.scrollOffset)
 			require.Equal(t, beforeContent, m.messages[0].Content)
 		})
 	}

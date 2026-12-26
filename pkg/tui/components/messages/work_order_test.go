@@ -61,9 +61,9 @@ func TestWorkOrderLiveProseBeforeActivity(t *testing.T) {
 			requireWorkBefore(t, m, "Working", "firstanswer")
 			require.Same(t, transient, m.work.blocks[2])
 			require.Nil(t, m.work.transient)
-			require.Less(t, m.lineOffsets[2], m.lineOffsets[1])
+			require.Less(t, m.render.lineOffsets[2], m.render.lineOffsets[1])
 			require.Equal(t, "firstanswer", m.messages[1].Content)
-			idx, _ := m.globalLineToMessageLineCached(m.lineOffsets[1] + 1)
+			idx, _ := m.globalLineToMessageLineCached(m.render.lineOffsets[1] + 1)
 			require.Equal(t, 1, idx, "reordered rows still hit their original source")
 
 			m.AppendAssistantContent("s", "two", "root", "secondanswer")
@@ -79,14 +79,14 @@ func TestWorkOrderLiveProseBeforeActivity(t *testing.T) {
 			m.AppendReasoningContent("s", "three", "root", "nextwork")
 			sources := slices.Clone(m.messages)
 			m.View()
-			require.Less(t, m.lineOffsets[2], m.lineOffsets[1])
-			require.Less(t, m.lineOffsets[3], m.lineOffsets[4])
-			require.Less(t, m.lineOffsets[6], m.lineOffsets[5])
+			require.Less(t, m.render.lineOffsets[2], m.render.lineOffsets[1])
+			require.Less(t, m.render.lineOffsets[3], m.render.lineOffsets[4])
+			require.Less(t, m.render.lineOffsets[6], m.render.lineOffsets[5])
 			m.SetCompactWorkLog(false)
 			m.View()
 			require.Equal(t, sources, m.messages)
-			require.Less(t, m.lineOffsets[1], m.lineOffsets[2])
-			require.Less(t, m.lineOffsets[5], m.lineOffsets[6])
+			require.Less(t, m.render.lineOffsets[1], m.render.lineOffsets[2])
+			require.Less(t, m.render.lineOffsets[5], m.render.lineOffsets[6])
 		})
 	}
 }
@@ -104,7 +104,7 @@ func TestWorkOrderPlainOnlyHeaderIsTransient(t *testing.T) {
 	require.Nil(t, m.work.transient)
 	require.Contains(t, frame, "plainanswer")
 	require.NotContains(t, frame, "Working")
-	require.Equal(t, m.work.ends[0], m.lineOffsets[1], "the ordinary assistant action row owns separation")
+	require.Equal(t, m.work.ends[0], m.render.lineOffsets[1], "the ordinary assistant action row owns separation")
 }
 
 func TestWorkOrderReplayCombinedParts(t *testing.T) {
@@ -137,20 +137,20 @@ func TestWorkOrderRefreshPreservesReorderedOffsets(t *testing.T) {
 	m.AppendReasoning("root", "privatework")
 	m.addMessage(types.Agent(types.MessageTypeAssistant, "root", "secondanswer"))
 	requireWorkBefore(t, m, "Work", "firstanswer", "secondanswer")
-	anchor := m.lineOffsets[2]
+	anchor := m.render.lineOffsets[2]
 	m.messages[1].Content += "\n\nadded paragraph"
 	m.views[1] = m.createMessageView(m.messages[1])
 	m.invalidateItem(1)
 	requireWorkBefore(t, m, "Work", "firstanswer", "added paragraph", "secondanswer")
-	require.Equal(t, anchor, m.lineOffsets[2])
-	before := slices.Clone(m.lineOffsets)
-	m.hoveredMessageIndex = 1
+	require.Equal(t, anchor, m.render.lineOffsets[2])
+	before := slices.Clone(m.render.lineOffsets)
+	m.focus.hoveredIndex = 1
 	m.refreshRenderedItem(1)
 	m.View()
 	require.True(t, m.refreshRenderedItem(1), "a steady boundary still supports the fast refresh")
-	require.Equal(t, before[2], m.lineOffsets[2], "hover must not move the reordered Work anchor")
+	require.Equal(t, before[2], m.render.lineOffsets[2], "hover must not move the reordered Work anchor")
 	for _, index := range []int{1, 3} {
-		idx, _ := m.globalLineToMessageLineCached(m.lineOffsets[index])
+		idx, _ := m.globalLineToMessageLineCached(m.render.lineOffsets[index])
 		require.Equal(t, index, idx, "hover must preserve the original sources")
 	}
 }

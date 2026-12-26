@@ -14,7 +14,7 @@ import (
 )
 
 func (m *model) stickyWorkEnabled() bool {
-	return m.work.enabled && m.height >= 4 && m.contentWidth() >= 16 && len(m.lineOffsets) == len(m.views)
+	return m.work.enabled && m.height >= 4 && m.contentWidth() >= 16 && len(m.render.lineOffsets) == len(m.views)
 }
 
 type stickyWorkRows struct {
@@ -25,7 +25,7 @@ type stickyWorkRows struct {
 // stickyWorkAtOffset reserves viewport rows without adding transcript rows.
 // scrollOffset remains the first body row.
 func (m *model) stickyWorkAtOffset(offset int) (anchor int, block *workblock.Model, rows stickyWorkRows) {
-	if !m.stickyWorkEnabled() || offset < 0 || offset >= m.totalHeight {
+	if !m.stickyWorkEnabled() || offset < 0 || offset >= m.render.totalHeight {
 		return 0, nil, stickyWorkRows{}
 	}
 	position := m.offsetUpperBound(offset) - 1
@@ -52,7 +52,7 @@ func (m *model) stickyWorkAtOffset(offset int) (anchor int, block *workblock.Mod
 	if block == nil {
 		return 0, nil, stickyWorkRows{}
 	}
-	headerEnd := m.lineOffsets[anchor] + 1
+	headerEnd := m.render.lineOffsets[anchor] + 1
 	end := m.work.ends[anchor]
 	if n := len(exchange.response); n != 0 {
 		end = max(end, m.work.ends[exchange.response[n-1]])
@@ -68,7 +68,7 @@ func (m *model) stickyWorkAtOffset(offset int) (anchor int, block *workblock.Mod
 	}
 	spacer := false
 	if preview > 0 && offset >= m.work.ends[anchor] {
-		if m.isWorkPreviewMargin(source, offset-m.lineOffsets[source], m.renderedLine(offset)) {
+		if m.isWorkPreviewMargin(source, offset-m.render.lineOffsets[source], m.renderedLine(offset)) {
 			// The body already separates the preview. Keep the
 			// next body row visible as well when the inset fills the screen.
 			inset = min(inset, m.height-2)
@@ -94,7 +94,7 @@ func (m *model) isWorkPreviewMargin(source, local int, line string) bool {
 }
 
 func (m *model) stickyWork() (int, *workblock.Model, bool) {
-	anchor, block, rows := m.stickyWorkAtOffset(m.scrollOffset)
+	anchor, block, rows := m.stickyWorkAtOffset(m.viewport.scrollOffset)
 	return anchor, block, rows.inset > 0
 }
 
@@ -106,7 +106,7 @@ func (m *model) stickyWorkAt(x, y int) (int, *workblock.Model, bool) {
 }
 
 func (m *model) stickyWorkInset() int {
-	_, _, rows := m.stickyWorkAtOffset(m.scrollOffset)
+	_, _, rows := m.stickyWorkAtOffset(m.viewport.scrollOffset)
 	return rows.inset
 }
 
@@ -133,20 +133,20 @@ func (m *model) stickyWorkBottomReserve(total int) int {
 
 func (m *model) activateStickyWork(block *workblock.Model) tea.Cmd {
 	anchor, _, _ := m.stickyWork()
-	_, inWork := m.compactWorkRowAt(m.scrollOffset)
+	_, inWork := m.compactWorkRowAt(m.viewport.scrollOffset)
 	if !block.Expanded() || inWork {
-		m.userHasScrolled = true
+		m.viewport.userHasScrolled = true
 		block.SetExpandedImmediately(!block.Expanded())
-		m.renderDirty = true
+		m.render.markDirty()
 		m.invalidateView()
 		m.updateScrollState()
-		m.setScrollOffset(m.lineOffsets[anchor])
+		m.setScrollOffset(m.render.lineOffsets[anchor])
 		return block.TakeAnimationCmd()
 	}
 	// Folding from a reply preserves its body anchor and follow mode.
 	reader := m.captureCompactWorkAnchor()
 	block.SetExpandedImmediately(false)
-	m.renderDirty = true
+	m.render.markDirty()
 	m.invalidateView()
 	m.updateScrollState()
 	m.restoreCompactWorkAnchor(reader)
@@ -158,17 +158,17 @@ func (m *model) selectionMouseToLineCol(x, y int) (int, int) {
 	inset := m.stickyWorkInset()
 	bodyY := y - m.yPos - inset
 	if inset > 0 && bodyY < 0 {
-		return m.scrollOffset, 0
+		return m.viewport.scrollOffset, 0
 	}
-	if line := m.scrollOffset + max(0, bodyY); m.workPreviewGapReplyAt(line) >= 0 {
+	if line := m.viewport.scrollOffset + max(0, bodyY); m.workPreviewGapReplyAt(line) >= 0 {
 		return line + 1, 0
 	}
 	return m.mouseToLineCol(x, y)
 }
 
 func (m *model) syncTranscriptScrollbar() {
-	m.scrollview.SetContentWithTrailingSlack(m.renderedLines, m.totalHeight, m.totalScrollableHeight()-m.totalHeight)
-	m.scrollview.SetScrollOffset(m.scrollOffset)
+	m.viewport.scrollview.SetContentWithTrailingSlack(m.render.lines, m.render.totalHeight, m.totalScrollableHeight()-m.render.totalHeight)
+	m.viewport.scrollview.SetScrollOffset(m.viewport.scrollOffset)
 }
 
 type compactWorkAnchor struct {
@@ -180,21 +180,21 @@ type compactWorkAnchor struct {
 }
 
 func (m *model) captureCompactWorkAnchor() compactWorkAnchor {
-	if !m.userHasScrolled || len(m.lineOffsets) == 0 {
+	if !m.viewport.userHasScrolled || len(m.render.lineOffsets) == 0 {
 		return compactWorkAnchor{}
 	}
-	if reply := m.workPreviewGapReplyAt(m.scrollOffset); reply >= 0 {
+	if reply := m.workPreviewGapReplyAt(m.viewport.scrollOffset); reply >= 0 {
 		return compactWorkAnchor{source: m.work.sig[reply].msg, index: reply, gap: true}
 	}
-	position := m.offsetUpperBound(m.scrollOffset) - 1
+	position := m.offsetUpperBound(m.viewport.scrollOffset) - 1
 	if position < 0 {
 		return compactWorkAnchor{}
 	}
 	source := m.displaySource(position)
-	local := m.scrollOffset - m.lineOffsets[source]
+	local := m.viewport.scrollOffset - m.render.lineOffsets[source]
 	var block *workblock.Model
-	if item, ok := m.compactWorkRangeAt(m.scrollOffset); ok {
-		local = m.scrollOffset - item.start
+	if item, ok := m.compactWorkRangeAt(m.viewport.scrollOffset); ok {
+		local = m.viewport.scrollOffset - item.start
 		if child, childLocal, ok := item.block.SourceAt(local); ok {
 			source, local = child, childLocal
 		} else {
@@ -218,16 +218,16 @@ func (m *model) restoreCompactWorkAnchor(anchor compactWorkAnchor) {
 	if source >= len(m.messages) || m.messages[source] != anchor.source {
 		source = slices.Index(m.messages, anchor.source)
 	}
-	if source < 0 || source >= len(m.lineOffsets) {
+	if source < 0 || source >= len(m.render.lineOffsets) {
 		return
 	}
-	line := m.lineOffsets[source] + max(0, anchor.local)
+	line := m.render.lineOffsets[source] + max(0, anchor.local)
 	if anchor.gap && m.workPreviewGapReplyAt(line-1) == source {
 		m.setScrollOffset(line - 1)
 		return
 	}
 	if owner, grouped := m.compactWorkAnchor(source); grouped {
-		line = m.lineOffsets[owner]
+		line = m.render.lineOffsets[owner]
 		block := m.work.blocks[owner]
 		if block == anchor.block {
 			line += min(anchor.local, max(0, m.work.ends[owner]-line-1))
@@ -239,7 +239,7 @@ func (m *model) restoreCompactWorkAnchor(anchor compactWorkAnchor) {
 				}
 			}
 		}
-	} else if end := m.compactWorkSourceEnd(source); end > m.lineOffsets[source] {
+	} else if end := m.compactWorkSourceEnd(source); end > m.render.lineOffsets[source] {
 		line = min(line, end-1)
 	}
 	m.setScrollOffset(line)
@@ -249,10 +249,10 @@ func (m *model) compactWorkSourceEnd(source int) int {
 	if m.work.enabled {
 		return m.work.ends[source]
 	}
-	if source+1 < len(m.lineOffsets) {
-		return m.lineOffsets[source+1]
+	if source+1 < len(m.render.lineOffsets) {
+		return m.render.lineOffsets[source+1]
 	}
-	return m.totalHeight
+	return m.render.totalHeight
 }
 
 func (m *model) compactWorkRangeAt(line int) (compactWorkRange, bool) {

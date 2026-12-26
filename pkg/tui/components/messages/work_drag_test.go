@@ -59,7 +59,7 @@ func newDragWorkFixture(t *testing.T) (*model, *workDragView) {
 	m.addMessage(&types.Message{Type: types.MessageTypeAssistant, Sender: "root", Content: "done"})
 	m.SetCompactWorkLog(true)
 	expandWork(t, m)
-	m.scrollOffset = 0
+	m.viewport.scrollOffset = 0
 	return m, view
 }
 
@@ -85,7 +85,7 @@ func workScrollbarProbe(t *testing.T) (line, col int) {
 func workScreen(m *model, line, col int) (x, y int) {
 	m.updateScrollState()
 	global := m.work.ranges[0].start + line
-	return m.xPos + col, m.yPos + global - m.scrollOffset
+	return m.xPos + col, m.yPos + global - m.viewport.scrollOffset
 }
 
 func TestCompactWorkScrollbarPressCapturesDragAndForwardsMotionAndRelease(t *testing.T) {

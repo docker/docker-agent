@@ -22,9 +22,9 @@ func activeSuffixSelectionFixture(t *testing.T) *model {
 	m.invalidateAllItems()
 	_ = m.View()
 	m.scrollToBottom()
-	require.NotNil(t, m.activeSegments)
-	require.Positive(t, m.activeSegments.start)
-	require.Len(t, m.renderedLines, m.activeSegments.start)
+	require.NotNil(t, m.render.activeSegments)
+	require.Positive(t, m.render.activeSegments.start)
+	require.Len(t, m.render.lines, m.render.activeSegments.start)
 	return m
 }
 
@@ -41,7 +41,7 @@ func findCanonicalLine(t *testing.T, m *model, needle string, start, end int) in
 
 func TestActiveVirtualSuffixWordAndLineSelection(t *testing.T) {
 	m := activeSuffixSelectionFixture(t)
-	line := findCanonicalLine(t, m, `fmt.Println("tail")`, m.activeSegments.start, m.totalHeight)
+	line := findCanonicalLine(t, m, `fmt.Println("tail")`, m.render.activeSegments.start, m.render.totalHeight)
 	plain := ansi.Strip(m.renderedLine(line))
 	col := strings.Index(plain, "Println") + 2
 	require.GreaterOrEqual(t, col, 2)
@@ -55,12 +55,12 @@ func TestActiveVirtualSuffixWordAndLineSelection(t *testing.T) {
 
 func TestActiveVirtualSuffixDragCopyAndFlattenedBoundaryRange(t *testing.T) {
 	m := activeSuffixSelectionFixture(t)
-	activeLine := findCanonicalLine(t, m, "paragraph", m.activeSegments.start, m.totalHeight)
-	m.selectRange(activeLine, 0, min(activeLine+2, m.totalHeight-1), m.width)
+	activeLine := findCanonicalLine(t, m, "paragraph", m.render.activeSegments.start, m.render.totalHeight)
+	m.selectRange(activeLine, 0, min(activeLine+2, m.render.totalHeight-1), m.width)
 	require.Contains(t, m.extractSelectedText(), "paragraph", "drag beginning in active suffix must copy canonical lines")
 
 	flattenedLine := -1
-	for line := m.activeSegments.start - 1; line >= 0; line-- {
+	for line := m.render.activeSegments.start - 1; line >= 0; line-- {
 		if strings.TrimSpace(ansi.Strip(m.renderedLine(line))) != "" {
 			flattenedLine = line
 			break

@@ -172,7 +172,7 @@ func (m *model) autoScroll() tea.Cmd {
 		viewportY = max(m.selection.mouseY-m.yPos-m.stickyWorkInset(), 0)
 	}
 
-	if viewportY < scrollThreshold && m.scrollOffset > 0 {
+	if viewportY < scrollThreshold && m.viewport.scrollOffset > 0 {
 		// Scroll up - mouse is near top of viewport
 		direction = -1
 		m.scrollUp()
@@ -183,7 +183,7 @@ func (m *model) autoScroll() tea.Cmd {
 		// (drag motion keeps flowing even when the cursor leaves the chat
 		// region, e.g. over the editor).
 		maxScrollOffset := max(0, m.totalScrollableHeight()-m.height)
-		if m.scrollOffset < maxScrollOffset {
+		if m.viewport.scrollOffset < maxScrollOffset {
 			direction = 1
 			scrollCmd = m.scrollDown()
 			// Update endLine to reflect new scroll position
@@ -204,7 +204,7 @@ func (m *model) autoScroll() tea.Cmd {
 // It reports whether a word was actually selected.
 func (m *model) selectWordAt(line, col int) bool {
 	m.updateScrollState()
-	if line < 0 || line >= m.totalHeight {
+	if line < 0 || line >= m.render.totalHeight {
 		return false
 	}
 
@@ -256,7 +256,7 @@ func isWordChar(r rune) bool {
 // It reports whether a non-blank line was actually selected.
 func (m *model) selectLineAt(line int) bool {
 	m.updateScrollState()
-	if line < 0 || line >= m.totalHeight {
+	if line < 0 || line >= m.render.totalHeight {
 		return false
 	}
 

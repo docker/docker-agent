@@ -53,7 +53,7 @@ func (m *model) stickyUserMessageIndex(startLine int) int {
 	if stickyUserMessageDisabled.Load() || startLine <= 0 || m.height < 2 {
 		return -1
 	}
-	if len(m.lineOffsets) == 0 || len(m.messages) != len(m.lineOffsets) {
+	if len(m.render.lineOffsets) == 0 || len(m.messages) != len(m.render.lineOffsets) {
 		return -1
 	}
 	// Keep the Work disclosure visible and clickable when it occupies the top row.
@@ -81,7 +81,7 @@ func (m *model) stickyUserMessageIndex(startLine int) int {
 	for pos := firstBelow; pos < len(m.messages); pos++ {
 		i := m.displaySource(pos)
 		if m.messages[i].Type == types.MessageTypeUser {
-			if m.lineOffsets[i] <= startLine+1 {
+			if m.render.lineOffsets[i] <= startLine+1 {
 				return -1
 			}
 			break
@@ -105,12 +105,12 @@ func (m *model) jumpToStickyUserMessage(x, y int) bool {
 	if y != m.yPos || x < m.xPos || x >= m.xPos+m.contentWidth() {
 		return false
 	}
-	idx := m.stickyUserMessageIndex(m.scrollOffset)
-	if idx < 0 || m.stickyUserMessageRow(m.scrollOffset) == "" {
+	idx := m.stickyUserMessageIndex(m.viewport.scrollOffset)
+	if idx < 0 || m.stickyUserMessageRow(m.viewport.scrollOffset) == "" {
 		return false
 	}
-	m.userHasScrolled = true
-	m.bottomSlack = 0
-	m.setScrollOffset(m.lineOffsets[idx])
+	m.viewport.userHasScrolled = true
+	m.viewport.slack.clear()
+	m.setScrollOffset(m.render.lineOffsets[idx])
 	return true
 }

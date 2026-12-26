@@ -43,7 +43,7 @@ func (m *model) addWorkTransition(typ types.MessageType, from, to string) {
 	}
 	m.messages = slices.Insert(m.messages, idx, msg)
 	m.views = slices.Insert(m.views, idx, m.createMessageView(msg))
-	m.renderDirty = true
+	m.render.markDirty()
 	m.invalidateView()
 }
 

@@ -35,7 +35,7 @@ func TestReasoningResetPreservesToolsTextAndOtherMessages(t *testing.T) {
 	require.Len(t, m.messages, 5)
 	require.Len(t, m.views, 5)
 	require.Empty(t, m.messages[2].Content, "copySelectedMessageToClipboard reads this backing field")
-	m.selectedMessageIndex = 2
+	m.focus.selectedIndex = 2
 	require.Nil(t, m.copySelectedMessageToClipboard(), "no declined text is copied from a tool-only block")
 	require.Empty(t, block.Reasoning())
 	require.True(t, block.HasToolCall("kept-tool"))

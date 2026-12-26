@@ -219,9 +219,9 @@ func TestApplyCopiedFlashSwapsLabel(t *testing.T) {
 
 	line := "        " + types.MessageCopyLabel
 	m := newSelectionModel([]string{line})
-	m.lineOffsets = []int{0}
+	m.render.lineOffsets = []int{0}
 
-	m.copiedFlash = &copiedFlash{msgIdx: 0, localLine: 0, seq: 1}
+	m.copyFeedback.flash = &copiedFlash{msgIdx: 0, localLine: 0, seq: 1}
 	out := m.applyCopiedFlash([]string{line}, 0)
 
 	plain := ansi.Strip(out[0])
@@ -231,9 +231,9 @@ func TestApplyCopiedFlashSwapsLabel(t *testing.T) {
 
 	// Expiry with a stale sequence keeps the flash; the right one clears it.
 	m.handleCopiedFlashExpired(copiedFlashExpiredMsg{Seq: 0})
-	require.NotNil(t, m.copiedFlash)
+	require.NotNil(t, m.copyFeedback.flash)
 	m.handleCopiedFlashExpired(copiedFlashExpiredMsg{Seq: 1})
-	assert.Nil(t, m.copiedFlash)
+	assert.Nil(t, m.copyFeedback.flash)
 
 	// Without flash state the lines pass through untouched.
 	out = m.applyCopiedFlash([]string{line}, 0)
@@ -245,8 +245,8 @@ func TestApplyCopiedFlashOffscreenIsNoop(t *testing.T) {
 
 	line := "        " + types.MessageCopyLabel
 	m := newSelectionModel([]string{line})
-	m.lineOffsets = []int{0}
-	m.copiedFlash = &copiedFlash{msgIdx: 0, localLine: 0, seq: 1}
+	m.render.lineOffsets = []int{0}
+	m.copyFeedback.flash = &copiedFlash{msgIdx: 0, localLine: 0, seq: 1}
 
 	// Viewport starts below the flashed line.
 	out := m.applyCopiedFlash([]string{"other"}, 5)
@@ -261,7 +261,7 @@ func TestClickOnCopyLabelFlashesCopied(t *testing.T) {
 	msg := types.Agent(types.MessageTypeAssistant, "", "hello response")
 	m.messages = append(m.messages, msg)
 	m.views = append(m.views, m.createMessageView(msg))
-	m.renderDirty = true
+	m.render.dirty = true
 	m.View()
 
 	// Hover the message so the copy label renders, then re-render.
@@ -270,7 +270,7 @@ func TestClickOnCopyLabelFlashesCopied(t *testing.T) {
 
 	var line, col int
 	found := false
-	for i := range m.totalHeight {
+	for i := range m.render.totalHeight {
 		rendered := m.renderedLine(i)
 		plain := ansi.Strip(rendered)
 		if before, _, ok := strings.Cut(plain, types.MessageCopyLabel); ok {
@@ -284,14 +284,14 @@ func TestClickOnCopyLabelFlashesCopied(t *testing.T) {
 
 	_, cmd := m.handleMouseClick(tea.MouseClickMsg{X: col, Y: line, Button: tea.MouseLeft})
 	require.NotNil(t, cmd, "copy label click should produce a command")
-	require.NotNil(t, m.copiedFlash, "copy label click should start the copied flash")
+	require.NotNil(t, m.copyFeedback.flash, "copy label click should start the copied flash")
 
 	out := ansi.Strip(m.View())
 	assert.Contains(t, out, types.CopiedFeedbackLabel)
 	assert.NotContains(t, out, types.MessageCopyLabel)
 
 	// Once expired, the label comes back.
-	m.handleCopiedFlashExpired(copiedFlashExpiredMsg{Seq: m.copiedFlash.seq})
+	m.handleCopiedFlashExpired(copiedFlashExpiredMsg{Seq: m.copyFeedback.flash.seq})
 	out = ansi.Strip(m.View())
 	assert.Contains(t, out, types.MessageCopyLabel)
 }

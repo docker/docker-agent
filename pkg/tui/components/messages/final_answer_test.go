@@ -48,22 +48,22 @@ func TestEarlierDeferredTailKeepsFinalAnswerGeometry(t *testing.T) {
 					m.AppendToLastMessage("root", answer)
 					m.View()
 					require.NotEmpty(t, m.deferredTail)
-					require.NotNil(t, m.activeSegments)
-					start := m.activeSegments.start
+					require.NotNil(t, m.render.activeSegments)
+					start := m.render.activeSegments.start
 
 					finish.run(m)
 					require.Empty(t, m.deferredTail)
 					require.Equal(t, commentary+buffered, m.messages[0].Content)
 					require.Equal(t, answer, m.messages[len(m.messages)-1].Content)
-					require.True(t, m.userHasScrolled)
-					require.Zero(t, m.scrollOffset, "finishing must preserve the scrolled-up viewport")
-					require.Greater(t, m.activeSegments.start, start)
-					require.Equal(t, len(m.renderedLines), m.activeSegments.start)
-					require.Equal(t, m.lineOffsets[len(m.views)-1], m.activeSegments.start)
-					require.Equal(t, m.totalHeight, m.activeSegments.start+m.activeSegments.height())
+					require.True(t, m.viewport.userHasScrolled)
+					require.Zero(t, m.viewport.scrollOffset, "finishing must preserve the scrolled-up viewport")
+					require.Greater(t, m.render.activeSegments.start, start)
+					require.Equal(t, len(m.render.lines), m.render.activeSegments.start)
+					require.Equal(t, m.render.lineOffsets[len(m.views)-1], m.render.activeSegments.start)
+					require.Equal(t, m.render.totalHeight, m.render.activeSegments.start+m.render.activeSegments.height())
 
 					// End refreshes the final item, masking the stale offset; wheel scrolling does not.
-					m.scrollByWheel(m.totalHeight)
+					m.scrollByWheel(m.render.totalHeight)
 					frame := m.View()
 					require.Contains(t, ansi.Strip(frame), "FINAL-ANSWER-END")
 					m.invalidateAllItems()

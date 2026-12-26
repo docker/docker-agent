@@ -343,14 +343,39 @@ func balanceParens(url string) string {
 	return url
 }
 
-// urlAt returns the URL at the given global line and display column, or empty string.
-func (m *model) urlAt(line, col int) string {
-	m.updateScrollState()
-	if line < 0 || line >= m.totalHeight {
-		return ""
+// urlHoverState owns the per-line URL span cache and the currently hovered URL.
+type urlHoverState struct {
+	spans   *urlSpanCache
+	hovered *hoveredURL
+}
+
+func newURLHoverState() urlHoverState {
+	return urlHoverState{spans: newURLSpanCache()}
+}
+
+func (u *urlHoverState) active() bool {
+	return u.hovered != nil
+}
+
+func (u *urlHoverState) clearCache() {
+	u.spans.clear()
+}
+
+func (u *urlHoverState) clearHover() bool {
+	if u.hovered == nil {
+		return false
 	}
-	rendered := m.renderedLine(line)
-	for _, span := range m.urlSpans.get(line, rendered) {
+	u.hovered = nil
+	return true
+}
+
+func (u *urlHoverState) reset() {
+	u.hovered = nil
+	u.spans.clear()
+}
+
+func (u *urlHoverState) urlAt(line int, rendered string, col int) string {
+	for _, span := range u.spans.get(line, rendered) {
 		if col >= span.startCol && col < span.endCol {
 			return span.url
 		}
@@ -358,42 +383,60 @@ func (m *model) urlAt(line, col int) string {
 	return ""
 }
 
+func (u *urlHoverState) updateHover(line int, rendered string, col int) bool {
+	for _, span := range u.spans.get(line, rendered) {
+		if col >= span.startCol && col < span.endCol {
+			newHover := &hoveredURL{line: line, startCol: span.startCol, endCol: span.endCol}
+			if u.hovered == nil || *u.hovered != *newHover {
+				u.hovered = newHover
+				return true
+			}
+			return false
+		}
+	}
+	return u.clearHover()
+}
+
+func (u *urlHoverState) applyUnderline(lines []string, viewportStartLine int) []string {
+	if u.hovered == nil {
+		return lines
+	}
+
+	viewIdx := u.hovered.line - viewportStartLine
+	if viewIdx < 0 || viewIdx >= len(lines) {
+		return lines
+	}
+
+	result := slices.Clip(slices.Clone(lines))
+	result[viewIdx] = styleLineSegment(lines[viewIdx], u.hovered.startCol, u.hovered.endCol, underlineStyle)
+	return result
+}
+
+// urlAt returns the URL at the given global line and display column, or empty string.
+func (m *model) urlAt(line, col int) string {
+	m.updateScrollState()
+	if line < 0 || line >= m.render.totalHeight {
+		return ""
+	}
+	return m.urls.urlAt(line, m.renderedLine(line), col)
+}
+
 // updateHoveredURL updates the hovered URL state based on mouse position.
 func (m *model) updateHoveredURL(line, col int) {
 	m.updateScrollState()
 
-	if line >= 0 && line < m.totalHeight {
-		rendered := m.renderedLine(line)
-		for _, span := range m.urlSpans.get(line, rendered) {
-			if col >= span.startCol && col < span.endCol {
-				newHover := &hoveredURL{line: line, startCol: span.startCol, endCol: span.endCol}
-				if m.hoveredURL == nil || *m.hoveredURL != *newHover {
-					m.hoveredURL = newHover
-					m.invalidateView()
-				}
-				return
-			}
-		}
+	var changed bool
+	if line >= 0 && line < m.render.totalHeight {
+		changed = m.urls.updateHover(line, m.renderedLine(line), col)
+	} else {
+		changed = m.urls.clearHover()
 	}
-
-	if m.hoveredURL != nil {
-		m.hoveredURL = nil
+	if changed {
 		m.invalidateView()
 	}
 }
 
 // applyURLUnderline underlines the hovered URL in the visible lines.
 func (m *model) applyURLUnderline(lines []string, viewportStartLine int) []string {
-	if m.hoveredURL == nil {
-		return lines
-	}
-
-	viewIdx := m.hoveredURL.line - viewportStartLine
-	if viewIdx < 0 || viewIdx >= len(lines) {
-		return lines
-	}
-
-	result := slices.Clip(slices.Clone(lines))
-	result[viewIdx] = styleLineSegment(lines[viewIdx], m.hoveredURL.startCol, m.hoveredURL.endCol, underlineStyle)
-	return result
+	return m.urls.applyUnderline(lines, viewportStartLine)
 }

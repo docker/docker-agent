@@ -79,8 +79,8 @@ func TestDeferredTailKeepsMessageOwnerAcrossTransitions(t *testing.T) {
 					require.Equal(t, "Final answer with its ending.", answer.Content)
 					require.Empty(t, m.deferredTail)
 					if finish.name != "scroll to bottom" {
-						require.True(t, m.userHasScrolled)
-						require.Zero(t, m.scrollOffset, "finalization must not move the scrolled-up viewport")
+						require.True(t, m.viewport.userHasScrolled)
+						require.Zero(t, m.viewport.scrollOffset, "finalization must not move the scrolled-up viewport")
 					}
 					m.scrollToBottom()
 					require.Contains(t, ansi.Strip(m.View()), "Final answer with its ending.")

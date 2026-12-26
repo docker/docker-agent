@@ -107,7 +107,7 @@ func (m *model) completeStreamReplies(match func(*types.Message) bool) tea.Cmd {
 		return nil
 	}
 	var cmd tea.Cmd
-	if m.deferredTailIndex >= 0 && m.deferredTailIndex < len(m.messages) && match(m.messages[m.deferredTailIndex]) {
+	if owner := m.deferredTailOwner(); owner >= 0 && owner < len(m.messages) && match(m.messages[owner]) {
 		cmd = m.materializeDeferredTailForInteraction()
 	}
 	m.completeReplies(match)

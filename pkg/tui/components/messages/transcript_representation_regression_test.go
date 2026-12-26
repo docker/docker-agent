@@ -23,13 +23,13 @@ type transcriptInvariant struct {
 
 func captureTranscriptInvariant(m *model) transcriptInvariant {
 	activeStart, activeEnd := -1, -1
-	if m.activeSegments != nil {
-		activeStart = m.activeSegments.start
-		activeEnd = activeStart + m.activeSegments.height()
+	if m.render.activeSegments != nil {
+		activeStart = m.render.activeSegments.start
+		activeEnd = activeStart + m.render.activeSegments.height()
 	}
 	return transcriptInvariant{
-		total: m.totalHeight, offset: m.scrollOffset, max: max(0, m.totalScrollableHeight()-m.height),
-		userHasScrolled: m.userHasScrolled, activeStart: activeStart, activeEnd: activeEnd,
+		total: m.render.totalHeight, offset: m.viewport.scrollOffset, max: max(0, m.totalScrollableHeight()-m.height),
+		userHasScrolled: m.viewport.userHasScrolled, activeStart: activeStart, activeEnd: activeEnd,
 		deferredIndex: m.deferredTailIndex, deferredN: len(m.deferredTail),
 	}
 }
@@ -37,14 +37,14 @@ func captureTranscriptInvariant(m *model) transcriptInvariant {
 func assertTranscriptExistsAndIsCanonical(t *testing.T, m *model) {
 	t.Helper()
 	frame := m.View()
-	if m.totalHeight > 0 && m.scrollOffset < m.totalHeight {
+	if m.render.totalHeight > 0 && m.viewport.scrollOffset < m.render.totalHeight {
 		require.NotEmpty(t, strings.TrimSpace(ansi.Strip(frame)), "nonempty in-range transcript produced an empty viewport")
 	}
-	if s := m.activeSegments; s != nil {
-		require.Len(t, m.renderedLines, s.start, "active suffix must have exactly one owner; flattened prefix ends at its boundary")
-		require.Equal(t, m.totalHeight, s.start+s.height(), "active suffix must end at total height")
+	if s := m.render.activeSegments; s != nil {
+		require.Len(t, m.render.lines, s.start, "active suffix must have exactly one owner; flattened prefix ends at its boundary")
+		require.Equal(t, m.render.totalHeight, s.start+s.height(), "active suffix must end at total height")
 	} else {
-		require.Len(t, m.renderedLines, m.totalHeight, "flattened transcript must own every content line")
+		require.Len(t, m.render.lines, m.render.totalHeight, "flattened transcript must own every content line")
 	}
 }
 
@@ -54,7 +54,7 @@ func TestScrollHoverAlternationPreservesTranscriptRepresentation(t *testing.T) {
 		setup func(*model)
 	}{
 		{"idle-flattened", func(m *model) {
-			m.focused, m.selectedMessageIndex = true, len(m.messages)-1
+			m.focus.focused, m.focus.selectedIndex = true, len(m.messages)-1
 			m.invalidateItem(len(m.messages) - 1)
 			_ = m.View()
 		}},
@@ -83,7 +83,7 @@ func TestScrollHoverAlternationPreservesTranscriptRepresentation(t *testing.T) {
 			// The following real mouse transitions used to leave both a flattened and
 			// virtual owner for the same suffix, allowing later cached frames to use
 			// incompatible line geometry.
-			m.focused, m.selectedMessageIndex = false, -1
+			m.focus.focused, m.focus.selectedIndex = false, -1
 			m.refreshRenderedItem(len(m.messages) - 1)
 			assertTranscriptExistsAndIsCanonical(t, m)
 

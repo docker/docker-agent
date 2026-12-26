@@ -70,8 +70,8 @@ func (m *model) SetCompactWorkLog(enabled bool) tea.Cmd {
 	}
 	wasBottom := m.isAtBottom()
 	m.clearSelection()
-	m.hoveredMessageIndex = -1
-	m.hoveredURL = nil
+	m.focus.hoveredIndex = -1
+	m.urls.clearHover()
 	anchor := m.captureCompactWorkAnchor()
 	active, replies := m.work.active, m.work.replies
 	durations, liveReasoning := m.work.durations, m.work.liveReasoning
@@ -99,8 +99,8 @@ func (m *model) SetCompactWorkLog(enabled bool) tea.Cmd {
 	}
 	m.invalidateAllItems()
 	m.updateScrollState()
-	if wasBottom && !m.userHasScrolled {
-		m.scrollOffset = max(0, m.totalScrollableHeight()-m.height)
+	if wasBottom && !m.viewport.userHasScrolled {
+		m.viewport.scrollOffset = max(0, m.totalScrollableHeight()-m.height)
 	} else {
 		m.restoreCompactWorkAnchor(anchor)
 	}
@@ -127,8 +127,8 @@ func (m *model) SetVisibleReplies(policy tuimessages.VisibleReplies) tea.Cmd {
 	if m.work.enabled {
 		reader := m.captureCompactWorkAnchor()
 		m.clearSelection()
-		m.hoveredMessageIndex = -1
-		m.hoveredURL = nil
+		m.focus.hoveredIndex = -1
+		m.urls.clearHover()
 		m.work.projectionValid = false
 		m.invalidateAllItems()
 		if reader.source != nil {
@@ -170,7 +170,7 @@ func (m *model) SetWorkStatus(active bool, elapsed time.Duration) tea.Cmd {
 		cmd = m.work.activity.Start()
 	}
 	// Rebuild order, blocks and offsets together before a hit can use them.
-	m.renderDirty = true
+	m.render.markDirty()
 	m.updateScrollState()
 	if exchanges := m.work.projection.exchanges; !active && elapsed >= time.Second && len(exchanges) > 0 {
 		exchange := &exchanges[len(exchanges)-1]
@@ -179,7 +179,7 @@ func (m *model) SetWorkStatus(active bool, elapsed time.Duration) tea.Cmd {
 		}
 	}
 	m.refreshCompactWorkStatus()
-	m.renderDirty = true
+	m.render.markDirty()
 	m.invalidateView()
 	if !active {
 		m.work.activity.Stop()
@@ -473,7 +473,7 @@ func (m *model) updateCompactWork(tick animation.TickMsg) tea.Cmd {
 			cmds = append(cmds, cmd)
 		}
 		if block.VisualGeneration() != before {
-			m.renderDirty = true
+			m.render.markDirty()
 			m.invalidateView()
 		}
 	}
@@ -521,8 +521,8 @@ func (m *model) handleCompactWorkClick(row compactWorkRow, col int) (tea.Cmd, bo
 	if row.source >= 0 {
 		row.block.InvalidateSource(row.source)
 	}
-	m.bottomSlack = 0
-	m.renderDirty = true
+	m.viewport.slack.clear()
+	m.render.markDirty()
 	m.invalidateView()
 	return row.block.TakeAnimationCmd(), true
 }
@@ -534,7 +534,7 @@ func (m *model) updateCompactWorkHover(row compactWorkRow, col int) tea.Cmd {
 		if m.work.hoverBlock != nil {
 			if m.work.hoverBlock.SetHoveredPositionAt(-1, -1, false) {
 				m.work.hoverBlock.Invalidate()
-				m.renderDirty = true
+				m.render.markDirty()
 				m.invalidateView()
 			}
 			m.work.hoverBlock = nil
@@ -544,14 +544,14 @@ func (m *model) updateCompactWorkHover(row compactWorkRow, col int) tea.Cmd {
 	if m.work.hoverBlock != nil && m.work.hoverBlock != row.block {
 		if m.work.hoverBlock.SetHoveredPositionAt(-1, -1, false) {
 			m.work.hoverBlock.Invalidate()
-			m.renderDirty = true
+			m.render.markDirty()
 			m.invalidateView()
 		}
 	}
 	m.work.hoverBlock = row.block
 	if row.block.SetHoveredPositionAt(row.local, col, true) {
 		m.invalidateCompactWorkSource(row.source)
-		m.renderDirty = true
+		m.render.markDirty()
 		m.invalidateView()
 	}
 	return row.block.TakeAnimationCmd()
@@ -569,13 +569,13 @@ func (m *model) routeCompactWorkDrag(msg tea.MouseMsg) (bool, tea.Cmd) {
 	}
 	m.updateScrollState()
 	mouse := msg.Mouse()
-	line := m.scrollOffset + mouse.Y - m.yPos - m.stickyWorkInset() - start
+	line := m.viewport.scrollOffset + mouse.Y - m.yPos - m.stickyWorkInset() - start
 	col := mouse.X - m.xPos
 	_, cmd := block.MouseAt(line, col, msg)
 	if !block.IsBodyDragging() {
 		m.work.drag = nil
 	}
-	m.renderDirty = true
+	m.render.markDirty()
 	m.invalidateView()
 	return true, cmd
 }
@@ -593,8 +593,8 @@ func (m *model) compactWorkStart(block *workblock.Model) (int, bool) {
 func (m *model) handleCompactWorkToggle(block *workblock.Model) tea.Cmd {
 	reader := m.captureCompactWorkAnchor()
 	block.Toggle()
-	m.bottomSlack = 0
-	m.renderDirty = true
+	m.viewport.slack.clear()
+	m.render.markDirty()
 	m.invalidateView()
 	m.updateScrollState()
 	m.restoreCompactWorkAnchor(reader)
@@ -630,7 +630,7 @@ func (m *model) finishReasoningPreview(agentName, sessionID, messageID string) {
 		block.SetReasoningActive(false)
 		m.invalidateCompactWorkSource(i)
 		if m.work.enabled {
-			m.renderDirty = true
+			m.render.markDirty()
 			m.invalidateView()
 		}
 	}
