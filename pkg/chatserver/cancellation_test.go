@@ -249,7 +249,7 @@ func TestRunAgentLoopCancellationWithoutErrorEvent(t *testing.T) {
 			for _, stop := range tc.stops {
 				runner.events = append(runner.events, runtime.StreamStopped(stop.sessionID, "root", stop.reason))
 			}
-			err := runAgentLoop(ctx, runner, sess, agentEmit{})
+			_, err := runAgentLoop(ctx, runner, sess, agentEmit{})
 			if tc.wantErr {
 				assert.ErrorIs(t, err, context.Canceled)
 			} else {

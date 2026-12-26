@@ -79,6 +79,73 @@ func startChat(handler http.Handler, w http.ResponseWriter, req *http.Request) <
 	return done
 }
 
+func TestChatCompletionFinishReason(t *testing.T) {
+	t.Parallel()
+	const answer = "answer-two"
+	wantUsage := &ChatCompletionUsage{PromptTokens: 10, CompletionTokens: 7, TotalTokens: 17}
+	for _, tc := range []struct {
+		name string
+		root chat.FinishReason
+		want string
+	}{
+		{"root length", chat.FinishReasonLength, "length"},
+		{"child length", chat.FinishReasonStop, "stop"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				t.Parallel()
+				runner := &stubRunner{}
+				runner.onRun = func(_ context.Context, sess *session.Session) {
+					sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: answer}})
+					sess.InputTokens, sess.OutputTokens = 10, 7
+					runner.events = []runtime.Event{
+						runtime.AgentChoice("root", sess.ID, answer),
+						&runtime.StreamStoppedEvent{SessionID: sess.ID, Reason: runtime.TurnEndReasonNormal, FinishReason: tc.root},
+					}
+					if tc.root == chat.FinishReasonStop {
+						runner.events = append(runner.events, &runtime.StreamStoppedEvent{
+							SessionID: "child", Reason: runtime.TurnEndReasonNormal, FinishReason: chat.FinishReasonLength,
+						})
+					}
+				}
+				s := newConvServer(t)
+				s.conversations = nil
+				s.runtimes = newRuntimePool(t.Context(), nil, 1)
+				s.runtimes.Put("root", runner)
+				req := chatRequest(t, "hello", stream)
+				req.Header.Del("X-Conversation-Id")
+				rec := httptest.NewRecorder()
+				newRouter(s, Options{}).ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code)
+
+				if !stream {
+					var resp ChatCompletionResponse
+					require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+					require.Len(t, resp.Choices, 1)
+					assert.Equal(t, answer, resp.Choices[0].Message.Content)
+					assert.Equal(t, wantUsage, resp.Usage)
+					assert.Equal(t, tc.want, resp.Choices[0].FinishReason)
+					return
+				}
+
+				events := strings.Split(strings.TrimSpace(rec.Body.String()), "\n\n")
+				require.Len(t, events, 5)
+				var chunks [4]ChatCompletionStreamResponse
+				for index := range chunks {
+					require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(events[index], "data: ")), &chunks[index]))
+				}
+				require.Len(t, chunks[1].Choices, 1)
+				assert.Equal(t, answer, chunks[1].Choices[0].Delta.Content)
+				require.Len(t, chunks[2].Choices, 1)
+				assert.Equal(t, tc.want, chunks[2].Choices[0].FinishReason)
+				assert.Empty(t, chunks[3].Choices)
+				assert.Equal(t, wantUsage, chunks[3].Usage)
+				assert.Equal(t, "data: [DONE]", events[4])
+			})
+		}
+	}
+}
+
 func TestChatCompletionFinalizesBeforeTerminalWrite(t *testing.T) {
 	t.Parallel()
 	for _, stream := range []bool{false, true} {
