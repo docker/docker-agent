@@ -179,16 +179,14 @@ tasks:
 
   test:
     desc: Run tests
-    dotenv: [.env.test]
     cmds:
-      - go test -ldflags="-w" ./... {{.CLI_ARGS}}
+      - . ./scripts/test-env.sh && go test -ldflags="-w" ./... {{.CLI_ARGS}}
 
   test-ci:
     desc: Run tests with CI timing reports
     deps: [build-gotestreport]
-    dotenv: [.env.test]
     cmds:
-      - set -o pipefail; go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+      - set -o pipefail; . ./scripts/test-env.sh && go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
 
   test-windows-pr:
     desc: Run Windows CI timing tests on OS-sensitive packages
@@ -205,15 +203,13 @@ tasks:
 
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
-    dotenv: [.env.test]
     cmds:
-      - go test -race -shuffle=on ./...
+      - . ./scripts/test-env.sh && go test -race -shuffle=on ./...
 
   test-race-ci:
     desc: Run Linux CI race tests with the generator isolated
-    dotenv: [.env.test]
     cmds:
-      - bash ./scripts/test-race-ci.sh
+      - . ./scripts/test-env.sh && bash ./scripts/test-race-ci.sh
 
   test-wasm-providers:
     desc: Test explicit provider registration in the WASM demo (requires Node)
@@ -284,9 +280,8 @@ tasks:
   test-binary:
     desc: Run tests on build binary
     deps: [deploy-local]
-    dotenv: [.env.test]
     cmds:
-      - go test -tags=binary_required ./e2e/binary/...
+      - . ./scripts/test-env.sh && go test -tags=binary_required ./e2e/binary/...
 
   build-local:
     desc: Build binaries for local host platform

@@ -45,7 +45,7 @@ export ANTHROPIC_API_KEY=your_key_here
 | `task build`       | Build the binary to `./bin/docker-agent`        |
 | `task build-debug` | Build the binary with DWARF debug symbols       |
 | `task quick`       | Run lint and tests on changed Go packages only  |
-| `task test`        | Run all tests (clears API keys for determinism) |
+| `task test`        | Run all tests (clears API keys and proxies for determinism) |
 | `task lint`        | Run golangci-lint, custom checks, and module tidiness checks |
 | `task format`      | Format code                                     |
 | `task dev`         | Run lint, test, and build sequentially          |
