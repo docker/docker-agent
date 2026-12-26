@@ -49,7 +49,7 @@ func TestCopiedFlashKeepsCodeBlockBackground(t *testing.T) {
 	m := NewScrollableView(animation.NewRuntime(), 80, 40, &service.SessionState{}).(*model)
 	m.SetSize(80, 40)
 	m.AddShellOutputMessage("total 0")
-	m.renderDirty = true
+	m.render.dirty = true
 	m.View()
 	m.ensureAllItemsRendered()
 

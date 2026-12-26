@@ -86,7 +86,7 @@ func TestCompactWorkHoverAddsAndRemovesOnlyTheHoverState(t *testing.T) {
 	expandWork(t, m)
 	before := m.View()
 	childLine := thinkingLine(t, m)
-	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: childLine - m.scrollOffset})
+	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: childLine - m.viewport.scrollOffset})
 	m.View()
 	m.handleMouseMotion(tea.MouseMotionMsg{X: 79, Y: m.yPos + m.height - 1})
 	require.Equal(t, before, m.View(), "leaving the grouped row restores the transcript exactly")
@@ -97,7 +97,7 @@ func TestCompactWorkSpinnerTicksLeaveTheCachedAnswerIntact(t *testing.T) {
 	m.SetCompactWorkLog(true)
 	_ = m.View()
 	answerRow := assistantIndex(m)
-	_, cached := m.renderedItems.Get(answerRow)
+	_, cached := m.render.items.Get(answerRow)
 	cmd := m.SetWorkStatus(true, 0)
 	first := ansi.Strip(m.View())
 	for range 30 {
@@ -110,7 +110,7 @@ func TestCompactWorkSpinnerTicksLeaveTheCachedAnswerIntact(t *testing.T) {
 	later := ansi.Strip(m.View())
 	require.NotEqual(t, first, later, "the spinner frame moves on accepted ticks")
 	require.Contains(t, later, "final answer", "the answer row is still rendered after ticks")
-	_, stillCached := m.renderedItems.Get(answerRow)
+	_, stillCached := m.render.items.Get(answerRow)
 	require.Equal(t, cached, stillCached, "ticks keep unrelated cached rows")
 }
 
@@ -121,11 +121,11 @@ func TestCompactWorkSteadyFramesAndHoverDoNotRebuildTheProjection(t *testing.T) 
 	rebuilds := m.work.rebuilds
 	expandWork(t, m)
 	for i := range 20 {
-		m.scrollOffset = i % max(1, m.totalHeight-m.height)
+		m.viewport.scrollOffset = i % max(1, m.render.totalHeight-m.height)
 		m.invalidateView()
 		_ = m.View()
 	}
-	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: thinkingLine(t, m) - m.scrollOffset})
+	m.handleMouseMotion(tea.MouseMotionMsg{X: 4, Y: thinkingLine(t, m) - m.viewport.scrollOffset})
 	_ = m.View()
 	require.Equal(t, rebuilds, m.work.rebuilds, "steady frames, scrolls and hover reuse the cached projection")
 

@@ -34,22 +34,40 @@ type copiedFlashExpiredMsg struct {
 	Seq int
 }
 
-// flashCopiedLabel swaps the clicked copy label for a transient "copied"
-// confirmation and schedules its revert.
-func (m *model) flashCopiedLabel(msgIdx, localLine int, codeBlock bool) tea.Cmd {
-	m.copiedFlashSeq++
-	seq := m.copiedFlashSeq
-	m.copiedFlash = &copiedFlash{msgIdx: msgIdx, localLine: localLine, codeBlock: codeBlock, seq: seq}
+// copyFeedbackState manages the transient "copied" confirmation overlay.
+type copyFeedbackState struct {
+	flash *copiedFlash
+	seq   int
+}
+
+func (c *copyFeedbackState) trigger(msgIdx, localLine int, codeBlock bool) tea.Cmd {
+	c.seq++
+	seq := c.seq
+	c.flash = &copiedFlash{msgIdx: msgIdx, localLine: localLine, codeBlock: codeBlock, seq: seq}
 	return tea.Tick(copiedFlashDuration, func(time.Time) tea.Msg {
 		return copiedFlashExpiredMsg{Seq: seq}
 	})
 }
 
+func (c *copyFeedbackState) expire(seq int) {
+	if c.flash != nil && c.flash.seq == seq {
+		c.flash = nil
+	}
+}
+
+func (c *copyFeedbackState) active() bool {
+	return c.flash != nil
+}
+
+// flashCopiedLabel swaps the clicked copy label for a transient "copied"
+// confirmation and schedules its revert.
+func (m *model) flashCopiedLabel(msgIdx, localLine int, codeBlock bool) tea.Cmd {
+	return m.copyFeedback.trigger(msgIdx, localLine, codeBlock)
+}
+
 // handleCopiedFlashExpired clears the flash unless a newer one replaced it.
 func (m *model) handleCopiedFlashExpired(msg copiedFlashExpiredMsg) {
-	if m.copiedFlash != nil && m.copiedFlash.seq == msg.Seq {
-		m.copiedFlash = nil
-	}
+	m.copyFeedback.expire(msg.Seq)
 }
 
 // applyCopiedFlash replaces the flashed copy label with the same-width
@@ -57,16 +75,16 @@ func (m *model) handleCopiedFlashExpired(msg copiedFlashExpiredMsg) {
 // overlay: rendered caches are left untouched and the swap disappears on its
 // own once the flash state is cleared.
 func (m *model) applyCopiedFlash(lines []string, viewportStartLine int) []string {
-	f := m.copiedFlash
-	if f == nil || f.msgIdx < 0 || f.msgIdx >= len(m.lineOffsets) {
+	f := m.copyFeedback.flash
+	if f == nil || f.msgIdx < 0 || f.msgIdx >= len(m.render.lineOffsets) {
 		return lines
 	}
-	lineIndex := m.lineOffsets[f.msgIdx] + f.localLine
+	lineIndex := m.render.lineOffsets[f.msgIdx] + f.localLine
 	if owner, grouped := m.compactWorkAnchor(f.msgIdx); grouped {
 		found := false
 		for _, row := range m.work.blocks[owner].Rows() {
 			if row.SourceIndex == f.msgIdx && f.localLine < row.End-row.Start {
-				lineIndex = m.lineOffsets[owner] + row.Start + f.localLine
+				lineIndex = m.render.lineOffsets[owner] + row.Start + f.localLine
 				found = true
 				break
 			}

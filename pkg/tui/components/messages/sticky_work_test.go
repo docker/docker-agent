@@ -42,7 +42,7 @@ func stickyFrameMatchesBody(t *testing.T, m *model, header string, wantInset int
 		firstBodyRow = 1 // The pinned user prompt overlays the first body row.
 	}
 	for y := firstBodyRow; y < m.height; y++ {
-		want := strings.TrimSpace(ansi.Strip(m.renderedLine(m.scrollOffset + y - inset)))
+		want := strings.TrimSpace(ansi.Strip(m.renderedLine(m.viewport.scrollOffset + y - inset)))
 		got := strings.TrimSpace(strings.TrimSuffix(frame[y], "│"))
 		require.Equal(t, want, got, "row %d", y)
 	}
@@ -50,12 +50,12 @@ func stickyFrameMatchesBody(t *testing.T, m *model, header string, wantInset int
 
 func TestStickyWorkInsertedPreviewRowsAndHits(t *testing.T) {
 	m := stickyFixture(t, 4, "")
-	anchor := m.lineOffsets[1]
-	m.userHasScrolled = true
+	anchor := m.render.lineOffsets[1]
+	m.viewport.userHasScrolled = true
 	m.setScrollOffset(anchor + 1)
-	before := m.totalHeight
+	before := m.render.totalHeight
 	stickyFrameMatchesBody(t, m, "Working [+]", 1)
-	require.Equal(t, before, m.totalHeight, "the header is viewport-only")
+	require.Equal(t, before, m.render.totalHeight, "the header is viewport-only")
 	frame := ansi.Strip(m.View())
 	for _, line := range []string{"preview one", "preview two", "preview three"} {
 		require.Contains(t, frame, line)
@@ -71,15 +71,15 @@ func TestStickyWorkInsertedPreviewRowsAndHits(t *testing.T) {
 	require.Equal(t, anchor+1, line)
 	require.Zero(t, col)
 	m.handleMouseClick(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
-	require.Equal(t, anchor, m.scrollOffset)
+	require.Equal(t, anchor, m.viewport.scrollOffset)
 	require.True(t, m.work.blocks[1].Expanded())
 	require.False(t, m.selection.mouseButtonDown)
 }
 
 func TestInlineWorkHeaderTakesPrecedenceOverStickyUserMessage(t *testing.T) {
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 20))
-	m.userHasScrolled = true
-	m.setScrollOffset(m.lineOffsets[1])
+	m.viewport.userHasScrolled = true
+	m.setScrollOffset(m.render.lineOffsets[1])
 	first, _, _ := strings.Cut(ansi.Strip(m.View()), "\n")
 	require.Contains(t, first, "Working [+]")
 	m.handleMouseClick(tea.MouseClickMsg{X: m.xPos + 3, Y: m.yPos, Button: tea.MouseLeft})
@@ -88,8 +88,8 @@ func TestInlineWorkHeaderTakesPrecedenceOverStickyUserMessage(t *testing.T) {
 
 func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
 	m := stickyFixture(t, 6, strings.Repeat("answer\n\n", 22))
-	m.userHasScrolled = true
-	m.setScrollOffset(m.lineOffsets[2] + 7)
+	m.viewport.userHasScrolled = true
+	m.setScrollOffset(m.render.lineOffsets[2] + 7)
 	for _, size := range []struct{ w, h int }{{80, 10}, {40, 10}, {64, 4}, {64, 3}, {48, 5}} {
 		m.SetSize(size.w, size.h)
 		header, inset := "Working [+]", min(5, size.h-1)
@@ -97,7 +97,7 @@ func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
 			header, inset = "↑ request", 0
 		}
 		stickyFrameMatchesBody(t, m, header, inset)
-		source, local := m.globalLineToMessageLineCached(m.scrollOffset)
+		source, local := m.globalLineToMessageLineCached(m.viewport.scrollOffset)
 		require.Equal(t, 2, source)
 		require.Equal(t, 7, local)
 	}
@@ -105,12 +105,12 @@ func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
 	for _, height := range []int{6, 4, 3, 5} {
 		m.SetSize(64, height)
 		m.View()
-		require.False(t, m.userHasScrolled)
-		require.Equal(t, m.totalHeight+m.bottomSlack, m.scrollOffset+m.bodyHeight(), "last canonical row stays reachable")
-		require.Equal(t, max(0, m.totalScrollableHeight()-height), m.scrollOffset)
-		before := m.scrollOffset
+		require.False(t, m.viewport.userHasScrolled)
+		require.Equal(t, m.render.totalHeight+m.viewport.slack.lines, m.viewport.scrollOffset+m.bodyHeight(), "last canonical row stays reachable")
+		require.Equal(t, max(0, m.totalScrollableHeight()-height), m.viewport.scrollOffset)
+		before := m.viewport.scrollOffset
 		m.View()
-		require.Equal(t, before, m.scrollOffset, "reserve cannot oscillate")
+		require.Equal(t, before, m.viewport.scrollOffset, "reserve cannot oscillate")
 	}
 }
 
@@ -119,30 +119,30 @@ func TestStickyWorkResponseFoldPreservesReaderAndPageGeometry(t *testing.T) {
 	m.work.blocks[1].SetExpandedImmediately(true)
 	m.invalidateAllItems()
 	m.View()
-	m.userHasScrolled = true
-	start := m.lineOffsets[2] + 4
+	m.viewport.userHasScrolled = true
+	start := m.render.lineOffsets[2] + 4
 	m.setScrollOffset(start)
 	stickyFrameMatchesBody(t, m, "Working [-]", 1)
 	m.scrollPageDown()
-	require.Equal(t, start+m.height-1, m.scrollOffset)
+	require.Equal(t, start+m.height-1, m.viewport.scrollOffset)
 	m.scrollPageUp()
-	require.Equal(t, start, m.scrollOffset)
+	require.Equal(t, start, m.viewport.scrollOffset)
 	m.handleMouseClick(tea.MouseClickMsg{X: m.xPos + 4, Y: m.yPos, Button: tea.MouseLeft})
 	stickyFrameMatchesBody(t, m, "Working [+]", 4)
-	idx, local := m.globalLineToMessageLineCached(m.scrollOffset)
+	idx, local := m.globalLineToMessageLineCached(m.viewport.scrollOffset)
 	require.Equal(t, 2, idx)
 	require.Equal(t, 4, local)
-	require.True(t, m.userHasScrolled)
+	require.True(t, m.viewport.userHasScrolled)
 }
 
 func TestStickyWorkReaderStaysOnInertPreviewDuringRepaint(t *testing.T) {
 	m := stickyFixture(t, 6, strings.Repeat("answer\n\n", 12))
-	m.userHasScrolled = true
-	m.setScrollOffset(m.lineOffsets[1] + 1)
-	start := m.scrollOffset
-	m.renderDirty = true
+	m.viewport.userHasScrolled = true
+	m.setScrollOffset(m.render.lineOffsets[1] + 1)
+	start := m.viewport.scrollOffset
+	m.render.dirty = true
 	stickyFrameMatchesBody(t, m, "Working [+]", 1)
-	require.Equal(t, start, m.scrollOffset)
+	require.Equal(t, start, m.viewport.scrollOffset)
 }
 
 func TestStickyWorkKeepsPreviewAfterWheelScroll(t *testing.T) {
@@ -173,7 +173,7 @@ func TestStickyWorkKeepsPreviewAfterWheelScroll(t *testing.T) {
 			m.View()
 			m.scrollToTop()
 			_, _ = m.Update(messages.WheelCoalescedMsg{X: m.xPos + 3, Y: m.yPos + 5, Delta: 6})
-			require.Greater(t, m.scrollOffset, m.lineOffsets[2], "the original preview has scrolled out of view")
+			require.Greater(t, m.viewport.scrollOffset, m.render.lineOffsets[2], "the original preview has scrolled out of view")
 
 			frame := strings.Split(ansi.Strip(m.View()), "\n")
 			require.Len(t, frame, m.height)
@@ -182,7 +182,7 @@ func TestStickyWorkKeepsPreviewAfterWheelScroll(t *testing.T) {
 				require.Contains(t, frame[i+1], line)
 			}
 			wantInset := 1 + len(tc.preview)
-			if !blankTranscriptLine(m.renderedLine(m.scrollOffset)) {
+			if !blankTranscriptLine(m.renderedLine(m.viewport.scrollOffset)) {
 				wantInset++
 			}
 			stickyFrameMatchesBody(t, m, tc.header, wantInset)
@@ -250,22 +250,22 @@ func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
 				require.NotContains(t, before, types.MessageCopyLabel)
 				require.Empty(t, stickyFrameContent(strings.Split(before, "\n")[margin-m.yPos]), "one boundary row after the preview")
 				require.Equal(t, margin+1, firstCell.Y, "the reserved action row is the only margin, regardless of sender")
-				start, total, inset := m.scrollOffset, m.totalHeight, m.stickyWorkInset()
+				start, total, inset := m.viewport.scrollOffset, m.render.totalHeight, m.stickyWorkInset()
 				assertGeometry := func(frame, phase string) {
 					t.Helper()
 					require.Equal(t, preview, visibleCell(t, m, frame, "preview three"), "%s: preview moved", phase)
 					require.Equal(t, firstCell, visibleCell(t, m, frame, first), "%s: first reply glyph moved", phase)
 					require.Equal(t, wrapCell, visibleCell(t, m, frame, wrapped), "%s: wrapped reply glyph moved", phase)
 					require.Equal(t, followingCell, visibleCell(t, m, frame, following), "%s: following message moved", phase)
-					require.Equal(t, start, m.scrollOffset, "%s: scroll offset moved", phase)
-					require.Equal(t, total, m.totalHeight, "%s: transcript height changed", phase)
+					require.Equal(t, start, m.viewport.scrollOffset, "%s: scroll offset moved", phase)
+					require.Equal(t, total, m.render.totalHeight, "%s: transcript height changed", phase)
 					require.Equal(t, inset, m.stickyWorkInset(), "%s: sticky inset changed", phase)
 				}
 
 				m.Update(tea.MouseMotionMsg{X: firstCell.X, Y: firstCell.Y})
 				hovered := ansi.Strip(m.View())
 				copyCell := visibleCell(t, m, hovered, types.MessageCopyLabel)
-				t.Logf("idle reply=%+v wrapped=%+v following=%+v offset=%d; hover reply=%+v wrapped=%+v following=%+v offset=%d", firstCell, wrapCell, followingCell, start, visibleCell(t, m, hovered, first), visibleCell(t, m, hovered, wrapped), visibleCell(t, m, hovered, following), m.scrollOffset)
+				t.Logf("idle reply=%+v wrapped=%+v following=%+v offset=%d; hover reply=%+v wrapped=%+v following=%+v offset=%d", firstCell, wrapCell, followingCell, start, visibleCell(t, m, hovered, first), visibleCell(t, m, hovered, wrapped), visibleCell(t, m, hovered, following), m.viewport.scrollOffset)
 				assertGeometry(hovered, "enter reply")
 				require.Equal(t, margin, copyCell.Y, "Copy shares the reserved boundary row")
 
@@ -273,8 +273,8 @@ func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
 				require.Equal(t, hovered, ansi.Strip(m.View()), "moving to the drawn action keeps it visible")
 				_, cmd := m.Update(tea.MouseClickMsg{X: copyCell.X, Y: copyCell.Y, Button: tea.MouseLeft})
 				require.NotNil(t, cmd, "the rendered Copy cell is clickable")
-				require.NotNil(t, m.copiedFlash)
-				require.Equal(t, reply, m.copiedFlash.msgIdx)
+				require.NotNil(t, m.copyFeedback.flash)
+				require.Equal(t, reply, m.copyFeedback.flash.msgIdx)
 				clicked := ansi.Strip(m.View())
 				require.Equal(t, copyCell, visibleCell(t, m, clicked, types.CopiedFeedbackLabel))
 				assertGeometry(clicked, "click Copy")
@@ -292,21 +292,21 @@ func TestCompactWorkPreviewGapBeforeReply(t *testing.T) {
 
 func TestStickyWorkPreviewGapBodyMapping(t *testing.T) {
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 22))
-	m.userHasScrolled = true
+	m.viewport.userHasScrolled = true
 	for _, tc := range []struct {
 		local, inset int
 		synthetic    bool
 	}{{0, 4, false}, {1, 5, true}} {
-		start := m.lineOffsets[2] + tc.local
+		start := m.render.lineOffsets[2] + tc.local
 		m.setScrollOffset(start)
-		before := m.totalHeight
+		before := m.render.totalHeight
 		stickyFrameMatchesBody(t, m, "Working [+]", tc.inset)
 		frame := strings.Split(ansi.Strip(m.View()), "\n")
 		require.Contains(t, frame[3], "preview three")
 		require.Empty(t, stickyFrameContent(frame[4]))
 		require.Contains(t, frame[5], "answer")
-		require.Equal(t, before, m.totalHeight)
-		require.Equal(t, start, m.scrollOffset)
+		require.Equal(t, before, m.render.totalHeight)
+		require.Equal(t, start, m.viewport.scrollOffset)
 		x, y := m.xPos+3, m.yPos+4
 		line, col := m.mouseToLineCol(x, y)
 		if tc.synthetic {
@@ -320,20 +320,20 @@ func TestStickyWorkPreviewGapBodyMapping(t *testing.T) {
 			require.Equal(t, 3, col)
 		}
 		line, col = m.selectionMouseToLineCol(x, y+1)
-		require.Equal(t, m.lineOffsets[2]+1, line)
+		require.Equal(t, m.render.lineOffsets[2]+1, line)
 		require.Equal(t, 3, col)
 	}
 }
 
 func TestStickyWorkSelectionKeepsInsetStable(t *testing.T) {
 	m := stickyFixture(t, 14, strings.Repeat("answer line\n\n", 22))
-	m.userHasScrolled = true
-	m.setScrollOffset(m.lineOffsets[2] + 1)
+	m.viewport.userHasScrolled = true
+	m.setScrollOffset(m.render.lineOffsets[2] + 1)
 	inset := m.stickyWorkInset()
 	require.Positive(t, inset)
 
 	y := m.yPos + inset + 3
-	wantLine := m.scrollOffset + 3
+	wantLine := m.viewport.scrollOffset + 3
 	m.handleMouseClick(tea.MouseClickMsg{X: m.xPos, Y: y, Button: tea.MouseLeft})
 	m.handleMouseMotion(tea.MouseMotionMsg{X: m.xPos + 6, Y: y})
 	require.True(t, m.selection.hasRange())
@@ -345,17 +345,17 @@ func TestStickyWorkSelectionKeepsInsetStable(t *testing.T) {
 func TestStickyWorkScrollbarReachesBottomReserve(t *testing.T) {
 	m := stickyFixture(t, 8, strings.Repeat("answer\n\n", 22))
 	wantBottom := m.totalScrollableHeight() - m.height
-	require.Greater(t, wantBottom, m.totalHeight-m.height, "fixture needs a nonzero sticky bottom reserve")
+	require.Greater(t, wantBottom, m.render.totalHeight-m.height, "fixture needs a nonzero sticky bottom reserve")
 
-	m.userHasScrolled = true
+	m.viewport.userHasScrolled = true
 	m.setScrollOffset(0)
 	_ = m.View()
-	sbX := m.scrollview.ScrollbarX()
+	sbX := m.viewport.scrollview.ScrollbarX()
 	_, _ = m.handleScrollviewUpdate(tea.MouseClickMsg{X: sbX, Y: m.yPos, Button: tea.MouseLeft})
 	_, _ = m.handleScrollviewUpdate(tea.MouseMotionMsg{X: sbX, Y: m.yPos + m.height - 1, Button: tea.MouseLeft})
 	_, _ = m.handleScrollviewUpdate(tea.MouseReleaseMsg{X: sbX, Y: m.yPos + m.height - 1, Button: tea.MouseLeft})
 
-	require.Equal(t, wantBottom, m.scrollOffset)
+	require.Equal(t, wantBottom, m.viewport.scrollOffset)
 	require.True(t, m.isAtBottom())
-	require.False(t, m.userHasScrolled)
+	require.False(t, m.viewport.userHasScrolled)
 }

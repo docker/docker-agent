@@ -16,9 +16,9 @@ import (
 // selection extraction can be exercised without rendering real messages.
 func newSelectionModel(lines []string) *model {
 	m := NewScrollableView(animation.NewRuntime(), 80, 24, &service.SessionState{}).(*model)
-	m.renderedLines = lines
-	m.totalHeight = len(lines)
-	m.renderDirty = false
+	m.render.lines = lines
+	m.render.totalHeight = len(lines)
+	m.render.dirty = false
 	return m
 }
 

@@ -27,10 +27,10 @@ func TestVisibleStreamRetainsStableLinesWithoutTranscriptCopies(t *testing.T) {
 		m.AppendToLastMessage("root", chunk)
 		_ = m.View()
 	}
-	require.NotNil(t, m.activeSegments)
-	require.Greater(t, len(m.activeSegments.stable), 20)
+	require.NotNil(t, m.render.activeSegments)
+	require.Greater(t, len(m.render.activeSegments.stable), 20)
 
-	stableLen := len(m.activeSegments.stable)
+	stableLen := len(m.render.activeSegments.stable)
 	for i := range 100 {
 		chunk := fmt.Sprintf("late-%03d `code` ", i)
 		if i%8 == 7 {
@@ -39,7 +39,7 @@ func TestVisibleStreamRetainsStableLinesWithoutTranscriptCopies(t *testing.T) {
 		m.AppendToLastMessage("root", chunk)
 		_ = m.View()
 	}
-	require.NotNil(t, m.activeSegments)
-	require.GreaterOrEqual(t, len(m.activeSegments.stable), stableLen)
-	require.LessOrEqual(t, len(m.activeSegments.tail), 32, "mutable suffix remains structurally bounded")
+	require.NotNil(t, m.render.activeSegments)
+	require.GreaterOrEqual(t, len(m.render.activeSegments.stable), stableLen)
+	require.LessOrEqual(t, len(m.render.activeSegments.tail), 32, "mutable suffix remains structurally bounded")
 }

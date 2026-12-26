@@ -121,15 +121,15 @@ func (m *model) extractSelectedText() string {
 	m.updateScrollState()
 	startLine, startCol, endLine, endCol := m.selection.normalized()
 
-	if startLine < 0 || startLine >= m.totalHeight {
+	if startLine < 0 || startLine >= m.render.totalHeight {
 		return ""
 	}
-	if endLine >= m.totalHeight {
-		endLine = m.totalHeight - 1
+	if endLine >= m.render.totalHeight {
+		endLine = m.render.totalHeight - 1
 	}
 
 	var selected []string
-	for i := startLine; i <= endLine && i < m.totalHeight; i++ {
+	for i := startLine; i <= endLine && i < m.render.totalHeight; i++ {
 		plainLine := ansi.Strip(m.renderedLine(i))
 		from, to := 0, ansi.StringWidth(plainLine)
 		if i == startLine {
@@ -216,11 +216,11 @@ func (m *model) copySelectionToClipboard() tea.Cmd {
 
 // copySelectedMessageToClipboard copies the content of the selected message to clipboard
 func (m *model) copySelectedMessageToClipboard() tea.Cmd {
-	if m.selectedMessageIndex < 0 || m.selectedMessageIndex >= len(m.messages) {
+	if m.focus.selectedIndex < 0 || m.focus.selectedIndex >= len(m.messages) {
 		return nil
 	}
 
-	msg := m.messages[m.selectedMessageIndex]
+	msg := m.messages[m.focus.selectedIndex]
 	content := msg.Content
 
 	if content == "" {

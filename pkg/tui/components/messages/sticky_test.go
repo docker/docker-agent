@@ -39,7 +39,7 @@ func TestStickyUserMessagePinsFirstLineWhenScrolledAway(t *testing.T) {
 
 	assert.Contains(t, first, "↑ first question")
 	assert.NotContains(t, first, "second line")
-	assert.Equal(t, m.contentWidth(), ansi.StringWidth(m.stickyUserMessageRow(m.scrollOffset)))
+	assert.Equal(t, m.contentWidth(), ansi.StringWidth(m.stickyUserMessageRow(m.viewport.scrollOffset)))
 }
 
 func TestStickyUserMessageTruncatesLongFirstLine(t *testing.T) {
@@ -49,7 +49,7 @@ func TestStickyUserMessageTruncatesLongFirstLine(t *testing.T) {
 	m.setScrollOffset(m.totalScrollableHeight())
 	m.View()
 
-	row := m.stickyUserMessageRow(m.scrollOffset)
+	row := m.stickyUserMessageRow(m.viewport.scrollOffset)
 	require.NotEmpty(t, row)
 	assert.Equal(t, m.contentWidth(), ansi.StringWidth(row))
 	assert.Contains(t, ansi.Strip(row), stickyEllipsis)
@@ -62,7 +62,7 @@ func TestStickyUserMessageHiddenWhileUserMessageStillVisible(t *testing.T) {
 
 	m.setScrollOffset(1)
 	m.View()
-	assert.Empty(t, m.stickyUserMessageRow(m.scrollOffset), "a partially visible user message is not pinned")
+	assert.Empty(t, m.stickyUserMessageRow(m.viewport.scrollOffset), "a partially visible user message is not pinned")
 }
 
 func TestStickyUserMessageFollowsLatestTurn(t *testing.T) {
@@ -73,7 +73,7 @@ func TestStickyUserMessageFollowsLatestTurn(t *testing.T) {
 
 	m.setScrollOffset(m.totalScrollableHeight())
 	m.View()
-	row := ansi.Strip(m.stickyUserMessageRow(m.scrollOffset))
+	row := ansi.Strip(m.stickyUserMessageRow(m.viewport.scrollOffset))
 	assert.Contains(t, row, "new question")
 	assert.NotContains(t, row, "old question")
 }
@@ -92,7 +92,7 @@ func TestStickyUserMessageYieldsToNextUserMessageAtTop(t *testing.T) {
 	}
 	require.Positive(t, next)
 
-	startLine := m.lineOffsets[next]
+	startLine := m.render.lineOffsets[next]
 	assert.Contains(t, ansi.Strip(m.stickyUserMessageRow(startLine-3)), "old question")
 	assert.Empty(t, m.stickyUserMessageRow(startLine), "incoming user message takes over the top")
 }
@@ -107,7 +107,7 @@ func TestStickyUserMessageCanBeDisabled(t *testing.T) {
 	m.setScrollOffset(m.totalScrollableHeight())
 	view := m.View()
 
-	assert.Empty(t, m.stickyUserMessageRow(m.scrollOffset))
+	assert.Empty(t, m.stickyUserMessageRow(m.viewport.scrollOffset))
 	assert.NotContains(t, ansi.Strip(strings.Split(view, "\n")[0]), "↑ question")
 }
 
@@ -118,7 +118,7 @@ func TestStickyUserMessageClickJumpsToMessage(t *testing.T) {
 	m.View()
 	m.setScrollOffset(m.totalScrollableHeight())
 	m.View()
-	require.Contains(t, ansi.Strip(m.stickyUserMessageRow(m.scrollOffset)), "new question")
+	require.Contains(t, ansi.Strip(m.stickyUserMessageRow(m.viewport.scrollOffset)), "new question")
 
 	target := -1
 	for i, msg := range m.messages {
@@ -129,14 +129,14 @@ func TestStickyUserMessageClickJumpsToMessage(t *testing.T) {
 	require.GreaterOrEqual(t, target, 0)
 
 	_, _ = m.Update(tea.MouseClickMsg{X: 5, Y: m.yPos + 1, Button: tea.MouseLeft})
-	assert.Equal(t, m.totalScrollableHeight()-m.height, m.scrollOffset, "clicking below the pinned row must not jump")
+	assert.Equal(t, m.totalScrollableHeight()-m.height, m.viewport.scrollOffset, "clicking below the pinned row must not jump")
 
 	_, _ = m.Update(tea.MouseClickMsg{X: 5, Y: m.yPos, Button: tea.MouseLeft})
-	assert.Equal(t, m.lineOffsets[target], m.scrollOffset)
-	assert.True(t, m.userHasScrolled)
+	assert.Equal(t, m.render.lineOffsets[target], m.viewport.scrollOffset)
+	assert.True(t, m.viewport.userHasScrolled)
 
 	m.View()
-	assert.Empty(t, m.stickyUserMessageRow(m.scrollOffset), "pin disappears once the message is on screen")
+	assert.Empty(t, m.stickyUserMessageRow(m.viewport.scrollOffset), "pin disappears once the message is on screen")
 }
 
 func TestStickyUserMessageClickIgnoredWithoutPin(t *testing.T) {

@@ -52,12 +52,12 @@ func TestCodeBlockCopyIconsAreNeverDead(t *testing.T) {
 			m := NewScrollableView(animation.NewRuntime(), 80, 40, &service.SessionState{}).(*model)
 			m.SetSize(80, 40)
 			tc.setup(m)
-			m.renderDirty = true
+			m.render.dirty = true
 			m.View()
 			m.ensureAllItemsRendered()
 
 			found := false
-			for line, rendered := range m.renderedLines {
+			for line, rendered := range m.render.lines {
 				plain := ansi.Strip(rendered)
 				before, _, ok := strings.Cut(plain, markdown.CodeBlockCopyIcon)
 				if !ok {

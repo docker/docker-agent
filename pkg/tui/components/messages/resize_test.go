@@ -66,10 +66,10 @@ func TestMessagesResizeMatchesFullInvalidation(t *testing.T) {
 				want.SetSize(size[0], size[1])
 				want.invalidateAllItems()
 				assert.Equal(t, want.View(), got.View(), "size %v", size)
-				assert.Equal(t, want.scrollOffset, got.scrollOffset)
-				assert.Equal(t, want.totalHeight, got.totalHeight)
-				assert.Equal(t, want.bottomSlack, got.bottomSlack)
-				assert.Equal(t, want.lineOffsets, got.lineOffsets)
+				assert.Equal(t, want.viewport.scrollOffset, got.viewport.scrollOffset)
+				assert.Equal(t, want.render.totalHeight, got.render.totalHeight)
+				assert.Equal(t, want.viewport.slack.lines, got.viewport.slack.lines)
+				assert.Equal(t, want.render.lineOffsets, got.render.lineOffsets)
 			}
 		})
 	}
@@ -81,14 +81,14 @@ func TestHeightResizeRetainsMessageCache(t *testing.T) {
 	m := NewScrollableView(animation.NewRuntime(), 120, 40, &service.SessionState{}).(*model)
 	m.LoadFromSession(resizeHistory(2), nil)
 	m.View()
-	cached := m.renderedItems.Len()
+	cached := m.render.items.Len()
 	assert.Positive(t, cached)
 
 	m.SetSize(120, 30)
-	assert.Equal(t, cached, m.renderedItems.Len())
+	assert.Equal(t, cached, m.render.items.Len())
 	m.View()
 	m.SetSize(100, 30)
-	assert.Zero(t, m.renderedItems.Len())
+	assert.Zero(t, m.render.items.Len())
 }
 
 func TestHeightResizeDuringStreaming(t *testing.T) {
@@ -120,8 +120,8 @@ func TestHeightResizeDuringStreaming(t *testing.T) {
 			got.scrollToBottom()
 			want.scrollToBottom()
 			assert.Equal(t, want.View(), got.View())
-			assert.Equal(t, want.totalHeight, got.totalHeight)
-			assert.Equal(t, want.scrollOffset, got.scrollOffset)
+			assert.Equal(t, want.render.totalHeight, got.render.totalHeight)
+			assert.Equal(t, want.viewport.scrollOffset, got.viewport.scrollOffset)
 			assert.Empty(t, got.deferredTail)
 		})
 	}
