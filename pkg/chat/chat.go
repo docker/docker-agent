@@ -143,24 +143,20 @@ type Message struct {
 	// must survive hook rewrites.
 	CacheControl bool `json:"cache_control,omitempty"`
 
-	// TurnScoped marks a system message as a reminder for this turn only,
-	// resent on every request rather than part of the stable instructions.
-	// Providers that can express that (Anthropic cache_preserving_updates)
-	// send it after the conversation instead of in the top-level system
-	// prompt, so it never invalidates the cached prefix. Ignored on
-	// non-system messages so user or tool content is never promoted.
+	// PromptUpdate carries a change of the tools or effort made during the
+	// conversation, see [PromptUpdate].
 	//
 	// Same contract as CacheControl: request-assembly state that the
 	// session sets on assembled copies, strips on ingestion and keeps
 	// JSON-serialized so it survives before_llm_call hook rewrites.
-	TurnScoped bool `json:"turn_scoped,omitempty"`
+	PromptUpdate *PromptUpdate `json:"prompt_update,omitempty"`
 
 	// Unstored marks a message given for this request only: nothing may
 	// store it or replay it on a later request. A provider that records
-	// request state (Anthropic cache_preserving_updates, OpenAI WebSocket
-	// response chaining) sends the request without recording it, and an
-	// external harness, which keeps its own conversation, is not given the
-	// message. Request-assembly state, like TurnScoped.
+	// request state (OpenAI WebSocket response chaining) sends the request
+	// without recording it, and an external harness, which keeps its own
+	// conversation, is not given the message. Request-assembly state, like
+	// CacheControl.
 	Unstored bool `json:"unstored,omitempty"`
 }
 

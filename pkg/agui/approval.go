@@ -106,6 +106,15 @@ func (g *pauseGate) hold(ctx context.Context, in *hooks.Input, msgs []chat.Messa
 	if in.SessionID != g.sessionID {
 		return msgs, nil
 	}
+	g.wait(ctx)
+	return msgs, nil
+}
+
+// wait returns once the run is not paused, or ctx is done.
+func (g *pauseGate) wait(ctx context.Context) {
+	if g == nil {
+		return
+	}
 	g.mu.Lock()
 	resumed := g.resumed
 	g.mu.Unlock()
@@ -115,7 +124,6 @@ func (g *pauseGate) hold(ctx context.Context, in *hooks.Input, msgs []chat.Messa
 		case <-ctx.Done():
 		}
 	}
-	return msgs, nil
 }
 
 // pendingApproval is a tool call that needs approval.

@@ -74,8 +74,11 @@ func (c *Client) responseAdapter(ctx context.Context, stream responseEventStream
 		}
 	}
 	adapter.preserveOutput = c.preservesResponseState()
-	if c.cacheDiagnosticsEnabled() {
-		adapter.onResponseDone = func(response responses.Response) { logCacheDiagnostics(ctx, response) }
+	adapter.onResponseDone = func(response responses.Response) {
+		logDroppedReasoning(ctx, response)
+		if c.cacheDiagnosticsEnabled() {
+			logCacheDiagnostics(ctx, response)
+		}
 	}
 	return adapter
 }
@@ -188,6 +191,16 @@ func (c *Client) filterToolSearchHistory(input []responses.ResponseInputItemUnio
 		return item.OfToolSearchCall != nil && item.OfToolSearchCall.Execution == "server" ||
 			item.OfToolSearchOutput != nil && item.OfToolSearchOutput.Execution == responses.ResponseToolSearchOutputItemParamExecutionServer
 	})
+}
+
+// logDroppedReasoning reports replayed reasoning the API left out. Older
+// models only use the current turn's, so turn_boundary is not worth a warning.
+func logDroppedReasoning(ctx context.Context, response responses.Response) {
+	for _, dropped := range response.InputTransformations {
+		if dropped.Reason != "turn_boundary" {
+			slog.WarnContext(ctx, "OpenAI dropped replayed reasoning", "id", dropped.ID, "reason", dropped.Reason)
+		}
+	}
 }
 
 func logCacheDiagnostics(ctx context.Context, response responses.Response) {

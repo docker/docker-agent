@@ -33,6 +33,7 @@ models:
     task_budget: int|object # Optional: total task token budget (Anthropic)
     parallel_tool_calls: boolean # Optional: allow parallel tool calls. Omit to use the provider/API default.
     track_usage: boolean # Optional: track token usage
+    cache_stable_prompts: boolean # Optional: append prompt changes instead of rewriting the prompt
     routing: [list] # Optional: rule-based model routing
     capabilities: # Optional: override attachment (input) capabilities
       image: boolean # Optional: whether the model accepts image attachments
@@ -119,6 +120,7 @@ agents:
 | `task_budget`         | int/object | ✗        | Total token budget for an agentic task (Anthropic only). See [Task Budget](#task-budget). |
 | `parallel_tool_calls` | boolean    | ✗        | Allow model to call multiple tools at once. When omitted, Docker Agent leaves the setting unset so the selected provider or API can apply its own default. |
 | `track_usage`         | boolean    | ✗        | Track and report token usage for this model                                           |
+| `cache_stable_prompts` | boolean  | ✗        | Keep the start of the prompt unchanged and append later changes. See [Cache-Stable Prompts](#cache-stable-prompts). |
 | `routing`             | array      | ✗        | Rule-based routing to different models. See [Model Routing](../routing/index.md). |
 | `capabilities`        | object     | ✗        | Override attachment (input) capabilities for this model. See [Attachment Capability Overrides](#attachment-capability-overrides). |
 | `output_capabilities` | object     | ✗        | Override generative output capabilities for this model, e.g. image generation. Omitted flags are detected from models.dev; explicit values take precedence. Cannot be combined with `first_available`. See [Output Capabilities](#output-capabilities). |
@@ -658,6 +660,45 @@ Like other inheritable model settings, `task_budget` can also be declared on a
 inherited by every model that references that provider.
 
 See [`examples/task_budget.yaml`](https://github.com/docker/docker-agent/blob/main/examples/task_budget.yaml) for a complete example.
+
+## Cache-Stable Prompts
+
+Providers cache a prompt from its start, so a new date, git status or tool
+makes them read the whole conversation again. Claude models that check thinking
+prefixes and GPT-6.2 and later also drop the earlier reasoning. With
+`cache_stable_prompts`, the conversation keeps the prompt it started with, and
+what changes later is appended where it happened:
+
+```yaml
+models:
+  opus:
+    provider: anthropic
+    model: claude-opus-5-6
+    cache_stable_prompts: true
+```
+
+It works with every provider. Models that don't set it follow the
+[user setting](../user-settings/index.md) of the same name, which is off by
+default.
+
+| Change | Claude Opus 4.8+, Sonnet 5.6+, Fable 5+, Mythos 5+ | OpenAI GPT-5.6+ | Other models |
+| --- | --- | --- | --- |
+| Dynamic context (date, prompt files, hook output) and toolset instructions | System message in the conversation | Developer message in the conversation | User message in the conversation |
+| Tool added or removed | Native tool change | Native tool addition; a removed tool stays declared and can't be called | Current tool list with each request |
+| Effort | Native effort change (not on Opus 4.8 and Fable 5) | Native effort change (GPT-6+) | Sent with each request |
+
+The native forms are used on the Claude API, the OpenAI API and the models
+gateway. With another provider name or a `base_url`, Claude models use them only
+when the model itself sets `cache_stable_prompts: true`: the endpoint must
+support Anthropic's mid-conversation betas. OpenAI models don't use them there.
+
+Some changes start a new prompt instead, at the cost of one cache miss: another
+agent takes over, the agent's own instructions or a tool's definition change,
+the effort goes back to the model's default or changes on a model with native
+updates but no native effort change, or the conversation is compacted.
+
+The starting prompt, tool definitions and changes are stored with the session.
+Treat session exports with the same care as your configuration.
 
 ## Interleaved Thinking
 

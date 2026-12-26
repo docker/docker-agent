@@ -22,10 +22,9 @@ func assistantWithState(t *testing.T) Message {
 		}},
 	}
 	msg.AttachProviderState(&ProviderState{
-		Provider:       "anthropic",
-		MessageID:      "msg_1",
-		Content:        json.RawMessage(`[{"type":"text","text":"hello"}]`),
-		RequestContext: json.RawMessage(`{"v":1}`),
+		Provider:  "anthropic",
+		MessageID: "msg_1",
+		Content:   json.RawMessage(`[{"type":"text","text":"hello"}]`),
 	})
 	require.NotNil(t, msg.ProviderState)
 	require.NotEmpty(t, msg.ProviderState.ContentHash)
@@ -99,7 +98,6 @@ func TestProviderState_JSONRoundTrip(t *testing.T) {
 	assert.Equal(t, msg.ProviderState.Provider, decoded.ProviderState.Provider)
 	assert.Equal(t, msg.ProviderState.MessageID, decoded.ProviderState.MessageID)
 	assert.JSONEq(t, string(msg.ProviderState.Content), string(decoded.ProviderState.Content))
-	assert.JSONEq(t, string(msg.ProviderState.RequestContext), string(decoded.ProviderState.RequestContext))
 	assert.NotNil(t, decoded.ReplayableProviderState("anthropic"))
 
 	var plain Message

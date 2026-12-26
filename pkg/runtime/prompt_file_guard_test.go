@@ -169,7 +169,7 @@ func TestPromptFileGuardRetainedHistory(t *testing.T) {
 			if historical == "unavailable" {
 				sources = []session.InstructionSource{{Group: promptfiles.InstructionGroup, Available: false, SetMarker: true}}
 			}
-			messages, err := rt.messagesWithDynamicContext(t.Context(), resumed, rt.CurrentAgent(), sources, nil)
+			messages, err := rt.messagesWithDynamicContext(t.Context(), resumed, rt.CurrentAgent(), promptRequest{stable: true, sources: sources})
 			require.ErrorIs(t, err, errPromptFileRejected)
 			assert.Nil(t, messages)
 			assert.Equal(t, before, resumed.InstructionContextSnapshot())
@@ -202,7 +202,7 @@ func TestPromptFileGuardRefreshAndPolicyChanges(t *testing.T) {
 	require.NoError(t, rt.sessionStore.AddSession(t.Context(), sess))
 	assemble := func() ([]chat.Message, error) {
 		observed := rt.executeTurnStartHooks(t.Context(), sess, rt.CurrentAgent(), nil)
-		return rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), observed.sources, observed.legacyMessages())
+		return rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), promptRequest{stable: true, sources: observed.sources, legacyExtras: observed.legacyMessages()})
 	}
 	_, err := assemble()
 	require.NoError(t, err)
@@ -231,7 +231,10 @@ func TestPromptFileGuardLegacyDoesNotReplayStoredHistory(t *testing.T) {
 	sess := session.New()
 	sess.PrepareInstructionContext([]session.InstructionSource{promptSource("old")})
 	require.NoError(t, rt.sessionStore.AddSession(t.Context(), sess))
-	messages, err := rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), []session.InstructionSource{promptSource("new")}, []chat.Message{{Role: chat.MessageRoleSystem, Content: "new"}})
+	messages, err := rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), promptRequest{
+		sources:      []session.InstructionSource{promptSource("new")},
+		legacyExtras: []chat.Message{{Role: chat.MessageRoleSystem, Content: "new"}},
+	})
 	require.NoError(t, err)
 	assert.Nil(t, sess.InstructionContextSnapshot())
 	for _, msg := range messages {
@@ -362,16 +365,16 @@ func TestPromptFileGuardCompactionDuringCheck(t *testing.T) {
 		return &hooks.Output{Continue: new(true)}, nil
 	})
 	require.NoError(t, rt.sessionStore.AddSession(t.Context(), sess))
-	messages, err := rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), []session.InstructionSource{promptSource("next")}, nil)
+	messages, err := rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), promptRequest{stable: true, sources: []session.InstructionSource{promptSource("next")}})
 	require.NoError(t, err)
 	assert.Contains(t, strings.Join(checked, "\n"), "current")
-	assert.Equal(t, "current", sess.InstructionContextSnapshot().Initial["file"].Content)
+	assert.Equal(t, "next", sess.InstructionContextSnapshot().Initial["file"].Content, "the prompt after a compaction starts from the latest values")
 	assert.Equal(t, "next", sess.InstructionContextSnapshot().Current["file"].Content)
 	var sent strings.Builder
 	for _, msg := range messages {
 		sent.WriteString(msg.Content)
 	}
-	assert.Contains(t, sent.String(), "current")
+	assert.NotContains(t, sent.String(), "current", "a superseded value is not sent after a compaction")
 	assert.Contains(t, sent.String(), "next")
 }
 

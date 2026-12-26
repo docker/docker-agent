@@ -336,6 +336,10 @@ type LocalRuntime struct {
 	// Read-only after construction.
 	transforms []registeredTransform
 
+	// instructions is populated by [WithInstructions]. Read-only after
+	// construction.
+	instructions []InstructionProvider
+
 	// responseCacheBypass reports the sessions kept out of the response
 	// cache; nil keeps none out.
 	responseCacheBypass func(sessionID string) bool

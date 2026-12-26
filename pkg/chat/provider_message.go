@@ -31,11 +31,6 @@ type ProviderState struct {
 	// valid while it still matches: a hook rewrite or user edit of the
 	// visible message must not resurrect the stale raw content.
 	ContentHash string `json:"content_hash,omitempty"`
-	// RequestContext is provider-private state about the request that
-	// produced this response (e.g. Anthropic's cache-preserving update log).
-	// Unlike Content it stays meaningful when the visible message is edited,
-	// so readers check Provider only, not ContentHash.
-	RequestContext json.RawMessage `json:"request_context,omitempty"`
 }
 
 // VisibleContentHash fingerprints the message fields hooks and users can
@@ -111,10 +106,11 @@ func (m *Message) HasOwnRawContent(provider string) bool {
 
 // ActiveToolLoopStart returns the index of the first message after the last
 // user message: the assistant turns and tool results of the tool loop the
-// next request continues.
+// next request continues. A prompt update made during the loop is not a user
+// message.
 func ActiveToolLoopStart(messages []Message) int {
 	for i, msg := range slices.Backward(messages) {
-		if msg.Role == MessageRoleUser {
+		if msg.Role == MessageRoleUser && !msg.IsPromptUpdate() {
 			return i + 1
 		}
 	}
@@ -131,7 +127,6 @@ func (s *ProviderState) Clone() *ProviderState {
 		clone.CacheDiagnostics = &d
 	}
 	clone.Content = slices.Clone(s.Content)
-	clone.RequestContext = slices.Clone(s.RequestContext)
 	return &clone
 }
 

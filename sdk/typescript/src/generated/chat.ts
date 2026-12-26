@@ -38,7 +38,7 @@ export interface ChatMessage {
   unpriced?: boolean;
   finish_reason?: FinishReason;
   cache_control?: boolean;
-  turn_scoped?: boolean;
+  prompt_update?: PromptUpdate;
   unstored?: boolean;
 }
 
@@ -46,7 +46,6 @@ export interface ChatMessage {
 export interface CompactionResult {
   summary: string;
   block?: unknown;
-  request_context?: unknown;
   provider: string;
   model?: string;
   usage: Usage;
@@ -112,6 +111,13 @@ export interface OpenAIResponse {
   output?: unknown[];
 }
 
+/** Go: pkg/chat/prompt_update.go PromptUpdate */
+export interface PromptUpdate {
+  tools_added?: Tool[];
+  tools_removed?: string[];
+  effort?: string;
+}
+
 /** Go: pkg/chat/provider_message.go ProviderState */
 export interface ProviderState {
   provider: string;
@@ -121,7 +127,6 @@ export interface ProviderState {
   cache_diagnostics?: CacheDiagnostics;
   content: unknown;
   content_hash?: string;
-  request_context?: unknown;
 }
 
 /** Go: pkg/chat/chat.go Usage */

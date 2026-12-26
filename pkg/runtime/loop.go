@@ -664,6 +664,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		slog.DebugContext(ctx, "Starting conversation loop iteration", "agent", a.Name())
 
 		model := a.Model(ctx)
+		stablePrompts := cacheStablePrompts(model)
 
 		// Per-tool model routing: use a cheaper model for this turn
 		// if the previous tool calls specified one, then reset.
@@ -756,7 +757,7 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 		// runtime took. ctrl drives the outer for-loop's
 		// continue-or-exit decision.
 		ctrl := r.runTurn(ctx, &turn{
-			sess: sess, a: a, m: m, model: model, modelID: modelID, contextLimit: contextLimit,
+			sess: sess, a: a, m: m, model: model, stablePrompts: stablePrompts, modelID: modelID, contextLimit: contextLimit,
 			sessionSpan: sessionSpan, agentTools: agentTools, ls: ls, events: sink, rec: rec,
 		}, from, answer)
 		from, answer = phaseModel, nil
@@ -891,16 +892,19 @@ const (
 // turn is what one pass of the loop works with: the agent it runs, what that
 // agent runs with, and where its events go.
 type turn struct {
-	sess         *session.Session
-	a            *agent.Agent
-	m            *modelsdev.Model
-	model        provider.Provider
-	modelID      modelsdev.ID
-	contextLimit int64
-	sessionSpan  trace.Span
-	agentTools   []tools.Tool
-	ls           *loopState
-	events       EventSink
+	sess  *session.Session
+	a     *agent.Agent
+	m     *modelsdev.Model
+	model provider.Provider
+	// stablePrompts follows the agent's own model, so a per-tool model used
+	// for one turn doesn't discard the conversation's prefix.
+	stablePrompts bool
+	modelID       modelsdev.ID
+	contextLimit  int64
+	sessionSpan   trace.Span
+	agentTools    []tools.Tool
+	ls            *loopState
+	events        EventSink
 	// rec is the record kept of the run, if one is.
 	rec *runRecord
 	// takenUp says the turn is entered past its model step, by a run that
@@ -1064,10 +1068,14 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// Pending tool-mode structured-output reminder rides with the transient
 	// system extras: threaded per call, never persisted as a user message.
 	reminderMsgs := ls.structuredOutputReminderMessages()
-	legacyExtras := slices.Concat(ls.SessionStartLegacyMsgs, ls.UserPromptMsgs, turnStartMsgs.legacyMessages(), reminderMsgs)
+	embedder := r.embedderInstructions(ctx, sess)
+	legacyExtras := slices.Concat(ls.SessionStartLegacyMsgs, ls.UserPromptMsgs, turnStartMsgs.legacyMessages(), reminderMsgs, embedder.legacyMessages())
 	sources := instructionSources(ls.SessionStartMsgs, ls.UserPromptMsgs, turnStartMsgs, ls.SessionStartSources...)
 	sources = append(sources, instructionSource("runtime/structured-output", "structured-output reminder", reminderMsgs))
-	messages, err := r.messagesWithDynamicContext(ctx, sess, a, sources, legacyExtras)
+	sources = append(sources, embedder.sources...)
+	messages, err := r.messagesWithDynamicContext(ctx, sess, a, promptRequest{
+		stable: t.stablePrompts, model: model, tools: agentTools, sources: sources, legacyExtras: legacyExtras,
+	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, turnExit, turnEndReasonCanceled

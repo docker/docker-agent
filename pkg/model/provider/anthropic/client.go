@@ -66,9 +66,7 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, env environment.Pro
 		return nil, err
 	}
 
-	if err := validateCachePreservingUpdates(cfg); err != nil {
-		return nil, err
-	}
+	warnRemovedOptions(cfg)
 	if err := validateSpeed(cfg); err != nil {
 		slog.ErrorContext(ctx, "Anthropic client creation failed", "error", err)
 		return nil, err
@@ -178,9 +176,7 @@ func NewClientFromFactoryWithOptions(ctx context.Context, cfg *latest.ModelConfi
 
 	// Apply options before invoking the factory so option side effects keep
 	// their pre-refactor ordering relative to credential discovery.
-	if err := validateCachePreservingUpdates(cfg); err != nil {
-		return nil, err
-	}
+	warnRemovedOptions(cfg)
 	if err := validateSpeed(cfg); err != nil {
 		return nil, err
 	}
@@ -280,13 +276,13 @@ func (c *Client) CreateChatCompletionStream(
 		c.ModelOptions.StructuredOutput() != nil ||
 		!c.ModelConfig.TaskBudget.IsZero() || c.thinkingBindingBehavior() != "" ||
 		c.progressUpdatesEnabled() ||
-		cacheDiagnosticsEnabled(c.ModelConfig.ProviderOpts) || cachePreservingUpdatesEnabled(c.ModelConfig.ProviderOpts) || c.hasNativeCompaction(messages) ||
+		cacheDiagnosticsEnabled(c.ModelConfig.ProviderOpts) || c.planPromptUpdates(messages) != nil || c.hasNativeCompaction(messages) ||
 		c.serverSideFallbacksEnabled() ||
 		fastModeEnabled(c.ModelConfig.ProviderOpts) {
 		return c.createBetaStream(ctx, client, messages, requestTools, maxTokens)
 	}
 
-	requestTools = c.toolsWithSupportedDeferral(ctx, requestTools, messages)
+	messages, requestTools, _ = c.prepareRequest(ctx, messages, requestTools)
 	allTools, err := convertTools(requestTools)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to convert tools for Anthropic request", "error", err)

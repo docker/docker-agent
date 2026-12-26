@@ -37,7 +37,7 @@ func (c *Client) createBetaStream(
 		return nil, err
 	}
 
-	requestTools = c.toolsWithSupportedDeferral(ctx, requestTools, messages)
+	messages, requestTools, plan := c.prepareRequest(ctx, messages, requestTools)
 	allTools, err := convertBetaTools(requestTools)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to convert tools for Anthropic Beta request", "error", err)
@@ -65,8 +65,6 @@ func (c *Client) createBetaStream(
 		}
 	}
 
-	sys, transient := c.betaSystemContext(messages)
-
 	betas := []anthropic.AnthropicBeta{"fine-grained-tool-streaming-2025-05-14"}
 	// Requests reach this path for other reasons (fallbacks, structured
 	// output, ...); an explicit interleaved_thinking: false still holds.
@@ -77,7 +75,7 @@ func (c *Client) createBetaStream(
 	params := anthropic.BetaMessageNewParams{
 		Model:     c.ModelConfig.Model,
 		MaxTokens: maxTokens,
-		System:    sys,
+		System:    extractBetaSystemBlocks(messages),
 		Messages:  converted,
 		Tools:     allTools,
 		Betas:     betas,
@@ -145,14 +143,7 @@ func (c *Client) createBetaStream(
 	if c.hasNativeCompaction(messages) {
 		params.Betas = append(params.Betas, nativeCompactionBeta)
 	}
-	var requestContext json.RawMessage
-	if c.recordsConversationUpdates(messages) {
-		updates, err := applyConversationUpdates(ctx, c.ModelConfig.Model, &params, messages, transient)
-		if err != nil {
-			return nil, err
-		}
-		requestContext = updates.RequestContext
-	}
+	plan.apply(&params)
 	requestOpts := contentModeOptions(ctx)
 	if c.ModelOptions.GeneratingTitle() {
 		requestOpts = append(requestOpts, option.WithMaxRetries(0))
@@ -160,7 +151,6 @@ func (c *Client) createBetaStream(
 	stream := client.Beta.Messages.NewStreaming(ctx, params, requestOpts...)
 	trackUsage := c.TrackUsageEnabled()
 	ad := c.newBetaStreamAdapter(stream, trackUsage)
-	ad.requestContext = requestContext
 	if c.serverSideFallbacksEnabled() {
 		ad.fallbackModels = fallbackTargets(c.ModelConfig.ProviderOpts)
 	}

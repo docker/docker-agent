@@ -438,7 +438,7 @@ func (s *server) handleRun(c echo.Context) error {
 		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
 	}
 	if state != nil {
-		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
+		opts = append(opts, runtime.WithInstructions(state.instructions(sess.ID, gate)))
 	}
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)

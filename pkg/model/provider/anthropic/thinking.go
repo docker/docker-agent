@@ -401,6 +401,16 @@ func (c *Client) thinkingBudget() *latest.ThinkingBudget {
 	return nil
 }
 
+// requestEffort returns the output_config.effort of the request, empty when it
+// carries none.
+func (c *Client) requestEffort() string {
+	if !c.sendsEffort() {
+		return ""
+	}
+	level, _ := anthropicThinkingEffort(c.resolveThinkingBudget())
+	return level
+}
+
 // requestThinks reports whether the request sends, or defaults to, thinking.
 func (c *Client) requestThinks() bool {
 	budget := c.resolveThinkingBudget()

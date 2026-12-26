@@ -182,6 +182,27 @@ models:
 
 See [`examples/websocket_transport.yaml`](https://github.com/docker/docker-agent/blob/main/examples/websocket_transport.yaml) for a complete example.
 
+## Cache-Stable Prompts
+
+Set [`cache_stable_prompts: true`](../../configuration/models/index.md#cache-stable-prompts)
+on the model to append changes to the conversation instead of rewriting the
+prompt. On GPT-5.6 and later, Docker Agent uses the forms OpenAI recommends to
+[keep the prefix unchanged](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged):
+
+- Changed context and instructions become a `developer` message.
+- A new tool becomes an `additional_tools` item. A removed tool stays declared,
+  and `tool_choice` limits the model to the tools that are left.
+- An effort change becomes a `configuration_update` item on GPT-6 and later.
+
+This needs the Responses API on OpenAI's own endpoint, without
+`native_tool_search`. Elsewhere, including the `chatgpt` provider and custom
+`base_url` endpoints, context changes are sent as user messages and the current
+tools and effort with each request.
+
+GPT-6.2 and later drop replayed reasoning when the prefix changes, so use it
+together with [`preserve_reasoning`](#reasoning-state-preservation). Dropped
+reasoning is logged as a warning.
+
 ## Prompt Cache Diagnostics
 
 Enable `provider_opts.cache_diagnostics` to compare a response's cache reuse with
