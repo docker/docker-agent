@@ -207,6 +207,9 @@ func (f *debugFlags) runDebugToolsetsCommand(cmd *cobra.Command, args []string) 
 		}
 
 		agentTools, err := agent.ToolsWithCatalog(ctx)
+		for _, warning := range agent.DrainWarnings() {
+			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: agent %s: %s\n", agent.Name(), warning)
+		}
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to query tools", "name", agent.Name(), "error", err)
 			continue
