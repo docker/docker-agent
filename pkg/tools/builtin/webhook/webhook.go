@@ -3,6 +3,7 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,11 +11,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/docker/docker-agent/pkg/backoff"
@@ -106,6 +110,7 @@ type verdict int
 const (
 	delivered verdict = iota
 	transient
+	unconfirmed // retried too, but the server may have received the message
 	permanent
 )
 
@@ -122,8 +127,7 @@ type ToolSet struct {
 	sleep func(ctx context.Context, d time.Duration) bool
 
 	mu       sync.Mutex
-	rt       tools.Runtime
-	recent   map[string]time.Time
+	recent   map[string]time.Time // when it was delivered, zero until then
 	lastSent time.Time
 
 	cancels []context.CancelFunc
@@ -185,72 +189,73 @@ func (t *ToolSet) send(ctx context.Context, args SendArgs, rt tools.Runtime) (*t
 		return tools.ResultError("Error: message is required."), nil
 	}
 
-	now := t.now()
-	if t.isDuplicate(args, now) {
-		return tools.ResultSuccess("Suppressed: an identical message was already delivered to the " +
-			normalizeProvider(t.cfg.Provider) + " webhook within the last " + t.dedupeWindow.String() + "."), nil
+	if refused := t.admit(args); refused != nil {
+		return refused, nil
 	}
-	if wait, limited := t.rateLimited(now); limited {
-		return tools.ResultError(fmt.Sprintf(
-			"Error: rate limited; wait %s before sending another notification.", wait.Round(time.Millisecond),
-		)), nil
-	}
-	t.markSent(args, now)
 
 	if rt != nil && rt.Supports(tools.CapabilityRecall) {
-		t.setRuntime(rt)
 		bg, cancel, ok := t.deliveryContext(ctx)
 		if ok {
+			id := rand.Text()[:8]
 			t.wg.Go(func() {
 				defer cancel()
-				if msg, failed := t.deliver(bg, args); failed {
-					t.recall(bg, msg)
+				msg, _, failed := t.deliver(bg, args)
+				t.finish(args, failed)
+				if failed {
+					// Another agent may read this: leave out the message, which can be
+					// private, and the server's answer, which can repeat it.
+					if err := rt.Recall(bg, fmt.Sprintf("⚠️ %s (delivery %s)", msg, id)); err != nil {
+						slog.WarnContext(bg, "Failed to enqueue webhook delivery-failure recall", "error", err)
+					}
 				}
 			})
 			return tools.ResultSuccess(fmt.Sprintf(
-				"Queued delivery to the %s webhook. You will only be notified if it ultimately fails.",
-				normalizeProvider(t.cfg.Provider),
+				"Queued delivery %s to the %s webhook. You will only be notified if it ultimately fails.",
+				id, normalizeProvider(t.cfg.Provider),
 			)), nil
 		}
 		cancel()
 	}
 
-	msg, failed := t.deliver(ctx, args)
+	msg, detail, failed := t.deliver(ctx, args)
+	t.finish(args, failed)
 	if failed {
-		return tools.ResultError(msg), nil
+		return tools.ResultError(msg + "\n" + detail), nil
 	}
 	return tools.ResultSuccess(msg), nil
 }
 
-func (t *ToolSet) deliver(ctx context.Context, args SendArgs) (string, bool) {
+// deliver returns the outcome and, for a failure, what the last attempt reported.
+func (t *ToolSet) deliver(ctx context.Context, args SendArgs) (msg, detail string, failed bool) {
 	provider := normalizeProvider(t.cfg.Provider)
 	var (
-		lastErr    string
-		retryAfter time.Duration
+		reason, warning string
+		retryAfter      time.Duration
 	)
 
 	for attempt := range t.maxAttempts {
 		if attempt > 0 {
 			if !t.sleep(ctx, t.retryDelay(attempt, retryAfter)) {
-				return fmt.Sprintf("Delivery to the %s webhook was cancelled after %d attempt(s): %s",
-					provider, attempt, lastErr), true
+				return fmt.Sprintf("Delivery to the %s webhook was cancelled after %d attempt(s): %s.%s",
+					provider, attempt, reason, warning), detail, true
 			}
 		}
 
-		v, ra, detail := t.attempt(ctx, args)
-		retryAfter = ra
+		var v verdict
+		v, retryAfter, reason, detail = t.attempt(ctx, args)
 		switch v {
 		case delivered:
 			return fmt.Sprintf("Delivered to the %s webhook (attempt %d/%d).",
-				provider, attempt+1, t.maxAttempts), false
+				provider, attempt+1, t.maxAttempts), "", false
 		case permanent:
-			return fmt.Sprintf("Delivery to the %s webhook failed permanently: %s", provider, detail), true
+			return fmt.Sprintf("Delivery to the %s webhook failed permanently: %s.%s", provider, reason, warning), detail, true
+		case unconfirmed:
+			warning = " The server may have received the message: sending it again can duplicate it."
 		case transient:
-			lastErr = detail
 		}
 	}
-	return fmt.Sprintf("Delivery to the %s webhook failed after %d attempt(s): %s",
-		provider, t.maxAttempts, lastErr), true
+	return fmt.Sprintf("Delivery to the %s webhook failed after %d attempt(s): %s.%s",
+		provider, t.maxAttempts, reason, warning), detail, true
 }
 
 func (t *ToolSet) retryDelay(attempt int, retryAfter time.Duration) time.Duration {
@@ -263,15 +268,17 @@ func (t *ToolSet) retryDelay(attempt int, retryAfter time.Duration) time.Duratio
 	return backoff.Calculate(attempt)
 }
 
-func (t *ToolSet) attempt(ctx context.Context, args SendArgs) (verdict, time.Duration, string) {
+// attempt returns a short reason, and a detail that can hold parts of the message.
+func (t *ToolSet) attempt(ctx context.Context, args SendArgs) (v verdict, retryAfter time.Duration, reason, detail string) {
+	const invalid = "invalid configuration"
 	endpoint := t.expander.Expand(ctx, t.cfg.URL, nil)
 	if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return permanent, 0, "configured url is not a valid http(s) URL"
+		return permanent, 0, invalid, "configured url is not a valid http(s) URL"
 	}
 
 	body, err := buildPayload(normalizeProvider(t.cfg.Provider), args.Message, args.Value2, args.Value3, t.cfg.ChatID)
 	if err != nil {
-		return permanent, 0, err.Error()
+		return permanent, 0, invalid, err.Error()
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
@@ -279,9 +286,9 @@ func (t *ToolSet) attempt(ctx context.Context, args SendArgs) (verdict, time.Dur
 		// http.NewRequestWithContext may return a *url.Error; its Error() string embeds
 		// the full request URL which may contain secrets.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			return permanent, 0, urlErr.Err.Error()
+			return permanent, 0, invalid, urlErr.Err.Error()
 		}
-		return permanent, 0, err.Error()
+		return permanent, 0, invalid, err.Error()
 	}
 	req.Header.Set("Content-Type", "application/json")
 	useragent.SetIdentity(req)
@@ -289,27 +296,36 @@ func (t *ToolSet) attempt(ctx context.Context, args SendArgs) (verdict, time.Dur
 		req.Header.Set(k, v)
 	}
 
-	resp, err := t.client.Do(req)
+	var sent atomic.Bool
+	resp, err := t.client.Do(req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() { sent.Store(true) },
+	})))
 	if err != nil {
+		v = transient
+		if sent.Load() {
+			v = unconfirmed
+		}
 		// http.Client.Do returns *url.Error on network failures; its Error() string
 		// embeds the full request URL which may carry embedded secrets (e.g. Slack/Discord tokens).
 		// Unwrap to expose only the underlying cause and never the URL.
 		if urlErr, ok := errors.AsType[*url.Error](err); ok {
-			return transient, 0, "request failed: " + urlErr.Err.Error()
+			return v, 0, "no answer", "request failed: " + urlErr.Err.Error()
 		}
-		return transient, 0, "request failed: " + err.Error()
+		return v, 0, "no answer", "request failed: " + err.Error()
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxRespRead))
+	reason, detail = fmt.Sprintf("HTTP %d", resp.StatusCode), snippet(respBody)
 
 	switch {
 	case resp.StatusCode >= 200 && resp.StatusCode < 300:
-		return delivered, 0, ""
-	case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
-		return transient, parseRetryAfter(resp.Header.Get("Retry-After")),
-			fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet(respBody))
+		return delivered, 0, "", ""
+	case resp.StatusCode == http.StatusTooManyRequests:
+		return transient, parseRetryAfter(resp.Header.Get("Retry-After")), reason, detail
+	case resp.StatusCode >= 500:
+		return unconfirmed, parseRetryAfter(resp.Header.Get("Retry-After")), reason, detail
 	default:
-		return permanent, 0, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, snippet(respBody))
+		return permanent, 0, reason, detail
 	}
 }
 
@@ -337,57 +353,44 @@ func dedupeKey(args SendArgs) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (t *ToolSet) isDuplicate(args SendArgs, now time.Time) bool {
+// admit records the message as pending, or returns why it must not be sent now.
+func (t *ToolSet) admit(args SendArgs) *tools.ToolCallResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for k, at := range t.recent {
-		if now.Sub(at) > t.dedupeWindow {
-			delete(t.recent, k)
-		}
+	now, key, provider := t.now(), dedupeKey(args), normalizeProvider(t.cfg.Provider)
+	at, known := t.recent[key]
+	if known && at.IsZero() {
+		return tools.ResultError("Error: an identical message is still being delivered to the " + provider +
+			" webhook; send it again only if you are told that it failed.")
 	}
-	at, ok := t.recent[dedupeKey(args)]
-	return ok && now.Sub(at) <= t.dedupeWindow
-}
-
-func (t *ToolSet) rateLimited(now time.Time) (time.Duration, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.lastSent.IsZero() {
-		return 0, false
+	if known && now.Sub(at) <= t.dedupeWindow {
+		return tools.ResultSuccess("Suppressed: an identical message was already delivered to the " + provider +
+			" webhook within the last " + t.dedupeWindow.String() + ".")
 	}
-	if elapsed := now.Sub(t.lastSent); elapsed < t.minInterval {
-		return t.minInterval - elapsed, true
+	if elapsed := now.Sub(t.lastSent); !t.lastSent.IsZero() && elapsed < t.minInterval {
+		return tools.ResultError(fmt.Sprintf(
+			"Error: rate limited; wait %s before sending another notification.", (t.minInterval - elapsed).Round(time.Millisecond),
+		))
 	}
-	return 0, false
-}
-
-func (t *ToolSet) markSent(args SendArgs, now time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.recent[dedupeKey(args)] = now
+	t.recent[key] = time.Time{}
 	t.lastSent = now
+	return nil
 }
 
-func (t *ToolSet) recall(ctx context.Context, message string) {
-	rt := t.runtime()
-	if rt == nil {
-		return
-	}
-	if err := rt.Recall(ctx, "⚠️ "+message); err != nil {
-		slog.WarnContext(ctx, "Failed to enqueue webhook delivery-failure recall", "error", err)
-	}
-}
-
-func (t *ToolSet) setRuntime(rt tools.Runtime) {
+// finish starts the window that suppresses duplicates of a delivered message,
+// and lets a failed one be sent again.
+func (t *ToolSet) finish(args SendArgs, failed bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	t.rt = rt
-}
-
-func (t *ToolSet) runtime() tools.Runtime {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.rt
+	now := t.now()
+	maps.DeleteFunc(t.recent, func(_ string, at time.Time) bool {
+		return !at.IsZero() && now.Sub(at) > t.dedupeWindow
+	})
+	if failed {
+		delete(t.recent, dedupeKey(args))
+	} else {
+		t.recent[dedupeKey(args)] = now
+	}
 }
 
 func (t *ToolSet) deliveryContext(callCtx context.Context) (context.Context, context.CancelFunc, bool) {
@@ -451,5 +454,6 @@ this agent. You do not choose the destination or its credentials.
 - It is fire-and-forget: the call returns immediately and you are messaged only
   if delivery ultimately fails.
 - Identical messages sent again within a short window are suppressed, and
-  notifications are rate limited, so avoid resending on your own.`
+  notifications are rate limited, so avoid resending on your own, unless you are
+  told that the delivery failed.`
 }
