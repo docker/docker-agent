@@ -246,6 +246,7 @@ remote MCP endpoints.
 | [`scrokroad.yaml`](scrokroad.yaml) | Scrokroad open-weight and uncensored model API (`scrokroad`). |
 | [`airub.yaml`](airub.yaml) | airub OpenAI-compatible API gateway (`airub`). |
 | [`fluence.yaml`](fluence.yaml) | Fluence Inference OpenAI-compatible API (`fluence`). |
+| [`gmicloud.yaml`](gmicloud.yaml) | GMI Cloud OpenAI-compatible inference API (`gmicloud`). |
 | [`inference.yaml`](inference.yaml) | Inference.net OpenAI-compatible multi-model provider (`inference`). |
 | [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
 | [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |

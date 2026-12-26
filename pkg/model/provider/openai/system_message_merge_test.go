@@ -255,6 +255,7 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
 		{"nodecode, no base_url", &latest.ModelConfig{Provider: "nodecode", Model: "nodecode-cyber-v1"}, false},
 		{"scrokroad, no base_url", &latest.ModelConfig{Provider: "scrokroad", Model: "deepseek-v4.1-flash"}, false},
+		{"gmicloud, no base_url", &latest.ModelConfig{Provider: "gmicloud", Model: "deepseek-ai/DeepSeek-V4-Flash"}, false},
 		{"fluence, no base_url", &latest.ModelConfig{Provider: "fluence", Model: "z-ai/glm-5.3-flashx"}, false},
 		{"inference, no base_url", &latest.ModelConfig{Provider: "inference", Model: "glm-5.3"}, false},
 		{"bf16, no base_url", &latest.ModelConfig{Provider: "bf16", Model: "deepseek/deepseek-v4.1-flash-uncensored-fast"}, false},
