@@ -96,7 +96,8 @@ func New(hub *protocol.Hub, backend Backend, workingDir string, trust FolderPoli
 		root.ActiveSessions = new(int64(0))
 	})
 	return &Chats{
-		hub: hub, store: store{hub: hub}, backend: backend, trust: trust, workingDir: workingDir,
+		hub: hub, store: store{hub: hub, queuedBudget: &queuedPromptBudget{limit: maxQueuedPromptBytes}},
+		backend: backend, trust: trust, workingDir: workingDir,
 		now: time.Now, runners: make(map[ahptypes.URI]*chatRunner),
 	}
 }

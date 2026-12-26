@@ -14,6 +14,7 @@ import (
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 
 	"github.com/docker/docker-agent/pkg/ahphost/protocol"
+	"github.com/docker/docker-agent/pkg/session"
 )
 
 const (
@@ -21,9 +22,25 @@ const (
 	chatScheme    = "ahp-chat:"
 
 	sessionFlags = ahptypes.SessionStatusIsRead | ahptypes.SessionStatusIsArchived
+
+	maxQueuedPromptBytes = 64 << 20
 )
 
-var errDefaultChat = errors.New("the default chat lives as long as its session")
+var (
+	errDefaultChat        = errors.New("the default chat lives as long as its session")
+	errQueuedPromptBudget = errors.New("host queued prompt byte budget exceeded")
+)
+
+// queuedPromptBudget is shared by all chats on the host and guarded by the hub lock.
+type queuedPromptBudget struct {
+	limit int64
+	used  int64
+}
+
+type queuedPrompt struct {
+	message *session.Message
+	bytes   int64
+}
 
 // sessionChannel is a session. Its summary on the root channel follows its
 // state and its chats'.
@@ -57,6 +74,9 @@ func (s *sessionChannel) Applied(tx *protocol.Tx, action ahptypes.StateAction) {
 type chatChannel struct {
 	state   *ahptypes.ChatState
 	session *sessionChannel
+	// queuedPrompts holds the materialized attachments as accepted, by pending message ID.
+	queuedPrompts map[string]queuedPrompt
+	queuedBudget  *queuedPromptBudget
 	// needed is the chat's open input published on its session, encoded, by ID.
 	needed map[string][]byte
 	// before is the summary ahead of the action being applied.
@@ -69,7 +89,39 @@ func (c *chatChannel) Snapshot() ahptypes.SnapshotState {
 
 func (c *chatChannel) Reduce(action ahptypes.StateAction) ahp.ReduceOutcome {
 	c.before = chatSummaryOf(c.state)
-	return ahp.ApplyActionToChat(c.state, action)
+	outcome := ahp.ApplyActionToChat(c.state, action)
+	if a, ok := action.Value.(*ahptypes.ChatPendingMessageRemovedAction); ok && outcome == ahp.ReduceOutcomeApplied {
+		c.forgetQueuedPrompt(a.Id)
+	}
+	return outcome
+}
+
+func (c *chatChannel) forgetQueuedPrompt(id string) {
+	c.queuedBudget.used -= c.queuedPrompts[id].bytes
+	delete(c.queuedPrompts, id)
+	if len(c.queuedPrompts) == 0 {
+		c.queuedPrompts = nil
+	}
+}
+
+func (c *chatChannel) acceptPending(id string, prompt queuedPrompt) {
+	if prompt.message == nil {
+		c.forgetQueuedPrompt(id)
+		return
+	}
+	if c.queuedPrompts == nil {
+		c.queuedPrompts = make(map[string]queuedPrompt)
+	}
+	c.queuedBudget.used += prompt.bytes - c.queuedPrompts[id].bytes
+	c.queuedPrompts[id] = prompt
+}
+
+func (c *chatChannel) dispose(tx *protocol.Tx) {
+	for _, prompt := range c.queuedPrompts {
+		c.queuedBudget.used -= prompt.bytes
+	}
+	c.queuedPrompts = nil
+	tx.Remove(c.state.Resource)
 }
 
 func (c *chatChannel) Applied(tx *protocol.Tx, _ ahptypes.StateAction) {
@@ -220,8 +272,8 @@ func (s *sessionChannel) publishSummary(tx *protocol.Tx) {
 
 // summaryChanged is the root/sessionSummaryChanged of changes, with the
 // cleared fields' explicit values.
-func summaryChanged(session ahptypes.URI, changes ahptypes.PartialSessionSummary, cleared map[string]json.RawMessage) any {
-	params := ahptypes.SessionSummaryChangedParams{Channel: ahptypes.RootResourceURI, Session: session, Changes: changes}
+func summaryChanged(sessionURI ahptypes.URI, changes ahptypes.PartialSessionSummary, cleared map[string]json.RawMessage) any {
+	params := ahptypes.SessionSummaryChangedParams{Channel: ahptypes.RootResourceURI, Session: sessionURI, Changes: changes}
 	if len(cleared) == 0 {
 		return params
 	}
@@ -234,7 +286,7 @@ func summaryChanged(session ahptypes.URI, changes ahptypes.PartialSessionSummary
 		Channel ahptypes.URI               `json:"channel"`
 		Session ahptypes.URI               `json:"session"`
 		Changes map[string]json.RawMessage `json:"changes"`
-	}{params.Channel, session, fields}
+	}{params.Channel, sessionURI, fields}
 }
 
 // summary derives the session's summary. Its activity comes from the
@@ -291,7 +343,8 @@ func (s *sessionChannel) summary(tx *protocol.Tx) ahptypes.SessionSummary {
 
 // store is the sessions' and chats' state on the hub.
 type store struct {
-	hub *protocol.Hub
+	hub          *protocol.Hub
+	queuedBudget *queuedPromptBudget
 }
 
 // addSession registers a new session and announces it on the root channel.
@@ -320,7 +373,9 @@ func (st store) removeSession(uri ahptypes.URI) ([]ahptypes.URI, error) {
 		}
 		for _, c := range s.state.Chats {
 			chats = append(chats, c.Resource)
-			tx.Remove(c.Resource)
+			if chat := chatOf(tx, c.Resource); chat != nil {
+				chat.dispose(tx)
+			}
 		}
 		tx.Remove(uri)
 		tx.Notify(ahptypes.RootResourceURI, "root/sessionRemoved", ahptypes.SessionRemovedParams{Channel: ahptypes.RootResourceURI, Session: uri})
@@ -377,7 +432,7 @@ func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, makeDefault
 			return
 		}
 		state.Movable = new(!makeDefault)
-		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s}); err != nil {
+		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s, queuedBudget: st.queuedBudget}); err != nil {
 			return
 		}
 		tx.Dispatch(sessionURI, ahptypes.StateAction{Value: &ahptypes.SessionChatAddedAction{
@@ -413,7 +468,7 @@ func (st store) removeChat(uri ahptypes.URI) error {
 		tx.Dispatch(c.session.uri, ahptypes.StateAction{Value: &ahptypes.SessionChatRemovedAction{
 			Type: ahptypes.ActionTypeSessionChatRemoved, Chat: uri,
 		}})
-		tx.Remove(uri)
+		c.dispose(tx)
 		err = nil
 	})
 	return err
@@ -479,7 +534,7 @@ func (st store) listSessions() []ahptypes.SessionSummary {
 
 // reorderChat moves a movable chat of a session right after another, or first.
 func (st store) reorderChat(chat ahptypes.URI, after *ahptypes.URI) (ahptypes.URI, error) {
-	var session ahptypes.URI
+	var sessionURI ahptypes.URI
 	err := protocol.ErrChannelNotFound
 	st.hub.Do(func(tx *protocol.Tx) {
 		c := chatOf(tx, chat)
@@ -513,21 +568,21 @@ func (st store) reorderChat(chat ahptypes.URI, after *ahptypes.URI) (ahptypes.UR
 		tx.Dispatch(c.session.uri, ahptypes.StateAction{Value: &ahptypes.SessionChatsReorderedAction{
 			Type: ahptypes.ActionTypeSessionChatsReordered, Chats: order,
 		}})
-		session, err = c.session.uri, nil
+		sessionURI, err = c.session.uri, nil
 	})
-	return session, err
+	return sessionURI, err
 }
 
 // chatSession returns the session that owns a chat.
 func (st store) chatSession(chat ahptypes.URI) (ahptypes.URI, bool) {
-	var session ahptypes.URI
+	var sessionURI ahptypes.URI
 	found := false
 	st.hub.Do(func(tx *protocol.Tx) {
 		if c := chatOf(tx, chat); c != nil {
-			session, found = c.session.uri, true
+			sessionURI, found = c.session.uri, true
 		}
 	})
-	return session, found
+	return sessionURI, found
 }
 
 // turnsThrough copies a chat's completed turns up to and including turnID,
@@ -566,8 +621,9 @@ func (st store) activeReply(chat ahptypes.URI, turnID string) string {
 
 // takeQueued starts a turn with the oldest queued message of an idle chat,
 // as the protocol asks: the message leaves the queue, then the turn starts.
-func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptypes.Message, bool) {
+func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptypes.Message, *session.Message, bool) {
 	var message ahptypes.Message
+	var prompt *session.Message
 	found := false
 	st.hub.Do(func(tx *protocol.Tx) {
 		c := chatOf(tx, chat)
@@ -579,7 +635,7 @@ func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptype
 				continue
 			}
 			id := m.Id
-			message, found = m.Message, true
+			message, prompt, found = m.Message, c.queuedPrompts[id].message, true
 			tx.Dispatch(chat, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
 				Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindQueued, Id: id,
 			}})
@@ -589,7 +645,7 @@ func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptype
 			return
 		}
 	})
-	return message, found
+	return message, prompt, found
 }
 
 // transcript renders a chat's completed turns through endTurn, or through

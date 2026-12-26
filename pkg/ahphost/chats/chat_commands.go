@@ -251,8 +251,8 @@ func modelID(m ahptypes.Message) string {
 func (cs *Chats) consumeQueued(ctx context.Context, chat ahptypes.URI) {
 	for {
 		turnID, startedAt := newTurnID(), cs.now()
-		message, ok := cs.store.takeQueued(chat, turnID, wire.Timestamp(startedAt))
-		if !ok || cs.startTurn(ctx, chat, turnID, message, startedAt) {
+		message, prompt, ok := cs.store.takeQueued(chat, turnID, wire.Timestamp(startedAt))
+		if !ok || cs.runTurn(ctx, chat, turnID, prompt, modelID(message), startedAt) {
 			return
 		}
 	}

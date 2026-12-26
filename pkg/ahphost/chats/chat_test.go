@@ -1,7 +1,13 @@
 package chats
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
@@ -9,6 +15,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/ahphost/internal/ahptest"
+	"github.com/docker/docker-agent/pkg/ahphost/internal/wire"
+	"github.com/docker/docker-agent/pkg/ahphost/protocol"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -183,6 +191,358 @@ func TestQueuedMessagesStartTurnsInOrder(t *testing.T) {
 	assert.Equal(t, []string{"first", "second", "third"}, texts)
 	assert.Empty(t, m.state.QueuedMessages)
 	assertConverged(t, client, m)
+}
+
+func setPending(t *testing.T, client *ahp.Client, chat, id string, kind ahptypes.PendingMessageKind, message ahptypes.Message) {
+	t.Helper()
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatPendingMessageSetAction{
+		Type: ahptypes.ActionTypeChatPendingMessageSet, Kind: kind, Id: id, Message: message,
+	})
+}
+
+func queuePrompt(t *testing.T, client *ahp.Client, chat, id string, message ahptypes.Message) {
+	t.Helper()
+	setPending(t, client, chat, id, ahptypes.PendingMessageKindQueued, message)
+}
+
+func userPrompt(text string, attachments ...ahptypes.MessageAttachment) ahptypes.Message {
+	return ahptypes.Message{Text: text, Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}, Attachments: attachments}
+}
+
+func openTranscriptSource(t *testing.T, client *ahp.Client) *chatMirror {
+	t.Helper()
+	const source = "ahp-chat:/source"
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: source}, nil))
+	m := mirrorChat(t, client, source)
+	startTurn(t, client, source, "s1", "source first")
+	m.until(t, turnEnded("s1"))
+	return m
+}
+
+func blockFirstTurn(release <-chan struct{}) script {
+	return func(turn *fakeTurn) {
+		if turn.text == "blocked" {
+			select {
+			case <-release:
+			case <-turn.ctx.Done():
+				return
+			}
+		}
+		echoes(turn)
+	}
+}
+
+func pendingVersion(id, text string, kind ahptypes.PendingMessageKind) func(*ahptypes.ChatState) bool {
+	return func(s *ahptypes.ChatState) bool {
+		m := pendingMessage(s, id)
+		return m != nil && m.Message.Text == text && pendingKind(*m) == kind
+	}
+}
+
+func queuedTurnEnded(turns int) func(*ahptypes.ChatState) bool {
+	return func(s *ahptypes.ChatState) bool {
+		return len(s.Turns) == turns && s.ActiveTurn == nil
+	}
+}
+
+func TestQueuedPromptKeepsTheTranscriptItWasAcceptedWith(t *testing.T) {
+	release := make(chan struct{})
+	h := startHost(t, blockFirstTurn(release))
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	source := openTranscriptSource(t, client)
+	startTurn(t, client, chat, "t1", "blocked")
+
+	msg := userPrompt("use the transcript", ahptypes.MessageAttachment{Value: &ahptypes.MessageChatAttachment{
+		Type: ahptypes.MessageAttachmentKindChat, Resource: source.state.Resource, Label: "source",
+	}})
+	msg.Model = &ahptypes.ModelSelection{Id: "smart"}
+	queuePrompt(t, client, chat, "q", msg)
+	m.until(t, pendingVersion("q", msg.Text, ahptypes.PendingMessageKindQueued))
+
+	startTurn(t, client, source.state.Resource, "s2", "source later")
+	source.until(t, turnEnded("s2"))
+	close(release)
+
+	m.until(t, queuedTurnEnded(2))
+	prompts, models, _ := h.backend.chat(0).snapshot()
+	require.Len(t, prompts, 2)
+	assert.Equal(t, "use the transcript\n\n<chat name=\"source\">\nUser: source first\nAssistant: re: source first\n</chat>", prompts[1].Message.Content)
+	assert.Equal(t, []string{"", "smart"}, models)
+	assert.Equal(t, msg, lastTurn(&m.state).Message)
+	for i, env := range m.envelopes {
+		started, ok := env.Action.Value.(*ahptypes.ChatTurnStartedAction)
+		if !ok || started.TurnId != lastTurn(&m.state).Id {
+			continue
+		}
+		require.Equal(t, new("q"), started.QueuedMessageId)
+		require.Positive(t, i)
+		removed, ok := m.envelopes[i-1].Action.Value.(*ahptypes.ChatPendingMessageRemovedAction)
+		require.True(t, ok)
+		assert.Equal(t, "q", removed.Id)
+		assert.Equal(t, ahptypes.PendingMessageKindQueued, removed.Kind)
+		assertConverged(t, client, m)
+		return
+	}
+	t.Fatal("missing queued turn start")
+}
+
+func TestQueuedPromptOutlivesItsSourceChat(t *testing.T) {
+	for _, dispose := range []bool{false, true} {
+		name := "truncate"
+		if dispose {
+			name = "dispose"
+		}
+		t.Run(name, func(t *testing.T) {
+			release := make(chan struct{})
+			h := startHost(t, blockFirstTurn(release))
+			client, _ := h.Connect(t)
+			chat := createSession(t, client)
+			m := mirrorChat(t, client, chat)
+			source := openTranscriptSource(t, client)
+			startTurn(t, client, chat, "t1", "blocked")
+
+			msg := userPrompt("use the saved turn", ahptypes.MessageAttachment{Value: &ahptypes.MessageChatAttachment{
+				Type: ahptypes.MessageAttachmentKindChat, Resource: source.state.Resource, Label: "source", EndTurn: new("s1"),
+			}})
+			queuePrompt(t, client, chat, "q", msg)
+			m.until(t, pendingVersion("q", msg.Text, ahptypes.PendingMessageKindQueued))
+			if dispose {
+				require.NoError(t, client.Request(t.Context(), "disposeChat", ahptypes.DisposeChatParams{Channel: source.state.Resource}, nil))
+			} else {
+				ahptest.Dispatch(t, client, source.state.Resource, &ahptypes.ChatTruncatedAction{Type: ahptypes.ActionTypeChatTruncated})
+				source.until(t, func(s *ahptypes.ChatState) bool { return len(s.Turns) == 0 })
+			}
+			close(release)
+
+			m.until(t, queuedTurnEnded(2))
+			require.Equal(t, ahptypes.TurnStateComplete, lastTurn(&m.state).State)
+			prompts, _, _ := h.backend.chat(0).snapshot()
+			require.Len(t, prompts, 2)
+			assert.Contains(t, prompts[1].Message.Content, "User: source first\nAssistant: re: source first")
+		})
+	}
+}
+
+func TestQueuedPromptIsReadyBeforeItsEffect(t *testing.T) {
+	release := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "blocked" {
+			def := tools.Tool{Name: "shell"}
+			call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: def.Name}}
+			turn.emit(runtime.ToolCallConfirmation(call, def, "root", nil))
+			select {
+			case <-release:
+			case <-turn.ctx.Done():
+				return
+			}
+		}
+		echoes(turn)
+	})
+	client, _ := h.Connect(t)
+	editor := h.Dial(t)
+	_, err := editor.Initialize(t.Context(), "editor", []string{"1.1.0"}, nil)
+	require.NoError(t, err)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+	// Keep the confirmation effect blocked while the edit is accepted.
+	backend.resumes <- runtime.ResumeRequest{}
+	drain := sync.OnceFunc(func() { <-backend.resumes })
+	t.Cleanup(drain)
+
+	startTurn(t, client, chat, "t1", "blocked")
+	m.until(t, func(s *ahptypes.ChatState) bool { return awaitsConfirmation(s, "t1", activeToolCallID(s)) })
+	queuePrompt(t, client, chat, "q", userPrompt("old"))
+	m.until(t, pendingVersion("q", "old", ahptypes.PendingMessageKindQueued))
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatToolCallConfirmedAction{
+		Type: ahptypes.ActionTypeChatToolCallConfirmed, TurnId: "t1", ToolCallId: activeToolCallID(&m.state),
+		Approved: true, Confirmed: new(ahptypes.ToolCallConfirmationReasonUserAction),
+	})
+	select {
+	case <-backend.resuming:
+	case <-time.After(waitTimeout):
+		t.Fatal("confirmation did not reach the backend")
+	}
+
+	path := filepath.Join(t.TempDir(), "pixel.png")
+	data := testPNG(t)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	msg := userPrompt("new", ahptypes.MessageAttachment{Value: &ahptypes.MessageResourceAttachment{
+		Type: ahptypes.MessageAttachmentKindResource, Uri: wire.FileURI(path), Label: "pixel.png", ContentType: new("image/png"),
+	}})
+	queuePrompt(t, editor, chat, "q", msg)
+	m.until(t, pendingVersion("q", msg.Text, ahptypes.PendingMessageKindQueued))
+	require.NoError(t, os.Remove(path))
+	close(release)
+
+	m.until(t, queuedTurnEnded(2))
+	drain()
+	assertConverged(t, editor, m)
+	require.Equal(t, ahptypes.TurnStateComplete, lastTurn(&m.state).State)
+	assert.Equal(t, msg, lastTurn(&m.state).Message)
+	prompts, _, _ := backend.snapshot()
+	require.Len(t, prompts, 2)
+	assert.Equal(t, "new", prompts[1].Message.Content)
+	require.Len(t, prompts[1].Message.MultiContent, 2)
+	require.NotNil(t, prompts[1].Message.MultiContent[1].Document)
+	assert.Equal(t, data, prompts[1].Message.MultiContent[1].Document.Source.InlineData)
+}
+
+func TestQueuedPromptFollowsItsMessage(t *testing.T) {
+	release := make(chan struct{})
+	h := startHost(t, blockFirstTurn(release))
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	startTurn(t, client, chat, "t1", "blocked")
+
+	queuePrompt(t, client, chat, "q1", userPrompt("old first"))
+	queuePrompt(t, client, chat, "q2", userPrompt("old second"))
+	queuePrompt(t, client, chat, "q3", userPrompt("removed"))
+	queuePrompt(t, client, chat, "q1", userPrompt("new first"))
+	queuePrompt(t, client, chat, "q1", userPrompt("invalid", ahptypes.MessageAttachment{Value: &ahptypes.MessageChatAttachment{
+		Type: ahptypes.MessageAttachmentKindChat, Resource: "ahp-chat:/missing", Label: "missing",
+	}}))
+	m.until(t, func(*ahptypes.ChatState) bool { return len(m.rejected) == 1 })
+
+	setPending(t, client, chat, "q2", ahptypes.PendingMessageKindSteering, userPrompt("steer"))
+	m.until(t, pendingVersion("q2", "steer", ahptypes.PendingMessageKindSteering))
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindQueued, Id: "q3",
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return pendingMessage(s, "q3") == nil })
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		c := chatOf(tx, chat)
+		prompts := c.queuedPrompts
+		assert.Len(t, prompts, 1)
+		assert.NotContains(t, prompts, "q2")
+		assert.NotContains(t, prompts, "q3")
+		assert.Equal(t, prompts["q1"].bytes, c.queuedBudget.used)
+	})
+
+	queuePrompt(t, client, chat, "q2", userPrompt("new second"))
+	m.until(t, pendingVersion("q2", "new second", ahptypes.PendingMessageKindQueued))
+	// A late steering removal must leave the queued replacement intact.
+	h.Server.Hub().Dispatch(chat, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: "q2",
+	}})
+	close(release)
+	m.until(t, queuedTurnEnded(3))
+
+	// An idle chat starts a reused ID immediately.
+	queuePrompt(t, client, chat, "q3", userPrompt("reused"))
+	m.until(t, queuedTurnEnded(4))
+	prompts, _, _ := h.backend.chat(0).snapshot()
+	require.Len(t, prompts, 4)
+	assert.Equal(t, "new first", prompts[1].Message.Content)
+	assert.Equal(t, "new second", prompts[2].Message.Content)
+	assert.Equal(t, "reused", prompts[3].Message.Content)
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		c := chatOf(tx, chat)
+		assert.Empty(t, c.queuedPrompts)
+		assert.Zero(t, c.queuedBudget.used)
+	})
+	assertConverged(t, client, m)
+}
+
+func TestQueuedPromptBudgetIsSharedAndPreservesRejectedEdits(t *testing.T) {
+	release := make(chan struct{})
+	h := startHost(t, blockFirstTurn(release))
+	h.Server.Hub().Do(func(*protocol.Tx) {
+		h.chats.store.queuedBudget.limit = 5500
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	const otherSession = "ahp-session:/other"
+	other := createSessionWith(t, client, ahptypes.CreateSessionParams{Channel: otherSession})
+	otherMirror := mirrorChat(t, client, other)
+	transcriptText := strings.Repeat("x", 1500)
+	startTurn(t, client, other, "source", transcriptText)
+	otherMirror.until(t, turnEnded("source"))
+	startTurn(t, client, other, "t1", "blocked")
+	startTurn(t, client, chat, "t1", "blocked")
+
+	path := filepath.Join(t.TempDir(), "attachment.pdf")
+	data := bytes.Repeat([]byte("a"), 3000)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	file := ahptypes.MessageAttachment{Value: &ahptypes.MessageResourceAttachment{
+		Type: ahptypes.MessageAttachmentKindResource, Uri: wire.FileURI(path), Label: "attachment.pdf", ContentType: new("application/pdf"),
+	}}
+	transcript := ahptypes.MessageAttachment{Value: &ahptypes.MessageChatAttachment{
+		Type: ahptypes.MessageAttachmentKindChat, Resource: other, Label: "source",
+	}}
+	accepted := userPrompt("original", file)
+	queuePrompt(t, client, chat, "q", accepted)
+	m.until(t, pendingVersion("q", "original", ahptypes.PendingMessageKindQueued))
+	// An equal-sized edit can reuse the entry's existing budget.
+	accepted = userPrompt("accepted", file)
+	queuePrompt(t, client, chat, "q", accepted)
+	m.until(t, pendingVersion("q", "accepted", ahptypes.PendingMessageKindQueued))
+
+	queuePrompt(t, client, other, "q", userPrompt("transcript", transcript))
+	otherMirror.until(t, func(s *ahptypes.ChatState) bool {
+		return len(otherMirror.rejected) > 0 || len(s.QueuedMessages) > 0
+	})
+	require.Len(t, otherMirror.rejected, 1)
+	assert.Empty(t, otherMirror.state.QueuedMessages)
+	require.NotNil(t, otherMirror.rejected[0].RejectionReason)
+	assert.Contains(t, *otherMirror.rejected[0].RejectionReason, "queued prompt byte budget")
+
+	queuePrompt(t, client, chat, "q", userPrompt("too large", file, transcript))
+	m.until(t, func(s *ahptypes.ChatState) bool {
+		return len(m.rejected) > 0 || pendingVersion("q", "too large", ahptypes.PendingMessageKindQueued)(s)
+	})
+	require.Len(t, m.rejected, 1)
+	assert.Equal(t, accepted, pendingMessage(&m.state, "q").Message)
+	require.NoError(t, os.Remove(path))
+	close(release)
+
+	m.until(t, queuedTurnEnded(2))
+	otherMirror.until(t, turnEnded("t1"))
+	assert.Equal(t, accepted, lastTurn(&m.state).Message)
+	prompts, _, _ := h.backend.chat(0).snapshot()
+	require.Len(t, prompts, 2)
+	require.Len(t, prompts[1].Message.MultiContent, 2)
+	require.NotNil(t, prompts[1].Message.MultiContent[1].Document)
+	assert.Equal(t, data, prompts[1].Message.MultiContent[1].Document.Source.InlineData)
+
+	queuePrompt(t, client, other, "q", userPrompt("transcript", transcript))
+	otherMirror.until(t, queuedTurnEnded(3))
+	prompts, _, _ = h.backend.chat(1).snapshot()
+	require.Len(t, prompts, 3)
+	assert.Contains(t, prompts[2].Message.Content, "User: "+transcriptText)
+}
+
+func TestQueuedPromptBudgetIsReleasedOnDisposal(t *testing.T) {
+	h := startHost(t, blockFirstTurn(make(chan struct{})))
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	const side = "ahp-chat:/side"
+	require.NoError(t, client.Request(t.Context(), "createChat", ahptypes.CreateChatParams{Channel: sessionURI, Chat: side}, nil))
+	for _, uri := range []string{chat, side} {
+		m := mirrorChat(t, client, uri)
+		startTurn(t, client, uri, "t1", "blocked")
+		queuePrompt(t, client, uri, "q", userPrompt(uri))
+		m.until(t, pendingVersion("q", uri, ahptypes.PendingMessageKindQueued))
+	}
+
+	var defaultBytes int64
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		defaultBytes = chatOf(tx, chat).queuedPrompts["q"].bytes
+		assert.Positive(t, defaultBytes)
+		assert.Greater(t, h.chats.store.queuedBudget.used, defaultBytes)
+	})
+	require.NoError(t, client.Request(t.Context(), "disposeChat", ahptypes.DisposeChatParams{Channel: side}, nil))
+	h.Server.Hub().Do(func(*protocol.Tx) {
+		assert.Equal(t, defaultBytes, h.chats.store.queuedBudget.used)
+	})
+	require.NoError(t, client.Request(t.Context(), "disposeSession", ahptypes.DisposeSessionParams{Channel: sessionURI}, nil))
+	h.Server.Hub().Do(func(*protocol.Tx) {
+		assert.Zero(t, h.chats.store.queuedBudget.used)
+	})
 }
 
 func TestSteeringReachesTheRunningTurn(t *testing.T) {
