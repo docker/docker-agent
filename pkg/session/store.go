@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
@@ -257,10 +258,15 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	children := make(map[string][]string)
 	var sessions []*Session
-	s.sessions.Range(func(_ string, sess *Session) bool {
-		sessions = append(sessions, sess)
-		return true
-	})
+	if root, ok := ctx.Value(sessioncleanup.CompletedTreeKey{}).(*Session); ok && root.ID == id {
+		// A drained chat run already has every descendant, including nested agents.
+		sessions = append(sessions, root)
+	} else {
+		s.sessions.Range(func(_ string, sess *Session) bool {
+			sessions = append(sessions, sess)
+			return true
+		})
+	}
 	visited := make(map[*Session]bool)
 	for len(sessions) > 0 {
 		sess := sessions[len(sessions)-1]

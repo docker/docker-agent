@@ -2,7 +2,7 @@ package chatserver
 
 import (
 	"context"
-	"errors"
+	"io"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,37 +23,48 @@ import (
 )
 
 type replyModel struct {
-	reply string
-	calls atomic.Int32
+	reply     string
+	calls     atomic.Int32
+	firstTool *tools.ToolCall
+	wait      <-chan struct{}
 }
 
 func (m *replyModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock-model") }
 
 func (m *replyModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
-	m.calls.Add(1)
-	return &replyStream{reply: m.reply}, nil
+	if m.wait != nil {
+		<-m.wait
+	}
+	if m.calls.Add(1) == 1 && m.firstTool != nil {
+		return &replyStream{
+			delta:  chat.MessageDelta{ToolCalls: []tools.ToolCall{*m.firstTool}},
+			finish: chat.FinishReasonToolCalls,
+		}, nil
+	}
+	return &replyStream{delta: chat.MessageDelta{Content: m.reply}, finish: chat.FinishReasonStop}, nil
 }
 
 func (m *replyModel) BaseConfig() base.Config { return base.Config{} }
 func (m *replyModel) MaxTokens() int          { return 0 }
 
 type replyStream struct {
-	reply string
-	step  int
+	delta  chat.MessageDelta
+	finish chat.FinishReason
+	step   int
 }
 
 func (s *replyStream) Recv() (chat.MessageStreamResponse, error) {
 	s.step++
 	switch s.step {
 	case 1:
-		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: s.reply}}}}, nil
+		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: s.delta}}}, nil
 	case 2:
 		return chat.MessageStreamResponse{
-			Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}},
+			Choices: []chat.MessageStreamChoice{{FinishReason: s.finish}},
 			Usage:   &chat.Usage{InputTokens: 1, OutputTokens: 1},
 		}, nil
 	}
-	return chat.MessageStreamResponse{}, errors.New("EOF")
+	return chat.MessageStreamResponse{}, io.EOF
 }
 
 func (s *replyStream) Close() {}

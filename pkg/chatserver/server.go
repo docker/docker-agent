@@ -41,6 +41,7 @@ import (
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
 	"github.com/docker/docker-agent/pkg/internal/serveteam"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -334,33 +335,44 @@ func (s *server) handleChatCompletions(c echo.Context) error {
 	if !s.conversationLocks.tryAcquire(conversationID) {
 		return writeError(c, http.StatusConflict, "another request is already in flight for this conversation id")
 	}
-	agentName := s.policy.pick(req.Model)
-	var rt runtimeRunner
-	runFinished := false
-	release := sync.OnceFunc(func() {
-		// A panic before the run drains must not recycle an active runtime.
-		if runFinished {
-			s.runtimes.Put(agentName, rt)
-		}
-		s.conversationLocks.release(conversationID)
-	})
-	defer release()
+	unlock := sync.OnceFunc(func() { s.conversationLocks.release(conversationID) })
+	defer unlock()
 
 	sess, err := s.resolveSession(conversationID, req.Messages)
 	if err != nil {
-		release()
+		unlock()
 		return writeError(c, http.StatusBadRequest, err.Error())
 	}
 
-	rt, err = s.runtimes.Get(agentName)
+	agentName := s.policy.pick(req.Model)
+	rt, err := s.runtimes.Get(agentName)
 	if err != nil {
-		release()
+		unlock()
 		return writeError(c, http.StatusInternalServerError, fmt.Sprintf("failed to acquire runtime: %v", err))
 	}
+	var releaseSession func()
+	if !s.conversations.enabled(conversationID) {
+		store := rt.SessionStore()
+		ctx := c.Request().Context()
+		runCtx, done := sessioncleanup.WithCleanup(ctx, func() {
+			cleanupCtx := context.WithValue(context.WithoutCancel(ctx), sessioncleanup.CompletedTreeKey{}, sess)
+			if err := store.DeleteSession(cleanupCtx, sess.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
+				slog.WarnContext(ctx, "Failed to release stateless chat session", "session_id", sess.ID, "error", err)
+			}
+		})
+		c.SetRequest(c.Request().WithContext(runCtx))
+		releaseSession = done
+	}
 	finish := func(runErr error) {
-		runFinished = true
-		s.commitConversation(conversationID, sess, runErr)
-		release()
+		// Only a drained run can return its runtime to the pool.
+		defer unlock()
+		defer s.runtimes.Put(agentName, rt)
+
+		if releaseSession != nil {
+			releaseSession()
+		} else {
+			s.commitConversation(conversationID, sess, runErr)
+		}
 	}
 
 	// Echo back the requested model verbatim when set, so clients matching
