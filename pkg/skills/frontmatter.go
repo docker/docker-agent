@@ -55,7 +55,11 @@ func parseTopLevelLine(skill *Skill, key, value string) bool {
 	case "name":
 		skill.Name = unquote(value)
 	case "description":
+		if value == ">" || value == ">-" || value == ">+" || value == "|" || value == "|-" || value == "|+" {
+			value = ""
+		}
 		skill.Description = unquote(value)
+		return true
 	case "license":
 		skill.License = unquote(value)
 	case "compatibility":
@@ -97,6 +101,8 @@ func parseTopLevelLine(skill *Skill, key, value string) bool {
 // block identified by parentKey.
 func parseIndentedLine(skill *Skill, parentKey, line string) {
 	switch parentKey {
+	case "description":
+		skill.Description = strings.TrimSpace(skill.Description + " " + line)
 	case "metadata":
 		if k, v, ok := splitKeyValue(line); ok {
 			if skill.Metadata == nil {
