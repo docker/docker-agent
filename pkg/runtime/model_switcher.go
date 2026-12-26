@@ -21,6 +21,10 @@ import (
 
 // SetAgentModel implements [Runtime.SetAgentModel] for LocalRuntime.
 func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef string) error {
+	root := r.root()
+	root.modelSwitchMu.Lock()
+	defer root.modelSwitchMu.Unlock()
+
 	_, err := r.setAgentModelInternal(ctx, agentName, modelRef)
 	return err
 }

@@ -69,7 +69,7 @@ unmarked.
 channel, and an error. Setup/recovery errors are returned directly with no
 stream. Execution failures arrive as events once streaming starts. Reapply
 host-only options, notably `session.WithNonInteractive`. Options can override
-restored safety policy and permissions. The recorded agent selection and run
+restored safety policy, permissions, and model selections. The recorded agent selection and run
 iteration limit stay in effect.
 
 ## What Survives a Restart
@@ -82,11 +82,16 @@ iteration limit stay in effect.
 | Tool-call progress | Restored from the journal; see [Tool Calls and Side Effects](../durable-runtime/index.md#tool-calls-and-side-effects). |
 | Root vs. delegated runs | Only root runs are recorded independently. An interrupted delegation is reported to the model as an interrupted tool call. |
 | In-memory budgets | Start afresh. Enforce cross-restart spending caps in your application. |
-| Model-picker selections and deferred tool activation | Rebuilt agents start with their configured state. |
+| Model-picker selections | Restored as of the checkpoint, including host selections captured at a finished step and tool switches whose results were recorded. This also applies to switches by background agents launched in an earlier run. Older checkpoints use the selections stored with the session. Continuation options can change them. The rebuilt runtime needs `runtime.WithModelSwitcherConfig`. If a selection cannot be applied, the stream emits a warning and the agent uses its configured model. |
+| Deferred tool activation | Rebuilt agents start with their configured state. |
 | Background-agent tasks | Tasks live in the original process. After restart, a status lookup can report a missing task; the model decides what to do next. |
 | `Steer` / `FollowUp` queues | In memory until taken up. Input is recoverable once included in a saved checkpoint; queued input taken at turn end is recorded at the next model checkpoint. |
 | Host-only session options | Pass these again to `ContinueStream`. |
 | Workspace and external services | Retain their external state. Restore access separately. |
+
+Cancelling a run outright or stopping a background agent keeps model selections
+already applied to the session. A later run can capture those selections in its
+own checkpoints.
 
 Keep the stored conversation synchronized with the session supplied to the
 runtime. The durable start transaction stores the full conversation for a
@@ -100,7 +105,8 @@ Saving progress resets it. When the count reaches **five** consecutive crashes
 without progress,
 `ContinueStream` gives up and returns an error. It restores the session to its
 last checkpoint and removes the run record, provided those storage operations
-succeed. A missing required agent in the rebuilt team also causes the run to
+succeed. It also reconciles live model selections on a reused runtime, as
+discard does. A missing required agent in the rebuilt team also causes the run to
 be given up this way.
 
 For a run you choose not to continue, call:
@@ -112,9 +118,10 @@ if err := rt.DiscardRun(ctx, sessionID); err != nil {
 ```
 
 This fragment assumes an existing durable runtime and an inactive recorded
-session. Discard restores the session to the checkpoint. External tool effects,
-such as file writes or payments, remain. Review uncertain external operations
-before starting new work.
+session. Discard restores the session to the checkpoint. On a reused runtime,
+it also rolls back the live model selection while preserving any newer selection
+from another session. External tool effects, such as file writes or payments,
+remain. Review uncertain external operations before starting new work.
 
 `ContinueStream` checks the checkpoint before it changes anything. If the
 payload is unreadable, its version is incompatible, or its step is unknown, it

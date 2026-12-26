@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -78,9 +79,13 @@ func NewDurableRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Du
 // The store keeps the conversation, not everything a host sets on a session
 // before running it. opts are applied to the session once it is loaded and
 // stands as it did at the run's last finished step, so they can set what the
-// store does not keep, and change what the session lets the run do. They do
-// not change where the run stands: the agent the conversation is with and
-// the run's iteration limit come from its record, whatever opts say.
+// store does not keep, and change what the session lets the run do and the
+// models its agents were switched to. They do not change where the run
+// stands: the agent the conversation is with and the run's iteration limit
+// come from its record, whatever opts say.
+//
+// An agent whose switched model cannot be applied goes on with its configured
+// one, and the stream says so with a [WarningEvent].
 //
 // It returns an error, and no stream, when:
 //
@@ -106,12 +111,12 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 	if err != nil {
 		return nil, nil, fmt.Errorf("continuing the run of session %q: %w", sessionID, err)
 	}
-	sess, err := r.sessionAt(ctx, sessionID, cp)
+	sess, storedModels, err := r.sessionAt(ctx, sessionID, cp)
 	if err != nil {
 		return nil, nil, err
 	}
 	if run.Crashes >= maxRunCrashes {
-		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q died %d times in a row at the same step and was given up", sessionID, run.Crashes))
+		return nil, nil, r.giveUp(ctx, sess, storedModels, cp.Session.ModelOverrides, fmt.Errorf("the run of session %q died %d times in a row at the same step and was given up", sessionID, run.Crashes))
 	}
 	if retryOf := cp.State.RetryOf; retryOf != "" {
 		// An overflow can leave streamed rows at the checkpoint. The model
@@ -127,8 +132,9 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 		opt(sess)
 	}
 	if err := r.restoreAgent(ctx, sess, cp); err != nil {
-		return nil, nil, r.giveUp(ctx, sess, fmt.Errorf("the run of session %q cannot be continued: %w", sessionID, err))
+		return nil, nil, r.giveUp(ctx, sess, storedModels, cp.Session.ModelOverrides, fmt.Errorf("the run of session %q cannot be continued: %w", sessionID, err))
 	}
+	cp.warnings = r.restoreModels(ctx, sess, storedModels, cp.Session.ModelOverrides, false)
 	return sess, r.runStream(ctx, sess, defaultIdleStreamRetryPolicy(), cp), nil
 }
 
@@ -149,31 +155,47 @@ func (r *DurableRuntime) DiscardRun(ctx context.Context, sessionID string) error
 		// conversation is cut back all the same, and the record can go.
 		return r.runs.EndRun(ctx, sessionID)
 	}
-	sess, err := r.sessionAt(ctx, sessionID, cp)
+	sess, storedModels, err := r.sessionAt(ctx, sessionID, cp)
 	if err != nil {
 		return err
 	}
-	return r.endRun(ctx, sess)
+	return r.discardAt(ctx, sess, storedModels, cp.Session.ModelOverrides)
 }
 
 // sessionAt loads a session whose conversation the store has cut back to the
 // checkpoint, and takes what the session says of the conversation back with
-// it.
-func (r *DurableRuntime) sessionAt(ctx context.Context, sessionID string, cp *checkpoint) (*session.Session, error) {
+// it. It also returns the model overrides the store held, which a step that
+// never finished can have changed.
+func (r *DurableRuntime) sessionAt(ctx context.Context, sessionID string, cp *checkpoint) (*session.Session, map[string]string, error) {
 	sess, err := r.sessionStore.GetSession(ctx, sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("loading session %q: %w", sessionID, err)
+		return nil, nil, fmt.Errorf("loading session %q: %w", sessionID, err)
 	}
+	storedModels := modelOverridesOf(sess)
 	cp.Session.restore(sess)
-	return sess, nil
+	return sess, storedModels, nil
 }
 
 // giveUp ends the run of sess, which cannot be continued, and returns why.
-func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why error) error {
-	if err := r.endRun(ctx, sess); err != nil {
+func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, stored, checkpointed map[string]string, why error) error {
+	overrides := checkpointed
+	if overrides == nil {
+		overrides = stored
+	}
+	_, customModels := sess.ModelStateSnapshot()
+	sess.ReplaceModelState(overrides, customModels)
+	if err := r.discardAt(ctx, sess, stored, checkpointed); err != nil {
 		return errors.Join(why, err)
 	}
 	return why
+}
+
+func (r *DurableRuntime) discardAt(ctx context.Context, sess *session.Session, stored, checkpointed map[string]string) error {
+	if err := r.endRun(ctx, sess); err != nil {
+		return err
+	}
+	r.restoreModels(ctx, sess, stored, checkpointed, true)
+	return nil
 }
 
 // endRun stores sess, which stands at its run's last finished step, and
@@ -235,15 +257,22 @@ func (r *LocalRuntime) turnAgent(sess *session.Session, resume *checkpoint) *age
 //     back to;
 //   - what its user has let it do: the safety mode they opted into and the
 //     tools they allowed from then on, when asked to confirm a call. The
-//     store is not told of those by the run at all.
+//     store is not told of those by the run at all;
+//   - the models its agents were switched to. The store is told in the middle
+//     of the tool call that switches, which may never finish.
 type sessionState struct {
 	InstructionContext *session.InstructionContextState `json:"instruction_context,omitempty"`
 	InputTokens        int64                            `json:"input_tokens,omitempty"`
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
+	// ModelOverrides is nil in a checkpoint that predates the field, and
+	// empty when no agent was switched.
+	ModelOverrides map[string]string `json:"model_overrides,omitzero"`
 }
 
+// sessionStateOf leaves out the model overrides: those of a tool call still
+// under way are the session's already.
 func sessionStateOf(sess *session.Session) sessionState {
 	state := sessionState{
 		InstructionContext: sess.InstructionContextSnapshot(),
@@ -259,6 +288,19 @@ func (state sessionState) restore(sess *session.Session) {
 	sess.SetUsage(state.InputTokens, state.OutputTokens)
 	sess.SetSafetyPolicy(state.SafetyPolicy)
 	sess.SetPermissions(state.Permissions)
+	if state.ModelOverrides != nil {
+		_, customModels := sess.ModelStateSnapshot()
+		sess.ReplaceModelState(state.ModelOverrides, customModels)
+	}
+}
+
+// modelOverridesOf returns a copy of sess's model overrides that is never nil.
+func modelOverridesOf(sess *session.Session) map[string]string {
+	overrides, _ := sess.ModelStateSnapshot()
+	if overrides == nil {
+		overrides = map[string]string{}
+	}
+	return overrides
 }
 
 // agentState is what puts a conversation with an agent: the runtime's current
@@ -327,6 +369,65 @@ func (r *DurableRuntime) restoreAgent(ctx context.Context, sess *session.Session
 	return nil
 }
 
+// restoreModels puts the agents on the models sess says they were switched
+// to, and returns a warning for each switch that cannot be applied: that agent
+// goes on with its configured model. An agent left on a model by an earlier
+// stretch of this run goes back to its configured one when sess no longer
+// says so, unless another session has since switched it. Discarding a run
+// also leaves another session's override in place when the checkpoint has
+// its own selection for that agent.
+func (r *DurableRuntime) restoreModels(ctx context.Context, sess *session.Session, stored, checkpointed map[string]string, discard bool) []Event {
+	r.modelSwitchMu.Lock()
+	defer r.modelSwitchMu.Unlock()
+
+	delete(r.pendingModelSwitches, sess.ID)
+	wanted := modelOverridesOf(sess)
+	stale := make(map[string]struct{})
+	for name := range stored {
+		stale[name] = struct{}{}
+	}
+	for name := range checkpointed {
+		stale[name] = struct{}{}
+	}
+	for name, sessionID := range r.switchedFor {
+		if sessionID == sess.ID {
+			stale[name] = struct{}{}
+		}
+	}
+	ownedByAnother := func(name string) bool {
+		owner := r.switchedFor[name]
+		return owner != "" && owner != sess.ID
+	}
+	for name := range stale {
+		if _, ok := wanted[name]; !ok && !ownedByAnother(name) {
+			r.clearModelOverride(name)
+		}
+	}
+
+	var warnings []Event
+	for _, name := range slices.Sorted(maps.Keys(wanted)) {
+		if discard && ownedByAnother(name) {
+			continue
+		}
+		if _, err := r.setAgentModelInternal(ctx, name, wanted[name]); err != nil {
+			r.clearModelOverride(name)
+			slog.WarnContext(ctx, "Failed to apply model override from run record", "session_id", sess.ID, "agent", name, "model", wanted[name], "error", err)
+			warnings = append(warnings, Warning(fmt.Sprintf("Failed to apply model override for agent %q: %v", name, err), name))
+			continue
+		}
+		r.switchedFor[name] = sess.ID
+	}
+	return warnings
+}
+
+// clearModelOverride works without a model switcher. The caller holds modelSwitchMu.
+func (r *DurableRuntime) clearModelOverride(agentName string) {
+	if a, err := r.team.Agent(agentName); err == nil {
+		a.SetModelOverride()
+	}
+	delete(r.switchedFor, agentName)
+}
+
 // checkpoint is where a run stands after one of its steps: the step it takes
 // next, and everything that step needs that is not in the transcript.
 type checkpoint struct {
@@ -346,6 +447,10 @@ type checkpoint struct {
 	// Calls is what the dispatcher's journal keeps of the tool calls of
 	// Answer.
 	Calls map[string]toolexec.CallRecord `json:"calls,omitempty"`
+
+	// warnings are what taking the run up has to tell. The stream emits them,
+	// since nobody reads it before ContinueStream returns.
+	warnings []Event
 }
 
 // runRecord is the record a stream keeps of its run. A nil record keeps
@@ -383,6 +488,10 @@ func (r *LocalRuntime) newRunRecord(sess *session.Session, resume *checkpoint) *
 	if resume != nil {
 		rec.cp = *resume
 	}
+	root := r.root()
+	root.modelSwitchMu.Lock()
+	defer root.modelSwitchMu.Unlock()
+	rec.cp.Session.ModelOverrides = root.settledModelOverrides(sess)
 	return rec
 }
 
@@ -398,6 +507,18 @@ func withRunRecord(ctx context.Context, rec *runRecord) context.Context {
 func runRecordFrom(ctx context.Context) *runRecord {
 	rec, _ := ctx.Value(runRecordKey{}).(*runRecord)
 	return rec
+}
+
+// captureModelCheckpoint snapshots settled selections while rec.mu is held.
+// Acquire modelSwitchMu only after recording any result that can emit events.
+func (rec *runRecord) captureModelCheckpoint(ctx context.Context, callID string) {
+	root := rec.r.root()
+	root.modelSwitchMu.Lock()
+	defer root.modelSwitchMu.Unlock()
+	if callID != "" && ctx.Err() == nil {
+		root.settleModelSwitches(rec.sess.ID, modelSwitchCall{rec: rec, id: callID})
+	}
+	rec.cp.Session.ModelOverrides = root.settledModelOverrides(rec.sess)
 }
 
 // begin puts a new run on record, before it does anything slow, and stores
@@ -431,6 +552,7 @@ func (rec *runRecord) commit(ctx context.Context, phase runPhase, ls *loopState,
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
+	rec.captureModelCheckpoint(ctx, "")
 	rec.cp.Phase = phase
 	// Between steps no sub-agent is at work: the runtime's current agent is
 	// the conversation's.
@@ -472,10 +594,13 @@ func (rec *runRecord) save(ctx context.Context) error {
 // marshal encodes the checkpoint with what the session holds now: what it
 // says of the agent the conversation is with, and of the conversation.
 // The runtime's current agent is not read here. While tool calls run it can
-// be a sub-agent at work, which the conversation is not handed to.
+// be a sub-agent at work, which the conversation is not handed to. Neither are
+// the model overrides: they can be those of a call that never finishes.
 func (rec *runRecord) marshal() ([]byte, error) {
 	rec.cp.Agent = agentStateOf(rec.sess, rec.cp.Agent.Current)
+	overrides := rec.cp.Session.ModelOverrides
 	rec.cp.Session = sessionStateOf(rec.sess)
+	rec.cp.Session.ModelOverrides = overrides
 	return json.Marshal(rec.cp)
 }
 
@@ -574,6 +699,7 @@ func (rec *runRecord) CallRecorded(ctx context.Context, callID string, result *t
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	record()
+	rec.captureModelCheckpoint(ctx, callID)
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{
 		Progress: toolexec.CallRecorded,
 		Call:     rec.cp.Calls[callID].Call,
@@ -588,6 +714,7 @@ func (rec *runRecord) CallFinished(ctx context.Context, callID string, outcome t
 	if record != nil {
 		record()
 	}
+	rec.captureModelCheckpoint(ctx, callID)
 	return rec.noteCall(ctx, callID, toolexec.CallRecord{Progress: toolexec.CallFinished, Outcome: outcome})
 }
 
@@ -624,12 +751,12 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		return nil
 	case cancelled:
 		// A run its host cancelled is over, whatever of it reached the store.
-		err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+		err = rec.end(ctx)
 	default:
 		// Until the store holds the run's last words, the record is what
 		// lets the run be found again.
 		if err = rec.transcriptLost(); err == nil {
-			err = rec.r.runs.EndRun(ctx, rec.sess.ID)
+			err = rec.end(ctx)
 		}
 		return err
 	}
@@ -637,6 +764,14 @@ func (rec *runRecord) settle(ctx context.Context) error {
 		// The run was stopped: there is no one left to tell.
 		slog.WarnContext(ctx, "Failed to settle run record", "session_id", rec.sess.ID, "suspended", suspended, "error", err)
 	}
+	return nil
+}
+
+func (rec *runRecord) end(ctx context.Context) error {
+	if err := rec.r.runs.EndRun(ctx, rec.sess.ID); err != nil {
+		return err
+	}
+	rec.r.settleEndedModelSwitches(rec.sess.ID, modelSwitchCall{rec: rec})
 	return nil
 }
 

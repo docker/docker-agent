@@ -473,6 +473,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 // runtime never mutates the shared currentAgent state.
 func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
 	ctx = withBackgroundAgent(ctx)
+	ctx = context.WithValue(ctx, modelSwitchCallKey{}, modelSwitchCall{})
 	var s *session.Session
 	defer func() {
 		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)
@@ -549,6 +550,9 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	// close the channel without blocking on a full buffer.
 	for event := range events {
 		r.forwardBackgroundUsage(ctx, event)
+	}
+	if r.root().runs != nil {
+		r.settleEndedModelSwitches(s.Root().ID, modelSwitchCall{sessionID: s.ID})
 	}
 
 	// Emit one authoritative final snapshot before the child

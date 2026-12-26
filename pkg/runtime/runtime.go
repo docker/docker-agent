@@ -289,6 +289,15 @@ type LocalRuntime struct {
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
 	runs session.RunStore
+	// switchedFor names, by agent, the root session whose run last switched
+	// or reverted the agent's model. Background runtimes use root()'s map.
+	// Guarded by modelSwitchMu.
+	switchedFor map[string]string
+	// modelSwitchMu serializes live model changes and durable model snapshots.
+	modelSwitchMu sync.Mutex
+	// Background calls can outlive a run. Their switches are tracked by root
+	// session ID and agent, under modelSwitchMu on root().
+	pendingModelSwitches map[string]map[string]*agentModelSwitches
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -768,6 +777,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
+		switchedFor:                  make(map[string]string),
 		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
