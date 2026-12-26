@@ -24,14 +24,16 @@ func newLayoutTestPage(t *testing.T, position msgtypes.SidebarPosition) *chatPag
 	t.Helper()
 	sessionState := &service.SessionState{}
 	p := &chatPage{
-		sidebar:           sidebar.New(animation.NewRuntime(), t.Context(), sessionState),
-		messages:          messages.New(animation.NewRuntime(), sessionState),
-		sessionState:      sessionState,
-		width:             160,
-		height:            40,
-		showStartupBanner: true,
+		sidebar:      sidebar.New(animation.NewRuntime(), t.Context(), sessionState),
+		messages:     messages.New(animation.NewRuntime(), sessionState),
+		sessionState: sessionState,
+		layout: layoutState{
+			width:    160,
+			height:   40,
+			settings: msgtypes.LayoutSettings{SidebarPosition: position},
+		},
+		banner: startupBanner{show: true},
 	}
-	p.layoutSettings = msgtypes.LayoutSettings{SidebarPosition: position}
 	return p
 }
 
@@ -42,7 +44,7 @@ func TestNewChatPageShowsBannerBeforeAgentInfo(t *testing.T) {
 	p := New(animation.NewRuntime(), t.Context(), nil, sessionState).(*chatPage)
 	p.SetSize(160, 40)
 
-	assert.True(t, p.showStartupBanner)
+	assert.True(t, p.banner.show)
 	assert.Contains(t, ansi.Strip(p.messagesView(p.computeSidebarLayout())), tuibanner.Lines[0])
 }
 
@@ -50,8 +52,8 @@ func TestStartupBannerIsCenteredInEmptyChat(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = true
-	p.SetSize(p.width, p.height)
+	p.banner.show = true
+	p.SetSize(p.layout.width, p.layout.height)
 	sl := p.computeSidebarLayout()
 
 	lines := strings.Split(p.messagesView(sl), "\n")
@@ -85,7 +87,7 @@ func TestStartupBannerHiddenWhenChatIsTooSmall(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			p := newLayoutTestPage(t, msgtypes.SidebarRight)
-			p.showStartupBanner = true
+			p.banner.show = true
 
 			assert.Empty(t, p.messagesView(sidebarLayout{
 				chatWidth:  tt.width,
@@ -99,9 +101,9 @@ func TestStartupBannerHiddenWhenDisabled(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = true
+	p.banner.show = true
 	p.SetShowBanner(false)
-	p.SetSize(p.width, p.height)
+	p.SetSize(p.layout.width, p.layout.height)
 
 	assert.Empty(t, p.messagesView(p.computeSidebarLayout()))
 
@@ -113,11 +115,11 @@ func TestEmptyAgentInfoDoesNotReactivateStartupBanner(t *testing.T) {
 	t.Parallel()
 
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.showStartupBanner = false
+	p.banner.show = false
 	handled, _ := p.handleRuntimeEvent(runtime.AgentInfo("root", "model", "", ""))
 
 	require.True(t, handled)
-	assert.False(t, p.showStartupBanner)
+	assert.False(t, p.banner.show)
 }
 
 func TestAgentWelcomeMessageControlsStartupBanner(t *testing.T) {
@@ -139,7 +141,7 @@ func TestAgentWelcomeMessageControlsStartupBanner(t *testing.T) {
 			handled, _ := p.handleRuntimeEvent(event)
 
 			require.True(t, handled)
-			assert.Equal(t, tt.wantBanner, p.showStartupBanner)
+			assert.Equal(t, tt.wantBanner, p.banner.show)
 			out := ansi.Strip(p.messagesView(p.computeSidebarLayout()))
 			if tt.wantBanner {
 				assert.Contains(t, out, tuibanner.Lines[0])
@@ -206,7 +208,7 @@ func TestComputeSidebarLayout_Top(t *testing.T) {
 	assert.False(t, sl.bandAtBottom)
 	assert.Equal(t, 0, sl.bandY())
 	assert.Equal(t, sl.innerWidth, sl.chatWidth)
-	assert.Equal(t, p.height-sl.sidebarHeight, sl.chatHeight)
+	assert.Equal(t, p.layout.height-sl.sidebarHeight, sl.chatHeight)
 	assert.True(t, sl.isInBand(0))
 	assert.False(t, sl.isInBand(sl.sidebarHeight))
 	assert.Equal(t, 1, sl.bandContentY(1), "top band content starts at its first line")
@@ -233,13 +235,13 @@ func TestComputeSidebarLayout_NarrowWindowKeepsConfiguredBandEdge(t *testing.T) 
 	t.Parallel()
 
 	right := newLayoutTestPage(t, msgtypes.SidebarRight)
-	right.width = 80
+	right.layout.width = 80
 	sl := right.computeSidebarLayout()
 	require.Equal(t, sidebarCollapsedNarrow, sl.mode)
 	assert.False(t, sl.bandAtBottom, "narrow side-by-side layouts collapse to a top band")
 
 	bottom := newLayoutTestPage(t, msgtypes.SidebarBottom)
-	bottom.width = 80
+	bottom.layout.width = 80
 	sl = bottom.computeSidebarLayout()
 	require.Equal(t, sidebarCollapsedNarrow, sl.mode)
 	assert.True(t, sl.bandAtBottom, "bottom position keeps its band at the bottom when narrow")
@@ -266,7 +268,7 @@ func TestSetLayoutSettingsForwardsVisibilityToSidebar(t *testing.T) {
 		HideUsage:       true,
 	})
 
-	assert.Equal(t, msgtypes.SidebarLeft, p.layoutSettings.SidebarPosition)
+	assert.Equal(t, msgtypes.SidebarLeft, p.layout.settings.SidebarPosition)
 
 	sl := p.computeSidebarLayout()
 	assert.True(t, sl.sidebarOnLeft)
@@ -391,7 +393,7 @@ func TestSetLayoutSettingsBeforeSizingReturnsNil(t *testing.T) {
 
 	cmd := p.SetLayoutSettings(msgtypes.LayoutSettings{SidebarPosition: msgtypes.SidebarTop})
 	assert.Nil(t, cmd, "no relayout before the first WindowSizeMsg")
-	assert.Equal(t, msgtypes.SidebarTop, p.layoutSettings.SidebarPosition)
+	assert.Equal(t, msgtypes.SidebarTop, p.layout.settings.SidebarPosition)
 }
 
 // sidebarTitleLine returns the index of the first rendered line containing the
@@ -433,4 +435,76 @@ func TestViewPlacesBandAtConfiguredEdge(t *testing.T) {
 	bottomIdx := sidebarTitleLine(bottom.View())
 	require.GreaterOrEqual(t, bottomIdx, 0)
 	assert.GreaterOrEqual(t, bottomIdx, bottom.computeSidebarLayout().chatHeight, "bottom band renders below the chat")
+}
+
+func TestSidebarLayoutGeometryHelpers(t *testing.T) {
+	t.Parallel()
+
+	right := sidebarLayout{
+		mode:          sidebarVertical,
+		innerWidth:    100,
+		chatWidth:     70,
+		sidebarWidth:  30,
+		sidebarStartX: 71,
+		handleX:       70,
+		chatHeight:    40,
+		sidebarHeight: 40,
+	}
+	assert.Equal(t, 70, right.dividerX(30))
+	assert.Equal(t, 99, right.dividerX(0))
+	assert.True(t, right.isOnHandle(70))
+	assert.False(t, right.isOnHandle(69))
+	assert.False(t, right.isInSidebar(70))
+	assert.True(t, right.isInSidebar(71))
+	assert.False(t, right.isInBand(0))
+	assert.True(t, right.showToggle())
+
+	left := sidebarLayout{
+		mode:          sidebarVertical,
+		sidebarOnLeft: true,
+		innerWidth:    100,
+		chatWidth:     70,
+		chatStartX:    30,
+		sidebarWidth:  30,
+		sidebarStartX: 0,
+		handleX:       29,
+		chatHeight:    40,
+		sidebarHeight: 40,
+	}
+	assert.Equal(t, 29, left.dividerX(30))
+	assert.Equal(t, 0, left.dividerX(0))
+	assert.True(t, left.isOnHandle(29))
+	assert.True(t, left.isInSidebar(28))
+	assert.False(t, left.isInSidebar(29))
+	assert.True(t, left.showToggle())
+
+	topBand := sidebarLayout{
+		mode:          sidebarCollapsed,
+		innerWidth:    100,
+		chatHeight:    35,
+		sidebarHeight: 5,
+	}
+	assert.Equal(t, 0, topBand.bandY())
+	assert.True(t, topBand.isInBand(0))
+	assert.True(t, topBand.isInBand(4))
+	assert.False(t, topBand.isInBand(5))
+	assert.Equal(t, 2, topBand.bandContentY(2))
+	assert.False(t, topBand.isOnHandle(0))
+	assert.False(t, topBand.isInSidebar(0))
+	assert.True(t, topBand.showToggle())
+
+	bottomBand := sidebarLayout{
+		mode:          sidebarCollapsedNarrow,
+		bandAtBottom:  true,
+		innerWidth:    100,
+		chatHeight:    35,
+		sidebarHeight: 5,
+	}
+	assert.Equal(t, 35, bottomBand.bandY())
+	assert.False(t, bottomBand.isInBand(34))
+	assert.True(t, bottomBand.isInBand(35))
+	assert.True(t, bottomBand.isInBand(39))
+	assert.False(t, bottomBand.isInBand(40))
+	assert.Equal(t, 0, bottomBand.bandContentY(36))
+	assert.False(t, bottomBand.showToggle())
 }

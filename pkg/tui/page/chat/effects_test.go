@@ -62,7 +62,7 @@ func TestHiddenEffectsPreserveQueueProgressionAndCancellation(t *testing.T) {
 		_, _ = p.UpdateEffects(runtime.StreamStarted("child-session", "child"))
 		_, nested := p.UpdateEffects(runtime.StreamStopped("child-session", "child", "normal"))
 		assert.Nil(t, nested.Cmd(false))
-		require.NotNil(t, p.msgCancel, "a child stop must leave the parent cancellable")
+		require.NotNil(t, p.stream.msgCancel, "a child stop must leave the parent cancellable")
 		require.NoError(t, runCtx.Err())
 
 		_, _ = p.UpdateEffects(tea.KeyPressMsg{Code: tea.KeyEscape})

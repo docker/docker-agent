@@ -48,7 +48,7 @@ func TestForkSkillReplyDoesNotMergeWithParent(t *testing.T) {
 		require.Contains(t, view, url)
 		require.Contains(t, view, reply)
 		require.NotContains(t, view, url+"Opened")
-		require.False(t, p.working)
+		require.False(t, p.stream.working)
 	})
 }
 
@@ -252,7 +252,7 @@ func TestDelayedCancellationCleanupDoesNotSplitNextReply(t *testing.T) {
 	for i := range 4 {
 		_, _ = p.handleRuntimeEvent(runtime.ToolCall(tools.ToolCall{ID: strconv.Itoa(i), Function: tools.FunctionCall{Name: "shell"}}, tools.Tool{}, "root"))
 	}
-	_, p.msgCancel = context.WithCancel(t.Context())
+	_, p.stream.msgCancel = context.WithCancel(t.Context())
 	_ = p.cancelStream(false)
 	_, _ = p.handleRuntimeEvent(runtime.StreamStopped(sess.ID, "root", "canceled"))
 	p.messages.AddUserMessage("next question")

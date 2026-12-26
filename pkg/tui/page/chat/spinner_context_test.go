@@ -29,8 +29,8 @@ func TestPendingSpinnerContext(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			p := &chatPage{agentStack: tc.stack}
-			sender, label := p.pendingSpinnerContext()
+			s := streamState{agentStack: tc.stack}
+			sender, label := s.pendingSpinnerContext()
 
 			assert.Equal(t, tc.wantSender, sender, "sender (accent agent)")
 			assert.Equal(t, tc.wantLabel, label, "parent → child label")

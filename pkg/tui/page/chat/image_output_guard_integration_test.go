@@ -198,5 +198,5 @@ func TestImageOutputGuard_RuntimeToTUI_RejectsBeforeDispatchAndClearsSpinner(t *
 	assert.Contains(t, rec.errorMessages[0], "tools")
 	assert.Zero(t, rec.appendCalls, "no assistant text may be appended after a rejected request")
 	assert.Zero(t, rec.appendReasoningCalls, "no reasoning may be appended after a rejected request")
-	assert.False(t, p.working, "the chat page must not be left in a working state after the stream stops")
+	assert.False(t, p.stream.working, "the chat page must not be left in a working state after the stream stops")
 }

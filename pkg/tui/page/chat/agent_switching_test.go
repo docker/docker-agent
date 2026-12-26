@@ -155,7 +155,7 @@ func TestAgentSwitchingReturnAfterCancelStaysSilent(t *testing.T) {
 	// The hop started before the cancel; its end races the cancel teardown.
 	handled, _ := p.handleRuntimeEvent(runtime.AgentSwitching(true, "root", "researcher"))
 	require.True(t, handled)
-	p.streamCancelled = true
+	p.stream.cancelled = true
 
 	handled, cmd := p.handleRuntimeEvent(runtime.AgentSwitching(false, "researcher", "root"))
 	require.True(t, handled)
@@ -193,7 +193,7 @@ func TestChildActivityIgnoredAfterCancel(t *testing.T) {
 	t.Parallel()
 
 	p, rec := newSwitchingTestPage(t)
-	p.streamCancelled = true
+	p.stream.cancelled = true
 
 	handled, _ := p.handleRuntimeEvent(runtime.AgentChoice("researcher", "s1", "late chunk"))
 	require.True(t, handled)
