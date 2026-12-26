@@ -550,5 +550,16 @@
       "MARTLLM_API_KEY"
     ],
     "default_model": "deepseek/deepseek-v4-flash"
+  },
+  {
+    "name": "gmicloud",
+    "api_type": "openai",
+    "api_flavor": "gateway",
+    "base_url": "https://api.gmi-serving.com/v1",
+    "default_model": "deepseek-ai/DeepSeek-V4-Flash",
+    "token_env_vars": [
+      "GMICLOUD_API_KEY",
+      "GMI_API_KEY"
+    ]
   }
 ]

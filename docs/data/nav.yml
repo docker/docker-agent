@@ -215,6 +215,8 @@
       url: /providers/fluence/
     - title: GitHub Copilot
       url: /providers/github-copilot/
+    - title: GMI Cloud
+      url: /providers/gmicloud/
     - title: Google Gemini
       url: /providers/google/
     - title: Groq
