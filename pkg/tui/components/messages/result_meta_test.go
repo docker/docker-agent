@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	filesystem "github.com/docker/docker-agent/pkg/tools/builtin/filesystem/types"
@@ -58,6 +59,17 @@ func TestLoadFromSessionReusedToolID(t *testing.T) {
 				assert.Equal(t, 2, m.MessageTypeCount(types.MessageTypeToolCall))
 			}
 			requireWorkBefore(t, m, "city=A", "ACTUAL1", "city=B", "ACTUAL2")
+
+			m.AddUserMessage("Look up another city")
+			call := tools.ToolCall{ID: "call_0", Function: tools.FunctionCall{Name: "lookup", Arguments: `{"city":"C"}`}}
+			m.AddOrUpdateToolCall("root", call, tools.Tool{Name: "lookup"}, types.ToolStatusRunning)
+			m.AppendToolOutput(&runtime.ToolCallOutputEvent{ToolCallID: call.ID, Output: "progress"})
+			assert.Equal(t, "progress", m.lastMessage().Content)
+			m.AddToolResult(&runtime.ToolCallResponseEvent{
+				ToolCallID: call.ID, Response: "ACTUAL3", Result: tools.ResultSuccess("ACTUAL3"),
+			}, types.ToolStatusCompleted)
+			requireWorkBefore(t, m, "city=A", "ACTUAL1", "city=B", "ACTUAL2", "city=C", "ACTUAL3")
+
 			first, second := calls[`{"city":"A"}`], calls[`{"city":"B"}`]
 			require.NotNil(t, first)
 			require.NotNil(t, second)
