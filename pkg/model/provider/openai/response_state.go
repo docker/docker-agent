@@ -12,6 +12,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/chatgpt"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/modelinfo"
@@ -28,8 +29,26 @@ func (c *Client) firstPartyResponses() bool {
 
 // Native search needs ordered output replay to retain its loaded tools.
 func (c *Client) preservesResponseState() bool {
-	enabled, _ := c.ModelConfig.ProviderOpts["preserve_reasoning"].(bool)
-	return c.firstPartyResponses() && (enabled || c.NativeToolSearchEnabled())
+	return c.firstPartyResponses() && (c.preservesReasoning() || c.NativeToolSearchEnabled())
+}
+
+// preservesReasoning defaults to on for OpenAI's reasoning models. A WebSocket
+// session already chains its responses on the server, the ChatGPT backend is
+// unverified, and third-party gateways must not get opaque state unasked: all
+// stay opt-in.
+func (c *Client) preservesReasoning() bool {
+	if enabled, ok := c.ModelConfig.ProviderOpts["preserve_reasoning"].(bool); ok {
+		return enabled
+	}
+	return c.ModelConfig.Provider == "openai" && getTransport(&c.ModelConfig) != "websocket" &&
+		!c.usesThirdPartyGateway() && modelinfo.UsesReasoningEffort(c.ModelConfig.Model)
+}
+
+// Endpoint reports OpenAI's URL even behind a gateway. Loopback counts as third
+// party: it can be any local proxy, or a recording proxy in front of one.
+func (c *Client) usesThirdPartyGateway() bool {
+	gateway := c.ModelOptions.Gateway()
+	return gateway != "" && !environment.IsDockerDomainURL(gateway)
 }
 
 func (c *Client) responseSource() string {
