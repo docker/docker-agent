@@ -134,6 +134,9 @@ func appendTurns(turns *[]Turn, sess *session.Session, depth int) {
 		if msg.Role != chat.MessageRoleAssistant {
 			continue
 		}
+		if msg.FinishReason != "" && session.IsEmptyAssistantReply(msg) {
+			continue
+		}
 
 		turn := Turn{
 			Index:   len(*turns),

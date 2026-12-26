@@ -17,7 +17,12 @@ func StreamRetryRoot(msg *chat.Message) string {
 
 // IsEmptyStreamRetry reports whether a retry message carries lineage without a reply.
 func IsEmptyStreamRetry(msg *chat.Message) bool {
-	return msg.Role == chat.MessageRoleAssistant && msg.RetryOf != "" &&
+	return msg.RetryOf != "" && IsEmptyAssistantReply(msg)
+}
+
+// IsEmptyAssistantReply reports whether an assistant message has no output beyond metadata.
+func IsEmptyAssistantReply(msg *chat.Message) bool {
+	return msg.Role == chat.MessageRoleAssistant &&
 		strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.ReasoningContent) == "" &&
 		len(msg.MultiContent) == 0 && len(msg.ToolCalls) == 0 && msg.FunctionCall == nil
 }
