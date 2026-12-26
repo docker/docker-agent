@@ -310,16 +310,16 @@ func (h *Hub) broadcastActionLocked(channel ahptypes.URI, envelope ahptypes.Acti
 func (h *Hub) subscribe(p peer, uris []ahptypes.URI, respond func(seq int64, snapshots []ahptypes.Snapshot)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	snapshots, _ := h.subscribeLocked(p, uris)
-	respond(h.seq, snapshots)
+	live, _ := h.subscribeLocked(p, uris)
+	respond(h.seq, h.snapshotsLocked(live))
 }
 
-func (h *Hub) subscribeLocked(p peer, uris []ahptypes.URI) ([]ahptypes.Snapshot, []ahptypes.URI) {
-	snapshots := []ahptypes.Snapshot{}
-	missing := []ahptypes.URI{}
+// subscribeLocked subscribes p to the channels that exist, and returns
+// which those are and which are missing.
+func (h *Hub) subscribeLocked(p peer, uris []ahptypes.URI) (live, missing []ahptypes.URI) {
+	missing = []ahptypes.URI{} // encoded as [], not null
 	for _, uri := range uris {
-		ch := h.channels[uri]
-		if ch == nil {
+		if h.channels[uri] == nil {
 			missing = append(missing, uri)
 			continue
 		}
@@ -327,9 +327,18 @@ func (h *Hub) subscribeLocked(p peer, uris []ahptypes.URI) ([]ahptypes.Snapshot,
 			h.subs[uri] = make(map[peer]struct{})
 		}
 		h.subs[uri][p] = struct{}{}
-		snapshots = append(snapshots, ahptypes.Snapshot{Resource: uri, State: ch.Snapshot(), FromSeq: h.seq})
+		live = append(live, uri)
 	}
-	return snapshots, missing
+	return live, missing
+}
+
+// snapshotsLocked snapshots channels, all of which must exist.
+func (h *Hub) snapshotsLocked(uris []ahptypes.URI) []ahptypes.Snapshot {
+	snapshots := make([]ahptypes.Snapshot, 0, len(uris))
+	for _, uri := range uris {
+		snapshots = append(snapshots, ahptypes.Snapshot{Resource: uri, State: h.channels[uri].Snapshot(), FromSeq: h.seq})
+	}
+	return snapshots
 }
 
 // resume resubscribes a reconnecting peer. It replays the actions after
@@ -337,23 +346,23 @@ func (h *Hub) subscribeLocked(p peer, uris []ahptypes.URI) ([]ahptypes.Snapshot,
 func (h *Hub) resume(p peer, lastSeen int64, uris []ahptypes.URI, respond func(replay []json.RawMessage, snapshots []ahptypes.Snapshot, missing []ahptypes.URI)) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	snapshots, missing := h.subscribeLocked(p, uris)
+	live, missing := h.subscribeLocked(p, uris)
 
 	oldest := h.seq + 1
 	if len(h.log) > 0 {
 		oldest = h.log[0].seq
 	}
-	recreated := slices.ContainsFunc(snapshots, func(s ahptypes.Snapshot) bool {
-		seq, ok := h.reborn[s.Resource]
+	recreated := slices.ContainsFunc(live, func(uri ahptypes.URI) bool {
+		seq, ok := h.reborn[uri]
 		return ok && seq >= lastSeen
 	})
 	if lastSeen > h.seq || lastSeen+1 < oldest || recreated {
-		respond(nil, snapshots, missing)
+		respond(nil, h.snapshotsLocked(live), missing)
 		return
 	}
-	wanted := make(map[ahptypes.URI]bool, len(snapshots))
-	for _, s := range snapshots {
-		wanted[s.Resource] = true
+	wanted := make(map[ahptypes.URI]bool, len(live))
+	for _, uri := range live {
+		wanted[uri] = true
 	}
 	replay := []json.RawMessage{}
 	for _, entry := range h.log {
