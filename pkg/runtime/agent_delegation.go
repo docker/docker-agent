@@ -599,7 +599,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	// Mid-call elicitations that were auto-declined because this background
 	// session had no UI to answer them (see elicitationHandler) are recorded
 	// against this sub-session's ID; surface them the same way (#3584).
-	for _, note := range executionRuntime.elicitationDeclines.drain(s.ID) {
+	for _, note := range executionRuntime.elicitation.drainDeclines(s.ID) {
 		result = joinPrompts(note, result)
 	}
 	return &agenttool.RunResult{Result: result}

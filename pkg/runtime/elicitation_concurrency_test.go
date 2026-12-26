@@ -445,7 +445,7 @@ func TestElicitationHandler_ForegroundOnlySinkStillGetsForeground(t *testing.T) 
 	result, err := rt.elicitationHandler(ctx, &mcp.ElicitParams{Message: "confirm?"})
 	require.NoError(t, err)
 	assert.Equal(t, tools.ElicitationActionAccept, result.Action)
-	assert.Empty(t, rt.elicitationDeclines.drain("fg-sess"))
+	assert.Empty(t, rt.elicitation.drainDeclines("fg-sess"))
 }
 
 // --- elicitationHandler: headless fast-decline (#3584 item 5) ---
@@ -466,7 +466,7 @@ func TestElicitationHandler_HeadlessBackgroundFastDeclines(t *testing.T) {
 	assert.Equal(t, tools.ElicitationActionDecline, result.Action,
 		"a background session with no UI sink must fast-decline instead of blocking forever")
 
-	notes := rt.elicitationDeclines.drain("bg-sess-1")
+	notes := rt.elicitation.drainDeclines("bg-sess-1")
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "need sudo password")
 }
@@ -515,7 +515,7 @@ func TestElicitationHandler_BackgroundWithSinkStillWaitsForResponse(t *testing.T
 		case <-time.After(2 * time.Second):
 			t.Fatal("elicitationHandler never returned")
 		}
-		assert.Empty(t, rt.elicitationDeclines.drain("bg-sess-2"), "must not fast-decline once a sink is registered")
+		assert.Empty(t, rt.elicitation.drainDeclines("bg-sess-2"), "must not fast-decline once a sink is registered")
 	})
 }
 
@@ -538,7 +538,7 @@ func TestElicitationHandler_TOCTOU_ResolveImmediatelyAfterRegister(t *testing.T)
 		// `select` on the waiter channel. This is the tightest possible
 		// version of the TOCTOU window.
 		e := ev.(*ElicitationRequestEvent)
-		ok := rt.elicitationWaiters.resolve(e.ElicitationID, ElicitationResult{Action: tools.ElicitationActionAccept, Content: map[string]any{"answered": true}})
+		ok := rt.elicitation.waiters.resolve(e.ElicitationID, ElicitationResult{Action: tools.ElicitationActionAccept, Content: map[string]any{"answered": true}})
 		assert.True(t, ok, "resolve issued synchronously from the sink callback must still find the just-registered waiter")
 		close(sinkDone)
 	})
@@ -750,6 +750,6 @@ func TestCancelElicitations_ReleasesEveryWaiter(t *testing.T) {
 		for range 2 {
 			assert.Equal(t, tools.ElicitationActionCancel, (<-results).Action)
 		}
-		assert.Zero(t, rt.elicitationWaiters.count())
+		assert.Zero(t, rt.elicitation.waiters.count())
 	})
 }

@@ -4799,7 +4799,7 @@ func TestElicitationHandler_Interactive_NoChannel(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		require.Equal(t, 1, rt.elicitationWaiters.count(),
+		require.Equal(t, 1, rt.elicitation.waiters.count(),
 			"elicitationHandler must register a waiter even though the bridge has no channel")
 
 		require.NoError(t, rt.ResumeElicitation(t.Context(), tools.ElicitationActionAccept, map[string]any{"ok": true}, ""))
