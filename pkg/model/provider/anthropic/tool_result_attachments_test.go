@@ -63,17 +63,43 @@ func TestParallelToolAttachmentsStayInNativeResults(t *testing.T) {
 				assert.Equal(t, "tool_result", result.Type)
 				assert.Equal(t, id, result.ToolUseID)
 				assert.Equal(t, id == "A", result.IsError)
+				if id == "A" {
+					require.Len(t, result.Content, 1)
+					assert.Equal(t, "text", result.Content[0]["type"])
+					assert.Contains(t, result.Content[0]["text"], "error A")
+					assert.Contains(t, result.Content[0]["text"], "omitted")
+					continue
+				}
 				require.Len(t, result.Content, 2)
 				source := result.Content[1]["source"].(map[string]any)
-				if id == "B" {
-					assert.Equal(t, "image", result.Content[1]["type"])
-					assert.Equal(t, "AQID", source["data"])
-				} else {
-					assert.Equal(t, "document", result.Content[1]["type"])
-					assert.Equal(t, "JVBERg==", source["data"])
-				}
+				assert.Equal(t, "image", result.Content[1]["type"])
+				assert.Equal(t, "AQID", source["data"])
 			}
 		})
+	}
+}
+
+func TestFailedToolResultPreservesMultiContentText(t *testing.T) {
+	t.Parallel()
+	client := testAttachmentClient()
+	msg := &chat.Message{
+		ToolCallID: "call", IsError: true,
+		MultiContent: chat.BuildToolResultMultiContent("failure details", []tools.MediaContent{{MimeType: "image/png", Data: "AQID"}}, nil),
+	}
+	for _, beta := range []bool{false, true} {
+		var block any
+		var err error
+		if beta {
+			block, err = client.convertBetaToolResultBlockWithDeferred(t.Context(), msg, nil)
+		} else {
+			block, err = client.convertToolResultBlock(t.Context(), msg)
+		}
+		require.NoError(t, err)
+		wire, err := json.Marshal(block)
+		require.NoError(t, err)
+		assert.Contains(t, string(wire), "failure details")
+		assert.Contains(t, string(wire), "omitted")
+		assert.NotContains(t, string(wire), `"type":"image"`)
 	}
 }
 

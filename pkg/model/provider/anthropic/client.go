@@ -563,6 +563,9 @@ func (c *Client) convertToolResultBlock(ctx context.Context, msg *chat.Message) 
 	if !hasRichToolResultMultiContent(msg.MultiContent) {
 		return anthropic.NewToolResultBlock(msg.ToolCallID, toolResultText(msg.Content), msg.IsError), nil
 	}
+	if msg.IsError {
+		return anthropic.NewToolResultBlock(msg.ToolCallID, errorResultText(msg), true), nil
+	}
 
 	var content []anthropic.ToolResultBlockParamContentUnion
 	for _, part := range msg.MultiContent {
@@ -599,6 +602,20 @@ func (c *Client) convertToolResultBlock(ctx context.Context, msg *chat.Message) 
 		IsError:   anthropic.Bool(msg.IsError),
 	}
 	return anthropic.ContentBlockParamUnion{OfToolResult: &toolBlock}, nil
+}
+
+// errorResultText preserves text while omitting attachments, which are invalid in error results.
+func errorResultText(msg *chat.Message) string {
+	var texts []string
+	for _, part := range msg.MultiContent {
+		if part.Type == chat.MessagePartTypeText && strings.TrimSpace(part.Text) != "" {
+			texts = append(texts, part.Text)
+		}
+	}
+	if len(texts) == 0 {
+		texts = append(texts, toolResultText(msg.Content))
+	}
+	return strings.Join(texts, "\n") + "\n(attachments of this failed call were omitted)"
 }
 
 func toolResultText(text string) string {
