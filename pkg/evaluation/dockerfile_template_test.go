@@ -63,6 +63,7 @@ func TestDockerfileTemplatesRender(t *testing.T) {
 		for _, copyWorkingDir := range []bool{false, true} {
 			out := renderTemplate(t, custom, copyWorkingDir, "alpine:latest", "docker/docker-agent:edge")
 			assert.Contains(t, out, "ENTRYPOINT [")
+			assert.NotContains(t, out, "pipefail", "the sh of Debian 12 and Ubuntu 24.04 does not support it")
 			if copyWorkingDir {
 				assert.Contains(t, out, "COPY . ./")
 			} else {

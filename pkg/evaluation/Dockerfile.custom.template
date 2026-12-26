@@ -3,7 +3,7 @@
 FROM {{.BaseImage}}
 LABEL "io.docker.agent.evals.image"="custom"
 {{if .AgentImage}}COPY --from={{.AgentImage}} /docker-agent /
-{{end}}RUN printf '#!/usr/bin/env sh\nset -euo pipefail\nexec "$@"\n' > /run.sh && chmod +x /run.sh
+{{end}}RUN printf '#!/usr/bin/env sh\nset -eu\nexec "$@"\n' > /run.sh && chmod +x /run.sh
 WORKDIR /working_dir
 ENV TELEMETRY_ENABLED=false
 ENV DOCKER_AGENT_HIDE_TELEMETRY_BANNER=1
