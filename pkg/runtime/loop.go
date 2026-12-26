@@ -328,6 +328,12 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 	defer r.subscribePlanChanges(sess, sink)()
 	defer r.subscribeToolsetEvents(sess, sink)()
 
+	if resume != nil {
+		for _, warning := range resume.warnings {
+			sink.Emit(warning)
+		}
+	}
+
 	// A run does some things once, when it starts: it announces its prompt,
 	// fires the hooks of a new run and looks for a cached answer. A run taken
 	// up past that point has its state back instead.
