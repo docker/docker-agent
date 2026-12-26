@@ -120,8 +120,9 @@ func (b *backgroundCompaction) poll(ctx context.Context, c *compactionCoordinato
 		}
 		outcome = c.applyResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events)
 		b.applied = outcome == CompactionOutcomeApplied
-		modelID := c.deps.getEffectiveModelID(ctx, b.agent)
-		limit := c.effectiveContextLimit(ctx, b.agent, c.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
+		convModel := c.sessionModel(ctx, sess, b.agent)
+		modelID := c.effectiveModelID(ctx, b.agent, convModel)
+		limit := c.effectiveContextLimit(ctx, b.agent, c.resolveContextLimit(ctx, convModel, modelID))
 		c.deps.storeUsage(ctx, sess)
 		events.Emit(NewTokenUsageEvent(sess.ID, b.agent.Name(), SessionUsage(sess, limit, b.agent.CompactionTrigger().EffectiveFraction(limit))))
 	}

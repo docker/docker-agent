@@ -76,6 +76,24 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		return r.handleRunSkill(ctx, sess, tc, events, rt, caller)
 	}
 
+	call := modelSwitchCallFrom(ctx)
+	var detached bool
+	if rec := runRecordFrom(ctx); rec != nil {
+		call = modelSwitchCall{rec: rec}
+	} else if call.id == "" && r.root().runs != nil && sess.IsSubSession() {
+		call = modelSwitchCall{sessionID: sess.ID}
+		detached = true
+	}
+	if (call.rec != nil || detached) && call.id == "" {
+		for name, h := range handlers {
+			handlers[name] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+				current := call
+				current.id = tc.ID
+				return h(context.WithValue(ctx, modelSwitchCallKey{}, current), sess, tc, rt)
+			}
+		}
+	}
+
 	d := r.toolDispatcher(caller, events)
 	d.AppendThought = r.thoughtAppender(ctx, sess, caller)
 	d.TodoLists = r.todoLists(ctx, sess, caller)
@@ -84,7 +102,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 	d.Recall = func(ctx context.Context, _ *session.Session, _ *agent.Agent, message string) error {
 		return r.recall(ctx, QueuedMessage{Content: message})
 	}
-	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events, session: sess, caller: caller})
+	stopRun, stopMessage = d.Process(ctx, sess, calls, agentTools, &sinkEmitter{r: r, events: events, session: sess, caller: caller, detached: detached})
 	if accounting.used {
 		if breach := r.currentBudget().exceededFor(caller.Name()); breach != nil {
 			return true, breach.Message()
@@ -137,10 +155,11 @@ func (r *LocalRuntime) permissionCheckers(sess *session.Session) []toolexec.Name
 // runtime's EventSink; new dispatcher events grow this type in
 // lockstep with the [toolexec.Emitter] interface.
 type sinkEmitter struct {
-	session *session.Session
-	caller  *agent.Agent
-	r       *LocalRuntime
-	events  EventSink
+	session  *session.Session
+	caller   *agent.Agent
+	r        *LocalRuntime
+	events   EventSink
+	detached bool
 }
 
 func (e *sinkEmitter) EmitToolCall(toolCall tools.ToolCall, tool tools.Tool, agentName string) {
@@ -177,6 +196,12 @@ func (e *sinkEmitter) EmitHookBlocked(toolCall tools.ToolCall, tool tools.Tool, 
 
 func (e *sinkEmitter) AddMessage(ctx context.Context, sess *session.Session, msg *session.Message, agentName string) {
 	e.r.addMessage(ctx, sess, msg, agentName, e.events)
+	if callID := msg.Message.ToolCallID; e.detached && callID != "" && ctx.Err() == nil {
+		root := e.r.root()
+		root.modelSwitchMu.Lock()
+		defer root.modelSwitchMu.Unlock()
+		root.settleModelSwitches(sess.Root().ID, modelSwitchCall{sessionID: sess.ID, id: callID})
+	}
 }
 
 // hookDispatcher adapts the runtime's per-agent [hooks.Executor] machinery

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -19,6 +20,21 @@ import (
 
 // defaultNewID returns a fresh random session ID.
 func defaultNewID() string { return uuid.NewV4().String() }
+
+// nextModelOverrideRev assigns process-wide monotonic revisions to in-memory
+// model override mutations so durable reconciliation can distinguish a stale
+// reused Session from a newer host selection of the same model ref.
+var nextModelOverrideRev atomic.Uint64
+
+func advanceModelOverrideRev(revs map[string]uint64) {
+	for _, rev := range revs {
+		for cur := nextModelOverrideRev.Load(); rev > cur; cur = nextModelOverrideRev.Load() {
+			if nextModelOverrideRev.CompareAndSwap(cur, rev) {
+				break
+			}
+		}
+	}
+}
 
 const (
 	acceptedPromptAttributePrefix = "runtime.model_admitted_prompt."
@@ -343,6 +359,7 @@ type Session struct {
 	// AgentModelOverrides stores per-agent model overrides for this session.
 	// Shared-session callers must use the model-state accessors below.
 	AgentModelOverrides map[string]string `json:"agent_model_overrides,omitempty"`
+	modelOverrideRev    map[string]uint64
 
 	// CustomModelsUsed tracks custom models (provider/model format) used during this session.
 	// Shared-session callers must use the model-state accessors below.
@@ -768,6 +785,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	perms := src.Permissions.Clone()
 	attrs := maps.Clone(src.Attributes)
 	overrides := cloneStringMap(src.AgentModelOverrides)
+	overrideRevs := maps.Clone(src.modelOverrideRev)
 	customModels := slices.Clone(src.CustomModelsUsed)
 	evals := cloneEvalCriteria(src.Evals)
 	attached := slices.Clone(src.AttachedFiles)
@@ -794,6 +812,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.Permissions = perms
 	s.Attributes = attrs
 	s.AgentModelOverrides = overrides
+	s.modelOverrideRev = overrideRevs
 	s.CustomModelsUsed = customModels
 	s.Evals = evals
 	s.AttachedFiles = attached
@@ -1499,6 +1518,12 @@ func (s *Session) ModelStateSnapshot() (map[string]string, []string) {
 	return cloneStringMap(s.AgentModelOverrides), slices.Clone(s.CustomModelsUsed)
 }
 
+func (s *Session) modelStateSnapshotWithRevs() (map[string]string, map[string]uint64, []string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneStringMap(s.AgentModelOverrides), maps.Clone(s.modelOverrideRev), slices.Clone(s.CustomModelsUsed)
+}
+
 // AgentModelOverride returns the override for agentName, if present.
 func (s *Session) AgentModelOverride(agentName string) (string, bool) {
 	s.mu.RLock()
@@ -1507,10 +1532,83 @@ func (s *Session) AgentModelOverride(agentName string) (string, bool) {
 	return modelRef, ok
 }
 
+// AgentModelOverrideRev returns the monotonic revision of the last in-memory
+// model override mutation for agentName on this Session instance.
+func (s *Session) AgentModelOverrideRev(agentName string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.modelOverrideRev[agentName]
+}
+
+// AgentModelOverrideWithRev returns the override and revision for agentName
+// from a single locked read.
+func (s *Session) AgentModelOverrideWithRev(agentName string) (string, uint64) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.AgentModelOverrides[agentName], s.modelOverrideRev[agentName]
+}
+
+// ModelOverrideRevsSnapshot returns a copy of the per-agent in-memory model
+// override revision counters.
+func (s *Session) ModelOverrideRevsSnapshot() map[string]uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.modelOverrideRev)
+}
+
+func (s *Session) setAgentModelOverrideLocked(agentName, modelRef string) uint64 {
+	if s.modelOverrideRev == nil {
+		s.modelOverrideRev = make(map[string]uint64)
+	}
+	rev := nextModelOverrideRev.Add(1)
+	s.modelOverrideRev[agentName] = rev
+	if modelRef == "" {
+		delete(s.AgentModelOverrides, agentName)
+		return rev
+	}
+	if s.AgentModelOverrides == nil {
+		s.AgentModelOverrides = make(map[string]string)
+	}
+	s.AgentModelOverrides[agentName] = modelRef
+	if strings.Contains(modelRef, "/") && !slices.Contains(s.CustomModelsUsed, modelRef) {
+		s.CustomModelsUsed = append(s.CustomModelsUsed, modelRef)
+	}
+	return rev
+}
+
 // SetAgentModelOverride updates an override and custom-model history atomically.
 func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.setAgentModelOverrideLocked(agentName, modelRef)
+}
+
+// SetAgentModelOverrideIfRevAtMost atomically updates agentName's override only
+// when its current revision is at most maxRev, returning the resulting revision
+// (new if applied, existing if skipped) and whether the update was applied.
+func (s *Session) SetAgentModelOverrideIfRevAtMost(agentName, modelRef string, maxRev uint64) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur := s.modelOverrideRev[agentName]; cur > maxRev {
+		return cur, false
+	}
+	return s.setAgentModelOverrideLocked(agentName, modelRef), true
+}
+
+// SetAgentModelOverrideWithRev updates agentName's override using an existing
+// revision stamp (for example when persisting a detached delta onto a freshly
+// loaded session snapshot) without minting a newer revision.
+func (s *Session) SetAgentModelOverrideWithRev(agentName, modelRef string, rev uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if rev == 0 {
+		s.setAgentModelOverrideLocked(agentName, modelRef)
+		return
+	}
+	if s.modelOverrideRev == nil {
+		s.modelOverrideRev = make(map[string]uint64)
+	}
+	s.modelOverrideRev[agentName] = rev
 	if modelRef == "" {
 		delete(s.AgentModelOverrides, agentName)
 		return
@@ -1528,6 +1626,18 @@ func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 func (s *Session) ReplaceModelState(overrides map[string]string, customModels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if len(s.AgentModelOverrides) > 0 || len(overrides) > 0 {
+		rev := nextModelOverrideRev.Add(1)
+		if s.modelOverrideRev == nil {
+			s.modelOverrideRev = make(map[string]uint64)
+		}
+		for name := range s.AgentModelOverrides {
+			s.modelOverrideRev[name] = rev
+		}
+		for name := range overrides {
+			s.modelOverrideRev[name] = rev
+		}
+	}
 	s.AgentModelOverrides = cloneStringMap(overrides)
 	s.CustomModelsUsed = slices.Clone(customModels)
 }
