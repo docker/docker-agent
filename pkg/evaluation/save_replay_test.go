@@ -20,6 +20,7 @@ import (
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -216,7 +217,7 @@ func assertToolReplay(t *testing.T, sess *session.Session, want map[string]strin
 			raw = append(raw, item.Message.Message)
 		}
 	}
-	for name, messages := range map[string][]chat.Message{"raw": raw, "provider": sess.GetMessages(&agent.Agent{})} {
+	for name, messages := range map[string][]chat.Message{"raw": raw, "provider": prompt.Messages(sess, &agent.Agent{})} {
 		pending := make(map[string]bool)
 		results := make(map[string]string)
 		for _, msg := range messages {

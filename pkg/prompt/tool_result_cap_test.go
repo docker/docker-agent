@@ -1,4 +1,4 @@
-package session
+package prompt_test
 
 import (
 	"strings"
@@ -10,18 +10,15 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/prompt"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-// reloadedToolExchangeItems builds a history that never passed through
-// AddMessage — like a session reconstructed from persistence (the generic
-// API/SQLite path stores messages directly) — ending in a tool result with
-// the given payloads. The assistant tool_use matches the result so
-// sanitizeToolCalls retains it.
-func reloadedToolExchangeItems(toolCallID, content string, multiContent []chat.MessagePart) []Item {
-	return []Item{
-		NewMessageItem(UserMessage("run " + toolCallID)),
-		NewMessageItem(NewAgentMessage("test-agent", &chat.Message{
+func reloadedToolExchangeItems(toolCallID, content string, multiContent []chat.MessagePart) []session.Item {
+	return []session.Item{
+		session.NewMessageItem(session.UserMessage("run " + toolCallID)),
+		session.NewMessageItem(session.NewAgentMessage("test-agent", &chat.Message{
 			Role: chat.MessageRoleAssistant,
 			ToolCalls: []tools.ToolCall{
 				{
@@ -33,7 +30,7 @@ func reloadedToolExchangeItems(toolCallID, content string, multiContent []chat.M
 				},
 			},
 		})),
-		NewMessageItem(NewAgentMessage("test-agent", &chat.Message{
+		session.NewMessageItem(session.NewAgentMessage("test-agent", &chat.Message{
 			Role:         chat.MessageRoleTool,
 			ToolCallID:   toolCallID,
 			Content:      content,
@@ -55,12 +52,39 @@ func toolResultMessage(t *testing.T, messages []chat.Message, toolCallID string)
 	return chat.Message{}
 }
 
-// TestGetMessagesMaxToolResultTokensCapsReloadedResult pins the read-time
-// backstop: a tool result that entered the history without AddMessage (e.g.
-// persisted by the API/SQLite path and reloaded) must still reach the
-// provider bounded — Content, its duplicate text part, and inline-text
-// documents alike — while the stored history stays untouched.
-func TestGetMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
+func storedToolResult(t *testing.T, s *session.Session, toolCallID string) chat.Message {
+	t.Helper()
+	for _, item := range s.MessagesSnapshot() {
+		if item.IsMessage() && item.Message.Message.Role == chat.MessageRoleTool && item.Message.Message.ToolCallID == toolCallID {
+			return item.Message.Message
+		}
+	}
+	require.Failf(t, "stored tool result not found", "tool_call_id=%s", toolCallID)
+	return chat.Message{}
+}
+
+func toolResultTextTokens(msg chat.Message) int {
+	total := len(msg.Content)
+	contentDuplicateSeen := false
+	for i := range msg.MultiContent {
+		part := &msg.MultiContent[i]
+		switch part.Type {
+		case chat.MessagePartTypeText:
+			if !contentDuplicateSeen && part.Text == msg.Content {
+				contentDuplicateSeen = true
+			} else {
+				total += len(part.Text)
+			}
+		case chat.MessagePartTypeDocument:
+			if part.Document != nil {
+				total += len(part.Document.Source.InlineText)
+			}
+		}
+	}
+	return total / 4
+}
+
+func TestMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("x", 100_000)
 	docText := strings.Repeat("€", 50_000)
@@ -68,15 +92,15 @@ func TestGetMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
 		{Name: "big.md", MimeType: "text/markdown", Text: docText},
 	}
 
-	s := New(
-		WithMessages(reloadedToolExchangeItems("tc", oversized, chat.BuildToolResultMultiContent(oversized, nil, documents))),
-		WithMaxToolResultTokens(100),
+	s := session.New(
+		session.WithMessages(reloadedToolExchangeItems("tc", oversized, chat.BuildToolResultMultiContent(oversized, nil, documents))),
+		session.WithMaxToolResultTokens(100),
 	)
 
-	messages := s.GetMessages(agent.New("test-agent", "test instruction"))
+	messages := prompt.Messages(s, agent.New("test-agent", "test instruction"))
 
 	got := toolResultMessage(t, messages, "tc")
-	assert.Contains(t, got.Content, toolResultTruncationMarker)
+	assert.Contains(t, got.Content, chat.ToolResultTruncationMarker)
 	assert.LessOrEqual(t, toolResultTextTokens(got), 100, "aggregate must never exceed the per-result cap")
 	require.Len(t, got.MultiContent, 2)
 	assert.Equal(t, got.Content, got.MultiContent[0].Text, "duplicate text part must stay in sync with Content")
@@ -87,8 +111,6 @@ func TestGetMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
 	assert.True(t, utf8.ValidString(doc.Source.InlineText), "truncated document must stay valid UTF-8")
 	assert.Equal(t, int64(len(doc.Source.InlineText)), doc.Size, "size must track the kept text")
 
-	// Reading must not rewrite history: the stored message keeps the
-	// unbounded payloads.
 	stored := storedToolResult(t, s, "tc")
 	assert.Equal(t, oversized, stored.Content)
 	require.Len(t, stored.MultiContent, 2)
@@ -97,13 +119,13 @@ func TestGetMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
 	assert.Equal(t, docText, stored.MultiContent[1].Document.Source.InlineText)
 }
 
-func TestGetMessagesMaxToolResultTokensDefaultPreservesReloadedResult(t *testing.T) {
+func TestMessagesMaxToolResultTokensDefaultPreservesReloadedResult(t *testing.T) {
 	t.Parallel()
 	oversized := strings.Repeat("x", 100_000)
 
-	s := New(WithMessages(reloadedToolExchangeItems("tc", oversized, nil)))
+	s := session.New(session.WithMessages(reloadedToolExchangeItems("tc", oversized, nil)))
 
-	messages := s.GetMessages(agent.New("test-agent", "test instruction"))
+	messages := prompt.Messages(s, agent.New("test-agent", "test instruction"))
 
 	assert.Equal(t, oversized, toolResultMessage(t, messages, "tc").Content)
 }

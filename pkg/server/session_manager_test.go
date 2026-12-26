@@ -33,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
@@ -1362,7 +1363,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	reloaded.MaxToolResultTokens = agt.MaxToolResultTokens()
 
 	var got string
-	for _, msg := range reloaded.GetMessages(agt) {
+	for _, msg := range sessionprompt.Messages(reloaded, agt) {
 		if msg.Role == chat.MessageRoleTool && msg.ToolCallID == "tc" {
 			got = msg.Content
 		}

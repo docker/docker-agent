@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -655,7 +656,7 @@ func TestRunLLM_DoesNotDuplicateSystemPrompt(t *testing.T) {
 		Agent:        a,
 		ContextLimit: 100_000,
 		RunAgent: func(_ context.Context, compactionAgent *agent.Agent, compactionSession *session.Session) error {
-			for _, msg := range compactionSession.GetMessages(compactionAgent) {
+			for _, msg := range prompt.Messages(compactionSession, compactionAgent) {
 				if msg.Role == chat.MessageRoleSystem && msg.Content == compaction.SystemPrompt {
 					systemPromptCount++
 				}

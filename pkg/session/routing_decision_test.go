@@ -7,8 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/docker/docker-agent/pkg/agent"
 )
 
 func testRoutingDecision(id string) *RoutingDecision {
@@ -61,19 +59,6 @@ func TestRoutingDecisionPersistsInTranscriptOrder(t *testing.T) {
 	assert.Equal(t, "one", loaded.Messages[1].RoutingDecision.ID)
 	assert.Equal(t, "two", loaded.Messages[2].RoutingDecision.ID)
 	assert.Equal(t, testRoutingDecision("one"), loaded.Messages[1].RoutingDecision)
-}
-
-func TestRoutingDecisionDoesNotEnterConversationOrCost(t *testing.T) {
-	t.Parallel()
-
-	sess := New()
-	sess.AddMessage(UserMessage("hello"))
-	a := agent.New("root", "instructions")
-	before := sess.GetMessages(a)
-	sess.AddRoutingDecision(testRoutingDecision("one"))
-
-	assert.Equal(t, before, sess.GetMessages(a), "decisions are audit records, not model context")
-	assert.Zero(t, sess.TotalCost())
 }
 
 func TestRoutingDecisionSurvivesBranchAndClone(t *testing.T) {

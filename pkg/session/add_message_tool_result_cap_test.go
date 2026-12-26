@@ -64,8 +64,8 @@ func TestAddMessageMaxToolResultTokensCapsAtIngestion(t *testing.T) {
 	addToolResult(s, "tc", oversized)
 
 	got := storedToolResult(t, s, "tc").Content
-	assert.Contains(t, got, toolResultTruncationMarker)
-	assert.LessOrEqual(t, approximateTokens(got), 100)
+	assert.Contains(t, got, chat.ToolResultTruncationMarker)
+	assert.LessOrEqual(t, chat.ApproximateTokens(got), 100)
 }
 
 func TestAddMessageMaxToolResultTokensKeepsHeadAndTail(t *testing.T) {
@@ -80,9 +80,9 @@ func TestAddMessageMaxToolResultTokensKeepsHeadAndTail(t *testing.T) {
 	got := storedToolResult(t, s, "tc").Content
 	assert.True(t, strings.HasPrefix(got, "HEAD-MARKER "), "head must survive")
 	assert.True(t, strings.HasSuffix(got, " TAIL-MARKER"), "tail must survive")
-	assert.Contains(t, got, toolResultTruncationMarker)
+	assert.Contains(t, got, chat.ToolResultTruncationMarker)
 	assert.NotContains(t, got, "mmm", "middle must be removed")
-	assert.LessOrEqual(t, approximateTokens(got), 256, "marker must count within the cap")
+	assert.LessOrEqual(t, chat.ApproximateTokens(got), 256, "marker must count within the cap")
 }
 
 func TestAddMessageMaxToolResultTokensBoundaryUnchanged(t *testing.T) {
@@ -108,7 +108,7 @@ func TestAddMessageMaxToolResultTokensPreservesUTF8(t *testing.T) {
 
 	got := storedToolResult(t, s, "tc").Content
 	assert.True(t, utf8.ValidString(got), "truncated content must stay valid UTF-8")
-	assert.Contains(t, got, toolResultTruncationMarker)
+	assert.Contains(t, got, chat.ToolResultTruncationMarker)
 	assert.True(t, strings.HasPrefix(got, "€"), "head must keep whole runes")
 	assert.True(t, strings.HasSuffix(got, "€"), "tail must keep whole runes")
 }
@@ -147,7 +147,7 @@ func TestAddMessageMaxToolResultTokensSyncsMultiContentText(t *testing.T) {
 	require.Len(t, got.MultiContent, 2)
 	assert.Equal(t, chat.MessagePartTypeText, got.MultiContent[0].Type)
 	assert.Equal(t, got.Content, got.MultiContent[0].Text, "text part must stay in sync with Content")
-	assert.Contains(t, got.MultiContent[0].Text, toolResultTruncationMarker)
+	assert.Contains(t, got.MultiContent[0].Text, chat.ToolResultTruncationMarker)
 	assert.Equal(t, chat.MessagePartTypeImageURL, got.MultiContent[1].Type, "non-text parts must be untouched")
 }
 
@@ -218,7 +218,7 @@ func TestAddMessageMaxToolResultTokensCapsInlineTextDocument(t *testing.T) {
 	require.NotNil(t, doc)
 	assert.Equal(t, "big.md", doc.Name, "document metadata must be preserved")
 	assert.Equal(t, "text/markdown", doc.MimeType, "document metadata must be preserved")
-	assert.Contains(t, doc.Source.InlineText, toolResultTruncationMarker)
+	assert.Contains(t, doc.Source.InlineText, chat.ToolResultTruncationMarker)
 	assert.True(t, utf8.ValidString(doc.Source.InlineText), "truncated document must stay valid UTF-8")
 	assert.Equal(t, int64(len(doc.Source.InlineText)), doc.Size, "size must track the kept text")
 
@@ -258,7 +258,7 @@ func TestAddMessageMaxToolResultTokensDoesNotMutateCallerDocument(t *testing.T) 
 	stored := got.MultiContent[1].Document
 	require.NotNil(t, stored)
 	require.NotSame(t, external, stored, "truncation must copy the document, not mutate the caller's")
-	assert.Contains(t, stored.Source.InlineText, toolResultTruncationMarker)
+	assert.Contains(t, stored.Source.InlineText, chat.ToolResultTruncationMarker)
 	assert.Less(t, len(stored.Source.InlineText), len(docText))
 	assert.Equal(t, int64(len(stored.Source.InlineText)), stored.Size, "stored size must track the kept text")
 
@@ -305,7 +305,7 @@ func TestAddMessageMaxToolResultTokensBoundsAggregateAcrossDocuments(t *testing.
 		assert.True(t, utf8.ValidString(doc.Source.InlineText))
 		assert.Less(t, len(doc.Source.InlineText), len(oversized))
 	}
-	assert.Contains(t, got.MultiContent[1].Document.Source.InlineText, toolResultTruncationMarker,
+	assert.Contains(t, got.MultiContent[1].Document.Source.InlineText, chat.ToolResultTruncationMarker,
 		"first document gets the budget left over from content")
 	assert.Empty(t, got.MultiContent[6].Document.Source.InlineText,
 		"documents past an exhausted budget keep metadata but no text")
@@ -327,8 +327,8 @@ func TestTruncateMiddleOutTinyCaps(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			for maxTokens := 1; maxTokens <= 16; maxTokens++ {
-				got := truncateMiddleOut(tt.content, maxTokens)
-				assert.LessOrEqual(t, approximateTokens(got), maxTokens, "cap exceeded for maxTokens=%d", maxTokens)
+				got := chat.TruncateMiddleOut(tt.content, maxTokens)
+				assert.LessOrEqual(t, chat.ApproximateTokens(got), maxTokens, "cap exceeded for maxTokens=%d", maxTokens)
 				assert.Less(t, len(got), len(tt.content), "truncation must shrink for maxTokens=%d", maxTokens)
 				assert.True(t, utf8.ValidString(got), "invalid UTF-8 for maxTokens=%d", maxTokens)
 			}
@@ -347,9 +347,9 @@ func TestTruncateMiddleOutNeverGrowsShortInput(t *testing.T) {
 	}
 	for _, content := range inputs {
 		for maxTokens := 1; maxTokens <= 12; maxTokens++ {
-			got := truncateMiddleOut(content, maxTokens)
+			got := chat.TruncateMiddleOut(content, maxTokens)
 			assert.LessOrEqual(t, len(got), len(content), "content=%q maxTokens=%d", content, maxTokens)
-			assert.LessOrEqual(t, approximateTokens(got), maxTokens, "content=%q maxTokens=%d", content, maxTokens)
+			assert.LessOrEqual(t, chat.ApproximateTokens(got), maxTokens, "content=%q maxTokens=%d", content, maxTokens)
 			assert.True(t, utf8.ValidString(got), "content=%q maxTokens=%d", content, maxTokens)
 		}
 	}
@@ -361,17 +361,17 @@ func TestTruncateMiddleOutFullMarkerWhenBudgetAllows(t *testing.T) {
 
 	// 13 tokens (52 bytes) is the smallest ASCII budget fitting the full
 	// marker plus at least one byte of head and tail.
-	got := truncateMiddleOut(content, 13)
-	assert.Contains(t, got, toolResultTruncationMarker)
+	got := chat.TruncateMiddleOut(content, 13)
+	assert.Contains(t, got, chat.ToolResultTruncationMarker)
 	assert.True(t, strings.HasPrefix(got, "HEA"), "head must survive")
 	assert.True(t, strings.HasSuffix(got, "IL"), "tail must survive")
-	assert.LessOrEqual(t, approximateTokens(got), 13)
+	assert.LessOrEqual(t, chat.ApproximateTokens(got), 13)
 
-	got = truncateMiddleOut(content, 64)
-	assert.Contains(t, got, toolResultTruncationMarker)
+	got = chat.TruncateMiddleOut(content, 64)
+	assert.Contains(t, got, chat.ToolResultTruncationMarker)
 	assert.True(t, strings.HasPrefix(got, "HEAD"), "head must survive")
 	assert.True(t, strings.HasSuffix(got, "TAIL"), "tail must survive")
-	assert.LessOrEqual(t, approximateTokens(got), 64)
+	assert.LessOrEqual(t, chat.ApproximateTokens(got), 64)
 }
 
 func TestTruncateMiddleOutCompactFallbackBelowMarkerBudget(t *testing.T) {
@@ -380,10 +380,10 @@ func TestTruncateMiddleOutCompactFallbackBelowMarkerBudget(t *testing.T) {
 
 	// 12 tokens (48 bytes) cannot fit the 47-byte marker plus a complete rune
 	// on each side, so the compact ellipsis keeps real content instead.
-	got := truncateMiddleOut(content, 12)
-	assert.NotContains(t, got, toolResultTruncationMarker)
+	got := chat.TruncateMiddleOut(content, 12)
+	assert.NotContains(t, got, chat.ToolResultTruncationMarker)
 	assert.Contains(t, got, "...")
 	assert.True(t, strings.HasPrefix(got, "abcdefgh"), "head must survive")
 	assert.True(t, strings.HasSuffix(got, "abcdefgh"), "tail must survive")
-	assert.LessOrEqual(t, approximateTokens(got), 12)
+	assert.LessOrEqual(t, chat.ApproximateTokens(got), 12)
 }

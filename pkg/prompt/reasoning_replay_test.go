@@ -1,4 +1,4 @@
-package session
+package prompt_test
 
 import (
 	"encoding/json"
@@ -11,12 +11,11 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/model/provider/oaistream"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-// assistantFromWire marshals a converted request and returns its first
-// assistant message as a raw map: reasoning_content is a non-standard
-// extension that only exists on the wire.
 func assistantFromWire(t *testing.T, msgs any) map[string]any {
 	t.Helper()
 
@@ -34,28 +33,20 @@ func assistantFromWire(t *testing.T, msgs any) map[string]any {
 	return nil
 }
 
-// TestGetMessages_ReasoningReplayedToRequest is the end-to-end regression for
-// issue #4363: reasoning captured on an assistant turn that also carries a tool
-// call has to survive session history and then reach the next Chat Completions
-// request, so the model does not re-derive reasoning it already produced.
-//
-// Both halves matter. The history filters (isUsageOnlyMessage,
-// normalizeMessageContent) key on content and tool calls, so this turn is
-// retained; the converter is what used to drop the reasoning on the floor.
-func TestGetMessages_ReasoningReplayedToRequest(t *testing.T) {
+func TestMessages_ReasoningReplayedToRequest(t *testing.T) {
 	t.Parallel()
 
-	s := New()
-	s.AddMessage(UserMessage("what is the weather?"))
-	s.AddMessage(NewAgentMessage("test-agent", &chat.Message{
+	s := session.New()
+	s.AddMessage(session.UserMessage("what is the weather?"))
+	s.AddMessage(session.NewAgentMessage("test-agent", &chat.Message{
 		Role:             chat.MessageRoleAssistant,
 		ReasoningContent: "I should call the weather tool",
 		ToolCalls:        []tools.ToolCall{{ID: "call_1", Function: tools.FunctionCall{Name: "weather", Arguments: `{"city":"Paris"}`}}},
 		Usage:            &chat.Usage{InputTokens: 10, OutputTokens: 5},
 	}))
-	s.AddMessage(&Message{Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "sunny, 24C"}})
+	s.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "sunny, 24C"}})
 
-	history := s.GetMessages(agent.New("test-agent", "test instruction"))
+	history := prompt.Messages(s, agent.New("test-agent", "test instruction"))
 
 	var stored *chat.Message
 	for i := range history {
@@ -76,23 +67,18 @@ func TestGetMessages_ReasoningReplayedToRequest(t *testing.T) {
 	assert.Equal(t, "call_1", calls[0].(map[string]any)["id"])
 }
 
-// TestGetMessages_ReasoningOnlyTurnNotReplayed pins the boundary of what issue
-// #4363 asks for: a turn whose only payload is reasoning is dropped by the
-// history filters before any converter runs, so replaying it is out of scope
-// here. Retaining such turns is a separate change with context-size
-// consequences.
-func TestGetMessages_ReasoningOnlyTurnNotReplayed(t *testing.T) {
+func TestMessages_ReasoningOnlyTurnNotReplayed(t *testing.T) {
 	t.Parallel()
 
-	s := New()
-	s.AddMessage(UserMessage("think about it"))
-	s.AddMessage(NewAgentMessage("test-agent", &chat.Message{
+	s := session.New()
+	s.AddMessage(session.UserMessage("think about it"))
+	s.AddMessage(session.NewAgentMessage("test-agent", &chat.Message{
 		Role:             chat.MessageRoleAssistant,
 		ReasoningContent: "pondering",
 		Usage:            &chat.Usage{InputTokens: 10, OutputTokens: 5},
 	}))
 
-	history := s.GetMessages(agent.New("test-agent", "test instruction"))
+	history := prompt.Messages(s, agent.New("test-agent", "test instruction"))
 	for _, m := range history {
 		assert.NotEqual(t, "pondering", m.ReasoningContent,
 			"reasoning-only turns are not retained by session history")

@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/pricing"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -58,7 +59,7 @@ func (r *LocalRuntime) PrepareSideQuery(ctx context.Context, sess *session.Sessi
 			snapshot.Messages[i].Message = nil
 		}
 	}
-	history, _ := snapshot.GetMessagesWithInstructionContext(a, sess.InstructionContextSnapshot())
+	history := sessionprompt.Messages(snapshot, a, sessionprompt.WithInstructionContext(sess.InstructionContextSnapshot()))
 	messages := sideQueryMessages(history)
 	return &SideQuery{Model: model.ID().String(), run: func(ctx context.Context, question string, emit func(string)) error {
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)

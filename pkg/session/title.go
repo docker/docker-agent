@@ -108,19 +108,19 @@ func (s *Session) MergeTitleState(st TitleState) {
 func (s *Session) titleStateLocked() TitleState {
 	return TitleState{
 		Title:        s.Title,
-		Source:       normalizeTitleSource(s.Title, s.titleSource),
-		Version:      s.titleVersion,
-		AutoAttempts: s.titleAutoAttempts,
-		Refined:      s.titleRefined,
+		Source:       normalizeTitleSource(s.Title, s.titleMeta.source),
+		Version:      s.titleMeta.version,
+		AutoAttempts: s.titleMeta.autoAttempts,
+		Refined:      s.titleMeta.refined,
 	}
 }
 
 func (s *Session) setTitleStateLocked(st TitleState) {
 	s.Title = st.Title
-	s.titleSource = normalizeTitleSource(st.Title, st.Source)
-	s.titleVersion = st.Version
-	s.titleAutoAttempts = st.AutoAttempts
-	s.titleRefined = st.Refined
+	s.titleMeta.source = normalizeTitleSource(st.Title, st.Source)
+	s.titleMeta.version = st.Version
+	s.titleMeta.autoAttempts = st.AutoAttempts
+	s.titleMeta.refined = st.Refined
 }
 
 func (s *Session) updateTitle(ctx context.Context, store Store, change TitleChange) (TitleState, bool, error) {
@@ -228,17 +228,17 @@ func (s *Session) ApplyRemoteManualTitle(title string, serverVersion int64) Titl
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if serverVersion > 0 {
-		if serverVersion < s.titleVersion || (serverVersion == s.titleVersion && s.titleSource == TitleSourceManual) {
+		if serverVersion < s.titleMeta.version || (serverVersion == s.titleMeta.version && s.titleMeta.source == TitleSourceManual) {
 			return s.titleStateLocked()
 		}
 		s.Title = title
-		s.titleSource = TitleSourceManual
-		s.titleVersion = serverVersion
+		s.titleMeta.source = TitleSourceManual
+		s.titleMeta.version = serverVersion
 		return s.titleStateLocked()
 	}
 	s.Title = title
-	s.titleSource = TitleSourceManual
-	s.titleVersion++
+	s.titleMeta.source = TitleSourceManual
+	s.titleMeta.version++
 	return s.titleStateLocked()
 }
 

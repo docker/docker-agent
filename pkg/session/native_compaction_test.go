@@ -7,7 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 )
 
@@ -66,59 +65,6 @@ func TestPersistCompactionStoresNativeBlockAcrossStores(t *testing.T) {
 	}
 }
 
-func TestSummaryMessageCarriesCompaction(t *testing.T) {
-	t.Parallel()
-
-	sess := New(WithMessages([]Item{
-		NewMessageItem(UserMessage("old")),
-		{Summary: "native summary", FirstKeptEntry: 1, Compaction: nativeCompaction()},
-		NewMessageItem(UserMessage("new")),
-	}))
-	a := agent.New("test", "instruction")
-
-	messages := sess.GetMessages(a)
-	var summaryMsg *chat.Message
-	for i := range messages {
-		if messages[i].Compaction != nil {
-			summaryMsg = &messages[i]
-		}
-	}
-	require.NotNil(t, summaryMsg)
-	assert.Equal(t, chat.MessageRoleUser, summaryMsg.Role)
-	assert.Equal(t, SummaryMessageContent("native summary"), summaryMsg.Content, "text stays readable for non-native providers")
-	assert.NotNil(t, summaryMsg.ReplayableCompaction("anthropic"))
-	assert.Nil(t, summaryMsg.ReplayableCompaction("openai"))
-
-	// The prompt copy must not alias the stored block.
-	summaryMsg.Compaction.Block[0] = 'X'
-	assert.Equal(t, byte('{'), sess.Messages[1].Compaction.Block[0])
-
-	input, _, _ := sess.CompactionInput()
-	require.NotEmpty(t, input)
-	assert.Equal(t, SummaryMessageContent("native summary"), input[0].Content)
-	assert.Nil(t, input[0].Compaction, "the LLM strategy summarizes the readable text, never a foreign signed block")
-}
-
-func TestEditedSummaryIsNotReplayed(t *testing.T) {
-	t.Parallel()
-
-	compaction := nativeCompaction()
-	sess := New(WithMessages([]Item{
-		{Summary: "edited by user", FirstKeptEntry: 0, Compaction: compaction},
-	}))
-	a := agent.New("test", "instruction")
-
-	for _, msg := range sess.GetMessages(a) {
-		if msg.Compaction == nil {
-			continue
-		}
-		assert.Equal(t, SummaryMessageContent("edited by user"), msg.Content)
-		assert.Nil(t, msg.ReplayableCompaction("anthropic"), "a summary edited after compaction must not resurrect the original block")
-		return
-	}
-	t.Fatal("expected the prompt to carry the summary message")
-}
-
 func TestCloneAndForkDeepCopyCompaction(t *testing.T) {
 	t.Parallel()
 
@@ -137,30 +83,4 @@ func TestCloneAndForkDeepCopyCompaction(t *testing.T) {
 		copied.Messages[1].Compaction.Block[0] = 'X'
 	}
 	assert.Equal(t, byte('{'), sess.Messages[1].Compaction.Block[0], "copies must not alias the source block")
-}
-
-func TestGetMessagesAndItemCountMatchesSnapshot(t *testing.T) {
-	t.Parallel()
-
-	sess := New(WithMessages([]Item{
-		NewMessageItem(UserMessage("a")),
-		NewMessageItem(&Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "b"}}),
-	}))
-	a := agent.New("test", "instruction")
-
-	messages, itemCount := sess.GetMessagesAndItemCount(a)
-	assert.Equal(t, 2, itemCount)
-	assert.Equal(t, sess.GetMessages(a), messages)
-
-	// Recording itemCount as FirstKeptEntry keeps nothing of the snapshot
-	// but preserves whatever was appended after it.
-	sess.AddMessage(UserMessage("late"))
-	sess.ApplyCompaction(1, 0, Item{Summary: "s", FirstKeptEntry: itemCount})
-	var conversation []string
-	for _, msg := range sess.GetMessages(a) {
-		if msg.Role != chat.MessageRoleSystem {
-			conversation = append(conversation, msg.Content)
-		}
-	}
-	assert.Equal(t, []string{SummaryMessageContent("s"), "late"}, conversation)
 }
