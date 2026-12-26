@@ -316,6 +316,270 @@ func firstElicitationID(elicitationID []string) string {
 	return elicitationID[0]
 }
 
+// elicitationAskHooks lets the owning runtime plug its side effects into an
+// interactive elicitation without coupling elicitationCoordinator to
+// LocalRuntime.
+type elicitationAskHooks struct {
+	onUserInput func(ctx context.Context)
+	onClosed    func(ctx context.Context, ev *ElicitationClosedEvent)
+}
+
+// elicitationCoordinator owns all elicitation state, synchronization, and
+// request/response routing for a LocalRuntime. Its zero value is ready to use.
+type elicitationCoordinator struct {
+	directHandler  tools.ElicitationHandler
+	foregroundOnly bool
+
+	bridge   elicitationBridge
+	waiters  elicitationWaiters
+	declines elicitationDeclineNotes
+
+	// sinkMu guards sink and sinkContext; requests can arrive from detached
+	// background goroutines concurrently with sink registration.
+	sinkMu      sync.RWMutex
+	sink        func(Event)
+	sinkContext func(context.Context, Event)
+}
+
+func (c *elicitationCoordinator) setDirectHandler(handler tools.ElicitationHandler) {
+	c.directHandler = handler
+}
+
+func (c *elicitationCoordinator) setForegroundOnly(v bool) {
+	c.foregroundOnly = v
+}
+
+func (c *elicitationCoordinator) swap(ch chan Event) chan Event {
+	return c.bridge.swap(ch)
+}
+
+func (c *elicitationCoordinator) restoreAndClose(current chan<- Event, previous chan Event) {
+	c.bridge.restoreAndClose(current, previous)
+}
+
+func (c *elicitationCoordinator) setSink(handler func(Event)) {
+	c.sinkMu.Lock()
+	defer c.sinkMu.Unlock()
+	c.sink = handler
+	c.sinkContext = nil
+}
+
+func (c *elicitationCoordinator) setSinkWithContext(handler func(context.Context, Event)) {
+	c.sinkMu.Lock()
+	defer c.sinkMu.Unlock()
+	c.sinkContext = handler
+	c.sink = nil
+}
+
+func (c *elicitationCoordinator) hasSink() bool {
+	c.sinkMu.RLock()
+	defer c.sinkMu.RUnlock()
+	return c.sink != nil || c.sinkContext != nil
+}
+
+// emit forwards an elicitation request event to the registered sink, if any.
+// Besides the testing seam, ask's call is the ONLY one that invokes the sink:
+// production callers must not add a second delivery path (e.g. re-forwarding an
+// event observed on a RunStream channel), or the exactly-once guarantee
+// documented on [LocalRuntime.OnElicitationRequest] no longer holds (#3584 item 5).
+func (c *elicitationCoordinator) emit(ctx context.Context, event Event) {
+	c.sinkMu.RLock()
+	handler, contextual := c.sink, c.sinkContext
+	c.sinkMu.RUnlock()
+	if contextual != nil {
+		contextual(ctx, event)
+		return
+	}
+	if handler != nil {
+		handler(event)
+	}
+}
+
+func (c *elicitationCoordinator) resume(ctx context.Context, agentName string, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error {
+	id := firstElicitationID(elicitationID)
+	slog.DebugContext(ctx, "Resuming runtime with elicitation response", "agent", agentName, "action", action, "elicitation_id", id)
+
+	result := ElicitationResult{
+		Action:  action,
+		Content: content,
+	}
+
+	var ok bool
+	if id != "" {
+		ok = c.waiters.resolve(id, result)
+	} else {
+		ok = c.waiters.resolveSingle(result)
+	}
+	if !ok {
+		slog.DebugContext(ctx, "No matching elicitation request in progress", "elicitation_id", id)
+		return errNoSuchElicitation
+	}
+	slog.DebugContext(ctx, "Elicitation response sent successfully", "action", action)
+	return nil
+}
+
+func (c *elicitationCoordinator) cancelAll() {
+	c.waiters.resolveAll(ElicitationResult{Action: tools.ElicitationActionCancel})
+}
+
+func (c *elicitationCoordinator) drainDeclines(sessionID string) []string {
+	return c.declines.drain(sessionID)
+}
+
+// backgroundUnanswerable reports whether nobody can answer an elicitation
+// raised on ctx: a non-interactive context with no sink, or a background agent
+// whose sink takes only the foreground.
+func (c *elicitationCoordinator) backgroundUnanswerable(ctx context.Context) bool {
+	if c.directHandler != nil {
+		return false
+	}
+	if !tools.InteractivePromptsAllowed(ctx) && !c.hasSink() {
+		return true
+	}
+	background, _ := ctx.Value(backgroundAgentKey{}).(bool)
+	return background && c.foregroundOnly
+}
+
+// request declines spec when nobody can answer it, and asks the user via asker
+// otherwise. A background child passes its root's coordinator as asker so
+// decline notes stay on the child while interactive prompts route through root.
+func (c *elicitationCoordinator) request(ctx context.Context, spec elicitationSpec, nonInteractive bool, asker *elicitationCoordinator, hooks elicitationAskHooks) (tools.ElicitationResult, error) {
+	if spec.sessionID == "" {
+		spec.sessionID = genai.ConversationIDFromContext(ctx)
+	}
+	if asker == nil {
+		asker = c
+	}
+
+	// In non-interactive mode (e.g., MCP serve), there is no user to respond
+	// to elicitation requests. Decline immediately instead of blocking forever.
+	if nonInteractive && asker == c {
+		slog.DebugContext(ctx, "Declining elicitation in non-interactive mode", "message", spec.message)
+		return tools.ElicitationResult{
+			Action: tools.ElicitationActionDecline,
+		}, nil
+	}
+
+	// A background session (run_background_agent) marks its context so
+	// toolset Start() OAuth fails fast instead of eliciting (#3200). Mid-call
+	// elicitations reach here regardless of that marker, so extend the same
+	// fast-fail idea: if this call is running in such a context AND no
+	// embedder has registered a sink to surface it (headless use — e.g. the
+	// --exec CLI path, which never registers OnElicitationRequest, or a
+	// background agent and a sink limited by WithForegroundElicitationOnly), nobody at
+	// all can answer this request. Decline immediately with a model-readable
+	// note instead of parking a goroutine forever (#3584). A background
+	// task's runtime keeps its notes, and asks through the runtime that
+	// started it.
+	if nonInteractive || asker.backgroundUnanswerable(ctx) {
+		slog.WarnContext(ctx, "Declining elicitation: background session has no UI to answer it", "message", spec.message)
+		c.declines.record(spec.sessionID, backgroundElicitationDeclinedNote(spec.message))
+		return tools.ElicitationResult{
+			Action: tools.ElicitationActionDecline,
+		}, nil
+	}
+	return asker.ask(ctx, spec, hooks)
+}
+
+// ask emits spec as an ElicitationRequest event and waits for the embedder's
+// response, correlated by elicitation ID.
+func (c *elicitationCoordinator) ask(ctx context.Context, spec elicitationSpec, hooks elicitationAskHooks) (tools.ElicitationResult, error) {
+	sessionID, agentName := spec.sessionID, spec.agentName
+
+	if hooks.onUserInput != nil {
+		hooks.onUserInput(ctx)
+	}
+
+	if c.directHandler != nil {
+		return c.directHandler(ctx, &mcp.ElicitParams{
+			Message: spec.message, Mode: spec.mode, RequestedSchema: spec.schema,
+			URL: spec.url, ElicitationID: spec.serverElicitationID, Meta: spec.meta,
+		})
+	}
+
+	// The registry key (and the ElicitationID surfaced to clients for
+	// ResumeElicitation routing) is always a freshly generated, internal
+	// ID — never the MCP wire elicitation ID. The wire value is only
+	// ever set for URL-mode elicitations and is chosen by the originating
+	// MCP server; two independent servers (e.g. two background jobs each
+	// talking to their own MCP process) can legitimately reuse the same
+	// value. Trusting it as the registry key would let the second
+	// request's register() silently evict the first request's waiter,
+	// orphaning it (#3584 review item 2a). The wire ID is preserved
+	// separately on the event (ServerElicitationID) for callers that want
+	// to correlate with server-side logs; it is never used for routing.
+	correlationID := uuid.NewV4().String()
+
+	// Register the waiter BEFORE emitting the request event. This is the
+	// #3584 TOCTOU fix: previously a response that arrived before the
+	// handler reached its receive on the shared channel was lost because
+	// there was nothing to receive it into yet.
+	wt := c.waiters.register(correlationID)
+	defer c.waiters.abandon(correlationID, wt)
+
+	slog.DebugContext(ctx, "Sending elicitation request event to client",
+		"message", spec.message,
+		"mode", spec.mode,
+		"requested_schema", spec.schema,
+		"url", spec.url,
+		"elicitation_id", correlationID,
+		"server_elicitation_id", spec.serverElicitationID)
+	slog.DebugContext(ctx, "Elicitation request meta", "meta", spec.meta)
+
+	ev := ElicitationRequest(spec.message, spec.mode, spec.schema, spec.url, correlationID, spec.serverElicitationID, sessionID, spec.meta, agentName)
+
+	// Reliable delivery: invoked synchronously, unconditionally, and exactly
+	// once, BEFORE anything that could block (#3584 review item 1). This
+	// must never be gated behind the best-effort bridge below.
+	c.emit(ctx, ev)
+	if hooks.onClosed != nil {
+		defer hooks.onClosed(context.WithoutCancel(ctx), &ElicitationClosedEvent{
+			Type: "elicitation_closed", ElicitationID: correlationID, SessionID: sessionID,
+			AgentContext: newAgentContext(agentName),
+		})
+	}
+
+	// Best-effort secondary delivery on the owning stream's events channel,
+	// kept for remote/SSE consumers that read directly off RunStream
+	// (remote/remote_runtime.go depends on it). Dispatched on a detached goroutine,
+	// bounded by ctx, so a wedged or abandoned bridge channel (concurrent
+	// RunStreams racing the swap-based single slot, or a dead consumer) can
+	// never delay — let alone block — sink delivery or the response wait
+	// below (#3584 review item 1). runCollecting no longer treats a bridge
+	// delivery as a second source of truth (#3584 review item 5): this send
+	// exists solely for out-of-process consumers.
+	go func() {
+		if err := c.bridge.send(ctx, ev); err != nil {
+			slog.DebugContext(ctx, "Elicitation bridge send failed or abandoned; relying on the registered sink", "error", err)
+		}
+	}()
+
+	// Wait for the response addressed to this specific request. The
+	// ctx.Done() branch cannot simply return ctx.Err(): resolve() may have
+	// already won the terminal-state race an instant earlier and be about
+	// to (or have already) delivered into wt.ch, in which case
+	// ResumeElicitation already reported success to its caller and this
+	// handler must not silently discard that response (#3584 review item
+	// 2b). cancel() decides the winner atomically.
+	select {
+	case result := <-wt.ch:
+		return tools.ElicitationResult{
+			Action:  result.Action,
+			Content: result.Content,
+		}, nil
+	case <-ctx.Done():
+		slog.DebugContext(ctx, "Context cancelled while waiting for elicitation response")
+		if c.waiters.cancel(correlationID, wt) {
+			return tools.ElicitationResult{}, ctx.Err()
+		}
+		result := <-wt.ch
+		return tools.ElicitationResult{
+			Action:  result.Action,
+			Content: result.Content,
+		}, nil
+	}
+}
+
 // ResumeElicitation sends an elicitation response back to a waiting
 // elicitation request. When elicitationID is non-empty it is routed to that
 // specific request; when empty, it falls back to resolving the sole pending
@@ -330,32 +594,13 @@ func firstElicitationID(elicitationID []string) string {
 // an atomic terminal state (see elicitationWaiter), so a true here always
 // means the response will reach the caller, never a discarded one.
 func (r *LocalRuntime) ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error {
-	id := firstElicitationID(elicitationID)
-	slog.DebugContext(ctx, "Resuming runtime with elicitation response", "agent", r.currentAgentName(), "action", action, "elicitation_id", id)
-
-	result := ElicitationResult{
-		Action:  action,
-		Content: content,
-	}
-
-	var ok bool
-	if id != "" {
-		ok = r.elicitationWaiters.resolve(id, result)
-	} else {
-		ok = r.elicitationWaiters.resolveSingle(result)
-	}
-	if !ok {
-		slog.DebugContext(ctx, "No matching elicitation request in progress", "elicitation_id", id)
-		return errNoSuchElicitation
-	}
-	slog.DebugContext(ctx, "Elicitation response sent successfully", "action", action)
-	return nil
+	return r.elicitation.resume(ctx, r.currentAgentName(), action, content, elicitationID...)
 }
 
 // CancelElicitations cancels every outstanding request. Called when the
 // conversation that raised them is retired and nothing can answer them.
 func (r *LocalRuntime) CancelElicitations() {
-	r.elicitationWaiters.resolveAll(ElicitationResult{Action: tools.ElicitationActionCancel})
+	r.elicitation.cancelAll()
 }
 
 // OnElicitationRequest registers a handler invoked whenever an MCP toolset
@@ -370,18 +615,12 @@ func (r *LocalRuntime) CancelElicitations() {
 // (e.g. the TUI's App, or the API server for session-scoped SSE delivery)
 // register a handler here that forwards the event to their UI/transport.
 func (r *LocalRuntime) OnElicitationRequest(handler func(Event)) {
-	r.elicitationSinkMu.Lock()
-	defer r.elicitationSinkMu.Unlock()
-	r.onElicitationRequest = handler
-	r.onElicitationContext = nil
+	r.elicitation.setSink(handler)
 }
 
 // OnElicitationRequestWithContext preserves the originating run's ownership.
 func (r *LocalRuntime) OnElicitationRequestWithContext(handler func(context.Context, Event)) {
-	r.elicitationSinkMu.Lock()
-	defer r.elicitationSinkMu.Unlock()
-	r.onElicitationContext = handler
-	r.onElicitationRequest = nil
+	r.elicitation.setSinkWithContext(handler)
 }
 
 // MirrorsElicitationOnRunStream marks LocalRuntime as a runtime whose
@@ -401,45 +640,6 @@ func (r *LocalRuntime) OnElicitationRequestWithContext(handler func(context.Cont
 // skipped unconditionally and silently dropped every remote elicitation).
 func (r *LocalRuntime) MirrorsElicitationOnRunStream() {}
 
-// emitElicitationRequest is the test-seam variant of
-// [LocalRuntime.emitElicitationRequestContext], used by
-// [LocalRuntime.EmitElicitationRequestForTesting], which has no originating
-// run context.
-func (r *LocalRuntime) emitElicitationRequest(event Event) {
-	r.elicitationSinkMu.RLock()
-	handler, contextual := r.onElicitationRequest, r.onElicitationContext
-	r.elicitationSinkMu.RUnlock()
-	if contextual != nil {
-		contextual(context.Background(), event)
-		return
-	} // Test seam has no originating run.
-	if handler != nil {
-		handler(event)
-	}
-}
-
-// emitElicitationRequestContext forwards an elicitation request event to the
-// registered sink, if any. Besides the testing seam, requestElicitation's call
-// is the ONLY one that invokes the sink: production callers must not add a
-// second delivery path (e.g. re-forwarding an event observed on a RunStream
-// channel), or the exactly-once guarantee documented on
-// [LocalRuntime.OnElicitationRequest] no longer holds
-// (#3584 item 5 — dual delivery previously required a stateful App-side
-// dedupe to paper over).
-func (r *LocalRuntime) emitElicitationRequestContext(ctx context.Context, event Event) {
-	r.elicitationSinkMu.RLock()
-	handler := r.onElicitationRequest
-	contextual := r.onElicitationContext
-	r.elicitationSinkMu.RUnlock()
-	if contextual != nil {
-		contextual(ctx, event)
-		return
-	}
-	if handler != nil {
-		handler(event)
-	}
-}
-
 // EmitElicitationRequestForTesting invokes whatever OnElicitationRequest sink
 // is currently registered, as requestElicitation would, but without
 // the real MCP elicitation handshake. requestElicitation is unexported, so
@@ -449,17 +649,7 @@ func (r *LocalRuntime) emitElicitationRequestContext(ctx context.Context, event 
 // and invoking it in isolation, which would pass even if the runtime under
 // test was never actually wired up (#3584 re-review should-fix 1).
 func (r *LocalRuntime) EmitElicitationRequestForTesting(event Event) {
-	r.emitElicitationRequest(event)
-}
-
-// hasElicitationSink reports whether an embedder has registered an
-// OnElicitationRequest handler. Used to decide whether a background
-// session's elicitation has any chance of reaching a user (see
-// elicitationHandler's headless fast-decline path).
-func (r *LocalRuntime) hasElicitationSink() bool {
-	r.elicitationSinkMu.RLock()
-	defer r.elicitationSinkMu.RUnlock()
-	return r.onElicitationRequest != nil || r.onElicitationContext != nil
+	r.elicitation.emit(context.Background(), event)
 }
 
 type backgroundAgentKey struct{}
@@ -467,20 +657,6 @@ type backgroundAgentKey struct{}
 // withBackgroundAgent marks ctx as running a background agent's session.
 func withBackgroundAgent(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundAgentKey{}, true)
-}
-
-// backgroundElicitationUnanswerable reports whether nobody can answer an
-// elicitation raised on ctx: a non-interactive context with no sink, or a
-// background agent whose sink takes only the foreground.
-func (r *LocalRuntime) backgroundElicitationUnanswerable(ctx context.Context) bool {
-	if r.directElicitation != nil {
-		return false
-	}
-	if !tools.InteractivePromptsAllowed(ctx) && !r.hasElicitationSink() {
-		return true
-	}
-	background, _ := ctx.Value(backgroundAgentKey{}).(bool)
-	return background && r.foregroundElicitationOnly
 }
 
 // elicitationDeclineNotes accumulates model-readable notes for elicitations
@@ -563,139 +739,20 @@ func (r *LocalRuntime) elicitationHandler(ctx context.Context, req *mcp.ElicitPa
 // requestElicitation declines spec when nobody can answer it, and asks the
 // user otherwise.
 func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationSpec) (tools.ElicitationResult, error) {
-	if spec.sessionID == "" {
-		spec.sessionID = genai.ConversationIDFromContext(ctx)
-	}
 	if spec.agentName == "" {
 		spec.agentName = r.currentAgentName()
 	}
-
-	// In non-interactive mode (e.g., MCP serve), there is no user to respond
-	// to elicitation requests. Decline immediately instead of blocking forever.
-	if r.nonInteractive && r.parent == nil {
-		slog.DebugContext(ctx, "Declining elicitation in non-interactive mode", "message", spec.message)
-		return tools.ElicitationResult{
-			Action: tools.ElicitationActionDecline,
-		}, nil
-	}
-
-	// A background session (run_background_agent) marks its context so
-	// toolset Start() OAuth fails fast instead of eliciting (#3200). Mid-call
-	// elicitations reach here regardless of that marker, so extend the same
-	// fast-fail idea: if this call is running in such a context AND no
-	// embedder has registered a sink to surface it (headless use — e.g. the
-	// --exec CLI path, which never registers OnElicitationRequest, or a
-	// background agent and a sink limited by WithForegroundElicitationOnly), nobody at
-	// all can answer this request. Decline immediately with a model-readable
-	// note instead of parking a goroutine forever (#3584). A background
-	// task's runtime keeps its notes, and asks through the runtime that
-	// started it.
 	asker := r.root()
-	if r.nonInteractive || asker.backgroundElicitationUnanswerable(ctx) {
-		slog.WarnContext(ctx, "Declining elicitation: background session has no UI to answer it", "message", spec.message)
-		r.elicitationDeclines.record(spec.sessionID, backgroundElicitationDeclinedNote(spec.message))
-		return tools.ElicitationResult{
-			Action: tools.ElicitationActionDecline,
-		}, nil
-	}
-	return asker.askUser(ctx, spec)
-}
-
-// askUser emits spec as an ElicitationRequest event and waits for the
-// embedder's response, correlated by elicitation ID.
-func (r *LocalRuntime) askUser(ctx context.Context, spec elicitationSpec) (tools.ElicitationResult, error) {
-	sessionID, agentName := spec.sessionID, spec.agentName
-
-	// No *agent.Agent is threaded into MCP handler callbacks, so fall back
-	// to the current agent here. The session ID is the conversation ID the
-	// run loop seeded into ctx (empty for elicitations outside a run, e.g.
-	// startup OAuth probes).
-	r.executeOnUserInputHooks(ctx, r.CurrentAgent(), genai.ConversationIDFromContext(ctx), "elicitation")
-
-	if r.directElicitation != nil {
-		return r.directElicitation(ctx, &mcp.ElicitParams{
-			Message: spec.message, Mode: spec.mode, RequestedSchema: spec.schema,
-			URL: spec.url, ElicitationID: spec.serverElicitationID, Meta: spec.meta,
-		})
-	}
-
-	// The registry key (and the ElicitationID surfaced to clients for
-	// ResumeElicitation routing) is always a freshly generated, internal
-	// ID — never the MCP wire elicitation ID. The wire value is only
-	// ever set for URL-mode elicitations and is chosen by the originating
-	// MCP server; two independent servers (e.g. two background jobs each
-	// talking to their own MCP process) can legitimately reuse the same
-	// value. Trusting it as the registry key would let the second
-	// request's register() silently evict the first request's waiter,
-	// orphaning it (#3584 review item 2a). The wire ID is preserved
-	// separately on the event (ServerElicitationID) for callers that want
-	// to correlate with server-side logs; it is never used for routing.
-	correlationID := uuid.NewV4().String()
-
-	// Register the waiter BEFORE emitting the request event. This is the
-	// #3584 TOCTOU fix: previously a response that arrived before the
-	// handler reached its receive on the shared channel was lost because
-	// there was nothing to receive it into yet.
-	wt := r.elicitationWaiters.register(correlationID)
-	defer r.elicitationWaiters.abandon(correlationID, wt)
-
-	slog.DebugContext(ctx, "Sending elicitation request event to client",
-		"message", spec.message,
-		"mode", spec.mode,
-		"requested_schema", spec.schema,
-		"url", spec.url,
-		"elicitation_id", correlationID,
-		"server_elicitation_id", spec.serverElicitationID)
-	slog.DebugContext(ctx, "Elicitation request meta", "meta", spec.meta)
-
-	ev := ElicitationRequest(spec.message, spec.mode, spec.schema, spec.url, correlationID, spec.serverElicitationID, sessionID, spec.meta, agentName)
-
-	// Reliable delivery: invoked synchronously, unconditionally, and exactly
-	// once, BEFORE anything that could block (#3584 review item 1). This
-	// must never be gated behind the best-effort bridge below.
-	r.emitElicitationRequestContext(ctx, ev)
-	defer r.emitBackgroundEvent(context.WithoutCancel(ctx), &ElicitationClosedEvent{
-		Type: "elicitation_closed", ElicitationID: correlationID, SessionID: sessionID,
-		AgentContext: newAgentContext(agentName),
+	return r.elicitation.request(ctx, spec, r.nonInteractive, &asker.elicitation, elicitationAskHooks{
+		onUserInput: func(ctx context.Context) {
+			// No *agent.Agent is threaded into MCP handler callbacks, so fall back
+			// to the current agent here. The session ID is the conversation ID the
+			// run loop seeded into ctx (empty for elicitations outside a run, e.g.
+			// startup OAuth probes).
+			asker.executeOnUserInputHooks(ctx, asker.CurrentAgent(), genai.ConversationIDFromContext(ctx), "elicitation")
+		},
+		onClosed: func(ctx context.Context, ev *ElicitationClosedEvent) {
+			asker.emitBackgroundEvent(ctx, ev)
+		},
 	})
-
-	// Best-effort secondary delivery on the owning stream's events channel,
-	// kept for remote/SSE consumers that read directly off RunStream
-	// (remote/remote_runtime.go depends on it). Dispatched on a detached goroutine,
-	// bounded by ctx, so a wedged or abandoned bridge channel (concurrent
-	// RunStreams racing the swap-based single slot, or a dead consumer) can
-	// never delay — let alone block — sink delivery or the response wait
-	// below (#3584 review item 1). runCollecting no longer treats a bridge
-	// delivery as a second source of truth (#3584 review item 5): this send
-	// exists solely for out-of-process consumers.
-	go func() {
-		if err := r.elicitation.send(ctx, ev); err != nil {
-			slog.DebugContext(ctx, "Elicitation bridge send failed or abandoned; relying on the registered sink", "error", err)
-		}
-	}()
-
-	// Wait for the response addressed to this specific request. The
-	// ctx.Done() branch cannot simply return ctx.Err(): resolve() may have
-	// already won the terminal-state race an instant earlier and be about
-	// to (or have already) delivered into wt.ch, in which case
-	// ResumeElicitation already reported success to its caller and this
-	// handler must not silently discard that response (#3584 review item
-	// 2b). cancel() decides the winner atomically.
-	select {
-	case result := <-wt.ch:
-		return tools.ElicitationResult{
-			Action:  result.Action,
-			Content: result.Content,
-		}, nil
-	case <-ctx.Done():
-		slog.DebugContext(ctx, "Context cancelled while waiting for elicitation response")
-		if r.elicitationWaiters.cancel(correlationID, wt) {
-			return tools.ElicitationResult{}, ctx.Err()
-		}
-		result := <-wt.ch
-		return tools.ElicitationResult{
-			Action:  result.Action,
-			Content: result.Content,
-		}, nil
-	}
 }
