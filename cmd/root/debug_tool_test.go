@@ -412,6 +412,39 @@ func TestDebugToolsetsCommand_IncludesDeferredTools(t *testing.T) {
 	require.True(t, found, "deferred filesystem tool must be discoverable")
 }
 
+func TestDebugToolsetsCommand_ReportsFailedToolsets(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), "agent.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    toolsets:
+      - type: think
+      - type: mcp
+        name: broken
+        command: ./missing-mcp-server
+        version: "false" # do not install it
+`), 0o600))
+	flags := &debugFlags{toolsetsJSON: true}
+	flags.runConfig.EnvProviderOverride = environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+	flags.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(embedded.Snapshot())
+
+	var out, warnings bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetOut(&out)
+	cmd.SetErr(&warnings)
+	require.NoError(t, flags.runDebugToolsetsCommand(cmd, []string{path}))
+
+	assert.Contains(t, warnings.String(), "Warning: agent root: ")
+	assert.Contains(t, warnings.String(), "missing-mcp-server")
+	var infos []agentToolsInfo
+	require.NoError(t, json.Unmarshal(out.Bytes(), &infos), "warnings must not break the JSON output")
+	require.Len(t, infos, 1)
+	assert.Len(t, infos[0].Tools, 1)
+}
+
 func TestCallDebugTool_CanceledWriteFile(t *testing.T) {
 	t.Parallel()
 
