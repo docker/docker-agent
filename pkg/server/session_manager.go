@@ -1461,26 +1461,20 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 }
 
 func (sm *SessionManager) forkSiblingTitles(ctx context.Context) ([]string, error) {
-	summaries, err := sm.sessionStore.GetSessionSummaries(ctx)
-	if errors.Is(err, runtime.ErrUnsupported) {
-		sessions, err := sm.sessionStore.GetSessions(ctx)
-		if err != nil {
-			return nil, err
-		}
-		titles := make([]string, 0, len(sessions))
-		for _, sess := range sessions {
-			if sess.ParentID == "" {
-				titles = append(titles, sess.TitleSnapshot())
-			}
-		}
-		return titles, nil
+	titles, err := session.GetSessionTitles(ctx, sm.sessionStore)
+	if !errors.Is(err, runtime.ErrUnsupported) {
+		return titles, err
 	}
+
+	sessions, err := sm.sessionStore.GetSessions(ctx)
 	if err != nil {
 		return nil, err
 	}
-	titles := make([]string, 0, len(summaries))
-	for _, summary := range summaries {
-		titles = append(titles, summary.Title)
+	titles = make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess.ParentID == "" {
+			titles = append(titles, sess.TitleSnapshot())
+		}
 	}
 	return titles, nil
 }

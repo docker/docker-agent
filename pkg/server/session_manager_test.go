@@ -918,6 +918,7 @@ type forkTitleStore struct {
 	summaryErr   error
 	summaryCalls int
 	fullCalls    int
+	summaries    []session.Summary
 }
 
 func (store *forkTitleStore) GetSessionSummaries(ctx context.Context) ([]session.Summary, error) {
@@ -925,7 +926,9 @@ func (store *forkTitleStore) GetSessionSummaries(ctx context.Context) ([]session
 	if store.summaryErr != nil {
 		return nil, store.summaryErr
 	}
-	return store.Store.GetSessionSummaries(ctx)
+	summaries, err := store.Store.GetSessionSummaries(ctx)
+	store.summaries = summaries
+	return summaries, err
 }
 
 func (store *forkTitleStore) GetSessions(ctx context.Context) ([]*session.Session, error) {
@@ -970,6 +973,18 @@ func TestForkSession_SiblingTitles(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, 1, store.summaryCalls)
 			assert.Equal(t, tc.wantFullCalls, store.fullCalls)
+			if _, ok := tc.store.(*session.InMemorySessionStore); ok && tc.summaryErr == nil {
+				require.Len(t, store.summaries, 2)
+				for _, summary := range store.summaries {
+					assert.Zero(t, summary.NumMessages, "fork naming should skip counting in-memory messages")
+				}
+				listing, err := tc.store.GetSessionSummaries(ctx)
+				require.NoError(t, err)
+				require.Len(t, listing, 3)
+				for _, summary := range listing {
+					assert.Positive(t, summary.NumMessages, "regular listings still count messages")
+				}
+			}
 			assert.Equal(t, "Board (fork 3)", forked.Title)
 			messages := forked.GetAllMessages()
 			require.Len(t, messages, 2)
