@@ -463,6 +463,20 @@ func TestReasoningBlockEmptyReasoning(t *testing.T) {
 	assert.Contains(t, stripped, "test_tool")
 }
 
+func TestReusedToolIDInLiveAndReplayedCalls(t *testing.T) {
+	t.Parallel()
+	block := New(animation.NewRuntime(), "test", "root", &service.SessionState{})
+	call := tools.ToolCall{ID: "call_0", Function: tools.FunctionCall{Name: "lookup"}}
+	def := tools.Tool{Name: "lookup"}
+	block.AddToolCall(types.ToolCallMessage("root", call, def, types.ToolStatusPending))
+	block.AddToolCall(types.ToolCallMessage("root", call, def, types.ToolStatusError))
+	require.Equal(t, 1, block.ToolCount())
+	assert.Equal(t, types.ToolStatusError, block.ToolCall(call.ID).ToolStatus)
+
+	block.AppendToolCall(types.ToolCallMessage("root", call, def, types.ToolStatusCompleted))
+	assert.Equal(t, 2, block.ReplayFragment().ToolCount())
+}
+
 func TestReasoningBlockUpdateToolCall(t *testing.T) {
 	t.Parallel()
 

@@ -234,18 +234,23 @@ func (m *Model) Reasoning() string {
 
 // AddToolCall adds a tool call to the block.
 func (m *Model) AddToolCall(msg *types.Message) tea.Cmd {
-	msg.CompactWorkTool = m.hostedByWork()
 	// Check if tool already exists (update case)
 	for i, entry := range m.toolEntries {
-		if entry.msg.ToolCall.ID == msg.ToolCall.ID {
-			m.toolEntries[i].msg = msg
-			m.toolEntries[i].view = m.toolRenderers.New(m.ar, msg, m.sessionState)
-			m.toolEntries[i].view.SetSize(m.contentWidth(), 0)
-			return m.toolEntries[i].view.Init()
+		if entry.msg.ToolCall.ID != msg.ToolCall.ID {
+			continue
 		}
+		msg.CompactWorkTool = m.hostedByWork()
+		m.toolEntries[i].msg = msg
+		m.toolEntries[i].view = m.toolRenderers.New(m.ar, msg, m.sessionState)
+		m.toolEntries[i].view.SetSize(m.contentWidth(), 0)
+		return m.toolEntries[i].view.Init()
 	}
 
-	// New tool call - add to entries and track position in content sequence
+	return m.AppendToolCall(msg)
+}
+
+func (m *Model) AppendToolCall(msg *types.Message) tea.Cmd {
+	msg.CompactWorkTool = m.hostedByWork()
 	view := m.toolRenderers.New(m.ar, msg, m.sessionState)
 	view.SetSize(m.contentWidth(), 0)
 	toolIndex := len(m.toolEntries)
@@ -355,7 +360,7 @@ func (m *Model) ReplayFragment() *Model {
 			fragment.AppendReasoning(item.reasoning)
 		} else {
 			msg := *m.toolEntries[item.toolIndex].msg
-			fragment.AddToolCall(&msg)
+			fragment.AppendToolCall(&msg)
 		}
 	}
 	return fragment
