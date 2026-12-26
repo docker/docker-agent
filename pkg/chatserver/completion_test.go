@@ -148,6 +148,31 @@ func TestChatCompletionFinalAnswer(t *testing.T) {
 	}
 }
 
+type historyMetadata struct {
+	marshaled bool
+}
+
+func (meta *historyMetadata) MarshalJSON() ([]byte, error) {
+	meta.marshaled = true
+	return []byte(`{}`), nil
+}
+
+func TestChatCompletionSkipsCopyingHistory(t *testing.T) {
+	t.Parallel()
+	srv, router := newTestServer()
+	sess := session.New()
+	meta := &historyMetadata{}
+	sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleTool, ToolResultMeta: meta}})
+	sess.AddMessage(session.UserMessage("next"))
+
+	rec := httptest.NewRecorder()
+	ctx := router.NewContext(chatRequest(t, "next", false), rec)
+	srv.chatCompletion(ctx, &stubRunner{}, sess, "root", func(err error) { require.NoError(t, err) })
+
+	assert.Empty(t, responseContent(t, rec))
+	assert.False(t, meta.marshaled, "reading the reply copied a previous tool result")
+}
+
 func TestChatCompletionWhileBackgroundAgentFinishes(t *testing.T) {
 	t.Parallel()
 	s := newConvServer(t)

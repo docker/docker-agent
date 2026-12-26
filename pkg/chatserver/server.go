@@ -456,7 +456,7 @@ func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.
 			Index: 0,
 			Message: ChatCompletionMessage{
 				Role:      "assistant",
-				Content:   completionContent(sess.MessagesSnapshot()[start:]),
+				Content:   completionContent(sess.MessagesSnapshotFrom(start)),
 				ToolCalls: toolCalls,
 			},
 			FinishReason: "stop",
