@@ -235,6 +235,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Webflow    | `https://mcp.webflow.com/sse`                     | sse        | Website builder and CMS           |
 | Wix        | `https://mcp.wix.com/sse`                         | sse        | Website builder platform          |
 | Notion     | `https://mcp.notion.com/mcp`                      | streamable | Documentation and knowledge base  |
+| MartLLM    | `https://api.martllm.com/mcp/connect`             | streamable | AI video, image, music and speech generation (generation uses prepaid account credit; see [official docs](https://martllm.com/docs/mcp)) |
 
 ## Communication &amp; Voice
 
