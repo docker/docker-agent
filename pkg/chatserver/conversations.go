@@ -46,11 +46,15 @@ func newConversationStore(maxEntries int, ttl time.Duration) *conversationStore 
 	}
 }
 
+func (c *conversationStore) enabled(id string) bool {
+	return c != nil && c.maxEntries > 0 && id != ""
+}
+
 // Get returns the stored session for id and refreshes its last-used
 // timestamp. Misses return nil. The store is disabled when maxEntries
 // <= 0, in which case Get always misses.
 func (c *conversationStore) Get(id string) *session.Session {
-	if c == nil || c.maxEntries <= 0 || id == "" {
+	if !c.enabled(id) {
 		return nil
 	}
 	c.mu.Lock()
@@ -70,7 +74,7 @@ func (c *conversationStore) Get(id string) *session.Session {
 // Put stores sess under id and evicts the least-recently-used entry if
 // the store is over capacity. Has no effect when the store is disabled.
 func (c *conversationStore) Put(id string, sess *session.Session) {
-	if c == nil || c.maxEntries <= 0 || id == "" || sess == nil {
+	if !c.enabled(id) || sess == nil {
 		return
 	}
 	c.mu.Lock()

@@ -41,6 +41,7 @@ import (
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
 	"github.com/docker/docker-agent/pkg/internal/serveteam"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -357,9 +358,26 @@ func (s *server) handleChatCompletions(c echo.Context) error {
 		release()
 		return writeError(c, http.StatusInternalServerError, fmt.Sprintf("failed to acquire runtime: %v", err))
 	}
+	var releaseSession func()
+	if !s.conversations.enabled(conversationID) {
+		store := rt.SessionStore()
+		ctx := c.Request().Context()
+		runCtx, done := sessioncleanup.WithCleanup(ctx, func() {
+			cleanupCtx := context.WithValue(context.WithoutCancel(ctx), sessioncleanup.CompletedTreeKey{}, sess)
+			if err := store.DeleteSession(cleanupCtx, sess.ID); err != nil && !errors.Is(err, session.ErrNotFound) {
+				slog.WarnContext(ctx, "Failed to release stateless chat session", "session_id", sess.ID, "error", err)
+			}
+		})
+		c.SetRequest(c.Request().WithContext(runCtx))
+		releaseSession = done
+	}
 	finish := func(runErr error) {
 		runFinished = true
-		s.commitConversation(conversationID, sess, runErr)
+		if releaseSession != nil {
+			releaseSession()
+		} else {
+			s.commitConversation(conversationID, sess, runErr)
+		}
 		release()
 	}
 
