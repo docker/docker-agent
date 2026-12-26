@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
@@ -308,6 +310,35 @@ func convertAssistantContent(msg *chat.Message, keepReasoning bool) []types.Cont
 	}
 
 	return blocks
+}
+
+// withoutToolBlocks renders the tool traffic of a request without tools (a
+// compaction, or an agent that has none) as text: Converse rejects toolUse and
+// toolResult blocks without a toolConfig.
+func withoutToolBlocks(messages []chat.Message) []chat.Message {
+	names := map[string]string{}
+	out := slices.Clone(messages)
+	for i := range out {
+		msg := &out[i]
+		switch {
+		case msg.Role == chat.MessageRoleTool:
+			text := fmt.Sprintf("[Result of tool %s]\n%s", names[msg.ToolCallID], msg.Content)
+			parts := slices.Clone(msg.MultiContent)
+			if len(parts) > 0 {
+				parts = append([]chat.MessagePart{{Type: chat.MessagePartTypeText, Text: text}}, slices.DeleteFunc(parts, func(p chat.MessagePart) bool { return p.Type == chat.MessagePartTypeText })...)
+			}
+			*msg = chat.Message{Role: chat.MessageRoleUser, Content: text, MultiContent: parts}
+		case msg.Role == chat.MessageRoleAssistant && len(msg.ToolCalls) > 0:
+			var text strings.Builder
+			text.WriteString(msg.Content)
+			for _, call := range msg.ToolCalls {
+				names[call.ID] = call.Function.Name
+				fmt.Fprintf(&text, "\n[Called tool %s with %s]", call.Function.Name, call.Function.Arguments)
+			}
+			*msg = chat.Message{Role: msg.Role, Content: strings.TrimSpace(text.String())}
+		}
+	}
+	return out
 }
 
 func convertToolConfig(requestTools []tools.Tool, enableCaching bool) *types.ToolConfiguration {
