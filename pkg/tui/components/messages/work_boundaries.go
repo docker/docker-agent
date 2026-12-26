@@ -124,14 +124,3 @@ func (m *model) splitReplayReasoning(index int, block *reasoningblock.Model) (or
 	m.views = append(m.views, compact)
 	return block, compact
 }
-
-func addReplayReasoningTool(block *reasoningblock.Model, sender string, call tools.ToolCall, def tools.Tool, result *tools.ToolCallResult) {
-	status := types.ToolStatusCompleted
-	if result != nil && result.IsError {
-		status = types.ToolStatusError
-	}
-	block.AddToolCall(types.ToolCallMessage(sender, call, def, status))
-	if result != nil {
-		block.UpdateToolResult(call.ID, result.Output, status, result)
-	}
-}
