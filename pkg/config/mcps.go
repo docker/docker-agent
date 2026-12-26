@@ -28,12 +28,16 @@ func resolveMCPDefinitions(cfg *latest.Config) error {
 				continue
 			}
 
-			def, ok := cfg.MCPs[ts.Ref]
+			defName := ts.Ref
+			def, ok := cfg.MCPs[defName]
 			if !ok {
-				return fmt.Errorf("agent '%s' references non-existent MCP definition '%s'", agent.Name, ts.Ref)
+				return fmt.Errorf("agent '%s' references non-existent MCP definition '%s'", agent.Name, defName)
 			}
 
 			applyMCPDefaults(ts, &def.Toolset)
+			if len(ts.AllowedPaths) > 0 && ts.Ref == "" {
+				return fmt.Errorf("agent '%s': allowed_paths is only valid for Docker MCP toolsets, but MCP definition '%s' has no docker ref", agent.Name, defName)
+			}
 		}
 	}
 
@@ -77,6 +81,10 @@ func applyMCPDefaults(ts, def *latest.Toolset) {
 	applyToolsetDefaults(ts, def)
 	if ts.AllowPrivateIPs == nil {
 		ts.AllowPrivateIPs = def.AllowPrivateIPs
+	}
+	// An explicit empty list opts out of the definition's grants.
+	if ts.AllowedPaths == nil {
+		ts.AllowedPaths = def.AllowedPaths
 	}
 	if ts.WorkingDir == "" {
 		// An empty working_dir in the referencing toolset is treated as "unset":

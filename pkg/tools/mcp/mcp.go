@@ -78,6 +78,10 @@ func createToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 				return nil, fmt.Errorf("working_dir is not supported for MCP toolset %q: ref %q resolves to a remote server (no local subprocess)",
 					toolset.Name, toolset.Ref)
 			}
+			if len(toolset.AllowedPaths) > 0 {
+				return nil, fmt.Errorf("allowed_paths is not supported for MCP toolset %q: ref %q resolves to a remote server (no container to mount into)",
+					toolset.Name, toolset.Ref)
+			}
 			return newRemoteToolset(
 				toolset.Name,
 				serverSpec.Remote.URL,
@@ -114,7 +118,21 @@ func createToolSet(ctx context.Context, toolset latest.Toolset, runConfig *confi
 			envProvider,
 		)
 
-		return NewGatewayToolset(ctx, toolset.Name, mcpServerName, serverSpec.Secrets, toolset.Config, envProvider, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle))
+		serverConfig, err := resolveHostPathConfig(toolset.Config, serverSpec.HostPathConfigKeys(mcpServerName), cwd)
+		if err != nil {
+			return nil, fmt.Errorf("MCP toolset %q: %w", toolset.Name, err)
+		}
+
+		bindEnv, err := gatewayBindEnv(toolset.AllowedPaths, cwd, os.Getenv)
+		if err != nil {
+			return nil, fmt.Errorf("MCP toolset %q: %w", toolset.Name, err)
+		}
+		var gatewayEnv []string
+		if len(bindEnv) > 0 {
+			gatewayEnv = mergeChildEnv(bindEnv)
+		}
+
+		return NewGatewayToolset(ctx, toolset.Name, mcpServerName, serverSpec.Secrets, serverConfig, envProvider, gatewayEnv, cwd, lifecycle.PolicyFromConfig(toolset.Name, toolset.Lifecycle))
 
 	case toolset.Command != "":
 		resolvedCommand, err := ensureCommand(ctx, toolset.Command, toolset.Version)

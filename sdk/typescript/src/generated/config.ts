@@ -503,6 +503,12 @@ export interface LifecycleConfig {
   backoff?: BackoffConfig;
 }
 
+/** Go: pkg/config/latest/types.go MCPAllowedPath */
+export interface MCPAllowedPath {
+  path: string;
+  read_only?: boolean;
+}
+
 /** Go: pkg/config/latest/types.go Toolset */
 export interface MCPCatalogToolset {
   type: 'mcp_catalog';
@@ -542,6 +548,7 @@ export interface MCPToolset {
   timeout?: number;
   allow_private_ips?: boolean;
   working_dir?: string;
+  allowed_paths?: MCPAllowedPath[];
   lifecycle?: LifecycleConfig;
 }
 
@@ -588,6 +595,7 @@ export interface MCPToolsetDefinition {
   rag_config?: RAGConfig;
   models?: string[];
   working_dir?: string;
+  allowed_paths?: MCPAllowedPath[];
   lifecycle?: LifecycleConfig;
 }
 
@@ -870,6 +878,7 @@ export interface RAGToolsetDefinition {
   rag_config?: RAGConfig;
   models?: string[];
   working_dir?: string;
+  allowed_paths?: MCPAllowedPath[];
   lifecycle?: LifecycleConfig;
 }
 
