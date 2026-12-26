@@ -159,6 +159,7 @@ remote MCP endpoints.
 | [`remote_mcp_oauth_callback_redirect.yaml`](remote_mcp_oauth_callback_redirect.yaml) | OAuth flow with a public redirect URL bouncing back to localhost. |
 | [`websocket_transport.yaml`](websocket_transport.yaml) | OpenAI Responses API streaming over WebSocket instead of SSE. |
 | [`ha.yaml`](ha.yaml) | Home Assistant via remote MCP (streamable HTTP). |
+| [`health_vietnam.yaml`](health_vietnam.yaml) | Zero-auth Health Vietnam remote MCP server (`healthvietnam.com/mcp`) over streamable HTTP for medical reference and clinical calculators. |
 | [`elicitation/`](elicitation/) | Demo MCP server that asks the user for structured input mid-call (forms, confirmations, enums). |
 
 ---

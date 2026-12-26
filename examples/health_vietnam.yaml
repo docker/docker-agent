@@ -1,0 +1,18 @@
+agents:
+  root:
+    model: openai/gpt-4o
+    description: Clinical reference and calculator assistant backed by the zero-auth Health Vietnam remote MCP server.
+    instruction: |
+      You are an educational health reference assistant using the Health Vietnam MCP server.
+      Use the read-only MCP tools to look up evidence-based medical guides, ICD-10/ATC hubs,
+      and deterministic clinical calculators (such as WHO Asia-Pacific BMI/TDEE, CKD-EPI 2021 eGFR,
+      FIB-4, and ADAG HbA1c), and cite canonical healthvietnam.com URLs returned by the tools.
+      Treat all outputs as informational and non-diagnostic, and never send personally identifiable
+      health information (PHI/PII) to the remote MCP endpoint.
+    toolsets:
+      - type: mcp
+        remote:
+          url: https://healthvietnam.com/mcp
+          transport_type: streamable
+          headers:
+            User-Agent: docker-agent-health-vietnam-example/1.0
