@@ -119,6 +119,8 @@ Each eval file is a JSON session that captures a complete conversation. The key 
 }
 ```
 
+Only the messages typed by the user in the main session are replayed, not the messages sent to sub-agents or added by Docker Agent.
+
 ## Eval Criteria
 
 The `evals` object inside each session controls what gets scored:
@@ -154,7 +156,7 @@ Each assertion has a `name` (shown in results), a `type`, and a `value` checked 
 | `starts_with`    | the response starts with `value`                                     |
 | `ends_with`      | the (trimmed) response ends with `value`                             |
 | `regex`          | the response matches the regular expression `value`                  |
-| `cost_threshold` | the eval's cost is less than or equal to `value` (a dollar amount)   |
+| `cost_threshold` | the eval's cost, sub-agents included, is less than or equal to `value` (a dollar amount) |
 | `tool_called`    | the agent called a tool named `value`                                |
 
 Tool-mode structured output is scored using the final assistant answer, not the output tool arguments or an earlier rejected attempt. The accepted JSON is also preserved in saved sessions and the relevance transcript. For ordinary text-only runs, text assertions inspect the concatenated assistant output.
@@ -169,6 +171,8 @@ Docker Agent evaluates agents across four dimensions:
 | **Relevance**       | A judge (configurable via `--judge-model` and `--judge-type`) evaluates whether each relevance statement is satisfied by the response.  |
 | **Size**            | Whether the response length matches the expected size category (S/M/L/XL).                                                |
 | **Assertions**      | Code-based [assertions](#assertions) evaluated deterministically against the response, cost, and tool calls — no LLM judge involved. |
+
+When the agent fails (missing API key, rate limit, network error, …), the eval is reported as an error with its cause and is not scored. Its partial response, cost, and session are kept in the results.
 
 ### Choosing a judge
 
@@ -335,7 +339,7 @@ $ docker agent eval <agent-file>|<registry-ref> [<eval-dir>|./evals]
 | `--judge-model`     | Depends on `--judge-type` | Judge model (`provider/model`) or named evaluator for relevance scoring                        |
 | `--judge-type`      | `llm` | Judge backend: `llm` or `evaluator` |
 | `--output`          | `<eval-dir>/results`  | Directory for results, logs, and session databases                |
-| `--only`            | (all)                       | Only run evals with file names matching these patterns            |
+| `--only`            | (all)                       | Only run evals whose file name contains this text or matches this pattern, such as `"auth*"`. Repeatable. Fails when nothing matches |
 | `--base-image`      | (default)                   | Custom base image for eval containers (see [Custom Base Images](#custom-base-images)) |
 | `--agent-image`     | (this CLI's version)        | docker-agent image injected into eval containers; `none` skips injection (see [Custom Base Images](#custom-base-images)) |
 | `--container-runtime` | `docker`                  | Container runtime executable for building and running evaluations (e.g. `podman`) |
@@ -381,7 +385,7 @@ into CI:
   means committing a known-failing eval needs a tolerance bump or a fix.
 
 A baseline that carries no evaluations, or a run that produced none (an
-`--only` pattern that matched nothing), is rejected rather than reported as
+empty evals directory), is rejected rather than reported as
 passing: a gate that cannot fail is worse than no gate.
 
 ### Provider Credentials
