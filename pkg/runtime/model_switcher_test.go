@@ -905,12 +905,13 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 
 			sess := session.New(session.WithUserMessage("hi"))
 			events := make(chan Event, defaultEventChannelCapacity)
+			markIdle := r.trackRootStream(sess)
 			entry := r.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
 
 			loopDone := make(chan struct{})
 			go func() {
 				defer close(loopDone)
-				r.runStreamLoop(t.Context(), sess, entry, nil, events)
+				r.runStreamLoop(t.Context(), sess, entry, nil, markIdle, events)
 			}()
 
 			<-blockingStarted
@@ -938,6 +939,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 			for range events {
 			}
 			assert.Empty(t, r.liveSessions)
+			assert.Zero(t, r.activeRootStreams.Load())
 		})
 	})
 

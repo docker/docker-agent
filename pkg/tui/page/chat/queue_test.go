@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/stretchr/testify/assert"
@@ -708,25 +709,150 @@ func TestRecallFlow_KeepsProvenance(t *testing.T) {
 		p.working = true
 		recall := messages.SendMsg{Content: "job finished", Recall: true}
 
-		_, cmd := p.handleSendMsg(recall)
-		require.IsType(t, steerSentMsg{}, cmd())
-		require.Len(t, rt.steered(), 1)
-		assert.True(t, rt.steered()[0].Recall)
-
 		followUp := recall
 		followUp.FollowUp = true
-		_, cmd = p.handleSendMsg(followUp)
+		_, cmd := p.handleSendMsg(followUp)
 		require.IsType(t, followUpSentMsg{}, cmd())
 		require.Len(t, rt.followedUp(), 1)
 		assert.True(t, rt.followedUp()[0].Recall)
 
-		p.enqueueMessage(recall)
+		_, _ = p.handleSendMsg(recall)
+		require.Len(t, p.messageQueue, 1)
 		p.working = false
 		require.NotNil(t, p.processNextQueuedMessage())
 		synctest.Wait()
 		msgs := sess.GetAllMessages()
 		require.Len(t, msgs, 1)
 		assert.True(t, msgs[0].Message.Recall)
+	})
+}
+
+// gatedStopRuntime ends its stream only when told to, like a run whose loop is
+// over while StreamStopped is still on its way to the TUI.
+type gatedStopRuntime struct {
+	steerRecordingRuntime
+
+	stop chan struct{}
+}
+
+func (r *gatedStopRuntime) RunStream(_ context.Context, sess *session.Session) <-chan runtime.Event {
+	events := make(chan runtime.Event)
+	go func() {
+		defer close(events)
+		events <- runtime.StreamStarted(sess.ID, "root")
+		<-r.stop
+		events <- runtime.StreamStopped(sess.ID, "root", "normal")
+	}()
+	return events
+}
+
+// A recall can overtake StreamStopped on its way to the page. It must start the
+// next turn, not go back to the steer queue of a loop that no longer reads it.
+func TestRecallFlow_BeforeStreamStopped_StartsNextTurn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &gatedStopRuntime{stop: make(chan struct{})}
+		sess := session.New()
+		a := app.New(ctx, rt, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+
+		received := make(chan tea.Msg, 64)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		// deliver hands the page what the app has sent so far.
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "hi"})
+		deliver()
+		require.Equal(t, 1, p.streamDepth)
+
+		a.InjectUserMessage(runtime.WithRecall(ctx, true), "job finished")
+		deliver()
+		assert.Len(t, p.messageQueue, 1, "the recall must wait for the next turn")
+
+		close(rt.stop)
+		deliver()
+		deliver()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 2, "the recall must start a turn")
+		assert.Equal(t, "job finished", msgs[1].Message.Content)
+		assert.True(t, msgs[1].Message.Recall)
+	})
+}
+
+// With the local queue full a next turn is already due, so the recall is
+// steered into it instead of being rejected, whatever the send mode. If the
+// runtime steer queue is also full, the rejected recall stays pending in the
+// local queue rather than spinning on steer retries.
+func TestRecallFlow_QueueFull_Steers(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []messages.SendMode{messages.SendModeSteer, messages.SendModeQueue} {
+		rt := &steerRecordingRuntime{}
+		sess := session.New()
+		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
+		p.sendMode = mode
+		p.working = true
+		for range maxQueuedMessages {
+			_, _ = p.handleSendMsg(messages.SendMsg{Content: "message", Queue: true})
+		}
+
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+
+		require.NotNil(t, cmd)
+		assert.IsType(t, steerSentMsg{}, cmd())
+		require.Len(t, rt.steered(), 1)
+		assert.True(t, rt.steered()[0].Recall)
+	}
+
+	t.Run("rejected steer stays pending without retrying", func(t *testing.T) {
+		t.Parallel()
+
+		rt := &steerRecordingRuntime{steerErr: errors.New("steer queue full")}
+		sess := session.New()
+		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
+		p.working = true
+		for range maxQueuedMessages {
+			_, _ = p.handleSendMsg(messages.SendMsg{Content: "message", Queue: true})
+		}
+
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		require.NotNil(t, cmd)
+		failed, ok := cmd().(steerFailedMsg)
+		require.True(t, ok, "a rejected steer must come back as steerFailedMsg")
+
+		_, cmd = p.Update(failed)
+		require.NotNil(t, cmd)
+		// Run every command in the batch to confirm none retries steering.
+		if batch, ok := cmd().(tea.BatchMsg); ok {
+			for _, sub := range batch {
+				if sub != nil {
+					msg := sub()
+					_, isFailed := msg.(steerFailedMsg)
+					assert.False(t, isFailed, "rejected recall must not retry steering")
+					_, isSent := msg.(steerSentMsg)
+					assert.False(t, isSent, "rejected recall must not retry steering")
+				}
+			}
+		}
+
+		require.Len(t, p.messageQueue, maxQueuedMessages+1)
+		last := p.messageQueue[len(p.messageQueue)-1]
+		assert.Equal(t, "job finished", last.content)
+		assert.True(t, last.recall)
 	})
 }
 

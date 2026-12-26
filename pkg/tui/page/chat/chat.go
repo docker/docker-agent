@@ -1281,6 +1281,22 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 		return p, cmd
 	}
 
+	// The runtime steers a recall itself while its loop runs, so one that gets
+	// here found the loop over, even if StreamStopped is still on its way to
+	// this page. Steering it now would leave it waiting for some later run:
+	// queue it as the next turn. When the queue is full a next turn is already
+	// due, and it picks up a steered recall; if that steer is rejected, the
+	// fallback sets Queue=true and keeps the recall pending in the local queue
+	// rather than retrying steering.
+	if msg.Recall && !msg.Queue && p.app != nil {
+		if len(p.messageQueue) >= maxQueuedMessages {
+			cmd := p.tabLocal(p.steerMessage(msg))
+			return p, cmd
+		}
+		cmd := p.enqueueMessage(msg)
+		return p, cmd
+	}
+
 	// While the agent is working, the configured send mode decides the
 	// default: steer injects the message into the ongoing stream so the
 	// agent picks it up mid-turn without breaking the stream (issue #3547);
@@ -1305,8 +1321,9 @@ func (p *chatPage) isForkSkillCommand(content string) bool {
 // enqueueMessage appends the message to the local queue consumed when the
 // current stream stops, and reports the result to the user.
 func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
-	// If queue is full, reject the message
-	if len(p.messageQueue) >= maxQueuedMessages {
+	// If queue is full, reject user messages; a recall falling back from a
+	// rejected steer stays pending until a slot opens.
+	if len(p.messageQueue) >= maxQueuedMessages && !msg.Recall {
 		return notification.WarningCmd(fmt.Sprintf("Queue full (max %d messages). Please wait.", maxQueuedMessages))
 	}
 

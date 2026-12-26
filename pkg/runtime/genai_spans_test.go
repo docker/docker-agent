@@ -438,14 +438,16 @@ func TestGenAISpans_CrashedRunIsAnError(t *testing.T) {
 
 	sess := session.New(session.WithUserMessage("go"))
 	events := make(chan Event, defaultEventChannelCapacity)
+	markIdle := rt.trackRootStream(sess)
 	entry := rt.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
 	crashed := make(chan any, 1)
 	go func() {
 		defer func() { crashed <- recover() }()
-		rt.runStreamLoop(t.Context(), sess, entry, nil, events)
+		rt.runStreamLoop(t.Context(), sess, entry, nil, markIdle, events)
 	}()
 	runToEnd(events)
 	assert.Equal(t, "provider crashed", <-crashed, "the panic goes on")
+	assert.Zero(t, rt.activeRootStreams.Load(), "a crashed run is idle too")
 
 	run := spans().named(t, "invoke_agent root")
 	assert.Equal(t, codes.Error, run.Status().Code)

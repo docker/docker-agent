@@ -183,12 +183,12 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 				return events
 			}
 		}
-		r.activeRootStreams.Add(1)
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
 		// against one wallet rather than one allowance per child.
 		r.ensureBudget()
 	}
+	markIdle := r.trackRootStream(sess)
 
 	// Register before the run goroutine starts so the session is listed in
 	// the /context team view (and targetable for explicit compaction) for
@@ -199,19 +199,25 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 		return store.UpdateSession(ctx, sess)
 	})
-	go func() {
-		if rootStream {
-			defer r.activeRootStreams.Add(-1)
-		}
-		r.runStreamLoop(ctx, sess, entry, resume, events)
-	}()
+	go r.runStreamLoop(ctx, sess, entry, resume, markIdle, events)
 	return events
+}
+
+// trackRootStream counts sess as an active root stream until the returned
+// function is called. A sub-session is not counted: its root already is.
+func (r *LocalRuntime) trackRootStream(sess *session.Session) (markIdle func()) {
+	if sess.IsSubSession() {
+		return func() {}
+	}
+	r.activeRootStreams.Add(1)
+	return func() { r.activeRootStreams.Add(-1) }
 }
 
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
 // goroutine so it has a real name in stack traces and is easier to navigate
-// in editors.
-func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) {
+// in editors. It calls markIdle, from [LocalRuntime.trackRootStream], once the
+// loop is over.
+func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, markIdle func(), events chan Event) {
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
@@ -307,6 +313,10 @@ func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session,
 			spanReason = turnEndReasonError
 		}
 		ar.finish(spanReason, streamFinishReason)
+		// Idle from here on, before StreamStopped says so: nothing reads the
+		// steer queue any more, and session-end hooks can hold up the
+		// teardown. A recall must wake the embedder instead.
+		markIdle()
 		r.finalizeEventChannel(trace.ContextWithSpan(ctx, sessionSpan), sess, streamID, streamReason, streamFinishReason, prevElicitationCh, events)
 		if crash != nil {
 			panic(crash)
