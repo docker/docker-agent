@@ -328,13 +328,8 @@ func (s *ChatSpan) End() {
 		s.span.SetAttributes(attribute.Float64(AttrResponseTimeToFirstChunk, ttfc))
 	}
 	if usageRecorded {
-		// Apply the spec-mandated Anthropic input-token math: Anthropic's
-		// API reports input_tokens excluding cache, but spec wants the
-		// inclusive total on gen_ai.usage.input_tokens.
-		spanInputTokens := usage.inputTokens
-		if s.provider == ProviderAnthropic {
-			spanInputTokens += usage.cacheReadInput + usage.cacheCreationInput
-		}
+		// The provider-independent usage buckets exclude cache tokens from input.
+		spanInputTokens := usage.inputTokens + usage.cacheReadInput + usage.cacheCreationInput
 		spanAttrs := []attribute.KeyValue{
 			attribute.Int64(AttrUsageInputTokens, spanInputTokens),
 			attribute.Int64(AttrUsageOutputTokens, usage.outputTokens),
