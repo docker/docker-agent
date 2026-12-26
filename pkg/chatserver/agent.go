@@ -195,7 +195,7 @@ type agentEmit struct {
 }
 
 // runAgentLoop drives the runtime to completion, forwarding events to
-// the supplied callbacks.
+// the supplied callbacks. It returns the final root model finish reason.
 //
 // The session is built with NonInteractive=true and a resolved safety policy.
 // The handler cases below are intentionally kept as defence-in-depth: if
@@ -206,7 +206,8 @@ type agentEmit struct {
 // All ErrorEvents seen in the run are joined into the returned error, along with
 // cancellation at the root's stop event (or channel close if no stop arrives).
 // The loop keeps draining until the stream closes so cleanup finishes before reuse.
-func runAgentLoop(ctx context.Context, rt runtimeRunner, sess *session.Session, emit agentEmit) error {
+func runAgentLoop(ctx context.Context, rt runtimeRunner, sess *session.Session, emit agentEmit) (chat.FinishReason, error) {
+	var finishReason chat.FinishReason
 	var runErrs []error
 	var completionErr error
 	stopped := false
@@ -245,6 +246,7 @@ func runAgentLoop(ctx context.Context, rt runtimeRunner, sess *session.Session, 
 				continue
 			}
 			stopped = true
+			finishReason = e.FinishReason
 			completionErr = ctx.Err()
 			switch e.Reason {
 			case runtime.TurnEndReasonNormal:
@@ -260,7 +262,7 @@ func runAgentLoop(ctx context.Context, rt runtimeRunner, sess *session.Session, 
 	if !stopped {
 		completionErr = ctx.Err()
 	}
-	return errors.Join(append(runErrs, completionErr)...)
+	return finishReason, errors.Join(append(runErrs, completionErr)...)
 }
 
 // sessionUsage extracts approximate token usage from a completed session

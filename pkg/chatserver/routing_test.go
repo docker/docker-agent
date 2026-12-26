@@ -106,7 +106,8 @@ func TestRunAgentLoopRoutesBeforeAnyAgentAnswers(t *testing.T) {
 	assert.Empty(t, sess.AgentName, "a pinned session would silently disable routing")
 
 	var out strings.Builder
-	require.NoError(t, runAgentLoop(t.Context(), rt, sess, agentEmit{onContent: func(s string) { out.WriteString(s) }}))
+	_, err := runAgentLoop(t.Context(), rt, sess, agentEmit{onContent: func(s string) { out.WriteString(s) }})
+	require.NoError(t, err)
 
 	assert.Equal(t, "deep answer", out.String())
 	assert.Zero(t, models["root"].calls.Load(), "the entry agent must not answer")
