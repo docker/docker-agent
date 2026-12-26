@@ -1,6 +1,8 @@
 package session
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -139,7 +141,7 @@ func TestResumeRunCutsTheTranscriptBackToTheCheckpoint(t *testing.T) {
 	require.NoError(t, store.(AuxiliaryUsageStore).AddAuxiliaryUsage(ctx, sess.ID, &AuxiliaryUsage{ID: "aside", Purpose: "/btw", Cost: &cost}))
 	require.NoError(t, store.AddSubSession(ctx, sess.ID, New(WithID("child"), WithParentID(sess.ID))))
 
-	run, err := runs.ResumeRun(ctx, sess.ID)
+	run, err := runs.ResumeRun(ctx, sess.ID, nil)
 
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"phase":"answered"}`, string(run.Checkpoint))
@@ -165,7 +167,7 @@ func TestResumeRunCountsTheCrashesAtOneStep(t *testing.T) {
 	ctx := t.Context()
 	require.NoError(t, runs.BeginRun(ctx, sess, nil, []byte(`{}`)))
 	resume := func() Run {
-		run, err := runs.ResumeRun(ctx, sess.ID)
+		run, err := runs.ResumeRun(ctx, sess.ID, nil)
 		require.NoError(t, err)
 		return run
 	}
@@ -184,9 +186,67 @@ func TestResumeRunOfASessionWithoutOne(t *testing.T) {
 	t.Parallel()
 	_, runs, sess := runStore(t)
 
-	_, err := runs.ResumeRun(t.Context(), sess.ID)
+	_, err := runs.ResumeRun(t.Context(), sess.ID, func(Run) error {
+		t.Error("there is no run to check")
+		return nil
+	})
 
 	require.ErrorIs(t, err, ErrNotFound)
+}
+
+func TestResumeRunThatIsRefusedChangesNothing(t *testing.T) {
+	t.Parallel()
+	for _, suspended := range []bool{true, false} {
+		t.Run(fmt.Sprintf("suspended=%t", suspended), func(t *testing.T) {
+			t.Parallel()
+			store, runs, sess := runStore(t)
+			ctx := t.Context()
+			prompt := UserMessage("build it")
+			sess.AddMessage(prompt)
+			require.NoError(t, runs.BeginRun(ctx, sess, prompt, []byte(`{"phase":"starting"}`)))
+			_, err := runs.ResumeRun(ctx, sess.ID, nil)
+			require.NoError(t, err)
+			_, err = store.AddMessage(ctx, sess.ID, assistant("half an ans"))
+			require.NoError(t, err)
+			require.NoError(t, store.AddSubSession(ctx, sess.ID, New(WithID("child"), WithParentID(sess.ID))))
+			if suspended {
+				require.NoError(t, runs.SuspendRun(ctx, sess.ID))
+			}
+			recorded, err := runs.ListRuns(ctx)
+			require.NoError(t, err)
+			held, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			crashes := 2
+			if suspended {
+				crashes = 1
+			}
+
+			refused := errors.New("refused")
+			for range 3 {
+				_, err := runs.ResumeRun(ctx, sess.ID, func(run Run) error {
+					assert.Equal(t, Run{SessionID: sess.ID, Checkpoint: []byte(`{"phase":"starting"}`), Crashes: crashes}, run)
+					return refused
+				})
+				require.ErrorIs(t, err, refused)
+			}
+
+			after, err := runs.ListRuns(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, recorded, after)
+			left, err := store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			assert.Equal(t, held, left)
+			_, err = store.GetSession(ctx, "child")
+			require.NoError(t, err)
+
+			run, err := runs.ResumeRun(ctx, sess.ID, nil)
+			require.NoError(t, err)
+			assert.Equal(t, crashes, run.Crashes)
+			assert.Equal(t, []string{"user: build it"}, storedTranscript(t, store, sess.ID))
+			_, err = store.GetSession(ctx, "child")
+			require.ErrorIs(t, err, ErrNotFound)
+		})
+	}
 }
 
 func TestRunRecordGoesWithItsRunAndItsSession(t *testing.T) {
