@@ -186,6 +186,10 @@ func (c *Client) convertBetaToolResultBlockWithDeferred(ctx context.Context, msg
 		}, nil
 	}
 
+	if msg.IsError {
+		return anthropic.NewBetaToolResultBlock(msg.ToolCallID, errorResultText(msg), true), nil
+	}
+
 	var content []anthropic.BetaToolResultBlockParamContentUnion
 	for _, part := range msg.MultiContent {
 		switch part.Type {
