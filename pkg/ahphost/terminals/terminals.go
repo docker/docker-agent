@@ -230,7 +230,7 @@ func (t *terminal) start(ctx context.Context, dir string) error {
 	if err == nil {
 		t.input, t.output = f, f
 		t.resize = func(cols, rows int64) error {
-			return pty.Setsize(f, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}) //nolint:gosec // validated sizes
+			return resizePty(f, &pty.Winsize{Cols: uint16(cols), Rows: uint16(rows)}) //nolint:gosec // validated sizes
 		}
 		return nil
 	}
@@ -259,6 +259,20 @@ func (t *terminal) start(ctx context.Context, dir string) error {
 	}
 	t.input, t.output = in, r
 	return nil
+}
+
+// resizePty resizes f within Control, which keeps f's descriptor from being
+// closed, and reused by another shell, meanwhile.
+func resizePty(f *os.File, size *pty.Winsize) error {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var resizeErr error
+	if err := conn.Control(func(uintptr) { resizeErr = pty.Setsize(f, size) }); err != nil {
+		return err
+	}
+	return resizeErr
 }
 
 // pump publishes the shell's output, then its exit.
@@ -381,36 +395,54 @@ func (t *terminal) kill() {
 }
 
 func (m *Terminals) disposeTerminal(uri ahptypes.URI) error {
-	m.mu.Lock()
-	t := m.terminals[uri]
-	delete(m.terminals, uri)
-	m.mu.Unlock()
-	if t == nil {
+	var t *terminal
+	removed := false
+	m.hub.Do(func(tx *protocol.Tx) {
+		t = m.terminal(uri)
+		if removed = t != nil && m.remove(tx, t); removed {
+			publishCatalogue(tx)
+		}
+	})
+	if !removed {
 		return protocol.Errorf(ahptypes.ErrorCodeNotFound, "no terminal %s", uri)
 	}
 	t.kill()
-	m.hub.Do(func(tx *protocol.Tx) {
-		tx.Remove(uri)
-		publishCatalogue(tx)
-	})
 	return nil
 }
 
-// disposeSessionTerminals disposes the terminals a session holds.
+// disposeSessionTerminals disposes the terminals a session holds. They are
+// chosen and removed at once: none can be claimed or replaced in between.
 func (m *Terminals) disposeSessionTerminals(session ahptypes.URI) {
-	var claimed []ahptypes.URI
+	var removed []*terminal
 	m.hub.Do(func(tx *protocol.Tx) {
-		for uri, ch := range tx.Channels() {
+		for _, ch := range tx.Channels() {
 			if t, ok := ch.(*terminal); ok {
 				if c, ok := t.state.Claim.Value.(*ahptypes.TerminalSessionClaim); ok && c.Session == session {
-					claimed = append(claimed, uri)
+					removed = append(removed, t)
 				}
 			}
 		}
+		removed = slices.DeleteFunc(removed, func(t *terminal) bool { return !m.remove(tx, t) })
+		if len(removed) > 0 {
+			publishCatalogue(tx)
+		}
 	})
-	for _, uri := range claimed {
-		_ = m.disposeTerminal(uri)
+	for _, t := range removed {
+		t.kill()
 	}
+}
+
+// remove takes t off its URI, and reports whether t still had it. The
+// caller kills t, outside the hub lock.
+func (m *Terminals) remove(tx *protocol.Tx, t *terminal) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.terminals[t.uri] != t {
+		return false
+	}
+	delete(m.terminals, t.uri)
+	tx.Remove(t.uri)
+	return true
 }
 
 // publishCatalogue lists the terminals, as they are, on the root channel.

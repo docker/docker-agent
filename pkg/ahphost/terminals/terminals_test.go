@@ -96,6 +96,8 @@ func TestTerminalRunsAShell(t *testing.T) {
 	ahptest.Dispatch(t, client, terminalURI, &ahptypes.TerminalInputAction{Type: ahptypes.ActionTypeTerminalInput, Data: "echo ahp-$((40+2))\n"})
 	mirrorTerminal(t, sub, &state, func(s *ahptypes.TerminalState) bool { return strings.Contains(terminalText(s), "ahp-42") })
 	assert.Equal(t, int64(120), *state.Cols)
+	ahptest.Dispatch(t, client, terminalURI, &ahptypes.TerminalInputAction{Type: ahptypes.ActionTypeTerminalInput, Data: "stty size\n"})
+	mirrorTerminal(t, sub, &state, func(s *ahptypes.TerminalState) bool { return strings.Contains(terminalText(s), "40 120") })
 
 	ahptest.Dispatch(t, client, terminalURI, &ahptypes.TerminalInputAction{Type: ahptypes.ActionTypeTerminalInput, Data: "exit 3\n"})
 	mirrorTerminal(t, sub, &state, func(s *ahptypes.TerminalState) bool {
