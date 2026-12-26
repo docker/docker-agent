@@ -101,22 +101,26 @@ func TestRunStream_ChatCompletionsMixedToolDelta(t *testing.T) {
 			events := drainRunStream(t, rt, sess)
 			srv.Close()
 			requireNoErrorEvents(t, events)
-			var content, reasoning, partial, retracted []string
+			var transcript []string
 			for _, event := range events {
 				switch ev := event.(type) {
 				case *AgentChoiceEvent:
-					content = append(content, ev.Content)
+					transcript = append(transcript, "text:"+ev.Content)
 				case *AgentChoiceReasoningEvent:
-					reasoning = append(reasoning, ev.Content)
+					transcript = append(transcript, "reasoning:"+ev.Content)
 				case *PartialToolCallEvent:
-					partial = append(partial, ev.ToolCall.ID)
+					transcript = append(transcript, "partial:"+ev.ToolCall.ID)
 				case *ToolCallsRetractedEvent:
-					assert.Equal(t, partial, ev.ToolCallIDs)
-					retracted = append(retracted, ev.ToolCallIDs...)
+					transcript = append(transcript, "retracted:"+strings.Join(ev.ToolCallIDs, ","))
 				}
 			}
-			assert.Equal(t, []string{"THINKXYZ"}, reasoning)
-			assert.Equal(t, []string{"call_1"}, partial)
+			wantTranscript := []string{"reasoning:THINKXYZ", "text:BODYXYZ", "partial:call_1"}
+			if tc.want == chat.FinishReasonToolCalls {
+				wantTranscript = append(wantTranscript, "text:ENDXYZ")
+			} else {
+				wantTranscript = append(wantTranscript, "retracted:call_1")
+			}
+			assert.Equal(t, wantTranscript, transcript)
 
 			reloaded, err := store.GetSession(ctx, sess.ID)
 			require.NoError(t, err)
@@ -130,16 +134,12 @@ func TestRunStream_ChatCompletionsMixedToolDelta(t *testing.T) {
 			require.NotNil(t, first.Usage)
 			assert.Equal(t, int64(3), first.Usage.OutputTokens)
 			if tc.want != chat.FinishReasonToolCalls {
-				assert.Equal(t, []string{"BODYXYZ"}, content)
-				assert.Equal(t, []string{"call_1"}, retracted)
 				assert.Empty(t, first.ToolCalls)
 				assert.Zero(t, runs.Load())
 				assert.Equal(t, int32(1), requests.Load())
 				return
 			}
 
-			assert.Equal(t, []string{"BODYXYZ", "ENDXYZ"}, content)
-			assert.Empty(t, retracted)
 			assert.Equal(t, int32(1), runs.Load())
 			require.Len(t, first.ToolCalls, 1)
 			assert.Equal(t, "call_1", first.ToolCalls[0].ID)
