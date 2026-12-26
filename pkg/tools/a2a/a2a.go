@@ -52,9 +52,9 @@ type Toolset struct {
 // Option configures a Toolset.
 type Option func(*Toolset)
 
-// WithTimeout overrides the default HTTP client timeout (see
-// [httpclient.DefaultToolHTTPTimeout]) used both for fetching the agent
-// card and for streaming messages.
+// WithTimeout overrides the default timeout (see
+// [httpclient.DefaultToolHTTPTimeout]) of the agent card request, and of the
+// silence of the agent during a call.
 func WithTimeout(d time.Duration) Option {
 	return func(t *Toolset) { t.timeout = d }
 }
@@ -220,7 +220,11 @@ func (t *Toolset) Start(ctx context.Context) error {
 	// Scope headers to the interface the factory selects, which need not be the first one listed.
 	clientFor := func(iface *a2a.AgentInterface) *http.Client {
 		c := *client
-		c.Transport = upstream.NewHeaderTransportForOrigin(base, iface.URL, headers)
+		c.Timeout = 0 // replaced by silenceTransport
+		c.Transport = limitTransport{&silenceTransport{
+			base:    upstream.NewHeaderTransportForOrigin(base, iface.URL, headers),
+			timeout: t.timeout,
+		}}
 		return &c
 	}
 
@@ -279,42 +283,26 @@ func (t *Toolset) createHandler() tools.ToolHandler {
 			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(args.Message)),
 		}
 
-		var response strings.Builder
+		response := answer{artifacts: map[a2a.ArtifactID]*strings.Builder{}}
 		for event, err := range client.SendStreamingMessage(ctx, req) {
 			if err != nil {
+				// The runtime takes context.Canceled for a call stopped by the user.
+				if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+					return nil, fmt.Errorf("A2A call failed: no data from the agent for %s", t.timeout)
+				}
+				if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+					return nil, fmt.Errorf("A2A call failed: the agent sent more than %d MB", maxAnswerBytes>>20)
+				}
 				return nil, fmt.Errorf("A2A call failed: %w", err)
 			}
-			response.WriteString(extractText(event))
+			response.add(event)
 		}
 
-		if response.Len() == 0 {
-			return tools.ResultError("No response from agent"), nil
-		}
-
-		return tools.ResultSuccess(response.String()), nil
+		return response.result(), nil
 	}
 }
 
-func extractText(event a2a.Event) string {
-	var parts a2a.ContentParts
-
-	switch e := event.(type) {
-	case *a2a.TaskStatusUpdateEvent:
-		if e.Status.Message != nil {
-			parts = e.Status.Message.Parts
-		}
-	case *a2a.TaskArtifactUpdateEvent:
-		if e.Artifact != nil {
-			parts = e.Artifact.Parts
-		}
-	case *a2a.Message:
-		parts = e.Parts
-	case *a2a.Task:
-		if e.Status.Message != nil {
-			parts = e.Status.Message.Parts
-		}
-	}
-
+func extractText(parts a2a.ContentParts) string {
 	var sb strings.Builder
 	for _, part := range parts {
 		if part != nil {
