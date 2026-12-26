@@ -30,16 +30,16 @@ func TestBackgroundAgentStatusPreservesForegroundState(t *testing.T) {
 			p.SetSize(140, 40)
 			_, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			p.msgCancel = cancel
-			p.working = working
-			p.messageQueue = []queuedMessage{{content: "queued"}}
+			p.stream.msgCancel = cancel
+			p.stream.working = working
+			p.queue.queued = []queuedMessage{{content: "queued"}}
 			for _, running := range []bool{true, false} {
 				handled, _ := p.handleRuntimeEvent(runtime.BackgroundAgentStatus("child", "worker", running))
 				require.True(t, handled)
-				assert.Equal(t, working, p.working)
-				assert.NotNil(t, p.msgCancel)
-				assert.Zero(t, p.streamDepth)
-				assert.Len(t, p.messageQueue, 1)
+				assert.Equal(t, working, p.stream.working)
+				assert.NotNil(t, p.stream.msgCancel)
+				assert.Zero(t, p.stream.depth)
+				assert.Len(t, p.queue.queued, 1)
 				assert.Equal(t, "root", ss.CurrentAgentName())
 				if running {
 					assert.Contains(t, ansi.Strip(p.sidebar.View()), "Background: 1 running")
@@ -66,11 +66,11 @@ func TestBackgroundAgentCountRelayoutsSidebarBand(t *testing.T) {
 			p.Update(runtime.BackgroundAgentStatus("child", "worker", true))
 			during := p.computeSidebarLayout()
 			assert.NotEqual(t, before, during, "the count needs more space in a narrow band")
-			assert.Equal(t, during, p.appliedLayout)
+			assert.Equal(t, during, p.layout.applied)
 			assert.Contains(t, ansi.Strip(p.sidebar.View()), "Background: 1 running")
 			p.Update(runtime.BackgroundAgentStatus("child", "worker", false))
 			assert.Equal(t, before, p.computeSidebarLayout())
-			assert.Equal(t, before, p.appliedLayout)
+			assert.Equal(t, before, p.layout.applied)
 		})
 	}
 }
@@ -93,7 +93,7 @@ func TestBackgroundAgentCountBandHeightMatchesRendering(t *testing.T) {
 				p.Update(runtime.BackgroundAgentStatus("child", "worker", running))
 				sl := p.computeSidebarLayout()
 				assert.Equal(t, sl.sidebarHeight, lipgloss.Height(p.renderCollapsedSidebar(sl)), "running=%v", running)
-				assert.Equal(t, p.height, lipgloss.Height(p.View()), "running=%v", running)
+				assert.Equal(t, p.layout.height, lipgloss.Height(p.View()), "running=%v", running)
 			}
 		})
 	}

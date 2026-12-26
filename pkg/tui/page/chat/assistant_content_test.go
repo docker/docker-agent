@@ -38,7 +38,7 @@ func TestCanonicalAssistantContentAppearsWithoutReload(t *testing.T) {
 		_, _ = p.handleRuntimeEvent(event)
 	}
 	require.Contains(t, ansi.Strip(p.messages.View()), "CANONICAL-FINAL-ANSWER")
-	require.True(t, p.hasReceivedAssistantContent)
+	require.True(t, p.stream.receivedContent)
 }
 
 func TestCanonicalAssistantRepairsMissingContentWithoutDuplicates(t *testing.T) {
@@ -117,12 +117,12 @@ func TestRecoveredSessionClearsNestedBusyWithoutStartingQueuedRun(t *testing.T) 
 	for _, id := range []string{sess.ID, "child", "nested"} {
 		_, _ = p.handleRuntimeEvent(runtime.StreamStarted(id, "root"))
 	}
-	p.messageQueue = []queuedMessage{{content: "must not run"}}
+	p.queue.queued = []queuedMessage{{content: "must not run"}}
 	_, _ = p.handleRuntimeEvent(runtime.SessionRecovered(sess.ID))
-	require.Zero(t, p.streamDepth)
-	require.Empty(t, p.agentStack)
-	require.False(t, p.working)
-	require.Len(t, p.messageQueue, 1)
+	require.Zero(t, p.stream.depth)
+	require.Empty(t, p.stream.agentStack)
+	require.False(t, p.stream.working)
+	require.Len(t, p.queue.queued, 1)
 }
 
 func TestReasoningResetRuntimeEventReachesMessageList(t *testing.T) {
@@ -186,7 +186,7 @@ func TestNestedStreamWithSameSessionAndAgentCompletesOnlyItsReplies(t *testing.T
 	// A new render width requires a post-stop snapshot of the existing reply.
 	p.messages.SetSize(120, 40)
 	expect("parent reply", true, parentWidth)
-	require.Equal(t, 1, p.streamDepth)
+	require.Equal(t, 1, p.stream.depth)
 
 	_, _ = p.handleRuntimeEvent(&runtime.StreamStoppedEvent{SessionID: sess.ID, StreamID: "parent", AgentContext: runtime.AgentContext{AgentName: "root"}})
 	expect("parent reply", false, parentWidth)

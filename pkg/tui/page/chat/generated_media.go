@@ -51,76 +51,23 @@ type generatedMediaResolvedMsg struct {
 	media []types.AssistantMedia
 }
 
-// handleMessageAdded surfaces model-generated media in the turn it was
-// produced: the run loop announces the persisted assistant message via
-// MessageAddedEvent; without this handler the file sits in the workspace
-// with nothing visible in the chat.
-func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
-	if msg.Message == nil {
-		// The payload is process-local (json:"-"): events decoded from a
-		// remote runtime carry only IDs. Nothing to resolve or render.
-		return nil
-	}
-	if p.streamCancelled || msg.Message.Message.Role != chat.MessageRoleAssistant {
-		return nil
-	}
-	if msg.Message.Implicit {
-		return nil
-	}
-	sessionID := p.contentSession(msg.SessionID)
-	identity := p.contentIdentity.ResolveStream(sessionID, msg.StreamID, msg.Message.Message.MessageID)
-	if msg.Message.Message.Content != "" {
-		defer p.contentIdentity.FinishReply(sessionID, msg.StreamID)
-	}
-	agentName := msg.Message.AgentName
-	if agentName == "" {
-		agentName = msg.AgentName
-	}
-	var placeholders []types.AssistantMedia
-	var requests []generatedMediaRequest
-	if p.app.CanResolveGeneratedFiles() {
-		placeholders, requests = p.generatedImageMedia(identity.SessionID, identity.MessageID, msg.Message.Message.MultiContent)
-		p.messages.AdoptAssistantMediaIdentity(identity.SessionID, identity.MessageID, agentName, placeholders)
-	}
-	content := chat.VisibleAssistantContent(msg.Message.Message.Content)
-	var contentCmd tea.Cmd
-	if content != "" {
-		contentCmd = p.messages.ReconcileAssistantContent(identity.SessionID, identity.MessageID, agentName, content)
-		p.hasReceivedAssistantContent = true
-		p.setPendingResponse(false)
-	}
-	if !p.app.CanResolveGeneratedFiles() {
-		return contentCmd
-	}
-	if len(placeholders) == 0 {
-		return contentCmd
-	}
-	p.trackContentSession(msg.SessionID)
-	p.hasReceivedAssistantContent = true
-	p.setPendingResponse(false)
-	return tea.Batch(
-		contentCmd,
-		p.sidebar.SetAgentActivity(agentName),
-		p.messages.AppendAssistantMediaContent(identity.SessionID, identity.MessageID, agentName, placeholders),
-		p.resolveGeneratedMediaCmd(requests),
-	)
+// mediaTracker deduplicates generated-media placeholders and assigns stable
+// process-unique IDs across streaming and restored messages.
+type mediaTracker struct {
+	keys map[string]uint64
 }
 
-// collectRestoredGeneratedMedia extracts the generated media of every
-// restored assistant message, keyed by its index in sess.Messages, for
-// messages.Model.LoadFromSession, plus the resolution requests to run
-// asynchronously. Nil when the runtime cannot resolve generated files.
-func (p *chatPage) collectRestoredGeneratedMedia(sess *session.Session) (map[int][]types.AssistantMedia, []generatedMediaRequest) {
-	if !p.app.CanResolveGeneratedFiles() {
-		return nil, nil
-	}
+// collectRestored extracts the generated media of every restored assistant
+// message, keyed by its index in sess.Messages, plus the resolution requests
+// to run asynchronously.
+func (m *mediaTracker) collectRestored(sess *session.Session) (map[int][]types.AssistantMedia, []generatedMediaRequest) {
 	var restored map[int][]types.AssistantMedia
 	var requests []generatedMediaRequest
 	for pos, item := range sess.Messages {
 		if !item.IsMessage() || item.Message.Implicit || item.Message.Message.Role != chat.MessageRoleAssistant {
 			continue
 		}
-		placeholders, reqs := p.generatedImageMedia(sess.ID, item.Message.Message.MessageID, item.Message.Message.MultiContent)
+		placeholders, reqs := m.extractImageMedia(sess.ID, item.Message.Message.MessageID, item.Message.Message.MultiContent)
 		if len(placeholders) == 0 {
 			continue
 		}
@@ -133,14 +80,14 @@ func (p *chatPage) collectRestoredGeneratedMedia(sess *session.Session) (map[int
 	return restored, requests
 }
 
-// generatedImageMedia extracts the generated images from an assistant
-// message's parts: document parts carrying an owner-qualified generated-file
-// reference and an image MIME type. Every extracted item starts as a
-// sanitized "unavailable" placeholder; items whose root kind the resolver
-// supports additionally get a resolution request. References with an
-// unknown (empty) root kind stay unavailable by design. User attachments
-// (inline sources) and ownerless references are not extracted.
-func (p *chatPage) generatedImageMedia(sessionID, messageID string, parts []chat.MessagePart) ([]types.AssistantMedia, []generatedMediaRequest) {
+// extractImageMedia extracts the generated images from an assistant message's
+// parts: document parts carrying an owner-qualified generated-file reference
+// and an image MIME type. Every extracted item starts as a sanitized
+// "unavailable" placeholder; items whose root kind the resolver supports
+// additionally get a resolution request. References with an unknown (empty)
+// root kind stay unavailable by design. User attachments (inline sources)
+// and ownerless references are not extracted.
+func (m *mediaTracker) extractImageMedia(sessionID, messageID string, parts []chat.MessagePart) ([]types.AssistantMedia, []generatedMediaRequest) {
 	var media []types.AssistantMedia
 	var requests []generatedMediaRequest
 	for _, part := range parts {
@@ -165,15 +112,15 @@ func (p *chatPage) generatedImageMedia(sessionID, messageID string, parts []chat
 			keyMessageID = ""
 		}
 		key := fmt.Sprintf("%q:%q:%q:%q:%q:%q:%q", sessionID, keyMessageID, src.ArtifactOwnerSessionID, src.ArtifactRoot, src.ArtifactPath, doc.MimeType, name)
-		if p.mediaKeys == nil {
-			p.mediaKeys = make(map[string]uint64)
+		if m.keys == nil {
+			m.keys = make(map[string]uint64)
 		}
-		id, seen := p.mediaKeys[key]
+		id, seen := m.keys[key]
 		if !seen {
 			if src.ArtifactRoot == chat.ArtifactRootWorkspace {
 				id = generatedMediaIDs.Add(1)
 			}
-			p.mediaKeys[key] = id
+			m.keys[key] = id
 		}
 		item := types.AssistantMedia{ID: id, Key: key, Fallback: fmt.Sprintf("Generated image %q is unavailable.", name)}
 		if src.ArtifactRoot == chat.ArtifactRootWorkspace && !seen {
@@ -191,6 +138,68 @@ func (p *chatPage) generatedImageMedia(sessionID, messageID string, parts []chat
 		media = append(media, item)
 	}
 	return media, requests
+}
+
+// handleMessageAdded surfaces model-generated media in the turn it was
+// produced: the run loop announces the persisted assistant message via
+// MessageAddedEvent; without this handler the file sits in the workspace
+// with nothing visible in the chat.
+func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
+	if msg.Message == nil {
+		// The payload is process-local (json:"-"): events decoded from a
+		// remote runtime carry only IDs. Nothing to resolve or render.
+		return nil
+	}
+	if p.stream.cancelled || msg.Message.Message.Role != chat.MessageRoleAssistant {
+		return nil
+	}
+	if msg.Message.Implicit {
+		return nil
+	}
+	sessionID := p.contentSession(msg.SessionID)
+	identity := p.stream.contentIdentity.ResolveStream(sessionID, msg.StreamID, msg.Message.Message.MessageID)
+	if msg.Message.Message.Content != "" {
+		defer p.stream.contentIdentity.FinishReply(sessionID, msg.StreamID)
+	}
+	agentName := msg.Message.AgentName
+	if agentName == "" {
+		agentName = msg.AgentName
+	}
+	var placeholders []types.AssistantMedia
+	var requests []generatedMediaRequest
+	if p.app.CanResolveGeneratedFiles() {
+		placeholders, requests = p.media.extractImageMedia(identity.SessionID, identity.MessageID, msg.Message.Message.MultiContent)
+		p.messages.AdoptAssistantMediaIdentity(identity.SessionID, identity.MessageID, agentName, placeholders)
+	}
+	content := chat.VisibleAssistantContent(msg.Message.Message.Content)
+	var contentCmd tea.Cmd
+	if content != "" {
+		contentCmd = p.messages.ReconcileAssistantContent(identity.SessionID, identity.MessageID, agentName, content)
+		p.stream.receivedContent = true
+		p.setPendingResponse(false)
+	}
+	if !p.app.CanResolveGeneratedFiles() {
+		return contentCmd
+	}
+	if len(placeholders) == 0 {
+		return contentCmd
+	}
+	p.trackContentSession(msg.SessionID)
+	p.stream.receivedContent = true
+	p.setPendingResponse(false)
+	return tea.Batch(
+		contentCmd,
+		p.sidebar.SetAgentActivity(agentName),
+		p.messages.AppendAssistantMediaContent(identity.SessionID, identity.MessageID, agentName, placeholders),
+		p.resolveGeneratedMediaCmd(requests),
+	)
+}
+
+func (p *chatPage) collectRestoredGeneratedMedia(sess *session.Session) (map[int][]types.AssistantMedia, []generatedMediaRequest) {
+	if !p.app.CanResolveGeneratedFiles() {
+		return nil, nil
+	}
+	return p.media.collectRestored(sess)
 }
 
 // resolveGeneratedMediaCmd resolves the requested items on a background

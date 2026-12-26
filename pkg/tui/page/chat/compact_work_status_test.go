@@ -47,7 +47,7 @@ func TestCompactWorkStatusFollowsTurnStateForEachExchange(t *testing.T) {
 		_ = p.setWorking(true)
 		assert.Contains(t, ansi.Strip(p.messages.View()), "Working", "a running turn shows the live header")
 
-		p.workStartedAt = time.Now().Add(-elapsed)
+		p.stream.workStartedAt = time.Now().Add(-elapsed)
 		_ = p.finishWorkTurn()
 		view := ansi.Strip(p.messages.View())
 		assert.NotContains(t, view, "Working", "a finished turn must not keep the live header")
@@ -91,7 +91,7 @@ func TestCompactWorkDurationIncludesAttentionPause(t *testing.T) {
 				_, _ = p.handleRuntimeEvent(runtime.StreamStarted(sess.ID, "root"))
 				time.Sleep(3 * time.Second) //nolint:forbidigo // inside synctest bubble: Sleep advances fake time
 				_, _ = p.handleRuntimeEvent(tc.pause)
-				assert.False(t, p.working, "attention still pauses the working indicator")
+				assert.False(t, p.stream.working, "attention still pauses the working indicator")
 				assert.NotContains(t, ansi.Strip(p.messages.View()), "· 3s", "attention must not settle the turn's duration")
 				time.Sleep(4 * time.Second) //nolint:forbidigo // inside synctest bubble: Sleep advances fake time
 

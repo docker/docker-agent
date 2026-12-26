@@ -6,6 +6,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/internal/resizegrip"
@@ -13,96 +14,102 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
-const sidebarGripLength = 3
+const (
+	// dragThreshold is columns of movement needed to distinguish click from drag
+	dragThreshold     = 3
+	sidebarGripLength = 3
+)
 
-// IsResizingSidebar reports whether the sidebar captured a resize press, so a
-// motion and release over the bottom panel still go to the sidebar.
-func IsResizingSidebar(page Page) bool {
-	p, ok := page.(*chatPage)
-	return ok && p.isDraggingSidebar
+// sidebarResize owns sidebar resize-handle drag state and hover-reveal animation.
+type sidebarResize struct {
+	grip       resizegrip.Reveal
+	dragging   bool
+	startX     int
+	width      int
+	startWidth int
+	moved      bool
 }
 
-// SidebarDragImageMask covers the part of the original transcript width clipped during a drag.
-func SidebarDragImageMask(page Page) image.Rectangle {
-	p, ok := page.(*chatPage)
-	if !ok || p.clippedChatColumns() == 0 {
-		return image.Rectangle{}
-	}
-	sl := p.appliedLayout
-	right := styles.AppPadding + sl.chatStartX + sl.chatWidth
-	return image.Rect(right, 0, right+p.clippedChatColumns(), sl.chatHeight)
+func newSidebarResize(ar *animation.Runtime) sidebarResize {
+	return sidebarResize{grip: resizegrip.NewReveal(ar)}
 }
 
-func (p *chatPage) clippedChatColumns() int {
-	if !p.isDraggingSidebar {
+func (r *sidebarResize) isDragging() bool {
+	return r.dragging
+}
+
+func (r *sidebarResize) clippedColumns() int {
+	if !r.dragging {
 		return 0
 	}
-	return max(0, p.sidebarDragWidth-p.sidebarDragStartWidth)
+	return max(0, r.width-r.startWidth)
 }
 
-// ClearSidebarGripHover handles uncaptured motion outside chat.
-func ClearSidebarGripHover(page Page) tea.Cmd {
-	if p, ok := page.(*chatPage); ok {
-		return p.setSidebarGrip(false, false)
+func (r *sidebarResize) dragImageMask(sl sidebarLayout) image.Rectangle {
+	clipped := r.clippedColumns()
+	if clipped == 0 {
+		return image.Rectangle{}
 	}
-	return nil
+	right := styles.AppPadding + sl.chatStartX + sl.chatWidth
+	return image.Rect(right, 0, right+clipped, sl.chatHeight)
 }
 
-// ResetSidebarGrip clears the visual state and capture when the page loses pointer access.
-func ResetSidebarGrip(page Page) {
-	if p, ok := page.(*chatPage); ok {
-		CancelSidebarDrag(p)
-		p.sidebarGrip.Reset()
+func (r *sidebarResize) start(x, startWidth int) {
+	r.dragging = true
+	r.startX = x
+	r.startWidth = startWidth
+	r.width = startWidth
+	r.moved = false
+}
+
+func (r *sidebarResize) cancel() bool {
+	if !r.dragging {
+		return false
 	}
+	r.dragging = false
+	return true
 }
 
-func CancelSidebarDrag(page Page) tea.Cmd {
-	if p, ok := page.(*chatPage); ok && p.isDraggingSidebar {
-		p.isDraggingSidebar = false
-		return p.relayoutIfNeeded()
-	}
-	return nil
+func (r *sidebarResize) reset() {
+	r.dragging = false
+	r.grip.Reset()
 }
 
-func (p *chatPage) startSidebarDrag(x int) {
-	p.isDraggingSidebar = true
-	p.sidebarDragStartX = x
-	p.sidebarDragStartWidth = p.appliedLayout.sidebarWidth
-	p.sidebarDragWidth = p.sidebarDragStartWidth
-	p.sidebarDragMoved = false
-}
-
-func (p *chatPage) sidebarDropWidth(x int, sl sidebarLayout) int {
-	delta := x - p.sidebarDragStartX
-	if !p.sidebarDragMoved && max(delta, -delta) < dragThreshold {
-		return p.sidebarDragStartWidth
+func (r *sidebarResize) dropWidth(x int, sl sidebarLayout, clamp func(int, int) int) int {
+	delta := x - r.startX
+	if !r.moved && max(delta, -delta) < dragThreshold {
+		return r.startWidth
 	}
 	if !sl.sidebarOnLeft {
 		delta = -delta
 	}
-	width := p.sidebarDragStartWidth + delta
+	width := r.startWidth + delta
 	if width < sidebar.MinWidth {
 		return 0
 	}
-	return p.sidebar.ClampWidth(width, sl.innerWidth)
+	return clamp(width, sl.innerWidth)
 }
 
-func (p *chatPage) finishSidebarDrag(width int) tea.Cmd {
-	p.isDraggingSidebar = false
-	var toggle tea.Cmd
-	if width == p.sidebarDragStartWidth {
-		return p.relayoutIfNeeded()
+// dragMotion updates the live drag preview width and reports whether it changed.
+func (r *sidebarResize) dragMotion(x int, sl sidebarLayout, clamp func(int, int) int) bool {
+	delta := x - r.startX
+	r.moved = r.moved || max(delta, -delta) >= dragThreshold
+	width := max(sidebar.MinWidth, r.dropWidth(x, sl, clamp))
+	if width == r.width {
+		return false
 	}
-	p.sidebar.SetPreferredWidth(width)
-	if width == 0 {
-		p.sidebar.SetCollapsed(true)
-		toggle = core.CmdHandler(msgtypes.ToggleSidebarMsg{})
-	}
-	return tea.Batch(p.SetSize(p.width, p.height), toggle)
+	r.width = width
+	return true
 }
 
-func (p *chatPage) updateSidebarGrip(x, y int) tea.Cmd {
-	sl := p.computeSidebarLayout()
+// finish ends the drag and returns the final sidebar width and whether it changed.
+func (r *sidebarResize) finish(x int, sl sidebarLayout, clamp func(int, int) int) (width int, changed bool) {
+	width = r.dropWidth(x, sl, clamp)
+	r.dragging = false
+	return width, width != r.startWidth
+}
+
+func (r *sidebarResize) updateHover(x, y int, sl sidebarLayout) tea.Cmd {
 	adjustedX := x - styles.AppPadding
 	// Reveal one cell to either side, without taking pointer events from the
 	// adjacent pane. Only the divider's painted segment gets direct hover.
@@ -110,11 +117,47 @@ func (p *chatPage) updateSidebarGrip(x, y int) tea.Cmd {
 		adjustedX >= sl.handleX-1 && adjustedX <= sl.handleX+1
 	start, end := sidebarGripRows(sl.chatHeight)
 	onGrip := sl.isOnHandle(adjustedX) && y >= start && y < end
-	return p.setSidebarGrip(nearEdge, onGrip)
+	return r.setGrip(nearEdge, onGrip)
 }
 
-func (p *chatPage) setSidebarGrip(edge, direct bool) tea.Cmd {
-	return p.sidebarGrip.Set(edge, direct, false)
+func (r *sidebarResize) setGrip(edge, direct bool) tea.Cmd {
+	return r.grip.Set(edge, direct, false)
+}
+
+func (r *sidebarResize) tick(msg animation.TickMsg) {
+	r.grip.Tick(msg)
+}
+
+func (r *sidebarResize) generation() uint64 {
+	return r.grip.Generation()
+}
+
+// renderHandle renders the toggle and compact grip in their shared column.
+// Only the toggle glyph changes with the sidebar's position.
+func (r *sidebarResize) renderHandle(height int, onLeft, collapsed bool, scrollbarOpacity float64) string {
+	if height <= 0 {
+		return ""
+	}
+
+	expandGlyph, collapseGlyph := "«", "»"
+	if onLeft {
+		expandGlyph, collapseGlyph = "»", "«"
+	}
+	glyph := collapseGlyph
+	if collapsed {
+		glyph = expandGlyph
+	}
+
+	start, end := sidebarGripRows(height)
+	var opacity float64
+	if !r.dragging {
+		opacity = scrollbarOpacity
+	}
+	rule, grip := r.grip.RenderOnSeparator(opacity)
+	rule = "\n" + rule
+	return styles.MutedStyle.Render(glyph) + strings.Repeat(rule, start-1) +
+		strings.Repeat("\n"+grip, end-start) +
+		strings.Repeat(rule, height-end)
 }
 
 func sidebarGripRows(height int) (start, end int) {
@@ -123,34 +166,70 @@ func sidebarGripRows(height int) (start, end int) {
 	return 1 + start, 1 + end
 }
 
-// renderSidebarHandle renders the toggle and compact grip in their shared
-// column. Only the toggle glyph changes with the sidebar's position.
+// IsResizingSidebar reports whether the sidebar captured a resize press, so a
+// motion and release over the bottom panel still go to the sidebar.
+func IsResizingSidebar(page Page) bool {
+	p, ok := page.(*chatPage)
+	return ok && p.sidebarResize.isDragging()
+}
+
+// SidebarDragImageMask covers the part of the original transcript width clipped during a drag.
+func SidebarDragImageMask(page Page) image.Rectangle {
+	p, ok := page.(*chatPage)
+	if !ok {
+		return image.Rectangle{}
+	}
+	return p.sidebarResize.dragImageMask(p.layout.applied)
+}
+
+// ClearSidebarGripHover handles uncaptured motion outside chat.
+func ClearSidebarGripHover(page Page) tea.Cmd {
+	if p, ok := page.(*chatPage); ok {
+		return p.sidebarResize.setGrip(false, false)
+	}
+	return nil
+}
+
+// ResetSidebarGrip clears the visual state and capture when the page loses pointer access.
+func ResetSidebarGrip(page Page) {
+	if p, ok := page.(*chatPage); ok {
+		CancelSidebarDrag(p)
+		p.sidebarResize.grip.Reset()
+	}
+}
+
+func CancelSidebarDrag(page Page) tea.Cmd {
+	if p, ok := page.(*chatPage); ok && p.sidebarResize.cancel() {
+		return p.relayoutIfNeeded()
+	}
+	return nil
+}
+
+func (p *chatPage) finishSidebarDrag(x int) tea.Cmd {
+	width, changed := p.sidebarResize.finish(x, p.layout.applied, p.sidebar.ClampWidth)
+	if !changed {
+		return p.relayoutIfNeeded()
+	}
+	p.sidebar.SetPreferredWidth(width)
+	var toggle tea.Cmd
+	if width == 0 {
+		p.sidebar.SetCollapsed(true)
+		toggle = core.CmdHandler(msgtypes.ToggleSidebarMsg{})
+	}
+	return tea.Batch(p.SetSize(p.layout.width, p.layout.height), toggle)
+}
+
+func (p *chatPage) updateSidebarGrip(x, y int) tea.Cmd {
+	return p.sidebarResize.updateHover(x, y, p.computeSidebarLayout())
+}
+
 func (p *chatPage) renderSidebarHandle(height int) string {
-	if height <= 0 {
-		return ""
-	}
-
-	expandGlyph, collapseGlyph := "«", "»"
-	if p.layoutSettings.SidebarPosition == msgtypes.SidebarLeft {
-		expandGlyph, collapseGlyph = "»", "«"
-	}
-	glyph := collapseGlyph
-	if p.sidebar.IsCollapsed() {
-		glyph = expandGlyph
-	}
-
-	start, end := sidebarGripRows(height)
+	onLeft := p.layout.settings.SidebarPosition == msgtypes.SidebarLeft
 	var opacity float64
-	if !p.isDraggingSidebar {
-		if p.layoutSettings.SidebarPosition == msgtypes.SidebarLeft {
-			opacity = p.sidebar.ScrollbarOpacity()
-		} else {
-			opacity = p.messages.ScrollbarOpacity()
-		}
+	if onLeft {
+		opacity = p.sidebar.ScrollbarOpacity()
+	} else {
+		opacity = p.messages.ScrollbarOpacity()
 	}
-	rule, grip := p.sidebarGrip.RenderOnSeparator(opacity)
-	rule = "\n" + rule
-	return styles.MutedStyle.Render(glyph) + strings.Repeat(rule, start-1) +
-		strings.Repeat("\n"+grip, end-start) +
-		strings.Repeat(rule, height-end)
+	return p.sidebarResize.renderHandle(height, onLeft, p.sidebar.IsCollapsed(), opacity)
 }

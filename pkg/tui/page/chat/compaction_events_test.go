@@ -38,16 +38,16 @@ func TestSubSessionCompactionKeepsRootWorkState(t *testing.T) {
 
 	_, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
-	p.working = true
-	p.messageQueue = []queuedMessage{{content: "queued while working"}}
+	p.stream.msgCancel = cancel
+	p.stream.working = true
+	p.queue.queued = []queuedMessage{{content: "queued while working"}}
 
 	handled, _ := p.handleRuntimeEvent(compactionEvent("sub-session-1", runtime.CompactionOutcomeApplied))
 	require.True(t, handled)
 
-	assert.True(t, p.working, "a sub-session compaction must not mark the root chat idle")
-	assert.NotNil(t, p.msgCancel, "the root stream cancel func must stay intact")
-	assert.Len(t, p.messageQueue, 1, "root queued messages must not be processed")
+	assert.True(t, p.stream.working, "a sub-session compaction must not mark the root chat idle")
+	assert.NotNil(t, p.stream.msgCancel, "the root stream cancel func must stay intact")
+	assert.Len(t, p.queue.queued, 1, "root queued messages must not be processed")
 }
 
 // TestStandaloneRootCompactionResetsWorkState pins the explicit /compact
@@ -62,15 +62,15 @@ func TestStandaloneRootCompactionResetsWorkState(t *testing.T) {
 
 	_, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
-	p.working = true
-	require.Zero(t, p.streamDepth, "explicit /compact runs outside any stream")
+	p.stream.msgCancel = cancel
+	p.stream.working = true
+	require.Zero(t, p.stream.depth, "explicit /compact runs outside any stream")
 
 	handled, _ := p.handleRuntimeEvent(compactionEvent(sess.ID, runtime.CompactionOutcomeApplied))
 	require.True(t, handled)
 
-	assert.False(t, p.working, "the standalone compaction completion marks the chat idle")
-	assert.Nil(t, p.msgCancel)
+	assert.False(t, p.stream.working, "the standalone compaction completion marks the chat idle")
+	assert.Nil(t, p.stream.msgCancel)
 }
 
 // TestAutoRootCompactionMidStreamKeepsWorkState pins the #3872 contract: an
@@ -95,21 +95,21 @@ func TestAutoRootCompactionMidStreamKeepsWorkState(t *testing.T) {
 
 			_, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			p.msgCancel = cancel
-			p.messageQueue = []queuedMessage{{content: "queued while working"}}
+			p.stream.msgCancel = cancel
+			p.queue.queued = []queuedMessage{{content: "queued while working"}}
 
 			handled, _ := p.handleRuntimeEvent(runtime.StreamStarted(sess.ID, "root"))
 			require.True(t, handled)
-			require.Equal(t, 1, p.streamDepth)
-			require.True(t, p.working)
+			require.Equal(t, 1, p.stream.depth)
+			require.True(t, p.stream.working)
 
 			handled, _ = p.handleRuntimeEvent(compactionEvent(sess.ID, outcome))
 			require.True(t, handled)
 
-			assert.True(t, p.working, "a mid-stream compaction must not mark the chat idle")
-			assert.NotNil(t, p.msgCancel, "the outer stream's cancel func must stay intact")
-			assert.Equal(t, 1, p.streamDepth, "a compaction event is not a stream boundary")
-			assert.Len(t, p.messageQueue, 1, "queued messages must wait for the stream to stop")
+			assert.True(t, p.stream.working, "a mid-stream compaction must not mark the chat idle")
+			assert.NotNil(t, p.stream.msgCancel, "the outer stream's cancel func must stay intact")
+			assert.Equal(t, 1, p.stream.depth, "a compaction event is not a stream boundary")
+			assert.Len(t, p.queue.queued, 1, "queued messages must wait for the stream to stop")
 		})
 	}
 }
@@ -125,21 +125,21 @@ func TestStreamStoppedAfterMidStreamCompactionCleansUp(t *testing.T) {
 
 	_, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
+	p.stream.msgCancel = cancel
 
 	handled, _ := p.handleRuntimeEvent(runtime.StreamStarted(sess.ID, "root"))
 	require.True(t, handled)
 	handled, _ = p.handleRuntimeEvent(compactionEvent(sess.ID, runtime.CompactionOutcomeApplied))
 	require.True(t, handled)
-	require.True(t, p.working)
+	require.True(t, p.stream.working)
 
 	handled, cmd := p.handleRuntimeEvent(runtime.StreamStopped(sess.ID, "root", "normal"))
 	require.True(t, handled)
 	require.NotNil(t, cmd)
 
-	assert.Zero(t, p.streamDepth)
-	assert.False(t, p.working, "the outermost StreamStopped marks the chat idle")
-	assert.Nil(t, p.msgCancel, "the outermost StreamStopped releases the cancel func")
+	assert.Zero(t, p.stream.depth)
+	assert.False(t, p.stream.working, "the outermost StreamStopped marks the chat idle")
+	assert.Nil(t, p.stream.msgCancel, "the outermost StreamStopped releases the cancel func")
 }
 
 // TestStreamStoppedAfterMidStreamCompactionProcessesQueue proves messages
@@ -154,23 +154,23 @@ func TestStreamStoppedAfterMidStreamCompactionProcessesQueue(t *testing.T) {
 
 	_, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
-	p.messageQueue = []queuedMessage{{content: "queued while working"}}
+	p.stream.msgCancel = cancel
+	p.queue.queued = []queuedMessage{{content: "queued while working"}}
 
 	handled, _ := p.handleRuntimeEvent(runtime.StreamStarted(sess.ID, "root"))
 	require.True(t, handled)
 	handled, _ = p.handleRuntimeEvent(compactionEvent(sess.ID, runtime.CompactionOutcomeApplied))
 	require.True(t, handled)
-	require.Len(t, p.messageQueue, 1, "the compaction must leave the queue to StreamStopped")
+	require.Len(t, p.queue.queued, 1, "the compaction must leave the queue to StreamStopped")
 
 	handled, cmd := p.handleRuntimeEvent(runtime.StreamStopped(sess.ID, "root", "normal"))
 	require.True(t, handled)
 	require.NotNil(t, cmd)
 
-	assert.Empty(t, p.messageQueue, "StreamStopped pops the queued message")
-	assert.True(t, p.working, "the popped message starts processing immediately")
-	assert.NotNil(t, p.msgCancel, "the new turn arms a fresh cancel func")
-	assert.Zero(t, p.streamDepth, "depth resets for the new turn")
+	assert.Empty(t, p.queue.queued, "StreamStopped pops the queued message")
+	assert.True(t, p.stream.working, "the popped message starts processing immediately")
+	assert.NotNil(t, p.stream.msgCancel, "the new turn arms a fresh cancel func")
+	assert.Zero(t, p.stream.depth, "depth resets for the new turn")
 }
 
 // TestEscCancelsStreamAfterMidStreamCompaction proves Esc stays wired after
@@ -186,7 +186,7 @@ func TestEscCancelsStreamAfterMidStreamCompaction(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
+	p.stream.msgCancel = cancel
 
 	handled, _ := p.handleRuntimeEvent(runtime.StreamStarted(sess.ID, "root"))
 	require.True(t, handled)
@@ -201,7 +201,7 @@ func TestEscCancelsStreamAfterMidStreamCompaction(t *testing.T) {
 	default:
 		t.Fatal("Esc after a mid-stream compaction must cancel the outer stream")
 	}
-	assert.Nil(t, p.msgCancel, "cancelStream clears the cancel func after invoking it")
+	assert.Nil(t, p.stream.msgCancel, "cancelStream clears the cancel func after invoking it")
 }
 
 // TestSubSessionCompactionNotice verifies the agent-scoped feedback for each

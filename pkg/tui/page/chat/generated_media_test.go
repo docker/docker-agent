@@ -206,7 +206,7 @@ func TestMessageAdded_TextAndWorkspaceImageJoinSameTurn(t *testing.T) {
 	assert.Equal(t, 1, rec.MessageTypeCount(types.MessageTypeAssistant),
 		"the media must join the streamed-text assistant message, not open a new turn")
 	assert.Zero(t, rec.MessageTypeCount(types.MessageTypeSpinner))
-	assert.True(t, p.hasReceivedAssistantContent)
+	assert.True(t, p.stream.receivedContent)
 }
 
 // TestMessageAdded_LabelsUseFinalPersistedDocumentName is the live-repro
@@ -281,7 +281,7 @@ func TestMessageAdded_MediaOnlyTurnReplacesSpinner(t *testing.T) {
 	require.Equal(t, 1, rec.MessageTypeCount(types.MessageTypeAssistant),
 		"a media-only turn must add a visible assistant message")
 	require.Len(t, rec.mediaCalls, 1)
-	assert.True(t, p.hasReceivedAssistantContent, "media-only output counts as assistant content")
+	assert.True(t, p.stream.receivedContent, "media-only output counts as assistant content")
 
 	_, _ = p.update(resolveMedia(t, cmd))
 	require.Len(t, rec.mediaUpdates, 1)
@@ -336,7 +336,7 @@ func TestMessageAdded_NilMessageIsNoOp(t *testing.T) {
 	assert.True(t, handled)
 	assert.Empty(t, rec.mediaCalls, "a payload-less event must not produce media")
 	assert.Equal(t, spinners, rec.MessageTypeCount(types.MessageTypeSpinner), "the pending spinner must be untouched")
-	assert.False(t, p.hasReceivedAssistantContent)
+	assert.False(t, p.stream.receivedContent)
 }
 
 // TestMessageAdded_NoResolverCapabilityIsNoOp covers runtimes that cannot
@@ -534,7 +534,7 @@ func TestMessageAdded_CancelledStreamIsNoOp(t *testing.T) {
 
 	const owner = "sess-cancelled"
 	p, rec := newGeneratedMediaTestPage(t, &resolverTestRuntime{})
-	p.streamCancelled = true
+	p.stream.cancelled = true
 
 	handled, cmd := p.handleRuntimeEvent(assistantMessageAdded(owner, workspaceImagePart("cat.png", "cat.png", owner)))
 	assert.True(t, handled)

@@ -33,8 +33,8 @@ func TestSidebarGripPreservesResizeAndToggleTargets(t *testing.T) {
 	}{{msgtypes.SidebarLeft, "«", 1}, {msgtypes.SidebarRight, "»", -1}} {
 		t.Run(string(tc.position), func(t *testing.T) {
 			p := newLayoutTestPage(t, tc.position)
-			p.SetSize(p.width, p.height)
-			sl := p.appliedLayout
+			p.SetSize(p.layout.width, p.layout.height)
+			sl := p.layout.applied
 			x, mid := styles.AppPadding+sl.handleX, sl.chatHeight/2
 			tester := NewHitTest(p)
 			view := func() string { return p.renderSidebarHandle(sl.chatHeight) }
@@ -74,12 +74,12 @@ func TestSidebarGripPreservesResizeAndToggleTargets(t *testing.T) {
 				if delta == dragThreshold {
 					wantX += tc.direction * delta
 				}
-				assert.Equal(t, wantX, styles.AppPadding+p.appliedLayout.handleX, "drag delta %d", delta)
+				assert.Equal(t, wantX, styles.AppPadding+p.layout.applied.handleX, "drag delta %d", delta)
 			}
 
 			dropX := x + tc.direction*dragThreshold
 			p.handleMouseRelease(tea.MouseReleaseMsg{X: dropX, Y: mid, Button: tea.MouseLeft})
-			require.Equal(t, dropX, styles.AppPadding+p.appliedLayout.handleX)
+			require.Equal(t, dropX, styles.AppPadding+p.layout.applied.handleX)
 			assert.Contains(t, view(), styles.ResizeHandleHoverStyle.Render("│"), "drop keeps hover without another motion event")
 		})
 	}
@@ -90,9 +90,9 @@ func TestSidebarDragStartsAtActualWidthAndCanCollapseOnDrop(t *testing.T) {
 	for _, dock := range []msgtypes.SidebarPosition{msgtypes.SidebarLeft, msgtypes.SidebarRight} {
 		t.Run(string(dock), func(t *testing.T) {
 			p := newLayoutTestPage(t, dock)
-			p.sidebar.SetPreferredWidth(p.width) // Artificially wider than the window allows.
-			p.SetSize(p.width, p.height)
-			sl := p.appliedLayout
+			p.sidebar.SetPreferredWidth(p.layout.width) // Artificially wider than the window allows.
+			p.SetSize(p.layout.width, p.layout.height)
+			sl := p.layout.applied
 			initial := p.GetSidebarSettings()
 			assert.Less(t, sl.sidebarWidth, initial.PreferredWidth)
 			x, y := styles.AppPadding+sl.handleX, sl.chatHeight/2
@@ -106,13 +106,13 @@ func TestSidebarDragStartsAtActualWidthAndCanCollapseOnDrop(t *testing.T) {
 			assert.Equal(t, initial, p.GetSidebarSettings())
 			_, _ = p.handleMouseRelease(tea.MouseReleaseMsg(start))
 			assert.Equal(t, initial, p.GetSidebarSettings(), "returning to origin preserves the unclamped preference")
-			assert.Equal(t, sl, p.appliedLayout)
+			assert.Equal(t, sl, p.layout.applied)
 
 			_, _ = p.handleMouseClick(start)
 			_, _ = p.handleMouseRelease(tea.MouseReleaseMsg{X: out, Y: -1, Button: tea.MouseLeft})
 			assert.False(t, IsResizingSidebar(p))
 			assert.Equal(t, SidebarSettings{Collapsed: true}, p.GetSidebarSettings(), "release-only motion can collapse")
-			assert.Equal(t, sidebarCollapsed, p.appliedLayout.mode)
+			assert.Equal(t, sidebarCollapsed, p.layout.applied.mode)
 		})
 	}
 }
@@ -131,7 +131,7 @@ func TestSidebarBandKeepsBlankSeparatorRow(t *testing.T) {
 		t.Run(string(dock), func(t *testing.T) {
 			p := newLayoutTestPage(t, dock)
 			p.sidebar.SetCollapsed(true)
-			p.SetSize(p.width, p.height)
+			p.SetSize(p.layout.width, p.layout.height)
 			sl := p.computeSidebarLayout()
 			lines := strings.Split(ansi.Strip(p.renderCollapsedSidebar(sl)), "\n")
 			require.Len(t, lines, sl.sidebarHeight)
@@ -147,12 +147,12 @@ func TestSidebarBandKeepsBlankSeparatorRow(t *testing.T) {
 func TestSidebarDividerCrossfadesWithTranscriptScrollbar(t *testing.T) {
 	t.Parallel()
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.SetSize(p.width, p.height)
+	p.SetSize(p.layout.width, p.layout.height)
 	sv := p.messages.(interface{ ScrollbarView() *scrollview.Model }).ScrollbarView()
 	ar := animation.NewRuntimeWithScheduler(&bannerScheduler{now: time.Unix(1, 0)})
 	sv.SetAnimationRuntime(ar)
 	sv.SetContent(strings.Split(strings.Repeat("row\n", 100), "\n"), 101)
-	view := func() string { return strings.Split(p.renderSidebarHandle(p.height), "\n")[1] }
+	view := func() string { return strings.Split(p.renderSidebarHandle(p.layout.height), "\n")[1] }
 	idle := view()
 	cmd := sv.SetScrollbarPointer(sv.ScrollbarX(), 2)
 	step := func() {
@@ -173,9 +173,9 @@ func TestSidebarDividerCrossfadesWithTranscriptScrollbar(t *testing.T) {
 	require.NotEqual(t, " ", view())
 	settle()
 	require.Equal(t, " ", view())
-	x := styles.AppPadding + p.appliedLayout.handleX
-	_, cmd = p.handleMouseClick(tea.MouseClickMsg{X: x, Y: p.height / 2, Button: tea.MouseLeft})
-	require.True(t, p.isDraggingSidebar)
+	x := styles.AppPadding + p.layout.applied.handleX
+	_, cmd = p.handleMouseClick(tea.MouseClickMsg{X: x, Y: p.layout.height / 2, Button: tea.MouseLeft})
+	require.True(t, p.sidebarResize.isDragging())
 	require.Equal(t, idle, view(), "the edge is visible from the press")
 	p.SetScrollbarPointer(sv.ScrollbarX(), 2)
 	step()
@@ -183,14 +183,14 @@ func TestSidebarDividerCrossfadesWithTranscriptScrollbar(t *testing.T) {
 	require.Less(t, sv.ScrollbarOpacity(), 1.0)
 	settle()
 	require.Zero(t, sv.ScrollbarOpacity(), "nearby pointer cannot reveal messages scrollbar during capture")
-	_, cmd = p.handleMouseRelease(tea.MouseReleaseMsg{X: x, Y: p.height / 2, Button: tea.MouseLeft})
+	_, cmd = p.handleMouseRelease(tea.MouseReleaseMsg{X: x, Y: p.layout.height / 2, Button: tea.MouseLeft})
 	settle()
 	require.Equal(t, " ", view())
-	p.updateSidebarGrip(styles.AppPadding+p.appliedLayout.handleX, p.height/2)
-	require.Contains(t, p.renderSidebarHandle(p.height), styles.ResizeHandleHoverStyle.Render("│"))
-	p.layoutSettings.SidebarPosition = msgtypes.SidebarLeft
+	p.updateSidebarGrip(styles.AppPadding+p.layout.applied.handleX, p.layout.height/2)
+	require.Contains(t, p.renderSidebarHandle(p.layout.height), styles.ResizeHandleHoverStyle.Render("│"))
+	p.layout.settings.SidebarPosition = msgtypes.SidebarLeft
 	require.Equal(t, idle, view(), "a scrollbar on the opposite outer edge does not hide the divider")
-	p.layoutSettings.SidebarPosition = msgtypes.SidebarRight
+	p.layout.settings.SidebarPosition = msgtypes.SidebarRight
 	cmd = sv.SetScrollbarPointer(-1, -1)
 	settle()
 	require.Equal(t, idle, view())
@@ -199,18 +199,18 @@ func TestSidebarDividerCrossfadesWithTranscriptScrollbar(t *testing.T) {
 func TestSidebarDragDefersTranscriptReflow(t *testing.T) {
 	t.Parallel()
 	p := newLayoutTestPage(t, msgtypes.SidebarRight)
-	p.SetSize(p.width, p.height)
+	p.SetSize(p.layout.width, p.layout.height)
 	dims := p.messages.(interface{ GetSize() (int, int) })
 	original, _ := dims.GetSize()
 	p.messages.AddUserMessage(strings.Repeat("long line ", 100))
-	x := styles.AppPadding + p.appliedLayout.handleX
-	p.startSidebarDrag(x)
+	x := styles.AppPadding + p.layout.applied.handleX
+	p.sidebarResize.start(x, p.layout.applied.sidebarWidth)
 	for _, dx := range []int{-5, -12, -7} {
 		p.handleMouseMotion(tea.MouseMotionMsg{X: x + dx, Button: tea.MouseLeft})
 		w, _ := dims.GetSize()
 		require.Equal(t, original, w, "do not invalidate every message width on motion")
-		require.Equal(t, original+dx, p.appliedLayout.chatWidth)
-		require.Len(t, strings.Split(p.View(), "\n"), p.height)
+		require.Equal(t, original+dx, p.layout.applied.chatWidth)
+		require.Len(t, strings.Split(p.View(), "\n"), p.layout.height)
 	}
 	p.handleMouseRelease(tea.MouseReleaseMsg{X: x - 7, Button: tea.MouseLeft})
 	w, _ := dims.GetSize()
@@ -244,15 +244,15 @@ func TestSidebarDragCropsInlineImage(t *testing.T) {
 				return x - 1, cols, match[3]
 			}
 			_, full, _ := placement()
-			x := styles.AppPadding + p.appliedLayout.handleX
-			p.startSidebarDrag(x)
+			x := styles.AppPadding + p.layout.applied.handleX
+			p.sidebarResize.start(x, p.layout.applied.sidebarWidth)
 			delta := 40
 			if dock == msgtypes.SidebarRight {
 				delta = -delta
 			}
 			p.handleMouseMotion(tea.MouseMotionMsg{X: x + delta, Button: tea.MouseLeft})
 			start, cols, params := placement()
-			sl := p.appliedLayout
+			sl := p.layout.applied
 			require.Equal(t, styles.AppPadding+sl.chatStartX+sl.chatWidth, start+cols)
 			require.Less(t, cols, full)
 			require.Contains(t, params, fmt.Sprintf(",w=%d,", pixels*cols/full))

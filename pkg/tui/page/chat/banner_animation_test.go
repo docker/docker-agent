@@ -74,14 +74,14 @@ func TestStartupBannerColorsSurviveChatLayout(t *testing.T) {
 			assertColors(banner.Render())
 			cmd := StartStartupBanner(p)
 			require.NotNil(t, cmd)
-			for p.bannerTransition.Progress() < 0.7 {
+			for p.banner.transition.Progress() < 0.7 {
 				tick, ok := ar.Accept(cmd().(animation.TickMsg))
 				require.True(t, ok)
 				_, _ = p.Update(tick)
 				cmd = ar.Continue()
 				require.NotNil(t, cmd)
 			}
-			assertColors(banner.RenderFrame(p.bannerTransition.Progress(), p.computeSidebarLayout().chatWidth))
+			assertColors(banner.RenderFrame(p.banner.transition.Progress(), p.computeSidebarLayout().chatWidth))
 		})
 	}
 }
@@ -107,7 +107,7 @@ func TestStartupBannerAnimationFinishesAndUnregisters(t *testing.T) {
 	}
 	assert.Greater(t, frames, 2)
 	assert.Equal(t, static, p.messagesView(p.computeSidebarLayout()))
-	assert.Equal(t, 2*time.Second, p.bannerTransition.Duration())
+	assert.Equal(t, 2*time.Second, p.banner.transition.Duration())
 	assert.EqualValues(t, 0, ar.ActiveCount())
 }
 
@@ -131,7 +131,7 @@ func TestStartupBannerAnimationCancelsOnHide(t *testing.T) {
 			tickCmd := StartStartupBanner(p)
 			require.NotNil(t, tickCmd)
 			tt.hide(p)
-			assert.False(t, p.bannerTransition.Running())
+			assert.False(t, p.banner.transition.Running())
 			assert.EqualValues(t, 0, ar.ActiveCount())
 			_, ok := ar.Accept(tickCmd().(animation.TickMsg))
 			assert.False(t, ok, "stale tick must not restart the animation")
@@ -162,9 +162,9 @@ func TestBannerPointerInteraction(t *testing.T) {
 	for _, position := range []msgtypes.SidebarPosition{msgtypes.SidebarLeft, msgtypes.SidebarRight, msgtypes.SidebarTop, msgtypes.SidebarBottom} {
 		t.Run(string(position), func(t *testing.T) {
 			p, ar := bannerPage(t)
-			p.bannerInteractive = true
-			p.hideSidebar = false
-			p.layoutSettings.SidebarPosition = position
+			p.banner.interactive = true
+			p.layout.hideSidebar = false
+			p.layout.settings.SidebarPosition = position
 			p.SetSize(160, 35)
 			sl := p.computeSidebarLayout()
 			chatY := 0
@@ -181,7 +181,7 @@ func TestBannerPointerInteraction(t *testing.T) {
 			require.True(t, ok)
 			_, _ = p.Update(tick)
 			assert.NotEqual(t, static, render())
-			require.True(t, p.bannerMotion.IsActive())
+			require.True(t, p.banner.motion.IsActive())
 			LeaveBanner(p)
 			for range 100 {
 				cmd = ar.Continue()
@@ -192,7 +192,7 @@ func TestBannerPointerInteraction(t *testing.T) {
 				require.True(t, ok)
 				_, _ = p.Update(tick)
 			}
-			assert.False(t, p.bannerMotion.IsActive())
+			assert.False(t, p.banner.motion.IsActive())
 			assert.Equal(t, static, render())
 		})
 	}
@@ -206,7 +206,7 @@ func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
 	require.Nil(t, SyncBannerSnow(p, true), "snow is opt-in")
 	assert.EqualValues(t, 0, ar.ActiveCount())
 
-	p.bannerSnowEnabled = true
+	p.banner.snowEnabled = true
 	require.Nil(t, SyncBannerSnow(p, false))
 	assert.EqualValues(t, 0, ar.ActiveCount())
 
@@ -235,7 +235,7 @@ func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
 
 func TestBannerSnowSettlesOnWordmark(t *testing.T) {
 	p, ar := bannerPage(t)
-	p.bannerSnowEnabled = true
+	p.banner.snowEnabled = true
 	cmd := SyncBannerSnow(p, true)
 	require.NotNil(t, cmd)
 	for range 14 * 30 {
@@ -245,7 +245,7 @@ func TestBannerSnowSettlesOnWordmark(t *testing.T) {
 		cmd = ar.Continue()
 	}
 	frame := CompositeBanner(p, p.View(), 100, 20, 0, nil)
-	p.bannerSnowMotion.Stop()
+	p.banner.snowMotion.Stop()
 	plain := uv.NewStyledString(p.View()).Lines(ansi.GraphemeWidth)
 	snowy := uv.NewStyledString(frame).Lines(ansi.GraphemeWidth)
 	bits := func(cell *uv.Cell) byte {
@@ -294,7 +294,7 @@ func TestBannerSnowSettlesOnWordmark(t *testing.T) {
 
 func TestBannerSnowStopsWhenCancelled(t *testing.T) {
 	p, ar := bannerPage(t)
-	p.bannerSnowEnabled = true
+	p.banner.snowEnabled = true
 	require.NotNil(t, SyncBannerSnow(p, true))
 	CancelStartupBanner(p)
 	assert.EqualValues(t, 0, ar.ActiveCount())
@@ -302,17 +302,17 @@ func TestBannerSnowStopsWhenCancelled(t *testing.T) {
 
 func TestBannerSnowParallaxFollowsPointer(t *testing.T) {
 	pBase, arBase := bannerPage(t)
-	pBase.bannerSnowEnabled = true
+	pBase.banner.snowEnabled = true
 	cmdBase := SyncBannerSnow(pBase, true)
 	require.NotNil(t, cmdBase)
 
 	pHover, arHover := bannerPage(t)
-	pHover.bannerSnowEnabled = true
+	pHover.banner.snowEnabled = true
 	cmdHover := SyncBannerSnow(pHover, true)
 	require.NotNil(t, cmdHover)
 
 	sl := pHover.computeSidebarLayout()
-	origin := pHover.chatOrigin(sl)
+	origin := pHover.layout.chatOrigin(sl)
 	// Point near the right edge of the chat pane, outside the wordmark.
 	PointBanner(pHover, origin.X+sl.chatWidth-1, origin.Y+sl.chatHeight-1, false)
 
@@ -351,10 +351,10 @@ func (m *viewCountingMessages) View() string {
 
 func TestBannerSnowSyncSkipsTranscriptRender(t *testing.T) {
 	p, ar := bannerPage(t)
-	p.bannerSnowEnabled = true
+	p.banner.snowEnabled = true
 	// Restored sessions keep showStartupBanner while the transcript has content.
 	p.messages.AddShellOutputMessage("restored")
-	require.True(t, p.showStartupBanner)
+	require.True(t, p.banner.show)
 	spy := &viewCountingMessages{Model: p.messages}
 	p.messages = spy
 
@@ -363,4 +363,83 @@ func TestBannerSnowSyncSkipsTranscriptRender(t *testing.T) {
 	}
 	assert.Zero(t, spy.views)
 	assert.EqualValues(t, 0, ar.ActiveCount())
+}
+
+func TestBannerSkipsTranscriptRenderWhenGuarded(t *testing.T) {
+	t.Run("PointBanner skips View when non-interactive, dismissed, hidden, or too small", func(t *testing.T) {
+		p, _ := bannerPage(t)
+		spy := &viewCountingMessages{Model: p.messages}
+		p.messages = spy
+
+		// Non-interactive (default).
+		PointBanner(p, 50, 10, false)
+		assert.Zero(t, spy.views, "non-interactive should skip View")
+
+		// Interactive but dismissed.
+		p.banner.interactive = true
+		p.banner.dismiss()
+		PointBanner(p, 50, 10, false)
+		assert.Zero(t, spy.views, "dismissed should skip View")
+
+		// Interactive and shown, but hidden by setting.
+		p.banner.show = true
+		p.banner.setShow(false)
+		PointBanner(p, 50, 10, false)
+		assert.Zero(t, spy.views, "hidden should skip View")
+
+		// Interactive, shown, not hidden, but pane too small.
+		p.banner.setShow(true)
+		p.SetSize(banner.Width-1, 20)
+		spy.views = 0
+		PointBanner(p, 10, 10, false)
+		assert.Zero(t, spy.views, "too-small pane should skip View")
+
+		// All guards pass -> evaluates View.
+		p.SetSize(100, 20)
+		spy.views = 0
+		PointBanner(p, 50, 10, false)
+		assert.Equal(t, 1, spy.views, "active interactive banner should check View")
+	})
+
+	t.Run("StartStartupBanner skips View when dismissed, hidden, or too small", func(t *testing.T) {
+		p, _ := bannerPage(t)
+		spy := &viewCountingMessages{Model: p.messages}
+		p.messages = spy
+
+		p.banner.dismiss()
+		assert.Nil(t, StartStartupBanner(p))
+		assert.Zero(t, spy.views, "dismissed should skip View")
+
+		p.banner.show = true
+		p.banner.setShow(false)
+		assert.Nil(t, StartStartupBanner(p))
+		assert.Zero(t, spy.views, "hidden should skip View")
+
+		p.banner.setShow(true)
+		p.SetSize(banner.Width-1, 20)
+		spy.views = 0
+		assert.Nil(t, StartStartupBanner(p))
+		assert.Zero(t, spy.views, "too-small pane should skip View")
+	})
+
+	t.Run("cancelIfHidden skips View when dismissed, hidden, or too small", func(t *testing.T) {
+		p, _ := bannerPage(t)
+		require.NotNil(t, StartStartupBanner(p))
+		spy := &viewCountingMessages{Model: p.messages}
+		p.messages = spy
+
+		// Resize below banner width triggers cancelIfHidden without calling View.
+		p.SetSize(banner.Width-1, 20)
+		assert.Zero(t, spy.views, "too-small pane should cancel without View")
+		assert.False(t, p.banner.transition.Running())
+
+		// Restart at full size, then dismiss and run cancelIfHidden.
+		p.SetSize(100, 20)
+		require.NotNil(t, StartStartupBanner(p))
+		spy.views = 0
+		p.banner.dismiss()
+		p.banner.cancelIfHidden(p.computeSidebarLayout(), func() bool { return p.messages.View() == "" })
+		assert.Zero(t, spy.views, "dismissed should cancel without View")
+		assert.False(t, p.banner.transition.Running())
+	})
 }

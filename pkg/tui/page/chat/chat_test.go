@@ -2,6 +2,7 @@ package chat
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -9,6 +10,7 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
+	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 )
 
 func TestExtractAttachmentsFromSession(t *testing.T) {
@@ -80,4 +82,54 @@ func TestExtractAttachmentsFromSession(t *testing.T) {
 	assert.Equal(t, "legacy content", attachments[2].Content)
 	assert.Empty(t, attachments[2].Data)
 	assert.Empty(t, attachments[2].MimeType)
+}
+
+func TestInlineEditStateLifecycle(t *testing.T) {
+	t.Parallel()
+
+	var s inlineEditState
+	_, _, ok := s.commit()
+	assert.False(t, ok, "committing inactive state must return ok=false")
+
+	atts := []msgtypes.Attachment{{Name: "a.txt", Content: "hello"}}
+	s.begin(4, atts)
+	assert.True(t, s.active)
+
+	pos, gotAtts, ok := s.commit()
+	require.True(t, ok)
+	assert.Equal(t, 4, pos)
+	assert.Equal(t, atts, gotAtts)
+	assert.False(t, s.active)
+
+	_, _, ok = s.commit()
+	assert.False(t, ok, "second commit must return ok=false")
+
+	s.begin(7, atts)
+	s.cancel()
+	assert.False(t, s.active)
+	assert.Zero(t, s.branchAtPosition)
+	assert.Nil(t, s.attachments)
+}
+
+func TestInterruptGuard(t *testing.T) {
+	t.Parallel()
+
+	t0 := time.Unix(100, 0)
+
+	var def interruptGuard
+	assert.Equal(t, interruptConfirm, def.onEscape(t0))
+
+	var none interruptGuard
+	none.setMode(msgtypes.InterruptModeNone)
+	assert.Equal(t, interruptCancel, none.onEscape(t0))
+
+	var dbl interruptGuard
+	dbl.setMode(msgtypes.InterruptModeDoubleTap)
+	assert.Equal(t, interruptWait, dbl.onEscape(t0))
+	assert.Equal(t, interruptCancel, dbl.onEscape(t0.Add(time.Second)))
+	// Window resets after a successful double-tap cancel.
+	assert.Equal(t, interruptWait, dbl.onEscape(t0.Add(1200*time.Millisecond)))
+	// Pressing after >1s starts a new window instead of cancelling.
+	assert.Equal(t, interruptWait, dbl.onEscape(t0.Add(3*time.Second)))
+	assert.Equal(t, interruptCancel, dbl.onEscape(t0.Add(3500*time.Millisecond)))
 }

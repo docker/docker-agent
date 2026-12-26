@@ -78,7 +78,7 @@ func TestSidebarScrollKeepsChatPaneFresh(t *testing.T) {
 	for _, position := range []msgtypes.SidebarPosition{msgtypes.SidebarRight, msgtypes.SidebarLeft} {
 		t.Run(string(position), func(t *testing.T) {
 			p := newLayoutTestPage(t, position)
-			p.SetSize(p.width, p.height)
+			p.SetSize(p.layout.width, p.layout.height)
 			require.NoError(t, p.sidebar.SetTodos(&tools.ToolCallResult{Meta: []todo.Todo{{Status: "pending", Description: strings.Repeat("long TODO ", 100)}}}))
 			child := &countingMessages{Model: p.messages}
 			p.messages = child
@@ -134,5 +134,5 @@ func uncachedVerticalView(p *chatPage) string {
 	} else {
 		body = lipgloss.JoinHorizontal(lipgloss.Left, chatView, toggle, sidebarView)
 	}
-	return styles.AppStyle.Height(p.height).Render(body)
+	return styles.AppStyle.Height(p.layout.height).Render(body)
 }
