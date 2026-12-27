@@ -41,6 +41,9 @@ type Provider struct {
 	// DefaultModel is used when selecting this provider without an explicit model.
 	// Providers without one are excluded from automatic selection.
 	DefaultModel string `json:"default_model,omitempty"`
+	// DefaultMaxTokens is the output budget sent when the configuration sets no max_tokens.
+	// Zero keeps the behaviour of the calling path.
+	DefaultMaxTokens int64 `json:"default_max_tokens,omitempty"`
 	// RequiresConfiguration excludes providers needing a user-supplied endpoint from catalog listings and automatic selection.
 	RequiresConfiguration bool `json:"requires_configuration,omitempty"`
 	// MergeConsecutiveMessages coalesces adjacent same-role Chat Completions messages

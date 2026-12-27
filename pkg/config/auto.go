@@ -275,6 +275,9 @@ func PreferredMaxTokens(providerName string) *int64 {
 	if providerName == "dmr" {
 		mt = 16000
 	}
+	if limit := catalog.Lookup(providerName).DefaultMaxTokens; limit > 0 {
+		mt = limit
+	}
 	return &mt
 }
 

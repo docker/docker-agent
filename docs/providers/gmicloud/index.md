@@ -59,13 +59,21 @@ agents:
 When GMI Cloud is selected automatically from available credentials, the default
 model is [`deepseek-ai/DeepSeek-V4-Flash`](https://docs.gmicloud.ai/model-quickstarts/text/deepseek-ai-deepseek-v4-flash).
 
+## Output Limit
+
+When a model sets no `max_tokens`, Docker Agent requests up to 16,384 output
+tokens from GMI Cloud. That is the console maximum on the
+[DeepSeek V4 Flash page](https://docs.gmicloud.ai/model-quickstarts/text/deepseek-ai-deepseek-v4-flash),
+and avoids relying on the shorter default in the API reference. Set
+`max_tokens` on a model to request a different budget.
+
 ## Available Models
 
 List the models available to your key:
 
 ```bash
 curl https://api.gmi-serving.com/v1/models \
-  -H "Authorization: Bearer $GMICLOUD_API_KEY"
+  -H "Authorization: Bearer ${GMICLOUD_API_KEY:-$GMI_API_KEY}"
 ```
 
 ## How It Works

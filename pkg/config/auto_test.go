@@ -572,7 +572,7 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "gmicloud",
 			expectedModel:     "deepseek-ai/DeepSeek-V4-Flash",
-			expectedMaxTokens: 32000,
+			expectedMaxTokens: 16384,
 		},
 		{
 			name: "fluence provider",
