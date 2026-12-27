@@ -30,7 +30,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
-	"github.com/docker/docker-agent/pkg/tui/internal/resizegrip"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/streamcontent"
@@ -40,8 +39,6 @@ import (
 const (
 	// minWindowWidth is the threshold below which sidebar switches to horizontal mode
 	minWindowWidth = 120
-	// dragThreshold is columns of movement needed to distinguish click from drag
-	dragThreshold = 3
 	// toggleColumnWidth is the width of the sidebar toggle/resize handle column
 	toggleColumnWidth = 1
 	// appPaddingHorizontal is total horizontal padding from AppStyle (left + right)
@@ -206,7 +203,7 @@ func (p *chatPage) ActiveContextUsage() (used, limit int64, known bool) {
 
 func (p *chatPage) VisualGeneration() uint64 { return p.messages.VisualGeneration() }
 func (p *chatPage) SidebarVisualGeneration() uint64 {
-	return p.sidebar.VisualGeneration() + p.sidebarGrip.Generation()
+	return p.sidebar.VisualGeneration() + p.sidebarResize.generation()
 }
 
 // chatPage implements Page
@@ -298,13 +295,7 @@ type chatPage struct {
 	// Command parser for handling slash commands in the editor
 	commandParser *commands.Parser
 
-	// Sidebar drag state
-	sidebarGrip           resizegrip.Reveal
-	isDraggingSidebar     bool // True while dragging the sidebar resize handle
-	sidebarDragStartX     int  // X position when drag started
-	sidebarDragWidth      int
-	sidebarDragStartWidth int
-	sidebarDragMoved      bool // True if mouse moved beyond threshold during drag
+	sidebarResize sidebarResize
 
 	// appliedLayout is the layout geometry last pushed to child components by
 	// SetSize. Update compares it against the live layout to catch silent
@@ -355,10 +346,7 @@ func (p *chatPage) computeSidebarLayout() sidebarLayout {
 
 	switch mode {
 	case sidebarVertical:
-		width := p.sidebar.GetPreferredWidth()
-		if p.isDraggingSidebar {
-			width = p.sidebarDragWidth
-		}
+		width := p.sidebarResize.previewWidth(p.sidebar.GetPreferredWidth())
 		l.sidebarWidth = p.sidebar.ClampWidth(width, innerWidth)
 		l.chatWidth = max(1, innerWidth-l.sidebarWidth)
 		l.handleX = l.dividerX(l.sidebarWidth)
@@ -434,7 +422,7 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 		bannerTransition:  ar.Transition(),
 		bannerMotion:      ar.Subscribe(),
 		bannerSnowMotion:  ar.Subscribe(),
-		sidebarGrip:       resizegrip.NewReveal(ar),
+		sidebarResize:     newSidebarResize(ar),
 	}
 
 	for _, opt := range opts {
@@ -679,7 +667,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				msg.MarkDirty()
 			}
 		}
-		p.sidebarGrip.Tick(msg)
+		p.sidebarResize.tick(msg)
 		if p.bannerTransition.Running() {
 			p.bannerTransition.Tick()
 			msg.MarkDirty()
@@ -987,7 +975,7 @@ func (p *chatPage) View() string {
 
 	switch sl.mode {
 	case sidebarVertical:
-		if p.clippedChatColumns() > 0 {
+		if p.sidebarResize.clippedChatColumns() > 0 {
 			// Crop the visible rows; the transcript rewraps once, on release.
 			lines := strings.Split(messagesView, "\n")
 			for i, line := range lines {
@@ -1055,7 +1043,7 @@ type scrollbarPointer interface {
 
 func (p *chatPage) SetScrollbarPointer(x, y int) tea.Cmd {
 	var cmds []tea.Cmd
-	if owner, ok := p.messages.(scrollbarPointer); ok && !p.isDraggingSidebar {
+	if owner, ok := p.messages.(scrollbarPointer); ok && !p.sidebarResize.isDragging() {
 		cmds = append(cmds, owner.SetScrollbarPointer(x, y))
 	}
 	if owner, ok := p.sidebar.(scrollbarPointer); ok {
@@ -1086,9 +1074,9 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 		ResetBanner(p)
 	}
 	if !fromSidebarDrag && sl != old && (sl.mode != sidebarVertical || sl.chatHeight != old.chatHeight ||
-		p.isDraggingSidebar || (sl.sidebarOnLeft == old.sidebarOnLeft && sl.handleX != old.handleX)) {
-		p.isDraggingSidebar = false
-		p.sidebarGrip.Reset()
+		p.sidebarResize.isDragging() || (sl.sidebarOnLeft == old.sidebarOnLeft && sl.handleX != old.handleX)) {
+		p.sidebarResize.cancel()
+		p.sidebarResize.resetGrip()
 		sl = p.computeSidebarLayout()
 	}
 	p.appliedLayout = sl
@@ -1116,7 +1104,7 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 		)
 	}
 
-	if !p.isDraggingSidebar {
+	if !p.sidebarResize.isDragging() {
 		cmds = append(cmds, p.messages.SetSize(sl.chatWidth, sl.chatHeight))
 	}
 	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(sl) {
