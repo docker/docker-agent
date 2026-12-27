@@ -53,7 +53,7 @@ type loadOptions struct {
 	configVersions   config.VersionRegistrar
 	newExpander      func(environment.Provider) Expander
 	codeMode         func(...tools.ToolSet) tools.ToolSet
-	toon             func(tools.ToolSet, string) tools.ToolSet
+	toon             func(tools.ToolSet, string) (tools.ToolSet, error)
 	newDeferred      func() DeferredToolSet
 	modelOpts        []options.Opt
 	strict           bool
@@ -163,7 +163,7 @@ func WithCodeMode(wrap func(toolSets ...tools.ToolSet) tools.ToolSet) Opt {
 // WithToon enables the `toon` toolset field, which re-encodes matching tools'
 // JSON output in the compact TOON format. Pass toon.Wrap from pkg/tools/toon.
 // Without it, configs using `toon` fail to load.
-func WithToon(wrap func(inner tools.ToolSet, spec string) tools.ToolSet) Opt {
+func WithToon(wrap func(inner tools.ToolSet, spec string) (tools.ToolSet, error)) Opt {
 	return func(opts *loadOptions) error {
 		opts.toon = wrap
 		return nil
@@ -1198,7 +1198,7 @@ func (o *loadOptions) withToon(inner tools.ToolSet, spec string) (tools.ToolSet,
 	if o.toon == nil {
 		return nil, errors.New("toolset toon needs teamloader.WithToon (e.g. toon.Wrap from pkg/tools/toon)")
 	}
-	return o.toon(inner, spec), nil
+	return o.toon(inner, spec)
 }
 
 // filterSkillsByName returns the subset of skills whose Name matches one of

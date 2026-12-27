@@ -2206,3 +2206,21 @@ func TestLoadExplicitEncryptedConfigWins(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "FROM-FLAG", result.EncryptedConfig)
 }
+
+func TestLoadInvalidToonRegexReturnsError(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	_, err := Load(t.Context(), src, &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid toon regex")
+}
