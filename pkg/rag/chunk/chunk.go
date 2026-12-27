@@ -110,17 +110,21 @@ func (t *TextDocumentProcessor) chunkText(text string) []Chunk {
 		}
 
 		// When respecting word boundaries, make sure the next chunk
-		// does not start in the middle of a word. Move the start
-		// forward to the next whitespace, then to the next non-whitespace.
+		// does not start in the middle of a word. Stop searching at end,
+		// because the text after it is in no chunk yet: a long word or a
+		// language without spaces may have no boundary to move to.
 		if t.respectWordBoundaries {
-			// Move forward until we hit whitespace or end-of-text
-			for nextStart < totalLen && !t.isWhitespace(runes[nextStart]) {
-				nextStart++
+			wordStart := nextStart
+			for wordStart < end && !t.isWhitespace(runes[wordStart]) {
+				wordStart++
 			}
-			// Skip the whitespace itself so we start at the first character
-			// of the next word (if any).
-			for nextStart < totalLen && t.isWhitespace(runes[nextStart]) {
-				nextStart++
+			if t.isWhitespace(runes[wordStart]) {
+				// Skip the whitespace itself so we start at the first character
+				// of the next word (if any).
+				for wordStart < totalLen && t.isWhitespace(runes[wordStart]) {
+					wordStart++
+				}
+				nextStart = wordStart
 			}
 		}
 
