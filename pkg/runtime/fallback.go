@@ -258,9 +258,6 @@ func (e *fallbackExecutor) classifyAttemptError(
 		return retryDecisionContinue, 0, err
 	}
 	decision, retryAfter = e.handleModelError(ctx, err, a, modelEntry, attempt, hasFallbacks, primaryFailedWithNonRetryable)
-	if decision == retryDecisionReturn {
-		return retryDecisionContinue, 0, ctx.Err()
-	}
 	return decision, retryAfter, nil
 }
 
@@ -384,6 +381,22 @@ func (e *fallbackExecutor) execute(
 				backoffDelay := backoff.Calculate(attempt - 1)
 				if pendingRetryAfter > 0 {
 					backoffDelay = min(pendingRetryAfter, backoff.MaxRetryAfterWait)
+				}
+				if _, rateLimited, _ := modelerrors.ClassifyModelError(lastErr); rateLimited {
+					if pendingRetryAfter > backoff.MaxRetryAfterWait {
+						slog.WarnContext(ctx, "Retry-After exceeds maximum, capping",
+							"agent", a.Name(),
+							"model", modelEntry.provider.ID().String(),
+							"retry_after", pendingRetryAfter,
+							"max", backoff.MaxRetryAfterWait)
+					}
+					slog.WarnContext(ctx, "Rate limited, retrying (opt-in enabled)",
+						"agent", a.Name(),
+						"model", modelEntry.provider.ID().String(),
+						"attempt", attempt+1,
+						"wait", backoffDelay,
+						"retry_after_from_header", pendingRetryAfter > 0,
+						"error", lastErr)
 				}
 				logRetryBackoff(a.Name(), modelEntry.provider.ID(), attempt, backoffDelay)
 				if !backoff.SleepWithContext(ctx, backoffDelay) {
@@ -539,16 +552,13 @@ func (e *fallbackExecutor) execute(
 type retryDecision int
 
 const (
-	// retryDecisionContinue means retry the same model (backoff already applied).
+	// retryDecisionContinue means retry the same model on the next attempt.
 	retryDecisionContinue retryDecision = iota
 	// retryDecisionBreak means skip to the next model in the fallback chain.
 	retryDecisionBreak
-	// retryDecisionReturn means context was cancelled; return immediately.
-	retryDecisionReturn
 )
 
 // handleModelError classifies err and decides what to do next:
-//   - retryDecisionReturn   — context cancelled while sleeping; caller returns ctx.Err()
 //   - retryDecisionBreak    — non-retryable error, or 429 unless opt-in retry applies; skip to next model
 //   - retryDecisionContinue — retryable error, or 429 with opt-in retry, no fallbacks; retry same model
 //
@@ -582,29 +592,16 @@ func (e *fallbackExecutor) handleModelError(
 			return retryDecisionBreak, 0
 		}
 
-		// Opt-in enabled, no fallbacks → retry same model after honouring Retry-After (or backoff).
-		waitDuration := retryAfter
-		if waitDuration <= 0 {
-			waitDuration = backoff.Calculate(attempt)
-		} else if waitDuration > backoff.MaxRetryAfterWait {
-			slog.WarnContext(ctx, "Retry-After exceeds maximum, capping",
-				"agent", a.Name(),
-				"model", modelEntry.provider.ID().String(),
-				"retry_after", retryAfter,
-				"max", backoff.MaxRetryAfterWait)
-			waitDuration = backoff.MaxRetryAfterWait
-		}
-		slog.WarnContext(ctx, "Rate limited, retrying (opt-in enabled)",
+		// Opt-in enabled, no fallbacks → let the attempt loop apply Retry-After
+		// (or exponential backoff) after checking retry and budget limits.
+		slog.WarnContext(ctx, "Model rate limited",
 			"agent", a.Name(),
 			"model", modelEntry.provider.ID().String(),
 			"attempt", attempt+1,
-			"wait", waitDuration,
+			"retry_after", retryAfter,
 			"retry_after_from_header", retryAfter > 0,
 			"error", err)
-		if !backoff.SleepWithContext(ctx, waitDuration) {
-			return retryDecisionReturn, 0
-		}
-		return retryDecisionContinue, 0
+		return retryDecisionContinue, retryAfter
 	}
 
 	if !retryable {

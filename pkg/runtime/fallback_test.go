@@ -547,12 +547,16 @@ func TestFallbackHonorsRetryAfter(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
-		name string
-		hint time.Duration
-		want time.Duration
+		name             string
+		statusCode       int
+		retryOnRateLimit bool
+		hint             time.Duration
+		want             time.Duration
 	}{
-		{name: "below cap", hint: 5 * time.Second, want: 5 * time.Second},
-		{name: "reported 330s is capped", hint: 330 * time.Second, want: 60 * time.Second},
+		{name: "below cap", statusCode: http.StatusServiceUnavailable, hint: 5 * time.Second, want: 5 * time.Second},
+		{name: "reported 330s is capped", statusCode: http.StatusServiceUnavailable, hint: 330 * time.Second, want: 60 * time.Second},
+		{name: "429 opt-in below cap", statusCode: http.StatusTooManyRequests, retryOnRateLimit: true, hint: 5 * time.Second, want: 5 * time.Second},
+		{name: "429 opt-in reported 330s is capped", statusCode: http.StatusTooManyRequests, retryOnRateLimit: true, hint: 330 * time.Second, want: 60 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -563,7 +567,7 @@ func TestFallbackHonorsRetryAfter(t *testing.T) {
 					Build()
 				primary := &retryAfterProvider{
 					id:     "primary/retry-after",
-					err:    &modelerrors.StatusError{StatusCode: http.StatusServiceUnavailable, RetryAfter: tc.hint, Err: errors.New("overloaded")},
+					err:    &modelerrors.StatusError{StatusCode: tc.statusCode, RetryAfter: tc.hint, Err: errors.New("overloaded")},
 					stream: successStream,
 				}
 
@@ -572,7 +576,11 @@ func TestFallbackHonorsRetryAfter(t *testing.T) {
 					agent.WithFallbackRetries(1),
 				)
 				tm := team.New(team.WithAgents(root))
-				rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+				opts := []Opt{WithSessionCompaction(false), WithModelStore(mockModelStore{})}
+				if tc.retryOnRateLimit {
+					opts = append(opts, WithRetryOnRateLimit())
+				}
+				rt, err := NewLocalRuntime(t.Context(), tm, opts...)
 				require.NoError(t, err)
 
 				sess := session.New(session.WithUserMessage("test"))
@@ -591,6 +599,88 @@ func TestFallbackHonorsRetryAfter(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestFallback429NoSleepWhenNotRetrying(t *testing.T) {
+	t.Parallel()
+
+	t.Run("does not sleep after final failed attempt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			primary := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err: &modelerrors.StatusError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: 10 * time.Second,
+					Err:        errors.New("429 Too Many Requests"),
+				},
+			}
+
+			root := agent.New("root", "test",
+				agent.WithModel(primary),
+				agent.WithFallbackRetries(-1), // explicitly 0 retries (1 attempt total)
+			)
+			tm := team.New(team.WithAgents(root))
+			rt, err := NewLocalRuntime(t.Context(), tm,
+				WithSessionCompaction(false),
+				WithModelStore(mockModelStore{}),
+				WithRetryOnRateLimit(),
+			)
+			require.NoError(t, err)
+
+			start := time.Now()
+			sess := session.New(session.WithUserMessage("test"))
+			var gotError bool
+			for ev := range rt.RunStream(t.Context(), sess) {
+				if _, ok := ev.(*ErrorEvent); ok {
+					gotError = true
+				}
+			}
+			assert.True(t, gotError)
+			assert.Equal(t, 1, primary.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep after the final failed attempt")
+		})
+	})
+
+	t.Run("does not sleep when budget rejects next attempt", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			primary := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err: &modelerrors.StatusError{
+					StatusCode: http.StatusTooManyRequests,
+					RetryAfter: 10 * time.Second,
+					Err:        errors.New("429 Too Many Requests"),
+				},
+			}
+			a := agent.New("root", "test",
+				agent.WithModel(primary),
+				agent.WithFallbackRetries(1),
+			)
+			executor := newFallbackExecutor()
+			executor.cooldowns = newCooldownManager(time.Now)
+			executor.retryOnRateLimit = true
+
+			admissionErr := errors.New("budget exceeded")
+			admissionChecks := 0
+			start := time.Now()
+			_, _, err := executor.execute(
+				t.Context(), a, primary, nil, nil, session.New(),
+				&collectSink{}, nil, "", nil,
+				&attemptBudget{admit: func() error {
+					admissionChecks++
+					return admissionErr
+				}},
+			)
+
+			require.ErrorIs(t, err, admissionErr)
+			assert.Equal(t, 1, primary.callCount)
+			assert.Equal(t, 1, admissionChecks)
+			assert.Zero(t, time.Since(start), "must not sleep when pre-retry budget admission rejects")
+		})
+	})
 }
 
 func TestFallback500RetryableWithBackoff(t *testing.T) {
