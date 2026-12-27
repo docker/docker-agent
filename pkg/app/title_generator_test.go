@@ -340,3 +340,187 @@ func TestRegenerateReplacesAutoJob(t *testing.T) {
 		assert.Equal(t, stored.TitleState(), sess.TitleState())
 	})
 }
+
+type blockingClaimStore struct {
+	session.Store
+
+	mu      sync.Mutex
+	calls   int
+	blockOn int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingClaimStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	s.mu.Lock()
+	s.calls++
+	blockOn := s.blockOn
+	if blockOn == 0 {
+		blockOn = 1
+	}
+	shouldBlock := s.calls == blockOn
+	s.mu.Unlock()
+	if shouldBlock {
+		close(s.started)
+		<-s.release
+	}
+	return s.Store.UpdateTitleState(ctx, id, origin, change)
+}
+
+func TestApp_RegenerateDoesNotBlockOnAutoClaim(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		sess := session.New(session.WithUserMessage("hello"))
+		baseStore := session.NewInMemorySessionStore()
+		require.NoError(t, baseStore.AddSession(ctx, sess))
+
+		store := &blockingClaimStore{
+			Store:   baseStore,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var closeRelease sync.Once
+		releaseClaim := func() { closeRelease.Do(func() { close(store.release) }) }
+		defer releaseClaim()
+
+		calls := 0
+		gen := &scriptedTitleGen{genFn: func(context.Context, string, []string) (string, error) {
+			calls++
+			return "Manual Title", nil
+		}}
+
+		app := New(ctx, &mockRuntime{store: store}, sess, WithTitleGenerator(gen))
+		app.maybeStartAutoTitle(ctx, sess)
+		<-store.started
+
+		// Manual regeneration must return immediately without waiting for the
+		// blocked auto-title claim, and reject duplicate manual requests.
+		require.NoError(t, app.RegenerateSessionTitle(ctx))
+		assert.True(t, app.IsTitleGenerating())
+		require.ErrorIs(t, app.RegenerateSessionTitle(ctx), ErrTitleGenerating)
+
+		// Unblock the claim; the superseded auto job must exit and manual must win.
+		releaseClaim()
+		synctest.Wait()
+
+		assert.Equal(t, 1, calls)
+		assert.False(t, app.IsTitleGenerating())
+		assert.Equal(t, "Manual Title", sess.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, sess.TitleState().Source)
+		assert.Equal(t, int64(1), sess.TitleState().Version)
+
+		stored, err := baseStore.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, "Manual Title", stored.TitleSnapshot())
+		assert.Equal(t, session.TitleSourceManual, stored.TitleState().Source)
+	})
+}
+
+func TestApp_RegenerateDoesNotBlockOnAutoSave(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		manualTitle string
+		manualErr   error
+		wantTitle   string
+		wantSource  session.TitleSource
+		wantVersion int64
+	}{
+		{
+			name:        "manual succeeds",
+			manualTitle: "Manual Title",
+			wantTitle:   "Manual Title",
+			wantSource:  session.TitleSourceManual,
+			wantVersion: 2,
+		},
+		{
+			name:        "manual error publishes committed auto title",
+			manualErr:   errors.New("provider failed"),
+			wantTitle:   "Auto Title",
+			wantSource:  session.TitleSourceAuto,
+			wantVersion: 1,
+		},
+		{
+			name:        "manual empty publishes committed auto title",
+			wantTitle:   "Auto Title",
+			wantSource:  session.TitleSourceAuto,
+			wantVersion: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				sess := session.New(session.WithUserMessage("hello"))
+				baseStore := session.NewInMemorySessionStore()
+				require.NoError(t, baseStore.AddSession(ctx, sess))
+
+				// Block the 2nd UpdateTitleState call (SaveAutoTitle inside App's Persist hook).
+				store := &blockingClaimStore{
+					Store:   baseStore,
+					blockOn: 2,
+					started: make(chan struct{}),
+					release: make(chan struct{}),
+				}
+				var closeRelease sync.Once
+				releaseSave := func() { closeRelease.Do(func() { close(store.release) }) }
+				defer releaseSave()
+
+				calls := 0
+				gen := &scriptedTitleGen{genFn: func(context.Context, string, []string) (string, error) {
+					calls++
+					if calls == 1 {
+						return "Auto Title", nil
+					}
+					return tc.manualTitle, tc.manualErr
+				}}
+
+				app := New(ctx, &mockRuntime{store: store}, sess, WithTitleGenerator(gen))
+				app.maybeStartAutoTitle(ctx, sess)
+				<-store.started
+
+				// Manual regeneration must return immediately without waiting on
+				// titleCommitMu held by the in-flight SaveAutoTitle, and reject duplicates.
+				require.NoError(t, app.RegenerateSessionTitle(ctx))
+				assert.True(t, app.IsTitleGenerating())
+				require.ErrorIs(t, app.RegenerateSessionTitle(ctx), ErrTitleGenerating)
+
+				releaseSave()
+				synctest.Wait()
+
+				assert.Equal(t, 2, calls)
+				assert.False(t, app.IsTitleGenerating())
+				assert.Equal(t, tc.wantTitle, sess.TitleSnapshot())
+				assert.Equal(t, tc.wantSource, sess.TitleState().Source)
+				assert.Equal(t, tc.wantVersion, sess.TitleState().Version)
+
+				var titleEvents []*runtime.SessionTitleEvent
+			drain:
+				for {
+					select {
+					case msg := <-app.events:
+						if ev, ok := unwrappedTestEvent(msg).(*runtime.SessionTitleEvent); ok {
+							titleEvents = append(titleEvents, ev)
+						}
+					default:
+						break drain
+					}
+				}
+				require.Len(t, titleEvents, 1)
+				assert.Equal(t, tc.wantTitle, titleEvents[0].Title)
+				assert.Equal(t, tc.wantVersion, titleEvents[0].Version)
+				assert.Equal(t, tc.wantSource, titleEvents[0].Source)
+
+				stored, err := baseStore.GetSession(ctx, sess.ID)
+				require.NoError(t, err)
+				assert.Equal(t, tc.wantTitle, stored.TitleSnapshot())
+				assert.Equal(t, tc.wantSource, stored.TitleState().Source)
+				assert.Equal(t, tc.wantVersion, stored.TitleState().Version)
+			})
+		})
+	}
+}

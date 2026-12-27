@@ -36,18 +36,24 @@ type Hooks struct {
 	// Persist wraps saving a non-empty generated title and committing it.
 	// save persists to the session/store and reports whether a new title
 	// version was applied. When committed, Persist must invoke
-	// onCommitted(state), which retires the job before calling OnTitle.
+	// onCommitted(state), which retires the job before calling OnTitle and
+	// reports whether the job was still current and retired.
 	// When uncommitted, Persist may invoke onFailed to retire the job
-	// immediately under the caller's lock; onFailed returns true if the
-	// caller should clear a spinner (job was current, showed a spinner, and
-	// the title version did not advance). Returning false aborts any
-	// subsequent spinner clear or refinement chaining.
-	// Callers supplying Persist must coordinate StartManual and Cancel/CancelOwner
-	// with their own transaction boundary so a superseded or cancelled save
-	// cannot commit after a new manual version snapshot or suppress OnTitle for
-	// an already-persisted write. If nil, the coordinator serializes save and
-	// retirement against StartManual, Cancel, and CancelOwner.
-	Persist func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState), onFailed func() bool) bool
+	// immediately under the caller's lock; onFailed returns any unpublished
+	// automatic title handed off from a superseded job and true if the caller
+	// should publish that fallback or clear the spinner (job was current,
+	// showed a spinner, and the title version did not advance). Returning
+	// false aborts any subsequent spinner clear or refinement chaining.
+	// Callers supplying Persist must coordinate Cancel/CancelOwner with their
+	// own transaction boundary and supply SyncManual if StartManual is called
+	// without holding that lock. If nil, the coordinator serializes save and
+	// retirement against superseded manual jobs, Cancel, and CancelOwner.
+	Persist func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, onFailed func() (session.TitleState, bool)) bool
+
+	// SyncManual, when non-nil, runs fn inside the caller's persistence lock
+	// on the background manual job goroutine when StartManual superseded an
+	// automatic job.
+	SyncManual func(fn func())
 
 	// WaitClear, when non-nil, blocks before clearing a spinner for a job
 	// that did not commit a new title. Returning false aborts the clear.
@@ -55,10 +61,11 @@ type Hooks struct {
 
 	// Clear, when non-nil, wraps the spinner-clear check/lock and invokes
 	// doClear(), which verifies the title version has not advanced and retires
-	// the job before calling OnClear. doClear returns true if the job was
-	// retired. If nil, clears when sess.TitleState().Version matches the
-	// version recorded when the job started.
-	Clear func(ctx context.Context, doClear func() bool)
+	// the job before calling OnTitle (if a superseded automatic title was
+	// handed off) or OnClear. doClear returns that fallback title (if any) and
+	// true if the job was retired. If nil, clears when sess.TitleState().Version
+	// matches the version recorded when the job started.
+	Clear func(ctx context.Context, doClear func() (session.TitleState, bool))
 
 	// OnTitle is invoked after the job is retired when a new title version
 	// was committed.
@@ -75,16 +82,17 @@ type jobKey struct {
 }
 
 type titleJob struct {
-	cancel   context.CancelFunc
-	showSpin bool
-	manual   bool
-	version  int64
+	cancel          context.CancelFunc
+	showSpin        bool
+	manual          bool
+	version         int64
+	supersededTitle session.TitleState // Committed auto title handed off if superseded mid-save
 }
 
 // Coordinator tracks per-session title generation jobs and runs automatic,
 // refinement, and manual regeneration workflows. The zero value is ready to use.
 type Coordinator struct {
-	persistMu sync.Mutex // Serializes auto-title claims and default save+retire with StartManual and Cancel/CancelOwner
+	persistMu sync.Mutex // Serializes auto-title claims and default save+retire with superseded manual jobs and Cancel/CancelOwner
 	mu        sync.Mutex
 	jobs      map[jobKey]*titleJob
 }
@@ -152,14 +160,14 @@ func (c *Coordinator) StartAuto(ctx context.Context, sess *session.Session, gen 
 		return false
 	}
 	key := jobKey{sessionID: sess.ID, owner: hooks.Owner}
-	jobCtx, job := c.start(ctx, key, attempt.Start.Version, attempt.Start.Source == session.TitleSourceUnset, false)
+	jobCtx, job, _ := c.start(ctx, key, sess, attempt.Start.Version, attempt.Start.Source == session.TitleSourceUnset, false)
 	if job == nil {
 		return false
 	}
 	if hooks.OnStart != nil {
 		hooks.OnStart()
 	}
-	go c.runJob(jobCtx, key, sess, gen, store, job, attempt, nil, hooks)
+	go c.runJob(jobCtx, key, sess, gen, store, job, false, attempt, nil, hooks)
 	return true
 }
 
@@ -183,9 +191,7 @@ func (c *Coordinator) StartManual(ctx context.Context, sess *session.Session, ge
 		return errors.New("title regeneration not available")
 	}
 	key := jobKey{sessionID: sess.ID, owner: hooks.Owner}
-	c.persistMu.Lock()
-	jobCtx, job := c.start(ctx, key, sess.TitleState().Version, true, true)
-	c.persistMu.Unlock()
+	jobCtx, job, superseded := c.start(ctx, key, sess, 0, true, true)
 	if job == nil {
 		return ErrTitleGenerating
 	}
@@ -193,19 +199,24 @@ func (c *Coordinator) StartManual(ctx context.Context, sess *session.Session, ge
 	if hooks.OnStart != nil {
 		hooks.OnStart()
 	}
-	go c.runJob(jobCtx, key, sess, gen, store, job, nil, BuildInitialMessages(conversation), hooks)
+	go c.runJob(jobCtx, key, sess, gen, store, job, superseded, nil, BuildInitialMessages(conversation), hooks)
 	return nil
 }
 
-func (c *Coordinator) start(ctx context.Context, key jobKey, version int64, showSpin, manual bool) (context.Context, *titleJob) {
+func (c *Coordinator) start(ctx context.Context, key jobKey, sess *session.Session, version int64, showSpin, manual bool) (context.Context, *titleJob, bool) {
 	c.mu.Lock()
 	var prev *titleJob
 	if existing := c.jobs[key]; existing != nil {
 		if !manual || existing.manual {
 			c.mu.Unlock()
-			return nil, nil
+			return nil, nil, false
 		}
 		prev = existing
+	}
+	if manual {
+		// Capture under c.mu so an auto save retiring right before registration
+		// is reflected in version instead of being missed when prev == nil.
+		version = sess.TitleState().Version
 	}
 	if c.jobs == nil {
 		c.jobs = make(map[jobKey]*titleJob)
@@ -223,7 +234,51 @@ func (c *Coordinator) start(ctx context.Context, key jobKey, version int64, show
 	if prev != nil {
 		prev.cancel()
 	}
-	return jobCtx, job
+	return jobCtx, job, prev != nil
+}
+
+func (c *Coordinator) syncSupersededManual(key jobKey, sess *session.Session, job *titleJob, hooks Hooks) (session.TitleState, bool) {
+	var (
+		current  bool
+		fallback session.TitleState
+	)
+	fn := func() {
+		c.persistMu.Lock()
+		defer c.persistMu.Unlock()
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.jobs[key] != job {
+			return
+		}
+		if job.supersededTitle.Title != "" {
+			fallback = job.supersededTitle
+			if fallback.Version > job.version {
+				job.version = fallback.Version
+			}
+		} else if st := sess.TitleState(); st.Source == session.TitleSourceAuto && st.Version > job.version {
+			job.version = st.Version
+		}
+		current = true
+	}
+	if hooks.SyncManual != nil {
+		hooks.SyncManual(fn)
+	} else {
+		fn()
+	}
+	return fallback, current
+}
+
+func (c *Coordinator) commitOrHandOff(key jobKey, job *titleJob, state session.TitleState) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.jobs[key] == job {
+		delete(c.jobs, key)
+		return true
+	}
+	if replacement := c.jobs[key]; replacement != nil && replacement.manual && state.Source == session.TitleSourceAuto {
+		replacement.supersededTitle = state
+	}
+	return false
 }
 
 func (c *Coordinator) isCurrent(key jobKey, job *titleJob) bool {
@@ -249,6 +304,7 @@ func (c *Coordinator) runJob(
 	gen Source,
 	store session.Store,
 	job *titleJob,
+	superseded bool,
 	attempt *Attempt,
 	manualMessages []string,
 	hooks Hooks,
@@ -258,11 +314,19 @@ func (c *Coordinator) runJob(
 
 	var (
 		claim      session.TitleState
+		fallback   session.TitleState
 		title      string
 		minVersion = job.version
 	)
 	if job.manual {
-		if !c.isCurrent(key, job) {
+		if superseded {
+			var ok bool
+			fallback, ok = c.syncSupersededManual(key, sess, job, hooks)
+			if !ok {
+				return
+			}
+			minVersion = job.version
+		} else if !c.isCurrent(key, job) {
 			return
 		}
 		var err error
@@ -312,20 +376,24 @@ func (c *Coordinator) runJob(
 			}
 			return state, applied && state.Version > minVersion, err
 		}
-		onCommitted := func(state session.TitleState) {
-			if !c.retire(key, job) {
-				return
+		onCommitted := func(state session.TitleState) bool {
+			if !c.commitOrHandOff(key, job, state) {
+				return false
 			}
 			committed = true
 			if hooks.OnTitle != nil {
 				hooks.OnTitle(ctx, state)
 			}
+			return true
 		}
-		onFailed := func() bool {
+		onFailed := func() (session.TitleState, bool) {
 			if !c.retire(key, job) {
-				return false
+				return session.TitleState{}, false
 			}
-			return job.showSpin && sess.TitleState().Version == job.version
+			if !job.showSpin || sess.TitleState().Version != job.version {
+				return session.TitleState{}, false
+			}
+			return fallback, true
 		}
 		if hooks.Persist != nil {
 			proceed = hooks.Persist(ctx, save, onCommitted, onFailed)
@@ -337,7 +405,7 @@ func (c *Coordinator) runJob(
 				if !ok {
 					return state, false, err
 				}
-				return state, c.retire(key, job), err
+				return state, c.commitOrHandOff(key, job, state), err
 			}()
 			if err != nil {
 				slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
@@ -370,17 +438,21 @@ func (c *Coordinator) runJob(
 		return
 	}
 
-	clearSpinner := func() bool {
+	clearSpinner := func() (session.TitleState, bool) {
 		if !c.retire(key, job) {
-			return false
+			return session.TitleState{}, false
 		}
 		if sess.TitleState().Version != job.version {
-			return false
+			return session.TitleState{}, false
 		}
-		if hooks.OnClear != nil {
+		if fallback.Title != "" {
+			if hooks.OnTitle != nil {
+				hooks.OnTitle(ctx, fallback)
+			}
+		} else if hooks.OnClear != nil {
 			hooks.OnClear(ctx)
 		}
-		return true
+		return fallback, true
 	}
 	if hooks.Clear != nil {
 		hooks.Clear(ctx, clearSpinner)

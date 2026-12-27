@@ -565,17 +565,30 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 	t.Run("supersedes in-flight auto title generation", func(t *testing.T) {
 		t.Parallel()
 
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
 		rt := &mockRuntime{}
-		sess := session.New()
+		sess := session.New(session.WithUserMessage("hello"))
 		events := make(chan tea.Msg, 16)
 		app := &App{
 			runtime: rt,
 			session: sess,
 			events:  events,
+			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return "Auto Title", nil
+			}},
 		}
 
-		_, job := app.startTitleJob(ctx, sess, true, false)
-		require.NotNil(t, job)
+		app.maybeStartAutoTitle(ctx, sess)
+		<-started
+		require.True(t, app.IsTitleGenerating())
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
 		require.NoError(t, err)
@@ -744,18 +757,29 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 	t.Run("returns ErrTitleGenerating when already generating", func(t *testing.T) {
 		t.Parallel()
 
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+
 		rt := &mockRuntime{}
 		sess := session.New()
 		events := make(chan tea.Msg, 16)
 		app := &App{
-			runtime:  rt,
-			session:  sess,
-			events:   events,
-			titleGen: &recordingTitleGenerator{},
+			runtime: rt,
+			session: sess,
+			events:  events,
+			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
+				close(started)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return "Generated Title", nil
+			}},
 		}
 
-		_, job := app.startTitleJob(ctx, sess, true, true)
-		require.NotNil(t, job)
+		require.NoError(t, app.RegenerateSessionTitle(ctx))
+		<-started
 
 		err := app.RegenerateSessionTitle(ctx)
 		require.ErrorIs(t, err, ErrTitleGenerating)
