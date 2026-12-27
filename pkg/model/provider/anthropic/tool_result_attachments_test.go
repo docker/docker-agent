@@ -103,6 +103,29 @@ func TestFailedToolResultPreservesMultiContentText(t *testing.T) {
 	}
 }
 
+func TestFailedToolResultKeepsTextDocument(t *testing.T) {
+	t.Parallel()
+	client := testAttachmentClient()
+	msg := &chat.Message{ToolCallID: "call", IsError: true, MultiContent: []chat.MessagePart{
+		{Type: chat.MessagePartTypeDocument, Document: &chat.Document{Name: "diagnostic", MimeType: "text/plain", Source: chat.DocumentSource{InlineText: "diagnostic detail"}}},
+		{Type: chat.MessagePartTypeImageURL, ImageURL: &chat.MessageImageURL{URL: "data:image/png;base64,AQID"}},
+	}}
+	for _, beta := range []bool{false, true} {
+		var block any
+		var err error
+		if beta {
+			block, err = client.convertBetaToolResultBlockWithDeferred(t.Context(), msg, nil)
+		} else {
+			block, err = client.convertToolResultBlock(t.Context(), msg)
+		}
+		require.NoError(t, err)
+		wire, err := json.Marshal(block)
+		require.NoError(t, err)
+		assert.Contains(t, string(wire), "diagnostic detail")
+		assert.NotContains(t, string(wire), `"type":"image"`)
+	}
+}
+
 func TestBetaDocumentPartsInMessagesAndToolResults(t *testing.T) {
 	t.Parallel()
 	client := testAttachmentClient()

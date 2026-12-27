@@ -75,7 +75,7 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 			mcpHTTP := httptest.NewServer(gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return mcpServer }, nil))
 			t.Cleanup(mcpHTTP.Close)
 
-			var calls, rejected, sawResult, sawImage atomic.Int32
+			var calls, rejected, sawResult, sawImage, sawError, sawNonTextError atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				var body struct {
@@ -95,6 +95,9 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 							continue
 						}
 						sawResult.Add(1)
+						if b.IsError {
+							sawError.Add(1)
+						}
 						var inner []struct{ Type string }
 						_ = json.Unmarshal(b.Content, &inner)
 						for _, c := range inner {
@@ -102,6 +105,7 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 								sawImage.Add(1)
 							}
 							if b.IsError && c.Type != "text" {
+								sawNonTextError.Add(1)
 								rejected.Add(1)
 								w.Header().Set("Content-Type", "application/json")
 								w.WriteHeader(http.StatusBadRequest)
@@ -148,7 +152,13 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 			sess.AddMessage(session.UserMessage("never mind, just say hi"))
 			run()
 			require.Positive(t, sawResult.Load(), "the tool ran")
-			t.Logf("images sent: %d", sawImage.Load())
+			if failed {
+				assert.Positive(t, sawError.Load(), "failed result must retain is_error")
+				assert.Zero(t, sawNonTextError.Load(), "failed result must contain only text")
+			} else {
+				assert.Positive(t, sawImage.Load(), "successful result must contain the image")
+				assert.Zero(t, sawError.Load())
+			}
 			assert.Zero(t, rejected.Load(), "requests rejected by the API")
 			assert.Empty(t, failures)
 		})
