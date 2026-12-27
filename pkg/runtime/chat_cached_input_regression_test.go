@@ -119,4 +119,3 @@ func TestBugChatSpanCountsCachedInputTokens(t *testing.T) {
 		})
 	}
 }
-
