@@ -152,14 +152,14 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 		Error  *acpsdk.RequestError       `json:"error"`
 		Params acpsdk.SessionNotification `json:"params"`
 	}
-	readResponse := func() response {
+	readResponse := func() {
 		t.Helper()
 		for {
 			var r response
 			require.NoError(t, decoder.Decode(&r))
 			if r.ID != nil {
 				require.Nil(t, r.Error)
-				return r
+				return
 			}
 		}
 	}
