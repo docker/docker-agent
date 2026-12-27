@@ -201,7 +201,7 @@ func TestPromptFileGuardRefreshAndPolicyChanges(t *testing.T) {
 	sess := session.New(session.WithUserMessage("hello"))
 	require.NoError(t, rt.sessionStore.AddSession(t.Context(), sess))
 	assemble := func() ([]chat.Message, error) {
-		observed := rt.executeTurnStartHooks(t.Context(), sess, rt.CurrentAgent(), nil)
+		observed := rt.hooks.turnStart(t.Context(), sess, rt.CurrentAgent(), nil)
 		return rt.messagesWithDynamicContext(t.Context(), sess, rt.CurrentAgent(), observed.sources, observed.legacyMessages())
 	}
 	_, err := assemble()
@@ -247,13 +247,13 @@ func TestPromptFileGuardCancellationAndUnavailable(t *testing.T) {
 	sess := session.New()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	err := rt.checkPromptFiles(ctx, sess, rt.CurrentAgent(), []session.InstructionSource{promptSource("data")}, false)
+	err := rt.hooks.checkPromptFiles(ctx, sess, rt.CurrentAgent(), []session.InstructionSource{promptSource("data")}, false)
 	require.ErrorIs(t, err, context.Canceled)
 	unavailable := []session.InstructionSource{{Group: promptfiles.InstructionGroup, Available: false, SetMarker: true}}
-	require.ErrorIs(t, rt.checkPromptFiles(t.Context(), sess, rt.CurrentAgent(), unavailable, false), errPromptFileRejected)
+	require.ErrorIs(t, rt.hooks.checkPromptFiles(t.Context(), sess, rt.CurrentAgent(), unavailable, false), errPromptFileRejected)
 	// An unconfigured guard must not change legacy availability behavior.
 	unguarded := agent.New("other", "")
-	require.NoError(t, rt.checkPromptFiles(t.Context(), sess, unguarded, unavailable, true))
+	require.NoError(t, rt.hooks.checkPromptFiles(t.Context(), sess, unguarded, unavailable, true))
 }
 
 func TestPromptFileGuardNativeCompaction(t *testing.T) {
@@ -304,7 +304,7 @@ func TestPromptFileGuardLoaderTimeout(t *testing.T) {
 		rt, model := promptGuardRuntime(t, t.TempDir(), func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 			return &hooks.Output{Continue: new(true)}, nil
 		})
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin(builtins.AddPromptFiles, func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin(builtins.AddPromptFiles, func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}))
@@ -383,7 +383,7 @@ func TestPromptFileGuardUsesResolvedAgentPolicy(t *testing.T) {
 	owner := rt.CurrentAgent()
 	// The admission caller owns the agent snapshot, not the shared current pointer.
 	rt.agents.Set("missing")
-	err := rt.checkPromptFiles(t.Context(), session.New(session.WithAgentName("root")), owner, []session.InstructionSource{promptSource("data")}, true)
+	err := rt.hooks.checkPromptFiles(t.Context(), session.New(session.WithAgentName("root")), owner, []session.InstructionSource{promptSource("data")}, true)
 	require.ErrorIs(t, err, errPromptFileRejected)
 }
 

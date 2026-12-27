@@ -4656,8 +4656,8 @@ func TestPostToolHookReceivesToolResult(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{
@@ -4710,8 +4710,8 @@ func TestPostToolHookEmitsLifecycleEvents(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{

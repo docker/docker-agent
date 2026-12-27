@@ -21,7 +21,6 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
-	"github.com/docker/docker-agent/pkg/evaluator"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
@@ -283,8 +282,7 @@ type LocalRuntime struct {
 	// materialization, filled lazily for restored sessions.
 	artifactsOnce    sync.Once
 	artifactService  *artifacts.Service
-	workingDir       string   // Working directory for hooks execution
-	env              []string // Environment variables for hooks execution
+	workingDir       string // Working directory for hooks execution
 	modelSwitcherCfg *modelcatalog.Config
 	deferChatGPTAuth bool
 	providerRegistry *provider.Registry
@@ -292,30 +290,13 @@ type LocalRuntime struct {
 	modelCatalog     *modelcatalog.Catalog
 	modelContexts    modelContextCache
 
-	// hooksRegistry is the runtime-private hooks.Registry used to build
-	// every Executor. It carries the stock builtins from [builtins.RegisterRuntime]
-	// plus the runtime-owned ones (e.g. cache_response), registered once
-	// during NewLocalRuntime, so they're available to every agent without
-	// touching any process-wide state.
-	hooksRegistry *hooks.Registry
-
-	// autoInjectors run on every per-agent hook config during
-	// [LocalRuntime.buildHooksExecutors] so embedders can plug in builtins (today
-	// snapshot via [builtins.SnapshotController]) without the runtime
-	// hard-coding their wiring. Set via [WithAutoInjector].
-	autoInjectors []builtins.AutoInjector
+	// hooks owns hook registry setup, auto-injectors, per-agent executors,
+	// and lifecycle hook dispatch.
+	hooks hookRunner
 
 	// toolApproval is the embedder's addition to tool call approval. Set
 	// via [WithToolApproval].
 	toolApproval toolexec.Approval
-
-	// hooksExecByAgent holds the per-agent [hooks.Executor], keyed by
-	// agent name. Built once in [LocalRuntime.buildHooksExecutors]
-	// after team and runtime config are finalized; every agent has an entry
-	// (the tool-result limiter is always on), so [LocalRuntime.hooksExec]
-	// returns nil only for a nil or unknown agent. Read-only after
-	// construction, so no locking is needed.
-	hooksExecByAgent map[string]*hooks.Executor
 
 	// transforms is the runtime's [MessageTransform] chain, applied to
 	// every LLM call in registration order. Populated by
@@ -586,7 +567,7 @@ func WithWorkingDir(dir string) Opt {
 // WithEnv sets the environment variables for hooks execution
 func WithEnv(env []string) Opt {
 	return func(r *LocalRuntime) {
-		r.env = env
+		r.hooks.env = env
 	}
 }
 
@@ -710,7 +691,7 @@ func WithRetryOnRateLimit() Opt {
 func WithAutoInjector(inj builtins.AutoInjector) Opt {
 	return func(r *LocalRuntime) {
 		if inj != nil {
-			r.autoInjectors = append(r.autoInjectors, inj)
+			r.hooks.autoInjectors = append(r.hooks.autoInjectors, inj)
 		}
 	}
 }
@@ -728,7 +709,7 @@ func WithAutoInjector(inj builtins.AutoInjector) Opt {
 func WithHooksRegistry(reg *hooks.Registry) Opt {
 	return func(r *LocalRuntime) {
 		if reg != nil {
-			r.hooksRegistry = reg
+			r.hooks.registry = reg
 		}
 	}
 }
@@ -827,43 +808,8 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		opt(r)
 	}
 
-	// Set up the hooks registry. Use the embedder-supplied registry
-	// (via [WithHooksRegistry]) when present so any builtins the
-	// embedder pre-registered — typically the snapshot builtin from
-	// [builtins.RegisterSnapshot] — are visible to the runtime, then
-	// register the runtime-owned builtins on top.
-	if r.hooksRegistry == nil {
-		r.hooksRegistry = hooks.NewRegistry()
-	}
-	if err := builtins.RegisterRuntime(r.hooksRegistry); err != nil {
-		return nil, fmt.Errorf("register builtin hooks: %w", err)
-	}
-	RegisterModelHook(r.hooksRegistry, r.providerRegistry)
-	r.hooksRegistry.Register(hooks.HookTypeEvaluator, hooks.NewEvaluatorFactory(func(agentName, name string) (evaluator.Evaluator, bool) {
-		a, err := r.team.Agent(agentName)
-		if err != nil {
-			return nil, false
-		}
-		var client evaluator.Evaluator
-		var ok bool
-		if a.HasEvaluatorScope() {
-			client, ok = a.Evaluator(name)
-		} else {
-			client, ok = r.team.Evaluator(name)
-		}
-		if !ok || client == nil {
-			return nil, false
-		}
-		return &accountedEvaluator{client: client, name: name}, true
-	}, hooks.WithRoutingDefaults(r.routingDefaultAgent)))
-
-	// cache_response is registered here (not in pkg/hooks/builtins)
-	// because it needs to capture the runtime to resolve the agent
-	// referenced by Input.AgentName. The other builtins are stateless
-	// and can stay as package-level functions registered via
-	// [builtins.RegisterRuntime] above.
-	if err := r.hooksRegistry.RegisterBuiltin(BuiltinCacheResponse, r.cacheResponseBuiltin); err != nil {
-		return nil, fmt.Errorf("register %q builtin: %w", BuiltinCacheResponse, err)
+	if err := r.hooks.initRegistry(r.team, r.providerRegistry, r.routingDefaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
+		return nil, err
 	}
 
 	// Build cooldowns after opts so they pick up [WithClock].
@@ -918,7 +864,8 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 
 	// Pre-build per-agent hook executors now that workingDir, env and
 	// the team are finalized. Read-only afterwards.
-	r.buildHooksExecutors()
+	r.hooks.workingDir = r.workingDir
+	r.hooks.buildExecutors()
 
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
@@ -1675,7 +1622,7 @@ func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Sess
 	a := r.resolveSessionAgent(sess)
 
 	source := preCompactSourceFor(reason)
-	skip, msg, extraPrompt := r.executePreCompactHooks(ctx, sess, a, source, events)
+	skip, msg, extraPrompt := r.hooks.preCompact(ctx, sess, a, source, events)
 	if skip {
 		slog.WarnContext(ctx, "pre_compact hook signalled skip",
 			"agent", a.Name(), "session_id", sess.ID, "source", source, "reason", msg)

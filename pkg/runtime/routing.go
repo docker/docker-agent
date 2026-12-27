@@ -86,7 +86,7 @@ const (
 
 // hasControlHooks reports whether a declares a before_agent_run or after_agent_complete hook.
 func (r *LocalRuntime) hasControlHooks(a *agent.Agent) bool {
-	exec := r.hooksExec(a)
+	exec := r.hooks.exec(a)
 	return exec != nil && (exec.Has(hooks.EventBeforeAgentRun) || exec.Has(hooks.EventAfterAgentComplete))
 }
 
@@ -215,7 +215,7 @@ func (r *LocalRuntime) routeCompletion(ctx context.Context, sess *session.Sessio
 	var next *agent.Agent
 	var result *hooks.Result
 	phase := string(hooks.EventAfterAgentComplete)
-	if exec := r.hooksExec(a); exec != nil && exec.Has(hooks.EventAfterAgentComplete) {
+	if exec := r.hooks.exec(a); exec != nil && exec.Has(hooks.EventAfterAgentComplete) {
 		result = r.dispatchControlHook(ctx, sess, a, hooks.EventAfterAgentComplete, route, content, events)
 		var stop *routeStop
 		next, stop = r.resolveTransition(a, result, route)
@@ -245,7 +245,7 @@ func (r *LocalRuntime) routeCompletion(ctx context.Context, sess *session.Sessio
 func (r *LocalRuntime) dispatchControlHook(ctx context.Context, sess *session.Session, a *agent.Agent, event hooks.EventType, route *routeState, output string, events EventSink) *hooks.Result {
 	r.ensureBudget()
 	ctx = context.WithValue(ctx, evaluatorAccountingKey{}, &evaluatorAccounting{r: r, sess: sess, a: a, events: events})
-	return r.dispatchHook(ctx, a, event, &hooks.Input{
+	return r.hooks.dispatch(ctx, a, event, &hooks.Input{
 		SessionID:      sess.ID,
 		AgentName:      a.Name(),
 		InvocationID:   route.InvocationID,
@@ -292,7 +292,7 @@ func (r *LocalRuntime) applyRoute(ctx context.Context, sess *session.Session, fr
 	if phase == agentSwitchKindForceHandoff {
 		action = agentSwitchKindForceHandoff
 	}
-	r.executeOnAgentSwitchHooks(ctx, from, sess.ID, from.Name(), next.Name(), action)
+	r.hooks.onAgentSwitch(ctx, from, sess.ID, from.Name(), next.Name(), action)
 	r.switchSessionAgent(ctx, sess, next, events)
 	if phase != string(hooks.EventBeforeAgentRun) {
 		// The note is part of what the next agent answers: it is stored
@@ -399,7 +399,7 @@ func (r *LocalRuntime) stopRouting(ctx context.Context, sess *session.Session, a
 		return turnEndReasonHookBlocked
 	}
 	r.emitError(ctx, sess, ErrorCodeRoutingFailed, stop.message, events)
-	r.notifyError(ctx, a, sess.ID, stop.message)
+	r.hooks.notifyError(ctx, a, sess.ID, stop.message)
 	return turnEndReasonError
 }
 

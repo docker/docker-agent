@@ -23,7 +23,7 @@ type skillRuntime struct {
 }
 
 func (r skillRuntime) CheckSkillContent(ctx context.Context, content tools.SkillContent) error {
-	return toolexec.CheckSkillContent(ctx, &hookDispatcher{r: r.runtime}, r.agent, r.sessionID, content)
+	return toolexec.CheckSkillContent(ctx, &hookDispatcher{hooks: &r.runtime.hooks}, r.agent, r.sessionID, content)
 }
 
 func (r *LocalRuntime) ReadSkillContent(ctx context.Context, sess *session.Session, name string) (string, error) {

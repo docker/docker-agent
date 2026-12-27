@@ -51,8 +51,8 @@ func runtimeWithRecordedUserInput(t *testing.T, extraAgents ...*agent.Agent) (*L
 	r, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	require.NoError(t, r.hooksRegistry.RegisterBuiltin("test_record_on_user_input", rb.hook))
-	r.buildHooksExecutors()
+	require.NoError(t, r.hooks.registry.RegisterBuiltin("test_record_on_user_input", rb.hook))
+	r.hooks.buildExecutors()
 
 	return r, rb
 }

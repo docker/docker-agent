@@ -73,7 +73,7 @@ func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
 //
 // Note: the runtime does NOT re-fire session_start with Source="compact".
 // session_start hook output is held as transient context that is threaded
-// into every model call (see [LocalRuntime.executeSessionStartHooks]), so
+// into every model call (see [hookRunner.sessionStart]), so
 // env / cwd / OS info is automatically present after a compaction without
 // any extra dispatch.
 func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) {
@@ -89,7 +89,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 	contextLimit, limitErr := r.compactionContextLimitChecked(ctx, a)
 
 	// before_compaction: hooks can veto or supply a custom summary.
-	pre := r.executeBeforeCompactionHooks(ctx, sess, a, reason, contextLimit, events)
+	pre := r.hooks.beforeCompaction(ctx, sess, a, reason, contextLimit, events)
 	if pre != nil && !pre.Allowed {
 		slog.InfoContext(ctx, "Session compaction skipped by before_compaction hook",
 			"session_id", sess.ID, "agent", a.Name(), "reason", reason,
@@ -209,7 +209,7 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// handlers can compute "compacted from X to Y"; the new (lower)
 	// counts live on sess.InputTokens / sess.OutputTokens after this
 	// returns and are exposed via the next TokenUsageEvent.
-	r.executeAfterCompactionHooks(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
+	r.hooks.afterCompaction(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
 	return CompactionOutcomeApplied
 }
 

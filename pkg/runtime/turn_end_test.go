@@ -52,7 +52,7 @@ func (r *turnEndRecorder) snapshot() []string {
 func installTurnEndRecorder(t *testing.T, rt *LocalRuntime, name string) *turnEndRecorder {
 	t.Helper()
 	rec := &turnEndRecorder{}
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		name,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			rec.record(in.Reason)
@@ -139,7 +139,7 @@ func TestTurnEndFiresOnHookBlocked(t *testing.T) {
 	require.NoError(t, err)
 
 	// before_llm_call returns a deny verdict, terminating the run.
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		"test-blocker",
 		func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 			return &hooks.Output{
@@ -287,7 +287,7 @@ func TestTurnEndFiresOnContextCancellation(t *testing.T) {
 	// unblocks the test goroutine which then cancels the context.
 	turnStartFired := make(chan struct{})
 	var once sync.Once
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		"test-turn-start-signal",
 		func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 			once.Do(func() { close(turnStartFired) })

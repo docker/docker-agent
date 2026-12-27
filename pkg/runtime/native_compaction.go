@@ -85,7 +85,7 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 		return nil, fmt.Errorf("native compaction: %w", err)
 	}
 	instructions := sess.InstructionContextSnapshot()
-	if err := r.checkStoredPromptFiles(ctx, sess, a, instructions); err != nil {
+	if err := r.hooks.checkStoredPromptFiles(ctx, sess, a, instructions); err != nil {
 		return nil, err
 	}
 	messages, itemCount := sess.GetMessagesWithInstructionContext(a, instructions)
@@ -96,7 +96,7 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 
 	modelID := native.ID()
 	// Iteration 0: this is not a run-loop iteration, so iteration-counting hooks stay out.
-	stop, msg, rewritten := r.executeBeforeLLMCallHooks(ctx, sess, a, modelID.String(), 0, messages)
+	stop, msg, rewritten := r.hooks.beforeLLMCall(ctx, sess, a, modelID.String(), 0, messages)
 	if stop {
 		return nil, fmt.Errorf("native compaction blocked by before_llm_call hook: %s", msg)
 	}

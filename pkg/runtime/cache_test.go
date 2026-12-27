@@ -177,14 +177,14 @@ func TestCache_StorageIsAStopHookBuiltin(t *testing.T) {
 
 	// The runtime should have auto-injected a stop hook of type=builtin
 	// pointing at BuiltinCacheResponse for an agent that has a cache.
-	exec := rt.hooksExec(root)
+	exec := rt.hooks.exec(root)
 	require.NotNil(t, exec, "a cache-enabled agent must have a hooks executor")
 	require.True(t, exec.Has(hooks.EventStop), "cache-enabled agent must have a stop hook")
 
 	// The cache_response builtin must be registered on the runtime's
 	// private hooks registry; that's the seam that lets the closure
 	// reach back to a.Cache() through Input.AgentName.
-	fn, ok := rt.hooksRegistry.LookupBuiltin(BuiltinCacheResponse)
+	fn, ok := rt.hooks.registry.LookupBuiltin(BuiltinCacheResponse)
 	require.True(t, ok, "cache_response builtin must be registered")
 	require.NotNil(t, fn)
 }

@@ -146,11 +146,11 @@ func (s killScene) runtime(t *testing.T, store session.Store, model *transcriptP
 		}),
 	)
 	rt := durableRuntime(t, store, root)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_note_post_charge",
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_note_post_charge",
 		func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 			return nil, s.note("post_charge")
 		}))
-	rt.buildHooksExecutors()
+	rt.hooks.buildExecutors()
 	return rt
 }
 

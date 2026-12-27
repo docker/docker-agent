@@ -37,8 +37,8 @@ func runtimeWithRecordedToolApproval(t *testing.T) (*LocalRuntime, *recordingBui
 	r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	require.NoError(t, r.hooksRegistry.RegisterBuiltin("test_record_tool_approval", rb.hook))
-	r.buildHooksExecutors()
+	require.NoError(t, r.hooks.registry.RegisterBuiltin("test_record_tool_approval", rb.hook))
+	r.hooks.buildExecutors()
 
 	return r, rb
 }
@@ -64,7 +64,7 @@ func TestExecuteOnToolApprovalDecisionHooks_ForwardsVerdictAndSource(t *testing.
 			Arguments: `{"path":"/tmp/x"}`,
 		},
 	}
-	r.executeOnToolApprovalDecisionHooks(t.Context(), sess, a, tc, ApprovalDecisionAllow, ApprovalSourceReadOnlyHint, "safe")
+	r.hooks.onToolApprovalDecision(t.Context(), sess, a, tc, ApprovalDecisionAllow, ApprovalSourceReadOnlyHint, "safe")
 
 	got := rb.snapshot()
 	require.Len(t, got, 1)

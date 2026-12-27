@@ -66,7 +66,7 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 		return nil, nil, fmt.Errorf("background worktree retained at %s (branch %s): %w", wt.Dir, wt.Branch, err)
 	}
 	var instructions string
-	if executor := r.hooksExec(target); executor != nil && executor.Has(hooks.EventWorktreeCreate) {
+	if executor := r.hooks.exec(target); executor != nil && executor.Has(hooks.EventWorktreeCreate) {
 		result, err := executor.ForWorkingDir(wt.Dir).Dispatch(ctx, hooks.EventWorktreeCreate, &hooks.Input{
 			AgentName: params.AgentName, Cwd: wt.Dir, ParentSessionID: params.ParentSession.ID,
 			WorktreePath: wt.Dir, WorktreeBranch: wt.Branch, WorktreeSourceDir: wt.SourceDir,

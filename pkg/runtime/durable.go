@@ -656,6 +656,6 @@ func (r *LocalRuntime) stopUnrecorded(ctx context.Context, sess *session.Session
 	msg := fmt.Sprintf("The run stopped because its progress could not be recorded: %v", err)
 	slog.ErrorContext(ctx, "Run record failed", "agent", a.Name(), "session_id", sess.ID, "error", err)
 	r.emitError(ctx, sess, "", msg, events)
-	r.notifyError(ctx, a, sess.ID, msg)
+	r.hooks.notifyError(ctx, a, sess.ID, msg)
 	return turnEndReasonError
 }

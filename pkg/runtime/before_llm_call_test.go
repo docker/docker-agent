@@ -21,7 +21,7 @@ import (
 
 // TestBeforeLLMCallHookFiresOncePerLoopIteration is a regression test
 // for a duplicate dispatch in [LocalRuntime.RunStream] that fired
-// [LocalRuntime.executeBeforeLLMCallHooks] twice per iteration. The
+// [hookRunner.beforeLLMCall] twice per iteration. The
 // bug would silently break stateful before_llm_call hooks (the
 // max_iterations builtin would have tripped at half its configured
 // limit). A single-turn session must observe exactly one fire.
@@ -61,7 +61,7 @@ func TestBeforeLLMCallHookFiresOncePerLoopIteration(t *testing.T) {
 
 	// Builtin lookup happens at dispatch time, not at executor build,
 	// so registering after NewLocalRuntime is sufficient.
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		counterName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			calls.Add(1)

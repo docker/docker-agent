@@ -749,7 +749,7 @@ func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationS
 			// to the current agent here. The session ID is the conversation ID the
 			// run loop seeded into ctx (empty for elicitations outside a run, e.g.
 			// startup OAuth probes).
-			asker.executeOnUserInputHooks(ctx, asker.CurrentAgent(), genai.ConversationIDFromContext(ctx), "elicitation")
+			asker.hooks.onUserInput(ctx, asker.CurrentAgent(), genai.ConversationIDFromContext(ctx), "elicitation")
 		},
 		onClosed: func(ctx context.Context, ev *ElicitationClosedEvent) {
 			asker.emitBackgroundEvent(ctx, ev)

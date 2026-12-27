@@ -720,8 +720,8 @@ func TestTransferTask_RetriesIdleStreamOnce(t *testing.T) {
 		require.NoError(t, err)
 
 		recorder := &recordingBuiltin{}
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_transfer_stop", recorder.hook))
-		rt.buildHooksExecutors()
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_transfer_stop", recorder.hook))
+		rt.hooks.buildExecutors()
 		rt.ensureBudget()
 
 		var logBuf bytes.Buffer
@@ -844,8 +844,8 @@ func TestRunForwarding_DirectTransferOwnBudgetStopFailsAfterLifecycle(t *testing
 	require.NoError(t, err)
 
 	recorder := &recordingBuiltin{}
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_budget_stop", recorder.hook))
-	rt.buildHooksExecutors()
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_budget_stop", recorder.hook))
+	rt.hooks.buildExecutors()
 	rt.ensureBudget()
 
 	parent := session.New(session.WithUserMessage("Test"))
@@ -1415,8 +1415,8 @@ func TestTransferTask_PinnedParentDoesNotMutateSharedCurrentAgent(t *testing.T) 
 	require.NoError(t, err)
 
 	rb := &recordingBuiltin{}
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_subagent_stop", rb.hook))
-	rt.buildHooksExecutors()
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_subagent_stop", rb.hook))
+	rt.hooks.buildExecutors()
 
 	parent := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	res := rt.RunAgent(t.Context(), agenttool.RunParams{
@@ -1804,9 +1804,9 @@ func TestRunAgent_NestedBackgroundSubagentStopFiresOnPinnedCaller(t *testing.T) 
 
 	rbRoot := &recordingBuiltin{}
 	rbWorker := &recordingBuiltin{}
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_subagent_stop_root", rbRoot.hook))
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_subagent_stop_worker", rbWorker.hook))
-	rt.buildHooksExecutors()
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_subagent_stop_root", rbRoot.hook))
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_subagent_stop_worker", rbWorker.hook))
+	rt.hooks.buildExecutors()
 
 	parent := session.New(session.WithUserMessage("Test"))
 	res := rt.RunAgent(t.Context(), agenttool.RunParams{
@@ -2023,19 +2023,19 @@ func TestRunStream_NestedBackgroundAgents_EndToEnd(t *testing.T) {
 		rbRoot := &recordingBuiltin{}
 		rbWorker := &recordingBuiltin{}
 		var rootOnce, workerOnce sync.Once
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_signal_root_subagent_stop",
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_signal_root_subagent_stop",
 			func(ctx context.Context, in *hooks.Input, args []string) (*hooks.Output, error) {
 				out, err := rbRoot.hook(ctx, in, args)
 				rootOnce.Do(func() { close(workerDrained) })
 				return out, err
 			}))
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_signal_worker_subagent_stop",
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_signal_worker_subagent_stop",
 			func(ctx context.Context, in *hooks.Input, args []string) (*hooks.Output, error) {
 				out, err := rbWorker.hook(ctx, in, args)
 				workerOnce.Do(func() { close(helperDrained) })
 				return out, err
 			}))
-		rt.buildHooksExecutors()
+		rt.hooks.buildExecutors()
 
 		sess := session.New(session.WithUserMessage("dispatch the worker"), session.WithToolsApproved(true))
 
@@ -2748,7 +2748,7 @@ func TestTransferTask_DelayedReturnHookPreservesAgentInfoOrder(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 	var alphaHookOnce sync.Once
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("delay_alpha_return", func(ctx context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("delay_alpha_return", func(ctx context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		if in != nil && in.AgentSwitchKind == agentSwitchKindTransferTaskReturn && in.FromAgent == "alpha" {
 			alphaHookOnce.Do(func() { close(alphaInReturnHook) })
 			select {
@@ -2758,7 +2758,7 @@ func TestTransferTask_DelayedReturnHookPreservesAgentInfoOrder(t *testing.T) {
 		}
 		return nil, nil
 	}))
-	rt.buildHooksExecutors()
+	rt.hooks.buildExecutors()
 
 	// Cap root at 1 iteration in non-interactive mode so Turn 2 stops before
 	// loop.go emits a subsequent parent AgentInfo("root") that would mask

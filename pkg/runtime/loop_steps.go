@@ -227,7 +227,7 @@ func (sr *streamRun) initLoopState(ctx context.Context) {
 	if sr.starting {
 		// session_start fires once per run; its AdditionalContext rides as
 		// transient extras rather than entering the visible transcript.
-		sessionStart := sr.r.executeSessionStartHooks(ctx, sr.sess, sr.agent, sr.sink)
+		sessionStart := sr.r.hooks.sessionStart(ctx, sr.sess, sr.agent, sr.sink)
 		sr.ls.runState = runState{
 			MaxIterations:          sr.sess.MaxIterations,
 			SessionStartMsgs:       sessionStart.messages,
@@ -309,7 +309,7 @@ func (sr *streamRun) startStream(ctx context.Context, prompt runPrompt) (done bo
 	}
 	if prompt.msg.Role == chat.MessageRoleUser {
 		text, attached := promptText(prompt.msg.Content, prompt.msg.MultiContent)
-		stop, msg, ctxMsgs := sr.r.executeUserPromptSubmitHooks(promptHookContext(ctx, attached), sr.sess, sr.agent, text, sr.sink)
+		stop, msg, ctxMsgs := sr.r.hooks.userPromptSubmit(promptHookContext(ctx, attached), sr.sess, sr.agent, text, sr.sink)
 		if stop {
 			slog.WarnContext(ctx, "user_prompt_submit hook signalled run termination",
 				"agent", sr.agent.Name(), "session_id", sr.sess.ID, "reason", msg)
@@ -607,7 +607,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 	events.Emit(MaxIterationsReached(runtimeMaxIterations))
 
 	maxIterMsg := fmt.Sprintf("Maximum iterations reached (%d)", runtimeMaxIterations)
-	r.notifyMaxIterations(ctx, a, sess.ID, maxIterMsg)
+	r.hooks.notifyMaxIterations(ctx, a, sess.ID, maxIterMsg)
 
 	stopMsg := fmt.Sprintf(
 		"Execution stopped after reaching the configured max_iterations limit (%d).",
@@ -643,7 +643,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 
 	// Only now is the runtime actually waiting for the user; the
 	// non-interactive auto-stop above never is (#4004).
-	r.executeOnUserInputHooks(ctx, a, sess.ID, "max iterations reached")
+	r.hooks.onUserInput(ctx, a, sess.ID, "max iterations reached")
 
 	// Wait for user decision (resume / reject)
 	select {
@@ -651,7 +651,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 		if req.Type == ResumeTypeApprove {
 			slog.DebugContext(ctx, "User chose to continue after max iterations", "agent", a.Name())
 			newMax := iteration + 10
-			r.executeOnSessionResumeHooks(ctx, a, sess.ID, runtimeMaxIterations, newMax)
+			r.hooks.onSessionResume(ctx, a, sess.ID, runtimeMaxIterations, newMax)
 			return newMax, iterationContinue
 		}
 		slog.DebugContext(ctx, "User rejected continuation", "agent", a.Name())
@@ -747,7 +747,7 @@ func (r *LocalRuntime) handleStreamError(
 	r.telemetry.RecordError(ctx, err.Error())
 	errMsg := modelerrors.FormatError(err)
 	r.emitError(ctx, sess, classifyErrorCode(err), errMsg, events)
-	r.notifyError(ctx, a, sess.ID, errMsg)
+	r.hooks.notifyError(ctx, a, sess.ID, errMsg)
 	return streamErrorFatal
 }
 
