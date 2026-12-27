@@ -1,8 +1,10 @@
 package chatserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,33 +25,43 @@ import (
 )
 
 type replyModel struct {
-	reply string
-	calls atomic.Int32
+	reply     string
+	reasoning string
+	finish    chat.FinishReason
+	calls     atomic.Int32
+	messages  []chat.Message
 }
 
 func (m *replyModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock-model") }
 
-func (m *replyModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+func (m *replyModel) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
 	m.calls.Add(1)
-	return &replyStream{reply: m.reply}, nil
+	m.messages = slices.Clone(messages)
+	return &replyStream{
+		delta:  chat.MessageDelta{Content: m.reply, ReasoningContent: m.reasoning},
+		finish: cmp.Or(m.finish, chat.FinishReasonStop),
+	}, nil
 }
 
 func (m *replyModel) BaseConfig() base.Config { return base.Config{} }
 func (m *replyModel) MaxTokens() int          { return 0 }
 
 type replyStream struct {
-	reply string
-	step  int
+	delta  chat.MessageDelta
+	finish chat.FinishReason
 }
 
 func (s *replyStream) Recv() (chat.MessageStreamResponse, error) {
-	s.step++
-	switch s.step {
-	case 1:
-		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: chat.MessageDelta{Content: s.reply}}}}, nil
-	case 2:
+	if s.delta.Content != "" || s.delta.ReasoningContent != "" {
+		delta := s.delta
+		s.delta = chat.MessageDelta{}
+		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: delta}}}, nil
+	}
+	if s.finish != "" {
+		finish := s.finish
+		s.finish = ""
 		return chat.MessageStreamResponse{
-			Choices: []chat.MessageStreamChoice{{FinishReason: chat.FinishReasonStop}},
+			Choices: []chat.MessageStreamChoice{{FinishReason: finish}},
 			Usage:   &chat.Usage{InputTokens: 1, OutputTokens: 1},
 		}, nil
 	}
