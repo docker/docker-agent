@@ -3,7 +3,7 @@ package chatserver
 import (
 	"cmp"
 	"context"
-	"errors"
+	"io"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -30,13 +30,23 @@ type replyModel struct {
 	finish    chat.FinishReason
 	calls     atomic.Int32
 	messages  []chat.Message
+	firstTool *tools.ToolCall
+	wait      <-chan struct{}
 }
 
 func (m *replyModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock-model") }
 
 func (m *replyModel) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
-	m.calls.Add(1)
+	if m.wait != nil {
+		<-m.wait
+	}
 	m.messages = slices.Clone(messages)
+	if m.calls.Add(1) == 1 && m.firstTool != nil {
+		return &replyStream{
+			delta:  chat.MessageDelta{ToolCalls: []tools.ToolCall{*m.firstTool}},
+			finish: chat.FinishReasonToolCalls,
+		}, nil
+	}
 	return &replyStream{
 		delta:  chat.MessageDelta{Content: m.reply, ReasoningContent: m.reasoning},
 		finish: cmp.Or(m.finish, chat.FinishReasonStop),
@@ -52,7 +62,7 @@ type replyStream struct {
 }
 
 func (s *replyStream) Recv() (chat.MessageStreamResponse, error) {
-	if s.delta.Content != "" || s.delta.ReasoningContent != "" {
+	if s.delta.Content != "" || s.delta.ReasoningContent != "" || len(s.delta.ToolCalls) > 0 {
 		delta := s.delta
 		s.delta = chat.MessageDelta{}
 		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: delta}}}, nil
@@ -65,7 +75,7 @@ func (s *replyStream) Recv() (chat.MessageStreamResponse, error) {
 			Usage:   &chat.Usage{InputTokens: 1, OutputTokens: 1},
 		}, nil
 	}
-	return chat.MessageStreamResponse{}, errors.New("EOF")
+	return chat.MessageStreamResponse{}, io.EOF
 }
 
 func (s *replyStream) Close() {}

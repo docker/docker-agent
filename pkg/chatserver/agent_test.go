@@ -14,6 +14,7 @@ import (
 )
 
 type stubRunner struct {
+	store            session.Store
 	events           []runtime.Event
 	onRun            func(context.Context, *session.Session)
 	resumes          []runtime.ResumeRequest
@@ -21,6 +22,13 @@ type stubRunner struct {
 	elicitationReply tools.ElicitationAction
 	elicitationData  map[string]any
 	elicitationErr   error
+}
+
+func (r *stubRunner) SessionStore() session.Store {
+	if r.store == nil {
+		r.store = session.NewInMemorySessionStore()
+	}
+	return r.store
 }
 
 func (r *stubRunner) RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event {

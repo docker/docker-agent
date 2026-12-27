@@ -178,6 +178,7 @@ func appendLatestUser(sess *session.Session, msgs []ChatCompletionMessage) bool 
 
 // runtimeRunner is the execution and interaction contract the chat adapter needs.
 type runtimeRunner interface {
+	SessionStore() session.Store
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
 	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
