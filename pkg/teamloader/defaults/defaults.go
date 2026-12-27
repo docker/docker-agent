@@ -38,7 +38,7 @@ func LoaderOpts() []teamloader.Opt {
 		teamloader.WithSourceResolver(resolveExternalAgent),
 		teamloader.WithExpander(js.NewJsExpander),
 		teamloader.WithCodeMode(codemode.Wrap),
-		teamloader.WithToon(toon.Wrap),
+		teamloader.WithToonE(toon.WrapE),
 		teamloader.WithDeferredTools(deferred.New),
 	}
 }

@@ -81,8 +81,20 @@ func (f *toonTools) Unwrap() tools.ToolSet {
 }
 
 // Wrap TOON-encodes the JSON output of the tools whose name matches one of
-// the comma-separated regular expressions in spec.
-func Wrap(inner tools.ToolSet, spec string) (tools.ToolSet, error) {
+// the comma-separated regular expressions in spec. It panics if any regular
+// expression in spec is invalid; use WrapE to handle errors instead.
+func Wrap(inner tools.ToolSet, spec string) tools.ToolSet {
+	wrapped, err := WrapE(inner, spec)
+	if err != nil {
+		panic(err)
+	}
+	return wrapped
+}
+
+// WrapE TOON-encodes the JSON output of the tools whose name matches one of
+// the comma-separated regular expressions in spec, returning an error if any
+// regular expression is invalid.
+func WrapE(inner tools.ToolSet, spec string) (tools.ToolSet, error) {
 	if spec == "" {
 		return inner, nil
 	}

@@ -60,8 +60,7 @@ func TestToon(t *testing.T) {
 			if tc.filter != "" {
 				toolFilter = tc.filter
 			}
-			wrapped, err := Wrap(inner, toolFilter)
-			require.NoError(t, err)
+			wrapped := Wrap(inner, toolFilter)
 
 			resultTools, err := wrapped.Tools(t.Context())
 			require.NoError(t, err)
@@ -90,8 +89,7 @@ func TestToonDoesNotMutateInnerSlice(t *testing.T) {
 	inner := &mockToolSet{
 		toolsFunc: func(context.Context) ([]tools.Tool, error) { return cached, nil },
 	}
-	wrapped, err := Wrap(inner, "test_.*,.*_tool")
-	require.NoError(t, err)
+	wrapped := Wrap(inner, "test_.*,.*_tool")
 
 	for range 3 {
 		resultTools, err := wrapped.Tools(t.Context())
@@ -108,17 +106,21 @@ func TestToonDoesNotMutateInnerSlice(t *testing.T) {
 	assert.Equal(t, 4, calls)
 }
 
-func TestWrapInvalidRegex(t *testing.T) {
+func TestWrapEInvalidRegex(t *testing.T) {
 	t.Parallel()
 
 	inner := &mockToolSet{}
 
 	for _, spec := range []string{"*", "valid_tool, [unclosed"} {
-		wrapped, err := Wrap(inner, spec)
+		wrapped, err := WrapE(inner, spec)
 		require.Error(t, err)
 		assert.Nil(t, wrapped)
 		assert.ErrorContains(t, err, "invalid toon regex")
 	}
+
+	wrapped, err := WrapE(inner, "")
+	require.NoError(t, err)
+	assert.Same(t, inner, wrapped)
 }
 
 type mockToolSet struct {

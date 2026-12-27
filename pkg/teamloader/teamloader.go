@@ -163,7 +163,23 @@ func WithCodeMode(wrap func(toolSets ...tools.ToolSet) tools.ToolSet) Opt {
 // WithToon enables the `toon` toolset field, which re-encodes matching tools'
 // JSON output in the compact TOON format. Pass toon.Wrap from pkg/tools/toon.
 // Without it, configs using `toon` fail to load.
-func WithToon(wrap func(inner tools.ToolSet, spec string) (tools.ToolSet, error)) Opt {
+func WithToon(wrap func(inner tools.ToolSet, spec string) tools.ToolSet) Opt {
+	return func(opts *loadOptions) error {
+		if wrap == nil {
+			opts.toon = nil
+			return nil
+		}
+		opts.toon = func(inner tools.ToolSet, spec string) (tools.ToolSet, error) {
+			return wrap(inner, spec), nil
+		}
+		return nil
+	}
+}
+
+// WithToonE is like WithToon, but accepts a wrapper that returns an error
+// (for example, toon.WrapE from pkg/tools/toon) so invalid toon specs fail
+// config loading instead of panicking.
+func WithToonE(wrap func(inner tools.ToolSet, spec string) (tools.ToolSet, error)) Opt {
 	return func(opts *loadOptions) error {
 		opts.toon = wrap
 		return nil
