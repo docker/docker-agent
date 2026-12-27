@@ -169,7 +169,7 @@ func (r *LocalRuntime) snapshotAgentToolsetStates(ctx context.Context, sess, bas
 		}
 		if allowFresh && !sess.IsSubSession() && r.sessionStore != nil {
 			if fresh, err := r.sessionStore.GetSession(ctx, sess.ID); err == nil && fresh != nil && fresh != sess &&
-				len(session.ConversationItems(fresh.Messages)) >= len(session.ConversationItems(sess.Messages)) {
+				fresh.ConversationLength() >= sess.ConversationLength() {
 				fresh.MergeToolsetHistoryFrom(sess)
 				base = fresh
 			}
@@ -244,7 +244,7 @@ func (r *LocalRuntime) storeWithLiveToolsetStateWithBase(ctx context.Context, se
 	}
 	if base != nil && base != sess {
 		sess.PreserveStoreMetadataFrom(base)
-		if len(session.ConversationItems(base.Messages)) >= len(session.ConversationItems(sess.Messages)) {
+		if base.ConversationLength() >= sess.ConversationLength() {
 			// Preserve stored toolset-history entries anchored on base's fuller
 			// transcript instead of re-anchoring them onto a stale sess snapshot.
 			base.MergeToolsetHistoryFrom(sess)

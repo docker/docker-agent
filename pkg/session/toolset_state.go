@@ -67,6 +67,16 @@ func IsAgentToolsetAttributeKey(key, agentName string) bool {
 		strings.HasPrefix(key, ToolsetHistoryAttributePrefix+encoded+".")
 }
 
+// ConversationLength returns the number of conversation items in s under s.mu.
+func (s *Session) ConversationLength() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(ConversationItems(s.Messages))
+}
+
 // SetToolsetState atomically updates the persisted snapshot and transcript
 // position history for one agent toolset, returning true if the state changed.
 func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
@@ -275,19 +285,25 @@ func (s *Session) MergeToolsetHistoryFrom(other *Session) {
 	defer s.mu.Unlock()
 
 	for k, rawOther := range otherAttrs {
-		if !strings.HasPrefix(k, ToolsetHistoryAttributePrefix) || rawOther == "" {
+		suffix, ok := strings.CutPrefix(k, ToolsetHistoryAttributePrefix)
+		if !ok || rawOther == "" {
 			continue
 		}
 		var otherEntries []ToolsetHistoryEntry
 		if err := json.Unmarshal([]byte(rawOther), &otherEntries); err != nil || len(otherEntries) == 0 {
 			continue
 		}
-		if s.Attributes == nil {
-			s.Attributes = make(map[string]string)
+		stateAttrKey := ToolsetAttributePrefix + suffix
+		rawSelfHist := s.Attributes[k]
+		if rawSelfHist == "" && s.Attributes[stateAttrKey] == "" {
+			// Neither a snapshot nor history exists on s for this toolset (for example,
+			// the store cleared it), so treat the clear as authoritative instead of
+			// resurrecting cleared history from other.
+			continue
 		}
 		var existing []ToolsetHistoryEntry
-		if rawSelf := s.Attributes[k]; rawSelf != "" {
-			_ = json.Unmarshal([]byte(rawSelf), &existing)
+		if rawSelfHist != "" {
+			_ = json.Unmarshal([]byte(rawSelfHist), &existing)
 		}
 		type historyPosKey struct {
 			At           int
@@ -339,25 +355,38 @@ func (s *Session) MergeToolsetHistoryFrom(other *Session) {
 			sorted[i] = t.entry
 		}
 		if encoded, err := json.Marshal(sorted); err == nil {
+			if s.Attributes == nil {
+				s.Attributes = make(map[string]string)
+			}
 			s.Attributes[k] = string(encoded)
 		}
 	}
 }
 
 // PreserveStoreMetadataFrom copies persisted non-toolset metadata (such as
-// Title, Starred, token/cost totals, and host-owned attributes like daw.*) from
-// an authoritative store snapshot onto s, so starting a stream or run
-// transaction from a stale caller copy does not overwrite or resurrect store metadata.
+// Title, Starred, token/cost totals, safety/permission/model fields, and
+// host-owned attributes like daw.*) from an authoritative store snapshot onto
+// s, keeping any attributes or fields mutated in memory on s (via
+// SetAttribute/DeleteAttribute/SetSafetyPolicy/SetPermissions/etc.) intact so
+// neither concurrent store updates nor caller turn state are lost.
 func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	if s == nil || other == nil || s == other {
 		return
 	}
 
 	other.mu.RLock()
-	otherTitle := other.Title
+	otherTitle := other.titleStateLocked()
 	otherStarred := other.Starred
 	otherInput, otherOutput := other.InputTokens, other.OutputTokens
 	otherCost := other.Cost
+	otherSafety := other.SafetyPolicy
+	otherPriorSafety := other.PriorSafetyPolicy
+	otherToolsApproved := other.ToolsApproved
+	otherPerms := other.Permissions.Clone()
+	otherOverrides := cloneStringMap(other.AgentModelOverrides)
+	otherCustomModels := slices.Clone(other.CustomModelsUsed)
+	otherInstruction := cloneInstructionContext(other.InstructionContext)
+	otherMaxIterations := other.MaxIterations
 	var otherAttrs map[string]string
 	if len(other.Attributes) > 0 {
 		otherAttrs = make(map[string]string, len(other.Attributes))
@@ -373,17 +402,44 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	defer s.mu.Unlock()
 
 	s.Starred = otherStarred
-	s.Title = otherTitle
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), otherTitle))
 	s.InputTokens = max(s.InputTokens, otherInput)
 	s.OutputTokens = max(s.OutputTokens, otherOutput)
 	s.Cost = max(s.Cost, otherCost)
+	if s.dirtyFields&dirtySafety == 0 {
+		s.SafetyPolicy = otherSafety
+		s.PriorSafetyPolicy = otherPriorSafety
+	}
+	if s.dirtyFields&dirtyToolsApproved == 0 {
+		s.ToolsApproved = otherToolsApproved
+	}
+	if s.dirtyFields&dirtyPermissions == 0 {
+		s.Permissions = otherPerms
+	}
+	if s.dirtyFields&dirtyModels == 0 {
+		s.AgentModelOverrides = otherOverrides
+		s.CustomModelsUsed = otherCustomModels
+	}
+	if s.dirtyFields&dirtyMaxIterations == 0 {
+		s.MaxIterations = otherMaxIterations
+	}
+	if s.InstructionContext == nil && otherInstruction != nil {
+		s.InstructionContext = otherInstruction
+	}
 
 	for k := range s.Attributes {
-		if !IsToolsetAttributeKey(k) {
-			delete(s.Attributes, k)
+		if IsToolsetAttributeKey(k) {
+			continue
 		}
+		if _, dirty := s.dirtyAttrs[k]; dirty {
+			continue
+		}
+		delete(s.Attributes, k)
 	}
 	for k, v := range otherAttrs {
+		if _, dirty := s.dirtyAttrs[k]; dirty {
+			continue
+		}
 		if s.Attributes == nil {
 			s.Attributes = make(map[string]string, len(otherAttrs))
 		}

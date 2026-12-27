@@ -501,6 +501,12 @@ type Session struct {
 	allowAgentHandoffs bool
 	handoffAgent       string
 
+	// dirtyAttrs and dirtyFields record caller-mutated metadata written on this
+	// Session in memory so PreserveStoreMetadataFrom keeps caller turn state
+	// (e.g. ag-ui.batches, narrowed SafetyPolicy, limits) while preserving store updates.
+	dirtyAttrs  map[string]struct{}
+	dirtyFields dirtyField
+
 	// Hook-routed conversations switch agents per session, never through the
 	// shared runtime agent, so the shared entry agent survives every request.
 	routed     bool
@@ -1033,6 +1039,7 @@ func (s *Session) MarkPromptAccepted(msg *Message) bool {
 		s.Attributes = make(map[string]string)
 	}
 	s.Attributes[key] = "true"
+	s.markDirtyAttrLocked(key)
 	return true
 }
 
@@ -1712,6 +1719,35 @@ func (s *Session) AttributesSnapshot() map[string]string {
 	return maps.Clone(s.Attributes)
 }
 
+type dirtyField uint8
+
+const (
+	dirtySafety dirtyField = 1 << iota
+	dirtyToolsApproved
+	dirtyPermissions
+	dirtyModels
+	dirtyMaxIterations
+)
+
+// ClearDirtyState resets dirty-attribute and dirty-field markers after
+// persisting sess to a store so subsequent reused-session runs pick up fresh store state.
+func (s *Session) ClearDirtyState() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dirtyAttrs = nil
+	s.dirtyFields = 0
+}
+
+func (s *Session) markDirtyAttrLocked(key string) {
+	if s.dirtyAttrs == nil {
+		s.dirtyAttrs = make(map[string]struct{})
+	}
+	s.dirtyAttrs[key] = struct{}{}
+}
+
 // SetAttribute sets a session attribute. Empty keys are ignored because they
 // cannot form a meaningful namespaced metadata key.
 func (s *Session) SetAttribute(key, value string) {
@@ -1724,6 +1760,7 @@ func (s *Session) SetAttribute(key, value string) {
 		s.Attributes = make(map[string]string)
 	}
 	s.Attributes[key] = value
+	s.markDirtyAttrLocked(key)
 }
 
 // DeleteAttribute deletes a session attribute. An empty key is a no-op,
@@ -1735,6 +1772,7 @@ func (s *Session) DeleteAttribute(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.Attributes, key)
+	s.markDirtyAttrLocked(key)
 }
 
 // DelegationLineageSnapshot returns a copy of the session's delegation
@@ -1756,6 +1794,16 @@ func WithAttributes(attributes map[string]string) Opt {
 	return func(s *Session) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		for k := range s.Attributes {
+			if !IsToolsetAttributeKey(k) {
+				s.markDirtyAttrLocked(k)
+			}
+		}
+		for k := range cloned {
+			if !IsToolsetAttributeKey(k) {
+				s.markDirtyAttrLocked(k)
+			}
+		}
 		s.Attributes = maps.Clone(cloned)
 	}
 }
@@ -1780,7 +1828,10 @@ func WithSystemMessage(content string) Opt {
 
 func WithMaxIterations(maxIterations int) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.MaxIterations = maxIterations
+		s.dirtyFields |= dirtyMaxIterations
 	}
 }
 
@@ -1844,9 +1895,13 @@ func WithMessages(messages []Item) Opt {
 // SafetyPolicy, pins the policy to [SafetyPolicyAutonomous].
 func WithToolsApproved(toolsApproved bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.ToolsApproved = toolsApproved
+		s.dirtyFields |= dirtyToolsApproved
 		if toolsApproved && s.SafetyPolicy == "" {
 			s.SafetyPolicy = SafetyPolicyAutonomous
+			s.dirtyFields |= dirtySafety
 		}
 	}
 }
@@ -1863,8 +1918,11 @@ func WithSafetyPolicy(policy SafetyPolicy) Opt {
 		if policy == "" {
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.SafetyPolicy = policy
 		s.ToolsApproved = policy == SafetyPolicyAutonomous
+		s.dirtyFields |= dirtySafety | dirtyToolsApproved
 	}
 }
 
@@ -1896,7 +1954,10 @@ func WithSendUserMessage(sendUserMessage bool) Opt {
 
 func WithPermissions(perms *PermissionsConfig) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.Permissions = perms.Clone()
+		s.dirtyFields |= dirtyPermissions
 	}
 }
 
@@ -2333,6 +2394,7 @@ func (s *Session) AgentModelOverride(agentName string) (string, bool) {
 func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtyModels
 	if modelRef == "" {
 		delete(s.AgentModelOverrides, agentName)
 		return
@@ -2350,6 +2412,7 @@ func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 func (s *Session) ReplaceModelState(overrides map[string]string, customModels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtyModels
 	s.AgentModelOverrides = cloneStringMap(overrides)
 	s.CustomModelsUsed = slices.Clone(customModels)
 }
@@ -2366,6 +2429,7 @@ func (s *Session) ClonePermissions() *PermissionsConfig {
 func (s *Session) SetPermissions(perms *PermissionsConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtyPermissions
 	s.Permissions = perms.Clone()
 }
 
@@ -2375,9 +2439,11 @@ func (s *Session) SetPermissions(perms *PermissionsConfig) {
 func (s *Session) SetToolsApproved(approved bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtyToolsApproved
 	s.ToolsApproved = approved
 	if approved && s.SafetyPolicy == "" {
 		s.SafetyPolicy = SafetyPolicyAutonomous
+		s.dirtyFields |= dirtySafety
 	}
 }
 
@@ -2399,6 +2465,7 @@ func (s *Session) SetToolsApproved(approved bool) {
 func (s *Session) SetSafetyPolicy(policy SafetyPolicy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtySafety | dirtyToolsApproved
 	s.SafetyPolicy = policy.Normalize()
 	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
 	// An explicit choice invalidates the yolo-toggle memory: toggling
@@ -2419,6 +2486,7 @@ func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
 func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtySafety | dirtyToolsApproved
 	s.SafetyPolicy = policy.Normalize()
 	s.PriorSafetyPolicy = prior.Normalize()
 	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
@@ -2433,6 +2501,7 @@ func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
 func (s *Session) ToggleYolo() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtySafety | dirtyToolsApproved
 	current := s.SafetyPolicy.Normalize()
 	if current == "" && s.ToolsApproved {
 		current = SafetyPolicyAutonomous
@@ -2454,6 +2523,7 @@ func (s *Session) ToggleYolo() {
 func (s *Session) AppendPermissionAllow(toolName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dirtyFields |= dirtyPermissions
 	if s.Permissions == nil {
 		s.Permissions = &PermissionsConfig{}
 	}

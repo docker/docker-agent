@@ -110,6 +110,8 @@ func (s *Session) Clone() *Session {
 		inheritedCostOffset:     s.inheritedCostOffset,
 		Permissions:             s.Permissions.Clone(),
 		Attributes:              maps.Clone(s.Attributes),
+		dirtyAttrs:              maps.Clone(s.dirtyAttrs),
+		dirtyFields:             s.dirtyFields,
 		AgentModelOverrides:     cloneStringMap(s.AgentModelOverrides),
 		CustomModelsUsed:        slices.Clone(s.CustomModelsUsed),
 		AttachedFiles:           slices.Clone(s.AttachedFiles),
@@ -122,6 +124,7 @@ func (s *Session) Clone() *Session {
 		AgentName:               s.AgentName,
 		allowAgentHandoffs:      s.allowAgentHandoffs,
 		handoffAgent:            s.handoffAgent,
+		routeAgent:              s.routeAgent,
 		routed:                  s.routed,
 		ParentID:                s.ParentID,
 		DelegationLineage:       slices.Clone(s.DelegationLineage),
@@ -232,39 +235,58 @@ func copySessionMetadata(dst, src *Session, titleFn func(string) string) {
 	if src == nil || dst == nil {
 		return
 	}
+	src.mu.RLock()
+	parent := src.titleStateLocked()
+	toolsApproved := src.ToolsApproved
+	safetyPolicy := src.SafetyPolicy
+	priorSafetyPolicy := src.PriorSafetyPolicy
+	hideToolResults := src.HideToolResults
+	workingDir := src.WorkingDir
+	sendUserMessage := src.SendUserMessage
+	maxIterations := src.MaxIterations
+	maxConsecutiveToolCalls := src.MaxConsecutiveToolCalls
+	maxOldToolCallTokens := src.MaxOldToolCallTokens
+	maxToolResultTokens := src.MaxToolResultTokens
+	starred := src.Starred
+	permissions := src.Permissions.Clone()
+	attributes := maps.Clone(src.Attributes)
+	agentModelOverrides := cloneStringMap(src.AgentModelOverrides)
+	customModelsUsed := slices.Clone(src.CustomModelsUsed)
+	attachedFiles := slices.Clone(src.AttachedFiles)
+	src.mu.RUnlock()
+
 	// AgentName, ParentID, DelegationLineage, and DisableStructuredOutput
 	// are deliberately not copied: a branch/fork is a fresh top-level
 	// session, not a pinned sub-session, so transient delegation state must
 	// not carry over. Clone() keeps them because it reproduces the session
 	// verbatim.
-	parent := src.TitleState()
 	title := parent.Title
 	if titleFn != nil {
 		title = titleFn(title)
 	}
 	dst.SetDerivedTitle(title, parent)
-	dst.ToolsApproved = src.ToolsApproved
-	dst.SafetyPolicy = src.SafetyPolicy
-	dst.PriorSafetyPolicy = src.PriorSafetyPolicy
-	dst.HideToolResults = src.HideToolResults
-	dst.WorkingDir = src.WorkingDir
-	dst.SendUserMessage = src.SendUserMessage
-	dst.MaxIterations = src.MaxIterations
+	dst.ToolsApproved = toolsApproved
+	dst.SafetyPolicy = safetyPolicy
+	dst.PriorSafetyPolicy = priorSafetyPolicy
+	dst.HideToolResults = hideToolResults
+	dst.WorkingDir = workingDir
+	dst.SendUserMessage = sendUserMessage
+	dst.MaxIterations = maxIterations
 	// MaxConsecutiveToolCalls, MaxOldToolCallTokens and MaxToolResultTokens
 	// are safety / context rails that may be configured deliberately by the
 	// user or operator (consecutive-tool-call cutoff, old-tool-call
 	// truncation budget, per-tool-result cap). Dropping them on a fork or
 	// branch would silently make the new session behave differently from its
 	// parent. Clone() preserves them all, so do the same here.
-	dst.MaxConsecutiveToolCalls = src.MaxConsecutiveToolCalls
-	dst.MaxOldToolCallTokens = src.MaxOldToolCallTokens
-	dst.MaxToolResultTokens = src.MaxToolResultTokens
-	dst.Starred = src.Starred
-	dst.Permissions = src.Permissions.Clone()
-	dst.Attributes = src.AttributesSnapshot()
-	dst.AgentModelOverrides = cloneStringMap(src.AgentModelOverrides)
-	dst.CustomModelsUsed = slices.Clone(src.CustomModelsUsed)
-	dst.AttachedFiles = src.AttachedFilesSnapshot()
+	dst.MaxConsecutiveToolCalls = maxConsecutiveToolCalls
+	dst.MaxOldToolCallTokens = maxOldToolCallTokens
+	dst.MaxToolResultTokens = maxToolResultTokens
+	dst.Starred = starred
+	dst.Permissions = permissions
+	dst.Attributes = attributes
+	dst.AgentModelOverrides = agentModelOverrides
+	dst.CustomModelsUsed = customModelsUsed
+	dst.AttachedFiles = attachedFiles
 }
 
 // generateBranchTitle creates a title for a branched session based on the parent title.

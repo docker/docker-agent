@@ -2493,7 +2493,17 @@ func TestRuntime_StaleSessionMetadataClearedStateAndExtraHydration(t *testing.T)
 
 		after, err := store.GetSession(ctx, sess.ID)
 		require.NoError(t, err)
-		assert.NotContains(t, after.Attributes[session.ToolsetAttributeKey("root", "set")], "cleared_tool")
+		assert.Empty(t, after.Attributes[session.ToolsetAttributeKey("root", "set")])
+		assert.Empty(t, after.Attributes[session.ToolsetHistoryAttributeKey("root", "set")],
+			"store-side cleared history must not be resurrected from stale session")
+
+		forkAt1, err := session.ForkSession(after, 1)
+		require.NoError(t, err)
+		assert.Empty(t, forkAt1.Attributes[session.ToolsetAttributeKey("root", "set")],
+			"fork at equal-length message 1 must keep cleared toolset inactive")
+		forkAt2, err := session.ForkSession(after, 2)
+		require.NoError(t, err)
+		assert.Empty(t, forkAt2.Attributes[session.ToolsetAttributeKey("root", "set")])
 	})
 
 	t.Run("ExtraToolSets hydrate when joining scope already held without extras", func(t *testing.T) {
@@ -2744,5 +2754,255 @@ func TestRuntime_StaleSessionMetadataClearedStateAndExtraHydration(t *testing.T)
 		<-holderDone
 
 		assert.True(t, sawHelperExtra.Load(), "second already-hydrated agent (helper) must also hydrate ExtraToolSets")
+	})
+}
+
+// Saving a slash-command activation while the same *session.Session is having
+// messages appended concurrently must remain race-free under -race (#5054100972).
+func TestLocalRuntime_ConcurrentLiveAppendAndCommandSaveNoRace(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+
+	dt := deferred.New()
+	dt.AddSource(&describedStaticToolSet{
+		desc: "root-src",
+		list: []tools.Tool{
+			{Name: "root_cmd", Description: "root_cmd", Parameters: map[string]any{"type": "object"}},
+		},
+	}, true, nil)
+
+	root := agent.New("root", "test",
+		agent.WithModel(&captureToolsProvider{
+			stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+		}),
+		agent.WithToolSets(dt),
+		agent.WithCommands(types.Commands{
+			"activate_cmd": {Instruction: `!add_tool(name=root_cmd)`},
+		}),
+	)
+	rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root)),
+		WithSessionStore(store), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	sess := session.New(session.WithUserMessage("msg-1"), session.WithToolsApproved(true))
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 25 {
+			sess.AddMessage(&session.Message{Message: chat.Message{
+				Role:    chat.MessageRoleAssistant,
+				Content: "stream-chunk",
+			}})
+		}
+	})
+	var cmdOut string
+	wg.Go(func() {
+		cmdOut = ResolveSessionCommand(ctx, rt, sess, "/activate_cmd")
+	})
+	wg.Wait()
+
+	assert.Contains(t, cmdOut, "root_cmd")
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.Contains(t, reloaded.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_cmd")
+}
+
+// Verifies that:
+//  1. Concurrent DB updates to Permissions, SafetyPolicy, and AgentModelOverrides
+//     are preserved when RunStream starts from a stale snapshot.
+//  2. Caller mutations made immediately before RunStream (e.g. SetSafetyPolicy,
+//     WithMaxIterations) persist even without SetAttribute dirtying.
+//  3. Mid-run persistSessionWithSync (recordPromptAcceptance) keeps both concurrent
+//     DB Starred updates and committed deferred activations intact.
+func TestLocalRuntime_CallerVsConcurrentStoreMetadataColumnsAndMidRunSync(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("stale RunStream preserves DB Permissions SafetyPolicy and ModelOverrides while saving caller updates", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		ts := &setStatefulToolSet{}
+		root := agent.New("root", "test",
+			agent.WithModel(&captureToolsProvider{
+				stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+			}),
+			agent.WithToolSets(ts),
+		)
+		rt := durableRuntime(t, store, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithUserMessage("msg-1"), session.WithToolsApproved(true))
+		require.NoError(t, store.AddSession(ctx, sess))
+		staleSess, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+
+		freshRow, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		freshRow.AppendPermissionAllow("bash")
+		freshRow.SetAgentModelOverride("root", "openai/gpt-4o")
+		freshRow.SetSafetyPolicy(session.SafetyPolicyBalanced)
+		require.NoError(t, store.UpdateSession(ctx, freshRow))
+
+		// Caller explicitly narrows MaxIterations without touching Permissions/Models/Safety.
+		session.WithMaxIterations(5)(staleSess)
+
+		drain(rt.RunStream(ctx, staleSess))
+
+		after, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, 5, after.MaxIterations)
+		assert.Equal(t, session.SafetyPolicyBalanced, after.SafetyPolicy)
+		assert.Equal(t, map[string]string{"root": "openai/gpt-4o"}, after.AgentModelOverrides)
+		require.NotNil(t, after.Permissions)
+		assert.Contains(t, after.Permissions.Allow, "bash")
+	})
+
+	t.Run("mid-run recordPromptAcceptance keeps concurrent Starred and committed activations", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: "root-src",
+			list: []tools.Tool{{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+
+		m := &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().
+					AddToolCallName("call_1", deferred.ToolNameAddTool).
+					AddToolCallArguments("call_1", `{"name":"root_extra"}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build(),
+				newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+		root := agent.New("root", "test",
+			agent.WithModel(m),
+			agent.WithToolSets(dt),
+		)
+		rt := durableRuntime(t, store, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithOrigin(session.OriginAGUI), session.WithUserMessage("msg-1"), session.WithToolsApproved(true))
+		require.NoError(t, store.AddSession(ctx, sess))
+		// Star session concurrently in DB before RunStream/recordPromptAcceptance runs.
+		require.NoError(t, store.SetSessionStarred(ctx, sess.ID, true))
+
+		// Re-run persistSessionWithSync directly after add_tool committed on sess
+		// (mimicking mid-run recordPromptAcceptance / persistRoute after a slash command)
+		// to ensure neither Starred nor live-scope activations are dropped.
+		drain(rt.RunStream(ctx, sess))
+		after, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.True(t, after.Starred, "recordPromptAcceptance mid-run sync must keep concurrent Starred")
+		assert.Contains(t, after.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_extra",
+			"recordPromptAcceptance must not wipe live/committed toolset activations")
+
+		// Also verify persistSessionWithSync while a scope is live preserves both Starred and live toolset state.
+		cmdSess := after
+		require.NoError(t, rt.SetCurrentAgent(ctx, "root"))
+		_, err = rt.withSessionToolsetScope(ctx, cmdSess, root, func(scopedCtx context.Context) ([]tools.Tool, error) {
+			require.NoError(t, store.SetSessionStarred(ctx, cmdSess.ID, false))
+			cmdSess.SetAttribute("custom.route", "v1")
+			rt.persistSessionWithSync(scopedCtx, cmdSess, "custom attribute")
+			return nil, nil
+		})
+		require.NoError(t, err)
+
+		reloaded, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.False(t, reloaded.Starred, "persistSessionWithSync under live scope must preserve concurrent unstar")
+		assert.Equal(t, "v1", reloaded.Attributes["custom.route"])
+		assert.Contains(t, reloaded.Attributes[session.ToolsetAttributeKey("root", "deferred")], "root_extra")
+	})
+
+	t.Run("persistSessionWithSync syncs cleared store when fresh is shorter and bumps toolsetSaveSeq", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: "root-src",
+			list: []tools.Tool{
+				{Name: "root_old", Description: "root_old", Parameters: map[string]any{"type": "object"}},
+				{Name: "root_live", Description: "root_live", Parameters: map[string]any{"type": "object"}},
+			},
+		}, true, nil)
+		root := agent.New("root", "test",
+			agent.WithModel(&queueProvider{id: "test/mock-model"}),
+			agent.WithToolSets(dt),
+		)
+		rt := durableRuntime(t, store, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		key := session.ToolsetAttributeKey("root", "deferred")
+		histKey := session.ToolsetHistoryAttributeKey("root", "deferred")
+
+		// Store holds a shorter session (1 message) whose toolset state was explicitly cleared.
+		stored := session.New(session.WithOrigin(session.OriginAGUI), session.WithUserMessage("msg-1"))
+		require.NoError(t, store.AddSession(ctx, stored))
+
+		// Caller holds a stale longer copy (2 messages) with old toolset state still present,
+		// and no live scope is active: persistSessionWithSync must adopt store clear, not resurrect root_old.
+		staleSess := stored.Clone()
+		staleSess.AddMessage(session.UserMessage("unpersisted-msg-2"))
+		staleSess.SetToolsetState("root", "deferred", `[{"name":"root_old"}]`)
+
+		rt.persistSessionWithSync(ctx, staleSess, "route update")
+
+		afterStale, err := store.GetSession(ctx, stored.ID)
+		require.NoError(t, err)
+		assert.Empty(t, afterStale.Attributes[key], "must not resurrect cleared store state when fresh is shorter")
+		assert.Empty(t, afterStale.Attributes[histKey])
+
+		// With a live scope active while fresh is shorter than sess, live activations are snapshotted
+		// onto sess without resurrecting cleared store state, and toolsetSaveSeq is bumped.
+		liveSess := afterStale.Clone()
+		liveSess.AddMessage(session.UserMessage("live-turn-3"))
+		liveSess.SetToolsetState("root", "deferred", `[{"name":"root_old"}]`)
+		seqBefore := rt.toolsetSaveSeq.Load()
+		_, err = rt.withSessionToolsetScope(ctx, afterStale, root, func(scopedCtx context.Context) ([]tools.Tool, error) {
+			tl, listErr := dt.Tools(scopedCtx)
+			require.NoError(t, listErr)
+			for _, tool := range tl {
+				if tool.Name == deferred.ToolNameAddTool {
+					_, callErr := tool.Handler(scopedCtx, tools.ToolCall{
+						Function: tools.FunctionCall{Name: deferred.ToolNameAddTool, Arguments: `{"name":"root_live"}`},
+					}, nil)
+					require.NoError(t, callErr)
+				}
+			}
+			rt.persistSessionWithSync(scopedCtx, liveSess, "live sync")
+			return nil, nil
+		})
+		require.NoError(t, err)
+		assert.Greater(t, rt.toolsetSaveSeq.Load(), seqBefore)
+
+		afterLive, err := store.GetSession(ctx, stored.ID)
+		require.NoError(t, err)
+		assert.Contains(t, afterLive.Attributes[key], "root_live")
+		assert.NotContains(t, afterLive.Attributes[key], "root_old")
+
+		// Even when GetSession returns ErrNotFound, an active live scope still snapshots onto sess.
+		missing := session.New(session.WithUserMessage("missing-from-store"))
+		_, err = rt.withSessionToolsetScope(ctx, missing, root, func(scopedCtx context.Context) ([]tools.Tool, error) {
+			tl, listErr := dt.Tools(scopedCtx)
+			require.NoError(t, listErr)
+			for _, tool := range tl {
+				if tool.Name == deferred.ToolNameAddTool {
+					_, callErr := tool.Handler(scopedCtx, tools.ToolCall{
+						Function: tools.FunctionCall{Name: deferred.ToolNameAddTool, Arguments: `{"name":"root_live"}`},
+					}, nil)
+					require.NoError(t, callErr)
+				}
+			}
+			rt.persistSessionWithSync(scopedCtx, missing, "unsaved scope")
+			return nil, nil
+		})
+		require.NoError(t, err)
+		assert.Contains(t, missing.Attributes[key], "root_live")
 	})
 }

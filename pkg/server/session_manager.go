@@ -2506,7 +2506,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		return nil, nil, nil, err
 	}
 	currentAgent = agt.Name()
-	sess.MaxIterations = agt.MaxIterations()
+	session.WithMaxIterations(agt.MaxIterations())(sess)
 	sess.MaxConsecutiveToolCalls = agt.MaxConsecutiveToolCalls()
 	sess.MaxOldToolCallTokens = agt.MaxOldToolCallTokens()
 	sess.MaxToolResultTokens = agt.MaxToolResultTokens()

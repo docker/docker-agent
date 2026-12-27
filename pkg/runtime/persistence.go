@@ -36,8 +36,46 @@ func (r *LocalRuntime) recordPromptAcceptance(ctx context.Context, sess *session
 	if prompt == nil || ctx.Err() != nil || !sess.MarkPromptAccepted(prompt) {
 		return
 	}
-	r.persistMetadata(ctx, sess, "accepted prompt", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
+	r.persistSessionWithSync(ctx, sess, "accepted prompt")
+}
+
+// persistSessionWithSync updates sess in the store after syncing any concurrent
+// store metadata and toolset updates (serialized under saveMu when a scope is
+// live) so mid-run metadata writes do not overwrite Starred, Title, or slash
+// command activations saved after sess was read, while keeping live-scope
+// activations intact.
+func (r *LocalRuntime) persistSessionWithSync(ctx context.Context, sess *session.Session, what string) {
+	r.persistMetadata(ctx, sess, what, func(ctx context.Context, store session.Store) error {
+		entry := r.liveToolsetScope(sess.ID)
+		if entry != nil {
+			entry.saveMu.Lock()
+			defer entry.saveMu.Unlock()
+		}
+		var base *session.Session
+		if fresh, err := store.GetSession(ctx, sess.ID); err == nil && fresh != nil && fresh != sess {
+			sess.PreserveStoreMetadataFrom(fresh)
+			if fresh.ConversationLength() >= sess.ConversationLength() {
+				fresh.MergeToolsetHistoryFrom(sess)
+				_, attrs := fresh.ToolsetStateSnapshot()
+				sess.ReplaceToolsetAttributes(attrs)
+				base = fresh
+			} else {
+				_, attrs := fresh.ToolsetStateSnapshot()
+				sess.ReplaceToolsetAttributes(attrs)
+				base = sess
+			}
+		}
+		if entry != nil {
+			r.snapshotAgentToolsetStates(ctx, sess, base, r.teamAgents(), sess.ExtraToolSets, false)
+		}
+		if err := store.UpdateSession(ctx, sess); err != nil {
+			return err
+		}
+		sess.ClearDirtyState()
+		if entry != nil {
+			r.toolsetSaveSeq.Add(1)
+		}
+		return nil
 	})
 }
 

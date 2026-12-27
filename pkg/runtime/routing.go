@@ -153,9 +153,7 @@ func (r *LocalRuntime) saveRoute(ctx context.Context, sess *session.Session, rou
 }
 
 func (r *LocalRuntime) persistRoute(ctx context.Context, sess *session.Session) {
-	if err := r.sessionStore.UpdateSession(context.WithoutCancel(ctx), sess); err != nil {
-		slog.WarnContext(ctx, "Failed to persist the routing activation", "session_id", sess.ID, "error", err)
-	}
+	r.persistSessionWithSync(ctx, sess, "the routing activation")
 }
 
 // restartRouting starts a new invocation at the entry agent for input that

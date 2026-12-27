@@ -111,3 +111,62 @@ func TestMergeToolsetHistoryFrom_AuthoritativeTieBreakOnEqualAt(t *testing.T) {
 	assert.JSONEq(t, `[{"name":"early_tool"}]`, forkAt1.Attributes[stateKey],
 		"earlier distinct-At entry from other session must still be preserved")
 }
+
+// Concurrent mutations to SafetyPolicy, ToolsApproved, Permissions, and
+// AgentModelOverrides while BranchSession/ForkSession copies metadata must
+// be race-free under -race (copySessionMetadata locking).
+func TestBranchSession_ConcurrentMetadataMutationsNoRace(t *testing.T) {
+	t.Parallel()
+
+	sess := New(WithUserMessage("hello"))
+	sess.SetToolsetState("root", "deferred", `[{"name":"t1"}]`)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 40 {
+			sess.SetSafetyPolicy(SafetyPolicyBalanced)
+			sess.ToggleYolo()
+			sess.AppendPermissionAllow("bash")
+			sess.SetAgentModelOverride("root", "openai/gpt-4o")
+			sess.SetAttribute("daw.k", "v")
+		}
+	}()
+
+	for range 20 {
+		forked, err := ForkSession(sess, 1)
+		require.NoError(t, err)
+		assert.JSONEq(t, `[{"name":"t1"}]`, forked.Attributes[ToolsetAttributeKey("root", "deferred")])
+	}
+	<-done
+}
+
+func TestOptsDirtyTrackingAndCloneRouteAgent(t *testing.T) {
+	t.Parallel()
+
+	fresh := New(
+		WithToolsApproved(true),
+		WithSafetyPolicy(SafetyPolicyAutonomous),
+		WithPermissions(&PermissionsConfig{Allow: []string{"bash"}}),
+		WithAttributes(map[string]string{"store.only": "from-store", "custom": "old"}),
+	)
+
+	caller := New(
+		WithSafetyPolicy(SafetyPolicyBalanced),
+		WithToolsApproved(false),
+		WithPermissions(&PermissionsConfig{Deny: []string{"rm"}}),
+		WithAttributes(map[string]string{"custom": "new"}),
+	)
+	caller.SetRouteAgent("worker")
+
+	cloned := caller.Clone()
+	assert.Equal(t, "worker", cloned.RouteAgent())
+
+	cloned.PreserveStoreMetadataFrom(fresh)
+	assert.Equal(t, SafetyPolicyBalanced, cloned.SafetyPolicy)
+	assert.False(t, cloned.ToolsApproved)
+	require.NotNil(t, cloned.Permissions)
+	assert.Equal(t, []string{"rm"}, cloned.Permissions.Deny)
+	assert.Equal(t, "new", cloned.Attributes["custom"])
+	assert.Equal(t, "from-store", cloned.Attributes["store.only"])
+}

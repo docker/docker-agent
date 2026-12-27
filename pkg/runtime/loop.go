@@ -204,20 +204,13 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	// session was read.
 	agents := r.teamAgents()
 	fresh, freshSeq := r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, agents, resume != nil)
-	persistRoot := func(changed bool) error {
-		// When fresh was loaded from store on a non-resumed stream, the session row
-		// already exists; persist only runtime-managed toolset attributes so a stale
-		// caller snapshot cannot overwrite concurrent Starred/Title/daw.* metadata.
-		if resume == nil && fresh != nil {
-			if changed {
-				r.persistMetadata(ctx, sess, "session", func(ctx context.Context, _ session.Store) error {
-					return r.persistToolsetAttributes(ctx, sess)
-				})
-			}
-			return nil
-		}
+	persistRoot := func(bool) error {
 		r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-			return store.UpdateSession(ctx, sess)
+			if err := store.UpdateSession(ctx, sess); err != nil {
+				return err
+			}
+			sess.ClearDirtyState()
+			return nil
 		})
 		return nil
 	}
