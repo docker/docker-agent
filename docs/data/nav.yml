@@ -209,6 +209,8 @@
       url: /providers/deepseek/
     - title: Docker Model Runner
       url: /providers/dmr/
+    - title: DropRouter
+      url: /providers/droprouter/
     - title: Fireworks AI
       url: /providers/fireworks/
     - title: Fluence
