@@ -38,7 +38,7 @@ func TestGetMessagesMaxOldToolCallTokensPositiveTruncatesOldContent(t *testing.T
 
 	messages := s.GetMessages(agent.New("test-agent", "test instruction"))
 
-	assert.Equal(t, toolContentPlaceholder, toolResultContent(t, messages, "old"))
+	assert.Equal(t, chat.ToolContentPlaceholder, toolResultContent(t, messages, "old"))
 	assert.Equal(t, newResult, toolResultContent(t, messages, "new"))
 }
 

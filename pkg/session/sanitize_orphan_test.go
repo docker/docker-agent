@@ -55,7 +55,7 @@ func TestSanitizeToolCalls_DropsOrphanedToolResult(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "thanks, now resume"},
 	}
 
-	out := sanitizeToolCalls(reconstructed)
+	out := chat.SanitizeToolCalls(reconstructed)
 
 	// The orphaned tool result must be gone, leaving a Bedrock-valid sequence.
 	assertToolPairingInvariant(t, out)
@@ -76,7 +76,7 @@ func TestSanitizeToolCalls_KeepsMissingResultBalanced(t *testing.T) {
 		// result missing
 		{Role: chat.MessageRoleUser, Content: "next"},
 	}
-	out := sanitizeToolCalls(messages)
+	out := chat.SanitizeToolCalls(messages)
 	assertToolPairingInvariant(t, out) // synthetic result injected
 }
 
@@ -97,7 +97,7 @@ func TestSanitizeToolCalls_DropsDuplicateToolResult(t *testing.T) {
 		{Role: chat.MessageRoleUser, Content: "next"},
 	}
 
-	out := sanitizeToolCalls(messages)
+	out := chat.SanitizeToolCalls(messages)
 
 	assertToolPairingInvariant(t, out)
 
