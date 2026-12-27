@@ -78,6 +78,21 @@ func ResolveSessionID(ctx context.Context, store Store, ref string) (string, err
 	return summaries[index].ID, nil
 }
 
+type titlesOnlyKey struct{}
+
+// GetSessionTitles requests unordered top-level titles so in-memory stores can skip counting messages.
+func GetSessionTitles(ctx context.Context, store Store) ([]string, error) {
+	summaries, err := store.GetSessionSummaries(context.WithValue(ctx, titlesOnlyKey{}, true))
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]string, len(summaries))
+	for index, summary := range summaries {
+		titles[index] = summary.Title
+	}
+	return titles, nil
+}
+
 // Summary contains lightweight session metadata for listing purposes.
 // This is used instead of loading full Session objects with all messages.
 type Summary struct {
@@ -223,10 +238,15 @@ func (s *InMemorySessionStore) GetSessions(_ context.Context) ([]*Session, error
 	return sessions, nil
 }
 
-func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary, error) {
+func (s *InMemorySessionStore) GetSessionSummaries(ctx context.Context) ([]Summary, error) {
+	titlesOnly, _ := ctx.Value(titlesOnlyKey{}).(bool)
 	summaries := make([]Summary, 0, s.sessions.Length())
 	s.sessions.Range(func(_ string, value *Session) bool {
 		if value.ParentID != "" {
+			return true
+		}
+		if titlesOnly {
+			summaries = append(summaries, Summary{ID: value.ID, Title: value.TitleSnapshot()})
 			return true
 		}
 		_, _, cost := value.TokensAndCost()
@@ -242,6 +262,9 @@ func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary
 		})
 		return true
 	})
+	if titlesOnly {
+		return summaries, nil
+	}
 	slices.SortFunc(summaries, func(a, b Summary) int {
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
