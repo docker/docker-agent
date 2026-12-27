@@ -42,6 +42,7 @@ var modelsDevAbsentProviders = map[string]bool{
 	"morse":                 true, // Morse model IDs come from its own /v1/models endpoint, not models.dev.
 	"uncensoredlabs":        true, // UncensoredLabs model IDs come from its own /v1/models endpoint, not models.dev.
 	"lunomi":                true, // Lunomi model IDs come from its own /v1/models endpoint, not models.dev.
+	"droprouter":            true, // DropRouter model IDs come from its own /v1/models endpoint, not models.dev.
 	"airub":                 true, // airub model IDs come from its own /v1/models endpoint, not models.dev.
 	"bf16":                  true, // bf16.ai model IDs come from its own /v1/models endpoint, not models.dev.
 	"niceai":                true, // NiceAI model IDs come from its own /v1/models endpoint, not models.dev.
