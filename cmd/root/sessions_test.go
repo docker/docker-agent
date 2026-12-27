@@ -78,27 +78,25 @@ func TestSessionsDiffCmd_FlagsAreRegistered(t *testing.T) {
 // diffFixture builds a real store with two sessions whose behaviour differs.
 func diffFixture(t *testing.T) (string, *session.Session, *session.Session) {
 	t.Helper()
+	return diffFixtureWithMessages(t, replaySession("read_file").Messages, replaySession("shell").Messages)
+}
+
+func diffFixtureWithMessages(t *testing.T, first, second []session.Item) (string, *session.Session, *session.Session) {
+	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "s.db")
 	store, err := sqlitestore.New(t.Context(), dbPath)
 	require.NoError(t, err)
 
-	mk := func(id, toolName string, created time.Time) *session.Session {
-		s := &session.Session{ID: id, CreatedAt: created, Messages: []session.Item{
-			{Message: &session.Message{Message: chat.Message{
-				Role: chat.MessageRoleAssistant,
-				ToolCalls: []tools.ToolCall{
-					{Function: tools.FunctionCall{Name: toolName, Arguments: "{}"}},
-				},
-			}}},
-		}}
+	mk := func(id string, messages []session.Item, created time.Time) *session.Session {
+		s := &session.Session{ID: id, CreatedAt: created, Messages: messages}
 		require.NoError(t, store.AddSession(t.Context(), s))
 		return s
 	}
 
 	now := time.Now()
-	a := mk("aaaaaaaa11111111", "read_file", now.Add(-2*time.Hour))
-	b := mk("bbbbbbbb22222222", "shell", now.Add(-time.Hour))
+	a := mk("aaaaaaaa11111111", first, now.Add(-2*time.Hour))
+	b := mk("bbbbbbbb22222222", second, now.Add(-time.Hour))
 	require.NoError(t, store.Close())
 
 	return dbPath, a, b
@@ -137,6 +135,40 @@ func TestSessionsDiff_FailOnDivergence(t *testing.T) {
 	require.Error(t, err, "with the flag a divergence must exit non-zero")
 	assert.Contains(t, err.Error(), "diverged")
 	assert.Contains(t, out, "First divergence")
+}
+
+func TestSessionsDiff_Retry(t *testing.T) {
+	t.Parallel()
+
+	final := func() session.Item {
+		return session.Item{Message: &session.Message{AgentName: "root", Message: chat.Message{
+			Role: chat.MessageRoleAssistant, Content: "FINALOK", FinishReason: chat.FinishReasonStop,
+		}}}
+	}
+	draft := session.Item{Message: &session.Message{AgentName: "root", Message: chat.Message{
+		Role: chat.MessageRoleAssistant, Content: "HALFOLD", MessageID: "m1",
+	}}}
+	retry := final()
+	retry.Message.Message.MessageID = "m2"
+	retry.Message.Message.RetryOf = "m1"
+
+	dbPath, _, _ := diffFixtureWithMessages(t, []session.Item{final(), final()}, []session.Item{draft, retry, final()})
+	out, err := runSessionsDiff(t, dbPath, "json", "true", "fail-on-divergence", "true")
+	require.NoError(t, err, out)
+	assert.JSONEq(t, `{"turns_a":2,"turns_b":2,"turns_matched":2}`, out)
+
+	dbPath, _, _ = diffFixtureWithMessages(t,
+		[]session.Item{final(), replaySession("read_file").Messages[0]},
+		[]session.Item{draft, retry, replaySession("shell").Messages[0]},
+	)
+	out, err = runSessionsDiff(t, dbPath, "json", "true", "fail-on-divergence", "true")
+	require.ErrorContains(t, err, "diverged")
+	var result replay.Result
+	require.NoError(t, json.Unmarshal([]byte(out), &result))
+	require.NotNil(t, result.Divergence)
+	assert.Equal(t, replay.KindToolCalls, result.Divergence.Kind)
+	assert.Equal(t, 1, result.Divergence.TurnIndex)
+	assert.Equal(t, 2, result.TurnsB)
 }
 
 // References go through ResolveSessionID like every other session command, so

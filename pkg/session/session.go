@@ -207,10 +207,19 @@ func (si *Item) IsMessage() bool {
 // ConversationItems is the history used to index summaries and instruction updates.
 // It omits superseded attempts and empty retry records without modifying items.
 func ConversationItems(items []Item) []Item {
+	return conversationItems(items, false)
+}
+
+// ReplayItems keeps completed empty retries so turn counts do not depend on prose.
+func ReplayItems(items []Item) []Item {
+	return conversationItems(items, true)
+}
+
+func conversationItems(items []Item, keepCompletedEmpty bool) []Item {
 	var retries StreamRetryHistory
 	var skipped []int
 	for i, item := range slices.Backward(items) {
-		if item.IsMessage() && retries.Skip(&item.Message.Message) {
+		if item.IsMessage() && retries.skip(&item.Message.Message, keepCompletedEmpty) {
 			skipped = append(skipped, i)
 		}
 	}
