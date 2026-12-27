@@ -195,7 +195,7 @@ tasks:
     cmds:
       - task: test-ci
         vars:
-          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
+          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/lsp/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
 
   check-tag-variants:
     desc: Run tests for optional build-tag variants (no hook templates, no JS expansion)

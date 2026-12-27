@@ -49,13 +49,13 @@ func TestSidebar_TitleEditPreservesInput(t *testing.T) {
 
 	// Set initial title by simulating session load
 	m := sb.(*model)
-	m.sessionTitle = "Original Title"
+	m.title.title = "Original Title"
 
 	// Begin editing - should populate input with current title
 	sb.BeginTitleEdit()
 
 	// The input should have the original title
-	assert.Equal(t, "Original Title", m.titleInput.Value())
+	assert.Equal(t, "Original Title", m.title.input.Value())
 
 	// Commit should return the title
 	title := sb.CommitTitleEdit()
@@ -71,17 +71,17 @@ func TestSidebar_TitleEditCancelRestoresOriginal(t *testing.T) {
 
 	// Set initial title
 	m := sb.(*model)
-	m.sessionTitle = "Original Title"
+	m.title.title = "Original Title"
 
 	// Begin editing
 	sb.BeginTitleEdit()
 
 	// Simulate typing a new title
-	m.titleInput.SetValue("New Title")
+	m.title.input.SetValue("New Title")
 
 	// Cancel should not change the session title
 	sb.CancelTitleEdit()
-	assert.Equal(t, "Original Title", m.sessionTitle, "cancel should preserve original title")
+	assert.Equal(t, "Original Title", m.title.title, "cancel should preserve original title")
 }
 
 func TestSidebar_HandleClickType(t *testing.T) {
@@ -103,8 +103,8 @@ func TestSidebar_HandleClickType(t *testing.T) {
 	assert.Equal(t, ClickStar, result, "click on star area should return ClickStar")
 
 	// Set up a title with titleGenerated=true so ClickTitle can be returned
-	m.sessionTitle = "Hi"
-	m.titleGenerated = true
+	m.title.title = "Hi"
+	m.title.generated = true
 
 	// Click anywhere on the title area (after star) should return ClickTitle
 	// Star "☆ " = 2 chars, so title area starts at position 2
@@ -130,10 +130,10 @@ func TestSidebar_TitleRegenerating(t *testing.T) {
 	sb := New(animation.NewRuntime(), t.Context(), sessionState)
 
 	m := sb.(*model)
-	m.sessionTitle = "Original Title"
+	m.title.title = "Original Title"
 
 	// Initially not regenerating
-	assert.False(t, m.titleRegenerating, "should not be regenerating initially")
+	assert.False(t, m.title.regenerating, "should not be regenerating initially")
 	assert.False(t, m.needsSpinner(), "should not need spinner initially")
 
 	// Start regenerating. The spinner registers with the shared animation
@@ -142,13 +142,13 @@ func TestSidebar_TitleRegenerating(t *testing.T) {
 	// registration instead: parallel tests may hold coordinator
 	// registrations of their own.
 	_ = sb.SetTitleRegenerating(true)
-	assert.True(t, m.titleRegenerating, "should be regenerating after SetTitleRegenerating(true)")
+	assert.True(t, m.title.regenerating, "should be regenerating after SetTitleRegenerating(true)")
 	assert.True(t, m.needsSpinner(), "should need spinner when regenerating")
 	assert.True(t, m.spinnerActive, "should register the spinner")
 
 	// Stop regenerating
 	cmd := sb.SetTitleRegenerating(false)
-	assert.False(t, m.titleRegenerating, "should not be regenerating after SetTitleRegenerating(false)")
+	assert.False(t, m.title.regenerating, "should not be regenerating after SetTitleRegenerating(false)")
 	assert.False(t, m.needsSpinner(), "should not need spinner after stopping regeneration")
 	assert.Nil(t, cmd, "should return nil command when stopping")
 }
@@ -162,14 +162,14 @@ func TestSidebar_HandleClickType_WrappedTitle_Collapsed(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 
 	// Set a narrow width that will cause wrapping
 	m.width = 10
 
 	// Use a title long enough to wrap: "☆ " (2) + "LongTitle" (9) + " ✎" (2) = 13 chars
-	m.sessionTitle = "LongTitle"
+	m.title.title = "LongTitle"
 
 	paddingLeft := m.layoutCfg.PaddingLeft // 1
 
@@ -199,14 +199,14 @@ func TestSidebar_HandleClickType_WrappedTitle_Vertical(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeVertical
 
 	// Set a narrow width that will cause wrapping
 	m.width = 10
 
 	// Use a title long enough to wrap
-	m.sessionTitle = "LongTitle"
+	m.title.title = "LongTitle"
 
 	paddingLeft := m.layoutCfg.PaddingLeft // 1
 
@@ -237,14 +237,14 @@ func TestSidebar_HandleClickType_NoWrap(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeVertical
 
 	// Use a wide enough width that title won't wrap
 	m.width = 50
 
 	// Short title that won't wrap
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 
 	paddingLeft := m.layoutCfg.PaddingLeft
 
@@ -270,10 +270,10 @@ func TestSidebar_HandleClickType_WorkingDir_Vertical(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeVertical
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = "~/projects/myapp"
 
 	paddingLeft := m.layoutCfg.PaddingLeft
@@ -304,10 +304,10 @@ func TestSidebar_HandleClickType_WorkingDir_Collapsed(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = "~/projects/myapp"
 
 	paddingLeft := m.layoutCfg.PaddingLeft
@@ -334,10 +334,10 @@ func TestSidebar_HandleClickType_HiddenPath_Vertical(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeVertical
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = "~/projects/myapp"
 	m.SetSectionVisibility(SectionVisibility{HideSessionPath: true})
 
@@ -361,10 +361,10 @@ func TestSidebar_HandleClickType_HiddenPath_Collapsed(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
+	m.title.generated = true
 	m.mode = ModeCollapsed
 	m.width = 50
-	m.sessionTitle = "Hi"
+	m.title.title = "Hi"
 	m.workingDirectory = "~/projects/myapp"
 	m.SetSectionVisibility(SectionVisibility{HideSessionPath: true})
 
@@ -405,7 +405,7 @@ func TestSidebar_TitleEditRollbackAndManualProtection(t *testing.T) {
 
 	// Unversioned/auto event must not overwrite restored manual title.
 	sb.Update(runtime.SessionTitle(sess.ID, "Auto Overwrite"))
-	assert.Equal(t, "Legacy Manual", m.sessionTitle)
+	assert.Equal(t, "Legacy Manual", m.title.title)
 
 	// Optimistic edit rollback must restore a newer confirmed refinement that
 	// arrived while the edit was pending.
@@ -414,7 +414,7 @@ func TestSidebar_TitleEditRollbackAndManualProtection(t *testing.T) {
 	m2 := sb2.(*model)
 	sb2.Update(runtime.SessionTitleVersioned(sess2.ID, "Auto V1", 1, session.TitleSourceAuto))
 	sb2.BeginTitleEdit()
-	m2.titleInput.SetValue("User Typo")
+	m2.title.input.SetValue("User Typo")
 	committed := sb2.CommitTitleEdit()
 	assert.Equal(t, "User Typo", committed)
 	editID := sb2.PendingTitleEditID()
@@ -423,13 +423,13 @@ func TestSidebar_TitleEditRollbackAndManualProtection(t *testing.T) {
 	// Auto V2 arrives while optimistic edit is in flight: display stays pinned,
 	// rollback target advances to Auto V2.
 	sb2.Update(runtime.SessionTitleVersioned(sess2.ID, "Auto V2", 2, session.TitleSourceAuto))
-	assert.Equal(t, "User Typo", m2.sessionTitle)
+	assert.Equal(t, "User Typo", m2.title.title)
 
 	sb2.RollbackTitleEdit(editID)
-	assert.Equal(t, "Auto V2", m2.sessionTitle)
+	assert.Equal(t, "Auto V2", m2.title.title)
 	assert.Zero(t, sb2.PendingTitleEditID())
 
 	// Sub-session StreamStartedEvent must not rearm the title spinner.
 	sb2.Update(runtime.StreamStarted("child", "worker"))
-	assert.False(t, m2.titleRegenerating)
+	assert.False(t, m2.title.regenerating)
 }

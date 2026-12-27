@@ -71,7 +71,7 @@ func TestRunAgentLoopForwardsEvents(t *testing.T) {
 	}
 	var content []string
 	var calls []ToolCallReference
-	err := runAgentLoop(t.Context(), runner, sess, agentEmit{
+	_, err := runAgentLoop(t.Context(), runner, sess, agentEmit{
 		onContent:  func(delta string) { content = append(content, delta) },
 		onToolCall: func(call ToolCallReference) { calls = append(calls, call) },
 	})
@@ -91,7 +91,8 @@ func TestRunAgentLoopRespondsToInteraction(t *testing.T) {
 		&runtime.MaxIterationsReachedEvent{},
 	}, elicitationErr: errors.New("response failed")}
 
-	require.NoError(t, runAgentLoop(t.Context(), runner, session.New(), agentEmit{}))
+	_, err := runAgentLoop(t.Context(), runner, session.New(), agentEmit{})
+	require.NoError(t, err)
 	assert.Equal(t, []runtime.ResumeRequest{runtime.ResumeApprove(), runtime.ResumeReject("")}, runner.resumes)
 	assert.Equal(t, tools.ElicitationActionDecline, runner.elicitationReply)
 	assert.Nil(t, runner.elicitationData)
@@ -109,7 +110,7 @@ func TestRunAgentLoopDrainsAfterErrorsAndCancellation(t *testing.T) {
 		runtime.AgentChoice("root", "session", "drained"),
 	}}
 	var content []string
-	err := runAgentLoop(ctx, runner, session.New(), agentEmit{onContent: func(delta string) {
+	_, err := runAgentLoop(ctx, runner, session.New(), agentEmit{onContent: func(delta string) {
 		content = append(content, delta)
 		cancel()
 	}})

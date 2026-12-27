@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
+	"github.com/docker/docker-agent/pkg/sqliteutil"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
@@ -618,7 +620,7 @@ func TestContinueStreamGivesUpARunThatKeepsDying(t *testing.T) {
 	// Every earlier attempt to take the run up died at the same step, and
 	// the last one left the session ahead of its conversation.
 	for range maxRunCrashes - 1 {
-		_, err := store.(session.RunStore).ResumeRun(t.Context(), sessionID)
+		_, err := store.(session.RunStore).ResumeRun(t.Context(), sessionID, nil)
 		require.NoError(t, err)
 	}
 	require.NoError(t, store.UpdateSessionTokens(t.Context(), sessionID, 10, 5, 0))
@@ -634,6 +636,180 @@ func TestContinueStreamGivesUpARunThatKeepsDying(t *testing.T) {
 	input, output := left.Usage()
 	assert.EqualValues(t, 9000, input, "the session is left as it stood at the run's last finished step")
 	assert.EqualValues(t, 400, output)
+}
+
+// storeWithDB is a durable store along with its database, for what the store
+// has no way to do or to show.
+func storeWithDB(t *testing.T) (session.Store, *sql.DB) {
+	t.Helper()
+	db, err := sqliteutil.OpenDB(t.Context(), filepath.Join(t.TempDir(), "session.db"))
+	require.NoError(t, err)
+	store, err := session.NewSQLiteSessionStoreFromDB(t.Context(), db)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store, db
+}
+
+// setCheckpoint replaces what a run's record says, and nothing else: SaveRun
+// would move the record's place in the transcript and reset its crashes.
+func setCheckpoint(t *testing.T, db *sql.DB, sessionID string, data []byte) {
+	t.Helper()
+	_, err := db.ExecContext(t.Context(), `UPDATE session_runs SET checkpoint = ? WHERE session_id = ?`, string(data), sessionID)
+	require.NoError(t, err)
+}
+
+// queryRows returns all the rows a query finds.
+func queryRows(t *testing.T, db *sql.DB, query string) [][]any {
+	t.Helper()
+	rows, err := db.QueryContext(t.Context(), query)
+	require.NoError(t, err)
+	defer rows.Close()
+	columns, err := rows.Columns()
+	require.NoError(t, err)
+	var all [][]any
+	for rows.Next() {
+		row, into := make([]any, len(columns)), make([]any, len(columns))
+		for i := range row {
+			into[i] = &row[i]
+		}
+		require.NoError(t, rows.Scan(into...))
+		all = append(all, row)
+	}
+	require.NoError(t, rows.Err())
+	return all
+}
+
+// unreadableRun is a run that died twice at its model step and was then cut
+// off there once more, leaving half an answer and a sub-session.
+type unreadableRun struct {
+	store     session.Store
+	db        *sql.DB
+	sessionID string
+	childID   string
+	suspended bool
+	// readable is the checkpoint the record held before it was replaced by
+	// one that cannot be read.
+	readable []byte
+}
+
+// forEachUnreadableRun runs test for a suspended and for a crashed run, with
+// each kind of checkpoint this version cannot read.
+func forEachUnreadableRun(t *testing.T, test func(t *testing.T, run unreadableRun)) {
+	t.Helper()
+	altered := func(alter func(*checkpoint)) func(*testing.T, checkpoint) []byte {
+		return func(t *testing.T, cp checkpoint) []byte {
+			t.Helper()
+			alter(&cp)
+			data, err := json.Marshal(cp)
+			require.NoError(t, err)
+			return data
+		}
+	}
+	checkpoints := []struct {
+		name string
+		from func(*testing.T, checkpoint) []byte
+	}{
+		{"garbage", func(*testing.T, checkpoint) []byte { return []byte("not json") }},
+		{"newer version", altered(func(cp *checkpoint) { cp.Version++ })},
+		{"unknown phase", altered(func(cp *checkpoint) { cp.Phase = "dreaming" })},
+	}
+	for _, suspended := range []bool{true, false} {
+		for _, unreadable := range checkpoints {
+			t.Run(fmt.Sprintf("%s, suspended=%t", unreadable.name, suspended), func(t *testing.T) {
+				t.Parallel()
+				ctx := t.Context()
+				store, db := storeWithDB(t)
+				runs := store.(session.RunStore)
+				sessionID := leftAt(t, store, checkpoint{Phase: phaseModel})
+				for range 2 {
+					_, err := runs.ResumeRun(ctx, sessionID, nil)
+					require.NoError(t, err)
+				}
+				_, err := store.AddMessage(ctx, sessionID, rootSaid("The answer is"))
+				require.NoError(t, err)
+				child := session.New(session.WithParentID(sessionID), session.WithUserMessage("help"))
+				require.NoError(t, store.AddSubSession(ctx, sessionID, child))
+				if suspended {
+					require.NoError(t, runs.SuspendRun(ctx, sessionID))
+				}
+				readable := recordedRuns(t, store)[0].Checkpoint
+				setCheckpoint(t, db, sessionID, unreadable.from(t, standsAt(t, store)))
+
+				test(t, unreadableRun{
+					store: store, db: db, sessionID: sessionID, childID: child.ID,
+					suspended: suspended, readable: readable,
+				})
+			})
+		}
+	}
+}
+
+func TestContinueStreamLeavesARunItCannotReadAsItWas(t *testing.T) {
+	t.Parallel()
+	forEachUnreadableRun(t, func(t *testing.T, run unreadableRun) {
+		t.Helper()
+		type contents struct {
+			runs, items   [][]any
+			parent, child *session.Session
+		}
+		snapshot := func() contents {
+			parent, err := run.store.GetSession(t.Context(), run.sessionID)
+			require.NoError(t, err)
+			child, err := run.store.GetSession(t.Context(), run.childID)
+			require.NoError(t, err)
+			return contents{
+				runs:   queryRows(t, run.db, `SELECT session_id, checkpoint, items, suspended, crashes FROM session_runs`),
+				items:  queryRows(t, run.db, `SELECT id, session_id, position, item_type, message_json, subsession_id FROM session_items ORDER BY id`),
+				parent: parent,
+				child:  child,
+			}
+		}
+		crashes := -1
+		model := &transcriptProvider{answer: func(context.Context) chat.MessageStream {
+			crashes = recordedRuns(t, run.store)[0].Crashes
+			return newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build()
+		}}
+		rt := durableRuntime(t, run.store, rootAgent(model))
+		before := snapshot()
+
+		for range maxRunCrashes + 1 {
+			_, events, err := rt.ContinueStream(t.Context(), run.sessionID)
+			require.Error(t, err)
+			assert.Nil(t, events)
+			require.Equal(t, before, snapshot())
+		}
+		assert.Empty(t, model.received())
+
+		setCheckpoint(t, run.db, run.sessionID, run.readable)
+		continued(t, rt, run.sessionID)
+
+		wantCrashes := 3
+		if run.suspended {
+			wantCrashes = 2
+		}
+		assert.Equal(t, wantCrashes, crashes, "the refused attempts do not count")
+		requests := model.received()
+		require.Len(t, requests, 1)
+		assert.Equal(t, []string{"user: build it"}, sent(requests[0]))
+		assert.Equal(t, []string{"user: build it", "assistant: done"}, stored(t, run.store, run.sessionID))
+		_, err := run.store.GetSession(t.Context(), run.childID)
+		require.ErrorIs(t, err, session.ErrNotFound)
+		assert.Empty(t, recordedRuns(t, run.store))
+	})
+}
+
+func TestDiscardRunRemovesARunItCannotRead(t *testing.T) {
+	t.Parallel()
+	forEachUnreadableRun(t, func(t *testing.T, run unreadableRun) {
+		t.Helper()
+
+		require.NoError(t, durableRuntime(t, run.store, rootAgent(&transcriptProvider{})).DiscardRun(t.Context(), run.sessionID))
+
+		assert.Empty(t, recordedRuns(t, run.store))
+		assert.Equal(t, []string{"user: build it"}, stored(t, run.store, run.sessionID))
+		_, err := run.store.GetSession(t.Context(), run.childID)
+		require.ErrorIs(t, err, session.ErrNotFound)
+	})
 }
 
 func TestContinueStreamOfASessionWithoutARun(t *testing.T) {

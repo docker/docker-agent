@@ -64,6 +64,20 @@ func (cs *Chats) prompt(m ahptypes.Message) (*session.Message, error) {
 	return session.UserMessage(content, parts...), nil
 }
 
+func queuedPromptBytes(prompt *session.Message) int64 {
+	// Allow for the message, map entry, and parts even when the payload is empty.
+	const messageOverhead, partOverhead = 512, 256
+	m := &prompt.Message
+	size := int64(messageOverhead) + int64(len(m.Content)) + int64(cap(m.MultiContent))*partOverhead
+	for _, part := range m.MultiContent {
+		if doc := part.Document; doc != nil {
+			size += int64(len(doc.Name)) + int64(len(doc.MimeType)) +
+				int64(len(doc.Source.InlineText)) + int64(cap(doc.Source.InlineData))
+		}
+	}
+	return size
+}
+
 // document validates attached content as a chat document; a note on what
 // was changed, such as a resized image, joins the texts.
 func document(name, contentType string, data []byte, texts *[]string) (chat.MessagePart, error) {

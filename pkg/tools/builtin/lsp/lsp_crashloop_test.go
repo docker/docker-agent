@@ -34,6 +34,10 @@ func TestMain(m *testing.M) {
 		runFakeCrashingLSPServer(logPath)
 		return // unreachable: runFakeCrashingLSPServer always calls os.Exit.
 	}
+	if mode := os.Getenv(unresponsiveLSPServerEnv); mode != "" {
+		runUnresponsiveLSPServer(mode)
+		return
+	}
 	os.Exit(m.Run())
 }
 

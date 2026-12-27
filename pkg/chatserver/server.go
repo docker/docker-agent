@@ -37,6 +37,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/echolog"
 	"github.com/docker/docker-agent/pkg/httpsec"
@@ -440,18 +441,27 @@ func (s *server) commitConversation(id string, sess *session.Session, runErr err
 	s.conversations.Put(id, sess)
 }
 
+func completionFinishReason(reason chat.FinishReason) string {
+	if reason == chat.FinishReasonLength {
+		return "length"
+	}
+	return "stop"
+}
+
 // chatCompletion runs the agent to completion and replies with one
 // non-streaming OpenAI ChatCompletion object. Response fields are captured
 // before finish commits the run and releases its runtime and conversation.
 // Transport errors do not roll back a successful run.
 func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.Session, model string, finish func(error)) {
+	start := sess.ItemCount()
 	var toolCalls []ToolCallReference
 	emit := agentEmit{
 		onToolCall: func(tc ToolCallReference) {
 			toolCalls = append(toolCalls, tc)
 		},
 	}
-	if err := runAgentLoop(c.Request().Context(), rt, sess, emit); err != nil {
+	reason, err := runAgentLoop(c.Request().Context(), rt, sess, emit)
+	if err != nil {
 		message := fmt.Sprintf("agent execution failed: %v", err)
 		finish(err)
 		_ = writeError(c, http.StatusInternalServerError, message)
@@ -467,10 +477,10 @@ func (s *server) chatCompletion(c echo.Context, rt runtimeRunner, sess *session.
 			Index: 0,
 			Message: ChatCompletionMessage{
 				Role:      "assistant",
-				Content:   sess.GetLastAssistantMessageContent(),
+				Content:   completionContent(sess.MessagesSnapshotFrom(start)),
 				ToolCalls: toolCalls,
 			},
-			FinishReason: "stop",
+			FinishReason: completionFinishReason(reason),
 		}},
 		Usage: sessionUsage(sess),
 	}
@@ -503,14 +513,14 @@ func (s *server) streamChatCompletion(c echo.Context, rt runtimeRunner, sess *se
 			stream.send(ChatCompletionStreamDelta{ToolCalls: []ToolCallReference{tc}}, "")
 		},
 	}
-	runErr := runAgentLoop(c.Request().Context(), rt, sess, emit)
+	reason, runErr := runAgentLoop(c.Request().Context(), rt, sess, emit)
 	var usage *ChatCompletionUsage
 	if includeUsage {
 		usage = sessionUsage(sess)
 	}
 	finish(runErr)
 
-	finishReason := "stop"
+	finishReason := completionFinishReason(reason)
 	if runErr != nil {
 		stream.sendError(runErr)
 		finishReason = "error"

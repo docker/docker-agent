@@ -1,6 +1,8 @@
 package v4
 
 import (
+	"errors"
+
 	"github.com/goccy/go-yaml"
 
 	"github.com/docker/docker-agent/pkg/config/types"
@@ -42,7 +44,10 @@ func upgradeIfNeeded(c any, raw []byte) (any, error) {
 	}
 
 	for _, agent := range original.Agents {
-		name := agent.Key.(string)
+		name, ok := agent.Key.(string)
+		if !ok {
+			return nil, errors.New("agent name must be a string")
+		}
 
 		var agentConfig AgentConfig
 		types.CloneThroughJSON(previousAgents[name], &agentConfig)

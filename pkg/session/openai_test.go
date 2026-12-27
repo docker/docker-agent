@@ -29,7 +29,7 @@ func TestOpenAIResponseStatePersistence(t *testing.T) {
 	require.NotNil(t, restored)
 	assert.Equal(t, state, restored)
 
-	clone := cloneChatMessage(message.Message)
+	clone := message.Message.Clone()
 	clone.OpenAIResponse.ID = "another"
 	clone.OpenAIResponse.Output[0][0] = '['
 	assert.Equal(t, "resp_1", state.ID)

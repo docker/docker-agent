@@ -82,21 +82,29 @@ func NewDurableRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Du
 // not change where the run stands: the agent the conversation is with and
 // the run's iteration limit come from its record, whatever opts say.
 //
-// It returns an error, and no stream, when the session has no run on record,
-// when its record cannot be read, or when the run died too many times in a
-// row at the same step and is given up.
+// It returns an error, and no stream, when:
+//
+//   - the session has no run on record ([session.ErrNotFound]);
+//   - this version cannot read the run's record. The store is left exactly as
+//     it was, so a version that can read the record can still continue the run;
+//   - the run died too many times in a row at the same step, or the team lacks
+//     an agent it needs. The run is given up: the conversation stays cut back
+//     and the record is dropped.
 //
 // A record does not say whether its run is still under way. The host calls
 // this, or [DurableRuntime.DiscardRun], only for a session that has no
 // stream open: the conversation would be cut back under a run in progress.
 func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, opts ...session.Opt) (*session.Session, <-chan Event, error) {
-	run, err := r.runs.ResumeRun(ctx, sessionID)
+	var cp *checkpoint
+	run, err := r.runs.ResumeRun(ctx, sessionID, func(run session.Run) error {
+		var err error
+		if cp, err = readCheckpoint(run); err != nil {
+			return fmt.Errorf("reading its record: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("continuing the run of session %q: %w", sessionID, err)
-	}
-	cp, err := readCheckpoint(run)
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading the run record of session %q: %w", sessionID, err)
 	}
 	sess, err := r.sessionAt(ctx, sessionID, cp)
 	if err != nil {
@@ -127,9 +135,11 @@ func (r *DurableRuntime) ContinueStream(ctx context.Context, sessionID string, o
 // DiscardRun gives up the run of a session that was cut off, for a host that
 // will not continue it. The session is left at the run's last finished step,
 // as ContinueStream finds it, so it can be loaded and run again without what
-// the unfinished step left in it.
+// the unfinished step left in it. A record this version cannot read is dropped
+// too, but only the conversation is put back: the record is all that says how
+// the rest of the session stood.
 func (r *DurableRuntime) DiscardRun(ctx context.Context, sessionID string) error {
-	run, err := r.runs.ResumeRun(ctx, sessionID)
+	run, err := r.runs.ResumeRun(ctx, sessionID, nil)
 	if err != nil {
 		return fmt.Errorf("discarding the run of session %q: %w", sessionID, err)
 	}

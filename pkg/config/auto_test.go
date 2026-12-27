@@ -185,6 +185,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "lunomi",
 		},
 		{
+			name: "droprouter api key present",
+			envVars: map[string]string{
+				"DROPROUTER_API_KEY": "test-key",
+			},
+			expectedProvider: "droprouter",
+		},
+		{
 			name: "nodecode api key present",
 			envVars: map[string]string{
 				"NODECODE_API_KEY": "test-key",
@@ -197,6 +204,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 				"SCROKROAD_API_KEY": "test-key",
 			},
 			expectedProvider: "scrokroad",
+		},
+		{
+			name: "fluence api key present",
+			envVars: map[string]string{
+				"FLUENCE_API_KEY": "test-key",
+			},
+			expectedProvider: "fluence",
 		},
 		{
 			name: "airub api key present",
@@ -545,6 +559,15 @@ func TestAutoModelConfig(t *testing.T) {
 			expectedMaxTokens: 32000,
 		},
 		{
+			name: "fluence provider",
+			envVars: map[string]string{
+				"FLUENCE_API_KEY": "test-key",
+			},
+			expectedProvider:  "fluence",
+			expectedModel:     "z-ai/glm-5.3-flashx",
+			expectedMaxTokens: 32000,
+		},
+		{
 			name:              "lunaroute provider",
 			envVars:           map[string]string{"LUNAROUTE_API_KEY": "lr_test"},
 			expectedProvider:  "lunaroute",
@@ -603,6 +626,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "lunomi",
 			expectedModel:     "deepseek-v4.1-flash-uncensored",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "droprouter provider",
+			envVars: map[string]string{
+				"DROPROUTER_API_KEY": "test-key",
+			},
+			expectedProvider:  "droprouter",
+			expectedModel:     "deepseek-v4.1-flash",
 			expectedMaxTokens: 32000,
 		},
 		{
@@ -864,6 +896,7 @@ func TestDefaultModels(t *testing.T) {
 	assert.Equal(t, "trustedrouter/auto", DefaultModels["trustedrouter"])
 	assert.Equal(t, "nodecode-cyber-v1", DefaultModels["nodecode"])
 	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["scrokroad"])
+	assert.Equal(t, "z-ai/glm-5.3-flashx", DefaultModels["fluence"])
 	assert.Equal(t, "glm-5.3", DefaultModels["inference"])
 	assert.Equal(t, "qwen/qwen3.8-max", DefaultModels["atlascloud"])
 	assert.Equal(t, "deepseek/v4-flash/chat", DefaultModels["popnow"])
@@ -886,7 +919,7 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 	t.Parallel()
 
 	// Verify that AutoModelConfig always returns a model from DefaultModels
-	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
+	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "fluence", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
 
 	for _, provider := range providers {
 		t.Run(provider, func(t *testing.T) {
@@ -926,6 +959,8 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 				envVars["SCROKROAD_API_KEY"] = "test-key"
 			case "inference":
 				envVars["INFERENCE_API_KEY"] = "test-key"
+			case "fluence":
+				envVars["FLUENCE_API_KEY"] = "test-key"
 			case "baseten":
 				envVars["BASETEN_API_KEY"] = "test-key"
 			case "ovhcloud":

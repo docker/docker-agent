@@ -157,12 +157,32 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 		// Built before the hub lock, as a turn's: a message with attachments
 		// the host cannot read is refused when sent.
 		prompt, promptErr := cs.prompt(a.Message)
+		var queued queuedPrompt
+		var effect func()
+		switch a.Kind {
+		case ahptypes.PendingMessageKindQueued:
+			if promptErr == nil {
+				queued = queuedPrompt{message: prompt, bytes: queuedPromptBytes(prompt)}
+			}
+			// The effect only wakes the runner so it cannot retain a superseded prompt.
+			if runner != nil {
+				effect = func() { cs.consumeQueued(ctx, channel) }
+			}
+		case ahptypes.PendingMessageKindSteering:
+			if runner != nil {
+				effect = func() { runner.steer(a.Id, prompt) }
+			}
+		}
 		return protocol.Rule{
-			Validate: onChat(func(chat *ahptypes.ChatState, owner *ahptypes.SessionState) error {
+			Validate: func(ch protocol.Channel) error {
+				c, ok := ch.(*chatChannel)
+				if !ok {
+					return errors.New("not a chat channel")
+				}
 				if promptErr != nil {
 					return promptErr
 				}
-				if err := cs.checkModel(owner.Provider, a.Message); err != nil {
+				if err := cs.checkModel(c.session.state.Provider, a.Message); err != nil {
 					return err
 				}
 				if a.Id == "" {
@@ -171,22 +191,20 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 				if a.Kind != ahptypes.PendingMessageKindQueued && a.Kind != ahptypes.PendingMessageKindSteering {
 					return errors.New("unknown pending message kind")
 				}
+				if queued.bytes-c.queuedPrompts[a.Id].bytes > c.queuedBudget.limit-c.queuedBudget.used {
+					return errQueuedPromptBudget
+				}
 				// An edit replaces what was handed over, unless the agent read it.
-				if runner != nil && pendingMessage(chat, a.Id) != nil {
-					return runner.withdrawSteer(a.Id)
+				if runner != nil && pendingMessage(c.state, a.Id) != nil {
+					if err := runner.withdrawSteer(a.Id); err != nil {
+						return err
+					}
 				}
+				// The runner can go idle as soon as the accepted action is echoed.
+				c.acceptPending(a.Id, queued)
 				return nil
-			}),
-			Effect: func() {
-				if runner == nil {
-					return
-				}
-				if a.Kind == ahptypes.PendingMessageKindSteering {
-					runner.steer(a.Id, prompt)
-					return
-				}
-				cs.consumeQueued(ctx, channel)
 			},
+			Effect: effect,
 		}
 	})
 

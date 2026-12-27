@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -55,27 +56,32 @@ func (m *Multiplexer) Children() []tools.ToolSet {
 }
 
 func (m *Multiplexer) Start(ctx context.Context) error {
-	var started int
-	for _, b := range m.backends {
+	for i, b := range m.backends {
 		if err := b.LSP.Start(ctx); err != nil {
-			// Clean up previously started backends to avoid resource leaks.
-			for _, s := range m.backends[:started] {
-				_ = s.LSP.Stop(ctx)
-			}
+			// Clean up previously started backends to avoid resource leaks,
+			// even when ctx is what interrupted the start.
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*defaultShutdownTimeout)
+			_ = NewLSPMultiplexer(m.backends[:i]).Stop(stopCtx)
+			cancel()
 			return fmt.Errorf("starting LSP backend %q: %w", b.LSP.handler.command, err)
 		}
-		started++
 	}
 	return nil
 }
 
+// Stop stops the backends concurrently, so one that has to be killed does not
+// delay the others.
 func (m *Multiplexer) Stop(ctx context.Context) error {
-	var errs []error
-	for _, b := range m.backends {
-		if err := b.LSP.Stop(ctx); err != nil {
-			errs = append(errs, fmt.Errorf("stopping LSP backend %q: %w", b.LSP.handler.command, err))
-		}
+	errs := make([]error, len(m.backends))
+	var wg sync.WaitGroup
+	for i, b := range m.backends {
+		wg.Go(func() {
+			if err := b.LSP.Stop(ctx); err != nil {
+				errs[i] = fmt.Errorf("stopping LSP backend %q: %w", b.LSP.handler.command, err)
+			}
+		})
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 

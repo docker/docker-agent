@@ -79,7 +79,7 @@ func TestTrimMessagesWithToolCalls(t *testing.T) {
 	// Use 3 as the limit to force trimming
 	maxItems := 3
 
-	result := trimMessages(messages, maxItems)
+	result := chat.TrimMessages(messages, maxItems)
 
 	// Both user messages are protected; the removals hit the oldest non-user
 	// messages and the orphaned tool result is dropped
@@ -604,7 +604,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleTool, ToolCallID: "tc1", Content: "ok"},
 			{Role: chat.MessageRoleAssistant, Content: "done"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 		assert.Equal(t, messages, result)
 	})
 
@@ -619,7 +619,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 				},
 			},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 3)
 		assert.Equal(t, chat.MessageRoleTool, result[2].Role)
@@ -643,7 +643,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleTool, ToolCallID: "tc1", Content: "file contents"},
 			// tc2 and tc3 are missing
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		// Original 3 messages + 2 synthetic results
 		require.Len(t, result, 5)
@@ -664,7 +664,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleUser, Content: "hello"},
 			{Role: chat.MessageRoleAssistant, Content: "hi there"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 		assert.Equal(t, messages, result)
 	})
 
@@ -683,7 +683,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			},
 			// tc2 result missing (crash)
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 5)
 		assert.Equal(t, "tc2", result[4].ToolCallID)
@@ -702,7 +702,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			{Role: chat.MessageRoleUser, Content: "never mind"},
 			{Role: chat.MessageRoleAssistant, Content: "ok"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		// synthetic tc1 result should be injected before the second user message
 		require.Len(t, result, 5)
@@ -728,7 +728,7 @@ func TestSanitizeToolCalls(t *testing.T) {
 			},
 			{Role: chat.MessageRoleTool, ToolCallID: "tc2", Content: "ok"},
 		}
-		result := sanitizeToolCalls(messages)
+		result := chat.SanitizeToolCalls(messages)
 
 		require.Len(t, result, 5)
 		// synthetic for tc1 inserted before the second assistant message
@@ -742,10 +742,10 @@ func TestSanitizeToolCalls(t *testing.T) {
 
 	t.Run("empty messages returns empty", func(t *testing.T) {
 		t.Parallel()
-		result := sanitizeToolCalls(nil)
+		result := chat.SanitizeToolCalls(nil)
 		assert.Nil(t, result)
 
-		result = sanitizeToolCalls([]chat.Message{})
+		result = chat.SanitizeToolCalls([]chat.Message{})
 		assert.Empty(t, result)
 	})
 }
@@ -939,7 +939,7 @@ func TestNormalizeMessageContent(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got := normalizeMessageContent(tt.input)
+			got := chat.NormalizeMessages(tt.input)
 			assert.Equal(t, tt.want, got)
 		})
 	}

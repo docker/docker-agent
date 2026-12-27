@@ -69,6 +69,49 @@ func TestStopToolSetsContinuesAcrossAgents(t *testing.T) {
 	assert.EqualValues(t, 1, tsHealthy.stops.Load(), "a failing earlier agent must not abandon stopping later agents' toolsets")
 }
 
+func TestStopToolSetsStopsReachableLinkedAgents(t *testing.T) {
+	t.Parallel()
+
+	rootTS := &stopRecordingToolSet{}
+	subTS := &stopRecordingToolSet{}
+	handoffTS := &stopRecordingToolSet{}
+	forceHandoffTS := &stopRecordingToolSet{}
+
+	leafSub := agent.New("leaf-sub", "", agent.WithToolSets(subTS))
+	leafHandoff := agent.New("leaf-handoff", "", agent.WithToolSets(handoffTS))
+	leafForce := agent.New("leaf-force", "", agent.WithToolSets(forceHandoffTS))
+
+	external := agent.New("external", "",
+		agent.WithSubAgents(leafSub),
+		agent.WithHandoffs(leafHandoff),
+		agent.WithForceHandoff(leafForce),
+	)
+	root := agent.New("root", "",
+		agent.WithToolSets(rootTS),
+		agent.WithSubAgents(external),
+	)
+	// Add a cycle back-edge to confirm traversal terminates and stops each toolset once.
+	agent.WithHandoffs(root)(leafHandoff)
+
+	// Match teamloader's imported-agent shape: external is a member, while its
+	// private sub/handoff/force-handoff agents are reachable only via graph edges.
+	tm := New(WithAgents(root, external))
+
+	for _, a := range []*agent.Agent{root, leafSub, leafHandoff, leafForce} {
+		for _, ts := range a.ToolSets() {
+			startable, ok := ts.(*tools.StartableToolSet)
+			require.True(t, ok)
+			require.NoError(t, startable.Start(t.Context()))
+		}
+	}
+
+	require.NoError(t, tm.StopToolSets(t.Context()))
+	assert.EqualValues(t, 1, rootTS.stops.Load(), "root agent toolset must be stopped once")
+	assert.EqualValues(t, 1, subTS.stops.Load(), "reachable sub-agent toolset must be stopped")
+	assert.EqualValues(t, 1, handoffTS.stops.Load(), "reachable handoff agent toolset must be stopped")
+	assert.EqualValues(t, 1, forceHandoffTS.stops.Load(), "reachable force-handoff agent toolset must be stopped")
+}
+
 // RuntimeSafety returns the config-wide default set via WithRuntimeSafety,
 // empty when unset.
 func TestRuntimeSafety(t *testing.T) {

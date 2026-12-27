@@ -4,10 +4,9 @@
 // that the full event path — keyboard input, the chat page, the runtime event
 // stream, and the session supervisor that routes events back via
 // program.Send — is exercised exactly as in production. The only thing it
-// fakes is the terminal: the renderer is disabled and each rendered frame is
-// captured inside the model's Update (which runs on the program's single
-// message-loop goroutine), so frame capture is race-free and independent of
-// renderer timing.
+// fakes is the terminal: the renderer is disabled and frames are captured on
+// the program's message-loop goroutine when the driver requests them. Debug
+// output captures every update for frame-by-frame inspection.
 //
 // The result is a fluent, Selenium-like DSL without Selenium's flakiness:
 //
@@ -17,15 +16,15 @@
 //	    WaitFor(tuitest.Contains("4")).
 //	    AssertGolden("basic_math")
 //
-// Synchronization is expressed through WaitFor: it polls the latest captured
-// frame until a Matcher passes or a deadline elapses. Because runtime events
-// arrive asynchronously (the agent streams its answer), tests wait for visible
-// outcomes rather than sleeping.
+// WaitFor checks the latest capture and requests new frames until a Matcher
+// passes or a deadline elapses. Runtime events arrive asynchronously, so tests
+// wait for visible outcomes.
 package tuitest
 
 import (
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,8 +37,11 @@ import (
 // still streams chunk-by-chunk through the runtime.
 const defaultWaitTimeout = 10 * time.Second
 
-// pollInterval is how often WaitFor re-checks the latest frame.
+// pollInterval is the default time between polls.
 const pollInterval = 5 * time.Millisecond
+
+// Leave time for the message loop to process updates between expensive draws.
+const renderBackoff = 4
 
 // programStarter is the subset of *tea.Program the driver relies on. It lets
 // tests inject a fake in the harness's own unit tests.
@@ -56,6 +58,7 @@ type programStarter interface {
 type Driver struct {
 	tb        testing.TB
 	program   programStarter
+	capture   *captureModel
 	frames    *frameStore
 	sink      frameSink
 	clipboard *clipboardStore
@@ -64,41 +67,38 @@ type Driver struct {
 	runDone     chan struct{}
 }
 
-// frameStore accumulates ANSI-stripped frames captured on the program
-// goroutine. It is read from the test goroutine, hence the mutex.
+// frameStore shares the latest ANSI-stripped frame with the test goroutine.
 type frameStore struct {
 	mu      sync.Mutex
-	frames  []string
+	frame   string
+	ready   bool
 	working bool
 }
 
 func (s *frameStore) push(frame string, working bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.frames = append(s.frames, frame)
+	s.frame = frame
+	s.ready = true
 	s.working = working
 }
 
 func (s *frameStore) idle() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.frames) > 0 && !s.working
+	return s.ready && !s.working
 }
 
 // latest returns the most recently captured frame, or "" if none yet.
 func (s *frameStore) latest() string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.frames) == 0 {
-		return ""
-	}
-	return s.frames[len(s.frames)-1]
+	frame, _ := s.latestCapture()
+	return frame
 }
 
-func (s *frameStore) count() int {
+func (s *frameStore) latestCapture() (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return len(s.frames)
+	return s.frame, s.ready
 }
 
 // Option configures a Driver.
@@ -162,6 +162,7 @@ func New(tb testing.TB, model tea.Model, width, height int, opts ...Option) *Dri
 	d := &Driver{
 		tb:          tb,
 		program:     p,
+		capture:     capture,
 		frames:      store,
 		sink:        sink,
 		clipboard:   clipboard,
@@ -213,26 +214,38 @@ func (d *Driver) stop() {
 // sendSync delivers a message and blocks until the program has processed it,
 // so a following Assert observes the post-message frame rather than racing
 // the program's goroutine. It relies on the message loop being FIFO: a
-// barrier sentinel sent right after msg is only handled once msg's Update —
-// and thus its frame capture — has completed. Counting frames instead would
-// race with frames produced by startup or internal messages. The sentinel is
-// sent separately rather than wrapping msg so the program still applies its
-// internal handling of special messages (window size, quit, ...). Commands
-// returned by msg still complete asynchronously; use WaitFor for their effects.
+// barrier sent right after msg captures a frame after msg's Update. Separate
+// messages let Bubble Tea handle window sizes and other special messages.
+// Commands returned by msg complete asynchronously; use WaitFor for their effects.
 func (d *Driver) sendSync(msg tea.Msg) {
 	d.tb.Helper()
 
 	d.program.Send(msg)
-	done := make(chan struct{})
-	d.program.Send(syncMsg{done: done})
+	if d.refresh(d.waitTimeout) {
+		return
+	}
 	select {
-	case <-done:
 	case <-d.runDone:
-		// The program terminated before the barrier was processed; there is
-		// no later frame to wait for.
-	case <-time.After(d.waitTimeout):
+		// A message can quit the program before the barrier is processed.
+	default:
 		d.tb.Fatalf("tuitest: timed out after %s waiting for %T to be processed", d.waitTimeout, msg)
 	}
+}
+
+func (d *Driver) refresh(timeout time.Duration) bool {
+	if timeout <= 0 {
+		return false
+	}
+	done := make(chan struct{})
+	// Send can block behind an update or a render, so include it in the wait.
+	go d.program.Send(syncMsg{done: done})
+	select {
+	case <-done:
+		return true
+	case <-d.runDone:
+	case <-time.After(timeout):
+	}
+	return false
 }
 
 // Resize sends a new terminal size.
@@ -271,16 +284,23 @@ func (d *Driver) Send(msg tea.Msg) *Driver {
 	return d
 }
 
-// Frame returns the most recently captured, ANSI-stripped frame.
+// Frame captures and returns the current ANSI-stripped frame.
 func (d *Driver) Frame() string {
+	d.tb.Helper()
+	if !d.refresh(d.waitTimeout) {
+		d.tb.Fatalf("tuitest: could not capture a frame within %s\n--- last frame ---\n%s", d.waitTimeout, d.frames.latest())
+	}
 	return d.frames.latest()
 }
 
-// WaitFor polls the latest frame until m passes or the timeout elapses. On
-// timeout it fails the test with the last frame for context.
+// WaitFor checks the latest captured frame before requesting new ones. On
+// failure it prints the last frame.
 func (d *Driver) WaitFor(m Matcher) *Driver {
 	d.tb.Helper()
-	return d.waitFor(m.describe(), func() bool { return m.match(d.frames.latest()) })
+	return d.waitFor(m.describe(), func() bool {
+		frame, captured := d.frames.latestCapture()
+		return captured && m.match(frame)
+	})
 }
 
 // WaitForIdle waits for the terminal progress indicator to clear. Wait for
@@ -294,29 +314,45 @@ func (d *Driver) waitFor(description string, ready func() bool) *Driver {
 	d.tb.Helper()
 
 	deadline := time.Now().Add(d.waitTimeout)
-	for !ready() {
-		if time.Now().After(deadline) {
-			d.tb.Fatalf("tuitest: timed out after %s waiting for %s\n--- last frame ---\n%s",
-				d.waitTimeout, description, d.frames.latest())
+	for {
+		if ready() {
+			return d
 		}
-		time.Sleep(pollInterval)
+		start := time.Now()
+		refreshed := d.refresh(deadline.Sub(start))
+		if ready() {
+			return d
+		}
+		remaining := time.Until(deadline)
+		if !refreshed || remaining <= 0 {
+			break
+		}
+		// Reserve time for another observation near the deadline.
+		time.Sleep(min(max(pollInterval, renderBackoff*time.Since(start)), remaining/2))
+	}
+	select {
+	case <-d.runDone:
+		d.tb.Fatalf("tuitest: program exited while waiting for %s\n--- last frame ---\n%s", description, d.frames.latest())
+	default:
+		d.tb.Fatalf("tuitest: timed out after %s waiting for %s\n--- last frame ---\n%s",
+			d.waitTimeout, description, d.frames.latest())
 	}
 	return d
 }
 
-// WaitForStable blocks until no new frame has been captured for quiet, then
+// WaitForStable blocks until the model has received no updates for quiet, then
 // returns. Use it before AssertGolden so the snapshot is taken once streaming
 // has settled. It still respects the overall wait timeout.
 func (d *Driver) WaitForStable(quiet time.Duration) *Driver {
 	d.tb.Helper()
 
 	deadline := time.Now().Add(d.waitTimeout)
-	last := d.frames.count()
+	last := d.capture.updates.Load()
 	stableSince := time.Now()
 
 	for time.Now().Before(deadline) {
 		time.Sleep(pollInterval)
-		if n := d.frames.count(); n != last {
+		if n := d.capture.updates.Load(); n != last {
 			last = n
 			stableSince = time.Now()
 			continue
@@ -328,59 +364,69 @@ func (d *Driver) WaitForStable(quiet time.Duration) *Driver {
 	return d
 }
 
-// Assert immediately checks m against the latest frame without waiting.
+// Assert checks m against the current frame without polling for a match.
 func (d *Driver) Assert(m Matcher) *Driver {
 	d.tb.Helper()
-	if !m.match(d.frames.latest()) {
+	frame := d.Frame()
+	if !m.match(frame) {
 		d.tb.Fatalf("tuitest: assertion failed: %s\n--- frame ---\n%s",
-			m.describe(), d.frames.latest())
+			m.describe(), frame)
 	}
 	return d
 }
 
-// captureModel wraps the real model and records each frame after Update. It
-// runs entirely on the program's message-loop goroutine, so reading inner and
-// appending frames needs no locking here (frameStore guards cross-goroutine
-// reads).
+// captureModel renders on the message-loop goroutine, where reading the inner
+// model is safe. Only the update count and captured frame cross goroutines.
 type captureModel struct {
-	inner  tea.Model
-	frames *frameStore
-	sink   frameSink
+	inner   tea.Model
+	frames  *frameStore
+	sink    frameSink
+	dirty   bool
+	updates atomic.Int64
 }
 
 func (c *captureModel) recordFrame() {
 	view := c.inner.View()
 	frame := ansiline.PlainFrame(view.Content)
-	// Feed the sink before the store: the store push is what sendSync/WaitFor
-	// synchronize on, so any sink side effect (dump file, live output) must be
-	// complete by the time a test observes the frame and inspects that output.
+	// Publish the frame after any debug output is available to the test.
 	if c.sink != nil {
 		c.sink.frame(frame)
 	}
 	c.frames.push(frame, view.ProgressBar != nil)
+	c.dirty = false
 }
 
 func (c *captureModel) Init() tea.Cmd {
 	cmd := c.inner.Init()
-	c.recordFrame()
+	c.dirty = true
+	if c.sink != nil {
+		c.recordFrame()
+	}
 	return cmd
 }
 
-// syncMsg is the barrier sentinel used by sendSync. captureModel acks it
-// without touching the inner model or recording a frame.
+// syncMsg requests a frame after any in-progress update has completed.
 type syncMsg struct{ done chan struct{} }
 
 func (c *captureModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if s, ok := msg.(syncMsg); ok {
+		if c.dirty {
+			c.recordFrame()
+		}
 		close(s.done)
 		return c, nil
 	}
 	inner, cmd := c.inner.Update(msg)
 	c.inner = inner
-	c.recordFrame()
+	c.updates.Add(1)
+	c.dirty = true
+	if c.sink != nil {
+		c.recordFrame()
+	}
 	return c, cmd
 }
 
 func (c *captureModel) View() tea.View {
-	return c.inner.View()
+	// Bubble Tea calls View after each update even with a disabled renderer.
+	return tea.View{}
 }

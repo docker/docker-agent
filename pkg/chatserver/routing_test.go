@@ -1,8 +1,10 @@
 package chatserver
 
 import (
+	"cmp"
 	"context"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,24 +26,31 @@ import (
 
 type replyModel struct {
 	reply     string
+	reasoning string
+	finish    chat.FinishReason
 	calls     atomic.Int32
+	messages  []chat.Message
 	firstTool *tools.ToolCall
 	wait      <-chan struct{}
 }
 
 func (m *replyModel) ID() modelsdev.ID { return modelsdev.ParseIDOrZero("test/mock-model") }
 
-func (m *replyModel) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+func (m *replyModel) CreateChatCompletionStream(_ context.Context, messages []chat.Message, _ []tools.Tool) (chat.MessageStream, error) {
 	if m.wait != nil {
 		<-m.wait
 	}
+	m.messages = slices.Clone(messages)
 	if m.calls.Add(1) == 1 && m.firstTool != nil {
 		return &replyStream{
 			delta:  chat.MessageDelta{ToolCalls: []tools.ToolCall{*m.firstTool}},
 			finish: chat.FinishReasonToolCalls,
 		}, nil
 	}
-	return &replyStream{delta: chat.MessageDelta{Content: m.reply}, finish: chat.FinishReasonStop}, nil
+	return &replyStream{
+		delta:  chat.MessageDelta{Content: m.reply, ReasoningContent: m.reasoning},
+		finish: cmp.Or(m.finish, chat.FinishReasonStop),
+	}, nil
 }
 
 func (m *replyModel) BaseConfig() base.Config { return base.Config{} }
@@ -50,17 +59,19 @@ func (m *replyModel) MaxTokens() int          { return 0 }
 type replyStream struct {
 	delta  chat.MessageDelta
 	finish chat.FinishReason
-	step   int
 }
 
 func (s *replyStream) Recv() (chat.MessageStreamResponse, error) {
-	s.step++
-	switch s.step {
-	case 1:
-		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: s.delta}}}, nil
-	case 2:
+	if s.delta.Content != "" || s.delta.ReasoningContent != "" || len(s.delta.ToolCalls) > 0 {
+		delta := s.delta
+		s.delta = chat.MessageDelta{}
+		return chat.MessageStreamResponse{Choices: []chat.MessageStreamChoice{{Delta: delta}}}, nil
+	}
+	if s.finish != "" {
+		finish := s.finish
+		s.finish = ""
 		return chat.MessageStreamResponse{
-			Choices: []chat.MessageStreamChoice{{FinishReason: s.finish}},
+			Choices: []chat.MessageStreamChoice{{FinishReason: finish}},
 			Usage:   &chat.Usage{InputTokens: 1, OutputTokens: 1},
 		}, nil
 	}
@@ -117,7 +128,8 @@ func TestRunAgentLoopRoutesBeforeAnyAgentAnswers(t *testing.T) {
 	assert.Empty(t, sess.AgentName, "a pinned session would silently disable routing")
 
 	var out strings.Builder
-	require.NoError(t, runAgentLoop(t.Context(), rt, sess, agentEmit{onContent: func(s string) { out.WriteString(s) }}))
+	_, err := runAgentLoop(t.Context(), rt, sess, agentEmit{onContent: func(s string) { out.WriteString(s) }})
+	require.NoError(t, err)
 
 	assert.Equal(t, "deep answer", out.String())
 	assert.Zero(t, models["root"].calls.Load(), "the entry agent must not answer")

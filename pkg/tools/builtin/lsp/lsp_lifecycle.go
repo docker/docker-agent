@@ -11,11 +11,18 @@ import (
 	"os/exec"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
+	"github.com/docker/docker-agent/pkg/tools/builtin/internal/processgroup"
 	"github.com/docker/docker-agent/pkg/tools/lifecycle"
 )
+
+// defaultShutdownTimeout is how long a server gets to shut down and exit
+// before it is killed. It must stay below the TUI's 5s forced exit, which
+// would otherwise leave the server running.
+const defaultShutdownTimeout = 2 * time.Second
 
 // lspConnector adapts the LSP server lifecycle to lifecycle.Connector. It
 // spawns the server process, runs the initialize/initialized handshake,
@@ -37,11 +44,11 @@ func (c *lspConnector) Connect(ctx context.Context) (lifecycle.Session, error) {
 
 	h.publishSession(p.cmd, p.stdin, p.stdout, p.cancel)
 
-	if err := h.runHandshake(ctx, p.stdin); err != nil {
+	if err := h.runHandshake(ctx, p); err != nil {
 		h.clearSession()
 		_ = p.stdin.Close()
-		p.cancel()
-		_ = p.cmd.Wait()
+		p.kill()
+		_ = p.wait()
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
@@ -52,11 +59,10 @@ func (c *lspConnector) Connect(ctx context.Context) (lifecycle.Session, error) {
 	h.fireToolsChanged()
 
 	return &lspSession{
-		h:             h,
-		processCancel: p.cancel,
-		stdin:         p.stdin,
-		cmd:           p.cmd,
-		waitDone:      make(chan struct{}),
+		h:         h,
+		process:   p,
+		waitDone:  make(chan struct{}),
+		closeDone: make(chan struct{}),
 	}, nil
 }
 
@@ -69,6 +75,22 @@ type lspProcess struct {
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
 	cancel context.CancelFunc // terminates the process and the stderr drain.
+	group  *processgroup.Group
+	// kill ends the server and its children, which could otherwise keep the
+	// pipes open and block wait.
+	kill func()
+
+	exited       chan struct{}   // closed by wait once the process is reaped.
+	stderrLogged <-chan struct{} // closed once the stderr drain has ended.
+}
+
+func (p *lspProcess) wait() error {
+	err := p.cmd.Wait()
+	close(p.exited)
+	p.group.Release()
+	p.cancel()
+	<-p.stderrLogged
+	return err
 }
 
 // spawnLSPProcess starts the LSP server process, wires up stdio, and
@@ -91,6 +113,7 @@ func spawnLSPProcess(callerCtx context.Context, h *lspHandler) (*lspProcess, err
 	cmd.Env = append(os.Environ(), h.env...)
 	cmd.Env = append(cmd.Env, genai.InjectTraceContextEnv(callerCtx)...)
 	cmd.Dir = h.workingDir
+	cmd.SysProcAttr = processgroup.SysProcAttr()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -114,36 +137,46 @@ func spawnLSPProcess(callerCtx context.Context, h *lspHandler) (*lspProcess, err
 		}
 		return nil, fmt.Errorf("failed to start LSP server: %w", err)
 	}
+	group, err := processgroup.Attach(cmd)
+	if err != nil {
+		processCancel()
+		return nil, fmt.Errorf("failed to create LSP server process group: %w", err)
+	}
 
 	// Drain stderr until the process context is cancelled. Started here
 	// so the process-bound ctx never leaks out of this function.
-	go h.readNotifications(processCtx, stderrBuf)
+	stderrLogged := make(chan struct{})
+	go func() {
+		defer close(stderrLogged)
+		h.readNotifications(processCtx, stderrBuf)
+	}()
 
 	return &lspProcess{
 		cmd:    cmd,
 		stdin:  stdin,
 		stdout: bufio.NewReader(stdout),
 		cancel: processCancel,
+		group:  group,
+		kill:   func() { _ = processgroup.Terminate(cmd.Process, group, true) },
+
+		exited:       make(chan struct{}),
+		stderrLogged: stderrLogged,
 	}, nil
 }
 
 // runHandshake performs the LSP initialize/initialized exchange under
-// h.mu. Honours ctx cancellation by closing stdin if the caller goes
+// h.mu. Honours ctx cancellation by killing the server if the caller goes
 // away during the handshake (e.g. user pressed Ctrl-C during Start).
-func (h *lspHandler) runHandshake(ctx context.Context, stdin io.WriteCloser) error {
-	handshakeDone := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = stdin.Close()
-		case <-handshakeDone:
-		}
-	}()
-	defer close(handshakeDone)
+func (h *lspHandler) runHandshake(ctx context.Context, p *lspProcess) error {
+	stop := context.AfterFunc(ctx, p.kill)
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.initializeLocked()
+	err := h.initializeLocked()
+	if !stop() {
+		return ctx.Err()
+	}
+	return err
 }
 
 // publishSession atomically writes session state to the handler under
@@ -208,12 +241,11 @@ func (h *lspHandler) fireToolsChanged() {
 // exposes the result via the pre-allocated waitDone channel; both Wait
 // and Close block on waitDone to observe the process exit.
 type lspSession struct {
-	h             *lspHandler
-	processCancel context.CancelFunc
-	stdin         io.WriteCloser
-	cmd           *exec.Cmd // captured at construction; never nilled by handler teardown.
+	h       *lspHandler
+	process *lspProcess // captured at construction; never nilled by handler teardown.
 
-	closed atomic.Bool
+	closed    atomic.Bool
+	closeDone chan struct{} // closed when Close returns.
 
 	waitOnce sync.Once
 	waitErr  error
@@ -225,6 +257,10 @@ type lspSession struct {
 func (s *lspSession) Wait() error {
 	s.startWait()
 	<-s.waitDone
+	if s.closed.Load() {
+		// The supervisor reconnects when Wait returns: finish the teardown first.
+		<-s.closeDone
+	}
 	return s.waitErr
 }
 
@@ -234,12 +270,12 @@ func (s *lspSession) startWait() {
 	s.waitOnce.Do(func() {
 		go func() {
 			defer close(s.waitDone)
-			err := s.cmd.Wait()
+			err := s.process.wait()
 			if err == nil {
 				return
 			}
 			// An *exec.ExitError after a signal-induced shutdown
-			// (Close → cancel) is expected; treat it as a clean exit
+			// (Close → kill) is expected; treat it as a clean exit
 			// so the supervisor only restarts on real crashes.
 			if s.closed.Load() {
 				return
@@ -253,10 +289,30 @@ func (s *lspSession) startWait() {
 // Idempotent; safe to call concurrently with Wait.
 func (s *lspSession) Close(ctx context.Context) error {
 	if !s.closed.CompareAndSwap(false, true) {
+		<-s.closeDone
 		return nil
+	}
+	defer close(s.closeDone)
+
+	select {
+	case <-s.waitDone: // already exited: h may hold its replacement.
+		return nil
+	default:
 	}
 
 	slog.DebugContext(ctx, "Stopping LSP server")
+
+	// Killing the server unblocks both the handshake below and any request
+	// still holding h.mu while it waits for a reply.
+	timer := time.AfterFunc(s.h.shutdownTimeout, func() {
+		select {
+		case <-s.process.exited: // its process group ID may have been reused.
+		default:
+			slog.WarnContext(ctx, "LSP server did not shut down in time, killing it", "command", s.h.command)
+			s.process.kill()
+		}
+	})
+	defer timer.Stop()
 
 	// Hold h.mu across the entire teardown (shutdown handshake AND state
 	// clearing) so a concurrent per-request method can't slip in between
@@ -271,11 +327,10 @@ func (s *lspSession) Close(ctx context.Context) error {
 	s.h.clearSessionLocked()
 	s.h.mu.Unlock()
 
-	_ = s.stdin.Close()
-	s.processCancel()
+	_ = s.process.stdin.Close()
 
 	// Block until cmd.Wait completes (in startWait's goroutine) so Close
-	// returns only after the OS process is reaped.
+	// returns only after the OS process is reaped, by itself or by the timer.
 	s.startWait()
 	<-s.waitDone
 

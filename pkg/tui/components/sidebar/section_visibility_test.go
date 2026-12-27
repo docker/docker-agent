@@ -94,13 +94,13 @@ func TestRenderSections_HideAgentsClearsClickZones(t *testing.T) {
 	s := newVisibilityTestSidebar(t)
 
 	s.renderSections(40)
-	assert.NotEmpty(t, s.agentClickZones, "visible agents register click zones")
+	assert.NotEmpty(t, s.agents.clickZones, "visible agents register click zones")
 
 	s.SetSectionVisibility(SectionVisibility{HideAgents: true})
 	out := renderedSections(s)
 
 	assert.NotContains(t, out, "openai/gpt-4")
-	assert.Empty(t, s.agentClickZones, "hidden agents must not keep stale click zones")
+	assert.Empty(t, s.agents.clickZones, "hidden agents must not keep stale click zones")
 }
 
 func TestCollapsedViewModel_HideUsage(t *testing.T) {
@@ -261,9 +261,9 @@ func TestRenderSections_SectionGapKeepsAgentClickZones(t *testing.T) {
 	s.SetSectionGap(3)
 	lines := s.renderSections(40)
 
-	require.NotEmpty(t, s.agentClickZones)
+	require.NotEmpty(t, s.agents.clickZones)
 	zonesByAgent := map[string][]int{}
-	for lineIdx, agentName := range s.agentClickZones {
+	for lineIdx, agentName := range s.agents.clickZones {
 		require.Less(t, lineIdx, len(lines))
 		zonesByAgent[agentName] = append(zonesByAgent[agentName], lineIdx)
 	}
@@ -283,13 +283,13 @@ func TestSetSectionGap_NoopWhenUnchanged(t *testing.T) {
 
 	s := newTestSidebar(t)
 	s.renderSections(40)
-	s.cacheDirty = false
+	s.cache.dirty = false
 
 	s.SetSectionGap(defaultSectionGap)
-	assert.False(t, s.cacheDirty, "identical gap must not invalidate the cache")
+	assert.False(t, s.cache.dirty, "identical gap must not invalidate the cache")
 
 	s.SetSectionGap(1)
-	assert.True(t, s.cacheDirty)
+	assert.True(t, s.cache.dirty)
 }
 
 func TestSetSectionVisibility_NoopWhenUnchanged(t *testing.T) {
@@ -297,13 +297,13 @@ func TestSetSectionVisibility_NoopWhenUnchanged(t *testing.T) {
 
 	s := newTestSidebar(t)
 	s.renderSections(40)
-	s.cacheDirty = false
+	s.cache.dirty = false
 
 	s.SetSectionVisibility(SectionVisibility{})
-	assert.False(t, s.cacheDirty, "identical visibility must not invalidate the cache")
+	assert.False(t, s.cache.dirty, "identical visibility must not invalidate the cache")
 
 	s.SetSectionVisibility(SectionVisibility{HideTodos: true})
-	assert.True(t, s.cacheDirty)
+	assert.True(t, s.cache.dirty)
 }
 
 func TestSetMirroredPadding_SwapsEdgePadding(t *testing.T) {
@@ -316,9 +316,9 @@ func TestSetMirroredPadding_SwapsEdgePadding(t *testing.T) {
 	assert.Equal(t, defaults.PaddingRight, s.layoutCfg.PaddingLeft, "left padding moves to the chat side")
 	assert.Equal(t, defaults.PaddingLeft, s.layoutCfg.PaddingRight)
 
-	s.cacheDirty = false
+	s.cache.dirty = false
 	s.SetMirroredPadding(true)
-	assert.False(t, s.cacheDirty, "reapplying the same padding must not invalidate the cache")
+	assert.False(t, s.cache.dirty, "reapplying the same padding must not invalidate the cache")
 
 	s.SetMirroredPadding(false)
 	assert.Equal(t, defaults, s.layoutCfg)
