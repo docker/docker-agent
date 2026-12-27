@@ -17,12 +17,7 @@ func StreamRetryRoot(msg *chat.Message) string {
 
 // IsEmptyStreamRetry reports whether a retry message carries lineage without a reply.
 func IsEmptyStreamRetry(msg *chat.Message) bool {
-	return msg.RetryOf != "" && IsEmptyAssistantReply(msg)
-}
-
-// IsEmptyAssistantReply reports whether an assistant message has no output beyond metadata.
-func IsEmptyAssistantReply(msg *chat.Message) bool {
-	return msg.Role == chat.MessageRoleAssistant &&
+	return msg.Role == chat.MessageRoleAssistant && msg.RetryOf != "" &&
 		strings.TrimSpace(msg.Content) == "" && strings.TrimSpace(msg.ReasoningContent) == "" &&
 		len(msg.MultiContent) == 0 && len(msg.ToolCalls) == 0 && msg.FunctionCall == nil
 }
@@ -34,6 +29,10 @@ type StreamRetryHistory map[string]struct{}
 // Skip reports whether to omit msg and records any supersession of older attempts.
 // An empty retry supersedes older attempts only once it has a finish reason.
 func (h *StreamRetryHistory) Skip(msg *chat.Message) bool {
+	return h.skip(msg, false)
+}
+
+func (h *StreamRetryHistory) skip(msg *chat.Message, keepCompletedEmpty bool) bool {
 	root := StreamRetryRoot(msg)
 	if root == "" {
 		return false
@@ -51,5 +50,5 @@ func (h *StreamRetryHistory) Skip(msg *chat.Message) bool {
 		*h = make(StreamRetryHistory)
 	}
 	(*h)[root] = struct{}{}
-	return empty
+	return empty && !keepCompletedEmpty
 }

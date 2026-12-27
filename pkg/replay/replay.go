@@ -121,7 +121,7 @@ func appendTurns(turns *[]Turn, sess *session.Session, depth int) {
 
 	// MessagesSnapshot copies under the session lock, so a live session being
 	// written to cannot race this walk.
-	for _, item := range session.ConversationItems(sess.MessagesSnapshot()) {
+	for _, item := range session.ReplayItems(sess.MessagesSnapshot()) {
 		if item.IsSubSession() {
 			appendTurns(turns, item.SubSession, depth+1)
 			continue
@@ -132,9 +132,6 @@ func appendTurns(turns *[]Turn, sess *session.Session, depth int) {
 
 		msg := &item.Message.Message
 		if msg.Role != chat.MessageRoleAssistant {
-			continue
-		}
-		if msg.FinishReason != "" && session.IsEmptyAssistantReply(msg) {
 			continue
 		}
 

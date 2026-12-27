@@ -198,7 +198,7 @@ func TestTurnsOf_StreamRetries(t *testing.T) {
 		reply("", "", "legacy", ""),
 	}}
 
-	assert.Equal(t, indexed(turn("interrupted"), turn("complete"), turn("legacy")), replay.TurnsOf(parent))
+	assert.Equal(t, indexed(turn("interrupted"), turn("complete"), turn(""), turn("legacy")), replay.TurnsOf(parent))
 	assert.Len(t, parent.MessagesSnapshot(), 5)
 	assert.Len(t, child.MessagesSnapshot(), 3)
 }
@@ -206,20 +206,27 @@ func TestTurnsOf_StreamRetries(t *testing.T) {
 func TestCompareSessions_EmptyChildReplyWithAndWithoutRetry(t *testing.T) {
 	t.Parallel()
 
-	parent := func(retryOf string) *session.Session {
+	parent := func(content, retryOf string) *session.Session {
 		child := &session.Session{Messages: []session.Item{
 			{Message: &session.Message{Message: chat.Message{
-				Role: chat.MessageRoleAssistant, MessageID: "reply", RetryOf: retryOf,
+				Role: chat.MessageRoleAssistant,
+				ToolCalls: []tools.ToolCall{
+					{Function: tools.FunctionCall{Name: "record", Arguments: "{}"}},
+				},
+			}}},
+			{Message: &session.Message{Message: chat.Message{
+				Role: chat.MessageRoleAssistant, MessageID: "reply", RetryOf: retryOf, Content: content,
 				FinishReason: chat.FinishReasonStop, Usage: &chat.Usage{InputTokens: 10},
 			}}},
 		}}
 		return &session.Session{Messages: []session.Item{{SubSession: child}}}
 	}
 
-	got := replay.CompareSessions(parent(""), parent("unsaved-draft"))
-	assert.True(t, got.Identical())
-	assert.Zero(t, got.TurnsA)
-	assert.Zero(t, got.TurnsB)
+	visible := parent("All done.", "")
+	for _, retryOf := range []string{"", "unsaved-draft"} {
+		got := replay.CompareSessions(visible, parent("", retryOf))
+		assert.Equal(t, replay.Result{TurnsA: 2, TurnsB: 2, TurnsMatched: 2}, got, "retryOf=%q", retryOf)
+	}
 }
 
 func TestTurnsOf_NilSession(t *testing.T) {
