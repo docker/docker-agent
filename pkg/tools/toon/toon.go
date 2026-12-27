@@ -7,6 +7,7 @@ package toon
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -80,19 +81,36 @@ func (f *toonTools) Unwrap() tools.ToolSet {
 }
 
 // Wrap TOON-encodes the JSON output of the tools whose name matches one of
-// the comma-separated regular expressions in spec.
+// the comma-separated regular expressions in spec. It panics if any regular
+// expression in spec is invalid; use WrapE to handle errors instead.
 func Wrap(inner tools.ToolSet, spec string) tools.ToolSet {
+	wrapped, err := WrapE(inner, spec)
+	if err != nil {
+		panic(err)
+	}
+	return wrapped
+}
+
+// WrapE TOON-encodes the JSON output of the tools whose name matches one of
+// the comma-separated regular expressions in spec, returning an error if any
+// regular expression is invalid.
+func WrapE(inner tools.ToolSet, spec string) (tools.ToolSet, error) {
 	if spec == "" {
-		return inner
+		return inner, nil
 	}
 
 	var toolRegexps []*regexp.Regexp
 
 	for toolName := range strings.SplitSeq(spec, ",") {
-		toolRegexps = append(toolRegexps, regexp.MustCompile(strings.TrimSpace(toolName)))
+		pattern := strings.TrimSpace(toolName)
+		re, err := regexp.Compile(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("invalid toon regex %q: %w", pattern, err)
+		}
+		toolRegexps = append(toolRegexps, re)
 	}
 	return &toonTools{
 		ToolSet:     inner,
 		toolRegexps: toolRegexps,
-	}
+	}, nil
 }

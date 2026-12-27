@@ -103,7 +103,7 @@ func TestDeferredToolsSurviveSlowSourceStart(t *testing.T) {
 			}},
 		}
 		runConfig := config.RuntimeConfig{EnvProviderForTests: &noEnvProvider{}}
-		toolSets, warnings, err := getToolsForAgent(t.Context(), a, ".", &runConfig, "test-config", &loadOptions{toolsetRegistry: registry, toon: toon.Wrap, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))
+		toolSets, warnings, err := getToolsForAgent(t.Context(), a, ".", &runConfig, "test-config", &loadOptions{toolsetRegistry: registry, toon: toon.WrapE, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))
 		require.NoError(t, err)
 		require.Empty(t, warnings)
 		require.Len(t, toolSets, 2, "source (with all tools hidden) + deferred aggregator")
@@ -195,7 +195,7 @@ func TestDeferredCatalogHonoursSourceFilters(t *testing.T) {
 		}},
 	}
 	runConfig := config.RuntimeConfig{EnvProviderForTests: &noEnvProvider{}}
-	toolSets, warnings, err := getToolsForAgent(t.Context(), a, ".", &runConfig, "test-config", &loadOptions{toolsetRegistry: registry, toon: toon.Wrap, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))
+	toolSets, warnings, err := getToolsForAgent(t.Context(), a, ".", &runConfig, "test-config", &loadOptions{toolsetRegistry: registry, toon: toon.WrapE, newDeferred: func() DeferredToolSet { return deferred.New() }}, js.NewJsExpander(runConfig.EnvProvider()))
 	require.NoError(t, err)
 	require.Empty(t, warnings)
 

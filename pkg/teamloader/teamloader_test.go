@@ -49,7 +49,7 @@ func withTestProviderRegistry(opts ...Opt) []Opt {
 		WithToolsetRegistry(testToolsetRegistry()),
 		WithExpander(js.NewJsExpander),
 		WithCodeMode(codemode.Wrap),
-		WithToon(toon.Wrap),
+		WithToonE(toon.WrapE),
 		WithDeferredTools(deferred.New),
 	}, opts...)
 }
@@ -2205,4 +2205,52 @@ func TestLoadExplicitEncryptedConfigWins(t *testing.T) {
 	result, err := LoadWithConfig(t.Context(), src, rc, withTestProviderRegistry()...)
 	require.NoError(t, err)
 	assert.Equal(t, "FROM-FLAG", result.EncryptedConfig)
+}
+
+func TestLoadInvalidToonRegexReturnsError(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	_, err := Load(t.Context(), src, &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid toon regex")
+}
+
+func TestWithToonPreservesSingleResultWrapper(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	var calledSpec string
+	customWrap := func(inner tools.ToolSet, spec string) tools.ToolSet {
+		calledSpec = spec
+		return inner
+	}
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "shell.*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	opts := append(withTestProviderRegistry(), WithToon(customWrap))
+	_, err := Load(t.Context(), src, &config.RuntimeConfig{}, opts...)
+	require.NoError(t, err)
+	assert.Equal(t, "shell.*", calledSpec)
+
+	optsNil := append(withTestProviderRegistry(), WithToon(nil))
+	_, err = Load(t.Context(), src, &config.RuntimeConfig{}, optsNil...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "teamloader.WithToon")
 }
