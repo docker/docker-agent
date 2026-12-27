@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"os/exec"
@@ -80,7 +81,7 @@ func TestTerminalExecExcludesTimeAway(t *testing.T) {
 			host.waitForCallback = name != "shell in hidden pane"
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			program := tea.NewProgram(host, tea.WithContext(ctx), tea.WithFilter(filter), tea.WithInput(nil), tea.WithOutput(io.Discard), tea.WithoutRenderer(), tea.WithoutSignalHandler())
+			program := tea.NewProgram(host, tea.WithContext(ctx), tea.WithFilter(filter), tea.WithInput(bytes.NewReader(nil)), tea.WithOutput(io.Discard), tea.WithoutRenderer(), tea.WithoutSignalHandler())
 			_, err := program.Run()
 			require.NoError(t, err)
 			require.True(t, host.handoff)

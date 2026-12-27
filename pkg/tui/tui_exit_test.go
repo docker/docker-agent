@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -198,9 +199,48 @@ func (m *mockEditor) AttachmentAt(int) (editor.AttachmentPreview, bool) {
 func (m *mockEditor) IsHistorySearchActive() bool                 { return false }
 func (m *mockEditor) EnterHistorySearch() (layout.Model, tea.Cmd) { return m, nil }
 
-// collectMsgs executes a command (or batch/sequence of commands) and collects all returned messages.
-func collectMsgs(cmd tea.Cmd) []tea.Msg {
+// isTickCmd reports whether cmd is a timer-backed Bubble Tea Tick/Every command
+// that would block in real time if invoked synchronously in tests.
+func isTickCmd(cmd tea.Cmd) bool {
 	if cmd == nil {
+		return false
+	}
+	fn := runtime.FuncForPC(reflect.ValueOf(cmd).Pointer())
+	if fn == nil {
+		return false
+	}
+	name := fn.Name()
+	return strings.HasPrefix(name, "charm.land/bubbletea/v2.Tick.") ||
+		strings.HasPrefix(name, "charm.land/bubbletea/v2.Every.")
+}
+
+func TestIsTickCmd(t *testing.T) {
+	t.Parallel()
+	assert.True(t, isTickCmd(tea.Tick(time.Hour, func(time.Time) tea.Msg { return nil })))
+	assert.True(t, isTickCmd(tea.Every(time.Hour, func(time.Time) tea.Msg { return nil })))
+	assert.False(t, isTickCmd(func() tea.Msg { return nil }))
+	assert.False(t, isTickCmd(nil))
+}
+
+// collectMsgs executes a command (or batch/sequence of commands) and collects
+// all returned messages, skipping timer-backed tea.Tick/tea.Every commands so
+// unit tests do not sleep in real time on unrelated blink/poll timers.
+// Use collectAllMsgs inside synctest.Test when asserting on tick messages.
+func collectMsgs(cmd tea.Cmd) []tea.Msg {
+	return collectMsgsWithOptions(cmd, false)
+}
+
+// collectAllMsgs executes a command (or batch/sequence of commands) including
+// timer-backed tea.Tick/tea.Every commands.
+func collectAllMsgs(cmd tea.Cmd) []tea.Msg {
+	return collectMsgsWithOptions(cmd, true)
+}
+
+func collectMsgsWithOptions(cmd tea.Cmd, includeTicks bool) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	if !includeTicks && isTickCmd(cmd) {
 		return nil
 	}
 
@@ -213,7 +253,7 @@ func collectMsgs(cmd tea.Cmd) []tea.Msg {
 		var msgs []tea.Msg
 		for _, innerCmd := range batchMsg {
 			if innerCmd != nil {
-				msgs = append(msgs, collectMsgs(innerCmd)...)
+				msgs = append(msgs, collectMsgsWithOptions(innerCmd, includeTicks)...)
 			}
 		}
 		return msgs
@@ -227,7 +267,7 @@ func collectMsgs(cmd tea.Cmd) []tea.Msg {
 			elem := msgValue.Index(i)
 			if elem.CanInterface() {
 				if innerCmd, ok := reflect.TypeAssert[tea.Cmd](elem); ok && innerCmd != nil {
-					msgs = append(msgs, collectMsgs(innerCmd)...)
+					msgs = append(msgs, collectMsgsWithOptions(innerCmd, includeTicks)...)
 				}
 			}
 		}
@@ -281,6 +321,9 @@ func neutralizeExitFunc(t *testing.T, m *appModel) {
 	m.shutdownTimeout = 10 * time.Millisecond
 
 	t.Cleanup(func() {
+		if !m.safetyNetArmed.Load() {
+			return
+		}
 		select {
 		case <-fired:
 		case <-time.After(200 * time.Millisecond):
@@ -643,7 +686,7 @@ func TestCleanupAll_WedgedStdoutFiresExit(t *testing.T) {
 	t.Parallel()
 
 	m, _ := newTestModel(t)
-	m.shutdownTimeout = 300 * time.Millisecond
+	m.shutdownTimeout = 50 * time.Millisecond
 
 	exitDone := make(chan struct{})
 	m.exitFunc = func(int) { close(exitDone) }
@@ -676,7 +719,7 @@ func TestCleanupAll_MultipleCallsFireExitOnce(t *testing.T) {
 	t.Parallel()
 
 	m, _ := newTestModel(t)
-	m.shutdownTimeout = 100 * time.Millisecond
+	m.shutdownTimeout = 30 * time.Millisecond
 
 	exitFired := make(chan struct{}, 3)
 	m.exitFunc = func(int) { exitFired <- struct{}{} }
@@ -697,7 +740,7 @@ func TestCleanupAll_MultipleCallsFireExitOnce(t *testing.T) {
 	select {
 	case <-exitFired:
 		t.Fatal("only the first cleanupAll should arm a safety net")
-	case <-time.After(m.shutdownTimeout + 200*time.Millisecond):
+	case <-time.After(m.shutdownTimeout + 80*time.Millisecond):
 	}
 }
 
@@ -714,7 +757,7 @@ func TestExitDeadlock_BlockedStdout(t *testing.T) {
 	select {
 	case <-runDone:
 		t.Skip("bubbletea returned without deadlocking; upstream fix may have landed")
-	case <-time.After(2 * time.Second):
+	case <-time.After(250 * time.Millisecond):
 	}
 
 	w.unblock()
@@ -725,7 +768,7 @@ func TestExitDeadlock_BlockedStdout(t *testing.T) {
 func TestExitSafetyNet_BlockedStdout(t *testing.T) {
 	t.Parallel()
 
-	const safetyNetTimeout = 500 * time.Millisecond
+	const safetyNetTimeout = 50 * time.Millisecond
 	var exitCalled atomic.Bool
 	exitDone := make(chan int, 1)
 	testExitFunc := func(code int) {

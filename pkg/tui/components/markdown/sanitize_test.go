@@ -47,6 +47,8 @@ func TestIncrementalRendererStripsControlStringsAcrossBlocks(t *testing.T) {
 		"before\x1bPsecret\n\npayload\x1b\\after\n\nnext",
 		"before\x1bPsecret\n\npayload never terminated\n\nmore",
 		"before\x1b]0;title\n\nstill title\x07after",
+		"clean prefix\n\nbefore\x1bPsecret\n\npayload\x1b\\after\n\nnext",
+		"clean prefix\n\nbefore\x1b]0;title\n\nstill title\x07after\n\nmore",
 	} {
 		want, err := NewFastRenderer(40).Render(source)
 		require.NoError(t, err)
