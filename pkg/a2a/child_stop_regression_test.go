@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -108,5 +109,24 @@ func TestBugForkSkillStopDoesNotEndTask(t *testing.T) {
 		}
 	}
 	assert.EqualValues(t, 3, model.calls.Load(), "root, skill, then root again")
+	assert.Contains(t, final, "root final answer")
+}
+
+func TestChildModelErrorDoesNotEndTask(t *testing.T) {
+	rootModel := &scriptedModel{mockProvider: mockProvider{id: modelsdev.NewID("test", "mock-model")}, streams: []func() *mockStream{
+		transferStream, func() *mockStream { return answerStream("root final answer") },
+	}}
+	helperModel := &mockProvider{id: modelsdev.NewID("test", "mock-model"), err: errors.New("helper unavailable")}
+	helper := dagent.New("helper", "helper", dagent.WithModel(helperModel), dagent.WithDescription("helper"))
+	root := dagent.New("root", "root", dagent.WithModel(rootModel), dagent.WithToolSets(transfertask.New()), dagent.WithSubAgents(helper))
+	tm := team.New(team.WithAgents(root, helper))
+	var final string
+	for _, e := range collectRunEvents(newFakeInvocationContext(t.Context(), "child-error", "question"), tm, root, session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous) {
+		require.NoError(t, e.err)
+		if e.event.TurnComplete {
+			final = eventText(t, e.event)
+		}
+	}
+	assert.EqualValues(t, 2, rootModel.calls.Load())
 	assert.Contains(t, final, "root final answer")
 }
