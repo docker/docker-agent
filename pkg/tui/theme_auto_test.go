@@ -52,12 +52,12 @@ func TestAutoThemeInitCmd(t *testing.T) {
 
 	styles.SetAutoThemeEnabled(false)
 	assert.Nil(t, m.autoThemeInitCmd(), "no sequence should be emitted when auto theme is off")
-	assert.False(t, m.lightDarkModeSet)
+	assert.False(t, m.theme.lightDarkModeSet)
 
 	styles.SetAutoThemeEnabled(true)
 	msgs := collectMsgs(m.autoThemeInitCmd())
 	assert.Contains(t, rawMsgs(msgs), ansi.SetModeLightDark)
-	assert.True(t, m.lightDarkModeSet)
+	assert.True(t, m.theme.lightDarkModeSet)
 }
 
 func TestQuitCmdResetsLightDarkMode(t *testing.T) {
@@ -68,11 +68,11 @@ func TestQuitCmdResetsLightDarkMode(t *testing.T) {
 	assert.True(t, hasMsg[tea.QuitMsg](msgs))
 	assert.Empty(t, rawMsgs(msgs), "no mode reset expected when 2031 was never set")
 
-	m.lightDarkModeSet = true
+	m.theme.lightDarkModeSet = true
 	msgs = collectMsgs(m.quitCmd())
 	assert.True(t, hasMsg[tea.QuitMsg](msgs))
 	assert.Contains(t, rawMsgs(msgs), ansi.ResetModeLightDark)
-	assert.False(t, m.lightDarkModeSet)
+	assert.False(t, m.theme.lightDarkModeSet)
 }
 
 func TestColorSchemeEventSwitchesAutoTheme(t *testing.T) {
@@ -141,7 +141,7 @@ func TestHandleChangeThemeAutoSelection(t *testing.T) {
 	assert.True(t, styles.AutoThemeEnabled())
 	assert.Equal(t, styles.DefaultLightThemeRef, styles.CurrentTheme().Ref)
 	assert.Equal(t, styles.AutoThemeRef, styles.GetPersistedThemeRef())
-	assert.True(t, m.lightDarkModeSet)
+	assert.True(t, m.theme.lightDarkModeSet)
 	assert.Contains(t, rawMsgs(collectMsgs(cmd)), ansi.SetModeLightDark)
 }
 
@@ -152,7 +152,7 @@ func TestHandleChangeThemeAwayFromAutoResetsMode(t *testing.T) {
 	styles.SetAutoThemeEnabled(true)
 	styles.SetTerminalDark(true)
 	styles.ApplyTheme(styles.DefaultTheme())
-	m.lightDarkModeSet = true
+	m.theme.lightDarkModeSet = true
 
 	_, cmd := m.handleChangeTheme("nord")
 	require.NotNil(t, cmd)
@@ -160,7 +160,7 @@ func TestHandleChangeThemeAwayFromAutoResetsMode(t *testing.T) {
 	assert.False(t, styles.AutoThemeEnabled())
 	assert.Equal(t, "nord", styles.CurrentTheme().Ref)
 	assert.Equal(t, "nord", styles.GetPersistedThemeRef())
-	assert.False(t, m.lightDarkModeSet)
+	assert.False(t, m.theme.lightDarkModeSet)
 	assert.Contains(t, rawMsgs(collectMsgs(cmd)), ansi.ResetModeLightDark)
 }
 
@@ -276,6 +276,38 @@ func TestThemeSwitchRecolorsLeanWorkingIndicator(t *testing.T) {
 	assert.Equal(t, ansi.Strip(before), ansi.Strip(after), "theme switch should not advance the animation")
 	assert.Equal(t, want, themeTestForeground(t, after, dots))
 	assert.Equal(t, want, themeTestForeground(t, after, "W"))
+}
+
+func TestThemeControllerLightDarkModeTransitions(t *testing.T) {
+	var tc themeController
+
+	assert.Nil(t, tc.resetLightDarkModeCmd())
+	assert.Nil(t, tc.syncLightDarkModeCmds(false, false))
+	assert.False(t, tc.lightDarkModeSet)
+
+	// Switching to auto enables mode 2031 and requests background color.
+	cmds := tc.syncLightDarkModeCmds(true, false)
+	require.Len(t, cmds, 2)
+	assert.True(t, tc.lightDarkModeSet)
+	assert.Contains(t, rawMsgs(collectMsgs(tea.Sequence(cmds...))), ansi.SetModeLightDark)
+
+	// Re-syncing while already enabled is a no-op.
+	assert.Nil(t, tc.syncLightDarkModeCmds(true, true))
+	assert.True(t, tc.lightDarkModeSet)
+
+	// Leaving auto resets mode 2031.
+	cmds = tc.syncLightDarkModeCmds(false, true)
+	require.Len(t, cmds, 1)
+	assert.False(t, tc.lightDarkModeSet)
+	assert.Contains(t, rawMsgs(collectMsgs(tea.Sequence(cmds...))), ansi.ResetModeLightDark)
+
+	// Resetting directly clears the flag once and is then a no-op.
+	tc.lightDarkModeSet = true
+	resetCmd := tc.resetLightDarkModeCmd()
+	require.NotNil(t, resetCmd)
+	assert.False(t, tc.lightDarkModeSet)
+	assert.Contains(t, rawMsgs(collectMsgs(resetCmd)), ansi.ResetModeLightDark)
+	assert.Nil(t, tc.resetLightDarkModeCmd())
 }
 
 func themeTestForeground(t *testing.T, view, content string) color.Color {
