@@ -23,11 +23,11 @@ func TestTokenUsageLine_ShowsCompactionCap(t *testing.T) {
 	m := newTestSidebar(t)
 	m.SetAgentInfo("root", "anthropic/claude", "", 16_000, "local/small", 128_000)
 
-	line := ansi.Strip(m.tokenUsageLine())
+	line := ansi.Strip(m.usage.renderLine(m.stream.activeSessionID()))
 	assert.Contains(t, line, "⚠ capped")
 
 	m.SetAgentInfo("root", "anthropic/claude", "", 128_000, "", 0)
-	line = ansi.Strip(m.tokenUsageLine())
+	line = ansi.Strip(m.usage.renderLine(m.stream.activeSessionID()))
 	assert.NotContains(t, line, "capped")
 }
 
@@ -38,7 +38,7 @@ func TestActiveSessionTokens_SingleSession(t *testing.T) {
 	m.startStream("session-1", "root")
 	m.recordUsageTokens("session-1", "root", 5000, 3000)
 
-	tokens, found := m.activeSessionTokens()
+	tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 	assert.True(t, found)
 	assert.Equal(t, int64(8000), tokens)
 }
@@ -58,13 +58,13 @@ func TestActiveSessionTokens_TracksActiveSubSession(t *testing.T) {
 	m.startStream("session-child", "developer")
 	m.recordUsageTokens("session-child", "developer", 8000, 2000)
 
-	tokens, found := m.activeSessionTokens()
+	tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 	assert.True(t, found)
 	assert.Equal(t, int64(10000), tokens, "while the sub-agent runs, show its tokens")
 
 	// Sub-agent done — back to the parent's tokens.
 	m.stopStream()
-	tokens, found = m.activeSessionTokens()
+	tokens, found = m.usage.activeTokens(m.stream.activeSessionID())
 	assert.True(t, found)
 	assert.Equal(t, int64(30000), tokens, "after the sub-agent returns, show the parent's tokens")
 }
@@ -76,12 +76,12 @@ func TestActiveSessionTokens_FallbackToSingleSession(t *testing.T) {
 	sessionState := service.NewSessionState(sess)
 	m := New(animation.NewRuntime(), t.Context(), sessionState).(*model)
 
-	m.sessionUsage["session-1"] = &sessionUsage{Usage: runtime.Usage{
+	m.usage.sessions["session-1"] = &sessionUsage{Usage: runtime.Usage{
 		InputTokens:  5000,
 		OutputTokens: 5000,
 	}}
 
-	tokens, found := m.activeSessionTokens()
+	tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 	assert.True(t, found)
 	assert.Equal(t, int64(10000), tokens)
 }
@@ -93,7 +93,7 @@ func TestActiveSessionTokens_Empty(t *testing.T) {
 	sessionState := service.NewSessionState(sess)
 	m := New(animation.NewRuntime(), t.Context(), sessionState).(*model)
 
-	tokens, found := m.activeSessionTokens()
+	tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 	assert.False(t, found)
 	assert.Equal(t, int64(0), tokens)
 }
@@ -114,9 +114,9 @@ func TestActiveSessionTokens_StableDuringSubAgent(t *testing.T) {
 
 	// Even if the parent agent name lingers in currentAgent, the active
 	// session is the sub-session and must be reported consistently.
-	m.currentAgent = "root"
+	m.agents.currentAgent = "root"
 	for range 100 {
-		tokens, found := m.activeSessionTokens()
+		tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 		assert.True(t, found)
 		assert.Equal(t, int64(10000), tokens, "activeSessionTokens() flickered while a sub-agent was running")
 	}
@@ -143,7 +143,7 @@ func TestActiveSessionTokens_RecoversFromImbalancedStreams(t *testing.T) {
 	m.stopStream()
 
 	// Idle after the turn: must show the main session, not the leaked child.
-	tokens, found := m.activeSessionTokens()
+	tokens, found := m.usage.activeTokens(m.stream.activeSessionID())
 	assert.True(t, found)
 	assert.Equal(t, int64(35000), tokens)
 }
@@ -165,7 +165,7 @@ func TestTokenUsageSummary_SingleSession(t *testing.T) {
 		},
 	})
 
-	summary := ansi.Strip(m.tokenUsageSummary())
+	summary := ansi.Strip(m.usage.renderSummary(m.stream.activeSessionID()))
 	// Single session: shows total tokens, context, and cost in the same
 	// compact format as the vertical Token Usage tab
 	assert.Contains(t, summary, "8.0K")
@@ -209,7 +209,7 @@ func TestTokenUsageSummary_MultipleSessions_ShowsActiveSessionTokens(t *testing.
 
 	// While the sub-agent runs, show its tokens and context, with the
 	// aggregated cost and sub-session count.
-	summary := ansi.Strip(m.tokenUsageSummary())
+	summary := ansi.Strip(m.usage.renderSummary(m.stream.activeSessionID()))
 	assert.Contains(t, summary, "10.0K")
 	assert.Contains(t, summary, "$0.15")
 	assert.Contains(t, summary, "(5%)")
@@ -217,7 +217,7 @@ func TestTokenUsageSummary_MultipleSessions_ShowsActiveSessionTokens(t *testing.
 
 	// Once it returns, the parent's tokens and context are shown again.
 	m.stopStream()
-	summary = ansi.Strip(m.tokenUsageSummary())
+	summary = ansi.Strip(m.usage.renderSummary(m.stream.activeSessionID()))
 	assert.Contains(t, summary, "30.0K")
 	assert.Contains(t, summary, "$0.15")
 	assert.Contains(t, summary, "(30%)")
@@ -233,7 +233,7 @@ func TestTokenUsageSummary_NoUsageYet_ShowsZeroLine(t *testing.T) {
 	sessionState := service.NewSessionState(sess)
 	m := New(animation.NewRuntime(), t.Context(), sessionState).(*model)
 
-	summary := ansi.Strip(m.tokenUsageSummary())
+	summary := ansi.Strip(m.usage.renderSummary(m.stream.activeSessionID()))
 	assert.Contains(t, summary, styles.TokenGlyph+" 0")
 	assert.Contains(t, summary, "$0.00")
 }
@@ -247,7 +247,7 @@ func TestTokenUsageTab_ShowsTokenGlyph(t *testing.T) {
 	m.startStream("session-1", "root")
 	m.recordUsageTokens("session-1", "root", 5000, 3000)
 
-	out := ansi.Strip(m.tokenUsage(40))
+	out := ansi.Strip(m.usage.renderSection(m.stream.activeSessionID(), 40))
 	assert.Contains(t, out, styles.TokenGlyph)
 	assert.Contains(t, out, "8.0K")
 }
@@ -280,7 +280,7 @@ func TestComputeUsageStats_RestoredCostDoesNotDecreaseAfterCompaction(t *testing
 
 	m := newTestSidebar(t)
 	m.LoadFromSession(sess)
-	assert.InDelta(t, 0.15, m.computeUsageStats().totalCost, 1e-9)
+	assert.InDelta(t, 0.15, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9)
 
 	// Compaction appends a $0.01 summary and immediately emits the session's
 	// usage (see compactWithReason).
@@ -290,7 +290,7 @@ func TestComputeUsageStats_RestoredCostDoesNotDecreaseAfterCompaction(t *testing
 		AgentContext: runtime.AgentContext{AgentName: "root"},
 		Usage:        runtime.SessionUsage(sess, 100_000),
 	})
-	assert.InDelta(t, 0.16, m.computeUsageStats().totalCost, 1e-9,
+	assert.InDelta(t, 0.16, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9,
 		"the total must keep the embedded sub-session cost and gain the summary cost")
 }
 
@@ -320,14 +320,14 @@ func TestComputeUsageStats_LiveSubSessionNotDoubleCounted(t *testing.T) {
 	child.Messages = append(child.Messages, sidebarCostItem("developer", 0.05))
 	m.startStream(child.ID, "developer")
 	m.SetTokenUsage(usageEvent(child.ID, "developer", child))
-	assert.InDelta(t, 0.15, m.computeUsageStats().totalCost, 1e-9)
+	assert.InDelta(t, 0.15, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9)
 
 	// Child completes: its stream stops and it is attached to the root.
 	m.stopStream()
 	root.AddLiveSubSession(child)
 
 	m.SetTokenUsage(usageEvent(root.ID, "root", root))
-	assert.InDelta(t, 0.15, m.computeUsageStats().totalCost, 1e-9,
+	assert.InDelta(t, 0.15, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9,
 		"$root own + $child own, not double-counted")
 }
 
@@ -339,17 +339,17 @@ func TestTokenUsageLine_ShowsUnpricedSubtotal(t *testing.T) {
 		{Summary: "unpriced compaction", Unpriced: true},
 	}))
 	m.LoadFromSession(sess)
-	assert.Contains(t, ansi.Strip(m.tokenUsageLine()), "$1.25 + unpriced")
+	assert.Contains(t, ansi.Strip(m.usage.renderLine(m.stream.activeSessionID())), "$1.25 + unpriced")
 	m.SetTokenUsage(&runtime.TokenUsageEvent{
 		SessionID:    sess.ID,
 		AgentContext: runtime.AgentContext{AgentName: "root"},
 		Usage:        runtime.SessionUsage(sess, 100_000),
 	})
-	assert.Contains(t, ansi.Strip(m.tokenUsageSummary()), "$1.25 + unpriced")
+	assert.Contains(t, ansi.Strip(m.usage.renderSummary(m.stream.activeSessionID())), "$1.25 + unpriced")
 
 	free := session.New(session.WithMessages([]session.Item{sidebarCostItem("root", 0)}))
 	free.SetUsage(5, 1)
 	m.LoadFromSession(free)
-	assert.Contains(t, ansi.Strip(m.tokenUsageLine()), "$0.00")
-	assert.NotContains(t, ansi.Strip(m.tokenUsageLine()), "unpriced")
+	assert.Contains(t, ansi.Strip(m.usage.renderLine(m.stream.activeSessionID())), "$0.00")
+	assert.NotContains(t, ansi.Strip(m.usage.renderLine(m.stream.activeSessionID())), "unpriced")
 }

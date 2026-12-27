@@ -85,6 +85,7 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 		"morse":          "model IDs come from Morse's /v1/models endpoint, not models.dev",
 		"uncensoredlabs": "model IDs come from UncensoredLabs' /v1/models endpoint, not models.dev",
 		"lunomi":         "model IDs come from Lunomi's /v1/models endpoint, not models.dev",
+		"droprouter":     "model IDs come from DropRouter's /v1/models endpoint, not models.dev",
 		"airub":          "model IDs come from airub's /v1/models endpoint, not models.dev",
 		"bf16":           "model IDs come from bf16.ai's /v1/models endpoint, not models.dev",
 		"niceai":         "model IDs come from NiceAI's /v1/models endpoint, not models.dev",

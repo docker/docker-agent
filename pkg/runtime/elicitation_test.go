@@ -413,9 +413,9 @@ func TestContextualElicitationPreservesProducerContext(t *testing.T) {
 	origin := context.WithValue(t.Context(), ownerKey{}, "original-conversation")
 	var observed string
 	rt.OnElicitationRequestWithContext(func(ctx context.Context, event Event) { observed = ctx.Value(ownerKey{}).(string) })
-	rt.emitElicitationRequestContext(origin, ElicitationRequest("request", "form", nil, "", "id", "", "child", nil, "root"))
+	rt.elicitation.emit(origin, ElicitationRequest("request", "form", nil, "", "id", "", "child", nil, "root"))
 	require.Equal(t, "original-conversation", observed)
-	require.True(t, rt.hasElicitationSink())
+	require.True(t, rt.elicitation.hasSink())
 }
 
 func TestElicitationClosureDelivery(t *testing.T) {
@@ -452,4 +452,204 @@ func TestElicitationClosureDelivery(t *testing.T) {
 			assert.Equal(t, "elicitation_closed", closed.Type)
 		})
 	}
+}
+
+func TestElicitationCoordinator_ZeroValueSafety(t *testing.T) {
+	t.Parallel()
+
+	var c elicitationCoordinator
+	assert.False(t, c.hasSink())
+	require.ErrorIs(t, c.resume(t.Context(), "root", tools.ElicitationActionAccept, nil), errNoSuchElicitation)
+	c.cancelAll()
+	c.emit(t.Context(), ElicitationRequest("msg", "form", nil, "", "id", "", "sess", nil, "root"))
+	assert.Nil(t, c.drainDeclines("sess"))
+
+	ch := make(chan Event, 1)
+	assert.Nil(t, c.swap(ch))
+	c.restoreAndClose(ch, nil)
+	_, open := <-ch
+	assert.False(t, open)
+}
+
+func TestElicitationCoordinator_SinkRegistrationAndReplacement(t *testing.T) {
+	t.Parallel()
+
+	var c elicitationCoordinator
+	ev := ElicitationRequest("msg", "form", nil, "", "id", "", "sess", nil, "root")
+
+	var plainCalls, ctxCalls int
+	c.setSink(func(Event) { plainCalls++ })
+	require.True(t, c.hasSink())
+	c.emit(t.Context(), ev)
+	assert.Equal(t, 1, plainCalls)
+	assert.Equal(t, 0, ctxCalls)
+
+	type key struct{}
+	var observed string
+	c.setSinkWithContext(func(ctx context.Context, _ Event) {
+		ctxCalls++
+		observed, _ = ctx.Value(key{}).(string)
+	})
+	require.True(t, c.hasSink())
+	c.emit(context.WithValue(t.Context(), key{}, "owner"), ev)
+	assert.Equal(t, 1, plainCalls, "contextual sink must replace plain sink")
+	assert.Equal(t, 1, ctxCalls)
+	assert.Equal(t, "owner", observed)
+
+	c.setSink(nil)
+	assert.False(t, c.hasSink())
+	c.emit(t.Context(), ev)
+	assert.Equal(t, 1, plainCalls)
+	assert.Equal(t, 1, ctxCalls)
+}
+
+func TestElicitationCoordinator_DirectHandler(t *testing.T) {
+	t.Parallel()
+
+	var c elicitationCoordinator
+	var directCalls, userInputCalls, sinkCalls int
+	c.setSink(func(Event) { sinkCalls++ })
+	c.setDirectHandler(func(_ context.Context, req *mcp.ElicitParams) (tools.ElicitationResult, error) {
+		directCalls++
+		assert.Equal(t, "confirm", req.Message)
+		return tools.ElicitationResult{Action: tools.ElicitationActionAccept, Content: map[string]any{"ok": true}}, nil
+	})
+	askHooks := elicitationAskHooks{onUserInput: func(context.Context) { userInputCalls++ }}
+
+	// Interactive request uses direct handler and fires onUserInput without touching sink.
+	res, err := c.request(tools.WithoutInteractivePrompts(t.Context()), elicitationSpec{message: "confirm"}, false, nil, askHooks)
+	require.NoError(t, err)
+	assert.Equal(t, tools.ElicitationActionAccept, res.Action)
+	assert.Equal(t, map[string]any{"ok": true}, res.Content)
+	assert.Equal(t, 1, directCalls)
+	assert.Equal(t, 1, userInputCalls)
+	assert.Equal(t, 0, sinkCalls)
+
+	// Non-interactive root declines before invoking direct handler or recording a note.
+	res, err = c.request(t.Context(), elicitationSpec{sessionID: "root", message: "confirm"}, true, nil, askHooks)
+	require.NoError(t, err)
+	assert.Equal(t, tools.ElicitationActionDecline, res.Action)
+	assert.Equal(t, 1, directCalls)
+	assert.Empty(t, c.drainDeclines("root"))
+}
+
+func TestElicitationCoordinator_ParentDelegationAndDeclineNotes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delegates interactive request to parent", func(t *testing.T) {
+		t.Parallel()
+
+		var parent, child elicitationCoordinator
+		var parentSinkEvents []*ElicitationRequestEvent
+		parent.setSink(func(ev Event) {
+			req := ev.(*ElicitationRequestEvent)
+			parentSinkEvents = append(parentSinkEvents, req)
+			require.NoError(t, parent.resume(t.Context(), "root", tools.ElicitationActionAccept, map[string]any{"v": 1}, req.ElicitationID))
+		})
+		var closed *ElicitationClosedEvent
+		res, err := child.request(t.Context(), elicitationSpec{
+			message:   "parent-ask",
+			sessionID: "child-sess",
+			agentName: "worker",
+		}, false, &parent, elicitationAskHooks{
+			onClosed: func(_ context.Context, ev *ElicitationClosedEvent) { closed = ev },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionAccept, res.Action)
+		require.Len(t, parentSinkEvents, 1)
+		assert.Equal(t, "child-sess", parentSinkEvents[0].SessionID)
+		assert.Equal(t, "worker", parentSinkEvents[0].AgentName)
+		require.NotNil(t, closed)
+		assert.Equal(t, parentSinkEvents[0].ElicitationID, closed.ElicitationID)
+		assert.Empty(t, child.drainDeclines("child-sess"))
+		assert.Empty(t, parent.drainDeclines("child-sess"))
+	})
+
+	t.Run("declines record notes on child when parent is foreground-only or child is non-interactive", func(t *testing.T) {
+		t.Parallel()
+
+		var parent, child elicitationCoordinator
+		parent.setSink(func(Event) { t.Error("declined background request must not reach parent sink") })
+		parent.setForegroundOnly(true)
+
+		bgCtx := withBackgroundAgent(t.Context())
+		res, err := child.request(bgCtx, elicitationSpec{message: "bg-only", sessionID: "child-1"}, false, &parent, elicitationAskHooks{})
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionDecline, res.Action)
+		notes := child.drainDeclines("child-1")
+		require.Len(t, notes, 1)
+		assert.Contains(t, notes[0], "bg-only")
+		assert.Empty(t, parent.drainDeclines("child-1"))
+
+		// Non-interactive child also records a note on child rather than silently declining.
+		res, err = child.request(t.Context(), elicitationSpec{message: "non-interactive-child", sessionID: "child-2"}, true, &parent, elicitationAskHooks{})
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionDecline, res.Action)
+		notes = child.drainDeclines("child-2")
+		require.Len(t, notes, 1)
+		assert.Contains(t, notes[0], "non-interactive-child")
+		assert.Empty(t, parent.drainDeclines("child-2"))
+	})
+}
+
+func TestElicitationCoordinator_RequestResumeCancelAndClosedHook(t *testing.T) {
+	t.Parallel()
+
+	t.Run("cancelAll resolves pending requests as cancel", func(t *testing.T) {
+		t.Parallel()
+
+		var c elicitationCoordinator
+		c.setSink(func(Event) { c.cancelAll() })
+		var closed *ElicitationClosedEvent
+		res, err := c.request(t.Context(), elicitationSpec{message: "wait", sessionID: "s1"}, false, nil, elicitationAskHooks{
+			onClosed: func(_ context.Context, ev *ElicitationClosedEvent) { closed = ev },
+		})
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionCancel, res.Action)
+		require.NotNil(t, closed)
+		assert.Zero(t, c.waiters.count())
+	})
+
+	t.Run("context cancellation fires onClosed with uncancelled context", func(t *testing.T) {
+		t.Parallel()
+
+		var c elicitationCoordinator
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.setSink(func(Event) { cancel() })
+
+		var closedCtxErr error
+		var closed *ElicitationClosedEvent
+		_, err := c.request(ctx, elicitationSpec{message: "wait", sessionID: "s2"}, false, nil, elicitationAskHooks{
+			onClosed: func(closeCtx context.Context, ev *ElicitationClosedEvent) {
+				closedCtxErr = closeCtx.Err()
+				closed = ev
+			},
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.NotNil(t, closed)
+		require.NoError(t, closedCtxErr)
+		assert.Zero(t, c.waiters.count())
+	})
+}
+
+func TestElicitationCoordinator_ConcurrentSinkAccess(t *testing.T) {
+	t.Parallel()
+
+	var c elicitationCoordinator
+	ev := ElicitationRequest("msg", "form", nil, "", "id", "", "sess", nil, "root")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 50 {
+				c.setSink(func(Event) {})
+				_ = c.hasSink()
+				c.emit(t.Context(), ev)
+				c.setSinkWithContext(func(context.Context, Event) {})
+				c.emit(t.Context(), ev)
+			}
+		})
+	}
+	wg.Wait()
 }

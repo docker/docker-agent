@@ -49,9 +49,13 @@ See the [CLI reference](../cli/index.md#docker-agent-serve-ahp) for all flags.
 | Turn                | A user message, then the assistant text, reasoning and tool calls that follow it. |
 | Fork / side chat    | `createChat` with a `source` copies the conversation up to a turn into a new chat: a fork shows the copied turns, a side chat only gives them to the agent as context. |
 | Truncate / resume   | `chat/truncated` cuts the conversation after a turn, for the agent too. `chat/turnResume` runs a failed turn again when its error allows it (model errors, rate limits, tool failures, a full context). |
-| Queued / steering messages | Queued messages start the next turn once the current one ends. Steering messages reach the running turn; the host reports when the agent has read one, and refuses to withdraw it after that. |
+| Queued / steering messages | Queued messages start the next turn once the current one ends. The host reads their attachments when it accepts the message. Steering messages reach the running turn; the host reports when the agent has read one, and refuses to withdraw it after that. |
 | Agent questions     | MCP elicitations become input requests (`chat/inputRequested`). Forms that ask for credentials, and OAuth flows, are declined. The session's `inputNeeded` lists every open question and tool confirmation. |
 | Tool confirmation   | A call the safety policy asks about waits as `pending-confirmation` until a client dispatches `chat/toolCallConfirmed`. The options are **Allow**, **Always allow** (for the rest of the chat) and **Deny**. |
+
+The host budgets 64 MiB for materialized queued prompts across all sessions.
+If a new message or edit would exceed that budget, the host rejects it and keeps
+any previously accepted version.
 
 ## Session settings
 

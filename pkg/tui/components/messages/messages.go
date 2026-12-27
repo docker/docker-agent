@@ -241,6 +241,7 @@ type model struct {
 	ar            *animation.Runtime
 	messages      []*types.Message
 	views         []layout.Model
+	liveStart     int
 	groupStart    int // Earliest message eligible for same-stream appends.
 	width         int // Full width including scrollbar space
 	height        int
@@ -2322,6 +2323,49 @@ func (m *model) addMessage(msg *types.Message) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+func replayToolCalls(assistant *session.Message, following []session.Item) []*types.Message {
+	calls := make([]*types.Message, 0, len(assistant.Message.ToolCalls))
+	pending := make(map[string][]*types.Message)
+	for index, call := range assistant.Message.ToolCalls {
+		var def tools.Tool
+		if index < len(assistant.Message.ToolDefinitions) {
+			def = assistant.Message.ToolDefinitions[index]
+		}
+		if def.Name == "" && call.Function.Name == handoff.ToolNameHandoff {
+			def.Name = call.Function.Name
+		}
+		msg := types.ToolCallMessage(assistant.AgentName, call, def, types.ToolStatusCompleted)
+		calls = append(calls, msg)
+		if call.ID != "" {
+			pending[call.ID] = append(pending[call.ID], msg)
+		}
+	}
+
+	for _, item := range following {
+		if item.Message == nil || item.Message.Implicit {
+			continue
+		}
+		result := &item.Message.Message
+		switch result.Role {
+		case chat.MessageRoleUser, chat.MessageRoleAssistant:
+			return calls
+		case chat.MessageRoleTool:
+			queue := pending[result.ToolCallID]
+			if len(queue) == 0 {
+				continue
+			}
+			msg := queue[0]
+			pending[result.ToolCallID] = queue[1:]
+			msg.Content = strings.ReplaceAll(result.Content, "\t", "    ")
+			msg.ToolResult = &tools.ToolCallResult{IsError: result.IsError, Meta: result.ToolResultMeta}
+			if result.IsError {
+				msg.SetToolStatus(types.ToolStatusError)
+			}
+		}
+	}
+	return calls
+}
+
 func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]types.AssistantMedia) tea.Cmd {
 	m.groupStart = 0
 	appendSessionMessage := func(msg *types.Message, view layout.Model) {
@@ -2363,21 +2407,6 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 		return block
 	}
 
-	// addStandaloneToolCall adds a tool call as a standalone message (not in a reasoning block)
-	addStandaloneToolCall := func(agentName string, tc tools.ToolCall, toolDef tools.Tool, toolResults map[string]*tools.ToolCallResult) {
-		toolMsg := types.ToolCallMessage(agentName, tc, toolDef, types.ToolStatusCompleted)
-		// Apply tool result if available
-		if result, ok := toolResults[tc.ID]; ok {
-			toolMsg.Content = strings.ReplaceAll(result.Output, "\t", "    ")
-			toolMsg.ToolResult = result.WithoutPayload()
-			if result.IsError {
-				toolMsg.ToolStatus = types.ToolStatusError
-			}
-		}
-		view := m.createToolCallView(toolMsg)
-		appendSessionMessage(toolMsg, view)
-	}
-
 	m.StopAnimations()
 	m.releaseCompactWork()
 	enabled, replies := m.work.enabled, m.work.replies
@@ -2398,22 +2427,6 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 	m.hoveredURL = nil
 
 	var cmds []tea.Cmd
-
-	// First pass: collect tool results by ToolCallID
-	toolResults := make(map[string]*tools.ToolCallResult)
-	for _, item := range sess.Messages {
-		if !item.IsMessage() {
-			continue
-		}
-		smsg := item.Message
-		if smsg.Message.Role == chat.MessageRoleTool && smsg.Message.ToolCallID != "" {
-			toolResults[smsg.Message.ToolCallID] = &tools.ToolCallResult{
-				Output:  smsg.Message.Content,
-				IsError: smsg.Message.IsError,
-				Meta:    smsg.Message.ToolResultMeta,
-			}
-		}
-	}
 
 	for pos, item := range sess.Messages {
 		if msg := handoffMessage(item.RoutingDecision); msg != nil {
@@ -2482,27 +2495,20 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 			// Tool calls go into the reasoning block ONLY if there was reasoning content AND no regular content
 			if hasToolCalls {
 				attachToReasoning := reasoningBlock != nil && !hasContent
-				for i, tc := range smsg.Message.ToolCalls {
-					var toolDef tools.Tool
-					if i < len(smsg.Message.ToolDefinitions) {
-						toolDef = smsg.Message.ToolDefinitions[i]
-					}
-					if toolDef.Name == "" && tc.Function.Name == handoff.ToolNameHandoff {
-						toolDef.Name = tc.Function.Name
-					}
-
-					result := toolResults[tc.ID]
+				calls := replayToolCalls(smsg, sess.Messages[pos+1:])
+				for _, msg := range calls {
 					if attachToReasoning {
-						addReplayReasoningTool(reasoningBlock, smsg.AgentName, tc, toolDef, result)
+						reasoningBlock.AppendToolCall(msg)
 						if reasoningBlock == ordinaryReasoning {
-							addReplayReasoningTool(compactReasoning, smsg.AgentName, tc, toolDef, result)
+							compactMsg := *msg
+							compactReasoning.AppendToolCall(&compactMsg)
 						}
 					} else {
-						addStandaloneToolCall(smsg.AgentName, tc, toolDef, toolResults)
+						appendSessionMessage(msg, m.createToolCallView(msg))
 					}
 				}
-				for _, tc := range smsg.Message.ToolCalls {
-					if typ, target := workTransitionForTool(tc); toolResults[tc.ID] != nil && !toolResults[tc.ID].IsError && target != "" && target != smsg.AgentName {
+				for _, msg := range calls {
+					if typ, target := workTransitionForTool(msg.ToolCall); msg.ToolResult != nil && !msg.ToolResult.IsError && target != "" && target != smsg.AgentName {
 						m.addWorkTransition(typ, smsg.AgentName, target)
 						replayBoundary = m.lastMessage()
 					}
@@ -2513,6 +2519,7 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 		}
 	}
 
+	m.liveStart = len(m.messages)
 	for _, view := range m.views {
 		cmds = append(cmds, view.Init())
 	}
@@ -2531,10 +2538,18 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 	return tea.Batch(cmds...)
 }
 
+func (m *model) liveMessagesBackward(yield func(int, *types.Message) bool) {
+	for index := len(m.messages) - 1; index >= m.liveStart; index-- {
+		if !yield(index, m.messages[index]) {
+			return
+		}
+	}
+}
+
 func (m *model) AddOrUpdateToolCall(agentName string, toolCall tools.ToolCall, toolDef tools.Tool, status types.ToolStatus) tea.Cmd {
 	// First check if this tool call exists in any reasoning block
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, msg := range m.liveMessagesBackward {
+		if msg.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok {
 				if block.HasToolCall(toolCall.ID) {
 					block.UpdateToolCall(toolCall.ID, status, toolCall.Function.Arguments)
@@ -2546,8 +2561,7 @@ func (m *model) AddOrUpdateToolCall(agentName string, toolCall tools.ToolCall, t
 	}
 
 	// Then try to update existing standalone tool by ID
-	for i := range slices.Backward(m.messages) {
-		msg := m.messages[i]
+	for i, msg := range m.liveMessagesBackward {
 		if msg.Type == types.MessageTypeToolCall && msg.ToolCall.ID == toolCall.ID {
 			msg.SetToolStatus(status)
 			if toolCall.Function.Arguments != "" {
@@ -2588,8 +2602,8 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 		return nil
 	}
 
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, item := range m.liveMessagesBackward {
+		if item.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok && block.AppendToolOutput(msg.ToolCallID, msg.Output) {
 				m.invalidateItem(i)
 				return nil
@@ -2597,8 +2611,7 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 		}
 	}
 
-	for i := range slices.Backward(m.messages) {
-		toolMessage := m.messages[i]
+	for i, toolMessage := range m.liveMessagesBackward {
 		if toolMessage.Type != types.MessageTypeToolCall || toolMessage.ToolCall.ID != msg.ToolCallID {
 			continue
 		}
@@ -2615,8 +2628,8 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 
 func (m *model) AddToolResult(msg *runtime.ToolCallResponseEvent, status types.ToolStatus) tea.Cmd {
 	// First check reasoning blocks for the tool call
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, item := range m.liveMessagesBackward {
+		if item.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok {
 				if call := block.ToolCall(msg.ToolCallID); call != nil {
 					wasCompleted := call.ToolStatus == types.ToolStatusCompleted
@@ -2630,23 +2643,23 @@ func (m *model) AddToolResult(msg *runtime.ToolCallResponseEvent, status types.T
 	}
 
 	// Then check standalone tool call messages
-	for i := range slices.Backward(m.messages) {
-		toolMessage := m.messages[i]
-		if toolMessage.Type == types.MessageTypeToolCall && toolMessage.ToolCall.ID == msg.ToolCallID {
-			wasCompleted := toolMessage.ToolStatus == types.ToolStatusCompleted
-			toolMessage.Content = strings.ReplaceAll(msg.Response, "\t", "    ")
-			toolMessage.SetToolStatus(status)
-			toolMessage.ToolResult = msg.Result.WithoutPayload()
-			toolMessage.Images = tuiimage.FromToolResult(msg.Result)
-			m.invalidateItem(i)
-
-			// The replaced view may still hold a running-spinner subscription.
-			animation.StopView(m.views[i])
-			view := m.createToolCallView(toolMessage)
-			m.views[i] = view
-			m.noteWorkToolResult(toolMessage, msg.Result, wasCompleted)
-			return view.Init()
+	for i, toolMessage := range m.liveMessagesBackward {
+		if toolMessage.Type != types.MessageTypeToolCall || toolMessage.ToolCall.ID != msg.ToolCallID {
+			continue
 		}
+		wasCompleted := toolMessage.ToolStatus == types.ToolStatusCompleted
+		toolMessage.Content = strings.ReplaceAll(msg.Response, "\t", "    ")
+		toolMessage.SetToolStatus(status)
+		toolMessage.ToolResult = msg.Result.WithoutPayload()
+		toolMessage.Images = tuiimage.FromToolResult(msg.Result)
+		m.invalidateItem(i)
+
+		// The replaced view may still hold a running-spinner subscription.
+		animation.StopView(m.views[i])
+		view := m.createToolCallView(toolMessage)
+		m.views[i] = view
+		m.noteWorkToolResult(toolMessage, msg.Result, wasCompleted)
+		return view.Init()
 	}
 	return nil
 }
@@ -2783,22 +2796,12 @@ func (m *model) UpdateAssistantMedia(media []types.AssistantMedia) tea.Cmd {
 func (m *model) AppendReasoning(agentName, content string) tea.Cmd {
 	m.removeSpinner()
 
-	if len(m.messages) == 0 {
-		return m.addReasoningBlock(agentName, content)
-	}
-
-	lastIdx := len(m.messages) - 1
-	lastMsg := m.messages[lastIdx]
-
-	// Append to existing reasoning block for this agent
-	if lastIdx >= m.groupStart && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
-		if block, ok := m.views[lastIdx].(*reasoningblock.Model); ok {
-			m.markLiveReasoning(block)
-			block.AppendReasoning(content)
-			lastMsg.Content += content // Keep content in sync for copying
-			m.invalidateItem(lastIdx)
-			return nil
-		}
+	if block, index := m.getActiveReasoningBlock(agentName); block != nil {
+		m.markLiveReasoning(block)
+		block.AppendReasoning(content)
+		m.messages[index].Content += content
+		m.invalidateItem(index)
+		return nil
 	}
 
 	// Create a new reasoning block
@@ -2865,7 +2868,7 @@ func (m *model) getActiveReasoningBlock(agentName string) (*reasoningblock.Model
 	lastIdx := len(m.messages) - 1
 	lastMsg := m.messages[lastIdx]
 
-	if lastIdx >= m.groupStart && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
+	if lastIdx >= max(m.liveStart, m.groupStart) && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
 		if block, ok := m.views[lastIdx].(*reasoningblock.Model); ok {
 			return block, lastIdx
 		}
@@ -2976,7 +2979,7 @@ func (m *model) removePendingToolCallMessages() {
 // RemoveToolCalls drops tool calls that will never run, whether they render
 // on their own or inside a reasoning block.
 func (m *model) RemoveToolCalls(toolCallIDs []string) {
-	for i, msg := range m.messages {
+	for i, msg := range m.liveMessagesBackward {
 		if msg.Type != types.MessageTypeAssistantReasoningBlock || i >= len(m.views) {
 			continue
 		}
@@ -2999,7 +3002,7 @@ func (m *model) removeToolCallMessages(match func(*types.Message) bool) {
 	removedBeforeGroup := 0
 
 	for i, msg := range m.messages {
-		if msg.Type == types.MessageTypeToolCall && match(msg) {
+		if i >= m.liveStart && msg.Type == types.MessageTypeToolCall && match(msg) {
 			if i < m.groupStart {
 				removedBeforeGroup++
 			}
