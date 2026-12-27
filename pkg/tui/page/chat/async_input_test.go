@@ -79,9 +79,9 @@ func TestAsyncInputRoutesToOriginatingTab(t *testing.T) {
 				assert.Equal(t, "origin", routed.SessionID)
 				_, _ = p.Update(routed.Inner)
 				if fail {
-					require.Len(t, p.messageQueue, 1)
+					require.Len(t, p.queue.queued, 1)
 				} else {
-					require.Len(t, p.pendingMessages, 1)
+					require.Len(t, p.queue.pending, 1)
 				}
 			})
 		}
@@ -106,8 +106,8 @@ func TestAsyncInputRejectsReplacementPage(t *testing.T) {
 			replacement.working = true
 			_, next := replacement.Update(result)
 			assert.Nil(t, next)
-			assert.Empty(t, replacement.messageQueue)
-			assert.Empty(t, replacement.pendingMessages)
+			assert.Empty(t, replacement.queue.queued)
+			assert.Empty(t, replacement.queue.pending)
 			assert.Empty(t, rt.followedUp(), "retired page must withdraw an unconsumed submission")
 		})
 	}
