@@ -45,7 +45,7 @@ models:
   droprouter_model:
     provider: droprouter
     model: deepseek-v4.1-flash
-    context_window: 128000
+    context_window: 1048576
     max_tokens: 8192
 
 agents:
