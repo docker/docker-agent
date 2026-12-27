@@ -64,19 +64,31 @@ func Prepare(sess *session.Session, gen Source) *Attempt {
 // Generate spends the attempt before provider I/O. The caller checks job
 // ownership again before saving the result.
 func (a *Attempt) Generate(ctx context.Context, sess *session.Session, store session.Store) (session.TitleState, string) {
+	claim, ok := a.claim(ctx, sess, store)
+	if !ok {
+		return session.TitleState{}, ""
+	}
+	return claim, a.generateTitle(ctx, sess)
+}
+
+func (a *Attempt) claim(ctx context.Context, sess *session.Session, store session.Store) (session.TitleState, bool) {
 	claim, ok, err := sess.ClaimAutoTitle(ctx, store, a.Start)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to claim title attempt", "session_id", sess.ID, "error", err)
 	}
 	if !ok || ctx.Err() != nil {
-		return session.TitleState{}, ""
+		return session.TitleState{}, false
 	}
+	return claim, true
+}
+
+func (a *Attempt) generateTitle(ctx context.Context, sess *session.Session) string {
 	title, err := a.generate(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.ErrorContext(ctx, "Failed to generate session title", "session_id", sess.ID, "error", err)
 		}
-		return claim, ""
+		return ""
 	}
-	return claim, title
+	return title
 }
