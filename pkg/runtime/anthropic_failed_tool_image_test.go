@@ -75,7 +75,7 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 			mcpHTTP := httptest.NewServer(gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server { return mcpServer }, nil))
 			t.Cleanup(mcpHTTP.Close)
 
-			var calls, rejected, sawResult, sawImage, sawError, sawNonTextError atomic.Int32
+			var calls, rejected, sawResult, sawImage, sawError, sawErrorText, sawNonTextError atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				raw, _ := io.ReadAll(r.Body)
 				var body struct {
@@ -101,6 +101,9 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 						var inner []struct{ Type string }
 						_ = json.Unmarshal(b.Content, &inner)
 						for _, c := range inner {
+							if b.IsError && c.Type == "text" {
+								sawErrorText.Add(1)
+							}
 							if c.Type == "image" {
 								sawImage.Add(1)
 							}
@@ -154,6 +157,7 @@ func TestBugFailedToolWithScreenshot(t *testing.T) {
 			require.Positive(t, sawResult.Load(), "the tool ran")
 			if failed {
 				assert.Positive(t, sawError.Load(), "failed result must retain is_error")
+				assert.Positive(t, sawErrorText.Load(), "failed result must contain text")
 				assert.Zero(t, sawNonTextError.Load(), "failed result must contain only text")
 			} else {
 				assert.Positive(t, sawImage.Load(), "successful result must contain the image")
