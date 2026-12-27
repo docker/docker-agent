@@ -567,7 +567,6 @@
     "api_flavor": "gateway",
     "base_url": "https://api.gmi-serving.com/v1",
     "default_model": "deepseek-ai/DeepSeek-V4-Flash",
-    "default_max_tokens": 16384,
     "token_env_vars": [
       "GMICLOUD_API_KEY",
       "GMI_API_KEY"

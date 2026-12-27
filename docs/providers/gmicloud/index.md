@@ -61,11 +61,10 @@ model is [`deepseek-ai/DeepSeek-V4-Flash`](https://docs.gmicloud.ai/model-quicks
 
 ## Output Limit
 
-When a model sets no `max_tokens`, Docker Agent requests up to 16,384 output
-tokens from GMI Cloud. That is the console maximum on the
-[DeepSeek V4 Flash page](https://docs.gmicloud.ai/model-quickstarts/text/deepseek-ai-deepseek-v4-flash),
-and avoids relying on the shorter default in the API reference. Set
-`max_tokens` on a model to request a different budget.
+Docker Agent sends no output limit to GMI Cloud unless you set `max_tokens` on
+a model. GMI Cloud's
+[LLM API reference](https://docs.gmicloud.ai/inference-engine/api-reference/llm-api-reference)
+lists a default of 2000 for requests without one.
 
 ## Available Models
 

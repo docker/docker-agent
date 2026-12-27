@@ -161,7 +161,6 @@ func applyProviderDefaults(cfg *latest.ModelConfig, customProviders map[string]l
 		mergeFromProviderConfig(enhancedCfg, providerCfg)
 		if providerCfg.Provider != "" {
 			enhancedCfg.Provider = modelsdev.CanonicalProviderID(enhancedCfg.Provider)
-			applyDefaultMaxTokens(enhancedCfg)
 		}
 		applyModelDefaults(enhancedCfg)
 		return enhancedCfg
@@ -170,7 +169,6 @@ func applyProviderDefaults(cfg *latest.ModelConfig, customProviders map[string]l
 	enhancedCfg.Provider = modelsdev.CanonicalProviderID(enhancedCfg.Provider)
 	if alias, exists := catalog.Find(enhancedCfg.Provider); exists {
 		applyCatalogDefaults(enhancedCfg, alias)
-		applyDefaultMaxTokens(enhancedCfg)
 	}
 
 	// Apply model-specific defaults (e.g., thinking budget for Claude/GPT models)
@@ -247,13 +245,6 @@ func applyCatalogDefaults(dst *latest.ModelConfig, alias catalog.Provider) {
 	// Google chooses between API keys and Vertex OAuth/ADC at client construction.
 	if dst.TokenKey == "" && !unauthenticatedEndpoint && alias.APIType != "google" && len(alias.TokenEnvVars) > 0 {
 		dst.TokenKey = alias.TokenEnvVars[0]
-	}
-}
-
-// applyDefaultMaxTokens fills an unset max_tokens for providers that declare a default.
-func applyDefaultMaxTokens(dst *latest.ModelConfig) {
-	if limit := catalog.Lookup(dst.Provider).DefaultMaxTokens; limit > 0 {
-		setIfNil(&dst.MaxTokens, &limit)
 	}
 }
 

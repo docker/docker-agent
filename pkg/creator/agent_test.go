@@ -1,6 +1,7 @@
 package creator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,6 +53,23 @@ func TestBuildInstructions(t *testing.T) {
 	// Verify the instructions contain provider guidance
 	assert.Contains(t, instructions, "Preferred model providers to use:")
 	assert.Contains(t, instructions, "models:")
+}
+
+func TestBuildInstructions_GMICloudHasNoMaxTokens(t *testing.T) {
+	t.Parallel()
+
+	runConfig := &config.RuntimeConfig{
+		Config:              config.Config{WorkingDir: t.TempDir()},
+		EnvProviderForTests: environment.NewEnvListProvider([]string{"GMICLOUD_API_KEY=dummy"}),
+	}
+
+	instructions := buildInstructions(t.Context(), runConfig, "")
+
+	_, rest, found := strings.Cut(instructions, "provider: gmicloud\n")
+	require.True(t, found)
+	block, _, _ := strings.Cut(rest, "models:")
+	assert.Contains(t, block, "model: deepseek-ai/DeepSeek-V4-Flash")
+	assert.NotContains(t, block, "max_tokens")
 }
 
 func TestBuildInstructions_CustomProviders(t *testing.T) {

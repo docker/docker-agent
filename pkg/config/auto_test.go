@@ -577,9 +577,8 @@ func TestAutoModelConfig(t *testing.T) {
 			envVars: map[string]string{
 				"GMICLOUD_API_KEY": "test-key",
 			},
-			expectedProvider:  "gmicloud",
-			expectedModel:     "deepseek-ai/DeepSeek-V4-Flash",
-			expectedMaxTokens: 16384,
+			expectedProvider: "gmicloud",
+			expectedModel:    "deepseek-ai/DeepSeek-V4-Flash",
 		},
 		{
 			name: "fluence provider",
@@ -838,6 +837,11 @@ func TestAutoModelConfig(t *testing.T) {
 
 			assert.Equal(t, tt.expectedProvider, modelConfig.Provider)
 			assert.Equal(t, tt.expectedModel, modelConfig.Model)
+			if tt.expectedMaxTokens == 0 {
+				assert.Nil(t, modelConfig.MaxTokens)
+				return
+			}
+			require.NotNil(t, modelConfig.MaxTokens)
 			assert.Equal(t, int64(tt.expectedMaxTokens), *modelConfig.MaxTokens)
 		})
 	}

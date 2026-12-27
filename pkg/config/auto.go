@@ -270,13 +270,17 @@ func looksLikeEmbeddingModel(modelID string) bool {
 	return strings.Contains(strings.ToLower(modelID), "embed")
 }
 
+// PreferredMaxTokens returns the default output budget for a provider, or nil
+// to leave the limit to its API.
 func PreferredMaxTokens(providerName string) *int64 {
+	// GMI Cloud does not document an API limit that a default could rely on.
+	if providerName == "gmicloud" {
+		return nil
+	}
+
 	var mt int64 = 32000
 	if providerName == "dmr" {
 		mt = 16000
-	}
-	if limit := catalog.Lookup(providerName).DefaultMaxTokens; limit > 0 {
-		mt = limit
 	}
 	return &mt
 }

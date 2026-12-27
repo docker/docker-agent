@@ -22,7 +22,7 @@ type outputBudgetRoundTripper func(*http.Request) (*http.Response, error)
 
 func (f outputBudgetRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
-func TestGMICloudRequestOutputBudget(t *testing.T) {
+func TestGMICloudRequestOutputLimit(t *testing.T) {
 	t.Parallel()
 
 	named := func(provider, model, extra string) string {
@@ -35,37 +35,35 @@ func TestGMICloudRequestOutputBudget(t *testing.T) {
 	const deepseek = "deepseek-ai/DeepSeek-V4-Flash"
 	gmiKey := map[string]string{"GMICLOUD_API_KEY": "test-key"}
 
+	explicit := "    max_tokens: 50000\n"
+	custom := func(extra string) string {
+		return "providers:\n  mine:\n    provider: gmicloud\n    base_url: https://api.gmi-serving.com/v1\n    token_key: GMICLOUD_API_KEY\n" +
+			extra + inline("mine/"+deepseek)
+	}
+	fluenceKey := map[string]string{"FLUENCE_API_KEY": "test-key"}
+
 	for _, tc := range []struct {
-		name                string
-		yaml                string
-		env                 map[string]string
-		maxTokens           int64
-		maxCompletionTokens int64
+		name string
+		yaml string
+		env  map[string]string
+		// want holds the token limit fields expected in the request body.
+		want map[string]int64
 	}{
-		{name: "auto model", yaml: inline("auto"), env: gmiKey, maxTokens: 16384},
-		{name: "named model", yaml: named("gmicloud", deepseek, ""), env: gmiKey, maxTokens: 16384},
-		{name: "inline reference", yaml: inline("gmicloud/" + deepseek), env: gmiKey, maxTokens: 16384},
-		{name: "model missing from the catalogue", yaml: inline("gmicloud/vendor/unlisted"), env: gmiKey, maxTokens: 16384},
-		{name: "openai model", yaml: inline("gmicloud/openai/gpt-5.5"), env: gmiKey, maxCompletionTokens: 16384},
-		{
-			name: "custom provider",
-			yaml: "providers:\n  mine:\n    provider: gmicloud\n    base_url: https://api.gmi-serving.com/v1\n    token_key: GMICLOUD_API_KEY\n" +
-				inline("mine/"+deepseek),
-			env:       gmiKey,
-			maxTokens: 16384,
-		},
-		{name: "explicit value", yaml: named("gmicloud", deepseek, "    max_tokens: 50000\n"), env: gmiKey, maxTokens: 50000},
-		{name: "explicit value on openai model", yaml: named("gmicloud", "openai/gpt-5.5", "    max_tokens: 50000\n"), env: gmiKey, maxCompletionTokens: 50000},
-		{name: "other provider auto model", yaml: inline("auto"), env: map[string]string{"FLUENCE_API_KEY": "test-key"}, maxTokens: 32000},
-		{name: "other provider named model", yaml: named("fluence", "z-ai/glm-5.3-flashx", ""), env: map[string]string{"FLUENCE_API_KEY": "test-key"}},
+		{name: "auto model", yaml: inline("auto"), env: gmiKey},
+		{name: "named model", yaml: named("gmicloud", deepseek, ""), env: gmiKey},
+		{name: "inline reference", yaml: inline("gmicloud/" + deepseek), env: gmiKey},
+		{name: "openai model", yaml: inline("gmicloud/openai/gpt-5.5"), env: gmiKey},
+		{name: "custom provider", yaml: custom(""), env: gmiKey},
+		{name: "explicit value", yaml: named("gmicloud", deepseek, explicit), env: gmiKey, want: map[string]int64{"max_tokens": 50000}},
+		{name: "explicit value on openai model", yaml: named("gmicloud", "openai/gpt-5.5", explicit), env: gmiKey, want: map[string]int64{"max_completion_tokens": 50000}},
+		{name: "explicit value on custom provider", yaml: custom(explicit), env: gmiKey, want: map[string]int64{"max_tokens": 50000}},
+		{name: "other provider auto model", yaml: inline("auto"), env: fluenceKey, want: map[string]int64{"max_tokens": 32000}},
+		{name: "other provider named model", yaml: named("fluence", "z-ai/glm-5.3-flashx", ""), env: fluenceKey},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var body struct {
-				MaxTokens           int64 `json:"max_tokens"`
-				MaxCompletionTokens int64 `json:"max_completion_tokens"`
-			}
+			var body map[string]any
 			transport := options.WithHTTPTransportWrapper(func(http.RoundTripper) http.RoundTripper {
 				return outputBudgetRoundTripper(func(req *http.Request) (*http.Response, error) {
 					if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
@@ -95,8 +93,14 @@ func TestGMICloudRequestOutputBudget(t *testing.T) {
 			defer stream.Close()
 			_, _ = stream.Recv()
 
-			assert.Equal(t, tc.maxTokens, body.MaxTokens)
-			assert.Equal(t, tc.maxCompletionTokens, body.MaxCompletionTokens)
+			require.NotEmpty(t, body)
+			for _, field := range []string{"max_tokens", "max_completion_tokens"} {
+				if want, ok := tc.want[field]; ok {
+					assert.EqualValues(t, want, body[field], field)
+				} else {
+					assert.NotContains(t, body, field)
+				}
+			}
 		})
 	}
 }
