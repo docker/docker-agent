@@ -66,7 +66,7 @@ func buildStreamingSidebar(tb testing.TB, nTodos int) *model {
 	if nTodos > 0 {
 		require.NoError(tb, m.SetTodos(&tools.ToolCallResult{Meta: makeStreamingTodos(nTodos)}))
 	}
-	m.workingAgent = "root"
+	m.stream.workingAgent = "root"
 	m.spinnerActive = true
 	_ = m.View() // warm cache
 	return m
@@ -87,12 +87,12 @@ func TestAnimationFastPathMatchesFullRebuild(t *testing.T) {
 			// Full two-pass rebuild (hard invalidation).
 			m.invalidateCache()
 			want := m.View()
-			require.False(t, m.layoutDirty)
+			require.False(t, m.cache.layoutDirty)
 
 			// Animation-only invalidation must take the single-pass fast path
 			// and yield identical output.
 			m.invalidateAnimation()
-			require.False(t, m.layoutDirty, "animation invalidation must not mark layout dirty")
+			require.False(t, m.cache.layoutDirty, "animation invalidation must not mark layout dirty")
 			got := m.View()
 
 			require.Equal(t, want, got)

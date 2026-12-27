@@ -25,10 +25,10 @@ func TestSidebar_HandleClickType_Agent(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "agent1"
-	m.availableAgents = []runtime.AgentDetails{
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "agent1"
+	m.agents.available = []runtime.AgentDetails{
 		{Name: "agent1", Provider: "openai", Model: "gpt-4", Description: "First agent"},
 		{Name: "agent2", Provider: "anthropic", Model: "claude", Description: "Second agent"},
 	}
@@ -43,7 +43,7 @@ func TestSidebar_HandleClickType_Agent(t *testing.T) {
 	// Verify clicking on agent1 lines returns ClickAgent with "agent1"
 	foundAgent1 := false
 	foundAgent2 := false
-	for y := range len(m.cachedLines) {
+	for y := range len(m.cache.lines) {
 		result, agentName := sb.HandleClickType(paddingLeft+2, y)
 		if result == ClickAgent {
 			if agentName == "agent1" {
@@ -72,10 +72,10 @@ func TestSidebar_AgentClickZones_EveryRenderedLineMapped(t *testing.T) {
 
 	m := sb.(*model)
 	m.sessionHasContent = true
-	m.titleGenerated = true
-	m.sessionTitle = "Test"
-	m.currentAgent = "agent1"
-	m.availableAgents = []runtime.AgentDetails{
+	m.title.generated = true
+	m.title.title = "Test"
+	m.agents.currentAgent = "agent1"
+	m.agents.available = []runtime.AgentDetails{
 		{Name: "agent1", Provider: "openai", Model: "gpt-4", Description: "First agent", Thinking: "high"},
 		{Name: "agent2", Provider: "anthropic", Model: "claude", Description: "Second agent", Thinking: "off"},
 	}
@@ -87,7 +87,7 @@ func TestSidebar_AgentClickZones_EveryRenderedLineMapped(t *testing.T) {
 
 	// Each agent contributes at least one non-blank owned line.
 	counts := map[string]int{}
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner != "" {
 			counts[owner]++
 		}
@@ -104,12 +104,12 @@ func TestSidebar_AgentClickZones_EveryRenderedLineMapped(t *testing.T) {
 	// The number of click zones equals the number of owned (non-blank) lines:
 	// every owned line is clickable.
 	owned := 0
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner != "" {
 			owned++
 		}
 	}
-	assert.Len(t, m.agentClickZones, owned, "every owned line should be a click zone")
+	assert.Len(t, m.agents.clickZones, owned, "every owned line should be a click zone")
 }
 
 // TestSidebar_BuildAgentClickZones_NoBlankSeparators verifies the click-zone
@@ -125,16 +125,16 @@ func TestSidebar_BuildAgentClickZones_NoBlankSeparators(t *testing.T) {
 
 	// Simulate a compact roster: three agents, one rendered line each, no
 	// blank separators (the future layout this refactor unblocks).
-	m.agentLineOwners = []string{"agent1", "agent2", "agent3"}
+	m.agents.lineOwners = []string{"agent1", "agent2", "agent3"}
 
 	const agentSectionStart = 5
-	m.buildAgentClickZones(agentSectionStart)
+	m.agents.buildClickZones(agentSectionStart)
 
 	const tabHeaderLines = 2
-	require.Len(t, m.agentClickZones, 3)
-	assert.Equal(t, "agent1", m.agentClickZones[agentSectionStart+tabHeaderLines+0])
-	assert.Equal(t, "agent2", m.agentClickZones[agentSectionStart+tabHeaderLines+1])
-	assert.Equal(t, "agent3", m.agentClickZones[agentSectionStart+tabHeaderLines+2])
+	require.Len(t, m.agents.clickZones, 3)
+	assert.Equal(t, "agent1", m.agents.clickZones[agentSectionStart+tabHeaderLines+0])
+	assert.Equal(t, "agent2", m.agents.clickZones[agentSectionStart+tabHeaderLines+1])
+	assert.Equal(t, "agent3", m.agents.clickZones[agentSectionStart+tabHeaderLines+2])
 }
 
 // TestSidebar_BuildAgentClickZones_SkipsBlankOwners verifies that blank
@@ -148,18 +148,18 @@ func TestSidebar_BuildAgentClickZones_SkipsBlankOwners(t *testing.T) {
 	m := New(animation.NewRuntime(), t.Context(), sessionState).(*model)
 
 	// agent1 spans two lines, a blank separator follows, then agent2.
-	m.agentLineOwners = []string{"agent1", "agent1", "", "agent2"}
+	m.agents.lineOwners = []string{"agent1", "agent1", "", "agent2"}
 
 	const agentSectionStart = 0
-	m.buildAgentClickZones(agentSectionStart)
+	m.agents.buildClickZones(agentSectionStart)
 
 	const tabHeaderLines = 2
-	require.Len(t, m.agentClickZones, 3)
-	assert.Equal(t, "agent1", m.agentClickZones[tabHeaderLines+0])
-	assert.Equal(t, "agent1", m.agentClickZones[tabHeaderLines+1])
-	_, blankMapped := m.agentClickZones[tabHeaderLines+2]
+	require.Len(t, m.agents.clickZones, 3)
+	assert.Equal(t, "agent1", m.agents.clickZones[tabHeaderLines+0])
+	assert.Equal(t, "agent1", m.agents.clickZones[tabHeaderLines+1])
+	_, blankMapped := m.agents.clickZones[tabHeaderLines+2]
 	assert.False(t, blankMapped, "blank separator line should not be clickable")
-	assert.Equal(t, "agent2", m.agentClickZones[tabHeaderLines+3])
+	assert.Equal(t, "agent2", m.agents.clickZones[tabHeaderLines+3])
 }
 
 // TestTabHeaderLineCount pins the number of rendered lines that tab.Render emits
