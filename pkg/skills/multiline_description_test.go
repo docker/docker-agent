@@ -31,3 +31,18 @@ func TestBugSkillDescriptionStyles(t *testing.T) {
 		})
 	}
 }
+
+func TestDescriptionParagraphsAndComments(t *testing.T) {
+	for _, tc := range []struct{ name, description, want string }{
+		{"folded paragraphs", "description: >-\n  First paragraph.\n\n  Second paragraph.", "First paragraph. Second paragraph."},
+		{"plain comment", "description: First paragraph.\n  # Maintainer note\n  Second paragraph.", "First paragraph. Second paragraph."},
+		{"quoted comment", "description: \"Fill PDF forms.\"\n  # Maintainer note", "Fill PDF forms."},
+		{"block content", "description: >-\n  First paragraph.\n  # Actual content", "First paragraph. # Actual content"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			skill, ok := parseFrontmatter("---\nname: pdf\n" + tc.description + "\n---\n")
+			require.True(t, ok)
+			assert.Equal(t, tc.want, skill.Description)
+		})
+	}
+}

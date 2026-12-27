@@ -25,8 +25,15 @@ func parseFrontmatter(content string) (Skill, bool) {
 
 	var skill Skill
 	var currentKey string // tracks multi-line keys like "metadata" or "allowed-tools"
+	var descriptionBlock bool
 
 	for line := range strings.SplitSeq(block, "\n") {
+		if currentKey == "description" && strings.TrimSpace(line) == "" {
+			continue
+		}
+		if currentKey == "description" && !descriptionBlock && strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
 		// Indented lines belong to the current multi-line key.
 		if line != "" && (line[0] == ' ' || line[0] == '\t') {
 			parseIndentedLine(&skill, currentKey, strings.TrimSpace(line))
@@ -41,6 +48,7 @@ func parseFrontmatter(content string) (Skill, bool) {
 
 		if multi := parseTopLevelLine(&skill, key, value); multi {
 			currentKey = key
+			descriptionBlock = key == "description" && (strings.HasPrefix(value, ">") || strings.HasPrefix(value, "|"))
 		}
 	}
 
