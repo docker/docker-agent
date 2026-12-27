@@ -261,6 +261,32 @@ func TestHandleStreamError_OverflowWithCompactionEnabled_Retries(t *testing.T) {
 	assert.True(t, sawWarn, "expected a Warning event when retrying after overflow")
 }
 
+func TestHandleStreamError_TooLargeRequestIsNotCompacted(t *testing.T) {
+	t.Parallel()
+
+	for msg, wantCode := range map[string]string{
+		"413 payload too large":      ErrorCodeRequestTooLarge,
+		"image exceeds 5 MB maximum": ErrorCodeMediaTooLarge,
+	} {
+		t.Run(wantCode, func(t *testing.T) {
+			t.Parallel()
+
+			rt, a := newTestRuntime(t)
+			events := make(chan Event, 16)
+			_, sp := noop.NewTracerProvider().Tracer("t").Start(t.Context(), "x")
+			overflowCount := 0
+
+			outcome := rt.handleStreamError(t.Context(), session.New(), a, modelerrors.NewContextOverflowError(errors.New(msg)), 1000, &overflowCount, sp, NewChannelSink(events))
+
+			assert.Equal(t, streamErrorFatal, outcome)
+			got := drainEvents(events)
+			require.Len(t, got, 1, "only the error, without a compaction")
+			require.IsType(t, &ErrorEvent{}, got[0])
+			assert.Equal(t, wantCode, got[0].(*ErrorEvent).Code)
+		})
+	}
+}
+
 func TestHandleStreamError_OverflowExhausted_Fatal(t *testing.T) {
 	t.Parallel()
 

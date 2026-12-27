@@ -179,7 +179,9 @@ func (r *LocalRuntime) handleStreamError(
 	// request instead of surfacing raw errors. We allow at most
 	// r.maxOverflowCompactions consecutive attempts to avoid an infinite
 	// loop when compaction cannot reduce the context enough.
-	if _, ok := errors.AsType[*modelerrors.ContextOverflowError](err); ok && r.sessionCompactionEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
+	// A request or attachment that is too large is not compacted: the summary
+	// request would contain it too, and be refused as well.
+	if modelerrors.OverflowKindOf(err) == modelerrors.OverflowKindTokens && r.sessionCompactionEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
 		*overflowCompactions++
 		inputTokens, outputTokens := sess.Usage()
 		slog.WarnContext(ctx, "Context window overflow detected, attempting auto-compaction",
