@@ -183,7 +183,7 @@ func TestSemanticEmbeddingsUsageDoesNotDoubleCountReasoningTokens(t *testing.T) 
 
 	var dbCfg latest.RAGDatabaseConfig
 	require.NoError(t, dbCfg.UnmarshalYAML(func(v any) error {
-		*(v.(*string)) = filepath.Join(tmpDir, "semantic.db")
+		*v.(*string) = filepath.Join(tmpDir, "semantic.db")
 		return nil
 	}))
 
