@@ -113,9 +113,8 @@ func TestWrapEInvalidRegex(t *testing.T) {
 
 	for _, spec := range []string{"*", "valid_tool, [unclosed"} {
 		wrapped, err := WrapE(inner, spec)
-		require.Error(t, err)
+		require.ErrorContains(t, err, "invalid toon regex")
 		assert.Nil(t, wrapped)
-		assert.ErrorContains(t, err, "invalid toon regex")
 	}
 
 	wrapped, err := WrapE(inner, "")
