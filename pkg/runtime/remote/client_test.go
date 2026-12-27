@@ -454,3 +454,55 @@ func TestAgentChoiceReasoningResetWireIdentity(t *testing.T) {
 	require.Equal(t, "root", reset.AgentName)
 	require.Equal(t, "session", event.(agentruntime.SessionScoped).GetSessionID())
 }
+
+func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name          string
+		basePath      string
+		agentFilename string
+		agentName     string
+		wantURI       string
+	}{
+		{
+			name:          "spaces in filename and agent name",
+			agentFilename: "my agent.yaml",
+			agentName:     "root agent",
+			wantURI:       "/api/agents/my%20agent.yaml/root%20agent/tools/count",
+		},
+		{
+			name:          "slash and percent in segments",
+			agentFilename: "dir/agent.yaml",
+			agentName:     "100%",
+			wantURI:       "/api/agents/dir%2Fagent.yaml/100%25/tools/count",
+		},
+		{
+			name:          "base URL with path prefix",
+			basePath:      "/prefix",
+			agentFilename: "my agent.yaml",
+			agentName:     "root/sub",
+			wantURI:       "/prefix/api/agents/my%20agent.yaml/root%2Fsub/tools/count",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var gotURI string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotURI = r.RequestURI
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, `{"available_tools": 7}`)
+			}))
+			t.Cleanup(srv.Close)
+
+			c := newTestClient(t, srv.URL+tc.basePath)
+			count, err := c.GetAgentToolCount(t.Context(), tc.agentFilename, tc.agentName)
+			require.NoError(t, err)
+			assert.Equal(t, 7, count)
+			assert.Equal(t, tc.wantURI, gotURI)
+		})
+	}
+}

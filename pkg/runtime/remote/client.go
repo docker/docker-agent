@@ -109,12 +109,18 @@ func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint stri
 		reqBody = bytes.NewReader(jsonBody)
 	}
 
+	ep, err := url.Parse(endpoint)
+	if err != nil {
+		return fmt.Errorf("parsing endpoint: %w", err)
+	}
+
 	u := *c.baseURL
-	// Keep an endpoint's query string out of the path: path.Join would escape
-	// the "?" into the path and drop the query.
-	endpointPath, endpointQuery, _ := strings.Cut(endpoint, "?")
-	u.Path = path.Join(u.Path, endpointPath)
-	u.RawQuery = endpointQuery
+	baseRawPath := strings.TrimRight(u.EscapedPath(), "/")
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(ep.Path, "/")
+	if u.RawPath != "" || ep.RawPath != "" {
+		u.RawPath = baseRawPath + "/" + strings.TrimLeft(ep.EscapedPath(), "/")
+	}
+	u.RawQuery = ep.RawQuery
 
 	// Apply per-request timeout based on category
 	timeout := c.timeoutFor(timeoutCategory)
