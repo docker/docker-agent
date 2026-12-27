@@ -104,7 +104,6 @@ jobs:
         with:
           cache-name: test-linux
           save: 'false'
-          task: 'false'
           build-cache: 'false'
 
       - name: golangci-lint
@@ -117,6 +116,7 @@ jobs:
         run: |
           shellcheck scripts/*.sh
           ./scripts/ci-report-failures-test.sh
+          ./scripts/test-env-test.sh
           ./scripts/test-race-ci-test.sh
           ./scripts/models-delta-test.sh
           ./scripts/ci-image-test.sh
