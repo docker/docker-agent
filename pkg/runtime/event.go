@@ -48,6 +48,7 @@ type UserMessageEvent struct {
 	AgentContext
 
 	MessageID       string             `json:"message_id,omitempty"`
+	QueuedMessageID string             `json:"-"`
 	Type            string             `json:"type"`
 	Message         string             `json:"message"`
 	MultiContent    []chat.MessagePart `json:"multi_content,omitempty"`
