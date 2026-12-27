@@ -885,9 +885,13 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 	}
 
 	a.refreshConfiguration(ctx, acpSess)
-	runCtx, cancel := context.WithCancel(ctx)
-	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var toolCalls toolCallTracker
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, terminalRefBinderKey{}, &terminalRefBinder{
+		agent:   a,
+		session: acpSess,
+		tracker: &toolCalls,
+	}))
+	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var messages liveMessages
 	// Cancel before draining; final tool updates must precede the prompt response.
 	defer func() {
@@ -943,13 +947,18 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 				return "", err
 			}
 			rejected, err := a.handleToolCallConfirmation(ctx, acpSess, e, state.id)
-			state.rejected = rejected
+			toolCalls.setRejected(e.AgentName, e.ToolCall.ID, rejected)
 			if err != nil {
 				return "", err
 			}
 
 		case *runtime.ToolCallEvent:
 			if _, err := toolCalls.report(ctx, a, acpSess, e.AgentName, e.ToolCall, e.ToolDefinition, acp.ToolCallStatusInProgress); err != nil {
+				return "", err
+			}
+
+		case *runtime.ToolCallOutputEvent:
+			if err := toolCalls.output(ctx, a, acpSess, e); err != nil {
 				return "", err
 			}
 
