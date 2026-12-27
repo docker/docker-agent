@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/assert"
@@ -125,9 +127,19 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 		return &teamloader.LoadResult{Team: team.New(team.WithAgents(agent.New("root", "test", agent.WithModel(provider))))}, nil
 	}
 	input, send := io.Pipe()
-	receive, output := io.Pipe()
+	receive, output := net.Pipe()
 	conn := a.NewConnection(output, input)
-	t.Cleanup(func() { _ = send.Close(); _ = receive.Close(); <-conn.Done() })
+	defer func() {
+		// Close the transport before stopping the agent, including on a failed frame assertion.
+		_ = send.Close()
+		_ = receive.Close()
+		_ = output.Close()
+		select {
+		case <-conn.Done():
+		case <-time.After(5 * time.Second):
+			t.Error("timed out waiting for ACP connection shutdown")
+		}
+	}()
 	encoder, decoder := json.NewEncoder(send), json.NewDecoder(receive)
 	sendCall := func(id int, method string, params any) {
 		t.Helper()
@@ -135,30 +147,50 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 	}
 	type response struct {
 		ID     *int                       `json:"id"`
+		Method string                     `json:"method"`
 		Result json.RawMessage            `json:"result"`
 		Error  *acpsdk.RequestError       `json:"error"`
 		Params acpsdk.SessionNotification `json:"params"`
 	}
-	readResponse := func() response {
+	readResponse := func() {
 		t.Helper()
 		for {
 			var r response
 			require.NoError(t, decoder.Decode(&r))
 			if r.ID != nil {
 				require.Nil(t, r.Error)
-				return r
+				return
 			}
 		}
+	}
+	readFrame := func() response {
+		t.Helper()
+		require.NoError(t, receive.SetReadDeadline(time.Now().Add(5*time.Second)))
+		var r response
+		err := decoder.Decode(&r)
+		require.NoError(t, receive.SetReadDeadline(time.Time{}))
+		require.NoError(t, err, "waiting for the next ACP frame")
+		return r
 	}
 	sendCall(1, "initialize", acpsdk.InitializeRequest{ProtocolVersion: 1, Meta: map[string]any{"traceparent": testTraceParent}})
 	readResponse()
 	var ids []acpsdk.SessionId
 	for i := range 2 {
 		sendCall(2+i, "session/new", acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}, Meta: map[string]any{"traceparent": testTraceParent}})
-		r := readResponse()
+		r := readFrame()
+		require.NotNil(t, r.ID, "session/new response must precede the command update")
+		require.Equal(t, 2+i, *r.ID)
+		require.Nil(t, r.Error)
 		var created acpsdk.NewSessionResponse
 		require.NoError(t, json.Unmarshal(r.Result, &created))
 		ids = append(ids, created.SessionId)
+
+		initialCommands := readFrame()
+		require.Nil(t, initialCommands.ID)
+		require.Equal(t, "session/update", initialCommands.Method)
+		assert.Equal(t, created.SessionId, initialCommands.Params.SessionId)
+		require.NotNil(t, initialCommands.Params.Update.AvailableCommandsUpdate)
+		assert.Contains(t, initialCommands.Params.Meta["traceparent"], strings.Split(testTraceParent, "-")[1])
 	}
 	parents := []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"}
 	for i, id := range ids {

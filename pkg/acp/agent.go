@@ -595,6 +595,9 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 		return acp.NewSessionResponse{}, session.ErrAlreadyExists
 	}
 
+	if writer, ok := ctx.Value(sessionCommandOrderKey{}).(*sessionCommandOrderWriter); ok {
+		writer.deferForNewSession(acp.SessionId(sess.ID))
+	}
 	a.refreshCommands(ctx, acpSess)
 	return acp.NewSessionResponse{SessionId: acp.SessionId(sess.ID), ConfigOptions: configuration.Options, Modes: configuration.Modes}, nil
 }

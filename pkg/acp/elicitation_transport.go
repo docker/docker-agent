@@ -26,7 +26,11 @@ func (a *Agent) NewConnection(input io.Writer, output io.Reader) *acp.AgentSideC
 	pending := &elicitationRequests{ids: make(map[string]string)}
 	reader := &elicitationReader{scanner: bufio.NewScanner(output), pending: pending}
 	reader.scanner.Buffer(make([]byte, 4096), 10<<20)
-	conn := acp.NewAgentSideConnection(a, &elicitationWriter{output: &toolNameWriter{output: input}, pending: pending}, reader)
+	writer := &sessionCommandOrderWriter{
+		output:  &elicitationWriter{output: &toolNameWriter{output: input}, pending: pending},
+		pending: make(map[acp.SessionId][]byte),
+	}
+	conn := acp.NewAgentSideConnection(&sessionCommandOrderAgent{Agent: a, writer: writer}, writer, reader)
 	a.SetAgentConnection(conn)
 	a.elicitationConn = conn
 	return conn
