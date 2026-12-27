@@ -117,12 +117,12 @@ func TestRecoveredSessionClearsNestedBusyWithoutStartingQueuedRun(t *testing.T) 
 	for _, id := range []string{sess.ID, "child", "nested"} {
 		_, _ = p.handleRuntimeEvent(runtime.StreamStarted(id, "root"))
 	}
-	p.messageQueue = []queuedMessage{{content: "must not run"}}
+	p.queue.queued = []queuedMessage{{content: "must not run"}}
 	_, _ = p.handleRuntimeEvent(runtime.SessionRecovered(sess.ID))
 	require.Zero(t, p.streamDepth)
 	require.Empty(t, p.agentStack)
 	require.False(t, p.working)
-	require.Len(t, p.messageQueue, 1)
+	require.Len(t, p.queue.queued, 1)
 }
 
 func TestReasoningResetRuntimeEventReachesMessageList(t *testing.T) {
