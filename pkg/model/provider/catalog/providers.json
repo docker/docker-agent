@@ -241,6 +241,16 @@
     ]
   },
   {
+    "name": "haryai",
+    "api_type": "openai",
+    "api_flavor": "gateway",
+    "base_url": "https://api.haryai.com/v1",
+    "default_model": "deepseek-flash",
+    "token_env_vars": [
+      "HARYAI_API_KEY"
+    ]
+  },
+  {
     "name": "infer",
     "api_type": "openai",
     "base_url": "https://infer.flow7.org/v1",

@@ -206,6 +206,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
 	},
 	{
+		provider:        "haryai",
+		envVar:          "HARYAI_API_KEY",
+		testKey:         "test-haryai-key",
+		model:           "deepseek-flash",
+		greeting:        "Hello from HaryAI",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_HARYAI_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",

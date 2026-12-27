@@ -92,6 +92,7 @@ func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 		"scrokroad":      "model IDs come from Scrokroad's /v1/models endpoint until its models.dev entry is in the snapshot",
 		"fluence":        "model IDs come from Fluence's /v1/models endpoint, not models.dev",
 		"hopscotch":      "model IDs come from Hopscotch's /v1/models endpoint, not models.dev",
+		"haryai":         "model IDs come from HaryAI's /v1/models endpoint, not models.dev",
 		"lunaroute":      "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
 		"dmr":            "local Docker Model Runner",
 		"ollama":         "local Ollama server",

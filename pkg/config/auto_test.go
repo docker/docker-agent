@@ -248,6 +248,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "hopscotch",
 		},
 		{
+			name: "haryai api key present",
+			envVars: map[string]string{
+				"HARYAI_API_KEY": "test-key",
+			},
+			expectedProvider: "haryai",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -653,6 +660,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "hopscotch",
 			expectedModel:     "z-ai/glm-5.3",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "haryai provider",
+			envVars: map[string]string{
+				"HARYAI_API_KEY": "test-key",
+			},
+			expectedProvider:  "haryai",
+			expectedModel:     "deepseek-flash",
 			expectedMaxTokens: 32000,
 		},
 		{
