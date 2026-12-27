@@ -76,7 +76,7 @@ func TestGetMessagesMaxToolResultTokensCapsReloadedResult(t *testing.T) {
 	messages := s.GetMessages(agent.New("test-agent", "test instruction"))
 
 	got := toolResultMessage(t, messages, "tc")
-	assert.Contains(t, got.Content, toolResultTruncationMarker)
+	assert.Contains(t, got.Content, chat.ToolResultTruncationMarker)
 	assert.LessOrEqual(t, toolResultTextTokens(got), 100, "aggregate must never exceed the per-result cap")
 	require.Len(t, got.MultiContent, 2)
 	assert.Equal(t, got.Content, got.MultiContent[0].Text, "duplicate text part must stay in sync with Content")
