@@ -29,7 +29,7 @@ import (
 // and [BuiltinStripUnsupportedModalities] out of the box.
 //
 // Transforms run AFTER the standard before_llm_call gate (see
-// [LocalRuntime.executeBeforeLLMCallHooks]) — a hook that wants to
+// [hookRunner.beforeLLMCall]) — a hook that wants to
 // abort the call should target the gate, not a transform.
 //
 // Returning a non-nil error logs a warning and falls through to the
@@ -138,7 +138,7 @@ func providerOptBool(opts map[string]any, key string) bool {
 
 // applyBeforeLLMCallTransforms runs every registered
 // [MessageTransform] in chain order, just before the model call and
-// AFTER [LocalRuntime.executeBeforeLLMCallHooks] has approved it.
+// AFTER [hookRunner.beforeLLMCall] has approved it.
 // Errors from individual transforms are logged at warn level and the
 // chain continues with the previous slice — a transform failure must
 // never break the run loop.

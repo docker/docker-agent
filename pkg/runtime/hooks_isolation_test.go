@@ -98,7 +98,7 @@ agents:
 
 				a, err := tm.DefaultAgent()
 				require.NoError(t, err)
-				result, err := r.hooksExec(a).Dispatch(t.Context(), hooks.EventSessionStart, &hooks.Input{Cwd: dir})
+				result, err := r.hooks.exec(a).Dispatch(t.Context(), hooks.EventSessionStart, &hooks.Input{Cwd: dir})
 				require.NoError(t, err)
 				assert.Equal(t, dir, result.AdditionalContext, "other runtimes' injections must not leak")
 			}

@@ -37,7 +37,7 @@ func (m mockModelStoreWithCost) GetModel(_ context.Context, _ modelsdev.ID) (*mo
 
 // TestAfterLLMCallHook_PopulatesModelID is a regression test for the
 // doc/impl mismatch where [hooks.Input.ModelID] is documented as
-// populated for after_llm_call but executeAfterLLMCallHooks never
+// populated for after_llm_call but hookRunner.afterLLMCall never
 // actually set it — handlers reading model_id always saw an empty
 // string. A single successful turn must dispatch after_llm_call with
 // ModelID equal to the provider's canonical "<provider>/<model>" id.
@@ -73,7 +73,7 @@ func TestAfterLLMCallHook_PopulatesModelID(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		hookName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			snap := *in
@@ -129,7 +129,7 @@ func captureAfterLLMCall(t *testing.T, store ModelStore) (*hooks.Input, *session
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		hookName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			snap := *in
@@ -280,7 +280,7 @@ func TestAfterLLMCallHook_HarnessUsageWithoutCostIsUnpriced(t *testing.T) {
 		WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		hookName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			snap := *in

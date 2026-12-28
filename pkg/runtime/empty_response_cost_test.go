@@ -76,7 +76,7 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 			)
 			require.NoError(t, err)
 			var hookInput *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-empty-cost",
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-empty-cost",
 				func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 					snapshot := *in
 					hookInput = &snapshot

@@ -130,7 +130,7 @@ func TestRunStream_FailedRandomDrawsTriggerLoopDetection(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
 			if tc.rewrite {
-				require.NoError(t, rt.hooksRegistry.RegisterBuiltin("invalid_bounds", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+				require.NoError(t, rt.hooks.registry.RegisterBuiltin("invalid_bounds", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 					return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{UpdatedInput: map[string]any{"min": 6, "max": 1}}}, nil
 				}))
 			}

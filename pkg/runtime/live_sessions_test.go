@@ -672,7 +672,7 @@ func TestCompactLiveSession_HookVetoSynthesizesSkipped(t *testing.T) {
 				PreCompact: []latest.HookDefinition{{Type: "builtin", Command: "test-veto-compact"}},
 			}),
 		)
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 			"test-veto-compact",
 			func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 				return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "vetoed"}, nil

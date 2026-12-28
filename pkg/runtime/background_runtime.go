@@ -21,7 +21,7 @@ func (r *LocalRuntime) deriveBackground(ctx context.Context, agents *team.Team, 
 		WithSteerQueue(NewInMemoryMessageQueue(defaultSteerQueueCapacity)),
 		WithFollowUpQueue(NewInMemoryMessageQueue(defaultFollowUpQueueCapacity)),
 		// Runtime builtins capture their runtime: each registers its own.
-		WithHooksRegistry(r.hooksRegistry.Clone()),
+		WithHooksRegistry(r.hooks.registry.Clone()),
 		WithSessionStore(r.sessionStore),
 		WithModelStore(r.modelsStore),
 		withSharedBudget(r.currentBudget()),

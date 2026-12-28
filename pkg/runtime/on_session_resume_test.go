@@ -35,8 +35,8 @@ func runtimeWithRecordedSessionResume(t *testing.T) (*LocalRuntime, *recordingBu
 	r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	require.NoError(t, r.hooksRegistry.RegisterBuiltin("test_record_session_resume", rb.hook))
-	r.buildHooksExecutors()
+	require.NoError(t, r.hooks.registry.RegisterBuiltin("test_record_session_resume", rb.hook))
+	r.hooks.buildExecutors()
 
 	return r, rb
 }
@@ -52,7 +52,7 @@ func TestExecuteOnSessionResumeHooks_ForwardsLimits(t *testing.T) {
 	a := r.CurrentAgent()
 	require.NotNil(t, a)
 
-	r.executeOnSessionResumeHooks(t.Context(), a, "session-y", 5, 15)
+	r.hooks.onSessionResume(t.Context(), a, "session-y", 5, 15)
 
 	got := rb.snapshot()
 	require.Len(t, got, 1)
@@ -75,5 +75,5 @@ func TestExecuteOnSessionResumeHooks_NoopWhenNoHookRegistered(t *testing.T) {
 	r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	r.executeOnSessionResumeHooks(t.Context(), a, "s", 5, 15)
+	r.hooks.onSessionResume(t.Context(), a, "s", 5, 15)
 }

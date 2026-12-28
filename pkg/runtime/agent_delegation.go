@@ -335,13 +335,13 @@ func mergeExcludedTools(parent, child []string) []string {
 // swap takes effect immediately and the restore runs at function exit.
 func (r *LocalRuntime) swapCurrentAgent(ctx context.Context, parent *session.Session, childSessionID string, from, to *agent.Agent, evts EventSink) func() {
 	evts.Emit(AgentSwitching(true, from.Name(), to.Name()))
-	r.executeOnAgentSwitchHooks(ctx, from, parent.ID, from.Name(), to.Name(), agentSwitchKindTransferTask)
+	r.hooks.onAgentSwitch(ctx, from, parent.ID, from.Name(), to.Name(), agentSwitchKindTransferTask)
 	r.transferEmitMu.Lock()
 	defer r.transferEmitMu.Unlock()
 	token := r.agents.pushTransfer(childSessionID, to.Name())
 	evts.Emit(AgentInfo(to.Name(), agentModelLabel(ctx, to), to.Description(), to.WelcomeMessage()))
 	return func() {
-		r.executeOnAgentSwitchHooks(ctx, from, parent.ID, to.Name(), from.Name(), agentSwitchKindTransferTaskReturn)
+		r.hooks.onAgentSwitch(ctx, from, parent.ID, to.Name(), from.Name(), agentSwitchKindTransferTaskReturn)
 		r.transferEmitMu.Lock()
 		defer r.transferEmitMu.Unlock()
 		restored, remaining := r.agents.popTransfer(token, from.Name())
@@ -415,7 +415,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	// failure. On failure, stop_response carries any assistant content the
 	// child produced before stopping; an empty value means no content existed.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
+		r.hooks.subagentStop(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
 	}()
 
 	idleRetryPolicy := defaultIdleStreamRetryPolicy()
@@ -504,7 +504,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	// the hook fires even when an ErrorEvent or ctx cancellation breaks
 	// us out of the loop.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, cfg.AgentName, s.GetLastAssistantMessageContent())
+		r.hooks.subagentStop(ctx, parent, s, callerAgent, cfg.AgentName, s.GetLastAssistantMessageContent())
 	}()
 
 	var errMsg string
@@ -815,7 +815,7 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 		attribute.String("cagent.delegation.kind", "handoff"),
 	)
 
-	r.executeOnAgentSwitchHooks(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
+	r.hooks.onAgentSwitch(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
 	r.switchSessionAgent(ctx, sess, next, evts)
 	handoffMessage := "The agent " + ca + " handed off the conversation to you. " +
 		"Your available handoff agents and tools are specified in the system messages that follow. " +

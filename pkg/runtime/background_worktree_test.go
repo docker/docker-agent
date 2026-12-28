@@ -328,7 +328,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	assert.Same(t, responseCache, originalAgent.Cache())
 	nested := child.RunAgent(t.Context(), agenttool.RunParams{})
 	assert.Contains(t, nested.ErrMsg, "nested background agents")
-	assert.NotSame(t, rt.hooksRegistry, child.hooksRegistry)
+	assert.NotSame(t, rt.hooks.registry, child.hooks.registry)
 	assert.NotSame(t, rt.steerQueue, child.steerQueue)
 	assert.Equal(t, wt.Dir, child.workingDir)
 	assert.Equal(t, dir, rt.workingDir)

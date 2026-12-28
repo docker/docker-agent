@@ -62,7 +62,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 		message = "Agent terminated by a hook."
 	}
 	r.emitError(ctx, sess, ErrorCodeHookBlocked, message, events)
-	r.notifyError(ctx, a, sess.ID, message)
+	r.hooks.notifyError(ctx, a, sess.ID, message)
 }
 
 // finalizeEventChannel performs cleanup at the end of a RunStream goroutine:
@@ -113,14 +113,14 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 
 	// Execute session end hooks with a context that won't be cancelled so
 	// cleanup hooks run even when the stream was interrupted (e.g. Ctrl+C).
-	r.executeSessionEndHooks(context.WithoutCancel(ctx), sess, a)
+	r.hooks.sessionEnd(context.WithoutCancel(ctx), sess, a)
 
 	// on_user_input means "the agent is now waiting for the user". Only a
 	// root interactive stream hands control back to a user when it ends;
 	// sub-session and non-interactive teardowns (background agents, MCP
 	// serve, A2A, evals) have nobody to wait for and must not fire it (#4004).
 	if !sess.IsSubSession() && !sess.NonInteractive {
-		r.executeOnUserInputHooks(ctx, a, sess.ID, "stream stopped")
+		r.hooks.onUserInput(ctx, a, sess.ID, "stream stopped")
 	}
 
 	r.telemetry.RecordSessionEnd(ctx)
@@ -443,7 +443,7 @@ func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answ
 		// the stream was interrupted (Ctrl+C, parent cancellation),
 		// matching the same guarantee session_end has at the
 		// finalizeEventChannel level.
-		r.executeTurnEndHooks(context.WithoutCancel(ctx), sess, a, endReason, events)
+		r.hooks.turnEnd(context.WithoutCancel(ctx), sess, a, endReason, events)
 		ls.exitReason = endReason
 	}()
 
@@ -463,7 +463,7 @@ func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answ
 		// hooks can tell: the turn_end that fires however it ends has a
 		// turn_start of this stream's before it. What turn_start has to
 		// say is for a model call, and this turn makes none.
-		r.executeTurnStartHooks(ctx, sess, a, events)
+		r.hooks.turnStart(ctx, sess, a, events)
 	}
 
 	// The message count before tool calls measures how much content was
@@ -531,7 +531,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// Run turn_start hooks before assembly so dynamic context can be diffed
 	// against what the model already knows. Changes extend the conversation;
 	// they never rewrite the frozen instruction prefix.
-	turnStartMsgs := r.executeTurnStartHooks(ctx, sess, a, events)
+	turnStartMsgs := r.hooks.turnStart(ctx, sess, a, events)
 	// Pending tool-mode structured-output reminder rides with the transient
 	// system extras: threaded per call, never persisted as a user message.
 	reminderMsgs := ls.structuredOutputReminderMessages()
@@ -558,7 +558,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// runtime's Go-only message transforms so a hook that drops a
 	// message (e.g. a custom "strip system reminders") doesn't get
 	// silently overridden by a transform later in the chain.
-	stop, msg, rewritten := r.executeBeforeLLMCallHooks(ctx, sess, a, modelID.String(), ls.Iteration, messages)
+	stop, msg, rewritten := r.hooks.beforeLLMCall(ctx, sess, a, modelID.String(), ls.Iteration, messages)
 	if stop {
 		slog.WarnContext(ctx, "before_llm_call hook signalled run termination",
 			"agent", a.Name(), "session_id", sess.ID, "reason", msg)
@@ -684,7 +684,7 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// via stop_response, matching the stop event's payload, so
 	// handlers can reuse the same parsing. Usage and Cost carry the
 	// per-turn billing data for sidecar cost ledgers.
-	r.executeAfterLLMCallHooks(ctx, sess, a, modelID.String(), res.Content, res.Usage, msgCost)
+	r.hooks.afterLLMCall(ctx, sess, a, modelID.String(), res.Content, res.Usage, msgCost)
 
 	streamSpan.SetAttributes(
 		attribute.Int("tool.calls", len(res.Calls)),
@@ -818,7 +818,7 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		)
 		sessionSpan.SetStatus(codes.Error, errMsg)
 		r.emitError(ctx, sess, ErrorCodeLoopDetected, errMsg, events)
-		r.notifyError(ctx, a, sess.ID, errMsg)
+		r.hooks.notifyError(ctx, a, sess.ID, errMsg)
 		ls.resetToolCallCount()
 		return turnExit, turnEndReasonLoopDetected, true
 	}
@@ -915,7 +915,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	agentRunFrom(ctx).noteFinish(finishReason)
 
 	slog.DebugContext(ctx, "Conversation stopped", "agent", a.Name())
-	r.executeStopHooks(ctx, sess, a, answer.Content, events)
+	r.hooks.stop(ctx, sess, a, answer.Content, events)
 
 	// --- ROUTED COMPLETION: after_agent_complete or forced handoff ---
 	// Routed conversations decide continuation here, for every
@@ -954,7 +954,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
 		r.addUserMessage(ctx, sess, followUp, events)
 		text, attached := promptText(followUp.Content, followUp.MultiContent)
-		stop, msg, ctxMsgs := r.executeUserFollowupSubmitHooks(promptHookContext(ctx, attached), sess, a, text, events)
+		stop, msg, ctxMsgs := r.hooks.userFollowupSubmit(promptHookContext(ctx, attached), sess, a, text, events)
 		if stop {
 			slog.WarnContext(ctx, "user_followup_submit hook signalled run termination",
 				"agent", a.Name(), "session_id", sess.ID, "reason", msg)

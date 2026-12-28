@@ -140,7 +140,7 @@ func (r *LocalRuntime) startBackgroundCompaction(ctx context.Context, sess *sess
 	done := b.done
 	go func() {
 		defer close(done)
-		skip, msg, prompt := r.executePreCompactHooks(jobCtx, snapshot, a, preCompactSourceFor(compactionReasonThreshold), b)
+		skip, msg, prompt := r.hooks.preCompact(jobCtx, snapshot, a, preCompactSourceFor(compactionReasonThreshold), b)
 		if skip {
 			if msg != "" {
 				b.Emit(Warning(msg, a.Name()))
