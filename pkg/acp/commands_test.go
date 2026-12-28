@@ -547,6 +547,10 @@ func (r *skillCommandRuntime) ReadSkillContent(ctx context.Context, _ *session.S
 	return "Skill body", nil
 }
 
+func (r *skillCommandRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
+	return nil, runtime.ErrUnsupported
+}
+
 type commandMCPProvider struct {
 	skills.MCPSkillProvider
 

@@ -285,9 +285,7 @@ func (f *runExecFlags) instanceTabAppOpts(
 ) ([]app.Opt, func()) {
 	var opts []app.Opt
 	if includeTitleGen {
-		if gen := rt.TitleGenerator(ctx); gen != nil {
-			opts = append(opts, app.WithTitleGenerator(gen))
-		}
+		opts = appendTitleGeneratorOpt(ctx, rt, opts)
 	}
 	if ctrl != nil {
 		opts = append(opts, app.WithSnapshotController(ctrl))

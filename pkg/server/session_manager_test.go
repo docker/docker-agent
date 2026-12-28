@@ -90,10 +90,6 @@ func (f *fakeRuntime) ResumeElicitation(_ context.Context, _ tools.ElicitationAc
 	return nil
 }
 
-// OnElicitationRequest is a no-op: DeleteSession/BatchDeleteSessions call it
-// (with nil) on server-owned runtimes to silence the manager's sink.
-func (f *fakeRuntime) OnElicitationRequest(func(runtime.Event)) {}
-
 func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event)) {}
 
 func (f *fakeRuntime) CurrentAgentName(context.Context) string { return "root" }

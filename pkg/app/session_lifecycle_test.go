@@ -48,6 +48,14 @@ func (r *backgroundSessionCaptureRuntime) EmitStartupInfo(_ context.Context, ses
 	<-r.release
 }
 
+func (r *backgroundSessionCaptureRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
+	return nil
+}
+
+func (r *backgroundSessionCaptureRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
+	return "", nil
+}
+
 func (r *backgroundSessionCaptureRuntime) RunSkillFork(_ context.Context, sess *session.Session, _ skillstool.RunSkillArgs, _ runtime.EventSink) (*tools.ToolCallResult, error) {
 	r.started <- sess
 	<-r.release

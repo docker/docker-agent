@@ -105,23 +105,6 @@ type Runtime interface {
 	// Summarize generates a summary for the session
 	Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink)
 
-	// PermissionsInfo returns the team-level permission patterns (allow/ask/deny).
-	// Returns nil if no permissions are configured.
-	PermissionsInfo() *PermissionsInfo
-
-	// ReadSkillContent loads a skill for sess without executing embedded commands.
-	ReadSkillContent(ctx context.Context, sess *session.Session, name string) (string, error)
-
-	// CurrentAgentSkillsToolset returns the skills toolset for the current agent, or nil if skills are not enabled.
-	CurrentAgentSkillsToolset() *skills.ToolSet
-
-	// RunSkillFork executes a `context: fork` skill as an isolated
-	// sub-session of sess. Used by the run_skill tool and the App's
-	// slash-command path. Returns a ToolCallResult carrying the sub-agent's
-	// last assistant message, or a user-facing error reason; err is non-nil
-	// only for unexpected runtime failures.
-	RunSkillFork(ctx context.Context, sess *session.Session, args skills.RunSkillArgs, events EventSink) (*tools.ToolCallResult, error)
-
 	// CurrentMCPPrompts returns MCP prompts available from the current agent's toolsets.
 	// Returns an empty map if no MCP prompts are available.
 	CurrentMCPPrompts(ctx context.Context) map[string]tools.PromptInfo
@@ -131,11 +114,6 @@ type Runtime interface {
 
 	// UpdateSessionTitle persists a new title for the current session.
 	UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error
-
-	// TitleGenerator returns a generator for automatic session titles, or nil
-	// if the runtime does not support local title generation (e.g. remote
-	// runtimes) or no configured model is a usable title candidate.
-	TitleGenerator(ctx context.Context) *sessiontitle.Generator
 
 	// Steer enqueues a user message for urgent mid-turn injection into the
 	// running agent loop. Returns an error if the queue is full or steering
@@ -181,26 +159,12 @@ type Runtime interface {
 	// cost of AvailableModels.
 	SupportsModelSwitching() bool
 
-	// OnToolsChanged registers a handler invoked outside of any RunStream
-	// when a toolset reports a tool list change (e.g. after an MCP
-	// ToolListChanged notification). A nil handler unregisters. Runtimes
-	// that don't emit such events can implement this as a no-op.
-	OnToolsChanged(handler func(Event))
-
 	// OnBackgroundEvent registers a handler invoked outside of any RunStream
 	// for events surfaced from detached background work (e.g. token usage
 	// from background agent tasks started via run_background_agent), which
 	// has no live event channel of its own. Runtimes that don't run local
 	// background work can implement this as a no-op.
 	OnBackgroundEvent(handler func(Event))
-
-	// OnElicitationRequest registers a handler invoked whenever an MCP
-	// toolset raises an elicitation request, regardless of which stream
-	// (foreground or a detached background job) is currently "active" for
-	// the runtime's internal elicitation bridge. This is the reliable
-	// delivery route for background-job elicitations (#3584); runtimes
-	// that don't run local background work can implement this as a no-op.
-	OnElicitationRequest(handler func(Event))
 
 	// QueueStatus returns the current depth and capacity of message queues
 	QueueStatus() QueueStatus

@@ -21,9 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
@@ -69,14 +67,6 @@ func (m *mockRuntime) ResumeElicitation(ctx context.Context, action tools.Elicit
 func (m *mockRuntime) SessionStore() session.Store { return m.store }
 func (m *mockRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink) {
 }
-func (m *mockRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (m *mockRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (m *mockRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (m *mockRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return make(map[string]mcptools.PromptInfo)
@@ -90,7 +80,6 @@ func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Sessio
 	sess.SetTitle(title)
 	return nil
 }
-func (m *mockRuntime) TitleGenerator(context.Context) *sessiontitle.Generator    { return nil }
 func (m *mockRuntime) Close() error                                              { return nil }
 func (m *mockRuntime) Stop()                                                     {}
 func (m *mockRuntime) Steer(_ context.Context, _ runtime.QueuedMessage) error    { return nil }
@@ -112,9 +101,7 @@ func (m *mockRuntime) SetAgentThinkingLevel(context.Context, string, effort.Leve
 }
 func (m *mockRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
 func (m *mockRuntime) SupportsModelSwitching() bool                               { return false }
-func (m *mockRuntime) OnToolsChanged(func(runtime.Event))                         {}
 func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (m *mockRuntime) OnElicitationRequest(func(runtime.Event))                   {}
 
 // Verify mockRuntime implements runtime.Runtime
 var _ runtime.Runtime = (*mockRuntime)(nil)
@@ -1518,10 +1505,6 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 			})
 		})
 	}
-}
-
-func (m *mockRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }
 
 func unwrappedTestEvent(msg tea.Msg) tea.Msg {

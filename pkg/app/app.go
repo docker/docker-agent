@@ -239,9 +239,11 @@ func (a *App) Start(ctx context.Context) {
 
 		// Subscribe to tool list changes so the sidebar updates immediately
 		// when an MCP server adds or removes tools (outside of a RunStream).
-		a.runtime.OnToolsChanged(func(event runtime.Event) {
-			a.sendEvent(ctx, event)
-		})
+		if sub, ok := a.runtime.(runtime.ToolsChangedSubscriber); ok {
+			sub.OnToolsChanged(func(event runtime.Event) {
+				a.sendEvent(ctx, event)
+			})
+		}
 
 		// Forward events surfaced from detached background work (token usage
 		// from background agent tasks) so the sidebar and agent inspector can
@@ -275,17 +277,18 @@ func (a *App) Start(ctx context.Context) {
 		// don't mirror it (remote.Runtime, whose OnElicitationRequest below is
 		// a no-op) deliver elicitations only through that RunStream copy,
 		// which those loops forward unfiltered (#3584 review).
-		if contextual, ok := a.runtime.(interface {
+		switch rt := a.runtime.(type) {
+		case interface {
 			OnElicitationRequestWithContext(handler func(context.Context, runtime.Event))
-		}); ok {
-			contextual.OnElicitationRequestWithContext(func(origin context.Context, event runtime.Event) {
+		}:
+			rt.OnElicitationRequestWithContext(func(origin context.Context, event runtime.Event) {
 				if origin == nil {
 					origin = ctx
 				}
 				a.sendEvent(origin, event)
 			})
-		} else {
-			a.runtime.OnElicitationRequest(func(event runtime.Event) { a.sendEvent(ctx, event) })
+		case runtime.ElicitationRequestSubscriber:
+			rt.OnElicitationRequest(func(event runtime.Event) { a.sendEvent(ctx, event) })
 		}
 	})
 }
@@ -407,7 +410,11 @@ func (a *App) CurrentAgentCommands(ctx context.Context) types.Commands {
 
 // CurrentAgentSkills returns the available skills if skills are enabled for the current agent.
 func (a *App) CurrentAgentSkills(ctx context.Context) []skills.Skill {
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return nil
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return nil
 	}
@@ -424,7 +431,11 @@ func (a *App) ResolveSkillCommand(ctx context.Context, input string) (string, er
 		return "", nil
 	}
 
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return "", nil
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return "", nil
 	}
@@ -449,7 +460,7 @@ func (a *App) ResolveSkillCommand(ctx context.Context, input string) (string, er
 		// no way to raise an approval prompt here. Each refusal is inlined in
 		// the content the agent receives, and the agent can still run the
 		// command itself through its own (gated) shell tool.
-		content, err := a.runtime.ReadSkillContent(ctx, a.session, skill.Name)
+		content, err := sr.ReadSkillContent(ctx, a.session, skill.Name)
 		if err != nil {
 			return "", fmt.Errorf("reading skill %q: %w", skill.Name, err)
 		}
@@ -471,7 +482,11 @@ func (a *App) SkillCommandFork(ctx context.Context, input string) (skillName, ta
 		return "", "", false
 	}
 
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return "", "", false
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return "", "", false
 	}
@@ -512,10 +527,18 @@ func (a *App) RunSkillFork(ctx context.Context, cancel context.CancelFunc, skill
 		var failed atomic.Bool
 		go func() {
 			defer close(events)
-			result, err := a.runtime.RunSkillFork(ctx, sess, skillstool.RunSkillArgs{
-				Name: skillName,
-				Task: task,
-			}, runtime.NewChannelSink(events))
+			var (
+				result *tools.ToolCallResult
+				err    error
+			)
+			if sr, ok := a.runtime.(runtime.SkillsRuntime); ok {
+				result, err = sr.RunSkillFork(ctx, sess, skillstool.RunSkillArgs{
+					Name: skillName,
+					Task: task,
+				}, runtime.NewChannelSink(events))
+			} else {
+				err = runtime.ErrUnsupported
+			}
 			switch {
 			case errors.Is(err, runtime.ErrUnsupported):
 				slog.WarnContext(ctx, "Runtime does not support fork-mode skills; skill not executed", "skill", skillName)
@@ -1771,7 +1794,10 @@ func resolveAttachedFile(attached []string, path string) (string, error) {
 // Returns nil if no permissions are configured at either level.
 func (a *App) PermissionsInfo() *runtime.PermissionsInfo {
 	// Get team-level permissions from runtime
-	teamPerms := a.runtime.PermissionsInfo()
+	var teamPerms *runtime.PermissionsInfo
+	if pp, ok := a.runtime.(runtime.PermissionsProvider); ok {
+		teamPerms = pp.PermissionsInfo()
+	}
 
 	// Get session-level permissions
 	var sessionPerms *runtime.PermissionsInfo
