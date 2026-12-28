@@ -252,6 +252,7 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"droprouter, no base_url", &latest.ModelConfig{Provider: "droprouter", Model: "deepseek-v4.1-flash"}, false},
 		{"airub, no base_url", &latest.ModelConfig{Provider: "airub", Model: "claude-sonnet-5-5"}, false},
 		{"hopscotch, no base_url", &latest.ModelConfig{Provider: "hopscotch", Model: "z-ai/glm-5.3"}, false},
+		{"sidehop, no base_url", &latest.ModelConfig{Provider: "sidehop", Model: "glm-5.3"}, false},
 		{"infer, no base_url", &latest.ModelConfig{Provider: "infer", Model: "infer/claude-opus-5-5:low-cost"}, false},
 		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
 		{"nodecode, no base_url", &latest.ModelConfig{Provider: "nodecode", Model: "nodecode-cyber-v1"}, false},

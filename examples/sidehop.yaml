@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  sidehop_model:
+    provider: sidehop
+    model: glm-5.3
+    context_window: 1048576
+
+agents:
+  root:
+    model: sidehop_model
+    description: Assistant using Sidehop
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
