@@ -3,6 +3,7 @@ package acp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -414,7 +415,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 				Sse:  true,
 			},
 		},
-		Meta: map[string]any{steeringCapabilityKey: map[string]any{"supported": true}},
+		Meta: acp.Meta{steeringCapabilityKey: json.RawMessage(`{"supported":true}`)},
 	}, nil
 }
 
@@ -1007,7 +1008,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",
-					Title:         &e.Title,
+					Title:         acp.PatchSet(e.Title),
 				},
 			}); err != nil {
 				return "", err
@@ -1107,9 +1108,9 @@ func (a *Agent) handleMaxIterationsReached(ctx context.Context, acpSess *Session
 		SessionId: acp.SessionId(acpSess.id),
 		ToolCall: acp.ToolCallUpdate{
 			ToolCallId: "max_iterations",
-			Title:      &title,
-			Kind:       acp.Ptr(acp.ToolKindExecute),
-			Status:     acp.Ptr(acp.ToolCallStatusPending),
+			Title:      acp.PatchSet(title),
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Status:     acp.PatchSet(acp.ToolCallStatusPending),
 		},
 		Options: []acp.PermissionOption{
 			{

@@ -141,12 +141,12 @@ func (t *terminalToolset) run(ctx context.Context, callID string, args shell.Run
 	if command == "" {
 		return tools.ResultError("trusted client terminal interpreter is unavailable"), nil
 	}
-	err = op.create(runCtx, acp.CreateTerminalRequest{SessionId: owner.sid, Command: command, Args: append(prefix, args.Cmd), Cwd: &cwd, Env: t.env, OutputByteLimit: new(terminalOutputLimit)})
+	err = op.create(runCtx, acp.CreateTerminalRequest{SessionId: owner.sid, Command: command, Args: append(prefix, args.Cmd), Cwd: &cwd, Env: t.env, OutputByteLimit: new(int64(terminalOutputLimit))})
 	if err != nil {
 		return tools.ResultError(err.Error()), nil
 	}
 	if binder != nil && callID != "" && runCtx.Err() == nil {
-		binding = binder.attach(ctx, agentName, callID, op.id)
+		binding = binder.attach(ctx, agentName, callID, string(op.id))
 	}
 	var exit acp.WaitForTerminalExitResponse
 	if runCtx.Err() == nil {

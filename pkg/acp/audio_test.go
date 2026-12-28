@@ -30,7 +30,7 @@ func TestPromptAudioPreservesBytesMIMEAndOrder(t *testing.T) {
 	t.Parallel()
 	data := []byte{0, 1, 2, 255, 254}
 	block := acpsdk.AudioBlock(base64.StdEncoding.EncodeToString(data), "Audio/PCM; RATE=24000")
-	block.Audio.Meta = map[string]any{"private": "not stored"}
+	block.Audio.Meta = acpsdk.Meta{"private": json.RawMessage(`"not stored"`)}
 	a := &Agent{}
 	msg := a.buildUserMessage(t.Context(), "unused", []acpsdk.ContentBlock{acpsdk.TextBlock("before"), block, textResource("file:///notes.txt", "text/plain", "middle"), block, acpsdk.TextBlock("after")})
 	require.Len(t, msg.Message.MultiContent, 7)

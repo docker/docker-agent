@@ -29,7 +29,8 @@ import (
 func fileDiff(t *testing.T, result *tools.ToolCallResult) *acpsdk.ToolCallContentDiff {
 	t.Helper()
 	update := buildToolCallComplete(&runtime.ToolCallResponseEvent{ToolCallID: "call", Response: result.Output, Result: result})
-	for _, content := range update.ToolCallUpdate.Content {
+	contents, _ := update.ToolCallUpdate.Content.Value()
+	for _, content := range contents {
 		if content.Diff != nil {
 			return content.Diff
 		}
@@ -119,11 +120,13 @@ func TestFileDiffOmittedOnFailureOrHooks(t *testing.T) {
 				result := callPolicyFileTool(t, ctx, fs, name, "file.txt")
 				assert.Nil(t, fileDiff(t, result))
 				update := buildToolCallComplete(&runtime.ToolCallResponseEvent{ToolCallID: "call", Response: result.Output, Result: result})
-				require.Len(t, update.ToolCallUpdate.Content, 1)
-				assert.Equal(t, result.Output, update.ToolCallUpdate.Content[0].Content.Content.Text.Text)
+				contents, ok := update.ToolCallUpdate.Content.Value()
+				require.True(t, ok)
+				require.Len(t, contents, 1)
+				assert.Equal(t, result.Output, contents[0].Content.Content.Text.Text)
 				if mode != "configured hook" {
 					assert.True(t, result.IsError)
-					assert.Equal(t, acpsdk.ToolCallStatusFailed, *update.ToolCallUpdate.Status)
+					assert.Equal(t, acpsdk.ToolCallStatusFailed, *update.ToolCallUpdate.Status.Ptr())
 				}
 				if mode == "hook failure" {
 					assert.Contains(t, result.Output, "successfully but post-edit command failed")
@@ -169,10 +172,14 @@ func TestFileDiffMetadataIsPresentationOnly(t *testing.T) {
 	assert.NotContains(t, string(encoded), "private-file.txt")
 	assert.NotContains(t, string(encoded), "updated")
 	update := buildToolCallComplete(event)
-	require.Len(t, update.ToolCallUpdate.Content, 2)
-	assert.Equal(t, "transformed response", update.ToolCallUpdate.Content[0].Content.Content.Text.Text)
-	assert.Equal(t, "private before snapshot original", *update.ToolCallUpdate.Content[1].Diff.OldText)
-	assert.Equal(t, map[string]any{"content": "transformed response"}, update.ToolCallUpdate.RawOutput)
+	contents, ok := update.ToolCallUpdate.Content.Value()
+	require.True(t, ok)
+	require.Len(t, contents, 2)
+	assert.Equal(t, "transformed response", contents[0].Content.Content.Text.Text)
+	assert.Equal(t, "private before snapshot original", *contents[1].Diff.OldText)
+	rawOut, ok := update.ToolCallUpdate.RawOutput.Value()
+	require.True(t, ok)
+	assert.JSONEq(t, `{"content":"transformed response"}`, string(rawOut))
 	result.Meta = map[string]any{"path": "/fake", "oldText": "forged", "newText": "forged"}
 	assert.Nil(t, fileDiff(t, result), "generic metadata is not a trusted snapshot")
 }
@@ -181,14 +188,16 @@ func TestToolLocationsUseSessionWorkspace(t *testing.T) {
 	t.Parallel()
 	wd := t.TempDir()
 	args := map[string]any{"path": "sub/../file.txt", "line": float64(3), "paths": []any{"other.txt", "https://example.com/file", "file:///tmp/file", ""}}
-	want := []acpsdk.ToolCallLocation{{Path: filepath.Join(wd, "file.txt"), Line: new(3)}, {Path: filepath.Join(wd, "other.txt")}}
+	want := []acpsdk.ToolCallLocation{{Path: filepath.Join(wd, "file.txt"), Line: new(int64(3))}, {Path: filepath.Join(wd, "other.txt")}}
 	assert.Equal(t, want, extractLocations(args, wd))
 	data, err := json.Marshal(args)
 	require.NoError(t, err)
 	call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: "read_file", Arguments: string(data)}}
 	definition := tools.Tool{Name: "read_file"}
 	assert.Equal(t, want, buildToolCallStart(call, definition, wd).ToolCall.Locations)
-	assert.Equal(t, want, buildToolCallUpdate(call, definition, acpsdk.ToolCallStatusPending, wd).Locations)
+	locs, ok := buildToolCallUpdate(call, definition, acpsdk.ToolCallStatusPending, wd).Locations.Value()
+	require.True(t, ok)
+	assert.Equal(t, want, locs)
 	assert.Nil(t, extractLocations(map[string]any{"path": "relative.txt"}, ""))
 	assert.Nil(t, extractLocations(map[string]any{"path": "relative.txt"}, "relative-workspace"))
 	for _, line := range []float64{0, -1, 1.5} {
@@ -324,11 +333,15 @@ func TestRuntimeEditSnapshotSurvivesOutputTransform(t *testing.T) {
 			Params acpsdk.SessionNotification `json:"params"`
 		}
 		require.NoError(t, json.Unmarshal([]byte(line), &message))
-		if update := message.Params.Update.ToolCallUpdate; update != nil && update.Status != nil && *update.Status == acpsdk.ToolCallStatusCompleted {
-			require.Len(t, update.Content, 2)
-			diff = update.Content[1].Diff
-			assert.Equal(t, "transformed response", update.Content[0].Content.Content.Text.Text)
-			assert.Equal(t, map[string]any{"content": "transformed response"}, update.RawOutput)
+		if update := message.Params.Update.ToolCallUpdate; update != nil && update.Status.Ptr() != nil && *update.Status.Ptr() == acpsdk.ToolCallStatusCompleted {
+			contents, ok := update.Content.Value()
+			require.True(t, ok)
+			require.Len(t, contents, 2)
+			diff = contents[1].Diff
+			assert.Equal(t, "transformed response", contents[0].Content.Content.Text.Text)
+			rawOut, ok := update.RawOutput.Value()
+			require.True(t, ok)
+			assert.JSONEq(t, `{"content":"transformed response"}`, string(rawOut))
 		}
 	}
 	require.NotNil(t, diff)

@@ -104,7 +104,7 @@ agents:
 	assert.Equal(t, secret, string(data))
 	_, err = a.ListSessions(t.Context(), acpsdk.ListSessionsRequest{})
 	requireAuthError(t, err)
-	_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: created.SessionId})
+	_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: created.SessionId})
 	requireAuthError(t, err)
 	_, err = a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId})
 	requireAuthError(t, err)
@@ -129,7 +129,7 @@ func TestACPAuthenticationRejectsInvalidMethodsAndErrors(t *testing.T) {
 	t.Parallel()
 	a := initializedAuthAgent(t)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
-	for _, id := range []string{"", "unknown", "terminal", "env_var"} {
+	for _, id := range []acpsdk.AuthMethodId{"", "unknown", "terminal", "env_var"} {
 		_, err := a.Authenticate(t.Context(), acpsdk.AuthenticateRequest{MethodId: id})
 		var rpcErr *acpsdk.RequestError
 		require.ErrorAs(t, err, &rpcErr)
@@ -351,7 +351,7 @@ func TestACPAuthenticationWire(t *testing.T) {
 		{"authenticate", map[string]string{"methodId": "unadvertised"}, -32602},
 		{"logout", struct{}{}, 0},
 		{"session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}}, -32000},
-		{"authenticate", map[string]string{"methodId": hostCredentialsMethod}, 0},
+		{"authenticate", map[string]string{"methodId": string(hostCredentialsMethod)}, 0},
 		{"logout", struct{}{}, 0},
 	} {
 		require.NoError(t, encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": i, "method": tc.method, "params": tc.params}))
@@ -542,7 +542,7 @@ func TestACPAuthenticationCanceledCleanupWireDoesNotLeak(t *testing.T) {
 	conn := a.NewConnection(output, input)
 	t.Cleanup(func() { _ = send.Close(); _ = receive.Close(); <-conn.Done() })
 	encoder, decoder := json.NewEncoder(send), json.NewDecoder(receive)
-	require.NoError(t, encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": map[string]string{"methodId": hostCredentialsMethod}}))
+	require.NoError(t, encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "authenticate", "params": map[string]string{"methodId": string(hostCredentialsMethod)}}))
 	<-entered
 	require.NoError(t, encoder.Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "logout", "params": struct{}{}}))
 	for range 2 {

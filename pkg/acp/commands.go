@@ -294,7 +294,7 @@ func (a *Agent) emitUsage(ctx context.Context, sid string, usage *runtime.Usage)
 	if usage == nil || usage.ContextLimit <= 0 {
 		return nil
 	}
-	update := acp.SessionUsageUpdate{SessionUpdate: "usage_update", Size: int(usage.ContextLimit), Used: int(usage.ContextLength)}
+	update := acp.SessionUsageUpdate{SessionUpdate: "usage_update", Size: usage.ContextLimit, Used: usage.ContextLength}
 	if usage.Cost > 0 {
 		update.Cost = &acp.Cost{Amount: usage.Cost, Currency: "USD"}
 	}

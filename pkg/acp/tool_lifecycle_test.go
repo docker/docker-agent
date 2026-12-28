@@ -63,19 +63,25 @@ func TestToolLifecyclePendingRunningCompletion(t *testing.T) {
 		require.NotNil(t, running)
 		require.NotNil(t, finished)
 		assert.Equal(t, acpsdk.ToolCallStatusPending, pending.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *running.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *finished.Status)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *running.Status.Ptr())
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *finished.Status.Ptr())
 		assert.Equal(t, pending.ToolCallId, running.ToolCallId)
 		assert.Equal(t, pending.ToolCallId, finished.ToolCallId)
 		req := f.peer.recordedRequests()[0]
 		assert.Equal(t, pending.ToolCallId, req.ToolCall.ToolCallId)
 		assert.Equal(t, acpsdk.ToolKindEdit, pending.Kind)
-		assert.Equal(t, pending.Kind, *req.ToolCall.Kind)
-		assert.Equal(t, pending.Kind, *running.Kind)
-		assert.Equal(t, map[string]any{"file": "before.txt"}, pending.RawInput)
-		assert.Equal(t, pending.RawInput, req.ToolCall.RawInput)
-		assert.Equal(t, map[string]any{"file": "after.txt"}, running.RawInput)
-		assert.Equal(t, filepath.Join(wd, "after.txt"), running.Locations[0].Path)
+		assert.Equal(t, pending.Kind, *req.ToolCall.Kind.Ptr())
+		assert.Equal(t, pending.Kind, *running.Kind.Ptr())
+		assert.JSONEq(t, `{"file":"before.txt"}`, string(pending.RawInput))
+		reqRawIn, ok := req.ToolCall.RawInput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, string(pending.RawInput), string(reqRawIn))
+		runningRawIn, ok := running.RawInput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, `{"file":"after.txt"}`, string(runningRawIn))
+		runningLocs, ok := running.Locations.Value()
+		require.True(t, ok)
+		assert.Equal(t, filepath.Join(wd, "after.txt"), runningLocs[0].Path)
 	})
 }
 
@@ -101,7 +107,7 @@ func TestToolLifecycleSuppressesRejectedSyntheticStart(t *testing.T) {
 				updates := toolUpdates(f.sessionUpdates(t))
 				require.Len(t, updates, 2)
 				assert.Equal(t, acpsdk.ToolCallStatusPending, updates[0].ToolCall.Status)
-				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status)
+				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status.Ptr())
 				assert.Equal(t, updates[0].ToolCall.ToolCallId, updates[1].ToolCallUpdate.ToolCallId)
 				assert.Equal(t, []runtime.ResumeRequest{{Type: runtime.ResumeTypeReject}}, rt.resumeRequests())
 			})
@@ -172,11 +178,11 @@ func TestToolLifecycleRuntimeRejectAndPolicyDeny(t *testing.T) {
 				switch mode {
 				case "allow":
 					require.Len(t, updates, 3)
-					assert.Equal(t, acpsdk.ToolCallStatusInProgress, *updates[1].ToolCallUpdate.Status)
-					assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[2].ToolCallUpdate.Status)
+					assert.Equal(t, acpsdk.ToolCallStatusInProgress, *updates[1].ToolCallUpdate.Status.Ptr())
+					assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[2].ToolCallUpdate.Status.Ptr())
 				case "reject":
 					require.Len(t, updates, 2)
-					assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status)
+					assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status.Ptr())
 				default:
 					require.Len(t, updates, 1)
 					assert.Equal(t, acpsdk.ToolCallStatusFailed, updates[0].ToolCall.Status)
@@ -250,7 +256,7 @@ func TestToolCompletionSurvivesCancellationBeforeSend(t *testing.T) {
 		require.NoError(t, err)
 		updates := toolUpdates(f.sessionUpdates(t))
 		require.Len(t, updates, 2)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status.Ptr())
 		assert.Empty(t, tracker.active)
 	})
 }
@@ -339,8 +345,9 @@ func TestInterruptedToolWithoutResultClosesAfterDrain(t *testing.T) {
 				require.Len(t, updates, 2)
 				assert.Equal(t, acpsdk.ToolCallStatusInProgress, updates[0].ToolCall.Status)
 				assert.Equal(t, updates[0].ToolCall.ToolCallId, updates[1].ToolCallUpdate.ToolCallId)
-				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status)
-				assert.Contains(t, updates[1].ToolCallUpdate.Content[0].Content.Content.Text.Text, "side effects may have occurred")
+				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status.Ptr())
+				c1, _ := updates[1].ToolCallUpdate.Content.Value()
+				assert.Contains(t, c1[0].Content.Content.Text.Text, "side effects may have occurred")
 			})
 		})
 	}
@@ -378,7 +385,7 @@ func TestToolLifecycleDoesNotExposePartialArgumentsOrOutput(t *testing.T) {
 		updates := toolUpdates(f.sessionUpdates(t))
 		require.Len(t, updates, 2)
 		assert.Equal(t, acpsdk.ToolCallStatusPending, updates[0].ToolCall.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status)
+		assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[1].ToolCallUpdate.Status.Ptr())
 		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "secret")
 	})
 }
@@ -421,47 +428,54 @@ func TestToolLifecycleStreamsLiveOutputAndReplacesOnCompletion(t *testing.T) {
 		u2 := updates[2].ToolCallUpdate
 		require.NotNil(t, u2)
 		assert.Equal(t, rootID, u2.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u2.Status)
-		assert.Equal(t, toolNameMeta("shell"), u2.Meta)
-		require.Len(t, u2.Content, 1)
-		assert.Equal(t, "line 1\n", u2.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u2.Status.Ptr())
+		assert.Equal(t, "shell", *u2.Name.Ptr())
+		u2Content, _ := u2.Content.Value()
+		require.Len(t, u2Content, 1)
+		assert.Equal(t, "line 1\n", u2Content[0].Content.Content.Text.Text)
 
 		// Live chunk 1 for worker (isolated from root despite same runtime ID)
 		u3 := updates[3].ToolCallUpdate
 		require.NotNil(t, u3)
 		assert.Equal(t, workerID, u3.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u3.Status)
-		assert.Equal(t, toolNameMeta("edit_file"), u3.Meta)
-		require.Len(t, u3.Content, 1)
-		assert.Equal(t, "editing...", u3.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u3.Status.Ptr())
+		assert.Equal(t, "edit_file", *u3.Name.Ptr())
+		u3Content, _ := u3.Content.Value()
+		require.Len(t, u3Content, 1)
+		assert.Equal(t, "editing...", u3Content[0].Content.Content.Text.Text)
 
 		// Live chunk 2 for root (accumulated)
 		u4 := updates[4].ToolCallUpdate
 		require.NotNil(t, u4)
 		assert.Equal(t, rootID, u4.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u4.Status)
-		assert.Equal(t, toolNameMeta("shell"), u4.Meta)
-		require.Len(t, u4.Content, 1)
-		assert.Equal(t, "line 1\nline 2\n", u4.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *u4.Status.Ptr())
+		assert.Equal(t, "shell", *u4.Name.Ptr())
+		u4Content, _ := u4.Content.Value()
+		require.Len(t, u4Content, 1)
+		assert.Equal(t, "line 1\nline 2\n", u4Content[0].Content.Content.Text.Text)
 
 		// Completion for root replaces streamed output with authoritative response
 		u5 := updates[5].ToolCallUpdate
 		require.NotNil(t, u5)
 		assert.Equal(t, rootID, u5.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *u5.Status)
-		require.Len(t, u5.Content, 1)
-		assert.Equal(t, "authoritative final", u5.Content[0].Content.Content.Text.Text)
-		assert.Equal(t, map[string]any{"content": "authoritative final"}, u5.RawOutput)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *u5.Status.Ptr())
+		u5Content, _ := u5.Content.Value()
+		require.Len(t, u5Content, 1)
+		assert.Equal(t, "authoritative final", u5Content[0].Content.Content.Text.Text)
+		u5RawOut, ok := u5.RawOutput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, `{"content":"authoritative final"}`, string(u5RawOut))
 
 		// Completion for worker replaces streamed output and preserves diff
 		u6 := updates[6].ToolCallUpdate
 		require.NotNil(t, u6)
 		assert.Equal(t, workerID, u6.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *u6.Status)
-		require.Len(t, u6.Content, 2)
-		assert.Equal(t, "edit complete", u6.Content[0].Content.Content.Text.Text)
-		require.NotNil(t, u6.Content[1].Diff)
-		assert.Equal(t, diffPath, u6.Content[1].Diff.Path)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *u6.Status.Ptr())
+		u6Content, _ := u6.Content.Value()
+		require.Len(t, u6Content, 2)
+		assert.Equal(t, "edit complete", u6Content[0].Content.Content.Text.Text)
+		require.NotNil(t, u6Content[1].Diff)
+		assert.Equal(t, diffPath, u6Content[1].Diff.Path)
 	})
 }
 
@@ -491,15 +505,18 @@ func TestToolLifecycleBoundsLiveOutputUTF8Safe(t *testing.T) {
 		expectedCrossChunk := strings.Repeat("é", maxToolCallOutputBytes/2-3) + "TAIL1"
 		expectedOversized := strings.Repeat("😀", maxToolCallOutputBytes/4-2) + "TAIL2"
 
-		crossChunkText := updates[2].ToolCallUpdate.Content[0].Content.Content.Text.Text
+		u2c, _ := updates[2].ToolCallUpdate.Content.Value()
+		crossChunkText := u2c[0].Content.Content.Text.Text
 		assert.True(t, utf8.ValidString(crossChunkText))
 		assert.Equal(t, expectedCrossChunk, crossChunkText)
 
-		oversizedText := updates[3].ToolCallUpdate.Content[0].Content.Content.Text.Text
+		u3c, _ := updates[3].ToolCallUpdate.Content.Value()
+		oversizedText := u3c[0].Content.Content.Text.Text
 		assert.True(t, utf8.ValidString(oversizedText))
 		assert.Equal(t, expectedOversized, oversizedText)
 
-		assert.Equal(t, "done", updates[4].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+		u4c, _ := updates[4].ToolCallUpdate.Content.Value()
+		assert.Equal(t, "done", u4c[0].Content.Content.Text.Text)
 	})
 }
 
@@ -518,8 +535,10 @@ func TestToolLifecycleRepeatedStartUpdatesExistingCall(t *testing.T) {
 		require.Len(t, updates, 3)
 		assert.Equal(t, updates[0].ToolCall.ToolCallId, updates[1].ToolCallUpdate.ToolCallId)
 		assert.Equal(t, updates[0].ToolCall.ToolCallId, updates[2].ToolCallUpdate.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *updates[1].ToolCallUpdate.Status)
-		assert.Equal(t, map[string]any{"content": "transformed result"}, updates[2].ToolCallUpdate.RawOutput)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *updates[1].ToolCallUpdate.Status.Ptr())
+		rawOut, ok := updates[2].ToolCallUpdate.RawOutput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, `{"content":"transformed result"}`, string(rawOut))
 		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "private result")
 		assert.Equal(t, "call", start.(*runtime.ToolCallEvent).ToolCall.ID)
 		assert.Equal(t, "call", response.(*runtime.ToolCallResponseEvent).ToolCallID)
@@ -572,18 +591,21 @@ func TestToolLifecycleStreamsLiveOutputBeforeToolFinishes(t *testing.T) {
 		assert.Equal(t, acpsdk.ToolCallStatusInProgress, mid[0].ToolCall.Status)
 		require.NotNil(t, mid[1].ToolCallUpdate)
 		assert.Equal(t, mid[0].ToolCall.ToolCallId, mid[1].ToolCallUpdate.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *mid[1].ToolCallUpdate.Status)
-		require.Len(t, mid[1].ToolCallUpdate.Content, 1)
-		assert.Equal(t, "step 1\n", mid[1].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusInProgress, *mid[1].ToolCallUpdate.Status.Ptr())
+		midContent, _ := mid[1].ToolCallUpdate.Content.Value()
+		require.Len(t, midContent, 1)
+		assert.Equal(t, "step 1\n", midContent[0].Content.Content.Text.Text)
 
 		close(release)
 		require.NoError(t, <-done)
 
 		updates := toolUpdates(f.sessionUpdates(t))
 		require.Len(t, updates, 4)
-		assert.Equal(t, "step 1\nstep 2\n", updates[2].ToolCallUpdate.Content[0].Content.Content.Text.Text)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[3].ToolCallUpdate.Status)
-		assert.Equal(t, "final result\n", updates[3].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+		u2c, _ := updates[2].ToolCallUpdate.Content.Value()
+		assert.Equal(t, "step 1\nstep 2\n", u2c[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[3].ToolCallUpdate.Status.Ptr())
+		u3c, _ := updates[3].ToolCallUpdate.Content.Value()
+		assert.Equal(t, "final result\n", u3c[0].Content.Content.Text.Text)
 	})
 }
 
@@ -612,9 +634,12 @@ func TestToolLifecycleHoldsIncompleteUTF8RuneAcrossChunks(t *testing.T) {
 		updates := toolUpdates(f.sessionUpdates(t))
 		// 1 start + 2 complete live updates + 1 completion = 4
 		require.Len(t, updates, 4)
-		assert.Equal(t, "😀 hi ", updates[1].ToolCallUpdate.Content[0].Content.Content.Text.Text)
-		assert.Equal(t, "😀 hi 😀!", updates[2].ToolCallUpdate.Content[0].Content.Content.Text.Text)
-		assert.Equal(t, "done", updates[3].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+		c1, _ := updates[1].ToolCallUpdate.Content.Value()
+		c2, _ := updates[2].ToolCallUpdate.Content.Value()
+		c3, _ := updates[3].ToolCallUpdate.Content.Value()
+		assert.Equal(t, "😀 hi ", c1[0].Content.Content.Text.Text)
+		assert.Equal(t, "😀 hi 😀!", c2[0].Content.Content.Text.Text)
+		assert.Equal(t, "done", c3[0].Content.Content.Text.Text)
 		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "\ufffd")
 	})
 }
@@ -683,8 +708,9 @@ func TestToolLifecycleWithholdsLiveOutputForTransformJSON(t *testing.T) {
 
 		updates := toolUpdates(f.sessionUpdates(t))
 		require.Len(t, updates, 2)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status)
-		assert.JSONEq(t, `{"name":"keep-me"}`, updates[1].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status.Ptr())
+		c1, _ := updates[1].ToolCallUpdate.Content.Value()
+		assert.JSONEq(t, `{"name":"keep-me"}`, c1[0].Content.Content.Text.Text)
 		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "drop-me")
 	})
 }
@@ -785,8 +811,9 @@ func TestToolLifecycleWithholdsLiveOutputWhenRedactSecretsApplies(t *testing.T) 
 
 				updates := toolUpdates(f.sessionUpdates(t))
 				require.Len(t, updates, 2)
-				assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status)
-				assert.Equal(t, portcullis.Redact(fullOutput), updates[1].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+				assert.Equal(t, acpsdk.ToolCallStatusCompleted, *updates[1].ToolCallUpdate.Status.Ptr())
+				c1, _ := updates[1].ToolCallUpdate.Content.Value()
+				assert.Equal(t, portcullis.Redact(fullOutput), c1[0].Content.Content.Text.Text)
 				wireAll := strings.Join(f.out.lines(), "\n")
 				assert.NotContains(t, wireAll, secret[:splitAt])
 				assert.NotContains(t, wireAll, secret[splitAt:])

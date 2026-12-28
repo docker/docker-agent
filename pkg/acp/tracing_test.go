@@ -50,6 +50,20 @@ func installACPTraceRecorder(t *testing.T) *tracetest.SpanRecorder {
 	return recorder
 }
 
+func testMeta(t *testing.T, values map[string]any) acpsdk.Meta {
+	t.Helper()
+	m, err := acpsdk.NewMeta(values)
+	require.NoError(t, err)
+	return m
+}
+
+func metaString(t *testing.T, meta acpsdk.Meta, key string) string {
+	t.Helper()
+	var s string
+	require.NoError(t, meta.Get(key, &s))
+	return s
+}
+
 func TestACPTraceMetadata(t *testing.T) {
 	recorder := installACPTraceRecorder(t)
 	member, err := baggage.NewMember("private", "host-secret")
@@ -58,17 +72,17 @@ func TestACPTraceMetadata(t *testing.T) {
 	require.NoError(t, err)
 	parent, cancel := context.WithCancel(baggage.ContextWithBaggage(t.Context(), bag))
 	defer cancel()
-	meta := map[string]any{"traceparent": testTraceParent, "tracestate": "vendor=value", "baggage": "private=client-secret", "arbitrary": "untouched"}
+	meta := testMeta(t, map[string]any{"traceparent": testTraceParent, "tracestate": "vendor=value", "baggage": "private=client-secret", "arbitrary": "untouched"})
 	ctx, span := startACPRequest(parent, "session/prompt", meta)
 	sc := trace.SpanContextFromContext(ctx)
 	assert.Equal(t, "11111111111111111111111111111111", sc.TraceID().String())
 	assert.Equal(t, "vendor=value", sc.TraceState().String())
 	output := traceMeta(ctx, meta)
 	assert.NotContains(t, output, "baggage")
-	assert.Equal(t, "untouched", output["arbitrary"])
-	assert.Equal(t, testTraceParent, meta["traceparent"])
+	assert.Equal(t, "untouched", metaString(t, output, "arbitrary"))
+	assert.Equal(t, testTraceParent, metaString(t, meta, "traceparent"))
 	assert.Contains(t, meta, "baggage")
-	assert.NotEqual(t, testTraceParent, output["traceparent"])
+	assert.NotEqual(t, testTraceParent, metaString(t, output, "traceparent"))
 	trace.SpanFromContext(ctx).RecordError(errors.New("private downstream error"))
 	trace.SpanFromContext(ctx).SetAttributes(attribute.String("private.path", "private path"))
 	cancel()
@@ -85,14 +99,14 @@ func TestACPTraceMetadata(t *testing.T) {
 	assert.NotContains(t, clean, "traceparent")
 	assert.NotContains(t, clean, "tracestate")
 	assert.NotContains(t, clean, "baggage")
-	assert.Equal(t, "untouched", clean["arbitrary"])
+	assert.Equal(t, "untouched", metaString(t, clean, "arbitrary"))
 	assert.Nil(t, traceMeta(t.Context(), nil))
 	for _, bad := range []any{123, nil, []string{testTraceParent}, "invalid", strings.Repeat("a", 513)} {
-		child, s := startACPRequest(t.Context(), "initialize", map[string]any{"traceparent": bad, "tracestate": "vendor=value"})
+		child, s := startACPRequest(t.Context(), "initialize", testMeta(t, map[string]any{"traceparent": bad, "tracestate": "vendor=value"}))
 		assert.NotEqual(t, sc.TraceID(), trace.SpanContextFromContext(child).TraceID())
 		s.End()
 	}
-	child, s := startACPRequest(t.Context(), "initialize", map[string]any{"traceparent": testTraceParent, "tracestate": strings.Repeat("x", 513)})
+	child, s := startACPRequest(t.Context(), "initialize", testMeta(t, map[string]any{"traceparent": testTraceParent, "tracestate": strings.Repeat("x", 513)}))
 	assert.Equal(t, sc.TraceID(), trace.SpanContextFromContext(child).TraceID())
 	assert.Empty(t, trace.SpanContextFromContext(child).TraceState().String())
 	s.End()
@@ -172,11 +186,11 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 		require.NoError(t, err, "waiting for the next ACP frame")
 		return r
 	}
-	sendCall(1, "initialize", acpsdk.InitializeRequest{ProtocolVersion: 1, Meta: map[string]any{"traceparent": testTraceParent}})
+	sendCall(1, "initialize", acpsdk.InitializeRequest{ProtocolVersion: 1, Meta: testMeta(t, map[string]any{"traceparent": testTraceParent})})
 	readResponse()
 	var ids []acpsdk.SessionId
 	for i := range 2 {
-		sendCall(2+i, "session/new", acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}, Meta: map[string]any{"traceparent": testTraceParent}})
+		sendCall(2+i, "session/new", acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{}, Meta: testMeta(t, map[string]any{"traceparent": testTraceParent})})
 		r := readFrame()
 		require.NotNil(t, r.ID, "session/new response must precede the command update")
 		require.Equal(t, 2+i, *r.ID)
@@ -190,15 +204,15 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 		require.Equal(t, "session/update", initialCommands.Method)
 		assert.Equal(t, created.SessionId, initialCommands.Params.SessionId)
 		require.NotNil(t, initialCommands.Params.Update.AvailableCommandsUpdate)
-		assert.Contains(t, initialCommands.Params.Meta["traceparent"], strings.Split(testTraceParent, "-")[1])
+		assert.Contains(t, metaString(t, initialCommands.Params.Meta, "traceparent"), strings.Split(testTraceParent, "-")[1])
 	}
 	parents := []string{"00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01", "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01"}
 	for i, id := range ids {
-		sendCall(10+i, "session/prompt", acpsdk.PromptRequest{SessionId: id, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("private prompt")}, Meta: map[string]any{"traceparent": parents[i], "baggage": "secret=private"}})
+		sendCall(10+i, "session/prompt", acpsdk.PromptRequest{SessionId: id, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("private prompt")}, Meta: testMeta(t, map[string]any{"traceparent": parents[i], "baggage": "secret=private"})})
 	}
 	// Read notifications concurrently so SDK writes cannot hold up provider entry.
 	var mu sync.Mutex
-	notifications := map[acpsdk.SessionId][]map[string]any{}
+	notifications := map[acpsdk.SessionId][]acpsdk.Meta{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -228,7 +242,7 @@ func TestACPTracePromptIsolationWire(t *testing.T) {
 	for i, id := range ids {
 		require.NotEmpty(t, notifications[id])
 		for _, meta := range notifications[id] {
-			assert.Contains(t, meta["traceparent"], strings.Split(parents[i], "-")[1])
+			assert.Contains(t, metaString(t, meta, "traceparent"), strings.Split(parents[i], "-")[1])
 			assert.NotContains(t, meta, "baggage")
 		}
 	}
@@ -271,10 +285,10 @@ func TestACPTraceOutboundBoundaries(t *testing.T) {
 	fs.agent.buildUserMessage(ctx, "policy-session", []acpsdk.ContentBlock{acpsdk.ResourceLinkBlock("file", fileURI(filepath.Join(fs.workingDir, "file.txt")))})
 	peer.mu.Lock()
 	for _, req := range peer.reads {
-		assert.Equal(t, testTraceParent, req.Meta["traceparent"])
+		assert.Equal(t, testTraceParent, metaString(t, req.Meta, "traceparent"))
 	}
 	for _, req := range peer.writes {
-		assert.Equal(t, testTraceParent, req.Meta["traceparent"])
+		assert.Equal(t, testTraceParent, metaString(t, req.Meta, "traceparent"))
 	}
 	peer.mu.Unlock()
 	ts, owner, _, terminal := newTerminalFixture(t, latest.Toolset{})
@@ -283,7 +297,7 @@ func TestACPTraceOutboundBoundaries(t *testing.T) {
 	require.False(t, result.IsError)
 	opCtx, op, err := owner.terminals.acquire(terminalCtx)
 	require.NoError(t, err)
-	require.NoError(t, op.create(opCtx, acpsdk.CreateTerminalRequest{SessionId: owner.terminals.sid, Command: "unused", Meta: map[string]any{"traceparent": "stale", "baggage": "private"}}))
+	require.NoError(t, op.create(opCtx, acpsdk.CreateTerminalRequest{SessionId: owner.terminals.sid, Command: "unused", Meta: testMeta(t, map[string]any{"traceparent": "stale", "baggage": "private"})}))
 	require.NoError(t, op.kill(opCtx))
 	require.NoError(t, op.release(opCtx))
 	op.finish()
@@ -313,7 +327,7 @@ func TestACPTraceOutboundBoundaries(t *testing.T) {
 		assert.Equal(t, testTraceParent, meta["traceparent"])
 		assert.NotContains(t, meta, "baggage")
 		assert.Equal(t, "retained", meta["other"])
-		assert.NotContains(t, meta, elicitationSessionKey)
+		assert.Equal(t, "session", req["sessionId"])
 	}
 }
 
@@ -321,13 +335,13 @@ func TestACPTracePermissionsAndHostileReplies(t *testing.T) {
 	t.Parallel()
 	ctx := (propagation.TraceContext{}).Extract(t.Context(), propagation.MapCarrier{"traceparent": testTraceParent})
 	f := newRunAgentFixtureWithPermissions(t, &fakeRuntime{}, &captureWriter{}, func(req acpsdk.RequestPermissionRequest) any {
-		assert.Equal(t, testTraceParent, req.Meta["traceparent"])
+		assert.Equal(t, testTraceParent, metaString(t, req.Meta, "traceparent"))
 		option := "allow"
 		if req.ToolCall.ToolCallId == "max_iterations" {
 			option = "continue"
 		}
 		response := permissionSelected(option)
-		response.Meta = map[string]any{"traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"}
+		response.Meta = testMeta(t, map[string]any{"traceparent": "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"})
 		return response
 	})
 	call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: "test", Arguments: "{}"}}
@@ -356,7 +370,7 @@ func TestACPTraceEveryAgentBoundary(t *testing.T) {
 	a.team = nil
 	a.agentSource = config.NewBytesSource("test", nil)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
-	meta := map[string]any{"traceparent": testTraceParent}
+	meta := testMeta(t, map[string]any{"traceparent": testTraceParent})
 	_, err := a.Initialize(t.Context(), acpsdk.InitializeRequest{Meta: meta})
 	require.NoError(t, err)
 	_, err = a.Authenticate(t.Context(), acpsdk.AuthenticateRequest{MethodId: hostCredentialsMethod, Meta: meta})
@@ -373,7 +387,7 @@ func TestACPTraceEveryAgentBoundary(t *testing.T) {
 	require.NoError(t, a.Cancel(t.Context(), acpsdk.CancelNotification{SessionId: created.SessionId, Meta: meta}))
 	_, err = a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: created.SessionId, Meta: meta})
 	require.NoError(t, err)
-	_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: created.SessionId, Meta: meta})
+	_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: created.SessionId, Meta: meta})
 	require.NoError(t, err)
 	_, err = a.Logout(t.Context(), acpsdk.LogoutRequest{Meta: meta})
 	require.NoError(t, err)
@@ -394,10 +408,10 @@ func TestACPTraceMCPSetupDoesNotAnnotateRequestSpan(t *testing.T) {
 	a := initializedAuthAgent(t)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	spec := clientServerSpec(t, "private server label", "private-env-value")
-	_, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{spec}, Meta: map[string]any{"traceparent": testTraceParent}})
+	_, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{spec}, Meta: testMeta(t, map[string]any{"traceparent": testTraceParent})})
 	require.NoError(t, err)
 	spec.Stdio.Command = filepath.Join(t.TempDir(), "private-executable-path")
-	_, err = a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{spec}, Meta: map[string]any{"traceparent": testTraceParent}})
+	_, err = a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir(), McpServers: []acpsdk.McpServer{spec}, Meta: testMeta(t, map[string]any{"traceparent": testTraceParent})})
 	require.Error(t, err)
 	var count int
 	for _, span := range recorder.Ended() {
@@ -426,7 +440,7 @@ func TestACPTraceNativeCompactDoesNotAnnotateBoundary(t *testing.T) {
 	created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
 	require.NoError(t, err)
 	a.sessions[string(created.SessionId)].sess.AddMessage(session.UserMessage("history"))
-	_, err = a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("/compact")}, Meta: map[string]any{"traceparent": testTraceParent}})
+	_, err = a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("/compact")}, Meta: testMeta(t, map[string]any{"traceparent": testTraceParent})})
 	require.ErrorContains(t, err, "__structured_output__")
 	var found bool
 	for _, span := range recorder.Ended() {

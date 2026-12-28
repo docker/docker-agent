@@ -3,6 +3,8 @@ package acp
 import (
 	"context"
 	"encoding/json"
+	"maps"
+	"math"
 	"uuid"
 
 	"github.com/coder/acp-go-sdk"
@@ -27,17 +29,16 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 		if req == nil || req.Message == "" || len(req.Message)+len(req.URL) > maxElicitationBytes {
 			return decline, nil
 		}
-		if _, collision := req.Meta[elicitationSessionKey]; collision {
-			return decline, nil
-		}
 		if elicitationform.OAuthFlow(req.Meta) {
 			return decline, nil
 		}
-		meta := traceMeta(ctx, map[string]any(req.Meta))
-		if meta == nil {
-			meta = make(map[string]any)
+		rawMeta := map[string]any(req.Meta)
+		meta, err := acp.NewMeta(rawMeta)
+		if err != nil {
+			return decline, nil
 		}
-		meta[elicitationSessionKey] = sid
+		meta = traceMeta(ctx, meta)
+		scope := &acp.ElicitationSessionScope{SessionId: acp.SessionId(sid)}
 		mode := req.Mode
 		if mode == "" {
 			mode = "form"
@@ -45,11 +46,11 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 				mode = "url"
 			}
 		}
-		var params acp.UnstableCreateElicitationRequest
+		var params acp.CreateElicitationRequest
 		var schema *elicitationform.Form
 		switch mode {
 		case "form":
-			if caps.Form == nil || elicitationform.CredentialField(req.Message) || elicitationform.SensitiveLabels(meta) {
+			if caps.Form == nil || elicitationform.CredentialField(req.Message) || elicitationform.SensitiveLabels(rawMeta) {
 				return decline, nil
 			}
 			typed, validated, err := elicitationSchema(req.RequestedSchema)
@@ -57,7 +58,7 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 				return decline, nil
 			}
 			schema = validated
-			params.Form = &acp.UnstableCreateElicitationForm{Mode: "form", Message: req.Message, RequestedSchema: typed, Meta: meta}
+			params.Form = &acp.CreateElicitationForm{Mode: "form", Message: req.Message, RequestedSchema: typed, Session: scope, Meta: meta}
 		case "url":
 			if caps.Url == nil {
 				return decline, nil
@@ -65,15 +66,15 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 			if !elicitationform.ValidURL(req.URL) {
 				return decline, nil
 			}
-			params.Url = &acp.UnstableCreateElicitationUrl{Mode: "url", Message: req.Message, Url: req.URL, ElicitationId: acp.UnstableElicitationId(uuid.NewV4().String()), Meta: meta}
+			params.Url = &acp.CreateElicitationUrl{Mode: "url", Message: req.Message, Url: req.URL, ElicitationId: acp.ElicitationId(uuid.NewV4().String()), Session: scope, Meta: meta}
 		default:
 			return decline, nil
 		}
-		// Generated SDK unions round-trip via float64 maps; reject lossy numeric inputs.
+		// Reject lossy numeric inputs before decoding into float64 schema fields.
 		original, err := json.Marshal(struct {
 			Message string
 			Schema  any
-			Meta    map[string]any
+			Meta    acp.Meta
 		}{req.Message, req.RequestedSchema, meta})
 		if err != nil || len(original) > maxElicitationBytes || !elicitationform.SafeNumbers(original) {
 			return decline, nil
@@ -81,7 +82,7 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 		if err := ctx.Err(); err != nil {
 			return tools.ElicitationResult{}, err
 		}
-		response, err := conn.UnstableCreateElicitation(ctx, params)
+		response, err := conn.CreateElicitation(ctx, params)
 		if err != nil {
 			if ctx.Err() != nil {
 				return tools.ElicitationResult{}, ctx.Err()
@@ -93,16 +94,15 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 		}
 		switch {
 		case response.Accept != nil && response.Accept.Action == "accept":
-			content := response.Accept.Content
 			if mode == "url" {
-				content = nil
-			} else {
-				if content == nil {
-					content = map[string]any{}
-				}
-				if err := schema.Validate(content); err != nil {
-					return decline, nil
-				}
+				return tools.ElicitationResult{Action: tools.ElicitationActionAccept}, nil
+			}
+			content, err := elicitationContentMap(response.Accept.Content)
+			if err != nil {
+				return decline, nil
+			}
+			if err := schema.Validate(content); err != nil {
+				return decline, nil
 			}
 			return tools.ElicitationResult{Action: tools.ElicitationActionAccept, Content: content}, nil
 		case response.Decline != nil && response.Decline.Action == "decline":
@@ -115,14 +115,72 @@ func (a *Agent) elicitationHandler(sid string) tools.ElicitationHandler {
 	}
 }
 
-func elicitationSchema(input any) (acp.UnstableElicitationSchema, *elicitationform.Form, error) {
-	var typed acp.UnstableElicitationSchema
+func elicitationContentMap(values map[string]acp.ElicitationContentValue) (map[string]any, error) {
+	if len(values) == 0 {
+		return map[string]any{}, nil
+	}
+	encoded, err := json.Marshal(values)
+	if err != nil {
+		return nil, err
+	}
+	var content map[string]any
+	if err := json.Unmarshal(encoded, &content); err != nil {
+		return nil, err
+	}
+	return content, nil
+}
+
+func elicitationSchema(input any) (acp.ElicitationSchema, *elicitationform.Form, error) {
+	var typed acp.ElicitationSchema
 	form, err := elicitationform.Parse(input)
 	if err != nil {
 		return typed, nil, err
 	}
-	if err := json.Unmarshal(form.Raw, &typed); err != nil {
+	raw, err := acpElicitationSchemaJSON(form)
+	if err != nil {
+		return typed, nil, err
+	}
+	if err := json.Unmarshal(raw, &typed); err != nil {
 		return typed, nil, err
 	}
 	return typed, form, nil
+}
+
+// acpElicitationSchemaJSON translates fractional minimum/maximum bounds on integer
+// properties into equivalent inclusive int64 bounds for ACP's typed schema while
+// leaving form untouched for answer validation.
+func acpElicitationSchemaJSON(form *elicitationform.Form) ([]byte, error) {
+	properties, ok := form.Schema["properties"].(map[string]any)
+	if !ok {
+		return form.Raw, nil
+	}
+	var translatedProps map[string]any
+	for name, value := range properties {
+		field, ok := value.(map[string]any)
+		if !ok || field["type"] != "integer" {
+			continue
+		}
+		minVal, hasMin := field["minimum"].(float64)
+		maxVal, hasMax := field["maximum"].(float64)
+		if !hasMin && !hasMax {
+			continue
+		}
+		if translatedProps == nil {
+			translatedProps = maps.Clone(properties)
+		}
+		clonedField := maps.Clone(field)
+		if hasMin {
+			clonedField["minimum"] = int64(math.Ceil(minVal))
+		}
+		if hasMax {
+			clonedField["maximum"] = int64(math.Floor(maxVal))
+		}
+		translatedProps[name] = clonedField
+	}
+	if translatedProps == nil {
+		return form.Raw, nil
+	}
+	clonedSchema := maps.Clone(form.Schema)
+	clonedSchema["properties"] = translatedProps
+	return json.Marshal(clonedSchema)
 }
