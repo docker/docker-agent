@@ -490,9 +490,9 @@ func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var gotURI string
+			gotURI := make(chan string, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotURI = r.RequestURI
+				gotURI <- r.RequestURI
 				w.Header().Set("Content-Type", "application/json")
 				fmt.Fprint(w, `{"available_tools": 7}`)
 			}))
@@ -502,7 +502,7 @@ func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {
 			count, err := c.GetAgentToolCount(t.Context(), tc.agentFilename, tc.agentName)
 			require.NoError(t, err)
 			assert.Equal(t, 7, count)
-			assert.Equal(t, tc.wantURI, gotURI)
+			assert.Equal(t, tc.wantURI, <-gotURI)
 		})
 	}
 }
@@ -510,9 +510,10 @@ func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {
 func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {
 	t.Parallel()
 
-	var gotURI, gotPath string
+	gotURI, gotPath := make(chan string, 1), make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotURI, gotPath = r.RequestURI, r.URL.Path
+		gotURI <- r.RequestURI
+		gotPath <- r.URL.Path
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{}`)
 	}))
@@ -520,6 +521,6 @@ func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {
 
 	_, err := newTestClient(t, srv.URL).GetAgent(t.Context(), "100%")
 	require.NoError(t, err)
-	assert.Equal(t, "/api/agents/100%25", gotURI)
-	assert.Equal(t, "/api/agents/100%", gotPath)
+	assert.Equal(t, "/api/agents/100%25", <-gotURI)
+	assert.Equal(t, "/api/agents/100%", <-gotPath)
 }
