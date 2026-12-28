@@ -91,3 +91,5 @@ agents:
       - type: shell
       - type: think
 ```
+
+See [`examples/moonshot.yaml`](https://github.com/docker/docker-agent/blob/main/examples/moonshot.yaml) for a starter configuration.

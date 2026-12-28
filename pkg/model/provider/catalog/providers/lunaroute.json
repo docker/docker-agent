@@ -1,5 +1,6 @@
 {
   "name": "lunaroute",
+  "display_name": "Lunaroute",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://gw.lunaroute.com/v1",

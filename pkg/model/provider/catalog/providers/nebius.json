@@ -1,5 +1,6 @@
 {
   "name": "nebius",
+  "display_name": "Nebius Token Factory",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.tokenfactory.nebius.com/v1",

@@ -51,6 +51,7 @@ export ANTHROPIC_API_KEY=your_key_here
 | `task dev`         | Run lint, test, and build sequentially          |
 | `task build-local` | Build for local platform via Docker             |
 | `task cross`       | Cross-platform builds (all architectures)       |
+| `task generate-providers` | Regenerate the provider credentials table in `docs/providers/overview/index.md` |
 | `task generate-ts` | Regenerate the TypeScript SDK from Go types     |
 | `task check-ts`    | Check the generated TypeScript SDK (needs Node) |
 
@@ -62,15 +63,28 @@ adding a built-in provider; see [provider definitions](../../providers/custom/in
 
 ### Compatible providers
 
-For a built-in provider using an existing API, add a `<name>.json` file under
-the embedded [provider catalog](https://github.com/docker/docker-agent/tree/main/pkg/model/provider/catalog/providers)
-directory. Choose a canonical provider ID (the models.dev ID where available),
-API type, endpoint, credentials and default model as appropriate. The
-[catalog type](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/catalog.go)
-documents the metadata and selection rules; use behavior flags only when they
-apply to the provider. Omit `priority` for new providers (they sort
-alphabetically after prioritized providers), and set `models_dev_absent: true`
-if the provider is not in the embedded models.dev snapshot.
+Adding a built-in provider that uses an existing API touches **zero shared
+files**:
+
+- **1 required file:** `pkg/model/provider/catalog/providers/<name>.json` in the
+  embedded [provider catalog](https://github.com/docker/docker-agent/tree/main/pkg/model/provider/catalog/providers).
+  Choose a canonical provider ID (the models.dev ID where available), optional
+  `display_name`, API type, endpoint, credentials and default model as
+  appropriate. The [catalog type](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/catalog.go)
+  documents the metadata and selection rules; use behavior flags only when they
+  apply to the provider. Omit `priority` for new providers (they sort
+  alphabetically after prioritized providers), and set `models_dev_absent: true`
+  if the provider is not in the embedded models.dev snapshot.
+- **Optional files:** `examples/<name>.yaml` and
+  `docs/providers/<name>/index.md`. Provider doc pages are auto-discovered by
+  the Hugo sidebar, prev/next navigation and `/llms.txt` without editing
+  `docs/data/nav.yml`.
+- **No shared-file edits:** do not edit `agent-schema.json`,
+  `docs/configuration/models/index.md`, `docs/data/nav.yml`,
+  `examples/README.md`, or `docs/providers/overview/index.md`. Maintainers
+  regenerate the [provider credentials overview](../../providers/overview/index.md#provider-credentials)
+  table deterministically via `task generate-providers` on demand or before
+  releases.
 
 For an OpenAI-compatible provider, `api_type: openai` selects the client.
 Set `api_flavor: openai-compatible` for third-party providers such as Mistral,
@@ -110,8 +124,10 @@ entry covers them all:
   and [factory tests](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/factory_test.go).
   Cover affected defaults, overrides, credentials, requests, streaming, errors,
   selection and discovery as applicable; see tests alongside those integrations.
-  Update the [provider credentials overview](../../providers/overview/index.md#provider-credentials)
-  and add user-facing setup docs or examples as needed.
+  Add optional `docs/providers/<name>/index.md` and `examples/<name>.yaml`
+  files as needed; `task generate-providers` refreshes the
+  [provider credentials overview](../../providers/overview/index.md#provider-credentials)
+  from the catalog JSON files.
 
 Run the relevant tests and the [development checks](#development-commands); live
 API tests can make external requests, so use them only when intentionally

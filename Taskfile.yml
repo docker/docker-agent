@@ -96,6 +96,11 @@ tasks:
       - GOOS=wasip1 GOARCH=wasm go build ./pkg/tools/builtin/plan/ ./pkg/plans/
       - GOOS=plan9 GOARCH=amd64 go build ./pkg/tools/builtin/plan/ ./pkg/plans/
 
+  generate-providers:
+    desc: Regenerate the provider credentials table in docs/providers/overview/index.md from catalog JSON
+    cmds:
+      - go run ./scripts/genproviders
+
   generate-ts:
     desc: Generate the TypeScript SDK types and JSON Schemas from the Go API types
     cmds:

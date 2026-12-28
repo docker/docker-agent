@@ -1,5 +1,7 @@
 {
   "name": "github-copilot",
+  "display_name": "GitHub Copilot",
+  "docs_credentials": "`GITHUB_TOKEN` or `GH_TOKEN` (PAT with `copilot` scope)",
   "auto_responses": true,
   "headers": {
     "Copilot-Integration-Id": "copilot-developer-cli"

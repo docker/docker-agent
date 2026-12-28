@@ -1,5 +1,6 @@
 {
   "name": "lunomi",
+  "display_name": "Lunomi",
   "api_type": "openai",
   "base_url": "https://api.lunomi.io/v1",
   "default_model": "deepseek-v4.1-flash-uncensored",

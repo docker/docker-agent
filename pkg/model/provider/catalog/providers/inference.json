@@ -1,5 +1,6 @@
 {
   "name": "inference",
+  "display_name": "Inference.net",
   "api_type": "openai",
   "base_url": "https://api.inference.net/v1",
   "default_model": "glm-5.3",

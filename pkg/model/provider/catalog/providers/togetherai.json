@@ -1,5 +1,7 @@
 {
   "name": "togetherai",
+  "display_name": "Together AI",
+  "docs_slug": "together",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.together.xyz/v1",

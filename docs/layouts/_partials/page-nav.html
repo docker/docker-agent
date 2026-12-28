@@ -1,11 +1,8 @@
-{{/* Build a flat list of all pages from nav data (handles both flat
-     items and grouped items) and find prev/next. */}}
+{{/* Build a flat list of all pages from nav data (handles flat items,
+     grouped items, and auto-discovered sections) and find prev/next. */}}
 {{ $allPages := slice }}
 {{ range hugo.Data.nav }}
-  {{ range .items }}{{ $allPages = $allPages | append . }}{{ end }}
-  {{ range .groups }}
-    {{ range .items }}{{ $allPages = $allPages | append . }}{{ end }}
-  {{ end }}
+  {{ range partial "nav-items.html" . }}{{ $allPages = $allPages | append . }}{{ end }}
 {{ end }}
 
 {{ $currentURL := .RelPermalink }}

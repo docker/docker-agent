@@ -1,5 +1,6 @@
 {
   "name": "baseten",
+  "display_name": "Baseten",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://inference.baseten.co/v1",

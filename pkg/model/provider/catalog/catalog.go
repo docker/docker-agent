@@ -37,6 +37,14 @@ const (
 type Provider struct {
 	// Name is the canonical provider ID used in model references and catalog lookups.
 	Name string `json:"name"`
+	// DisplayName is the human-readable provider name used in generated docs.
+	// Defaults to Name when omitted.
+	DisplayName string `json:"display_name,omitempty"`
+	// DocsSlug overrides the docs/providers/<slug>/ directory name when it differs from Name.
+	DocsSlug string `json:"docs_slug,omitempty"`
+	// DocsCredentials overrides the credentials text rendered in generated docs
+	// when neither TokenEnvVars nor Hint describes the full authentication options.
+	DocsCredentials string `json:"docs_credentials,omitempty"`
 	// APIType selects the registered API implementation that serves this provider.
 	APIType string `json:"api_type"`
 	// APIFlavor classifies the provider's relationship to the OpenAI API.

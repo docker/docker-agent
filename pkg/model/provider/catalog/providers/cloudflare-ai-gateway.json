@@ -1,5 +1,6 @@
 {
   "name": "cloudflare-ai-gateway",
+  "display_name": "Cloudflare AI Gateway",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://gateway.ai.cloudflare.com/v1/${CLOUDFLARE_ACCOUNT_ID}/${CLOUDFLARE_GATEWAY_ID}/compat",

@@ -1,5 +1,6 @@
 {
   "name": "ovhcloud",
+  "display_name": "OVHcloud",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
