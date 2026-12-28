@@ -281,7 +281,7 @@ func TestPromptFileGuardNativeCompaction(t *testing.T) {
 			}))
 			rt := newNativeRuntime(t, root, WithHooksRegistry(reg))
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
-			result, err := rt.compactNatively(t.Context(), sess, root, comp, "", NewChannelSink(make(chan Event, 128)))
+			result, err := rt.compaction.compactNatively(t.Context(), sess, root, comp, "", NewChannelSink(make(chan Event, 128)))
 			if !allow {
 				require.ErrorIs(t, err, errPromptFileRejected)
 				assert.Nil(t, result)

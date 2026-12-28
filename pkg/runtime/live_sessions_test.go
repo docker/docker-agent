@@ -762,7 +762,7 @@ func TestHasActiveWorkIncludesBackgroundOutsideLiveStreams(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, result.IsError, result.Output)
 		// No stream exists at all in this runner; only admission tracks the task lifetime.
-		assert.Empty(t, rt.liveSessions)
+		assert.False(t, rt.liveSessions.hasEntries())
 		assert.True(t, rt.HasActiveWork())
 		<-runner.entered
 		assert.True(t, rt.HasActiveWork())
@@ -770,4 +770,68 @@ func TestHasActiveWorkIncludesBackgroundOutsideLiveStreams(t *testing.T) {
 		handler.StopAll()
 		assert.False(t, rt.HasActiveWork())
 	})
+}
+
+func (r *LocalRuntime) registerLiveSession(sess *session.Session) *liveSessionEntry {
+	return r.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+}
+
+func TestLiveSessionRegistryStandalone(t *testing.T) {
+	t.Parallel()
+
+	var parentReg liveSessionRegistry
+	var childReg liveSessionRegistry
+
+	rootSess := session.New()
+	midSess := session.New(session.WithParentID(rootSess.ID))
+	leafSess := session.New(session.WithParentID(midSess.ID))
+
+	compacting := false
+	buildRow := func(_ context.Context, sess *session.Session, agentName string, current bool) LiveSession {
+		return LiveSession{SessionID: sess.ID, AgentName: agentName, Current: current}
+	}
+
+	rootEntry := parentReg.register(rootSess, "root", defaultIdleStreamRetryPolicy(), nil, nil, buildRow)
+	midEntry := parentReg.register(midSess, "mid", defaultIdleStreamRetryPolicy(), nil, nil, buildRow)
+	leafEntry := childReg.register(leafSess, "leaf", defaultIdleStreamRetryPolicy(), &parentReg, func(string) bool { return compacting }, buildRow)
+
+	assert.True(t, parentReg.hasEntries())
+	assert.True(t, childReg.hasEntries())
+
+	// Finish intermediate parent and root; leaf keeps its cached treeRootID in parentReg.
+	parentReg.finish(t.Context(), midEntry, nil, nil)
+	parentReg.finish(t.Context(), rootEntry, nil, nil)
+
+	rows := parentReg.list(
+		t.Context(),
+		rootSess,
+		func(ctx context.Context, sess *session.Session) LiveSession {
+			return buildRow(ctx, sess, "root", true)
+		},
+		buildRow,
+	)
+	require.Len(t, rows, 2)
+	assert.Equal(t, rootSess.ID, rows[0].SessionID)
+	assert.True(t, rows[0].Current)
+	assert.Equal(t, leafSess.ID, rows[1].SessionID)
+	assert.Equal(t, "leaf", rows[1].AgentName)
+
+	// Enqueue rejects while isCompacting reports active.
+	compacting = true
+	require.ErrorIs(t, parentReg.enqueueCompaction(leafSess.ID, "p", nil), ErrCompactionInProgress)
+	compacting = false
+
+	// Enqueue accepts once, rejects duplicate pending request.
+	require.NoError(t, parentReg.enqueueCompaction(leafSess.ID, "focus on diff", nil))
+	require.Error(t, parentReg.enqueueCompaction(leafSess.ID, "second", nil))
+
+	// Finishing removes the entry before draining accepted requests.
+	var drained []string
+	childReg.finish(t.Context(), leafEntry, &parentReg, func(_ context.Context, sess *session.Session, req liveCompactionRequest) {
+		assert.False(t, childReg.hasEntries(), "entry must be unregistered before drain")
+		assert.False(t, parentReg.hasEntries(), "parent entry must be unregistered before drain")
+		assert.Equal(t, leafSess.ID, sess.ID)
+		drained = append(drained, req.additionalPrompt)
+	})
+	assert.Equal(t, []string{"focus on diff"}, drained)
 }

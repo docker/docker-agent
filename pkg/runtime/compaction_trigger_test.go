@@ -58,7 +58,7 @@ func TestCompactionController_IgnoresSubSessionTokens(t *testing.T) {
 	}))
 
 	events := make(chan Event, 16)
-	newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
+	newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
 	close(events)
 
 	for ev := range events {
@@ -97,7 +97,7 @@ func TestCompactionController_TriggersOnOwnMessages(t *testing.T) {
 	}))
 
 	events := make(chan Event, 16)
-	newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
+	newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
 	close(events)
 
 	sawCompaction := false
@@ -146,7 +146,7 @@ func TestCompactionController_CustomThreshold(t *testing.T) {
 
 		sess, before := buildSession()
 		events := make(chan Event, 16)
-		newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, before)
+		newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, before)
 		close(events)
 
 		for ev := range events {
@@ -192,7 +192,7 @@ func TestCompactionController_CustomThreshold(t *testing.T) {
 		sess.InputTokens = 95_000 // over the 0.9 default, under 1.0
 
 		events := make(chan Event, 16)
-		newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, before)
+		newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, before)
 		close(events)
 
 		for ev := range events {
@@ -232,7 +232,7 @@ func TestCompactIfNeeded_AgentSessionCompactionDisabled(t *testing.T) {
 	}))
 
 	events := make(chan Event, 16)
-	newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
+	newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, 100_000, messageCountBefore)
 	close(events)
 
 	for ev := range events {
@@ -316,7 +316,7 @@ func TestCompactIfNeeded_UsageCalibratedTrigger(t *testing.T) {
 		sess.AddMessage(toolMsg(120_000))
 
 		events := make(chan Event, 16)
-		newCompactionController(rt, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, contextLimit, messageCountBefore)
+		newCompactionController(&rt.compaction, sess, NewChannelSink(events), nil).AfterMessages(t.Context(), root, contextLimit, messageCountBefore)
 		close(events)
 
 		for ev := range events {

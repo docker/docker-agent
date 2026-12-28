@@ -13,16 +13,19 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider"
 	providerbase "github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // TestSessionGetMessages_WithFirstKeptEntry covers the session-side
@@ -149,7 +152,7 @@ func TestDoCompactBeforeHookDeniesSkipsCompaction(t *testing.T) {
 	originalLen := len(sess.Messages)
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var sawCompactionEvent, sawSummaryEvent bool
@@ -211,7 +214,7 @@ func TestDoCompactBeforeHookSuppliesSummary(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var summaryEvent *SessionSummaryEvent
@@ -299,7 +302,7 @@ func TestDoCompactAfterHookFires(t *testing.T) {
 	sess.OutputTokens = 567
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonThreshold, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonThreshold, NewChannelSink(events)))
 	close(events)
 	for range events {
 	}
@@ -475,7 +478,7 @@ func TestDoCompactNoHooksMatchesPriorBehavior(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var startCount, doneCount int
@@ -525,7 +528,7 @@ func TestDoCompactSummaryEventCarriesCost(t *testing.T) {
 	}))
 
 	events := make(chan Event, 32)
-	require.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
+	require.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, NewChannelSink(events)))
 	close(events)
 
 	var summaryEvent *SessionSummaryEvent
@@ -597,4 +600,51 @@ func (s *pendingMessageStore) AddMessage(ctx context.Context, id string, msg *se
 func (s *pendingMessageStore) PersistCompaction(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error {
 	s.compacted = true
 	return s.Store.PersistCompaction(ctx, sess, input, output, item)
+}
+
+func TestCompactionCoordinatorStandalone(t *testing.T) {
+	t.Parallel()
+
+	var c compactionCoordinator
+	enabledAgent := agent.New("enabled", "test", agent.WithSessionCompaction(true))
+	disabledAgent := agent.New("disabled", "test", agent.WithSessionCompaction(false))
+
+	assert.False(t, c.isEnabled(enabledAgent))
+	c.setEnabled(true)
+	assert.True(t, c.isEnabled(enabledAgent))
+	assert.False(t, c.isEnabled(disabledAgent))
+
+	sess := session.New(session.WithUserMessage("hello"))
+	assert.False(t, c.isActive(sess.ID))
+	assert.True(t, c.acquire(sess.ID))
+	assert.True(t, c.isActive(sess.ID))
+	assert.False(t, c.acquire(sess.ID))
+	require.ErrorIs(t, c.compactWithReason(t.Context(), sess, "", compactionReasonManual, EventSinkFunc(func(Event) {})), ErrCompactionInProgress)
+	c.release(sess.ID)
+	assert.False(t, c.isActive(sess.ID))
+
+	// Budget checkExceeded callback stops native compaction without a LocalRuntime.
+	var checked bool
+	var hooksRunner hookRunner
+	c.init(compactionDeps{
+		hooks: &hooksRunner,
+		getTools: func(context.Context, *session.Session, *agent.Agent, trace.Span, EventSink, bool) ([]tools.Tool, error) {
+			return nil, nil
+		},
+		prepareMessages: func(_ context.Context, _ *session.Session, _ *agent.Agent, _ provider.Provider, msgs []chat.Message) []chat.Message {
+			return msgs
+		},
+		budget: compactionBudget{
+			checkExceeded: func(*agent.Agent, EventSink) error {
+				checked = true
+				return errCompactionBudgetExceeded
+			},
+		},
+	})
+	comp := &mockCompactor{id: "anthropic/claude-test", opts: nativeOpts, result: nativeResult()}
+	res, err := c.compactNatively(t.Context(), sess, enabledAgent, comp, "", EventSinkFunc(func(Event) {}))
+	assert.True(t, checked)
+	require.ErrorIs(t, err, errCompactionBudgetExceeded)
+	assert.Nil(t, res)
+	assert.Zero(t, comp.callCount())
 }

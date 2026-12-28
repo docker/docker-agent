@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
-	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -36,7 +35,6 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
@@ -257,7 +255,6 @@ type LocalRuntime struct {
 	tracer                    trace.Tracer
 	modelsDevFallback         func() *modelsdev.Database
 	modelsStore               ModelStore
-	sessionCompaction         bool
 	managedOAuth              bool
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
@@ -338,14 +335,12 @@ type LocalRuntime struct {
 	// stream has gone idle.
 	activeRootStreams atomic.Int32
 
-	// liveSessions is the registry of sessions with an active RunStream,
-	// keyed by session ID. It backs the /context team view (LiveSessions)
-	// and targeted manual compaction (CompactLiveSession). Guarded by
-	// liveSessionsMu; see live_sessions.go for the enqueue/drain contract.
-	liveSessionsMu sync.Mutex
-	liveSessions   map[string]*liveSessionEntry
+	// liveSessions owns the registry of sessions with an active RunStream.
+	liveSessions liveSessionRegistry
 
-	activeCompactions sync.Map // session ID -> struct{}
+	// compaction owns session-compaction configuration, in-flight guards,
+	// orchestration, and context-window resolution.
+	compaction compactionCoordinator
 
 	// recallHandler wakes embedders (TUI/App) when a tool recall arrives after
 	// the active RunStream has gone idle. Protected by recallMu because tool
@@ -505,7 +500,7 @@ func WithFollowUpQueue(q MessageQueue) Opt {
 
 func WithSessionCompaction(sessionCompaction bool) Opt {
 	return func(r *LocalRuntime) {
-		r.sessionCompaction = sessionCompaction
+		r.compaction.setEnabled(sessionCompaction)
 	}
 }
 
@@ -718,13 +713,12 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	r := &LocalRuntime{
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
-		liveSessions:                 make(map[string]*liveSessionEntry),
 		team:                         agents,
 		agents:                       newAgentRouter(agents, defaultAgent.Name()),
 		resumeChan:                   make(chan ResumeRequest, 1),
 		steerQueue:                   NewInMemoryMessageQueue(defaultSteerQueueCapacity),
 		followUpQueue:                NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
-		sessionCompaction:            true,
+		compaction:                   compactionCoordinator{enabled: true},
 		managedOAuth:                 true,
 		sessionStore:                 session.NewInMemorySessionStore(),
 		fallback:                     newFallbackExecutor(),
@@ -843,6 +837,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	// the team are finalized. Read-only afterwards.
 	r.hooks.workingDir = r.workingDir
 	r.hooks.buildExecutors()
+	r.compaction.init(r.compactionDeps())
 
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
@@ -1525,116 +1520,4 @@ func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace
 		return ctx, trace.SpanFromContext(ctx)
 	}
 	return r.tracer.Start(ctx, name, opts...)
-}
-
-// Summarize generates a summary for the session based on the conversation history.
-// The additionalPrompt parameter allows users to provide additional instructions
-// for the summarization (e.g., "focus on code changes" or "include action items").
-//
-// Summarize is the public entry point used by user-driven /compact actions; it
-// reports compactionReasonManual to BeforeCompaction / AfterCompaction hooks
-// and "manual" to PreCompact hooks.
-// Internal callers (proactive threshold, overflow recovery) use
-// [LocalRuntime.compactWithReason] directly to forward a more specific reason.
-func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) {
-	// Manual compaction bypasses RunStream, but native compaction may start tools.
-	ctx = genai.WithConversationID(ctx, sess.ID)
-	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
-		Elicitation: r.elicitationHandler,
-		OAuthSuccess: func() {
-			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
-		},
-	})
-	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	if err := r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
-		r.emitError(ctx, sess, "", err.Error(), events)
-	}
-}
-
-// compactWithReason runs a session compaction with the supplied reason and
-// emits a TokenUsageEvent so the UI immediately reflects the new context
-// pressure.
-//
-// reason is reported to BeforeCompaction / AfterCompaction hooks as
-// CompactionReason. Use [compactionReasonThreshold] for proactive
-// threshold-of-context triggers (90% by default, tunable via
-// compaction_threshold), [compactionReasonOverflow] for post-overflow
-// auto-recovery, or [compactionReasonManual] for user-invoked compactions.
-//
-// PreCompact hooks fire first via the legacy [hooks.Input.Source] field
-// ("auto" / "tool_overflow" / "overflow" / "manual"); they may cancel the
-// compaction or contribute additional steering text. BeforeCompaction
-// hooks then fire inside [LocalRuntime.doCompact] with [Input.CompactionReason]
-// set to the canonical reason; they may veto or supply a custom summary.
-func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
-	if !r.acquireCompaction(sess.ID) {
-		return ErrCompactionInProgress
-	}
-	defer r.activeCompactions.Delete(sess.ID)
-	// Stamp the session ID on ctx so the compaction LLM call carries
-	// `X-Cagent-Session-Id` to the gateway. Manual compaction
-	// (via `Summarize` from the App) bypasses `runStreamLoop`'s seed;
-	// internal callers (proactive threshold, overflow recovery) already
-	// run with a stamped ctx, but re-stamping is idempotent.
-	ctx = httpclient.ContextWithSessionID(ctx, sess.ID)
-	a := r.resolveSessionAgent(sess)
-
-	source := preCompactSourceFor(reason)
-	skip, msg, extraPrompt := r.hooks.preCompact(ctx, sess, a, source, events)
-	if skip {
-		slog.WarnContext(ctx, "pre_compact hook signalled skip",
-			"agent", a.Name(), "session_id", sess.ID, "source", source, "reason", msg)
-		if msg != "" {
-			events.Emit(Warning(msg, a.Name()))
-		}
-		return nil
-	}
-	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
-
-	r.doCompact(ctx, sess, a, additionalPrompt, reason, events)
-
-	// Emit a TokenUsageEvent so the sidebar immediately reflects the
-	// compaction: tokens drop to the summary size, context % drops, and
-	// cost increases by the summary generation cost.
-	modelID := r.getEffectiveModelID(ctx, a)
-	contextLimit := r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
-	r.storeUsage(ctx, sess)
-	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
-	return nil
-}
-
-// preCompactSourceFor maps the canonical compaction reason
-// ([compactionReasonThreshold] / [compactionReasonOverflow] /
-// [compactionReasonManual]) onto the [hooks.Input.Source] string
-// surfaced by the pre_compact hook ("auto" / "overflow" / "manual").
-// Unknown reasons fall through unchanged so future, more specific
-// reasons (e.g. "tool_overflow") can be forwarded verbatim without
-// touching this map.
-func preCompactSourceFor(reason string) string {
-	switch reason {
-	case compactionReasonThreshold:
-		return "auto"
-	case compactionReasonOverflow:
-		return "overflow"
-	case compactionReasonManual:
-		return "manual"
-	default:
-		return reason
-	}
-}
-
-// joinPrompts concatenates two non-empty prompt fragments with a blank
-// line, returning whichever is non-empty when the other isn't. Used by
-// compactWithReason to splice pre_compact's additional_context into
-// the caller's additionalPrompt without having to special-case empty
-// strings at the callsite.
-func joinPrompts(a, b string) string {
-	switch {
-	case a == "":
-		return b
-	case b == "":
-		return a
-	default:
-		return a + "\n\n" + b
-	}
 }

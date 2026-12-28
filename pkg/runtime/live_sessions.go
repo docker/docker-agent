@@ -4,8 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"log/slog"
 	"slices"
+	"sync"
 
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -61,8 +61,7 @@ type liveCompactionRequest struct {
 
 // liveSessionEntry tracks one active RunStream in the live-session registry.
 type liveSessionEntry struct {
-	owner *LocalRuntime
-	sess  *session.Session
+	sess *session.Session
 	// agentName is resolved once at registration: exact for pinned
 	// sessions (background agents) and equal to the current agent at
 	// stream start otherwise (transfer_task swaps the current agent
@@ -80,90 +79,227 @@ type liveSessionEntry struct {
 	// complete delegated transfer_task child run.
 	idleRetry *idleStreamRetryAllowance
 	// compactCh holds at most one pending explicit compaction request.
-	// Sends happen only under liveSessionsMu while the entry is still
+	// Sends happen only under liveSessionRegistry.mu while the entry is still
 	// registered; the final drain runs after unregistration, so an
 	// accepted request can never be stranded.
-	compactCh chan liveCompactionRequest
+	compactCh    chan liveCompactionRequest
+	buildRow     func(ctx context.Context, sess *session.Session, agentName string, current bool) LiveSession
+	isCompacting func(sessionID string) bool
 }
 
-// registerLiveSession adds sess to the live-session registry with the default
-// idle-retry policy. Test helper; runStream calls
-// registerLiveSessionWithIdleRetry directly.
-func (r *LocalRuntime) registerLiveSession(sess *session.Session) *liveSessionEntry {
-	return r.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+// liveSessionRegistry owns the set of sessions with an active RunStream,
+// keyed by session ID. It backs the /context team view (LiveSessions) and
+// targeted manual compaction (CompactLiveSession). Its zero value is ready
+// to use.
+type liveSessionRegistry struct {
+	mu      sync.Mutex
+	entries map[string]*liveSessionEntry
 }
 
-func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, policy idleStreamRetryPolicy) *liveSessionEntry {
+func (reg *liveSessionRegistry) register(
+	sess *session.Session,
+	agentName string,
+	policy idleStreamRetryPolicy,
+	parent *liveSessionRegistry,
+	isCompacting func(string) bool,
+	buildRow func(context.Context, *session.Session, string, bool) LiveSession,
+) *liveSessionEntry {
 	entry := &liveSessionEntry{
-		owner:     r,
-		sess:      sess,
-		agentName: r.sessionAgentName(sess),
-		idleRetry: policy.allowance(),
-		compactCh: make(chan liveCompactionRequest, 1),
+		sess:         sess,
+		agentName:    agentName,
+		idleRetry:    policy.allowance(),
+		compactCh:    make(chan liveCompactionRequest, 1),
+		buildRow:     buildRow,
+		isCompacting: isCompacting,
 	}
-	if parent := r.delegation.parent; parent != nil {
-		parent.liveSessionsMu.Lock()
-		entry.treeRootID = parent.treeRootIDLocked(sess)
-		parent.liveSessions[sess.ID] = entry
-		parent.liveSessionsMu.Unlock()
+	if parent != nil {
+		parent.add(entry, true)
 	}
-	r.liveSessionsMu.Lock()
-	defer r.liveSessionsMu.Unlock()
-	if !r.delegation.isBackground() {
-		entry.treeRootID = r.treeRootIDLocked(sess)
-	}
-	r.liveSessions[sess.ID] = entry
+	reg.add(entry, parent == nil)
 	return entry
 }
 
+func (reg *liveSessionRegistry) add(entry *liveSessionEntry, resolveRoot bool) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.entries == nil {
+		reg.entries = make(map[string]*liveSessionEntry)
+	}
+	if resolveRoot {
+		entry.treeRootID = reg.treeRootIDLocked(entry.sess)
+	}
+	reg.entries[entry.sess.ID] = entry
+}
+
 // treeRootIDLocked resolves the tree root ID cached on a new entry; the
-// caller must hold liveSessionsMu so the resolution and the entry's
-// publication are one atomic step. A root session is its own root. A child
-// whose parent entry is registered inherits the parent's cached root; the
-// parent is live at this point in every real registration (transfer_task and
-// background tasks start child streams from within the parent's own stream),
-// which is what preserves nested lineage after the parent unregisters.
-// Otherwise the parent is an unregistered root (typically the idle current
-// session, which is only registered while its own stream runs) and the
-// parent ID itself is the root.
-func (r *LocalRuntime) treeRootIDLocked(sess *session.Session) string {
+// caller must hold reg.mu so the resolution and the entry's publication are
+// one atomic step. A root session is its own root. A child whose parent
+// entry is registered inherits the parent's cached root; the parent is live
+// at this point in every real registration (transfer_task and background
+// tasks start child streams from within the parent's own stream), which is
+// what preserves nested lineage after the parent unregisters. Otherwise the
+// parent is an unregistered root (typically the idle current session, which
+// is only registered while its own stream runs) and the parent ID itself is
+// the root.
+func (reg *liveSessionRegistry) treeRootIDLocked(sess *session.Session) string {
 	if sess.ParentID == "" {
 		return sess.ID
 	}
-	if parent, ok := r.liveSessions[sess.ParentID]; ok {
+	if parent, ok := reg.entries[sess.ParentID]; ok {
 		return parent.treeRootID
 	}
 	return sess.ParentID
 }
 
-// finishLiveSession removes entry from the registry and then executes any
-// already accepted compaction request. Removal happens under the registry
-// lock BEFORE the drain: afterwards CompactLiveSession can no longer enqueue
-// (it reports the session as not live), so everything the channel holds at
-// drain time is processed and a request is either rejected or executed,
-// never silently dropped.
-func (r *LocalRuntime) finishLiveSession(ctx context.Context, entry *liveSessionEntry) {
-	r.liveSessionsMu.Lock()
-	if r.liveSessions[entry.sess.ID] == entry {
-		delete(r.liveSessions, entry.sess.ID)
+func (reg *liveSessionRegistry) remove(entry *liveSessionEntry) {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	if reg.entries[entry.sess.ID] == entry {
+		delete(reg.entries, entry.sess.ID)
 	}
-	r.liveSessionsMu.Unlock()
-	if parent := r.delegation.parent; parent != nil {
-		parent.liveSessionsMu.Lock()
-		if parent.liveSessions[entry.sess.ID] == entry {
-			delete(parent.liveSessions, entry.sess.ID)
-		}
-		parent.liveSessionsMu.Unlock()
+}
+
+// finish removes entry from the registry (and parent, if any) and then
+// executes any already accepted compaction request. Removal happens under
+// the registry lock BEFORE the drain: afterwards enqueueCompaction can no
+// longer enqueue (it reports the session as not live), so everything the
+// channel holds at drain time is processed and a request is either rejected
+// or executed, never silently dropped.
+func (reg *liveSessionRegistry) finish(
+	ctx context.Context,
+	entry *liveSessionEntry,
+	parent *liveSessionRegistry,
+	runCompaction func(context.Context, *session.Session, liveCompactionRequest),
+) {
+	reg.remove(entry)
+	if parent != nil {
+		parent.remove(entry)
 	}
 
 	for {
 		select {
 		case req := <-entry.compactCh:
-			r.runLiveCompactionRequest(ctx, entry.sess, req)
+			if runCompaction != nil {
+				runCompaction(ctx, entry.sess, req)
+			}
 		default:
 			return
 		}
 	}
+}
+
+func (reg *liveSessionRegistry) snapshot(current *session.Session) []*liveSessionEntry {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	entries := make([]*liveSessionEntry, 0, len(reg.entries))
+	for _, entry := range reg.entries {
+		if current != nil && (entry.sess.ID == current.ID || entry.treeRootID != current.ID) {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func (reg *liveSessionRegistry) list(
+	ctx context.Context,
+	current *session.Session,
+	currentRow func(context.Context, *session.Session) LiveSession,
+	fallbackRow func(context.Context, *session.Session, string, bool) LiveSession,
+) []LiveSession {
+	entries := reg.snapshot(current)
+
+	var rows []LiveSession
+	if current != nil {
+		rows = append(rows, currentRow(ctx, current))
+	}
+
+	children := make([]LiveSession, 0, len(entries))
+	for _, entry := range entries {
+		buildRow := entry.buildRow
+		if buildRow == nil {
+			buildRow = fallbackRow
+		}
+		children = append(children, buildRow(ctx, entry.sess, entry.agentName, false))
+	}
+	slices.SortStableFunc(children, func(a, b LiveSession) int {
+		if c := cmp.Compare(a.AgentName, b.AgentName); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.SessionID, b.SessionID)
+	})
+	return append(rows, children...)
+}
+
+func (reg *liveSessionRegistry) enqueueCompaction(sessionID, additionalPrompt string, events EventSink) error {
+	if events == nil {
+		events = EventSinkFunc(func(Event) {})
+	}
+
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	entry, ok := reg.entries[sessionID]
+	if !ok {
+		return fmt.Errorf("session %s is not live (unknown or already finished)", sessionID)
+	}
+	if entry.isCompacting != nil && entry.isCompacting(sessionID) {
+		return ErrCompactionInProgress
+	}
+	select {
+	case entry.compactCh <- liveCompactionRequest{additionalPrompt: additionalPrompt, events: events}:
+		return nil
+	default:
+		return fmt.Errorf("a compaction request is already pending for session %s", sessionID)
+	}
+}
+
+// runQueuedCompaction executes at most one pending explicit compaction
+// request for entry's session. It must only be called from the entry's own
+// run goroutine, at iteration boundaries, so the compaction snapshot cannot
+// race with messages appended by an active model turn. It drains exactly the
+// entry owned by that RunStream, never a registry lookup by session ID,
+// which under duplicate IDs would let an older stream steal a newer entry's
+// request and compact the wrong in-memory session.
+func (reg *liveSessionRegistry) runQueuedCompaction(
+	ctx context.Context,
+	entry *liveSessionEntry,
+	runCompaction func(context.Context, *session.Session, liveCompactionRequest),
+) {
+	select {
+	case req := <-entry.compactCh:
+		if runCompaction != nil {
+			runCompaction(ctx, entry.sess, req)
+		}
+	default:
+	}
+}
+
+func (reg *liveSessionRegistry) hasEntries() bool {
+	reg.mu.Lock()
+	defer reg.mu.Unlock()
+	return len(reg.entries) != 0
+}
+
+func (r *LocalRuntime) parentLiveSessions() *liveSessionRegistry {
+	if r.delegation.parent != nil {
+		return &r.delegation.parent.liveSessions
+	}
+	return nil
+}
+
+func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, policy idleStreamRetryPolicy) *liveSessionEntry {
+	return r.liveSessions.register(
+		sess,
+		r.sessionAgentName(sess),
+		policy,
+		r.parentLiveSessions(),
+		r.compaction.isActive,
+		r.liveSessionRow,
+	)
+}
+
+func (r *LocalRuntime) finishLiveSession(ctx context.Context, entry *liveSessionEntry) {
+	r.liveSessions.finish(ctx, entry, r.parentLiveSessions(), r.compaction.runLiveRequest)
 }
 
 // LiveSessions returns the caller's current root session followed by every
@@ -179,36 +315,14 @@ func (r *LocalRuntime) finishLiveSession(ctx context.Context, entry *liveSession
 // ID, so concurrent runs of the same agent stay distinct and the ordering is
 // deterministic. current is listed even while idle.
 func (r *LocalRuntime) LiveSessions(ctx context.Context, current *session.Session) []LiveSession {
-	r.liveSessionsMu.Lock()
-	entries := make([]*liveSessionEntry, 0, len(r.liveSessions))
-	for _, entry := range r.liveSessions {
-		if current != nil && (entry.sess.ID == current.ID || entry.treeRootID != current.ID) {
-			continue
-		}
-		entries = append(entries, entry)
-	}
-	r.liveSessionsMu.Unlock()
-
-	var rows []LiveSession
-	if current != nil {
-		rows = append(rows, r.liveSessionRow(ctx, current, r.sessionAgentName(current), true))
-	}
-
-	children := make([]LiveSession, 0, len(entries))
-	for _, entry := range entries {
-		owner := r
-		if entry.owner != nil {
-			owner = entry.owner
-		}
-		children = append(children, owner.liveSessionRow(ctx, entry.sess, entry.agentName, false))
-	}
-	slices.SortStableFunc(children, func(a, b LiveSession) int {
-		if c := cmp.Compare(a.AgentName, b.AgentName); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.SessionID, b.SessionID)
-	})
-	return append(rows, children...)
+	return r.liveSessions.list(
+		ctx,
+		current,
+		func(ctx context.Context, sess *session.Session) LiveSession {
+			return r.liveSessionRow(ctx, sess, r.sessionAgentName(sess), true)
+		},
+		r.liveSessionRow,
+	)
 }
 
 // liveSessionRow builds one team-view row from a session and its agent.
@@ -225,7 +339,7 @@ func (r *LocalRuntime) liveSessionRow(ctx context.Context, sess *session.Session
 		modelID := r.getEffectiveModelID(ctx, a)
 		row.ContextLimit = r.contextLimitForAgentModel(ctx, a, modelID)
 		if a.CompactionModel() != nil {
-			compactionModel, primaryLimit, compactionLimit := r.compactionCapAttribution(ctx, a, modelID)
+			compactionModel, primaryLimit, compactionLimit := r.compaction.capAttribution(ctx, a, modelID)
 			if compactionCaps(primaryLimit, compactionLimit) {
 				row.CompactionModel = compactionModel
 				row.PrimaryContextLimit = primaryLimit
@@ -246,76 +360,7 @@ func (r *LocalRuntime) liveSessionRow(ctx context.Context, sess *session.Session
 // It returns an error when sessionID is not a live session (unknown or
 // already finished) or when a request is already pending for it.
 func (r *LocalRuntime) CompactLiveSession(_ context.Context, sessionID, additionalPrompt string, events EventSink) error {
-	if events == nil {
-		events = EventSinkFunc(func(Event) {})
-	}
-
-	r.liveSessionsMu.Lock()
-	defer r.liveSessionsMu.Unlock()
-	entry, ok := r.liveSessions[sessionID]
-	if !ok {
-		return fmt.Errorf("session %s is not live (unknown or already finished)", sessionID)
-	}
-	if _, running := entry.owner.activeCompactions.Load(sessionID); running {
-		return ErrCompactionInProgress
-	}
-	select {
-	case entry.compactCh <- liveCompactionRequest{additionalPrompt: additionalPrompt, events: events}:
-		return nil
-	default:
-		return fmt.Errorf("a compaction request is already pending for session %s", sessionID)
-	}
-}
-
-// runQueuedCompaction executes at most one pending explicit compaction
-// request for entry's session. It must only be called from the entry's own
-// run goroutine, at iteration boundaries, so the compaction snapshot cannot
-// race with messages appended by an active model turn. It drains exactly the
-// entry owned by that RunStream, never a registry lookup by session ID,
-// which under duplicate IDs would let an older stream steal a newer entry's
-// request and compact the wrong in-memory session.
-func (r *LocalRuntime) runQueuedCompaction(ctx context.Context, entry *liveSessionEntry) {
-	select {
-	case req := <-entry.compactCh:
-		r.runLiveCompactionRequest(ctx, entry.sess, req)
-	default:
-	}
-}
-
-// runLiveCompactionRequest performs one queued manual compaction, forwarding
-// all resulting events to the request's sink. When no terminal compaction
-// event was emitted (a pre_compact or before_compaction hook vetoed the run),
-// a completed/skipped event is synthesized, mirroring App.CompactSession's
-// behavior for the root /compact path.
-func (r *LocalRuntime) runLiveCompactionRequest(ctx context.Context, sess *session.Session, req liveCompactionRequest) {
-	// With ctx already cancelled (a teardown drain after Ctrl+C), attempting
-	// the compaction model call would fail immediately and emit a noisy
-	// started/failed pair. Consume the request and report a single terminal
-	// skipped event instead, so the requester still observes a terminal
-	// signal without a phantom failure.
-	if ctx.Err() != nil {
-		slog.InfoContext(ctx, "Skipping explicit compaction for live session: context already cancelled",
-			"session_id", sess.ID, "agent", r.sessionAgentName(sess))
-		req.events.Emit(SessionCompactionCompleted(sess.ID, CompactionOutcomeSkipped, r.sessionAgentName(sess)))
-		return
-	}
-
-	slog.InfoContext(ctx, "Running explicit compaction for live session",
-		"session_id", sess.ID, "agent", r.sessionAgentName(sess))
-
-	completed := false
-	sink := EventSinkFunc(func(event Event) {
-		if e, ok := event.(*SessionCompactionEvent); ok && e.Status == "completed" {
-			completed = true
-		}
-		req.events.Emit(event)
-	})
-	if err := r.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink); err != nil {
-		r.emitError(ctx, sess, "", err.Error(), sink)
-	}
-	if !completed {
-		req.events.Emit(SessionCompactionCompleted(sess.ID, CompactionOutcomeSkipped, r.sessionAgentName(sess)))
-	}
+	return r.liveSessions.enqueueCompaction(sessionID, additionalPrompt, events)
 }
 
 // sessionAgentName resolves the display agent name for sess, tolerating a
@@ -329,10 +374,5 @@ func (r *LocalRuntime) sessionAgentName(sess *session.Session) string {
 
 // HasActiveWork is a cheap quiescence check; callers must separately prevent new foreground runs.
 func (r *LocalRuntime) HasActiveWork() bool {
-	if r.delegation.hasActiveTasks() {
-		return true
-	}
-	r.liveSessionsMu.Lock()
-	defer r.liveSessionsMu.Unlock()
-	return len(r.liveSessions) != 0
+	return r.delegation.hasActiveTasks() || r.liveSessions.hasEntries()
 }
