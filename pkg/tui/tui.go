@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/path"
-	"github.com/docker/docker-agent/pkg/plans"
 	"github.com/docker/docker-agent/pkg/programstatus"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -118,50 +117,7 @@ type appModel struct {
 	tabBar     *tabbar.TabBar
 	tuiStore   *tuistate.Store
 
-	// plansSvc is the host-facing plan service behind /plans. Built lazily
-	// by plansService() so plan.SharedStorage() only resolves its directory
-	// after path configuration; tests inject one via WithPlansService.
-	plansSvc                  plans.Service
-	planSidebarData           messages.PlanSidebarDataMsg
-	sidebarPlanEditGeneration uint64
-	sidebarPlanEditInFlight   bool
-
-	// planMutationTimeout and planReadTimeout override the bounded timeouts
-	// of plan persistence and plan read commands. Zero means the package
-	// defaults (defaultPlanMutationTimeout / defaultPlanReadTimeout); tests
-	// set them per-model so timeout scenarios stay fast and parallel-safe.
-	planMutationTimeout time.Duration
-	planReadTimeout     time.Duration
-
-	// planRefreshInFlight coalesces plan-dialog refreshes: at most one read
-	// command runs at a time, and requests arriving meanwhile only mark
-	// planRefreshQueued (plus planRefreshQueuedWarnings when the request
-	// wanted listing warnings notified) so a single follow-up reload is
-	// launched when the in-flight result lands. All three fields are touched
-	// exclusively from Update.
-	planRefreshInFlight       bool
-	planRefreshQueued         bool
-	planRefreshQueuedWarnings bool
-
-	// planBrowserLoadInFlight guards the /plans browser-opening read: a
-	// repeated request while its List is in flight is dropped, so duplicate
-	// browsers can never stack and no redundant read starts. Touched
-	// exclusively from Update.
-	planBrowserLoadInFlight bool
-
-	// planDetailLoadsInFlight tracks the refs of running detail-opening
-	// reads, so repeated open requests for the same plan cannot pile up
-	// redundant Gets or stack duplicate detail dialogs. Refs are registered
-	// in handleOpenPlanDetail and always cleared in handlePlanDetailLoaded;
-	// the map is touched exclusively from Update.
-	planDetailLoadsInFlight map[plans.Ref]struct{}
-
-	// planExportsInFlight tracks the destination paths of running plan
-	// export commands, so a duplicate export cannot race the no-overwrite
-	// pre-check against the write. Keys are registered in handleExportPlan
-	// and always cleared in handlePlanExportResult; the map is touched
-	// exclusively from Update.
-	planExportsInFlight map[string]struct{}
+	plans planController
 
 	// Tabs retain UI components and pending restore state across switches.
 	tabs map[string]*tabModel
@@ -765,7 +721,7 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	ss.SetCurrentAgentName(sess.AgentName)
 	opts := append(m.chatPageOpts(), m.runLifecycleOption(tab))
 	cp := chat.New(m.ar, m.ctx(), a, ss, opts...)
-	cp.Update(m.planSidebarData)
+	cp.Update(m.plans.sidebarData)
 	cp.SetRoutingID(tabID)
 	cp.SetCompactWorkLog(m.compactWorkLog)
 	cp.SetVisibleReplies(m.visibleReplies)
@@ -2602,7 +2558,7 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.composerGrip.Reset()
 		return m, chat.CancelSidebarDrag(m.activeTab.chatPage)
 	}
-	if key.Matches(msg, sidebarPlanCancelKey) && m.sidebarPlanEditInFlight {
+	if key.Matches(msg, sidebarPlanCancelKey) && m.plans.sidebarEditInFlight {
 		m.cancelSidebarPlanEdit()
 		return m, nil
 	}
