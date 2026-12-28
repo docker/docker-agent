@@ -5,12 +5,15 @@ import (
 	"time"
 )
 
+// maxAsyncSends is the number of events that can be on their way at once.
+const maxAsyncSends = 32
+
 func (tc *Client) TrackSynchronous(ctx context.Context, structuredEvent StructuredEvent) {
 	tc.track(ctx, structuredEvent, false)
 }
 
-// Track records a structured telemetry event with type-safe properties (synchronous)
-// This is the only method for telemetry tracking, all event-specific methods are wrappers around this one
+// Track records a structured telemetry event and sends it in the background.
+// Delivery is best effort: an event is dropped when maxAsyncSends are on their way.
 func (tc *Client) Track(ctx context.Context, structuredEvent StructuredEvent) {
 	tc.track(ctx, structuredEvent, true)
 }
@@ -43,7 +46,15 @@ func (tc *Client) track(ctx context.Context, structuredEvent StructuredEvent, as
 	}
 
 	if async {
-		go tc.sendEvent(context.WithoutCancel(ctx), &event)
+		// Drop events rather than pile up connections to a server that does not answer.
+		if tc.asyncSends.Add(1) > maxAsyncSends {
+			tc.asyncSends.Add(-1)
+			return
+		}
+		go func() {
+			defer tc.asyncSends.Add(-1)
+			tc.sendEvent(context.WithoutCancel(ctx), &event)
+		}()
 	} else {
 		tc.sendEvent(ctx, &event)
 	}

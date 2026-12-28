@@ -3,6 +3,7 @@ package telemetry
 import (
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -268,7 +269,11 @@ type Client struct {
 	apiKey      string // Docker events API key for authentication
 	header      string // Authorization header for remote telemetry
 	version     string // App version for User-Agent and events
-	mu          sync.RWMutex
+
+	// mu protects version and session. The other fields never change after creation.
+	mu sync.RWMutex
+
+	asyncSends atomic.Int32 // see maxAsyncSends
 
 	// Session tracking
 	session SessionState

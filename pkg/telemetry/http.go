@@ -61,11 +61,8 @@ func (tc *Client) printEvent(event *EventPayload) {
 
 // sendEvent sends a single event to Docker events API and handles logging
 func (tc *Client) sendEvent(ctx context.Context, event *EventPayload) {
-	// Get version before acquiring lock to avoid deadlock
+	// Never hold tc.mu while sending: the agent loop needs it to record events.
 	version := tc.getVersion()
-
-	tc.mu.Lock()
-	defer tc.mu.Unlock()
 
 	// Send to Docker events API if conditions are met
 	if tc.apiKey != "" && tc.endpoint != "" && tc.enabled {
