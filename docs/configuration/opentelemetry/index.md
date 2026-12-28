@@ -78,6 +78,21 @@ export OTEL_EXPORTER_OTLP_HEADERS="x-api-key=<your-api-key>,Langsmith-Project=<p
 docker agent run agent.yaml --otel
 ```
 
+### Agnost AI
+
+[Agnost AI](https://agnost.ai) accepts OTLP/HTTP traces and identifies your project with an `X-Agnost-Project-ID` header. Copy the project ID from [app.agnost.ai](https://app.agnost.ai). Agnost AI groups spans into conversations by `gen_ai.conversation.id`, which Docker Agent sets to the session ID, and reads the end user from the `enduser.id` resource attribute.
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT="https://otel.agnost.ai"
+export OTEL_EXPORTER_OTLP_HEADERS="X-Agnost-Project-ID=<your-project-id>"
+export OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=true
+export OTEL_RESOURCE_ATTRIBUTES="enduser.id=<user-id>"
+
+docker agent run agent.yaml --otel
+```
+
+Each session shows up as one conversation with its model calls (prompts and responses, when content capture is on) and tool calls (arguments and results). Runs started with `--session <id>` add to the same conversation. See the [Agnost AI OpenTelemetry guide](https://docs.agnost.ai/otel) for details.
+
 ### OpenTelemetry Collector
 
 Any OTLP/HTTP collector (the OpenTelemetry Collector, Grafana Alloy, Jaeger, and so on) works by pointing at its base endpoint:
