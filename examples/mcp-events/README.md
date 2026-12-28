@@ -74,8 +74,12 @@ Events use the existing tool-runtime recall path: steering while a turn is
 active, and the host's recall wake-up path when idle. Hosts without idle wake-up
 support retain messages for the next turn. Subscriptions end with the MCP
 connection, not the originating tool call. They do not survive server process
-restarts. A stalled stream is reopened after 60 seconds without traffic using
-its latest in-memory cursor. The demo is emit-only and always returns a null
+restarts. On Streamable HTTP, a stalled active stream is reopened after
+`3 * heartbeatMs` without traffic (from the server's `notifications/events/active`
+grant), falling back to 60 seconds if no valid grant is provided. On stdio, a
+valid grant uses EOF for stream liveness instead of an idle timeout, falling back
+to 60 seconds when no valid grant is present. Reconnects resume from the latest
+in-memory cursor. The demo is emit-only and always returns a null
 cursor, so missed updates cannot be replayed.
 
 Payloads are labeled as untrusted external data and grant no authorization;
