@@ -68,6 +68,32 @@ transfer_task(
 >
 > `transfer_task` carries a read-only hint and normally runs without confirmation under the default policy. Strict mode, permission rules, and hooks can still require approval or block delegation. The delegated agent's own tool calls are checked separately.
 
+### Persistent Sub-Agent Sessions
+
+By default, each `transfer_task` call starts the sub-agent in a fresh session. The sub-agent sees only the task it was given, so a follow-up request makes it read the same instructions, skills, and source code again.
+
+Set `session.persistent: true` on a sub-agent to let it keep its context. When a parent transfers a task to that agent again in the same conversation, the runtime continues the agent's previous sub-session: the new task is added as a follow-up message after the agent's earlier work.
+
+```yaml
+agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    instruction: Delegate design work to the designer.
+    sub_agents: [designer]
+
+  designer:
+    model: anthropic/claude-sonnet-5-5
+    instruction: You design user interfaces and refine them based on feedback.
+    session:
+      persistent: true
+```
+
+- The sub-session belongs to the parent session. A new conversation, or a different parent agent session, starts a new sub-session.
+- The sub-session is stored with the conversation, so it continues after you restore the session.
+- [Harness-backed sub-agents](#harness-backed-sub-agents) also resume their own thread, for example a Codex thread.
+- Only one task at a time can run in a persistent sub-session. If the parent sends a second task to the same agent in parallel, that call returns an error that tells the parent to wait for the first task.
+- The sub-session grows with every task. [Session compaction](../../guides/compaction/index.md) applies to it like any other session.
+
 ## Handoffs Routing
 
 Handoffs are a peer-to-peer routing pattern where agents **hand off the entire conversation** to another agent. Unlike delegation, there is no sub-session — the conversation stays in a single session and the active agent simply switches.

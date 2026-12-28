@@ -908,6 +908,10 @@
           "$ref": "#/definitions/CacheConfig",
           "description": "Optional response cache: when the same user question is asked again, replay the previous answer instead of calling the model."
         },
+        "session": {
+          "$ref": "#/definitions/AgentSessionConfig",
+          "description": "Controls the sub-session this agent runs in when another agent delegates to it with transfer_task."
+        },
         "skills": {
           "description": "Enable skills discovery for this agent. Set to true to load all discovered skills from local filesystem sources; false disables skills. A list can mix sources (\"local\" or an HTTP/HTTPS URL), skill names to include, and inline skill definitions (objects). If only names are given, local sources are loaded and filtered to just those skills.",
           "oneOf": [
@@ -1193,6 +1197,18 @@
             "2m30s",
             "5m"
           ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "AgentSessionConfig": {
+      "type": "object",
+      "description": "Configuration for the sub-sessions an agent runs in when it is delegated to with transfer_task.",
+      "properties": {
+        "persistent": {
+          "type": "boolean",
+          "description": "When true, transfer_task continues this agent's previous sub-session in the same parent session instead of starting a fresh one, so the agent keeps its conversation history, loaded context and knowledge of completed work across delegations and user turns. Default: false.",
+          "default": false
         }
       },
       "additionalProperties": false

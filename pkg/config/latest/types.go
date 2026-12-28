@@ -824,6 +824,18 @@ type AgentConfig struct {
 	UseToolsets []string     `json:"use_toolsets,omitempty"`
 	Hooks       *HooksConfig `json:"hooks,omitempty"`
 	Cache       *CacheConfig `json:"cache,omitempty"`
+	// Session controls the sub-session this agent runs in when another
+	// agent delegates to it with transfer_task.
+	Session *AgentSessionConfig `json:"session,omitempty"`
+}
+
+// AgentSessionConfig configures the sub-sessions an agent runs in when it is
+// delegated to with transfer_task.
+type AgentSessionConfig struct {
+	// Persistent makes transfer_task continue this agent's previous
+	// sub-session in the same parent session instead of starting a fresh one,
+	// so the agent keeps its history across delegations and user turns.
+	Persistent bool `json:"persistent,omitempty" yaml:"persistent,omitempty"`
 }
 
 // CacheConfig configures the agent's response cache. When set and Enabled
@@ -1133,6 +1145,12 @@ func (a *AgentConfig) SessionCompactionEnabled() bool {
 		return true
 	}
 	return *a.SessionCompaction
+}
+
+// PersistentSession reports whether transfer_task should resume this agent's
+// previous sub-session.
+func (a *AgentConfig) PersistentSession() bool {
+	return a != nil && a.Session != nil && a.Session.Persistent
 }
 
 // GetFallbackRetries returns the fallback retries from the config.

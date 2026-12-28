@@ -407,6 +407,11 @@ type Session struct {
 	routed     bool
 	routeAgent string
 
+	// resumedAs is the copy that replaced this session when a persistent
+	// sub-session resumed. Background agents keep the pointer they started
+	// with, so sub-sessions they attach later move to the live copy.
+	resumedAs *Session
+
 	// ParentID indicates this is a sub-session created by task transfer.
 	// Sub-sessions are not persisted as standalone entries; they are embedded
 	// within the parent session's Messages array.
@@ -1172,23 +1177,62 @@ func cloneInstructionContext(state *InstructionContextState) *InstructionContext
 // AddSubSession adds a sub-session to the session as embedded history,
 // e.g. when a store hydrates a parent with its children. Its cost counts
 // as embedded (see EmbeddedSubSessionCost); use AddLiveSubSession for a
-// sub-session that ran live in this process.
+// sub-session that ran live in this process. Adding a sub-session that is
+// already attached replaces it in place, as the SQLite store does.
 func (s *Session) AddSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if i := s.subSessionIndexLocked(subSession.ID); i >= 0 {
+		s.Messages[i].SubSession = subSession
+		return
+	}
 	s.Messages = append(s.Messages, NewSubSessionItem(subSession))
 }
 
 // AddLiveSubSession adds a sub-session that ran live in this process: it
 // has its own TokenUsageEvent entry, having reported its own cost through
 // its own events, so EmbeddedSubSessionCost skips it to avoid double
-// counting in per-session aggregations.
+// counting in per-session aggregations. A sub-session that is already
+// attached, such as a resumed persistent one, is replaced in place and
+// marked live. On a session that ResumeCopy replaced, it adds to the
+// replacement.
 func (s *Session) AddLiveSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.resumedAs != nil {
+		s.resumedAs.AddLiveSubSession(subSession)
+		return
+	}
+	if i := s.subSessionIndexLocked(subSession.ID); i >= 0 {
+		s.Messages[i].SubSession = subSession
+		s.Messages[i].liveAttached = true
+		return
+	}
 	item := NewSubSessionItem(subSession)
 	item.liveAttached = true
 	s.Messages = append(s.Messages, item)
+}
+
+func (s *Session) subSessionIndexLocked(id string) int {
+	if id == "" {
+		return -1
+	}
+	return slices.IndexFunc(s.Messages, func(item Item) bool {
+		return item.SubSession != nil && item.SubSession.ID == id
+	})
+}
+
+// LatestSubSession returns the most recently attached direct sub-session
+// accepted by match, or nil when there is none.
+func (s *Session) LatestSubSession(match func(*Session) bool) *Session {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, item := range slices.Backward(s.Messages) {
+		if item.SubSession != nil && match(item.SubSession) {
+			return item.SubSession
+		}
+	}
+	return nil
 }
 
 // AddError appends a recorded error to the session so it survives reload and
@@ -1358,19 +1402,28 @@ func (s *Session) GetLastUserMessages(n int) []string {
 }
 
 func (s *Session) getLastMessageContentByRole(role chat.MessageRole) string {
-	content, _ := s.lastMessageContentByRole(role)
+	content, _ := s.lastMessageContentByRole(role, 0)
+	return content
+}
+
+// LastAssistantMessageContentFrom is GetLastAssistantMessageContent limited to
+// the items at index start (as returned by AddMessage) and later, so a resumed
+// session never reports the answer of an earlier task.
+func (s *Session) LastAssistantMessageContentFrom(start int) string {
+	content, _ := s.lastMessageContentByRole(chat.MessageRoleAssistant, start)
 	return content
 }
 
 // lastMessageContentByRole walks conversation messages newest-first under RLock,
 // including messages in sub-sessions. The bool distinguishes a
 // blank match (stops the search) from no match. Usage-only assistant records
-// must not mask the output returned to a delegating agent.
-func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool) {
+// must not mask the output returned to a delegating agent. Items before start
+// are not searched.
+func (s *Session) lastMessageContentByRole(role chat.MessageRole, start int) (string, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var retries StreamRetryHistory
-	for _, item := range slices.Backward(s.Messages) {
+	for _, item := range slices.Backward(s.Messages[min(start, len(s.Messages)):]) {
 		switch {
 		case isNonSystemMessage(item):
 			msg := &item.Message.Message
@@ -1381,7 +1434,7 @@ func (s *Session) lastMessageContentByRole(role chat.MessageRole) (string, bool)
 				return strings.TrimSpace(msg.Content), true
 			}
 		case item.IsSubSession():
-			if content, ok := item.SubSession.lastMessageContentByRole(role); ok {
+			if content, ok := item.SubSession.lastMessageContentByRole(role, 0); ok {
 				return content, true
 			}
 		}
@@ -2114,6 +2167,36 @@ func (s *Session) newID() string {
 		return s.idgen()
 	}
 	return defaultNewID()
+}
+
+// ResumeCopy returns a private copy of s that continues its history as a new
+// delegation. Handoffs, approvals and tool filters belong to the previous
+// delegation, so they are reset before opts apply; an option that treats an
+// empty value as "unset" therefore cannot keep the old one. The copy is not
+// shared yet, so opts need no lock; attach it to replace s for readers.
+// Sub-sessions that background agents attach to s from now on go to the copy.
+func (s *Session) ResumeCopy(opts ...Opt) *Session {
+	c := s.Clone()
+	cloned := len(c.Messages)
+	c.handoffAgent = ""
+	c.allowAgentHandoffs = false
+	c.routed = false
+	c.routeAgent = ""
+	c.ToolsApproved = false
+	c.SafetyPolicy = ""
+	c.PriorSafetyPolicy = ""
+	c.ExcludedTools = nil
+	c.AllowedTools = nil
+	c.ExtraToolSets = nil
+	for _, opt := range opts {
+		opt(c)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Items attached while opts ran; s only grows while it is not running.
+	c.Messages = append(c.Messages, s.Messages[cloned:]...)
+	s.resumedAs = c
+	return c
 }
 
 // New creates a new agent session

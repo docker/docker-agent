@@ -39,6 +39,7 @@ type Agent struct {
 	compactionThreshold       float64                             // Custom proactive-compaction trigger fraction; 0 means "use the default"
 	compactionThresholdTokens int64                               // Custom proactive-compaction trigger token count; 0 means "use fraction/default"
 	sessionCompactionOff      bool                                // True when the agent opted out of automatic session compaction
+	persistentSession         bool                                // True when transfer_task resumes this agent's previous sub-session
 	modelOverrides            atomic.Pointer[[]provider.Provider] // Optional model override(s) set at runtime (supports alloy)
 	subAgents                 []*Agent
 	handoffs                  []*Agent
@@ -411,6 +412,12 @@ func (a *Agent) CompactionTrigger() compaction.Threshold {
 // not affected by this flag.
 func (a *Agent) SessionCompaction() bool {
 	return !a.sessionCompactionOff
+}
+
+// PersistentSession reports whether transfer_task continues this agent's
+// previous sub-session instead of starting a fresh one.
+func (a *Agent) PersistentSession() bool {
+	return a.persistentSession
 }
 
 // Commands returns the named commands configured for this agent.

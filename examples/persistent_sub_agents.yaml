@@ -1,0 +1,43 @@
+# Persistent Sub-Agent Sessions Example
+#
+# By default every `transfer_task` call starts the sub-agent in a fresh
+# session: it only sees the task it was given, so follow-up requests make it
+# reread instructions, skills and source code it already explored.
+#
+# With `session.persistent: true`, a transfer to that agent continues its
+# previous sub-session in the same parent conversation. The new task is added
+# as a follow-up message after the agent's earlier work, so it keeps its
+# history and loaded context across delegations and user turns, also after
+# the conversation is restored. Harness agents (such as Codex) also resume
+# their own thread.
+#
+# Only one task at a time can run in a persistent sub-session: a parallel
+# transfer to the same agent gets an error asking the coordinator to wait.
+
+agents:
+  root:
+    model: anthropic/claude-sonnet-5-5
+    description: Coordinates a designer and a developer.
+    instruction: |
+      You lead a small product team. Delegate design work to the designer
+      and implementation work to the developer. When the user asks for
+      changes, send them to the agent that did the original work: it
+      remembers what it did before.
+    sub_agents: [designer, developer]
+
+  designer:
+    model: anthropic/claude-sonnet-5-5
+    description: Designs user interfaces and iterates on earlier designs.
+    instruction: You design user interfaces and refine them based on feedback.
+    session:
+      persistent: true
+
+  developer:
+    model: anthropic/claude-sonnet-5-5
+    description: Implements features in the current project.
+    instruction: You implement features and fix bugs in the current project.
+    toolsets:
+      - type: filesystem
+      - type: shell
+    session:
+      persistent: true
