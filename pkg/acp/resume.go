@@ -6,41 +6,116 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"github.com/coder/acp-go-sdk"
 )
 
-func validateResumeWorkingDir(saved, requested string) error {
+func dedupeResumeDirs(paths []string) []string {
+	type entry struct {
+		clean string
+		info  os.FileInfo
+	}
+	byKey := make(map[string][]entry, len(paths))
+	result := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		clean := filepath.Clean(path)
+		key := normalizePathForComparison(clean)
+		group := byKey[key]
+		if len(group) == 0 {
+			byKey[key] = []entry{{clean: clean}}
+			result = append(result, clean)
+			continue
+		}
+		duplicate := false
+		var info os.FileInfo
+		for i := range group {
+			if clean == group[i].clean {
+				duplicate = true
+				break
+			}
+			if info == nil {
+				info, _ = os.Stat(clean)
+			}
+			if group[i].info == nil {
+				group[i].info, _ = os.Stat(group[i].clean)
+			}
+			if info != nil && group[i].info != nil {
+				if os.SameFile(info, group[i].info) {
+					duplicate = true
+					break
+				}
+				continue
+			}
+			duplicate = true
+			break
+		}
+		if duplicate {
+			continue
+		}
+		byKey[key] = append(group, entry{clean: clean, info: info})
+		result = append(result, clean)
+	}
+	return result
+}
+
+func resolveResumeWorkspace(saved, requested string, additionalDirs []string) ([]string, error) {
 	if saved == "" {
 		if requested != "" {
-			return errors.New("session has no saved working directory; create a new session to select a workspace")
+			return nil, errors.New("session has no saved working directory; create a new session to select a workspace")
 		}
-		return nil
+		return dedupeResumeDirs(additionalDirs), nil
 	}
 	savedInfo, err := os.Stat(saved)
 	if err != nil {
-		return fmt.Errorf("session working directory is unavailable: %w", err)
+		return nil, fmt.Errorf("session working directory is unavailable: %w", err)
 	}
 	if !savedInfo.IsDir() {
-		return errors.New("session working directory must be a directory")
+		return nil, errors.New("session working directory must be a directory")
 	}
 	if requested == "" {
-		return nil
+		return dedupeResumeDirs(additionalDirs), nil
 	}
 	requestedInfo, err := os.Stat(requested)
 	if err != nil {
-		return fmt.Errorf("requested working directory is unavailable: %w", err)
+		return nil, fmt.Errorf("requested working directory is unavailable: %w", err)
 	}
-	if !requestedInfo.IsDir() || !os.SameFile(savedInfo, requestedInfo) {
-		return errors.New("resume working directory must match the session's working directory")
+	if !requestedInfo.IsDir() {
+		return nil, errors.New("requested working directory must be a directory")
 	}
-	return nil
+	matched := os.SameFile(savedInfo, requestedInfo)
+	others := make([]string, 0, len(additionalDirs)+1)
+	if !matched {
+		others = append(others, requested)
+	}
+	for _, dir := range additionalDirs {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return nil, fmt.Errorf("invalid additional directory %q: %w", dir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("invalid additional directory %q: working directory must be a directory", dir)
+		}
+		if os.SameFile(savedInfo, info) {
+			matched = true
+			continue
+		}
+		others = append(others, dir)
+	}
+	if !matched {
+		return nil, errors.New("resume workspace roots must match the session's working directory")
+	}
+	return dedupeResumeDirs(others), nil
 }
 
 func (a *Agent) reconnectRegisteredSession(ctx context.Context, s *Session, workingDir string, additionalDirs []string, servers []clientMCPServer, op *agentOperation, replay bool, configuration *sessionConfiguration) error {
 	saved, _ := s.workspaceSnapshot()
-	if err := validateResumeWorkingDir(saved, workingDir); err != nil {
+	resolvedAdditionalDirs, err := resolveResumeWorkspace(saved, workingDir, additionalDirs)
+	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
 	if err := a.reserveReconnect(ctx, s, replay); err != nil {
@@ -77,7 +152,7 @@ func (a *Agent) reconnectRegisteredSession(ctx context.Context, s *Session, work
 	}
 	var previous *clientMCPGeneration
 	if commitErr == nil {
-		s.additionalDirs = slices.Clone(additionalDirs)
+		s.additionalDirs = slices.Clone(resolvedAdditionalDirs)
 		if s.clientMCP != nil {
 			previous = s.clientMCP.swap(next)
 		}
