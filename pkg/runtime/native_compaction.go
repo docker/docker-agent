@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -76,16 +77,16 @@ func unwrapProvider(p provider.Provider) provider.Provider {
 //
 // Returns (nil, nil) when there is nothing to compact or the provider
 // produced an empty summary; the session is left untouched either way.
-func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Session, a *agent.Agent, native contracts.ConversationCompactor, additionalPrompt string, events EventSink) (*compactor.Result, error) {
+func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *session.Session, a *agent.Agent, native contracts.ConversationCompactor, additionalPrompt string, events EventSink) (*compactor.Result, error) {
 	if hasPendingCompactionTools(sess) {
 		return nil, errors.New("native compaction must wait for pending tool results")
 	}
-	agentTools, err := r.getTools(ctx, sess, a, trace.SpanFromContext(ctx), events, false)
+	agentTools, err := c.deps.getTools(ctx, sess, a, trace.SpanFromContext(ctx), events, false)
 	if err != nil {
 		return nil, fmt.Errorf("native compaction: %w", err)
 	}
 	instructions := sess.InstructionContextSnapshot()
-	if err := r.hooks.checkStoredPromptFiles(ctx, sess, a, instructions); err != nil {
+	if err := c.deps.hooks.checkStoredPromptFiles(ctx, sess, a, instructions); err != nil {
 		return nil, err
 	}
 	messages, itemCount := sess.GetMessagesWithInstructionContext(a, instructions)
@@ -96,38 +97,51 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 
 	modelID := native.ID()
 	// Iteration 0: this is not a run-loop iteration, so iteration-counting hooks stay out.
-	stop, msg, rewritten := r.hooks.beforeLLMCall(ctx, sess, a, modelID.String(), 0, messages)
+	stop, msg, rewritten := c.deps.hooks.beforeLLMCall(ctx, sess, a, modelID.String(), 0, messages)
 	if stop {
 		return nil, fmt.Errorf("native compaction blocked by before_llm_call hook: %s", msg)
 	}
 	if rewritten != nil {
 		messages = rewritten
 	}
-	messages = r.prepareMessagesForCompaction(ctx, sess, a, native, messages)
+	messages = c.deps.prepareMessages(ctx, sess, a, native, messages)
 
 	agentTools = toolsForProvider(ctx, native, agentTools)
-	r.ensureBudget()
-	if breach := r.currentBudget().exceededFor(a.Name()); breach != nil {
-		events.Emit(Warning(fmt.Sprintf("Compaction skipped: %s limit reached (used %s of %s).", breach.configPath(), breach.Used, breach.Max), a.Name()))
-		return nil, errCompactionBudgetExceeded
+	if c.deps.budget.checkExceeded != nil {
+		if err := c.deps.budget.checkExceeded(a, events); err != nil {
+			return nil, err
+		}
 	}
-	started := r.now()
+	now := c.deps.now
+	if now == nil {
+		now = time.Now
+	}
+	started := now()
 	res, err := native.CompactConversation(ctx, messages, agentTools, additionalPrompt)
 	if err != nil {
 		return nil, fmt.Errorf("native compaction: %w", err)
 	}
 	if res == nil {
-		r.recordBudget(sess, a, nil, nil, r.now().Sub(started), events)
+		if c.deps.budget.recordNative != nil {
+			c.deps.budget.recordNative(sess, a, nil, nil, now().Sub(started), events)
+		}
 		return nil, nil
 	}
 
-	m, err := r.modelsStore.GetModel(ctx, modelID)
-	if err != nil {
-		slog.DebugContext(ctx, "Failed to get model definition for native compaction cost", "model_id", modelID.String(), "error", err)
-		m = nil
+	var m *modelsdev.Model
+	if c.deps.modelsStore != nil {
+		if store := c.deps.modelsStore(); store != nil {
+			m, err = store.GetModel(ctx, modelID)
+			if err != nil {
+				slog.DebugContext(ctx, "Failed to get model definition for native compaction cost", "model_id", modelID.String(), "error", err)
+				m = nil
+			}
+		}
 	}
 	messageCost := compactionCost(res, m, modelID, native.BaseConfig())
-	r.recordBudget(sess, a, &res.Usage, messageCost, r.now().Sub(started), events)
+	if c.deps.budget.recordNative != nil {
+		c.deps.budget.recordNative(sess, a, &res.Usage, messageCost, now().Sub(started), events)
+	}
 	if strings.TrimSpace(res.Summary) == "" {
 		slog.WarnContext(ctx, "Compaction skipped: native compaction produced no summary",
 			"session_id", sess.ID, "model", modelID.String())

@@ -222,7 +222,7 @@ func (sr *streamRun) emitPrompt(ctx context.Context, prompt runPrompt) {
 func (sr *streamRun) initLoopState(ctx context.Context) {
 	sr.ls = &loopState{
 		idleRetry:  sr.liveEntry.idleRetry,
-		compaction: newCompactionController(sr.r, sr.sess, sr.sink, userconfig.Get()),
+		compaction: newCompactionController(&sr.r.compaction, sr.sess, sr.sink, userconfig.Get()),
 	}
 	if sr.starting {
 		// session_start fires once per run; its AdditionalContext rides as
@@ -376,7 +376,7 @@ func (sr *streamRun) runIteration(ctx context.Context) bool {
 		return false
 	}
 	if entering {
-		sr.r.runQueuedCompaction(iterCtx, sr.liveEntry)
+		sr.r.liveSessions.runQueuedCompaction(iterCtx, sr.liveEntry, sr.r.compaction.runLiveRequest)
 	}
 
 	iterCtx, agentTools, ok := sr.prepareIterationAgent(iterCtx, entering)
@@ -515,7 +515,7 @@ func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, m
 	}
 	// m is kept for per-turn cost computation; effectiveContextLimit caps the
 	// primary window to a dedicated compaction model's window when configured (#3241).
-	contextLimit := sr.r.effectiveContextLimit(ctx, sr.agent, sr.r.resolveContextLimit(ctx, model, modelID))
+	contextLimit := sr.r.compaction.effectiveContextLimit(ctx, sr.agent, sr.r.compaction.resolveContextLimit(ctx, model, modelID))
 	return model, modelID, m, contextLimit
 }
 
@@ -719,7 +719,7 @@ func (r *LocalRuntime) handleStreamError(
 	// loop when compaction cannot reduce the context enough.
 	// A request or attachment that is too large is not compacted: the summary
 	// request would contain it too, and be refused as well.
-	if modelerrors.OverflowKindOf(err) == modelerrors.OverflowKindTokens && r.sessionCompactionEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
+	if modelerrors.OverflowKindOf(err) == modelerrors.OverflowKindTokens && r.compaction.isEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
 		*overflowCompactions++
 		inputTokens, outputTokens := sess.Usage()
 		slog.WarnContext(ctx, "Context window overflow detected, attempting auto-compaction",
@@ -734,7 +734,7 @@ func (r *LocalRuntime) handleStreamError(
 			"The conversation has exceeded the model's context window. Automatically compacting the conversation history...",
 			a.Name(),
 		))
-		if err := r.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
+		if err := r.compaction.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
 			r.emitError(ctx, sess, "", err.Error(), events)
 			return streamErrorFatal
 		}

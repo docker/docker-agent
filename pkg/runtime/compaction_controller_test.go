@@ -29,7 +29,7 @@ func TestCompactionControllerWaitsAtBlockingThreshold(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	sess := nativeTestSession()
 	sess.SetUsage(75_000, 0)
-	c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{BackgroundCompaction: true})
+	c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{BackgroundCompaction: true})
 	defer c.Close(t.Context())
 	c.BeforeTurn(t.Context(), root, 100_000)
 	require.NotNil(t, c.job)
@@ -60,7 +60,7 @@ func TestCompactionControllerRejectsConcurrentCompaction(t *testing.T) {
 				sess := nativeTestSession()
 				sess.SetUsage(75_000, 0)
 				sink := EventSinkFunc(func(Event) {})
-				c := newCompactionController(rt, sess, sink, &userconfig.Settings{BackgroundCompaction: background})
+				c := newCompactionController(&rt.compaction, sess, sink, &userconfig.Settings{BackgroundCompaction: background})
 				defer c.Close(t.Context())
 				c.BeforeTurn(t.Context(), root, 100_000)
 				finished := make(chan struct{})
@@ -69,13 +69,13 @@ func TestCompactionControllerRejectsConcurrentCompaction(t *testing.T) {
 				} else {
 					go func() {
 						defer close(finished)
-						assert.NoError(t, rt.compactWithReason(t.Context(), sess, "", compactionReasonManual, sink))
+						assert.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", compactionReasonManual, sink))
 					}()
 				}
 				<-entered
-				assert.Nil(t, rt.startBackgroundCompaction(t.Context(), sess, root), "background requests also respect the guard")
+				assert.Nil(t, rt.compaction.startBackground(t.Context(), sess, root), "background requests also respect the guard")
 				if reason == compactionReasonManual {
-					require.ErrorIs(t, rt.compactWithReason(t.Context(), sess, "custom instructions", reason, sink), ErrCompactionInProgress)
+					require.ErrorIs(t, rt.compaction.compactWithReason(t.Context(), sess, "custom instructions", reason, sink), ErrCompactionInProgress)
 					entry := rt.registerLiveSession(sess)
 					require.ErrorIs(t, rt.CompactLiveSession(t.Context(), sess.ID, "", sink), ErrCompactionInProgress)
 					rt.finishLiveSession(t.Context(), entry)
@@ -98,7 +98,7 @@ func TestCompactionControllerRejectsConcurrentCompaction(t *testing.T) {
 				assert.Equal(t, "native summary", sess.LastSummary())
 				assert.Equal(t, 1, prov.callCount(), "must not send a second compaction")
 				prov.onCall = nil
-				assert.NoError(t, rt.compactWithReason(t.Context(), sess, "", reason, sink), "guard is released after completion")
+				assert.NoError(t, rt.compaction.compactWithReason(t.Context(), sess, "", reason, sink), "guard is released after completion")
 			})
 		}
 	}
@@ -136,7 +136,7 @@ func TestCompactionControllerSkipsDisabledAndPendingTools(t *testing.T) {
 			if mode == "pending tools" {
 				sess.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{ID: "pending", Function: tools.FunctionCall{Name: "test"}}}}))
 			}
-			c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{BackgroundCompaction: mode != "disabled setting"})
+			c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{BackgroundCompaction: mode != "disabled setting"})
 			defer c.Close(t.Context())
 			c.BeforeTurn(t.Context(), root, 100_000)
 			assert.Nil(t, c.job)

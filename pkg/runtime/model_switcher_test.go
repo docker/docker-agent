@@ -937,7 +937,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 			assert.GreaterOrEqual(t, time.Since(start), timeout)
 			for range events {
 			}
-			assert.Empty(t, r.liveSessions)
+			assert.False(t, r.liveSessions.hasEntries())
 		})
 	})
 

@@ -58,19 +58,19 @@ func (b *backgroundCompaction) stop(events EventSink) {
 	b.result = nil
 }
 
-func (b *backgroundCompaction) wait(ctx context.Context, r *LocalRuntime, sess *session.Session, events EventSink) {
+func (b *backgroundCompaction) wait(ctx context.Context, c *compactionCoordinator, sess *session.Session, events EventSink) {
 	if b.done == nil {
 		return
 	}
 	select {
 	case <-b.done:
-		b.poll(ctx, r, sess, events)
+		b.poll(ctx, c, sess, events)
 	case <-ctx.Done():
 		b.stop(events)
 	}
 }
 
-func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *session.Session, events EventSink) {
+func (b *backgroundCompaction) poll(ctx context.Context, c *compactionCoordinator, sess *session.Session, events EventSink) {
 	if b.done == nil {
 		return
 	}
@@ -93,7 +93,7 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 	// A manual/overflow compaction or history edit supersedes this snapshot.
 	items := session.ConversationItems(sess.MessagesSnapshot())
 	original := session.ConversationItems(b.snapshot.Messages)
-	valid := len(items) >= len(original) && r.resolveSessionAgent(sess) == b.agent
+	valid := len(items) >= len(original) && c.deps.resolveSessionAgent(sess) == b.agent
 	if valid {
 		before, err1 := json.Marshal(original)
 		after, err2 := json.Marshal(items[:len(original)])
@@ -118,36 +118,36 @@ func (b *backgroundCompaction) poll(ctx context.Context, r *LocalRuntime, sess *
 				b.result.InputTokens += compaction.EstimateMessageTokens(&item.Message.Message)
 			}
 		}
-		outcome = r.applyCompactionResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events)
+		outcome = c.applyResult(ctx, sess, b.agent, b.result, compactionReasonThreshold, events)
 		b.applied = outcome == CompactionOutcomeApplied
-		modelID := r.getEffectiveModelID(ctx, b.agent)
-		limit := r.effectiveContextLimit(ctx, b.agent, r.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
-		r.storeUsage(ctx, sess)
+		modelID := c.deps.getEffectiveModelID(ctx, b.agent)
+		limit := c.effectiveContextLimit(ctx, b.agent, c.resolveContextLimit(ctx, b.agent.Model(ctx), modelID))
+		c.deps.storeUsage(ctx, sess)
 		events.Emit(NewTokenUsageEvent(sess.ID, b.agent.Name(), SessionUsage(sess, limit, b.agent.CompactionTrigger().EffectiveFraction(limit))))
 	}
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, b.agent.Name()))
 	b.result = nil
 }
 
-func (r *LocalRuntime) startBackgroundCompaction(ctx context.Context, sess *session.Session, a *agent.Agent) *backgroundCompaction {
-	if !r.acquireCompaction(sess.ID) {
+func (c *compactionCoordinator) startBackground(ctx context.Context, sess *session.Session, a *agent.Agent) *backgroundCompaction {
+	if !c.acquire(sess.ID) {
 		return nil
 	}
 	snapshot := sess.Clone()
 	snapshot.AgentName = a.Name()
 	jobCtx, cancel := context.WithCancel(ctx)
-	b := &backgroundCompaction{snapshot: snapshot, agent: a, cancel: cancel, done: make(chan struct{}), release: func() { r.activeCompactions.Delete(sess.ID) }}
+	b := &backgroundCompaction{snapshot: snapshot, agent: a, cancel: cancel, done: make(chan struct{}), release: func() { c.release(sess.ID) }}
 	done := b.done
 	go func() {
 		defer close(done)
-		skip, msg, prompt := r.hooks.preCompact(jobCtx, snapshot, a, preCompactSourceFor(compactionReasonThreshold), b)
+		skip, msg, prompt := c.deps.hooks.preCompact(jobCtx, snapshot, a, preCompactSourceFor(compactionReasonThreshold), b)
 		if skip {
 			if msg != "" {
 				b.Emit(Warning(msg, a.Name()))
 			}
 			return
 		}
-		b.result = r.generateCompaction(jobCtx, snapshot, a, prompt, compactionReasonThreshold, b)
+		b.result = c.generate(jobCtx, snapshot, a, prompt, compactionReasonThreshold, b)
 	}()
 	return b
 }
