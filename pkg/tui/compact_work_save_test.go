@@ -92,6 +92,6 @@ func TestCompactWorkAndVisibleRepliesSaveRestartAndPreview(t *testing.T) {
 	}
 	restarted := New(t.Context(), spawner, app.New(t.Context(), stubRuntime{}, session.New()), t.TempDir(), func() {}).(*appModel)
 	t.Cleanup(restarted.cleanupManagedResources)
-	assert.True(t, restarted.compactWorkLog, "restart restores Compact work log")
-	assert.Equal(t, messages.VisibleRepliesFive, restarted.visibleReplies, "restart restores the saved policy")
+	assert.True(t, restarted.prefs.compactWorkLog, "restart restores Compact work log")
+	assert.Equal(t, messages.VisibleRepliesFive, restarted.prefs.visibleReplies, "restart restores the saved policy")
 }

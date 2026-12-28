@@ -54,11 +54,11 @@ func TestChatPageOpts_PassesRetainedInterruptMode(t *testing.T) {
 	m, _ := newTestModel(t)
 	m.buildCommandCategories = func(context.Context, tea.Model) []commands.Category { return nil }
 
-	m.interruptMode = messages.InterruptModeNone
+	m.prefs.interruptMode = messages.InterruptModeNone
 	assert.False(t, opensInterruptDialog(buildPageFromOpts(t, m)),
 		`a page built from chatPageOpts must inherit the retained "none" mode`)
 
-	m.interruptMode = messages.InterruptModeAlways
+	m.prefs.interruptMode = messages.InterruptModeAlways
 	assert.True(t, opensInterruptDialog(buildPageFromOpts(t, m)),
 		`the default "always" mode keeps the confirmation dialog`)
 }
@@ -109,7 +109,7 @@ func TestHandleApplySettings_RetainsInterruptMode(t *testing.T) {
 	prefs.InterruptConfirmation = messages.InterruptModeNone
 	_, _ = m.handleApplySettings(messages.ApplySettingsMsg{Preferences: prefs})
 
-	assert.Equal(t, messages.InterruptModeNone, m.interruptMode,
+	assert.Equal(t, messages.InterruptModeNone, m.prefs.interruptMode,
 		"the preference is retained for future pages")
 	assert.Equal(t, messages.InterruptModeNone, m.activeTab.chatPage.(*mockChatPage).interruptMode,
 		"the active page receives the new mode")
@@ -131,7 +131,7 @@ func TestHandleApplySettings_NormalizesInvalidInterruptMode(t *testing.T) {
 	prefs.InterruptConfirmation = messages.InterruptMode("bogus")
 	_, _ = m.handleApplySettings(messages.ApplySettingsMsg{Preferences: prefs})
 
-	assert.Equal(t, messages.InterruptModeAlways, m.interruptMode)
+	assert.Equal(t, messages.InterruptModeAlways, m.prefs.interruptMode)
 	assert.Equal(t, messages.InterruptModeAlways, m.activeTab.chatPage.(*mockChatPage).interruptMode,
 		"pages receive the normalized mode, not the raw value")
 }
@@ -167,7 +167,7 @@ func TestNew_AppliesPersistedInterruptModeAtStartup(t *testing.T) {
 			m := New(t.Context(), nil, app.New(t.Context(), stubRuntime{}, sess), dir, func() {}).(*appModel)
 			t.Cleanup(m.cleanupManagedResources)
 
-			assert.Equal(t, tt.want, m.interruptMode)
+			assert.Equal(t, tt.want, m.prefs.interruptMode)
 
 			_, _ = m.activeTab.chatPage.Update(runtime.StreamStarted(sess.ID, "root"))
 			t.Cleanup(func() { _, _ = m.activeTab.chatPage.Update(messages.StreamCancelledMsg{}) })

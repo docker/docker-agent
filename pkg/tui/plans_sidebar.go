@@ -7,7 +7,7 @@ import (
 )
 
 func (m *appModel) planSidebarEnabled() bool {
-	return m.layoutSettings.ShowPlans && !m.leanMode && !m.hideSidebar
+	return m.prefs.layoutSettings.ShowPlans && !m.leanMode && !m.hideSidebar
 }
 
 func (m *appModel) planDataVisible() bool {

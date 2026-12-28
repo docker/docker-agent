@@ -253,29 +253,7 @@ type appModel struct {
 	// carried by the spawn request still wins.
 	defaultNewSessionDir string
 
-	// layoutSettings is the active TUI layout customization (sidebar position
-	// and section visibility). Shared by every tab and managed via /settings.
-	layoutSettings messages.LayoutSettings
-
-	// sendMode is what happens to messages sent while the agent is working:
-	// steer into the ongoing stream (default) or queue until the turn ends.
-	// Shared by every tab and managed via /settings.
-	sendMode messages.SendMode
-
-	// interruptMode is how Esc interrupts a running stream (confirmation
-	// dialog, double-tap, or immediate). Shared by every tab and managed
-	// via /settings.
-	interruptMode messages.InterruptMode
-
-	// showBanner displays the ASCII-art startup banner on an empty
-	// conversation. Shared by every tab and managed via /settings.
-	showBanner             bool
-	startupBannerAnimation bool
-	bannerSnow             bool
-	// compactWorkLog groups agent activity into Work blocks on new and existing tabs.
-	compactWorkLog bool
-	// visibleReplies is the prose-retention policy applied to every tab's transcript.
-	visibleReplies messages.VisibleReplies
+	prefs uiPreferences
 
 	// buildCommandCategories is a function that returns the list of command categories.
 	buildCommandCategories func(context.Context, tea.Model) []commands.Category
@@ -316,12 +294,12 @@ func WithProgramResume(update func(ProgramResumeSnapshot), clearReport, continue
 
 // WithStartupBannerAnimation enables the one-time startup animation.
 func WithStartupBannerAnimation() Option {
-	return func(m *appModel) { m.startupBannerAnimation = true }
+	return func(m *appModel) { m.prefs.startupBannerAnimation = true }
 }
 
 // WithBannerSnow lets snow fall around the startup banner while it is shown.
 func WithBannerSnow() Option {
-	return func(m *appModel) { m.bannerSnow = true }
+	return func(m *appModel) { m.prefs.bannerSnow = true }
 }
 
 // WithProgramStatusProbe detects support through the running UI input parser.
@@ -543,13 +521,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		tour:                          tour.New(),
 		workingSpinner:                newWorkingSpinner(ar),
 		focusedPanel:                  PanelEditor,
-		layoutSettings:                layoutSettingsFromConfig(userSettings.GetLayout()),
-		sendMode:                      messages.ParseSendMode(userSettings.GetBusySendMode()),
-		interruptMode:                 messages.ParseInterruptMode(userSettings.GetInterruptConfirmation()),
-		showBanner:                    userSettings.GetShowBanner(),
+		prefs:                         uiPreferencesFromConfig(userSettings),
 		showTopMargin:                 userSettings.GetTopMargin(),
-		compactWorkLog:                userSettings.GetCompactWorkLog(),
-		visibleReplies:                messages.ParseVisibleReplies(userSettings.GetVisibleReplies()),
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		dockerDesktop:                 os.Getenv("TERM_PROGRAM") == "docker_desktop",
 		markdown:                      markdowntransform.Start(markdownCtx, userSettings.MarkdownTransformers),
@@ -572,8 +545,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	// Create initial chat page (after options are applied so leanMode is set)
 	initialChatPage := chat.New(m.ar, m.ctx(), initialApp, initialSessionState, append(m.chatPageOpts(), m.runLifecycleOption(initialTab))...)
 	initialChatPage.SetRoutingID(sessID)
-	initialChatPage.SetCompactWorkLog(m.compactWorkLog)
-	initialChatPage.SetVisibleReplies(m.visibleReplies)
+	initialChatPage.SetCompactWorkLog(m.prefs.compactWorkLog)
+	initialChatPage.SetVisibleReplies(m.prefs.visibleReplies)
 	initialTab.chatPage = initialChatPage
 
 	// Initialize status bar (pass m as help provider)
@@ -662,12 +635,12 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 	opts := []chat.PageOption{
 		chat.WithToolRenderers(m.toolRenderers),
 		chat.WithCommandParser(commands.NewParser(m.commandCategories()...)),
-		chat.WithLayoutSettings(m.layoutSettings),
-		chat.WithSendMode(m.sendMode),
-		chat.WithInterruptMode(m.interruptMode),
-		chat.WithShowBanner(m.showBanner),
-		chat.WithBannerInteraction(m.startupBannerAnimation),
-		chat.WithBannerSnow(m.bannerSnow),
+		chat.WithLayoutSettings(m.prefs.layoutSettings),
+		chat.WithSendMode(m.prefs.sendMode),
+		chat.WithInterruptMode(m.prefs.interruptMode),
+		chat.WithShowBanner(m.prefs.showBanner),
+		chat.WithBannerInteraction(m.prefs.startupBannerAnimation),
+		chat.WithBannerSnow(m.prefs.bannerSnow),
 		chat.WithMarkdownDisplay(m.markdown),
 	}
 
@@ -723,8 +696,8 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	cp := chat.New(m.ar, m.ctx(), a, ss, opts...)
 	cp.Update(m.plans.sidebarData)
 	cp.SetRoutingID(tabID)
-	cp.SetCompactWorkLog(m.compactWorkLog)
-	cp.SetVisibleReplies(m.visibleReplies)
+	cp.SetCompactWorkLog(m.prefs.compactWorkLog)
+	cp.SetVisibleReplies(m.prefs.visibleReplies)
 	ed := editor.New(m.history, m.editorOpts()...)
 
 	tab.chatPage = cp
@@ -2510,7 +2483,7 @@ func (m *appModel) handleWindowResize(width, height int) tea.Cmd {
 	firstSize := !m.ready
 	m.ready = true
 	resize := m.resizeAll()
-	if firstSize && m.startupBannerAnimation && !m.paneHidden && !m.leanMode {
+	if firstSize && m.prefs.startupBannerAnimation && !m.paneHidden && !m.leanMode {
 		return tea.Batch(resize, chat.StartStartupBanner(m.activeTab.chatPage))
 	}
 	return resize
