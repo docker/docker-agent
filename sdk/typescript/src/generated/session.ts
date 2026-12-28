@@ -118,7 +118,7 @@ export interface Item {
   compaction?: CompactionResult;
 }
 
-/** Go: pkg/session/session.go PermissionsConfig */
+/** Go: pkg/session/safety_policy.go PermissionsConfig */
 export interface PermissionsConfig {
   allow?: string[];
   ask?: string[];
@@ -159,7 +159,7 @@ export interface RoutingDecision {
   created_at: string;
 }
 
-/** Go: pkg/session/session.go SafetyPolicy */
+/** Go: pkg/session/safety_policy.go SafetyPolicy */
 export type SafetyPolicy =
   | 'strict'
   | 'balanced'
