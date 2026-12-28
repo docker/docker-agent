@@ -98,7 +98,7 @@ func TestRunStream_EscapingGeneratedMediaCompletesWithoutElicitation(t *testing.
 			rt, err := New(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithSessionStore(store), WithModelStore(mockModelStore{}))
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
-			rt.OnElicitationRequest(func(Event) { t.Error("generated media escape must not elicit") })
+			rt.(ElicitationRequestSubscriber).OnElicitationRequest(func(Event) { t.Error("generated media escape must not elicit") })
 			opts := []session.Opt{session.WithUserMessage("save the generated image")}
 			if nonInteractive {
 				opts = append(opts, session.WithNonInteractive(true))

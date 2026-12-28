@@ -86,8 +86,10 @@ func newTUIWithProxyOptions(t *testing.T, agentFile string, width, height int, p
 	t.Cleanup(func() { _ = rt.Close() })
 
 	var appOpts []app.Opt
-	if gen := rt.TitleGenerator(ctx); gen != nil {
-		appOpts = append(appOpts, app.WithTitleGenerator(gen))
+	if tp, ok := rt.(runtime.TitleGeneratorProvider); ok {
+		if gen := tp.TitleGenerator(ctx); gen != nil {
+			appOpts = append(appOpts, app.WithTitleGenerator(gen))
+		}
 	}
 	application := app.New(ctx, rt, session.New(), appOpts...)
 

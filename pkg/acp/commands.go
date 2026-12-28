@@ -78,8 +78,8 @@ func commandSkillToolset(s *Session) *skillstool.ToolSet {
 	var st *skillstool.ToolSet
 	if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
 		st = rt.SessionAgentSkillsToolset(s.sess)
-	} else {
-		st = s.rt.CurrentAgentSkillsToolset()
+	} else if sr, ok := s.rt.(runtime.SkillsRuntime); ok {
+		st = sr.CurrentAgentSkillsToolset()
 	}
 	return st
 }
@@ -231,8 +231,10 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 		var err error
 		if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
 			content, err = rt.ReadSessionAgentInlineSkillContent(ctx, s.sess, name, ref)
+		} else if sr, ok := s.rt.(runtime.SkillsRuntime); ok {
+			content, err = sr.ReadSkillContent(ctx, s.sess, ref)
 		} else {
-			content, err = s.rt.ReadSkillContent(ctx, s.sess, ref)
+			err = runtime.ErrUnsupported
 		}
 		if err != nil {
 			return nil, true, fmt.Errorf("reading skill %q: %w", name, err)

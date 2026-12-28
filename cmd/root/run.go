@@ -1264,9 +1264,7 @@ func (f *runExecFlags) shouldOfferTour(args []string) bool {
 // (no alternate screen) and sends the first/queued messages itself rather than
 // through the App's bubbletea command pipeline.
 func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, cleanup func(), args []string, opts ...app.Opt) error {
-	if gen := rt.TitleGenerator(ctx); gen != nil {
-		opts = append(opts, app.WithTitleGenerator(gen))
-	}
+	opts = appendTitleGeneratorOpt(ctx, rt, opts)
 	a := app.New(ctx, rt, sess, opts...)
 
 	firstMessage, err := readInitialMessage(args)
@@ -1475,10 +1473,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		newSess := session.New(f.buildSessionOpts(agt, t, spawnReq)...)
 
 		// Create the app
-		var appOpts []app.Opt
-		if gen := localRt.TitleGenerator(spawnCtx); gen != nil {
-			appOpts = append(appOpts, app.WithTitleGenerator(gen))
-		}
+		appOpts := appendTitleGeneratorOpt(spawnCtx, localRt, nil)
 		if ctrl != nil {
 			appOpts = append(appOpts, app.WithSnapshotController(ctrl))
 		}

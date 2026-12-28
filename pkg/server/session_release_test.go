@@ -46,9 +46,8 @@ type closeTrackingRuntime struct {
 	closed atomic.Int32
 }
 
-func (r *closeTrackingRuntime) OnElicitationRequest(func(runtime.Event)) {}
-func (r *closeTrackingRuntime) OnBackgroundEvent(func(runtime.Event))    {}
-func (r *closeTrackingRuntime) Close() error                             { r.closed.Add(1); return nil }
+func (r *closeTrackingRuntime) OnBackgroundEvent(func(runtime.Event)) {}
+func (r *closeTrackingRuntime) Close() error                          { r.closed.Add(1); return nil }
 
 func newStartedTeam(t *testing.T) (*team.Team, *stopTrackingToolSet) {
 	t.Helper()

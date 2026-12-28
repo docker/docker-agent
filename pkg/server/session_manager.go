@@ -1647,7 +1647,9 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		// or route anymore. Attached runtimes' sinks belong to their embedder
 		// (pkg/app) and outlive this session, so they are left alone.
 		if sessionRuntime.done == nil {
-			sessionRuntime.runtime.OnElicitationRequest(nil)
+			if sub, ok := sessionRuntime.runtime.(runtime.ElicitationRequestSubscriber); ok {
+				sub.OnElicitationRequest(nil)
+			}
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
 		}
 		if sessionRuntime.cancel != nil {
@@ -2598,7 +2600,9 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 	// creating the log if this session was never attached with
 	// RegisterEventSource) and answerable through the existing elicitation
 	// route (#3584).
-	run.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	if sub, ok := run.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	}
 	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
 
 	// Apply any stored per-agent model overrides so that a session

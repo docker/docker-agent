@@ -499,7 +499,9 @@ func (s *server) startRun(ctx context.Context, rt runner, sess *session.Session,
 	run := &liveRun{rt: rt, sess: sess, ctx: runCtx, cancel: cancel, elicitations: newElicitations(), release: release}
 	// The sink is the runtime's exactly-once delivery: the copy on the
 	// stream is best effort.
-	rt.OnElicitationRequest(s.onElicitation(run))
+	if sub, ok := rt.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(s.onElicitation(run))
+	}
 	// Closures come out of band: they reach a parked run too.
 	rt.OnBackgroundEvent(onClosed(run))
 	run.events = rt.RunStream(runCtx, sess)
@@ -1004,7 +1006,6 @@ type runner interface {
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
 	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
-	OnElicitationRequest(handler func(runtime.Event))
 	OnBackgroundEvent(handler func(runtime.Event))
 }
 

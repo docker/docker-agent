@@ -30,10 +30,8 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 )
@@ -103,11 +101,6 @@ func (f *fakeRuntime) ResumeElicitation(context.Context, tools.ElicitationAction
 func (f *fakeRuntime) SessionStore() session.Store { return nil }
 func (f *fakeRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (f *fakeRuntime) PermissionsInfo() *runtime.PermissionsInfo      { return nil }
-func (f *fakeRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet { return nil }
-func (f *fakeRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (f *fakeRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return nil
@@ -120,12 +113,11 @@ func (f *fakeRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 func (f *fakeRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
-func (f *fakeRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
-func (f *fakeRuntime) Steer(context.Context, runtime.QueuedMessage) error     { return nil }
-func (f *fakeRuntime) FollowUp(context.Context, runtime.QueuedMessage) error  { return nil }
-func (f *fakeRuntime) QueueStatus() runtime.QueueStatus                       { return runtime.QueueStatus{} }
-func (f *fakeRuntime) TogglePause(context.Context) (bool, error)              { return false, nil }
-func (f *fakeRuntime) SetAgentModel(context.Context, string, string) error    { return nil }
+func (f *fakeRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
+func (f *fakeRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
+func (f *fakeRuntime) QueueStatus() runtime.QueueStatus                      { return runtime.QueueStatus{} }
+func (f *fakeRuntime) TogglePause(context.Context) (bool, error)             { return false, nil }
+func (f *fakeRuntime) SetAgentModel(context.Context, string, string) error   { return nil }
 func (f *fakeRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
 	return "", runtime.ErrUnsupported
 }
@@ -135,9 +127,7 @@ func (f *fakeRuntime) SetAgentThinkingLevel(context.Context, string, effort.Leve
 }
 func (f *fakeRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
 func (f *fakeRuntime) SupportsModelSwitching() bool                               { return false }
-func (f *fakeRuntime) OnToolsChanged(func(runtime.Event))                         {}
 func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (f *fakeRuntime) OnElicitationRequest(func(runtime.Event))                   {}
 func (f *fakeRuntime) Close() error                                               { return nil }
 
 type blockingPromptRuntime struct {
@@ -233,7 +223,7 @@ func TestPrompt_EscapingGeneratedMediaCompletesWithoutElicitation(t *testing.T) 
 		runtime.WithSessionCompaction(false), runtime.WithSessionStore(store))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
-	rt.OnElicitationRequest(func(runtime.Event) { t.Error("generated media escape must not elicit") })
+	rt.(runtime.ElicitationRequestSubscriber).OnElicitationRequest(func(runtime.Event) { t.Error("generated media escape must not elicit") })
 	agent, sess, peer := newPromptTestAgent(t, rt)
 	sess.sess.ID = testSessionID
 	sess.sess.WorkingDir = workspace
@@ -1400,8 +1390,4 @@ func TestRunAgent_ContextCancellationStopsEventLoop(t *testing.T) {
 		requireAvailableCommands(t, updates[0])
 		assert.Empty(t, rt.resumeRequests())
 	})
-}
-
-func (f *fakeRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }
