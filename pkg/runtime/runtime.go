@@ -284,6 +284,10 @@ type LocalRuntime struct {
 	// and lifecycle hook dispatch.
 	hooks hookRunner
 
+	// routing owns control-hook routing state transitions, decision
+	// recording, session-local agent switching, and routing stop handling.
+	routing routingCoordinator
+
 	// toolApproval is the embedder's addition to tool call approval. Set
 	// via [WithToolApproval].
 	toolApproval toolexec.Approval
@@ -785,7 +789,27 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		opt(r)
 	}
 
-	if err := r.hooks.initRegistry(r.team, r.providerRegistry, r.routingDefaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
+	r.routing = routingCoordinator{
+		team:           r.team,
+		agents:         r.agents,
+		hooks:          &r.hooks,
+		transferEmitMu: &r.transferEmitMu,
+		now:            r.now,
+		updateSession: func(ctx context.Context, sess *session.Session) error {
+			return r.sessionStore.UpdateSession(ctx, sess)
+		},
+		persist:    r.persist,
+		addMessage: r.addMessage,
+		withEvaluatorAccounting: func(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) context.Context {
+			r.ensureBudget()
+			return context.WithValue(ctx, evaluatorAccountingKey{}, &evaluatorAccounting{r: r, sess: sess, a: a, events: events})
+		},
+		enforceBudget:          r.enforceBudget,
+		emitHookDrivenShutdown: r.emitHookDrivenShutdown,
+		emitError:              r.emitError,
+	}
+
+	if err := r.hooks.initRegistry(r.team, r.providerRegistry, r.routing.defaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
 		return nil, err
 	}
 

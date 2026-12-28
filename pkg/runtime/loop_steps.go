@@ -152,7 +152,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 
 func (sr *streamRun) beginRun(ctx context.Context) (context.Context, runPrompt, bool) {
 	if sr.starting {
-		sr.route = sr.r.startRouting(ctx, sr.sess)
+		sr.route = sr.r.routing.start(ctx, sr.sess)
 	} else {
 		sr.route = sr.resume.State.Route
 	}
@@ -185,14 +185,14 @@ func (sr *streamRun) beginRun(ctx context.Context) (context.Context, runPrompt, 
 	var stop *routeStop
 	switch {
 	case sr.route == nil:
-		stop = sr.r.routingUnsupported(sr.route, sr.agent)
+		stop = sr.r.routing.unsupported(sr.route, sr.agent)
 	case sr.starting:
 		// The prompt precedes any route taken by a before_agent_run hook.
 		sr.emitPrompt(ctx, prompt)
-		sr.agent, stop = sr.r.activateAgent(ctx, sr.sess, sr.agent, sr.route, sr.sink)
+		sr.agent, stop = sr.r.routing.activateAgent(ctx, sr.sess, sr.agent, sr.route, sr.sink)
 	}
 	if stop != nil {
-		sr.streamReason = sr.r.stopRouting(ctx, sr.sess, sr.agent, stop, sr.sink)
+		sr.streamReason = sr.r.routing.stop(ctx, sr.sess, sr.agent, stop, sr.sink)
 		return ctx, prompt, false
 	}
 
@@ -334,10 +334,10 @@ func (sr *streamRun) startStream(ctx context.Context, prompt runPrompt) (done bo
 		if sr.ls.Route == nil {
 			return true
 		}
-		outcome, stop := sr.r.routeCompletion(ctx, sr.sess, sr.agent, sr.sess.GetLastAssistantMessageContent(), sr.ls, sr.sink)
+		outcome, stop := sr.r.routing.routeCompletion(ctx, sr.sess, sr.agent, sr.sess.GetLastAssistantMessageContent(), sr.ls, sr.sink)
 		switch outcome {
 		case routeStopped:
-			sr.streamReason = sr.r.stopRouting(ctx, sr.sess, sr.agent, stop, sr.sink)
+			sr.streamReason = sr.r.routing.stop(ctx, sr.sess, sr.agent, stop, sr.sink)
 			return true
 		case routeFinished:
 			return true
@@ -420,13 +420,13 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 	case !entering:
 		a = sr.r.turnAgent(sr.sess, sr.resume)
 	case sr.ls.Route != nil:
-		a, stop = sr.r.activateAgent(ctx, sr.sess, a, sr.ls.Route, sr.sink)
+		a, stop = sr.r.routing.activateAgent(ctx, sr.sess, a, sr.ls.Route, sr.sink)
 	default:
-		stop = sr.r.routingUnsupported(sr.ls.Route, a)
+		stop = sr.r.routing.unsupported(sr.ls.Route, a)
 	}
 	sr.agent = a
 	if stop != nil {
-		sr.streamReason = sr.r.stopRouting(ctx, sr.sess, a, stop, sr.sink)
+		sr.streamReason = sr.r.routing.stop(ctx, sr.sess, a, stop, sr.sink)
 		return ctx, nil, false
 	}
 	ctx = sr.ar.enter(ctx, a)
