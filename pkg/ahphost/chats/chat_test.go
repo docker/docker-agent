@@ -516,6 +516,171 @@ func TestQueuedPromptBudgetIsSharedAndPreservesRejectedEdits(t *testing.T) {
 	assert.Contains(t, prompts[2].Message.Content, "User: "+transcriptText)
 }
 
+func TestTurnStartMaterializedPromptChargedToEffectBudget(t *testing.T) {
+	h := startHost(t, nil)
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+
+	path := filepath.Join(t.TempDir(), "attachment.pdf")
+	data := bytes.Repeat([]byte("a"), 4096)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	file := ahptypes.MessageAttachment{Value: &ahptypes.MessageResourceAttachment{
+		Type:        ahptypes.MessageAttachmentKindResource,
+		Uri:         wire.FileURI(path),
+		Label:       "attachment.pdf",
+		ContentType: new("application/pdf"),
+	}}
+	msg := userPrompt("read this", file)
+
+	// Budget exceeds the small received JSON plus per-entry overhead,
+	// but is smaller than the materialized attachment prompt.
+	h.Server.Hub().SetEffectBudget(2000)
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnStartedAction{
+		Type:      ahptypes.ActionTypeChatTurnStarted,
+		TurnId:    "t1",
+		Message:   msg,
+		StartedAt: wire.Timestamp(time.Now()),
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool {
+		return len(m.rejected) > 0 || s.ActiveTurn != nil || len(s.Turns) > 0
+	})
+	require.Len(t, m.rejected, 1)
+	require.NotNil(t, m.rejected[0].RejectionReason)
+	assert.Contains(t, *m.rejected[0].RejectionReason, "effect queue byte budget")
+	assert.Nil(t, m.state.ActiveTurn)
+	assert.Empty(t, m.state.Turns)
+
+	h.Server.Hub().SetEffectBudget(64 << 20)
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatTurnStartedAction{
+		Type:      ahptypes.ActionTypeChatTurnStarted,
+		TurnId:    "t1",
+		Message:   msg,
+		StartedAt: wire.Timestamp(time.Now()),
+	})
+	m.until(t, turnEnded("t1"))
+	prompts, _, _ := h.backend.chat(0).snapshot()
+	require.Len(t, prompts, 1)
+	require.Len(t, prompts[0].Message.MultiContent, 2)
+	require.NotNil(t, prompts[0].Message.MultiContent[1].Document)
+	assert.Equal(t, data, prompts[0].Message.MultiContent[1].Document.Source.InlineData)
+}
+
+func TestInputCompletionSavedDraftChargedToEffectBudget(t *testing.T) {
+	largeDraft := strings.Repeat("x", 4096)
+	setup := func(t *testing.T) (*testHost, *ahp.Client, string, *chatMirror, <-chan fakeAnswer) {
+		t.Helper()
+		answers := make(chan fakeAnswer, 1)
+		h := startHost(t, func(turn *fakeTurn) {
+			answer, ok := turn.ask(&runtime.ElicitationRequestEvent{
+				ElicitationID: "e1", Message: "Notes",
+				Schema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"note": map[string]any{"type": "string"},
+					},
+					"required": []any{"note"},
+				},
+			})
+			if ok {
+				answers <- answer
+			}
+		})
+		client, _ := h.Connect(t)
+		chat := createSession(t, client)
+		m := mirrorChat(t, client, chat)
+		startTurn(t, client, chat, "t1", "go")
+		m.until(t, func(s *ahptypes.ChatState) bool { return openInput(s, "e1") != nil })
+
+		ahptest.Dispatch(t, client, chat, &ahptypes.ChatInputAnswerChangedAction{
+			Type:       ahptypes.ActionTypeChatInputAnswerChanged,
+			RequestId:  "e1",
+			QuestionId: "note",
+			Answer: &ahptypes.ChatInputAnswer{Value: &ahptypes.ChatInputAnswered{
+				State: ahptypes.ChatInputAnswerStateSubmitted,
+				Value: ahptypes.ChatInputAnswerValue{Value: &ahptypes.ChatInputTextAnswerValue{
+					Kind: ahptypes.ChatInputAnswerValueKindText, Value: largeDraft,
+				}},
+			}},
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool {
+			req := openInput(s, "e1")
+			return req != nil && len(req.Answers) == 1
+		})
+
+		// Budget exceeds the tiny completion payload plus per-entry overhead,
+		// but is smaller than the merged saved draft retained by the effect.
+		h.Server.Hub().SetEffectBudget(2000)
+		ahptest.Dispatch(t, client, chat, &ahptypes.ChatInputCompletedAction{
+			Type:      ahptypes.ActionTypeChatInputCompleted,
+			RequestId: "e1",
+			Response:  ahptypes.ChatInputResponseKindAccept,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool {
+			return len(m.rejected) > 0 || openInput(s, "e1") == nil
+		})
+		require.Len(t, m.rejected, 1)
+		require.NotNil(t, m.rejected[0].RejectionReason)
+		assert.Contains(t, *m.rejected[0].RejectionReason, "effect queue byte budget")
+		assert.NotNil(t, openInput(&m.state, "e1"))
+
+		return h, client, chat, m, answers
+	}
+
+	awaitAnswer := func(t *testing.T, m *chatMirror, answers <-chan fakeAnswer) fakeAnswer {
+		t.Helper()
+		m.until(t, func(s *ahptypes.ChatState) bool {
+			return len(m.rejected) > 1 || openInput(s, "e1") == nil
+		})
+		require.Len(t, m.rejected, 1, "completion action unexpectedly rejected")
+		select {
+		case answer := <-answers:
+			return answer
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for elicitation answer")
+			return fakeAnswer{}
+		}
+	}
+
+	t.Run("accept succeeds after budget increase", func(t *testing.T) {
+		h, client, chat, m, answers := setup(t)
+		h.Server.Hub().SetEffectBudget(64 << 20)
+		ahptest.Dispatch(t, client, chat, &ahptypes.ChatInputCompletedAction{
+			Type:      ahptypes.ActionTypeChatInputCompleted,
+			RequestId: "e1",
+			Response:  ahptypes.ChatInputResponseKindAccept,
+		})
+		answer := awaitAnswer(t, m, answers)
+		assert.Equal(t, tools.ElicitationActionAccept, answer.action)
+		assert.Equal(t, map[string]any{"note": largeDraft}, answer.content)
+		m.until(t, turnEnded("t1"))
+		assertConverged(t, client, m)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		response ahptypes.ChatInputResponseKind
+		want     tools.ElicitationAction
+	}{
+		{name: "decline succeeds under tight budget", response: ahptypes.ChatInputResponseKindDecline, want: tools.ElicitationActionDecline},
+		{name: "cancel succeeds under tight budget", response: ahptypes.ChatInputResponseKindCancel, want: tools.ElicitationActionCancel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, client, chat, m, answers := setup(t)
+			ahptest.Dispatch(t, client, chat, &ahptypes.ChatInputCompletedAction{
+				Type:      ahptypes.ActionTypeChatInputCompleted,
+				RequestId: "e1",
+				Response:  tc.response,
+			})
+			answer := awaitAnswer(t, m, answers)
+			assert.Equal(t, tc.want, answer.action)
+			assert.Nil(t, answer.content)
+			m.until(t, turnEnded("t1"))
+			assertConverged(t, client, m)
+		})
+	}
+}
+
 func TestQueuedPromptBudgetIsReleasedOnDisposal(t *testing.T) {
 	h := startHost(t, blockFirstTurn(make(chan struct{})))
 	client, _ := h.Connect(t)

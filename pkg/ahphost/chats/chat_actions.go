@@ -21,6 +21,10 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 		// Built before the hub lock: chat attachments read other chats.
 		prompt, promptErr := cs.prompt(a.Message)
 		model := modelID(a.Message)
+		var effectBytes int64
+		if prompt != nil {
+			effectBytes = promptBytes(prompt)
+		}
 		return protocol.Rule{
 			Validate: onChat(func(chat *ahptypes.ChatState, owner *ahptypes.SessionState) error {
 				if promptErr != nil {
@@ -45,7 +49,8 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 				}
 				return nil
 			}),
-			Effect: func() { cs.runTurn(ctx, channel, a.TurnId, prompt, model, cs.now()) },
+			Effect:      func() { cs.runTurn(ctx, channel, a.TurnId, prompt, model, cs.now()) },
+			EffectBytes: effectBytes,
 		}
 	})
 
@@ -172,7 +177,7 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 		prompt, promptErr := cs.prompt(a.Message)
 		var queued queuedPrompt
 		if a.Kind == ahptypes.PendingMessageKindQueued && promptErr == nil {
-			queued = queuedPrompt{message: prompt, bytes: queuedPromptBytes(prompt)}
+			queued = queuedPrompt{message: prompt, bytes: promptBytes(prompt)}
 		}
 		var effect func()
 		return protocol.Rule{
@@ -263,12 +268,28 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 		runner := cs.runner(channel)
 		var answers map[string]ahptypes.ChatInputAnswer
 		return protocol.Rule{
+			EffectSize: func(ch protocol.Channel) int64 {
+				if a.Response != ahptypes.ChatInputResponseKindAccept {
+					return 0
+				}
+				c, ok := ch.(*chatChannel)
+				if !ok {
+					return 0
+				}
+				request := openInput(c.state, a.RequestId)
+				if request == nil {
+					return 0
+				}
+				return mergedAnswersBytes(request.Answers, a.Answers)
+			},
 			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
 				request := openInput(chat, a.RequestId)
 				if request == nil || runner == nil {
 					return errors.New("no such open input request")
 				}
-				answers = mergeAnswers(request.Answers, a.Answers)
+				if a.Response == ahptypes.ChatInputResponseKindAccept {
+					answers = mergeAnswers(request.Answers, a.Answers)
+				}
 				return runner.checkAnswer(a.RequestId, a.Response, answers)
 			}),
 			Effect: func() {
@@ -368,6 +389,58 @@ func mergeAnswers(drafts, final map[string]ahptypes.ChatInputAnswer) map[string]
 	maps.Copy(merged, drafts)
 	maps.Copy(merged, final)
 	return merged
+}
+
+func mergedAnswersBytes(drafts, final map[string]ahptypes.ChatInputAnswer) int64 {
+	const entryOverhead = 128
+	var size int64
+	add := func(k string, a ahptypes.ChatInputAnswer) {
+		size += entryOverhead + int64(len(k)) + inputAnswerBytes(a)
+	}
+	for k, a := range final {
+		add(k, a)
+	}
+	for k, a := range drafts {
+		if _, ok := final[k]; !ok {
+			add(k, a)
+		}
+	}
+	return size
+}
+
+func inputAnswerBytes(a ahptypes.ChatInputAnswer) int64 {
+	switch v := a.Value.(type) {
+	case *ahptypes.ChatInputAnswered:
+		return int64(len(v.State)) + inputAnswerValueBytes(v.Value)
+	case *ahptypes.ChatInputSkipped:
+		return int64(len(v.State)) + stringSliceBytes(v.FreeformValues)
+	default:
+		return 0
+	}
+}
+
+func inputAnswerValueBytes(v ahptypes.ChatInputAnswerValue) int64 {
+	switch x := v.Value.(type) {
+	case *ahptypes.ChatInputTextAnswerValue:
+		return int64(len(x.Value))
+	case *ahptypes.ChatInputSelectedAnswerValue:
+		return int64(len(x.Value)) + stringSliceBytes(x.FreeformValues)
+	case *ahptypes.ChatInputSelectedManyAnswerValue:
+		return stringSliceBytes(x.Value) + stringSliceBytes(x.FreeformValues)
+	case *ahptypes.ChatInputAnswerValueUnknown:
+		return int64(cap(x.Raw))
+	default:
+		return 0
+	}
+}
+
+func stringSliceBytes(ss []string) int64 {
+	const elemOverhead = 16
+	size := int64(cap(ss)) * elemOverhead
+	for _, s := range ss {
+		size += int64(len(s))
+	}
+	return size
 }
 
 func hasTurn(chat *ahptypes.ChatState, id string) bool {

@@ -3,6 +3,7 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -392,4 +393,128 @@ func TestQueriesDoNotHoldUpWhatFollows(t *testing.T) {
 
 	f.release()
 	assert.Equal(t, "done", <-answered)
+}
+
+func TestEffectQueueBudgetEnforcedAcrossChannels(t *testing.T) {
+	const (
+		chanA = "ahp-chat:/a"
+		chanB = "ahp-chat:/b"
+	)
+	noteA, noteB := newNote(chanA), newNote(chanB)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var validateCalls atomic.Int32
+	ran := make(chan string, 10)
+
+	h := ahptest.Serve(t, func(s *protocol.Server) {
+		s.Hub().SetEffectBudget(2500)
+		s.Hub().Do(func(tx *protocol.Tx) {
+			_ = tx.Add(chanA, noteA)
+			_ = tx.Add(chanB, noteB)
+		})
+		protocol.OnAction(s, func(_ context.Context, channel ahptypes.URI, a *ahptypes.ChatDraftChangedAction) protocol.Rule {
+			return protocol.Rule{
+				Validate: func(protocol.Channel) error {
+					validateCalls.Add(1)
+					return nil
+				},
+				Effect: func() {
+					text := ""
+					if a.Draft != nil {
+						text = a.Draft.Text
+					}
+					if text == "block" {
+						close(started)
+						<-release
+					}
+					ran <- channel + ":" + text
+				},
+			}
+		})
+	})
+
+	c1, _ := h.Connect(t)
+	c2, _ := h.Connect(t)
+	c3, _ := h.Connect(t, chanA, chanB)
+	t.Cleanup(unblock)
+	subA := c3.AttachSubscription(chanA)
+	subB := c3.AttachSubscription(chanB)
+
+	draftAction := func(text string) *ahptypes.ChatDraftChangedAction {
+		return &ahptypes.ChatDraftChangedAction{
+			Type:  ahptypes.ActionTypeChatDraftChanged,
+			Draft: &ahptypes.Message{Text: text, Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}},
+		}
+	}
+	waitRan := func() string {
+		t.Helper()
+		select {
+		case got := <-ran:
+			return got
+		case <-time.After(ahptest.WaitTimeout):
+			t.Fatal("timed out waiting for effect")
+			return ""
+		}
+	}
+
+	// 1. Block channel A's effect queue with action 1.
+	ahptest.Dispatch(t, c1, chanA, draftAction("block"))
+	env := next(t, subA)
+	require.Nil(t, env.RejectionReason)
+	select {
+	case <-started:
+	case <-time.After(ahptest.WaitTimeout):
+		t.Fatal("blocked effect did not start")
+	}
+
+	// 2. Queue action 2 behind action 1 on channel A.
+	ahptest.Dispatch(t, c2, chanA, draftAction("second"))
+	env = next(t, subA)
+	require.Nil(t, env.RejectionReason)
+
+	// 3. Channel B stays independent while channel A is blocked.
+	ahptest.Dispatch(t, c3, chanB, draftAction("b-small"))
+	env = next(t, subB)
+	require.Nil(t, env.RejectionReason)
+	assert.Equal(t, chanB+":b-small", waitRan())
+	require.NoError(t, c3.Ping(t.Context()))
+
+	// 4. Overflowing actions on channel B and channel A are rejected without
+	// invoking Validate or mutating channel state.
+	validatedBefore := validateCalls.Load()
+	largeDraft := strings.Repeat("x", 1500)
+
+	ahptest.Dispatch(t, c3, chanB, draftAction(largeDraft))
+	env = next(t, subB)
+	require.NotNil(t, env.RejectionReason)
+	assert.Contains(t, *env.RejectionReason, "effect queue byte budget")
+
+	ahptest.Dispatch(t, c3, chanA, draftAction(largeDraft))
+	env = next(t, subA)
+	require.NotNil(t, env.RejectionReason)
+	assert.Contains(t, *env.RejectionReason, "effect queue byte budget")
+
+	assert.Equal(t, validatedBefore, validateCalls.Load(), "rejected actions skip Validate")
+	h.Server.Hub().Do(func(*protocol.Tx) {
+		require.NotNil(t, noteA.state.Draft)
+		assert.Equal(t, "second", noteA.state.Draft.Text)
+		require.NotNil(t, noteB.state.Draft)
+		assert.Equal(t, "b-small", noteB.state.Draft.Text)
+	})
+
+	// 5. Unblock channel A; its accepted effects run in acceptance order.
+	unblock()
+	assert.Equal(t, chanA+":block", waitRan())
+	assert.Equal(t, chanA+":second", waitRan())
+	require.NoError(t, c1.Ping(t.Context()))
+	require.NoError(t, c2.Ping(t.Context()))
+
+	// 6. Capacity is reusable after completion.
+	ahptest.Dispatch(t, c3, chanB, draftAction(largeDraft))
+	env = next(t, subB)
+	require.Nil(t, env.RejectionReason)
+	assert.Equal(t, chanB+":"+largeDraft, waitRan())
 }
