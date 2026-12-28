@@ -6,12 +6,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
@@ -1226,4 +1228,456 @@ func TestTaskHandoffHTTPNoReplayAndRecovery(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "recovered", res.Output)
 	assert.Zero(t, taskStats(tasks).retained)
+}
+
+func TestTaskPollDelay(t *testing.T) {
+	const (
+		maxDurationMs = math.MaxInt64 / int64(time.Millisecond)
+		// 18446744073710 * 1e6 wraps uint64/int64 to a small positive duration (~448µs).
+		wrapSmallPositiveMs = int64(18446744073710)
+	)
+
+	t.Run("defaults when unset or nonpositive", func(t *testing.T) {
+		defaultClient := &taskClient{}
+		customClient := &taskClient{defaultPollInterval: 250 * time.Millisecond}
+
+		for _, tc := range []struct {
+			name string
+			task *taskData
+		}{
+			{name: "nil task", task: nil},
+			{name: "nil hint", task: &taskData{}},
+			{name: "zero", task: &taskData{PollIntervalMs: new(int64(0))}},
+			{name: "negative", task: &taskData{PollIntervalMs: new(int64(-1))}},
+			{name: "min int64", task: &taskData{PollIntervalMs: new(int64(math.MinInt64))}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Equal(t, defaultTaskPollInterval, defaultClient.pollDelay(tc.task))
+				assert.Equal(t, 250*time.Millisecond, customClient.pollDelay(tc.task))
+			})
+		}
+	})
+
+	t.Run("positive hints including boundary and overflow", func(t *testing.T) {
+		c := &taskClient{}
+		for _, tc := range []struct {
+			name string
+			ms   int64
+			want time.Duration
+		}{
+			{name: "one ms", ms: 1, want: time.Millisecond},
+			{name: "normal", ms: 2500, want: 2500 * time.Millisecond},
+			{name: "max representable ms", ms: maxDurationMs, want: time.Duration(maxDurationMs) * time.Millisecond},
+			{name: "max representable ms plus one", ms: maxDurationMs + 1, want: time.Duration(math.MaxInt64)},
+			{name: "wrap to small positive", ms: wrapSmallPositiveMs, want: time.Duration(math.MaxInt64)},
+			{name: "max int64", ms: math.MaxInt64, want: time.Duration(math.MaxInt64)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got := c.pollDelay(&taskData{PollIntervalMs: new(tc.ms)})
+				assert.Equal(t, tc.want, got)
+			})
+		}
+	})
+}
+
+func TestTaskDeadline(t *testing.T) {
+	const (
+		maxDurationMs       = math.MaxInt64 / int64(time.Millisecond)
+		wrapSmallPositiveMs = int64(18446744073710)
+	)
+
+	t.Run("unset, nonpositive, or invalid createdAt", func(t *testing.T) {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		for _, tc := range []struct {
+			name string
+			task *taskData
+		}{
+			{name: "nil task", task: nil},
+			{name: "nil ttl", task: &taskData{CreatedAt: now}},
+			{name: "zero ttl", task: &taskData{CreatedAt: now, TTLMs: new(int64(0))}},
+			{name: "negative ttl", task: &taskData{CreatedAt: now, TTLMs: new(int64(-1))}},
+			{name: "min int64 ttl", task: &taskData{CreatedAt: now, TTLMs: new(int64(math.MinInt64))}},
+			{name: "empty createdAt", task: &taskData{TTLMs: new(int64(1000))}},
+			{name: "invalid createdAt", task: &taskData{CreatedAt: "not-a-timestamp", TTLMs: new(int64(1000))}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				deadline, ok := taskDeadline(tc.task)
+				assert.False(t, ok)
+				assert.True(t, deadline.IsZero())
+			})
+		}
+	})
+
+	t.Run("normal, boundary, and oversized TTLs", func(t *testing.T) {
+		createdAtStr := "2026-01-02T03:04:05.678901234Z"
+		createdAt, err := time.Parse(time.RFC3339Nano, createdAtStr)
+		require.NoError(t, err)
+
+		maxBoundary := createdAt.Add(time.Duration(maxDurationMs) * time.Millisecond)
+
+		for _, tc := range []struct {
+			name string
+			ms   int64
+			want time.Time
+		}{
+			{
+				name: "normal with subsecond carry",
+				ms:   500,
+				want: createdAt.Add(500 * time.Millisecond),
+			},
+			{
+				name: "max representable duration ms",
+				ms:   maxDurationMs,
+				want: maxBoundary,
+			},
+			{
+				name: "max representable duration ms plus one",
+				ms:   maxDurationMs + 1,
+				want: maxBoundary.Add(time.Millisecond),
+			},
+			{
+				name: "wrap to small positive",
+				ms:   wrapSmallPositiveMs,
+				want: time.Unix(createdAt.Unix()+wrapSmallPositiveMs/1000, int64(createdAt.Nanosecond())+(wrapSmallPositiveMs%1000)*int64(time.Millisecond)).UTC(),
+			},
+			{
+				name: "max int64",
+				ms:   math.MaxInt64,
+				want: time.Unix(createdAt.Unix()+math.MaxInt64/1000, int64(createdAt.Nanosecond())+(math.MaxInt64%1000)*int64(time.Millisecond)).UTC(),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := taskDeadline(&taskData{CreatedAt: createdAtStr, TTLMs: new(tc.ms)})
+				require.True(t, ok)
+				assert.True(t, got.Equal(tc.want), "got %v, want %v", got, tc.want)
+				assert.True(t, got.After(createdAt))
+			})
+		}
+
+		// Oversized TTL with a very old createdAt still does not spuriously expire.
+		oldDeadline, ok := taskDeadline(&taskData{
+			CreatedAt: "1700-01-01T00:00:00Z",
+			TTLMs:     new(int64(math.MaxInt64)),
+		})
+		require.True(t, ok)
+		assert.True(t, oldDeadline.After(time.Now()))
+	})
+
+	t.Run("withTaskDeadline preserves caller deadline and handles oversized TTL", func(t *testing.T) {
+		task := &taskData{
+			CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+			TTLMs:     new(int64(math.MaxInt64)),
+		}
+
+		callerCtx, callerCancel := context.WithTimeout(t.Context(), time.Second)
+		defer callerCancel()
+		callerDeadline, _ := callerCtx.Deadline()
+
+		derived, cancel, hasTTL := withTaskDeadline(callerCtx, task)
+		defer cancel()
+		assert.False(t, hasTTL)
+		gotDeadline, ok := derived.Deadline()
+		require.True(t, ok)
+		assert.Equal(t, callerDeadline, gotDeadline)
+
+		// Without a caller deadline, oversized TTL sets a non-expired far-future deadline.
+		_, hasCallerDeadline := t.Context().Deadline()
+		require.False(t, hasCallerDeadline)
+		noDeadlineCtx, noDeadlineCancel, hasTTL := withTaskDeadline(t.Context(), task)
+		defer noDeadlineCancel()
+		assert.True(t, hasTTL)
+		require.NoError(t, noDeadlineCtx.Err())
+		farDeadline, ok := noDeadlineCtx.Deadline()
+		require.True(t, ok)
+		assert.True(t, farDeadline.After(time.Now().Add(time.Hour)))
+	})
+}
+
+func TestTasksTimingHintOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			maxInt64            = int64(math.MaxInt64)
+			maxDurationMs       = maxInt64 / int64(time.Millisecond)
+			wrapSmallPositiveMs = int64(18446744073710)
+		)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		clientTransport, serverTransport := gomcp.NewInMemoryTransports()
+		serverConn, err := serverTransport.Connect(ctx)
+		require.NoError(t, err)
+
+		var (
+			mu        sync.Mutex
+			getCounts = make(map[string]int)
+			cancelled = make(map[string]chan struct{})
+			serverWG  sync.WaitGroup
+		)
+		defer func() {
+			cancel()
+			_ = serverConn.Close()
+			serverWG.Wait()
+		}()
+		recordGet := func(taskID string) int {
+			mu.Lock()
+			defer mu.Unlock()
+			getCounts[taskID]++
+			return getCounts[taskID]
+		}
+		getCount := func(taskID string) int {
+			mu.Lock()
+			defer mu.Unlock()
+			return getCounts[taskID]
+		}
+		cancelCh := func(taskID string) chan struct{} {
+			mu.Lock()
+			defer mu.Unlock()
+			ch, ok := cancelled[taskID]
+			if !ok {
+				ch = make(chan struct{})
+				cancelled[taskID] = ch
+			}
+			return ch
+		}
+
+		serverWG.Go(func() {
+			for {
+				msg, err := serverConn.Read(ctx)
+				if err != nil {
+					return
+				}
+				req, ok := msg.(*jsonrpc.Request)
+				if !ok || !req.IsCall() {
+					continue
+				}
+				reply := func(result any) {
+					raw, _ := json.Marshal(result)
+					_ = serverConn.Write(ctx, &jsonrpc.Response{ID: req.ID, Result: raw})
+				}
+				now := time.Now().UTC().Format(time.RFC3339Nano)
+				switch req.Method {
+				case "server/discover":
+					reply(map[string]any{
+						"resultType":        "complete",
+						"supportedVersions": []string{"2026-07-28"},
+						"serverInfo":        map[string]any{"name": "test-timing-overflow", "version": "1.0.0"},
+						"capabilities": map[string]any{
+							"tools":      map[string]any{},
+							"extensions": map[string]any{tasksExtension: map[string]any{}},
+						},
+					})
+				case "initialize":
+					reply(map[string]any{
+						"protocolVersion": "2026-07-28",
+						"serverInfo":      map[string]any{"name": "test-timing-overflow", "version": "1.0.0"},
+						"capabilities": map[string]any{
+							"tools":      map[string]any{},
+							"extensions": map[string]any{tasksExtension: map[string]any{}},
+						},
+					})
+				case "tools/call":
+					var p struct {
+						Name string `json:"name"`
+					}
+					_ = json.Unmarshal(req.Params, &p)
+					switch p.Name {
+					case "oversized_ttl_boundary":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-ttl-boundary",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxDurationMs + 1,
+							"pollIntervalMs": 5,
+						})
+					case "oversized_ttl_max":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-ttl-max",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxInt64,
+							"pollIntervalMs": 5,
+						})
+					case "oversized_poll_boundary":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-poll-boundary",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          nil,
+							"pollIntervalMs": maxDurationMs + 1,
+						})
+					case "oversized_poll_wrap_positive":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-poll-wrap-pos",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxInt64,
+							"pollIntervalMs": wrapSmallPositiveMs,
+						})
+					case "oversized_poll_short_ttl":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-poll-short-ttl",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          30,
+							"pollIntervalMs": maxInt64,
+						})
+					case "initially_terminal_oversized":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-terminal-oversized",
+							"status":         "completed",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxInt64,
+							"pollIntervalMs": maxInt64,
+						})
+					case "dynamic_poll_oversized":
+						reply(map[string]any{
+							"resultType":     "task",
+							"taskId":         "task-dynamic-poll",
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxInt64,
+							"pollIntervalMs": 5,
+						})
+					}
+				case "tasks/get":
+					var p struct {
+						TaskID string `json:"taskId"`
+					}
+					_ = json.Unmarshal(req.Params, &p)
+					n := recordGet(p.TaskID)
+					if p.TaskID == "task-dynamic-poll" && n == 1 {
+						reply(map[string]any{
+							"resultType":     "complete",
+							"taskId":         p.TaskID,
+							"status":         "working",
+							"createdAt":      now,
+							"lastUpdatedAt":  now,
+							"ttlMs":          maxInt64,
+							"pollIntervalMs": maxInt64,
+						})
+					} else {
+						// Return a terminal result on expected final polls and on any unexpected
+						// poll so an immediate-poll regression fails promptly instead of spinning.
+						reply(map[string]any{
+							"resultType":    "complete",
+							"taskId":        p.TaskID,
+							"status":        "completed",
+							"createdAt":     now,
+							"lastUpdatedAt": now,
+							"ttlMs":         maxInt64,
+							"result": map[string]any{
+								"content": []any{map[string]any{"type": "text", "text": fmt.Sprintf("%s:%d", p.TaskID, n)}},
+							},
+						})
+					}
+				case "tasks/cancel":
+					var p struct {
+						TaskID string `json:"taskId"`
+					}
+					_ = json.Unmarshal(req.Params, &p)
+					ch := cancelCh(p.TaskID)
+					select {
+					case <-ch:
+					default:
+						close(ch)
+					}
+					reply(map[string]any{"resultType": "complete"})
+				}
+			}
+		})
+
+		opts := &gomcp.ClientOptions{Capabilities: &gomcp.ClientCapabilities{}}
+		opts.Capabilities.AddExtension(tasksExtension, nil)
+		client := gomcp.NewClient(&gomcp.Implementation{Name: "test", Version: "1.0.0"}, opts)
+		tasks, err := newTaskClient(client)
+		require.NoError(t, err)
+
+		session, err := client.Connect(ctx, &taskTransport{Transport: clientTransport, tasks: tasks}, nil)
+		require.NoError(t, err)
+		defer func() { _ = session.Close() }()
+
+		sc := &sessionClient{
+			session:           session,
+			tasks:             tasks,
+			experimentalTasks: true,
+		}
+
+		// 1. Oversized TTLs must not wrap into spurious expiry.
+		for _, tc := range []struct {
+			tool   string
+			taskID string
+		}{
+			{tool: "oversized_ttl_boundary", taskID: "task-ttl-boundary"},
+			{tool: "oversized_ttl_max", taskID: "task-ttl-max"},
+		} {
+			res, err := sc.CallTool(ctx, &gomcp.CallToolParams{Name: tc.tool})
+			require.NoError(t, err, tc.tool)
+			require.Len(t, res.Content, 1)
+			assert.Equal(t, tc.taskID+":1", res.Content[0].(*gomcp.TextContent).Text)
+		}
+
+		// 2. Oversized pollIntervalMs must not wrap into immediate polling and must respect caller timeout + cancel.
+		for _, tc := range []struct {
+			tool   string
+			taskID string
+		}{
+			{tool: "oversized_poll_boundary", taskID: "task-poll-boundary"},
+			{tool: "oversized_poll_wrap_positive", taskID: "task-poll-wrap-pos"},
+		} {
+			ch := cancelCh(tc.taskID)
+			callCtx, callCancel := context.WithTimeout(ctx, time.Hour)
+			_, err := sc.CallTool(callCtx, &gomcp.CallToolParams{Name: tc.tool})
+			callCancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded, tc.tool)
+			assert.Zero(t, getCount(tc.taskID), "oversized pollIntervalMs must not trigger immediate polls (%s)", tc.tool)
+			select {
+			case <-ch:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for best-effort cancel of %s", tc.taskID)
+			}
+		}
+
+		// 3. Oversized pollIntervalMs with a short TTL still expires at the TTL without polling.
+		_, err = sc.CallTool(ctx, &gomcp.CallToolParams{Name: "oversized_poll_short_ttl"})
+		require.ErrorContains(t, err, "expired after TTL")
+		assert.True(t, isTaskExecutionError(err))
+		assert.Zero(t, getCount("task-poll-short-ttl"))
+
+		// 4. Initially terminal task retrieves immediately even with oversized pollIntervalMs and TTLMs.
+		termStart := time.Now()
+		termCtx, termCancel := context.WithTimeout(ctx, time.Second)
+		res, err := sc.CallTool(termCtx, &gomcp.CallToolParams{Name: "initially_terminal_oversized"})
+		termCancel()
+		require.NoError(t, err)
+		assert.Equal(t, termStart, time.Now())
+		require.Len(t, res.Content, 1)
+		assert.Equal(t, "task-terminal-oversized:1", res.Content[0].(*gomcp.TextContent).Text)
+
+		// 5. Dynamic pollIntervalMs update to an oversized hint stops further immediate polls.
+		dynCancelCh := cancelCh("task-dynamic-poll")
+		dynCtx, dynCancel := context.WithTimeout(ctx, time.Hour)
+		_, err = sc.CallTool(dynCtx, &gomcp.CallToolParams{Name: "dynamic_poll_oversized"})
+		dynCancel()
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, 1, getCount("task-dynamic-poll"))
+		select {
+		case <-dynCancelCh:
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for best-effort cancel of task-dynamic-poll")
+		}
+	})
 }
