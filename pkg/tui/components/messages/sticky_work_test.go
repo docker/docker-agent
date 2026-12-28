@@ -106,7 +106,7 @@ func TestStickyWorkResizeAndBottomReserve(t *testing.T) {
 		m.SetSize(64, height)
 		m.View()
 		require.False(t, m.userHasScrolled)
-		require.Equal(t, m.totalHeight+m.bottomSlack, m.scrollOffset+m.bodyHeight(), "last canonical row stays reachable")
+		require.Equal(t, m.totalHeight+m.slack.lines, m.scrollOffset+m.bodyHeight(), "last canonical row stays reachable")
 		require.Equal(t, max(0, m.totalScrollableHeight()-height), m.scrollOffset)
 		before := m.scrollOffset
 		m.View()
