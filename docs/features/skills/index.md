@@ -353,8 +353,9 @@ filter (the skill explicitly asked for them).
 
 When a referenced toolset and an inherited one both provide a tool with the
 same name, the skill's version is used. A toolset that takes more than 30
-seconds to start (e.g. a RAG source being indexed) is skipped until it is
-ready; it keeps starting in the background.
+seconds to start (e.g. a RAG source being indexed, or an MCP server waiting
+for you to sign in) is skipped until it is ready; it keeps starting in the
+background. Canceling the run also cancels a pending sign-in.
 
 ```yaml
 toolsets:

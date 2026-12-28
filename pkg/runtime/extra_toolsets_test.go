@@ -227,3 +227,64 @@ func TestExtraToolsetSlowStart(t *testing.T) {
 		})
 	}
 }
+
+// signInExtra waits for the user like an MCP server's unmanaged OAuth flow: it
+// gives up as soon as the context passed to Start ends.
+type signInExtra struct {
+	authorized chan struct{}
+	starts     atomic.Int32
+}
+
+func (s *signInExtra) Start(ctx context.Context) error {
+	s.starts.Add(1)
+	select {
+	case <-s.authorized:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (*signInExtra) Stop(context.Context) error { return nil }
+func (*signInExtra) Tools(context.Context) ([]tools.Tool, error) {
+	return []tools.Tool{{Name: "issues"}}, nil
+}
+
+func TestExtraToolsetSignInOutlivesStartBudget(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, root := newExtraToolsRuntime(t)
+		signIn := &signInExtra{authorized: make(chan struct{})}
+		sess := session.New(session.WithExtraToolSets([]tools.ToolSet{tools.NewStartable(signIn)}))
+		time.AfterFunc(tools.DefaultStartTimeout+time.Minute, func() { close(signIn.authorized) })
+
+		begin := time.Now()
+		assert.Empty(t, r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil))
+		assert.Equal(t, tools.DefaultStartTimeout, time.Since(begin))
+
+		<-signIn.authorized
+		synctest.Wait()
+		assert.Equal(t, []string{"issues"}, toolNames(r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil)))
+		assert.EqualValues(t, 1, signIn.starts.Load(), "the pending sign-in must complete, not restart")
+	})
+}
+
+func TestExtraToolsetSignInEndsWithCanceledRun(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, root := newExtraToolsRuntime(t)
+		signIn := &signInExtra{authorized: make(chan struct{})}
+		managed := tools.NewStartable(signIn)
+		sess := session.New(session.WithExtraToolSets([]tools.ToolSet{managed}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		assert.Empty(t, r.toolsets.skillSubSessionTools(ctx, sess, root, nil))
+		_, inFlight := managed.TryState()
+		assert.True(t, inFlight, "the sign-in must still be pending after the budget")
+
+		cancel()
+		synctest.Wait()
+		_, inFlight = managed.TryState()
+		assert.False(t, inFlight, "canceling the run must end the sign-in")
+	})
+}

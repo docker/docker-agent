@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"sync"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -63,17 +64,32 @@ func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slo
 	return managed.Start(ctx)
 }
 
-// startBounded waits as long as an agent toolset would: some starts (RAG
-// indexing) ignore the caller's cancellation and can last many minutes.
+// startBounded waits as long as an agent toolset would, but bounds only the
+// wait: the start keeps the caller's context, because an OAuth sign-in lasts
+// until that context ends and the user may need more than the budget.
 func startBounded(ctx context.Context, ts *tools.StartableToolSet) error {
-	started, err := ts.TryStartWithTimeout(ctx, tools.DefaultStartTimeout)
-	switch {
-	case ctx.Err() != nil && !started:
+	type result struct {
+		started bool
+		err     error
+	}
+	done := make(chan result, 1) // buffered so a late send never blocks
+	go func() {
+		started, err := ts.TryStart(ctx)
+		done <- result{started, err}
+	}()
+
+	budget := time.NewTimer(tools.DefaultStartTimeout)
+	defer budget.Stop()
+	select {
+	case <-ctx.Done():
 		return ctx.Err()
-	case errors.Is(err, context.DeadlineExceeded), err == nil && !started:
+	case <-budget.C:
 		return errExtraToolsetStarting
-	default:
-		return err
+	case res := <-done:
+		if res.err == nil && !res.started {
+			return errExtraToolsetStarting
+		}
+		return res.err
 	}
 }
 
