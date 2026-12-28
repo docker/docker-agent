@@ -129,7 +129,7 @@ func SidebarDragImageMask(page Page) image.Rectangle {
 	if clipped == 0 {
 		return image.Rectangle{}
 	}
-	sl := p.appliedLayout
+	sl := p.layout.applied
 	right := styles.AppPadding + sl.chatStartX + sl.chatWidth
 	return image.Rect(right, 0, right+clipped, sl.chatHeight)
 }
@@ -158,7 +158,7 @@ func CancelSidebarDrag(page Page) tea.Cmd {
 }
 
 func (p *chatPage) startSidebarDrag(x int) {
-	p.sidebarResize.start(x, p.appliedLayout.sidebarWidth)
+	p.sidebarResize.start(x, p.layout.applied.sidebarWidth)
 }
 
 func (p *chatPage) sidebarDropWidth(x int, sl sidebarLayout) int {
@@ -175,7 +175,7 @@ func (p *chatPage) finishSidebarDrag(width int) tea.Cmd {
 		p.sidebar.SetCollapsed(true)
 		toggle = core.CmdHandler(msgtypes.ToggleSidebarMsg{})
 	}
-	return tea.Batch(p.SetSize(p.width, p.height), toggle)
+	return tea.Batch(p.SetSize(p.layout.width, p.layout.height), toggle)
 }
 
 func (p *chatPage) updateSidebarGrip(x, y int) tea.Cmd {
@@ -208,7 +208,7 @@ func (p *chatPage) renderSidebarHandle(height int) string {
 	}
 
 	expandGlyph, collapseGlyph := "«", "»"
-	if p.layoutSettings.SidebarPosition == msgtypes.SidebarLeft {
+	if p.layout.settings.SidebarPosition == msgtypes.SidebarLeft {
 		expandGlyph, collapseGlyph = "»", "«"
 	}
 	glyph := collapseGlyph
@@ -219,7 +219,7 @@ func (p *chatPage) renderSidebarHandle(height int) string {
 	start, end := sidebarGripRows(height)
 	var opacity float64
 	if !p.sidebarResize.isDragging() {
-		if p.layoutSettings.SidebarPosition == msgtypes.SidebarLeft {
+		if p.layout.settings.SidebarPosition == msgtypes.SidebarLeft {
 			opacity = p.sidebar.ScrollbarOpacity()
 		} else {
 			opacity = p.messages.ScrollbarOpacity()

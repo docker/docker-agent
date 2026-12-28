@@ -36,106 +36,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/styles"
 )
 
-const (
-	// minWindowWidth is the threshold below which sidebar switches to horizontal mode
-	minWindowWidth = 120
-	// toggleColumnWidth is the width of the sidebar toggle/resize handle column
-	toggleColumnWidth = 1
-	// appPaddingHorizontal is total horizontal padding from AppStyle (left + right)
-	appPaddingHorizontal = 2 * styles.AppPadding
-)
-
-// sidebarLayoutMode represents how the sidebar is displayed
-type sidebarLayoutMode int
-
-const (
-	// sidebarVertical: wide window, sidebar beside the chat (left or right)
-	sidebarVertical sidebarLayoutMode = iota
-	// sidebarCollapsed: wide window but user collapsed sidebar, shown at top with toggle
-	sidebarCollapsed
-	// sidebarCollapsedNarrow: narrow window or forced band position, shown without toggle
-	sidebarCollapsedNarrow
-)
-
-// sidebarLayout holds computed layout values for the current frame.
-// Computing this once per update avoids repeating calculations across View, SetSize, and input handlers.
-type sidebarLayout struct {
-	mode          sidebarLayoutMode
-	sidebarOnLeft bool // vertical mode: sidebar sits left of the chat
-	bandAtBottom  bool // collapsed modes: band sits below the chat instead of above
-	innerWidth    int  // window width minus app padding
-	chatWidth     int  // width available for chat/messages
-	chatStartX    int  // X coordinate where the chat area starts (relative to innerWidth)
-	sidebarWidth  int  // actual sidebar width (varies by mode)
-	sidebarStartX int  // X coordinate where sidebar content starts (relative to innerWidth)
-	handleX       int  // X coordinate of resize handle column (only valid in vertical mode)
-	chatHeight    int  // height available for chat area
-	sidebarHeight int  // height of sidebar
-}
-
-// dividerX uses the same column for layout and resize previews. A zero
-// width has no vertical divider, so preview collapse at the nearest edge.
-func (l sidebarLayout) dividerX(width int) int {
-	if l.sidebarOnLeft {
-		return max(0, width-toggleColumnWidth)
-	}
-	return min(l.innerWidth-1, l.innerWidth-width)
-}
-
-// isOnHandle returns true if adjustedX (already adjusted for app padding) is on the resize handle.
-func (l sidebarLayout) isOnHandle(adjustedX int) bool {
-	return l.mode == sidebarVertical && adjustedX == l.handleX
-}
-
-// isInSidebar returns true if adjustedX is within the sidebar area.
-func (l sidebarLayout) isInSidebar(adjustedX int) bool {
-	if l.mode != sidebarVertical {
-		return false
-	}
-	if l.sidebarOnLeft {
-		return adjustedX < l.handleX
-	}
-	return adjustedX >= l.sidebarStartX
-}
-
-// bandY returns the Y coordinate where the collapsed band starts.
-func (l sidebarLayout) bandY() int {
-	if l.bandAtBottom {
-		return l.chatHeight
-	}
-	return 0
-}
-
-// isInBand returns true if y falls within the collapsed sidebar band.
-func (l sidebarLayout) isInBand(y int) bool {
-	if l.mode == sidebarVertical {
-		return false
-	}
-	return y >= l.bandY() && y < l.bandY()+l.sidebarHeight
-}
-
-// bandContentY converts a screen Y coordinate to a Y coordinate relative to
-// the band content. A bottom band renders its divider on the first line, so
-// the content starts one line lower.
-func (l sidebarLayout) bandContentY(y int) int {
-	contentY := y - l.bandY()
-	if l.bandAtBottom {
-		contentY--
-	}
-	return contentY
-}
-
-// showToggle returns true if a toggle glyph should be shown.
-func (l sidebarLayout) showToggle() bool {
-	return l.mode == sidebarVertical || l.mode == sidebarCollapsed
-}
-
-// SidebarSettings holds the sidebar display settings that should persist across session changes.
-type SidebarSettings struct {
-	Collapsed      bool
-	PreferredWidth int
-}
-
 // Page represents the main chat content area (messages + sidebar).
 // The editor and resize handle are owned by the parent (tui.Model).
 type Page interface {
@@ -197,25 +97,13 @@ type Page interface {
 	ActiveContextUsage() (used, limit int64, known bool)
 }
 
-func (p *chatPage) ActiveContextUsage() (used, limit int64, known bool) {
-	return p.sidebar.ActiveContextUsage()
-}
-
-func (p *chatPage) VisualGeneration() uint64 { return p.messages.VisualGeneration() }
-func (p *chatPage) SidebarVisualGeneration() uint64 {
-	return p.sidebar.VisualGeneration() + p.sidebarResize.generation()
-}
-
 // chatPage implements Page
-//
-//nolint:gocritic // Methods above stay near the layout types they use.
 type chatPage struct {
 	onRunStart    func()
 	onRunCancel   func()
 	onRunFinish   func(string)
 	toolRenderers *tool.Registry
 	ar            *animation.Runtime
-	width, height int
 
 	// Components
 	sidebar  sidebar.Model
@@ -228,11 +116,8 @@ type chatPage struct {
 	// State
 	working bool
 	// workStartedAt is when the current turn began; it feeds the Work header duration.
-	workStartedAt  time.Time
-	leanMode       bool
-	hideSidebar    bool
-	layoutSettings msgtypes.LayoutSettings
-	sendMode       msgtypes.SendMode
+	workStartedAt time.Time
+	sendMode      msgtypes.SendMode
 
 	msgCancel       context.CancelFunc
 	cancel          context.CancelFunc
@@ -296,83 +181,16 @@ type chatPage struct {
 	commandParser *commands.Parser
 
 	sidebarResize sidebarResize
-
-	// appliedLayout is the layout geometry last pushed to child components by
-	// SetSize. Update compares it against the live layout to catch silent
-	// shifts (e.g. the collapsed sidebar band growing when async startup info
-	// arrives) that would otherwise leave mouse hit-testing offset.
-	appliedLayout sidebarLayout
+	layout        layoutState
 }
 
-// sidebarHidden reports whether the sidebar should be omitted entirely from
-// layout and rendering (lean mode or explicit --sidebar=false).
-func (p *chatPage) sidebarHidden() bool {
-	return p.leanMode || p.hideSidebar
+func (p *chatPage) ActiveContextUsage() (used, limit int64, known bool) {
+	return p.sidebar.ActiveContextUsage()
 }
 
-// computeSidebarLayout calculates the layout based on current state.
-func (p *chatPage) computeSidebarLayout() sidebarLayout {
-	innerWidth := p.width - appPaddingHorizontal
-
-	// No sidebar at all (lean mode or hideSidebar): chat fills the area.
-	if p.sidebarHidden() {
-		return sidebarLayout{
-			mode:       sidebarCollapsedNarrow,
-			innerWidth: innerWidth,
-			chatWidth:  innerWidth,
-			chatHeight: max(1, p.height),
-		}
-	}
-
-	position := p.layoutSettings.SidebarPosition
-	sideBySide := position == msgtypes.SidebarLeft || position == "" || position == msgtypes.SidebarRight
-
-	var mode sidebarLayoutMode
-	switch {
-	case sideBySide && p.width >= minWindowWidth && !p.sidebar.IsCollapsed():
-		mode = sidebarVertical
-	case sideBySide && p.width >= minWindowWidth:
-		mode = sidebarCollapsed
-	default:
-		mode = sidebarCollapsedNarrow
-	}
-
-	l := sidebarLayout{
-		mode:          mode,
-		innerWidth:    innerWidth,
-		sidebarOnLeft: position == msgtypes.SidebarLeft,
-		bandAtBottom:  position == msgtypes.SidebarBottom,
-	}
-
-	switch mode {
-	case sidebarVertical:
-		width := p.sidebarResize.previewWidth(p.sidebar.GetPreferredWidth())
-		l.sidebarWidth = p.sidebar.ClampWidth(width, innerWidth)
-		l.chatWidth = max(1, innerWidth-l.sidebarWidth)
-		l.handleX = l.dividerX(l.sidebarWidth)
-		if l.sidebarOnLeft {
-			l.sidebarStartX = 0
-			l.chatStartX = l.sidebarWidth
-		} else {
-			l.sidebarStartX = l.chatWidth + toggleColumnWidth
-		}
-		l.chatHeight = max(1, p.height)
-		l.sidebarHeight = l.chatHeight
-
-	case sidebarCollapsed:
-		l.sidebarWidth = innerWidth - toggleColumnWidth
-		l.chatWidth = innerWidth
-		l.sidebarHeight = p.sidebar.CollapsedHeight(l.sidebarWidth)
-		l.chatHeight = max(1, p.height-l.sidebarHeight)
-
-	case sidebarCollapsedNarrow:
-		l.sidebarWidth = innerWidth
-		l.chatWidth = innerWidth
-		l.sidebarHeight = p.sidebar.CollapsedHeight(l.sidebarWidth)
-		l.chatHeight = max(1, p.height-l.sidebarHeight)
-	}
-
-	return l
+func (p *chatPage) VisualGeneration() uint64 { return p.messages.VisualGeneration() }
+func (p *chatPage) SidebarVisualGeneration() uint64 {
+	return p.sidebar.VisualGeneration() + p.sidebarResize.generation()
 }
 
 // KeyMap defines key bindings for the chat page
@@ -465,7 +283,7 @@ func (p *chatPage) startedRun() {
 // WithLeanMode creates a lean chat page with no sidebar.
 func WithLeanMode() PageOption {
 	return func(p *chatPage) {
-		p.leanMode = true
+		p.layout.leanMode = true
 	}
 }
 
@@ -473,7 +291,7 @@ func WithLeanMode() PageOption {
 // The sidebar cannot be re-shown via the TUI.
 func WithHideSidebar() PageOption {
 	return func(p *chatPage) {
-		p.hideSidebar = true
+		p.layout.hideSidebar = true
 		p.keyMap.ToggleSidebar.SetEnabled(false)
 	}
 }
@@ -507,11 +325,7 @@ func WithCommandParser(p *commands.Parser) PageOption {
 // section spacing, section visibility, agent info mode, and agent filtering).
 func WithLayoutSettings(settings msgtypes.LayoutSettings) PageOption {
 	return func(p *chatPage) {
-		p.layoutSettings = settings
-		p.sidebar.SetSectionVisibility(sectionVisibility(settings))
-		p.sidebar.SetSectionGap(settings.SectionSpacing.BlankLines())
-		p.sidebar.SetAgentInfoMode(agentInfoMode(settings.SidebarInfoMode))
-		p.sidebar.SetActiveAgentsOnly(settings.ActiveAgentsOnly)
+		p.layout.applySettings(settings, p.sidebar)
 	}
 }
 
@@ -527,27 +341,6 @@ func WithInterruptMode(mode msgtypes.InterruptMode) PageOption {
 	return func(p *chatPage) {
 		p.interruptMode = mode
 	}
-}
-
-// sectionVisibility maps layout settings to the sidebar's visibility config.
-func sectionVisibility(settings msgtypes.LayoutSettings) sidebar.SectionVisibility {
-	return sidebar.SectionVisibility{
-		ShowPlans:       settings.ShowPlans,
-		HideSessionPath: settings.HideSessionPath,
-		HideUsage:       settings.HideUsage,
-		HideAgents:      settings.HideAgents,
-		HideTools:       settings.HideTools,
-		HideTodos:       settings.HideTodos,
-	}
-}
-
-// agentInfoMode maps the layout's sidebar info mode to the sidebar's
-// agent-roster renderer selection; empty/unknown values fall back to compact.
-func agentInfoMode(mode msgtypes.SidebarInfoMode) sidebar.AgentInfoMode {
-	if msgtypes.ParseSidebarInfoMode(string(mode)) == msgtypes.InfoModeDetailed {
-		return sidebar.AgentInfoDetailed
-	}
-	return sidebar.AgentInfoCompact
 }
 
 // Init initializes the chat page
@@ -623,18 +416,6 @@ func (p *chatPage) UpdateEffects(msg tea.Msg) (Page, Effects) {
 	}
 	effects.Visible = cmd
 	return model.(Page), effects
-}
-
-// relayoutIfNeeded reapplies the current geometry when the computed layout no
-// longer matches the one last pushed to child components.
-func (p *chatPage) relayoutIfNeeded() tea.Cmd {
-	if p.width <= 0 || p.height <= 0 {
-		return nil
-	}
-	if p.computeSidebarLayout() == p.appliedLayout {
-		return nil
-	}
-	return p.SetSize(p.width, p.height)
 }
 
 func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
@@ -1000,12 +781,12 @@ func (p *chatPage) View() string {
 
 	case sidebarCollapsed, sidebarCollapsedNarrow:
 		switch {
-		case p.leanMode:
+		case p.layout.leanMode:
 			// Lean mode: no sidebar header, no fixed height
 			bodyContent = styles.ChatStyle.
 				Width(sl.innerWidth).
 				Render(messagesView)
-		case p.hideSidebar:
+		case p.layout.hideSidebar:
 			// Sidebar hidden: chat fills the full height, no sidebar header.
 			bodyContent = styles.ChatStyle.
 				Height(sl.chatHeight).
@@ -1026,14 +807,10 @@ func (p *chatPage) View() string {
 	}
 
 	appStyle := styles.AppStyle
-	if !p.leanMode {
-		appStyle = appStyle.Height(p.height)
+	if !p.layout.leanMode {
+		appStyle = appStyle.Height(p.layout.height)
 	}
 	return appStyle.Render(bodyContent)
-}
-
-func (p *chatPage) SetSize(width, height int) tea.Cmd {
-	return p.setSize(width, height, false)
 }
 
 type scrollbarPointer interface {
@@ -1059,64 +836,6 @@ func (p *chatPage) ClearScrollbarPointer() {
 	if owner, ok := p.sidebar.(scrollbarPointer); ok {
 		owner.ClearScrollbarPointer()
 	}
-}
-
-func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
-	p.width = width
-	p.height = height
-
-	var cmds []tea.Cmd
-
-	// Compute layout once and use it for all sizing
-	sl := p.computeSidebarLayout()
-	old := p.appliedLayout
-	if sl != old {
-		ResetBanner(p)
-	}
-	if !fromSidebarDrag && sl != old && (sl.mode != sidebarVertical || sl.chatHeight != old.chatHeight ||
-		p.sidebarResize.isDragging() || (sl.sidebarOnLeft == old.sidebarOnLeft && sl.handleX != old.handleX)) {
-		p.sidebarResize.cancel()
-		p.sidebarResize.resetGrip()
-		sl = p.computeSidebarLayout()
-	}
-	p.appliedLayout = sl
-
-	switch sl.mode {
-	case sidebarVertical:
-		p.sidebar.SetMode(sidebar.ModeVertical)
-		p.sidebar.SetMirroredPadding(sl.sidebarOnLeft)
-		cmds = append(cmds,
-			p.sidebar.SetSize(sl.sidebarWidth-toggleColumnWidth, sl.chatHeight),
-			p.sidebar.SetPosition(styles.AppPadding+sl.sidebarStartX, 0),
-			p.messages.SetPosition(styles.AppPadding+sl.chatStartX, 0),
-		)
-	case sidebarCollapsed, sidebarCollapsedNarrow:
-		p.sidebar.SetMode(sidebar.ModeCollapsed)
-		p.sidebar.SetMirroredPadding(false)
-		messagesY := sl.sidebarHeight
-		if sl.bandAtBottom {
-			messagesY = 0
-		}
-		cmds = append(cmds,
-			p.sidebar.SetSize(sl.sidebarWidth, sl.sidebarHeight),
-			p.sidebar.SetPosition(styles.AppPadding, sl.bandY()),
-			p.messages.SetPosition(styles.AppPadding, messagesY),
-		)
-	}
-
-	if !p.sidebarResize.isDragging() {
-		cmds = append(cmds, p.messages.SetSize(sl.chatWidth, sl.chatHeight))
-	}
-	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(sl) {
-		p.cancelBanner()
-	}
-
-	return tea.Batch(cmds...)
-}
-
-// GetSize returns the current dimensions
-func (p *chatPage) GetSize() (width, height int) {
-	return p.width, p.height
 }
 
 // Bindings returns key bindings for the chat page
@@ -1527,33 +1246,6 @@ func (p *chatPage) SetSessionStarred(starred bool) {
 
 func (p *chatPage) SetTitleRegenerating(regenerating bool) tea.Cmd {
 	return p.sidebar.SetTitleRegenerating(regenerating)
-}
-
-// GetSidebarSettings returns the current sidebar display settings.
-func (p *chatPage) GetSidebarSettings() SidebarSettings {
-	return SidebarSettings{
-		Collapsed:      p.sidebar.IsCollapsed(),
-		PreferredWidth: p.sidebar.GetPreferredWidth(),
-	}
-}
-
-// SetSidebarSettings applies sidebar display settings.
-func (p *chatPage) SetSidebarSettings(settings SidebarSettings) {
-	p.sidebar.SetCollapsed(settings.Collapsed)
-	p.sidebar.SetPreferredWidth(settings.PreferredWidth)
-}
-
-// SetLayoutSettings applies layout customization and relayouts the page.
-func (p *chatPage) SetLayoutSettings(settings msgtypes.LayoutSettings) tea.Cmd {
-	p.layoutSettings = settings
-	p.sidebar.SetSectionVisibility(sectionVisibility(settings))
-	p.sidebar.SetSectionGap(settings.SectionSpacing.BlankLines())
-	p.sidebar.SetAgentInfoMode(agentInfoMode(settings.SidebarInfoMode))
-	p.sidebar.SetActiveAgentsOnly(settings.ActiveAgentsOnly)
-	if p.width <= 0 || p.height <= 0 {
-		return nil
-	}
-	return p.SetSize(p.width, p.height)
 }
 
 // SetSendMode sets the behavior of messages sent while the agent is working.
