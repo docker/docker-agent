@@ -81,7 +81,7 @@ func (r *LocalRuntime) setModelAndEmitInfo(ctx context.Context, sess *session.Se
 // switch made in a sub-session is recorded on the root session. An isolated
 // worktree task runs on a copy of the team, so its switches stay local.
 func (r *LocalRuntime) recordModelOverride(ctx context.Context, sess *session.Session, agentName, modelRef string) {
-	if r.isolatedWorktree {
+	if r.delegation.isolatedWorktree {
 		return
 	}
 	sess = sess.Root()

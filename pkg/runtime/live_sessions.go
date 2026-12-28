@@ -101,8 +101,7 @@ func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, p
 		idleRetry: policy.allowance(),
 		compactCh: make(chan liveCompactionRequest, 1),
 	}
-	if r.parent != nil {
-		parent := r.parent
+	if parent := r.delegation.parent; parent != nil {
 		parent.liveSessionsMu.Lock()
 		entry.treeRootID = parent.treeRootIDLocked(sess)
 		parent.liveSessions[sess.ID] = entry
@@ -110,7 +109,7 @@ func (r *LocalRuntime) registerLiveSessionWithIdleRetry(sess *session.Session, p
 	}
 	r.liveSessionsMu.Lock()
 	defer r.liveSessionsMu.Unlock()
-	if r.parent == nil {
+	if !r.delegation.isBackground() {
 		entry.treeRootID = r.treeRootIDLocked(sess)
 	}
 	r.liveSessions[sess.ID] = entry
@@ -149,7 +148,7 @@ func (r *LocalRuntime) finishLiveSession(ctx context.Context, entry *liveSession
 		delete(r.liveSessions, entry.sess.ID)
 	}
 	r.liveSessionsMu.Unlock()
-	if parent := r.parent; parent != nil {
+	if parent := r.delegation.parent; parent != nil {
 		parent.liveSessionsMu.Lock()
 		if parent.liveSessions[entry.sess.ID] == entry {
 			delete(parent.liveSessions, entry.sess.ID)
@@ -330,7 +329,7 @@ func (r *LocalRuntime) sessionAgentName(sess *session.Session) string {
 
 // HasActiveWork is a cheap quiescence check; callers must separately prevent new foreground runs.
 func (r *LocalRuntime) HasActiveWork() bool {
-	if r.bgAgents != nil && r.bgAgents.HasActiveTasks() {
+	if r.delegation.hasActiveTasks() {
 		return true
 	}
 	r.liveSessionsMu.Lock()

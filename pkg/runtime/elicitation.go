@@ -752,7 +752,7 @@ func (r *LocalRuntime) requestElicitation(ctx context.Context, spec elicitationS
 			asker.hooks.onUserInput(ctx, asker.CurrentAgent(), genai.ConversationIDFromContext(ctx), "elicitation")
 		},
 		onClosed: func(ctx context.Context, ev *ElicitationClosedEvent) {
-			asker.emitBackgroundEvent(ctx, ev)
+			asker.delegation.emitEvent(ctx, ev)
 		},
 	})
 }

@@ -40,14 +40,14 @@ func TestDeriveBackground_InheritsConfigurationAndAnswersThroughParent(t *testin
 		}),
 	)
 	require.NoError(t, err)
-	child, err := parent.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
+	child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
 	require.NoError(t, err)
 	t.Cleanup(func() { closeBackgroundRuntime(context.WithoutCancel(t.Context()), child, false) })
 
 	assert.True(t, child.fallback.retryOnRateLimit, "options are inherited")
 	assert.Equal(t, "child", child.currentAgentName())
 	assert.NotSame(t, parent.steerQueue, child.steerQueue, "steering the parent must not reach the task")
-	assert.Same(t, parent.bgAgents, child.bgAgents)
+	assert.Same(t, parent.delegation.bgAgents, child.delegation.bgAgents)
 	assert.Same(t, parent.currentBudget(), child.currentBudget())
 
 	result, err := child.requestElicitation(t.Context(), elicitationSpec{message: "ask"})
@@ -96,7 +96,7 @@ func TestBackgroundTaskRecallsReachParentAfterItEnds(t *testing.T) {
 		defer mu.Unlock()
 		return slices.Clone(recalled)
 	}
-	child, err := parent.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
+	child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
 	require.NoError(t, err)
 
 	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "undelivered"}))
@@ -134,4 +134,32 @@ func TestBackgroundTasksShareFallbackCooldown(t *testing.T) {
 		assert.Equal(t, want, result.Result)
 	}
 	assert.Equal(t, 1, primary.callCount, "the second task skips the rate-limited model")
+}
+
+func TestDelegationRunner_ZeroValueAndEventHandlers(t *testing.T) {
+	t.Parallel()
+
+	var d delegationRunner
+	assert.False(t, d.isBackground())
+	assert.False(t, d.hasActiveTasks())
+	assert.True(t, d.ownsBackgroundTasks())
+	d.registerTools(map[string]ToolHandlerFunc{})
+	d.emitEvent(t.Context(), BackgroundAgentStatus("s1", "worker", true))
+	d.close()
+
+	var plain, contextual int
+	d.setEventHandler(func(Event) { plain++ })
+	d.emitEvent(t.Context(), BackgroundAgentStatus("s1", "worker", true))
+	assert.Equal(t, 1, plain)
+	assert.Equal(t, 0, contextual)
+
+	d.setContextualEventHandler(func(context.Context, Event) { contextual++ })
+	d.emitEvent(t.Context(), BackgroundAgentStatus("s1", "worker", false))
+	assert.Equal(t, 1, plain, "contextual handler must replace plain handler")
+	assert.Equal(t, 1, contextual)
+
+	d.setEventHandler(nil)
+	d.emitEvent(t.Context(), BackgroundAgentStatus("s1", "worker", false))
+	assert.Equal(t, 1, plain)
+	assert.Equal(t, 1, contextual)
 }

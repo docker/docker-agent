@@ -38,7 +38,6 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
-	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 	"github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
@@ -240,17 +239,8 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
-	apps *appRegistry
-	// opts configured the runtime. A background agent's runtime is
-	// configured with them too: see deriveBackground.
-	opts []Opt
-	// parent is the runtime a background runtime runs a task for. Live
-	// sessions, background tasks, questions to the user and /pause are
-	// its parent's.
-	parent           *LocalRuntime
-	isolatedWorktree bool
-	worktreePrompt   worktreePrompt
-	worktreeRoot     string
+	apps             *appRegistry
+	delegation       delegationRunner
 	harnessFactory   *harness.Factory
 	commandEvaluator *CommandEvaluatorFactory
 
@@ -365,26 +355,14 @@ type LocalRuntime struct {
 
 	// onToolsChanged is called when an MCP toolset reports a tool list
 	// change. Protected by toolsChangedMu because MCP change-notification
-	// goroutines call emitToolsChanged concurrently, mirroring
-	// onBackgroundEvent/backgroundEventMu below. toolsChangedUnsubs holds
+	// goroutines call emitToolsChanged concurrently. toolsChangedUnsubs holds
 	// this runtime's subscriptions on ChangeSubscriber toolsets, released
 	// on re-registration and at Close.
 	toolsChangedMu     sync.RWMutex
 	onToolsChanged     func(Event)
 	toolsChangedUnsubs []func()
 
-	// onBackgroundEvent is called for events surfaced from detached
-	// background work (e.g. background agent tasks). Protected by
-	// backgroundEventMu because background tasks read it from their own
-	// goroutines.
-	backgroundEventMu   sync.RWMutex
-	onBackgroundEvent   func(Event)
-	onBackgroundContext func(context.Context, Event)
-
-	bgAgents *agenttool.Handler
-
 	extraToolsetRuns extraToolsetRuns
-	recallRetries    recallRetries
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -738,7 +716,6 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
-		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
 		liveSessions:                 make(map[string]*liveSessionEntry),
@@ -760,7 +737,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		streamStoppedDeliveryTimeout: defaultStreamStoppedDeliveryTimeout,
 		dmrModelLister:               dmrmodels.ListModelsWithMetadata,
 	}
-	r.bgAgents = agenttool.NewHandler(r)
+	r.delegation.init(r, opts)
 	r.fallback.prepareMessages = r.prepareMessagesForModel
 
 	// stripUnsupportedModalitiesTransform drops image, audio and video
@@ -853,7 +830,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		return nil, err
 	}
 
-	if r.apps != nil && r.parent == nil {
+	if r.apps != nil && !r.delegation.isBackground() {
 		r.enableMCPApps()
 	}
 
@@ -1304,11 +1281,8 @@ func (r *LocalRuntime) Close() error {
 	if r.apps != nil {
 		r.apps.close()
 	}
-	if r.ownsBackgroundTasks() {
-		r.bgAgents.StopAll()
-	}
 	r.OnToolsChanged(nil)
-	r.recallRetries.close()
+	r.delegation.close()
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
@@ -1413,34 +1387,12 @@ func (r *LocalRuntime) emitToolsChanged() {
 
 // OnBackgroundEvent receives lifecycle and usage events from detached agent tasks.
 func (r *LocalRuntime) OnBackgroundEvent(handler func(Event)) {
-	r.backgroundEventMu.Lock()
-	defer r.backgroundEventMu.Unlock()
-	r.onBackgroundEvent = handler
-	r.onBackgroundContext = nil
+	r.delegation.setEventHandler(handler)
 }
 
 // OnBackgroundEventWithContext preserves detached producer ownership.
 func (r *LocalRuntime) OnBackgroundEventWithContext(handler func(context.Context, Event)) {
-	r.backgroundEventMu.Lock()
-	defer r.backgroundEventMu.Unlock()
-	r.onBackgroundContext = handler
-	r.onBackgroundEvent = nil
-}
-
-// emitBackgroundEvent forwards an event from detached background work to the
-// registered handler, if any.
-func (r *LocalRuntime) emitBackgroundEvent(ctx context.Context, event Event) {
-	r.backgroundEventMu.RLock()
-	handler := r.onBackgroundEvent
-	contextual := r.onBackgroundContext
-	r.backgroundEventMu.RUnlock()
-	if contextual != nil {
-		contextual(ctx, event)
-		return
-	}
-	if handler != nil {
-		handler(event)
-	}
+	r.delegation.setContextualEventHandler(handler)
 }
 
 // armResume discards an earlier decision before publishing a new prompt.
