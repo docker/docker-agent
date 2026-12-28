@@ -13,17 +13,18 @@ import (
 
 func TestTaskSSEFraming(t *testing.T) {
 	t.Parallel()
-	transport := &taskHTTPTransport{tasks: &taskClient{}, pendingMethods: map[string]string{"7": "tools/list"}}
+	tasks := &taskClient{pending: map[string]pendingTaskRequest{"n:7": {method: "tools/list"}}}
+	transport := &taskHTTPTransport{tasks: tasks}
 	const response = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{}}"
 	r := &chunkedReader{chunks: []string{
 		"\uFEFFid: 42\r", "\nretry: 1000\revent: message\r", response + "\r", "\n\r\n", response,
 	}}
-	body := transport.wrapSSE(io.NopCloser(r), "")
+	body := transport.wrapSSE(t.Context(), io.NopCloser(r), "", "", nil)
 	defer body.Close()
 	data, err := io.ReadAll(body)
 	require.NoError(t, err)
 	assert.Equal(t, "id: 42\nretry: 1000\nevent: message\n"+response+"\n\n"+response, string(data))
-	assert.Empty(t, transport.pendingMethods)
+	assert.Empty(t, tasks.pending)
 }
 
 func TestSSEInspectorOnlyReceivesCompleteMessages(t *testing.T) {
@@ -58,19 +59,23 @@ func TestTaskSSEResponseRouting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			tasks := &taskClient{created: make(map[string]*taskData), tokenPrefix: "test"}
-			transport := &taskHTTPTransport{tasks: tasks, pendingMethods: map[string]string{"8": "tools/list"}}
-			if tc.tracked != "" {
-				transport.trackPendingMethod("7", tc.tracked)
+			tasks := &taskClient{
+				created:     make(map[string]taskHandoffEntry),
+				pending:     map[string]pendingTaskRequest{"n:8": {method: "tools/list"}},
+				tokenPrefix: "test",
 			}
-			body := transport.wrapSSE(io.NopCloser(strings.NewReader(headers+response+"\n\n")), tc.stream)
+			transport := &taskHTTPTransport{tasks: tasks}
+			if tc.tracked != "" {
+				tasks.trackPendingRequest(t.Context(), "n:7", tc.tracked)
+			}
+			body := transport.wrapSSE(t.Context(), io.NopCloser(strings.NewReader(headers+response+"\n\n")), "", tc.stream, nil)
 			defer body.Close()
 			data, err := io.ReadAll(body)
-			assert.Equal(t, map[string]string{"8": "tools/list"}, transport.pendingMethods)
+			assert.Equal(t, map[string]pendingTaskRequest{"n:8": {method: "tools/list"}}, tasks.pending)
 			switch {
 			case tc.tracked == "" && tc.stream == "":
 				require.NoError(t, err)
-				assert.Equal(t, headers+response+"\n\n", string(data))
+				assert.Equal(t, "id: 42\nretry: 1000\n\n", string(data))
 				assert.Empty(t, tasks.created)
 				return
 			case tc.tracked == "tools/list" || (tc.tracked == "" && tc.stream == "tools/list"):

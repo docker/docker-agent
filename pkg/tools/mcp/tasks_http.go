@@ -2,11 +2,12 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
-	"sync"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -28,46 +29,19 @@ func isTaskMethod(method string) bool {
 //     for CreateTaskResult (resultType: "task") and rewrites the result to
 //     carry the private task token in _meta.
 type taskHTTPTransport struct {
-	base           http.RoundTripper
-	tasks          *taskClient
-	mu             sync.Mutex
-	pendingMethods map[string]string
-}
-
-func (t *taskHTTPTransport) trackPendingMethod(id, method string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.pendingMethods[id] = method
-}
-
-func (t *taskHTTPTransport) takePendingMethod(id string) (string, bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	method, ok := t.pendingMethods[id]
-	if ok {
-		delete(t.pendingMethods, id)
-	}
-	return method, ok
-}
-
-func (t *taskHTTPTransport) deletePendingMethod(id string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.pendingMethods, id)
+	base  http.RoundTripper
+	tasks *taskClient
 }
 
 func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Method == http.MethodGet {
-		if req.Header.Get("Last-Event-ID") == "" {
-			return t.base.RoundTrip(req)
-		}
 		resp, err := t.base.RoundTrip(req)
 		if err != nil {
 			return nil, err
 		}
 		if resp.StatusCode == http.StatusOK {
 			if mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mediaType == "text/event-stream" {
-				resp.Body = t.wrapSSE(resp.Body, "")
+				resp.Body = t.wrapSSE(req.Context(), resp.Body, "", "", taskCallFromContext(req.Context()))
 			}
 		}
 		return resp, nil
@@ -104,10 +78,10 @@ func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			}
 			if id, ok := formatRawJSONID(envelope.ID); ok && method != "" {
 				trackedID = id
-				t.trackPendingMethod(trackedID, method)
+				t.tasks.trackPendingRequest(req.Context(), trackedID, method)
 			} else if envelope.Method == "notifications/cancelled" {
 				if cancelID, ok := formatRawJSONID(envelope.Params.RequestID); ok {
-					t.deletePendingMethod(cancelID)
+					t.tasks.cancelPendingRequest(cancelID)
 				}
 			}
 			if isTaskMethod(envelope.Method) && envelope.Params.TaskID != "" &&
@@ -122,13 +96,13 @@ func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	resp, err := t.base.RoundTrip(outReq)
 	if err != nil {
 		if trackedID != "" {
-			t.deletePendingMethod(trackedID)
+			t.tasks.takePendingRequest(trackedID)
 		}
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		if trackedID != "" {
-			t.deletePendingMethod(trackedID)
+			t.tasks.takePendingRequest(trackedID)
 		}
 		return resp, nil
 	}
@@ -136,22 +110,26 @@ func (t *taskHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	switch mediaType {
 	case "application/json":
-		if trackedID != "" {
-			t.deletePendingMethod(trackedID)
-		}
-		return t.inspectJSONResponse(method, resp)
+		return t.inspectJSONResponse(req.Context(), method, trackedID, resp)
 	case "text/event-stream":
-		resp.Body = t.wrapSSE(resp.Body, method)
+		if trackedID != "" {
+			resp.Body = t.wrapSSE(req.Context(), resp.Body, trackedID, "", taskCallFromContext(req.Context()))
+		} else {
+			resp.Body = t.wrapSSE(req.Context(), resp.Body, "", method, taskCallFromContext(req.Context()))
+		}
 		return resp, nil
 	default:
 		if trackedID != "" {
-			t.deletePendingMethod(trackedID)
+			t.tasks.takePendingRequest(trackedID)
 		}
 		return resp, nil
 	}
 }
 
-func (t *taskHTTPTransport) inspectJSONResponse(method string, resp *http.Response) (*http.Response, error) {
+func (t *taskHTTPTransport) inspectJSONResponse(ctx context.Context, method, trackedID string, resp *http.Response) (*http.Response, error) {
+	if trackedID != "" {
+		defer t.tasks.takePendingRequest(trackedID)
+	}
 	bodyBytes, err := io.ReadAll(resp.Body)
 	closeErr := resp.Body.Close()
 	if err != nil {
@@ -164,16 +142,52 @@ func (t *taskHTTPTransport) inspectJSONResponse(method string, resp *http.Respon
 	msg, decodeErr := jsonrpc.DecodeMessage(bodyBytes)
 	if decodeErr == nil {
 		if rpcResp, ok := msg.(*jsonrpc.Response); ok {
-			rewritten, changed, inspectErr := t.tasks.inspectResponse(method, rpcResp)
-			if inspectErr != nil {
-				return nil, inspectErr
-			}
-			if changed {
-				encoded, encodeErr := jsonrpc.EncodeMessage(rewritten)
-				if encodeErr != nil {
-					return nil, encodeErr
+			inspect := true
+			reused := false
+			requestMethod := method
+			call := taskCallFromContext(ctx)
+			if trackedID != "" {
+				if formatTypedJSONRPCID(rpcResp.ID.Raw()) != trackedID {
+					inspect = false
+				} else if pending, found := t.tasks.claimPendingRequest(trackedID); found {
+					requestMethod = pending.method
+					call = pending.call
+				} else {
+					reusedResp, ok, reuseErr := t.tasks.reuseCallHandoff(ctx, call, trackedID, rpcResp)
+					if reuseErr != nil {
+						return nil, reuseErr
+					}
+					switch {
+					case ok:
+						encoded, encodeErr := jsonrpc.EncodeMessage(reusedResp)
+						if encodeErr != nil {
+							return nil, encodeErr
+						}
+						bodyBytes = encoded
+						inspect = false
+						reused = true
+					case t.tasks.isClosed():
+						call = nil
+					default:
+						inspect = false
+					}
 				}
-				bodyBytes = encoded
+			}
+			if !inspect && !reused && isCreateTaskResult(rpcResp) {
+				return nil, errors.New("unexpected unclaimed MCP CreateTaskResult response")
+			}
+			if inspect {
+				rewritten, changed, inspectErr := t.tasks.inspectResponse(requestMethod, call, rpcResp)
+				if inspectErr != nil {
+					return nil, inspectErr
+				}
+				if changed {
+					encoded, encodeErr := jsonrpc.EncodeMessage(rewritten)
+					if encodeErr != nil {
+						return nil, encodeErr
+					}
+					bodyBytes = encoded
+				}
 			}
 		}
 	}
@@ -184,20 +198,37 @@ func (t *taskHTTPTransport) inspectJSONResponse(method string, resp *http.Respon
 	return resp, nil
 }
 
-func (t *taskHTTPTransport) wrapSSE(body io.ReadCloser, method string) io.ReadCloser {
+func (t *taskHTTPTransport) wrapSSE(ctx context.Context, body io.ReadCloser, trackedID, fallbackMethod string, call *activeTaskCall) io.ReadCloser {
+	var usedFallback, usedReuse bool
 	return newSSEBody(body, "task", func(msg jsonrpc.Message) (jsonrpc.Message, bool, error) {
 		resp, ok := msg.(*jsonrpc.Response)
 		if !ok {
 			return msg, false, nil
 		}
-		requestMethod, found := t.takePendingMethod(formatSubscriptionID(resp.ID.Raw()))
+		wireID := formatTypedJSONRPCID(resp.ID.Raw())
+		pending, found := t.tasks.claimPendingRequest(wireID)
 		if !found {
-			if method == "" {
+			if call != nil && !usedReuse && (trackedID == "" || wireID == trackedID) {
+				if reused, ok, err := t.tasks.reuseCallHandoff(ctx, call, wireID, resp); err != nil {
+					return nil, false, err
+				} else if ok {
+					usedReuse = true
+					return reused, true, nil
+				}
+			}
+			if t.tasks.isClosed() {
+				return t.tasks.inspectResponse("tools/call", nil, resp)
+			}
+			if fallbackMethod == "" || usedFallback {
+				if isCreateTaskResult(resp) {
+					return nil, true, nil
+				}
 				return msg, false, nil
 			}
-			requestMethod = method
+			usedFallback = true
+			pending = pendingTaskRequest{method: fallbackMethod, call: call}
 		}
-		return t.tasks.inspectResponse(requestMethod, resp)
+		return t.tasks.inspectResponse(pending.method, pending.call, resp)
 	})
 }
 
@@ -212,9 +243,8 @@ func (c *sessionClient) enableHTTPTasks(client *gomcp.Client, httpClient *http.C
 		base = http.DefaultTransport
 	}
 	httpClient.Transport = &taskHTTPTransport{
-		base:           base,
-		tasks:          tasks,
-		pendingMethods: make(map[string]string),
+		base:  base,
+		tasks: tasks,
 	}
 	return tasks, nil
 }
