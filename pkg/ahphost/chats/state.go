@@ -74,6 +74,7 @@ func (s *sessionChannel) Applied(tx *protocol.Tx, action ahptypes.StateAction) {
 type chatChannel struct {
 	state   *ahptypes.ChatState
 	session *sessionChannel
+	runner  *chatRunner
 	// queuedPrompts holds the materialized attachments as accepted, by pending message ID.
 	queuedPrompts map[string]queuedPrompt
 	queuedBudget  *queuedPromptBudget
@@ -422,7 +423,7 @@ func (st store) dispatchOn(ref sessionRef, action ahptypes.StateAction) {
 }
 
 // addChat registers a chat and adds it to its session's catalog.
-func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, makeDefault bool) error {
+func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, runner *chatRunner, makeDefault bool) error {
 	var err error
 	sessionURI := owner.uri
 	st.hub.Do(func(tx *protocol.Tx) {
@@ -432,7 +433,7 @@ func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, makeDefault
 			return
 		}
 		state.Movable = new(!makeDefault)
-		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s, queuedBudget: st.queuedBudget}); err != nil {
+		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s, runner: runner, queuedBudget: st.queuedBudget}); err != nil {
 			return
 		}
 		tx.Dispatch(sessionURI, ahptypes.StateAction{Value: &ahptypes.SessionChatAddedAction{

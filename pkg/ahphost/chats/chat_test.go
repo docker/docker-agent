@@ -582,6 +582,550 @@ func TestSteeringReachesTheRunningTurn(t *testing.T) {
 	assertConverged(t, client, m)
 }
 
+func dialPeer(t *testing.T, h *testHost, id string) *ahp.Client {
+	t.Helper()
+	peer := h.Dial(t)
+	_, err := peer.Initialize(t.Context(), id, []string{"1.1.0"}, nil)
+	require.NoError(t, err)
+	return peer
+}
+
+func countAccepted(m *chatMirror, typ ahptypes.ActionType) int {
+	n := 0
+	for _, env := range m.envelopes {
+		if env.Origin != nil && env.RejectionReason == nil && string(typ) == ahptest.ActionType(env.Action) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestSteeringMutationBeforeDelayedSetEffect(t *testing.T) {
+	setup := func(t *testing.T) (
+		h *testHost, client, clientA, clientB *ahp.Client, chat string, m *chatMirror,
+		backend *fakeChat, release chan struct{}, drain func(),
+	) {
+		t.Helper()
+		release = make(chan struct{})
+		h = startHost(t, func(turn *fakeTurn) {
+			if turn.text == "blocked" {
+				def := tools.Tool{Name: "shell"}
+				call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: def.Name}}
+				turn.emit(runtime.ToolCallConfirmation(call, def, "root", nil))
+				select {
+				case <-release:
+				case <-turn.ctx.Done():
+					return
+				}
+				turn.readSteers()
+			}
+			echoes(turn)
+		})
+		client, _ = h.Connect(t)
+		blocker := dialPeer(t, h, "blocker")
+		clientA = dialPeer(t, h, "client-a")
+		clientB = dialPeer(t, h, "client-b")
+		chat = createSession(t, client)
+		m = mirrorChat(t, client, chat)
+		backend = h.backend.chat(0)
+		// Block the channel's effect queue on a tool confirmation so subsequent
+		// steering set effects stay queued while another client mutates the entry.
+		backend.resumes <- runtime.ResumeRequest{}
+		drain = sync.OnceFunc(func() { <-backend.resumes })
+		t.Cleanup(drain)
+
+		startTurn(t, client, chat, "t1", "blocked")
+		m.until(t, func(s *ahptypes.ChatState) bool { return awaitsConfirmation(s, "t1", activeToolCallID(s)) })
+		ahptest.Dispatch(t, blocker, chat, &ahptypes.ChatToolCallConfirmedAction{
+			Type: ahptypes.ActionTypeChatToolCallConfirmed, TurnId: "t1", ToolCallId: activeToolCallID(&m.state),
+			Approved: true, Confirmed: new(ahptypes.ToolCallConfirmationReasonUserAction),
+		})
+		select {
+		case <-backend.resuming:
+		case <-time.After(waitTimeout):
+			t.Fatal("confirmation did not reach the backend")
+		}
+		return h, client, clientA, clientB, chat, m, backend, release, drain
+	}
+
+	t.Run("remove", func(t *testing.T) {
+		_, client, clientA, clientB, chat, m, backend, release, drain := setup(t)
+
+		setPending(t, clientA, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("stale steer"))
+		m.until(t, pendingVersion("s1", "stale steer", ahptypes.PendingMessageKindSteering))
+
+		ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatPendingMessageRemovedAction{
+			Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: "s1",
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return pendingMessage(s, "s1") == nil })
+		require.Empty(t, m.rejected)
+
+		drain()
+		// Wait for clientA's queued effect to finish before the turn reads steers.
+		ahptest.Dispatch(t, clientA, chat, &ahptypes.ChatIsReadChangedAction{
+			Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: true,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.Status.Has(ahptypes.SessionStatusIsRead) })
+
+		close(release)
+		m.until(t, turnEnded("t1"))
+
+		calls, _, delivered := backend.steerSnapshot()
+		assert.Empty(t, calls)
+		assert.Empty(t, delivered)
+		assert.Empty(t, m.state.QueuedMessages)
+		assert.Empty(t, m.rejected)
+		assertConverged(t, client, m)
+	})
+
+	t.Run("convert_to_queued", func(t *testing.T) {
+		h, client, clientA, clientB, chat, m, backend, release, drain := setup(t)
+
+		setPending(t, clientA, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("stale steer"))
+		m.until(t, pendingVersion("s1", "stale steer", ahptypes.PendingMessageKindSteering))
+
+		path := filepath.Join(t.TempDir(), "pixel.png")
+		data := testPNG(t)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		msg := userPrompt("now queued", ahptypes.MessageAttachment{Value: &ahptypes.MessageResourceAttachment{
+			Type: ahptypes.MessageAttachmentKindResource, Uri: wire.FileURI(path), Label: "pixel.png", ContentType: new("image/png"),
+		}})
+		queuePrompt(t, clientB, chat, "s1", msg)
+		m.until(t, pendingVersion("s1", msg.Text, ahptypes.PendingMessageKindQueued))
+		require.NoError(t, os.Remove(path))
+
+		drain()
+		ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatIsReadChangedAction{
+			Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: true,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.Status.Has(ahptypes.SessionStatusIsRead) })
+
+		close(release)
+		m.until(t, queuedTurnEnded(2))
+
+		calls, _, delivered := backend.steerSnapshot()
+		assert.Empty(t, calls)
+		assert.Empty(t, delivered)
+		prompts, _, _ := backend.snapshot()
+		require.Len(t, prompts, 2)
+		assert.Equal(t, "now queued", prompts[1].Message.Content)
+		require.Len(t, prompts[1].Message.MultiContent, 2)
+		require.NotNil(t, prompts[1].Message.MultiContent[1].Document)
+		assert.Equal(t, data, prompts[1].Message.MultiContent[1].Document.Source.InlineData)
+		h.Server.Hub().Do(func(tx *protocol.Tx) {
+			c := chatOf(tx, chat)
+			assert.Empty(t, c.queuedPrompts)
+			assert.Zero(t, c.queuedBudget.used)
+		})
+		assert.Empty(t, m.rejected)
+		assertConverged(t, client, m)
+	})
+
+	t.Run("edit", func(t *testing.T) {
+		_, client, clientA, clientB, chat, m, backend, release, drain := setup(t)
+
+		setPending(t, clientA, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("old steer"))
+		m.until(t, pendingVersion("s1", "old steer", ahptypes.PendingMessageKindSteering))
+
+		setPending(t, clientB, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("edited steer"))
+		m.until(t, pendingVersion("s1", "edited steer", ahptypes.PendingMessageKindSteering))
+
+		drain()
+		ahptest.Dispatch(t, clientB, chat, &ahptypes.ChatIsReadChangedAction{
+			Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: true,
+		})
+		m.until(t, func(s *ahptypes.ChatState) bool { return s.Status.Has(ahptypes.SessionStatusIsRead) })
+
+		close(release)
+		m.until(t, turnEnded("t1"))
+
+		calls, _, delivered := backend.steerSnapshot()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "s1", calls[0].ID)
+		assert.Equal(t, "edited steer", calls[0].Content)
+		require.Len(t, delivered, 1)
+		assert.Equal(t, "s1", delivered[0].ID)
+		assert.Equal(t, "edited steer", delivered[0].Content)
+		assert.Empty(t, m.state.QueuedMessages)
+		assert.Empty(t, m.rejected)
+		assertConverged(t, client, m)
+	})
+}
+
+func TestSteeringConsumptionBoundary(t *testing.T) {
+	take := make(chan struct{})
+	taken := make(chan struct{})
+	emit := make(chan struct{})
+	emitted := make(chan struct{})
+	finish := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		turn.emit(runtime.AgentChoice("root", "s", "working"))
+		select {
+		case <-take:
+		case <-turn.ctx.Done():
+			return
+		}
+		steers := turn.takeSteers()
+		close(taken)
+		select {
+		case <-emit:
+		case <-turn.ctx.Done():
+			return
+		}
+		turn.emitSteers(steers)
+		close(emitted)
+		select {
+		case <-finish:
+		case <-turn.ctx.Done():
+			return
+		}
+		turn.readSteers()
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	startTurn(t, client, chat, "t1", "go")
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && len(s.ActiveTurn.ResponseParts) > 0 })
+
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("first"))
+	m.until(t, pendingVersion("s1", "first", ahptypes.PendingMessageKindSteering))
+	require.Eventually(t, func() bool {
+		calls, _, _ := backend.steerSnapshot()
+		return len(calls) == 1
+	}, waitTimeout, tick)
+
+	close(take)
+	<-taken
+
+	// Runtime has taken s1, before UserMessageEvent is published: mutations must be rejected.
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("late edit"))
+	queuePrompt(t, client, chat, "s1", userPrompt("late queued"))
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: "s1",
+	})
+	m.until(t, func(*ahptypes.ChatState) bool { return len(m.rejected) == 3 })
+	for _, r := range m.rejected {
+		require.NotNil(t, r.RejectionReason)
+		assert.Equal(t, errSteerHandedIn.Error(), *r.RejectionReason)
+	}
+	assert.True(t, pendingVersion("s1", "first", ahptypes.PendingMessageKindSteering)(&m.state))
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		c := chatOf(tx, chat)
+		assert.Empty(t, c.queuedPrompts)
+		assert.Zero(t, c.queuedBudget.used)
+	})
+
+	// Hold the hub lock while UserMessageEvent is delivered to the runner:
+	// the runner must not pop its steer record before the hub removes the
+	// pending entry in the same transaction.
+	runner := h.chats.runner(chat)
+	require.NotNil(t, runner)
+	consuming := make(chan struct{})
+	runner.onConsumeSteer = sync.OnceFunc(func() { close(consuming) })
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		close(emit)
+		select {
+		case <-emitted:
+		case <-time.After(waitTimeout):
+			t.Fatal("steer event was not received by runner")
+		}
+		select {
+		case <-consuming:
+		case <-time.After(waitTimeout):
+			t.Fatal("runner did not reach consumeSteer")
+		}
+		c := chatOf(tx, chat)
+		require.NotNil(t, pendingMessage(c.state, "s1"))
+		require.ErrorIs(t, runner.withdrawSteer("s1"), errSteerHandedIn)
+		runner.mu.Lock()
+		defer runner.mu.Unlock()
+		require.Len(t, runner.steers, 1)
+		assert.Equal(t, "s1", runner.steers[0].id)
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return pendingMessage(s, "s1") == nil })
+
+	// A removal after server removal is rejected as missing; a new set with the same ID succeeds.
+	ahptest.Dispatch(t, client, chat, &ahptypes.ChatPendingMessageRemovedAction{
+		Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: "s1",
+	})
+	m.until(t, func(*ahptypes.ChatState) bool { return len(m.rejected) == 4 })
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("second"))
+	m.until(t, pendingVersion("s1", "second", ahptypes.PendingMessageKindSteering))
+	require.Eventually(t, func() bool {
+		calls, _, _ := backend.steerSnapshot()
+		return len(calls) == 2
+	}, waitTimeout, tick)
+
+	close(finish)
+	m.until(t, turnEnded("t1"))
+
+	_, _, delivered := backend.steerSnapshot()
+	require.Len(t, delivered, 2)
+	assert.Equal(t, []string{"first", "second"}, []string{delivered[0].Content, delivered[1].Content})
+	assert.Empty(t, m.state.QueuedMessages)
+	assertConverged(t, client, m)
+}
+
+func TestSteeringConsumedWithoutEventIsRemovedOnTurnEnd(t *testing.T) {
+	take := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		turn.emit(runtime.AgentChoice("root", "s", "working"))
+		select {
+		case <-take:
+		case <-turn.ctx.Done():
+			return
+		}
+		// Dequeue without emitting UserMessageEvent before the turn ends.
+		_ = turn.takeSteers()
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	startTurn(t, client, chat, "t1", "go")
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && len(s.ActiveTurn.ResponseParts) > 0 })
+
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("taken"))
+	m.until(t, pendingVersion("s1", "taken", ahptypes.PendingMessageKindSteering))
+	require.Eventually(t, func() bool {
+		calls, _, _ := backend.steerSnapshot()
+		return len(calls) == 1
+	}, waitTimeout, tick)
+
+	close(take)
+	m.until(t, func(s *ahptypes.ChatState) bool { return turnEnded("t1")(s) && len(s.QueuedMessages) == 0 })
+	assert.Empty(t, m.rejected)
+	assertConverged(t, client, m)
+}
+
+func TestSteeringIdenticalUpsertAndHeldWhileIdle(t *testing.T) {
+	readT1 := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		turn.emit(runtime.AgentChoice("root", "s", turn.text))
+		switch turn.text {
+		case "t1":
+			select {
+			case <-readT1:
+			case <-turn.ctx.Done():
+				return
+			}
+			turn.readSteers()
+		case "t3":
+			turn.readSteers()
+		}
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	// Identical upsert while streaming must not withdraw, re-enqueue, or reorder.
+	startTurn(t, client, chat, "t1", "t1")
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && len(s.ActiveTurn.ResponseParts) > 0 })
+
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("first"))
+	setPending(t, client, chat, "s2", ahptypes.PendingMessageKindSteering, userPrompt("second"))
+	m.until(t, func(s *ahptypes.ChatState) bool { return len(s.QueuedMessages) == 2 })
+	require.Eventually(t, func() bool {
+		calls, _, _ := backend.steerSnapshot()
+		return len(calls) == 2
+	}, waitTimeout, tick)
+
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("first"))
+	m.until(t, func(*ahptypes.ChatState) bool { return countAccepted(m, ahptypes.ActionTypeChatPendingMessageSet) == 3 })
+
+	calls, cancelCalls, _ := backend.steerSnapshot()
+	assert.Empty(t, cancelCalls)
+	require.Len(t, calls, 2)
+	assert.Equal(t, []string{"s1", "s2"}, []string{calls[0].ID, calls[1].ID})
+
+	close(readT1)
+	m.until(t, turnEnded("t1"))
+	_, _, delivered := backend.steerSnapshot()
+	require.Len(t, delivered, 2)
+	assert.Equal(t, []string{"s1", "s2"}, []string{delivered[0].ID, delivered[1].ID})
+	assert.Equal(t, []string{"first", "second"}, []string{delivered[0].Content, delivered[1].Content})
+
+	// Held while idle with distinct IDs and identical upsert, then carried across an unread turn.
+	setPending(t, client, chat, "s3", ahptypes.PendingMessageKindSteering, userPrompt("idle one"))
+	setPending(t, client, chat, "s4", ahptypes.PendingMessageKindSteering, userPrompt("idle two"))
+	setPending(t, client, chat, "s3", ahptypes.PendingMessageKindSteering, userPrompt("idle one"))
+	m.until(t, func(s *ahptypes.ChatState) bool {
+		return len(s.QueuedMessages) == 2 && countAccepted(m, ahptypes.ActionTypeChatPendingMessageSet) == 6
+	})
+	assert.Nil(t, m.state.ActiveTurn)
+	calls, _, _ = backend.steerSnapshot()
+	assert.Len(t, calls, 2, "idle steers stay held until a turn streams")
+
+	// t2 does not read steers; they remain held for t3.
+	startTurn(t, client, chat, "t2", "t2")
+	m.until(t, turnEnded("t2"))
+	require.Len(t, m.state.QueuedMessages, 2)
+	assert.Equal(t, []string{"s3", "s4"}, []string{m.state.QueuedMessages[0].Id, m.state.QueuedMessages[1].Id})
+
+	startTurn(t, client, chat, "t3", "t3")
+	m.until(t, turnEnded("t3"))
+	_, _, delivered = backend.steerSnapshot()
+	require.Len(t, delivered, 4)
+	assert.Equal(t, []string{"s3", "s4"}, []string{delivered[2].ID, delivered[3].ID})
+	assert.Equal(t, []string{"idle one", "idle two"}, []string{delivered[2].Content, delivered[3].Content})
+	assert.Empty(t, m.state.QueuedMessages)
+	assert.Empty(t, m.rejected)
+	assertConverged(t, client, m)
+}
+
+func TestSteeringOrdinaryPromptWithSameTextDoesNotRetireSteer(t *testing.T) {
+	readSteer := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "same" {
+			// Real runtime emits the turn's own prompt as a UserMessageEvent
+			// before draining the steering queue.
+			turn.emit(runtime.UserMessage(turn.text, "s", nil))
+			turn.emit(runtime.AgentChoice("root", "s", "working"))
+			select {
+			case <-readSteer:
+			case <-turn.ctx.Done():
+				return
+			}
+			turn.readSteers()
+			return
+		}
+		echoes(turn)
+	})
+	client, _ := h.Connect(t)
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	setPending(t, client, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("same"))
+	m.until(t, pendingVersion("s1", "same", ahptypes.PendingMessageKindSteering))
+
+	startTurn(t, client, chat, "t1", "same")
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn != nil && len(s.ActiveTurn.ResponseParts) > 0 })
+
+	// The ordinary prompt must not retire the still-unread steer with the same text.
+	require.True(t, pendingVersion("s1", "same", ahptypes.PendingMessageKindSteering)(&m.state))
+
+	// Converting s1 to queued must withdraw the old steer from the runtime.
+	queuePrompt(t, client, chat, "s1", userPrompt("queued replacement"))
+	m.until(t, pendingVersion("s1", "queued replacement", ahptypes.PendingMessageKindQueued))
+
+	close(readSteer)
+	m.until(t, queuedTurnEnded(2))
+
+	_, cancelCalls, delivered := backend.steerSnapshot()
+	assert.Empty(t, delivered)
+	assert.Equal(t, []string{"s1"}, cancelCalls)
+	prompts, _, _ := backend.snapshot()
+	require.Len(t, prompts, 2)
+	assert.Equal(t, "same", prompts[0].Message.Content)
+	assert.Equal(t, "queued replacement", prompts[1].Message.Content)
+	assert.Empty(t, m.state.QueuedMessages)
+	assert.Empty(t, m.rejected)
+	assertConverged(t, client, m)
+}
+
+func TestSteeringRetryDoesNotDeliverToCancelledTurn(t *testing.T) {
+	emitS1 := make(chan struct{})
+	afterRetry := make(chan struct{})
+	h := startHost(t, func(turn *fakeTurn) {
+		if turn.text == "t1" {
+			def := tools.Tool{Name: "shell"}
+			call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: def.Name}}
+			turn.emit(runtime.ToolCallConfirmation(call, def, "root", nil))
+			select {
+			case <-emitS1:
+			case <-turn.ctx.Done():
+				return
+			}
+			turn.readSteers()
+			// Unbuffered send completes only after observe finishes consumeSteer and any retry.
+			turn.emit(runtime.AgentChoice("root", "s", "after-s1"))
+			turn.readSteers()
+			close(afterRetry)
+			<-turn.ctx.Done()
+			return
+		}
+		// Emit before reading steers so begin(run) has handed off held steers.
+		echoes(turn)
+		turn.readSteers()
+	})
+	client, _ := h.Connect(t)
+	blocker := dialPeer(t, h, "blocker")
+	clientA := dialPeer(t, h, "client-a")
+	clientB := dialPeer(t, h, "client-b")
+	chat := createSession(t, client)
+	m := mirrorChat(t, client, chat)
+	backend := h.backend.chat(0)
+
+	startTurn(t, client, chat, "t1", "t1")
+	m.until(t, func(s *ahptypes.ChatState) bool { return awaitsConfirmation(s, "t1", activeToolCallID(s)) })
+
+	setPending(t, clientA, chat, "s1", ahptypes.PendingMessageKindSteering, userPrompt("first steer"))
+	require.Eventually(t, func() bool {
+		calls, _, _ := backend.steerSnapshot()
+		return len(calls) == 1
+	}, waitTimeout, tick)
+
+	// Block the channel's effect queue so the cancel effect stays queued.
+	backend.resumes <- runtime.ResumeRequest{}
+	drain := sync.OnceFunc(func() { <-backend.resumes })
+	t.Cleanup(drain)
+
+	ahptest.Dispatch(t, blocker, chat, &ahptypes.ChatToolCallConfirmedAction{
+		Type: ahptypes.ActionTypeChatToolCallConfirmed, TurnId: "t1", ToolCallId: activeToolCallID(&m.state),
+		Approved: true, Confirmed: new(ahptypes.ToolCallConfirmationReasonUserAction),
+	})
+	select {
+	case <-backend.resuming:
+	case <-time.After(waitTimeout):
+		t.Fatal("confirmation did not reach the backend")
+	}
+
+	ahptest.Dispatch(t, clientA, chat, &ahptypes.ChatTurnCancelledAction{
+		Type: ahptypes.ActionTypeChatTurnCancelled, TurnId: "t1", Duration: 10,
+	})
+	m.until(t, func(s *ahptypes.ChatState) bool { return s.ActiveTurn == nil })
+
+	// Stage a new steer after cancellation while r.cancel has not yet run.
+	setPending(t, clientB, chat, "s2", ahptypes.PendingMessageKindSteering, userPrompt("for next turn"))
+	m.until(t, pendingVersion("s2", "for next turn", ahptypes.PendingMessageKindSteering))
+
+	// Emit s1's UserMessageEvent to trigger observe's retry path on the cancelled turn.
+	close(emitS1)
+	select {
+	case <-afterRetry:
+	case <-time.After(waitTimeout):
+		t.Fatal("t1 did not finish steer retry check")
+	}
+	m.until(t, func(s *ahptypes.ChatState) bool { return pendingMessage(s, "s1") == nil })
+
+	calls, _, delivered := backend.steerSnapshot()
+	require.Len(t, calls, 1, "cancelled turn must not receive s2")
+	assert.Equal(t, "s1", calls[0].ID)
+	require.Len(t, delivered, 1)
+	assert.Equal(t, "s1", delivered[0].ID)
+	require.True(t, pendingVersion("s2", "for next turn", ahptypes.PendingMessageKindSteering)(&m.state))
+
+	// Release the blocked cancel effect and verify s2 is held for the next turn.
+	drain()
+	startTurn(t, client, chat, "t2", "t2")
+	m.until(t, turnEnded("t2"))
+
+	calls, _, delivered = backend.steerSnapshot()
+	require.Len(t, calls, 2)
+	assert.Equal(t, []string{"s1", "s2"}, []string{calls[0].ID, calls[1].ID})
+	require.Len(t, delivered, 2)
+	assert.Equal(t, []string{"s1", "s2"}, []string{delivered[0].ID, delivered[1].ID})
+	assert.Equal(t, []string{"first steer", "for next turn"}, []string{delivered[0].Content, delivered[1].Content})
+	assert.Empty(t, m.state.QueuedMessages)
+	assert.Empty(t, m.rejected)
+	assertConverged(t, client, m)
+}
+
 func TestAgentQuestionsBecomeInputRequests(t *testing.T) {
 	answers := make(chan fakeAnswer, 1)
 	h := startHost(t, func(turn *fakeTurn) {
