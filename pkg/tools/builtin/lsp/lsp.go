@@ -1374,36 +1374,65 @@ func (h *lspHandler) inlayHints(ctx context.Context, args InlayHintsArgs) (*tool
 func (h *lspHandler) applyWorkspaceEdit(edit *lspWorkspaceEdit, newName string) *tools.ToolCallResult {
 	var totalChanges int
 	var modifiedFiles []string
+	var applyError string
 	fileChangeCounts := make(map[string]int)
+	completedChangeCounts := make(map[string]int)
 
 	if len(edit.DocumentChanges) > 0 {
 		for _, docEdit := range edit.DocumentChanges {
 			filePath, err := uriToPath(docEdit.TextDocument.URI)
 			if err != nil {
-				return tools.ResultError(fmt.Sprintf("Failed to apply changes: %s", err))
+				applyError = fmt.Sprintf("Failed to apply changes: %s", err)
+				break
 			}
 			if err := applyTextEditsToFile(filePath, docEdit.Edits); err != nil {
-				return tools.ResultError(fmt.Sprintf("Failed to apply changes to %s: %s", filePath, err))
+				applyError = fmt.Sprintf("Failed to apply changes to %s: %s", filePath, err)
+				break
 			}
 			fileChangeCounts[filePath] = len(docEdit.Edits)
+			if len(docEdit.Edits) > 0 {
+				completedChangeCounts[filePath] += len(docEdit.Edits)
+			}
 			totalChanges += len(docEdit.Edits)
 			modifiedFiles = append(modifiedFiles, filePath)
 		}
 	}
 
-	if len(edit.Changes) > 0 {
+	if applyError == "" && len(edit.Changes) > 0 {
 		for uri, edits := range edit.Changes {
 			filePath, err := uriToPath(uri)
 			if err != nil {
-				return tools.ResultError(fmt.Sprintf("Failed to apply changes: %s", err))
+				applyError = fmt.Sprintf("Failed to apply changes: %s", err)
+				break
 			}
 			if err := applyTextEditsToFile(filePath, edits); err != nil {
-				return tools.ResultError(fmt.Sprintf("Failed to apply changes to %s: %s", filePath, err))
+				applyError = fmt.Sprintf("Failed to apply changes to %s: %s", filePath, err)
+				break
 			}
 			fileChangeCounts[filePath] = len(edits)
+			if len(edits) > 0 {
+				completedChangeCounts[filePath] += len(edits)
+			}
 			totalChanges += len(edits)
 			modifiedFiles = append(modifiedFiles, filePath)
 		}
+	}
+
+	if applyError != "" {
+		if len(completedChangeCounts) == 0 {
+			return tools.ResultError(applyError)
+		}
+		var result strings.Builder
+		fmt.Fprintln(&result, applyError)
+		fmt.Fprintf(&result, "Modified %d file(s):\n", len(completedChangeCounts))
+		// Report each completed file once, in the original edit order.
+		for _, file := range modifiedFiles {
+			if count, ok := completedChangeCounts[file]; ok {
+				fmt.Fprintf(&result, "- %s (%d change(s))\n", file, count)
+				delete(completedChangeCounts, file)
+			}
+		}
+		return tools.ResultError(result.String())
 	}
 
 	if totalChanges == 0 {
