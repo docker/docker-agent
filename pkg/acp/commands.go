@@ -333,7 +333,7 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 		case *runtime.TokenUsageEvent:
 			resultErr = a.emitUsage(compactCtx, s.id, usage)
 		case *runtime.WarningEvent:
-			resultErr = a.sendUpdate(compactCtx, s.id, acp.UpdateAgentMessageText("Warning: "+e.Message))
+			resultErr = a.sendWarning(compactCtx, s.id, e.Message, "Warning: "+e.Message)
 		}
 		if resultErr != nil {
 			cancel()
