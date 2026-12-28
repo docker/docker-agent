@@ -3,13 +3,15 @@ package config
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/config/latest"
 )
 
-// resolveMCPDefinitions resolves MCP definition references in agent toolsets.
-// When an agent toolset of type "mcp" has a ref that matches a key in the
+// resolveMCPDefinitions resolves MCP definition references in agent toolsets
+// and in the top-level toolsets section, which fork skills read directly.
+// When a toolset of type "mcp" has a ref that matches a key in the
 // top-level mcps section (rather than a "docker:" ref), the toolset is expanded
 // with the definition's properties. Any properties set directly on the toolset
 // override the corresponding definition properties.
@@ -23,20 +25,36 @@ func resolveMCPDefinitions(cfg *latest.Config) error {
 	for i := range cfg.Agents {
 		agent := &cfg.Agents[i]
 		for j := range agent.Toolsets {
-			ts := &agent.Toolsets[j]
-			if ts.Type != "mcp" || ts.Ref == "" || strings.HasPrefix(ts.Ref, "docker:") {
-				continue
+			if err := resolveMCPRef(cfg, &agent.Toolsets[j], fmt.Sprintf("agent '%s'", agent.Name)); err != nil {
+				return err
 			}
-
-			def, ok := cfg.MCPs[ts.Ref]
-			if !ok {
-				return fmt.Errorf("agent '%s' references non-existent MCP definition '%s'", agent.Name, ts.Ref)
-			}
-
-			applyMCPDefaults(ts, &def.Toolset)
 		}
 	}
 
+	for _, name := range slices.Sorted(maps.Keys(cfg.Toolsets)) {
+		ts := cfg.Toolsets[name]
+		if err := resolveMCPRef(cfg, &ts, fmt.Sprintf("toolset '%s'", name)); err != nil {
+			return err
+		}
+		cfg.Toolsets[name] = ts
+	}
+
+	return nil
+}
+
+// resolveMCPRef expands ts in place. owner identifies the toolset's location
+// in error messages (e.g. "agent 'foo'").
+func resolveMCPRef(cfg *latest.Config, ts *latest.Toolset, owner string) error {
+	if ts.Type != "mcp" || ts.Ref == "" || strings.HasPrefix(ts.Ref, "docker:") {
+		return nil
+	}
+
+	def, ok := cfg.MCPs[ts.Ref]
+	if !ok {
+		return fmt.Errorf("%s references non-existent MCP definition '%s'", owner, ts.Ref)
+	}
+
+	applyMCPDefaults(ts, &def.Toolset)
 	return nil
 }
 

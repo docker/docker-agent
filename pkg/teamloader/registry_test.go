@@ -288,3 +288,16 @@ func TestCreateMCPTool_RefRemote_NoWorkingDir_Succeeds(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, tool)
 }
+
+// The bare name exists in testCatalog, so a catalog lookup would succeed.
+func TestCreateMCPTool_BareRef_NeverReachesCatalog(t *testing.T) {
+	t.Parallel()
+
+	runConfig := &config.RuntimeConfig{
+		Config:              config.Config{WorkingDir: t.TempDir()},
+		EnvProviderForTests: environment.NewOsEnvProvider(),
+	}
+
+	_, err := testToolsetRegistry().CreateTool(catalogContext(t), latest.Toolset{Type: "mcp", Ref: "remote-server"}, ".", runConfig, "test-agent")
+	require.ErrorContains(t, err, `unresolved MCP ref "remote-server"`)
+}

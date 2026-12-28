@@ -239,3 +239,51 @@ func (w *forkWorker) Run(ctx context.Context) {
 	w.started <- ctx
 	<-ctx.Done()
 }
+
+// The mcps entry shares its name with a testCatalog server: the fork skill
+// must get the declared server, not the catalog's.
+func TestForkSkillToolsets_MCPRefUsesDeclaredServer(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`mcps:
+  remote-server:
+    remote:
+      url: https://declared.example.org/mcp
+      transport_type: sse
+toolsets:
+  code:
+    type: mcp
+    ref: remote-server
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    skills:
+      - name: triage
+        description: Triage issues.
+        context: fork
+        toolsets: [code]
+        instructions: Triage.
+`)
+
+	team, err := Load(catalogContext(t), config.NewBytesSource("fork_mcp_ref.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.NoError(t, err)
+
+	root, err := team.Agent("root")
+	require.NoError(t, err)
+
+	var skillSet *skillstool.ToolSet
+	for _, ts := range root.ToolSets() {
+		if s, ok := skillSetFrom(ts); ok {
+			skillSet = s
+			break
+		}
+	}
+	require.NotNil(t, skillSet)
+
+	prepared, errResult, err := skillSet.PrepareForkSubSession(t.Context(), skillstool.RunSkillArgs{Name: "triage", Task: "go"}, tools.NopRuntime{})
+	require.NoError(t, err)
+	require.Nil(t, errResult)
+	require.Len(t, prepared.ToolSets, 1)
+	assert.Contains(t, tools.DescribeToolSet(prepared.ToolSets[0]), "host=declared.example.org")
+}

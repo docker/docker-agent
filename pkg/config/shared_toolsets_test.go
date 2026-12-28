@@ -45,3 +45,84 @@ func TestSharedToolsets_InvalidDefinitionValidated(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "allow_list can only be used with type 'filesystem'")
 }
+
+func TestSharedToolsets_ResolvesMCPAndRAGRefs(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(t.Context(), NewBytesSource("shared_refs.yaml", []byte(`mcps:
+  github:
+    remote:
+      url: https://mcp.example.com/sse
+      transport_type: sse
+  search:
+    ref: docker:duckduckgo
+rag:
+  kb:
+    docs: [./docs]
+    strategies:
+      - type: bm25
+        database: ./bm25.db
+toolsets:
+  code:
+    type: mcp
+    ref: github
+    tools: [list_issues]
+  web:
+    type: mcp
+    ref: search
+  catalog:
+    type: mcp
+    ref: docker:context7
+  docs:
+    type: rag
+    ref: kb
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    use_toolsets: [code]
+`)))
+	require.NoError(t, err)
+
+	code := cfg.Toolsets["code"]
+	assert.Empty(t, code.Ref)
+	assert.Equal(t, "https://mcp.example.com/sse", code.Remote.URL)
+	assert.Equal(t, "sse", code.Remote.TransportType)
+	assert.Equal(t, []string{"list_issues"}, code.Tools)
+	assert.Equal(t, "docker:duckduckgo", cfg.Toolsets["web"].Ref)
+	assert.Equal(t, "docker:context7", cfg.Toolsets["catalog"].Ref)
+
+	docs := cfg.Toolsets["docs"]
+	assert.Empty(t, docs.Ref)
+	assert.Equal(t, "kb", docs.Name)
+	require.NotNil(t, docs.RAGConfig)
+
+	root, ok := cfg.Agents.Lookup("root")
+	require.True(t, ok)
+	require.Len(t, root.Toolsets, 1)
+	assert.Equal(t, code, root.Toolsets[0])
+}
+
+func TestSharedToolsets_UnknownDefinitionRef(t *testing.T) {
+	t.Parallel()
+
+	for toolsetType, wantErr := range map[string]string{
+		"mcp": "toolset 'shared' references non-existent MCP definition 'nope'",
+		"rag": "toolset 'shared' references non-existent RAG definition 'nope'",
+	} {
+		t.Run(toolsetType, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := Load(t.Context(), NewBytesSource("shared_refs.yaml", []byte(`toolsets:
+  shared:
+    type: `+toolsetType+`
+    ref: nope
+agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+`)))
+			require.ErrorContains(t, err, wantErr)
+		})
+	}
+}
