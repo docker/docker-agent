@@ -122,9 +122,9 @@ func TestCompleteSessionMaterializesDeferredTail(t *testing.T) {
 	m.AppendAssistantContent("s", "reply", "root", "first")
 	m.userHasScrolled = true
 	m.AppendAssistantContent("s", "reply", "root", " tail")
-	require.NotEmpty(t, m.deferredTail)
+	require.NotEmpty(t, m.deferredTail.chunks)
 	m.CompleteSession("s")
-	assert.Empty(t, m.deferredTail, "the completed snapshot is the full reply")
+	assert.Empty(t, m.deferredTail.chunks, "the completed snapshot is the full reply")
 	assert.Equal(t, "first tail", m.messages[0].Content)
 	assert.False(t, m.views[0].(message.Model).Streaming())
 }

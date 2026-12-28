@@ -47,12 +47,12 @@ func TestEarlierDeferredTailKeepsFinalAnswerGeometry(t *testing.T) {
 					transition.run(m)
 					m.AppendToLastMessage("root", answer)
 					m.View()
-					require.NotEmpty(t, m.deferredTail)
+					require.NotEmpty(t, m.deferredTail.chunks)
 					require.NotNil(t, m.activeSegments)
 					start := m.activeSegments.start
 
 					finish.run(m)
-					require.Empty(t, m.deferredTail)
+					require.Empty(t, m.deferredTail.chunks)
 					require.Equal(t, commentary+buffered, m.messages[0].Content)
 					require.Equal(t, answer, m.messages[len(m.messages)-1].Content)
 					require.True(t, m.userHasScrolled)
