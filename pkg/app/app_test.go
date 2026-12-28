@@ -18,11 +18,9 @@ import (
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
 	"github.com/docker/docker-agent/pkg/runtime"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
@@ -43,9 +41,6 @@ func (m *mockRuntime) SetCurrentAgent(_ context.Context, name string) error { re
 func (m *mockRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
-
-func (m *mockRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus { return nil }
-func (m *mockRuntime) RestartToolset(context.Context, string) error       { return nil }
 
 func (m *mockRuntime) EmitStartupInfo(ctx context.Context, sess *session.Session, events runtime.EventSink) {
 }
@@ -68,14 +63,6 @@ func (m *mockRuntime) SessionStore() session.Store { return m.store }
 func (m *mockRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events runtime.EventSink) {
 }
 
-func (m *mockRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return make(map[string]mcptools.PromptInfo)
-}
-
-func (m *mockRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
-
 func (m *mockRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
 	sess.SetTitle(title)
 	return nil
@@ -85,23 +72,7 @@ func (m *mockRuntime) Stop()                                                    
 func (m *mockRuntime) Steer(_ context.Context, _ runtime.QueuedMessage) error    { return nil }
 func (m *mockRuntime) FollowUp(_ context.Context, _ runtime.QueuedMessage) error { return nil }
 func (m *mockRuntime) QueueStatus() runtime.QueueStatus                          { return runtime.QueueStatus{} }
-
-func (m *mockRuntime) TogglePause(context.Context) (bool, error) { return false, nil }
-
-func (m *mockRuntime) SetAgentModel(context.Context, string, string) error {
-	return nil
-}
-
-func (m *mockRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (m *mockRuntime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-func (m *mockRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
-func (m *mockRuntime) SupportsModelSwitching() bool                               { return false }
-func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
+func (m *mockRuntime) OnBackgroundEvent(func(runtime.Event))                     {}
 
 // Verify mockRuntime implements runtime.Runtime
 var _ runtime.Runtime = (*mockRuntime)(nil)
@@ -989,6 +960,42 @@ func TestApp_ResolveCurrentAgentThinkingLevels_PreservesPendingError(t *testing.
 	got, err := app.ResolveCurrentAgentThinkingLevels(t.Context())
 	assert.Nil(t, got)
 	require.ErrorIs(t, err, harness.ErrDiscoveryPending)
+}
+
+func TestAppUnsupportedCapabilities(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	a := New(ctx, &mockRuntime{}, session.New())
+
+	// ModelSwitcher
+	assert.False(t, a.SupportsModelSwitching())
+	assert.Nil(t, a.AvailableModels(ctx))
+	err := a.SetCurrentAgentModel(ctx, "openai/gpt-4o")
+	require.ErrorContains(t, err, "model switching not supported")
+
+	// ThinkingLevelController
+	_, err = a.CycleAgentThinkingLevel(ctx)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+	_, err = a.SetAgentThinkingLevel(ctx, effort.High)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// MCPPromptRunner
+	prompts := a.CurrentMCPPrompts(ctx)
+	assert.NotNil(t, prompts)
+	assert.Empty(t, prompts)
+	_, err = a.ExecuteMCPPrompt(ctx, "prompt", nil)
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// ToolsetManager
+	assert.Nil(t, a.CurrentAgentToolsetStatuses())
+	err = a.RestartToolset(ctx, "toolset")
+	require.ErrorIs(t, err, runtime.ErrUnsupported)
+
+	// PauseController
+	paused, supported := a.TogglePause()
+	assert.False(t, paused)
+	assert.False(t, supported)
 }
 
 func TestApp_LiveSessions_UnsupportedRuntime(t *testing.T) {

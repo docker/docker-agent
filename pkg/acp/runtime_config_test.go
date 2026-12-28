@@ -17,6 +17,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -166,7 +167,9 @@ func TestACPRuntimeConfig_ModelSwitchingIsSessionOwned(t *testing.T) {
 			assert.NotSame(t, s.rt, other.rt)
 			assert.Equal(t, "analyst", s.rt.CurrentAgentName(t.Context()))
 			assert.Same(t, a.sessionStore, s.rt.SessionStore())
-			require.True(t, s.rt.SupportsModelSwitching())
+			ms, ok := s.rt.(runtime.ModelSwitcher)
+			require.True(t, ok, "ACP runtime must implement ModelSwitcher")
+			require.True(t, ms.SupportsModelSwitching())
 			assert.Equal(t, [4]int{7, 3, 1100, 900}, [4]int{s.sess.MaxIterations, s.sess.MaxConsecutiveToolCalls, s.sess.MaxOldToolCallTokens, s.sess.MaxToolResultTokens})
 
 			analyst, err := s.team.Agent("analyst")
@@ -182,7 +185,7 @@ func TestACPRuntimeConfig_ModelSwitchingIsSessionOwned(t *testing.T) {
 			assert.InDelta(t, 0.8, *initial.ModelConfig.TopP, 1e-9)
 			require.NotNil(t, initial.ModelConfig.ParallelToolCalls)
 			assert.False(t, *initial.ModelConfig.ParallelToolCalls)
-			choices := s.rt.AvailableModels(t.Context())
+			choices := ms.AvailableModels(t.Context())
 			index := slices.IndexFunc(choices, func(c modelcatalog.ModelChoice) bool { return c.Ref == "alternative" })
 			require.NotEqual(t, -1, index)
 			assert.Equal(t, "fixture-family", choices[index].Family)

@@ -19,7 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 )
 
-// SetAgentModel implements [Runtime.SetAgentModel] for LocalRuntime.
+// SetAgentModel implements [ModelSwitcher.SetAgentModel] for LocalRuntime.
 func (r *LocalRuntime) SetAgentModel(ctx context.Context, agentName, modelRef string) error {
 	_, err := r.setAgentModelInternal(ctx, agentName, modelRef)
 	return err
@@ -46,7 +46,7 @@ func (r *LocalRuntime) RefreshModelsCatalog(ctx context.Context) error {
 	return refresher.Refresh(ctx)
 }
 
-// CycleAgentThinkingLevel implements [Runtime.CycleAgentThinkingLevel] for
+// CycleAgentThinkingLevel implements [ThinkingLevelController.CycleAgentThinkingLevel] for
 // LocalRuntime. It reads the agent's current effective model, advances the
 // thinking-effort level by one step through the levels that specific model
 // supports (see [modelinfo.SupportedThinkingLevels]), re-creates the
@@ -63,7 +63,7 @@ func (r *LocalRuntime) CycleAgentThinkingLevel(ctx context.Context, agentName st
 	})
 }
 
-// SetAgentThinkingLevel implements [Runtime.SetAgentThinkingLevel] for
+// SetAgentThinkingLevel implements [ThinkingLevelController.SetAgentThinkingLevel] for
 // LocalRuntime. The requested level must be one the agent's current model
 // supports; otherwise an error listing the supported levels is returned.
 func (r *LocalRuntime) SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error) {

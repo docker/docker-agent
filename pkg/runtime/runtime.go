@@ -20,7 +20,6 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
-	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
@@ -54,17 +53,6 @@ type Runtime interface {
 	SetCurrentAgent(ctx context.Context, agentName string) error
 	// CurrentAgentTools returns the tools for the active agent
 	CurrentAgentTools(ctx context.Context) ([]tools.Tool, error)
-	// CurrentAgentToolsetStatuses returns lifecycle status for each toolset of
-	// the active agent (name, kind, state, last error, restart count).
-	// Used by the /tools dialog. Best-effort: toolsets that don't expose
-	// state appear with State == StateStopped/Ready as appropriate.
-	CurrentAgentToolsetStatuses() []tools.ToolsetStatus
-
-	// RestartToolset finds the named toolset on the active agent and asks
-	// its supervisor to drop the current session and reconnect. Returns
-	// an error if no toolset matches name or the toolset does not
-	// implement tools.Restartable.
-	RestartToolset(ctx context.Context, name string) error
 	// EmitStartupInfo emits initial agent, team, and toolset information for immediate display.
 	// When sess is non-nil and contains token data, a TokenUsageEvent is also emitted
 	// so the UI can display context usage percentage on session restore.
@@ -103,13 +91,6 @@ type Runtime interface {
 	// Summarize generates a summary for the session
 	Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink)
 
-	// CurrentMCPPrompts returns MCP prompts available from the current agent's toolsets.
-	// Returns an empty map if no MCP prompts are available.
-	CurrentMCPPrompts(ctx context.Context) map[string]tools.PromptInfo
-
-	// ExecuteMCPPrompt executes a named MCP prompt with the given arguments.
-	ExecuteMCPPrompt(ctx context.Context, promptName string, arguments map[string]string) (string, error)
-
 	// UpdateSessionTitle persists a new title for the current session.
 	UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error
 
@@ -121,42 +102,6 @@ type Runtime interface {
 	// gets a full undivided agent turn. Returns an error if the queue is full.
 	FollowUp(ctx context.Context, msg QueuedMessage) error
 
-	// SetAgentModel sets a model override for the named agent.
-	// modelRef can be:
-	//   - "" (empty) to clear the override and use the agent's default model
-	//   - A model name from the config (e.g., "my_fast_model")
-	//   - An inline spec (e.g., "openai/gpt-4o")
-	// Returns [ErrUnsupported] for runtimes that don't expose model
-	// switching (e.g. remote runtimes, where the server owns the choice).
-	SetAgentModel(ctx context.Context, agentName, modelRef string) error
-
-	// CycleAgentThinkingLevel advances the named agent's thinking-effort
-	// level to the next value in its provider's cycle (wrapping around),
-	// applies it as a runtime model override, and returns the newly
-	// selected level. Returns [ErrUnsupported] for runtimes that can't
-	// switch models (e.g. remote runtimes) or for models that don't
-	// support thinking-effort selection.
-	CycleAgentThinkingLevel(ctx context.Context, agentName string) (effort.Level, error)
-
-	// SetAgentThinkingLevel sets the named agent's thinking-effort level to
-	// the requested value, applies it as a runtime model override, and
-	// returns the applied level. The level must be one the current model
-	// supports. Returns [ErrUnsupported] for runtimes that can't switch
-	// models (e.g. remote runtimes) or for models that don't support
-	// thinking-effort selection.
-	SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error)
-
-	// AvailableModels returns the models the user can pick from in the
-	// /model picker. Returns nil for runtimes that don't expose model
-	// switching; see SupportsModelSwitching for a cheap pre-check.
-	AvailableModels(ctx context.Context) []modelcatalog.ModelChoice
-
-	// SupportsModelSwitching reports whether SetAgentModel and
-	// AvailableModels are wired for this runtime. Use it to gate UI
-	// affordances (e.g. show /model in the menu) without paying the
-	// cost of AvailableModels.
-	SupportsModelSwitching() bool
-
 	// OnBackgroundEvent registers a handler invoked outside of any RunStream
 	// for events surfaced from detached background work (e.g. token usage
 	// from background agent tasks started via run_background_agent), which
@@ -166,11 +111,6 @@ type Runtime interface {
 
 	// QueueStatus returns the current depth and capacity of message queues
 	QueueStatus() QueueStatus
-
-	// TogglePause toggles whether the run loop is paused at iteration
-	// boundaries. Returns the new state (true if now paused). Returns
-	// [ErrUnsupported] for runtimes that don't expose pause control.
-	TogglePause(ctx context.Context) (paused bool, err error)
 
 	// Close releases resources held by the runtime (e.g., background
 	// agents and pending lifecycles). The session store is *not* closed

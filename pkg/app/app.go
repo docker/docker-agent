@@ -322,7 +322,11 @@ func (a *App) Resume(req runtime.ResumeRequest) {
 // doesn't support pausing (e.g. remote runtimes), in which case the first
 // return value is meaningless.
 func (a *App) TogglePause() (paused, supported bool) {
-	p, err := a.runtime.TogglePause(a.ctx())
+	pc, ok := a.runtime.(runtime.PauseController)
+	if !ok {
+		return false, false
+	}
+	p, err := pc.TogglePause(a.ctx())
 	if errors.Is(err, runtime.ErrUnsupported) {
 		return false, false
 	}
@@ -386,12 +390,20 @@ func (a *App) AgentConfigInfo(ctx context.Context, agentName string) inspection.
 // CurrentAgentToolsetStatuses returns lifecycle status for each toolset of
 // the active agent.
 func (a *App) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
-	return a.runtime.CurrentAgentToolsetStatuses()
+	tm, ok := a.runtime.(runtime.ToolsetManager)
+	if !ok {
+		return nil
+	}
+	return tm.CurrentAgentToolsetStatuses()
 }
 
 // RestartToolset triggers a supervisor-driven restart of the named toolset.
 func (a *App) RestartToolset(ctx context.Context, name string) error {
-	return a.runtime.RestartToolset(ctx, name)
+	tm, ok := a.runtime.(runtime.ToolsetManager)
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return tm.RestartToolset(ctx, name)
 }
 
 // CurrentAgentCommands returns the commands for the active agent
@@ -401,12 +413,20 @@ func (a *App) CurrentAgentCommands(ctx context.Context) types.Commands {
 
 // CurrentMCPPrompts returns the available MCP prompts for the active agent
 func (a *App) CurrentMCPPrompts(ctx context.Context) map[string]mcptools.PromptInfo {
-	return a.runtime.CurrentMCPPrompts(ctx)
+	runner, ok := a.runtime.(runtime.MCPPromptRunner)
+	if !ok {
+		return make(map[string]mcptools.PromptInfo)
+	}
+	return runner.CurrentMCPPrompts(ctx)
 }
 
 // ExecuteMCPPrompt executes an MCP prompt with provided arguments and returns the content
 func (a *App) ExecuteMCPPrompt(ctx context.Context, promptName string, arguments map[string]string) (string, error) {
-	return a.runtime.ExecuteMCPPrompt(ctx, promptName, arguments)
+	runner, ok := a.runtime.(runtime.MCPPromptRunner)
+	if !ok {
+		return "", runtime.ErrUnsupported
+	}
+	return runner.ExecuteMCPPrompt(ctx, promptName, arguments)
 }
 
 // ResolveCommand converts /command to its prompt text

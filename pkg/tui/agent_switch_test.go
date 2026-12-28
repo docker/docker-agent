@@ -12,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/inspection"
+	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
@@ -25,7 +26,13 @@ type harnessEffortTestRuntime struct {
 	err    error
 }
 
-func (harnessEffortTestRuntime) SupportsModelSwitching() bool { return true }
+func (harnessEffortTestRuntime) SupportsModelSwitching() bool                        { return true }
+func (harnessEffortTestRuntime) SetAgentModel(context.Context, string, string) error { return nil }
+func (harnessEffortTestRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice {
+	return nil
+}
+
+var _ runtime.ModelSwitcher = harnessEffortTestRuntime{}
 
 func (r harnessEffortTestRuntime) ResolveCurrentAgentThinkingLevels(context.Context) ([]effort.Level, error) {
 	return r.levels, r.err
