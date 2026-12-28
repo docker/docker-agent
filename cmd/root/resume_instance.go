@@ -330,12 +330,7 @@ func (f *runExecFlags) createInstanceTabRuntimeAndSession(
 		stopToolSets(ctx, loadResult.Team)
 		return nil, nil, nil, nil, err
 	}
-	cleanup := func() {
-		stopToolSets(ctx, loadResult.Team)
-		if err := rt.Close(); err != nil {
-			slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
-		}
-	}
+	cleanup := func() { closeRuntime(ctx, loadResult.Team, rt) }
 	return rt, sess, ctrl, cleanup, nil
 }
 
