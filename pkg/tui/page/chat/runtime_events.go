@@ -93,10 +93,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 		if p.isSubSessionEvent(msg.SessionID) {
 			return true, nil
 		}
-		p.streamDepth = 0
-		p.agentStack = nil
-		p.sessionStreams.Reset()
-		p.contentIdentity.Reset()
+		p.resetStreamState()
 		p.msgCancel = nil
 		p.streamCancelled = false
 		p.sidebar.ResetStreamTracking()
