@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 
@@ -19,7 +20,8 @@ import (
 // candidate whose credentials are configured. The config is mutated in place so
 // the rest of the pipeline (env-var gathering, model instantiation, runtime
 // switching) sees regular model definitions for models that can be reached from
-// agents, fallbacks, tool model overrides, skills, RAG reranking, or routing.
+// agents, fallbacks, tool model overrides, skills and their toolsets, RAG
+// reranking, or routing.
 //
 // Candidates are tried in order. A candidate is considered available when all
 // the environment variables it requires are set; local providers (dmr, ollama)
@@ -41,10 +43,16 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 	}
 
 	modelOpts := options.Apply(opts...)
-	reachable := reachableFirstAvailableModels(cfg, selectors)
+	reachable, optional := reachableFirstAvailableModels(cfg, selectors)
 	for _, name := range sortedKeys(reachable) {
 		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
 			return err
+		}
+	}
+
+	for _, name := range sortedKeys(optional) {
+		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
+			slog.DebugContext(ctx, "Shared toolset model left unresolved", "model_name", name, "error", err)
 		}
 	}
 
@@ -90,8 +98,11 @@ func resolveFirstAvailableModel(ctx context.Context, cfg *latest.Config, name st
 	return nil
 }
 
-func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool) map[string]bool {
-	reachable := map[string]bool{}
+// reachableFirstAvailableModels returns the selectors the config is known to
+// use, and the optional ones only a discovered skill could reach: its SKILL.md,
+// not loaded yet, may name any shared toolset.
+func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool) (reachable, optional map[string]bool) {
+	reachable = map[string]bool{}
 	seen := map[string]bool{}
 
 	hasRootReference := false
@@ -118,6 +129,13 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 		}
 	}
 
+	visitToolset := func(toolset latest.Toolset) {
+		visit(toolset.Model)
+		if toolset.RAGConfig != nil && toolset.RAGConfig.Results.Reranking != nil {
+			visit(toolset.RAGConfig.Results.Reranking.Model)
+		}
+	}
+
 	for _, agent := range cfg.Agents {
 		if agent.Harness == nil {
 			for ref := range strings.SplitSeq(agent.Model, ",") {
@@ -135,24 +153,31 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 		}
 
 		for _, toolset := range agent.Toolsets {
-			visit(toolset.Model)
-			if toolset.RAGConfig != nil && toolset.RAGConfig.Results.Reranking != nil {
-				visit(toolset.RAGConfig.Results.Reranking.Model)
-			}
+			visitToolset(toolset)
 		}
 
 		for _, skill := range agent.Skills.Inline {
 			if skill.Context == "fork" {
 				visit(skill.Model)
+				for _, ref := range skill.Toolsets {
+					visitToolset(cfg.Toolsets[ref])
+				}
 			}
 		}
 	}
 
 	if !hasRootReference {
-		return selectors
+		return selectors, nil
 	}
 
-	return reachable
+	required := maps.Clone(reachable)
+	if slices.ContainsFunc(cfg.Agents, func(a latest.AgentConfig) bool { return len(a.Skills.Sources) > 0 }) {
+		for _, toolset := range cfg.Toolsets {
+			visitToolset(toolset)
+		}
+	}
+	maps.DeleteFunc(reachable, func(name string, _ bool) bool { return required[name] })
+	return required, reachable
 }
 
 // reachableEffectiveModelSelectors returns the first_available selectors
