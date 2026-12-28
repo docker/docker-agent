@@ -518,3 +518,95 @@ func TestHTTPEventErrorSanitization(t *testing.T) {
 	assert.NotContains(t, err.Error(), "top-secret-query")
 	assert.Equal(t, "client remote MCP request failed", err.Error())
 }
+
+func TestHTTPEventHeartbeatReconnectWithCursor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var streamAttempts atomic.Int32
+	var resumedCursor atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		writeResult := func(result any) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
+		}
+		switch req.Method {
+		case "server/discover":
+			writeResult(map[string]any{"resultType": "complete", "supportedVersions": []string{"2026-07-28"}, "capabilities": map[string]any{"extensions": map[string]any{eventsExtension: map[string]any{}}}})
+		case "events/list":
+			writeResult(map[string]any{"resultType": "complete", "events": []any{map[string]any{"name": "demo.message", "delivery": []string{"push"}, "inputSchema": map[string]any{"type": "object"}, "payloadSchema": map[string]any{"type": "object"}}}})
+		case "events/stream":
+			var p eventParams
+			if json.Unmarshal(req.Params, &p) != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			notify := func(method string, values map[string]any) {
+				values["_meta"] = map[string]any{subscriptionIDMeta: req.ID}
+				data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": values})
+				_, _ = fmt.Fprintf(w, "event: message\r\ndata: %s\r\n\r\n", data)
+				_ = http.NewResponseController(w).Flush()
+			}
+			switch streamAttempts.Add(1) {
+			case 1:
+				notify("notifications/events/active", map[string]any{"cursor": "c1", "heartbeatMs": 25})
+				notify("notifications/events/heartbeat", map[string]any{"cursor": "c2"})
+				<-r.Context().Done()
+			case 2:
+				if p.Cursor != nil {
+					resumedCursor.Store(*p.Cursor)
+				}
+				notify("notifications/events/active", map[string]any{"cursor": "c2", "heartbeatMs": 25})
+				notify("notifications/events/event", map[string]any{
+					"eventId":   "after-heartbeat-timeout",
+					"name":      "demo.message",
+					"timestamp": time.Now().UTC().Format(time.RFC3339Nano),
+					"cursor":    "c3",
+					"data":      map[string]any{"ok": true},
+				})
+				result, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"resultType": "complete"}})
+				_, _ = fmt.Fprintf(w, "event: message\r\ndata: %s\r\n\r\n", result)
+				_ = http.NewResponseController(w).Flush()
+			}
+		default:
+			writeResult(map[string]any{"resultType": "complete"})
+		}
+	}))
+	defer srv.Close()
+
+	c := newRemoteClient(srv.URL, "streamable", nil, nil, nil, true, nil)
+	c.setExperimentalEvents(true)
+	_, err := c.Initialize(ctx, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, c.Close(ctx)) }()
+	c.events.retryBaseDelay = 10 * time.Millisecond
+
+	localTools := c.eventTools("remote")
+	require.Len(t, localTools, 3)
+	rt := &eventRuntime{messages: make(chan string, 4)}
+	_, err = localTools[1].Handler(ctx, tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"name":"demo.message"}`}}, rt)
+	require.NoError(t, err)
+
+	select {
+	case msg := <-rt.messages:
+		assert.Contains(t, msg, `"eventId":"after-heartbeat-timeout"`)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	assert.EqualValues(t, 2, streamAttempts.Load())
+	assert.Equal(t, "c2", resumedCursor.Load())
+}

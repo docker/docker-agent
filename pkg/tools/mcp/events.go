@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,10 +21,13 @@ import (
 )
 
 const (
-	eventsExtension       = "io.modelcontextprotocol/events"
-	subscriptionIDMeta    = "io.modelcontextprotocol/subscriptionId"
-	localSubscriptionMeta = "docker-agent/eventSubscription"
-	maxEventPayloadBytes  = 256 * 1024
+	eventsExtension          = "io.modelcontextprotocol/events"
+	subscriptionIDMeta       = "io.modelcontextprotocol/subscriptionId"
+	localSubscriptionMeta    = "docker-agent/eventSubscription"
+	maxEventPayloadBytes     = 256 * 1024
+	defaultEventIdleTimeout  = 60 * time.Second
+	eventHeartbeatMultiplier = 3
+	maxEventHeartbeatMs      = math.MaxInt64 / int64(eventHeartbeatMultiplier*time.Millisecond)
 )
 
 func formatSubscriptionID(v any) string {
@@ -55,6 +59,7 @@ type eventClient struct {
 	localNextID    atomic.Uint64
 	closed         bool
 	sanitizeError  func(error) error
+	eofLiveness    bool
 	idleTimeout    time.Duration
 	retryBaseDelay time.Duration
 	retryMaxDelay  time.Duration
@@ -179,21 +184,57 @@ type eventStreamResult struct {
 type eventNotification struct {
 	gomcp.ParamsBase
 
-	EventID   string          `json:"eventId,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Timestamp string          `json:"timestamp,omitempty"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	Cursor    *string         `json:"cursor,omitempty"`
-	Truncated bool            `json:"truncated,omitempty"`
-	Error     *jsonrpc.Error  `json:"error,omitempty"`
+	EventID     string          `json:"eventId,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	Timestamp   string          `json:"timestamp,omitempty"`
+	Data        json.RawMessage `json:"data,omitempty"`
+	Cursor      *string         `json:"cursor,omitempty"`
+	Truncated   bool            `json:"truncated,omitempty"`
+	HeartbeatMs json.RawMessage `json:"heartbeatMs,omitempty"`
+	Error       *jsonrpc.Error  `json:"error,omitempty"`
 }
 
 type eventSubscription struct {
-	name     string
-	wireID   string
-	cancel   context.CancelFunc
-	messages chan *jsonrpc.Request
-	ready    chan error
+	name            string
+	wireID          string
+	cancel          context.CancelFunc
+	messages        chan *jsonrpc.Request
+	ready           chan error
+	startupDeadline time.Time
+	firstActiveAt   time.Time
+	lastFrameAt     time.Time
+	receivedTimeout time.Duration
+	hasActiveGrant  bool
+}
+
+func (c *eventClient) livenessState(sub *eventSubscription) (lastFrameAt time.Time, timeout time.Duration, hasGrant bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return sub.lastFrameAt, sub.receivedTimeout, sub.hasActiveGrant
+}
+
+// tryExpireStream evaluates liveness under c.mu and detaches the stream only if expired.
+func (c *eventClient) tryExpireStream(sub *eventSubscription, active bool, fallbackTimeout time.Duration, startupDeadline time.Time) (expired, activated bool, remaining time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	timeout := fallbackTimeout
+	if sub.hasActiveGrant {
+		timeout = sub.receivedTimeout
+	}
+	activated = active || (!sub.firstActiveAt.IsZero() && !sub.firstActiveAt.After(startupDeadline))
+	if activated {
+		if timeout <= 0 {
+			return false, true, 0
+		}
+		if !sub.lastFrameAt.IsZero() {
+			if rem := timeout - time.Since(sub.lastFrameAt); rem > 0 {
+				return false, true, rem
+			}
+		}
+	}
+	sub.wireID = ""
+	return true, activated, 0
 }
 
 func (c *eventClient) safeError(err error) error {
@@ -207,7 +248,30 @@ func (c *eventClient) timeout() time.Duration {
 	if c.idleTimeout > 0 {
 		return c.idleTimeout
 	}
-	return 60 * time.Second
+	return defaultEventIdleTimeout
+}
+
+func parseHeartbeatGrant(raw json.RawMessage) (time.Duration, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] < '0' || trimmed[0] > '9' {
+		return 0, false
+	}
+	ms, err := strconv.ParseInt(string(trimmed), 10, 64)
+	if err != nil || ms <= 0 || ms > maxEventHeartbeatMs {
+		return 0, false
+	}
+	return time.Duration(ms) * time.Millisecond, true
+}
+
+func (c *eventClient) livenessTimeout(raw json.RawMessage) time.Duration {
+	interval, ok := parseHeartbeatGrant(raw)
+	if !ok {
+		return c.timeout()
+	}
+	if c.eofLiveness {
+		return 0
+	}
+	return interval * eventHeartbeatMultiplier
 }
 
 func (c *eventClient) baseDelay() time.Duration {
@@ -273,8 +337,20 @@ func (c *eventClient) receive(req *jsonrpc.Request) {
 			sub.cancel()
 			return
 		}
+		now := time.Now()
+		if sub.firstActiveAt.IsZero() && req.Method == "notifications/events/active" && !sub.startupDeadline.IsZero() && now.After(sub.startupDeadline) {
+			return
+		}
 		select {
 		case sub.messages <- req:
+			sub.lastFrameAt = now
+			if req.Method == "notifications/events/active" {
+				if sub.firstActiveAt.IsZero() {
+					sub.firstActiveAt = now
+				}
+				sub.receivedTimeout = c.livenessTimeout(notification.HeartbeatMs)
+				sub.hasActiveGrant = true
+			}
 		default:
 			// Never block the RPC reader: tool responses and cancellation use it too.
 			slog.Warn("MCP event subscription buffer full; stopping subscription", "event", sub.name)
@@ -520,10 +596,22 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 	}
 
 	for ctx.Err() == nil {
+		active := false
+		livenessTimeout := c.timeout()
+		startupDeadline := time.Now().Add(livenessTimeout)
+		timer := time.NewTimer(livenessTimeout)
+		timerC := timer.C
+		retry := false
+
 		messages := make(chan *jsonrpc.Request, 32)
 		c.mu.Lock()
 		sub.wireID = ""
 		sub.messages = messages
+		sub.startupDeadline = startupDeadline
+		sub.firstActiveAt = time.Time{}
+		sub.lastFrameAt = time.Time{}
+		sub.receivedTimeout = 0
+		sub.hasActiveGrant = false
 		c.mu.Unlock()
 
 		streamCtx, cancel := context.WithCancel(ctx)
@@ -533,12 +621,26 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 		go func() {
 			done <- struct{ err error }{c.callStream(streamCtx, s, &params)}
 		}()
-		active := false
-		timer := time.NewTimer(c.timeout())
-		retry := false
+
+		armLivenessTimer := func() {
+			last, timeout, hasGrant := c.livenessState(sub)
+			if !hasGrant {
+				timeout = livenessTimeout
+			}
+			if timeout <= 0 {
+				timer.Stop()
+				timerC = nil
+				return
+			}
+			remaining := timeout
+			if !last.IsZero() {
+				remaining = max(timeout-time.Since(last), 0)
+			}
+			timer.Reset(remaining)
+			timerC = timer.C
+		}
 
 		handleMessage := func(req *jsonrpc.Request) (stop bool) {
-			timer.Reset(c.timeout())
 			var n eventNotification
 			if err := json.Unmarshal(req.Params, &n); err != nil {
 				return false
@@ -559,9 +661,12 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				consecutiveFailures = 0
 				backoff = c.baseDelay()
 				p.Cursor = n.Cursor
+				livenessTimeout = c.livenessTimeout(n.HeartbeatMs)
+				armLivenessTimer()
 				signalReady(nil)
 			case "notifications/events/heartbeat":
 				if active {
+					armLivenessTimer()
 					p.Cursor = n.Cursor
 				}
 			case "notifications/events/terminated":
@@ -579,13 +684,20 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				}
 				return true
 			case "notifications/events/error":
+				if active {
+					armLivenessTimer()
+				}
 				var upstreamErr error
 				if n.Error != nil {
 					upstreamErr = c.safeError(n.Error)
 				}
 				slog.WarnContext(ctx, "MCP event upstream error", "event", p.Name, "error", upstreamErr)
 			case "notifications/events/event":
-				if !active || n.Name != p.Name || n.EventID == "" || len(n.Data) == 0 {
+				if !active {
+					return false
+				}
+				armLivenessTimer()
+				if n.Name != p.Name || n.EventID == "" || len(n.Data) == 0 {
 					return false
 				}
 				if _, err := time.Parse(time.RFC3339Nano, n.Timestamp); err != nil {
@@ -619,6 +731,19 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 			return false
 		}
 
+		drainMessages := func() bool {
+			for {
+				select {
+				case req := <-messages:
+					if handleMessage(req) {
+						return true
+					}
+				default:
+					return false
+				}
+			}
+		}
+
 		for !retry {
 			select {
 			case <-ctx.Done():
@@ -628,19 +753,11 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				return
 			case outcome := <-done:
 				err := outcome.err
-				for {
-					select {
-					case req := <-messages:
-						if handleMessage(req) {
-							cancel()
-							timer.Stop()
-							return
-						}
-					default:
-						goto drained
-					}
+				if drainMessages() {
+					cancel()
+					timer.Stop()
+					return
 				}
-			drained:
 				cancel()
 				timer.Stop()
 				if ctx.Err() != nil {
@@ -671,9 +788,31 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				}
 				slog.WarnContext(ctx, "MCP event stream interrupted; retrying", "event", p.Name, "error", c.safeError(err))
 				retry = true
-			case <-timer.C:
+			case <-timerC:
+				expired, activated, remaining := c.tryExpireStream(sub, active, livenessTimeout, startupDeadline)
+				if !expired {
+					if remaining <= 0 {
+						timer.Stop()
+						timerC = nil
+					} else {
+						timer.Reset(remaining)
+					}
+					continue
+				}
 				cancel()
 				<-done
+				if ctx.Err() != nil {
+					timer.Stop()
+					return
+				}
+				if confirmed && activated && drainMessages() {
+					timer.Stop()
+					return
+				}
+				timer.Stop()
+				if ctx.Err() != nil {
+					return
+				}
 				if !confirmed {
 					signalReady(errors.New("MCP event subscription confirmation timed out"))
 					return
