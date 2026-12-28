@@ -235,12 +235,19 @@ func (t *FilesystemToolset) handleReadFile(ctx context.Context, toolCall tools.T
 		return tools.ResultError(fmt.Sprintf("Error: %s", err)), nil
 	}
 
+	var line, limit *int64
+	if args.Line != nil {
+		line = new(int64(*args.Line))
+	}
+	if args.Limit != nil {
+		limit = new(int64(*args.Limit))
+	}
 	resp, err := t.agent.conn.ReadTextFile(ctx, acp.ReadTextFileRequest{
 		Meta:      traceMeta(ctx, nil),
 		SessionId: acp.SessionId(sessionID),
 		Path:      resolvedPath,
-		Line:      args.Line,
-		Limit:     args.Limit,
+		Line:      line,
+		Limit:     limit,
 	})
 	if err != nil {
 		return tools.ResultError(fmt.Sprintf("Error reading file: %s", err)), nil

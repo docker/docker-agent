@@ -292,3 +292,63 @@ func TestChatCompletionSnapshotsBeforeRuntimeReuse(t *testing.T) {
 		})
 	}
 }
+
+func TestChatCompletionFinishReason(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name        string
+		root, child chat.FinishReason
+		want        string
+	}{
+		{"root truncated", chat.FinishReasonLength, chat.FinishReasonStop, "length"},
+		{"only child truncated", chat.FinishReasonStop, chat.FinishReasonLength, "stop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runner := &stubRunner{}
+			runner.onRun = func(_ context.Context, sess *session.Session) {
+				sess.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, Content: "answer-two"}})
+				sess.InputTokens, sess.OutputTokens = 10, 7
+				runner.events = []runtime.Event{
+					runtime.AgentChoice("root", sess.ID, "answer-two"),
+					&runtime.StreamStoppedEvent{SessionID: sess.ID, Reason: runtime.TurnEndReasonNormal, FinishReason: tc.root},
+					&runtime.StreamStoppedEvent{SessionID: "child", Reason: runtime.TurnEndReasonNormal, FinishReason: tc.child},
+				}
+			}
+			s, _ := newTestServer()
+			s.runtimes = newRuntimePool(t.Context(), nil, 1)
+			s.runtimes.Put("root", runner)
+			handler := newRouter(s, Options{})
+			request := func(stream bool) string {
+				req := chatRequest(t, "hello", stream)
+				req.Header.Del("X-Conversation-Id")
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				require.Equal(t, http.StatusOK, rec.Code)
+				return rec.Body.String()
+			}
+
+			usage := &ChatCompletionUsage{PromptTokens: 10, CompletionTokens: 7, TotalTokens: 17}
+			var response ChatCompletionResponse
+			require.NoError(t, json.Unmarshal([]byte(request(false)), &response))
+			require.Len(t, response.Choices, 1)
+			assert.Equal(t, "answer-two", response.Choices[0].Message.Content)
+			assert.Equal(t, tc.want, response.Choices[0].FinishReason)
+			assert.Equal(t, usage, response.Usage)
+
+			frames := strings.Split(strings.TrimSpace(request(true)), "\n\n")
+			require.Len(t, frames, 5)
+			var chunks [4]ChatCompletionStreamResponse
+			for i := range chunks {
+				require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(frames[i], "data: ")), &chunks[i]))
+			}
+			require.Len(t, chunks[1].Choices, 1)
+			require.Len(t, chunks[2].Choices, 1)
+			assert.Equal(t, "answer-two", chunks[1].Choices[0].Delta.Content)
+			assert.Equal(t, tc.want, chunks[2].Choices[0].FinishReason)
+			assert.Empty(t, chunks[3].Choices)
+			assert.Equal(t, usage, chunks[3].Usage)
+			assert.Equal(t, "data: [DONE]", frames[4])
+		})
+	}
+}

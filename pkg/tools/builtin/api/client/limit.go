@@ -1,10 +1,16 @@
 package client
 
+import "unicode/utf8"
+
 const maxOutputSize = 30000
 
 func limitOutput(output string) string {
-	if len(output) > maxOutputSize {
-		return output[:maxOutputSize] + "\n\n[Output truncated: exceeded 30,000 character limit]"
+	if len(output) <= maxOutputSize {
+		return output
 	}
-	return output
+	end := maxOutputSize
+	for end > 0 && !utf8.RuneStart(output[end]) {
+		end--
+	}
+	return output[:end] + "\n\n[Output truncated: exceeded 30,000 character limit]"
 }

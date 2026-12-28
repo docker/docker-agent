@@ -26,7 +26,7 @@ func activeAgentsRoster() []runtime.AgentDetails {
 func rosterOwners(m *model) []string {
 	renderAgentPanel(m)
 	var names []string
-	for _, owner := range m.agentLineOwners {
+	for _, owner := range m.agents.lineOwners {
 		if owner == "" {
 			continue
 		}
@@ -82,7 +82,7 @@ func TestActiveAgentsOnly_WorkingAgentVisible(t *testing.T) {
 
 	m := newCompactPanelSidebar(t, 40, activeAgentsRoster()...)
 	m.SetActiveAgentsOnly(true)
-	m.workingAgent = "reviewer"
+	m.stream.workingAgent = "reviewer"
 
 	assert.Equal(t, []string{"root", "reviewer"}, rosterOwners(m))
 }
@@ -191,11 +191,11 @@ func TestSetActiveAgentsOnly_NoopWhenUnchanged(t *testing.T) {
 
 	s := newTestSidebar(t)
 	s.renderSections(40)
-	s.cacheDirty = false
+	s.cache.dirty = false
 
 	s.SetActiveAgentsOnly(false)
-	assert.False(t, s.cacheDirty, "identical value must not invalidate the cache")
+	assert.False(t, s.cache.dirty, "identical value must not invalidate the cache")
 
 	s.SetActiveAgentsOnly(true)
-	assert.True(t, s.cacheDirty)
+	assert.True(t, s.cache.dirty)
 }

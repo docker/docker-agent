@@ -143,8 +143,8 @@ const MaxTolerance = 1.0
 // one would compare against all-zero metrics and pass unconditionally.
 var ErrNoBaselineEvals = errors.New("baseline contains no evaluations")
 
-// ErrNoCurrentEvals reports a run that produced no evaluations — an --only
-// pattern that matched nothing, for instance. There is nothing to gate on.
+// ErrNoCurrentEvals reports a run that produced no evaluations — an empty
+// evaluation directory, for instance. There is nothing to gate on.
 var ErrNoCurrentEvals = errors.New("run produced no evaluations to compare")
 
 // ErrNothingComparable reports a baseline and run with no metric and no

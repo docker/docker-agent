@@ -90,6 +90,16 @@ $ curl -N http://127.0.0.1:8083/v1/chat/completions \
     }'
 ```
 
+### Finish Reason
+
+For a successful run, `finish_reason` is `length` when the final model response in
+the main conversation was cut short by a limit, such as its output token limit or
+the context window, and `stop` otherwise. An agent that takes over the
+conversation, for example through a handoff, counts. A sub-agent that runs a
+delegated task in its own session doesn't. This applies to both regular and
+streaming responses. If the run fails, a streaming response reports an error and
+ends with `finish_reason: "error"`, while a regular request returns HTTP 500.
+
 ### Drive it from the OpenAI Python SDK
 
 Because the wire format is OpenAI-compatible, point any OpenAI client at the

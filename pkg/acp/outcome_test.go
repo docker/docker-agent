@@ -78,7 +78,8 @@ func TestPromptOutcomeUsesOnlyRootSession(t *testing.T) {
 					var rpcErr *acpsdk.RequestError
 					require.ErrorAs(t, err, &rpcErr)
 					assert.Equal(t, -32603, rpcErr.Code)
-					data := rpcErr.Data.(map[string]any)
+					var data map[string]any
+					require.NoError(t, json.Unmarshal(rpcErr.Data, &data))
 					assert.Equal(t, tc.code, data["runtimeCode"])
 					assert.Equal(t, testSessionID, data["sessionId"])
 					assert.Empty(t, response.StopReason)
@@ -220,7 +221,8 @@ func TestPromptStructuredErrorsOnWire(t *testing.T) {
 				require.NotNil(t, response.Error)
 				assert.Equal(t, tc.code, response.Error.Code)
 				if tc.runtimeCode != "" {
-					data := response.Error.Data.(map[string]any)
+					var data map[string]any
+					require.NoError(t, json.Unmarshal(response.Error.Data, &data))
 					assert.Equal(t, tc.runtimeCode, data["runtimeCode"])
 					assert.Equal(t, s.id, data["sessionId"])
 					assert.Equal(t, "provider rate limited", data["error"])
@@ -247,8 +249,10 @@ func TestPromptFatalModelError(t *testing.T) {
 	_, err = a.Prompt(t.Context(), promptRequest("test"))
 	var rpcErr *acpsdk.RequestError
 	require.ErrorAs(t, err, &rpcErr)
-	assert.Equal(t, runtime.ErrorCodeModelError, rpcErr.Data.(map[string]any)["runtimeCode"])
-	assert.Contains(t, rpcErr.Data.(map[string]any)["error"], "provider unavailable")
+	var data map[string]any
+	require.NoError(t, json.Unmarshal(rpcErr.Data, &data))
+	assert.Equal(t, runtime.ErrorCodeModelError, data["runtimeCode"])
+	assert.Contains(t, data["error"], "provider unavailable")
 	out := peer.out.(*captureWriter)
 	assert.Contains(t, strings.Join(out.lines(), "\n"), "provider unavailable")
 }
@@ -354,8 +358,10 @@ func TestPromptOutcomeFallbackAndFatalCodes(t *testing.T) {
 		_, err := o.result()
 		var rpcErr *acpsdk.RequestError
 		require.ErrorAs(t, err, &rpcErr)
-		assert.Equal(t, code, rpcErr.Data.(map[string]any)["runtimeCode"])
-		assert.Equal(t, "fatal", rpcErr.Data.(map[string]any)["error"])
+		var data map[string]any
+		require.NoError(t, json.Unmarshal(rpcErr.Data, &data))
+		assert.Equal(t, code, data["runtimeCode"])
+		assert.Equal(t, "fatal", data["error"])
 	}
 	for _, sid := range []string{"root", "child"} {
 		o := promptOutcome{sessionID: "root"}

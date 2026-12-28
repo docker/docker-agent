@@ -175,7 +175,7 @@ func TestSidebarDividerCrossfadesWithTranscriptScrollbar(t *testing.T) {
 	require.Equal(t, " ", view())
 	x := styles.AppPadding + p.appliedLayout.handleX
 	_, cmd = p.handleMouseClick(tea.MouseClickMsg{X: x, Y: p.height / 2, Button: tea.MouseLeft})
-	require.True(t, p.isDraggingSidebar)
+	require.True(t, p.sidebarResize.isDragging())
 	require.Equal(t, idle, view(), "the edge is visible from the press")
 	p.SetScrollbarPointer(sv.ScrollbarX(), 2)
 	step()

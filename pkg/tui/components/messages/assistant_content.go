@@ -50,7 +50,7 @@ func (m *model) AppendReasoningContent(sessionID, messageID, agentName, content 
 // ResetReasoningContent clears every matching segment, including copyable backing text.
 func (m *model) ResetReasoningContent(sessionID, messageID, agentName string) tea.Cmd {
 	materialize := m.materializeDeferredTail()
-	for i, msg := range slices.Backward(m.messages) {
+	for i, msg := range m.liveMessagesBackward {
 		if msg.Type != types.MessageTypeAssistantReasoningBlock || msg.SessionID != sessionID || msg.MessageID != messageID || msg.Sender != agentName {
 			continue
 		}

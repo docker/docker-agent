@@ -4,6 +4,7 @@ import (
 	"context"
 	"maps"
 
+	"github.com/coder/acp-go-sdk"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
@@ -13,10 +14,11 @@ import (
 )
 
 // Trace metadata is request-scoped. Never import client baggage or arbitrary meta.
-func startACPRequest(ctx context.Context, method string, meta map[string]any) (context.Context, trace.Span) {
+func startACPRequest(ctx context.Context, method string, meta acp.Meta) (context.Context, trace.Span) {
 	carrier := propagation.MapCarrier{}
 	for _, key := range []string{"traceparent", "tracestate"} {
-		if value, ok := meta[key].(string); ok && len(value) <= 512 {
+		var value string
+		if err := meta.Get(key, &value); err == nil && len(value) <= 512 {
 			carrier[key] = value
 		}
 	}
@@ -28,11 +30,8 @@ func startACPRequest(ctx context.Context, method string, meta map[string]any) (c
 	return trace.ContextWithSpanContext(ctx, span.SpanContext()), span
 }
 
-func traceMeta(ctx context.Context, meta map[string]any) map[string]any {
+func traceMeta(ctx context.Context, meta acp.Meta) acp.Meta {
 	result := maps.Clone(meta)
-	if result == nil {
-		result = make(map[string]any)
-	}
 	// Metadata may have come from an MCP peer or an earlier attempt.
 	delete(result, "traceparent")
 	delete(result, "tracestate")
@@ -40,7 +39,7 @@ func traceMeta(ctx context.Context, meta map[string]any) map[string]any {
 	carrier := propagation.MapCarrier{}
 	(propagation.TraceContext{}).Inject(ctx, carrier)
 	for key, value := range carrier {
-		result[key] = value
+		_ = result.Set(key, value)
 	}
 	if len(result) == 0 {
 		return nil

@@ -186,7 +186,7 @@ agents:
 			strictTestOpts(
 				WithSourceResolver(resolver),
 				WithExpander(js.NewJsExpander),
-				WithToon(toon.Wrap),
+				WithToonE(toon.WrapE),
 				WithStrict(config.FeatureExternalAgents, config.FeatureToon),
 			)...)
 		require.NoError(t, err)

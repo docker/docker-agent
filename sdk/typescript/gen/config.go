@@ -150,7 +150,7 @@ func defaultConfig() *config {
 			reflect.TypeFor[hooks.EventType]():       nil,
 			reflect.TypeFor[latest.SafetyMode]():     nil,
 			// "" keeps a session on the legacy default and is a valid request.
-			reflect.TypeFor[session.SafetyPolicy]():    {""},
+			reflect.TypeFor[session.SafetyPolicy]():    {"unsafe", "safer", "safe-auto", ""},
 			reflect.TypeFor[tools.ElicitationAction](): nil,
 		},
 		overrides: map[reflect.Type]func(*builder) (*jsonschema.Schema, error){

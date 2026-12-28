@@ -110,8 +110,8 @@ func TestLoadBaseline_Errors(t *testing.T) {
 	assert.Contains(t, err.Error(), "parsing baseline")
 }
 
-// A run with no evaluations (an --only pattern that matched nothing) has nothing
-// to gate on and must not report success.
+// A run with no evaluations (an empty evaluation directory) has nothing to gate
+// on and must not report success.
 func TestCompare_RejectsAnEmptyCurrentRun(t *testing.T) {
 	t.Parallel()
 

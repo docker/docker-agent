@@ -97,3 +97,18 @@ func TestDisposalContinuesAfterSupervisorCloseTimeout(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.EqualValues(t, 1, second.closes.Load())
 }
+
+func TestCountAgentToolsDisposesUnstartedSubAgentToolSet(t *testing.T) {
+	t.Parallel()
+
+	ts := &stopTrackingToolSet{}
+	research := agent.New("research", "", agent.WithToolSets(ts))
+	root := agent.New("root", "", agent.WithSubAgents(research), agent.WithTools(tools.Tool{Name: "transfer_task"}))
+	tm := team.New(team.WithAgents(root, research))
+
+	count, err := countAgentToolsAndDispose(t.Context(), tm, "root")
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+	assert.Zero(t, ts.started.Load())
+	assert.EqualValues(t, 1, ts.stopped.Load())
+}

@@ -16,39 +16,39 @@ type sessionDeletion struct {
 	err  error
 }
 
-// UnstableDeleteSession implements the SDK's session/delete handler.
-func (a *Agent) UnstableDeleteSession(ctx context.Context, params acp.UnstableDeleteSessionRequest) (acp.UnstableDeleteSessionResponse, error) {
+// DeleteSession implements [acp.Agent].
+func (a *Agent) DeleteSession(ctx context.Context, params acp.DeleteSessionRequest) (acp.DeleteSessionResponse, error) {
 	ctx, span := startACPRequest(ctx, "session/delete", params.Meta)
 	defer span.End()
 	sid := string(params.SessionId)
 	if sid == "" {
-		return acp.UnstableDeleteSessionResponse{}, acp.NewInvalidParams("sessionId is required")
+		return acp.DeleteSessionResponse{}, acp.NewInvalidParams("sessionId is required")
 	}
 	a.mu.Lock()
 	if err := ctx.Err(); err != nil {
 		a.mu.Unlock()
-		return acp.UnstableDeleteSessionResponse{}, err
+		return acp.DeleteSessionResponse{}, err
 	}
 	if err := a.authenticationErrorLocked(); err != nil {
 		a.mu.Unlock()
-		return acp.UnstableDeleteSessionResponse{}, err
+		return acp.DeleteSessionResponse{}, err
 	}
 	if a.stopped || a.team == nil {
 		a.mu.Unlock()
-		return acp.UnstableDeleteSessionResponse{}, acp.NewInvalidRequest("agent is stopped or not initialized")
+		return acp.DeleteSessionResponse{}, acp.NewInvalidRequest("agent is stopped or not initialized")
 	}
 	deletion := a.deletion
 	if deletion != nil {
 		a.mu.Unlock()
 		if deletion.id != sid {
-			return acp.UnstableDeleteSessionResponse{}, acp.NewInvalidRequest("another session deletion is in progress")
+			return acp.DeleteSessionResponse{}, acp.NewInvalidRequest("another session deletion is in progress")
 		}
 	} else {
 		// An unrelated constructor could be loading a descendant not yet registered.
 		for op := range a.pending {
 			if op.lifecycle != nil && op.lifecycle.id != sid {
 				a.mu.Unlock()
-				return acp.UnstableDeleteSessionResponse{}, acp.NewInvalidRequest("session construction in progress; retry deletion after it finishes")
+				return acp.DeleteSessionResponse{}, acp.NewInvalidRequest("session construction in progress; retry deletion after it finishes")
 			}
 		}
 		deletion = &sessionDeletion{id: sid, done: make(chan struct{})}
@@ -66,9 +66,9 @@ func (a *Agent) UnstableDeleteSession(ctx context.Context, params acp.UnstableDe
 		}()
 	}
 	if err := waitForCleanup(ctx, deletion.done); err != nil {
-		return acp.UnstableDeleteSessionResponse{}, err
+		return acp.DeleteSessionResponse{}, err
 	}
-	return acp.UnstableDeleteSessionResponse{}, deletion.err
+	return acp.DeleteSessionResponse{}, deletion.err
 }
 
 func (a *Agent) deleteSession(ctx context.Context, sid string) error {

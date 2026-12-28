@@ -521,7 +521,7 @@ func (m *model) handleCompactWorkClick(row compactWorkRow, col int) (tea.Cmd, bo
 	if row.source >= 0 {
 		row.block.InvalidateSource(row.source)
 	}
-	m.bottomSlack = 0
+	m.slack.reset()
 	m.renderDirty = true
 	m.invalidateView()
 	return row.block.TakeAnimationCmd(), true
@@ -593,7 +593,7 @@ func (m *model) compactWorkStart(block *workblock.Model) (int, bool) {
 func (m *model) handleCompactWorkToggle(block *workblock.Model) tea.Cmd {
 	reader := m.captureCompactWorkAnchor()
 	block.Toggle()
-	m.bottomSlack = 0
+	m.slack.reset()
 	m.renderDirty = true
 	m.invalidateView()
 	m.updateScrollState()

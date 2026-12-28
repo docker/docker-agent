@@ -31,7 +31,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/clipperhouse/displaywidth v0.11.0
 	github.com/clipperhouse/uax29/v2 v2.7.0
-	github.com/coder/acp-go-sdk v0.13.5
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/creack/pty v1.1.24
 	github.com/dgageot/rubocop-go v1.6.0
 	github.com/docker/aijson v0.1.0

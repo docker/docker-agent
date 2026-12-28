@@ -8,9 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
-	"charm.land/bubbles/v2/textarea"
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
@@ -30,7 +28,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/components/tool"
 	"github.com/docker/docker-agent/pkg/tui/components/workblock"
 	"github.com/docker/docker-agent/pkg/tui/core"
-	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	tuiimage "github.com/docker/docker-agent/pkg/tui/image"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -56,15 +53,6 @@ var (
 	_ SessionState = (*service.SessionState)(nil)
 	_ SessionState = (*service.EmbeddedSessionState)(nil)
 )
-
-// scrollToBottomMsg requests the message list scroll to the bottom. It is
-// returned by commands (e.g. after appending a message) instead of mutating
-// scroll state directly from the command goroutine: bubbletea runs command
-// closures on their own goroutines, so writing scrollOffset / userHasScrolled
-// / bottomSlack there races with View() / updateScrollState() on the event
-// loop. Handling it as a message keeps all scroll-state mutation on the
-// single Update/View goroutine.
-type scrollToBottomMsg struct{}
 
 type toggleableView interface {
 	IsToggleLine(lineIdx int) bool
@@ -241,22 +229,21 @@ type model struct {
 	ar            *animation.Runtime
 	messages      []*types.Message
 	views         []layout.Model
+	liveStart     int
 	groupStart    int // Earliest message eligible for same-stream appends.
 	width         int // Full width including scrollbar space
 	height        int
 
 	// Height tracking system fields
-	scrollOffset      int // Current scroll position in lines
-	bottomSlack       int // Extra blank lines added after content shrinks
-	slackRemainder    time.Duration
-	slackAnimationSub animation.Subscription           // Subscription to animation ticks while slack > 0
-	renderedLines     []string                         // Cached flattened content excluding a segmented active suffix
-	activeSegments    *activeTranscriptSegments        // Segmented final assistant item while visibly streaming
-	renderedItems     *lrucache.LRU[int, renderedItem] // LRU cache of rendered items (bounded to renderedItemsCacheSize)
-	urlSpans          *urlSpanCache                    // Cached URL spans per rendered line
-	lineOffsets       []int                            // Prefix-sum: lineOffsets[i] = starting global line of view i
-	totalHeight       int                              // Total height of all content in lines
-	renderDirty       bool                             // True when rendered content needs rebuild
+	scrollOffset   int // Current scroll position in lines
+	slack          bottomSlackState
+	renderedLines  []string                         // Cached flattened content excluding a segmented active suffix
+	activeSegments *activeTranscriptSegments        // Segmented final assistant item while visibly streaming
+	renderedItems  *lrucache.LRU[int, renderedItem] // LRU cache of rendered items (bounded to renderedItemsCacheSize)
+	urlSpans       *urlSpanCache                    // Cached URL spans per rendered line
+	lineOffsets    []int                            // Prefix-sum: lineOffsets[i] = starting global line of view i
+	totalHeight    int                              // Total height of all content in lines
+	renderDirty    bool                             // True when rendered content needs rebuild
 
 	visualGeneration uint64
 
@@ -277,12 +264,7 @@ type model struct {
 	focused              bool // Whether the messages component is focused
 
 	// Inline editing state
-	inlineEditMsgIndex      int         // Index of message being edited (-1 = not editing)
-	inlineEditSessionPos    int         // Session position for branching
-	inlineEditTextarea      *input.Area // Textarea for inline editing
-	inlineEditPrevSelection int         // Previous selection index before entering inline edit (-1 = was not in selection mode)
-	inlineEditBlinkDirty    bool
-	inlineEditBlinkLines    []string // Caret-only overlay, sharing the cached edit's geometry.
+	inlineEdit inlineEditState
 
 	// Hover state for showing action labels (copy, edit) on messages
 	hoveredMessageIndex int // Index of message under mouse (-1 = none)
@@ -342,7 +324,7 @@ func newModel(ar *animation.Runtime, width, height int, sessionState SessionStat
 	m := &model{
 		toolRenderers:        tool.NewRegistry(),
 		ar:                   ar,
-		slackAnimationSub:    ar.Subscribe(),
+		slack:                newBottomSlackState(ar),
 		width:                width,
 		height:               height,
 		renderedItems:        lrucache.New[int, renderedItem](renderedItemsCacheSize),
@@ -350,7 +332,7 @@ func newModel(ar *animation.Runtime, width, height int, sessionState SessionStat
 		sessionState:         sessionState,
 		scrollview:           sv,
 		selectedMessageIndex: -1,
-		inlineEditMsgIndex:   -1,
+		inlineEdit:           newInlineEditState(),
 		hoveredMessageIndex:  -1,
 		renderDirty:          true,
 	}
@@ -496,9 +478,7 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		// Theme changed - invalidate all render caches
 		m.invalidateAllItems()
 		m.toolRenderers.InvalidateCaches()
-		if m.inlineEditMsgIndex >= 0 {
-			m.inlineEditTextarea.SetStyles(inlineEditTextareaStyles())
-		}
+		m.inlineEdit.applyTheme()
 		for i, view := range m.views {
 			updatedView, cmd := view.Update(msg)
 			m.views[i] = updatedView
@@ -515,9 +495,8 @@ func (m *model) Update(msg tea.Msg) (layout.Model, tea.Cmd) {
 
 	case tea.PasteMsg:
 		// Insert paste content into the inline edit textarea
-		if m.inlineEditMsgIndex >= 0 {
-			m.inlineEditTextarea.InsertString(msg.Content)
-			m.invalidateItem(m.inlineEditMsgIndex)
+		if m.inlineEdit.insertPaste(msg.Content) {
+			m.invalidateItem(m.inlineEdit.msgIndex)
 			m.renderDirty = true
 		}
 		return m, nil
@@ -621,7 +600,7 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) (model layout.Model, cmd
 		if t, ok := m.views[msgIdx].(toggleableView); ok {
 			if t.IsToggleLine(localLine) {
 				t.Toggle()
-				m.bottomSlack = 0
+				m.slack.reset()
 				m.invalidateItem(msgIdx)
 				return m, nil
 			}
@@ -866,35 +845,17 @@ var messageKeys = struct {
 
 func (m *model) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 	// Handle inline editing keys first
-	if m.inlineEditMsgIndex >= 0 {
-		// Check for newline insertion using key.Matches against the textarea's InsertNewline binding
-		// This properly handles shift+enter and ctrl+j based on the configured keymap
-		if key.Matches(msg, m.inlineEditTextarea.KeyMap.InsertNewline) {
-			// Forward to textarea for newline insertion
-			var cmd tea.Cmd
-			*m.inlineEditTextarea, cmd = m.inlineEditTextarea.Update(msg)
-			m.invalidateItem(m.inlineEditMsgIndex)
-			m.renderDirty = true
+	if m.inlineEdit.active() {
+		action, cmd := m.inlineEdit.updateKey(msg)
+		switch action {
+		case inlineEditKeyCommit:
+			cmd = m.commitInlineEdit()
 			return m, cmd
-		}
-
-		// The configured send key commits the edit (Enter by default), mirroring
-		// the composer so a remapped editor_send works here too.
-		if key.Matches(msg, core.GetKeys().EditorSend) {
-			cmd := m.commitInlineEdit()
-			return m, cmd
-		}
-
-		switch msg.Key().Code {
-		case tea.KeyEscape:
-			// Esc cancels the edit
-			cmd := m.CancelInlineEdit()
+		case inlineEditKeyCancel:
+			cmd = m.CancelInlineEdit()
 			return m, cmd
 		default:
-			// Forward all other keys to the textarea
-			var cmd tea.Cmd
-			*m.inlineEditTextarea, cmd = m.inlineEditTextarea.Update(msg)
-			m.invalidateItem(m.inlineEditMsgIndex)
+			m.invalidateItem(m.inlineEdit.msgIndex)
 			m.renderDirty = true
 			return m, cmd
 		}
@@ -978,9 +939,7 @@ func (m *model) View() string {
 	// Release the slack subscription once it's no longer needed. Starting it
 	// is only done from Update via handleAnimationTick, where the returned
 	// tea.Cmd can be propagated to actually schedule the next tick.
-	if m.bottomSlack == 0 {
-		m.slackAnimationSub.Stop()
-	}
+	m.slack.stopIfEmpty()
 
 	if m.totalHeight == 0 {
 		return ""
@@ -988,7 +947,7 @@ func (m *model) View() string {
 
 	// Use virtual total height; a segmented active suffix is intentionally not
 	// flattened into renderedLines.
-	totalLines := m.totalHeight + m.bottomSlack
+	totalLines := m.totalHeight + m.slack.lines
 	if totalLines == 0 {
 		return ""
 	}
@@ -1058,83 +1017,13 @@ func (m *model) renderedLine(global int) string {
 	if s := m.activeSegments; s != nil && global >= s.start && global < s.start+s.height() {
 		return s.line(global - s.start)
 	}
-	if len(m.inlineEditBlinkLines) > 0 {
-		local := global - m.lineOffsets[m.inlineEditMsgIndex]
-		if local >= 0 && local < len(m.inlineEditBlinkLines) {
-			return m.inlineEditBlinkLines[local]
-		}
+	if line, ok := m.inlineEdit.blinkLine(m.lineOffsets, global); ok {
+		return line
 	}
 	if global < len(m.renderedLines) {
 		return m.renderedLines[global]
 	}
 	return ""
-}
-
-// updateScrollState recomputes rendered content, bottom slack and scroll
-// offset together, so interaction-driven rebuilds cannot consume pending
-// content growth before follow-tail has been applied.
-func (m *model) updateScrollState() {
-	prevTotalHeight := m.totalHeight
-	prevScrollableHeight := m.totalScrollableHeight()
-	wasAtBottom := m.scrollOffset >= max(0, prevScrollableHeight-m.height)
-	m.ensureAllItemsRendered()
-
-	if m.userHasScrolled {
-		m.bottomSlack = 0
-	} else {
-		delta := m.totalHeight - prevTotalHeight
-		switch {
-		case delta < 0:
-			if m.bottomSlack == 0 {
-				m.slackRemainder = 0
-			}
-			// Cap so the viewport is never mostly empty after a large
-			// shrinkage (e.g., several tool calls fading out at once).
-			m.bottomSlack = min(m.bottomSlack-delta, m.maxBottomSlack())
-		case delta > 0 && m.bottomSlack > 0:
-			m.bottomSlack = max(0, m.bottomSlack-delta)
-		}
-	}
-
-	scrollableHeight := m.totalScrollableHeight()
-	maxScrollOffset := max(0, scrollableHeight-m.height)
-
-	// Auto-scroll when content grows beyond any slack.
-	if !m.userHasScrolled && (scrollableHeight > prevScrollableHeight || m.work.enabled && wasAtBottom) {
-		m.scrollOffset = maxScrollOffset
-	} else {
-		m.scrollOffset = max(0, min(m.scrollOffset, maxScrollOffset))
-	}
-}
-
-// maxBottomSlack returns the maximum blank lines added after content shrinks.
-// Small enough that the viewport never feels empty, large enough to absorb a
-// typical tool fade-out (~2 lines) without a visible jump.
-func (m *model) maxBottomSlack() int {
-	return max(1, min(5, m.height/3))
-}
-
-// handleAnimationTick decays slack that existed over the elapsed interval.
-// Slack created by this tick's content shrinkage starts aging on the next tick.
-func (m *model) handleAnimationTick(tick animation.TickMsg) tea.Cmd {
-	if !m.userHasScrolled && m.bottomSlack > 0 {
-		before, after := tick.ElapsedBounds()
-		elapsed := after - before + m.slackRemainder
-		m.slackRemainder = elapsed % animation.TranscriptSlackRowDuration
-		rows := animation.TimedStep(elapsed, animation.TranscriptSlackRowDuration)
-		if rows > 0 {
-			m.bottomSlack = max(0, m.bottomSlack-rows)
-			m.scrollOffset = min(m.scrollOffset, max(0, m.totalScrollableHeight()-m.height))
-			tick.MarkDirty()
-		}
-	}
-	m.updateScrollState()
-	if m.bottomSlack > 0 {
-		return m.slackAnimationSub.Start()
-	}
-	m.slackRemainder = 0
-	m.slackAnimationSub.Stop()
-	return nil
 }
 
 // SetSize sets the dimensions of the component
@@ -1189,176 +1078,10 @@ func (m *model) GetSize() (width, height int) {
 	return m.width, m.height
 }
 
-// Focus gives focus to the component.
-func (m *model) Focus() tea.Cmd {
-	m.focused = true
-	if m.work.enabled {
-		m.updateScrollState()
-	}
-	// Start selection on the last assistant message for better UX
-	m.selectedMessageIndex = m.findLastAssistantMessage()
-	if m.selectedMessageIndex < 0 {
-		// Fall back to last selectable if no assistant messages
-		m.selectedMessageIndex = m.findLastSelectableMessage()
-	}
-	// Only invalidate the newly selected message
-	if m.selectedMessageIndex >= 0 {
-		m.invalidateItem(m.selectedMessageIndex)
-	}
-	m.renderDirty = true
-	return nil
-}
-
-// Blur removes focus from the component
-func (m *model) Blur() tea.Cmd {
-	oldIndex := m.selectedMessageIndex
-	m.focused = false
-	m.selectedMessageIndex = -1
-	// Only invalidate the previously selected message
-	if oldIndex >= 0 {
-		m.invalidateItem(oldIndex)
-	}
-	m.renderDirty = true
-	return nil
-}
-
-// FocusAt gives focus and selects the message at the given screen coordinates.
-func (m *model) FocusAt(x, y int) tea.Cmd {
-	m.focused = true
-
-	oldIndex := m.selectedMessageIndex
-
-	line, _ := m.mouseToLineCol(x, y)
-	msgIdx, _, materializeCmd := m.globalLineToMessageLine(line)
-	if msgIdx >= 0 && m.isSelectableMessage(msgIdx) {
-		m.selectedMessageIndex = msgIdx
-	} else {
-		m.selectedMessageIndex = m.findLastAssistantMessage()
-		if m.selectedMessageIndex < 0 {
-			m.selectedMessageIndex = m.findLastSelectableMessage()
-		}
-	}
-
-	// Only invalidate the old and new selected messages
-	if oldIndex >= 0 {
-		m.invalidateItem(oldIndex)
-	}
-	if m.selectedMessageIndex >= 0 && m.selectedMessageIndex != oldIndex {
-		m.invalidateItem(m.selectedMessageIndex)
-	}
-	m.renderDirty = true
-
-	if m.messageTypeChanged(oldIndex, m.selectedMessageIndex) {
-		return tea.Batch(materializeCmd, core.CmdHandler(messages.InvalidateStatusBarMsg{}))
-	}
-	return materializeCmd
-}
-
-// Bindings returns key bindings for the component
-func (m *model) Bindings() []key.Binding {
-	// Return editing bindings when inline editing is active
-	if m.inlineEditMsgIndex >= 0 {
-		return m.InlineEditBindings()
-	}
-
-	bindings := []key.Binding{
-		key.NewBinding(key.WithKeys("up"), key.WithHelp("↑", "select prev")),
-		key.NewBinding(key.WithKeys("down"), key.WithHelp("↓", "select next")),
-		key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "copy message")),
-	}
-
-	if m.work.enabled {
-		bindings = append(bindings, messageKeys.ToggleWork)
-	}
-
-	// Only show edit binding when a user message with session position is selected
-	if m.selectedMessageIndex >= 0 && m.selectedMessageIndex < len(m.messages) {
-		msg := m.messages[m.selectedMessageIndex]
-		if msg.Type == types.MessageTypeUser && msg.SessionPosition != nil {
-			bindings = append(bindings, key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "edit message")))
-		}
-	}
-
-	return bindings
-}
-
-// InlineEditBindings returns key bindings for inline edit mode
-func (m *model) InlineEditBindings() []key.Binding {
-	send := core.GetKeys().EditorSend
-	send.SetHelp(send.Help().Key, "save")
-	newline := m.inlineEditTextarea.KeyMap.InsertNewline
-	send.SetKeys(slices.DeleteFunc(slices.Clone(send.Keys()), func(k string) bool {
-		return slices.Contains(newline.Keys(), k)
-	})...)
-	newline.SetHelp(newline.Help().Key, "newline")
-	return []key.Binding{
-		send,
-		key.NewBinding(key.WithKeys("esc"), key.WithHelp("Esc", "cancel")),
-		newline,
-	}
-}
-
-// Help returns the help information
-func (m *model) Help() help.KeyMap {
-	return core.NewSimpleHelp(m.Bindings())
-}
-
-// Scrolling methods
 // invalidateView must be called after any state change that can affect View output.
 func (m *model) invalidateView() { m.visualGeneration++ }
 
 func (m *model) VisualGeneration() uint64 { return m.visualGeneration }
-
-const (
-	defaultScrollAmount = 1
-	wheelScrollAmount   = 2
-)
-
-func (m *model) scrollUp() {
-	if m.scrollOffset > 0 {
-		m.userHasScrolled = true
-		m.bottomSlack = 0
-		m.setScrollOffset(max(0, m.scrollOffset-defaultScrollAmount))
-	}
-}
-
-func (m *model) scrollDown() tea.Cmd {
-	cmd := m.materializeDeferredTailForRange(m.scrollOffset, m.scrollOffset+m.bodyHeight()+defaultScrollAmount)
-	m.setScrollOffset(m.scrollOffset + defaultScrollAmount)
-	if m.isAtBottom() {
-		m.userHasScrolled = false
-	}
-	return cmd
-}
-
-func (m *model) scrollPageUp() {
-	if m.work.enabled {
-		m.updateScrollState()
-	}
-	bodyHeight := m.bodyHeight()
-	m.userHasScrolled = true
-	m.bottomSlack = 0
-	m.setScrollOffset(max(0, m.scrollOffset-bodyHeight))
-}
-
-func (m *model) scrollPageDown() tea.Cmd {
-	if m.work.enabled {
-		m.updateScrollState()
-	}
-	bodyHeight := m.bodyHeight()
-	cmd := m.materializeDeferredTailForRange(m.scrollOffset, m.scrollOffset+bodyHeight*2)
-	m.setScrollOffset(m.scrollOffset + bodyHeight)
-	if m.isAtBottom() {
-		m.userHasScrolled = false
-	}
-	return cmd
-}
-
-func (m *model) scrollToTop() {
-	m.userHasScrolled = true
-	m.bottomSlack = 0
-	m.setScrollOffset(0)
-}
 
 func (m *model) materializeDeferredTail() tea.Cmd {
 	if len(m.deferredTail) == 0 || m.deferredTailIndex < 0 || m.deferredTailIndex >= len(m.messages) {
@@ -1439,239 +1162,6 @@ func deferredBytes(chunks []string) int {
 	return n
 }
 
-func (m *model) scrollToBottom() tea.Cmd {
-	hadDeferredTail := len(m.deferredTail) != 0
-	cmd := m.materializeDeferredTail()
-	m.userHasScrolled = false
-	// A non-deferred final item may still be stale (for example after a hover
-	// transition). Materialization already refreshed a deferred item, so never
-	// render it a second time at this re-entry boundary.
-	if !hadDeferredTail && len(m.views) > 0 {
-		m.refreshRenderedItem(len(m.views) - 1)
-	}
-	// Background updates can invalidate geometry before this command runs.
-	m.updateScrollState()
-	m.setScrollOffset(m.totalScrollableHeight())
-	return cmd
-}
-
-func (m *model) scrollByWheel(delta int) tea.Cmd {
-	if delta == 0 {
-		return nil
-	}
-	var cmd tea.Cmd
-	if delta > 0 {
-		requestedEnd := m.scrollOffset + m.bodyHeight() + delta*wheelScrollAmount*defaultScrollAmount
-		cmd = m.materializeDeferredTailForRange(m.scrollOffset, requestedEnd)
-	}
-
-	prevOffset := m.scrollOffset
-	m.setScrollOffset(m.scrollOffset + (delta * wheelScrollAmount * defaultScrollAmount))
-	if m.scrollOffset == prevOffset {
-		return cmd
-	}
-
-	if delta < 0 {
-		m.userHasScrolled = true
-		m.bottomSlack = 0
-	} else if m.isAtBottom() {
-		m.userHasScrolled = false
-	}
-	return cmd
-}
-
-func (m *model) revealAfterScroll(before int, cmd tea.Cmd) tea.Cmd {
-	if before == m.scrollOffset {
-		return cmd
-	}
-	m.syncTranscriptScrollbar()
-	return tea.Batch(cmd, m.scrollview.RevealScrollbar())
-}
-
-func (m *model) FadeOutScrollbar() tea.Cmd { return m.scrollview.FadeOutScrollbar() }
-
-func (m *model) ScrollbarOpacity() float64 { return m.scrollview.ScrollbarOpacity() }
-
-func (m *model) SetScrollbarPointer(x, y int) tea.Cmd {
-	return m.scrollview.SetScrollbarPointer(x, y)
-}
-
-func (m *model) ScrollbarView() *scrollview.Model { return m.scrollview }
-
-func (m *model) ClearScrollbarPointer() {
-	m.scrollview.ClearScrollbarPointer()
-}
-
-func (m *model) setScrollOffset(offset int) {
-	before := m.scrollOffset
-	maxOffset := max(0, m.totalScrollableHeight()-m.height)
-	m.scrollOffset = max(0, min(offset, maxOffset))
-	m.syncTranscriptScrollbar()
-	if before != m.scrollOffset {
-		m.invalidateView()
-	}
-}
-
-func (m *model) isAtBottom() bool {
-	if len(m.messages) == 0 {
-		return true
-	}
-	maxScrollOffset := max(0, m.totalScrollableHeight()-m.height)
-	return m.scrollOffset >= maxScrollOffset
-}
-
-// Message selection methods
-func (m *model) isSelectableMessage(index int) bool {
-	if index < 0 || index >= len(m.messages) || m.hiddenWorkSource(index) {
-		return false
-	}
-	if owner, grouped := m.compactWorkAnchor(index); grouped {
-		// Each Work disclosure is one focus stop, regardless of its children.
-		return index == owner
-	}
-	msg := m.messages[index]
-	switch msg.Type {
-	case types.MessageTypeAssistant, types.MessageTypeAssistantReasoningBlock:
-		return true
-	case types.MessageTypeUser:
-		// User messages are selectable only if they have a session position (editable)
-		return msg.SessionPosition != nil
-	default:
-		return false
-	}
-}
-
-func (m *model) findLastSelectableMessage() int {
-	return m.findPreviousSelectableMessage(len(m.messages))
-}
-
-// Start focus on the last visible answer or Work disclosure.
-func (m *model) findLastAssistantMessage() int {
-	for position := range slices.Backward(m.messages) {
-		i := m.displaySource(position)
-		if m.isSelectableMessage(i) && m.messages[i].Type != types.MessageTypeUser {
-			return i
-		}
-	}
-	return -1
-}
-
-func (m *model) findPreviousSelectableMessage(fromIndex int) int {
-	if fromIndex < 0 {
-		return -1
-	}
-	position := len(m.messages)
-	if fromIndex < position {
-		position = m.displayPosition(fromIndex)
-	}
-	for p := position - 1; p >= 0; p-- {
-		if i := m.displaySource(p); m.isSelectableMessage(i) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (m *model) findNextSelectableMessage(fromIndex int) int {
-	position := -1
-	if fromIndex >= 0 && fromIndex < len(m.messages) {
-		position = m.displayPosition(fromIndex)
-	}
-	for p := position + 1; p < len(m.messages); p++ {
-		if i := m.displaySource(p); m.isSelectableMessage(i) {
-			return i
-		}
-	}
-	return -1
-}
-
-func (m *model) selectPreviousMessage() tea.Cmd {
-	if len(m.messages) == 0 {
-		return nil
-	}
-	if m.work.enabled {
-		m.updateScrollState()
-	}
-	if prevIndex := m.findPreviousSelectableMessage(m.selectedMessageIndex); prevIndex >= 0 {
-		oldIndex := m.selectedMessageIndex
-		m.selectedMessageIndex = prevIndex
-		if oldIndex >= 0 {
-			m.invalidateItem(oldIndex)
-		}
-		m.invalidateItem(prevIndex)
-		m.renderDirty = true
-		m.scrollToSelectedMessage()
-		if m.messageTypeChanged(oldIndex, prevIndex) {
-			return core.CmdHandler(messages.InvalidateStatusBarMsg{})
-		}
-	}
-	return nil
-}
-
-func (m *model) selectNextMessage() tea.Cmd {
-	if len(m.messages) == 0 {
-		return nil
-	}
-	if m.work.enabled {
-		m.updateScrollState()
-	}
-	if nextIndex := m.findNextSelectableMessage(m.selectedMessageIndex); nextIndex >= 0 {
-		oldIndex := m.selectedMessageIndex
-		m.selectedMessageIndex = nextIndex
-		if oldIndex >= 0 {
-			m.invalidateItem(oldIndex)
-		}
-		m.invalidateItem(nextIndex)
-		m.renderDirty = true
-		m.scrollToSelectedMessage()
-		if m.messageTypeChanged(oldIndex, nextIndex) {
-			return core.CmdHandler(messages.InvalidateStatusBarMsg{})
-		}
-	}
-	return nil
-}
-
-func (m *model) messageTypeChanged(oldIndex, newIndex int) bool {
-	if oldIndex < 0 || newIndex < 0 {
-		return true
-	}
-	if oldIndex >= len(m.messages) || newIndex >= len(m.messages) {
-		return true
-	}
-	return m.messages[oldIndex].Type != m.messages[newIndex].Type
-}
-
-func (m *model) scrollToSelectedMessage() {
-	if m.selectedMessageIndex < 0 || m.selectedMessageIndex >= len(m.messages) {
-		return
-	}
-
-	// Ensure all items are rendered so lineOffsets and totalHeight are accurate
-	m.updateScrollState()
-
-	if m.selectedMessageIndex >= len(m.lineOffsets) {
-		return
-	}
-
-	startLine := m.lineOffsets[m.selectedMessageIndex]
-
-	var selectedHeight int
-	if owner, grouped := m.compactWorkAnchor(m.selectedMessageIndex); grouped {
-		startLine, selectedHeight = m.lineOffsets[owner], 1 // Focus the Work header.
-	} else if m.selectedMessageIndex < len(m.views) {
-		item := m.renderItem(m.selectedMessageIndex, m.views[m.selectedMessageIndex])
-		selectedHeight = item.height
-	}
-	endLine := startLine + selectedHeight
-
-	// Scroll to show the top of the selected message.
-	// When messages are taller than the viewport, always anchor to the start
-	// so the user sees the beginning of the message first.
-	if startLine < m.scrollOffset || endLine > m.scrollOffset+m.bodyHeight() {
-		m.setScrollOffset(startLine)
-	}
-}
-
 // Caching methods
 func (m *model) shouldCacheMessage(index int) bool {
 	if index < 0 || index >= len(m.messages) {
@@ -1706,8 +1196,8 @@ func (m *model) shouldCacheMessage(index int) bool {
 
 func (m *model) renderItem(index int, view layout.Model) renderedItem {
 	// If this message is being inline edited, render the textarea instead
-	if index == m.inlineEditMsgIndex {
-		rendered := m.renderInlineEditTextarea()
+	if m.inlineEdit.isEditing(index) {
+		rendered := m.inlineEdit.render(m.contentWidth())
 		var lines []string
 		if rendered != "" {
 			lines = strings.Split(strings.TrimSuffix(rendered, "\n"), "\n")
@@ -1757,61 +1247,6 @@ func (m *model) renderItem(index int, view layout.Model) renderedItem {
 	return item
 }
 
-func inlineEditTextareaStyles() textarea.Styles {
-	return textarea.Styles{
-		Focused: textarea.StyleState{
-			Base:        styles.BaseStyle.Background(styles.BackgroundAlt),
-			Placeholder: styles.BaseStyle.Background(styles.BackgroundAlt).Foreground(styles.PlaceholderColor),
-		},
-		Blurred: textarea.StyleState{
-			Base:        styles.BaseStyle.Background(styles.BackgroundAlt),
-			Placeholder: styles.BaseStyle.Background(styles.BackgroundAlt).Foreground(styles.PlaceholderColor),
-		},
-		Cursor: textarea.CursorStyle{
-			Color: styles.Accent,
-		},
-	}
-}
-
-// renderInlineEditTextarea renders the inline editing textarea with user message styling.
-func (m *model) renderInlineEditTextarea() string {
-	// Use the same style as user messages but with a highlight to indicate editing
-	editStyle := styles.UserMessageStyle.
-		BorderForeground(styles.Accent)
-
-	innerWidth := m.contentWidth() - editStyle.GetHorizontalFrameSize()
-	if innerWidth > 0 {
-		m.inlineEditTextarea.SetWidth(innerWidth)
-	}
-
-	// The textarea is set to a large height to prevent internal viewport scrolling
-	// which causes cursor positioning bugs in multi-line content. We trim the
-	// end-of-buffer padding lines from the rendered output.
-	view := m.inlineEditTextarea.View()
-	view = trimEndOfBufferLines(view)
-
-	// Add a minimal edit indicator at the bottom left with extra padding
-	editHint := styles.MutedStyle.Render("[editing]")
-
-	content := view + "\n\n" + editHint
-	return editStyle.Width(m.contentWidth()).Render(content)
-}
-
-// trimEndOfBufferLines removes trailing end-of-buffer padding lines from a
-// textarea's rendered View output. The textarea pads its view to fill its
-// configured height; these padding lines contain only whitespace (after
-// stripping ANSI sequences) and appear after the actual content.
-func trimEndOfBufferLines(view string) string {
-	for {
-		before, last, found := strings.CutLast(view, "\n")
-		// Keep the first line even when it is visually empty.
-		if !found || strings.TrimSpace(ansi.Strip(last)) != "" {
-			return view
-		}
-		view = before
-	}
-}
-
 func (m *model) needsSeparator(index int) bool {
 	next := m.nextOrdinarySource(index)
 	if next >= len(m.messages) {
@@ -1856,12 +1291,11 @@ func (m *model) refreshPaletteGenerations() {
 func (m *model) ensureAllItemsRendered() {
 	m.refreshPaletteGenerations()
 	if !m.renderDirty && (len(m.renderedLines) > 0 || m.activeSegments != nil) {
-		if !m.inlineEditBlinkDirty || m.refreshInlineEditBlink() {
+		if !m.inlineEdit.blinkDirty || m.refreshInlineEditBlink() {
 			return
 		}
 	}
-	m.inlineEditBlinkDirty = false
-	m.inlineEditBlinkLines = nil
+	m.inlineEdit.clearBlink()
 
 	// A cache smaller than the item count would evict every entry during the
 	// sequential scan below, making each rebuild a full re-render.
@@ -1980,7 +1414,7 @@ func (m *model) ensureAllItemsRendered() {
 // A caret phase changes styling, not text or geometry. Keep the flattened
 // transcript immutable so the scrollview retains its memoized line widths.
 func (m *model) refreshInlineEditBlink() bool {
-	index := m.inlineEditMsgIndex
+	index := m.inlineEdit.msgIndex
 	if index < 0 || index >= len(m.lineOffsets) {
 		return false
 	}
@@ -1996,8 +1430,8 @@ func (m *model) refreshInlineEditBlink() bool {
 	if item.height != end-start {
 		return false
 	}
-	m.inlineEditBlinkLines = item.lines
-	m.inlineEditBlinkDirty = false
+	m.inlineEdit.blinkLines = item.lines
+	m.inlineEdit.blinkDirty = false
 	return true
 }
 
@@ -2026,9 +1460,8 @@ func (m *model) refreshRenderedItem(index int) bool {
 	}
 	m.renderedItems.Delete(index)
 	item := m.renderItem(index, m.views[index])
-	if index == m.inlineEditMsgIndex {
-		m.inlineEditBlinkDirty = false
-		m.inlineEditBlinkLines = nil
+	if m.inlineEdit.isEditing(index) {
+		m.inlineEdit.clearBlink()
 	}
 	if work := m.workBeforeReply(position); work >= 0 {
 		workEnd := m.work.ends[work]
@@ -2322,6 +1755,49 @@ func (m *model) addMessage(msg *types.Message) tea.Cmd {
 	return tea.Batch(cmds...)
 }
 
+func replayToolCalls(assistant *session.Message, following []session.Item) []*types.Message {
+	calls := make([]*types.Message, 0, len(assistant.Message.ToolCalls))
+	pending := make(map[string][]*types.Message)
+	for index, call := range assistant.Message.ToolCalls {
+		var def tools.Tool
+		if index < len(assistant.Message.ToolDefinitions) {
+			def = assistant.Message.ToolDefinitions[index]
+		}
+		if def.Name == "" && call.Function.Name == handoff.ToolNameHandoff {
+			def.Name = call.Function.Name
+		}
+		msg := types.ToolCallMessage(assistant.AgentName, call, def, types.ToolStatusCompleted)
+		calls = append(calls, msg)
+		if call.ID != "" {
+			pending[call.ID] = append(pending[call.ID], msg)
+		}
+	}
+
+	for _, item := range following {
+		if item.Message == nil || item.Message.Implicit {
+			continue
+		}
+		result := &item.Message.Message
+		switch result.Role {
+		case chat.MessageRoleUser, chat.MessageRoleAssistant:
+			return calls
+		case chat.MessageRoleTool:
+			queue := pending[result.ToolCallID]
+			if len(queue) == 0 {
+				continue
+			}
+			msg := queue[0]
+			pending[result.ToolCallID] = queue[1:]
+			msg.Content = strings.ReplaceAll(result.Content, "\t", "    ")
+			msg.ToolResult = &tools.ToolCallResult{IsError: result.IsError, Meta: result.ToolResultMeta}
+			if result.IsError {
+				msg.SetToolStatus(types.ToolStatusError)
+			}
+		}
+	}
+	return calls
+}
+
 func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]types.AssistantMedia) tea.Cmd {
 	m.groupStart = 0
 	appendSessionMessage := func(msg *types.Message, view layout.Model) {
@@ -2363,21 +1839,6 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 		return block
 	}
 
-	// addStandaloneToolCall adds a tool call as a standalone message (not in a reasoning block)
-	addStandaloneToolCall := func(agentName string, tc tools.ToolCall, toolDef tools.Tool, toolResults map[string]*tools.ToolCallResult) {
-		toolMsg := types.ToolCallMessage(agentName, tc, toolDef, types.ToolStatusCompleted)
-		// Apply tool result if available
-		if result, ok := toolResults[tc.ID]; ok {
-			toolMsg.Content = strings.ReplaceAll(result.Output, "\t", "    ")
-			toolMsg.ToolResult = result.WithoutPayload()
-			if result.IsError {
-				toolMsg.ToolStatus = types.ToolStatusError
-			}
-		}
-		view := m.createToolCallView(toolMsg)
-		appendSessionMessage(toolMsg, view)
-	}
-
 	m.StopAnimations()
 	m.releaseCompactWork()
 	enabled, replies := m.work.enabled, m.work.replies
@@ -2392,28 +1853,12 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 	m.activeSegments = nil
 	m.invalidateAllItems()
 	m.scrollOffset = 0
-	m.bottomSlack = 0
+	m.slack.reset()
 	m.selectedMessageIndex = -1
 	m.hoveredMessageIndex = -1
 	m.hoveredURL = nil
 
 	var cmds []tea.Cmd
-
-	// First pass: collect tool results by ToolCallID
-	toolResults := make(map[string]*tools.ToolCallResult)
-	for _, item := range sess.Messages {
-		if !item.IsMessage() {
-			continue
-		}
-		smsg := item.Message
-		if smsg.Message.Role == chat.MessageRoleTool && smsg.Message.ToolCallID != "" {
-			toolResults[smsg.Message.ToolCallID] = &tools.ToolCallResult{
-				Output:  smsg.Message.Content,
-				IsError: smsg.Message.IsError,
-				Meta:    smsg.Message.ToolResultMeta,
-			}
-		}
-	}
 
 	for pos, item := range sess.Messages {
 		if msg := handoffMessage(item.RoutingDecision); msg != nil {
@@ -2482,27 +1927,20 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 			// Tool calls go into the reasoning block ONLY if there was reasoning content AND no regular content
 			if hasToolCalls {
 				attachToReasoning := reasoningBlock != nil && !hasContent
-				for i, tc := range smsg.Message.ToolCalls {
-					var toolDef tools.Tool
-					if i < len(smsg.Message.ToolDefinitions) {
-						toolDef = smsg.Message.ToolDefinitions[i]
-					}
-					if toolDef.Name == "" && tc.Function.Name == handoff.ToolNameHandoff {
-						toolDef.Name = tc.Function.Name
-					}
-
-					result := toolResults[tc.ID]
+				calls := replayToolCalls(smsg, sess.Messages[pos+1:])
+				for _, msg := range calls {
 					if attachToReasoning {
-						addReplayReasoningTool(reasoningBlock, smsg.AgentName, tc, toolDef, result)
+						reasoningBlock.AppendToolCall(msg)
 						if reasoningBlock == ordinaryReasoning {
-							addReplayReasoningTool(compactReasoning, smsg.AgentName, tc, toolDef, result)
+							compactMsg := *msg
+							compactReasoning.AppendToolCall(&compactMsg)
 						}
 					} else {
-						addStandaloneToolCall(smsg.AgentName, tc, toolDef, toolResults)
+						appendSessionMessage(msg, m.createToolCallView(msg))
 					}
 				}
-				for _, tc := range smsg.Message.ToolCalls {
-					if typ, target := workTransitionForTool(tc); toolResults[tc.ID] != nil && !toolResults[tc.ID].IsError && target != "" && target != smsg.AgentName {
+				for _, msg := range calls {
+					if typ, target := workTransitionForTool(msg.ToolCall); msg.ToolResult != nil && !msg.ToolResult.IsError && target != "" && target != smsg.AgentName {
 						m.addWorkTransition(typ, smsg.AgentName, target)
 						replayBoundary = m.lastMessage()
 					}
@@ -2513,6 +1951,7 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 		}
 	}
 
+	m.liveStart = len(m.messages)
 	for _, view := range m.views {
 		cmds = append(cmds, view.Init())
 	}
@@ -2531,10 +1970,18 @@ func (m *model) LoadFromSession(sess *session.Session, generatedMedia map[int][]
 	return tea.Batch(cmds...)
 }
 
+func (m *model) liveMessagesBackward(yield func(int, *types.Message) bool) {
+	for index := len(m.messages) - 1; index >= m.liveStart; index-- {
+		if !yield(index, m.messages[index]) {
+			return
+		}
+	}
+}
+
 func (m *model) AddOrUpdateToolCall(agentName string, toolCall tools.ToolCall, toolDef tools.Tool, status types.ToolStatus) tea.Cmd {
 	// First check if this tool call exists in any reasoning block
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, msg := range m.liveMessagesBackward {
+		if msg.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok {
 				if block.HasToolCall(toolCall.ID) {
 					block.UpdateToolCall(toolCall.ID, status, toolCall.Function.Arguments)
@@ -2546,8 +1993,7 @@ func (m *model) AddOrUpdateToolCall(agentName string, toolCall tools.ToolCall, t
 	}
 
 	// Then try to update existing standalone tool by ID
-	for i := range slices.Backward(m.messages) {
-		msg := m.messages[i]
+	for i, msg := range m.liveMessagesBackward {
 		if msg.Type == types.MessageTypeToolCall && msg.ToolCall.ID == toolCall.ID {
 			msg.SetToolStatus(status)
 			if toolCall.Function.Arguments != "" {
@@ -2588,8 +2034,8 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 		return nil
 	}
 
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, item := range m.liveMessagesBackward {
+		if item.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok && block.AppendToolOutput(msg.ToolCallID, msg.Output) {
 				m.invalidateItem(i)
 				return nil
@@ -2597,8 +2043,7 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 		}
 	}
 
-	for i := range slices.Backward(m.messages) {
-		toolMessage := m.messages[i]
+	for i, toolMessage := range m.liveMessagesBackward {
 		if toolMessage.Type != types.MessageTypeToolCall || toolMessage.ToolCall.ID != msg.ToolCallID {
 			continue
 		}
@@ -2615,8 +2060,8 @@ func (m *model) AppendToolOutput(msg *runtime.ToolCallOutputEvent) tea.Cmd {
 
 func (m *model) AddToolResult(msg *runtime.ToolCallResponseEvent, status types.ToolStatus) tea.Cmd {
 	// First check reasoning blocks for the tool call
-	for i := range slices.Backward(m.messages) {
-		if m.messages[i].Type == types.MessageTypeAssistantReasoningBlock {
+	for i, item := range m.liveMessagesBackward {
+		if item.Type == types.MessageTypeAssistantReasoningBlock {
 			if block, ok := m.views[i].(*reasoningblock.Model); ok {
 				if call := block.ToolCall(msg.ToolCallID); call != nil {
 					wasCompleted := call.ToolStatus == types.ToolStatusCompleted
@@ -2630,23 +2075,23 @@ func (m *model) AddToolResult(msg *runtime.ToolCallResponseEvent, status types.T
 	}
 
 	// Then check standalone tool call messages
-	for i := range slices.Backward(m.messages) {
-		toolMessage := m.messages[i]
-		if toolMessage.Type == types.MessageTypeToolCall && toolMessage.ToolCall.ID == msg.ToolCallID {
-			wasCompleted := toolMessage.ToolStatus == types.ToolStatusCompleted
-			toolMessage.Content = strings.ReplaceAll(msg.Response, "\t", "    ")
-			toolMessage.SetToolStatus(status)
-			toolMessage.ToolResult = msg.Result.WithoutPayload()
-			toolMessage.Images = tuiimage.FromToolResult(msg.Result)
-			m.invalidateItem(i)
-
-			// The replaced view may still hold a running-spinner subscription.
-			animation.StopView(m.views[i])
-			view := m.createToolCallView(toolMessage)
-			m.views[i] = view
-			m.noteWorkToolResult(toolMessage, msg.Result, wasCompleted)
-			return view.Init()
+	for i, toolMessage := range m.liveMessagesBackward {
+		if toolMessage.Type != types.MessageTypeToolCall || toolMessage.ToolCall.ID != msg.ToolCallID {
+			continue
 		}
+		wasCompleted := toolMessage.ToolStatus == types.ToolStatusCompleted
+		toolMessage.Content = strings.ReplaceAll(msg.Response, "\t", "    ")
+		toolMessage.SetToolStatus(status)
+		toolMessage.ToolResult = msg.Result.WithoutPayload()
+		toolMessage.Images = tuiimage.FromToolResult(msg.Result)
+		m.invalidateItem(i)
+
+		// The replaced view may still hold a running-spinner subscription.
+		animation.StopView(m.views[i])
+		view := m.createToolCallView(toolMessage)
+		m.views[i] = view
+		m.noteWorkToolResult(toolMessage, msg.Result, wasCompleted)
+		return view.Init()
 	}
 	return nil
 }
@@ -2783,22 +2228,12 @@ func (m *model) UpdateAssistantMedia(media []types.AssistantMedia) tea.Cmd {
 func (m *model) AppendReasoning(agentName, content string) tea.Cmd {
 	m.removeSpinner()
 
-	if len(m.messages) == 0 {
-		return m.addReasoningBlock(agentName, content)
-	}
-
-	lastIdx := len(m.messages) - 1
-	lastMsg := m.messages[lastIdx]
-
-	// Append to existing reasoning block for this agent
-	if lastIdx >= m.groupStart && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
-		if block, ok := m.views[lastIdx].(*reasoningblock.Model); ok {
-			m.markLiveReasoning(block)
-			block.AppendReasoning(content)
-			lastMsg.Content += content // Keep content in sync for copying
-			m.invalidateItem(lastIdx)
-			return nil
-		}
+	if block, index := m.getActiveReasoningBlock(agentName); block != nil {
+		m.markLiveReasoning(block)
+		block.AppendReasoning(content)
+		m.messages[index].Content += content
+		m.invalidateItem(index)
+		return nil
 	}
 
 	// Create a new reasoning block
@@ -2865,7 +2300,7 @@ func (m *model) getActiveReasoningBlock(agentName string) (*reasoningblock.Model
 	lastIdx := len(m.messages) - 1
 	lastMsg := m.messages[lastIdx]
 
-	if lastIdx >= m.groupStart && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
+	if lastIdx >= max(m.liveStart, m.groupStart) && lastMsg.Type == types.MessageTypeAssistantReasoningBlock && lastMsg.Sender == agentName {
 		if block, ok := m.views[lastIdx].(*reasoningblock.Model); ok {
 			return block, lastIdx
 		}
@@ -2874,31 +2309,10 @@ func (m *model) getActiveReasoningBlock(agentName string) (*reasoningblock.Model
 	return nil, -1
 }
 
-func (m *model) ScrollToBottom() tea.Cmd {
-	return func() tea.Msg {
-		return scrollToBottomMsg{}
-	}
-}
-
-func (m *model) AdjustBottomSlack(delta int) {
-	if delta == 0 {
-		return
-	}
-	if m.bottomSlack == 0 {
-		m.slackRemainder = 0
-	}
-	m.bottomSlack = max(0, min(m.bottomSlack+delta, m.maxBottomSlack()))
-}
-
 // contentWidth returns the width available for content.
 // Always reserves space for scrollbar (gap + bar) to prevent layout shifts.
 func (m *model) contentWidth() int {
 	return m.scrollview.ContentWidth()
-}
-
-func (m *model) totalScrollableHeight() int {
-	total := m.totalHeight + m.bottomSlack
-	return total + m.stickyWorkBottomReserve(total)
 }
 
 // Helper methods
@@ -2976,7 +2390,7 @@ func (m *model) removePendingToolCallMessages() {
 // RemoveToolCalls drops tool calls that will never run, whether they render
 // on their own or inside a reasoning block.
 func (m *model) RemoveToolCalls(toolCallIDs []string) {
-	for i, msg := range m.messages {
+	for i, msg := range m.liveMessagesBackward {
 		if msg.Type != types.MessageTypeAssistantReasoningBlock || i >= len(m.views) {
 			continue
 		}
@@ -2999,7 +2413,7 @@ func (m *model) removeToolCallMessages(match func(*types.Message) bool) {
 	removedBeforeGroup := 0
 
 	for i, msg := range m.messages {
-		if msg.Type == types.MessageTypeToolCall && match(msg) {
+		if i >= m.liveStart && msg.Type == types.MessageTypeToolCall && match(msg) {
 			if i < m.groupStart {
 				removedBeforeGroup++
 			}
@@ -3209,47 +2623,11 @@ func (m *model) mouseToLineCol(x, y int) (line, col int) {
 	return line, adjustedX
 }
 
-func (m *model) isMouseOnScrollbar(x, y int) bool {
-	if m.totalScrollableHeight() <= m.height {
-		return false
-	}
-	return x == m.scrollview.ScrollbarX() && y >= m.yPos && y < m.yPos+m.height
-}
-
-func (m *model) IsScrollbarDragging() bool {
-	return m.scrollview.IsDragging()
-}
-
 // IsSelecting returns true while a text-selection drag is in progress. The
 // app-level mouse routing uses it to keep delivering motion and release
 // events to this component even when the cursor leaves the chat region.
 func (m *model) IsSelecting() bool {
 	return m.selection.mouseButtonDown && m.selection.active
-}
-
-func (m *model) IsMouseOnScrollbar(x, y int) bool {
-	return m.isMouseOnScrollbar(x, y)
-}
-
-func (m *model) handleScrollviewUpdate(msg tea.Msg) (layout.Model, tea.Cmd) {
-	// Drag calculations depend on total height and may jump directly into the
-	// stale final item, so reconcile before delegating any active drag update.
-	var materializeCmd tea.Cmd
-	if m.scrollview.IsDragging() {
-		materializeCmd = m.materializeDeferredTailForInteraction()
-	}
-	// Streaming can advance geometry without View, even with no deferred tail.
-	m.updateScrollState()
-	m.syncTranscriptScrollbar()
-	_, cmd := m.scrollview.UpdateMouse(msg)
-	m.scrollOffset = m.scrollview.ScrollOffset()
-	if m.isAtBottom() {
-		m.userHasScrolled = false
-	} else {
-		m.userHasScrolled = true
-		m.bottomSlack = 0
-	}
-	return m, tea.Batch(materializeCmd, cmd)
 }
 
 // hasAnimatedContent returns true if the message list contains content that
@@ -3281,173 +2659,9 @@ func (m *model) hasAnimatedContent() bool {
 	return false
 }
 
-// StartInlineEdit begins inline editing for the specified message.
-func (m *model) StartInlineEdit(msgIndex, sessionPosition int, content string) tea.Cmd {
-	if msgIndex < 0 || msgIndex >= len(m.messages) {
-		return nil
-	}
-
-	msg := m.messages[msgIndex]
-	if msg.Type != types.MessageTypeUser {
-		return nil
-	}
-
-	// Save the current selection state before entering inline edit
-	// This allows restoring when the edit is cancelled
-	m.inlineEditPrevSelection = m.selectedMessageIndex
-
-	// Set focused state but clear any message selection to prevent highlight
-	m.focused = true
-	m.selectedMessageIndex = -1
-
-	m.inlineEditMsgIndex = msgIndex
-	m.inlineEditSessionPos = sessionPosition
-
-	// Create and configure the textarea
-	ta := input.NewArea()
-	ta.SetValue(content)
-
-	// Configure appearance - use a style similar to user message
-	innerWidth := m.contentWidth() - styles.UserMessageStyle.GetHorizontalFrameSize()
-	if innerWidth > 0 {
-		ta.SetWidth(innerWidth)
-	}
-
-	// Set a generous height so the textarea's internal viewport never scrolls.
-	// This prevents cursor positioning bugs with multi-line content. The actual
-	// rendered output is trimmed in renderInlineEditTextarea to remove padding.
-	ta.SetHeight(max(1, m.height))
-
-	// Remove the default prompt/placeholder styling for a cleaner look
-	ta.Prompt = ""
-	ta.ShowLineNumbers = false
-	ta.CharLimit = 0 // No limit
-
-	ta.SetStyles(inlineEditTextareaStyles())
-
-	// Mirror the composer's configurable newline keys (ctrl+j by default),
-	// always offering shift+enter for terminals with keyboard enhancements.
-	// Clone so the keymap never aliases the cached KeyMap slice.
-	newlineKeys := slices.Clone(core.GetKeys().EditorNewline.Keys())
-	if !slices.Contains(newlineKeys, "shift+enter") {
-		newlineKeys = append([]string{"shift+enter"}, newlineKeys...)
-	}
-	ta.KeyMap.InsertNewline.SetKeys(newlineKeys...)
-	ta.KeyMap.InsertNewline.SetEnabled(true)
-
-	ta.Focus()
-	ta.OnCursorChange(func() {
-		if m.inlineEditTextarea == &ta {
-			m.inlineEditBlinkDirty = true
-			m.invalidateView()
-		}
-	})
-	m.inlineEditTextarea = &ta
-	m.invalidateItem(msgIndex)
-	m.renderDirty = true
-
-	// Invalidate statusbar cache since bindings have changed
-	return core.CmdHandler(messages.InvalidateStatusBarMsg{})
-}
-
-// CancelInlineEdit cancels the current inline edit and restores the original content.
-func (m *model) CancelInlineEdit() tea.Cmd {
-	if m.inlineEditMsgIndex < 0 {
-		return nil
-	}
-
-	msgIndex := m.inlineEditMsgIndex
-	prevSelection := m.inlineEditPrevSelection
-
-	m.inlineEditMsgIndex = -1
-	m.inlineEditSessionPos = -1
-	m.inlineEditTextarea = nil
-	m.inlineEditPrevSelection = -1
-
-	// Restore the previous selection state if we were in keyboard selection mode
-	if prevSelection >= 0 {
-		m.selectedMessageIndex = prevSelection
-		m.focused = true
-	} else {
-		// We weren't in selection mode, blur the messages component
-		m.focused = false
-		m.selectedMessageIndex = -1
-	}
-
-	m.invalidateItem(msgIndex)
-	m.invalidateAllItems() // Invalidate all to update selection highlight
-	m.renderDirty = true
-
-	// Invalidate statusbar cache since bindings have changed
-	return tea.Batch(
-		core.CmdHandler(InlineEditCancelledMsg{WasInSelectionMode: prevSelection >= 0}),
-		core.CmdHandler(messages.InvalidateStatusBarMsg{}),
-	)
-}
-
-func (m *model) CursorInput() input.Cursor {
-	if m.IsInlineEditing() {
-		return m.inlineEditTextarea
-	}
-	return nil
-}
-
-// IsInlineEditing returns true if inline editing is currently active.
-func (m *model) IsInlineEditing() bool {
-	return m.inlineEditMsgIndex >= 0
-}
-
-// InlineEditCancelledMsg is sent when inline editing is cancelled.
-type InlineEditCancelledMsg struct {
-	WasInSelectionMode bool // True if we were in keyboard selection mode before editing
-}
-
-// commitInlineEdit commits the inline edit and sends the message.
-func (m *model) commitInlineEdit() tea.Cmd {
-	if m.inlineEditMsgIndex < 0 {
-		return nil
-	}
-
-	content := strings.TrimSpace(m.inlineEditTextarea.Value())
-	sessionPos := m.inlineEditSessionPos
-
-	// Reset editing state
-	m.inlineEditMsgIndex = -1
-	m.inlineEditSessionPos = -1
-	m.inlineEditTextarea = nil
-
-	m.invalidateAllItems()
-
-	// Invalidate statusbar cache since bindings have changed
-	invalidateCmd := core.CmdHandler(messages.InvalidateStatusBarMsg{})
-
-	if content == "" {
-		// Empty content is treated as cancellation - notify the chat page
-		return tea.Batch(
-			core.CmdHandler(InlineEditCancelledMsg{}),
-			invalidateCmd,
-		)
-	}
-
-	// Emit InlineEditCommittedMsg with the edited content - the chat page handles branching
-	return tea.Batch(
-		core.CmdHandler(InlineEditCommittedMsg{
-			SessionPosition: sessionPos,
-			Content:         content,
-		}),
-		invalidateCmd,
-	)
-}
-
-// InlineEditCommittedMsg is sent when inline editing is committed.
-type InlineEditCommittedMsg struct {
-	SessionPosition int
-	Content         string
-}
-
 func (m *model) StopAnimations() {
 	m.ClearScrollbarPointer()
-	m.slackAnimationSub.Stop()
+	m.slack.stop()
 	m.work.activity.Stop()
 	for _, block := range m.work.identities {
 		block.StopAnimation()

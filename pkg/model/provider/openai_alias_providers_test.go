@@ -182,6 +182,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
 	},
 	{
+		provider:        "droprouter",
+		envVar:          "DROPROUTER_API_KEY",
+		testKey:         "test-droprouter-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from DropRouter",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_DROPROUTER_LIVE_TEST",
+	},
+	{
 		provider:        "airub",
 		envVar:          "AIRUB_API_KEY",
 		testKey:         "test-airub-key",
@@ -229,6 +237,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		model:           "deepseek-v4.1-flash",
 		greeting:        "Hello from Scrokroad",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
+	},
+	{
+		provider:        "fluence",
+		envVar:          "FLUENCE_API_KEY",
+		testKey:         "test-fluence-key",
+		model:           "z-ai/glm-5.3-flashx",
+		greeting:        "Hello from Fluence",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_FLUENCE_LIVE_TEST",
 	},
 	{
 		provider:        "inference",

@@ -144,7 +144,7 @@ func TestAgentCardCostRestoredFromSession(t *testing.T) {
 			"restored context is unknown for %q, never fabricated", name)
 	}
 
-	assert.InDelta(t, 0.18, m.computeUsageStats().totalCost, 1e-9,
+	assert.InDelta(t, 0.18, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9,
 		"the aggregate keeps the unattributed compaction spend no card shows")
 }
 
@@ -178,12 +178,12 @@ func TestAgentCardCostRestoredThenLive(t *testing.T) {
 		"restored total plus only the spend beyond the restored baseline")
 	assert.Contains(t, agentMetrics(m, "developer"), "Cost $0.05",
 		"restored sub-session spend keeps its agent")
-	assert.InDelta(t, 0.18, m.computeUsageStats().totalCost, 1e-9)
+	assert.InDelta(t, 0.18, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9)
 
 	// A fresh delegation runs in a new sub-session: new spend in full.
 	recordAgentUsageWithCost(m, "live-sub", "developer", 8_000, 200_000, 0.03)
 	assert.Contains(t, agentMetrics(m, "developer"), "Cost $0.08")
-	assert.InDelta(t, 0.21, m.computeUsageStats().totalCost, 1e-9)
+	assert.InDelta(t, 0.21, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9)
 }
 
 // TestAgentCardCostRepeatedRestoreAndSwitch verifies the replace semantics of
@@ -208,7 +208,7 @@ func TestAgentCardCostRepeatedRestoreAndSwitch(t *testing.T) {
 	m.LoadFromSession(first)
 	assert.Contains(t, agentMetrics(m, "root"), "Cost $0.10", "no doubling on repeated load")
 	assert.Contains(t, agentMetrics(m, "developer"), "Cost $0.05")
-	assert.InDelta(t, 0.15, m.computeUsageStats().totalCost, 1e-9, "aggregate not doubled either")
+	assert.InDelta(t, 0.15, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9, "aggregate not doubled either")
 
 	// Switching to another session leaves nothing of the first behind.
 	second := session.New()
@@ -218,7 +218,7 @@ func TestAgentCardCostRepeatedRestoreAndSwitch(t *testing.T) {
 	developer := agentMetrics(m, "developer")
 	assert.Contains(t, developer, "Cost —", "the previous session's spend is gone")
 	assert.NotContains(t, developer, "$")
-	assert.InDelta(t, 0.04, m.computeUsageStats().totalCost, 1e-9)
+	assert.InDelta(t, 0.04, m.usage.computeStats(m.stream.activeSessionID()).totalCost, 1e-9)
 }
 
 // TestAgentCardSingleMetricsLineAtWideWidth verifies all three labeled

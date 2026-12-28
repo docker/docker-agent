@@ -2,6 +2,7 @@ package leantui
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -290,8 +291,8 @@ func (m *model) finishBusy(ctx context.Context) bool {
 		next := m.queue[0]
 		m.queue[0] = ui.PendingUserMessage{}
 		m.queue = m.queue[1:]
-		if pending, ok := m.consumePendingUser(ui.PendingUserFollowUp, next.Content); ok {
-			next.Display = pending.Display
+		if i := slices.Index(m.pendingUsers, next); i >= 0 {
+			m.pendingUsers = slices.Delete(m.pendingUsers, i, i+1)
 		}
 		if m.handleLeanUnsupportedAuthSlash(next.Display) {
 			continue

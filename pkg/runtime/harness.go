@@ -261,7 +261,7 @@ func (r *LocalRuntime) harnessElicitation(ctx context.Context, sess *session.Ses
 	if r.nonInteractive || sess.NonInteractive {
 		return nil
 	}
-	if r.backgroundElicitationUnanswerable(ctx) {
+	if r.elicitation.backgroundUnanswerable(ctx) {
 		return nil
 	}
 	return func(ctx context.Context, req *mcp.ElicitParams) (tools.ElicitationResult, error) {

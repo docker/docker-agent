@@ -134,7 +134,7 @@ func (h host) newSession(ctx context.Context, opts sessionOptions) (*embeddedcha
 			// ${...} in instructions only sees the session env. Where it is
 			// JavaScript, goja has no I/O, so nothing reaches the host.
 			teamloader.WithExpander(js.NewJsExpander),
-			teamloader.WithToon(toon.Wrap),
+			teamloader.WithToonE(toon.WrapE),
 			teamloader.WithDeferredTools(deferred.New),
 			teamloader.WithStrict(browserFeatures...),
 		}, profileLoadOpts...),

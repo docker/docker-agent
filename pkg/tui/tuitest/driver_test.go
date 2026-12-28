@@ -2,11 +2,13 @@ package tuitest
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -81,6 +83,71 @@ func TestDriver_WaitForPollsAsyncFrames(t *testing.T) {
 	// The delayed message only arrives via tea.Tick, so a synchronous Assert
 	// would miss it — WaitFor must poll until the frame updates.
 	d.Press('x').WaitFor(Contains("later"))
+}
+
+type testProgram struct {
+	programStarter
+
+	send func(tea.Msg)
+}
+
+func (p testProgram) Send(msg tea.Msg) { p.send(msg) }
+
+type recordingTB struct{ testing.TB }
+
+func (recordingTB) Fatalf(format string, args ...any) {
+	panic(fmt.Sprintf(format, args...))
+}
+
+func TestDriver_WaitForRequiresCapturedFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		exit bool
+		want string
+	}{
+		{"timeout", false, "timed out after 1s waiting"},
+		{"exit", true, "program exited while waiting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				d := &Driver{
+					tb:          recordingTB{t},
+					program:     testProgram{send: func(tea.Msg) {}},
+					frames:      &frameStore{},
+					waitTimeout: time.Second,
+					runDone:     make(chan struct{}),
+				}
+				if tc.exit {
+					close(d.runDone)
+				}
+				require.PanicsWithValue(t,
+					"tuitest: "+tc.want+" for NOT frame to contain \"Loading\"\n--- last frame ---\n",
+					func() { d.WaitFor(Not(Contains("Loading"))) },
+				)
+			})
+		})
+	}
+}
+
+func TestDriver_WaitForChecksCapturedFrameBeforeRefreshing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frames := &frameStore{}
+		frames.push("composer on two rows", false)
+		var capture sync.Once
+		d := &Driver{
+			tb: t,
+			program: testProgram{send: func(msg tea.Msg) {
+				capture.Do(func() {
+					frames.push("composer on one row", false)
+					close(msg.(syncMsg).done)
+				})
+			}},
+			frames:      frames,
+			waitTimeout: time.Second,
+			runDone:     make(chan struct{}),
+		}
+		d.WaitFor(Contains("composer on two rows"))
+	})
 }
 
 func TestDriver_WaitForIdle(t *testing.T) {

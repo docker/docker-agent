@@ -45,9 +45,7 @@ func ContainsAll(substrs ...string) Matcher {
 	}
 }
 
-// Absent matches when the frame does NOT contain substr. Pair it with a prior
-// WaitFor on something positive, since "absent" is trivially true before the
-// UI has rendered anything.
+// Absent matches when the frame does not contain substr.
 func Absent(substr string) Matcher {
 	return matcherFunc{
 		fn:   func(frame string) bool { return !strings.Contains(frame, substr) },

@@ -21,7 +21,7 @@ import (
 func newPlanSidebar(t *testing.T) *model {
 	t.Helper()
 	m := New(animation.NewRuntime(), t.Context(), &service.SessionState{}).(*model)
-	m.sessionTitle = "T"
+	m.title.title = "T"
 	m.workingDirectory = ""
 	m.SetSize(40, 80)
 	m.SetSectionVisibility(SectionVisibility{
@@ -43,8 +43,8 @@ func TestPlanSidebar_RecentOrderAndLimit(t *testing.T) {
 				})
 			}
 			m.setPlans(messages.PlanSidebarDataMsg{Result: plans.ListResult{Plans: input}})
-			require.Len(t, m.recentPlans, min(count, recentPlanLimit))
-			for i, p := range m.recentPlans {
+			require.Len(t, m.plans.recent, min(count, recentPlanLimit))
+			for i, p := range m.plans.recent {
 				assert.Equal(t, fmt.Sprintf("plan-%d", count-i-1), p.Name)
 			}
 			for i, p := range input {
@@ -66,10 +66,10 @@ func TestPlanSidebar_TiesAndUnknownDates(t *testing.T) {
 	m.setPlans(messages.PlanSidebarDataMsg{Result: plans.ListResult{Plans: []plans.Plan{
 		{Name: "unknown"}, {Name: "z", UpdatedAt: stamp}, {Name: "a", UpdatedAt: stamp},
 	}}})
-	require.Len(t, m.recentPlans, 3)
-	assert.Equal(t, "a", m.recentPlans[0].Name)
-	assert.Equal(t, "z", m.recentPlans[1].Name)
-	assert.Equal(t, "unknown", m.recentPlans[2].Name)
+	require.Len(t, m.plans.recent, 3)
+	assert.Equal(t, "a", m.plans.recent[0].Name)
+	assert.Equal(t, "z", m.plans.recent[1].Name)
+	assert.Equal(t, "unknown", m.plans.recent[2].Name)
 }
 
 func TestPlanSidebar_ClicksTrackCanonicalPlanAndVersion(t *testing.T) {
@@ -153,8 +153,8 @@ func TestPlanSidebar_ScrollbarAndScrolledRows(t *testing.T) {
 		{Name: "one", Version: new(1)}, {Name: "two", Version: new(2)},
 	}}})
 	m.View()
-	require.True(t, m.cachedNeedsScrollbar)
-	for contentY, zone := range m.planClickZones {
+	require.True(t, m.cache.needsScrollbar)
+	for contentY, zone := range m.plans.clickZones {
 		if zone.kind != ClickPlan {
 			continue
 		}

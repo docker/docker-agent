@@ -573,7 +573,7 @@ func TestDurableRuntime_GiveUpKeepsSlashCommandActivation(t *testing.T) {
 
 	// The first take-up of a suspended run is not a crash; every later one is.
 	for range maxRunCrashes {
-		_, err := run.store.(session.RunStore).ResumeRun(ctx, run.sess.ID)
+		_, err := run.store.(session.RunStore).ResumeRun(ctx, run.sess.ID, nil)
 		require.NoError(t, err)
 	}
 	_, _, err = rt.ContinueStream(ctx, run.sess.ID)
@@ -962,7 +962,7 @@ func TestDurableRuntime_SlashCommandAfterSessionReadKeepsActivation(t *testing.T
 			if end == "give up" {
 				// The first take-up of a suspended run is not a crash.
 				for range maxRunCrashes {
-					_, err := run.store.(session.RunStore).ResumeRun(ctx, run.sess.ID)
+					_, err := run.store.(session.RunStore).ResumeRun(ctx, run.sess.ID, nil)
 					require.NoError(t, err)
 				}
 			}

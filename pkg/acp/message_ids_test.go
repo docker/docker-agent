@@ -1,7 +1,6 @@
 package acp
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -48,25 +47,24 @@ func TestMessageIDsLivePersistenceAndReplay(t *testing.T) {
 	captureReplay(t, a, out)
 	created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
 	require.NoError(t, err)
-	req := acpsdk.PromptRequest{SessionId: created.SessionId, MessageId: new("draft-client-id"), Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("user")}}
-	response, err := a.Prompt(t.Context(), req)
+	req := acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("user")}}
+	_, err = a.Prompt(t.Context(), req)
 	require.NoError(t, err)
-	assert.Nil(t, response.UserMessageId)
 	var liveText, liveThought string
 	for _, update := range replayUpdates(t, out, string(created.SessionId)) {
 		if chunk := update.AgentMessageChunk; chunk != nil {
 			require.NotNil(t, chunk.MessageId)
 			if liveText == "" {
-				liveText = *chunk.MessageId
+				liveText = string(*chunk.MessageId)
 			}
-			assert.Equal(t, liveText, *chunk.MessageId)
+			assert.Equal(t, liveText, string(*chunk.MessageId))
 		}
 		if chunk := update.AgentThoughtChunk; chunk != nil {
 			require.NotNil(t, chunk.MessageId)
 			if liveThought == "" {
-				liveThought = *chunk.MessageId
+				liveThought = string(*chunk.MessageId)
 			}
-			assert.Equal(t, liveThought, *chunk.MessageId)
+			assert.Equal(t, liveThought, string(*chunk.MessageId))
 		}
 	}
 	require.NotEmpty(t, liveText)
@@ -99,15 +97,15 @@ func TestMessageIDsLivePersistenceAndReplay(t *testing.T) {
 		for _, update := range replayUpdates(t, replayOut, saved.ID) {
 			if c := update.UserMessageChunk; c != nil {
 				require.NotNil(t, c.MessageId)
-				assert.Equal(t, userID, *c.MessageId)
+				assert.Equal(t, userID, string(*c.MessageId))
 				seenUser = true
 			}
 			if c := update.AgentMessageChunk; c != nil {
-				assert.Equal(t, liveText, *c.MessageId)
+				assert.Equal(t, liveText, string(*c.MessageId))
 				seenText = true
 			}
 			if c := update.AgentThoughtChunk; c != nil {
-				assert.Equal(t, liveThought, *c.MessageId)
+				assert.Equal(t, liveThought, string(*c.MessageId))
 				seenThought = true
 			}
 		}
@@ -135,7 +133,7 @@ func TestMessageIDsLegacyNestedAndRichReplay(t *testing.T) {
 		for _, u := range replayUpdates(t, out, s.id) {
 			require.NotNil(t, u.UserMessageChunk)
 			require.NotNil(t, u.UserMessageChunk.MessageId)
-			ids = append(ids, *u.UserMessageChunk.MessageId)
+			ids = append(ids, string(*u.UserMessageChunk.MessageId))
 		}
 		require.Len(t, ids, 8)
 		assert.Equal(t, ids[0], ids[1])
@@ -174,7 +172,7 @@ func TestMessageIDsCacheHitsAreVisibleAndDistinct(t *testing.T) {
 			if c := u.AgentMessageChunk; c != nil {
 				assert.Equal(t, "cached answer", c.Content.Text.Text)
 				require.NotNil(t, c.MessageId)
-				ids = append(ids, *c.MessageId)
+				ids = append(ids, string(*c.MessageId))
 				count++
 			}
 		}
@@ -183,49 +181,6 @@ func TestMessageIDsCacheHitsAreVisibleAndDistinct(t *testing.T) {
 	require.Len(t, ids, 2)
 	assert.NotEqual(t, ids[0], ids[1])
 }
-
-func TestToolNameWriterBoundaries(t *testing.T) {
-	t.Parallel()
-	for _, method := range []string{"session/update", "session/request_permission"} {
-		for _, kind := range []string{"tool_call", "tool_call_update"} {
-			call := map[string]any{"sessionUpdate": kind, "toolCallId": "opaque", "title": "Read file", "_meta": map[string]any{toolNameKey: "read_file", "other": "kept"}, "rawInput": json.RawMessage(`{"large":9007199254740993,"nested":{"_meta":{"` + toolNameKey + `":"untouched"}}}`)}
-			key := "update"
-			if method == "session/request_permission" {
-				key = "toolCall"
-				delete(call, "sessionUpdate")
-			}
-			input, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": method, "params": map[string]any{key: call}})
-			require.NoError(t, err)
-			var out bytes.Buffer
-			n, err := (&toolNameWriter{output: &out}).Write(input)
-			require.NoError(t, err)
-			assert.Equal(t, len(input), n)
-			assert.Contains(t, out.String(), `"name":"read_file"`)
-			assert.Contains(t, out.String(), `9007199254740993`)
-			assert.Contains(t, out.String(), `"other":"kept"`)
-			assert.Contains(t, out.String(), `"`+toolNameKey+`":"untouched"`)
-		}
-	}
-	for _, input := range []string{`{"method":"other","params":{"_meta":{"` + toolNameKey + `":"x"}}}`, `{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","_meta":{"` + toolNameKey + `":"x"}}}}`} {
-		var out bytes.Buffer
-		n, err := (&toolNameWriter{output: &out}).Write([]byte(input))
-		require.NoError(t, err)
-		assert.Equal(t, len(input), n)
-		assert.Equal(t, input, out.String())
-	}
-	input := []byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","name":"conflict","_meta":{"` + toolNameKey + `":"x"}}}}`)
-	var out bytes.Buffer
-	_, err := (&toolNameWriter{output: &out}).Write(input)
-	require.Error(t, err)
-	assert.Empty(t, out.String())
-	input = []byte(`{"method":"session/update","params":{"update":{"sessionUpdate":"tool_call","_meta":{"` + toolNameKey + `":"x"}}}}`)
-	_, err = (&toolNameWriter{output: shortToolNameWriter{}}).Write(input)
-	require.ErrorIs(t, err, io.ErrShortWrite)
-}
-
-type shortToolNameWriter struct{}
-
-func (shortToolNameWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 
 func TestToolNamesLiveReplayAndPermissionWire(t *testing.T) {
 	t.Parallel()
@@ -250,18 +205,18 @@ func TestToolNamesLiveReplayAndPermissionWire(t *testing.T) {
 	require.NoError(t, tracker.complete(t.Context(), a, s, runtime.ToolCallResponse("orphan", definition, tools.ResultSuccess("ok"), "ok", "root").(*runtime.ToolCallResponseEvent)))
 	for _, line := range out.lines() {
 		assert.Contains(t, line, `"name":"acp_generation_alias"`)
-		assert.NotContains(t, line, toolNameKey)
+		assert.NotContains(t, line, `"_meta"`)
 	}
 	require.Len(t, out.lines(), 6)
 	permission := buildToolCallUpdate(call, definition, acpsdk.ToolCallStatusPending, "")
-	assert.Equal(t, "acp_generation_alias", permission.Meta[toolNameKey], "direct SDK embedders retain metadata fallback")
+	name, ok := permission.Name.Value()
+	require.True(t, ok)
+	assert.Equal(t, "acp_generation_alias", name)
 	wire, err := json.Marshal(map[string]any{"method": "session/request_permission", "params": acpsdk.RequestPermissionRequest{SessionId: "session", ToolCall: permission}})
 	require.NoError(t, err)
-	var written bytes.Buffer
-	_, err = (&toolNameWriter{output: &written}).Write(wire)
-	require.NoError(t, err)
-	assert.Contains(t, written.String(), `"name":"acp_generation_alias"`)
-	assert.Contains(t, written.String(), `"title":"Human title"`)
+	assert.Contains(t, string(wire), `"name":"acp_generation_alias"`)
+	assert.Contains(t, string(wire), `"title":"Human title"`)
+	assert.NotContains(t, string(wire), `"_meta"`)
 	history := session.New()
 	call.Function.Arguments = `{"private":"never replay"}`
 	history.AddMessage(session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{call}}))
@@ -274,6 +229,7 @@ func TestToolNamesLiveReplayAndPermissionWire(t *testing.T) {
 		assert.NotContains(t, line, "rawInput")
 	}
 	for _, bad := range []string{"", strings.Repeat("a", 1025), "bad\nname", string([]byte{255})} {
-		assert.Nil(t, toolNameMeta(bad))
+		_, valid := validToolName(bad)
+		assert.False(t, valid)
 	}
 }

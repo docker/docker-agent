@@ -106,6 +106,22 @@ func TestToonDoesNotMutateInnerSlice(t *testing.T) {
 	assert.Equal(t, 4, calls)
 }
 
+func TestWrapEInvalidRegex(t *testing.T) {
+	t.Parallel()
+
+	inner := &mockToolSet{}
+
+	for _, spec := range []string{"*", "valid_tool, [unclosed"} {
+		wrapped, err := WrapE(inner, spec)
+		require.ErrorContains(t, err, "invalid toon regex")
+		assert.Nil(t, wrapped)
+	}
+
+	wrapped, err := WrapE(inner, "")
+	require.NoError(t, err)
+	assert.Same(t, inner, wrapped)
+}
+
 type mockToolSet struct {
 	tools.ToolSet
 
