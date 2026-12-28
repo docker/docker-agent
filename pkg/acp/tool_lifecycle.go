@@ -1,9 +1,11 @@
 package acp
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -19,11 +21,23 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-const maxToolCallOutputBytes = 64 << 10
+const (
+	maxToolCallOutputBytes      = 64 << 10
+	maxRetainedToolPayloadBytes = 2 << 20
+)
 
 type toolCallKey struct {
 	agent string
 	id    string
+}
+
+type retainedToolResult struct {
+	toolName string
+	status   acp.ToolCallStatus
+	response string
+	diff     *fileChange
+	omitted  bool
+	bytes    int
 }
 
 type toolCallState struct {
@@ -32,9 +46,20 @@ type toolCallState struct {
 	status             acp.ToolCallStatus
 	rejected           bool
 	withholdLiveOutput bool
+	droppedOutput      bool
 	output             string
-	lastSent           string
-	result             *runtime.ToolCallResponseEvent
+	result             *retainedToolResult
+}
+
+func (s *toolCallState) retainedBytes() int {
+	if s == nil {
+		return 0
+	}
+	total := len(s.output)
+	if s.result != nil {
+		total += s.result.bytes
+	}
+	return total
 }
 
 type terminalBinding struct {
@@ -71,6 +96,28 @@ type toolCallTracker struct {
 	mu               sync.Mutex
 	active           map[toolCallKey]*toolCallState
 	pendingTerminals map[toolCallKey]*terminalBinding
+	retainedBytes    int
+	maxRetainedBytes int // defaults to maxRetainedToolPayloadBytes when <= 0
+}
+
+func (t *toolCallTracker) payloadBudget() int {
+	if t.maxRetainedBytes > 0 {
+		return t.maxRetainedBytes
+	}
+	return maxRetainedToolPayloadBytes
+}
+
+func (t *toolCallTracker) removeLocked(key toolCallKey) (*toolCallState, bool) {
+	state, exists := t.active[key]
+	delete(t.active, key)
+	delete(t.pendingTerminals, key)
+	if exists && state != nil {
+		t.retainedBytes -= state.retainedBytes()
+		state.droppedOutput = false
+		state.output = ""
+		state.result = nil
+	}
+	return state, exists
 }
 
 type terminalRefBinderKey struct{}
@@ -211,6 +258,12 @@ func (t *toolCallTracker) report(ctx context.Context, a *Agent, s *Session, agen
 	if t.active == nil {
 		t.active = make(map[toolCallKey]*toolCallState)
 	}
+	if prev := t.active[key]; prev != nil && prev != state {
+		t.retainedBytes -= prev.retainedBytes()
+		prev.droppedOutput = false
+		prev.output = ""
+		prev.result = nil
+	}
 	state.status = status
 	t.active[key] = state
 	var lateBinding *terminalBinding
@@ -251,17 +304,50 @@ func (t *toolCallTracker) output(ctx context.Context, a *Agent, s *Session, even
 	key := toolCallKey{agent: event.AgentName, id: event.ToolCallID}
 	t.mu.Lock()
 	state := t.active[key]
-	if state == nil || state.rejected || state.withholdLiveOutput || state.status != acp.ToolCallStatusInProgress {
+	if state == nil || state.rejected || state.withholdLiveOutput || state.status != acp.ToolCallStatusInProgress || state.result != nil {
 		t.mu.Unlock()
 		return nil
 	}
-	state.output = appendBoundedOutput(state.output, event.Output, maxToolCallOutputBytes)
-	output := trimIncompleteUTF8Tail(state.output)
-	if output == "" || output == state.lastSent {
+	base := state.output
+	chunk := event.Output
+	if state.droppedOutput {
+		chunk = trimLeadingUTF8Continuation(chunk)
+		if chunk == "" {
+			t.mu.Unlock()
+			return nil
+		}
+		base = trimIncompleteUTF8Tail(state.output)
+	}
+	available := max(t.payloadBudget()-t.retainedBytes, 0)
+	// Reject without allocating when the bounded candidate cannot fit.
+	if len(chunk) >= maxToolCallOutputBytes {
+		candLen := len(chunk) - trimUTF8HeadStart(chunk, maxToolCallOutputBytes)
+		if candLen-len(state.output) > available {
+			state.droppedOutput = true
+			t.mu.Unlock()
+			return nil
+		}
+	} else if len(base)+len(chunk) <= maxToolCallOutputBytes && len(base)+len(chunk)-len(state.output) > available {
+		state.droppedOutput = true
 		t.mu.Unlock()
 		return nil
 	}
-	state.lastSent = output
+	candidate := appendBoundedOutput(base, chunk, maxToolCallOutputBytes)
+	delta := len(candidate) - len(state.output)
+	if delta > available {
+		state.droppedOutput = true
+		t.mu.Unlock()
+		return nil
+	}
+	prevSent := trimIncompleteUTF8Tail(state.output)
+	state.output = candidate
+	state.droppedOutput = false
+	t.retainedBytes += delta
+	output := trimIncompleteUTF8Tail(candidate)
+	if output == "" || output == prevSent {
+		t.mu.Unlock()
+		return nil
+	}
 	id, name := state.id, state.name
 	t.mu.Unlock()
 
@@ -280,10 +366,8 @@ func (t *toolCallTracker) complete(ctx context.Context, a *Agent, s *Session, ev
 	}
 	key := toolCallKey{agent: event.AgentName, id: event.ToolCallID}
 	t.mu.Lock()
-	state, exists := t.active[key]
 	// Never retry a terminal write: a writer error can mean partial delivery.
-	delete(t.active, key)
-	delete(t.pendingTerminals, key)
+	state, exists := t.removeLocked(key)
 	t.mu.Unlock()
 
 	if !exists {
@@ -325,37 +409,133 @@ func (t *toolCallTracker) complete(ctx context.Context, a *Agent, s *Session, ev
 }
 
 func (t *toolCallTracker) retainResult(event runtime.Event) {
-	if response, ok := event.(*runtime.ToolCallResponseEvent); ok {
-		t.mu.Lock()
-		if state := t.active[toolCallKey{agent: response.AgentName, id: response.ToolCallID}]; state != nil {
-			state.result = response
-		}
-		t.mu.Unlock()
+	response, ok := event.(*runtime.ToolCallResponseEvent)
+	if !ok || response == nil || response.ToolCallID == "" {
+		return
 	}
+	key := toolCallKey{agent: response.AgentName, id: response.ToolCallID}
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	state := t.active[key]
+	if state == nil {
+		return
+	}
+
+	status := acp.ToolCallStatusCompleted
+	if response.Result != nil && response.Result.IsError {
+		status = acp.ToolCallStatusFailed
+	}
+	diff := retainedDiff(status, response.Result)
+	toolName := ""
+	if state.name == "" {
+		toolName = response.ToolDefinition.Name
+	}
+
+	oldBytes := state.retainedBytes()
+	available := t.payloadBudget() - (t.retainedBytes - oldBytes)
+
+	var diffPathLen, diffOldLen, diffNewLen int
+	if diff != nil {
+		diffPathLen = len(diff.path)
+		diffNewLen = len(diff.newText)
+		if diff.oldText != nil {
+			diffOldLen = len(*diff.oldText)
+		}
+	}
+
+	if totalBytes, fits := fitsBudget(available, len(response.Response), diffPathLen, diffOldLen, diffNewLen, len(toolName)); fits {
+		retained := &retainedToolResult{
+			toolName: strings.Clone(toolName),
+			status:   status,
+			response: strings.Clone(response.Response),
+			diff:     cloneFileChange(diff),
+			bytes:    totalBytes,
+		}
+		state.droppedOutput = false
+		state.output = ""
+		state.result = retained
+		t.retainedBytes = t.retainedBytes - oldBytes + totalBytes
+		return
+	}
+
+	// Preserve any previously admitted result if a replacement does not fit.
+	if state.result != nil {
+		return
+	}
+
+	// Retain a bounded status-only result so cancellation reports the true
+	// execution outcome rather than an unknown interruption.
+	statusOnly := &retainedToolResult{
+		status:  status,
+		omitted: true,
+	}
+	if toolName != "" && len(toolName) <= available {
+		statusOnly.toolName = strings.Clone(toolName)
+		statusOnly.bytes = len(statusOnly.toolName)
+	}
+	state.droppedOutput = false
+	state.output = ""
+	state.result = statusOnly
+	t.retainedBytes = t.retainedBytes - oldBytes + statusOnly.bytes
 }
 
 func (t *toolCallTracker) interrupt(ctx context.Context, a *Agent, s *Session) error {
 	type pendingInterrupt struct {
-		key   toolCallKey
-		state *toolCallState
+		key    toolCallKey
+		id     acp.ToolCallId
+		name   string
+		result *retainedToolResult
 	}
 	t.mu.Lock()
 	items := make([]pendingInterrupt, 0, len(t.active))
 	for key, state := range t.active {
-		items = append(items, pendingInterrupt{key: key, state: state})
+		items = append(items, pendingInterrupt{
+			key:    key,
+			id:     state.id,
+			name:   state.name,
+			result: state.result,
+		})
 	}
 	t.pendingTerminals = nil
 	t.mu.Unlock()
 
 	for _, item := range items {
-		if item.state.result != nil {
-			if err := t.complete(ctx, a, s, item.state.result); err != nil {
+		if item.result != nil {
+			t.mu.Lock()
+			t.removeLocked(item.key)
+			t.mu.Unlock()
+
+			toolName := cmp.Or(item.name, item.result.toolName)
+			var update acp.SessionUpdate
+			if item.result.omitted {
+				update = acp.UpdateToolCall(
+					item.id,
+					withValidUpdateName(toolName),
+					acp.WithUpdateStatus(item.result.status),
+				)
+			} else {
+				update = buildToolCallComplete(&runtime.ToolCallResponseEvent{
+					ToolCallID:     string(item.id),
+					ToolDefinition: tools.Tool{Name: toolName},
+					Response:       item.result.response,
+					Result: &tools.ToolCallResult{
+						IsError: item.result.status == acp.ToolCallStatusFailed,
+						Meta:    item.result.diff,
+					},
+				})
+			}
+			sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			err := a.sendUpdate(sendCtx, s.id, update)
+			cancel()
+			if err != nil {
 				return err
 			}
 			continue
 		}
-		update := acp.UpdateToolCall(item.state.id,
-			withValidUpdateName(item.state.name),
+		update := acp.UpdateToolCall(item.id,
+			withValidUpdateName(item.name),
 			acp.WithUpdateStatus(acp.ToolCallStatusFailed),
 			acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock("Tool call interrupted before a result was available; side effects may have occurred."))}),
 		)
@@ -363,18 +543,64 @@ func (t *toolCallTracker) interrupt(ctx context.Context, a *Agent, s *Session) e
 			return err
 		}
 		t.mu.Lock()
-		delete(t.active, item.key)
+		t.removeLocked(item.key)
 		t.mu.Unlock()
 	}
 	return nil
+}
+
+func fitsBudget(available int, sizes ...int) (int, bool) {
+	if available < 0 {
+		return 0, false
+	}
+	total := 0
+	for _, size := range sizes {
+		if size < 0 || size > available-total {
+			return 0, false
+		}
+		total += size
+	}
+	return total, true
+}
+
+func retainedDiff(status acp.ToolCallStatus, result *tools.ToolCallResult) *fileChange {
+	if status != acp.ToolCallStatusCompleted || result == nil {
+		return nil
+	}
+	change, ok := result.Meta.(*fileChange)
+	if !ok || change == nil || !filepath.IsAbs(change.path) {
+		return nil
+	}
+	return change
+}
+
+func cloneFileChange(change *fileChange) *fileChange {
+	if change == nil {
+		return nil
+	}
+	cloned := &fileChange{
+		path:    strings.Clone(change.path),
+		newText: strings.Clone(change.newText),
+	}
+	if change.oldText != nil {
+		oldText := strings.Clone(*change.oldText)
+		cloned.oldText = &oldText
+	}
+	return cloned
 }
 
 func appendBoundedOutput(existing, chunk string, limit int) string {
 	if limit <= 0 {
 		return ""
 	}
+	if chunk == "" {
+		return trimUTF8Head(existing, limit)
+	}
 	if len(chunk) >= limit {
 		return trimUTF8Head(chunk, limit)
+	}
+	if existing == "" {
+		return strings.Clone(chunk)
 	}
 	combined := existing + chunk
 	if len(combined) <= limit {
@@ -383,15 +609,34 @@ func appendBoundedOutput(existing, chunk string, limit int) string {
 	return trimUTF8Head(combined, limit)
 }
 
-func trimUTF8Head(s string, limit int) string {
+func trimUTF8HeadStart(s string, limit int) int {
+	if limit <= 0 {
+		return len(s)
+	}
 	if len(s) <= limit {
-		return s
+		return 0
 	}
 	start := len(s) - limit
 	for start < len(s) && !utf8.RuneStart(s[start]) {
 		start++
 	}
+	return start
+}
+
+func trimUTF8Head(s string, limit int) string {
+	start := trimUTF8HeadStart(s, limit)
+	if start >= len(s) {
+		return ""
+	}
 	return strings.Clone(s[start:])
+}
+
+func trimLeadingUTF8Continuation(s string) string {
+	start := 0
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
 }
 
 // trimIncompleteUTF8Tail holds back an incomplete trailing UTF-8 sequence
