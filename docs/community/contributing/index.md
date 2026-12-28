@@ -62,15 +62,15 @@ adding a built-in provider; see [provider definitions](../../providers/custom/in
 
 ### Compatible providers
 
-For a built-in provider using an existing API, start with the embedded
-[provider catalog](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/providers.json).
-Choose a canonical provider ID (the models.dev ID where available), API type,
-endpoint, credentials and default model as appropriate. The
+For a built-in provider using an existing API, add a `<name>.json` file under
+the embedded [provider catalog](https://github.com/docker/docker-agent/tree/main/pkg/model/provider/catalog/providers)
+directory. Choose a canonical provider ID (the models.dev ID where available),
+API type, endpoint, credentials and default model as appropriate. The
 [catalog type](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/catalog.go)
 documents the metadata and selection rules; use behavior flags only when they
-apply to the provider. Catalog order affects automatic provider selection. Check
-the [models.dev ID tests](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog_test.go)
-if the provider is absent from the embedded snapshot.
+apply to the provider. Omit `priority` for new providers (they sort
+alphabetically after prioritized providers), and set `models_dev_absent: true`
+if the provider is not in the embedded models.dev snapshot.
 
 For an OpenAI-compatible provider, `api_type: openai` selects the client.
 Set `api_flavor: openai-compatible` for third-party providers such as Mistral,

@@ -1,0 +1,11 @@
+{
+  "name": "amazon-bedrock",
+  "api_type": "amazon-bedrock",
+  "default_model": "global.anthropic.claude-sonnet-5",
+  "hint": "AWS_ACCESS_KEY_ID (or AWS_PROFILE, AWS_ROLE_ARN, AWS_BEARER_TOKEN_BEDROCK)",
+  "base_url": "https://bedrock-runtime.{region}.amazonaws.com",
+  "token_env_vars": [
+    "AWS_BEARER_TOKEN_BEDROCK"
+  ],
+  "priority": 440
+}

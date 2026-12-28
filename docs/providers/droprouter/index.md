@@ -78,7 +78,7 @@ It also contains image, video and embedding models. Pick one whose `type` is
 ## How It Works
 
 DropRouter is an entry in Docker Agent's built-in provider catalog
-(`pkg/model/provider/catalog/providers.json`) that uses the existing OpenAI
+(`pkg/model/provider/catalog/providers/droprouter.json`) that uses the existing OpenAI
 implementation:
 
 - **API type:** OpenAI-compatible Chat Completions

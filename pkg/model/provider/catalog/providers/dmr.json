@@ -1,0 +1,8 @@
+{
+  "name": "dmr",
+  "api_type": "dmr",
+  "default_model": "ai/qwen3:latest",
+  "base_url": "http://model-runner.docker.internal/engines/v1/",
+  "default_max_tokens": 16000,
+  "models_dev_absent": true
+}
