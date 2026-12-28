@@ -215,6 +215,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Buildkite                | `https://mcp.buildkite.com/mcp`                | streamable | CI/CD platform                    |
 | Netlify                  | `https://netlify-mcp.netlify.app/mcp`          | streamable | Web hosting and deployment        |
 | Vercel                   | `https://mcp.vercel.com/`                      | sse        | Web deployment platform           |
+| Pethost                  | `https://mcp.pethost.dev/mcp`                  | streamable | Docker Compose app hosting (see [official docs](https://pethost.dev/docs/api/#calling)) |
 | Cloudflare Bindings      | `https://bindings.mcp.cloudflare.com/sse`      | sse        | Edge computing resources          |
 | Cloudflare Observability | `https://observability.mcp.cloudflare.com/sse` | sse        | Monitoring and analytics          |
 | Grafbase                 | `https://api.grafbase.com/mcp`                 | streamable | GraphQL backend platform          |
