@@ -504,7 +504,7 @@ func TestHandleSetPlanStatus_WedgedLockTimesOutAsynchronously(t *testing.T) {
 		openPlanBrowser(t, m, plans.ListResult{Plans: []plans.Plan{}})
 		blocking := &blockingPlansService{Service: svc}
 		WithPlansService(blocking)(m)
-		m.planMutationTimeout = 50 * time.Millisecond
+		m.plans.mutationTimeout = 50 * time.Millisecond
 
 		_, cmd := m.Update(messages.SetPlanStatusMsg{
 			Ref:             plans.SharedRef("release"),
@@ -551,7 +551,7 @@ func TestHandleDeletePlan_WedgedLockTimesOutAsynchronously(t *testing.T) {
 		m := newPlansTestModelWithService(t, svc)
 		blocking := &blockingPlansService{Service: svc}
 		WithPlansService(blocking)(m)
-		m.planMutationTimeout = 50 * time.Millisecond
+		m.plans.mutationTimeout = 50 * time.Millisecond
 
 		_, cmd := m.Update(messages.DeletePlanMsg{Ref: plans.SharedRef("release"), ExpectedVersion: 1})
 		require.NotNil(t, cmd)
@@ -588,7 +588,7 @@ func TestHandlePlanEditorClosed_TimeoutKeepsDraft(t *testing.T) {
 		m := newPlansTestModelWithService(t, svc)
 		blocking := &blockingPlansService{Service: svc}
 		WithPlansService(blocking)(m)
-		m.planMutationTimeout = 50 * time.Millisecond
+		m.plans.mutationTimeout = 50 * time.Millisecond
 
 		_, cmd := m.Update(planEditorClosedMsg{ref: plans.SharedRef("fresh"), create: true, path: draft})
 		require.NotNil(t, cmd)
@@ -1142,7 +1142,7 @@ func TestHandleExportPlan_DuplicateInFlightRefused(t *testing.T) {
 	data, err := os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "the content", string(data))
-	assert.Empty(t, m.planExportsInFlight, "a completed export must clear its in-flight key")
+	assert.Empty(t, m.plans.exportsInFlight, "a completed export must clear its in-flight key")
 
 	// The destination is registrable again — and the no-overwrite pre-check
 	// now sees the exported file and refuses.
@@ -1151,7 +1151,7 @@ func TestHandleExportPlan_DuplicateInFlightRefused(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, notification.TypeError, note.Type)
 	assert.Contains(t, note.Text, "already exists")
-	assert.Empty(t, m.planExportsInFlight, "a refused export must clear its in-flight key too")
+	assert.Empty(t, m.plans.exportsInFlight, "a refused export must clear its in-flight key too")
 	data, err = os.ReadFile(path)
 	require.NoError(t, err)
 	assert.Equal(t, "the content", string(data), "the existing file must never be overwritten")
@@ -1178,7 +1178,7 @@ func TestHandleShowPlanBrowser_DuplicateRequestsDropped(t *testing.T) {
 	msgs := drainPlanFlow(t, m, cmd1)
 	assert.Equal(t, int32(1), blocking.readsStarted.Load(), "exactly one List reaches the service")
 	assert.Equal(t, 1, countOfType[dialog.OpenDialogMsg](msgs), "exactly one browser opens")
-	assert.False(t, m.planBrowserLoadInFlight, "the guard must clear when the result lands")
+	assert.False(t, m.plans.browserLoadInFlight, "the guard must clear when the result lands")
 }
 
 // TestHandleShowPlanBrowser_RefusedWhenBrowserAlreadyOpen proves /plans with
@@ -1218,7 +1218,7 @@ func TestHandleOpenPlanDetail_DuplicateRequestsDropped(t *testing.T) {
 	msgs := drainPlanFlow(t, m, cmd1)
 	assert.Equal(t, int32(1), blocking.readsStarted.Load(), "exactly one Get reaches the service")
 	assert.Equal(t, 1, countOfType[dialog.OpenDialogMsg](msgs), "exactly one detail opens")
-	assert.Empty(t, m.planDetailLoadsInFlight, "the guard must clear when the result lands")
+	assert.Empty(t, m.plans.detailLoadsInFlight, "the guard must clear when the result lands")
 }
 
 // TestHandleOpenPlanDetail_RefusedWhenDetailAlreadyOpen proves an open for a
@@ -1292,7 +1292,7 @@ func TestPlanReads_WedgedStorageTimesOut(t *testing.T) {
 			},
 			after: func(t *testing.T, m *appModel) {
 				t.Helper()
-				assert.False(t, m.planBrowserLoadInFlight, "a timed-out open must clear the browser-load guard")
+				assert.False(t, m.plans.browserLoadInFlight, "a timed-out open must clear the browser-load guard")
 				_, cmd := m.Update(messages.ShowPlanBrowserMsg{})
 				assert.NotNil(t, cmd, "/plans must relaunch after a timeout")
 			},
@@ -1309,7 +1309,7 @@ func TestPlanReads_WedgedStorageTimesOut(t *testing.T) {
 			},
 			after: func(t *testing.T, m *appModel) {
 				t.Helper()
-				assert.Empty(t, m.planDetailLoadsInFlight, "a timed-out open must clear the detail-load guard")
+				assert.Empty(t, m.plans.detailLoadsInFlight, "a timed-out open must clear the detail-load guard")
 				_, cmd := m.Update(messages.OpenPlanDetailMsg{Ref: plans.SharedRef("release")})
 				assert.NotNil(t, cmd, "the detail open must relaunch after a timeout")
 			},
@@ -1326,7 +1326,7 @@ func TestPlanReads_WedgedStorageTimesOut(t *testing.T) {
 			},
 			after: func(t *testing.T, m *appModel) {
 				t.Helper()
-				assert.False(t, m.planRefreshInFlight, "a timed-out reload must clear the in-flight flag")
+				assert.False(t, m.plans.refreshInFlight, "a timed-out reload must clear the in-flight flag")
 				_, cmd := m.Update(messages.RefreshPlansMsg{})
 				assert.NotNil(t, cmd, "the refresh pipeline must accept new requests after a timeout")
 			},
@@ -1343,7 +1343,7 @@ func TestPlanReads_WedgedStorageTimesOut(t *testing.T) {
 			},
 			after: func(t *testing.T, m *appModel) {
 				t.Helper()
-				assert.Empty(t, m.planExportsInFlight, "a timed-out export must clear its in-flight key")
+				assert.Empty(t, m.plans.exportsInFlight, "a timed-out export must clear its in-flight key")
 			},
 		},
 		{
@@ -1370,7 +1370,7 @@ func TestPlanReads_WedgedStorageTimesOut(t *testing.T) {
 				m := newPlansTestModelWithService(t, svc)
 				blocking := newBlockingReadPlansService(svc) // never released: reads answer only via ctx
 				WithPlansService(blocking)(m)
-				m.planReadTimeout = 50 * time.Millisecond
+				m.plans.readTimeout = 50 * time.Millisecond
 
 				if tt.openBrowser {
 					sizeDialogs(t, m)
@@ -1419,7 +1419,7 @@ func TestPlanRefresh_TimeoutClearsInFlightAndRunsQueued(t *testing.T) {
 		openPlanBrowser(t, m, plans.ListResult{Plans: []plans.Plan{}})
 		blocking := newBlockingReadPlansService(svc) // never released
 		WithPlansService(blocking)(m)
-		m.planReadTimeout = 50 * time.Millisecond
+		m.plans.readTimeout = 50 * time.Millisecond
 
 		_, cmd1 := m.Update(messages.RefreshPlansMsg{})
 		require.NotNil(t, cmd1)
@@ -1432,7 +1432,7 @@ func TestPlanRefresh_TimeoutClearsInFlightAndRunsQueued(t *testing.T) {
 		require.ErrorIs(t, refreshed.listErr, context.DeadlineExceeded)
 
 		_, cmd := m.Update(result)
-		assert.True(t, m.planRefreshInFlight, "the coalesced refresh must be relaunched as the follow-up")
+		assert.True(t, m.plans.refreshInFlight, "the coalesced refresh must be relaunched as the follow-up")
 
 		out := collectMsgs(cmd)
 		texts := notificationTexts(out)
@@ -1444,7 +1444,7 @@ func TestPlanRefresh_TimeoutClearsInFlightAndRunsQueued(t *testing.T) {
 		require.ErrorIs(t, followUp.listErr, context.DeadlineExceeded)
 
 		_, _ = m.Update(followUp)
-		assert.False(t, m.planRefreshInFlight, "the pipeline must be idle again")
+		assert.False(t, m.plans.refreshInFlight, "the pipeline must be idle again")
 	})
 }
 
@@ -1495,18 +1495,124 @@ func TestPlanRefresh_ResultWithoutDialogsDropsSilently(t *testing.T) {
 
 	// A reload was in flight (with a queued follow-up) when the user closed
 	// the last plan dialog.
-	m.planRefreshInFlight = true
-	m.planRefreshQueued = true
-	m.planRefreshQueuedWarnings = true
+	m.plans.refreshInFlight = true
+	m.plans.refreshQueued = true
+	m.plans.refreshQueuedWarnings = true
 
 	_, cmd := m.Update(planRefreshedMsg{listErr: errors.New("boom")})
 	assert.Nil(t, cmd, "no notification and no follow-up may be produced")
-	assert.False(t, m.planRefreshInFlight, "the pipeline must be idle")
-	assert.False(t, m.planRefreshQueued, "the queued follow-up must be dropped")
-	assert.False(t, m.planRefreshQueuedWarnings)
+	assert.False(t, m.plans.refreshInFlight, "the pipeline must be idle")
+	assert.False(t, m.plans.refreshQueued, "the queued follow-up must be dropped")
+	assert.False(t, m.plans.refreshQueuedWarnings)
 
 	// The pipeline accepts new requests immediately.
 	openPlanBrowser(t, m, plans.ListResult{Plans: []plans.Plan{}})
 	_, cmd = m.Update(messages.RefreshPlansMsg{})
 	assert.NotNil(t, cmd)
+}
+
+func TestPlanController_Timeouts(t *testing.T) {
+	t.Parallel()
+	var c planController
+	assert.Equal(t, defaultPlanMutationTimeout, c.mutationTimeoutOrDefault())
+	assert.Equal(t, defaultPlanReadTimeout, c.readTimeoutOrDefault())
+
+	c.mutationTimeout = 250 * time.Millisecond
+	c.readTimeout = 500 * time.Millisecond
+	assert.Equal(t, 250*time.Millisecond, c.mutationTimeoutOrDefault())
+	assert.Equal(t, 500*time.Millisecond, c.readTimeoutOrDefault())
+}
+
+func TestPlanController_BrowserLoadGuard(t *testing.T) {
+	t.Parallel()
+	var c planController
+	assert.True(t, c.beginBrowserLoad())
+	assert.False(t, c.beginBrowserLoad())
+
+	c.finishBrowserLoad()
+	assert.True(t, c.beginBrowserLoad())
+}
+
+func TestPlanController_RefreshCoalescing(t *testing.T) {
+	t.Parallel()
+	var c planController
+
+	assert.True(t, c.beginRefresh(false))
+	assert.False(t, c.beginRefresh(false))
+	assert.False(t, c.beginRefresh(true), "notifyWarnings must be sticky across coalesced requests")
+	assert.False(t, c.beginRefresh(false), "a later false must not clear sticky notifyWarnings")
+
+	c.finishRefresh()
+	notify, ok := c.takeQueuedRefresh()
+	assert.True(t, ok)
+	assert.True(t, notify)
+
+	_, ok = c.takeQueuedRefresh()
+	assert.False(t, ok, "takeQueuedRefresh consumes the queued state")
+
+	assert.True(t, c.beginRefresh(false))
+	assert.False(t, c.beginRefresh(true))
+	c.sidebarData.Loading = true
+	c.finishRefresh()
+	c.dropPendingRefresh()
+	_, ok = c.takeQueuedRefresh()
+	assert.False(t, ok)
+	assert.False(t, c.sidebarData.Loading)
+}
+
+func TestPlanController_DetailLoadAndExportGuards(t *testing.T) {
+	t.Parallel()
+	var c planController
+
+	refA := plans.SharedRef("alpha")
+	refB := plans.SharedRef("beta")
+	assert.True(t, c.beginDetailLoad(refA))
+	assert.False(t, c.beginDetailLoad(refA))
+	assert.True(t, c.beginDetailLoad(refB))
+
+	c.finishDetailLoad(refA)
+	assert.True(t, c.beginDetailLoad(refA))
+	assert.False(t, c.beginDetailLoad(refB))
+
+	assert.True(t, c.beginExport("/tmp/a.md"))
+	assert.False(t, c.beginExport("/tmp/a.md"))
+	assert.True(t, c.beginExport("/tmp/b.md"))
+
+	c.finishExport("/tmp/a.md")
+	assert.True(t, c.beginExport("/tmp/a.md"))
+	assert.False(t, c.beginExport("/tmp/b.md"))
+}
+
+func TestPlanController_SidebarEditLifecycle(t *testing.T) {
+	t.Parallel()
+	var c planController
+
+	assert.False(t, c.sidebarEditActive(0))
+	assert.False(t, c.sidebarEditActive(1))
+
+	gen1, ok := c.beginSidebarEdit()
+	require.True(t, ok)
+	require.Equal(t, uint64(1), gen1)
+	assert.True(t, c.sidebarEditActive(gen1))
+	assert.False(t, c.sidebarEditActive(0))
+
+	_, ok = c.beginSidebarEdit()
+	assert.False(t, ok, "concurrent sidebar edits must be deduplicated")
+
+	c.cancelSidebarEdit()
+	assert.False(t, c.sidebarEditActive(gen1))
+
+	gen2, ok := c.beginSidebarEdit()
+	require.True(t, ok)
+	assert.Greater(t, gen2, gen1)
+	assert.True(t, c.sidebarEditActive(gen2))
+
+	c.finishSidebarEdit(gen1)
+	assert.True(t, c.sidebarEditActive(gen2), "finishing a stale generation must not clear the active edit")
+
+	c.finishSidebarEdit(0)
+	assert.True(t, c.sidebarEditActive(gen2), "finishing generation 0 must not clear the active edit")
+
+	c.finishSidebarEdit(gen2)
+	assert.False(t, c.sidebarEditActive(gen2))
 }
