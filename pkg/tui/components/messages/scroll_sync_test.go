@@ -239,7 +239,7 @@ func TestInteractionReconcilesDirtyGeometryWithoutScrollCommand(t *testing.T) {
 					if scrolled {
 						require.Equal(t, offset, m.scrollOffset)
 						if interaction.name == "hover" {
-							require.NotEmpty(t, m.deferredTail, "hover must not materialize the tail")
+							require.NotEmpty(t, m.deferredTail.chunks, "hover must not materialize the tail")
 						}
 						require.NotContains(t, frame, "LATEST-RESPONSE")
 					} else {

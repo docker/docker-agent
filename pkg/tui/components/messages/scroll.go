@@ -218,7 +218,7 @@ func (m *model) scrollToTop() {
 }
 
 func (m *model) scrollToBottom() tea.Cmd {
-	hadDeferredTail := len(m.deferredTail) != 0
+	hadDeferredTail := m.deferredTail.pending()
 	cmd := m.materializeDeferredTail()
 	m.userHasScrolled = false
 	// A non-deferred final item may still be stale (for example after a hover

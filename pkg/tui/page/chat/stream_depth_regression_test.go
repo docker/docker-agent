@@ -49,5 +49,7 @@ func deferredTailLen(t *testing.T, p *chatPage) int {
 	require.Equal(t, reflect.Pointer, value.Kind())
 	field := value.Elem().FieldByName("deferredTail")
 	require.True(t, field.IsValid(), "messages model must retain deferred-tail state")
-	return field.Len()
+	chunks := field.FieldByName("chunks")
+	require.True(t, chunks.IsValid(), "deferred-tail state must retain buffered chunks")
+	return chunks.Len()
 }
