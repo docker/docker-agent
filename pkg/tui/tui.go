@@ -19,7 +19,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/history"
@@ -244,15 +243,7 @@ type appModel struct {
 	// perform a full terminal release/restore cycle on focus events.
 	program *tea.Program
 
-	// The lifetime context is immutable; themeMu guards run replacement and joining.
-	themeMu        sync.Mutex
-	themeCtx       context.Context //nolint:containedctx // Owns theme watching across UI and external shutdown.
-	cancelThemes   context.CancelFunc
-	themeWatcher   themeFileWatcher
-	themeChanges   chan messages.ThemeFileChangedMsg
-	cancelThemeRun context.CancelFunc
-	themeRunDone   <-chan struct{}
-	themeRunRef    string
+	theme themeController
 
 	// dockerDesktop enables terminal mode restoration after a focus change.
 	dockerDesktop bool
@@ -267,11 +258,6 @@ type appModel struct {
 	markdown     *markdowntransform.Display
 	stopMarkdown context.CancelFunc
 	markdownDone <-chan struct{}
-
-	// lightDarkModeSet is true while DEC mode 2031 (terminal color-scheme
-	// reports) is enabled. Set when the auto theme turns the mode on, so the
-	// quit path knows to reset it and leave no stray reports in the shell.
-	lightDarkModeSet bool
 
 	programStatus            *programstatus.Reporter
 	programStatusClosing     bool
@@ -346,10 +332,6 @@ type appModel struct {
 	disabledCommands map[string]bool
 
 	imageWriter *tuiimage.Writer
-}
-
-type themeFileWatcher interface {
-	Run(ctx context.Context, themeRef string, ready func()) error
 }
 
 // Option configures the TUI.
@@ -546,7 +528,6 @@ func WithToolRenderers(renderers map[string]tool.Builder) Option {
 // New creates a new Model.
 func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initialWorkingDir string, cleanup func(), opts ...Option) tea.Model {
 	tuiCtx := func() context.Context { return context.WithoutCancel(ctx) }
-	themeCtx, cancelThemes := context.WithCancel(ctx)
 	loginCtx, cancelLogins := context.WithCancel(ctx)
 
 	ar := animation.NewRuntime()
@@ -586,11 +567,8 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		ar:            ar,
 		composerGrip:  resizegrip.NewReveal(ar),
 		shutdownDone:  ctx.Done(),
-		themeCtx:      themeCtx,
-		cancelThemes:  cancelThemes,
 		loginCtx:      loginCtx,
 		cancelLogins:  cancelLogins,
-		themeChanges:  make(chan messages.ThemeFileChangedMsg),
 		toolRenderers: tooldefaults.NewRegistry(),
 		buildCommandCategories: func(ctx context.Context, _ tea.Model) []commands.Category {
 			return commanddefaults.BuildCommandCategories(ctx, initialApp)
@@ -624,6 +602,7 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		appName:                       "docker agent",
 		appVersion:                    version.Version,
 	}
+	m.theme.init(ctx)
 
 	// Apply options
 	for _, opt := range opts {
@@ -684,76 +663,7 @@ func (m *appModel) SetProgram(p *tea.Program) {
 	m.program = p
 	m.supervisor.SetProgram(p)
 
-	m.themeWatcher = styles.NewThemeWatcher(m.sendThemeChange)
-	m.watchCurrentTheme()
-}
-
-// watchCurrentTheme points the theme watcher at the currently applied theme
-// so edits to its backing file hot-reload it. The watcher no-ops for themes
-// without a user theme file (e.g. built-ins).
-func (m *appModel) watchCurrentTheme() {
-	m.themeMu.Lock()
-	defer m.themeMu.Unlock()
-
-	themeRef := styles.CurrentTheme().Ref
-	if m.cancelThemeRun != nil {
-		select {
-		case <-m.themeRunDone:
-		default:
-			// Restarting would drop an edit still in the watcher's debounce window.
-			if themeRef == m.themeRunRef {
-				return
-			}
-		}
-		m.cancelThemeRun()
-		<-m.themeRunDone
-	}
-	if m.themeWatcher == nil || m.themeCtx.Err() != nil {
-		return
-	}
-	if themeRef == "" {
-		return
-	}
-	ctx, cancel := context.WithCancel(m.themeCtx)
-	m.cancelThemeRun = cancel
-	watcher := m.themeWatcher
-	ready, done := make(chan struct{}), make(chan struct{})
-	m.themeRunDone = done
-	m.themeRunRef = themeRef
-	go func() {
-		defer close(done)
-		defer cancel()
-		if err := watcher.Run(ctx, themeRef, func() { close(ready) }); err != nil {
-			slog.WarnContext(ctx, "Failed to watch theme file", "theme", themeRef, "error", err)
-		}
-	}()
-	select {
-	case <-ready:
-	case <-done:
-	}
-}
-
-// sendThemeChange never ties filesystem cleanup to the UI consuming a message.
-func (m *appModel) sendThemeChange(ctx context.Context, themeRef string) {
-	select {
-	case m.themeChanges <- messages.ThemeFileChangedMsg{ThemeRef: themeRef}:
-	case <-ctx.Done():
-	}
-}
-
-func (m *appModel) waitForThemeChange() tea.Cmd {
-	ctx, changes := m.themeCtx, m.themeChanges
-	if changes == nil {
-		return nil
-	}
-	return func() tea.Msg {
-		select {
-		case msg := <-changes:
-			return msg
-		case <-ctx.Done():
-			return nil
-		}
-	}
+	m.theme.startWatcher()
 }
 
 // reapplyKeyboardEnhancements forwards the cached keyboard enhancements message
@@ -917,18 +827,6 @@ func (m *appModel) loadHistoryCmd() tea.Cmd {
 	}
 }
 
-// autoThemeInitCmd enables DEC mode 2031 (terminal color-scheme reports) so
-// terminals that support it push light/dark changes live while the auto
-// theme is active. Terminals without the mode ignore the sequence. When the
-// auto theme is off nothing is emitted, keeping default runs byte-identical.
-func (m *appModel) autoThemeInitCmd() tea.Cmd {
-	if !styles.AutoThemeEnabled() {
-		return nil
-	}
-	m.lightDarkModeSet = true
-	return tea.Raw(ansi.SetModeLightDark)
-}
-
 // quitCmd returns tea.Quit, first resetting DEC mode 2031 when the auto
 // theme enabled it, so the terminal stops sending color-scheme reports
 // after exit.
@@ -940,11 +838,10 @@ func (m *appModel) quitCmd() tea.Cmd {
 	m.paneHidden, m.viewCacheValid = false, false
 	m.tmuxVisibilityProbe = nil
 	m.visibilityGeneration++
-	if !m.lightDarkModeSet {
-		return tea.Sequence(statusCmd, tea.Quit)
+	if resetCmd := m.theme.resetLightDarkModeCmd(); resetCmd != nil {
+		return tea.Sequence(statusCmd, resetCmd, tea.Quit)
 	}
-	m.lightDarkModeSet = false
-	return tea.Sequence(statusCmd, tea.Raw(ansi.ResetModeLightDark), tea.Quit)
+	return tea.Sequence(statusCmd, tea.Quit)
 }
 
 // tourStartupCmd applies the configured startup tour mode: start the tour
@@ -3645,14 +3542,7 @@ func (m *appModel) cleanupManagedResources() {
 		if m.cancelLogins != nil {
 			m.cancelLogins()
 		}
-		if m.cancelThemes != nil {
-			m.cancelThemes()
-		}
-		m.themeMu.Lock()
-		if m.themeRunDone != nil {
-			<-m.themeRunDone
-		}
-		m.themeMu.Unlock()
+		m.theme.shutdown()
 		if m.tuiStore != nil {
 			_ = m.tuiStore.Close()
 		}
