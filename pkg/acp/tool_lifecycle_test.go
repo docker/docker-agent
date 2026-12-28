@@ -832,8 +832,395 @@ func TestTrimUTF8HeadClonesBackingAllocation(t *testing.T) {
 	assert.True(t, strings.HasSuffix(trimmed, "TAIL"))
 
 	// Cloned tail must not point into oversized's backing array.
-	origStart := uintptr(unsafe.Pointer(unsafe.StringData(oversized)))
-	origEnd := origStart + uintptr(len(oversized))
-	trimPtr := uintptr(unsafe.Pointer(unsafe.StringData(trimmed)))
-	assert.False(t, trimPtr >= origStart && trimPtr < origEnd, "trimmed string must not retain oversized backing allocation")
+	assertDoesNotAlias(t, oversized, trimmed)
+}
+
+func assertDoesNotAlias(t *testing.T, backing, value string) {
+	t.Helper()
+	if value == "" || backing == "" {
+		return
+	}
+	origStart := uintptr(unsafe.Pointer(unsafe.StringData(backing)))
+	origEnd := origStart + uintptr(len(backing))
+	valPtr := uintptr(unsafe.Pointer(unsafe.StringData(value)))
+	assert.False(t, valPtr >= origStart && valPtr < origEnd, "retained string must not alias caller backing allocation")
+}
+
+func TestToolCallTrackerAggregateOutputSaturation(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+		tracker := toolCallTracker{maxRetainedBytes: 2 * maxToolCallOutputBytes}
+		tool := tools.Tool{Name: "shell"}
+
+		for _, id := range []string{"call-1", "call-2", "call-3"} {
+			call := tools.ToolCall{ID: id, Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}
+			_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call, tool, acpsdk.ToolCallStatusInProgress)
+			require.NoError(t, err)
+		}
+
+		chunk1 := strings.Repeat("a", maxToolCallOutputBytes)
+		chunk2 := strings.Repeat("b", maxToolCallOutputBytes)
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-1", tool, chunk1, "root").(*runtime.ToolCallOutputEvent)))
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-2", tool, chunk2, "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, 2*maxToolCallOutputBytes, tracker.retainedBytes)
+
+		beforeRejected := len(toolUpdates(f.sessionUpdates(t)))
+
+		// Third concurrent call cannot fit and must be rejected without emitting or mutating prior state.
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-3", tool, "overflow", "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, 2*maxToolCallOutputBytes, tracker.retainedBytes)
+		assert.Empty(t, tracker.active[toolCallKey{agent: "root", id: "call-3"}].output)
+		assert.Equal(t, chunk1, tracker.active[toolCallKey{agent: "root", id: "call-1"}].output)
+		assert.Equal(t, chunk2, tracker.active[toolCallKey{agent: "root", id: "call-2"}].output)
+		assert.Len(t, toolUpdates(f.sessionUpdates(t)), beforeRejected)
+
+		// An already-full per-call tail can still roll (delta <= 0) while aggregate budget is saturated.
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-1", tool, "TAIL", "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, 2*maxToolCallOutputBytes, tracker.retainedBytes)
+		assert.True(t, strings.HasSuffix(tracker.active[toolCallKey{agent: "root", id: "call-1"}].output, "TAIL"))
+		updates := toolUpdates(f.sessionUpdates(t))
+		require.Len(t, updates, beforeRejected+1)
+		c, _ := updates[len(updates)-1].ToolCallUpdate.Content.Value()
+		assert.True(t, strings.HasSuffix(c[0].Content.Content.Text.Text, "TAIL"))
+	})
+}
+
+func TestToolCallTrackerRejectionPreservesPriorStateAndNormalCompletion(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+		tracker := toolCallTracker{maxRetainedBytes: 32}
+		tool := tools.Tool{Name: "shell"}
+		eacute := "é" // C3 A9
+		cent := "¢"   // C2 A2
+
+		for _, id := range []string{"call-a", "call-b"} {
+			call := tools.ToolCall{ID: id, Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}
+			_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call, tool, acpsdk.ToolCallStatusInProgress)
+			require.NoError(t, err)
+		}
+
+		// Admit prefix + incomplete UTF-8 lead byte C3 on call-a (7 bytes total).
+		initialA := "hello " + eacute[:1]
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-a", tool, initialA, "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, len(initialA), tracker.retainedBytes)
+
+		// Fill remaining 25 bytes on call-b.
+		fillB := strings.Repeat("x", 25)
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-b", tool, fillB, "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, 32, tracker.retainedBytes)
+
+		// Attempting to append to call-a while saturated must leave call-a's prior state untouched.
+		before := len(toolUpdates(f.sessionUpdates(t)))
+		rejectedChunk := eacute[1:] + " skipped " + cent[:1]
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-a", tool, rejectedChunk, "root").(*runtime.ToolCallOutputEvent)))
+		assert.Equal(t, initialA, tracker.active[toolCallKey{agent: "root", id: "call-a"}].output)
+		assert.Equal(t, 32, tracker.retainedBytes)
+		assert.Len(t, toolUpdates(f.sessionUpdates(t)), before)
+
+		// Normal terminal delivery on call-b succeeds despite live-output saturation and reclaims its bytes.
+		largeFinal := strings.Repeat("Z", 128)
+		require.NoError(t, tracker.complete(t.Context(), f.agent, f.sess, runtime.ToolCallResponse("call-b", tool, tools.ResultSuccess(largeFinal), largeFinal, "root").(*runtime.ToolCallResponseEvent)))
+		assert.Equal(t, len(initialA), tracker.retainedBytes)
+
+		updates := toolUpdates(f.sessionUpdates(t))
+		last := updates[len(updates)-1].ToolCallUpdate
+		require.NotNil(t, last)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *last.Status.Ptr())
+		c, _ := last.Content.Value()
+		assert.Equal(t, largeFinal, c[0].Content.Content.Text.Text)
+
+		// Resuming output on call-a after a dropped chunk must reset UTF-8 carry and skip orphaned continuation bytes
+		// rather than splicing C3 + A2 into U+00E2 ('â').
+		beforeResume := len(updates)
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-a", tool, cent[1:], "root").(*runtime.ToolCallOutputEvent)))
+		assert.Len(t, toolUpdates(f.sessionUpdates(t)), beforeResume)
+
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-a", tool, cent[1:]+"world", "root").(*runtime.ToolCallOutputEvent)))
+		updates = toolUpdates(f.sessionUpdates(t))
+		require.Len(t, updates, beforeResume+1)
+		resumedContent, _ := updates[len(updates)-1].ToolCallUpdate.Content.Value()
+		assert.Equal(t, "hello world", resumedContent[0].Content.Content.Text.Text)
+		assert.NotContains(t, resumedContent[0].Content.Content.Text.Text, "â")
+		assert.Equal(t, "hello world", tracker.active[toolCallKey{agent: "root", id: "call-a"}].output)
+		assert.Equal(t, len("hello world"), tracker.retainedBytes)
+
+		require.NoError(t, tracker.complete(t.Context(), f.agent, f.sess, runtime.ToolCallResponse("call-a", tool, tools.ResultSuccess("done"), "done", "root").(*runtime.ToolCallResponseEvent)))
+		assert.Equal(t, 0, tracker.retainedBytes)
+	})
+}
+
+func TestToolCallTrackerReclaimAndReuse(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"complete", "interrupt"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+				tracker := toolCallTracker{maxRetainedBytes: 20}
+				tool := tools.Tool{Name: "shell"}
+
+				for _, id := range []string{"call-1", "call-2"} {
+					call := tools.ToolCall{ID: id, Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}
+					_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call, tool, acpsdk.ToolCallStatusInProgress)
+					require.NoError(t, err)
+				}
+
+				require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-1", tool, strings.Repeat("a", 20), "root").(*runtime.ToolCallOutputEvent)))
+				assert.Equal(t, 20, tracker.retainedBytes)
+
+				// Saturated: call-2 is rejected.
+				require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-2", tool, "hello", "root").(*runtime.ToolCallOutputEvent)))
+				assert.Empty(t, tracker.active[toolCallKey{agent: "root", id: "call-2"}].output)
+
+				switch mode {
+				case "complete":
+					require.NoError(t, tracker.complete(t.Context(), f.agent, f.sess, runtime.ToolCallResponse("call-1", tool, tools.ResultSuccess("ok"), "ok", "root").(*runtime.ToolCallResponseEvent)))
+					assert.Equal(t, 0, tracker.retainedBytes)
+					// call-2 can now reuse the reclaimed capacity.
+					require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-2", tool, "reused", "root").(*runtime.ToolCallOutputEvent)))
+					assert.Equal(t, "reused", tracker.active[toolCallKey{agent: "root", id: "call-2"}].output)
+					assert.Equal(t, len("reused"), tracker.retainedBytes)
+					require.NoError(t, tracker.complete(t.Context(), f.agent, f.sess, runtime.ToolCallResponse("call-2", tool, tools.ResultSuccess("done"), "done", "root").(*runtime.ToolCallResponseEvent)))
+					assert.Equal(t, 0, tracker.retainedBytes)
+				case "interrupt":
+					require.NoError(t, tracker.interrupt(t.Context(), f.agent, f.sess))
+					assert.Equal(t, 0, tracker.retainedBytes)
+					assert.Empty(t, tracker.active)
+					// A subsequent call can use the reclaimed capacity.
+					call3 := tools.ToolCall{ID: "call-3", Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}
+					_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call3, tool, acpsdk.ToolCallStatusInProgress)
+					require.NoError(t, err)
+					require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-3", tool, "fresh", "root").(*runtime.ToolCallOutputEvent)))
+					assert.Equal(t, "fresh", tracker.active[toolCallKey{agent: "root", id: "call-3"}].output)
+					assert.Equal(t, len("fresh"), tracker.retainedBytes)
+				}
+			})
+		})
+	}
+}
+
+func TestToolCallTrackerOwnedBackingStorage(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+		var tracker toolCallTracker
+		tool := tools.Tool{Name: "edit_file"}
+
+		call1 := tools.ToolCall{ID: "c1", Function: tools.FunctionCall{Name: "edit_file", Arguments: "{}"}}
+		_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call1, tool, acpsdk.ToolCallStatusInProgress)
+		require.NoError(t, err)
+
+		// Subslice of a large backing string for initial output.
+		largeBacking := strings.Repeat("X", 256*1024) + "small-tail"
+		subChunk := largeBacking[len(largeBacking)-len("small-tail"):]
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("c1", tool, subChunk, "root").(*runtime.ToolCallOutputEvent)))
+		retainedOut := tracker.active[toolCallKey{agent: "root", id: "c1"}].output
+		assert.Equal(t, "small-tail", retainedOut)
+		assertDoesNotAlias(t, largeBacking, retainedOut)
+
+		// Subslice of exact maxToolCallOutputBytes length.
+		exactBacking := strings.Repeat("Y", maxToolCallOutputBytes*2)
+		exactSub := exactBacking[:maxToolCallOutputBytes]
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("c1", tool, exactSub, "root").(*runtime.ToolCallOutputEvent)))
+		retainedExact := tracker.active[toolCallKey{agent: "root", id: "c1"}].output
+		assert.Len(t, retainedExact, maxToolCallOutputBytes)
+		assertDoesNotAlias(t, exactBacking, retainedExact)
+
+		// Subslice backing strings on retained cancellation result and fileChange diff.
+		respBacking := strings.Repeat("R", 128*1024) + "ok"
+		diffPath := filepath.Join(t.TempDir(), "file.txt")
+		oldBacking := strings.Repeat("O", 64*1024) + "old"
+		oldSub := oldBacking[len(oldBacking)-3:]
+		newBacking := strings.Repeat("N", 64*1024) + "new"
+		newSub := newBacking[len(newBacking)-3:]
+		res := &tools.ToolCallResult{
+			Output: strings.Repeat("U", 1024*1024),
+			Meta:   &fileChange{path: diffPath, oldText: &oldSub, newText: newSub},
+		}
+		tracker.retainResult(runtime.ToolCallResponse("c1", tool, res, respBacking[len(respBacking)-2:], "root"))
+
+		retained := tracker.active[toolCallKey{agent: "root", id: "c1"}].result
+		require.NotNil(t, retained)
+		assert.False(t, retained.omitted)
+		assert.Equal(t, "ok", retained.response)
+		assertDoesNotAlias(t, respBacking, retained.response)
+		require.NotNil(t, retained.diff)
+		require.NotNil(t, retained.diff.oldText)
+		assert.Equal(t, "old", *retained.diff.oldText)
+		assert.Equal(t, "new", retained.diff.newText)
+		assertDoesNotAlias(t, oldBacking, *retained.diff.oldText)
+		assertDoesNotAlias(t, newBacking, retained.diff.newText)
+	})
+}
+
+func TestToolCallTrackerRetainResultRespectsBudgetAndPreservesSiblingState(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+		diffPath := filepath.Join(t.TempDir(), "a.txt")
+		tracker := toolCallTracker{maxRetainedBytes: 256}
+		editTool := tools.Tool{Name: "edit_file"}
+		shellTool := tools.Tool{Name: "shell"}
+
+		_, err := tracker.report(t.Context(), f.agent, f.sess, "root", tools.ToolCall{ID: "call-a", Function: tools.FunctionCall{Name: "edit_file", Arguments: "{}"}}, editTool, acpsdk.ToolCallStatusInProgress)
+		require.NoError(t, err)
+		_, err = tracker.report(t.Context(), f.agent, f.sess, "root", tools.ToolCall{ID: "call-b", Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}, shellTool, acpsdk.ToolCallStatusInProgress)
+		require.NoError(t, err)
+
+		// Admit live output on call-b so we also verify superseding live output is reclaimed.
+		require.NoError(t, tracker.output(t.Context(), f.agent, f.sess, runtime.ToolCallOutput("call-b", shellTool, "live-tail", "root").(*runtime.ToolCallOutputEvent)))
+
+		// call-a fits with diff while dropping large raw Result.Output and attachments.
+		oldVal := "old"
+		resA := &tools.ToolCallResult{
+			Output: strings.Repeat("raw-unredacted", 1000),
+			Images: []tools.ImageContent{{Data: strings.Repeat("I", 1024), MimeType: "image/png"}},
+			Meta:   &fileChange{path: diffPath, oldText: &oldVal, newText: "new"},
+		}
+		tracker.retainResult(runtime.ToolCallResponse("call-a", editTool, resA, "edited", "root"))
+
+		retainedA := tracker.active[toolCallKey{agent: "root", id: "call-a"}].result
+		require.NotNil(t, retainedA)
+		assert.False(t, retainedA.omitted)
+		bytesAfterA := retainedA.bytes
+		assert.Equal(t, bytesAfterA+len("live-tail"), tracker.retainedBytes)
+
+		// call-b receives an oversized failed result: must not disturb call-a, reclaims live-tail, and retains status-only.
+		oversizedResp := strings.Repeat("E", 512)
+		tracker.retainResult(runtime.ToolCallResponse("call-b", shellTool, tools.ResultError(oversizedResp), oversizedResp, "root"))
+
+		assert.Same(t, retainedA, tracker.active[toolCallKey{agent: "root", id: "call-a"}].result)
+		retainedB := tracker.active[toolCallKey{agent: "root", id: "call-b"}].result
+		require.NotNil(t, retainedB)
+		assert.True(t, retainedB.omitted)
+		assert.Equal(t, acpsdk.ToolCallStatusFailed, retainedB.status)
+		assert.Empty(t, tracker.active[toolCallKey{agent: "root", id: "call-b"}].output)
+		assert.Equal(t, bytesAfterA, tracker.retainedBytes)
+
+		require.NoError(t, tracker.interrupt(t.Context(), f.agent, f.sess))
+		assert.Equal(t, 0, tracker.retainedBytes)
+		assert.Empty(t, tracker.active)
+
+		updates := toolUpdates(f.sessionUpdates(t))
+		var completedA, failedB *acpsdk.SessionToolCallUpdate
+		idA := updates[0].ToolCall.ToolCallId
+		idB := updates[1].ToolCall.ToolCallId
+		for _, u := range updates[2:] {
+			if u.ToolCallUpdate == nil {
+				continue
+			}
+			switch u.ToolCallUpdate.ToolCallId {
+			case idA:
+				completedA = u.ToolCallUpdate
+			case idB:
+				if status, ok := u.ToolCallUpdate.Status.Value(); ok && status == acpsdk.ToolCallStatusFailed {
+					failedB = u.ToolCallUpdate
+				}
+			}
+		}
+
+		require.NotNil(t, completedA)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *completedA.Status.Ptr())
+		cA, ok := completedA.Content.Value()
+		require.True(t, ok)
+		require.Len(t, cA, 2)
+		assert.Equal(t, "edited", cA[0].Content.Content.Text.Text)
+		require.NotNil(t, cA[1].Diff)
+		assert.Equal(t, diffPath, cA[1].Diff.Path)
+		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "raw-unredacted")
+
+		require.NotNil(t, failedB)
+		assert.Equal(t, acpsdk.ToolCallStatusFailed, *failedB.Status.Ptr())
+		_, hasContent := failedB.Content.Value()
+		assert.False(t, hasContent)
+		_, hasRawOut := failedB.RawOutput.Value()
+		assert.False(t, hasRawOut)
+		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "interrupted before a result was available")
+	})
+}
+
+type oversizedLateResultRuntime struct {
+	fakeRuntime
+
+	started     chan struct{}
+	resultReady chan struct{}
+	resultSent  chan struct{}
+	finish      chan struct{}
+	isError     bool
+}
+
+func (r *oversizedLateResultRuntime) RunStream(context.Context, *session.Session) <-chan runtime.Event {
+	events := make(chan runtime.Event)
+	go func() {
+		defer close(events)
+		call := tools.ToolCall{ID: "call", Function: tools.FunctionCall{Name: "shell", Arguments: "{}"}}
+		events <- runtime.ToolCall(call, tools.Tool{Name: "shell"}, "root")
+		close(r.started)
+		<-r.resultReady
+		oversized := strings.Repeat("x", maxRetainedToolPayloadBytes+1024)
+		res := &tools.ToolCallResult{
+			Output:  oversized,
+			IsError: r.isError,
+			Images:  []tools.ImageContent{{Data: strings.Repeat("A", 1024), MimeType: "image/png"}},
+		}
+		events <- runtime.ToolCallResponse("call", tools.Tool{Name: "shell"}, res, oversized, "root")
+		close(r.resultSent)
+		<-r.finish
+	}()
+	return events
+}
+
+func TestCanceledPromptDrainsOversizedResultAsStatusOnly(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name           string
+		isError        bool
+		expectedStatus acpsdk.ToolCallStatus
+	}{
+		{name: "completed", isError: false, expectedStatus: acpsdk.ToolCallStatusCompleted},
+		{name: "failed", isError: true, expectedStatus: acpsdk.ToolCallStatusFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rt := &oversizedLateResultRuntime{
+					started:     make(chan struct{}),
+					resultReady: make(chan struct{}),
+					resultSent:  make(chan struct{}),
+					finish:      make(chan struct{}),
+					isError:     tc.isError,
+				}
+				a, _, peer := newPromptTestAgent(t, rt)
+				done := promptAsync(a, t.Context(), promptRequest("work"))
+				<-rt.started
+				synctest.Wait()
+				require.NoError(t, a.Cancel(t.Context(), acpsdk.CancelNotification{SessionId: testSessionID}))
+				close(rt.resultReady)
+				<-rt.resultSent
+				close(rt.finish)
+				result := <-done
+				require.NoError(t, result.err)
+				assert.Equal(t, acpsdk.StopReasonCancelled, result.response.StopReason)
+
+				out := peer.out.(*captureWriter)
+				f := &runAgentFixture{out: out}
+				updates := toolUpdates(f.sessionUpdates(t))
+				require.Len(t, updates, 2)
+				require.NotNil(t, updates[1].ToolCallUpdate)
+				assert.Equal(t, updates[0].ToolCall.ToolCallId, updates[1].ToolCallUpdate.ToolCallId)
+				assert.Equal(t, tc.expectedStatus, *updates[1].ToolCallUpdate.Status.Ptr())
+				_, hasContent := updates[1].ToolCallUpdate.Content.Value()
+				assert.False(t, hasContent)
+				_, hasRawOut := updates[1].ToolCallUpdate.RawOutput.Value()
+				assert.False(t, hasRawOut)
+				assert.NotContains(t, strings.Join(out.lines(), "\n"), "interrupted before a result was available")
+			})
+		})
+	}
 }
