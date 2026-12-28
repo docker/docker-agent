@@ -422,7 +422,7 @@ func TestBackgroundWorktreeReturnsElicitationDecline(t *testing.T) {
 	result, err := isolated.requestElicitation(t.Context(), elicitationSpec{sessionID: "child", message: "choose an option"})
 	require.NoError(t, err)
 	assert.Equal(t, tools.ElicitationActionDecline, result.Action)
-	notes := isolated.elicitationDeclines.drain("child")
+	notes := isolated.elicitation.drainDeclines("child")
 	require.Len(t, notes, 1)
 	assert.Contains(t, notes[0], "choose an option")
 }

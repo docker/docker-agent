@@ -71,7 +71,7 @@ func mergeAgentChoiceRun[E any](first *runtime.AgentChoiceEvent, rest []E) (E, i
 	n, total := 0, len(first.Content)
 	for _, msg := range rest {
 		next, ok := any(msg).(*runtime.AgentChoiceEvent)
-		if !ok || next.AgentName != first.AgentName || next.SessionID != first.SessionID || next.MessageID != first.MessageID {
+		if !ok || next.AgentName != first.AgentName || next.SessionID != first.SessionID || next.StreamID != first.StreamID || next.MessageID != first.MessageID {
 			break
 		}
 		total += len(next.Content)
@@ -87,20 +87,16 @@ func mergeAgentChoiceRun[E any](first *runtime.AgentChoiceEvent, rest []E) (E, i
 	for _, msg := range rest[:n] {
 		b.WriteString(any(msg).(*runtime.AgentChoiceEvent).Content)
 	}
-	return as[E](&runtime.AgentChoiceEvent{
-		Type:         first.Type,
-		SessionID:    first.SessionID,
-		MessageID:    first.MessageID,
-		Content:      b.String(),
-		AgentContext: first.AgentContext,
-	}), n
+	merged := *first
+	merged.Content = b.String()
+	return as[E](&merged), n
 }
 
 func mergeAgentChoiceReasoningRun[E any](first *runtime.AgentChoiceReasoningEvent, rest []E) (E, int) {
 	n, total := 0, len(first.Content)
 	for _, msg := range rest {
 		next, ok := any(msg).(*runtime.AgentChoiceReasoningEvent)
-		if !ok || next.AgentName != first.AgentName || next.SessionID != first.SessionID || next.MessageID != first.MessageID {
+		if !ok || next.AgentName != first.AgentName || next.SessionID != first.SessionID || next.StreamID != first.StreamID || next.MessageID != first.MessageID {
 			break
 		}
 		total += len(next.Content)
@@ -116,13 +112,9 @@ func mergeAgentChoiceReasoningRun[E any](first *runtime.AgentChoiceReasoningEven
 	for _, msg := range rest[:n] {
 		b.WriteString(any(msg).(*runtime.AgentChoiceReasoningEvent).Content)
 	}
-	return as[E](&runtime.AgentChoiceReasoningEvent{
-		Type:         first.Type,
-		SessionID:    first.SessionID,
-		MessageID:    first.MessageID,
-		Content:      b.String(),
-		AgentContext: first.AgentContext,
-	}), n
+	merged := *first
+	merged.Content = b.String()
+	return as[E](&merged), n
 }
 
 func mergeToolCallOutputRun[E any](first *runtime.ToolCallOutputEvent, rest []E) (E, int) {

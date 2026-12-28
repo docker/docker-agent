@@ -66,10 +66,10 @@ func TestAgentContextPercent_LatestSnapshotWins(t *testing.T) {
 	)
 
 	recordAgentUsage(m, "session-1", "root", 80_000, 100_000)
-	assert.Equal(t, "80%", m.agentContextPercent("root"))
+	assert.Equal(t, "80%", m.agents.contextPercent("root"))
 
 	recordAgentUsage(m, "session-2", "root", 10_000, 100_000)
-	assert.Equal(t, "10%", m.agentContextPercent("root"))
+	assert.Equal(t, "10%", m.agents.contextPercent("root"))
 }
 
 // TestAgentContextPercent_UnknownLimit verifies no percent is shown when the
@@ -82,10 +82,10 @@ func TestAgentContextPercent_UnknownLimit(t *testing.T) {
 		runtime.AgentDetails{Name: "root", Provider: "anthropic", Model: "opus"},
 	)
 
-	assert.Empty(t, m.agentContextPercent("root"), "no usage recorded yet")
+	assert.Empty(t, m.agents.contextPercent("root"), "no usage recorded yet")
 
 	recordAgentUsage(m, "session-1", "root", 30_000, 0)
-	assert.Empty(t, m.agentContextPercent("root"), "no percent without a context limit")
+	assert.Empty(t, m.agents.contextPercent("root"), "no percent without a context limit")
 
 	metrics := agentMetrics(m, "root")
 	assert.Contains(t, metrics, "Context —", "unknown context reads —, not a blank")
@@ -106,14 +106,14 @@ func TestAgentContextPercent_BackgroundAgentUsage(t *testing.T) {
 
 	// Parent runs on the main session; the background worker's events carry
 	// its own sub-session id and interleave with the parent's.
-	m.rootSessionID = "session-root"
+	m.stream.rootSessionID = "session-root"
 	recordAgentUsage(m, "session-root", "root", 20_000, 100_000)
 	recordAgentUsage(m, "bg-session", "worker", 55_000, 100_000)
 
 	assert.Contains(t, agentMetrics(m, "worker"), "Context 55%",
 		"background worker's card shows its own context percent")
 
-	assert.Equal(t, "20%", m.contextPercent(),
+	assert.Equal(t, "20%", m.usage.contextPercent(m.stream.activeSessionID()),
 		"the main context gauge keeps tracking the active session, not the background one")
 }
 
@@ -147,11 +147,11 @@ func TestSetAgentInfoUpdatesPerAgentContextLimit(t *testing.T) {
 	m := newTestSidebar(t)
 	m.startStream("session-1", "root")
 	recordAgentUsage(m.model, "session-1", "root", 30, 100)
-	assert.Equal(t, "30%", m.agentContextPercent("root"))
+	assert.Equal(t, "30%", m.agents.contextPercent("root"))
 
 	m.SetAgentInfo("root", "openai/gpt-5", "", 200, "", 0)
-	assert.Equal(t, "15%", m.contextPercent())
-	assert.Equal(t, "15%", m.agentContextPercent("root"))
+	assert.Equal(t, "15%", m.usage.contextPercent(m.stream.activeSessionID()))
+	assert.Equal(t, "15%", m.agents.contextPercent("root"))
 }
 
 func TestSetTokenUsageAccountingUpdatePreservesAgentContext(t *testing.T) {
@@ -159,15 +159,15 @@ func TestSetTokenUsageAccountingUpdatePreservesAgentContext(t *testing.T) {
 	m := newTestSidebar(t)
 	m.startStream("session-1", "root")
 	recordAgentUsage(m.model, "session-1", "root", 30, 100)
-	assert.Equal(t, "30%", m.agentContextPercent("root"))
+	assert.Equal(t, "30%", m.agents.contextPercent("root"))
 
 	m.SetTokenUsage(&runtime.TokenUsageEvent{
 		SessionID:    "session-1",
 		AgentContext: runtime.AgentContext{AgentName: "root"},
 		Usage:        &runtime.Usage{Cost: 0.42},
 	})
-	assert.Equal(t, "30%", m.contextPercent())
-	assert.Equal(t, "30%", m.agentContextPercent("root"))
+	assert.Equal(t, "30%", m.usage.contextPercent(m.stream.activeSessionID()))
+	assert.Equal(t, "30%", m.agents.contextPercent("root"))
 }
 
 func TestSetAgentInfoUpdatesContextLimitAfterSameSessionHandoff(t *testing.T) {
@@ -184,8 +184,8 @@ func TestSetAgentInfoUpdatesContextLimitAfterSameSessionHandoff(t *testing.T) {
 		ContextLimit: 100,
 	})
 	recordAgentUsage(m.model, "session-1", "helper", 30, 100)
-	assert.Equal(t, "30%", m.contextPercent())
-	assert.Equal(t, "30%", m.agentContextPercent("helper"))
+	assert.Equal(t, "30%", m.usage.contextPercent(m.stream.activeSessionID()))
+	assert.Equal(t, "30%", m.agents.contextPercent("helper"))
 
 	// Subsequent context-limit update for helper must apply to both session and agent.
 	m.Update(&runtime.AgentInfoEvent{
@@ -194,6 +194,6 @@ func TestSetAgentInfoUpdatesContextLimitAfterSameSessionHandoff(t *testing.T) {
 		Model:        "openai/gpt-5",
 		ContextLimit: 200,
 	})
-	assert.Equal(t, "15%", m.contextPercent())
-	assert.Equal(t, "15%", m.agentContextPercent("helper"))
+	assert.Equal(t, "15%", m.usage.contextPercent(m.stream.activeSessionID()))
+	assert.Equal(t, "15%", m.agents.contextPercent("helper"))
 }

@@ -26,6 +26,7 @@ type StatusModel struct {
 	Tokens        int64 // input + output tokens used so far
 	Cost          float64
 	CostKnown     bool
+	Unpriced      bool
 
 	// CompactionThreshold is the auto-compaction trigger fraction for the
 	// active agent (0 when unknown); the context percentage colors against it.
@@ -61,6 +62,25 @@ func RenderStatus(d StatusModel, width int) []string {
 	}
 	right2 := StMuted().Render(strings.Join(rightParts, " · "))
 
+	if d.CostKnown && d.Unpriced {
+		available := width - DisplayWidth(right2) - 1
+		if DisplayWidth(left2) > available {
+			// Keep the subtotal and its warning together when reducing the context display.
+			cost := renderCostSuffix(d)
+			usage := renderContextUsage(d)
+			usageWidth := available - DisplayWidth(cost)
+			minUsageWidth := 1
+			if d.Compacting {
+				minUsageWidth = DisplayWidth("compacting…")
+			}
+			if usageWidth >= minUsageWidth {
+				left2 = Truncate(usage, usageWidth) + cost
+			} else {
+				left2 = usage
+			}
+		}
+	}
+
 	return []string{
 		ComposeLine(left1, right1, width),
 		ComposeLine(left2, right2, width),
@@ -69,15 +89,18 @@ func RenderStatus(d StatusModel, width int) []string {
 
 // RenderContext renders the context and cost portion of the status.
 func RenderContext(d StatusModel) string {
-	cost := renderCostSuffix(d)
+	return renderContextUsage(d) + renderCostSuffix(d)
+}
+
+func renderContextUsage(d StatusModel) string {
 	if d.ContextLimit <= 0 {
 		if d.Compacting {
-			return StWarning().Render("compacting…") + cost
+			return StWarning().Render("compacting…")
 		}
 		if d.Tokens > 0 {
-			return StMuted().Render(FormatTokens(d.Tokens)+" tokens") + cost
+			return StMuted().Render(FormatTokens(d.Tokens) + " tokens")
 		}
-		return StMuted().Render("0% · 0/0") + cost
+		return StMuted().Render("0% · 0/0")
 	}
 
 	pct := float64(d.ContextLength) / float64(d.ContextLimit)
@@ -89,17 +112,21 @@ func RenderContext(d StatusModel) string {
 		FormatTokens(d.ContextLimit),
 	)
 	if d.Compacting {
-		return StWarning().Render("compacting…") + StMuted().Render(tokens) + cost
+		return StWarning().Render("compacting…") + StMuted().Render(tokens)
 	}
 	label := fmt.Sprintf("%d%%", int(pct*100+0.5)) + tokens
-	return contextStyle(pct, d.CompactionThreshold).Render(label) + cost
+	return contextStyle(pct, d.CompactionThreshold).Render(label)
 }
 
 func renderCostSuffix(d StatusModel) string {
 	if !d.CostKnown {
 		return ""
 	}
-	return StMuted().Render(" · ") + StAccent().Render(toolcommon.FormatCostUSD(d.Cost))
+	suffix := StMuted().Render(" · ") + StAccent().Render(toolcommon.FormatCostUSD(d.Cost))
+	if d.Unpriced {
+		suffix += " " + StWarning().Render("+ unpriced")
+	}
+	return suffix
 }
 
 // contextStyle escalates the context usage color as usage approaches the

@@ -227,6 +227,10 @@ func (s *BM25Strategy) initialize(ctx context.Context, src documentSource, docPa
 	}
 
 	if filesToIndex == 0 {
+		// The average is not persisted, and the cleanup above may have removed documents.
+		if err := s.calculateAvgDocLength(ctx); err != nil {
+			slog.ErrorContext(ctx, "Failed to calculate average document length", "error", err)
+		}
 		slog.InfoContext(ctx, "All files up to date, no indexing needed", "name", s.name)
 		return nil
 	}
@@ -328,7 +332,8 @@ func (s *BM25Strategy) Query(ctx context.Context, query string, numResults int, 
 	scores := make([]database.SearchResult, 0, len(allDocs))
 	for i, doc := range allDocs {
 		score := s.calculateBM25Score(queryTerms, docTermFreqs[i], docLengths[i], df, len(allDocs), avgDocLength)
-		if score >= threshold {
+		// Zero means no query term matched, even when the threshold allows it.
+		if score > 0 && score >= threshold {
 			scores = append(scores, database.SearchResult{
 				Document:   doc,
 				Similarity: score,

@@ -359,7 +359,8 @@ Two checks protect a server from web pages the user visits:
 
 Browser access is off by default. Enable it with `--cors-origin`; it accepts
 comma-separated literal origins or `~`-prefixed regular expressions. Allowed
-origins may send the `Authorization`, `Content-Type` and `Accept` headers.
+origins may send the `Authorization`, `Content-Type` and `Accept` headers, and
+those [forwarded to toolsets](#forwarding-request-headers-to-toolsets).
 Preflight requests are answered without credentials. On a loopback listener
 without `--auth-token`, any page served from an allowed origin can start runs.
 
@@ -367,6 +368,72 @@ without `--auth-token`, any page served from an allowed origin can start runs.
 $ docker agent serve ag-ui ./agent.yaml --auth-token "$AG_UI_TOKEN" \
     --cors-origin http://localhost:3000
 ```
+
+## Forwarding request headers to toolsets
+
+Toolset `headers` (remote MCP, `api`, `openapi`) may use `${headers.NAME}`
+placeholders, as under `docker agent serve api`. Each one is filled with the
+`NAME` header of the request that started the run, so an application can
+relay a per-person credential, such as an access token issued for the MCP
+server:
+
+```yaml
+toolsets:
+  - type: mcp
+    remote:
+      url: https://tools.example.com/mcp
+      transport_type: streamable
+      headers:
+        Authorization: Bearer ${headers.X-Forwarded-Access-Token}
+```
+
+```text
+POST /ag-ui
+Authorization: Bearer <serve token>
+X-Forwarded-Access-Token: <person's token>
+```
+
+- Only the headers that placeholders name reach the toolsets, every operand
+  of an expression such as `${headers["X-Primary"] || headers["X-Backup"]}`
+  included. Agents imported from an OCI reference or a URL are inspected
+  like the others. An expression that reads a header by a computed name
+  (`${headers['X-' + 'Token']}`) makes every request header available to
+  them.
+- A toolset sends the value to the origin of its own URL only: a redirect to
+  another origin, or from `https` to `http`, does not get it. An `openapi`
+  toolset sends it to the origin of its specification URL only, whatever
+  server the specification names, unless
+  [`allowed_header_origins`](../../tools/openapi/index.md#forwarding-a-request-header-to-another-origin)
+  lists that server's origin.
+- When a toolset reads a request header, each run gets toolsets of its own,
+  connected with the headers of its request and closed when the run ends. A
+  shared toolset would keep the first caller's credential on its connection
+  and in its tool list. Local MCP servers of the same agents then restart on
+  every run too.
+- The response cache (`cache.enabled`) of these agents is off: it keys on the
+  question alone, so one caller's reply could be replayed to another. The
+  server warns at startup.
+- A run resumed after an [interrupt](#tool-approval-interrupts) keeps the
+  toolsets, and headers, of the request that started it.
+- With `--auth-token`, `Authorization` holds the server's own token: it is
+  never forwarded, and the server warns at startup when a placeholder names
+  it. Send the credential in another header.
+- `--cors-origin` also allows the headers that placeholders name.
+- Docker Agent relays the value as is: it does not check whom a token was
+  issued for. The MCP server must validate the token's issuer and audience,
+  as the MCP authorization spec requires, and refuse a token minted for
+  another server.
+- Header values are not logged: the request log records no headers, and the
+  toolsets log header names only.
+
+> [!WARNING]
+> **Multi-user deployments.** `--auth-token` authenticates the calling
+> application, not the person, and a thread is not bound to the credential
+> that was forwarded when it started. Any caller the server accepts can add a
+> turn to a thread whose `threadId` it knows, or resume its interrupted run,
+> which goes on with the credential of the request that started it. The
+> application must check that the person owns the thread before it sends a
+> new turn or a resume.
 
 ## Tool safety
 

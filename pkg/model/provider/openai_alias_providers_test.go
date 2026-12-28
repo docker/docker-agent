@@ -56,6 +56,22 @@ type openAIAliasProvider struct {
 
 var openAIAliasProviders = []openAIAliasProvider{
 	{
+		provider:        "synap402",
+		envVar:          "SYNAP_API_KEY",
+		testKey:         "test-synap402-key",
+		model:           "qwen3-coder-30b",
+		greeting:        "Hello from Synap402",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
+	},
+	{
+		provider:        "martllm",
+		envVar:          "MARTLLM_API_KEY",
+		testKey:         "test-martllm-key",
+		model:           "deepseek/deepseek-v4-flash",
+		greeting:        "Hello from MartLLM",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_MARTLLM_LIVE_TEST",
+	},
+	{
 		provider:             "api-route",
 		envVar:               "API_ROUTE_API_KEY",
 		testKey:              "test-api-route-key",
@@ -166,12 +182,28 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
 	},
 	{
+		provider:        "droprouter",
+		envVar:          "DROPROUTER_API_KEY",
+		testKey:         "test-droprouter-key",
+		model:           "deepseek-v4.1-flash",
+		greeting:        "Hello from DropRouter",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_DROPROUTER_LIVE_TEST",
+	},
+	{
 		provider:        "airub",
 		envVar:          "AIRUB_API_KEY",
 		testKey:         "test-airub-key",
 		model:           "claude-sonnet-5-5",
 		greeting:        "Hello from airub",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
+	},
+	{
+		provider:        "hopscotch",
+		envVar:          "HOPSCOTCH_API_KEY",
+		testKey:         "test-hopscotch-key",
+		model:           "z-ai/glm-5.3",
+		greeting:        "Hello from Hopscotch",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
 	},
 	{
 		provider:        "infer",
@@ -205,6 +237,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		model:           "deepseek-v4.1-flash",
 		greeting:        "Hello from Scrokroad",
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
+	},
+	{
+		provider:        "fluence",
+		envVar:          "FLUENCE_API_KEY",
+		testKey:         "test-fluence-key",
+		model:           "z-ai/glm-5.3-flashx",
+		greeting:        "Hello from Fluence",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_FLUENCE_LIVE_TEST",
 	},
 	{
 		provider:        "inference",

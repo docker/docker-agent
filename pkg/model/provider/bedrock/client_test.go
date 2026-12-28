@@ -1562,6 +1562,51 @@ func TestBuildRequest_Claude5(t *testing.T) {
 	}
 }
 
+func TestBuildRequest_RejectsSampling(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		model          string
+		rejectSampling bool
+	}{
+		{name: "opus 4.7 regional", model: "us.anthropic.claude-opus-4-7-v1", rejectSampling: true},
+		{name: "opus 4.7 dated", model: "anthropic.claude-opus-4-7-20260401-v1:0", rejectSampling: true},
+		{name: "opus 4.8 global", model: "global.anthropic.claude-opus-4-8-v1:0", rejectSampling: true},
+		{name: "opus 4.6 still accepts sampling", model: "us.anthropic.claude-opus-4-6-v1", rejectSampling: false},
+		{name: "sonnet 4.6 still accepts sampling", model: "us.anthropic.claude-sonnet-4-6-v1", rejectSampling: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			client := bedrockThinkingClient(tc.model, nil)
+			client.ModelConfig.Temperature = new(0.2)
+			client.ModelConfig.TopP = new(0.9)
+			client.ModelConfig.ProviderOpts = map[string]any{"top_k": 5}
+
+			cfg := client.buildInferenceConfig(client.isThinkingEnabled())
+			fields := map[string]any{}
+			if result := client.buildAdditionalModelRequestFields(); result != nil {
+				fields = decodeRequestFields(t, result)
+			}
+
+			if tc.rejectSampling {
+				assert.Nil(t, cfg.Temperature)
+				assert.Nil(t, cfg.TopP)
+				assert.NotContains(t, fields, "top_k")
+			} else {
+				require.NotNil(t, cfg.Temperature)
+				assert.InDelta(t, 0.2, *cfg.Temperature, 0.001)
+				require.NotNil(t, cfg.TopP)
+				assert.InDelta(t, 0.9, *cfg.TopP, 0.001)
+				assert.InDelta(t, 5, fields["top_k"], 0)
+			}
+		})
+	}
+}
+
 func TestCreateChatCompletionStream_Claude5RejectsFinalAssistantPrefill(t *testing.T) {
 	t.Parallel()
 

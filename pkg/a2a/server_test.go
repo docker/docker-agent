@@ -2,6 +2,7 @@ package a2a
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -101,6 +102,65 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 		require.NoError(t, err, "Run must return nil on context cancellation")
 	case <-time.After(30 * time.Second):
 		t.Fatal("Run did not return after context cancellation")
+	}
+}
+
+func TestRun_LoopbackHostGuard(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "DUMMY")
+
+	for _, tc := range []struct {
+		name       string
+		listenAddr string
+		token      string
+		wantRebind int
+	}{
+		{name: "loopback_unauthenticated", listenAddr: "127.0.0.1:0", wantRebind: http.StatusForbidden},
+		{name: "loopback_authenticated", listenAddr: "127.0.0.1:0", token: "secret", wantRebind: http.StatusOK},
+		{name: "non_loopback_unauthenticated", listenAddr: "0.0.0.0:0", wantRebind: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+
+			var lc net.ListenConfig
+			ln, err := lc.Listen(ctx, "tcp4", tc.listenAddr)
+			require.NoError(t, err)
+
+			sessionDB := filepath.Join(t.TempDir(), "session.db")
+			done := make(chan error, 1)
+			go func() {
+				defer ln.Close()
+				done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, RunOptions{AuthToken: tc.token})
+			}()
+			t.Cleanup(func() {
+				cancel()
+				select {
+				case err := <-done:
+					assert.NoError(t, err)
+				case <-time.After(10 * time.Second):
+					t.Error("Run did not return after context cancellation")
+				}
+			})
+
+			cardURL := fmt.Sprintf("http://127.0.0.1:%d%s", ln.Addr().(*net.TCPAddr).Port, a2asrv.WellKnownAgentCardPath)
+			client := &http.Client{}
+			doReq := func(host string) int {
+				t.Helper()
+				req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, cardURL, http.NoBody)
+				require.NoError(t, reqErr)
+				req.Host = host
+				if tc.token != "" {
+					req.Header.Set("Authorization", "Bearer "+tc.token)
+				}
+				resp, doErr := client.Do(req)
+				require.NoError(t, doErr)
+				defer resp.Body.Close()
+				return resp.StatusCode
+			}
+
+			assert.Equal(t, http.StatusOK, doReq("localhost:8082"))
+			assert.Equal(t, tc.wantRebind, doReq("rebind.attacker.example:8082"))
+		})
 	}
 }
 

@@ -38,3 +38,7 @@ agents:
         # headers:
         #   Authorization: "Bearer ${env.API_TOKEN}"
         #   X-Custom-Header: "my-value"
+        # Optional: a header reading the caller's request (${headers.NAME}) is
+        # sent to the origin of `url` only; list the other origins it may reach
+        # allowed_header_origins:
+        #   - https://api.example.com

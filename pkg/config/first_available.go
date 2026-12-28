@@ -48,11 +48,16 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 		}
 	}
 
-	// Determine the effective title model only after the agent's primary
-	// selectors are resolved: a winning candidate may carry its own
-	// title_model (which can name another selector), and a title_model on an
-	// unused fallback model must not be resolved.
-	for _, name := range sortedKeys(reachableTitleModelSelectors(cfg, selectors)) {
+	// Determine effective title and compaction references only after the
+	// agent's primary selectors are resolved: a winning candidate may carry
+	// its own title_model or compaction_model (which can name another
+	// selector), and a reference on an unused fallback model must not be
+	// resolved.
+	effective := reachableEffectiveModelSelectors(cfg, selectors, EffectiveTitleModelRef)
+	for name := range reachableEffectiveModelSelectors(cfg, selectors, EffectiveCompactionModelRef) {
+		effective[name] = true
+	}
+	for _, name := range sortedKeys(effective) {
 		if reachable[name] {
 			continue
 		}
@@ -121,9 +126,12 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 			for _, ref := range agent.GetFallbackModels() {
 				visit(ref)
 			}
-			// The effective compaction model (agent > model > provider
-			// precedence) may name a selector too.
-			visit(EffectiveCompactionModelRef(cfg, &agent))
+			// Compaction references are resolved after the primary
+			// selectors, but they still count as agent references so
+			// unrelated selectors stay untouched.
+			if EffectiveCompactionModelRef(cfg, &agent) != "" {
+				hasRootReference = true
+			}
 		}
 
 		for _, toolset := range agent.Toolsets {
@@ -147,12 +155,14 @@ func reachableFirstAvailableModels(cfg *latest.Config, selectors map[string]bool
 	return reachable
 }
 
-// reachableTitleModelSelectors returns the first_available selectors referenced
-// by the effective title model of each agent after the agent's primary
-// selectors have been resolved. A title_model that names a selector must be
-// resolved before the teamloader instantiates it, but only the effective title
-// reference is visited: a title_model on an unused fallback model is not.
-func reachableTitleModelSelectors(cfg *latest.Config, selectors map[string]bool) map[string]bool {
+// reachableEffectiveModelSelectors returns the first_available selectors
+// referenced by the effective title or compaction model returned by refForAgent
+// for each agent. It is called after the agent's primary selectors have been
+// resolved, so the reference reflects the chosen candidate. A selector that is
+// named by the effective reference must be resolved before the teamloader
+// instantiates it, but only that effective reference is visited: a reference on
+// an unused fallback model is not.
+func reachableEffectiveModelSelectors(cfg *latest.Config, selectors map[string]bool, refForAgent func(*latest.Config, *latest.AgentConfig) string) map[string]bool {
 	reachable := map[string]bool{}
 	seen := map[string]bool{}
 
@@ -179,7 +189,7 @@ func reachableTitleModelSelectors(cfg *latest.Config, selectors map[string]bool)
 
 	for _, agent := range cfg.Agents {
 		if agent.Harness == nil {
-			visit(EffectiveTitleModelRef(cfg, &agent))
+			visit(refForAgent(cfg, &agent))
 		}
 	}
 

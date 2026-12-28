@@ -113,3 +113,46 @@ func (s boundedChannelSink) Emit(e Event) {
 type EventSinkFunc func(Event)
 
 func (f EventSinkFunc) Emit(e Event) { f(e) }
+
+// streamDisplaySink stamps events produced by this run without changing
+// the identity of replies forwarded from nested runs.
+type streamDisplaySink struct {
+	next EventSink
+	id   string
+}
+
+func (s streamDisplaySink) Emit(e Event) {
+	switch event := e.(type) {
+	case *StreamStartedEvent:
+		if event.StreamID == "" {
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
+		}
+	case *AgentChoiceEvent:
+		if event.StreamID == "" {
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
+		}
+	case *AgentChoiceReasoningEvent:
+		if event.StreamID == "" {
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
+		}
+	case *AgentChoiceReasoningResetEvent:
+		if event.StreamID == "" {
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
+		}
+	case *MessageAddedEvent:
+		if event.StreamID == "" {
+			stamped := *event
+			stamped.StreamID = s.id
+			e = &stamped
+		}
+	}
+	s.next.Emit(e)
+}

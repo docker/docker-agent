@@ -221,7 +221,7 @@ func TestPersistentMessageIDsHarnessFinalization(t *testing.T) {
 	draft.begin("harness-id")
 	draft.addReasoning(t.Context(), "thought")
 	draft.addContent(t.Context(), "answer")
-	r.recordHarnessAssistantMessage(t.Context(), sess, agent.New("root", "test"), draft, "answer", "thought", "harness-id", "harness", nil, 0, EventSinkFunc(func(Event) {}))
+	r.recordHarnessAssistantMessage(t.Context(), sess, agent.New("root", "test"), draft, "answer", "thought", "harness-id", "harness", nil, nil, EventSinkFunc(func(Event) {}))
 	saved, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	msgs := saved.OwnMessages()

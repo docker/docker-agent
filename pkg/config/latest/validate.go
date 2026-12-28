@@ -382,6 +382,9 @@ func (t *Toolset) validate() error {
 	if t.MaxOutputBytes != nil && t.Type != "openapi" {
 		return errors.New("max_output_bytes can only be used with type 'openapi'")
 	}
+	if len(t.AllowedHeaderOrigins) > 0 && t.Type != "openapi" {
+		return errors.New("allowed_header_origins can only be used with type 'openapi'")
+	}
 	if t.EscapeHTML != nil && t.Type != "fetch" {
 		return errors.New("escape_html can only be used with type 'fetch'")
 	}
@@ -525,6 +528,11 @@ func (t *Toolset) validate() error {
 		if t.MaxOutputBytes != nil && *t.MaxOutputBytes < 0 {
 			return errors.New("max_output_bytes must not be negative")
 		}
+		for _, origin := range t.AllowedHeaderOrigins {
+			if err := validateHeaderOrigin(origin); err != nil {
+				return err
+			}
+		}
 	case "open_url":
 		if t.URL == "" {
 			return errors.New("open_url toolset requires a url to be set")
@@ -667,6 +675,17 @@ func validateCallbackRedirectURL(raw string) error {
 	}
 	if scheme == "http" && !isLoopbackHost(u.Host) {
 		return fmt.Errorf("oauth callbackRedirectURL must use https for non-loopback hosts: %q", raw)
+	}
+	return nil
+}
+
+// validateHeaderOrigin accepts scheme://host[:port] only: a path or a query
+// would suggest a narrower match than the origin the toolset compares.
+func validateHeaderOrigin(origin string) error {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("allowed_header_origins: %q is not an http(s) origin such as https://api.example.com", origin)
 	}
 	return nil
 }

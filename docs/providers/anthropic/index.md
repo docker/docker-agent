@@ -105,7 +105,8 @@ platform-specific IDs, evidence and compatibility limits.
 | ------------------- | --------------------------------------------------- |
 | `claude-opus-5`     | Highest-capability Opus model; full effort ladder (low–max) |
 | `claude-opus-4-8`   | Previous Opus flagship; supports task budget        |
-| `claude-sonnet-5`   | Most capable Sonnet; supports extended thinking     |
+| `claude-sonnet-5-6` | Current Sonnet; the default for `auto` and the built-in agents |
+| `claude-sonnet-5`   | Earlier Claude 5 Sonnet; thinking can be disabled   |
 | `claude-sonnet-4-6` | Previous Sonnet generation, still supported         |
 | `claude-haiku-4-5`  | Fast and inexpensive, good for tight loops          |
 
@@ -162,8 +163,10 @@ limited Google access, but the audited Google directory has no dedicated model c
 | Haiku 5.5 | `claude-haiku-5-5` | Documented | Documented | Documented |
 | Opus 5 | `claude-opus-5` | Documented | Documented | Documented |
 | Opus 5.5 | `claude-opus-5-5` | Documented | Documented | Documented |
+| Opus 5.6 | `claude-opus-5-6` | Documented | Documented | Documented |
 | Sonnet 5 | `claude-sonnet-5` | Documented | Documented | Documented |
 | Sonnet 5.5 | `claude-sonnet-5-5` | Documented | Documented | Documented |
+| Sonnet 5.6 | `claude-sonnet-5-6` | Documented | Documented | Documented |
 | Fable 5 | `claude-fable-5` | Documented | Documented | Documented |
 | Fable 5.1 | `claude-fable-5-1` | Documented | Documented | Documented |
 | Fable 5.2 | `claude-fable-5-2` | Documented | Documented | Documented |
@@ -171,8 +174,8 @@ limited Google access, but the audited Google directory has no dedicated model c
 | Mythos 5.1 | `claude-mythos-5-1` | Documented, gated | Limited announcement | Documented, gated (not Mantle) |
 | Mythos 5.2 | `claude-mythos-5-2` | Documented, gated | Limited announcement | Documented, gated |
 
-The audit found **29 corroborated native model/platform pairs** (11 Claude API +
-8 Vertex + 10 Bedrock runtime), **3 limited-access Mythos/Google announcements** and
+The audit found **35 corroborated native model/platform pairs** (13 Claude API +
+10 Vertex + 12 Bedrock runtime), **3 limited-access Mythos/Google announcements** and
 **1 explicitly unsupported Mythos 5/Converse pair**. These are not implemented
 or live-tested successes. All documented rows still require model access for your
 account and chosen endpoint. An absent Google card proves neither unavailability
@@ -205,8 +208,10 @@ For regional profiles, regions and access requirements, follow the linked card.
 | [Haiku 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-5-5.html) | `anthropic.claude-haiku-5-5` | `global.anthropic.claude-haiku-5-5` |
 | [Opus 5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5.html) | `anthropic.claude-opus-5` | `global.anthropic.claude-opus-5` |
 | [Opus 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-5.html) | `anthropic.claude-opus-5-5` | `global.anthropic.claude-opus-5-5` |
+| [Opus 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-opus-5-6.html) | `anthropic.claude-opus-5-6` | `global.anthropic.claude-opus-5-6` |
 | [Sonnet 5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5.html) | `anthropic.claude-sonnet-5` | `global.anthropic.claude-sonnet-5` |
 | [Sonnet 5.5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-5.html) | `anthropic.claude-sonnet-5-5` | `global.anthropic.claude-sonnet-5-5` |
+| [Sonnet 5.6](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-sonnet-5-6.html) | `anthropic.claude-sonnet-5-6` | `global.anthropic.claude-sonnet-5-6` |
 | [Fable 5](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-fable-5.html) | `anthropic.claude-fable-5` | `global.anthropic.claude-fable-5` |
 | [Fable 5.1](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-fable-5-1.html) | `anthropic.claude-fable-5-1` | `global.anthropic.claude-fable-5-1` |
 | [Fable 5.2](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-fable-5-2.html) | `anthropic.claude-fable-5-2` | `global.anthropic.claude-fable-5-2` |
@@ -230,7 +235,8 @@ checked revision.
   `constraints/vertexai.allowedModels` can also restrict access to Claude models.
 - **Bedrock:** this client has no native JSON-schema structured-output wiring.
   The audited Haiku 5.5, Opus 5/5.5 and Sonnet 5/5.5 cards explicitly mark
-  structured outputs unsupported; the Fable/Mythos cards do not document them.
+  structured outputs unsupported; the Opus 5.6 and Sonnet 5.6 cards mark them
+  supported; the Fable/Mythos cards do not document them.
   Missing documentation is not the same as an explicit exclusion.
 - **Compatible hosts:** OpenAI-compatible endpoints fronting Claude may ignore
   `response_format.json_schema`. Docker Agent [repeats the schema in the prompt](https://github.com/docker/docker-agent/blob/49e4ca657fd454e9d46ea258e8cf61c517df9aab/pkg/model/provider/openai/claude_structured_output.go)
@@ -248,7 +254,9 @@ checked revision.
   API prices. Confirm the intermediary's contract before depending on these features.
 
 Access prerequisites are separate from integration support. AWS Fable/Mythos
-cards require data-retention opt-ins (`aws_review` or `provider_data_share`).
+cards require data-retention opt-ins (`aws_review` or `provider_data_share`);
+the Opus 5.6 card requires `aws_review` unless your account is approved for zero
+data retention.
 [Google Fable 5.1](https://docs.cloud.google.com/gemini-enterprise-agent-platform/models/partner-models/claude/fable-5-1)
 requires the Advanced AI Safety Addendum, per-location model enablement and
 prompt-response sharing. Anthropic's Vertex documentation describes Cyber
@@ -261,15 +269,23 @@ Anthropic accepts either an integer token budget or a string effort value. When 
 
 ### Claude 5.x models
 
-Docker Agent recognizes eleven Claude 5.x models by ID: `claude-haiku-5-5`, `claude-opus-5`, `claude-opus-5-5`, `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-fable-5`, `claude-fable-5-1`, `claude-fable-5-2`, `claude-mythos-5`, `claude-mythos-5-1` and `claude-mythos-5-2`. Bedrock (`us.anthropic.…`) and Vertex (`…@date`) spellings are recognized too. For these models:
+Docker Agent recognizes thirteen Claude 5.x models by ID: `claude-haiku-5-5`, `claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-sonnet-5`, `claude-sonnet-5-5`, `claude-sonnet-5-6`, `claude-fable-5`, `claude-fable-5-1`, `claude-fable-5-2`, `claude-mythos-5`, `claude-mythos-5-1` and `claude-mythos-5-2`. Bedrock (`us.anthropic.…`) and Vertex (`…@date`) spellings are recognized too. For these models:
 
 - Thinking is adaptive by default and accepts every effort level: `low`, `medium`, `high`, `xhigh` and `max`.
-- With `thinking_budget` unset, Haiku 5.5, Opus 5.5, Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.2 are sent explicit adaptive thinking (summarized display, no effort) so the server can check replayed thinking blocks; the other five keep their API default.
+- With `thinking_budget` unset, Haiku 5.5, Opus 5.5/5.6, Sonnet 5.5/5.6, Fable 5.1/5.2 and Mythos 5.2 are sent explicit adaptive thinking (summarized display, no effort) so the server can check replayed thinking blocks; the other five keep their API default.
 - An integer token budget becomes adaptive thinking with the model's default effort; `max_tokens` is not raised.
 - `temperature`, `top_p` and `top_k` are never sent.
-- `thinking_budget: none` (or `0`) sends `thinking: disabled` on Haiku 5.5, Opus 5 and Sonnet 5. The other eight cannot disable thinking: they get adaptive thinking with `low` effort, and Docker Agent logs a warning at startup.
+- `thinking_budget: none` (or `0`) sends `thinking: disabled` on Haiku 5.5, Opus 5 and Sonnet 5. The other ten cannot disable thinking: they get adaptive thinking with `low` effort, and Docker Agent logs a warning at startup.
 - Server-side `fallbacks` work with these models on the Claude API, except Haiku 5.5, which has none (see [Server-Side Fallbacks](#server-side-fallbacks)).
 - A request that ends on an assistant message (a response prefill) is rejected before it is sent. Tool-mode structured output therefore fails after the first plain-text answer instead of retrying with a reminder.
+
+When moving to Opus 5.6 or Sonnet 5.6:
+
+- With no effort configured, both run at `medium`. Sonnet 5.5 defaults to `high`; set `thinking_budget: high` to keep that level.
+- Thinking summaries arrive only when the reasoning ends, so the display can pause on long reasoning.
+- Opus 5.6 requires 30-day data retention unless Anthropic made your organization eligible for zero data retention; other requests are rejected.
+
+See the [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) and [Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide) migration guides.
 
 Other Claude IDs keep the existing name-based rules.
 
@@ -537,7 +553,8 @@ but Docker Agent's Vertex client rejects `native_compaction` at construction:
 **not integrated**, not unsupported by Google. AWS documents
 [both compaction mechanisms as requiring InvokeModel, not Converse](https://docs.aws.amazon.com/bedrock/latest/userguide/claude-messages-compaction.html);
 Docker Agent uses `ConverseStream`, so it has no Bedrock compaction path.
-Summarization uses the conversation model and charges its normal rates. Compaction usage is read from `usage.iterations`. An incomplete, unsigned
+Summarization uses the conversation model and charges its normal rates. Compaction usage is read from `usage.iterations`. The request allows 16,000 output tokens, or 64,000 at `xhigh` or `max` effort,
+because thinking counts toward that limit. An incomplete, unsigned
 or failed response never replaces the stored history. Compact before exceeding
 the model's context window.
 
@@ -571,7 +588,7 @@ changed since:
   declared at the end of `tools` with `defer_loading: true` and surfaced by a
   `tool_addition`;
 - an effort change becomes a per-message `output_config.effort` on Claude
-  Opus 5, Fable 5.1/5.2 and Mythos 5.1/5.2;
+  Opus 5/5.5/5.6, Sonnet 5.6, Fable 5.1/5.2 and Mythos 5.1/5.2;
 - per-call system extras (environment information, prompt files and hook
   reminders) become text-only, turn-scoped system messages. They remain in
   history verbatim but stop applying at the next user turn. If the prompt ends
@@ -597,9 +614,10 @@ Docker Agent attaches the `mid-conversation-tool-changes-2026-07-01`,
 that actually carry a tool change, a per-message effort or a turn-scoped
 reminder.
 
-Supported on Claude Opus 4.8, Opus 5, Fable 5/5.1/5.2 and Mythos 5/5.1/5.2
-(and their server-side fallbacks); Sonnet 5 and older models are
-rejected at configuration time. Fallback models must also support the request's per-message effort features. The option requires the Beta Messages API.
+Supported on Claude Opus 4.8, Opus 5/5.5/5.6, Sonnet 5.6, Fable 5/5.1/5.2 and
+Mythos 5/5.1/5.2 (and their server-side fallbacks); other models are rejected at
+configuration time. That includes Sonnet 5.5 and Haiku 5.5, which
+[might ignore a system message that follows a tool result](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages#relay-input-in-the-user-turn). Fallback models must also support the request's per-message effort features. The option requires the Beta Messages API.
 
 ## Thinking Display
 
@@ -619,7 +637,7 @@ Valid values:
 
 - `summarized`: thinking blocks are returned with summarized thinking text (Docker Agent's default for adaptive/effort-based budgets).
 - `display`: thinking blocks are returned for display. Only accepted by pre-4.6 token-thinking models (e.g. Haiku 4.5); models from the adaptive-thinking generation onward (Opus/Sonnet 4.6+, Sonnet 5, Fable 5) reject it, and Docker Agent fails fast with a configuration error instead of sending a request the API would refuse.
-- `updates`: short progress updates between tool calls, with reasoning text omitted. Available on Fable 5/5.1/5.2 and Mythos 5.1/5.2; automatically enables `thinking-display-updates-2026-08-18`. No explicit budget is required, and an unset effort keeps the model default. Other models (including configured fallbacks) are rejected locally.
+- `updates`: short progress updates between tool calls, with reasoning text omitted. Available on Opus 5.5/5.6, Sonnet 5.5/5.6, Fable 5/5.1/5.2 and Mythos 5.1/5.2; automatically enables `thinking-display-updates-2026-08-18`. No explicit budget is required, and an unset effort keeps the model default. Other models (including configured fallbacks) are rejected locally.
 - `omitted`: thinking blocks are returned with an empty thinking field; the signature is still returned for multi-turn continuity. Useful to reduce time-to-first-text-token when streaming.
 
 Note: `thinking_display` applies to both `thinking_budget` with token counts and adaptive/effort-based budgets. For token-count budgets no default is applied (the API already defaults to `summarized`). Full thinking tokens are billed regardless of the `thinking_display` value.
@@ -646,8 +664,8 @@ loop the next request continues, and thinking is on, the API needs its original 
 thinking: Docker Agent refuses the request with an error instead, and a new user
 turn starts a fresh loop.
 
-On Claude models whose server checks thinking prefixes (Haiku 5.5, Opus 5.5,
-Sonnet 5.5, Fable 5.1/5.2 and Mythos 5.2), Docker Agent defaults to
+On Claude models whose server checks thinking prefixes (Haiku 5.5, Opus 5.5/5.6,
+Sonnet 5.5/5.6, Fable 5.1/5.2 and Mythos 5.2), Docker Agent defaults to
 `thinking.block_binding.prefix_mismatch_behavior: drop_block`: when earlier
 history changes, the API drops invalidated thinking instead of rejecting the
 request. Dropped blocks are reported in logs. Docker Agent does not default to
@@ -676,6 +694,19 @@ an agent's toolset are ignored because model configurations can be shared.
 - The eligibility check is conservative (for example, regex patterns and recursive
   references are left non-strict). Limits cover 20 strict tools, 24 optional
   parameters and 16 union parameters, including a configured JSON output schema.
+- Opus 5.6 and Sonnet 5.6 accept 256 strict tools, with no limit on optional or
+  union parameters. The earlier limits still apply when `fallbacks` is
+  `default` or lists an earlier model.
+- Opus 5.6 and Sonnet 5.6 reject most keywords outside JSON Schema, such as
+  `nullable` or `x-order`, so tools that use them count as incompatible. Write
+  `type: [string, "null"]` instead of `nullable: true`.
+
+On Opus 5.6 and Sonnet 5.6, strict arguments or JSON output might never match
+the schema, and the response then stops with [`schema_enforcement_failed`](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/output-that-never-matches).
+Docker Agent discards that response, runs none of its tool calls and sends the
+request again, within the agent's `fallback.retries` (2 by default). Anthropic
+bills each attempt. If every attempt fails, check that the prompt and the schema
+ask for the same keys and values.
 
 Strict arguments are separate from structured JSON responses. Normal requests
 without `strict_tools` retain their existing tool schema representation.

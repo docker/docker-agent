@@ -81,14 +81,10 @@ func checksThinkingPrefix(model string) bool {
 }
 
 func rejectsSampling(model string) bool {
-	if _, ok := modelinfo.LookupClaude5(model); ok {
-		return true
-	}
-	m, ok := parseClaudeModel(model)
-	return ok && (m.atLeast("opus", 4, 7) || m.atLeast("sonnet", 5, 0) || m.atLeast("haiku", 5, 0) || m.family == "fable" || m.family == "mythos")
+	return modelinfo.RejectsSampling(model)
 }
 
 func supportsProgressUpdates(model string) bool {
 	m, ok := parseClaudeModel(model)
-	return ok && (m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 1))
+	return ok && (m.atLeast("opus", 5, 5) || m.atLeast("sonnet", 5, 5) || m.atLeast("fable", 5, 0) || m.atLeast("mythos", 5, 1))
 }

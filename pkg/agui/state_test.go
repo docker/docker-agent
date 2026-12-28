@@ -911,7 +911,7 @@ func TestState_FailedFlushKeepsTheChange(t *testing.T) {
 			tr.state = state
 
 			var failed []events.EventType
-			handler, err := routeHandler(RunOptions{AuthToken: token}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, func(c echo.Context) error {
+			handler, err := routeHandler(RunOptions{AuthToken: token}, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}, headerUse{}, func(c echo.Context) error {
 				w := openStream(c)
 				for _, ev := range tr.interrupt(nil) {
 					if deliver(t.Context(), w, tr, ev) != nil {

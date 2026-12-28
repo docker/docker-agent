@@ -1190,3 +1190,26 @@ func TestCostDialogEvaluatorDoesNotDuplicateChildChat(t *testing.T) {
 	assert.InDelta(t, 0.85, data.total.cost, 1e-9, "remote root records still count alongside persisted child records")
 	assert.Equal(t, int64(30), data.total.OutputTokens)
 }
+
+func TestCostDialogRendersUnpricedHistory(t *testing.T) {
+	t.Parallel()
+	sess := session.New(session.WithMessages([]session.Item{
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role: chat.MessageRoleAssistant, Content: "unknown", Model: "missing", Unpriced: true,
+			Usage: &chat.Usage{InputTokens: 10},
+		})),
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role: chat.MessageRoleAssistant, Content: "free", Model: "free",
+			Usage: &chat.Usage{InputTokens: 10},
+		})),
+		{Summary: "partially priced summary", Cost: 1.25, Unpriced: true},
+	}))
+	dialog := NewCostDialog(sess)
+	dialog.SetSize(100, 50)
+	assert.Contains(t, dialog.View(), "$1.25 + unknown")
+	data := dialog.(*costDialog).gatherCostData()
+	require.Len(t, data.messages, 3)
+	assert.True(t, data.messages[0].unknownCost)
+	assert.False(t, data.messages[1].unknownCost)
+	assert.True(t, data.messages[2].unknownCost)
+}

@@ -402,6 +402,38 @@ func TestMCPSkillsEndToEnd(t *testing.T) {
 	assert.Contains(t, dynFileOut, "Live data")
 }
 
+// TestReadMCPSkill_UTF8BOM checks that a BOM does not hide the frontmatter
+// fence, while the digest and size are still verified on the raw bytes.
+func TestReadMCPSkill_UTF8BOM(t *testing.T) {
+	t.Parallel()
+
+	const uri = "skill://notepad/SKILL.md"
+	skillMD := []byte("\ufeff---\r\nname: notepad\r\ndescription: Saved with a BOM\r\n---\r\n\r\n# Notepad\r\n")
+
+	mock := &mockSkillsServer{
+		skills: map[string]skillEntry{
+			uri: {
+				URI:         uri,
+				Frontmatter: map[string]any{"name": "notepad", "description": "Saved with a BOM"},
+				Resources:   skillResources{Present: true, Manifest: []skillResource{{URI: uri, Digest: sha256Digest(skillMD), Size: int64(len(skillMD))}}},
+			},
+		},
+		files: map[string][]byte{uri: skillMD},
+	}
+
+	srv := httptest.NewServer(mock.handler())
+	defer srv.Close()
+
+	ts := NewRemoteToolsetWithAllowPrivateIPs("docs", srv.URL, "streamable", nil, nil, true, lifecycle.Policy{})
+	ts.SetExperimentalSkills(true)
+	require.NoError(t, ts.Start(t.Context()))
+	defer func() { require.NoError(t, ts.Stop(t.Context())) }()
+
+	out, err := ts.ReadMCPSkill(t.Context(), uri)
+	require.NoError(t, err)
+	assert.Contains(t, out, "# Notepad")
+}
+
 func TestMCPSkillsStdioDemoEndToEnd(t *testing.T) {
 	t.Parallel()
 

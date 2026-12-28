@@ -51,3 +51,17 @@ func (a *Agent) DisposableToolSets() []tools.ToolSet {
 	}
 	return result
 }
+
+type bestEffortToolsKey struct{}
+
+// WithBestEffortTools makes ForWorkingDir skip the toolsets it cannot create
+// and record a warning, as the initial load does.
+func WithBestEffortTools(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bestEffortToolsKey{}, true)
+}
+
+// BestEffortTools reports whether ctx was marked by WithBestEffortTools.
+func BestEffortTools(ctx context.Context) bool {
+	ok, _ := ctx.Value(bestEffortToolsKey{}).(bool)
+	return ok
+}

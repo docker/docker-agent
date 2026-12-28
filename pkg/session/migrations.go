@@ -545,6 +545,12 @@ func getAllMigrations() []Migration {
 				UPDATE sessions SET title_source = 'manual' WHERE TRIM(title) != '';
 			`,
 		},
+		{
+			ID:          35,
+			Name:        "035_add_unpriced_session_items",
+			Description: "Distinguish unpriced compaction summaries from known zero cost",
+			UpSQL:       `ALTER TABLE session_items ADD COLUMN unpriced BOOLEAN NOT NULL DEFAULT 0`,
+		},
 	}
 }
 

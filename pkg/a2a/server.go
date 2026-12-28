@@ -158,6 +158,10 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return fmt.Errorf("failed to create A2A server: %w", err)
 	}
 
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp.IP.IsLoopback() && options.AuthToken == "" {
+		e.Server.Handler = httpsec.LoopbackHost(e)
+	}
+
 	// Stop serving when ctx is canceled so Run returns and the deferred
 	// cleanups (session store, tool sets) release their resources.
 	stop := context.AfterFunc(ctx, func() {

@@ -90,6 +90,16 @@ $ curl -N http://127.0.0.1:8083/v1/chat/completions \
     }'
 ```
 
+### Finish Reason
+
+For a successful run, `finish_reason` is `length` when the final model response in
+the main conversation was cut short by a limit, such as its output token limit or
+the context window, and `stop` otherwise. An agent that takes over the
+conversation, for example through a handoff, counts. A sub-agent that runs a
+delegated task in its own session doesn't. This applies to both regular and
+streaming responses. If the run fails, a streaming response reports an error and
+ends with `finish_reason: "error"`, while a regular request returns HTTP 500.
+
 ### Drive it from the OpenAI Python SDK
 
 Because the wire format is OpenAI-compatible, point any OpenAI client at the
@@ -168,6 +178,12 @@ $ docker agent serve chat agent.yaml --api-key-env CHAT_BEARER_TOKEN
 Clients must then send an `Authorization: Bearer <token>` header on every
 request to `/v1/*`. Both `/v1/models` and `/v1/chat/completions` are
 protected once a key is set.
+
+Unauthenticated loopback TCP listeners accept only `localhost` and loopback IP
+addresses (such as `127.0.0.1` or `[::1]`) in the `Host` header to prevent DNS
+rebinding, returning `403 Forbidden` for any other host. If a reverse proxy
+forwards requests to an unauthenticated loopback listener, configure it to send
+a loopback `Host` header or enable `--api-key` or `--api-key-env`.
 
 > [!WARNING]
 > **Public exposure**

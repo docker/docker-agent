@@ -156,7 +156,7 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 				// Stored arguments precede input transforms; replaying them can leak redacted input.
 				title := cmp.Or(chat.SanitizeDisplayName(state.definition.Annotations.Title), chat.SanitizeDisplayName(state.call.Function.Name), "Tool call")
 				update := acp.StartToolCall(state.id, title,
-					func(call *acp.SessionUpdateToolCall) { call.Meta = toolNameMeta(state.call.Function.Name) },
+					withValidStartName(state.call.Function.Name),
 					acp.WithStartKind(determineToolKind(state.call.Function.Name, state.definition)),
 					acp.WithStartStatus(historicalStatus(state.result)))
 				if state.result == nil {
@@ -173,7 +173,7 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 			if state == nil {
 				update = acp.StartToolCall(acp.ToolCallId(uuid.NewV4().String()), "Tool call", acp.WithStartStatus(historicalStatus(msg)), acp.WithStartContent(content))
 			} else {
-				update = acp.UpdateToolCall(state.id, func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(state.call.Function.Name) }, acp.WithUpdateStatus(historicalStatus(msg)), acp.WithUpdateContent(content))
+				update = acp.UpdateToolCall(state.id, withValidUpdateName(state.call.Function.Name), acp.WithUpdateStatus(historicalStatus(msg)), acp.WithUpdateContent(content))
 			}
 			// Stored tool attachments have not passed the text-output transform contract.
 			if err := a.sendReplayUpdate(ctx, s.id, update); err != nil {

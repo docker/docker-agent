@@ -204,6 +204,8 @@ Streaming deltas (`agent_choice`, `agent_choice_reasoning`, `partial_tool_call` 
 
 The `stream_stopped` event may include `finish_reason` with the terminal model result (such as `stop`, `length`, or `refusal`), even when that response has no content or usage. Its stream-level `reason` is `max_iterations` when execution stops at the iteration cap. These describe the root or sub-session identified by `session_id`; consumers should not combine child outcomes with the root result. Stream-stop delivery precedes session-end hooks, so draining the stream to closure remains the completion barrier.
 
+`stream_started`, `stream_stopped`, `agent_choice`, `agent_choice_reasoning`, `agent_choice_reasoning_reset` and `message_added` events may carry an optional `stream_id` that identifies the stream that produced them. When a remote nested agent's replies share a session with their parent, clients can use it to complete only the replies that belong to the stream that stopped. Events without a `stream_id` keep the previous behavior.
+
 Event types include:
 
 - `stream_started` / `stream_stopped` — Agent execution lifecycle

@@ -112,12 +112,13 @@ export interface Item {
   summary?: string;
   first_kept_entry?: number;
   cost?: number;
+  unpriced?: boolean;
   model?: string;
   usage?: Usage;
   compaction?: CompactionResult;
 }
 
-/** Go: pkg/session/session.go PermissionsConfig */
+/** Go: pkg/session/safety_policy.go PermissionsConfig */
 export interface PermissionsConfig {
   allow?: string[];
   ask?: string[];
@@ -158,7 +159,7 @@ export interface RoutingDecision {
   created_at: string;
 }
 
-/** Go: pkg/session/session.go SafetyPolicy */
+/** Go: pkg/session/safety_policy.go SafetyPolicy */
 export type SafetyPolicy =
   | 'strict'
   | 'balanced'

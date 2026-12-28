@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -239,6 +240,10 @@ func (r *Runner) loadEvalSessions(ctx context.Context) ([]InputSession, error) {
 		})
 	}
 
+	if len(r.Only) > 0 && len(evals) == 0 {
+		return nil, fmt.Errorf("no evaluation in %s matches --only %s", r.EvalsDir, strings.Join(r.Only, ", "))
+	}
+
 	// Sort by duration (longest first) to avoid long tail
 	slices.SortFunc(evals, func(a, b InputSession) int {
 		return cmp.Compare(b.Duration(), a.Duration())
@@ -359,9 +364,12 @@ func (r *Runner) runSingleEval(ctx context.Context, evalSess *InputSession) (Res
 		return result, fmt.Errorf("building eval image: %w", err)
 	}
 
-	events, err := r.runDockerAgentInContainer(ctx, imageID, userMessages, evals.Setup)
-	if err != nil {
-		return result, fmt.Errorf("running docker agent in container: %w", err)
+	events, runErr := r.runDockerAgentInContainer(ctx, imageID, userMessages, evals.Setup)
+	if runErr != nil {
+		runErr = fmt.Errorf("running docker agent in container: %w", runErr)
+	}
+	if len(events) == 0 {
+		return result, runErr
 	}
 
 	response, cost, outputTokens, actualToolCalls := parseContainerEvents(events)
@@ -372,13 +380,26 @@ func (r *Runner) runSingleEval(ctx context.Context, evalSess *InputSession) (Res
 	result.Size = getResponseSize(result.Response)
 
 	// Build session from events for database storage
+	if runErr != nil {
+		userMessages = userMessages[:min(len(userMessages), askedQuestions(events))]
+	}
 	result.Session = SessionFromEvents(events, title, userMessages)
 	result.Session.InputID = evalSess.InputID
 	result.Session.Evals = evals
+	// Sub-agents and compactions have a cost, but no message in this session.
+	if rest := cost - result.Session.TotalCost(); rest > 1e-9 {
+		result.Session.AddAuxiliaryUsage(&session.AuxiliaryUsage{ID: "eval", Purpose: "sub-agents and compactions", Cost: &rest})
+	}
+	result.Session.Cost = cost
 
 	// Re-apply the display title in case a session_title event overrode it.
 	// This ensures repeated evals retain their '#N' suffix in stored sessions.
 	result.Session.SetTitle(title)
+
+	// A partial answer is worth reporting, not scoring.
+	if runErr != nil {
+		return result, runErr
+	}
 
 	if len(expectedToolCalls) > 0 || len(actualToolCalls) > 0 {
 		result.ToolCallsScore = toolCallF1Score(expectedToolCalls, actualToolCalls)
@@ -497,6 +518,8 @@ func (r *Runner) runDockerAgentInContainer(ctx context.Context, imageID string, 
 	args = append(args, questions...)
 
 	containerRuntime := r.containerRuntimeOrDefault()
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
 	cmd := exec.CommandContext(ctx, containerRuntime, args...)
 	cmd.Env = append(os.Environ(), env...)
 	// On cancellation send SIGINT instead of the default SIGKILL: the
@@ -541,20 +564,24 @@ func (r *Runner) runDockerAgentInContainer(ctx context.Context, imageID string, 
 		events = append(events, event)
 	}
 
-	if err := scanner.Err(); err != nil {
-		slog.WarnContext(ctx, "Error reading container output", "error", err)
+	readErr := scanner.Err()
+	if readErr != nil {
+		stop()
+		_ = stdout.Close() // the container cannot end while its output is full
 	}
 
 	waitErr := cmd.Wait()
-	if waitErr != nil {
-		slog.DebugContext(ctx, "Container exited with error", "stderr", stderrBuf.String(), "error", waitErr)
+	if readErr != nil {
+		return events, fmt.Errorf("reading container output: %w", readErr)
+	}
+	stderrStr := strings.TrimSpace(stderrBuf.String())
+	// With ErrWaitDelay the container succeeded; only a leftover process kept stderr open.
+	if waitErr != nil && (ctx.Err() != nil || !errors.Is(waitErr, exec.ErrWaitDelay)) {
+		slog.DebugContext(ctx, "Container exited with error", "stderr", stderrStr, "error", waitErr)
+		return events, fmt.Errorf("container failed: %w (stderr: %s)", waitErr, stderrStr)
 	}
 
 	if len(events) == 0 {
-		stderrStr := strings.TrimSpace(stderrBuf.String())
-		if waitErr != nil {
-			return nil, fmt.Errorf("container failed: %w (stderr: %s)", waitErr, stderrStr)
-		}
 		if stderrStr != "" {
 			return nil, fmt.Errorf("no events received from container (stderr: %s)", stderrStr)
 		}
@@ -564,8 +591,33 @@ func (r *Runner) runDockerAgentInContainer(ctx context.Context, imageID string, 
 	return events, nil
 }
 
+// askedQuestions counts the questions sent before the run failed. Each one starts
+// the main session again, except when the failure comes first.
+func askedQuestions(events []map[string]any) int {
+	var root string
+	asked, answered := 0, true
+	for _, event := range events {
+		id, _ := event["session_id"].(string)
+		if id == "" || id != cmp.Or(root, id) {
+			continue
+		}
+		switch event["type"] {
+		case "stream_started":
+			root = id
+			asked, answered = asked+1, false
+		case "stream_stopped":
+			answered = event["reason"] != "error" && event["reason"] != "canceled"
+		}
+	}
+	if answered {
+		asked++
+	}
+	return asked
+}
+
 func parseContainerEvents(events []map[string]any) (response string, cost float64, outputTokens int64, toolCalls []string) {
 	var responseBuf strings.Builder
+	costs := map[string]float64{} // running total of each session, sub-agents included
 	outputs := acceptedStructuredOutputs(events)
 	for _, event := range events {
 		eventType, _ := event["type"].(string)
@@ -585,8 +637,11 @@ func parseContainerEvents(events []map[string]any) (response string, cost float6
 			}
 		case "token_usage":
 			if usage, ok := event["usage"].(map[string]any); ok {
-				if c, ok := usage["cost"].(float64); ok {
-					cost = c
+				// Usage without a session is RAG indexing, which is not part of the answer.
+				sessionID, _ := event["session_id"].(string)
+				if c, ok := usage["cost"].(float64); ok && sessionID != "" {
+					cost += c - costs[sessionID]
+					costs[sessionID] = c
 				}
 				if snapshotOnly, _ := usage["snapshot_only"].(bool); !snapshotOnly {
 					if tokens, ok := usage["output_tokens"].(float64); ok {
@@ -689,11 +744,17 @@ func getToolCallInfo(event map[string]any) (name, args string) {
 	return name, args
 }
 
-// matchesAnyPattern returns true if the name contains any of the patterns (case-insensitive).
+// matchesAnyPattern returns true if the name contains any of the patterns, or
+// matches one as a file pattern like "auth*" (case-insensitive).
 func matchesAnyPattern(name string, patterns []string) bool {
 	nameLower := strings.ToLower(name)
 	return slices.ContainsFunc(patterns, func(pattern string) bool {
-		return strings.Contains(nameLower, strings.ToLower(pattern))
+		pattern = strings.ToLower(pattern)
+		if strings.ContainsAny(pattern, "*?[") {
+			matched, _ := path.Match(pattern, nameLower)
+			return matched
+		}
+		return strings.Contains(nameLower, pattern)
 	})
 }
 

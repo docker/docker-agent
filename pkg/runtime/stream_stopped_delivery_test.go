@@ -54,8 +54,18 @@ func TestRunStream_StreamStoppedDeliveredUnderSlowConsumer(t *testing.T) {
 		}
 
 		var stoppedCount, stoppedIdx int
+		var streamID string
 		for i, ev := range events {
-			if _, ok := ev.(*StreamStoppedEvent); ok {
+			switch event := ev.(type) {
+			case *StreamStartedEvent:
+				require.NotEmpty(t, event.StreamID)
+				streamID = event.StreamID
+			case *AgentChoiceEvent:
+				require.Equal(t, streamID, event.StreamID)
+			case *MessageAddedEvent:
+				require.Equal(t, streamID, event.StreamID)
+			case *StreamStoppedEvent:
+				require.Equal(t, streamID, event.StreamID)
 				stoppedCount++
 				stoppedIdx = i
 			}
@@ -84,7 +94,7 @@ func TestLocalRuntime_FinalizeEventChannelDeliversStreamStoppedToSlowButAliveCon
 
 		done := make(chan struct{})
 		go func() {
-			rt.finalizeEventChannel(t.Context(), sess, turnEndReasonNormal, "", parent, events)
+			rt.finalizeEventChannel(t.Context(), sess, "test-stream", turnEndReasonNormal, "", parent, events)
 			close(done)
 		}()
 

@@ -810,6 +810,7 @@ func (c *Client) AddSummary(ctx context.Context, sessionID string, item session.
 		Tokens:         item.FirstKeptEntry,
 		FirstKeptEntry: item.FirstKeptEntry,
 		Cost:           item.Cost,
+		Unpriced:       item.Unpriced,
 		Model:          item.Model,
 		Usage:          item.Usage,
 	}

@@ -1,7 +1,9 @@
 package bedrock
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"reflect"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/document"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime/types"
+	smithydocument "github.com/aws/smithy-go/document"
 
 	"github.com/docker/docker-agent/pkg/chat"
 )
@@ -252,14 +255,14 @@ func toContentBlocks(blocks []nativeBlock) ([]types.ContentBlock, bool) {
 			out = append(out, &types.ContentBlockMemberText{Value: b.Text})
 		case "tool_use":
 			var input map[string]any
-			if err := json.Unmarshal(b.Input, &input); err != nil {
+			if err := decodeJSON(b.Input, &input); err != nil {
 				return nil, false
 			}
 			if input == nil {
 				input = map[string]any{}
 			}
 			out = append(out, &types.ContentBlockMemberToolUse{
-				Value: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: document.NewLazyDocument(input)},
+				Value: types.ToolUseBlock{ToolUseId: new(b.ID), Name: new(b.Name), Input: toolInputDocument(input)},
 			})
 		default:
 			return nil, false
@@ -300,7 +303,7 @@ func sameJSON(arguments string, input json.RawMessage) bool {
 		arguments = "{}"
 	}
 	var a, b any
-	if json.Unmarshal([]byte(arguments), &a) != nil || json.Unmarshal(input, &b) != nil {
+	if decodeJSON([]byte(arguments), &a) != nil || decodeJSON(input, &b) != nil {
 		return false
 	}
 	return reflect.DeepEqual(a, b)
@@ -326,4 +329,38 @@ func checkReplayableThinking(model string, thinks bool, messages []chat.Message)
 		}
 	}
 	return nil
+}
+
+// decodeJSON is json.Unmarshal keeping numbers as json.Number, so integers
+// above 2^53 are not rounded.
+func decodeJSON(data []byte, v any) error {
+	if !json.Valid(data) {
+		return errors.New("invalid JSON")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	return dec.Decode(v)
+}
+
+// toolInputDocument builds the document for a decoded tool_use input.
+func toolInputDocument(input map[string]any) document.Interface {
+	return document.NewLazyDocument(documentValue(input))
+}
+
+// documentValue replaces each json.Number with the SDK's number type: the
+// document encoder would send a json.Number as a string.
+func documentValue(v any) any {
+	switch v := v.(type) {
+	case json.Number:
+		return smithydocument.Number(v)
+	case map[string]any:
+		for k, e := range v {
+			v[k] = documentValue(e)
+		}
+	case []any:
+		for i, e := range v {
+			v[i] = documentValue(e)
+		}
+	}
+	return v
 }

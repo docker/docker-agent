@@ -273,20 +273,9 @@ type LocalRuntime struct {
 	managedOAuth              bool
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
-	directElicitation         tools.ElicitationHandler
-	foregroundElicitationOnly bool
-	startupInfoEmitted        atomic.Bool        // Track if startup info has been emitted to avoid unnecessary duplication
-	elicitation               elicitationBridge  // Owns the per-stream events channel for outbound elicitation requests
-	elicitationWaiters        elicitationWaiters // Routes elicitation responses to the request awaiting them, keyed by ID (#3584)
-	elicitationDeclines       elicitationDeclineNotes
-
-	// elicitationSinkMu guards onElicitationRequest; elicitation requests can
-	// arrive from background-job goroutines (runCollecting) concurrently with
-	// the sink being (re)registered.
-	elicitationSinkMu    sync.RWMutex
-	onElicitationRequest func(Event)
-	onElicitationContext func(context.Context, Event)
-	sessionStore         session.Store
+	startupInfoEmitted        atomic.Bool // Track if startup info has been emitted to avoid unnecessary duplication
+	elicitation               elicitationCoordinator
+	sessionStore              session.Store
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
 	runs session.RunStore
@@ -501,7 +490,7 @@ func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 // WithElicitationHandler handles requests synchronously instead of emitting elicitation events.
 // Non-interactive runtimes still decline; the handler must honor the request context.
 func WithElicitationHandler(handler tools.ElicitationHandler) Opt {
-	return func(r *LocalRuntime) { r.directElicitation = handler }
+	return func(r *LocalRuntime) { r.elicitation.setDirectHandler(handler) }
 }
 
 // WithResponseCacheBypass keeps the sessions bypass reports out of the
@@ -515,7 +504,7 @@ func WithResponseCacheBypass(bypass func(sessionID string) bool) Opt {
 // the elicitation sink: they are declined, with a note for the model, as when
 // no sink is registered.
 func WithForegroundElicitationOnly() Opt {
-	return func(r *LocalRuntime) { r.foregroundElicitationOnly = true }
+	return func(r *LocalRuntime) { r.elicitation.setForegroundOnly(true) }
 }
 
 // WithNonInteractive marks the runtime as headless (e.g., MCP serve mode).
@@ -915,6 +904,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	if defaultAgent.Model(ctx) == nil && !defaultAgent.HasHarness() {
 		return nil, fmt.Errorf("agent %s has no valid model", defaultAgent.Name())
 	}
+	if err := rejectHarnessHandoffs(agents); err != nil {
+		return nil, err
+	}
 
 	if r.apps != nil && r.parent == nil {
 		r.enableMCPApps()
@@ -932,6 +924,19 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
 	return r, nil
+}
+
+// rejectHarnessHandoffs refuses harness agents as handoff targets: a handoff
+// continues in the run loop, which needs a model.
+func rejectHarnessHandoffs(t *team.Team) error {
+	for _, a := range t.ReachableAgents() {
+		for _, target := range append(slices.Clone(a.Handoffs()), a.ForceHandoff()) {
+			if target != nil && target.HasHarness() {
+				return fmt.Errorf("agent %s cannot hand off to harness agent %s: list it in sub_agents instead", a.Name(), target.Name())
+			}
+		}
+	}
+	return nil
 }
 
 func (r *LocalRuntime) CurrentAgentName(context.Context) string {

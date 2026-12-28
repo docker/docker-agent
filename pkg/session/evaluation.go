@@ -55,14 +55,16 @@ func (s *Session) AddEvaluation(e *Evaluation) {
 		}
 	}
 	s.Messages = append(s.Messages, Item{Evaluation: cloneEvaluation(e)})
-	s.Cost = s.totalCostLocked()
+	s.Cost = s.persistenceCostLocked()
 }
 
-// persistenceCostLocked preserves legacy scalar costs unless evaluator items are present.
+// persistenceCostLocked preserves legacy scalar costs unless evaluator items are present,
+// and retains any unrepresented cost offset inherited across a same-ID handoff so
+// costs billed before and after handoff are both preserved.
 // The caller must hold s.mu.
 func (s *Session) persistenceCostLocked() float64 {
 	if s.hasEvaluationsLocked() {
-		return s.totalCostLocked()
+		return s.totalCostLocked() + s.inheritedCostOffset
 	}
 	return s.Cost
 }

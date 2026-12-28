@@ -584,6 +584,7 @@ export interface MCPToolsetDefinition {
   file_types?: string[];
   timeout?: number;
   max_output_bytes?: number;
+  allowed_header_origins?: string[];
   escape_html?: boolean;
   allowed_domains?: string[];
   blocked_domains?: string[];
@@ -686,6 +687,7 @@ export interface OpenAPIToolset {
   webhook_config?: WebhookToolConfig;
   timeout?: number;
   max_output_bytes?: number;
+  allowed_header_origins?: string[];
   allow_private_ips?: boolean;
 }
 
@@ -864,6 +866,7 @@ export interface RAGToolsetDefinition {
   file_types?: string[];
   timeout?: number;
   max_output_bytes?: number;
+  allowed_header_origins?: string[];
   escape_html?: boolean;
   allowed_domains?: string[];
   blocked_domains?: string[];

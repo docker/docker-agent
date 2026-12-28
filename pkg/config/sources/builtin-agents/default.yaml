@@ -4,10 +4,14 @@ metadata:
     - agentic
 
 models:
+  claude-sonnet:
+    provider: anthropic
+    model: claude-sonnet-5-6
+    thinking_budget: medium
   smart:
     first_available:
       - openai/gpt-6.1-sol
-      - anthropic/claude-sonnet-5-5
+      - claude-sonnet
       - google/gemini-4-neon
       - dmr/ai/qwen3
 

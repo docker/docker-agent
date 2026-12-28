@@ -2,9 +2,7 @@
 
 package editor
 
-import (
-	"context"
-)
+import "context"
 
 const darwinReadClipboardImageScript = `
 ObjC.import("AppKit");
@@ -34,24 +32,18 @@ const darwinReadClipboardFilesScript = `
 ObjC.import("AppKit");
 function run() {
 	var pb = $.NSPasteboard.generalPasteboard;
-	if (!pb || pb.isNil()) return "";
 	var items = pb.pasteboardItems;
 	if (!items || items.isNil()) return "";
-	var count = items.count;
-	var paths = [];
-	for (var i = 0; i < count; i++) {
-		var item = items.objectAtIndex(i);
-		if (!item || item.isNil()) continue;
-		var str = item.stringForType("public.file-url");
+	var urls = [];
+	for (var i = 0; i < items.count; i++) {
+		var str = items.objectAtIndex(i).stringForType("public.file-url");
 		if (!str || str.isNil()) continue;
 		var url = $.NSURL.URLWithString(str);
-		if (!url || url.isNil()) continue;
-		var fileUrl = url.filePathURL;
-		if (!fileUrl || fileUrl.isNil()) fileUrl = url;
-		var p = fileUrl.path;
-		if (p && !p.isNil()) paths.push(ObjC.unwrap(p));
+		if (!url || url.isNil() || !url.isFileURL) continue;
+		var file = url.filePathURL;
+		if (file && !file.isNil()) urls.push(ObjC.unwrap(file.absoluteString));
 	}
-	return paths.join("\n");
+	return urls.join("\n");
 }
 `
 
@@ -61,7 +53,7 @@ func readSystemClipboardImage(ctx context.Context) ([]byte, error) {
 
 func readSystemClipboardFiles(ctx context.Context) ([]string, error) {
 	out, err := readClipboardCommand(ctx, "osascript", "-l", "JavaScript", "-e", darwinReadClipboardFilesScript)
-	return nonEmptyTrimmedLines(string(out)), err
+	return parseURIList(string(out), true), err
 }
 
 func readSystemClipboardText(ctx context.Context) (string, error) {

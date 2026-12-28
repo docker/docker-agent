@@ -35,6 +35,7 @@ export interface ChatMessage {
   usage?: Usage;
   model?: string;
   cost?: number;
+  unpriced?: boolean;
   finish_reason?: FinishReason;
   cache_control?: boolean;
   turn_scoped?: boolean;

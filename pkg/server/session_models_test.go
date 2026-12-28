@@ -84,6 +84,13 @@ func (m *modelSwitchingRuntime) AvailableModels(_ context.Context) []modelcatalo
 	return out
 }
 
+func (m *modelSwitchingRuntime) rootModel() (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	model, ok := m.overrides["root"]
+	return model, ok
+}
+
 func (m *modelSwitchingRuntime) SetAgentModel(_ context.Context, agentName, modelRef string) error {
 	m.mu.Lock()
 	setErr := m.setErr

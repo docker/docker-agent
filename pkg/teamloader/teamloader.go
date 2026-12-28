@@ -53,7 +53,7 @@ type loadOptions struct {
 	configVersions   config.VersionRegistrar
 	newExpander      func(environment.Provider) Expander
 	codeMode         func(...tools.ToolSet) tools.ToolSet
-	toon             func(tools.ToolSet, string) tools.ToolSet
+	toon             func(tools.ToolSet, string) (tools.ToolSet, error)
 	newDeferred      func() DeferredToolSet
 	modelOpts        []options.Opt
 	strict           bool
@@ -164,6 +164,22 @@ func WithCodeMode(wrap func(toolSets ...tools.ToolSet) tools.ToolSet) Opt {
 // JSON output in the compact TOON format. Pass toon.Wrap from pkg/tools/toon.
 // Without it, configs using `toon` fail to load.
 func WithToon(wrap func(inner tools.ToolSet, spec string) tools.ToolSet) Opt {
+	return func(opts *loadOptions) error {
+		if wrap == nil {
+			opts.toon = nil
+			return nil
+		}
+		opts.toon = func(inner tools.ToolSet, spec string) (tools.ToolSet, error) {
+			return wrap(inner, spec), nil
+		}
+		return nil
+	}
+}
+
+// WithToonE is like WithToon, but accepts a wrapper that returns an error
+// (for example, toon.WrapE from pkg/tools/toon) so invalid toon specs fail
+// config loading instead of panicking.
+func WithToonE(wrap func(inner tools.ToolSet, spec string) (tools.ToolSet, error)) Opt {
 	return func(opts *loadOptions) error {
 		opts.toon = wrap
 		return nil
@@ -581,7 +597,7 @@ func LoadWithConfig(ctx context.Context, agentSource config.Source, runConfig *c
 			workspaceConfig := runConfig.Clone()
 			workspaceConfig.WorkingDir = dir
 			workspaceExpander := loadOpts.newExpander(workspaceConfig.EnvProvider())
-			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, true)
+			toolOpts, warnings, err := agentToolOptions(ctx, cfg, &agentConfig, parentDir, workspaceConfig, configName, &loadOpts, workspaceExpander, !agent.BestEffortTools(ctx))
 			if err != nil {
 				return nil, err
 			}
@@ -903,6 +919,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		return nil, nil, fmt.Errorf("workspace tool creation failed: %s", strings.Join(warnings, "; "))
 	}
 	var skillSet *skillstool.ToolSet
+	var skillToolsets []latest.Toolset
 	// A build without skill loading rejects skills before reaching tool creation.
 	if skillLoadingEnabled && agentConfig.Skills.Enabled() {
 		skillDir := runConfig.WorkingDir
@@ -932,6 +949,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 			if len(forkToolSets) > 0 {
 				skillSet.SetForkToolSets(forkToolSets)
 			}
+			skillToolsets = forkSkillToolsetConfigs(cfg, loadedSkills)
 			warnings = append(warnings, forkWarnings...)
 			agentTools = append(agentTools, skillSet)
 		}
@@ -951,7 +969,7 @@ func agentToolOptions(ctx context.Context, cfg *latest.Config, agentConfig *late
 		}
 	}
 
-	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...))
+	toolOpts = append(toolOpts, agent.WithToolSets(agentTools...), agent.WithOwnedToolSets(registry.created...), agent.WithToolsetConfigs(slices.Concat(agentConfig.Toolsets, skillToolsets)))
 	return toolOpts, warnings, nil
 }
 
@@ -1102,6 +1120,23 @@ func overrideWithInlineSkills(loaded, inline []skills.Skill) []skills.Skill {
 	return append(merged, inline...)
 }
 
+// forkSkillToolsetConfigs returns the configs of the toolsets forkSkillToolSets
+// builds, for callers that inspect what an agent's toolsets are configured with.
+func forkSkillToolsetConfigs(cfg *latest.Config, loadedSkills []skills.Skill) []latest.Toolset {
+	var configs []latest.Toolset
+	for i := range loadedSkills {
+		if !loadedSkills[i].IsFork() {
+			continue
+		}
+		for _, ref := range loadedSkills[i].Toolsets {
+			if toolset, ok := cfg.Toolsets[ref]; ok {
+				configs = append(configs, toolset)
+			}
+		}
+	}
+	return configs
+}
+
 // forkSkillToolSets builds, for each fork skill that declares toolsets, the
 // list of toolsets to expose while the skill runs in its sub-session. Toolset
 // names are resolved against the top-level `toolsets` section and instantiated
@@ -1180,7 +1215,7 @@ func (o *loadOptions) withToon(inner tools.ToolSet, spec string) (tools.ToolSet,
 	if o.toon == nil {
 		return nil, errors.New("toolset toon needs teamloader.WithToon (e.g. toon.Wrap from pkg/tools/toon)")
 	}
-	return o.toon(inner, spec), nil
+	return o.toon(inner, spec)
 }
 
 // filterSkillsByName returns the subset of skills whose Name matches one of

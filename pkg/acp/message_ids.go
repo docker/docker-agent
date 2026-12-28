@@ -20,13 +20,14 @@ func messageDisplayID(owner, logical, channel string) string {
 }
 
 func withMessageID(update acp.SessionUpdate, id string) acp.SessionUpdate {
+	msgID := acp.MessageId(id)
 	switch {
 	case update.UserMessageChunk != nil:
-		update.UserMessageChunk.MessageId = &id
+		update.UserMessageChunk.MessageId = &msgID
 	case update.AgentMessageChunk != nil:
-		update.AgentMessageChunk.MessageId = &id
+		update.AgentMessageChunk.MessageId = &msgID
 	case update.AgentThoughtChunk != nil:
-		update.AgentThoughtChunk.MessageId = &id
+		update.AgentThoughtChunk.MessageId = &msgID
 	}
 	return update
 }

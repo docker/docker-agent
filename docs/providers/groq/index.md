@@ -28,7 +28,7 @@ includes built-in support for Groq as an alias provider.
 ```yaml
 agents:
   root:
-    model: groq/llama-3.3-70b-versatile
+    model: groq/openai/gpt-oss-120b
     description: Assistant using Groq
     instruction: You are a helpful assistant.
 ```
@@ -39,7 +39,7 @@ agents:
 models:
   groq_model:
     provider: groq
-    model: llama-3.3-70b-versatile
+    model: openai/gpt-oss-120b
     temperature: 0.7
     max_tokens: 8192
 
@@ -58,12 +58,9 @@ model IDs, context limits, and rate limits.
 
 | Model | Description |
 | --- | --- |
-| `llama-3.3-70b-versatile` | Llama 3.3 70B, reliable general-purpose chat and tool calling |
-| `llama-3.1-8b-instant` | Llama 3.1 8B, fastest and cheapest |
 | `openai/gpt-oss-120b` | GPT-OSS 120B, strong reasoning and tool calling |
 | `openai/gpt-oss-20b` | GPT-OSS 20B, compact reasoning model |
-| `qwen/qwen3-32b` | Qwen3 32B, reasoning and tool calling |
-| `meta-llama/llama-4-scout-17b-16e-instruct` | Llama 4 Scout MoE |
+| `qwen/qwen3.8-27b` | Qwen3.8 27B, reasoning and tool calling with vision |
 
 > Model IDs are case-sensitive and must be passed exactly as the catalogue lists
 > them.
@@ -81,8 +78,8 @@ Groq is implemented as a built-in alias in Docker Agent:
 ```yaml
 agents:
   coder:
-    model: groq/llama-3.3-70b-versatile
-    description: Code assistant using Llama 3.3
+    model: groq/openai/gpt-oss-120b
+    description: Code assistant using GPT-OSS
     instruction: |
       You are an expert programmer.
       Write clean, well-documented code and follow language best practices.

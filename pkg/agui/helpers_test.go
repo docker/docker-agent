@@ -202,7 +202,8 @@ func startServer(t *testing.T, tm *team.Team, store session.Store, options RunOp
 	return startServerWithSafety(t, tm, store, session.SafetyPolicyAutonomous, options)
 }
 
-func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions) *testServer {
+// setup adjusts the server before its handler is built.
+func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, policy session.SafetyPolicy, options RunOptions, setup ...func(*server)) *testServer {
 	t.Helper()
 
 	ln := listen(t)
@@ -210,6 +211,9 @@ func startServerWithSafety(t *testing.T, tm *team.Team, store session.Store, pol
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
+	for _, f := range setup {
+		f(srv)
+	}
 	handler, err := srv.handler(options, ln.Addr())
 	require.NoError(t, err)
 

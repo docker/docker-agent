@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/model/provider"
+	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -149,13 +151,13 @@ func handleStream(ctx context.Context, cancelStream context.CancelCauseFunc, str
 	var providerState *chat.ProviderState
 	var toolCalls []tools.ToolCall
 	var media []chat.MediaDelta
-	var messageUsage *chat.Usage
+	var messageUsage, startUsage *chat.Usage
 	var usageAttempts []chat.UsageAttempt
 	var providerFinishReason chat.FinishReason
 	var responseStarted bool
 
 	failedResult := func() streamResult {
-		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted}
+		return streamResult{MessageID: messageID, Stopped: true, ResponseStarted: responseStarted, Usage: cmp.Or(messageUsage, startUsage), UsageAttempts: usageAttempts}
 	}
 
 	toolCallIndex := make(map[string]int)   // toolCallID -> index in toolCalls slice
@@ -293,6 +295,9 @@ mainLoop:
 			}
 			if res.err != nil {
 				retractStreamed()
+				if errors.Is(res.err, modelerrors.ErrSchemaEnforcementFailed) {
+					draft.discard(ctx)
+				}
 				return failedResult(), fmt.Errorf("error receiving from stream: %w", res.err)
 			}
 
@@ -303,6 +308,9 @@ mainLoop:
 				// Gemini) emit updated usage on every chunk with cumulative
 				// token counts, so the last value is the most accurate.
 				messageUsage = response.Usage
+			}
+			if response.StartUsage != nil {
+				startUsage = response.StartUsage
 			}
 			if len(response.UsageAttempts) > 0 {
 				usageAttempts = response.UsageAttempts
@@ -354,6 +362,27 @@ mainLoop:
 			if len(choice.Delta.Media) > 0 {
 				responseStarted = true
 				media = append(media, choice.Delta.Media...)
+			}
+
+			// Text in a terminal chunk belongs to the answer too: some
+			// OpenAI-compatible providers send the last delta together with
+			// finish_reason, so accumulate it before the early return below.
+			if choice.Delta.ReasoningContent != "" {
+				responseStarted = true
+				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
+				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
+				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
+			}
+
+			// Capture thinking signature for Anthropic extended thinking
+			if choice.Delta.ThinkingSignature != "" {
+				responseStarted = true
+				thinkingSignature = choice.Delta.ThinkingSignature
+			}
+
+			if choice.Delta.Content != "" {
+				responseStarted = true
+				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
 			// Accumulate tool call deltas from this chunk *before* evaluating the
@@ -420,33 +449,6 @@ mainLoop:
 						}
 					}
 				}
-				// Short-circuit only when the chunk carried nothing but tool call
-				// deltas. If it also carries a terminal finish reason, fall through
-				// so the early return below sees the freshly accumulated call.
-				if choice.FinishReason == "" {
-					continue
-				}
-			}
-
-			// Text in a terminal chunk belongs to the answer too: some
-			// OpenAI-compatible providers send the last delta together with
-			// finish_reason, so accumulate it before the early return below.
-			if choice.Delta.ReasoningContent != "" {
-				responseStarted = true
-				draft.addReasoning(ctx, choice.Delta.ReasoningContent)
-				events.Emit(AgentChoiceReasoning(a.Name(), sess.ID, choice.Delta.ReasoningContent, messageID))
-				fullReasoningContent.WriteString(choice.Delta.ReasoningContent)
-			}
-
-			// Capture thinking signature for Anthropic extended thinking
-			if choice.Delta.ThinkingSignature != "" {
-				responseStarted = true
-				thinkingSignature = choice.Delta.ThinkingSignature
-			}
-
-			if choice.Delta.Content != "" {
-				responseStarted = true
-				appendContent(markerFilter.Push(choice.Delta.Content))
 			}
 
 			if choice.FinishReason == chat.FinishReasonStop || choice.FinishReason == chat.FinishReasonLength || choice.FinishReason == chat.FinishReasonRefusal {

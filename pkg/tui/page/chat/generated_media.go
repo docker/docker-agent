@@ -68,9 +68,9 @@ func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
 		return nil
 	}
 	sessionID := p.contentSession(msg.SessionID)
-	identity := p.contentIdentity.Resolve(sessionID, msg.Message.Message.MessageID)
+	identity := p.contentIdentity.ResolveStream(sessionID, msg.StreamID, msg.Message.Message.MessageID)
 	if msg.Message.Message.Content != "" {
-		defer p.contentIdentity.Finish(sessionID)
+		defer p.contentIdentity.FinishReply(sessionID, msg.StreamID)
 	}
 	agentName := msg.Message.AgentName
 	if agentName == "" {

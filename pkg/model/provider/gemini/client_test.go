@@ -548,3 +548,64 @@ func roundFloats(m map[string]any) map[string]any {
 	}
 	return m
 }
+
+func TestConvertMessages_ToolCallArgumentsKeepLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name, arguments, want string
+	}{
+		{
+			name:      "large integers",
+			arguments: `{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`,
+			want:      `{"id":9007199254740993,"nested":{"ids":[1234567890123456789]}}`,
+		},
+		{
+			name:      "empty",
+			arguments: ``,
+			want:      `{}`,
+		},
+		{
+			name:      "unparsable",
+			arguments: `{invalid`,
+			want:      `{}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			msgs := []chat.Message{
+				{Role: chat.MessageRoleUser, Content: "go"},
+				{Role: chat.MessageRoleAssistant, ToolCalls: []tools.ToolCall{{
+					ID:       "call_1",
+					Function: tools.FunctionCall{Name: "get", Arguments: tt.arguments},
+				}}},
+				{Role: chat.MessageRoleTool, ToolCallID: "call_1", Content: "ok"},
+			}
+
+			conv := convertMessages(t.Context(), msgs, modelinfo.CapsWith(true, true, false, false))
+			body := newTestClient(latest.ModelConfig{Model: "gemini-test"}).newInteraction(conv, nil)
+			data, err := json.Marshal(operations.NewCreateInteractionRequestBody(body))
+			require.NoError(t, err)
+
+			var req struct {
+				Input []struct {
+					Type      string          `json:"type"`
+					Arguments json.RawMessage `json:"arguments"`
+				} `json:"input"`
+			}
+			require.NoError(t, json.Unmarshal(data, &req))
+
+			var got json.RawMessage
+			for _, step := range req.Input {
+				if step.Type == "function_call" {
+					got = step.Arguments
+					break
+				}
+			}
+			require.NotEmpty(t, got)
+			assert.Equal(t, tt.want, string(got))
+		})
+	}
+}

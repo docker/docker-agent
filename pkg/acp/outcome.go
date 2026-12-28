@@ -10,7 +10,7 @@ import (
 )
 
 func sessionNotFound(sid string) *acp.RequestError {
-	return &acp.RequestError{Code: -32002, Message: "Resource not found", Data: map[string]any{"sessionId": sid, "error": fmt.Sprintf("session %s not found", sid)}}
+	return acp.NewRequestError(-32002, "Resource not found", map[string]any{"sessionId": sid, "error": fmt.Sprintf("session %s not found", sid)})
 }
 
 type promptOutcome struct {

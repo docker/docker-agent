@@ -34,16 +34,21 @@ var modelsDevAbsentProviders = map[string]bool{
 	"lunaroute":             true, // Lunaroute model IDs come from its own /v1/models endpoint, not models.dev.
 	"atlascloud":            true, // Atlas Cloud model IDs come from its own /v1/models endpoint, not models.dev.
 	"popnow":                true, // PopNow model IDs come from its own /v1/models endpoint, not models.dev.
+	"synap402":              true, // Synap402 model IDs come from its own /v1/models endpoint, not models.dev.
+	"martllm":               true, // MartLLM model IDs come from its own /v1/models endpoint, not models.dev.
 	"cloudgpu":              true, // CloudGPU model IDs come from its own /v1/models endpoint, not models.dev.
 	"hopbase":               true, // HopBase model IDs come from its own /v1/models endpoint, not models.dev.
 	"straitly":              true, // Straitly model IDs come from its own /v1/models endpoint, not models.dev.
 	"morse":                 true, // Morse model IDs come from its own /v1/models endpoint, not models.dev.
 	"uncensoredlabs":        true, // UncensoredLabs model IDs come from its own /v1/models endpoint, not models.dev.
 	"lunomi":                true, // Lunomi model IDs come from its own /v1/models endpoint, not models.dev.
+	"droprouter":            true, // DropRouter model IDs come from its own /v1/models endpoint, not models.dev.
 	"airub":                 true, // airub model IDs come from its own /v1/models endpoint, not models.dev.
 	"bf16":                  true, // bf16.ai model IDs come from its own /v1/models endpoint, not models.dev.
 	"niceai":                true, // NiceAI model IDs come from its own /v1/models endpoint, not models.dev.
 	"scrokroad":             true, // Scrokroad model IDs come from its own /v1/models endpoint until its models.dev entry is in the snapshot.
+	"fluence":               true, // Fluence model IDs come from its own /v1/models endpoint, not models.dev.
+	"hopscotch":             true, // Hopscotch model IDs come from its own /v1/models endpoint, not models.dev.
 	"dmr":                   true, // Docker Model Runner (local, not in catalog)
 	"cloudflare-workers-ai": true, // example uses an @cf/... model id not present in the models.dev snapshot (only variant ids like -fp8 are listed)
 	"inference":             true, // live /v1/models IDs (e.g. glm-5.3, moonshotai/kimi-k3.1-pro) differ from the models.dev snapshot

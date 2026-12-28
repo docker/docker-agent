@@ -49,7 +49,7 @@ func withTestProviderRegistry(opts ...Opt) []Opt {
 		WithToolsetRegistry(testToolsetRegistry()),
 		WithExpander(js.NewJsExpander),
 		WithCodeMode(codemode.Wrap),
-		WithToon(toon.Wrap),
+		WithToonE(toon.WrapE),
 		WithDeferredTools(deferred.New),
 	}, opts...)
 }
@@ -465,6 +465,76 @@ agents:
 		require.NoError(t, err)
 		require.NotNil(t, root.TitleModel())
 		assert.Equal(t, "openai/gpt-4o-mini", root.TitleModel().ID().String())
+	})
+}
+
+func TestCompactionModelResolutionFromSelectedCandidate(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Setenv("ANTHROPIC_API_KEY", "")
+
+	t.Run("selected candidate compaction selector is resolved", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+      - slow
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-fast
+  slow:
+    provider: anthropic
+    model: claude-haiku-4-5
+  second:
+    provider: openai
+    model: gpt-4o-mini
+  compaction-fast:
+    first_available:
+      - openai/gpt-4o-mini
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-selected.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
+	})
+
+	t.Run("unused fallback compaction selector needs no credentials", func(t *testing.T) {
+		data := []byte(`models:
+  smart:
+    first_available:
+      - fast
+  fast:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: openai/gpt-4o-mini
+  second:
+    provider: openai
+    model: gpt-4o-mini
+    compaction_model: compaction-second
+  compaction-second:
+    first_available:
+      - anthropic/claude-haiku-4-5
+agents:
+  root:
+    model: smart,second
+    instruction: test
+`)
+
+		team, err := Load(t.Context(), config.NewBytesSource("compaction-unused.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+		require.NoError(t, err)
+
+		root, err := team.Agent("root")
+		require.NoError(t, err)
+		require.NotNil(t, root.CompactionModel())
+		assert.Equal(t, "openai/gpt-4o-mini", root.CompactionModel().ID().String())
 	})
 }
 
@@ -2163,4 +2233,52 @@ func TestLoadExplicitEncryptedConfigWins(t *testing.T) {
 	result, err := LoadWithConfig(t.Context(), src, rc, withTestProviderRegistry()...)
 	require.NoError(t, err)
 	assert.Equal(t, "FROM-FLAG", result.EncryptedConfig)
+}
+
+func TestLoadInvalidToonRegexReturnsError(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	_, err := Load(t.Context(), src, &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid toon regex")
+}
+
+func TestWithToonPreservesSingleResultWrapper(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "dummy")
+
+	var calledSpec string
+	customWrap := func(inner tools.ToolSet, spec string) tools.ToolSet {
+		calledSpec = spec
+		return inner
+	}
+
+	data := []byte(`agents:
+  root:
+    model: openai/gpt-4o
+    instruction: test
+    toolsets:
+      - type: shell
+        toon: "shell.*"
+`)
+	src := encConfigSource{name: "agent.yaml", data: data}
+
+	opts := append(withTestProviderRegistry(), WithToon(customWrap))
+	_, err := Load(t.Context(), src, &config.RuntimeConfig{}, opts...)
+	require.NoError(t, err)
+	assert.Equal(t, "shell.*", calledSpec)
+
+	optsNil := append(withTestProviderRegistry(), WithToon(nil))
+	_, err = Load(t.Context(), src, &config.RuntimeConfig{}, optsNil...)
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "teamloader.WithToon")
 }

@@ -99,7 +99,8 @@ type Result struct {
 	FirstKeptEntry int
 	// Cost is the dollar cost of producing Summary (zero for non-LLM
 	// strategies).
-	Cost float64
+	Cost     float64
+	Unpriced bool
 	// Model names the model that produced Summary (empty for non-LLM
 	// strategies), so cost-per-model breakdowns can attribute Cost.
 	Model string
@@ -232,6 +233,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 		conversationBudget int64
 		priorCost          float64
 		priorUsage         chat.Usage
+		priorUnpriced      bool
 		overflowErr        error
 	)
 	for attempt := 0; ; attempt++ {
@@ -273,6 +275,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 			_, failedUsage := runUsage(compactionSession, seedLen)
 			overflowErr = err
 			priorCost += compactionSession.TotalCost()
+			priorUnpriced = priorUnpriced || compactionSession.HasUnpricedUsage()
 			priorUsage.Add(&failedUsage)
 			conversationBudget = conversationTokens / 2
 			slog.WarnContext(ctx, "Summary request overflowed the model's context window; retrying with less conversation",
@@ -301,6 +304,7 @@ func RunLLM(ctx context.Context, args LLMArgs) (result *Result, err error) {
 			Summary:        summary,
 			FirstKeptEntry: firstKeptEntry,
 			Cost:           priorCost + compactionSession.TotalCost(),
+			Unpriced:       priorUnpriced || compactionSession.HasUnpricedUsage(),
 			Model:          model,
 			Usage:          usage,
 			InputTokens:    compactionSession.OutputTokens,

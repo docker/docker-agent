@@ -32,6 +32,8 @@ type ResponseStreamAdapter struct {
 	preserveOutput bool
 	responseItems  map[int64]json.RawMessage
 	onResponseDone func(responses.Response)
+	// failure, when set, ends the stream after the current chunk.
+	failure        error
 	itemCallIDMap  map[string]string
 	itemHasContent map[string]bool
 	// outputIndexHasContent mirrors itemHasContent keyed by output_index.
@@ -135,6 +137,9 @@ func (a *ResponseStreamAdapter) hasEmittedParts(event responses.ResponseStreamEv
 
 // Recv gets the next completion chunk
 func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
+	if a.failure != nil {
+		return chat.MessageStreamResponse{}, a.failure
+	}
 	if !a.stream.Next() {
 		if err := a.stream.Err(); err != nil {
 			return chat.MessageStreamResponse{}, oaistream.WrapOpenAIError(err)
@@ -490,7 +495,13 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		e := event.Response.Error
 		slog.Error("Response failed", "code", e.Code, "message", e.Message, "response_id", event.Response.ID)
 		err := fmt.Errorf("openai response failed (%s): %s [response_id=%s]", e.Code, e.Message, event.Response.ID)
-		return chat.MessageStreamResponse{}, wrapFailedResponseError(event, err)
+		err = wrapFailedResponseError(event, err)
+		if usage := a.usage(event.Response.Usage); usage != nil {
+			// The failed response is billed: report its usage first.
+			a.failure = err
+			return chat.MessageStreamResponse{Usage: usage}, nil
+		}
+		return chat.MessageStreamResponse{}, err
 
 	default:
 		slog.Info("Unhandled stream event type", "type", event.Type)
@@ -500,22 +511,7 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 	complete := event.Type == "response.completed" || event.Type == "response.done"
 	terminal := complete || event.Type == "response.incomplete"
 	if terminal {
-		u := event.Response.Usage
-		if a.trackUsage && u.TotalTokens > 0 {
-			// chat.Usage treats InputTokens, CachedInputTokens and
-			// CacheWriteTokens as mutually exclusive buckets, while the
-			// provider's input_tokens_details is a breakdown of input_tokens.
-			// Subtract both detail counts so InputTokens is only the fresh
-			// remainder and the three buckets sum back to input_tokens.
-			response.Usage = &chat.Usage{
-				InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
-				OutputTokens:      u.OutputTokens,
-				CachedInputTokens: u.InputTokensDetails.CachedTokens,
-				CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
-				ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
-				ServiceTier:       a.serviceTier,
-			}
-		}
+		response.Usage = a.usage(event.Response.Usage)
 	}
 	if a.responseState != nil && terminal {
 		state := a.responseState.Clone()
@@ -550,6 +546,26 @@ func (a *ResponseStreamAdapter) Recv() (chat.MessageStreamResponse, error) {
 		a.onResponseDone(event.Response)
 	}
 	return response, nil
+}
+
+// usage maps the usage of a terminal event; nil when untracked or not reported.
+func (a *ResponseStreamAdapter) usage(u responses.ResponseUsage) *chat.Usage {
+	if !a.trackUsage || u.TotalTokens <= 0 {
+		return nil
+	}
+	// chat.Usage treats InputTokens, CachedInputTokens and
+	// CacheWriteTokens as mutually exclusive buckets, while the
+	// provider's input_tokens_details is a breakdown of input_tokens.
+	// Subtract both detail counts so InputTokens is only the fresh
+	// remainder and the three buckets sum back to input_tokens.
+	return &chat.Usage{
+		InputTokens:       u.InputTokens - u.InputTokensDetails.CachedTokens - u.InputTokensDetails.CacheWriteTokens,
+		OutputTokens:      u.OutputTokens,
+		CachedInputTokens: u.InputTokensDetails.CachedTokens,
+		CacheWriteTokens:  u.InputTokensDetails.CacheWriteTokens,
+		ReasoningTokens:   u.OutputTokensDetails.ReasoningTokens,
+		ServiceTier:       a.serviceTier,
+	}
 }
 
 // Close closes the stream

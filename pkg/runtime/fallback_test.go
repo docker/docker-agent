@@ -815,7 +815,7 @@ func TestFallbackExecutor_IdleRetryIsAdditionalImmediateRequest(t *testing.T) {
 	allowance := &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"}
 	result, used, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
-		func() error { return nil },
+		&attemptBudget{admit: func() error { return nil }},
 	)
 
 	require.NoError(t, err)
@@ -850,7 +850,7 @@ func TestFallbackExecutor_DeniedIdleRetryPreservesAllowanceAndEmitsNothing(t *te
 
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
-		func() error { return admissionErr },
+		&attemptBudget{admit: func() error { return admissionErr }},
 	)
 
 	require.ErrorIs(t, err, admissionErr)
@@ -883,10 +883,10 @@ func TestFallbackExecutor_CancellationBeforeIdleRetryAdmission(t *testing.T) {
 	_, _, err := executor.execute(
 		ctx, a, modelProvider, nil, nil, session.New(),
 		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
-		func() error {
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			return nil
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -907,11 +907,11 @@ func TestFallbackExecutor_CancellationAfterIdleRetryAdmission(t *testing.T) {
 
 	_, _, err := executor.execute(
 		ctx, a, modelProvider, nil, nil, session.New(), sink, nil, "", allowance,
-		func() error {
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			cancel()
 			return nil
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, context.Canceled)
@@ -934,10 +934,10 @@ func TestFallbackExecutor_IdleRetryStopsForBudget(t *testing.T) {
 	_, _, err := executor.execute(
 		t.Context(), a, modelProvider, nil, nil, session.New(),
 		&collectSink{}, nil, "", &idleStreamRetryAllowance{remaining: true, parentSessionID: "parent"},
-		func() error {
+		&attemptBudget{admit: func() error {
 			admissionChecks++
 			return admissionErr
-		},
+		}},
 	)
 
 	require.ErrorIs(t, err, admissionErr)

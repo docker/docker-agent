@@ -94,6 +94,17 @@ func (s *Session) TitleState() TitleState {
 	return s.titleStateLocked()
 }
 
+// MergeTitleState merges st into the session's title state under s.mu,
+// preserving manual ownership, higher versions, attempt counts, and refinement.
+func (s *Session) MergeTitleState(st TitleState) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setTitleStateLocked(mergeTitleState(s.titleStateLocked(), st))
+}
+
 func (s *Session) titleStateLocked() TitleState {
 	return TitleState{
 		Title:        s.Title,

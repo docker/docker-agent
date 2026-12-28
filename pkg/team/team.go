@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 
 	"github.com/docker/docker-agent/pkg/agent"
@@ -162,7 +161,7 @@ func (t *Team) Size() int {
 
 func (t *Team) StopToolSets(ctx context.Context) error {
 	var errs []error
-	for _, agent := range slices.Concat(t.agents, t.linkedAgents) {
+	for _, agent := range t.ReachableAgents() {
 		// One agent failing to stop (e.g. a wedged toolset) must not leave
 		// later agents' toolsets running: keep stopping and aggregate.
 		if err := agent.StopToolSets(ctx); err != nil {

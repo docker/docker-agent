@@ -3,6 +3,7 @@ package acp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -86,9 +87,10 @@ type Session struct {
 	lastConfig      *sessionConfiguration
 	modelSelections map[string]modelSelection
 
-	mu         sync.Mutex
-	commandMu  sync.Mutex
-	titleOrder session.TitleOrder
+	mu                sync.Mutex
+	commandMu         sync.Mutex
+	commandGeneration uint64
+	titleOrder        session.TitleOrder
 
 	turns       chan struct{}
 	cancel      context.CancelFunc
@@ -413,7 +415,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 				Sse:  true,
 			},
 		},
-		Meta: map[string]any{steeringCapabilityKey: map[string]any{"supported": true}},
+		Meta: acp.Meta{steeringCapabilityKey: json.RawMessage(`{"supported":true}`)},
 	}, nil
 }
 
@@ -594,6 +596,9 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 		return acp.NewSessionResponse{}, session.ErrAlreadyExists
 	}
 
+	if writer, ok := ctx.Value(sessionCommandOrderKey{}).(*sessionCommandOrderWriter); ok {
+		writer.deferForNewSession(acp.SessionId(sess.ID))
+	}
 	a.refreshCommands(ctx, acpSess)
 	return acp.NewSessionResponse{SessionId: acp.SessionId(sess.ID), ConfigOptions: configuration.Options, Modes: configuration.Modes}, nil
 }
@@ -884,9 +889,13 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 	}
 
 	a.refreshConfiguration(ctx, acpSess)
-	runCtx, cancel := context.WithCancel(ctx)
-	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var toolCalls toolCallTracker
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, terminalRefBinderKey{}, &terminalRefBinder{
+		agent:   a,
+		session: acpSess,
+		tracker: &toolCalls,
+	}))
+	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var messages liveMessages
 	// Cancel before draining; final tool updates must precede the prompt response.
 	defer func() {
@@ -942,13 +951,18 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 				return "", err
 			}
 			rejected, err := a.handleToolCallConfirmation(ctx, acpSess, e, state.id)
-			state.rejected = rejected
+			toolCalls.setRejected(e.AgentName, e.ToolCall.ID, rejected)
 			if err != nil {
 				return "", err
 			}
 
 		case *runtime.ToolCallEvent:
 			if _, err := toolCalls.report(ctx, a, acpSess, e.AgentName, e.ToolCall, e.ToolDefinition, acp.ToolCallStatusInProgress); err != nil {
+				return "", err
+			}
+
+		case *runtime.ToolCallOutputEvent:
+			if err := toolCalls.output(ctx, a, acpSess, e); err != nil {
 				return "", err
 			}
 
@@ -994,7 +1008,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",
-					Title:         &e.Title,
+					Title:         acp.PatchSet(e.Title),
 				},
 			}); err != nil {
 				return "", err
@@ -1094,9 +1108,9 @@ func (a *Agent) handleMaxIterationsReached(ctx context.Context, acpSess *Session
 		SessionId: acp.SessionId(acpSess.id),
 		ToolCall: acp.ToolCallUpdate{
 			ToolCallId: "max_iterations",
-			Title:      &title,
-			Kind:       acp.Ptr(acp.ToolKindExecute),
-			Status:     acp.Ptr(acp.ToolCallStatusPending),
+			Title:      acp.PatchSet(title),
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Status:     acp.PatchSet(acp.ToolCallStatusPending),
 		},
 		Options: []acp.PermissionOption{
 			{

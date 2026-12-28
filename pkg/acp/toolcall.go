@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -23,14 +24,17 @@ import (
 func buildToolCallStart(toolCall tools.ToolCall, tool tools.Tool, workingDir string) acp.SessionUpdate {
 	kind := determineToolKind(toolCall.Function.Name, tool)
 	args := parseToolCallArguments(toolCall.Function.Arguments)
+	rawInput := rawToolCallArguments(toolCall.Function.Arguments)
 	title := toolCallTitle(toolCall.Function.Name, tool.Annotations.Title, args)
 	locations := extractLocations(args, workingDir)
 
 	opts := []acp.ToolCallStartOpt{
-		func(call *acp.SessionUpdateToolCall) { call.Meta = toolNameMeta(toolCall.Function.Name) },
+		withValidStartName(toolCall.Function.Name),
 		acp.WithStartKind(kind),
 		acp.WithStartStatus(acp.ToolCallStatusInProgress),
-		acp.WithStartRawInput(args),
+	}
+	if len(rawInput) > 0 {
+		opts = append(opts, acp.WithStartRawInput(rawInput))
 	}
 
 	if len(locations) > 0 {
@@ -61,7 +65,7 @@ func buildToolCallComplete(event *runtime.ToolCallResponseEvent) acp.SessionUpda
 	}
 	return acp.UpdateToolCall(
 		acp.ToolCallId(event.ToolCallID),
-		func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(event.ToolDefinition.Name) },
+		withValidUpdateName(event.ToolDefinition.Name),
 		acp.WithUpdateStatus(status),
 		acp.WithUpdateContent(content),
 		acp.WithUpdateRawOutput(map[string]any{"content": event.Response}),
@@ -72,16 +76,22 @@ func buildToolCallComplete(event *runtime.ToolCallResponseEvent) acp.SessionUpda
 func buildToolCallUpdate(toolCall tools.ToolCall, tool tools.Tool, status acp.ToolCallStatus, workingDir string) acp.ToolCallUpdate {
 	kind := determineToolKind(toolCall.Function.Name, tool)
 	args := parseToolCallArguments(toolCall.Function.Arguments)
+	rawInput := rawToolCallArguments(toolCall.Function.Arguments)
 	title := toolCallTitle(toolCall.Function.Name, tool.Annotations.Title, args)
-	return acp.ToolCallUpdate{
-		Meta:       toolNameMeta(toolCall.Function.Name),
+	update := acp.ToolCallUpdate{
 		ToolCallId: acp.ToolCallId(toolCall.ID),
-		Title:      &title,
-		Kind:       &kind,
-		Status:     &status,
-		RawInput:   args,
-		Locations:  extractLocations(args, workingDir),
+		Name:       patchValidToolName(toolCall.Function.Name),
+		Title:      acp.PatchSet(title),
+		Kind:       acp.PatchSet(kind),
+		Status:     acp.PatchSet(status),
 	}
+	if len(rawInput) > 0 {
+		update.RawInput = acp.PatchSet(rawInput)
+	}
+	if locations := extractLocations(args, workingDir); len(locations) > 0 {
+		update.Locations = acp.PatchSet(locations)
+	}
+	return update
 }
 
 // toolCallTitle appends the command or path so an approval prompt is not just "Shell".
@@ -191,8 +201,8 @@ func extractLocations(args map[string]any, workingDir string) []acp.ToolCallLoca
 			break
 		}
 		loc := acp.ToolCallLocation{Path: path}
-		if line, ok := args["line"].(float64); ok && line >= 1 && line < float64(int(^uint(0)>>1)) && line == math.Trunc(line) {
-			lineInt := int(line)
+		if line, ok := args["line"].(float64); ok && line >= 1 && line < float64(math.MaxInt64) && line == math.Trunc(line) {
+			lineInt := int64(line)
 			loc.Line = &lineInt
 		}
 		locations = append(locations, loc)
@@ -245,6 +255,26 @@ func parseToolCallArguments(argsJSON string) map[string]any {
 		return map[string]any{"raw": argsJSON}
 	}
 	return args
+}
+
+// rawToolCallArguments keeps valid JSON objects verbatim so large integers,
+// number spelling, and key order survive on the wire.
+func rawToolCallArguments(argsJSON string) json.RawMessage {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(argsJSON), &args); err == nil {
+		if args == nil {
+			return nil
+		}
+		var compacted bytes.Buffer
+		if err := json.Compact(&compacted, []byte(argsJSON)); err == nil {
+			return json.RawMessage(compacted.Bytes())
+		}
+	}
+	encoded, err := json.Marshal(map[string]any{"raw": argsJSON})
+	if err != nil {
+		return nil
+	}
+	return json.RawMessage(encoded)
 }
 
 func isTodoTool(toolName string) bool {

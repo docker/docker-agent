@@ -83,6 +83,8 @@ if [ "${#native_pkgs[@]}" -gt 0 ]; then
     fi
   fi
 
+  # shellcheck source=/dev/null
+  . ./scripts/test-env.sh "${native_pkgs[@]}" || exit 1
   go test -ldflags="-w" "${native_pkgs[@]}"
 fi
 

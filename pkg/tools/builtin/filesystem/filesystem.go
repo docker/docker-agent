@@ -32,7 +32,7 @@ import (
 )
 
 // annotateFilesystemSpan stamps the operation kind and target path
-// onto the active runtime.tool.handler span. Paths ship unconditionally
+// onto the active execute_tool span. Paths ship unconditionally
 // — they're the main signal of what the agent touched. Drop or hash
 // `cagent.tool.filesystem.path` at the OTel collector if paths
 // routinely reveal identifiers you don't want shipped.

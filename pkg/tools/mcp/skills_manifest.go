@@ -337,7 +337,9 @@ func isValidSHA256Digest(digest string) bool {
 }
 
 func extractYAMLFrontmatter(raw []byte) ([]byte, bool) {
-	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	// Some Windows editors prepend a UTF-8 BOM, which would hide the fence.
+	normalized := strings.TrimPrefix(string(raw), "\ufeff")
+	normalized = strings.ReplaceAll(normalized, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	rest, ok := strings.CutPrefix(normalized, "---\n")
 	if !ok {

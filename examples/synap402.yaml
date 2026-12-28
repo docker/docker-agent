@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  synap402_model:
+    provider: synap402
+    model: qwen3-coder-30b
+
+agents:
+  root:
+    model: synap402_model
+    description: Assistant using Synap402
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think

@@ -179,23 +179,21 @@ tasks:
 
   test:
     desc: Run tests
-    dotenv: [.env.test]
     cmds:
-      - go test -ldflags="-w" ./... {{.CLI_ARGS}}
+      - . ./scripts/test-env.sh ./... {{.CLI_ARGS}} && go test -ldflags="-w" ./... {{.CLI_ARGS}}
 
   test-ci:
     desc: Run tests with CI timing reports
     deps: [build-gotestreport]
-    dotenv: [.env.test]
     cmds:
-      - set -o pipefail; go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+      - set -o pipefail; . ./scripts/test-env.sh {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} && go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
 
   test-windows-pr:
     desc: Run Windows CI timing tests on OS-sensitive packages
     cmds:
       - task: test-ci
         vars:
-          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
+          PACKAGES: ./cmd/root/... ./pkg/a2a/a2astore/... ./pkg/acp/... ./pkg/atomicfile/... ./pkg/board/... ./pkg/cache/... ./pkg/cli/... ./pkg/desktop/... ./pkg/fsx/... ./pkg/hooks/... ./pkg/leantui/... ./pkg/memory/database/... ./pkg/paths/... ./pkg/plans/... ./pkg/programresume/... ./pkg/runregistry/... ./pkg/sandbox/... ./pkg/selfupdate/... ./pkg/server/... ./pkg/snapshot/... ./pkg/toolinstall/... ./pkg/tools/builtin/backgroundjobs/... ./pkg/tools/builtin/filesystem/... ./pkg/tools/builtin/internal/processgroup/... ./pkg/tools/builtin/lsp/... ./pkg/tools/builtin/plan/... ./pkg/tools/builtin/shell/... ./pkg/tools/mcp/keyringstore/... ./pkg/tui ./pkg/userconfig/... ./pkg/worktree/...
 
   check-tag-variants:
     desc: Run tests for optional build-tag variants (no hook templates, no JS expansion)
@@ -205,15 +203,13 @@ tasks:
 
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
-    dotenv: [.env.test]
     cmds:
-      - go test -race -shuffle=on ./...
+      - . ./scripts/test-env.sh -race ./... && go test -race -shuffle=on ./...
 
   test-race-ci:
     desc: Run Linux CI race tests with the generator isolated
-    dotenv: [.env.test]
     cmds:
-      - bash ./scripts/test-race-ci.sh
+      - . ./scripts/test-env.sh -race ./... && bash ./scripts/test-race-ci.sh
 
   test-wasm-providers:
     desc: Test explicit provider registration in the WASM demo (requires Node)
@@ -284,9 +280,8 @@ tasks:
   test-binary:
     desc: Run tests on build binary
     deps: [deploy-local]
-    dotenv: [.env.test]
     cmds:
-      - go test -tags=binary_required ./e2e/binary/...
+      - . ./scripts/test-env.sh -tags=binary_required ./e2e/binary/... && go test -tags=binary_required ./e2e/binary/...
 
   build-local:
     desc: Build binaries for local host platform

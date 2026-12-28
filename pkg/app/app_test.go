@@ -216,7 +216,8 @@ func TestApp_AcquireStreamGuard_NoopWhenUnset(t *testing.T) {
 	t.Parallel()
 
 	app := &App{}
-	release := app.acquireStreamGuard()
+	release, ok := app.acquireStreamGuard()
+	require.True(t, ok)
 	require.NotPanics(t, release)
 }
 
@@ -1529,3 +1530,65 @@ func unwrappedTestEvent(msg tea.Msg) tea.Msg {
 	}
 	return msg
 }
+
+type deletedStreamGuard struct{ sync.Mutex }
+
+func (*deletedStreamGuard) Deleted() bool { return true }
+
+// A direct run refused because its session was deleted must still end with a
+// StreamStoppedEvent, otherwise the chat page stays on "Working…".
+func TestApp_DirectRunOnDeletedSessionEmitsStreamStopped(t *testing.T) {
+	t.Parallel()
+
+	for name, start := range map[string]func(context.Context, context.CancelFunc, *App){
+		"Run": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Run(ctx, cancel, "hello", nil)
+		},
+		"Retry": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.Retry(ctx, cancel)
+		},
+		"RunWithMessage": func(ctx context.Context, cancel context.CancelFunc, a *App) {
+			a.RunWithMessage(ctx, cancel, session.UserMessage("hello"))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				events := make(chan tea.Msg, 16)
+				sess := session.New()
+				// A nil-embedded Runtime panics if the run reaches RunStream.
+				a := &App{
+					runtime:     &namedOnlyRuntime{},
+					session:     sess,
+					events:      events,
+					streamGuard: &deletedStreamGuard{},
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				start(ctx, cancel, a)
+				synctest.Wait()
+
+				var stopped []*runtime.StreamStoppedEvent
+				for draining := true; draining; {
+					select {
+					case msg := <-events:
+						if ev, ok := unwrappedTestEvent(msg).(*runtime.StreamStoppedEvent); ok {
+							stopped = append(stopped, ev)
+						}
+					default:
+						draining = false
+					}
+				}
+				require.Len(t, stopped, 1)
+				assert.Equal(t, sess.ID, stopped[0].SessionID)
+				assert.Empty(t, sess.Messages)
+			})
+		})
+	}
+}
+
+type namedOnlyRuntime struct{ runtime.Runtime }
+
+func (*namedOnlyRuntime) CurrentAgentName(context.Context) string { return "mock" }

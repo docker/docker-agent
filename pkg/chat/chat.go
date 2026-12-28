@@ -122,6 +122,8 @@ type Message struct {
 
 	// Cost is the cost of this message in dollars (only set for assistant messages)
 	Cost float64 `json:"cost,omitempty"`
+	// Unpriced distinguishes missing pricing from a known zero cost.
+	Unpriced bool `json:"unpriced,omitempty"`
 
 	// FinishReason indicates why the model stopped generating for this message.
 	// "stop" = natural end, "tool_calls" = tool invocation, "length" = token limit.
@@ -252,6 +254,9 @@ type MessageStreamResponse struct {
 	// UsageAttempts lists each model that ran when a server fallback spread
 	// the response across models; Usage describes only the last one.
 	UsageAttempts []UsageAttempt `json:"usage_attempts,omitempty"`
+	// StartUsage is what the provider billed before generating. It only
+	// matters when the stream fails before reporting Usage.
+	StartUsage *Usage `json:"start_usage,omitempty"`
 }
 
 type Usage struct {

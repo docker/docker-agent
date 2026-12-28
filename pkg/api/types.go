@@ -154,6 +154,9 @@ type SessionResponse struct {
 	OutputTokens  int64                      `json:"output_tokens"`
 	WorkingDir    string                     `json:"working_dir,omitempty"`
 	Permissions   *session.PermissionsConfig `json:"permissions,omitempty"`
+	Cost          *float64                   `json:"cost,omitempty"`
+	// Unpriced means Cost is a subtotal that excludes unknown amounts.
+	Unpriced bool `json:"unpriced,omitempty"`
 }
 
 // UpdateSessionPermissionsRequest represents a request to update session permissions.
@@ -261,6 +264,7 @@ type AddSummaryRequest struct {
 	// message kept verbatim during the compaction this summary came from.
 	FirstKeptEntry int         `json:"first_kept_entry,omitempty"`
 	Cost           float64     `json:"cost,omitempty"`
+	Unpriced       bool        `json:"unpriced,omitempty"`
 	Model          string      `json:"model,omitempty"`
 	Usage          *chat.Usage `json:"usage,omitempty"`
 }
@@ -381,6 +385,8 @@ type SessionSnapshotResponse struct {
 	// sub-sessions and item-level costs (e.g. compaction). Clients should
 	// prefer it over summing per-message costs, which misses those.
 	Cost float64 `json:"cost"`
+	// Unpriced means Cost is a subtotal that excludes unknown amounts.
+	Unpriced bool `json:"unpriced,omitempty"`
 }
 
 // RunAgentRequest is the body of POST /api/sessions/:id/agent/:agent[/:agent_name].

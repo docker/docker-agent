@@ -70,7 +70,9 @@ type App struct {
 	titleMu                sync.Mutex                  // Guards job replacement and title commits
 	titleJobs              map[string]*activeTitleJob  // Active local title generation/refinement jobs by session ID
 	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
-	streamGuard            sync.Locker                 // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	streamGuardMu          sync.RWMutex
+	streamGuard            sync.Locker                                   // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	onSessionChange        func(context.Context, *App, *session.Session) // Invoked when NewSession/ReplaceSession switches a.session so an attached SessionManager can rebind its RuntimeAttachment
 
 	eventGeneration atomic.Uint64
 	startOnce       sync.Once
@@ -153,7 +155,37 @@ func WithSnapshotController(c builtins.SnapshotController) Opt {
 // is safe.
 func WithStreamGuard(l sync.Locker) Opt {
 	return func(a *App) {
-		a.streamGuard = l
+		a.SetStreamGuard(l)
+	}
+}
+
+// WithOnSessionChange registers a hook called whenever NewSession or
+// ReplaceSession switches the App's active session. Callers that attach the
+// App to a SessionManager use it to rebind the RuntimeAttachment, stream
+// guard, and control-plane registrations to the new session.
+func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
+	return func(a *App) {
+		a.onSessionChange = fn
+	}
+}
+
+// SetStreamGuard replaces the stream guard held around direct RunStream calls
+// and title persistence.
+func (a *App) SetStreamGuard(l sync.Locker) {
+	a.streamGuardMu.Lock()
+	defer a.streamGuardMu.Unlock()
+	a.streamGuard = l
+}
+
+func (a *App) currentStreamGuard() sync.Locker {
+	a.streamGuardMu.RLock()
+	defer a.streamGuardMu.RUnlock()
+	return a.streamGuard
+}
+
+func (a *App) notifySessionChange(ctx context.Context, sess *session.Session) {
+	if a.onSessionChange != nil {
+		a.onSessionChange(ctx, a, sess)
 	}
 }
 
@@ -637,9 +669,14 @@ func (a *App) Run(ctx context.Context, cancel context.CancelFunc, message string
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -996,20 +1033,76 @@ func (a *App) synthesizeStreamStopped(ctx context.Context, sessionID, agentName 
 	a.sendEvent(context.WithoutCancel(ctx), runtime.StreamStopped(sessionID, agentName, reason))
 }
 
+// deletableStreamGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment so direct runs abort when the attachment was torn
+// down by a session deletion (including one inherited from a handoff).
+type deletableStreamGuard interface {
+	Deleted() bool
+}
+
 // acquireStreamGuard locks a.streamGuard (set via WithStreamGuard) and
-// returns the matching release func, or a no-op release when no guard is
-// attached (a bare App with no SessionManager to race against). Callers must
-// hold the lock for the entire direct RunStream call — acquire it before
-// mutating the session and defer the release only after the stream ends —
-// mirroring the order SessionManager.RunSession already uses so a concurrent
-// AddMessage/UpdateMessage/RunSession sees this stream as busy the same way
-// (#3590).
-func (a *App) acquireStreamGuard() func() {
-	if a.streamGuard == nil {
-		return func() {}
+// returns the matching release func and whether the run may proceed, or a
+// no-op release and true when no guard is attached (a bare App with no
+// SessionManager to race against). Callers must hold the lock for the entire
+// direct RunStream call — acquire it before mutating the session and defer the
+// release only after the stream ends — mirroring the order
+// SessionManager.RunSession already uses so a concurrent AddMessage/
+// UpdateMessage/RunSession sees this stream as busy the same way (#3590).
+func (a *App) acquireStreamGuard() (func(), bool) {
+	return a.acquireStreamGuardFor(a.currentStreamGuard())
+}
+
+func (a *App) acquireStreamGuardFor(guard sync.Locker) (func(), bool) {
+	if guard == nil {
+		return func() {}, true
 	}
-	a.streamGuard.Lock()
-	return a.streamGuard.Unlock
+	guard.Lock()
+	if g, ok := guard.(deletableStreamGuard); ok && g.Deleted() {
+		guard.Unlock()
+		return func() {}, false
+	}
+	return guard.Unlock, true
+}
+
+// rejectDirectRun finishes a Run, Retry or RunWithMessage whose stream guard
+// was refused because the session was deleted. The runtime is never started,
+// so the terminal event is emitted here: consumers clear their "Working…"
+// state and advance their message queue only on a StreamStoppedEvent.
+func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session) {
+	ctx = context.WithoutCancel(ctx)
+	a.sendEvent(ctx, runtime.StreamStopped(sess.ID, a.runtime.CurrentAgentName(ctx), runtime.TurnEndReasonError))
+}
+
+// titlePersistenceGuard is optionally implemented by a streamGuard backed by a
+// SessionManager attachment. PersistIfLive runs persist serialized with
+// session deletion, and not at all once the session has been deleted or the
+// attachment detached.
+type titlePersistenceGuard interface {
+	PersistIfLive(persist func() error, committed func(*session.Session)) (bool, error)
+}
+
+func (a *App) persistGeneratedTitle(guard sync.Locker, persist func() (session.TitleState, bool, error)) (session.TitleState, bool, error) {
+	var state session.TitleState
+	var applied bool
+	if g, ok := guard.(titlePersistenceGuard); ok {
+		persisted, err := g.PersistIfLive(
+			func() error {
+				var persistErr error
+				state, applied, persistErr = persist()
+				return persistErr
+			},
+			func(s *session.Session) {
+				if applied {
+					s.MergeTitleState(state)
+				}
+			},
+		)
+		if !persisted {
+			return session.TitleState{}, false, nil
+		}
+		return state, applied, err
+	}
+	return persist()
 }
 
 // processInlineAttachment handles content that is already in memory (e.g. pasted
@@ -1037,9 +1130,14 @@ func (a *App) Retry(ctx context.Context, cancel context.CancelFunc) {
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -1067,9 +1165,14 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 	ctx = a.ensureEventContext(ctx)
 	a.cancel = cancel
 	sess := a.session
+	guard := a.currentStreamGuard()
 
 	go func() {
-		release := a.acquireStreamGuard()
+		release, ok := a.acquireStreamGuardFor(guard)
+		if !ok {
+			a.rejectDirectRun(ctx, sess)
+			return
+		}
 		defer release()
 		if ctx.Err() != nil {
 			return
@@ -1446,6 +1549,7 @@ func (a *App) NewSession() {
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
 	a.session = sess
+	a.notifySessionChange(a.ctx(), sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -1932,6 +2036,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel = nil
 	}
 	a.session = sess
+	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
 	a.firstMessage = nil
 	a.firstMessageAttach = ""
@@ -2151,9 +2256,10 @@ func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
 	if job == nil {
 		return
 	}
+	guard := a.currentStreamGuard()
 	go func() {
 		claim, title := attempt.Generate(ctx, sess, a.SessionStore())
-		a.finishTitleJob(ctx, sess, job, claim, title)
+		a.finishTitleJob(ctx, sess, job, guard, claim, title)
 	}()
 }
 
@@ -2179,6 +2285,7 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 	if job == nil {
 		return ErrTitleGenerating
 	}
+	guard := a.currentStreamGuard()
 	conversation, _ := sess.TitleConversationMessages()
 	go func() {
 		title, err := a.titleGen.Generate(ctx, sess.ID, sessiontitle.BuildInitialMessages(conversation))
@@ -2186,12 +2293,12 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 			slog.ErrorContext(ctx, "Failed to regenerate session title", "session_id", sess.ID, "error", err)
 			title = ""
 		}
-		a.finishTitleJob(ctx, sess, job, session.TitleState{}, title)
+		a.finishTitleJob(ctx, sess, job, guard, session.TitleState{}, title)
 	}()
 	return nil
 }
 
-func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, claim session.TitleState, title string) {
+func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, guard sync.Locker, claim session.TitleState, title string) {
 	a.titleMu.Lock()
 	if a.titleJobs[sess.ID] != job {
 		a.titleMu.Unlock()
@@ -2202,11 +2309,12 @@ func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *ac
 	var applied bool
 	var err error
 	if strings.TrimSpace(title) != "" {
-		if job.manual {
-			state, applied, err = sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
-		} else {
-			state, applied, err = sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
-		}
+		state, applied, err = a.persistGeneratedTitle(guard, func() (session.TitleState, bool, error) {
+			if job.manual {
+				return sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
+			}
+			return sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
+		})
 	}
 	delete(a.titleJobs, sess.ID)
 	a.titleMu.Unlock()

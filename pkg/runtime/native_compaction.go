@@ -145,6 +145,7 @@ func (r *LocalRuntime) compactNatively(ctx context.Context, sess *session.Sessio
 		Summary:        summary,
 		FirstKeptEntry: itemCount,
 		Cost:           cost,
+		Unpriced:       messageCost == nil,
 		Model:          modelID.String(),
 		Usage:          res.Usage,
 		InputTokens: compaction.EstimateMessageTokens(&chat.Message{

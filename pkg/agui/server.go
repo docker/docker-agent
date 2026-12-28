@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/config"
@@ -126,6 +127,9 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	}
 
 	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
+	srv.headers = forwardedHeaders(loaded.Team)
+	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
+	warnIgnoredCache(ctx, slog.Default(), loaded.Team, srv.headers)
 	srv.approvals = newApprovals(options.ToolApproval)
 	srv.approvals.elicitation = options.Elicitation
 	srv.sharedState = options.SharedState
@@ -142,6 +146,10 @@ type server struct {
 	store      session.Store
 	safety     servesafety.Resolved
 	workingDir string
+	// headers is what the toolsets read of a request's headers. When they
+	// read some, each run gets toolsets of its own: a shared toolset would
+	// keep the first caller's headers on its connection and cache.
+	headers headerUse
 
 	// active holds the threads that have a run, streaming or parked.
 	active       concurrent.Map[string, struct{}]
@@ -176,17 +184,17 @@ func newServer(t *team.Team, agentName string, store session.Store, safety serve
 
 // handler serves the endpoint for a listener bound to addr.
 func (s *server) handler(options RunOptions, addr net.Addr) (http.Handler, error) {
-	return routeHandler(options, addr, s.handleRun)
+	return routeHandler(options, addr, s.headers, s.handleRun)
 }
 
 // routeHandler serves run behind the middlewares of the endpoint.
-func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http.Handler, error) {
+func routeHandler(options RunOptions, addr net.Addr, headers headerUse, run echo.HandlerFunc) (http.Handler, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
 
 	if options.CORSOrigin != "" {
-		cfg, err := corsMiddlewareConfig(options.CORSOrigin)
+		cfg, err := corsMiddlewareConfig(options.CORSOrigin, headers.names)
 		if err != nil {
 			return nil, fmt.Errorf("invalid CORS origin: %w", err)
 		}
@@ -202,6 +210,8 @@ func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http
 		limit = defaultMaxRequestBytes
 	}
 	e.Use(middleware.BodyLimit(strconv.FormatInt(limit, 10)))
+	// Toolsets resolve ${headers.NAME} from the run's context.
+	e.Use(echo.WrapMiddleware(forwardHeaders(headers, options.AuthToken)))
 
 	e.POST(Path, run, requireJSON)
 
@@ -211,7 +221,19 @@ func routeHandler(options RunOptions, addr net.Addr, run echo.HandlerFunc) (http
 		handler = httpsec.LoopbackHost(handler)
 	}
 	// otelhttp extracts the caller's trace context; the span covers the stream.
-	return otelhttp.NewHandler(handler, "agui.run"), nil
+	return withRoute(otelhttp.NewHandler(handler, "agui.run")), nil
+}
+
+// withRoute tells otelhttp the route of the request: it names the server
+// span "{method} {route}" and sets http.route from the request's Pattern,
+// which only http.ServeMux fills in.
+func withRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == Path {
+			r.Pattern = Path
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // requireJSON makes a cross-origin browser request need a CORS preflight.
@@ -262,7 +284,7 @@ func (s *server) serve(ctx context.Context, httpServer *http.Server, ln net.List
 	return nil
 }
 
-func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
+func corsMiddlewareConfig(spec string, forwarded []string) (middleware.CORSConfig, error) {
 	origins, err := httpsec.ParseOrigins(spec)
 	if err != nil {
 		return middleware.CORSConfig{}, err
@@ -270,7 +292,7 @@ func corsMiddlewareConfig(spec string) (middleware.CORSConfig, error) {
 	cfg := middleware.CORSConfig{
 		AllowOrigins: origins.Literals(),
 		AllowMethods: []string{http.MethodPost, http.MethodOptions},
-		AllowHeaders: []string{"Authorization", "Content-Type", "Accept"},
+		AllowHeaders: corsHeaders(forwarded),
 		MaxAge:       86400,
 	}
 	if origins.HasPatterns() {
@@ -299,10 +321,6 @@ func (s *server) handleRun(c echo.Context) error {
 	if len(in.resume) > 0 && !s.approvals.interrupting() {
 		return writeError(c, http.StatusBadRequest, "resume: no interrupt is ever raised: tool approval is disabled on this server, and so is elicitation")
 	}
-	if status, err := s.checkToolNames(c.Request().Context(), in.tools); err != nil {
-		return writeError(c, status, err.Error())
-	}
-
 	if !s.beginRun() {
 		return writeError(c, http.StatusServiceUnavailable, "the server is shutting down")
 	}
@@ -317,6 +335,7 @@ func (s *server) handleRun(c echo.Context) error {
 		abandoning = true
 	}
 
+	// Claimed before the run's toolsets start: a busy thread costs none.
 	sessionID := sessionIDFor(in.threadID)
 	if _, busy := s.active.LoadOrStore(sessionID, struct{}{}); busy {
 		s.runs.Done()
@@ -330,13 +349,18 @@ func (s *server) handleRun(c echo.Context) error {
 	ctx := c.Request().Context()
 	var (
 		once sync.Once
+		tm   *team.Team
 		rt   runtime.Runtime
 	)
+	// The team is dropped before the shutdown slot is given back, on every return.
 	release := func() {
 		once.Do(func() {
 			// Only once the run has ended: a parked run still needs its runtime.
-			if rt != nil {
-				s.closeRuntime(ctx, rt, in.threadID)
+			switch {
+			case rt != nil:
+				s.closeRuntime(ctx, rt, tm, in.threadID)
+			case tm != nil:
+				s.dropTeam(ctx, tm)
 			}
 			s.active.Delete(sessionID)
 			s.runs.Done()
@@ -348,6 +372,16 @@ func (s *server) handleRun(c echo.Context) error {
 			release()
 		}
 	}()
+
+	// Only a new run gets a team: a resumed one keeps its own.
+	tm, err = s.runTeam(ctx)
+	if err != nil {
+		slog.ErrorContext(ctx, "Failed to build the toolsets of the run", "error", err)
+		return writeError(c, http.StatusInternalServerError, "failed to build the toolsets of the run")
+	}
+	if status, err := s.checkToolNames(ctx, tm, in.tools); err != nil {
+		return writeError(c, status, err.Error())
+	}
 
 	var abandoned pausedCalls
 	if abandoning {
@@ -409,7 +443,7 @@ func (s *server) handleRun(c echo.Context) error {
 	if s.runtimeOpts != nil {
 		opts = append(opts, s.runtimeOpts()...)
 	}
-	rt, err = runtime.New(ctx, s.team, opts...)
+	rt, err = runtime.New(ctx, tm, opts...)
 	if err != nil {
 		slog.ErrorContext(ctx, "Failed to create runtime", "error", err)
 		return writeError(c, http.StatusInternalServerError, "failed to create runtime")
@@ -427,6 +461,7 @@ func (s *server) handleRun(c echo.Context) error {
 
 	owned = false
 	run := s.startRun(ctx, rt, sess, release)
+	run.team = tm
 	run.gate, run.state, run.context = gate, state, appContext
 	s.stream(c, run, tr, in)
 	return nil
@@ -485,6 +520,10 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 	}
 	if !parked {
 		return s.noPendingInterrupt(c, in)
+	}
+	// Against the toolsets the run goes on with, listed as its start saw them.
+	if status, err := s.checkToolNames(run.ctx, run.team, in.tools); err != nil {
+		return false, writeError(c, status, err.Error())
 	}
 	if err := checkResume(run, in.resume); err != nil {
 		return false, writeResumeError(c, err)
@@ -628,14 +667,55 @@ func writeResumeError(c echo.Context, err error) error {
 }
 
 // closeRuntime stops the run's background agents, which ignore the request's
-// cancellation. It runs off the response path, and shutdown waits for it.
-func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, threadID string) {
+// cancellation, then disposes of its team. It runs off the response path, and
+// shutdown waits for it.
+func (s *server) closeRuntime(ctx context.Context, rt runtime.Runtime, tm *team.Team, threadID string) {
 	ctx = context.WithoutCancel(ctx)
 	s.runs.Go(func() {
 		if err := rt.Close(); err != nil {
 			slog.WarnContext(ctx, "Failed to close AG-UI runtime", "thread_id", threadID, "error", err)
 		}
+		s.disposeTeam(ctx, tm)
 	})
+}
+
+// runTeam returns the team a request runs: the server's, or a copy with
+// toolsets of its own when they read the request's headers.
+func (s *server) runTeam(ctx context.Context) (*team.Team, error) {
+	if !s.headers.forwards {
+		return s.team, nil
+	}
+	// As at startup, a toolset that cannot be created is skipped.
+	tm, err := s.team.ForWorkingDir(agent.WithBestEffortTools(ctx), s.workingDir)
+	if err != nil {
+		return nil, err
+	}
+	// The response cache keys on the question, not on who asks it.
+	for _, a := range teamAgents(tm) {
+		agent.WithCache(nil)(a)
+	}
+	return tm, nil
+}
+
+// dropTeam disposes of the team of a request that started no runtime. Like
+// closeRuntime, it runs off the response path and shutdown waits for it: call
+// it while the request still holds its slot of s.runs.
+func (s *server) dropTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	s.runs.Go(func() { s.disposeTeam(ctx, tm) })
+}
+
+// disposeTeam releases the toolsets of a team runTeam copied.
+func (s *server) disposeTeam(ctx context.Context, tm *team.Team) {
+	if tm == s.team {
+		return
+	}
+	if err := tm.Dispose(context.WithoutCancel(ctx)); err != nil {
+		slog.WarnContext(ctx, "Failed to dispose of the toolsets of an AG-UI run", "error", err)
+	}
 }
 
 // resolveSession returns the session of the thread, ending on the prompt of

@@ -74,13 +74,19 @@ func (t *terminalToolset) Tools(ctx context.Context) ([]tools.Tool, error) {
 		if definitions[i].Name == shell.ToolNameShell {
 			program, _ := terminalInterpreter()
 			definitions[i].Description = "Execute a shell command in the ACP client's terminal using " + program + ". Client and agent must have matching platforms and workspace paths; no local fallback."
-			definitions[i].Handler = tools.NewRuntimeHandler(t.run)
+			definitions[i].Handler = func(ctx context.Context, toolCall tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
+				var args shell.RunShellArgs
+				if err := tools.UnmarshalToolArguments(ctx, toolCall, &args); err != nil {
+					return nil, err
+				}
+				return t.run(ctx, toolCall.ID, args, rt)
+			}
 		}
 	}
 	return definitions, nil
 }
 
-func (t *terminalToolset) run(ctx context.Context, args shell.RunShellArgs, _ tools.Runtime) (result *tools.ToolCallResult, retErr error) {
+func (t *terminalToolset) run(ctx context.Context, callID string, args shell.RunShellArgs, rt tools.Runtime) (result *tools.ToolCallResult, retErr error) {
 	if strings.TrimSpace(args.Cmd) == "" {
 		return tools.ResultError(`Error: missing or empty "cmd" parameter.`), nil
 	}
@@ -107,12 +113,21 @@ func (t *terminalToolset) run(ctx context.Context, args shell.RunShellArgs, _ to
 	if !filepath.IsAbs(cwd) || strings.ContainsRune(cwd, 0) {
 		return tools.ResultError("terminal cwd must be an absolute path"), nil
 	}
+	var agentName string
+	if id, ok := rt.(tools.CallIdentity); ok {
+		agentName = id.AgentName()
+	}
+	binder, _ := ctx.Value(terminalRefBinderKey{}).(*terminalRefBinder)
+	var binding *terminalBinding
 	opCtx, op, err := owner.acquire(ctx)
 	if err != nil {
 		return tools.ResultError(err.Error()), nil
 	}
 	defer op.finish()
 	defer func() {
+		if binder != nil && binding != nil {
+			binder.detach(agentName, callID, binding)
+		}
 		if err := op.release(ctx); err != nil {
 			result = tools.ResultError("ACP terminal release failed; command may have run and cleanup remains unresolved")
 		} else if ctx.Err() != nil || opCtx.Err() != nil {
@@ -126,9 +141,12 @@ func (t *terminalToolset) run(ctx context.Context, args shell.RunShellArgs, _ to
 	if command == "" {
 		return tools.ResultError("trusted client terminal interpreter is unavailable"), nil
 	}
-	err = op.create(runCtx, acp.CreateTerminalRequest{SessionId: owner.sid, Command: command, Args: append(prefix, args.Cmd), Cwd: &cwd, Env: t.env, OutputByteLimit: new(terminalOutputLimit)})
+	err = op.create(runCtx, acp.CreateTerminalRequest{SessionId: owner.sid, Command: command, Args: append(prefix, args.Cmd), Cwd: &cwd, Env: t.env, OutputByteLimit: new(int64(terminalOutputLimit))})
 	if err != nil {
 		return tools.ResultError(err.Error()), nil
+	}
+	if binder != nil && callID != "" && runCtx.Err() == nil {
+		binding = binder.attach(ctx, agentName, callID, string(op.id))
 	}
 	var exit acp.WaitForTerminalExitResponse
 	if runCtx.Err() == nil {

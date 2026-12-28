@@ -1,12 +1,10 @@
 package chat
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"strings"
 	"time"
 
@@ -32,7 +30,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/core/input"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/dialog"
-	"github.com/docker/docker-agent/pkg/tui/internal/resizegrip"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	"github.com/docker/docker-agent/pkg/tui/streamcontent"
@@ -42,8 +39,6 @@ import (
 const (
 	// minWindowWidth is the threshold below which sidebar switches to horizontal mode
 	minWindowWidth = 120
-	// dragThreshold is columns of movement needed to distinguish click from drag
-	dragThreshold = 3
 	// toggleColumnWidth is the width of the sidebar toggle/resize handle column
 	toggleColumnWidth = 1
 	// appPaddingHorizontal is total horizontal padding from AppStyle (left + right)
@@ -208,25 +203,12 @@ func (p *chatPage) ActiveContextUsage() (used, limit int64, known bool) {
 
 func (p *chatPage) VisualGeneration() uint64 { return p.messages.VisualGeneration() }
 func (p *chatPage) SidebarVisualGeneration() uint64 {
-	return p.sidebar.VisualGeneration() + p.sidebarGrip.Generation()
+	return p.sidebar.VisualGeneration() + p.sidebarResize.generation()
 }
-
-type queuedMessage struct {
-	id             string
-	content        string
-	runtimeContent string
-	attachments    []msgtypes.Attachment
-	followUp       bool
-	recall         bool
-	order          uint64
-}
-
-// maxQueuedMessages is the maximum number of messages that can be queued
-const maxQueuedMessages = 5
 
 // chatPage implements Page
 //
-//nolint:gocritic // Kept near its supporting queued-message declarations.
+//nolint:gocritic // Methods above stay near the layout types they use.
 type chatPage struct {
 	onRunStart    func()
 	onRunCancel   func()
@@ -290,14 +272,8 @@ type chatPage struct {
 	bannerSnowMotion  animation.Subscription
 
 	// Message queue for enqueuing messages while agent is working
-	startupPrompts     msgtypes.StartupPromptsMsg
-	startupOrder       uint64
-	startupDispatching bool
-	startupCancelled   bool
-	shellCommands      map[string]bool
-	messageQueue       []queuedMessage
-	pendingMessages    []queuedMessage
-	pendingSequence    uint64
+	queue         messageQueue
+	shellCommands map[string]bool
 
 	// Editing state for branching sessions
 	editing          bool
@@ -319,13 +295,7 @@ type chatPage struct {
 	// Command parser for handling slash commands in the editor
 	commandParser *commands.Parser
 
-	// Sidebar drag state
-	sidebarGrip           resizegrip.Reveal
-	isDraggingSidebar     bool // True while dragging the sidebar resize handle
-	sidebarDragStartX     int  // X position when drag started
-	sidebarDragWidth      int
-	sidebarDragStartWidth int
-	sidebarDragMoved      bool // True if mouse moved beyond threshold during drag
+	sidebarResize sidebarResize
 
 	// appliedLayout is the layout geometry last pushed to child components by
 	// SetSize. Update compares it against the live layout to catch silent
@@ -376,10 +346,7 @@ func (p *chatPage) computeSidebarLayout() sidebarLayout {
 
 	switch mode {
 	case sidebarVertical:
-		width := p.sidebar.GetPreferredWidth()
-		if p.isDraggingSidebar {
-			width = p.sidebarDragWidth
-		}
+		width := p.sidebarResize.previewWidth(p.sidebar.GetPreferredWidth())
 		l.sidebarWidth = p.sidebar.ClampWidth(width, innerWidth)
 		l.chatWidth = max(1, innerWidth-l.sidebarWidth)
 		l.handleX = l.dividerX(l.sidebarWidth)
@@ -455,7 +422,7 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 		bannerTransition:  ar.Transition(),
 		bannerMotion:      ar.Subscribe(),
 		bannerSnowMotion:  ar.Subscribe(),
-		sidebarGrip:       resizegrip.NewReveal(ar),
+		sidebarResize:     newSidebarResize(ar),
 	}
 
 	for _, opt := range opts {
@@ -700,7 +667,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 				msg.MarkDirty()
 			}
 		}
-		p.sidebarGrip.Tick(msg)
+		p.sidebarResize.tick(msg)
 		if p.bannerTransition.Running() {
 			p.bannerTransition.Tick()
 			msg.MarkDirty()
@@ -1008,7 +975,7 @@ func (p *chatPage) View() string {
 
 	switch sl.mode {
 	case sidebarVertical:
-		if p.clippedChatColumns() > 0 {
+		if p.sidebarResize.clippedChatColumns() > 0 {
 			// Crop the visible rows; the transcript rewraps once, on release.
 			lines := strings.Split(messagesView, "\n")
 			for i, line := range lines {
@@ -1076,7 +1043,7 @@ type scrollbarPointer interface {
 
 func (p *chatPage) SetScrollbarPointer(x, y int) tea.Cmd {
 	var cmds []tea.Cmd
-	if owner, ok := p.messages.(scrollbarPointer); ok && !p.isDraggingSidebar {
+	if owner, ok := p.messages.(scrollbarPointer); ok && !p.sidebarResize.isDragging() {
 		cmds = append(cmds, owner.SetScrollbarPointer(x, y))
 	}
 	if owner, ok := p.sidebar.(scrollbarPointer); ok {
@@ -1107,9 +1074,9 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 		ResetBanner(p)
 	}
 	if !fromSidebarDrag && sl != old && (sl.mode != sidebarVertical || sl.chatHeight != old.chatHeight ||
-		p.isDraggingSidebar || (sl.sidebarOnLeft == old.sidebarOnLeft && sl.handleX != old.handleX)) {
-		p.isDraggingSidebar = false
-		p.sidebarGrip.Reset()
+		p.sidebarResize.isDragging() || (sl.sidebarOnLeft == old.sidebarOnLeft && sl.handleX != old.handleX)) {
+		p.sidebarResize.cancel()
+		p.sidebarResize.resetGrip()
 		sl = p.computeSidebarLayout()
 	}
 	p.appliedLayout = sl
@@ -1137,7 +1104,7 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 		)
 	}
 
-	if !p.isDraggingSidebar {
+	if !p.sidebarResize.isDragging() {
 		cmds = append(cmds, p.messages.SetSize(sl.chatWidth, sl.chatHeight))
 	}
 	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(sl) {
@@ -1177,6 +1144,7 @@ func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.setPendingResponse(false)
 	// Send StreamCancelledMsg to all components to handle cleanup
 	return tea.Batch(
@@ -1264,7 +1232,7 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	}
 
 	// A shell command or a pending dialog can hold the startup queue while idle.
-	if !msg.BypassQueue && (p.startupDispatching || len(p.startupPrompts.Prompts) != 0) {
+	if !msg.BypassQueue && p.queue.hasStartupPending() {
 		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
@@ -1299,111 +1267,6 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 func (p *chatPage) isForkSkillCommand(content string) bool {
 	_, _, ok := p.app.SkillCommandFork(p.ctx(), content)
 	return ok
-}
-
-// enqueueMessage appends the message to the local queue consumed when the
-// current stream stops, and reports the result to the user.
-func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
-	// If queue is full, reject the message
-	if len(p.messageQueue) >= maxQueuedMessages {
-		return notification.WarningCmd(fmt.Sprintf("Queue full (max %d messages). Please wait.", maxQueuedMessages))
-	}
-
-	// Add to queue
-	p.pendingSequence++
-	p.messageQueue = append(p.messageQueue, queuedMessage{
-		content:     msg.Content,
-		attachments: msg.Attachments,
-		recall:      msg.Recall,
-		order:       p.pendingSequence,
-	})
-	p.syncQueueToSidebar()
-
-	queueLen := p.QueueLength()
-	notifyMsg := fmt.Sprintf("Message queued (%d waiting) · Ctrl+X to clear", queueLen)
-
-	return notification.InfoCmd(notifyMsg)
-}
-
-// steerSentMsg reports that a message was handed to the runtime's steer
-// queue; steerFailedMsg carries the message back for local queueing when
-// steering was rejected (e.g. steer queue full).
-type (
-	steerSentMsg struct {
-		inputResult
-
-		pending queuedMessage
-	}
-	steerFailedMsg struct {
-		inputResult
-
-		original msgtypes.SendMsg
-	}
-	followUpSentMsg struct {
-		inputResult
-
-		pending queuedMessage
-	}
-	followUpFailedMsg struct {
-		inputResult
-
-		original msgtypes.SendMsg
-	}
-)
-
-// steerMessage injects the message into the ongoing stream via the runtime's
-// steer queue. Command resolution runs inside the command goroutine so slow
-// skill/agent command expansion never blocks the UI. The transcript bubble is
-// added when the runtime drains the message and emits its UserMessageEvent,
-// which is the moment the agent actually sees it.
-func (p *chatPage) steerMessage(msg msgtypes.SendMsg) tea.Cmd {
-	scope, application, sess, routingID := p.inputScope, p.app, p.app.Session(), p.routingID
-	ctx := runtime.WithRecall(scope.ctx, msg.Recall)
-	p.pendingSequence++
-	order := p.pendingSequence
-	return func() tea.Msg {
-		if ctx.Err() != nil {
-			return nil
-		}
-		content := application.ResolveInputForSession(ctx, sess, msg.Content)
-		queued, err := application.QueueSteerMessageForSession(ctx, sess, content, msg.Attachments)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			slog.Warn("Failed to steer message; falling back to queue", "error", err)
-			return routeInputResult(routingID, steerFailedMsg{inputResult: inputResult{scope}, original: msg})
-		}
-		if !scope.track(queued, false) {
-			return nil
-		}
-		return routeInputResult(routingID, steerSentMsg{inputResult: inputResult{scope}, pending: queuedMessage{id: queued.ID, content: msg.Content, runtimeContent: content, attachments: msg.Attachments, order: order}})
-	}
-}
-
-func (p *chatPage) followUpMessage(msg msgtypes.SendMsg) tea.Cmd {
-	scope, application, sess, routingID := p.inputScope, p.app, p.app.Session(), p.routingID
-	ctx := runtime.WithRecall(scope.ctx, msg.Recall)
-	p.pendingSequence++
-	order := p.pendingSequence
-	return func() tea.Msg {
-		if ctx.Err() != nil {
-			return nil
-		}
-		content := application.ResolveInputForSession(ctx, sess, msg.Content)
-		queued, err := application.QueueFollowUpMessageForSession(ctx, sess, content, msg.Attachments)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			slog.Warn("Failed to enqueue follow-up; falling back to local queue", "error", err)
-			return routeInputResult(routingID, followUpFailedMsg{inputResult: inputResult{scope}, original: msg})
-		}
-		if !scope.track(queued, true) {
-			return nil
-		}
-		return routeInputResult(routingID, followUpSentMsg{inputResult: inputResult{scope}, pending: queuedMessage{id: queued.ID, content: msg.Content, runtimeContent: content, attachments: msg.Attachments, followUp: true, order: order}})
-	}
 }
 
 func (p *chatPage) handleEditUserMessage(msg msgtypes.EditUserMessageMsg) (layout.Model, tea.Cmd) {
@@ -1543,222 +1406,6 @@ func (p *chatPage) extractAttachmentsFromSession(position int) []msgtypes.Attach
 	return attachments
 }
 
-func (p *chatPage) addPendingMessage(msg queuedMessage) {
-	if msg.order == 0 {
-		p.pendingSequence++
-		msg.order = p.pendingSequence
-	}
-	p.pendingMessages = append(p.pendingMessages, msg)
-}
-
-func (p *chatPage) consumePendingMessage(content string) {
-	for i, msg := range p.pendingMessages {
-		if msg.runtimeContent != content && msg.runtimeContent != strings.TrimSuffix(content, "\n") {
-			continue
-		}
-		p.pendingMessages = append(p.pendingMessages[:i], p.pendingMessages[i+1:]...)
-		return
-	}
-}
-
-func (p *chatPage) restorePendingMessages() tea.Cmd {
-	pending := slices.Concat(p.pendingMessages, p.messageQueue)
-	for _, prompt := range p.startupPrompts.Prompts {
-		pending = append(pending, queuedMessage{content: prompt, order: p.startupOrder})
-	}
-	if len(pending) == 0 {
-		return notification.InfoCmd("No pending messages")
-	}
-	slices.SortStableFunc(pending, func(a, b queuedMessage) int { return cmp.Compare(a.order, b.order) })
-
-	restored := make([]string, 0, len(pending))
-	var restoredAttachments []msgtypes.Attachment
-	remaining := make([]queuedMessage, 0, len(p.pendingMessages))
-	for _, msg := range pending {
-		if msg.id != "" && !p.app.CancelPendingMessage(p.ctx(), runtime.QueuedMessage{ID: msg.id}, msg.followUp) {
-			remaining = append(remaining, msg)
-			continue
-		}
-		restored = append(restored, msg.content)
-		restoredAttachments = append(restoredAttachments, msg.attachments...)
-	}
-	if len(restored) == 0 {
-		return notification.InfoCmd("No pending messages")
-	}
-
-	p.pendingMessages = remaining
-	p.resetQueue()
-	restore := msgtypes.RestorePendingMessagesMsg{Content: strings.Join(restored, "\n"), Attachments: restoredAttachments}
-	if p.routingID == "" {
-		return core.CmdHandler(restore)
-	}
-	scope := p.inputScope
-	return core.CmdHandler(msgtypes.RoutedMsg{
-		SessionID: p.routingID, Inner: restore,
-		Valid: func() bool { return scope.ctx.Err() == nil },
-	})
-}
-
-func (p *chatPage) reserveStartupOrder() {
-	// All remaining arguments keep the batch's place across turns and dialogs.
-	if p.startupOrder == 0 {
-		p.pendingSequence++
-		p.startupOrder = p.pendingSequence
-	}
-}
-
-// StartupCancelled reports whether the page's single CLI batch was cleared during dispatch.
-func StartupCancelled(page Page) bool {
-	p, ok := page.(*chatPage)
-	return ok && p.startupCancelled
-}
-
-// ReserveStartupPrompts keeps editor sends behind a pending UI action.
-func ReserveStartupPrompts(page Page, msg msgtypes.StartupPromptsMsg) {
-	if p, ok := page.(*chatPage); ok {
-		p.reserveStartupOrder()
-		p.startupPrompts = msg
-		p.startupDispatching = true
-		p.syncQueueToSidebar()
-	}
-}
-
-// ReleaseStartupPrompts lets the dispatched command start its turn.
-func ReleaseStartupPrompts(page Page) {
-	if p, ok := page.(*chatPage); ok {
-		p.startupPrompts = msgtypes.StartupPromptsMsg{}
-		p.startupDispatching = false
-		p.syncQueueToSidebar()
-	}
-}
-
-// DeferStartupPrompts holds the remaining arguments outside the bounded editor
-// queue. A paused stream can still own the turn while a dialog waits for input.
-func DeferStartupPrompts(page Page, msg msgtypes.StartupPromptsMsg) bool {
-	p, ok := page.(*chatPage)
-	if !ok {
-		return false
-	}
-	p.reserveStartupOrder()
-	if p.readyForNextTurn() && p.startupFirst() {
-		ReleaseStartupPrompts(page)
-		return false
-	}
-	p.startupDispatching = false
-	p.startupPrompts = msg
-	p.syncQueueToSidebar()
-	return true
-}
-
-func (p *chatPage) startupFirst() bool {
-	return len(p.messageQueue) == 0 || p.startupOrder < p.messageQueue[0].order
-}
-
-func (p *chatPage) readyForNextTurn() bool {
-	return !p.working && p.msgCancel == nil && p.streamDepth == 0 && len(p.shellCommands) == 0
-}
-
-// FinishStartupPrompts resumes editor input when the final argument was a UI
-// command or authentication dialog and no stream completion event will follow.
-func FinishStartupPrompts(page Page) tea.Cmd {
-	p, ok := page.(*chatPage)
-	if !ok {
-		return nil
-	}
-	p.startupOrder = 0
-	ReleaseStartupPrompts(page)
-	if !p.readyForNextTurn() {
-		return nil
-	}
-	return p.processNextQueuedMessage()
-}
-
-// processNextQueuedMessage pops the next message from the queue and processes it.
-// Returns nil if the queue is empty.
-func (p *chatPage) processNextQueuedMessage() tea.Cmd {
-	if p.startupDispatching {
-		return nil
-	}
-	if len(p.startupPrompts.Prompts) > 0 && p.startupFirst() {
-		if !p.readyForNextTurn() {
-			return nil
-		}
-		p.startupDispatching = true
-		return p.global(core.CmdHandler(p.startupPrompts))
-	}
-	if len(p.messageQueue) == 0 {
-		return nil
-	}
-
-	// Pop the first message from the queue
-	queued := p.messageQueue[0]
-	p.messageQueue[0] = queuedMessage{} // zero out to allow GC
-	p.messageQueue = p.messageQueue[1:]
-	p.syncQueueToSidebar()
-
-	msg := msgtypes.SendMsg{
-		Content:     queued.content,
-		Attachments: queued.attachments,
-		Recall:      queued.recall,
-	}
-
-	return p.processMessage(msg)
-}
-
-func (p *chatPage) resetQueue() {
-	if p.startupOrder != 0 {
-		p.startupCancelled = true
-	}
-	p.messageQueue = nil
-	p.startupPrompts = msgtypes.StartupPromptsMsg{}
-	p.startupOrder = 0
-	p.startupDispatching = false
-	p.syncQueueToSidebar()
-}
-
-// handleClearQueue clears all queued messages and shows a notification.
-func (p *chatPage) handleClearQueue() (layout.Model, tea.Cmd) {
-	count := p.QueueLength()
-	if count == 0 {
-		return p, notification.InfoCmd("No messages queued")
-	}
-
-	p.resetQueue()
-
-	var msg string
-	if count == 1 {
-		msg = "Cleared 1 queued message"
-	} else {
-		msg = fmt.Sprintf("Cleared %d queued messages", count)
-	}
-	return p, notification.SuccessCmd(msg)
-}
-
-// syncQueueToSidebar updates the sidebar with truncated previews of queued messages.
-func (p *chatPage) syncQueueToSidebar() {
-	previews := make([]string, 0, len(p.messageQueue)+1)
-	var startup string
-	if n := len(p.startupPrompts.Prompts); n > 0 {
-		startup = fmt.Sprintf("%d startup prompt(s)", n)
-	}
-	for _, qm := range p.messageQueue {
-		if startup != "" && p.startupOrder < qm.order {
-			previews = append(previews, startup)
-			startup = ""
-		}
-		// Take first line and limit length for preview
-		content := strings.TrimSpace(qm.content)
-		if idx := strings.IndexAny(content, "\n\r"); idx != -1 {
-			content = content[:idx]
-		}
-		previews = append(previews, content)
-	}
-	if startup != "" {
-		previews = append(previews, startup)
-	}
-	p.sidebar.SetQueuedMessages(previews...)
-}
-
 // processMessage processes a message with the runtime
 func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	// Handle slash commands (e.g., /eval, /compact, /exit) BEFORE cancelling any ongoing stream.
@@ -1786,6 +1433,7 @@ func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.sidebar.ResetStreamTracking()
 
 	ctx, cancel := context.WithCancel(p.ctx())
@@ -1839,6 +1487,7 @@ func (p *chatPage) handleRetry() (layout.Model, tea.Cmd) {
 	p.streamDepth = 0
 	p.agentStack = nil
 	p.sessionStreams.Reset()
+	p.contentIdentity.Reset()
 	p.sidebar.ResetStreamTracking()
 
 	var ctx context.Context
@@ -2067,11 +1716,6 @@ func (p *chatPage) IsInlineEditing() bool {
 // messages panel.
 func (p *chatPage) IsSelecting() bool {
 	return p.messages.IsSelecting()
-}
-
-// QueueLength returns the number of queued messages
-func (p *chatPage) QueueLength() int {
-	return len(p.messageQueue) + len(p.startupPrompts.Prompts)
 }
 
 // FocusMessages gives focus to the messages panel

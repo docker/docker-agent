@@ -643,3 +643,45 @@ func TestServerPreservesServingContext(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "selected Docker connection", string(body))
 }
+
+func TestServer_GetSessionReportsUnpricedUsage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := session.NewInMemorySessionStore()
+	known := session.New(session.WithMessages([]session.Item{
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role: chat.MessageRoleAssistant, Content: "free", Usage: &chat.Usage{InputTokens: 1},
+		})),
+	}))
+	mixed := session.New(session.WithMessages([]session.Item{
+		session.NewMessageItem(session.NewAgentMessage("root", &chat.Message{
+			Role: chat.MessageRoleAssistant, Content: "priced", Cost: 1.25,
+		})),
+		{Summary: "unpriced compaction", Unpriced: true},
+	}))
+	require.NoError(t, store.AddSession(ctx, known))
+	require.NoError(t, store.AddSession(ctx, mixed))
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	srv := NewWithManager(sm, "")
+
+	for _, endpoint := range []string{"", "/snapshot"} {
+		for _, tc := range []struct {
+			session *session.Session
+			cost    float64
+			unknown bool
+		}{{known, 0, false}, {mixed, 1.25, true}} {
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/sessions/"+tc.session.ID+endpoint, http.NoBody)
+			rec := httptest.NewRecorder()
+			srv.e.ServeHTTP(rec, req)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+			assert.JSONEq(t, fmt.Sprint(tc.cost), string(body["cost"]))
+			if tc.unknown {
+				assert.JSONEq(t, "true", string(body["unpriced"]))
+			} else {
+				assert.NotContains(t, body, "unpriced")
+			}
+		}
+	}
+}

@@ -131,8 +131,11 @@ func (c *inputConverter) addAssistant(ctx context.Context, msg *chat.Message) {
 		c.callIndex[call.ID] = i
 		args := map[string]any{}
 		if call.Function.Arguments != "" {
-			if err := json.Unmarshal([]byte(call.Function.Arguments), &args); err != nil {
+			dec := json.NewDecoder(strings.NewReader(call.Function.Arguments))
+			dec.UseNumber()
+			if err := dec.Decode(&args); err != nil {
 				slog.WarnContext(ctx, "Gemini: replaying tool call with unparsable arguments as empty", "tool", call.Function.Name, "error", err)
+				args = map[string]any{}
 			}
 		}
 		appendStep(c, interactions.FunctionCallStep{ID: nativeCallID(call), Name: call.Function.Name, Arguments: args})

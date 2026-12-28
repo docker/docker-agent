@@ -183,6 +183,7 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 		Summary:        result.Summary,
 		FirstKeptEntry: result.FirstKeptEntry,
 		Cost:           result.Cost,
+		Unpriced:       result.Unpriced,
 		Model:          result.Model,
 		Usage:          summaryUsage(result),
 		Compaction:     result.Compaction,

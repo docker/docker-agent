@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
@@ -76,6 +77,21 @@ func ResolveSessionID(ctx context.Context, store Store, ref string) (string, err
 	}
 
 	return summaries[index].ID, nil
+}
+
+type titlesOnlyKey struct{}
+
+// GetSessionTitles requests unordered top-level titles so in-memory stores can skip counting messages.
+func GetSessionTitles(ctx context.Context, store Store) ([]string, error) {
+	summaries, err := store.GetSessionSummaries(context.WithValue(ctx, titlesOnlyKey{}, true))
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]string, len(summaries))
+	for index, summary := range summaries {
+		titles[index] = summary.Title
+	}
+	return titles, nil
 }
 
 // Summary contains lightweight session metadata for listing purposes.
@@ -223,10 +239,15 @@ func (s *InMemorySessionStore) GetSessions(_ context.Context) ([]*Session, error
 	return sessions, nil
 }
 
-func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary, error) {
+func (s *InMemorySessionStore) GetSessionSummaries(ctx context.Context) ([]Summary, error) {
+	titlesOnly, _ := ctx.Value(titlesOnlyKey{}).(bool)
 	summaries := make([]Summary, 0, s.sessions.Length())
 	s.sessions.Range(func(_ string, value *Session) bool {
 		if value.ParentID != "" {
+			return true
+		}
+		if titlesOnly {
+			summaries = append(summaries, Summary{ID: value.ID, Title: value.TitleSnapshot()})
 			return true
 		}
 		_, _, cost := value.TokensAndCost()
@@ -242,6 +263,9 @@ func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary
 		})
 		return true
 	})
+	if titlesOnly {
+		return summaries, nil
+	}
 	slices.SortFunc(summaries, func(a, b Summary) int {
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
@@ -257,10 +281,15 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	children := make(map[string][]string)
 	var sessions []*Session
-	s.sessions.Range(func(_ string, sess *Session) bool {
-		sessions = append(sessions, sess)
-		return true
-	})
+	if root, ok := ctx.Value(sessioncleanup.CompletedTreeKey{}).(*Session); ok && root.ID == id {
+		// A drained chat run already has every descendant, including nested agents.
+		sessions = append(sessions, root)
+	} else {
+		s.sessions.Range(func(_ string, sess *Session) bool {
+			sessions = append(sessions, sess)
+			return true
+		})
+	}
 	visited := make(map[*Session]bool)
 	for len(sessions) > 0 {
 		sess := sessions[len(sessions)-1]
@@ -351,6 +380,12 @@ func (s *InMemorySessionStore) UpdateSession(_ context.Context, session *Session
 		newSession.Messages = make([]Item, len(existing.Messages))
 		copy(newSession.Messages, existing.Messages)
 		existing.mu.RUnlock()
+		// The offset was relative to the caller's history, which may lack items
+		// the store retains: rebase only the inherited portion onto the store's
+		// history so neither retained items nor pending charges are counted twice.
+		if newSession.inheritedCostOffset > 0 {
+			newSession.inheritedCostOffset = max(0, newSession.inheritedCost-newSession.totalCostLocked())
+		}
 	}
 
 	s.sessions.Store(session.ID, newSession)
@@ -478,6 +513,8 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		InputTokens:         s.InputTokens,
 		OutputTokens:        s.OutputTokens,
 		Cost:                cost,
+		inheritedCost:       s.inheritedCost,
+		inheritedCostOffset: s.inheritedCostOffset,
 		Permissions:         s.Permissions.Clone(),
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
@@ -490,7 +527,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 func compactionSessionSnapshot(session *Session, inputTokens, outputTokens int64, item Item) (*Session, float64) {
 	session.mu.RLock()
 	defer session.mu.RUnlock()
-	resultingCost := session.totalCostLocked() + item.Cost
+	resultingCost := session.totalCostLocked() + session.inheritedCostOffset + item.Cost
 	snapshot := session.storeSnapshotLocked(resultingCost)
 	snapshot.InputTokens = inputTokens
 	snapshot.OutputTokens = outputTokens
@@ -922,6 +959,7 @@ type sessionItemRow struct {
 	cost           float64
 	model          string
 	usageJSON      string
+	unpriced       bool
 }
 
 // loadSessionItems loads all items for a session from session_items.
@@ -929,7 +967,7 @@ type sessionItemRow struct {
 // resolving sub-sessions (q is s.db in both cases today).
 func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, sessionID string) ([]Item, error) {
 	rows, err := q.QueryContext(ctx,
-		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, '')
+		`SELECT id, position, item_type, agent_name, message_json, implicit, subsession_id, summary_text, COALESCE(first_kept_entry, 0), cost, COALESCE(model, ''), COALESCE(usage_json, ''), unpriced
 		 FROM session_items WHERE session_id = ? ORDER BY position`, sessionID)
 	if err != nil {
 		return nil, err
@@ -941,7 +979,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 	var rawRows []sessionItemRow
 	for rows.Next() {
 		var row sessionItemRow
-		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON); err != nil {
+		if err := rows.Scan(&row.id, &row.position, &row.itemType, &row.agentName, &row.messageJSON, &row.implicit, &row.subsessionID, &row.summaryText, &row.firstKeptEntry, &row.cost, &row.model, &row.usageJSON, &row.unpriced); err != nil {
 			return nil, err
 		}
 		rawRows = append(rawRows, row)
@@ -989,7 +1027,7 @@ func (s *SQLiteSessionStore) loadSessionItems(ctx context.Context, q querier, se
 			items = append(items, Item{SubSession: subSession})
 
 		case "summary":
-			item := Item{Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model}
+			item := Item{Summary: row.summaryText.String, FirstKeptEntry: row.firstKeptEntry, Cost: row.cost, Model: row.model, Unpriced: row.unpriced}
 			if row.usageJSON != "" {
 				var usage chat.Usage
 				if err := json.Unmarshal([]byte(row.usageJSON), &usage); err != nil {
@@ -1647,9 +1685,9 @@ func (s *SQLiteSessionStore) addItemTx(ctx context.Context, tx *sql.Tx, sessionI
 			return err
 		}
 		_, err = tx.ExecContext(ctx,
-			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json)
-			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?)`,
-			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON)
+			`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
+			 VALUES (?, ?, 'summary', ?, ?, ?, ?, ?, ?, ?)`,
+			sessionID, position, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
 		return err
 
 	case item.AuxiliaryUsage != nil:
@@ -1764,9 +1802,9 @@ func (s *SQLiteSessionStore) PersistCompaction(ctx context.Context, compacted *S
 	}
 
 	_, err = tx.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?)`,
-		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
+		snapshot.ID, snapshot.ID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
 	if err != nil {
 		return err
 	}
@@ -1788,9 +1826,9 @@ func (s *SQLiteSessionStore) AddSummary(ctx context.Context, sessionID string, i
 		return err
 	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json)
-		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?)`,
-		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON)
+		`INSERT INTO session_items (session_id, position, item_type, summary_text, first_kept_entry, cost, model, usage_json, message_json, unpriced)
+		 VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM session_items WHERE session_id = ?), 'summary', ?, ?, ?, ?, ?, ?, ?)`,
+		sessionID, sessionID, item.Summary, item.FirstKeptEntry, item.Cost, item.Model, usageJSON, compactionJSON, item.Unpriced)
 	if err != nil {
 		return err
 	}

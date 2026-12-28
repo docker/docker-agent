@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // validateFilePath checks that a path is safe: no path traversal, no symlinks.
@@ -279,11 +281,19 @@ func matchClipboardFiles(pasted string, paths []string) bool {
 		return false
 	}
 	for i, p := range paths {
-		if !IsSupportedFileType(p) || (pasted != "" && filepath.Base(p) != lines[i]) {
+		if !IsSupportedFileType(p) || (pasted != "" && !sameClipboardName(filepath.Base(p), lines[i])) {
 			return false
 		}
 	}
 	return true
+}
+
+func sameClipboardName(a, b string) bool {
+	// AppKit can decompose accents that the terminal pastes in composed form.
+	if runtime.GOOS == "darwin" {
+		return norm.NFC.String(a) == norm.NFC.String(b)
+	}
+	return a == b
 }
 
 func nonEmptyTrimmedLines(s string) []string {

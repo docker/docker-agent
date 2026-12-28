@@ -9,6 +9,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -412,4 +415,122 @@ func TestStrictTools_IgnoresNonCustomTools(t *testing.T) {
 	}
 	require.NoError(t, strictToolsSelection{all: true}.apply(params))
 	require.NoError(t, strictToolsSelection{names: []string{"web_search"}}.apply(params))
+}
+
+func TestStrictPolicyFor(t *testing.T) {
+	t.Parallel()
+
+	later := strictPolicy{laterLimits: true, jsonSchemaOnly: true}
+	mixed := strictPolicy{jsonSchemaOnly: true}
+	tests := []struct {
+		name, model string
+		fallbacks   fallbackSpec
+		want        strictPolicy
+	}{
+		{"opus 5.6", "claude-opus-5-6", fallbackSpec{}, later},
+		{"sonnet 5.6 on vertex", "claude-sonnet-5-6@20261201", fallbackSpec{}, later},
+		{"opus 5.5", "claude-opus-5-5", fallbackSpec{}, strictPolicy{}},
+		{"fable 5.2 is an earlier model", "claude-fable-5-2", fallbackSpec{}, strictPolicy{}},
+		{"claude 4", "claude-opus-4-8", fallbackSpec{}, strictPolicy{}},
+		{"earlier fallback", "claude-opus-5-6", fallbackSpec{Models: []string{"claude-opus-4-8"}}, mixed},
+		{"later fallback", "claude-opus-5-5", fallbackSpec{Models: []string{"claude-opus-5-6"}}, mixed},
+		{"server default fallback", "claude-opus-5-6", fallbackSpec{Default: true}, mixed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, strictPolicyFor(tt.model, tt.fallbacks))
+		})
+	}
+}
+
+func TestStrictTools_LaterLimits(t *testing.T) {
+	t.Parallel()
+
+	// Each tool has one optional, union-typed parameter: past all three earlier limits.
+	schema := strictObject(map[string]any{"v": map[string]any{"type": []any{"string", "null"}}})
+	var reqTools []tools.Tool
+	for i := range maxStrictToolsLater + 1 {
+		reqTools = append(reqTools, strictTool(fmt.Sprintf("t%03d", i), schema))
+	}
+	params := makeTools(t, reqTools...)
+
+	require.NoError(t, strictToolsSelection{all: true, policy: strictPolicy{laterLimits: true}}.apply(params))
+	for i, p := range params {
+		assert.Equal(t, i < maxStrictToolsLater, p.OfTool.Strict.Value, p.OfTool.Name)
+	}
+}
+
+func TestStrictTools_JSONSchemaOnly(t *testing.T) {
+	t.Parallel()
+
+	property := func(schema map[string]any) map[string]any { return strictObject(map[string]any{"v": schema}) }
+	tests := []struct {
+		name    string
+		schema  map[string]any
+		wantErr string
+	}{
+		{"nullable", property(map[string]any{"type": "string", "nullable": true}), `#/properties/v: keyword "nullable"`},
+		{"vendor extension", property(map[string]any{"type": "string", "x-order": 1}), `keyword "x-order"`},
+		{"example on a leaf", property(map[string]any{"type": "string", "example": "a"}), ""},
+		{"example on an object", property(map[string]any{"type": "object", "additionalProperties": false, "example": "a"}), `keyword "example"`},
+		{"annotations", property(map[string]any{"type": "string", "title": "V", "default": "a", "examples": []any{"a"}}), ""},
+		{"a property named like a keyword", strictObject(map[string]any{"nullable": map[string]any{"type": "boolean"}}), ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			params := makeTools(t, strictTool("t", tt.schema))
+			require.NoError(t, strictToolsSelection{names: []string{"t"}}.apply(params), "earlier models keep accepting it")
+
+			err := strictToolsSelection{names: []string{"t"}, policy: strictPolicy{jsonSchemaOnly: true}}.apply(makeTools(t, strictTool("t", tt.schema)))
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tt.wantErr)
+		})
+	}
+}
+
+// A replayed fallback marker can keep the conversation on an earlier model
+// after `fallbacks` stops listing it, so its limits still apply.
+func TestStrictTools_ReplayedFallbackKeepsEarlierLimits(t *testing.T) {
+	t.Parallel()
+
+	var reqTools []tools.Tool
+	for i := range maxStrictTools + 1 {
+		reqTools = append(reqTools, strictTool(fmt.Sprintf("t%02d", i), strictObject(map[string]any{})))
+	}
+	plain := chat.Message{Role: chat.MessageRoleAssistant, Content: "a"}
+	marked := fallbackTurn(t, `[`+fbMarker+`,{"type":"text","text":"a"}]`, "a", "", "")
+
+	for name, tc := range map[string]struct {
+		turn chat.Message
+		want int
+	}{
+		"no marker":                {plain, maxStrictTools + 1},
+		"marker to an earlier one": {marked, maxStrictTools},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := newScriptedServer(t, anthropictest.TextReply("m", "ok", 1))
+			client := newScriptedClient(srv, latest.ModelConfig{
+				Provider: "anthropic", Model: "claude-opus-5-6",
+				ProviderOpts: map[string]any{"strict_tools": true},
+			})
+			stream, err := client.CreateChatCompletionStream(t.Context(), []chat.Message{user("q"), tc.turn, user("next")}, reqTools)
+			require.NoError(t, err)
+			drainMarkers(t, stream)
+			stream.Close()
+
+			strict := 0
+			for _, tool := range srv.request(t, 0).tools() {
+				if tool["strict"] == true {
+					strict++
+				}
+			}
+			assert.Equal(t, tc.want, strict)
+		})
+	}
 }

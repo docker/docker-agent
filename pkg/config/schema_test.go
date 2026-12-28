@@ -334,6 +334,54 @@ func TestJsonSchemaOpenAPIMaxOutputBytes(t *testing.T) {
 	}
 }
 
+// The schema refuses what Toolset.validate refuses for allowed_header_origins.
+func TestJsonSchemaOpenAPIAllowedHeaderOrigins(t *testing.T) {
+	t.Parallel()
+
+	schemaBytes, err := os.ReadFile(schemaFile)
+	require.NoError(t, err)
+	schema, err := gojsonschema.NewSchema(gojsonschema.NewBytesLoader(schemaBytes))
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		toolType string
+		value    any
+		valid    bool
+	}{
+		{name: "origins", toolType: "openapi", value: []any{"https://api.example.com", "http://localhost:8080/"}, valid: true},
+		{name: "fetch", toolType: "fetch", value: []any{"https://api.example.com"}},
+		{name: "relative", toolType: "openapi", value: []any{"/api"}},
+		{name: "bare host", toolType: "openapi", value: []any{"api.example.com"}},
+		{name: "other scheme", toolType: "openapi", value: []any{"ftp://api.example.com"}},
+		{name: "path", toolType: "openapi", value: []any{"https://api.example.com/v1"}},
+		{name: "query", toolType: "openapi", value: []any{"https://api.example.com?x=1"}},
+		{name: "userinfo", toolType: "openapi", value: []any{"https://user@api.example.com"}},
+		{name: "empty", toolType: "openapi", value: []any{""}},
+		{name: "no host", toolType: "openapi", value: []any{"https://:8080"}},
+		{name: "space", toolType: "openapi", value: []any{"https://api example.com"}},
+		{name: "string", toolType: "openapi", value: "https://api.example.com"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			toolset := map[string]any{"type": tt.toolType, "allowed_header_origins": tt.value}
+			if tt.toolType == "openapi" {
+				toolset["url"] = "https://docs.example.com/spec.yaml"
+			}
+			data, err := json.Marshal(map[string]any{
+				"agents": map[string]any{"root": map[string]any{"toolsets": []any{toolset}}},
+			})
+			require.NoError(t, err)
+			result, err := schema.Validate(gojsonschema.NewBytesLoader(data))
+			require.NoError(t, err)
+			assert.Equal(t, tt.valid, result.Valid(), "%v", result.Errors())
+		})
+	}
+}
+
 func TestLoadOpenAPIMaxOutputBytes(t *testing.T) {
 	t.Parallel()
 

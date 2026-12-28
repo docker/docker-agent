@@ -181,7 +181,7 @@ func TestPromptDeclinesUnsupportedElicitation(t *testing.T) {
 						reqs := peer.recordedRequests()
 						require.Len(t, reqs, (turn+1)*2, "only permission and max-iteration requests should reach the client")
 						assert.NotEmpty(t, reqs[turn*2].ToolCall.ToolCallId)
-						assert.Equal(t, "ask_user", *reqs[turn*2].ToolCall.Title)
+						assert.Equal(t, "ask_user", *reqs[turn*2].ToolCall.Title.Ptr())
 						assert.Equal(t, acpsdk.ToolCallId("max_iterations"), reqs[turn*2+1].ToolCall.ToolCallId)
 					}
 					assert.Equal(t, 2, loads)

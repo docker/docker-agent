@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/upstream/headertransport"
 	"github.com/docker/docker-agent/pkg/useragent"
 )
 
@@ -44,8 +45,6 @@ var (
 func (t *ToolSet) callTool(ctx context.Context, toolCall tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
 	endpoint := t.expander.Expand(ctx, t.config.Endpoint, nil)
 	headers := t.expander.ExpandMap(ctx, t.config.Headers)
-
-	client := httpclient.ClientForAllowPrivateIPs(t.timeout, t.allowPrivateIPs)
 
 	var reqBody io.Reader = http.NoBody
 	switch t.config.Method {
@@ -77,12 +76,12 @@ func (t *ToolSet) callTool(ctx context.Context, toolCall tools.ToolCall, _ tools
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	t.setHeaders(req, headers)
+	useragent.SetIdentity(req)
 	if t.config.Method == http.MethodPost {
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := client.Do(req)
+	resp, err := t.client(endpoint, headers).Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -188,12 +187,16 @@ func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 	}, nil
 }
 
-func (t *ToolSet) setHeaders(req *http.Request, headers map[string]string) {
-	useragent.SetIdentity(req)
-	if t.headerResolver != nil {
-		headers = t.headerResolver(req.Context(), headers)
+// client returns a client that sends headers to the origin of endpoint only:
+// a redirect elsewhere does not get them.
+func (t *ToolSet) client(endpoint string, headers map[string]string) *http.Client {
+	client := httpclient.ClientForAllowPrivateIPs(t.timeout, t.allowPrivateIPs)
+	if len(headers) > 0 {
+		resolve := t.headerResolver
+		if resolve == nil {
+			resolve = func(_ context.Context, h map[string]string) map[string]string { return h }
+		}
+		client.Transport = headertransport.New(client.Transport, endpoint, headers, resolve)
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
+	return client
 }

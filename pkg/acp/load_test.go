@@ -92,7 +92,8 @@ func TestLoadReplaysHistoryWithoutExecution(t *testing.T) {
 	assert.NotEqual(t, updates[3].ToolCall.ToolCallId, updates[5].ToolCall.ToolCallId)
 	assert.Equal(t, updates[5].ToolCall.ToolCallId, updates[6].ToolCallUpdate.ToolCallId)
 	assert.Equal(t, updates[3].ToolCall.ToolCallId, updates[7].ToolCallUpdate.ToolCallId)
-	assert.Equal(t, "transformed output", updates[7].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+	toolContent, _ := updates[7].ToolCallUpdate.Content.Value()
+	assert.Equal(t, "transformed output", toolContent[0].Content.Content.Text.Text)
 	require.NotNil(t, updates[8].AvailableCommandsUpdate)
 	wire := strings.Join(out.lines(), "\n")
 	for _, hidden := range []string{"hidden user", "hidden instructions", "hidden child prompt", "private signature", "raw secret", "internal summary", "in_progress", "pending"} {

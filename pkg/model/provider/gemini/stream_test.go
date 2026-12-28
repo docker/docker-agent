@@ -426,6 +426,33 @@ func TestStreamAdapter_ErrorEvent(t *testing.T) {
 	require.ErrorIs(t, err, io.EOF, "the stream ends after an error")
 }
 
+// A failed interaction is billed: its usage comes before the error, without a
+// finish reason or the calls it left pending.
+func TestStreamAdapter_FailureReportsUsageFirst(t *testing.T) {
+	t.Parallel()
+	usage := map[string]any{"total_input_tokens": 10, "total_output_tokens": 7}
+	for name, events := range map[string][]sseEvent{
+		"failed interaction": {functionCallStart(0, "native-1", "lookup", map[string]any{"q": "x"}), interactionCompleted("failed", usage)},
+		"error event": {
+			sseEvent{"event_type": "interaction.status_update", "interaction_id": "interaction-1", "status": "in_progress", "usage": usage},
+			sseEvent{"event_type": "error", "error": map[string]any{"code": "UNAVAILABLE", "message": "backend overloaded"}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			adapter, _ := newTestAdapter(t, true, events...)
+			responses, err := collect(t, adapter)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, io.EOF)
+			require.NotEmpty(t, responses)
+			assert.Equal(t, chat.MessageStreamResponse{Usage: &chat.Usage{InputTokens: 10, OutputTokens: 7}}, responses[len(responses)-1])
+
+			_, err = adapter.Recv()
+			require.ErrorIs(t, err, io.EOF, "the stream ends after an error")
+		})
+	}
+}
+
 func TestStreamAdapter_IgnoresUnknownEventsAndServerSideSteps(t *testing.T) {
 	t.Parallel()
 	adapter, _ := newTestAdapter(t, false,

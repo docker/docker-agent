@@ -65,7 +65,10 @@ func (b *fakeBackend) NewChat(_ context.Context, _, workingDir string) (Conversa
 }
 
 func (b *fakeBackend) newChat(history []string) *fakeChat {
-	c := &fakeChat{backend: b, history: history, resumes: make(chan runtime.ResumeRequest, 1), answers: make(chan fakeAnswer, 1)}
+	c := &fakeChat{
+		backend: b, history: history, resumes: make(chan runtime.ResumeRequest, 1),
+		resuming: make(chan struct{}, 1), answers: make(chan fakeAnswer, 1),
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.chats = append(b.chats, c)
@@ -128,10 +131,11 @@ func (t *fakeTurn) readSteers() {
 
 // fakeChat keeps a history of one entry per message and one per reply.
 type fakeChat struct {
-	backend *fakeBackend
-	resumes chan runtime.ResumeRequest
-	answers chan fakeAnswer
-	closed  atomic.Bool
+	backend  *fakeBackend
+	resumes  chan runtime.ResumeRequest
+	resuming chan struct{}
+	answers  chan fakeAnswer
+	closed   atomic.Bool
 
 	mu      sync.Mutex
 	history []string
@@ -191,7 +195,13 @@ func (c *fakeChat) record(entry string) {
 	c.history = append(c.history, entry)
 }
 
-func (c *fakeChat) Resume(_ context.Context, req runtime.ResumeRequest) { c.resumes <- req }
+func (c *fakeChat) Resume(_ context.Context, req runtime.ResumeRequest) {
+	select {
+	case c.resuming <- struct{}{}:
+	default:
+	}
+	c.resumes <- req
+}
 
 func (c *fakeChat) OnElicitation(handle func(*runtime.ElicitationRequestEvent)) {
 	c.mu.Lock()
@@ -294,18 +304,21 @@ type testHost struct {
 	*ahptest.Host
 
 	backend *fakeBackend
+	chats   *Chats
 }
 
 // startHost serves sessions of a fake agent that plays s, under workspace trust.
 func startHost(t *testing.T, s script) *testHost {
 	t.Helper()
 	backend := &fakeBackend{script: s}
+	var chats *Chats
 	host := ahptest.Serve(t, func(srv *protocol.Server) {
 		folders := trust.New(srv.Hub())
 		folders.Register(srv)
-		New(srv.Hub(), backend, "/work", folders).Register(srv)
+		chats = New(srv.Hub(), backend, "/work", folders)
+		chats.Register(srv)
 	})
-	return &testHost{Host: host, backend: backend}
+	return &testHost{Host: host, backend: backend, chats: chats}
 }
 
 // chatMirror is a client's copy of a chat, kept with the client reducers.

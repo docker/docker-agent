@@ -105,6 +105,8 @@ func (s *Session) Clone() *Session {
 		InputTokens:             s.InputTokens,
 		OutputTokens:            s.OutputTokens,
 		Cost:                    s.Cost,
+		inheritedCost:           s.inheritedCost,
+		inheritedCostOffset:     s.inheritedCostOffset,
 		Permissions:             s.Permissions.Clone(),
 		Attributes:              maps.Clone(s.Attributes),
 		AgentModelOverrides:     cloneStringMap(s.AgentModelOverrides),
@@ -176,7 +178,7 @@ func cloneSessionItem(item Item) (Item, error) {
 		}
 		return Item{SubSession: clonedSub}, nil
 	case item.Summary != "":
-		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Model: item.Model, Compaction: item.Compaction.Clone()}
+		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
 		if item.Usage != nil {
 			usageCopy := *item.Usage
 			cloned.Usage = &usageCopy

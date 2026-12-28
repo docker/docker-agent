@@ -337,9 +337,9 @@ func TestFilesystemToolset_ReadFileForwardsLineRange(t *testing.T) {
 		assert.Equal(t, "notes.txt", filepath.Base(ranged.Path))
 		assert.True(t, filepath.IsAbs(ranged.Path), "ACP read requests must carry absolute paths")
 		require.NotNil(t, ranged.Line)
-		assert.Equal(t, 2, *ranged.Line)
+		assert.Equal(t, int64(2), *ranged.Line)
 		require.NotNil(t, ranged.Limit)
-		assert.Equal(t, 2, *ranged.Limit)
+		assert.Equal(t, int64(2), *ranged.Limit)
 
 		pathOnly := reqs[1]
 		assert.Nil(t, pathOnly.Line, "path-only read must not invent a line")

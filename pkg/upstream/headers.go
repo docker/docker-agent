@@ -3,17 +3,16 @@
 package upstream
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
-	"sync"
 
 	"github.com/docker/docker-agent/pkg/js"
+	"github.com/docker/docker-agent/pkg/upstream/headertransport"
 )
 
 type contextKey struct{}
@@ -44,7 +43,7 @@ func Handler(next http.Handler) http.Handler {
 // request's context, so implementations can consult dynamic sources (e.g.
 // upstream headers stored in the context, or environment providers backed
 // by rotating credentials) without going stale on long-lived connections.
-type HeaderResolver func(ctx context.Context, headers map[string]string) map[string]string
+type HeaderResolver = headertransport.Resolver
 
 // NewHeaderTransport wraps an http.RoundTripper to set custom headers. The
 // first request pins the origin; redirects to another origin do not receive
@@ -76,76 +75,13 @@ func newHeaderTransport(base http.RoundTripper, origin string, headers map[strin
 	if resolve == nil {
 		resolve = ResolveHeaders
 	}
-	return &headerTransport{base: base, origin: parseOrigin(origin), headers: headers, resolve: resolve}
-}
-
-type headerTransport struct {
-	base       http.RoundTripper
-	originOnce sync.Once
-	origin     string
-	headers    map[string]string
-	resolve    HeaderResolver
-}
-
-func (t *headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Response != nil && req.Response.Request.URL.Scheme == "https" && req.URL.Scheme != "https" {
-		return nil, fmt.Errorf("refusing HTTPS downgrade redirect to %q", req.URL.Redacted())
-	}
-
-	t.originOnce.Do(func() {
-		if t.origin == "" {
-			t.origin = requestOrigin(req)
-		}
-	})
-
-	req = req.Clone(req.Context())
-	if requestOrigin(req) == t.origin {
-		for key, value := range t.resolve(req.Context(), t.headers) {
-			req.Header.Set(key, value)
-		}
-	}
-	return t.base.RoundTrip(req)
+	return headertransport.New(base, origin, headers, resolve)
 }
 
 // SameOrigin reports whether target has the same scheme, host, and effective
 // port as rawURL.
 func SameOrigin(rawURL string, target *url.URL) bool {
-	return parseOrigin(rawURL) != "" && parseOrigin(rawURL) == origin(target)
-}
-
-func parseOrigin(rawURL string) string {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return ""
-	}
-	return origin(u)
-}
-
-func requestOrigin(req *http.Request) string {
-	if req == nil {
-		return ""
-	}
-	return origin(req.URL)
-}
-
-func origin(u *url.URL) string {
-	if u == nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-
-	scheme := strings.ToLower(u.Scheme)
-	host := strings.ToLower(u.Hostname())
-	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.Unmap().String()
-	}
-
-	port := u.Port()
-	if port != "" && (scheme != "http" || port != "80") && (scheme != "https" || port != "443") {
-		host = net.JoinHostPort(host, port)
-	} else if strings.Contains(host, ":") {
-		host = "[" + host + "]"
-	}
-	return scheme + "://" + host
+	return headertransport.SameOrigin(rawURL, target)
 }
 
 // ResolveHeaders resolves ${headers.NAME} placeholders in header values
@@ -169,6 +105,61 @@ func ResolveHeaders(ctx context.Context, headers map[string]string) map[string]s
 	}
 
 	return js.ExpandMapFunc(headers, "headers", upstream.Get, rewriteBracketNotation)
+}
+
+// ResolveHeadersWithoutCaller resolves headers for a destination that must
+// learn nothing of the caller's request: lookups return nothing, and a header
+// that reads one, by name or through the JS global object, is withheld.
+func ResolveHeadersWithoutCaller(ctx context.Context, headers map[string]string) (kept map[string]string, withheld []string) {
+	caller := HeadersFromContext(ctx) != nil
+	kept = make(map[string]string, len(headers))
+	for name, value := range headers {
+		read := HasPlaceholder(value)
+		if !read && caller {
+			// One VM per value: none sees what another stored.
+			lookup := func(string) string { read = true; return "" }
+			value = js.ExpandMapFunc(map[string]string{name: value}, "headers", lookup, rewriteBracketNotation)[name]
+		}
+		if read {
+			withheld = append(withheld, name)
+			continue
+		}
+		kept[name] = value
+	}
+	slices.Sort(withheld)
+	return kept, withheld
+}
+
+// HasPlaceholder reports whether an expression of value may read a request
+// header, whatever the expression around it.
+func HasPlaceholder(value string) bool {
+	return headersWordRe.MatchString(js.ExpressionText(value))
+}
+
+// headerAccessRe matches a header read by a literal name.
+var headerAccessRe = regexp.MustCompile(`\bheaders(?:\.([A-Za-z_$][\w$]*)|\[\s*(?:"([^"\\]*)"|'([^'\\]*)')\s*\])`)
+
+var headersWordRe = regexp.MustCompile(`\bheaders\b`)
+
+// PlaceholderNames returns the canonical names of the request headers that
+// values read by a literal name. exact is false when they may read others,
+// as ${headers['X-' + 'Token']} does. Names are read from the text, not by
+// evaluating it: evaluation skips the operands a short circuit leaves out.
+func PlaceholderNames(values map[string]string) (names []string, exact bool) {
+	exact = true
+	for _, v := range values {
+		v = js.ExpressionText(rewriteBracketNotation(v))
+		for _, m := range headerAccessRe.FindAllStringSubmatch(v, -1) {
+			name := http.CanonicalHeaderKey(cmp.Or(m[1], m[2], m[3]))
+			if !slices.Contains(names, name) {
+				names = append(names, name)
+			}
+		}
+		if headersWordRe.MatchString(headerAccessRe.ReplaceAllString(v, "")) {
+			exact = false
+		}
+	}
+	return names, exact
 }
 
 // headerPlaceholderRe matches ${headers.NAME} and captures the header

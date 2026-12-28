@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -812,9 +813,10 @@ func TestRunTurn_BudgetAdmissionErrorStopsLoop(t *testing.T) {
 	assert.Equal(t, turnEndReasonBudgetExceeded, ls.exitReason)
 	assert.Equal(t, 1, primary.callCount())
 	assert.True(t, ls.idleRetry.remaining)
-	assert.NotEmpty(t, sink.events)
-	_, ok := sink.events[0].(*BudgetExceededEvent)
-	assert.True(t, ok)
+	assert.True(t, slices.ContainsFunc(sink.events, func(ev Event) bool {
+		_, ok := ev.(*BudgetExceededEvent)
+		return ok
+	}))
 }
 
 func TestRunForwarding_DirectTransferOwnBudgetStopFailsAfterLifecycle(t *testing.T) {

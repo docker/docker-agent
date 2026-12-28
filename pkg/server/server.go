@@ -355,6 +355,8 @@ func (s *Server) forkSession(c echo.Context) error {
 		OutputTokens:  forked.OutputTokens,
 		WorkingDir:    forked.WorkingDir,
 		Permissions:   forked.ClonePermissions(),
+		Cost:          new(forked.TotalCost()),
+		Unpriced:      forked.HasUnpricedUsage(),
 	})
 }
 
@@ -377,6 +379,8 @@ func (s *Server) getSession(c echo.Context) error {
 		OutputTokens:  outputTokens,
 		WorkingDir:    sess.WorkingDir,
 		Permissions:   sess.ClonePermissions(),
+		Cost:          new(sess.TotalCost()),
+		Unpriced:      sess.HasUnpricedUsage(),
 	})
 }
 
@@ -884,6 +888,7 @@ func (s *Server) addSummary(c echo.Context) error {
 		// Older clients send first_kept_entry under the legacy "tokens" name.
 		FirstKeptEntry: cmp.Or(req.FirstKeptEntry, req.Tokens),
 		Cost:           req.Cost,
+		Unpriced:       req.Unpriced,
 		Model:          req.Model,
 		Usage:          req.Usage,
 	}

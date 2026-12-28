@@ -31,7 +31,7 @@ func TestBackgroundAgentsCount(t *testing.T) {
 			assert.Contains(t, ansi.Strip(m.View()), "Background: 1 running")
 			assert.Contains(t, ansi.Strip(m.collapsedInfoLine(120)), "Background: 1 running")
 			assert.Equal(t, []string{"root", "reviewer"}, rosterOwners(m))
-			assert.Equal(t, "root", m.workingAgent)
+			assert.Equal(t, "root", m.stream.workingAgent)
 			assert.Equal(t, "root", m.sessionState.CurrentAgentName())
 
 			m.Update(runtime.BackgroundAgentStatus("child-2", "reviewer", true))
@@ -40,8 +40,8 @@ func TestBackgroundAgentsCount(t *testing.T) {
 			m.Update(messages.StreamCancelledMsg{})
 			assert.Contains(t, ansi.Strip(m.View()), "Background: 2 running")
 			assert.Contains(t, ansi.Strip(m.collapsedInfoLine(120)), "Background: 2 running")
-			assert.Empty(t, m.workingAgent)
-			assert.Empty(t, m.sessionStack)
+			assert.Empty(t, m.stream.workingAgent)
+			assert.Empty(t, m.stream.stack)
 
 			m.Update(runtime.BackgroundAgentStatus("unknown", "reviewer", false))
 			m.Update(runtime.BackgroundAgentStatus("child-1", "reviewer", false))
@@ -62,7 +62,7 @@ func TestBackgroundAgentsVisibilityAndClickOwners(t *testing.T) {
 	m.Update(runtime.BackgroundAgentStatus("child", "reviewer", true))
 	for i, line := range agentBody(m) {
 		if strings.Contains(line, "Background:") {
-			assert.Empty(t, m.agentLineOwners[i], "the running count must not switch agents on click")
+			assert.Empty(t, m.agents.lineOwners[i], "the running count must not switch agents on click")
 		}
 	}
 	m.SetSectionVisibility(SectionVisibility{HideAgents: true})
@@ -78,9 +78,9 @@ func TestBackgroundAgentsSessionReload(t *testing.T) {
 	m.LoadFromSession(sess)
 	m.Update(runtime.BackgroundAgentStatus("child", "reviewer", true))
 	m.LoadFromSession(sess)
-	require.Len(t, m.backgroundAgents, 1, "reloading the same session preserves live tasks")
+	require.Len(t, m.agents.background, 1, "reloading the same session preserves live tasks")
 	m.LoadFromSession(session.New())
-	assert.Empty(t, m.backgroundAgents, "a different conversation must not inherit tasks")
+	assert.Empty(t, m.agents.background, "a different conversation must not inherit tasks")
 }
 
 func TestBackgroundAgentsWrappedCountClickTargets(t *testing.T) {
@@ -91,12 +91,12 @@ func TestBackgroundAgentsWrappedCountClickTargets(t *testing.T) {
 	m.SetSize(MinWidth, 8)
 	m.Update(runtime.BackgroundAgentStatus("child", "reviewer", true))
 	m.View()
-	require.True(t, m.cachedNeedsScrollbar)
+	require.True(t, m.cache.needsScrollbar)
 	m.scrollview.ScrollToBottom()
 	m.View()
 
 	var summaryLines []int
-	for i, line := range m.cachedLines {
+	for i, line := range m.cache.lines {
 		if strings.Contains(ansi.Strip(line), "Background:") {
 			summaryLines = append(summaryLines, i, i+1)
 		}

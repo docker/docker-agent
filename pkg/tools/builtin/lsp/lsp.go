@@ -91,6 +91,8 @@ type lspHandler struct {
 	workingDir string
 	fileTypes  []string // Empty = all files
 
+	shutdownTimeout time.Duration
+
 	// State tracking
 	diagnosticsMu      sync.RWMutex
 	diagnostics        map[string][]lspDiagnostic
@@ -391,6 +393,8 @@ func New(command string, args, env []string, workingDir string, policy ...lifecy
 		workingDir:  workingDir,
 		diagnostics: make(map[string][]lspDiagnostic),
 		openFiles:   make(map[string]int),
+
+		shutdownTimeout: defaultShutdownTimeout,
 	}
 	base := lifecycle.Policy{}
 	if len(policy) > 0 {
@@ -513,7 +517,7 @@ type WorkspaceArgs struct{}
 // lspTool is a shorthand for constructing a tools.Tool with common LSP defaults.
 func lspTool(name, title, description string, readOnly bool, params any, handler tools.ToolHandler) tools.Tool {
 	// Wrap the handler so every LSP RPC stamps the LSP method name on
-	// the active runtime.tool.handler span. Single tool name = single
+	// the active execute_tool span. Single tool name = single
 	// LSP operation, so the gen_ai.tool.name attribute on the parent
 	// span is enough for filtering by RPC kind in dashboards. The
 	// `cagent.tool.lsp.tool` is redundant with gen_ai.tool.name but
@@ -1615,14 +1619,14 @@ func (h *lspHandler) readNotifications(ctx context.Context, stderrBuf *concurren
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 
-	for {
+	for done := false; !done; {
 		select {
 		case <-ctx.Done():
-			return
+			done = true // after logging what was written since the last tick.
 		case <-ticker.C:
-			if content := stderrBuf.Drain(); content != "" {
-				slog.DebugContext(ctx, "LSP stderr", "content", content)
-			}
+		}
+		if content := stderrBuf.Drain(); content != "" {
+			slog.DebugContext(ctx, "LSP stderr", "content", content)
 		}
 	}
 }

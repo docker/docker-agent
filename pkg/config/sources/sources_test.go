@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
@@ -338,6 +340,22 @@ func TestResolve_BuiltinAgents(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Sonnet 5.6 lowered the API's default effort, so the default agent states its own.
+func TestDefaultAgent_ClaudeCandidate(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.Load(t.Context(), config.NewBytesSource("default", builtinAgents["default"]))
+	require.NoError(t, err)
+	require.NoError(t, config.ResolveFirstAvailableModels(t.Context(), cfg, "", environment.NewMapEnvProvider(map[string]string{
+		"ANTHROPIC_API_KEY": "test-key",
+	})))
+
+	model := cfg.Models[cfg.Agents.First().Model]
+	assert.Equal(t, "anthropic", model.Provider)
+	assert.Equal(t, "claude-sonnet-5-6", model.Model)
+	assert.Equal(t, &latest.ThinkingBudget{Effort: "medium"}, model.ThinkingBudget)
 }
 
 func TestResolve_DefaultAliasToMinimal(t *testing.T) {
