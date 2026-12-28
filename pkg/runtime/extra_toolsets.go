@@ -10,6 +10,10 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+// errExtraToolsetStarting reports a start that outlived its wait budget or is
+// already in flight: it keeps running and a later turn picks the toolset up.
+var errExtraToolsetStarting = errors.New("toolset is still starting")
+
 // extraToolsetRuns owns raw runnable extras; prewrapped extras remain borrowed
 // from their team or embedder. Only lifecycle is cached, never filtered tools.
 type extraToolsetRuns struct {
@@ -29,6 +33,9 @@ type extraToolsetRun struct {
 
 func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slot int, ts tools.ToolSet) error {
 	if startable, ok := tools.As[tools.Startable](ts); ok {
+		if managed, ok := startable.(*tools.StartableToolSet); ok {
+			return startBounded(ctx, managed)
+		}
 		return startable.Start(ctx)
 	}
 	provider, ok := tools.As[tools.Runnable](ts)
@@ -54,6 +61,20 @@ func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slo
 	e.entries = append(e.entries, extraToolsetRun{provider: provider, sess: sess, slot: slot, managed: managed})
 	// Runnable has no startup handshake, so Start never waits for Run here.
 	return managed.Start(ctx)
+}
+
+// startBounded waits as long as an agent toolset would: some starts (RAG
+// indexing) ignore the caller's cancellation and can last many minutes.
+func startBounded(ctx context.Context, ts *tools.StartableToolSet) error {
+	started, err := ts.TryStartWithTimeout(ctx, tools.DefaultStartTimeout)
+	switch {
+	case ctx.Err() != nil && !started:
+		return ctx.Err()
+	case errors.Is(err, context.DeadlineExceeded), err == nil && !started:
+		return errExtraToolsetStarting
+	default:
+		return err
+	}
 }
 
 func (e *extraToolsetRuns) close(ctx context.Context) error {

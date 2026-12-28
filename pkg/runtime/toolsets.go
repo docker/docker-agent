@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -361,13 +362,14 @@ func formatToolWarning(a *agent.Agent, warnings []string) string {
 // sub-session: it applies the skill's allowed-tools allow-list to the
 // inherited agent tools, then appends the tools from the skill's assistive
 // toolsets (which bypass the allow-list — the skill explicitly asked for
-// them). It is a no-op for ordinary sessions that set neither field.
+// them, so they also replace same-named inherited tools). It is a no-op for ordinary sessions that set neither field.
 func (c *toolsetCoordinator) skillSubSessionTools(ctx context.Context, sess *session.Session, a *agent.Agent, agentTools []tools.Tool) []tools.Tool {
 	if len(sess.AllowedTools) == 0 && len(sess.ExtraToolSets) == 0 {
 		return agentTools
 	}
 
-	agentTools = filterAllowedTools(agentTools, sess.AllowedTools)
+	agentTools = slices.Clone(filterAllowedTools(agentTools, sess.AllowedTools))
+	fromExtra := make(map[string]bool)
 
 	for i, ts := range sess.ExtraToolSets {
 		tools.ConfigureHandlers(ts,
@@ -376,7 +378,13 @@ func (c *toolsetCoordinator) skillSubSessionTools(ctx context.Context, sess *ses
 			c.managedOAuth,
 			c.unmanagedOAuthRedirectURI,
 		)
-		if err := c.extraToolsetRuns.start(ctx, sess, i, ts); err != nil {
+		err := c.extraToolsetRuns.start(ctx, sess, i, ts)
+		if errors.Is(err, errExtraToolsetStarting) {
+			slog.DebugContext(ctx, "Skill toolset start still running; skipping for this turn",
+				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts))
+			continue
+		}
+		if err != nil {
 			slog.WarnContext(ctx, "Skill toolset failed to start; skipping",
 				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts), "error", err)
 			continue
@@ -387,7 +395,25 @@ func (c *toolsetCoordinator) skillSubSessionTools(ctx context.Context, sess *ses
 				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts), "error", err)
 			continue
 		}
-		agentTools = append(agentTools, extra...)
+		agentTools = mergeExtraTools(agentTools, extra, fromExtra)
+	}
+	return agentTools
+}
+
+// mergeExtraTools adds extra to agentTools in place, keeping names unique:
+// providers such as Anthropic reject duplicates. An extra tool replaces an
+// inherited one; between extra toolsets, tracked in fromExtra, the first wins.
+func mergeExtraTools(agentTools, extra []tools.Tool, fromExtra map[string]bool) []tools.Tool {
+	for _, tool := range extra {
+		if fromExtra[tool.Name] {
+			continue
+		}
+		fromExtra[tool.Name] = true
+		if i := slices.IndexFunc(agentTools, func(t tools.Tool) bool { return t.Name == tool.Name }); i >= 0 {
+			agentTools[i] = tool
+			continue
+		}
+		agentTools = append(agentTools, tool)
 	}
 	return agentTools
 }

@@ -146,3 +146,84 @@ func TestExtraRunnableNoncomparable(t *testing.T) {
 		require.NoError(t, runs.close(t.Context()))
 	})
 }
+
+func newExtraToolsRuntime(t *testing.T) (*LocalRuntime, *agent.Agent) {
+	t.Helper()
+	root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "test/mock-model", stream: &mockStream{}}))
+	r, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+	return r, root
+}
+
+func TestSkillSubSessionToolsUniqueNames(t *testing.T) {
+	t.Parallel()
+	r, root := newExtraToolsRuntime(t)
+	inherited := []tools.Tool{
+		{Name: "kb", Description: "agent", InCatalog: true, SearchOnly: true},
+		{Name: "shell", Description: "agent"},
+	}
+	sess := session.New(session.WithExtraToolSets([]tools.ToolSet{
+		newStubToolSet(nil, []tools.Tool{{Name: "kb", Description: "first"}, {Name: "fetch", Description: "first"}}, nil),
+		newStubToolSet(nil, []tools.Tool{{Name: "kb", Description: "second"}, {Name: "fetch", Description: "second"}}, nil),
+	}))
+
+	assert.Equal(t, []tools.Tool{
+		{Name: "kb", Description: "first"},
+		{Name: "shell", Description: "agent"},
+		{Name: "fetch", Description: "first"},
+	}, r.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited))
+	assert.Equal(t, "agent", inherited[0].Description, "the inherited list must not be modified")
+}
+
+// slowExtra ignores cancellation while starting, like RAG indexing.
+type slowExtra struct {
+	release chan struct{}
+	starts  atomic.Int32
+}
+
+func (s *slowExtra) Start(context.Context) error {
+	s.starts.Add(1)
+	<-s.release
+	return nil
+}
+func (*slowExtra) Stop(context.Context) error { return nil }
+func (*slowExtra) Tools(context.Context) ([]tools.Tool, error) {
+	return []tools.Tool{{Name: "kb"}}, nil
+}
+
+func TestExtraToolsetSlowStart(t *testing.T) {
+	t.Parallel()
+	for _, canceled := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			r, root := newExtraToolsRuntime(t)
+			slow := &slowExtra{release: make(chan struct{})}
+			sess := session.New(session.WithExtraToolSets([]tools.ToolSet{
+				tools.WithName(tools.NewStartable(slow), "docs"),
+				newStubToolSet(nil, []tools.Tool{{Name: "fetch"}}, nil),
+			}))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			budget := tools.DefaultStartTimeout
+			if canceled {
+				budget = time.Second
+				time.AfterFunc(budget, cancel)
+			}
+			// Without a bound the start still ends, so the test fails instead of hanging.
+			time.AfterFunc(time.Hour, func() { close(slow.release) })
+
+			begin := time.Now()
+			assert.Equal(t, []string{"fetch"}, toolNames(r.toolsets.skillSubSessionTools(ctx, sess, root, nil)))
+			assert.Equal(t, budget, time.Since(begin))
+
+			begin = time.Now()
+			assert.Equal(t, []string{"fetch"}, toolNames(r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil)))
+			assert.Zero(t, time.Since(begin), "a start in flight must not be waited for again")
+
+			<-slow.release
+			synctest.Wait()
+			assert.Equal(t, []string{"kb", "fetch"}, toolNames(r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil)))
+			assert.EqualValues(t, 1, slow.starts.Load())
+		})
+	}
+}
