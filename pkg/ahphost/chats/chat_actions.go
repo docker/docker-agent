@@ -17,7 +17,7 @@ import (
 var errNoResultConfirmation = errors.New("this host does not hold tool results for confirmation")
 
 func (cs *Chats) registerChatActions(s *protocol.Server) {
-	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnStartedAction) protocol.Rule {
+	protocol.OnAction(s, func(ctx context.Context, _ ahptypes.URI, a *ahptypes.ChatTurnStartedAction) protocol.Rule {
 		// Built before the hub lock: chat attachments read other chats.
 		prompt, promptErr := cs.prompt(a.Message)
 		model := modelID(a.Message)
@@ -26,11 +26,15 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 			effectBytes = promptBytes(prompt)
 		}
 		return protocol.Rule{
-			Validate: onChat(func(chat *ahptypes.ChatState, owner *ahptypes.SessionState) error {
+			Validate: func(ch protocol.Channel) error {
+				c, ok := ch.(*chatChannel)
+				if !ok {
+					return errors.New("not a chat channel")
+				}
 				if promptErr != nil {
 					return promptErr
 				}
-				if err := cs.checkModel(owner.Provider, a.Message); err != nil {
+				if err := cs.checkModel(c.session.state.Provider, a.Message); err != nil {
 					return err
 				}
 				// The reducer parses it when the turn ends.
@@ -38,23 +42,28 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 					return errors.New("startedAt is not an RFC 3339 timestamp")
 				}
 				switch {
-				case owner.Lifecycle != ahptypes.SessionLifecycleReady:
+				case c.session.state.Lifecycle != ahptypes.SessionLifecycleReady:
 					return errors.New("the session is not ready")
-				case chat.ActiveTurn != nil:
+				case c.state.ActiveTurn != nil:
 					return errors.New("a turn is in progress")
-				case a.TurnId == "" || hasTurn(chat, a.TurnId):
+				case a.TurnId == "" || hasTurn(c.state, a.TurnId):
 					return errors.New("the turn needs a new turnId")
 				case a.QueuedMessageId != nil:
 					return errors.New("the host starts queued messages itself")
 				}
+				if c.runner != nil {
+					return c.runner.start(ctx, a.TurnId, prompt, model, cs.now())
+				}
 				return nil
-			}),
-			Effect:      func() { cs.runTurn(ctx, channel, a.TurnId, prompt, model, cs.now()) },
+			},
+			Effect:      func() {},
 			EffectBytes: effectBytes,
 		}
 	})
 
-	protocol.OnAction(s, func(_ context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnCancelledAction) protocol.Rule {
+	protocol.OnAction(s, func(_ context.Context, _ ahptypes.URI, a *ahptypes.ChatTurnCancelledAction) protocol.Rule {
+		var runner *chatRunner
+		var run *turnRun
 		return protocol.Rule{
 			Validate: func(ch protocol.Channel) error {
 				c, ok := ch.(*chatChannel)
@@ -69,31 +78,38 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 					return errors.New("invalid duration")
 				}
 				if c.runner != nil {
-					c.runner.markCancelled(a.TurnId)
+					runner = c.runner
+					run = c.runner.markCancelled(a.TurnId)
 				}
 				return nil
 			},
-			Effect: cs.withRunner(channel, func(r *chatRunner) { r.cancel(a.TurnId) }),
+			Effect: func() {
+				if runner != nil && run != nil {
+					runner.cancelRun(run)
+				}
+			},
 		}
 	})
 
-	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTurnResumeAction) protocol.Rule {
+	protocol.OnAction(s, func(ctx context.Context, _ ahptypes.URI, a *ahptypes.ChatTurnResumeAction) protocol.Rule {
 		return protocol.Rule{
-			Validate: onChat(func(chat *ahptypes.ChatState, _ *ahptypes.SessionState) error {
-				if !resumable(chat, a.TurnId) {
+			Validate: func(ch protocol.Channel) error {
+				c, ok := ch.(*chatChannel)
+				if !ok {
+					return errors.New("not a chat channel")
+				}
+				if !resumable(c.state, a.TurnId) {
 					return errors.New("the turn is not the latest resumable failed turn")
 				}
-				return nil
-			}),
-			Effect: cs.withRunner(channel, func(r *chatRunner) {
-				if err := r.resume(ctx, a.TurnId); err != nil {
-					slog.WarnContext(ctx, "Failed to resume AHP turn", "chat", channel, "error", err)
+				if c.runner != nil {
+					return c.runner.resume(ctx, a.TurnId)
 				}
-			}),
+				return nil
+			},
 		}
 	})
 
-	protocol.OnAction(s, func(ctx context.Context, channel ahptypes.URI, a *ahptypes.ChatTruncatedAction) protocol.Rule {
+	protocol.OnAction(s, func(_ context.Context, _ ahptypes.URI, a *ahptypes.ChatTruncatedAction) protocol.Rule {
 		return protocol.Rule{
 			Validate: func(ch protocol.Channel) error {
 				c, ok := ch.(*chatChannel)
@@ -104,15 +120,10 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 					return errors.New("no such completed turn")
 				}
 				if c.runner != nil {
-					c.runner.markAllCancelled()
+					return c.runner.truncate(a.TurnId)
 				}
 				return nil
 			},
-			Effect: cs.withRunner(channel, func(r *chatRunner) {
-				if err := r.truncate(a.TurnId); err != nil {
-					slog.WarnContext(ctx, "Failed to truncate AHP chat", "chat", channel, "error", err)
-				}
-			}),
 		}
 	})
 
@@ -201,6 +212,9 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 				if queued.bytes-c.queuedPrompts[a.Id].bytes > c.queuedBudget.limit-c.queuedBudget.used {
 					return errQueuedPromptBudget
 				}
+				if a.Kind == ahptypes.PendingMessageKindQueued && !cs.runnerBudget.canEverFit(queuedStartOpBytes(modelID(a.Message), prompt)) {
+					return errRunnerWorkBudget
+				}
 				runner := c.runner
 				existing := pendingMessage(c.state, a.Id)
 				wasSteering := existing != nil && pendingKind(*existing) == ahptypes.PendingMessageKindSteering
@@ -209,11 +223,17 @@ func (cs *Chats) registerChatActions(s *protocol.Server) {
 					if wasSteering && equalWireMessage(existing.Message, a.Message) && (runner == nil || runner.sameSteer(a.Id, prompt)) {
 						return nil
 					}
+					wasQueuedHead := existing != nil && !wasSteering && firstQueuedID(c.state) == a.Id
 					if runner != nil {
 						if err := runner.stageSteer(a.Id, prompt, wasSteering); err != nil {
 							return err
 						}
-						effect = runner.deliverSteers
+						effect = func() {
+							runner.deliverSteers()
+							if wasQueuedHead {
+								cs.consumeQueued(ctx, channel)
+							}
+						}
 					}
 				case ahptypes.PendingMessageKindQueued:
 					if wasSteering && runner != nil {
@@ -369,6 +389,15 @@ func pendingKind(m ahptypes.PendingMessage) ahptypes.PendingMessageKind {
 		return ahptypes.PendingMessageKindQueued
 	}
 	return *m.Kind
+}
+
+func firstQueuedID(chat *ahptypes.ChatState) string {
+	for i := range chat.QueuedMessages {
+		if pendingKind(chat.QueuedMessages[i]) == ahptypes.PendingMessageKindQueued {
+			return chat.QueuedMessages[i].Id
+		}
+	}
+	return ""
 }
 
 func openInput(chat *ahptypes.ChatState, requestID string) *ahptypes.ChatInputRequest {
