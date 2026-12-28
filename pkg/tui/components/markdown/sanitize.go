@@ -11,14 +11,32 @@ import (
 // when allowed. Renderer-generated controls, such as hyperlinks, are added
 // after this runs.
 func sanitizeForTerminal(s string, allowSGR bool) string {
+	out, _ := sanitizeForTerminalChecked(s, allowSGR)
+	return out
+}
+
+// sanitizeForTerminalChecked sanitizes s and reports whether s was already
+// clean (valid UTF-8 with no ESC, C1, or control bytes). A clean prefix ending
+// at an ASCII newline cannot interact with subsequent input during sanitization.
+func sanitizeForTerminalChecked(s string, allowSGR bool) (string, bool) {
 	if s == "" {
-		return s
+		return s, true
 	}
+	clean := true
 	if !utf8.ValidString(s) || hasEncodedC1(s) {
 		s = normalizeC1(s)
+		clean = false
 	}
 	// Escapes go first: BEL can terminate an OSC sequence.
-	return stripControlChars(stripEscapes(s, allowSGR))
+	if strings.IndexByte(s, '\x1b') >= 0 {
+		s = stripEscapes(s, allowSGR)
+		clean = false
+	}
+	out := stripControlChars(s)
+	if len(out) != len(s) {
+		clean = false
+	}
+	return out, clean
 }
 
 // StripTerminalControls removes escape sequences and control characters

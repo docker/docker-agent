@@ -33,6 +33,11 @@ type IncrementalRenderer struct {
 	inputPrefix  string
 	outputPrefix string
 
+	// prefixRawClean is true when inputPrefix equals the raw unsanitized prefix
+	// and contains no ESC, C1, or control bytes. When true, inputs extending
+	// inputPrefix only need their trailing suffix sanitized.
+	prefixRawClean bool
+
 	// codeBlocksPrefix is the list of code blocks emitted while rendering the
 	// cached prefix, with Line indices relative to outputPrefix.
 	codeBlocksPrefix []CodeBlock
@@ -98,15 +103,42 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 		r.Reset()
 		return "", "", nil, nil
 	}
-	// Sanitize before choosing boundaries: a control string can span a blank
-	// line, and fragments sanitized separately would expose its payload.
-	input = sanitizeForTerminal(input, r.allowSGR)
 
-	// If the new input no longer starts with our cached prefix, the user (or a
-	// retry) replaced earlier content; fall back to a full render.
-	if r.inputPrefix == "" || !strings.HasPrefix(input, r.inputPrefix) {
-		stable, tail, blocks, err := r.fullRenderParts(input)
-		return stable, tail, blocks, err
+	var tail string
+	var sanitizedInput string
+	tailClean := false
+	usedFastSanitize := false
+
+	if r.prefixRawClean && r.inputPrefix != "" {
+		if rawTail, ok := strings.CutPrefix(input, r.inputPrefix); ok {
+			// inputPrefix is valid UTF-8 ending at '\n' with no ESC/C1/control bytes,
+			// so sanitizing the suffix alone is identical to sanitizing the full input.
+			tail, tailClean = sanitizeForTerminalChecked(rawTail, r.allowSGR)
+			usedFastSanitize = true
+		}
+	}
+	if !usedFastSanitize {
+		// Sanitize before choosing boundaries: a control string can span a blank
+		// line, and fragments sanitized separately would expose its payload.
+		var inputClean bool
+		sanitizedInput, inputClean = sanitizeForTerminalChecked(input, r.allowSGR)
+		if r.inputPrefix == "" {
+			return r.fullRenderParts(sanitizedInput, inputClean)
+		}
+		var ok bool
+		tail, ok = strings.CutPrefix(sanitizedInput, r.inputPrefix)
+		if !ok {
+			return r.fullRenderParts(sanitizedInput, inputClean)
+		}
+		tailClean = inputClean
+	}
+
+	origPrefix := r.inputPrefix
+	fullFallback := func() (string, string, []CodeBlock, error) {
+		if usedFastSanitize {
+			return r.fullRenderParts(origPrefix+tail, tailClean)
+		}
+		return r.fullRenderParts(sanitizedInput, tailClean)
 	}
 
 	// Locate a fresh stable boundary anywhere up to the end of the current
@@ -114,15 +146,13 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 	// implementation simple and correctness-preserving: the previously emitted
 	// tail may have been an unfinished paragraph that should now be part of a
 	// completed block.
-	tail := input[len(r.inputPrefix):]
 	boundary := stableBoundary(tail)
 	if boundary <= 0 {
 		// No new block boundary in the tail yet — render only the tail and
 		// concatenate. Cached prefix is unchanged.
 		renderedTail, tailBlocks, err := r.fallback.RenderWithCodeBlocks(tail)
 		if err != nil {
-			stable, tail, blocks, fallbackErr := r.fullRenderParts(input)
-			return stable, tail, blocks, fallbackErr
+			return fullFallback()
 		}
 		return r.outputPrefix, renderedTail, r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, tailBlocks), nil
 	}
@@ -133,22 +163,36 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 	newStableTail := tail[:boundary]
 	renderedStableTail, stableBlocks, err := r.fallback.RenderWithCodeBlocks(newStableTail)
 	if err != nil {
-		stable, tail, blocks, fallbackErr := r.fullRenderParts(input)
-		return stable, tail, blocks, fallbackErr
+		return fullFallback()
 	}
+	newOutputPrefix := r.joinPrefixAndTail(r.outputPrefix, renderedStableTail)
 	newBlocks := r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, stableBlocks)
-	r.inputPrefix += newStableTail
-	r.outputPrefix = r.joinPrefixAndTail(r.outputPrefix, renderedStableTail)
-	r.codeBlocksPrefix = newBlocks
 
 	rest := tail[boundary:]
+	var renderedRest string
+	var restBlocks []CodeBlock
+	if rest != "" {
+		renderedRest, restBlocks, err = r.fallback.RenderWithCodeBlocks(rest)
+		if err != nil {
+			return fullFallback()
+		}
+	}
+
+	switch {
+	case usedFastSanitize && tailClean:
+		r.inputPrefix = input[:len(r.inputPrefix)+boundary]
+	case !usedFastSanitize && tailClean:
+		r.inputPrefix = sanitizedInput[:len(r.inputPrefix)+boundary]
+		r.prefixRawClean = true
+	default:
+		r.inputPrefix += newStableTail
+		r.prefixRawClean = false
+	}
+	r.outputPrefix = newOutputPrefix
+	r.codeBlocksPrefix = newBlocks
+
 	if rest == "" {
 		return r.outputPrefix, "", cloneCodeBlocks(r.codeBlocksPrefix), nil
-	}
-	renderedRest, restBlocks, err := r.fallback.RenderWithCodeBlocks(rest)
-	if err != nil {
-		stable, tail, blocks, fallbackErr := r.fullRenderParts(input)
-		return stable, tail, blocks, fallbackErr
 	}
 	return r.outputPrefix, renderedRest, r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, restBlocks), nil
 }
@@ -186,10 +230,11 @@ func (r *IncrementalRenderer) AllowSGR() *IncrementalRenderer {
 func (r *IncrementalRenderer) Reset() {
 	r.inputPrefix = ""
 	r.outputPrefix = ""
+	r.prefixRawClean = false
 	r.codeBlocksPrefix = nil
 }
 
-func (r *IncrementalRenderer) fullRenderParts(input string) (string, string, []CodeBlock, error) {
+func (r *IncrementalRenderer) fullRenderParts(input string, inputClean bool) (string, string, []CodeBlock, error) {
 	boundary := stableBoundary(input)
 	if boundary <= 0 {
 		out, blocks, err := r.fallback.RenderWithCodeBlocks(input)
@@ -209,6 +254,7 @@ func (r *IncrementalRenderer) fullRenderParts(input string) (string, string, []C
 	if rest == "" {
 		r.inputPrefix = prefix
 		r.outputPrefix = renderedPrefix
+		r.prefixRawClean = inputClean
 		r.codeBlocksPrefix = prefixBlocks
 		return renderedPrefix, "", cloneCodeBlocks(prefixBlocks), nil
 	}
@@ -218,6 +264,7 @@ func (r *IncrementalRenderer) fullRenderParts(input string) (string, string, []C
 	}
 	r.inputPrefix = prefix
 	r.outputPrefix = renderedPrefix
+	r.prefixRawClean = inputClean
 	r.codeBlocksPrefix = prefixBlocks
 	return renderedPrefix, renderedRest, r.mergeCodeBlocks(renderedPrefix, prefixBlocks, restBlocks), nil
 }

@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/help"
@@ -87,17 +88,18 @@ const (
 
 // Model is the top-level TUI model that wraps the chat page.
 type appModel struct {
-	toolRenderers    *tool.Registry
-	ar               *animation.Runtime
-	shutdownDone     <-chan struct{}
-	cleanupOnce      sync.Once
-	explicitSession  bool
-	isolateTabState  bool
-	instanceTabs     []InstanceTab
-	instanceActiveID string
-	resumeUpdate     func(ProgramResumeSnapshot)
-	resumeClear      func()
-	resumeContinued  func()
+	toolRenderers         *tool.Registry
+	ar                    *animation.Runtime
+	shutdownDone          <-chan struct{}
+	cleanupOnce           sync.Once
+	explicitSession       bool
+	isolateTabState       bool
+	disableTabPersistence bool
+	instanceTabs          []InstanceTab
+	instanceActiveID      string
+	resumeUpdate          func(ProgramResumeSnapshot)
+	resumeClear           func()
+	resumeContinued       func()
 
 	// cleanupAllOnce guards the full cleanupAll shutdown sequence so repeat
 	// invocations (ExitSessionMsg followed by ExitConfirmedMsg, …) are no-ops:
@@ -112,6 +114,7 @@ type appModel struct {
 	// parallel without mutating package globals.
 	exitFunc        func(int)
 	shutdownTimeout time.Duration
+	safetyNetArmed  atomic.Bool
 
 	supervisor *supervisor.Supervisor
 	tabBar     *tabbar.TabBar
@@ -270,6 +273,18 @@ type appModel struct {
 
 // Option configures the TUI.
 type Option func(*appModel)
+
+func withNoTabPersistence() Option {
+	return func(m *appModel) {
+		m.disableTabPersistence = true
+	}
+}
+
+func withHistory(h *history.History) Option {
+	return func(m *appModel) {
+		m.history = h
+	}
+}
 
 // WithExplicitSession gives a requested session precedence over saved tabs.
 func WithExplicitSession() Option {
@@ -477,21 +492,6 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	tb.SetCanSpawn(spawner != nil)
 	tb.SetHideSingle(userSettings.GetHideSingleTab())
 
-	// Initialize tab store
-	var ts *tuistate.Store
-	var tsErr error
-	ts, tsErr = tuistate.New(tuiCtx())
-	if tsErr != nil {
-		slog.WarnContext(ctx, "Failed to open TUI state store, tabs won't persist", "error", tsErr)
-	}
-
-	// Initialize shared command history. Init reads it in the background: a
-	// large history would otherwise delay the first frame.
-	historyStore, err := history.New("")
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to initialize command history", "error", err)
-	}
-
 	initialSessionState := service.NewSessionState(initialApp.Session())
 	markdownCtx, stopMarkdown := context.WithCancel(ctx)
 	sessID := initialApp.Session().ID
@@ -509,12 +509,10 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		},
 		supervisor:                    sv,
 		tabBar:                        tb,
-		tuiStore:                      ts,
 		tabs:                          map[string]*tabModel{sessID: initialTab},
 		application:                   initialApp,
 		ctx:                           tuiCtx,
 		activeTab:                     initialTab,
-		history:                       historyStore,
 		notification:                  notification.New(),
 		dialogMgr:                     dialog.NewWithAnimation(ar),
 		completions:                   completion.New(),
@@ -538,8 +536,29 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		opt(m)
 	}
 
+	// Initialize shared command history unless provided by an option. Init reads
+	// it in the background: a large history would otherwise delay the first frame.
+	if m.history == nil {
+		historyStore, err := history.New("")
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to initialize command history", "error", err)
+		}
+		m.history = historyStore
+	}
+
+	// Initialize tab store unless disabled (e.g. parallel test harnesses).
+	var ts *tuistate.Store
+	if !m.disableTabPersistence {
+		var tsErr error
+		ts, tsErr = tuistate.New(tuiCtx())
+		if tsErr != nil {
+			slog.WarnContext(ctx, "Failed to open TUI state store, tabs won't persist", "error", tsErr)
+		}
+		m.tuiStore = ts
+	}
+
 	// Create initial editor (after options are applied so command builder is set)
-	initialEditor := editor.New(historyStore, m.editorOpts()...)
+	initialEditor := editor.New(m.history, m.editorOpts()...)
 	initialTab.editor = initialEditor
 
 	// Create initial chat page (after options are applied so leanMode is set)
@@ -3542,6 +3561,7 @@ func (m *appModel) cleanupAll() {
 		m.program = nil
 		timeout := m.shutdownTimeoutOrDefault()
 		exit := m.exitFn()
+		m.safetyNetArmed.Store(true)
 		go func() {
 			done := make(chan struct{})
 			go func() {

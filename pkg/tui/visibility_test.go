@@ -75,21 +75,23 @@ func TestTmuxVisibilityProbeFailure(t *testing.T) {
 
 func TestTmuxVisibilityProbeFailureResumesHiddenPane(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
-	root, _ := newTestModel(t)
-	root.ar = animation.NewRuntimeWithScheduler(&rootImmediateScheduler{})
-	t.Cleanup(root.ar.Stop)
-	root.tmuxVisibilityProbe = func(ctx context.Context) bool {
-		return tmuxPaneHidden(ctx, "%0", os.Stdout)
-	}
-	_, _ = root.Update(tmuxVisibilityMsg{hidden: true})
-	sub := root.ar.Subscribe()
-	t.Cleanup(sub.Stop)
-	require.Nil(t, sub.Start())
-	_, cmd := root.Update(root.checkTmuxVisibilityCmd()())
-	require.False(t, root.paneHidden)
-	msgs := collectMsgs(cmd)
-	require.True(t, hasMsg[animation.TickMsg](msgs))
-	require.True(t, hasMsg[tmuxVisibilityPollMsg](msgs))
+	synctest.Test(t, func(t *testing.T) {
+		root, _ := newTestModel(t)
+		root.ar = animation.NewRuntimeWithScheduler(&rootImmediateScheduler{})
+		t.Cleanup(root.ar.Stop)
+		root.tmuxVisibilityProbe = func(ctx context.Context) bool {
+			return tmuxPaneHidden(ctx, "%0", os.Stdout)
+		}
+		_, _ = root.Update(tmuxVisibilityMsg{hidden: true})
+		sub := root.ar.Subscribe()
+		t.Cleanup(sub.Stop)
+		require.Nil(t, sub.Start())
+		_, cmd := root.Update(root.checkTmuxVisibilityCmd()())
+		require.False(t, root.paneHidden)
+		msgs := collectAllMsgs(cmd)
+		require.True(t, hasMsg[animation.TickMsg](msgs))
+		require.True(t, hasMsg[tmuxVisibilityPollMsg](msgs))
+	})
 }
 
 func TestNoTmuxSkipsVisibilityPolling(t *testing.T) {
@@ -150,7 +152,7 @@ func TestTmuxVisibilityPolling(t *testing.T) {
 		require.False(t, root.paneHidden)
 		require.Equal(t, before, root.View())
 		require.Equal(t, 2, page.views)
-		msgs := collectMsgs(cmd)
+		msgs := collectAllMsgs(cmd)
 		require.True(t, hasMsg[animation.TickMsg](msgs), "visibility resumes animations")
 		require.True(t, hasMsg[tmuxVisibilityPollMsg](msgs), "continue polling when visible")
 

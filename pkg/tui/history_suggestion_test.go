@@ -68,3 +68,12 @@ func TestHistorySuggestionKeepsStatusBarVisible(t *testing.T) {
 		})
 	}
 }
+
+func TestHarnessRootIsolatesCommandHistory(t *testing.T) {
+	first, _, _ := frozenClockRoot(t, 48, 24)
+	require.NoError(t, first.history.Add("isolated-harness-entry"))
+
+	second, _, _ := frozenClockRoot(t, 48, 24)
+	assert.Empty(t, second.history.LatestMatch("isolated-harness-"))
+	assert.Equal(t, 0, second.history.Len())
+}
