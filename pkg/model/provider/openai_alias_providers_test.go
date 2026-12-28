@@ -214,6 +214,14 @@ var openAIAliasProviders = []openAIAliasProvider{
 		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
 	},
 	{
+		provider:        "sidehop",
+		envVar:          "SIDEHOP_API_KEY",
+		testKey:         "test-sidehop-key",
+		model:           "glm-5.3",
+		greeting:        "Hello from Sidehop",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_SIDEHOP_LIVE_TEST",
+	},
+	{
 		provider:        "infer",
 		envVar:          "INFER_API_KEY",
 		testKey:         "test-infer-key",

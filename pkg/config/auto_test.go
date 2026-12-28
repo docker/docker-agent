@@ -262,6 +262,13 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "hopscotch",
 		},
 		{
+			name: "sidehop api key present",
+			envVars: map[string]string{
+				"SIDEHOP_API_KEY": "test-key",
+			},
+			expectedProvider: "sidehop",
+		},
+		{
 			name: "baseten api key present",
 			envVars: map[string]string{
 				"BASETEN_API_KEY": "test-key",
@@ -675,6 +682,15 @@ func TestAutoModelConfig(t *testing.T) {
 			},
 			expectedProvider:  "hopscotch",
 			expectedModel:     "z-ai/glm-5.3",
+			expectedMaxTokens: 32000,
+		},
+		{
+			name: "sidehop provider",
+			envVars: map[string]string{
+				"SIDEHOP_API_KEY": "test-key",
+			},
+			expectedProvider:  "sidehop",
+			expectedModel:     "glm-5.3",
 			expectedMaxTokens: 32000,
 		},
 		{
