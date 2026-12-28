@@ -100,6 +100,20 @@ func (c *Client) doRequest(ctx context.Context, method, endpoint string, body, r
 
 // doRequestWithTimeout performs an HTTP request with explicit timeout category
 func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint string, body, result any, timeoutCategory string) error {
+	u := *c.baseURL
+	// Keep an endpoint's query string out of the path: path.Join would escape
+	// the "?" into the path and drop the query.
+	endpointPath, endpointQuery, _ := strings.Cut(endpoint, "?")
+	u.Path = path.Join(u.Path, endpointPath)
+	u.RawQuery = endpointQuery
+
+	return c.doURLWithTimeout(ctx, method, &u, body, result, timeoutCategory)
+}
+
+// doURLWithTimeout performs an HTTP request against an already built URL.
+// Callers that escape path segments themselves must use it instead of
+// doRequestWithTimeout, which takes an unescaped endpoint.
+func (c *Client) doURLWithTimeout(ctx context.Context, method string, u *url.URL, body, result any, timeoutCategory string) error {
 	var reqBody io.Reader
 	if body != nil {
 		jsonBody, err := json.Marshal(body)
@@ -108,19 +122,6 @@ func (c *Client) doRequestWithTimeout(ctx context.Context, method, endpoint stri
 		}
 		reqBody = bytes.NewReader(jsonBody)
 	}
-
-	ep, err := url.Parse(endpoint)
-	if err != nil {
-		return fmt.Errorf("parsing endpoint: %w", err)
-	}
-
-	u := *c.baseURL
-	baseRawPath := strings.TrimRight(u.EscapedPath(), "/")
-	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.TrimLeft(ep.Path, "/")
-	if u.RawPath != "" || ep.RawPath != "" {
-		u.RawPath = baseRawPath + "/" + strings.TrimLeft(ep.EscapedPath(), "/")
-	}
-	u.RawQuery = ep.RawQuery
 
 	// Apply per-request timeout based on category
 	timeout := c.timeoutFor(timeoutCategory)
@@ -489,8 +490,8 @@ func (c *Client) GetAgentToolCount(ctx context.Context, agentFilename, agentName
 	var resp struct {
 		AvailableTools int `json:"available_tools"`
 	}
-	endpoint := fmt.Sprintf("/api/agents/%s/%s/tools/count", url.PathEscape(agentFilename), url.PathEscape(agentName))
-	err := c.doRequest(ctx, http.MethodGet, endpoint, nil, &resp)
+	u := c.baseURL.JoinPath("api", "agents", url.PathEscape(agentFilename), url.PathEscape(agentName), "tools", "count")
+	err := c.doURLWithTimeout(ctx, http.MethodGet, u, nil, &resp, "crud")
 	if err != nil {
 		return 0, err
 	}

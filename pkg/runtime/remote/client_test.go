@@ -506,3 +506,20 @@ func TestClient_GetAgentToolCount_EscapesPathSegments(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {
+	t.Parallel()
+
+	var gotURI, gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotURI, gotPath = r.RequestURI, r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := newTestClient(t, srv.URL).GetAgent(t.Context(), "100%")
+	require.NoError(t, err)
+	assert.Equal(t, "/api/agents/100%25", gotURI)
+	assert.Equal(t, "/api/agents/100%", gotPath)
+}
