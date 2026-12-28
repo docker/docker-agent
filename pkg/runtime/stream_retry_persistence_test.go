@@ -14,6 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/modelerrors"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sqliteutil"
 	"github.com/docker/docker-agent/pkg/team"
@@ -105,7 +106,7 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 				}
 				wantRetryOf = raw[1].Message.MessageID
 				synctest.Test(t, func(t *testing.T) {
-					assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+					assert.Equal(t, prompt.Messages(sess, root), prompt.Messages(reloaded, root))
 				})
 			}
 			assert.Equal(t, wantRetryOf, raw[2].Message.RetryOf)
@@ -155,7 +156,7 @@ func TestEmptyStreamRetryPersistsCompletion(t *testing.T) {
 			assert.Equal(t, tc.usage, raw[2].Message.Usage != nil)
 
 			assert.Equal(t, raw[:1], reloaded.OwnMessages())
-			assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+			assert.Equal(t, prompt.Messages(sess, root), prompt.Messages(reloaded, root))
 			assert.Equal(t, 1, reloaded.OwnMessageCount())
 			compaction, _, count := reloaded.CompactionInput()
 			assert.Equal(t, 1, count)
@@ -230,9 +231,9 @@ func TestStreamRetryReasoningResetKeepsPreviousPartialOnFailure(t *testing.T) {
 	assert.Empty(t, raw[2].Message.ReasoningContent)
 	assert.Equal(t, raw[1].Message.MessageID, raw[2].Message.RetryOf)
 	assert.Equal(t, raw[:2], reloaded.OwnMessages())
-	prompt := reloaded.GetMessages(root)
-	require.Len(t, prompt, 3)
-	assert.Equal(t, "first partial", prompt[2].Content)
+	msgs := prompt.Messages(reloaded, root)
+	require.Len(t, msgs, 3)
+	assert.Equal(t, "first partial", msgs[2].Content)
 }
 
 func TestSQLiteRetryInsertFailure(t *testing.T) {
@@ -308,7 +309,7 @@ func TestSQLiteRetryInsertFailure(t *testing.T) {
 				assert.Equal(t, "found", raw[3].Message.Content)
 				assert.Equal(t, "done", raw[4].Message.Content)
 				assert.Empty(t, raw[4].Message.RetryOf, "the model step after a tool result is a new step")
-				history := reloaded.GetMessages(root)
+				history := prompt.Messages(reloaded, root)
 				require.Len(t, history, 5)
 				assert.Equal(t, raw[2].Message.ToolCalls, history[2].ToolCalls)
 				assert.Equal(t, "found", history[3].Content)
@@ -319,7 +320,7 @@ func TestSQLiteRetryInsertFailure(t *testing.T) {
 				live := sess.GetAllMessages()
 				require.Len(t, live, 2)
 				assert.Equal(t, raw[1].Message.MessageID, live[1].Message.RetryOf)
-				assert.Contains(t, reloaded.GetMessages(root), raw[1].Message)
+				assert.Contains(t, prompt.Messages(reloaded, root), raw[1].Message)
 			}
 		})
 	}

@@ -19,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider"
 	base "github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -201,7 +202,7 @@ func TestNativeCompactionReplacesWholePromptAndPersistsBlock(t *testing.T) {
 	// The continuation carries only the summary; the producing provider sees
 	// the block, everyone else the readable text.
 	var conversation []chat.Message
-	for _, msg := range sess.GetMessages(root) {
+	for _, msg := range sessionprompt.Messages(sess, root) {
 		if msg.Role != chat.MessageRoleSystem {
 			conversation = append(conversation, msg)
 		}
@@ -227,7 +228,7 @@ func TestNativeCompactionKeepsItemsAppendedAfterSnapshot(t *testing.T) {
 	assert.Equal(t, CompactionOutcomeApplied, got.outcome)
 
 	var conversation []string
-	for _, msg := range sess.GetMessages(root) {
+	for _, msg := range sessionprompt.Messages(sess, root) {
 		if msg.Role != chat.MessageRoleSystem {
 			conversation = append(conversation, msg.Content)
 		}
@@ -313,7 +314,7 @@ func TestNativeCompactionMarksMessageTransforms(t *testing.T) {
 		assert.NotEqual(t, "transient", msg.Content)
 	}
 
-	msgs := rt.prepareMessagesForModel(t.Context(), sess, root, comp, sess.GetMessages(root))
+	msgs := rt.prepareMessagesForModel(t.Context(), sess, root, comp, sessionprompt.Messages(sess, root))
 	assert.Equal(t, "transient", msgs[len(msgs)-1].Content)
 	assert.Equal(t, []bool{true, false}, seen)
 }
@@ -498,7 +499,7 @@ func TestNativeCompactionSurvivesSQLiteReload(t *testing.T) {
 
 	// Resuming on a provider that did not produce the block gets the
 	// readable summary and no replayable payload.
-	for _, msg := range reloaded.GetMessages(root) {
+	for _, msg := range sessionprompt.Messages(reloaded, root) {
 		if msg.Compaction != nil {
 			assert.Equal(t, session.SummaryMessageContent("native summary"), msg.Content)
 			assert.Nil(t, msg.ReplayableCompaction("openai"))
