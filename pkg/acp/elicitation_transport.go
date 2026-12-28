@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -177,7 +178,7 @@ func (r *elicitationReader) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if len(r.buffer) == 0 {
+	for len(r.buffer) == 0 {
 		if !r.scanner.Scan() {
 			if err := r.scanner.Err(); err != nil {
 				return 0, err
@@ -194,32 +195,40 @@ func (r *elicitationReader) Read(p []byte) (int, error) {
 			Result  json.RawMessage   `json:"result,omitempty"`
 			Error   *acp.RequestError `json:"error,omitempty"`
 		}
-		if json.Unmarshal(line, &message) == nil && message.Method == "" && message.ID != nil {
-			if mode := r.pending.take(*message.ID); mode != "" && message.Error == nil {
-				var result struct {
-					Action  string          `json:"action"`
-					Content json.RawMessage `json:"content,omitempty"`
-				}
-				valid := len(line) <= maxElicitationBytes && json.Unmarshal(message.Result, &result) == nil
-				if result.Action == "accept" && mode == "form" && valid {
-					valid = elicitationform.SafeNumbers(message.Result)
-				}
-				if !valid {
-					message.Result = json.RawMessage(`{"action":"decline"}`)
-				} else if mode == "url" || result.Action != "accept" {
-					result.Content = nil
-					message.Result, _ = json.Marshal(result)
-				}
-				encoded, err := json.Marshal(message)
-				if err != nil {
-					return 0, err
-				}
-				if len(encoded) > maxElicitationBytes {
-					// Normalization can expand escapes; don't retain oversized envelope fields.
-					id := elicitationRequestID(*message.ID)
-					line = []byte(`{"jsonrpc":"2.0","id":` + id + `,"result":{"action":"decline"}}`)
-				} else {
-					line = encoded
+		if json.Unmarshal(line, &message) == nil {
+			if message.Method == acp.AgentMethodSessionNew && message.ID == nil {
+				// session/new notifications never receive a response, so dispatching them
+				// would strand deferred command advertisements in the writer buffer.
+				slog.Debug("Ignoring session/new notification without request ID")
+				continue
+			}
+			if message.Method == "" && message.ID != nil {
+				if mode := r.pending.take(*message.ID); mode != "" && message.Error == nil {
+					var result struct {
+						Action  string          `json:"action"`
+						Content json.RawMessage `json:"content,omitempty"`
+					}
+					valid := len(line) <= maxElicitationBytes && json.Unmarshal(message.Result, &result) == nil
+					if result.Action == "accept" && mode == "form" && valid {
+						valid = elicitationform.SafeNumbers(message.Result)
+					}
+					if !valid {
+						message.Result = json.RawMessage(`{"action":"decline"}`)
+					} else if mode == "url" || result.Action != "accept" {
+						result.Content = nil
+						message.Result, _ = json.Marshal(result)
+					}
+					encoded, err := json.Marshal(message)
+					if err != nil {
+						return 0, err
+					}
+					if len(encoded) > maxElicitationBytes {
+						// Normalization can expand escapes; don't retain oversized envelope fields.
+						id := elicitationRequestID(*message.ID)
+						line = []byte(`{"jsonrpc":"2.0","id":` + id + `,"result":{"action":"decline"}}`)
+					} else {
+						line = encoded
+					}
 				}
 			}
 		}
