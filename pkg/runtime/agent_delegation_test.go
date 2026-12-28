@@ -561,7 +561,7 @@ func TestRunForwarding_DoesNotBackPropagateApprovals(t *testing.T) {
 	evts := make(chan Event, 128)
 	// Child scope broader than the parent's, as if the user had clicked
 	// "approve all" / "always allow" inside the sub-session.
-	_, err = rt.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), NewChannelSink(evts), delegationRequest{
+	_, err = rt.delegation.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), NewChannelSink(evts), delegationRequest{
 		Task:          "find a book",
 		AgentName:     "librarian",
 		Title:         "Transferred task",
@@ -737,7 +737,7 @@ func TestTransferTask_RetriesIdleStreamOnce(t *testing.T) {
 			err    error
 		}, 1)
 		go func() {
-			result, err := rt.handleTaskTransfer(
+			result, err := rt.delegation.handleTaskTransfer(
 				t.Context(), sess, transferToolCall("delegate"), NewChannelSink(eventCh), rt.resolveSessionAgent(sess),
 			)
 			resultCh <- struct {
@@ -851,7 +851,7 @@ func TestRunForwarding_DirectTransferOwnBudgetStopFailsAfterLifecycle(t *testing
 	parent := session.New(session.WithUserMessage("Test"))
 	require.NoError(t, store.UpdateSession(t.Context(), parent))
 	var events []Event
-	result, err := rt.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(event Event) {
+	result, err := rt.delegation.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(event Event) {
 		events = append(events, event)
 	}), delegationRequest{
 		AgentName:            "delegate",
@@ -902,7 +902,7 @@ func TestRunForwarding_CancellationCannotReturnStaleSuccess(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	result, err := rt.runForwarding(ctx, parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
+	result, err := rt.delegation.runForwarding(ctx, parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
 		AgentName: "delegate",
 	})
 	require.ErrorIs(t, err, context.Canceled)
@@ -964,7 +964,7 @@ func TestTransferTask_SpendsIdleRetryBeforeFallback(t *testing.T) {
 
 			sess := session.New(session.WithUserMessage("Test"))
 			eventCh := make(chan Event, 128)
-			result, err := rt.handleTaskTransfer(
+			result, err := rt.delegation.handleTaskTransfer(
 				t.Context(), sess, transferToolCall("delegate"), NewChannelSink(eventCh), rt.resolveSessionAgent(sess),
 			)
 
@@ -1030,7 +1030,7 @@ func TestTransferTask_PropagatesPermissions(t *testing.T) {
 		},
 	}
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.IsError, "transfer to valid sub-agent should succeed")
@@ -1213,7 +1213,7 @@ func TestTransferTask_RejectsDirectCycle(t *testing.T) {
 	sess := session.New(session.WithUserMessage("Test"))
 	evts := make(chan Event, 128)
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, transferToolCall("root"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, transferToolCall("root"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.IsError)
@@ -1244,7 +1244,7 @@ func TestTransferTask_NestedTransferGetsFreshIdleRetryAllowance(t *testing.T) {
 	rt.ensureBudget()
 
 	parent := session.New(session.WithUserMessage("Test"))
-	result, err := rt.handleTaskTransfer(
+	result, err := rt.delegation.handleTaskTransfer(
 		t.Context(), parent, transferToolCall("worker"), EventSinkFunc(func(Event) {}), rt.resolveSessionAgent(parent),
 	)
 	require.NoError(t, err)
@@ -1255,7 +1255,7 @@ func TestTransferTask_NestedTransferGetsFreshIdleRetryAllowance(t *testing.T) {
 	child := firstSubSession(parent)
 	require.NotNil(t, child)
 	child.AgentName = "worker"
-	result, err = rt.handleTaskTransfer(
+	result, err = rt.delegation.handleTaskTransfer(
 		t.Context(), child, transferToolCall("helper"), EventSinkFunc(func(Event) {}), rt.resolveSessionAgent(child),
 	)
 	require.NoError(t, err)
@@ -1306,7 +1306,7 @@ func TestTransferTask_NestedFromPinnedBackgroundSession(t *testing.T) {
 	evts := make(chan Event, 128)
 
 	// Delegating back to an ancestor from the pinned child is an indirect cycle.
-	result, err := rt.handleTaskTransfer(t.Context(), child, transferToolCall("root"), NewChannelSink(evts), rt.resolveSessionAgent(child))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), child, transferToolCall("root"), NewChannelSink(evts), rt.resolveSessionAgent(child))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.IsError)
@@ -1316,7 +1316,7 @@ func TestTransferTask_NestedFromPinnedBackgroundSession(t *testing.T) {
 	// Acyclic delegation from the same pinned child is allowed. helper is
 	// not in root's sub-agents, so success also proves the caller resolved
 	// from the pinned session (worker), not the shared current agent (root).
-	result, err = rt.handleTaskTransfer(t.Context(), child, transferToolCall("helper"), NewChannelSink(evts), rt.resolveSessionAgent(child))
+	result, err = rt.delegation.handleTaskTransfer(t.Context(), child, transferToolCall("helper"), NewChannelSink(evts), rt.resolveSessionAgent(child))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.IsError, "acyclic multi-level delegation must stay supported: %s", result.Output)
@@ -1431,7 +1431,7 @@ func TestTransferTask_PinnedParentDoesNotMutateSharedCurrentAgent(t *testing.T) 
 	require.Equal(t, "worker", child.AgentName, "background child session must be pinned")
 
 	evts := make(chan Event, 128)
-	result, err := rt.handleTaskTransfer(t.Context(), child, transferToolCall("helper"), NewChannelSink(evts), rt.resolveSessionAgent(child))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), child, transferToolCall("helper"), NewChannelSink(evts), rt.resolveSessionAgent(child))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, result.IsError, "nested transfer must succeed: %s", result.Output)
@@ -1488,7 +1488,7 @@ func TestTransferTask_ForegroundSwitchesAndRestoresCurrentAgent(t *testing.T) {
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	evts := make(chan Event, 128)
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, result.IsError, "transfer must succeed: %s", result.Output)
@@ -1580,7 +1580,7 @@ func TestTransferTask_ConcurrentPinnedNestedTransfersStayIsolated(t *testing.T) 
 		out := make(chan transferOutcome, 1)
 		go func() {
 			evts := make(chan Event, 128)
-			result, err := rt.handleTaskTransfer(t.Context(), child, transferToolCall(target), NewChannelSink(evts), rt.resolveSessionAgent(child))
+			result, err := rt.delegation.handleTaskTransfer(t.Context(), child, transferToolCall(target), NewChannelSink(evts), rt.resolveSessionAgent(child))
 			out <- transferOutcome{result: result, err: err, evts: evts}
 		}()
 		return out
@@ -1644,7 +1644,7 @@ func TestTransferTask_DepthBoundary(t *testing.T) {
 		)
 		evts := make(chan Event, 128)
 
-		result, err := rt.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
+		result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.False(t, result.IsError, "delegation at the maximum depth must be allowed: %s", result.Output)
@@ -1661,7 +1661,7 @@ func TestTransferTask_DepthBoundary(t *testing.T) {
 		)
 		evts := make(chan Event, 128)
 
-		result, err := rt.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
+		result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, transferToolCall("librarian"), NewChannelSink(evts), rt.resolveSessionAgent(sess))
 		require.NoError(t, err)
 		require.NotNil(t, result)
 		assert.True(t, result.IsError)
@@ -2850,8 +2850,8 @@ func TestTransferTask_ChildHandoffWaitsForSiblingReturnEmission(t *testing.T) {
 		}
 	})
 
-	restoreHelper := rt.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
-	rt.swapCurrentAgent(t.Context(), parent, triageSess.ID, root, triage, sink)
+	restoreHelper := rt.delegation.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
+	rt.delegation.swapCurrentAgent(t.Context(), parent, triageSess.ID, root, triage, sink)
 
 	returned := make(chan struct{})
 	go func() {
@@ -2921,7 +2921,7 @@ func TestTransferTask_RootHandoffAndLastReturnAgreeOnAgentInfo(t *testing.T) {
 				}
 			})
 
-			restore := rt.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
+			restore := rt.delegation.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
@@ -2962,7 +2962,7 @@ func TestTransferTask_RootHandoffAndLastReturnAgreeOnAgentInfo(t *testing.T) {
 				}
 			})
 
-			restore := rt.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
+			restore := rt.delegation.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
 			rt.switchSessionAgent(t.Context(), parent, reviewer, sink)
 			assert.Equal(t, []string{"helper"}, infos, "a deferred handoff must not publish over the active transfer")
 

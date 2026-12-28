@@ -757,7 +757,7 @@ func TestHasActiveWorkIncludesBackgroundOutsideLiveStreams(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		runner := &quiescenceRunner{entered: make(chan struct{}), release: make(chan struct{})}
 		handler := agenttool.NewHandler(runner)
-		rt := &LocalRuntime{bgAgents: handler}
+		rt := &LocalRuntime{delegation: delegationRunner{bgAgents: handler}}
 		result, err := handler.HandleRun(t.Context(), session.New(), tools.ToolCall{Function: tools.FunctionCall{Arguments: `{"agent":"worker","task":"work"}`}})
 		require.NoError(t, err)
 		require.False(t, result.IsError, result.Output)

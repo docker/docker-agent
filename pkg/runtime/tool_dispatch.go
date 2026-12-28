@@ -67,10 +67,10 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		return r.handleRevertModel(ctx, sess, caller, events)
 	}
 	handlers[transfertask.ToolNameTransferTask] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-		return r.handleTaskTransfer(ctx, sess, tc, events, caller)
+		return r.delegation.handleTaskTransfer(ctx, sess, tc, events, caller)
 	}
 	handlers[handoff.ToolNameHandoff] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-		return r.handleHandoff(ctx, sess, tc, events, caller)
+		return r.delegation.handleHandoff(ctx, sess, tc, events, caller)
 	}
 	handlers[skills.ToolNameRunSkill] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
 		return r.handleRunSkill(ctx, sess, tc, events, rt, caller)
@@ -154,7 +154,7 @@ func (e *sinkEmitter) EmitToolCallOutput(toolCallID string, tool tools.Tool, out
 func (e *sinkEmitter) EmitToolCallResponse(toolCallID string, tool tools.Tool, result *tools.ToolCallResult, output, agentName string) {
 	var app *MCPAppEvent
 	if result != nil && result.MCPApp != nil {
-		if e.r.apps != nil && e.session != nil && !e.session.IsSubSession() && !e.session.NonInteractive && e.r.parent == nil && result.MCPApp.Source != nil {
+		if e.r.apps != nil && e.session != nil && !e.session.IsSubSession() && !e.session.NonInteractive && !e.r.delegation.isBackground() && result.MCPApp.Source != nil {
 			app = e.r.apps.register(e.session, e.caller, toolCallID, result.MCPApp)
 		}
 		public := *result

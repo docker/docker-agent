@@ -23,7 +23,7 @@ import (
 )
 
 func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, pendingPrompt *session.Message, events EventSink) string {
-	if r.isolatedWorktree {
+	if r.delegation.isolatedWorktree {
 		r.emitError(ctx, sess, ErrorCodeModelError, "external harness agents do not support isolated background worktrees", events)
 		return turnEndReasonError
 	}
