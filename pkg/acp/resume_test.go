@@ -92,7 +92,7 @@ func TestResumeReplacesAdditionalRoots(t *testing.T) {
 func TestResumeRejectsWorkspaceChange(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"active", "inactive"} {
-		for _, invalid := range []string{"different cwd", "missing cwd", "file cwd", "additional relative", "additional missing", "additional file"} {
+		for _, invalid := range []string{"different cwd", "reordered missing anchor", "missing cwd", "missing cwd with anchor", "file cwd", "file cwd with anchor", "additional relative", "additional missing", "additional file"} {
 			t.Run(state+"/"+invalid, func(t *testing.T) {
 				t.Parallel()
 				wd, oldRoot, other := t.TempDir(), t.TempDir(), t.TempDir()
@@ -108,10 +108,19 @@ func TestResumeRejectsWorkspaceChange(t *testing.T) {
 				switch invalid {
 				case "different cwd":
 					request.Cwd = other
+				case "reordered missing anchor":
+					request.Cwd = other
+					request.AdditionalDirectories = []string{t.TempDir()}
 				case "missing cwd":
 					request.Cwd = filepath.Join(other, "missing")
+				case "missing cwd with anchor":
+					request.Cwd = filepath.Join(other, "missing")
+					request.AdditionalDirectories = []string{wd}
 				case "file cwd":
 					request.Cwd = file
+				case "file cwd with anchor":
+					request.Cwd = file
+					request.AdditionalDirectories = []string{wd}
 				case "additional relative":
 					request.AdditionalDirectories = []string{"relative"}
 				case "additional missing":
@@ -123,6 +132,9 @@ func TestResumeRejectsWorkspaceChange(t *testing.T) {
 				var rpcErr *acpsdk.RequestError
 				require.ErrorAs(t, err, &rpcErr)
 				assert.Equal(t, -32602, rpcErr.Code)
+				if invalid == "reordered missing anchor" {
+					require.ErrorContains(t, err, "must match")
+				}
 				stored, err := a.sessionStore.GetSession(t.Context(), s.id)
 				require.NoError(t, err)
 				assert.Same(t, s.sess, stored)
@@ -195,6 +207,22 @@ func TestResumeWorkspaceIdentityRespectsFilesystemCase(t *testing.T) {
 	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(s.id), Cwd: lower})
 	if os.SameFile(upperInfo, lowerInfo) {
 		require.NoError(t, err)
+	} else {
+		require.ErrorContains(t, err, "must match")
+	}
+	assert.Equal(t, upper, s.sess.WorkingDir)
+
+	other := t.TempDir()
+	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{
+		SessionId:             acpsdk.SessionId(s.id),
+		Cwd:                   other,
+		AdditionalDirectories: []string{lower},
+	})
+	if os.SameFile(upperInfo, lowerInfo) {
+		require.NoError(t, err)
+		cwd, roots := s.workspaceSnapshot()
+		assert.Equal(t, upper, cwd)
+		assert.Equal(t, []string{other}, roots)
 	} else {
 		require.ErrorContains(t, err, "must match")
 	}
@@ -414,13 +442,15 @@ func TestResumeWireValidation(t *testing.T) {
 		name      string
 		params    map[string]any
 		wantError int
-		wantRoot  string
+		wantRoots []string
 	}{
-		{name: "missing cwd", params: map[string]any{}, wantError: -32602, wantRoot: firstRoot},
-		{name: "mismatched cwd", params: map[string]any{"cwd": t.TempDir()}, wantError: -32602, wantRoot: firstRoot},
-		{name: "replace", params: map[string]any{"cwd": wd, "additionalDirectories": []string{secondRoot}}, wantRoot: secondRoot},
+		{name: "missing cwd", params: map[string]any{}, wantError: -32602, wantRoots: []string{firstRoot}},
+		{name: "mismatched cwd", params: map[string]any{"cwd": t.TempDir()}, wantError: -32602, wantRoots: []string{firstRoot}},
+		{name: "reordered missing anchor", params: map[string]any{"cwd": secondRoot, "additionalDirectories": []string{firstRoot}}, wantError: -32602, wantRoots: []string{firstRoot}},
+		{name: "reordered roots", params: map[string]any{"cwd": secondRoot, "additionalDirectories": []string{wd, firstRoot}}, wantRoots: []string{secondRoot, firstRoot}},
+		{name: "replace", params: map[string]any{"cwd": wd, "additionalDirectories": []string{secondRoot}}, wantRoots: []string{secondRoot}},
 		{name: "omit additional roots", params: map[string]any{"cwd": wd}},
-		{name: "restore", params: map[string]any{"cwd": wd, "additionalDirectories": []string{firstRoot}}, wantRoot: firstRoot},
+		{name: "restore", params: map[string]any{"cwd": wd, "additionalDirectories": []string{firstRoot}}, wantRoots: []string{firstRoot}},
 		{name: "empty additional roots", params: map[string]any{"cwd": wd, "additionalDirectories": []string{}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -441,10 +471,10 @@ func TestResumeWireValidation(t *testing.T) {
 				assert.JSONEq(t, `{}`, string(response.Result))
 			}
 			_, roots := s.workspaceSnapshot()
-			if tc.wantRoot == "" {
+			if len(tc.wantRoots) == 0 {
 				assert.Empty(t, roots)
 			} else {
-				assert.Equal(t, []string{tc.wantRoot}, roots)
+				assert.Equal(t, tc.wantRoots, roots)
 			}
 		})
 	}
@@ -496,6 +526,223 @@ func TestResumeRejectsUnavailableSavedWorkspace(t *testing.T) {
 			assert.Equal(t, wd, s.sess.WorkingDir)
 			_, after := s.workspaceSnapshot()
 			assert.Equal(t, before, after)
+		}
+	}
+}
+
+func TestResumeReorderedRoots(t *testing.T) {
+	t.Parallel()
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, web, docs, revoked := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			a, s := newResumeFixture(t, api, revoked)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold resume must stay anchored on saved directory")
+					return loaded, nil
+				}
+			}
+			_, err := a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{api, docs, web},
+			})
+			require.NoError(t, err)
+			current := a.sessions[s.id]
+			require.NotNil(t, current)
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web, docs}, roots)
+
+			realAPI, err := filepath.EvalSymlinks(api)
+			require.NoError(t, err)
+			relResolved, err := a.resolveSessionPath(s.id, "note.txt")
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(realAPI, "note.txt"), relResolved, "relative paths must resolve under saved anchor")
+
+			for _, allowed := range []string{api, web, docs} {
+				_, err := a.resolveSessionPath(s.id, filepath.Join(allowed, "file.txt"))
+				require.NoError(t, err)
+			}
+			_, err = a.resolveSessionPath(s.id, filepath.Join(revoked, "file.txt"))
+			require.Error(t, err, "revoked root must not remain reachable")
+
+			listed, err := a.ListSessions(t.Context(), acpsdk.ListSessionsRequest{})
+			require.NoError(t, err)
+			require.Len(t, listed.Sessions, 1)
+			assert.Equal(t, api, listed.Sessions[0].Cwd)
+			assert.Equal(t, []string{web, docs}, listed.Sessions[0].AdditionalDirectories)
+		})
+	}
+}
+
+func TestResumeReorderedRootsClientMCPAnchor(t *testing.T) {
+	t.Parallel()
+	a := clientMCPAgent(t)
+	defer func() { require.NoError(t, a.Stop(t.Context())) }()
+	api, web, docs := t.TempDir(), t.TempDir(), t.TempDir()
+	apiInfo, err := os.Stat(api)
+	require.NoError(t, err)
+
+	created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: api})
+	require.NoError(t, err)
+	sid := string(created.SessionId)
+
+	for _, cold := range []bool{false, true} {
+		label := "warm"
+		if cold {
+			label = "cold"
+			_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: created.SessionId})
+			require.NoError(t, err)
+		}
+		_, err := a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{
+			SessionId:             created.SessionId,
+			Cwd:                   web,
+			AdditionalDirectories: []string{api, docs},
+			McpServers:            []acpsdk.McpServer{clientServerSpec(t, label, label)},
+		})
+		require.NoError(t, err)
+		info := inspectClientTool(t, clientTool(t, a.sessions[sid], "inspect"))
+		mcpCwd, ok := info["cwd"].(string)
+		require.True(t, ok)
+		mcpCwdInfo, err := os.Stat(mcpCwd)
+		require.NoError(t, err)
+		assert.True(t, os.SameFile(apiInfo, mcpCwdInfo), "%s client MCP server must run in saved anchor %s, got %s", label, api, mcpCwd)
+	}
+}
+
+func TestResumeReorderedRootsAlias(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink privileges vary on Windows")
+	}
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, web := t.TempDir(), t.TempDir()
+			alias := filepath.Join(t.TempDir(), "api-alias")
+			require.NoError(t, os.Symlink(api, alias))
+			a, s := newResumeFixture(t, api)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold resume must retain saved spelling")
+					return loaded, nil
+				}
+			}
+			_, err := a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{alias},
+			})
+			require.NoError(t, err)
+			current := a.sessions[s.id]
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web}, roots)
+		})
+	}
+}
+
+func TestReconnectReorderedCaseDistinctRoots(t *testing.T) {
+	t.Parallel()
+	project := t.TempDir()
+	api := filepath.Join(project, "api")
+	upperAPI := filepath.Join(project, "API")
+	web := filepath.Join(project, "web")
+	require.NoError(t, os.MkdirAll(api, 0o700))
+	require.NoError(t, os.MkdirAll(upperAPI, 0o700))
+	require.NoError(t, os.MkdirAll(web, 0o700))
+	apiInfo, err := os.Stat(api)
+	require.NoError(t, err)
+	upperInfo, err := os.Stat(upperAPI)
+	require.NoError(t, err)
+	if os.SameFile(apiInfo, upperInfo) {
+		t.Skip("requires a case-sensitive volume")
+	}
+
+	assert.Equal(t, []string{upperAPI, api}, dedupeResumeDirs([]string{upperAPI, api, upperAPI}))
+
+	for _, mode := range []string{"resume", "load"} {
+		for _, cold := range []bool{false, true} {
+			state := "warm"
+			if cold {
+				state = "cold"
+			}
+			t.Run(mode+"/"+state, func(t *testing.T) {
+				t.Parallel()
+				a, s := newResumeFixture(t, api)
+				if mode == "load" {
+					out := &captureWriter{}
+					captureReplay(t, a, out)
+				}
+				if cold {
+					_, closeErr := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+					require.NoError(t, closeErr)
+					<-s.close(t.Context())
+					loaded, _ := loadedLifecycleTeam(t)
+					a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+						assert.Equal(t, api, workingDir)
+						return loaded, nil
+					}
+				}
+
+				reconnect := func(cwd string, additional []string) error {
+					if mode == "resume" {
+						_, reqErr := a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{
+							SessionId:             acpsdk.SessionId(s.id),
+							Cwd:                   cwd,
+							AdditionalDirectories: additional,
+						})
+						return reqErr
+					}
+					_, reqErr := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+						SessionId:             acpsdk.SessionId(s.id),
+						Cwd:                   cwd,
+						AdditionalDirectories: additional,
+						McpServers:            []acpsdk.McpServer{},
+					})
+					return reqErr
+				}
+
+				require.NoError(t, reconnect(web, []string{upperAPI, api}))
+
+				current := a.sessions[s.id]
+				require.NotNil(t, current)
+				cwd, roots := current.workspaceSnapshot()
+				assert.Equal(t, api, cwd)
+				assert.Equal(t, []string{web, upperAPI}, roots)
+
+				for _, allowed := range []string{api, web, upperAPI} {
+					_, resolveErr := a.resolveSessionPath(s.id, filepath.Join(allowed, "file.txt"))
+					require.NoError(t, resolveErr)
+				}
+
+				// Omitting the actual lowercase anchor must still be rejected even when uppercase sibling is present.
+				rejectErr := reconnect(web, []string{upperAPI})
+				var rpcErr *acpsdk.RequestError
+				require.ErrorAs(t, rejectErr, &rpcErr)
+				assert.Equal(t, -32602, rpcErr.Code)
+				require.ErrorContains(t, rejectErr, "must match")
+			})
 		}
 	}
 }
