@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -23,15 +24,16 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
+	"github.com/docker/docker-agent/pkg/modelinfo"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
 // openAIAliasProvider describes a built-in OpenAI-compatible alias provider
-// (deepseek, cerebras, fireworks-ai, ...) for the shared wiring tests below. New
-// aliases of the same shape only need a row here rather than a fresh copy of
-// the whole end-to-end/live test.
+// (deepseek, cerebras, fireworks-ai, ...) derived from the catalog for the
+// shared wiring tests below.
 type openAIAliasProvider struct {
 	provider string // alias name, e.g. "deepseek"
 	envVar   string // alias TokenEnvVar, e.g. "DEEPSEEK_API_KEY"
@@ -45,343 +47,66 @@ type openAIAliasProvider struct {
 	mergesSystemMessages bool
 
 	// extraLiveEnvVars lists additional env vars (beyond envVar) that must be set
-	// for the live API test to run. Aliases with a templated base URL (e.g.
-	// Cloudflare's account/gateway-scoped endpoints) need these to resolve a real
-	// URL; the hermetic end-to-end test overrides the base URL so it ignores them.
+	// for the live API test to run, extracted from ${VAR} placeholders in base_url.
 	extraLiveEnvVars []string
 
 	// Paid gateway checks require a separate opt-in even when credentials exist.
 	liveOptInEnvVar string
 }
 
-var openAIAliasProviders = []openAIAliasProvider{
-	{
-		provider:        "gmicloud",
-		envVar:          "GMICLOUD_API_KEY",
-		testKey:         "test-gmicloud-key",
-		model:           "deepseek-ai/DeepSeek-V4-Flash",
-		greeting:        "Hello from GMI Cloud",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_GMICLOUD_LIVE_TEST",
-	},
-	{
-		provider:        "synap402",
-		envVar:          "SYNAP_API_KEY",
-		testKey:         "test-synap402-key",
-		model:           "qwen3-coder-30b",
-		greeting:        "Hello from Synap402",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_SYNAP402_LIVE_TEST",
-	},
-	{
-		provider:        "martllm",
-		envVar:          "MARTLLM_API_KEY",
-		testKey:         "test-martllm-key",
-		model:           "deepseek/deepseek-v4-flash",
-		greeting:        "Hello from MartLLM",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_MARTLLM_LIVE_TEST",
-	},
-	{
-		provider:             "api-route",
-		envVar:               "API_ROUTE_API_KEY",
-		testKey:              "test-api-route-key",
-		model:                "gpt-6.1-sol",
-		greeting:             "Hello from API Route",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_API_ROUTE_LIVE_TEST",
-	},
-	{
-		provider:             "lunaroute",
-		envVar:               "LUNAROUTE_API_KEY",
-		testKey:              "lr_test-lunaroute-key",
-		model:                "glm-5.3",
-		greeting:             "Hello from Lunaroute",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_LUNAROUTE_LIVE_TEST",
-	},
-	{
-		provider:             "orcarouter",
-		envVar:               "ORCAROUTER_API_KEY",
-		testKey:              "test-orcarouter-key",
-		model:                "orcarouter/auto",
-		greeting:             "Hello from OrcaRouter",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_ORCAROUTER_LIVE_TEST",
-	},
-	{
-		provider:             "atlascloud",
-		envVar:               "ATLASCLOUD_API_KEY",
-		testKey:              "test-atlascloud-key",
-		model:                "qwen/qwen3.8-max",
-		greeting:             "Hello from Atlas Cloud",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "popnow",
-		envVar:               "POPNOW_API_KEY",
-		testKey:              "test-popnow-key",
-		model:                "deepseek/v4-flash/chat",
-		greeting:             "Hello from PopNow",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_POPNOW_LIVE_TEST",
-	},
-	{
-		provider:             "runcrate",
-		envVar:               "RUNCRATE_API_KEY",
-		testKey:              "test-runcrate-key",
-		model:                "deepseek-ai/DeepSeek-V4.1-Flash",
-		greeting:             "Hello from Runcrate",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "cloudgpu",
-		envVar:               "CLOUDGPU_API_KEY",
-		testKey:              "test-cloudgpu-key",
-		model:                "deepseek-v4.1-flash",
-		greeting:             "Hello from CloudGPU",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "obscurify",
-		envVar:               "OBSCURIFY_API_KEY",
-		testKey:              "test-obscurify-key",
-		model:                "deepseek/deepseek-v4-flash",
-		greeting:             "Hello from Obscurify.ai",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_OBSCURIFY_LIVE_TEST",
-	},
-	{
-		provider:             "hopbase",
-		envVar:               "HOPBASE_API_KEY",
-		testKey:              "test-hopbase-key",
-		model:                "glm-5.3",
-		greeting:             "Hello from HopBase",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_HOPBASE_LIVE_TEST",
-	},
-	{
-		provider:        "straitly",
-		envVar:          "STRAITLY_API_KEY",
-		testKey:         "test-straitly-key",
-		model:           "deepseek/deepseek-v4-1-flash",
-		greeting:        "Hello from Straitly",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_STRAITLY_LIVE_TEST",
-	},
-	{
-		provider:        "morse",
-		envVar:          "MORSE_API_KEY",
-		testKey:         "test-morse-key",
-		model:           "deepseek/deepseek-v4.1-flash",
-		greeting:        "Hello from Morse",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_MORSE_LIVE_TEST",
-	},
-	{
-		provider:        "uncensoredlabs",
-		envVar:          "UNCENSOREDLABS_API_KEY",
-		testKey:         "test-uncensoredlabs-key",
-		model:           "deepseek-v4.1-flash-fast",
-		greeting:        "Hello from UncensoredLabs",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_UNCENSOREDLABS_LIVE_TEST",
-	},
-	{
-		provider:        "lunomi",
-		envVar:          "LUNOMI_API_KEY",
-		testKey:         "test-lunomi-key",
-		model:           "deepseek-v4.1-flash-uncensored",
-		greeting:        "Hello from Lunomi",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_LUNOMI_LIVE_TEST",
-	},
-	{
-		provider:        "droprouter",
-		envVar:          "DROPROUTER_API_KEY",
-		testKey:         "test-droprouter-key",
-		model:           "deepseek-v4.1-flash",
-		greeting:        "Hello from DropRouter",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_DROPROUTER_LIVE_TEST",
-	},
-	{
-		provider:        "airub",
-		envVar:          "AIRUB_API_KEY",
-		testKey:         "test-airub-key",
-		model:           "claude-sonnet-5-5",
-		greeting:        "Hello from airub",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_AIRUB_LIVE_TEST",
-	},
-	{
-		provider:        "hopscotch",
-		envVar:          "HOPSCOTCH_API_KEY",
-		testKey:         "test-hopscotch-key",
-		model:           "z-ai/glm-5.3",
-		greeting:        "Hello from Hopscotch",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_HOPSCOTCH_LIVE_TEST",
-	},
-	{
-		provider:        "sidehop",
-		envVar:          "SIDEHOP_API_KEY",
-		testKey:         "test-sidehop-key",
-		model:           "glm-5.3",
-		greeting:        "Hello from Sidehop",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_SIDEHOP_LIVE_TEST",
-	},
-	{
-		provider:        "infer",
-		envVar:          "INFER_API_KEY",
-		testKey:         "test-infer-key",
-		model:           "infer/claude-opus-5-5:low-cost",
-		greeting:        "Hello from Infer",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFER_LIVE_TEST",
-	},
-	{
-		provider:             "trustedrouter",
-		envVar:               "TRUSTEDROUTER_API_KEY",
-		testKey:              "sk-tr-v1-test-key",
-		model:                "trustedrouter/auto",
-		greeting:             "Hello from TrustedRouter",
-		mergesSystemMessages: true,
-		liveOptInEnvVar:      "DOCKER_AGENT_RUN_TRUSTEDROUTER_LIVE_TEST",
-	},
-	{
-		provider:        "nodecode",
-		envVar:          "NODECODE_API_KEY",
-		testKey:         "test-nodecode-key",
-		model:           "nodecode-cyber-v1",
-		greeting:        "Hello from Nodecode",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_NODECODE_LIVE_TEST",
-	},
-	{
-		provider:        "scrokroad",
-		envVar:          "SCROKROAD_API_KEY",
-		testKey:         "test-scrokroad-key",
-		model:           "deepseek-v4.1-flash",
-		greeting:        "Hello from Scrokroad",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_SCROKROAD_LIVE_TEST",
-	},
-	{
-		provider:        "fluence",
-		envVar:          "FLUENCE_API_KEY",
-		testKey:         "test-fluence-key",
-		model:           "z-ai/glm-5.3-flashx",
-		greeting:        "Hello from Fluence",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_FLUENCE_LIVE_TEST",
-	},
-	{
-		provider:        "inference",
-		envVar:          "INFERENCE_API_KEY",
-		testKey:         "test-inference-key",
-		model:           "glm-5.3",
-		greeting:        "Hello from Inference.net",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_INFERENCE_LIVE_TEST",
-	},
-	{
-		provider:        "bf16",
-		envVar:          "BF16_API_KEY",
-		testKey:         "test-bf16-key",
-		model:           "deepseek/deepseek-v4.1-flash-uncensored-fast",
-		greeting:        "Hello from BF16",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_BF16_LIVE_TEST",
-	},
-	{
-		provider:        "niceai",
-		envVar:          "NICEAI_API_KEY",
-		testKey:         "test-niceai-key",
-		model:           "gpt-6.2-sol",
-		greeting:        "Hello from NiceAI",
-		liveOptInEnvVar: "DOCKER_AGENT_RUN_NICEAI_LIVE_TEST",
-	},
-	{
-		provider: "deepseek",
-		envVar:   "DEEPSEEK_API_KEY",
-		testKey:  "sk-test-deepseek-key",
-		model:    "deepseek-v4-pro",
-		greeting: "Hello from DeepSeek",
-	},
-	{
-		provider:             "cerebras",
-		envVar:               "CEREBRAS_API_KEY",
-		testKey:              "csk-test-cerebras-key",
-		model:                "gpt-oss-120b",
-		greeting:             "Hello from Cerebras",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "fireworks",
-		envVar:               "FIREWORKS_API_KEY",
-		testKey:              "fw-test-fireworks-key",
-		model:                "accounts/fireworks/models/kimi-k3",
-		greeting:             "Hello from Fireworks",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "together",
-		envVar:               "TOGETHER_API_KEY",
-		testKey:              "test-together-key",
-		model:                "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-		greeting:             "Hello from Together",
-		mergesSystemMessages: true,
-	},
-	{
-		provider:             "huggingface",
-		envVar:               "HF_TOKEN",
-		testKey:              "hf_test-huggingface-key",
-		model:                "meta-llama/Llama-3.3-70B-Instruct",
-		greeting:             "Hello from Hugging Face",
-		mergesSystemMessages: true,
-	},
-	{
-		// NVIDIA NIM fronts open-weight models (Nemotron, Llama, Qwen, ...),
-		// so its per-source system messages are coalesced like the other
-		// open-model hosts.
-		provider:             "nvidia",
-		envVar:               "NVIDIA_API_KEY",
-		testKey:              "nvapi-test-nvidia-key",
-		model:                "nvidia/llama-3.1-nemotron-70b-instruct",
-		greeting:             "Hello from NVIDIA NIM",
-		mergesSystemMessages: true,
-	},
-	{
-		// Moonshot AI is a first-party API serving its own Kimi lineup, so its
-		// per-source system messages are left untouched (mergesSystemMessages
-		// omitted, like deepseek).
-		provider: "moonshot",
-		envVar:   "MOONSHOT_API_KEY",
-		testKey:  "sk-test-moonshot-key",
-		model:    "kimi-k2-0905-preview",
-		greeting: "Hello from Moonshot",
-	},
-	{
-		// Vercel AI Gateway is a multi-provider router that can front open-weight
-		// models (Qwen, Llama, DeepSeek, ...), so its per-source system messages
-		// are coalesced like the other gateway/open-model hosts (issue #3344).
-		provider:             "vercel",
-		envVar:               "AI_GATEWAY_API_KEY",
-		testKey:              "vck-test-vercel-key",
-		model:                "openai/gpt-5",
-		greeting:             "Hello from Vercel",
-		mergesSystemMessages: true,
-	},
-	{
-		// Cloudflare Workers AI serves open-weight models from the edge, so its
-		// per-source system messages are coalesced like the other open-model
-		// hosts (issue #3344). Its base URL is account-scoped, so the live test
-		// additionally needs CLOUDFLARE_ACCOUNT_ID.
-		provider:             "cloudflare-workers-ai",
-		envVar:               "CLOUDFLARE_API_TOKEN",
-		testKey:              "cf-test-workers-ai-key",
-		model:                "@cf/meta/llama-3.1-8b-instruct",
-		greeting:             "Hello from Cloudflare Workers AI",
-		mergesSystemMessages: true,
-		extraLiveEnvVars:     []string{"CLOUDFLARE_ACCOUNT_ID"},
-	},
-	{
-		// Cloudflare AI Gateway is a multi-provider router that can front
-		// open-weight models, coalesced like Vercel/OpenRouter. Its base URL is
-		// account- and gateway-scoped, so the live test needs both ids.
-		provider:             "cloudflare-ai-gateway",
-		envVar:               "CLOUDFLARE_API_TOKEN",
-		testKey:              "cf-test-ai-gateway-key",
-		model:                "workers-ai/@cf/meta/llama-3.1-8b-instruct",
-		greeting:             "Hello from Cloudflare AI Gateway",
-		mergesSystemMessages: true,
-		extraLiveEnvVars:     []string{"CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_GATEWAY_ID"},
-	},
+var baseURLVarPattern = regexp.MustCompile(`\$\{([A-Z0-9_]+)\}`)
+
+// aliasFallbackTestModels supplies a test model for OpenAI-compatible catalog
+// aliases that omit default_model (e.g. templated-URL providers) so their
+// wiring and live-test env-var checks remain covered.
+var aliasFallbackTestModels = map[string]string{
+	"nvidia":                "nvidia/llama-3.1-nemotron-70b-instruct",
+	"cloudflare-workers-ai": "@cf/meta/llama-3.1-8b-instruct",
+	"cloudflare-ai-gateway": "workers-ai/@cf/meta/llama-3.1-8b-instruct",
+}
+
+var openAIAliasProviders = loadOpenAIAliasProviders()
+
+func loadOpenAIAliasProviders() []openAIAliasProvider {
+	var providers []openAIAliasProvider
+	for _, p := range catalog.Ordered() {
+		if p.APIType != "openai" || len(p.TokenEnvVars) == 0 || p.RequiresConfiguration || p.AutoResponses {
+			continue
+		}
+		if p.Name == "openai" || p.Name == "chatgpt" {
+			continue
+		}
+		model := p.DefaultModel
+		if model == "" {
+			model = aliasFallbackTestModels[p.Name]
+			if model == "" {
+				continue
+			}
+		}
+
+		var extraEnvVars []string
+		for _, match := range baseURLVarPattern.FindAllStringSubmatch(p.BaseURL, -1) {
+			extraEnvVars = append(extraEnvVars, match[1])
+		}
+
+		// Explicit OpenAI prompt-cache breakpoints take priority over
+		// consecutive-message merging in pkg/model/provider/openai.
+		usesExplicitCacheBreakpoints := modelinfo.OpenAISupportsExplicitPromptCache(model) &&
+			modelinfo.IsOpenAIVendor(p.Name, model)
+		mergesSystemMessages := p.MergeConsecutiveMessages && !usesExplicitCacheBreakpoints
+
+		providers = append(providers, openAIAliasProvider{
+			provider:             p.Name,
+			envVar:               p.TokenEnvVars[0],
+			testKey:              "test-" + p.Name + "-key",
+			model:                model,
+			greeting:             "Hello from " + p.Name,
+			mergesSystemMessages: mergesSystemMessages,
+			extraLiveEnvVars:     extraEnvVars,
+			liveOptInEnvVar:      "DOCKER_AGENT_RUN_" + strings.ToUpper(strings.ReplaceAll(p.Name, "-", "_")) + "_LIVE_TEST",
+		})
+	}
+	return providers
 }
 
 // TestOpenAIAliasProvider_EndToEndRequest drives a real request through the full
@@ -399,9 +124,14 @@ func TestOpenAIAliasProvider_EndToEndRequest(t *testing.T) {
 	t.Parallel()
 
 	providers := slices.Clone(openAIAliasProviders)
+	byName := make(map[string]openAIAliasProvider, len(openAIAliasProviders))
 	for _, p := range openAIAliasProviders {
-		if canonical := modelsdev.CanonicalProviderID(p.provider); canonical != p.provider {
-			p.provider = canonical
+		byName[p.provider] = p
+	}
+	for _, legacy := range []string{"fireworks", "together", "moonshot"} {
+		canonical := modelsdev.CanonicalProviderID(legacy)
+		if p, ok := byName[canonical]; ok {
+			p.provider = legacy
 			providers = append(providers, p)
 		}
 	}
@@ -584,14 +314,12 @@ func TestOpenAIAliasProvider_KeylessAliasGatewayAuthorization(t *testing.T) {
 }
 
 // TestOpenAIAliasProvider_LiveAPI performs a real request against each alias's
-// API. A provider's subtest is skipped unless its TokenEnvVar is set in the
-// environment and any liveOptInEnvVar is exactly "1", allowing an on-demand
+// API. A provider's subtest is skipped unless both its TokenEnvVar and its
+// derived opt-in variable (DOCKER_AGENT_RUN_<NAME>_LIVE_TEST=1, with hyphens
+// replaced by underscores) are set in the environment, allowing an on-demand
 // real check via, e.g.:
 //
-//	DEEPSEEK_API_KEY=sk-... go test -run TestOpenAIAliasProvider_LiveAPI ./pkg/model/provider/
-//
-// API Route additionally requires DOCKER_AGENT_RUN_API_ROUTE_LIVE_TEST=1;
-// OrcaRouter and Lunaroute also require their respective DOCKER_AGENT_RUN_*_LIVE_TEST=1 opt-ins.
+//	DEEPSEEK_API_KEY=sk-... DOCKER_AGENT_RUN_DEEPSEEK_LIVE_TEST=1 go test -run TestOpenAIAliasProvider_LiveAPI ./pkg/model/provider/
 func TestOpenAIAliasProvider_LiveAPI(t *testing.T) {
 	for _, p := range openAIAliasProviders {
 		t.Run(p.provider, func(t *testing.T) {
@@ -629,6 +357,9 @@ func assertLiveAPIRequiresExplicitOptIn(t *testing.T, p openAIAliasProvider) {
 	}))
 	defer server.Close()
 	t.Setenv(p.envVar, "credential-alone-must-not-send-a-request")
+	for _, e := range p.extraLiveEnvVars {
+		t.Setenv(e, "test-"+strings.ToLower(e))
+	}
 	for _, optIn := range []string{"", "0", "true"} {
 		t.Setenv(p.liveOptInEnvVar, optIn)
 		skipped := false

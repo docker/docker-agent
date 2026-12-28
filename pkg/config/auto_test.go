@@ -17,334 +17,43 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 )
 
+func firstTokenEnvOwners() map[string]string {
+	owners := make(map[string]string)
+	for _, p := range catalog.CredentialProviders() {
+		for _, envVar := range p.TokenEnvVars {
+			if _, exists := owners[envVar]; !exists {
+				owners[envVar] = p.Name
+			}
+		}
+	}
+	return owners
+}
+
 func TestAvailableProviders_NoGateway(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
+	firstOwner := firstTokenEnvOwners()
+	for _, p := range catalog.CredentialProviders() {
+		for _, envVar := range p.TokenEnvVars {
+			t.Run(p.Name+"/"+envVar, func(t *testing.T) {
+				t.Parallel()
+
+				providers := AvailableProviders(t.Context(), "", environment.NewMapEnvProvider(map[string]string{
+					envVar: "test-key",
+				}))
+
+				assert.NotEmpty(t, providers)
+				assert.Equal(t, firstOwner[envVar], providers[0])
+				assert.Contains(t, providers, p.Name)
+			})
+		}
+	}
+
+	tieBreaks := []struct {
 		name             string
 		envVars          map[string]string
 		expectedProvider string
 	}{
-		{
-			name: "anthropic api key present",
-			envVars: map[string]string{
-				"ANTHROPIC_API_KEY": "test-key",
-			},
-			expectedProvider: "anthropic",
-		},
-		{
-			name: "openai api key present",
-			envVars: map[string]string{
-				"OPENAI_API_KEY": "test-key",
-			},
-			expectedProvider: "openai",
-		},
-		{
-			name: "github copilot github token present",
-			envVars: map[string]string{
-				"GITHUB_TOKEN": "test-token",
-			},
-			expectedProvider: "github-copilot",
-		},
-		{
-			name: "github copilot gh token present",
-			envVars: map[string]string{
-				"GH_TOKEN": "test-token",
-			},
-			expectedProvider: "github-copilot",
-		},
-		{
-			name: "google api key present",
-			envVars: map[string]string{
-				"GOOGLE_API_KEY": "test-key",
-			},
-			expectedProvider: "google",
-		},
-		{
-			name: "mistral api key present",
-			envVars: map[string]string{
-				"MISTRAL_API_KEY": "test-key",
-			},
-			expectedProvider: "mistral",
-		},
-		{
-			name: "openrouter api key present",
-			envVars: map[string]string{
-				"OPENROUTER_API_KEY": "test-key",
-			},
-			expectedProvider: "openrouter",
-		},
-		{
-			name: "api-route api key present",
-			envVars: map[string]string{
-				"API_ROUTE_API_KEY": "test-key",
-			},
-			expectedProvider: "api-route",
-		},
-		{
-			name:             "lunaroute api key present",
-			envVars:          map[string]string{"LUNAROUTE_API_KEY": "lr_test"},
-			expectedProvider: "lunaroute",
-		},
-		{
-			name: "orcarouter api key present",
-			envVars: map[string]string{
-				"ORCAROUTER_API_KEY": "test-key",
-			},
-			expectedProvider: "orcarouter",
-		},
-		{
-			name: "atlascloud api key present",
-			envVars: map[string]string{
-				"ATLASCLOUD_API_KEY": "test-key",
-			},
-			expectedProvider: "atlascloud",
-		},
-		{
-			name: "popnow api key present",
-			envVars: map[string]string{
-				"POPNOW_API_KEY": "test-key",
-			},
-			expectedProvider: "popnow",
-		},
-		{
-			name: "opper api key present",
-			envVars: map[string]string{
-				"OPPER_API_KEY": "test-key",
-			},
-			expectedProvider: "opper",
-		},
-		{
-			name: "runcrate api key present",
-			envVars: map[string]string{
-				"RUNCRATE_API_KEY": "test-key",
-			},
-			expectedProvider: "runcrate",
-		},
-		{
-			name: "cloudgpu api key present",
-			envVars: map[string]string{
-				"CLOUDGPU_API_KEY": "test-key",
-			},
-			expectedProvider: "cloudgpu",
-		},
-		{
-			name: "obscurify api key present",
-			envVars: map[string]string{
-				"OBSCURIFY_API_KEY": "test-key",
-			},
-			expectedProvider: "obscurify",
-		},
-		{
-			name: "hopbase api key present",
-			envVars: map[string]string{
-				"HOPBASE_API_KEY": "test-key",
-			},
-			expectedProvider: "hopbase",
-		},
-		{
-			name: "straitly api key present",
-			envVars: map[string]string{
-				"STRAITLY_API_KEY": "test-key",
-			},
-			expectedProvider: "straitly",
-		},
-		{
-			name: "morse api key present",
-			envVars: map[string]string{
-				"MORSE_API_KEY": "test-key",
-			},
-			expectedProvider: "morse",
-		},
-		{
-			name: "uncensoredlabs api key present",
-			envVars: map[string]string{
-				"UNCENSOREDLABS_API_KEY": "test-key",
-			},
-			expectedProvider: "uncensoredlabs",
-		},
-		{
-			name: "infer api key present",
-			envVars: map[string]string{
-				"INFER_API_KEY": "test-key",
-			},
-			expectedProvider: "infer",
-		},
-		{
-			name: "trustedrouter api key present",
-			envVars: map[string]string{
-				"TRUSTEDROUTER_API_KEY": "test-key",
-			},
-			expectedProvider: "trustedrouter",
-		},
-		{
-			name: "lunomi api key present",
-			envVars: map[string]string{
-				"LUNOMI_API_KEY": "test-key",
-			},
-			expectedProvider: "lunomi",
-		},
-		{
-			name: "droprouter api key present",
-			envVars: map[string]string{
-				"DROPROUTER_API_KEY": "test-key",
-			},
-			expectedProvider: "droprouter",
-		},
-		{
-			name: "nodecode api key present",
-			envVars: map[string]string{
-				"NODECODE_API_KEY": "test-key",
-			},
-			expectedProvider: "nodecode",
-		},
-		{
-			name: "scrokroad api key present",
-			envVars: map[string]string{
-				"SCROKROAD_API_KEY": "test-key",
-			},
-			expectedProvider: "scrokroad",
-		},
-		{
-			name: "gmicloud api key present",
-			envVars: map[string]string{
-				"GMICLOUD_API_KEY": "test-key",
-			},
-			expectedProvider: "gmicloud",
-		},
-		{
-			name: "gmi api key alternative present",
-			envVars: map[string]string{
-				"GMI_API_KEY": "test-key",
-			},
-			expectedProvider: "gmicloud",
-		},
-		{
-			name: "fluence api key present",
-			envVars: map[string]string{
-				"FLUENCE_API_KEY": "test-key",
-			},
-			expectedProvider: "fluence",
-		},
-		{
-			name: "airub api key present",
-			envVars: map[string]string{
-				"AIRUB_API_KEY": "test-key",
-			},
-			expectedProvider: "airub",
-		},
-		{
-			name: "inference api key present",
-			envVars: map[string]string{
-				"INFERENCE_API_KEY": "test-key",
-			},
-			expectedProvider: "inference",
-		},
-		{
-			name: "bf16 api key present",
-			envVars: map[string]string{
-				"BF16_API_KEY": "test-key",
-			},
-			expectedProvider: "bf16",
-		},
-		{
-			name: "niceai api key present",
-			envVars: map[string]string{
-				"NICEAI_API_KEY": "test-key",
-			},
-			expectedProvider: "niceai",
-		},
-		{
-			name: "hopscotch api key present",
-			envVars: map[string]string{
-				"HOPSCOTCH_API_KEY": "test-key",
-			},
-			expectedProvider: "hopscotch",
-		},
-		{
-			name: "sidehop api key present",
-			envVars: map[string]string{
-				"SIDEHOP_API_KEY": "test-key",
-			},
-			expectedProvider: "sidehop",
-		},
-		{
-			name: "baseten api key present",
-			envVars: map[string]string{
-				"BASETEN_API_KEY": "test-key",
-			},
-			expectedProvider: "baseten",
-		},
-		{
-			name: "ovhcloud access token present",
-			envVars: map[string]string{
-				"OVH_AI_ENDPOINTS_ACCESS_TOKEN": "test-token",
-			},
-			expectedProvider: "ovhcloud",
-		},
-		{
-			name: "daoxe api key present",
-			envVars: map[string]string{
-				"DAOXE_API_KEY": "test-key",
-			},
-			expectedProvider: "daoxe",
-		},
-		{
-			name: "groq api key present",
-			envVars: map[string]string{
-				"GROQ_API_KEY": "test-key",
-			},
-			expectedProvider: "groq",
-		},
-		{
-			name: "fireworks api key present",
-			envVars: map[string]string{
-				"FIREWORKS_API_KEY": "test-key",
-			},
-			expectedProvider: "fireworks-ai",
-		},
-		{
-			name: "deepseek api key present",
-			envVars: map[string]string{
-				"DEEPSEEK_API_KEY": "test-key",
-			},
-			expectedProvider: "deepseek",
-		},
-		{
-			name: "cerebras api key present",
-			envVars: map[string]string{
-				"CEREBRAS_API_KEY": "test-key",
-			},
-			expectedProvider: "cerebras",
-		},
-		{
-			name: "together api key present",
-			envVars: map[string]string{
-				"TOGETHER_API_KEY": "test-key",
-			},
-			expectedProvider: "togetherai",
-		},
-		{
-			name: "huggingface token present",
-			envVars: map[string]string{
-				"HF_TOKEN": "test-token",
-			},
-			expectedProvider: "huggingface",
-		},
-		{
-			name: "moonshot api key present",
-			envVars: map[string]string{
-				"MOONSHOT_API_KEY": "test-key",
-			},
-			expectedProvider: "moonshotai",
-		},
-		{
-			name: "vercel ai gateway key present",
-			envVars: map[string]string{
-				"AI_GATEWAY_API_KEY": "test-key",
-			},
-			expectedProvider: "vercel",
-		},
 		{
 			name:             "no api keys - defaults to dmr",
 			envVars:          map[string]string{},
@@ -383,7 +92,7 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 		},
 	}
 
-	for _, tt := range tests {
+	for _, tt := range tieBreaks {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
@@ -454,449 +163,99 @@ func TestAvailableProviders_WithGateway(t *testing.T) {
 func TestAutoModelConfig(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
-		name              string
-		envVars           map[string]string
-		gateway           string
-		expectedProvider  string
-		expectedModel     string
-		expectedMaxTokens int
-	}{
-		{
-			name: "anthropic provider",
-			envVars: map[string]string{
-				"ANTHROPIC_API_KEY": "test-key",
-			},
-			expectedProvider:  "anthropic",
-			expectedModel:     "claude-sonnet-5-6",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "openai provider",
-			envVars: map[string]string{
-				"OPENAI_API_KEY": "test-key",
-			},
-			expectedProvider:  "openai",
-			expectedModel:     "gpt-5.6",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "google provider",
-			envVars: map[string]string{
-				"GOOGLE_API_KEY": "test-key",
-			},
-			expectedProvider:  "google",
-			expectedModel:     "gemini-4-hydrogen",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "mistral provider",
-			envVars: map[string]string{
-				"MISTRAL_API_KEY": "test-key",
-			},
-			expectedProvider:  "mistral",
-			expectedModel:     "mistral-small-latest",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "openrouter provider",
-			envVars: map[string]string{
-				"OPENROUTER_API_KEY": "test-key",
-			},
-			expectedProvider:  "openrouter",
-			expectedModel:     "meta-llama/llama-4-maverick",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "api-route provider",
-			envVars: map[string]string{
-				"API_ROUTE_API_KEY": "test-key",
-			},
-			expectedProvider:  "api-route",
-			expectedModel:     "gpt-6.1-sol",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "opper provider",
-			envVars: map[string]string{
-				"OPPER_API_KEY": "test-key",
-			},
-			expectedProvider:  "opper",
-			expectedModel:     "claude-sonnet-4-6",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "runcrate provider",
-			envVars: map[string]string{
-				"RUNCRATE_API_KEY": "test-key",
-			},
-			expectedProvider:  "runcrate",
-			expectedModel:     "deepseek-ai/DeepSeek-V4.1-Flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "cloudgpu provider",
-			envVars: map[string]string{
-				"CLOUDGPU_API_KEY": "test-key",
-			},
-			expectedProvider:  "cloudgpu",
-			expectedModel:     "deepseek-v4.1-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "trustedrouter provider",
-			envVars: map[string]string{
-				"TRUSTEDROUTER_API_KEY": "test-key",
-			},
-			expectedProvider:  "trustedrouter",
-			expectedModel:     "trustedrouter/auto",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "nodecode provider",
-			envVars: map[string]string{
-				"NODECODE_API_KEY": "test-key",
-			},
-			expectedProvider:  "nodecode",
-			expectedModel:     "nodecode-cyber-v1",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "scrokroad provider",
-			envVars: map[string]string{
-				"SCROKROAD_API_KEY": "test-key",
-			},
-			expectedProvider:  "scrokroad",
-			expectedModel:     "deepseek-v4.1-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "inference provider",
-			envVars: map[string]string{
-				"INFERENCE_API_KEY": "test-key",
-			},
-			expectedProvider:  "inference",
-			expectedModel:     "glm-5.3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "gmicloud provider",
-			envVars: map[string]string{
-				"GMICLOUD_API_KEY": "test-key",
-			},
-			expectedProvider: "gmicloud",
-			expectedModel:    "deepseek-ai/DeepSeek-V4-Flash",
-		},
-		{
-			name: "fluence provider",
-			envVars: map[string]string{
-				"FLUENCE_API_KEY": "test-key",
-			},
-			expectedProvider:  "fluence",
-			expectedModel:     "z-ai/glm-5.3-flashx",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name:              "lunaroute provider",
-			envVars:           map[string]string{"LUNAROUTE_API_KEY": "lr_test"},
-			expectedProvider:  "lunaroute",
-			expectedModel:     "glm-5.3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "obscurify provider",
-			envVars: map[string]string{
-				"OBSCURIFY_API_KEY": "test-key",
-			},
-			expectedProvider:  "obscurify",
-			expectedModel:     "deepseek/deepseek-v4-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "hopbase provider",
-			envVars: map[string]string{
-				"HOPBASE_API_KEY": "test-key",
-			},
-			expectedProvider:  "hopbase",
-			expectedModel:     "glm-5.3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "straitly provider",
-			envVars: map[string]string{
-				"STRAITLY_API_KEY": "test-key",
-			},
-			expectedProvider:  "straitly",
-			expectedModel:     "deepseek/deepseek-v4-1-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "morse provider",
-			envVars: map[string]string{
-				"MORSE_API_KEY": "test-key",
-			},
-			expectedProvider:  "morse",
-			expectedModel:     "deepseek/deepseek-v4.1-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "uncensoredlabs provider",
-			envVars: map[string]string{
-				"UNCENSOREDLABS_API_KEY": "test-key",
-			},
-			expectedProvider:  "uncensoredlabs",
-			expectedModel:     "deepseek-v4.1-flash-fast",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "lunomi provider",
-			envVars: map[string]string{
-				"LUNOMI_API_KEY": "test-key",
-			},
-			expectedProvider:  "lunomi",
-			expectedModel:     "deepseek-v4.1-flash-uncensored",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "droprouter provider",
-			envVars: map[string]string{
-				"DROPROUTER_API_KEY": "test-key",
-			},
-			expectedProvider:  "droprouter",
-			expectedModel:     "deepseek-v4.1-flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "airub provider",
-			envVars: map[string]string{
-				"AIRUB_API_KEY": "test-key",
-			},
-			expectedProvider:  "airub",
-			expectedModel:     "claude-sonnet-5-5",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "hopscotch provider",
-			envVars: map[string]string{
-				"HOPSCOTCH_API_KEY": "test-key",
-			},
-			expectedProvider:  "hopscotch",
-			expectedModel:     "z-ai/glm-5.3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "sidehop provider",
-			envVars: map[string]string{
-				"SIDEHOP_API_KEY": "test-key",
-			},
-			expectedProvider:  "sidehop",
-			expectedModel:     "glm-5.3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "infer provider",
-			envVars: map[string]string{
-				"INFER_API_KEY": "test-key",
-			},
-			expectedProvider:  "infer",
-			expectedModel:     "infer/claude-opus-5-5:low-cost",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "bf16 provider",
-			envVars: map[string]string{
-				"BF16_API_KEY": "test-key",
-			},
-			expectedProvider:  "bf16",
-			expectedModel:     "deepseek/deepseek-v4.1-flash-uncensored-fast",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "niceai provider",
-			envVars: map[string]string{
-				"NICEAI_API_KEY": "test-key",
-			},
-			expectedProvider:  "niceai",
-			expectedModel:     "gpt-6.2-sol",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "orcarouter provider",
-			envVars: map[string]string{
-				"ORCAROUTER_API_KEY": "test-key",
-			},
-			expectedProvider:  "orcarouter",
-			expectedModel:     "orcarouter/auto",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "baseten provider",
-			envVars: map[string]string{
-				"BASETEN_API_KEY": "test-key",
-			},
-			expectedProvider:  "baseten",
-			expectedModel:     "deepseek-ai/DeepSeek-V4-Pro-0813",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "ovhcloud provider",
-			envVars: map[string]string{
-				"OVH_AI_ENDPOINTS_ACCESS_TOKEN": "test-token",
-			},
-			expectedProvider:  "ovhcloud",
-			expectedModel:     "Qwen3.5-397B-A17B",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "daoxe provider",
-			envVars: map[string]string{
-				"DAOXE_API_KEY": "test-key",
-			},
-			expectedProvider:  "daoxe",
-			expectedModel:     "claude-sonnet-4-6",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "groq provider",
-			envVars: map[string]string{
-				"GROQ_API_KEY": "test-key",
-			},
-			expectedProvider:  "groq",
-			expectedModel:     "openai/gpt-oss-120b",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "fireworks provider",
-			envVars: map[string]string{
-				"FIREWORKS_API_KEY": "test-key",
-			},
-			expectedProvider:  "fireworks-ai",
-			expectedModel:     "accounts/fireworks/models/kimi-k3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "deepseek provider",
-			envVars: map[string]string{
-				"DEEPSEEK_API_KEY": "test-key",
-			},
-			expectedProvider:  "deepseek",
-			expectedModel:     "deepseek-v4-pro",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "cerebras provider",
-			envVars: map[string]string{
-				"CEREBRAS_API_KEY": "test-key",
-			},
-			expectedProvider:  "cerebras",
-			expectedModel:     "gpt-oss-120b",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "together provider",
-			envVars: map[string]string{
-				"TOGETHER_API_KEY": "test-key",
-			},
-			expectedProvider:  "togetherai",
-			expectedModel:     "deepseek-ai/DeepSeek-V4.1-Flash",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "huggingface provider",
-			envVars: map[string]string{
-				"HF_TOKEN": "test-token",
-			},
-			expectedProvider:  "huggingface",
-			expectedModel:     "meta-llama/Llama-3.3-70B-Instruct",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "moonshot provider",
-			envVars: map[string]string{
-				"MOONSHOT_API_KEY": "test-key",
-			},
-			expectedProvider:  "moonshotai",
-			expectedModel:     "kimi-k3",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name: "vercel provider",
-			envVars: map[string]string{
-				"AI_GATEWAY_API_KEY": "test-key",
-			},
-			expectedProvider:  "vercel",
-			expectedModel:     "openai/gpt-5.6-sol",
-			expectedMaxTokens: 32000,
-		},
-		{
-			name:              "dmr provider (no api keys)",
-			envVars:           map[string]string{},
-			expectedProvider:  "dmr",
-			expectedModel:     "ai/qwen3:latest",
-			expectedMaxTokens: 16000,
-		},
-		{
-			name:              "gateway defaults to anthropic",
-			envVars:           map[string]string{},
-			gateway:           "gateway:8080",
-			expectedProvider:  "anthropic",
-			expectedModel:     "claude-sonnet-5-6",
-			expectedMaxTokens: 32000,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	firstOwner := firstTokenEnvOwners()
+	for _, p := range catalog.CredentialProviders() {
+		envVar := p.TokenEnvVars[0]
+		if firstOwner[envVar] != p.Name {
+			continue // shadowed by a higher-priority provider sharing the same env var
+		}
+		t.Run(p.Name, func(t *testing.T) {
 			t.Parallel()
 
-			modelConfig := AutoModelConfig(t.Context(), tt.gateway, environment.NewMapEnvProvider(tt.envVars), nil, nil)
+			modelConfig := AutoModelConfig(t.Context(), "", environment.NewMapEnvProvider(map[string]string{
+				envVar: "test-key",
+			}), nil, nil)
 
-			assert.Equal(t, tt.expectedProvider, modelConfig.Provider)
-			assert.Equal(t, tt.expectedModel, modelConfig.Model)
-			if tt.expectedMaxTokens == 0 {
-				assert.Nil(t, modelConfig.MaxTokens)
-				return
-			}
-			require.NotNil(t, modelConfig.MaxTokens)
-			assert.Equal(t, int64(tt.expectedMaxTokens), *modelConfig.MaxTokens)
+			assert.Equal(t, p.Name, modelConfig.Provider)
+			assert.Equal(t, p.DefaultModel, modelConfig.Model)
+			assert.Equal(t, PreferredMaxTokens(p.Name), modelConfig.MaxTokens)
 		})
 	}
+
+	t.Run("gmicloud omits max_tokens", func(t *testing.T) {
+		t.Parallel()
+
+		modelConfig := AutoModelConfig(t.Context(), "", environment.NewMapEnvProvider(map[string]string{
+			"GMICLOUD_API_KEY": "test-key",
+		}), nil, nil)
+
+		assert.Equal(t, "gmicloud", modelConfig.Provider)
+		assert.Nil(t, modelConfig.MaxTokens)
+	})
+
+	t.Run("dmr provider (no api keys)", func(t *testing.T) {
+		t.Parallel()
+
+		modelConfig := AutoModelConfig(t.Context(), "", environment.NewNoEnvProvider(), nil, nil)
+
+		assert.Equal(t, "dmr", modelConfig.Provider)
+		assert.Equal(t, DefaultModels["dmr"], modelConfig.Model)
+		require.NotNil(t, modelConfig.MaxTokens)
+		assert.Equal(t, int64(16000), *modelConfig.MaxTokens)
+	})
+
+	t.Run("gateway defaults to anthropic", func(t *testing.T) {
+		t.Parallel()
+
+		modelConfig := AutoModelConfig(t.Context(), "gateway:8080", environment.NewNoEnvProvider(), nil, nil)
+
+		assert.Equal(t, "anthropic", modelConfig.Provider)
+		assert.Equal(t, DefaultModels["anthropic"], modelConfig.Model)
+		require.NotNil(t, modelConfig.MaxTokens)
+		assert.Equal(t, int64(32000), *modelConfig.MaxTokens)
+	})
 }
 
 func TestPreferredMaxTokens(t *testing.T) {
 	t.Parallel()
 
+	int64Ptr := func(v int64) *int64 { return &v }
+
 	tests := []struct {
 		provider       string
-		expectedTokens int64
+		expectedTokens *int64
 	}{
 		{
 			provider:       "dmr",
-			expectedTokens: 16000,
+			expectedTokens: int64Ptr(16000),
+		},
+		{
+			provider:       "gmicloud",
+			expectedTokens: nil,
 		},
 		{
 			provider:       "openai",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 		{
 			provider:       "anthropic",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 		{
 			provider:       "google",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 		{
 			provider:       "mistral",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 		{
 			provider:       "openrouter",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 		{
 			provider:       "unknown-provider",
-			expectedTokens: 32000,
+			expectedTokens: int64Ptr(32000),
 		},
 	}
 
@@ -906,7 +265,7 @@ func TestPreferredMaxTokens(t *testing.T) {
 
 			tokens := PreferredMaxTokens(tt.provider)
 
-			assert.Equal(t, tt.expectedTokens, *tokens)
+			assert.Equal(t, tt.expectedTokens, tokens)
 		})
 	}
 }
@@ -914,145 +273,44 @@ func TestPreferredMaxTokens(t *testing.T) {
 func TestDefaultModels(t *testing.T) {
 	t.Parallel()
 
-	// Test that DefaultModels map has all expected providers
-	expectedProviders := []string{"openai", "anthropic", "google", "dmr", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "amazon-bedrock", "opencode", "opencode-go", "github-copilot"}
+	for _, p := range catalog.Ordered() {
+		t.Run(p.Name, func(t *testing.T) {
+			t.Parallel()
 
-	for _, provider := range expectedProviders {
-		t.Run(provider, func(t *testing.T) {
-			model, exists := DefaultModels[provider]
-			assert.True(t, exists, "Provider %s should exist in DefaultModels", provider)
-			assert.NotEmpty(t, model, "Model for provider %s should not be empty", provider)
+			model, exists := DefaultModels[p.Name]
+			if p.DefaultModel != "" {
+				assert.True(t, exists, "Provider %s should exist in DefaultModels", p.Name)
+				assert.Equal(t, p.DefaultModel, model)
+			} else {
+				assert.False(t, exists, "Provider %s without default_model should not exist in DefaultModels", p.Name)
+			}
 		})
 	}
-
-	// Test specific model values
-	assert.Equal(t, "gpt-5.6", DefaultModels["openai"])
-	assert.Equal(t, "gpt-5.6-sol", DefaultModels["github-copilot"])
-	assert.Equal(t, "claude-sonnet-5-6", DefaultModels["anthropic"])
-	assert.Equal(t, "gemini-4-hydrogen", DefaultModels["google"])
-	assert.Equal(t, "ai/qwen3:latest", DefaultModels["dmr"])
-	assert.Equal(t, "mistral-small-latest", DefaultModels["mistral"])
-	assert.Equal(t, "meta-llama/llama-4-maverick", DefaultModels["openrouter"])
-	assert.Equal(t, "orcarouter/auto", DefaultModels["orcarouter"])
-	assert.Equal(t, "glm-5.3", DefaultModels["lunaroute"])
-	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["cloudgpu"])
-	assert.Equal(t, "trustedrouter/auto", DefaultModels["trustedrouter"])
-	assert.Equal(t, "nodecode-cyber-v1", DefaultModels["nodecode"])
-	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["scrokroad"])
-	assert.Equal(t, "z-ai/glm-5.3-flashx", DefaultModels["fluence"])
-	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Flash", DefaultModels["gmicloud"])
-	assert.Equal(t, "glm-5.3", DefaultModels["inference"])
-	assert.Equal(t, "qwen/qwen3.8-max", DefaultModels["atlascloud"])
-	assert.Equal(t, "deepseek/v4-flash/chat", DefaultModels["popnow"])
-	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Pro-0813", DefaultModels["baseten"])
-	assert.Equal(t, "Qwen3.5-397B-A17B", DefaultModels["ovhcloud"])
-	assert.Equal(t, "openai/gpt-oss-120b", DefaultModels["groq"])
-	assert.Equal(t, "accounts/fireworks/models/kimi-k3", DefaultModels["fireworks-ai"])
-	assert.Equal(t, "deepseek-v4-pro", DefaultModels["deepseek"])
-	assert.Equal(t, "gpt-oss-120b", DefaultModels["cerebras"])
-	assert.Equal(t, "deepseek-ai/DeepSeek-V4.1-Flash", DefaultModels["togetherai"])
-	assert.Equal(t, "meta-llama/Llama-3.3-70B-Instruct", DefaultModels["huggingface"])
-	assert.Equal(t, "kimi-k3", DefaultModels["moonshotai"])
-	assert.Equal(t, "openai/gpt-5.6-sol", DefaultModels["vercel"])
-	assert.Equal(t, "global.anthropic.claude-sonnet-5", DefaultModels["amazon-bedrock"])
-	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["opencode-go"])
-	assert.Equal(t, "deepseek-v4-flash-free", DefaultModels["opencode"])
 }
 
 func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 	t.Parallel()
 
-	// Verify that AutoModelConfig always returns a model from DefaultModels
-	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "fluence", "gmicloud", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
-
-	for _, provider := range providers {
-		t.Run(provider, func(t *testing.T) {
+	firstOwner := firstTokenEnvOwners()
+	for _, p := range catalog.CredentialProviders() {
+		t.Run(p.Name, func(t *testing.T) {
 			t.Parallel()
 
-			envVars := map[string]string{}
+			envVar := p.TokenEnvVars[0]
+			env := environment.NewMapEnvProvider(map[string]string{envVar: "test-key"})
 
-			// Set the appropriate API key for the provider
-			switch provider {
-			case "openai":
-				envVars["OPENAI_API_KEY"] = "test-key"
-			case "github-copilot":
-				envVars["GITHUB_TOKEN"] = "test-key"
-			case "anthropic":
-				envVars["ANTHROPIC_API_KEY"] = "test-key"
-			case "google":
-				envVars["GOOGLE_API_KEY"] = "test-key"
-			case "mistral":
-				envVars["MISTRAL_API_KEY"] = "test-key"
-			case "openrouter":
-				envVars["OPENROUTER_API_KEY"] = "test-key"
-			case "api-route":
-				envVars["API_ROUTE_API_KEY"] = "test-key"
-			case "orcarouter":
-				envVars["ORCAROUTER_API_KEY"] = "test-key"
-			case "atlascloud":
-				envVars["ATLASCLOUD_API_KEY"] = "test-key"
-			case "popnow":
-				envVars["POPNOW_API_KEY"] = "test-key"
-			case "cloudgpu":
-				envVars["CLOUDGPU_API_KEY"] = "test-key"
-			case "trustedrouter":
-				envVars["TRUSTEDROUTER_API_KEY"] = "test-key"
-			case "nodecode":
-				envVars["NODECODE_API_KEY"] = "test-key"
-			case "scrokroad":
-				envVars["SCROKROAD_API_KEY"] = "test-key"
-			case "inference":
-				envVars["INFERENCE_API_KEY"] = "test-key"
-			case "fluence":
-				envVars["FLUENCE_API_KEY"] = "test-key"
-			case "gmicloud":
-				envVars["GMICLOUD_API_KEY"] = "test-key"
-			case "baseten":
-				envVars["BASETEN_API_KEY"] = "test-key"
-			case "ovhcloud":
-				envVars["OVH_AI_ENDPOINTS_ACCESS_TOKEN"] = "test-token"
-			case "groq":
-				envVars["GROQ_API_KEY"] = "test-key"
-			case "fireworks-ai":
-				envVars["FIREWORKS_API_KEY"] = "test-key"
-			case "deepseek":
-				envVars["DEEPSEEK_API_KEY"] = "test-key"
-			case "cerebras":
-				envVars["CEREBRAS_API_KEY"] = "test-key"
-			case "togetherai":
-				envVars["TOGETHER_API_KEY"] = "test-key"
-			case "huggingface":
-				envVars["HF_TOKEN"] = "test-token"
-			case "moonshotai":
-				envVars["MOONSHOT_API_KEY"] = "test-key"
-			case "vercel":
-				envVars["AI_GATEWAY_API_KEY"] = "test-key"
-			case "opencode":
-				envVars["OPENCODE_API_KEY"] = "test-key"
+			var explicitDefault *latest.ModelConfig
+			if firstOwner[envVar] != p.Name {
+				// Shared-key shadowed providers (e.g. opencode-go) are selected via an explicit default model.
+				explicitDefault = &latest.ModelConfig{Provider: p.Name, Model: DefaultModels[p.Name]}
 			}
 
-			modelConfig := AutoModelConfig(t.Context(), "", environment.NewMapEnvProvider(envVars), nil, nil)
+			modelConfig := AutoModelConfig(t.Context(), "", env, explicitDefault, nil)
 
-			// Verify the returned model matches the DefaultModels entry
-			expectedModel := DefaultModels[provider]
-			assert.Equal(t, expectedModel, modelConfig.Model)
-			assert.Equal(t, provider, modelConfig.Provider)
+			assert.Equal(t, DefaultModels[p.Name], modelConfig.Model)
+			assert.Equal(t, p.Name, modelConfig.Provider)
 		})
 	}
-
-	// opencode-go shares OPENCODE_API_KEY with opencode-zen, so it can never be
-	// auto-selected when the env var is set (zen wins due to cloudProviders
-	// ordering). Test it via a user-specified default model instead.
-	t.Run("opencode-go", func(t *testing.T) {
-		t.Parallel()
-
-		modelConfig := AutoModelConfig(t.Context(), "", environment.NewMapEnvProvider(map[string]string{
-			"OPENCODE_API_KEY": "test-key",
-		}), &latest.ModelConfig{Provider: "opencode-go", Model: DefaultModels["opencode-go"]}, nil)
-
-		assert.Equal(t, "opencode-go", modelConfig.Provider)
-		assert.Equal(t, DefaultModels["opencode-go"], modelConfig.Model)
-	})
 
 	// Test dmr provider (no API keys)
 	t.Run("dmr", func(t *testing.T) {
@@ -1116,6 +374,14 @@ func TestAvailableProviders_PrecedenceOrder(t *testing.T) {
 	providers = AvailableProviders(t.Context(), "", env)
 	assert.Equal(t, "openrouter", providers[0])
 
+	// api-route wins over baseten (preserves pre-split catalog precedence)
+	env = environment.NewMapEnvProvider(map[string]string{
+		"API_ROUTE_API_KEY": "test-key",
+		"BASETEN_API_KEY":   "test-key",
+	})
+	providers = AvailableProviders(t.Context(), "", env)
+	assert.Equal(t, "api-route", providers[0])
+
 	// openrouter wins over baseten
 	env = environment.NewMapEnvProvider(map[string]string{
 		"OPENROUTER_API_KEY": "test-key",
@@ -1140,13 +406,21 @@ func TestAvailableProviders_PrecedenceOrder(t *testing.T) {
 	providers = AvailableProviders(t.Context(), "", env)
 	assert.Equal(t, "baseten", providers[0])
 
-	// ovhcloud wins over groq
+	// ovhcloud wins over daoxe, and daoxe wins over groq
 	env = environment.NewMapEnvProvider(map[string]string{
 		"OVH_AI_ENDPOINTS_ACCESS_TOKEN": "test-token",
+		"DAOXE_API_KEY":                 "test-key",
 		"GROQ_API_KEY":                  "test-key",
 	})
 	providers = AvailableProviders(t.Context(), "", env)
 	assert.Equal(t, "ovhcloud", providers[0])
+
+	env = environment.NewMapEnvProvider(map[string]string{
+		"DAOXE_API_KEY": "test-key",
+		"GROQ_API_KEY":  "test-key",
+	})
+	providers = AvailableProviders(t.Context(), "", env)
+	assert.Equal(t, "daoxe", providers[0])
 
 	// groq wins over fireworks
 	env = environment.NewMapEnvProvider(map[string]string{
@@ -1618,12 +892,11 @@ func TestDefaultModelsExistInModelsDev(t *testing.T) {
 			t.Parallel()
 			require.True(t, catalog.IsKnownProvider(providerID))
 			require.Equal(t, providerID, modelsdev.CanonicalProviderID(providerID))
-			if modelsDevAbsentProviders[providerID] {
-				return // Providers with their own catalogs cannot be validated against models.dev.
+			if id, ok := modelsDevCatalogProviders[providerID]; ok {
+				providerID = id
 			}
-			if providerID == "chatgpt" {
-				// ChatGPT is distinct; only its model names are validated against OpenAI.
-				providerID = "openai"
+			if catalog.Lookup(providerID).ModelsDevAbsent || modelsDevModelMismatchProviders[providerID] {
+				return // Providers with their own catalogs cannot be validated against models.dev.
 			}
 			_, err := store.GetModel(t.Context(), modelsdev.NewID(providerID, model))
 			require.NoError(t, err)

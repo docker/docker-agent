@@ -39,7 +39,7 @@ tasks:
     aliases: [b]
     sources:
       - "**/*.go"
-      - pkg/model/provider/catalog/providers.json
+      - pkg/model/provider/catalog/providers/*.json
       - "**/*.template"
       - "**/*.txt"
       - "**/*.yml"

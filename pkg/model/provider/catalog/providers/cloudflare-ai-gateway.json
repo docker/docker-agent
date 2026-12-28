@@ -1,0 +1,9 @@
+{
+  "name": "cloudflare-ai-gateway",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://gateway.ai.cloudflare.com/v1/${CLOUDFLARE_ACCOUNT_ID}/${CLOUDFLARE_GATEWAY_ID}/compat",
+  "token_env_vars": [
+    "CLOUDFLARE_API_TOKEN"
+  ]
+}

@@ -1,0 +1,11 @@
+{
+  "name": "ovhcloud",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+  "default_model": "Qwen3.5-397B-A17B",
+  "token_env_vars": [
+    "OVH_AI_ENDPOINTS_ACCESS_TOKEN"
+  ],
+  "priority": 340
+}

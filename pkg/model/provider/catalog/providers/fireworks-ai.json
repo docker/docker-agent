@@ -1,0 +1,11 @@
+{
+  "name": "fireworks-ai",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://api.fireworks.ai/inference/v1",
+  "default_model": "accounts/fireworks/models/kimi-k3",
+  "token_env_vars": [
+    "FIREWORKS_API_KEY"
+  ],
+  "priority": 370
+}

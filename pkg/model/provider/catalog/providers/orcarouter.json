@@ -1,0 +1,11 @@
+{
+  "name": "orcarouter",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://api.orcarouter.ai/v1",
+  "default_model": "orcarouter/auto",
+  "token_env_vars": [
+    "ORCAROUTER_API_KEY"
+  ],
+  "priority": 100
+}
