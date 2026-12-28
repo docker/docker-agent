@@ -21,11 +21,23 @@ import (
 )
 
 const (
-	tasksExtension          = "io.modelcontextprotocol/tasks"
-	tasksMinProtocolVersion = "2026-07-28"
-	internalTaskTokenMeta   = "docker-agent/createdTaskToken"
-	defaultTaskPollInterval = time.Second
-	taskCancelTimeout       = 5 * time.Second
+	tasksExtension           = "io.modelcontextprotocol/tasks"
+	tasksMinProtocolVersion  = "2026-07-28"
+	internalTaskTokenMeta    = "docker-agent/createdTaskToken"
+	internalTaskRejectedMeta = "docker-agent/rejectedTaskHandoff"
+	// defaultMaxTaskHandoffBytes caps the total raw CreateTaskResult payload
+	// bytes retained in taskClient.created awaiting delivery to CallTool.
+	defaultMaxTaskHandoffBytes = 4 << 20
+	// defaultMaxTaskCancelIDBytes caps the total bytes of rejected task IDs
+	// retained on active calls awaiting best-effort tasks/cancel.
+	defaultMaxTaskCancelIDBytes = 64 << 10
+	defaultTaskPollInterval     = time.Second
+	taskCancelTimeout           = 5 * time.Second
+)
+
+var (
+	errTaskHandoffLimitExceeded = errors.New("MCP task handoff buffer limit exceeded")
+	errTaskClientClosed         = errors.New("MCP task client closed before handoff completed")
 )
 
 type taskStatus string
@@ -104,15 +116,83 @@ func isTaskExecutionError(err error) bool {
 	return errors.As(err, &target)
 }
 
+type taskHandoffEntry struct {
+	task  *taskData
+	bytes int
+	call  *activeTaskCall
+}
+
+type pendingTaskRequest struct {
+	method string
+	call   *activeTaskCall
+}
+
+type activeTaskCall struct {
+	wireID         string
+	claimedID      string
+	token          string
+	rejectedErr    error
+	rejectedTaskID string
+	claimDone      chan struct{}
+	taskSeen       bool
+	droppedOnDone  bool
+	done           bool
+}
+
+type taskCallContextKey struct{}
+
+func taskCallFromContext(ctx context.Context) *activeTaskCall {
+	if ctx == nil {
+		return nil
+	}
+	call, _ := ctx.Value(taskCallContextKey{}).(*activeTaskCall)
+	return call
+}
+
+type taskCallHandle struct {
+	client     *taskClient
+	call       *activeTaskCall
+	stopCancel func() bool
+}
+
+func (h *taskCallHandle) release() {
+	if h == nil || h.client == nil || h.call == nil {
+		return
+	}
+	if h.stopCancel != nil {
+		h.stopCancel()
+	}
+	c := h.client
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.finishCallLocked(h.call)
+	if n := len(h.call.rejectedTaskID); n > 0 {
+		c.retainedCancelBytes = max(0, c.retainedCancelBytes-n)
+		h.call.rejectedTaskID = ""
+	}
+}
+
+func (h *taskCallHandle) state() activeTaskCall {
+	if h == nil || h.client == nil || h.call == nil {
+		return activeTaskCall{}
+	}
+	h.client.mu.Lock()
+	defer h.client.mu.Unlock()
+	return *h.call
+}
+
 // Experimental SEP-2663 Tasks client (spec 2026-07-28).
-// The SDK decodes tools/call responses into CallToolResult, which drops
-// CreateTaskResult fields. Transport adapters inspect raw JSON-RPC responses
-// for resultType "task", store the task handle here under an unguessable
-// per-client token, and pass that token through _meta so CallTool can
-// transparently drive tasks/get, tasks/update, and tasks/cancel.
+// Transport adapters rewrite CreateTaskResult into an internal _meta token
+// bounded by maxHandoffBytes and owned by the initiating CallTool call.
 type taskClient struct {
 	mu                  sync.Mutex
-	created             map[string]*taskData
+	created             map[string]taskHandoffEntry
+	pending             map[string]pendingTaskRequest
+	retainedBytes       int
+	maxHandoffBytes     int
+	retainedCancelBytes int
+	maxCancelIDBytes    int
+	closed              bool
 	tokenPrefix         string
 	nextID              atomic.Uint64
 	sanitizeError       func(error) error
@@ -134,9 +214,21 @@ func newTaskClient(client *gomcp.Client) (*taskClient, error) {
 		return nil, fmt.Errorf("generating task token prefix: %w", err)
 	}
 	return &taskClient{
-		created:     make(map[string]*taskData),
-		tokenPrefix: hex.EncodeToString(nonce[:]),
+		created:          make(map[string]taskHandoffEntry),
+		pending:          make(map[string]pendingTaskRequest),
+		maxHandoffBytes:  defaultMaxTaskHandoffBytes,
+		maxCancelIDBytes: defaultMaxTaskCancelIDBytes,
+		tokenPrefix:      hex.EncodeToString(nonce[:]),
 	}, nil
+}
+
+func (c *taskClient) isClosed() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
 }
 
 func (c *taskClient) safeError(err error) error {
@@ -149,29 +241,184 @@ func (c *taskClient) safeError(err error) error {
 func (c *taskClient) close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closed = true
 	clear(c.created)
+	clear(c.pending)
+	c.retainedBytes = 0
+	c.retainedCancelBytes = 0
 }
 
-func (c *taskClient) storeCreatedTask(task *taskData) string {
-	token := c.tokenPrefix + "-" + strconv.FormatUint(c.nextID.Add(1), 10)
+func (c *taskClient) beginCall(ctx context.Context) (context.Context, *taskCallHandle) {
+	call := &activeTaskCall{done: ctx.Err() != nil}
+	handle := &taskCallHandle{client: c, call: call}
+	handle.stopCancel = context.AfterFunc(ctx, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.finishCallLocked(call)
+	})
+	return context.WithValue(ctx, taskCallContextKey{}, call), handle
+}
+
+func (c *taskClient) finishCallLocked(call *activeTaskCall) {
+	call.done = true
+	if call.wireID != "" {
+		if req, ok := c.pending[call.wireID]; ok && req.call == call {
+			delete(c.pending, call.wireID)
+		}
+		call.wireID = ""
+	}
+	if call.token != "" {
+		c.deleteCreatedLocked(call.token)
+	}
+}
+
+func (c *taskClient) trackPendingRequest(ctx context.Context, wireID, method string) {
+	if c == nil || wireID == "" || method == "" {
+		return
+	}
+	call := taskCallFromContext(ctx)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.created[token] = task
-	return token
+	if c.closed || (call != nil && call.done) {
+		return
+	}
+	if call != nil {
+		if call.wireID != "" && call.wireID != wireID {
+			if prev, ok := c.pending[call.wireID]; ok && prev.call == call {
+				delete(c.pending, call.wireID)
+			}
+		}
+		call.wireID = wireID
+	}
+	if c.pending == nil {
+		c.pending = make(map[string]pendingTaskRequest)
+	}
+	c.pending[wireID] = pendingTaskRequest{method: method, call: call}
+}
+
+func (c *taskClient) popPendingLocked(wireID string) (pendingTaskRequest, bool) {
+	req, ok := c.pending[wireID]
+	if !ok {
+		return pendingTaskRequest{}, false
+	}
+	delete(c.pending, wireID)
+	if req.call != nil && req.call.wireID == wireID {
+		req.call.wireID = ""
+	}
+	return req, true
+}
+
+func (c *taskClient) takePendingRequest(wireID string) (pendingTaskRequest, bool) {
+	if c == nil || wireID == "" {
+		return pendingTaskRequest{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.popPendingLocked(wireID)
+}
+
+func (c *taskClient) claimPendingRequest(wireID string) (pendingTaskRequest, bool) {
+	if c == nil || wireID == "" {
+		return pendingTaskRequest{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	req, ok := c.popPendingLocked(wireID)
+	if ok && req.call != nil && req.method == "tools/call" {
+		req.call.claimedID = wireID
+		if req.call.claimDone == nil {
+			req.call.claimDone = make(chan struct{})
+		}
+	}
+	return req, ok
+}
+
+func (c *taskClient) finishClaim(call *activeTaskCall) {
+	if c == nil || call == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if call.claimDone != nil {
+		close(call.claimDone)
+		call.claimDone = nil
+	}
+}
+
+// reuseCallHandoff shares an already-claimed handoff outcome with a matching
+// duplicate response for the same CallTool call without storing payload twice.
+func (c *taskClient) reuseCallHandoff(ctx context.Context, call *activeTaskCall, wireID string, resp *jsonrpc.Response) (*jsonrpc.Response, bool, error) {
+	if c == nil || call == nil || wireID == "" || !isCreateTaskResult(resp) {
+		return nil, false, nil
+	}
+	wait, matched := func() (<-chan struct{}, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return call.claimDone, call.claimedID == wireID
+	}()
+	if !matched {
+		return nil, false, nil
+	}
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, false, ctx.Err()
+		}
+	}
+	token, rejected, done := func() (string, bool, bool) {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return call.token, call.rejectedErr != nil || c.closed, call.done
+	}()
+	if done {
+		return nil, false, nil
+	}
+	if token != "" {
+		return c.rewriteMetaResponse(resp, internalTaskTokenMeta, token)
+	}
+	if rejected {
+		return c.rewriteMetaResponse(resp, internalTaskRejectedMeta, c.tokenPrefix+"-rejected")
+	}
+	return nil, false, nil
+}
+
+func (c *taskClient) cancelPendingRequest(wireID string) {
+	if c == nil || wireID == "" {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if req, ok := c.popPendingLocked(wireID); ok && req.call != nil {
+		c.finishCallLocked(req.call)
+	}
+}
+
+func (c *taskClient) deleteCreatedLocked(token string) (*taskData, bool) {
+	entry, ok := c.created[token]
+	if !ok {
+		return nil, false
+	}
+	delete(c.created, token)
+	c.retainedBytes -= entry.bytes
+	if entry.call != nil && entry.call.token == token {
+		entry.call.token = ""
+	}
+	return entry.task, true
 }
 
 func (c *taskClient) ownsToken(token string) bool {
 	return c != nil && c.tokenPrefix != "" && strings.HasPrefix(token, c.tokenPrefix+"-")
 }
 
+func (c *taskClient) ownsRejectionMarker(marker string) bool {
+	return c != nil && c.tokenPrefix != "" && marker == c.tokenPrefix+"-rejected"
+}
+
 func (c *taskClient) takeCreatedTask(token string) (*taskData, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	task, ok := c.created[token]
-	if ok {
-		delete(c.created, token)
-	}
-	return task, ok
+	return c.deleteCreatedLocked(token)
 }
 
 func (c *taskClient) pollDelay(task *taskData) time.Duration {
@@ -218,43 +465,141 @@ func tasksSupported(initResult *gomcp.InitializeResult) bool {
 	return ok
 }
 
-// inspectResponse checks whether resp carries a SEP-2663 CreateTaskResult
-// (resultType == "task"). If so, it validates that the originating request was
-// tools/call, stores the parsed task under a private token, and rewrites
-// resp.Result to carry only that token in _meta.
-func (c *taskClient) inspectResponse(method string, resp *jsonrpc.Response) (*jsonrpc.Response, bool, error) {
-	if resp == nil || resp.Error != nil || len(resp.Result) == 0 {
-		return resp, false, nil
-	}
-	var envelope struct {
-		ResultType string `json:"resultType"`
-	}
-	if err := json.Unmarshal(resp.Result, &envelope); err != nil || envelope.ResultType != "task" {
-		return resp, false, nil
-	}
-	if method != "tools/call" {
-		return nil, false, fmt.Errorf("invalid MCP response: unexpected CreateTaskResult for method %q", method)
-	}
-	var task taskData
-	if err := json.Unmarshal(resp.Result, &task); err != nil {
-		return nil, false, fmt.Errorf("decoding CreateTaskResult: %w", err)
-	}
-	if task.TaskID == "" {
-		return nil, false, errors.New("invalid MCP CreateTaskResult: missing taskId")
-	}
-	token := c.storeCreatedTask(&task)
+func (c *taskClient) rewriteMetaResponse(resp *jsonrpc.Response, key, val string) (*jsonrpc.Response, bool, error) {
 	rewritten, err := json.Marshal(struct {
 		Meta map[string]any `json:"_meta"`
 	}{
-		Meta: map[string]any{internalTaskTokenMeta: token},
+		Meta: map[string]any{key: val},
 	})
 	if err != nil {
-		c.takeCreatedTask(token)
 		return nil, false, err
 	}
 	clone := *resp
 	clone.Result = rewritten
 	return &clone, true, nil
+}
+
+func (c *taskClient) markTaskSeen(call *activeTaskCall) (done, closed bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if call != nil {
+		if call.done {
+			call.droppedOnDone = true
+			return true, false
+		}
+		call.taskSeen = true
+		if c.closed {
+			call.rejectedErr = errTaskClientClosed
+			return false, true
+		}
+	} else if c.closed {
+		return false, true
+	}
+	return false, false
+}
+
+func (c *taskClient) storeOrRejectHandoff(call *activeTaskCall, task *taskData, payloadBytes, maxBytes int) (token string, dropped, rejected bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if call != nil && call.done {
+		call.droppedOnDone = true
+		return "", true, false
+	}
+	var rejErr error
+	var rejectedTaskID string
+	switch {
+	case c.closed:
+		rejErr = errTaskClientClosed
+	case payloadBytes > maxBytes || c.retainedBytes+payloadBytes > maxBytes:
+		rejErr = fmt.Errorf("%w: %d + %d bytes exceeds %d byte limit", errTaskHandoffLimitExceeded, c.retainedBytes, payloadBytes, maxBytes)
+		rejectedTaskID = task.TaskID
+	}
+	if rejErr != nil {
+		if call != nil {
+			call.rejectedErr = rejErr
+			if rejectedTaskID != "" && call.rejectedTaskID == "" {
+				maxCancel := c.maxCancelIDBytes
+				if maxCancel <= 0 {
+					maxCancel = defaultMaxTaskCancelIDBytes
+				}
+				if idBytes := len(rejectedTaskID); idBytes <= maxCancel && c.retainedCancelBytes+idBytes <= maxCancel {
+					call.rejectedTaskID = rejectedTaskID
+					c.retainedCancelBytes += idBytes
+				}
+			}
+		}
+		return "", false, true
+	}
+	token = c.tokenPrefix + "-" + strconv.FormatUint(c.nextID.Add(1), 10)
+	if c.created == nil {
+		c.created = make(map[string]taskHandoffEntry)
+	}
+	c.created[token] = taskHandoffEntry{task: task, bytes: payloadBytes, call: call}
+	c.retainedBytes += payloadBytes
+	if call != nil {
+		call.token = token
+	}
+	return token, false, false
+}
+
+func isCreateTaskResult(resp *jsonrpc.Response) bool {
+	if resp == nil || resp.Error != nil || len(resp.Result) == 0 {
+		return false
+	}
+	var envelope struct {
+		ResultType string `json:"resultType"`
+	}
+	return json.Unmarshal(resp.Result, &envelope) == nil && envelope.ResultType == "task"
+}
+
+// inspectResponse checks whether resp carries a SEP-2663 CreateTaskResult
+// (resultType == "task"). If so, it validates that the originating request was
+// tools/call, enforces the aggregate handoff byte ceiling, stores the parsed
+// task under a private token owned by call, and rewrites resp.Result to carry
+// only internal metadata in _meta.
+func (c *taskClient) inspectResponse(method string, call *activeTaskCall, resp *jsonrpc.Response) (*jsonrpc.Response, bool, error) {
+	defer c.finishClaim(call)
+	if !isCreateTaskResult(resp) {
+		return resp, false, nil
+	}
+	if method != "tools/call" {
+		return nil, false, fmt.Errorf("invalid MCP response: unexpected CreateTaskResult for method %q", method)
+	}
+	if done, closed := c.markTaskSeen(call); done {
+		return resp, false, nil
+	} else if closed {
+		return c.rewriteMetaResponse(resp, internalTaskRejectedMeta, c.tokenPrefix+"-rejected")
+	}
+
+	payloadBytes := len(resp.Result)
+	maxBytes := c.maxHandoffBytes
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxTaskHandoffBytes
+	}
+	var task taskData
+	if payloadBytes <= maxBytes {
+		if err := json.Unmarshal(resp.Result, &task); err != nil {
+			return nil, false, fmt.Errorf("decoding CreateTaskResult: %w", err)
+		}
+		if task.TaskID == "" {
+			return nil, false, errors.New("invalid MCP CreateTaskResult: missing taskId")
+		}
+	}
+
+	token, dropped, rejected := c.storeOrRejectHandoff(call, &task, payloadBytes, maxBytes)
+	if dropped {
+		return resp, false, nil
+	}
+	if rejected {
+		return c.rewriteMetaResponse(resp, internalTaskRejectedMeta, c.tokenPrefix+"-rejected")
+	}
+
+	rewritten, changed, err := c.rewriteMetaResponse(resp, internalTaskTokenMeta, token)
+	if err != nil {
+		c.takeCreatedTask(token)
+		return nil, false, err
+	}
+	return rewritten, changed, nil
 }
 
 func (c *taskClient) cancelBestEffort(ctx context.Context, s *gomcp.ClientSession, taskID string) {
@@ -460,18 +805,22 @@ func (t *taskTransport) Connect(ctx context.Context) (gomcp.Connection, error) {
 		return nil, err
 	}
 	return &taskConnection{
-		Connection:     conn,
-		tasks:          t.tasks,
-		pendingMethods: make(map[string]string),
+		Connection: conn,
+		tasks:      t.tasks,
 	}, nil
 }
 
 type taskConnection struct {
 	gomcp.Connection
 
-	tasks          *taskClient
-	mu             sync.Mutex
-	pendingMethods map[string]string
+	tasks *taskClient
+}
+
+func formatTypedJSONRPCID(v any) string {
+	if id, ok := v.(string); ok {
+		return "s:" + id
+	}
+	return "n:" + formatSubscriptionID(v)
 }
 
 func formatRawJSONID(raw json.RawMessage) (string, bool) {
@@ -482,37 +831,29 @@ func formatRawJSONID(raw json.RawMessage) (string, bool) {
 	if err := json.Unmarshal(raw, &id); err != nil || id == nil {
 		return "", false
 	}
-	return formatSubscriptionID(id), true
-}
-
-func (c *taskConnection) deletePendingMethod(key string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.pendingMethods, key)
+	return formatTypedJSONRPCID(id), true
 }
 
 func (c *taskConnection) Write(ctx context.Context, msg jsonrpc.Message) error {
 	var trackedKey string
 	if req, ok := msg.(*jsonrpc.Request); ok {
 		if req.IsCall() {
-			trackedKey = formatSubscriptionID(req.ID.Raw())
-			c.mu.Lock()
-			c.pendingMethods[trackedKey] = req.Method
-			c.mu.Unlock()
+			trackedKey = formatTypedJSONRPCID(req.ID.Raw())
+			c.tasks.trackPendingRequest(ctx, trackedKey, req.Method)
 		} else if req.Method == "notifications/cancelled" && len(req.Params) > 0 {
 			var p struct {
 				RequestID json.RawMessage `json:"requestId"`
 			}
 			if json.Unmarshal(req.Params, &p) == nil {
 				if cancelKey, ok := formatRawJSONID(p.RequestID); ok {
-					c.deletePendingMethod(cancelKey)
+					c.tasks.cancelPendingRequest(cancelKey)
 				}
 			}
 		}
 	}
 	err := c.Connection.Write(ctx, msg)
 	if err != nil && trackedKey != "" {
-		c.deletePendingMethod(trackedKey)
+		c.tasks.takePendingRequest(trackedKey)
 	}
 	return err
 }
@@ -526,16 +867,18 @@ func (c *taskConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
 	if !ok {
 		return msg, nil
 	}
-	key := formatSubscriptionID(resp.ID.Raw())
-	c.mu.Lock()
-	method, found := c.pendingMethods[key]
-	delete(c.pendingMethods, key)
-	c.mu.Unlock()
+	key := formatTypedJSONRPCID(resp.ID.Raw())
+	pending, found := c.tasks.takePendingRequest(key)
 	if !found {
-		return resp, nil
+		if !c.tasks.isClosed() {
+			return resp, nil
+		}
+		// Reject late CreateTaskResult frames after close clears pending so the
+		// SDK cannot decode them as an empty CallToolResult.
+		pending = pendingTaskRequest{method: "tools/call"}
 	}
 
-	rewritten, _, err := c.tasks.inspectResponse(method, resp)
+	rewritten, _, err := c.tasks.inspectResponse(pending.method, pending.call, resp)
 	if err != nil {
 		return nil, err
 	}
@@ -544,9 +887,6 @@ func (c *taskConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
 
 func (c *taskConnection) Close() error {
 	c.tasks.close()
-	c.mu.Lock()
-	clear(c.pendingMethods)
-	c.mu.Unlock()
 	return c.Connection.Close()
 }
 
@@ -567,13 +907,4 @@ func (c *sessionClient) tasksEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.experimentalTasks
-}
-
-func (c *sessionClient) closeTasks() {
-	c.mu.RLock()
-	tasks := c.tasks
-	c.mu.RUnlock()
-	if tasks != nil {
-		tasks.close()
-	}
 }
