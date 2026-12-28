@@ -23,26 +23,47 @@ func (a *sessionCommandOrderAgent) NewSession(ctx context.Context, params acp.Ne
 	return a.Agent.NewSession(context.WithValue(ctx, sessionCommandOrderKey{}, a.writer), params)
 }
 
+const maxPendingCommandBytes = 1 << 20
+
 // The pinned SDK serializes complete messages under its write mutex. Delay only
 // command advertisements until the client knows the new session ID.
 type sessionCommandOrderWriter struct {
 	output io.Writer
 
-	mu      sync.Mutex
-	pending map[acp.SessionId][]byte
+	mu               sync.Mutex
+	pending          map[acp.SessionId][]byte
+	retainedBytes    int
+	maxRetainedBytes int
+}
+
+func (w *sessionCommandOrderWriter) byteLimit() int {
+	if w.maxRetainedBytes > 0 {
+		return w.maxRetainedBytes
+	}
+	return maxPendingCommandBytes
 }
 
 func (w *sessionCommandOrderWriter) deferForNewSession(id acp.SessionId) {
+	if id == "" {
+		return
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.pending == nil {
+		w.pending = make(map[acp.SessionId][]byte)
+	}
+	if prev := w.pending[id]; prev != nil {
+		w.retainedBytes -= len(prev)
+	}
 	w.pending[id] = nil
 }
 
-func (w *sessionCommandOrderWriter) Write(p []byte) (int, error) {
+func (w *sessionCommandOrderWriter) inspectWrite(p []byte) (buffered []byte, handled, dropped bool) {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	if len(w.pending) == 0 {
-		w.mu.Unlock()
-		return w.output.Write(p)
+		return nil, false, false
 	}
 	var msg struct {
 		ID     json.RawMessage `json:"id"`
@@ -51,8 +72,7 @@ func (w *sessionCommandOrderWriter) Write(p []byte) (int, error) {
 		Result json.RawMessage `json:"result"`
 	}
 	if json.Unmarshal(p, &msg) != nil {
-		w.mu.Unlock()
-		return w.output.Write(p)
+		return nil, false, false
 	}
 	if msg.Method == "session/update" && len(msg.ID) == 0 {
 		var params struct {
@@ -62,24 +82,40 @@ func (w *sessionCommandOrderWriter) Write(p []byte) (int, error) {
 			} `json:"update"`
 		}
 		if json.Unmarshal(msg.Params, &params) == nil && params.Update.Kind == "available_commands_update" {
-			if _, ok := w.pending[params.SessionID]; ok {
+			if prev, ok := w.pending[params.SessionID]; ok {
+				limit := w.byteLimit()
+				if len(p) > limit || w.retainedBytes-len(prev) > limit-len(p) {
+					return nil, true, true
+				}
 				w.pending[params.SessionID] = bytes.Clone(p)
-				w.mu.Unlock()
-				return len(p), nil
+				w.retainedBytes = w.retainedBytes - len(prev) + len(p)
+				return nil, true, false
 			}
 		}
 	}
-	var buffered []byte
 	if msg.Method == "" && len(msg.ID) != 0 {
 		var result struct {
 			SessionID acp.SessionId `json:"sessionId"`
 		}
-		if json.Unmarshal(msg.Result, &result) == nil {
-			buffered = w.pending[result.SessionID]
-			delete(w.pending, result.SessionID)
+		if json.Unmarshal(msg.Result, &result) == nil && result.SessionID != "" {
+			if buffered, ok := w.pending[result.SessionID]; ok {
+				delete(w.pending, result.SessionID)
+				w.retainedBytes -= len(buffered)
+				return buffered, false, false
+			}
 		}
 	}
-	w.mu.Unlock()
+	return nil, false, false
+}
+
+func (w *sessionCommandOrderWriter) Write(p []byte) (int, error) {
+	buffered, handled, dropped := w.inspectWrite(p)
+	if handled {
+		if dropped {
+			slog.Debug("Dropped deferred available commands update exceeding buffer budget", "bytes", len(p), "limit", w.byteLimit())
+		}
+		return len(p), nil
+	}
 
 	n, err := w.output.Write(p)
 	if err != nil {
