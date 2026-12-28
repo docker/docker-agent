@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/replay"
@@ -46,7 +47,9 @@ func newSessionsDiffCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "diff <session-a> <session-b>",
 		Short: "Compare the behaviour of two recorded sessions",
-		Args:  cobra.ExactArgs(2),
+		Args:  sessionsDiffArgs,
+		// Without this, "-1" is an unknown flag.
+		FParseErrWhitelist: cobra.FParseErrWhitelist{UnknownFlagsHandling: pflag.PassUnknownFlagToArgs},
 		Long: `Compare two recorded sessions and report the first point where the agent
 behaved differently.
 
@@ -70,6 +73,16 @@ difference and comparing it produces noise rather than information.`,
 	cmd.Flags().BoolVar(&flags.failOnDiff, "fail-on-divergence", false, "Exit non-zero when the two sessions diverge")
 
 	return cmd
+}
+
+// sessionsDiffArgs accepts two session references, and rejects unknown flags.
+func sessionsDiffArgs(cmd *cobra.Command, args []string) error {
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") && !session.IsRelativeSessionRef(arg) {
+			return fmt.Errorf("unknown flag: %s", arg)
+		}
+	}
+	return cobra.ExactArgs(2)(cmd, args)
 }
 
 func (f *sessionsDiffFlags) run(cmd *cobra.Command, args []string) error {

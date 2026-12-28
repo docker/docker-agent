@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"encoding/json"
+	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -9,6 +12,7 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/sessioncontext"
 )
 
 func TestReadSessionSkipsSupersededAttempts(t *testing.T) {
@@ -48,4 +52,33 @@ func TestReadSessionSkipsSupersededAttempts(t *testing.T) {
 	assert.NotContains(t, result.Output, "root partial")
 	assert.NotContains(t, result.Output, "child partial")
 	assert.Len(t, target.GetAllMessages(), 7)
+}
+
+func TestRelativeRefsFollowTheListedSessions(t *testing.T) {
+	t.Parallel()
+	store := session.NewInMemorySessionStore()
+	sessions := map[string]*session.Session{}
+	for i, name := range []string{"newer", "resumed", "older"} {
+		sess := session.New(session.WithUserMessage(name + " question"))
+		sess.CreatedAt = sess.CreatedAt.Add(-time.Duration(i) * time.Hour)
+		require.NoError(t, store.AddSession(t.Context(), sess))
+		sessions[name] = sess
+	}
+	r := &LocalRuntime{sessionStore: store}
+	running := sessions["resumed"]
+
+	listed, err := r.handleListSessions(t.Context(), running, tools.ToolCall{}, nil, nil)
+	require.NoError(t, err)
+	var infos []sessioncontext.SessionInfo
+	require.NoError(t, json.Unmarshal([]byte(listed.Output), &infos))
+	require.Len(t, infos, 2)
+
+	for i, name := range []string{"newer", "older"} {
+		assert.Equal(t, sessions[name].ID, infos[i].ID)
+		read, err := r.handleReadSession(t.Context(), running, tools.ToolCall{
+			Function: tools.FunctionCall{Arguments: fmt.Sprintf(`{"session_id":"-%d"}`, i+1)},
+		}, nil, nil)
+		require.NoError(t, err)
+		assert.Contains(t, read.Output, name+" question")
+	}
 }

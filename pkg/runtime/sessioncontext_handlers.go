@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,6 +13,19 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/sessioncontext"
 )
+
+// previousSessions leaves the running session out of a store, so that
+// list_sessions and references such as "-1" agree.
+type previousSessions struct {
+	session.Store
+
+	currentID string
+}
+
+func (p previousSessions) GetSessionSummaries(ctx context.Context) ([]session.Summary, error) {
+	summaries, err := p.Store.GetSessionSummaries(ctx)
+	return slices.DeleteFunc(summaries, func(s session.Summary) bool { return s.ID == p.currentID }), err
+}
 
 func (r *LocalRuntime) handleListSessions(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, _ EventSink, _ tools.Runtime) (*tools.ToolCallResult, error) {
 	if r.sessionStore == nil {
@@ -25,7 +39,7 @@ func (r *LocalRuntime) handleListSessions(ctx context.Context, sess *session.Ses
 		}
 	}
 
-	summaries, err := r.sessionStore.GetSessionSummaries(ctx)
+	summaries, err := previousSessions{r.sessionStore, sess.ID}.GetSessionSummaries(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("listing sessions: %w", err)
 	}
@@ -33,9 +47,6 @@ func (r *LocalRuntime) handleListSessions(ctx context.Context, sess *session.Ses
 	limit := sessioncontext.ClampLimit(args.Limit)
 	infos := make([]sessioncontext.SessionInfo, 0, limit)
 	for _, s := range summaries {
-		if s.ID == sess.ID {
-			continue
-		}
 		infos = append(infos, sessioncontext.SessionInfo{
 			ID:          s.ID,
 			Title:       s.Title,
@@ -65,7 +76,7 @@ func (r *LocalRuntime) handleReadSession(ctx context.Context, sess *session.Sess
 		return tools.ResultError("session_id must not be empty"), nil
 	}
 
-	id, err := session.ResolveSessionID(ctx, r.sessionStore, ref)
+	id, err := session.ResolveSessionID(ctx, previousSessions{r.sessionStore, sess.ID}, ref)
 	if err != nil {
 		return tools.ResultError(fmt.Sprintf("cannot resolve session %q: %v", ref, err)), nil
 	}
