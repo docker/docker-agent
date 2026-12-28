@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -669,4 +671,681 @@ func TestStore_GetModel_GoogleVertexRegionSuffix(t *testing.T) {
 		require.Error(t, err)
 		assert.Nil(t, got)
 	})
+}
+
+func TestStoreRefreshesAfterExpiryAndRecoversFromFailedRefresh(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		now = now.Add(d)
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "catalog.json")
+	initial := CachedData{
+		Database: Database{Providers: map[string]Provider{
+			"openai": {Models: map[string]Model{
+				"gpt-4o": {Name: "v1", Limit: Limit{Context: 1000}, Cost: &Cost{Input: 1, Output: 2}},
+			}},
+		}},
+		LastRefresh: now.Add(-1 * time.Hour),
+		ETag:        `"v1"`,
+	}
+	data, err := json.Marshal(initial)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, data, 0o600))
+
+	var (
+		fetches   atomic.Int32
+		failFetch atomic.Bool
+		nextDB    atomic.Pointer[Database]
+	)
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithNow(clock),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			fetches.Add(1)
+			if failFetch.Load() {
+				return nil, "", errors.New("offline")
+			}
+			return nextDB.Load(), `"v2"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	// Fresh cache serves from memory without fetching.
+	m, err := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, m.Limit.Context)
+	assert.Zero(t, fetches.Load())
+
+	// Second lookup within the 24h window reuses the in-memory snapshot.
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, m.Limit.Context)
+	assert.Zero(t, fetches.Load())
+
+	// Expire the cache and fail the refresh: stale cache is returned and reused
+	// for the cooldown window so sequential lookups in one turn don't retry.
+	advance(24 * time.Hour)
+	failFetch.Store(true)
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, m.Limit.Context)
+	assert.EqualValues(t, 1, fetches.Load())
+
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 1000, m.Limit.Context)
+	assert.EqualValues(t, 1, fetches.Load(), "failed refresh must not retry on every lookup within cooldown")
+
+	// Once the cooldown elapses and the network recovers, the next lookup refreshes to v2.
+	advance(failedRefreshCooldown)
+	failFetch.Store(false)
+	nextDB.Store(&Database{Providers: map[string]Provider{
+		"openai": {Models: map[string]Model{
+			"gpt-4o": {Name: "v2", Limit: Limit{Context: 2000}, Cost: &Cost{Input: 3, Output: 6}},
+		}},
+	}})
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 2000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 3.0, m.Cost.Input, 1e-9)
+	assert.EqualValues(t, 2, fetches.Load())
+
+	// Subsequent lookup within the new 24h window uses v2 from memory.
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, 2000, m.Limit.Context)
+	assert.EqualValues(t, 2, fetches.Load())
+}
+
+func TestStoreStalledFetchDoesNotBlockCacheOnlyAndCoalescesConcurrentMisses(t *testing.T) {
+	t.Parallel()
+
+	fallback := &Database{Providers: map[string]Provider{
+		"openai": {Models: map[string]Model{"gpt-4o": {Name: "fallback-openai"}}},
+		"custom": {Models: map[string]Model{"local": {Name: "fallback-custom"}}},
+	}}
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+	var fetches atomic.Int32
+
+	store, err := NewStore(
+		WithCache(filepath.Join(t.TempDir(), "missing.json")),
+		WithKnownProvider(func(p string) bool { return p == "openai" }),
+		WithFallback(func() *Database { return fallback }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			if fetches.Add(1) == 1 {
+				close(fetchStarted)
+			}
+			<-releaseFetch
+			return nil, "", errors.New("stalled then failed")
+		}),
+	)
+	require.NoError(t, err)
+
+	// Start a fetch-eligible lookup that stalls on the network.
+	const waiters = 3
+	results := make(chan string, waiters)
+	errs := make(chan error, waiters)
+	go func() {
+		m, getErr := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+		errs <- getErr
+		if m != nil {
+			results <- m.Name
+		}
+	}()
+	select {
+	case <-fetchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for catalog fetch to start")
+	}
+
+	// Cache-only custom-provider lookup completes immediately while the fetch is stalled.
+	customDone := make(chan *Model, 1)
+	go func() {
+		m, getErr := store.GetModel(t.Context(), NewID("custom", "local"))
+		if getErr == nil {
+			customDone <- m
+		}
+	}()
+	select {
+	case m := <-customDone:
+		assert.Equal(t, "fallback-custom", m.Name)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cache-only lookup blocked behind stalled network fetch")
+	}
+
+	// Queue two more fetch-eligible misses; they must coalesce with the in-flight fetch.
+	for range waiters - 1 {
+		go func() {
+			m, getErr := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+			errs <- getErr
+			if m != nil {
+				results <- m.Name
+			}
+		}()
+	}
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.inflight != nil && store.inflight.waiters == waiters-1
+	}, 2*time.Second, time.Millisecond)
+
+	// A waiter whose context cancels unblocks immediately without canceling the shared fetch.
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	m, err := store.GetModel(canceledCtx, NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, "fallback-openai", m.Name)
+
+	// Release the stalled fetch; all coalesced waiters get the fallback result
+	// from the single failed attempt instead of retrying serially.
+	release()
+	for range waiters {
+		require.NoError(t, <-errs)
+		assert.Equal(t, "fallback-openai", <-results)
+	}
+	assert.EqualValues(t, 1, fetches.Load())
+}
+
+func TestStoreSupersededAutoLoadDoesNotOverwriteRefresh(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(t.TempDir(), "catalog.json")
+	staleV1 := CachedData{
+		Database: Database{Providers: map[string]Provider{
+			"openai": {Models: map[string]Model{"gpt-4o": {Name: "v1"}}},
+		}},
+		LastRefresh: now.Add(-25 * time.Hour),
+		ETag:        `"v1"`,
+	}
+	data, err := json.Marshal(staleV1)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, data, 0o600))
+
+	autoStarted := make(chan struct{})
+	releaseAuto := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseAuto) }) }
+	t.Cleanup(release)
+
+	var fetches atomic.Int32
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithNow(func() time.Time { return now }),
+		WithFetcher(func(_ context.Context, etag string) (*Database, string, error) {
+			if fetches.Add(1) == 1 {
+				// Automatic load: stall and later return 304 for v1.
+				close(autoStarted)
+				<-releaseAuto
+				return nil, etag, nil
+			}
+			// Concurrent Refresh: immediately return v2.
+			return &Database{Providers: map[string]Provider{
+				"openai": {Models: map[string]Model{"gpt-4o": {Name: "v2"}}},
+			}}, `"v2"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	autoModel := make(chan *Model, 1)
+	autoErr := make(chan error, 1)
+	go func() {
+		m, getErr := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+		autoErr <- getErr
+		autoModel <- m
+	}()
+	select {
+	case <-autoStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for automatic catalog load to start")
+	}
+
+	// Explicit Refresh completes first and publishes v2 to memory and disk.
+	require.NoError(t, store.Refresh(t.Context()))
+
+	// Now deliver the delayed 304 for v1 from the automatic load.
+	release()
+	require.NoError(t, <-autoErr)
+	assert.Equal(t, "v2", (<-autoModel).Name)
+
+	// In-memory store still serves v2.
+	m, err := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, "v2", m.Name)
+
+	// On-disk cache still has v2 (simulating another process or restart).
+	reopened, err := NewStore(
+		WithCache(cachePath),
+		WithNow(func() time.Time { return now }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			return nil, "", errors.New("unexpected fetch")
+		}),
+	)
+	require.NoError(t, err)
+	m, err = reopened.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+	require.NoError(t, err)
+	assert.Equal(t, "v2", m.Name)
+}
+
+func TestStoreOwnerCancelLetsWaiterFetchFreshCatalog(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	cachePath := filepath.Join(t.TempDir(), "catalog.json")
+	staleV1 := CachedData{
+		Database: Database{Providers: map[string]Provider{
+			"openai": {Models: map[string]Model{
+				"gpt-4o": {Name: "v1", Limit: Limit{Context: 1000}, Cost: &Cost{Input: 1, Output: 2}},
+			}},
+		}},
+		LastRefresh: now.Add(-25 * time.Hour),
+		ETag:        `"v1"`,
+	}
+	data, err := json.Marshal(staleV1)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, data, 0o600))
+
+	fetch1Started := make(chan struct{})
+	var fetches atomic.Int32
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithNow(func() time.Time { return now }),
+		WithFetcher(func(ctx context.Context, _ string) (*Database, string, error) {
+			if fetches.Add(1) == 1 {
+				close(fetch1Started)
+				<-ctx.Done()
+				return nil, "", ctx.Err()
+			}
+			if ctx.Err() != nil {
+				return nil, "", ctx.Err()
+			}
+			return &Database{Providers: map[string]Provider{
+				"openai": {Models: map[string]Model{
+					"gpt-4o": {Name: "v2", Limit: Limit{Context: 2000}, Cost: &Cost{Input: 3, Output: 6}},
+				}},
+			}}, `"v2"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	ownerCtx, cancelOwner := context.WithCancel(t.Context())
+	t.Cleanup(cancelOwner)
+
+	ownerDone := make(chan error, 1)
+	go func() {
+		_, getErr := store.GetModel(ownerCtx, NewID("openai", "gpt-4o"))
+		ownerDone <- getErr
+	}()
+
+	select {
+	case <-fetch1Started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for initial catalog fetch to start")
+	}
+
+	waiterModel := make(chan *Model, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		m, getErr := store.GetModel(t.Context(), NewID("openai", "gpt-4o"))
+		waiterErr <- getErr
+		waiterModel <- m
+	}()
+
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.inflight != nil && store.inflight.waiters == 1
+	}, 2*time.Second, time.Millisecond)
+
+	cancelOwner()
+
+	require.NoError(t, <-ownerDone)
+	require.NoError(t, <-waiterErr)
+	got := <-waiterModel
+	require.NotNil(t, got)
+	assert.Equal(t, "v2", got.Name)
+	assert.Equal(t, 2000, got.Limit.Context)
+	require.NotNil(t, got.Cost)
+	assert.InDelta(t, 3.0, got.Cost.Input, 1e-9)
+	assert.EqualValues(t, 2, fetches.Load())
+}
+
+func TestStoreCacheOnlyReloadsReplacedCacheFile(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "models_dev.json")
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	fixedMtime := time.Date(2026, 1, 1, 12, 30, 0, 0, time.UTC)
+	require.NoError(t, saveToCache(cachePath, &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "v1", Limit: Limit{Context: 64000}, Cost: &Cost{Input: 0.5, Output: 1.0}},
+		}},
+	}}, `"v1"`, now))
+	require.NoError(t, os.Chtimes(cachePath, fixedMtime, fixedMtime))
+	v1Info, err := os.Stat(cachePath)
+	require.NoError(t, err)
+
+	var fetches atomic.Int32
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithKnownProvider(func(p string) bool { return p == "openai" }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			fetches.Add(1)
+			return nil, "", errors.New("unexpected network fetch")
+		}),
+	)
+	require.NoError(t, err)
+
+	m, err := store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, 64000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.5, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+
+	// Simulate another process atomically replacing the on-disk catalog while
+	// preserving both file size and modification time so detection depends on
+	// captured file identity.
+	require.NoError(t, saveToCache(cachePath, &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "v2", Limit: Limit{Context: 96000}, Cost: &Cost{Input: 0.7, Output: 2.0}},
+		}},
+	}}, `"v2"`, now))
+	require.NoError(t, os.Chtimes(cachePath, fixedMtime, fixedMtime))
+	v2Info, err := os.Stat(cachePath)
+	require.NoError(t, err)
+	require.Equal(t, v1Info.Size(), v2Info.Size(), "replacement must preserve file size")
+	require.True(t, v1Info.ModTime().Equal(v2Info.ModTime()), "replacement must preserve mtime")
+
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, 96000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.7, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+}
+
+func TestStoreCacheOnlyRecoversAfterTransientReadError(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "models_dev.json")
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	fixedMtime := time.Date(2026, 1, 1, 12, 30, 0, 0, time.UTC)
+
+	validBytes, err := json.MarshalIndent(CachedData{
+		Database: Database{Providers: map[string]Provider{
+			"deepinfra": {Models: map[string]Model{
+				"meta-llama-3": {Name: "v1", Limit: Limit{Context: 64000}, Cost: &Cost{Input: 0.5, Output: 1.0}},
+			}},
+		}},
+		LastRefresh: now,
+		ETag:        `"v1"`,
+	}, "", "  ")
+	require.NoError(t, err)
+
+	// Start with an unreadable/corrupt file of the exact same size and mtime.
+	corruptBytes := make([]byte, len(validBytes))
+	for i := range corruptBytes {
+		corruptBytes[i] = '{'
+	}
+	require.NoError(t, os.WriteFile(cachePath, corruptBytes, 0o600))
+	require.NoError(t, os.Chtimes(cachePath, fixedMtime, fixedMtime))
+	beforeInfo, err := os.Stat(cachePath)
+	require.NoError(t, err)
+
+	fallback := &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "fallback", Limit: Limit{Context: 1000}},
+		}},
+	}}
+	var fetches atomic.Int32
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithKnownProvider(func(p string) bool { return p == "openai" }),
+		WithFallback(func() *Database { return fallback }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			fetches.Add(1)
+			return nil, "", errors.New("unexpected network fetch")
+		}),
+	)
+	require.NoError(t, err)
+
+	// Failed read falls back without pinning the failed stamp.
+	m, err := store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "fallback", m.Name)
+	assert.Equal(t, 1000, m.Limit.Context)
+	assert.Zero(t, fetches.Load())
+
+	// Restore valid content in place with identical inode, size, and mtime.
+	require.NoError(t, os.WriteFile(cachePath, validBytes, 0o600))
+	require.NoError(t, os.Chtimes(cachePath, fixedMtime, fixedMtime))
+	afterInfo, err := os.Stat(cachePath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(beforeInfo, afterInfo))
+	require.Equal(t, beforeInfo.Size(), afterInfo.Size())
+	require.True(t, beforeInfo.ModTime().Equal(afterInfo.ModTime()))
+
+	// Next lookup on the same store must retry and load the now-valid catalog.
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	assert.Equal(t, 64000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.5, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+
+	// Replace the valid catalog with a malformed file (new mtime so reload runs).
+	v2Bytes, err := json.MarshalIndent(CachedData{
+		Database: Database{Providers: map[string]Provider{
+			"deepinfra": {Models: map[string]Model{
+				"meta-llama-3": {Name: "v2", Limit: Limit{Context: 96000}, Cost: &Cost{Input: 0.7, Output: 2.0}},
+			}},
+		}},
+		LastRefresh: now,
+		ETag:        `"v2"`,
+	}, "", "  ")
+	require.NoError(t, err)
+	corruptV2 := make([]byte, len(v2Bytes))
+	for i := range corruptV2 {
+		corruptV2[i] = '{'
+	}
+	laterMtime := fixedMtime.Add(time.Minute)
+	require.NoError(t, os.WriteFile(cachePath, corruptV2, 0o600))
+	require.NoError(t, os.Chtimes(cachePath, laterMtime, laterMtime))
+	corruptV2Info, err := os.Stat(cachePath)
+	require.NoError(t, err)
+
+	// Reload failure must keep serving the last good v1 snapshot (not fallback)
+	// and avoid memoizing the failed stamp.
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	assert.Equal(t, 64000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.5, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+
+	// Repair the file in place with identical inode, size, and mtime: the next
+	// lookup must retry and pick up v2.
+	require.NoError(t, os.WriteFile(cachePath, v2Bytes, 0o600))
+	require.NoError(t, os.Chtimes(cachePath, laterMtime, laterMtime))
+	repairedInfo, err := os.Stat(cachePath)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(corruptV2Info, repairedInfo))
+	require.Equal(t, corruptV2Info.Size(), repairedInfo.Size())
+	require.True(t, corruptV2Info.ModTime().Equal(repairedInfo.ModTime()))
+
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v2", m.Name)
+	assert.Equal(t, 96000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.7, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+}
+
+func TestStoreExpiredFetchFailureWithCorruptCachePreservesInMemoryPricing(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "models_dev.json")
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		defer mu.Unlock()
+		now = now.Add(d)
+	}
+
+	// Fallback lacks the custom model so returning fallback drops its pricing.
+	fallback := &Database{Providers: map[string]Provider{
+		"openai": {Models: map[string]Model{
+			"other": {Name: "fallback-other"},
+		}},
+	}}
+
+	var failFetch atomic.Bool
+	var nextDB atomic.Pointer[Database]
+	nextDB.Store(&Database{Providers: map[string]Provider{
+		"openai": {Models: map[string]Model{
+			"gpt-4o-custom": {Name: "v1", Limit: Limit{Context: 1000}, Cost: &Cost{Input: 1.5, Output: 3.0}},
+		}},
+	}})
+	var fetches atomic.Int32
+
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithNow(clock),
+		WithFallback(func() *Database { return fallback }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			fetches.Add(1)
+			if failFetch.Load() {
+				return nil, "", errors.New("network down")
+			}
+			return nextDB.Load(), `"etag"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	// Warm the store with v1.
+	m, err := store.GetModel(t.Context(), NewID("openai", "gpt-4o-custom"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 1.5, m.Cost.Input, 1e-9)
+	assert.EqualValues(t, 1, fetches.Load())
+
+	// Corrupt the on-disk cache, expire the in-memory snapshot, and fail the fetch.
+	require.NoError(t, os.WriteFile(cachePath, []byte("{{{"), 0o600))
+	advance(24 * time.Hour)
+	failFetch.Store(true)
+
+	// Must still serve the last good in-memory snapshot rather than fallback.
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o-custom"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 1.5, m.Cost.Input, 1e-9)
+	assert.EqualValues(t, 2, fetches.Load())
+
+	// Once the network recovers, the next lookup refreshes to v2 and repairs disk.
+	failFetch.Store(false)
+	nextDB.Store(&Database{Providers: map[string]Provider{
+		"openai": {Models: map[string]Model{
+			"gpt-4o-custom": {Name: "v2", Limit: Limit{Context: 2000}, Cost: &Cost{Input: 4.0, Output: 8.0}},
+		}},
+	}})
+	m, err = store.GetModel(t.Context(), NewID("openai", "gpt-4o-custom"))
+	require.NoError(t, err)
+	assert.Equal(t, "v2", m.Name)
+	assert.Equal(t, 2000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 4.0, m.Cost.Input, 1e-9)
+	assert.EqualValues(t, 3, fetches.Load())
+}
+
+func TestStoreCacheOnlyPreservesSnapshotOnStatError(t *testing.T) {
+	t.Parallel()
+
+	cachePath := filepath.Join(t.TempDir(), "models_dev.json")
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	require.NoError(t, saveToCache(cachePath, &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "v1", Limit: Limit{Context: 64000}, Cost: &Cost{Input: 0.5, Output: 1.0}},
+		}},
+	}}, `"v1"`, now))
+
+	fallback := &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "fallback", Limit: Limit{Context: 1000}},
+		}},
+	}}
+	var fetches atomic.Int32
+	store, err := NewStore(
+		WithCache(cachePath),
+		WithKnownProvider(func(p string) bool { return p == "openai" }),
+		WithFallback(func() *Database { return fallback }),
+		WithFetcher(func(context.Context, string) (*Database, string, error) {
+			fetches.Add(1)
+			return nil, "", errors.New("unexpected network fetch")
+		}),
+	)
+	require.NoError(t, err)
+
+	// Load valid v1 snapshot.
+	m, err := store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.5, m.Cost.Input, 1e-9)
+
+	// Replace disk file with v2, but fail stat with a non-ErrNotExist error.
+	require.NoError(t, saveToCache(cachePath, &Database{Providers: map[string]Provider{
+		"deepinfra": {Models: map[string]Model{
+			"meta-llama-3": {Name: "v2", Limit: Limit{Context: 96000}, Cost: &Cost{Input: 0.7, Output: 2.0}},
+		}},
+	}}, `"v2"`, now))
+	store.statFn = func(path string) (os.FileInfo, error) {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: os.ErrPermission}
+	}
+
+	// Stat error must preserve v1 (not overwrite cacheDB with fallback) and not memoize.
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v1", m.Name)
+	assert.Equal(t, 64000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.5, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
+
+	// Once stat succeeds again, the next lookup retries and loads v2.
+	store.statFn = nil
+	m, err = store.GetModel(t.Context(), NewID("deepinfra", "meta-llama-3"))
+	require.NoError(t, err)
+	assert.Equal(t, "v2", m.Name)
+	assert.Equal(t, 96000, m.Limit.Context)
+	require.NotNil(t, m.Cost)
+	assert.InDelta(t, 0.7, m.Cost.Input, 1e-9)
+	assert.Zero(t, fetches.Load())
 }

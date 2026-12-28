@@ -30,6 +30,10 @@ const (
 	ModelsDevAPIURL = "https://" + APIHost + "/api.json"
 	CacheFileName   = "models_dev.json"
 	refreshInterval = 24 * time.Hour
+	// failedRefreshCooldown bounds how long a stale on-disk snapshot is reused
+	// after a failed refresh before retrying, preventing sequential lookups in
+	// one turn from repeating doomed network fetches.
+	failedRefreshCooldown = 5 * time.Minute
 )
 
 // fetcher fetches the models.dev catalog. If etag is non-empty it is sent as
@@ -39,8 +43,8 @@ type fetcher func(ctx context.Context, etag string) (*Database, string, error)
 // Store manages access to the models.dev data.
 // All methods are safe for concurrent use.
 //
-// The database is loaded on first access via GetDatabase and
-// then cached in memory for the lifetime of the Store.
+// The database is loaded on first access via GetDatabase and cached in memory
+// until its refresh interval expires.
 type Store struct {
 	cacheFile     string
 	knownProvider func(string) bool
@@ -49,16 +53,85 @@ type Store struct {
 	// fetchFromAPI and is overridable via WithFetcher so tests can stub the
 	// network out without mutating package-level state.
 	fetch     fetcher
+	nowFn     func() time.Time
+	statFn    func(string) (os.FileInfo, error)
 	refreshMu sync.Mutex
 	mu        sync.Mutex
 	// db is the authoritative catalog from the full (fetch-eligible) load path.
 	db *Database
+	// dbFreshUntil is when db expires for fetch-eligible lookups.
+	dbFreshUntil time.Time
+	// dbStamp tracks the on-disk cache file matching db so cache-only lookups
+	// detect when another process replaces the cache file.
+	dbStamp cacheFileStamp
+	// gen increments each time a catalog is published to db/disk so a
+	// superseded automatic load cannot overwrite a newer Refresh.
+	gen uint64
 	// cacheDB is a cache-only snapshot served to fetch-disallowed lookups. It is
 	// kept separate from db because it may be empty or stale and must never
 	// satisfy a later fetch-eligible lookup for a known provider; memoizing it
 	// keeps the hot path from re-reading and re-parsing the catalog file on
 	// every custom-provider resolution.
-	cacheDB *Database
+	cacheDB       *Database
+	cacheDBStamp  cacheFileStamp
+	cacheDBLoaded bool
+	// inflight coalesces concurrent fetch-eligible misses so they share one
+	// network round-trip instead of queuing serially behind mu.
+	inflight *inflightLoad
+}
+
+type inflightLoad struct {
+	done     chan struct{}
+	db       *Database
+	canceled bool
+	waiters  int
+}
+
+type cacheFileStamp struct {
+	exists bool
+	info   os.FileInfo
+}
+
+func (s *Store) statCacheFile(path string) (cacheFileStamp, error) {
+	stat := os.Stat
+	if s.statFn != nil {
+		stat = s.statFn
+	}
+	info, err := stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return cacheFileStamp{}, nil
+		}
+		return cacheFileStamp{}, err
+	}
+	return cacheFileStamp{exists: true, info: info}, nil
+}
+
+// statOpenCacheFile captures FileInfo from an open handle so Windows populates
+// file identity eagerly (os.Stat defers file ID lookup until os.SameFile).
+func statOpenCacheFile(path string) cacheFileStamp {
+	f, err := os.Open(path)
+	if err != nil {
+		return cacheFileStamp{}
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return cacheFileStamp{}
+	}
+	return cacheFileStamp{exists: true, info: info}
+}
+
+func (a cacheFileStamp) equal(b cacheFileStamp) bool {
+	if a.exists != b.exists {
+		return false
+	}
+	if !a.exists {
+		return true
+	}
+	return os.SameFile(a.info, b.info) &&
+		a.info.Size() == b.info.Size() &&
+		a.info.ModTime().Equal(b.info.ModTime())
 }
 
 // Opt configures a Store created with NewStore.
@@ -69,6 +142,7 @@ type storeOptions struct {
 	knownProvider func(string) bool
 	fallback      func() *Database
 	fetch         fetcher
+	now           func() time.Time
 }
 
 // WithFallback supplies a catalog when neither cache nor network has data.
@@ -93,6 +167,13 @@ func WithCache(path string) Opt {
 func WithFetcher(fn fetcher) Opt {
 	return func(o *storeOptions) {
 		o.fetch = fn
+	}
+}
+
+// WithNow overrides the clock used for cache freshness checks and timestamps.
+func WithNow(fn func() time.Time) Opt {
+	return func(o *storeOptions) {
+		o.now = fn
 	}
 }
 
@@ -145,6 +226,7 @@ func NewStore(opts ...Opt) (*Store, error) {
 		knownProvider: options.knownProvider,
 		fallback:      options.fallback,
 		fetch:         fetch,
+		nowFn:         options.now,
 	}, nil
 }
 
@@ -163,36 +245,185 @@ func (s *Store) GetDatabase(ctx context.Context) (*Database, error) {
 
 // getDatabase returns the models.dev database. When allowFetch is false the
 // catalog is served from memory or the on-disk cache only and the network is
-// never touched; a cache miss yields an empty database.
+// never touched; a cache miss yields the fallback or an empty database.
 func (s *Store) getDatabase(ctx context.Context, allowFetch bool) *Database {
+	if !allowFetch {
+		return s.getCacheOnlyDatabase()
+	}
+
+	for {
+		fresh, wait, own, startGen := s.beginFetchOrWait()
+		if fresh != nil {
+			return fresh
+		}
+		if wait != nil {
+			select {
+			case <-wait.done:
+				if wait.canceled && ctx.Err() == nil {
+					continue
+				}
+				return wait.db
+			case <-ctx.Done():
+				return s.staleOrFallback()
+			}
+		}
+
+		return s.runFetch(ctx, own, startGen)
+	}
+}
+
+func (s *Store) runFetch(ctx context.Context, own *inflightLoad, startGen uint64) (db *Database) {
+	var res loadResult
+	defer func() {
+		db = s.finishFetch(ctx, own, startGen, res)
+	}()
+
+	res = loadDatabase(ctx, s.cacheFile, s.fetcher(), s.now())
+	return db
+}
+
+func (s *Store) getCacheOnlyDatabase() *Database {
+	if s.cacheFile == "" {
+		return s.staleOrFallback()
+	}
+
+	stamp, err := s.statCacheFile(s.cacheFile)
+	if err != nil {
+		// Do not memoize a stat error; preserve the last good snapshot so the
+		// next lookup retries once the path can be statted again.
+		return s.lastGoodCacheOnly()
+	}
+	db, startGen := s.peekCacheOnly(stamp)
+	if db != nil {
+		return db
+	}
+
+	// Load outside s.mu so cache-only lookups never wait on an in-flight fetch.
+	if stamp.exists {
+		cached, fileStamp, loadErr := loadFromCacheWithStamp(s.cacheFile)
+		if loadErr != nil {
+			// Do not memoize a failed read of an existing file so recovery
+			// succeeds on the next lookup once the file is readable/valid again.
+			return s.lastGoodCacheOnly()
+		}
+		db = &cached.Database
+		stamp = fileStamp
+	} else {
+		db = fallbackDatabase(s.fallback)
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.db != nil && (s.gen != startGen || s.dbStamp.equal(stamp)) {
+		return s.db
+	}
+	s.cacheDB = db
+	s.cacheDBStamp = stamp
+	s.cacheDBLoaded = true
+	return s.cacheDB
+}
 
-	// The authoritative catalog, once loaded, serves every lookup — including
-	// fetch-disallowed ones, which then benefit from the fresher data.
+func (s *Store) lastGoodCacheOnly() *Database {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cacheDBLoaded && s.cacheDBStamp.exists && s.cacheDB != nil {
+		return s.cacheDB
+	}
 	if s.db != nil {
 		return s.db
 	}
+	return fallbackDatabase(s.fallback)
+}
 
-	if !allowFetch {
-		// Serve (and memoize) a cache-only snapshot without touching the
-		// network. Kept out of s.db so it can never satisfy a later
-		// fetch-eligible lookup for a known provider.
-		if s.cacheDB == nil {
-			s.cacheDB, _ = loadDatabase(ctx, s.cacheFile, false, s.fetcher(), s.fallback)
+func (s *Store) peekCacheOnly(stamp cacheFileStamp) (*Database, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil && s.dbStamp.equal(stamp) {
+		return s.db, s.gen
+	}
+	if s.cacheDBLoaded && s.cacheDBStamp.equal(stamp) {
+		return s.cacheDB, s.gen
+	}
+	return nil, s.gen
+}
+
+func (s *Store) beginFetchOrWait() (fresh *Database, wait, own *inflightLoad, startGen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.db != nil && (s.cacheFile == "" || s.now().Before(s.dbFreshUntil)) {
+		return s.db, nil, nil, s.gen
+	}
+	if s.inflight != nil {
+		s.inflight.waiters++
+		return nil, s.inflight, nil, s.gen
+	}
+	call := &inflightLoad{done: make(chan struct{})}
+	s.inflight = call
+	return nil, nil, call, s.gen
+}
+
+func (s *Store) finishFetch(ctx context.Context, call *inflightLoad, startGen uint64, res loadResult) *Database {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	superseded := s.gen != startGen
+	db := res.db
+	if superseded && s.db != nil {
+		// Refresh published a newer catalog while this automatic load was in
+		// flight: preserve both the newer on-disk cache and in-memory snapshot.
+		db = s.db
+	} else if !superseded {
+		stamp := res.cacheStamp
+		if res.save && db != nil {
+			if saveErr := saveToCache(s.cacheFile, db, res.etag, s.now()); saveErr != nil {
+				slog.WarnContext(ctx, "Failed to save catalog to cache", "error", saveErr)
+			}
+			stamp = statOpenCacheFile(s.cacheFile)
 		}
+		if !res.freshUntil.IsZero() && db != nil {
+			s.gen++
+			s.db = db
+			s.dbFreshUntil = res.freshUntil
+			s.dbStamp = stamp
+			s.cacheDB = nil
+			s.cacheDBLoaded = false
+		} else if res.fromCache && s.db == nil && db != nil {
+			s.cacheDB = db
+			s.cacheDBStamp = stamp
+			s.cacheDBLoaded = true
+		}
+	}
+	if db == nil {
+		db = s.staleOrFallbackLocked()
+	}
+	call.db = db
+	call.canceled = res.canceled && (!superseded || s.db == nil)
+	s.inflight = nil
+	close(call.done)
+	return db
+}
+
+func (s *Store) staleOrFallback() *Database {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.staleOrFallbackLocked()
+}
+
+func (s *Store) staleOrFallbackLocked() *Database {
+	if s.db != nil {
+		return s.db
+	}
+	if s.cacheDB != nil {
 		return s.cacheDB
 	}
+	return fallbackDatabase(s.fallback)
+}
 
-	db, authoritative := loadDatabase(ctx, s.cacheFile, true, s.fetcher(), s.fallback)
-	// Only memoize a result that came from the on-disk cache or a live fetch.
-	// The embedded fallback snapshot is deliberately NOT pinned, so a later
-	// lookup retries the fetch once the network (or cache) recovers instead of
-	// serving the build-time snapshot for the Store's entire lifetime.
-	if authoritative {
-		s.db = db
+func (s *Store) now() time.Time {
+	if s.nowFn != nil {
+		return s.nowFn()
 	}
-	return db
+	return time.Now()
 }
 
 // Refresh forces a catalog fetch, bypassing the refresh interval. The ETag
@@ -232,13 +463,18 @@ func (s *Store) Refresh(ctx context.Context) error {
 
 	// Keep file replacement and in-memory installation atomic with respect to
 	// normal store loads, but never hold this lock during the network request.
+	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if saveErr := saveToCache(s.cacheFile, db, newETag); saveErr != nil {
+	if saveErr := saveToCache(s.cacheFile, db, newETag, now); saveErr != nil {
 		slog.WarnContext(ctx, "Failed to save refreshed catalog to cache", "error", saveErr)
 	}
+	s.gen++
 	s.db = db
+	s.dbFreshUntil = now.Add(refreshInterval)
+	s.dbStamp = statOpenCacheFile(s.cacheFile)
 	s.cacheDB = nil
+	s.cacheDBLoaded = false
 	return nil
 }
 
@@ -356,36 +592,30 @@ func lookupModel(provider Provider, id ID) (Model, bool) {
 	return model, exists
 }
 
-// loadDatabase loads the database from the local cache file or
-// falls back to fetching from the models.dev API.
-//
-// When allowFetch is false the network is never touched: a fresh cache is
-// returned as-is, a stale cache is returned regardless of age, and a missing
-// cache falls back to the configured fallback catalog. This lets lookups
-// for providers models.dev cannot know about resolve locally without a doomed
-// outbound call. Without a fallback callback the catalog is empty.
-//
-// loadDatabase always returns a non-nil database. The second return value is
-// true when the database came from the on-disk cache or a live fetch, and
-// false when it fell back to the configured fallback catalog. Callers use
-// this to avoid memoizing the fallback so a later lookup can retry once the
-// cache or network recovers.
-func loadDatabase(ctx context.Context, cacheFile string, allowFetch bool, fetch fetcher, fallback func() *Database) (db *Database, authoritative bool) {
-	// Try to load from cache first
-	cached, err := loadFromCache(cacheFile)
-	if err == nil && (!allowFetch || time.Since(cached.LastRefresh) < refreshInterval) {
-		return &cached.Database, true
-	}
+type loadResult struct {
+	db         *Database
+	etag       string
+	freshUntil time.Time
+	cacheStamp cacheFileStamp
+	fromCache  bool
+	save       bool
+	canceled   bool
+}
 
-	if !allowFetch {
-		// No fresh cache and fetching is disallowed: use a stale cache if we
-		// have one, otherwise fall back to the configured fallback catalog
-		// so the caller still resolves against a real catalog with no network
-		// call.
-		if cached != nil {
-			return &cached.Database, true
+// loadDatabase loads the database from the local cache file or fetches from
+// the models.dev API when the cache is missing or expired. Disk writes are
+// deferred to the caller under s.mu so a superseded load cannot clobber a
+// concurrent Refresh.
+func loadDatabase(ctx context.Context, cacheFile string, fetch fetcher, now time.Time) loadResult {
+	// Try to load from cache first.
+	cached, cacheStamp, err := loadFromCacheWithStamp(cacheFile)
+	if err == nil && now.Sub(cached.LastRefresh) < refreshInterval {
+		return loadResult{
+			db:         &cached.Database,
+			freshUntil: cached.LastRefresh.Add(refreshInterval),
+			cacheStamp: cacheStamp,
+			fromCache:  true,
 		}
-		return fallbackDatabase(fallback), false
 	}
 
 	// Cache is stale or doesn't exist — try a conditional fetch with the ETag.
@@ -396,33 +626,48 @@ func loadDatabase(ctx context.Context, cacheFile string, allowFetch bool, fetch 
 
 	database, newETag, fetchErr := fetch(ctx, etag)
 	if fetchErr != nil {
-		// If API fetch fails but we have cached data, use it regardless of age.
+		canceled := ctx.Err() != nil
+		// If API fetch fails but we have cached data, reuse it for a short
+		// cooldown without writing to disk so sequential lookups in one turn
+		// don't repeat doomed fetches while later runs still recover. Skip the
+		// cooldown when the caller canceled so waiting callers can retry.
 		if cached != nil {
 			slog.DebugContext(ctx, "API fetch failed, using stale cache", "error", fetchErr)
-			return &cached.Database, true
+			res := loadResult{
+				db:         &cached.Database,
+				cacheStamp: cacheStamp,
+				fromCache:  true,
+				canceled:   canceled,
+			}
+			if !canceled {
+				res.freshUntil = now.Add(failedRefreshCooldown)
+			}
+			return res
 		}
-		// No cache either — fall back to the configured fallback catalog
-		// instead of failing outright (or return an empty catalog when unset).
+		// No cache either — let finishFetch serve any last good in-memory
+		// snapshot before falling back to the configured fallback catalog.
 		slog.DebugContext(ctx, "API fetch failed and no cache available, using fallback catalog", "error", fetchErr)
-		return fallbackDatabase(fallback), false
+		return loadResult{canceled: canceled}
 	}
 
 	// database is nil when the server returned 304 Not Modified.
 	if database == nil && cached != nil {
-		// Bump LastRefresh so we don't re-check until the next interval.
-		cached.LastRefresh = time.Now()
-		if saveErr := saveToCache(cacheFile, &cached.Database, cached.ETag); saveErr != nil {
-			slog.WarnContext(ctx, "Failed to update cache timestamp", "error", saveErr)
+		return loadResult{
+			db:         &cached.Database,
+			etag:       cached.ETag,
+			freshUntil: now.Add(refreshInterval),
+			cacheStamp: cacheStamp,
+			fromCache:  true,
+			save:       true,
 		}
-		return &cached.Database, true
 	}
 
-	// Save the fresh data to cache.
-	if saveErr := saveToCache(cacheFile, database, newETag); saveErr != nil {
-		slog.WarnContext(ctx, "Failed to save to cache", "error", saveErr)
+	return loadResult{
+		db:         database,
+		etag:       newETag,
+		freshUntil: now.Add(refreshInterval),
+		save:       true,
 	}
-
-	return database, true
 }
 
 func fallbackDatabase(load func() *Database) *Database {
@@ -503,23 +748,39 @@ func fetchFromAPI(ctx context.Context, etag string) (*Database, string, error) {
 }
 
 func loadFromCache(cacheFile string) (*CachedData, error) {
-	data, err := os.ReadFile(cacheFile)
+	cached, _, err := loadFromCacheWithStamp(cacheFile)
+	return cached, err
+}
+
+func loadFromCacheWithStamp(cacheFile string) (*CachedData, cacheFileStamp, error) {
+	f, err := os.Open(cacheFile)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read cache file: %w", err)
+		return nil, cacheFileStamp{}, fmt.Errorf("failed to read cache file: %w", err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, cacheFileStamp{}, fmt.Errorf("failed to stat cache file: %w", err)
+	}
+
+	data, err := io.ReadAll(f)
+	if err != nil {
+		return nil, cacheFileStamp{}, fmt.Errorf("failed to read cache file: %w", err)
 	}
 
 	var cached CachedData
 	if err := json.Unmarshal(data, &cached); err != nil {
-		return nil, fmt.Errorf("failed to decode cached data: %w", err)
+		return nil, cacheFileStamp{}, fmt.Errorf("failed to decode cached data: %w", err)
 	}
 
-	return &cached, nil
+	return &cached, cacheFileStamp{exists: true, info: info}, nil
 }
 
-func saveToCache(cacheFile string, database *Database, etag string) error {
+func saveToCache(cacheFile string, database *Database, etag string, now time.Time) error {
 	cached := CachedData{
 		Database:    *database,
-		LastRefresh: time.Now(),
+		LastRefresh: now,
 		ETag:        etag,
 	}
 
