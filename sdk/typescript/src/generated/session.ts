@@ -109,6 +109,7 @@ export interface Item {
   auxiliary_usage?: AuxiliaryUsage;
   routing_decision?: RoutingDecision;
   termination?: Termination;
+  compaction_id?: string;
   summary?: string;
   first_kept_entry?: number;
   cost?: number;

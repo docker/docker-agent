@@ -234,7 +234,8 @@ func TestSQLiteAddSubSessionAfterCompaction(t *testing.T) {
 	child := New(WithID("child"), WithParentID(parent.ID), WithUserMessage("task"))
 	child.AddMessage(NewAgentMessage("worker", &chat.Message{Role: chat.MessageRoleAssistant, Content: "before compaction", Cost: 0.25}))
 	summary := Item{
-		Summary: "summary", FirstKeptEntry: 1, Cost: 0.05, Model: "test/model",
+		CompactionID: "cmp-subsession",
+		Summary:      "summary", FirstKeptEntry: 1, Cost: 0.05, Model: "test/model",
 		Usage: &chat.Usage{InputTokens: 100, OutputTokens: 20},
 	}
 	require.NoError(t, store.PersistCompaction(ctx, child, 40, 0, summary))

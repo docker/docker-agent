@@ -178,7 +178,7 @@ func cloneSessionItem(item Item) (Item, error) {
 		}
 		return Item{SubSession: clonedSub}, nil
 	case item.Summary != "":
-		cloned := Item{Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
+		cloned := Item{CompactionID: item.CompactionID, Summary: item.Summary, FirstKeptEntry: item.FirstKeptEntry, Cost: item.Cost, Unpriced: item.Unpriced, Model: item.Model, Compaction: item.Compaction.Clone()}
 		if item.Usage != nil {
 			usageCopy := *item.Usage
 			cloned.Usage = &usageCopy
