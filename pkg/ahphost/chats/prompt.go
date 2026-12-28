@@ -66,7 +66,7 @@ func (cs *Chats) prompt(m ahptypes.Message) (*session.Message, error) {
 	return session.UserMessage(content, parts...), nil
 }
 
-func queuedPromptBytes(prompt *session.Message) int64 {
+func promptBytes(prompt *session.Message) int64 {
 	// Allow for the message, map entry, and parts even when the payload is empty.
 	const messageOverhead, partOverhead = 512, 256
 	m := &prompt.Message
