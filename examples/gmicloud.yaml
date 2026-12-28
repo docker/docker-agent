@@ -1,0 +1,19 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  gmicloud_model:
+    provider: gmicloud
+    model: deepseek-ai/DeepSeek-V4-Flash
+
+agents:
+  root:
+    model: gmicloud_model
+    description: Assistant using GMI Cloud
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      # File access is limited to the directory the agent runs in.
+      - type: filesystem
+        allow_list:
+          - "."
+      - type: think

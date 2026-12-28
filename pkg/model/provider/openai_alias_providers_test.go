@@ -56,6 +56,14 @@ type openAIAliasProvider struct {
 
 var openAIAliasProviders = []openAIAliasProvider{
 	{
+		provider:        "gmicloud",
+		envVar:          "GMICLOUD_API_KEY",
+		testKey:         "test-gmicloud-key",
+		model:           "deepseek-ai/DeepSeek-V4-Flash",
+		greeting:        "Hello from GMI Cloud",
+		liveOptInEnvVar: "DOCKER_AGENT_RUN_GMICLOUD_LIVE_TEST",
+	},
+	{
 		provider:        "synap402",
 		envVar:          "SYNAP_API_KEY",
 		testKey:         "test-synap402-key",

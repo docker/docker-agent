@@ -206,6 +206,20 @@ func TestAvailableProviders_NoGateway(t *testing.T) {
 			expectedProvider: "scrokroad",
 		},
 		{
+			name: "gmicloud api key present",
+			envVars: map[string]string{
+				"GMICLOUD_API_KEY": "test-key",
+			},
+			expectedProvider: "gmicloud",
+		},
+		{
+			name: "gmi api key alternative present",
+			envVars: map[string]string{
+				"GMI_API_KEY": "test-key",
+			},
+			expectedProvider: "gmicloud",
+		},
+		{
 			name: "fluence api key present",
 			envVars: map[string]string{
 				"FLUENCE_API_KEY": "test-key",
@@ -559,6 +573,14 @@ func TestAutoModelConfig(t *testing.T) {
 			expectedMaxTokens: 32000,
 		},
 		{
+			name: "gmicloud provider",
+			envVars: map[string]string{
+				"GMICLOUD_API_KEY": "test-key",
+			},
+			expectedProvider: "gmicloud",
+			expectedModel:    "deepseek-ai/DeepSeek-V4-Flash",
+		},
+		{
 			name: "fluence provider",
 			envVars: map[string]string{
 				"FLUENCE_API_KEY": "test-key",
@@ -815,6 +837,11 @@ func TestAutoModelConfig(t *testing.T) {
 
 			assert.Equal(t, tt.expectedProvider, modelConfig.Provider)
 			assert.Equal(t, tt.expectedModel, modelConfig.Model)
+			if tt.expectedMaxTokens == 0 {
+				assert.Nil(t, modelConfig.MaxTokens)
+				return
+			}
+			require.NotNil(t, modelConfig.MaxTokens)
 			assert.Equal(t, int64(tt.expectedMaxTokens), *modelConfig.MaxTokens)
 		})
 	}
@@ -897,6 +924,7 @@ func TestDefaultModels(t *testing.T) {
 	assert.Equal(t, "nodecode-cyber-v1", DefaultModels["nodecode"])
 	assert.Equal(t, "deepseek-v4.1-flash", DefaultModels["scrokroad"])
 	assert.Equal(t, "z-ai/glm-5.3-flashx", DefaultModels["fluence"])
+	assert.Equal(t, "deepseek-ai/DeepSeek-V4-Flash", DefaultModels["gmicloud"])
 	assert.Equal(t, "glm-5.3", DefaultModels["inference"])
 	assert.Equal(t, "qwen/qwen3.8-max", DefaultModels["atlascloud"])
 	assert.Equal(t, "deepseek/v4-flash/chat", DefaultModels["popnow"])
@@ -919,7 +947,7 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 	t.Parallel()
 
 	// Verify that AutoModelConfig always returns a model from DefaultModels
-	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "fluence", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
+	providers := []string{"openai", "anthropic", "google", "mistral", "openrouter", "api-route", "orcarouter", "atlascloud", "popnow", "cloudgpu", "trustedrouter", "nodecode", "scrokroad", "inference", "fluence", "gmicloud", "baseten", "ovhcloud", "groq", "fireworks-ai", "deepseek", "cerebras", "togetherai", "huggingface", "moonshotai", "vercel", "opencode", "github-copilot"}
 
 	for _, provider := range providers {
 		t.Run(provider, func(t *testing.T) {
@@ -961,6 +989,8 @@ func TestAutoModelConfig_IntegrationWithDefaultModels(t *testing.T) {
 				envVars["INFERENCE_API_KEY"] = "test-key"
 			case "fluence":
 				envVars["FLUENCE_API_KEY"] = "test-key"
+			case "gmicloud":
+				envVars["GMICLOUD_API_KEY"] = "test-key"
 			case "baseten":
 				envVars["BASETEN_API_KEY"] = "test-key"
 			case "ovhcloud":
