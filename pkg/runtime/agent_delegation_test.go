@@ -2863,7 +2863,7 @@ func TestTransferTask_ChildHandoffWaitsForSiblingReturnEmission(t *testing.T) {
 	handedOff := make(chan struct{})
 	go func() {
 		defer close(handedOff)
-		rt.switchSessionAgent(t.Context(), triageSess, specialist, sink)
+		rt.routing.switchSessionAgent(t.Context(), triageSess, specialist, sink)
 	}()
 	select {
 	case <-handedOff:
@@ -2932,7 +2932,7 @@ func TestTransferTask_RootHandoffAndLastReturnAgreeOnAgentInfo(t *testing.T) {
 			handedOff := make(chan struct{})
 			go func() {
 				defer close(handedOff)
-				rt.switchSessionAgent(t.Context(), parent, reviewer, sink)
+				rt.routing.switchSessionAgent(t.Context(), parent, reviewer, sink)
 			}()
 			select {
 			case <-handedOff:
@@ -2963,7 +2963,7 @@ func TestTransferTask_RootHandoffAndLastReturnAgreeOnAgentInfo(t *testing.T) {
 			})
 
 			restore := rt.delegation.swapCurrentAgent(t.Context(), parent, "helper-session", root, helper, sink)
-			rt.switchSessionAgent(t.Context(), parent, reviewer, sink)
+			rt.routing.switchSessionAgent(t.Context(), parent, reviewer, sink)
 			assert.Equal(t, []string{"helper"}, infos, "a deferred handoff must not publish over the active transfer")
 
 			restore()

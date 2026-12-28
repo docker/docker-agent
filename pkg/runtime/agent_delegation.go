@@ -942,7 +942,7 @@ func (d *delegationRunner) handleHandoff(ctx context.Context, sess *session.Sess
 	)
 
 	r.hooks.onAgentSwitch(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
-	r.switchSessionAgent(ctx, sess, next, evts)
+	r.routing.switchSessionAgent(ctx, sess, next, evts)
 	handoffMessage := "The agent " + ca + " handed off the conversation to you. " +
 		"Your available handoff agents and tools are specified in the system messages that follow. " +
 		"Only use those capabilities - do not attempt to use tools or hand off to agents that you see " +

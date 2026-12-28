@@ -153,7 +153,7 @@ func (r *LocalRuntime) RunStream(ctx context.Context, sess *session.Session) <-c
 }
 
 func (r *LocalRuntime) streamStartAgentName(sess *session.Session) string {
-	// Routed root sessions restart at the shared entry agent in beginRouting;
+	// Routed root sessions restart at the shared entry agent in routing.begin;
 	// ignore any RouteAgent left over from the previous request.
 	if sess.Routed() && sess.AgentName == "" {
 		return r.currentAgentName()
@@ -917,10 +917,10 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// Routed conversations decide continuation here, for every
 	// successful completion, with session-local agent switching.
 	if ls.Route != nil {
-		outcome, stop := r.routeCompletion(ctx, sess, a, answer.Content, ls, events)
+		outcome, stop := r.routing.routeCompletion(ctx, sess, a, answer.Content, ls, events)
 		switch outcome {
 		case routeStopped:
-			return turnExit, r.stopRouting(ctx, sess, a, stop, events)
+			return turnExit, r.routing.stop(ctx, sess, a, stop, events)
 		case routeContinued:
 			return turnContinue, turnEndReasonContinue
 		case routeFinished:
@@ -931,7 +931,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 		// runtime intercepts the finish state and routes the conversation
 		// to that agent without involving the LLM. Hard-pinned background
 		// tasks stay put; skill forks route handoffs within their own session.
-		r.applyRoute(ctx, sess, a, next, nil, agentSwitchKindForceHandoff, nil, events)
+		r.routing.applyRoute(ctx, sess, a, next, nil, agentSwitchKindForceHandoff, nil, events)
 		return turnContinue, turnEndReasonForceHandoff
 	}
 
@@ -958,7 +958,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 			return turnExit, turnEndReasonHookBlocked
 		}
 		ls.UserPromptMsgs = ctxMsgs
-		r.restartRouting(sess, ls)
+		r.routing.restart(sess, ls)
 		ls.compaction.AfterMessages(ctx, a, contextLimit, messageCountBefore)
 		return turnContinue, turnEndReasonContinue // re-enter the loop for a new turn
 	}
@@ -977,7 +977,7 @@ func (r *LocalRuntime) continueSteered(ctx context.Context, t *turn, sr steerRes
 	if r.applySteering(ctx, t.sess, t.a, t.ls, sr, t.events) {
 		return turnExit, turnEndReasonHookBlocked
 	}
-	r.restartRouting(t.sess, t.ls)
+	r.routing.restart(t.sess, t.ls)
 	t.ls.compaction.AfterMessages(ctx, t.a, t.contextLimit, messageCountBefore)
 	return turnContinue, turnEndReasonSteered
 }
