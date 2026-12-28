@@ -78,7 +78,7 @@ func (p *terminalPeer) Write(data []byte) (int, error) {
 		case "terminal/create":
 			result = acpsdk.CreateTerminalResponse{TerminalId: "terminal-1"}
 		case "terminal/wait_for_exit":
-			result = acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}
+			result = acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}
 		case "terminal/output":
 			result = acpsdk.TerminalOutputResponse{Output: "output"}
 		default:
@@ -172,7 +172,7 @@ func TestClientTerminalShellRequestAndEnvironment(t *testing.T) {
 	assert.Equal(t, []acpsdk.EnvVariable{{Name: "EMPTY", Value: ""}, {Name: "VALUE", Value: "expanded=value"}}, request.Env)
 	assert.NotContains(t, string(peer.snapshot()[0].params), "must-not-be-sent")
 	require.NotNil(t, request.OutputByteLimit)
-	assert.Equal(t, terminalOutputLimit, *request.OutputByteLimit)
+	assert.Equal(t, int64(terminalOutputLimit), *request.OutputByteLimit)
 	for _, call := range peer.snapshot() {
 		var params map[string]any
 		require.NoError(t, json.Unmarshal(call.params, &params))
@@ -216,20 +216,20 @@ func TestClientTerminalOutputAndFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, output string
-		exit         *int
+		exit         *int64
 		signal       *string
 		truncated    bool
 		outputError  bool
 		want         string
 		isError      bool
 	}{
-		{name: "empty", exit: new(0), want: "<no output>"},
-		{name: "nonzero", exit: new(7), output: "failure", want: "exit status 7"},
+		{name: "empty", exit: new(int64(0)), want: "<no output>"},
+		{name: "nonzero", exit: new(int64(7)), output: "failure", want: "exit status 7"},
 		{name: "signal", signal: new("SIGTERM"), output: "partial", want: "signal SIGTERM"},
 		{name: "no status", output: "partial", want: "no exit status", isError: true},
-		{name: "client truncation", exit: new(0), output: "tail", truncated: true, want: "truncated"},
-		{name: "oversize tail", exit: new(0), output: strings.Repeat("é", terminalOutputLimit) + "END", want: "END"},
-		{name: "output failure", exit: new(0), outputError: true, want: "Error reading", isError: true},
+		{name: "client truncation", exit: new(int64(0)), output: "tail", truncated: true, want: "truncated"},
+		{name: "oversize tail", exit: new(int64(0)), output: strings.Repeat("é", terminalOutputLimit) + "END", want: "END"},
+		{name: "output failure", exit: new(int64(0)), outputError: true, want: "Error reading", isError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -356,7 +356,7 @@ func TestClientTerminalReleaseRetriesOnlyDuringFinalCleanup(t *testing.T) {
 			case "terminal/create":
 				return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 			case "terminal/wait_for_exit":
-				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 			case "terminal/output":
 				return acpsdk.TerminalOutputResponse{Output: "ran"}, nil
 			case "terminal/release":
@@ -396,7 +396,7 @@ func TestClientTerminalConcurrentOwnershipAndClose(t *testing.T) {
 			switch r.method {
 			case "terminal/create":
 				next++
-				return acpsdk.CreateTerminalResponse{TerminalId: fmt.Sprintf("id-%d", next)}, nil
+				return acpsdk.CreateTerminalResponse{TerminalId: acpsdk.TerminalId(fmt.Sprintf("id-%d", next))}, nil
 			case "terminal/wait_for_exit":
 				entered <- struct{}{}
 				return nil, nil
@@ -579,7 +579,7 @@ func TestClientTerminalSessionCloseAndDeleteRetainCleanupFailure(t *testing.T) {
 		case "terminal/create":
 			return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 		case "terminal/wait_for_exit":
-			return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+			return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 		case "terminal/output":
 			return acpsdk.TerminalOutputResponse{}, nil
 		default:
@@ -595,7 +595,7 @@ func TestClientTerminalSessionCloseAndDeleteRetainCleanupFailure(t *testing.T) {
 			assert.True(t, result.IsError)
 		}
 	}
-	_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+	_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
 	require.Error(t, err)
 	_, err = a.sessionStore.GetSession(t.Context(), s.id)
 	require.NoError(t, err)
@@ -771,7 +771,7 @@ func TestClientTerminalSessionIsolationAndDisconnectNoFallback(t *testing.T) {
 
 func TestClientTerminalCompletedCommandNotTimedOutBySlowOutput(t *testing.T) {
 	t.Parallel()
-	for _, code := range []int{0, 7} {
+	for _, code := range []int64{0, 7} {
 		synctest.Test(t, func(t *testing.T) {
 			ts, _, ctx, peer := newTerminalFixture(t, latest.Toolset{})
 			peer.respond = func(r terminalRequest) (any, *acpsdk.RequestError) {
@@ -879,7 +879,7 @@ func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 			case "terminal/create":
 				return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 			case "terminal/wait_for_exit":
-				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 			case "terminal/output":
 				return acpsdk.TerminalOutputResponse{Output: secret}, nil
 			default:
@@ -965,14 +965,15 @@ func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
 				if u := msg.Params.Update.ToolCall; u != nil {
 					for _, c := range u.Content {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
 				if u := msg.Params.Update.ToolCallUpdate; u != nil {
-					for _, c := range u.Content {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
@@ -1024,7 +1025,7 @@ func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
 
 		req := <-waitReq
 		<-refSeen
-		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil))
+		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil))
 		res := <-done
 		require.NoError(t, res.err)
 		assert.Equal(t, acpsdk.StopReasonEndTurn, res.resp.StopReason)
@@ -1060,10 +1061,12 @@ func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
 		require.GreaterOrEqual(t, len(toolCallUpdates), 2)
 		last := toolCallUpdates[len(toolCallUpdates)-1].ToolCallUpdate
 		require.NotNil(t, last)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *last.Status)
-		require.Len(t, last.Content, 1)
-		require.NotNil(t, last.Content[0].Content)
-		assert.Equal(t, "final transformed", last.Content[0].Content.Content.Text.Text)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *last.Status.Ptr())
+		lastContent, ok := last.Content.Value()
+		require.True(t, ok)
+		require.Len(t, lastContent, 1)
+		require.NotNil(t, lastContent[0].Content)
+		assert.Equal(t, "final transformed", lastContent[0].Content.Content.Text.Text)
 	})
 }
 
@@ -1109,14 +1112,15 @@ func TestClientTerminalEmbedsTerminalRefViaTeamLoader(t *testing.T) {
 				if u := msg.Params.Update.ToolCall; u != nil {
 					for _, c := range u.Content {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
 				if u := msg.Params.Update.ToolCallUpdate; u != nil {
-					for _, c := range u.Content {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
@@ -1162,7 +1166,7 @@ func TestClientTerminalEmbedsTerminalRefViaTeamLoader(t *testing.T) {
 
 		req := <-waitReq
 		<-refSeen
-		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil))
+		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil))
 		require.NoError(t, <-done)
 
 		timelineMu.Lock()
@@ -1218,14 +1222,15 @@ func TestClientTerminalFastExitNeverEmitsRefAfterRelease(t *testing.T) {
 				if u := msg.Params.Update.ToolCall; u != nil {
 					for _, c := range u.Content {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
 				if u := msg.Params.Update.ToolCallUpdate; u != nil {
-					for _, c := range u.Content {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
 						if c.Terminal != nil {
-							recordEvent("terminal_ref:" + c.Terminal.TerminalId)
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
 						}
 					}
 				}
@@ -1239,7 +1244,7 @@ func TestClientTerminalFastExitNeverEmitsRefAfterRelease(t *testing.T) {
 			case "terminal/create":
 				return acpsdk.CreateTerminalResponse{TerminalId: "term-fast-1"}, nil
 			case "terminal/wait_for_exit":
-				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 			case "terminal/output":
 				return acpsdk.TerminalOutputResponse{Output: "fast"}, nil
 			default:

@@ -67,12 +67,12 @@ func TestUsageAggregatesSessionsWithoutReplacingRootContext(t *testing.T) {
 		require.NotNil(t, updates[i].Cost)
 		assert.InDelta(t, want, updates[i].Cost.Amount, 1e-9)
 		if i < 4 {
-			assert.Equal(t, 100, updates[i].Used)
-			assert.Equal(t, 1000, updates[i].Size)
+			assert.Equal(t, int64(100), updates[i].Used)
+			assert.Equal(t, int64(1000), updates[i].Size)
 		}
 	}
-	assert.Equal(t, 200, updates[4].Used)
-	assert.Equal(t, 2000, updates[4].Size)
+	assert.Equal(t, int64(200), updates[4].Used)
+	assert.Equal(t, int64(2000), updates[4].Size)
 	assert.Equal(t, int64(800), events[0].(*runtime.TokenUsageEvent).Usage.ContextLength)
 	assert.InDelta(t, 0.2, events[1].(*runtime.TokenUsageEvent).Usage.Cost, 1e-9, "shared runtime events must not be mutated")
 	f.rt.events = []runtime.Event{usageEvent(testSessionID, "handoff", 250, 2000, 0.5)}
@@ -95,8 +95,8 @@ func TestUsageUnknownAndInvalidSnapshots(t *testing.T) {
 	updates := usageUpdates(t, f.out)
 	require.Len(t, updates, 3)
 	for _, update := range updates {
-		assert.Equal(t, 20, update.Used)
-		assert.Equal(t, 1000, update.Size)
+		assert.Equal(t, int64(20), update.Used)
+		assert.Equal(t, int64(1000), update.Size)
 		assert.InDelta(t, 0.4, update.Cost.Amount, 1e-9)
 	}
 	assert.Nil(t, f.sess.recordUsage(nil))
@@ -161,7 +161,7 @@ func TestUsageCommandUsesAggregateForTextAndUpdate(t *testing.T) {
 	updates := usageUpdates(t, out)
 	require.Len(t, updates, 1)
 	assert.InDelta(t, 0.3, updates[0].Cost.Amount, 1e-9)
-	assert.Equal(t, 15, updates[0].Used)
+	assert.Equal(t, int64(15), updates[0].Used)
 	assert.Contains(t, strings.Join(out.lines(), "\n"), "$0.300000 USD")
 	assert.Len(t, s.sess.OwnMessages(), history)
 	assert.Zero(t, rt.runs)
@@ -246,8 +246,8 @@ func TestUsageRealRuntimeDelegation(t *testing.T) {
 	require.GreaterOrEqual(t, len(updates), 3)
 	var previous float64
 	for _, update := range updates {
-		assert.Equal(t, 1000, update.Size)
-		assert.NotEqual(t, 630, update.Used)
+		assert.Equal(t, int64(1000), update.Size)
+		assert.NotEqual(t, int64(630), update.Used)
 		require.NotNil(t, update.Cost)
 		assert.GreaterOrEqual(t, update.Cost.Amount, previous)
 		previous = update.Cost.Amount

@@ -29,7 +29,7 @@ import (
 func deleteAsync(a *Agent, ctx context.Context, sid string) <-chan error {
 	done := make(chan error, 1)
 	go func() {
-		_, err := a.UnstableDeleteSession(ctx, acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(sid)})
+		_, err := a.DeleteSession(ctx, acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(sid)})
 		done <- err
 	}()
 	return done
@@ -82,7 +82,7 @@ func TestDeleteSessionSQLiteTreeAndIdempotency(t *testing.T) {
 	_, err = a.ResumeSession(t.Context(), acpsdk.ResumeSessionRequest{SessionId: acpsdk.SessionId(root.ID), Cwd: wd})
 	require.NoError(t, err)
 	for range 2 {
-		_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(root.ID)})
+		_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(root.ID)})
 		require.NoError(t, err)
 	}
 	for _, id := range []string{root.ID, child.ID} {
@@ -123,7 +123,7 @@ func TestDeleteWaitsForDrainAndBlocksReconnectionThroughStoreCall(t *testing.T) 
 		joined := deleteAsync(a, t.Context(), s.id)
 		synctest.Wait()
 		assertPending(t, joined)
-		_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: "other"})
+		_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: "other"})
 		require.ErrorContains(t, err, "another session deletion")
 		close(store.release)
 		require.NoError(t, <-deleted)
@@ -255,7 +255,7 @@ func TestDeleteFailuresPreserveHistory(t *testing.T) {
 			} else {
 				store.failure = errors.New("store failed")
 			}
-			_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+			_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
 			require.Error(t, err)
 			_, err = store.GetSession(t.Context(), s.id)
 			require.NoError(t, err)
@@ -324,7 +324,7 @@ func TestDeleteRejectsUnknownConcurrentConstructor(t *testing.T) {
 	a, s := newResumeFixture(t, t.TempDir())
 	_, op, err := a.beginSessionConstruction(t.Context(), "possible-child")
 	require.NoError(t, err)
-	_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+	_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
 	require.ErrorContains(t, err, "construction in progress")
 	a.finishOperation(op)
 	require.NoError(t, <-deleteAsync(a, t.Context(), s.id))
@@ -466,7 +466,7 @@ func TestDeleteStopsClientMCPBackgroundWork(t *testing.T) {
 	_, err = a.Prompt(ctx, acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("dispatch")}})
 	require.NoError(t, err)
 	require.Eventually(t, func() bool { _, err := os.Stat(filepath.Join(markers, "called")); return err == nil }, 5*time.Second, time.Millisecond)
-	_, err = a.UnstableDeleteSession(ctx, acpsdk.UnstableDeleteSessionRequest{SessionId: created.SessionId})
+	_, err = a.DeleteSession(ctx, acpsdk.DeleteSessionRequest{SessionId: created.SessionId})
 	require.NoError(t, err)
 	assert.FileExists(t, filepath.Join(markers, "stopped"))
 	all, err := store.GetSessions(t.Context())

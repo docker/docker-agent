@@ -105,7 +105,7 @@ func (b *terminalRefBinder) attach(ctx context.Context, agentName, callID, termi
 	if err := binding.sendRef(func(tid string) error {
 		update := acp.UpdateToolCall(
 			id,
-			func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(name) },
+			withValidUpdateName(name),
 			acp.WithUpdateStatus(acp.ToolCallStatusInProgress),
 			acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolTerminalRef(tid)}),
 		)
@@ -169,9 +169,22 @@ func (t *toolCallTracker) report(ctx context.Context, a *Agent, s *Session, agen
 		if exists {
 			fields := buildToolCallUpdate(call, definition, status, workingDir)
 			opts := []acp.ToolCallUpdateOpt{
-				func(call *acp.SessionToolCallUpdate) { call.Meta = fields.Meta },
-				acp.WithUpdateTitle(*fields.Title), acp.WithUpdateKind(*fields.Kind),
-				acp.WithUpdateStatus(status), acp.WithUpdateRawInput(fields.RawInput), acp.WithUpdateLocations(fields.Locations),
+				acp.WithUpdateStatus(status),
+			}
+			if name, ok := fields.Name.Value(); ok {
+				opts = append(opts, acp.WithUpdateName(name))
+			}
+			if title, ok := fields.Title.Value(); ok {
+				opts = append(opts, acp.WithUpdateTitle(title))
+			}
+			if kind, ok := fields.Kind.Value(); ok {
+				opts = append(opts, acp.WithUpdateKind(kind))
+			}
+			if raw, ok := fields.RawInput.Value(); ok {
+				opts = append(opts, acp.WithUpdateRawInput(raw))
+			}
+			if locs, ok := fields.Locations.Value(); ok && len(locs) > 0 {
+				opts = append(opts, acp.WithUpdateLocations(locs))
 			}
 			if terminalID != "" {
 				opts = append(opts, acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolTerminalRef(terminalID)}))
@@ -211,7 +224,7 @@ func (t *toolCallTracker) report(ctx context.Context, a *Agent, s *Session, agen
 		if err := lateBinding.sendRef(func(tid string) error {
 			refUpdate := acp.UpdateToolCall(
 				state.id,
-				func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(state.name) },
+				withValidUpdateName(state.name),
 				acp.WithUpdateStatus(acp.ToolCallStatusInProgress),
 				acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolTerminalRef(tid)}),
 			)
@@ -254,7 +267,7 @@ func (t *toolCallTracker) output(ctx context.Context, a *Agent, s *Session, even
 
 	update := acp.UpdateToolCall(
 		id,
-		func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(name) },
+		withValidUpdateName(name),
 		acp.WithUpdateStatus(acp.ToolCallStatusInProgress),
 		acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock(output))}),
 	)
@@ -291,11 +304,20 @@ func (t *toolCallTracker) complete(ctx context.Context, a *Agent, s *Session, ev
 		if title == "" {
 			title = "Tool call"
 		}
-		update = acp.StartToolCall(state.id, title,
-			func(call *acp.SessionUpdateToolCall) { call.Meta = toolNameMeta(state.name) },
+		opts := []acp.ToolCallStartOpt{
+			withValidStartName(state.name),
 			acp.WithStartKind(determineToolKind(event.ToolDefinition.Name, event.ToolDefinition)),
-			acp.WithStartStatus(*fields.Status), acp.WithStartContent(fields.Content), acp.WithStartRawOutput(fields.RawOutput),
-		)
+		}
+		if status, ok := fields.Status.Value(); ok {
+			opts = append(opts, acp.WithStartStatus(status))
+		}
+		if content, ok := fields.Content.Value(); ok {
+			opts = append(opts, acp.WithStartContent(content))
+		}
+		if rawOutput, ok := fields.RawOutput.Value(); ok {
+			opts = append(opts, acp.WithStartRawOutput(rawOutput))
+		}
+		update = acp.StartToolCall(state.id, title, opts...)
 	}
 	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
@@ -333,7 +355,7 @@ func (t *toolCallTracker) interrupt(ctx context.Context, a *Agent, s *Session) e
 			continue
 		}
 		update := acp.UpdateToolCall(item.state.id,
-			func(call *acp.SessionToolCallUpdate) { call.Meta = toolNameMeta(item.state.name) },
+			withValidUpdateName(item.state.name),
 			acp.WithUpdateStatus(acp.ToolCallStatusFailed),
 			acp.WithUpdateContent([]acp.ToolCallContent{acp.ToolContent(acp.TextBlock("Tool call interrupted before a result was available; side effects may have occurred."))}),
 		)

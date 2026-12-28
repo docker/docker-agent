@@ -113,7 +113,7 @@ func TestExtractLocations(t *testing.T) {
 		{
 			name: "path with line",
 			args: map[string]any{"path": "/a.txt", "line": float64(42)},
-			want: []acpsdk.ToolCallLocation{{Path: "/a.txt", Line: new(42)}},
+			want: []acpsdk.ToolCallLocation{{Path: "/a.txt", Line: new(int64(42))}},
 		},
 		{name: "empty path ignored", args: map[string]any{"path": ""}, want: nil},
 		{name: "non-string path ignored", args: map[string]any{"path": 12}, want: nil},
@@ -230,22 +230,27 @@ func TestBuildToolCallComplete(t *testing.T) {
 			tc := update.ToolCallUpdate
 
 			assert.Equal(t, acpsdk.ToolCallId(tt.event.ToolCallID), tc.ToolCallId)
-			require.NotNil(t, tc.Status)
-			assert.Equal(t, tt.wantStatus, *tc.Status)
-			assert.Equal(t, map[string]any{"content": tt.event.Response}, tc.RawOutput)
+			status, ok := tc.Status.Value()
+			require.True(t, ok)
+			assert.Equal(t, tt.wantStatus, status)
+			rawOut, ok := tc.RawOutput.Value()
+			require.True(t, ok)
+			assert.JSONEq(t, `{"content":`+mustJSON(t, tt.event.Response)+`}`, string(rawOut))
 
+			contents, ok := tc.Content.Value()
+			require.True(t, ok)
 			if tt.wantDiff {
-				require.Len(t, tc.Content, 2)
-				require.NotNil(t, tc.Content[1].Diff)
-				assert.Equal(t, path, tc.Content[1].Diff.Path)
-				assert.Equal(t, "b", tc.Content[1].Diff.NewText)
-				require.NotNil(t, tc.Content[1].Diff.OldText)
-				assert.Equal(t, "a", *tc.Content[1].Diff.OldText)
+				require.Len(t, contents, 2)
+				require.NotNil(t, contents[1].Diff)
+				assert.Equal(t, path, contents[1].Diff.Path)
+				assert.Equal(t, "b", contents[1].Diff.NewText)
+				require.NotNil(t, contents[1].Diff.OldText)
+				assert.Equal(t, "a", *contents[1].Diff.OldText)
 			} else {
-				require.Len(t, tc.Content, 1)
-				require.NotNil(t, tc.Content[0].Content)
-				require.NotNil(t, tc.Content[0].Content.Content.Text)
-				assert.Equal(t, tt.event.Response, tc.Content[0].Content.Content.Text.Text)
+				require.Len(t, contents, 1)
+				require.NotNil(t, contents[0].Content)
+				require.NotNil(t, contents[0].Content.Content.Text)
+				assert.Equal(t, tt.event.Response, contents[0].Content.Content.Text.Text)
 			}
 		})
 	}
@@ -272,7 +277,7 @@ func TestBuildToolCallStart(t *testing.T) {
 		assert.Equal(t, "Read File: a.txt", tc.Title)
 		assert.Equal(t, acpsdk.ToolKindRead, tc.Kind)
 		assert.Equal(t, acpsdk.ToolCallStatusInProgress, tc.Status)
-		assert.Equal(t, map[string]any{"path": "a.txt"}, tc.RawInput)
+		assert.JSONEq(t, `{"path":"a.txt"}`, string(tc.RawInput))
 		assert.Equal(t, []acpsdk.ToolCallLocation{{Path: filepath.Join(wd, "a.txt")}}, tc.Locations)
 	})
 
@@ -304,18 +309,41 @@ func TestBuildToolCallUpdate(t *testing.T) {
 
 	update := buildToolCallUpdate(toolCall, tools.Tool{Name: "shell"}, acpsdk.ToolCallStatusPending, "")
 	assert.Equal(t, acpsdk.ToolCallId("call-1"), update.ToolCallId)
-	require.NotNil(t, update.Title)
-	assert.Equal(t, "shell: ls", *update.Title)
-	require.NotNil(t, update.Kind)
-	assert.Equal(t, acpsdk.ToolKindExecute, *update.Kind)
-	require.NotNil(t, update.Status)
-	assert.Equal(t, acpsdk.ToolCallStatusPending, *update.Status)
-	assert.Equal(t, map[string]any{"command": "ls"}, update.RawInput)
+	title, ok := update.Title.Value()
+	require.True(t, ok)
+	assert.Equal(t, "shell: ls", title)
+	kind, ok := update.Kind.Value()
+	require.True(t, ok)
+	assert.Equal(t, acpsdk.ToolKindExecute, kind)
+	status, ok := update.Status.Value()
+	require.True(t, ok)
+	assert.Equal(t, acpsdk.ToolCallStatusPending, status)
+	rawIn, ok := update.RawInput.Value()
+	require.True(t, ok)
+	assert.JSONEq(t, `{"command":"ls"}`, string(rawIn))
+	assert.True(t, update.Locations.IsUnset())
 
 	readOnly := tools.Tool{Name: "shell", Annotations: tools.ToolAnnotations{ReadOnlyHint: true}}
 	update = buildToolCallUpdate(toolCall, readOnly, acpsdk.ToolCallStatusCompleted, "")
-	require.NotNil(t, update.Kind)
-	assert.Equal(t, acpsdk.ToolKindExecute, *update.Kind)
+	kind, ok = update.Kind.Value()
+	require.True(t, ok)
+	assert.Equal(t, acpsdk.ToolKindExecute, kind)
+}
+
+func TestRawToolCallArguments(t *testing.T) {
+	t.Parallel()
+
+	verbatim := `{"z":9007199254740993,"a":1.0,"sci":1e3}`
+	assert.Equal(t, verbatim, string(rawToolCallArguments(verbatim)))
+	assert.Nil(t, rawToolCallArguments("null"))
+	assert.JSONEq(t, `{"raw":"not-json"}`, string(rawToolCallArguments("not-json")))
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(b)
 }
 
 func TestToolCallTitleDetail(t *testing.T) {
@@ -324,21 +352,20 @@ func TestToolCallTitleDetail(t *testing.T) {
 	shell := tools.Tool{Name: "shell", Annotations: tools.ToolAnnotations{Title: "Shell"}}
 	call := tools.ToolCall{ID: "c", Function: tools.FunctionCall{Name: "shell", Arguments: `{"cmd":"docker ps -a","path":"/tmp","content":"secret"}`}}
 	update := buildToolCallUpdate(call, shell, acpsdk.ToolCallStatusPending, "")
-	require.NotNil(t, update.Title)
-	assert.Equal(t, "Shell: docker ps -a", *update.Title)
+	assert.Equal(t, "Shell: docker ps -a", *update.Title.Ptr())
 
 	call.Function.Arguments = `{"cmd":"   "}`
 	update = buildToolCallUpdate(call, shell, acpsdk.ToolCallStatusPending, "")
-	assert.Equal(t, "Shell", *update.Title)
+	assert.Equal(t, "Shell", *update.Title.Ptr())
 
 	call.Function.Arguments = `{"cmd":"echo\nhello   there"}`
 	update = buildToolCallUpdate(call, shell, acpsdk.ToolCallStatusPending, "")
-	assert.Equal(t, "Shell: echo hello there", *update.Title)
+	assert.Equal(t, "Shell: echo hello there", *update.Title.Ptr())
 
 	long := strings.Repeat("a", 90)
 	call.Function.Arguments = `{"cmd":"` + long + `"}`
 	update = buildToolCallUpdate(call, shell, acpsdk.ToolCallStatusPending, "")
-	assert.Equal(t, "Shell: "+strings.Repeat("a", 79)+"…", *update.Title)
+	assert.Equal(t, "Shell: "+strings.Repeat("a", 79)+"…", *update.Title.Ptr())
 
 	write := tools.Tool{Name: "write_file", Annotations: tools.ToolAnnotations{Title: "Write"}}
 	writeCall := tools.ToolCall{ID: "w", Function: tools.FunctionCall{Name: "write_file", Arguments: `{"path":"a.txt","content":"secret"}`}}
@@ -348,7 +375,7 @@ func TestToolCallTitleDetail(t *testing.T) {
 	other := tools.Tool{Name: "custom", Annotations: tools.ToolAnnotations{Title: "Custom"}}
 	otherCall := tools.ToolCall{ID: "o", Function: tools.FunctionCall{Name: "custom", Arguments: `{"content":"secret"}`}}
 	update = buildToolCallUpdate(otherCall, other, acpsdk.ToolCallStatusPending, "")
-	assert.Equal(t, "Custom", *update.Title)
+	assert.Equal(t, "Custom", *update.Title.Ptr())
 }
 
 func TestIsTodoTool(t *testing.T) {
