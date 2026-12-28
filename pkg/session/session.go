@@ -407,6 +407,11 @@ type Session struct {
 	routed     bool
 	routeAgent string
 
+	// resumedAs is the copy that replaced this session when a persistent
+	// sub-session resumed. Background agents keep the pointer they started
+	// with, so sub-sessions they attach later move to the live copy.
+	resumedAs *Session
+
 	// ParentID indicates this is a sub-session created by task transfer.
 	// Sub-sessions are not persisted as standalone entries; they are embedded
 	// within the parent session's Messages array.
@@ -1189,10 +1194,15 @@ func (s *Session) AddSubSession(subSession *Session) {
 // its own events, so EmbeddedSubSessionCost skips it to avoid double
 // counting in per-session aggregations. A sub-session that is already
 // attached, such as a resumed persistent one, is replaced in place and
-// marked live.
+// marked live. On a session that ResumeCopy replaced, it adds to the
+// replacement.
 func (s *Session) AddLiveSubSession(subSession *Session) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.resumedAs != nil {
+		s.resumedAs.AddLiveSubSession(subSession)
+		return
+	}
 	if i := s.subSessionIndexLocked(subSession.ID); i >= 0 {
 		s.Messages[i].SubSession = subSession
 		s.Messages[i].liveAttached = true
@@ -2164,8 +2174,10 @@ func (s *Session) newID() string {
 // delegation, so they are reset before opts apply; an option that treats an
 // empty value as "unset" therefore cannot keep the old one. The copy is not
 // shared yet, so opts need no lock; attach it to replace s for readers.
+// Sub-sessions that background agents attach to s from now on go to the copy.
 func (s *Session) ResumeCopy(opts ...Opt) *Session {
 	c := s.Clone()
+	cloned := len(c.Messages)
 	c.handoffAgent = ""
 	c.allowAgentHandoffs = false
 	c.routed = false
@@ -2179,6 +2191,11 @@ func (s *Session) ResumeCopy(opts ...Opt) *Session {
 	for _, opt := range opts {
 		opt(c)
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	// Items attached while opts ran; s only grows while it is not running.
+	c.Messages = append(c.Messages, s.Messages[cloned:]...)
+	s.resumedAs = c
 	return c
 }
 

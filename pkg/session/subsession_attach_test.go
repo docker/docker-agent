@@ -96,6 +96,22 @@ func TestResumeCopy(t *testing.T) {
 	assert.Equal(t, SafetyPolicyStrict, s.ResumeCopy(WithSafetyPolicy(SafetyPolicyStrict)).GetSafetyPolicy())
 }
 
+func TestResumeCopy_LateSubSessionsReachLatestCopy(t *testing.T) {
+	t.Parallel()
+
+	orig := New(WithID("child"))
+	first := orig.ResumeCopy()
+	orig.AddLiveSubSession(costedChild("bg-1", 0.01))
+	second := first.ResumeCopy()
+	orig.AddLiveSubSession(costedChild("bg-2", 0.02))
+
+	assert.Empty(t, orig.Messages)
+	assert.Len(t, first.Messages, 1, "bg-1 arrived before the second resume")
+	require.Len(t, second.Messages, 2)
+	assert.Equal(t, "bg-1", second.Messages[0].SubSession.ID)
+	assert.Equal(t, "bg-2", second.Messages[1].SubSession.ID)
+}
+
 func TestLastAssistantMessageContentFrom(t *testing.T) {
 	t.Parallel()
 

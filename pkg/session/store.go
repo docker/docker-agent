@@ -1502,8 +1502,6 @@ func (s *SQLiteSessionStore) AddSubSession(ctx context.Context, parentSessionID 
 	if parentSessionID == "" || subSession.ID == "" {
 		return ErrEmptyID
 	}
-	snapshot := subSession.Clone()
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -1512,6 +1510,9 @@ func (s *SQLiteSessionStore) AddSubSession(ctx context.Context, parentSessionID 
 		_ = tx.Rollback()
 	}()
 
+	// Snapshot inside the transaction: a background agent attaches its
+	// sub-session before it stores it, so an earlier write is in this copy.
+	snapshot := subSession.Clone()
 	if err := s.saveSubSessionTx(ctx, tx, parentSessionID, snapshot); err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 )
 
 // answeringProvider replies "answer N" to the Nth call and records the
@@ -450,4 +452,81 @@ func TestTransferTask_ResumedChildMovesRestoredCostOffParent(t *testing.T) {
 	assert.Equal(t, []string{child.ID, parent.ID}, order[:2], "the child claims its cost before the parent drops it")
 	assert.InDelta(t, 0.05, costs[child.ID], 1e-9)
 	assert.InDelta(t, 0, costs[parent.ID], 1e-9)
+}
+
+func TestTransferTask_PersistentSessionKeepsLateBackgroundResult(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store := openSessionStore(t, filepath.Join(t.TempDir(), "sessions.db"))
+	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	helperProv := &delegationFuncProvider{
+		id: "test/mock-model",
+		fn: func(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+			close(started)
+			<-release
+			return answerStream("background answer"), nil
+		},
+	}
+	var calls atomic.Int32
+	designerProv := &delegationFuncProvider{
+		id: "test/mock-model",
+		fn: func(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
+			call := calls.Add(1)
+			if call == 2 {
+				// The background task finishes and is stored during the resumed transfer.
+				close(release)
+				<-finished
+			}
+			return answerStream(fmt.Sprintf("answer %d", call)), nil
+		},
+	}
+	helper := agent.New("helper", "Helper agent", agent.WithModel(helperProv))
+	designer := agent.New("designer", "Designer agent", agent.WithModel(designerProv), agent.WithPersistentSession(true))
+	root := agent.New("root", "Root agent", agent.WithModel(&mockProvider{id: "test/mock-model", stream: &mockStream{}}))
+	agent.WithSubAgents(helper)(designer)
+	agent.WithSubAgents(designer)(root)
+	rt, err := NewLocalRuntime(ctx, team.New(team.WithAgents(root, designer, helper)),
+		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store))
+	require.NoError(t, err)
+
+	parent := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
+	require.NoError(t, store.AddSession(ctx, parent))
+	require.False(t, transferTask(t, rt, parent, "draft the landing page").IsError)
+	child := subSessions(parent)[0]
+
+	var background *agenttool.RunResult
+	go func() {
+		defer close(finished)
+		background = rt.RunAgent(ctx, agenttool.RunParams{AgentName: "helper", Task: "collect assets", ParentSession: child})
+	}()
+	<-started
+	second := transferTask(t, rt, parent, "make the header blue")
+	require.False(t, second.IsError, second.Output)
+	<-finished
+	require.Empty(t, background.ErrMsg)
+	assert.Equal(t, "background answer", background.Result)
+
+	assertHistories := func(t *testing.T, parent *session.Session) {
+		t.Helper()
+		subs := subSessions(parent)
+		require.Len(t, subs, 1)
+		resumed := subs[0]
+		var answers []string
+		for _, m := range resumed.GetAllMessages() {
+			if m.Message.Role == chat.MessageRoleAssistant {
+				answers = append(answers, m.Message.Content)
+			}
+		}
+		assert.Equal(t, []string{"answer 1", "background answer", "answer 2"}, answers, "both histories must survive")
+		nested := subSessions(resumed)
+		require.Len(t, nested, 1, "the background result must reach the resumed session")
+		assert.Equal(t, "background answer", nested[0].GetLastAssistantMessageContent())
+	}
+	t.Run("in memory", func(t *testing.T) { assertHistories(t, parent) })
+	t.Run("after reload", func(t *testing.T) {
+		reloaded, err := store.GetSession(ctx, parent.ID)
+		require.NoError(t, err)
+		assertHistories(t, reloaded)
+	})
 }

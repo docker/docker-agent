@@ -57,8 +57,9 @@ func latestPersistentSubSession(parent *session.Session, agentName string) *sess
 // resumeSubSession returns a copy of prev that is ready to run cfg's task: it
 // has fresh settings derived from the parent and the agent, and the task as a
 // new user turn after the existing history. start is the index of that turn.
-// prev is attached to the parent and may have concurrent readers, so it is
-// left untouched.
+// prev is attached to the parent and may have concurrent readers, so its
+// settings are left untouched. Background agents that prev started attach
+// their results to the copy.
 func resumeSubSession(parent, prev *session.Session, cfg SubSessionConfig, childAgent *agent.Agent) (s *session.Session, start int) {
 	attachedFiles := parent.AttachedFilesSnapshot()
 	s = prev.ResumeCopy(subSessionOpts(parent, cfg, childAgent, attachedFiles)...)
