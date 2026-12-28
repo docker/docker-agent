@@ -1548,6 +1548,7 @@ func (a *App) NewSession() {
 	// escalation able to toggle back to its prior mode.
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
+	a.applyAgentLimits(sess)
 	a.session = sess
 	a.notifySessionChange(a.ctx(), sess)
 	// Clear first message so it won't be re-sent on re-init
@@ -2035,6 +2036,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel()
 		a.cancel = nil
 	}
+	a.applyAgentLimits(sess)
 	a.session = sess
 	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
@@ -2046,6 +2048,15 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 
 	// Reset and re-emit startup info so the sidebar shows agent/tools info
 	a.reEmitStartupInfo(ctx)
+}
+
+// applyAgentLimits gives a session the limits of the selected agent, not those
+// of a subagent that is still stopping. Call it before anything else can see
+// the session. A remote server applies its own.
+func (a *App) applyAgentLimits(sess *session.Session) {
+	if rt, ok := a.runtime.(interface{ SelectedAgent() *agent.Agent }); ok {
+		session.WithAgentLimits(rt.SelectedAgent())(sess)
+	}
 }
 
 // applySessionModelOverrides applies any stored model overrides from a loaded session.

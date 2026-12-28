@@ -900,7 +900,8 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 
 // InheritPersistedMetadata copies the metadata UpdateSession writes from src
 // onto s. A same-ID replacement cloned before those writes committed must not
-// persist its stale snapshot over them. Messages and identity stay put.
+// persist its stale snapshot over them. Messages, identity and the limits of the
+// current agent stay put.
 func (s *Session) InheritPersistedMetadata(src *Session) {
 	if s == nil || src == nil || s == src {
 		return
@@ -914,7 +915,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	hideToolResults := src.HideToolResults
 	workingDir := src.WorkingDir
 	sendUserMessage := src.SendUserMessage
-	maxIterations := src.MaxIterations
 	inputTokens := src.InputTokens
 	outputTokens := src.OutputTokens
 	cost := src.persistenceCostLocked()
@@ -937,7 +937,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.HideToolResults = hideToolResults
 	s.WorkingDir = workingDir
 	s.SendUserMessage = sendUserMessage
-	s.MaxIterations = maxIterations
 	// Starred is updated directly in the store (SetSessionStarred) rather than
 	// on the live session, so preserve the replacement's loaded value.
 	s.InputTokens = inputTokens
@@ -1572,6 +1571,20 @@ func WithMaxOldToolCallTokens(n int) Opt {
 func WithMaxToolResultTokens(n int) Opt {
 	return func(s *Session) {
 		s.MaxToolResultTokens = n
+	}
+}
+
+// WithAgentLimits applies the limits configured on the agent. Apply it to a
+// session loaded from a store too: the configuration may have changed, and
+// stores keep only MaxIterations.
+func WithAgentLimits(a *agent.Agent) Opt {
+	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.MaxIterations = a.MaxIterations()
+		s.MaxConsecutiveToolCalls = a.MaxConsecutiveToolCalls()
+		s.MaxOldToolCallTokens = a.MaxOldToolCallTokens()
+		s.MaxToolResultTokens = a.MaxToolResultTokens()
 	}
 }
 

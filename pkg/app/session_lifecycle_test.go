@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -249,4 +250,33 @@ func TestGenerateTitleKeepsOriginalSession(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, oldSession.ID, titleEvent.SessionID)
 	})
+}
+
+// delegatingRuntime is still in a subagent of the selected agent.
+type delegatingRuntime struct {
+	mockRuntime
+
+	selected, subagent *agent.Agent
+}
+
+func (r *delegatingRuntime) CurrentAgent() *agent.Agent  { return r.subagent }
+func (r *delegatingRuntime) SelectedAgent() *agent.Agent { return r.selected }
+
+func TestReplaceSessionUsesSelectedAgentLimits(t *testing.T) {
+	t.Parallel()
+	rt := &delegatingRuntime{
+		selected: agent.New("root", "", agent.WithMaxIterations(3), agent.WithMaxToolResultTokens(200)),
+		subagent: agent.New("child", "", agent.WithMaxIterations(7), agent.WithMaxToolResultTokens(700)),
+	}
+	app := &App{ctx: t.Context, runtime: rt, session: session.New(), events: make(chan tea.Msg, 1)}
+	notified := 0
+	WithOnSessionChange(func(_ context.Context, _ *App, sess *session.Session) {
+		notified++
+		assert.Equal(t, 3, sess.MaxIterations)
+		assert.Equal(t, 200, sess.MaxToolResultTokens)
+	})(app)
+
+	app.ReplaceSession(t.Context(), session.New(session.WithMaxIterations(50)))
+	app.NewSession()
+	assert.Equal(t, 2, notified)
 }
