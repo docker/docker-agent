@@ -136,6 +136,11 @@ Configuration changes require an idle session: running, queued, or draining fore
 
 ACP advertises supported commands when a session is created or resumed, at turn start, and when agent information changes. Discovery reads command metadata only; it does not start tools or expand command instructions.
 
+The command list for a new session is held back until the `session/new` response
+is sent. If the lists held for pending sessions would exceed 1 MiB in total, the
+new one is dropped; ACP advertises the list again at the start of the next model
+turn.
+
 | Command | Behavior |
 | --- | --- |
 | `/compact [instructions]` | Runs manual compaction of the root session using the existing runtime hooks and persistence. Reports applied, skipped, or failed rather than starting an ordinary model turn. |
