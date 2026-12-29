@@ -13,6 +13,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/app"
 	chatmsg "github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/animation"
@@ -88,15 +89,14 @@ func frozenClockRoot(tb testing.TB, width, height int) (*appModel, time.Duration
 // and chat page so deterministic tests can advance their animations together.
 func harnessRoot(tb testing.TB, width, height int, ar *animation.Runtime) (*appModel, time.Duration, runtime.MemStats) {
 	tb.Helper()
-	if setter, ok := tb.(interface{ Setenv(key, value string) }); ok {
-		home := tb.TempDir()
-		setter.Setenv("HOME", home)
-		setter.Setenv("USERPROFILE", home)
-	}
 	started := time.Now()
 	sess := &session.Session{ID: "profile", Title: "profile"}
 	a := app.New(tb.Context(), stubRuntime{}, sess)
-	m := New(tb.Context(), nil, a, "", func() {}, WithHideSidebar()).(*appModel)
+	hist, err := history.NewAtDir(tb.TempDir())
+	if err != nil {
+		tb.Fatalf("create isolated test history: %v", err)
+	}
+	m := New(tb.Context(), nil, a, "", func() {}, WithHideSidebar(), withNoTabPersistence(), withHistory(hist)).(*appModel)
 	if ar != nil {
 		m.ar = ar
 		m.tabBar = tabbar.New(ar, userconfig.Get().GetTabTitleMaxLength())

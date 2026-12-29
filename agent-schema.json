@@ -224,7 +224,7 @@
       "properties": {
         "provider": {
           "type": "string",
-          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, synap402, martllm, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, droprouter, nodecode, scrokroad, airub, inference, fluence, bf16, niceai, hopscotch, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
+          "description": "The underlying provider type. Defaults to \"openai\" when not set. Supported values: openai, anthropic, google, amazon-bedrock, dmr, and any built-in alias (requesty, openrouter, opper, runcrate, api-route, lunaroute, orcarouter, atlascloud, popnow, synap402, martllm, cloudgpu, obscurify, hopbase, straitly, morse, uncensoredlabs, trustedrouter, lunomi, droprouter, nodecode, scrokroad, airub, inference, fluence, gmicloud, bf16, niceai, hopscotch, sidehop, azure, xai, ollama, mistral, baseten, daoxe, ovhcloud, groq, fireworks-ai, deepseek, cerebras, togetherai, huggingface, moonshotai, vercel, cloudflare-workers-ai, cloudflare-ai-gateway, nvidia, github-copilot, chatgpt, opencode, opencode-go, etc.).",
           "examples": [
             "openai",
             "anthropic",
@@ -2535,7 +2535,7 @@
         },
         "timeout": {
           "type": "integer",
-          "description": "HTTP timeout in seconds (valid for type 'fetch', 'api', and 'openapi'). Defaults to 30 seconds when omitted.",
+          "description": "HTTP timeout in seconds (valid for type 'fetch', 'api', 'openapi', and 'a2a'). Defaults to 30 seconds when omitted. For 'a2a', it limits how long the agent may send nothing during a call.",
           "minimum": 1
         },
         "max_output_bytes": {

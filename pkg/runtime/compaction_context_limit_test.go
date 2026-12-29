@@ -126,8 +126,8 @@ func TestCompactionContextLimit_ModelLevelContextWindow(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("not in catalogue")}))
 	require.NoError(t, err)
 
-	assert.Equal(t, int64(128_000), rt.compactionContextLimit(t.Context(), root))
-	assert.Equal(t, int64(128_000), rt.resolveContextLimit(t.Context(), prov, prov.ID()))
+	assert.Equal(t, int64(128_000), rt.compaction.contextLimit(t.Context(), root))
+	assert.Equal(t, int64(128_000), rt.compaction.resolveContextLimit(t.Context(), prov, prov.ID()))
 }
 
 // TestProviderContextLimit_NilProvider verifies the helper handles a
@@ -173,7 +173,7 @@ func TestCompactionContextLimit_FallsBackToProviderOpts(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("not in catalogue")}))
 	require.NoError(t, err)
 
-	got := rt.compactionContextLimit(t.Context(), root)
+	got := rt.compaction.contextLimit(t.Context(), root)
 	assert.Equal(t, int64(32768), got,
 		"context limit must fall back to provider_opts.context_size when models.dev has no entry")
 }
@@ -196,7 +196,7 @@ func TestCompactionContextLimit_IgnoresProviderOptsOutsideDMR(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStoreWithLimit{limit: 200_000}))
 	require.NoError(t, err)
 
-	got := rt.compactionContextLimit(t.Context(), root)
+	got := rt.compaction.contextLimit(t.Context(), root)
 	assert.Equal(t, int64(200_000), got,
 		"provider_opts.context_size must not set the window for a non-DMR provider")
 }
@@ -214,7 +214,7 @@ func TestCompactionContextLimit_FallsBackToCatalogue(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStoreWithLimit{limit: 200_000}))
 	require.NoError(t, err)
 
-	got := rt.compactionContextLimit(t.Context(), root)
+	got := rt.compaction.contextLimit(t.Context(), root)
 	assert.Equal(t, int64(200_000), got)
 }
 
@@ -232,7 +232,7 @@ func TestCompactionContextLimit_NoSourcesYieldsZero(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	got := rt.compactionContextLimit(t.Context(), root)
+	got := rt.compaction.contextLimit(t.Context(), root)
 	assert.Equal(t, int64(0), got)
 }
 
@@ -254,7 +254,7 @@ func TestCompactionContextLimit_UsesCompactionModel(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("not in catalogue")}))
 	require.NoError(t, err)
 
-	got := rt.compactionContextLimit(t.Context(), root)
+	got := rt.compaction.contextLimit(t.Context(), root)
 	assert.Equal(t, int64(16_000), got,
 		"context limit must resolve from the dedicated compaction model, not the primary")
 }
@@ -276,7 +276,7 @@ func TestEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("x")}))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(200_000), rt.effectiveContextLimit(t.Context(), root, 200_000))
+		assert.Equal(t, int64(200_000), rt.compaction.effectiveContextLimit(t.Context(), root, 200_000))
 	})
 
 	t.Run("smaller compaction model caps the trigger", func(t *testing.T) {
@@ -288,7 +288,7 @@ func TestEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("x")}))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(16_000), rt.effectiveContextLimit(t.Context(), root, 200_000))
+		assert.Equal(t, int64(16_000), rt.compaction.effectiveContextLimit(t.Context(), root, 200_000))
 	})
 
 	t.Run("larger compaction model leaves the primary trigger", func(t *testing.T) {
@@ -300,8 +300,8 @@ func TestEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("x")}))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(200_000), rt.effectiveContextLimit(t.Context(), root, 200_000))
-		assert.False(t, compactionCaps(200_000, rt.compactionContextLimit(t.Context(), root)))
+		assert.Equal(t, int64(200_000), rt.compaction.effectiveContextLimit(t.Context(), root, 200_000))
+		assert.False(t, compactionCaps(200_000, rt.compaction.contextLimit(t.Context(), root)))
 	})
 
 	t.Run("unresolvable primary uses the compaction model limit", func(t *testing.T) {
@@ -316,7 +316,7 @@ func TestEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(errorModelStore{err: errors.New("x")}))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(16_000), rt.effectiveContextLimit(t.Context(), root, 0))
+		assert.Equal(t, int64(16_000), rt.compaction.effectiveContextLimit(t.Context(), root, 0))
 	})
 
 	t.Run("unresolvable compaction limit falls back to primary", func(t *testing.T) {
@@ -328,7 +328,7 @@ func TestEffectiveContextLimit(t *testing.T) {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 		require.NoError(t, err)
 
-		assert.Equal(t, int64(200_000), rt.effectiveContextLimit(t.Context(), root, 200_000))
+		assert.Equal(t, int64(200_000), rt.compaction.effectiveContextLimit(t.Context(), root, 200_000))
 	})
 }
 
@@ -341,7 +341,7 @@ func TestContextWindowCapacityDrivesCompactionThresholds(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(errorModelStore{}))
 	require.NoError(t, err)
 
-	limit := rt.effectiveContextLimit(t.Context(), root, rt.resolveContextLimit(t.Context(), prov, prov.ID()))
+	limit := rt.compaction.effectiveContextLimit(t.Context(), root, rt.compaction.resolveContextLimit(t.Context(), prov, prov.ID()))
 	require.Equal(t, window, limit, "context_window is the capacity the thresholds apply to")
 
 	assert.False(t, compaction.ShouldCompact(89_999, 0, 0, limit, compaction.DefaultThreshold))
@@ -364,11 +364,11 @@ func TestContextWindowSmallerCompactionModelCapsTrigger(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(errorModelStore{}))
 	require.NoError(t, err)
 
-	primaryLimit := rt.resolveContextLimit(t.Context(), primary, primary.ID())
+	primaryLimit := rt.compaction.resolveContextLimit(t.Context(), primary, primary.ID())
 	require.Equal(t, primaryWindow, primaryLimit)
 
-	effective := rt.effectiveContextLimit(t.Context(), root, primaryLimit)
-	assert.Equal(t, compactionWindow, rt.compactionContextLimit(t.Context(), root), "summary model window")
+	effective := rt.compaction.effectiveContextLimit(t.Context(), root, primaryLimit)
+	assert.Equal(t, compactionWindow, rt.compaction.contextLimit(t.Context(), root), "summary model window")
 	assert.Equal(t, compactionWindow, effective, "the smaller compaction window caps the limit")
 
 	const usage = int64(30_000) // 0.9 of 200k is 180k; 0.9 of 32k is 28.8k
@@ -377,7 +377,7 @@ func TestContextWindowSmallerCompactionModelCapsTrigger(t *testing.T) {
 	assert.True(t, compaction.ShouldCompact(usage, 0, 0, effective, compaction.DefaultThreshold),
 		"the capped limit must drive the trigger")
 
-	model, primaryCap, compactionCap := rt.compactionCapAttribution(t.Context(), root, primary.ID())
+	model, primaryCap, compactionCap := rt.compaction.capAttribution(t.Context(), root, primary.ID())
 	assert.Equal(t, "dmr/ai/qwen3", model)
 	assert.Equal(t, primaryWindow, primaryCap)
 	assert.Equal(t, compactionWindow, compactionCap)

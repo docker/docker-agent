@@ -1647,7 +1647,9 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		// or route anymore. Attached runtimes' sinks belong to their embedder
 		// (pkg/app) and outlive this session, so they are left alone.
 		if sessionRuntime.done == nil {
-			sessionRuntime.runtime.OnElicitationRequest(nil)
+			if sub, ok := sessionRuntime.runtime.(runtime.ElicitationRequestSubscriber); ok {
+				sub.OnElicitationRequest(nil)
+			}
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
 		}
 		if sessionRuntime.cancel != nil {
@@ -1868,7 +1870,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 		sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
 	}
 
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 		undoModelOverride(context.WithoutCancel(ctx))
 		runtimeSession.unlockStream(sm, sessionID)
 		cancel()
@@ -2037,7 +2039,7 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 			}
 		}
 		if applyCommit != nil {
-			if err := sm.sessionStore.UpdateSession(ctx, rt.session); err != nil {
+			if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, rt.session, false); err != nil {
 				if rollback != nil {
 					rollback()
 				}
@@ -2192,7 +2194,7 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 	recalled := session.UserMessage(msg.Content, msg.MultiContent...)
 	recalled.Message.Recall = msg.Recall
 	sess.AddMessage(recalled)
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 		rt.modelSwitch.Unlock()
 		rt.unlockStream(sm, sessionID)
 		runCancel()
@@ -2276,7 +2278,7 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 		return err
 	}
 	sess.ToggleYolo()
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 // SetSessionSafetyPolicy updates the SafetyPolicy for a session.
@@ -2306,7 +2308,7 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		return err
 	}
 	sess.SetSafetyPolicy(policy)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 // UpdateSessionPermissions updates the permissions for a session.
@@ -2334,7 +2336,7 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 		return err
 	}
 	sess.SetPermissions(perms)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 func (sm *SessionManager) persistActiveSession(ctx context.Context, sessionID string, rt *activeRuntimes, sess *session.Session) error {
@@ -2356,7 +2358,7 @@ func (sm *SessionManager) updateActiveSession(ctx context.Context, sessionID str
 	if update != nil {
 		update()
 	}
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 		if rollback != nil {
 			rollback()
 		}
@@ -2521,10 +2523,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		return nil, nil, nil, err
 	}
 	currentAgent = agt.Name()
-	session.WithMaxIterations(agt.MaxIterations())(sess)
-	sess.MaxConsecutiveToolCalls = agt.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = agt.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = agt.MaxToolResultTokens()
+	session.WithAgentLimits(agt)(sess)
 
 	// Select (but do not yet commit) the author-declared safety default:
 	// the selected agent's safety first, then the config-wide
@@ -2601,7 +2600,9 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 	// creating the log if this session was never attached with
 	// RegisterEventSource) and answerable through the existing elicitation
 	// route (#3584).
-	run.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	if sub, ok := run.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	}
 	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
 
 	// Apply any stored per-agent model overrides so that a session
@@ -2656,7 +2657,7 @@ func (sm *SessionManager) applyAuthorSafetyDefault(ctx context.Context, sess *se
 	// Persist so the default survives resumes after this process exits.
 	// RunSession persists the session again right after building the
 	// runtime, so a failure here is logged rather than failing the run.
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 		slog.WarnContext(ctx, "failed to persist author-declared safety default",
 			"session_id", sess.ID, "safety_policy", string(policy), "err", err)
 	}
@@ -3120,7 +3121,7 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 	updatedSess.Origin = sess.Origin
 	updatedSess.SetAgentModelOverride(agentName, modelRef)
 
-	if err := sm.sessionStore.UpdateSession(ctx, updatedSess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, updatedSess, false); err != nil {
 		rollback := prevOverride
 		if !hadOverride {
 			rollback = ""

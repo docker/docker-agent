@@ -1454,3 +1454,38 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 		}
 	}
 }
+
+func TestCallSaverAndResumeGrantPreserveStarredHostAndToolsetState(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	sess := session.New(session.WithOrigin(session.OriginAGUI), session.WithUserMessage("hi"))
+	sess.SetAttribute("daw.host", "host-value")
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	preTurn := sess.Clone()
+	preTurn.ClearDirtyState()
+
+	// Concurrent star + slash-command toolset update land on DB after preTurn was cloned.
+	require.NoError(t, store.SetSessionStarred(ctx, sess.ID, true))
+	require.NoError(t, store.(session.ToolsetAttributeUpdater).UpdateAgentToolsetAttributes(
+		ctx, sess.ID, sess.Origin, "root", map[string]string{
+			session.ToolsetAttributeKey("root", "deferred"): `[{"name":"slash_tool"}]`,
+		},
+	))
+
+	srv := &server{store: store}
+	save := srv.callSaver(ctx, preTurn)
+	require.NoError(t, save([]callRecord{{Wire: "wire-1", Agent: "root", ID: "id-1", Frontend: true}}))
+
+	afterCallSaver, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.True(t, afterCallSaver.Starred)
+	assert.Equal(t, "host-value", afterCallSaver.Attributes["daw.host"])
+	assert.Contains(t, afterCallSaver.Attributes[session.ToolsetAttributeKey("root", "deferred")], "slash_tool")
+	assert.Contains(t, afterCallSaver.Attributes[callsAttribute], "wire-1")
+}

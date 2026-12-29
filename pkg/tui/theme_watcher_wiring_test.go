@@ -59,10 +59,10 @@ func (f *fakeThemeWatcher) Run(ctx context.Context, themeRef string, ready func(
 
 func setupThemeWatcher(t *testing.T, m *appModel) *fakeThemeWatcher {
 	t.Helper()
-	m.themeCtx, m.cancelThemes = context.WithCancel(t.Context())
+	m.theme.init(t.Context())
 	t.Cleanup(m.cleanupManagedResources)
 	fw := &fakeThemeWatcher{runs: make(chan themeWatchRun, 10)}
-	m.themeWatcher = fw
+	m.theme.watcher = fw
 	return fw
 }
 
@@ -179,7 +179,7 @@ func TestWatchCurrentTheme_ParentCancellation(t *testing.T) {
 	fw := setupThemeWatcher(t, m)
 	parent, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	m.themeCtx = parent
+	m.theme.init(parent)
 	m.watchCurrentTheme()
 	run := nextThemeWatchRun(t, fw)
 
@@ -200,7 +200,7 @@ func TestHandleThemeFileChanged_IgnoresPreviousTheme(t *testing.T) {
 
 func TestSendThemeChange_CancelWithoutReceiver(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		m := &appModel{themeChanges: make(chan messages.ThemeFileChangedMsg)}
+		m := &appModel{theme: themeController{changes: make(chan messages.ThemeFileChangedMsg)}}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		done := make(chan struct{})
@@ -221,7 +221,7 @@ func TestSendThemeChange_CancelWithoutReceiver(t *testing.T) {
 
 func TestWaitForThemeChange_Cancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
-	m := &appModel{themeCtx: ctx, themeChanges: make(chan messages.ThemeFileChangedMsg)}
+	m := &appModel{theme: themeController{ctx: ctx, changes: make(chan messages.ThemeFileChangedMsg)}}
 	cmd := m.waitForThemeChange()
 	cancel()
 	assert.Nil(t, cmd())
@@ -231,8 +231,8 @@ func TestThemeChange_RearmsAfterIgnoredOrInvalidTheme(t *testing.T) {
 	for _, ref := range []string{"user:previous-theme", "user:missing"} {
 		t.Run(ref, func(t *testing.T) {
 			m, _ := newTestModel(t)
-			m.themeCtx = t.Context()
-			m.themeChanges = make(chan messages.ThemeFileChangedMsg)
+			m.theme.ctx = t.Context()
+			m.theme.changes = make(chan messages.ThemeFileChangedMsg)
 			if ref == "user:missing" {
 				previous := styles.CurrentTheme()
 				styles.ApplyTheme(&styles.Theme{Ref: ref})
@@ -331,7 +331,7 @@ func TestWatchCurrentTheme_JoinsPreviousRun(t *testing.T) {
 func TestCleanupManagedResources_UnblocksThemeNotification(t *testing.T) {
 	m, _ := newTestModel(t)
 	fw := setupThemeWatcher(t, m)
-	m.themeChanges = make(chan messages.ThemeFileChangedMsg)
+	m.theme.changes = make(chan messages.ThemeFileChangedMsg)
 	fw.notify = m.sendThemeChange
 	m.watchCurrentTheme()
 	run := nextThemeWatchRun(t, fw)

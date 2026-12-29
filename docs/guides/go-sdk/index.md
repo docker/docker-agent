@@ -278,7 +278,36 @@ case ev.Elicitation != nil:
         map[string]any{"token": token}, ev.Elicitation.ElicitationID)
 ```
 
-For anything beyond that, call `chat.Runtime()` to access the underlying `runtime.Runtime` directly.
+For anything beyond that, call `chat.Runtime()` to access the underlying `runtime.Runtime` directly. Local-only event subscriptions (`OnElicitationRequest` and `OnToolsChanged`) live on optional capability interfaces rather than `runtime.Runtime`, so check them with type assertions before registering handlers.
+
+Note that `OnElicitationRequest` is invoked for every elicitation request, while `ForwardElicitation` also delivers a copy on the `Send` stream as `ev.Elicitation`. When using both paths, deduplicate by `ElicitationID` so the same request is only handled once:
+
+```go
+var seenElicitations sync.Map
+
+handleElicitation := func(req *dagentruntime.ElicitationRequestEvent) {
+    if _, dup := seenElicitations.LoadOrStore(req.ElicitationID, struct{}{}); dup {
+        return
+    }
+    // prompt the user and answer with chat.RespondToElicitation(..., req.ElicitationID)
+}
+
+rt := chat.Runtime()
+if sub, ok := rt.(dagentruntime.ElicitationRequestSubscriber); ok {
+    sub.OnElicitationRequest(func(ev dagentruntime.Event) {
+        if req, ok := ev.(*dagentruntime.ElicitationRequestEvent); ok {
+            handleElicitation(req)
+        }
+    })
+}
+if sub, ok := rt.(dagentruntime.ToolsChangedSubscriber); ok {
+    sub.OnToolsChanged(func(ev dagentruntime.Event) {
+        // handle dynamic toolset updates
+    })
+}
+```
+
+Call the same `handleElicitation(ev.Elicitation)` from the `case ev.Elicitation != nil:` branch of your `Send` loop when `ForwardElicitation` is enabled.
 
 > [!WARNING]
 > **Breaking change: `Runtime.ResumeElicitation` (#3584)**
@@ -291,11 +320,12 @@ For anything beyond that, call `chat.Runtime()` to access the underlying `runtim
 > still works and falls back to resolving the sole pending request.
 >
 > If you implement your own `runtime.Runtime` (rather than embedding
-> `runtime.LocalRuntime`/`remote.Runtime`), you do need to update your
-> method's signature to match, and also add an `OnElicitationRequest(handler
-> func(runtime.Event))` method (a no-op is fine if your runtime never raises
-> elicitations) — both are required interface methods, matching the existing
-> no-op-able pattern already used by `OnToolsChanged`/`OnBackgroundEvent`.
+> `runtime.LocalRuntime`/`remote.Runtime`), `ResumeElicitation` (with the
+> variadic `elicitationID ...string` signature) and `OnBackgroundEvent` remain
+> required interface methods. `OnElicitationRequest` and `OnToolsChanged` are
+> optional capabilities (`runtime.ElicitationRequestSubscriber` and
+> `runtime.ToolsChangedSubscriber`) and do not need to be implemented unless
+> your runtime supports them.
 
 ### Experimental MCP Apps
 

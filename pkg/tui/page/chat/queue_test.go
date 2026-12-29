@@ -18,7 +18,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
@@ -80,14 +79,6 @@ func (queueTestRuntime) ResumeElicitation(context.Context, tools.ElicitationActi
 func (queueTestRuntime) SessionStore() session.Store { return nil }
 func (queueTestRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (queueTestRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (queueTestRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (queueTestRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (queueTestRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return nil
@@ -100,10 +91,9 @@ func (queueTestRuntime) ExecuteMCPPrompt(context.Context, string, map[string]str
 func (queueTestRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
-func (queueTestRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
-func (queueTestRuntime) Steer(context.Context, runtime.QueuedMessage) error     { return nil }
-func (queueTestRuntime) FollowUp(context.Context, runtime.QueuedMessage) error  { return nil }
-func (queueTestRuntime) SetAgentModel(context.Context, string, string) error    { return nil }
+func (queueTestRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
+func (queueTestRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
+func (queueTestRuntime) SetAgentModel(context.Context, string, string) error   { return nil }
 func (queueTestRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
 	return "", runtime.ErrUnsupported
 }
@@ -113,9 +103,7 @@ func (queueTestRuntime) SetAgentThinkingLevel(context.Context, string, effort.Le
 }
 func (queueTestRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
 func (queueTestRuntime) SupportsModelSwitching() bool                               { return false }
-func (queueTestRuntime) OnToolsChanged(func(runtime.Event))                         {}
 func (queueTestRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (queueTestRuntime) OnElicitationRequest(func(runtime.Event))                   {}
 func (queueTestRuntime) QueueStatus() runtime.QueueStatus                           { return runtime.QueueStatus{} }
 
 func (queueTestRuntime) TogglePause(context.Context) (bool, error) { return false, nil }
@@ -906,10 +894,6 @@ func (r *skillDispatchRuntime) ReadSkillContent(ctx context.Context, sess *sessi
 		return "", nil
 	}
 	return st.ReadSkillContent(ctx, name, tools.NopRuntime{})
-}
-
-func (queueTestRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }
 
 func TestHandleSendMsg_BypassQueueExecutesWhileWorking(t *testing.T) {

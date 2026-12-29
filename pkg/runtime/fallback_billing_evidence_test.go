@@ -100,7 +100,7 @@ func TestFallbackBillingRuntimeEvidence(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
 			var hookCost *float64
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-hop-cost", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-hop-cost", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 				hookCost = in.Cost
 				return nil, nil
 			}))

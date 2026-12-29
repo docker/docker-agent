@@ -42,13 +42,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/messages"
 )
 
-type activeTitleJob struct {
-	cancel   context.CancelFunc
-	showSpin bool
-	manual   bool
-	version  int64
-}
-
 type App struct {
 	operation atomic.Uint64
 	ctx       func() context.Context
@@ -67,8 +60,8 @@ type App struct {
 	exitAfterFirstResponse bool                        // Exit TUI after first assistant response completes
 	readOnly               bool                        // When true, no new messages can be sent to the LLM
 	titleGen               sessiontitle.Source         // Title generator for local runtime (nil for remote)
-	titleMu                sync.Mutex                  // Guards job replacement and title commits
-	titleJobs              map[string]*activeTitleJob  // Active local title generation/refinement jobs by session ID
+	titleCommitMu          sync.Mutex                  // Serializes title job registration and explicit renames with generated title commits and retirement
+	titleJobs              sessiontitle.Coordinator    // Active local title generation/refinement jobs by session ID
 	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
 	streamGuardMu          sync.RWMutex
 	streamGuard            sync.Locker                                   // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
@@ -239,9 +232,11 @@ func (a *App) Start(ctx context.Context) {
 
 		// Subscribe to tool list changes so the sidebar updates immediately
 		// when an MCP server adds or removes tools (outside of a RunStream).
-		a.runtime.OnToolsChanged(func(event runtime.Event) {
-			a.sendEvent(ctx, event)
-		})
+		if sub, ok := a.runtime.(runtime.ToolsChangedSubscriber); ok {
+			sub.OnToolsChanged(func(event runtime.Event) {
+				a.sendEvent(ctx, event)
+			})
+		}
 
 		// Forward events surfaced from detached background work (token usage
 		// from background agent tasks) so the sidebar and agent inspector can
@@ -275,17 +270,18 @@ func (a *App) Start(ctx context.Context) {
 		// don't mirror it (remote.Runtime, whose OnElicitationRequest below is
 		// a no-op) deliver elicitations only through that RunStream copy,
 		// which those loops forward unfiltered (#3584 review).
-		if contextual, ok := a.runtime.(interface {
+		switch rt := a.runtime.(type) {
+		case interface {
 			OnElicitationRequestWithContext(handler func(context.Context, runtime.Event))
-		}); ok {
-			contextual.OnElicitationRequestWithContext(func(origin context.Context, event runtime.Event) {
+		}:
+			rt.OnElicitationRequestWithContext(func(origin context.Context, event runtime.Event) {
 				if origin == nil {
 					origin = ctx
 				}
 				a.sendEvent(origin, event)
 			})
-		} else {
-			a.runtime.OnElicitationRequest(func(event runtime.Event) { a.sendEvent(ctx, event) })
+		case runtime.ElicitationRequestSubscriber:
+			rt.OnElicitationRequest(func(event runtime.Event) { a.sendEvent(ctx, event) })
 		}
 	})
 }
@@ -408,7 +404,11 @@ func (a *App) CurrentAgentCommands(ctx context.Context) types.Commands {
 
 // CurrentAgentSkills returns the available skills if skills are enabled for the current agent.
 func (a *App) CurrentAgentSkills(ctx context.Context) []skills.Skill {
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return nil
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return nil
 	}
@@ -429,7 +429,11 @@ func (a *App) resolveSkillCommandForSession(ctx context.Context, sess *session.S
 		return "", nil
 	}
 
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return "", nil
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return "", nil
 	}
@@ -454,7 +458,7 @@ func (a *App) resolveSkillCommandForSession(ctx context.Context, sess *session.S
 		// no way to raise an approval prompt here. Each refusal is inlined in
 		// the content the agent receives, and the agent can still run the
 		// command itself through its own (gated) shell tool.
-		content, err := a.runtime.ReadSkillContent(ctx, sess, skill.Name)
+		content, err := sr.ReadSkillContent(ctx, sess, skill.Name)
 		if err != nil {
 			return "", fmt.Errorf("reading skill %q: %w", skill.Name, err)
 		}
@@ -476,7 +480,11 @@ func (a *App) SkillCommandFork(ctx context.Context, input string) (skillName, ta
 		return "", "", false
 	}
 
-	st := a.runtime.CurrentAgentSkillsToolset()
+	sr, ok := a.runtime.(runtime.SkillsRuntime)
+	if !ok {
+		return "", "", false
+	}
+	st := sr.CurrentAgentSkillsToolset()
 	if st == nil {
 		return "", "", false
 	}
@@ -517,10 +525,18 @@ func (a *App) RunSkillFork(ctx context.Context, cancel context.CancelFunc, skill
 		var failed atomic.Bool
 		go func() {
 			defer close(events)
-			result, err := a.runtime.RunSkillFork(ctx, sess, skillstool.RunSkillArgs{
-				Name: skillName,
-				Task: task,
-			}, runtime.NewChannelSink(events))
+			var (
+				result *tools.ToolCallResult
+				err    error
+			)
+			if sr, ok := a.runtime.(runtime.SkillsRuntime); ok {
+				result, err = sr.RunSkillFork(ctx, sess, skillstool.RunSkillArgs{
+					Name: skillName,
+					Task: task,
+				}, runtime.NewChannelSink(events))
+			} else {
+				err = runtime.ErrUnsupported
+			}
 			switch {
 			case errors.Is(err, runtime.ErrUnsupported):
 				slog.WarnContext(ctx, "Runtime does not support fork-mode skills; skill not executed", "skill", skillName)
@@ -986,7 +1002,7 @@ func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session,
 		}
 
 		a.sendEvent(ctx, event)
-		if isRootStart && a.titleGen != nil && !a.hasActiveSpinnerTitleJob(sess.ID) && sess.TitleSnapshot() == "" {
+		if isRootStart && a.titleGen != nil && !a.titleJobs.HasSpinner(sess.ID) && sess.TitleSnapshot() == "" {
 			a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
 		}
 	}
@@ -1553,6 +1569,7 @@ func (a *App) NewSession() {
 	// escalation able to toggle back to its prior mode.
 	sess := session.New(opts...)
 	sess.PriorSafetyPolicy = priorPolicy
+	a.applyAgentLimits(sess)
 	a.session = sess
 	a.notifySessionChange(a.ctx(), sess)
 	// Clear first message so it won't be re-sent on re-init
@@ -1733,7 +1750,7 @@ func (a *App) DropAttachedFile(ctx context.Context, path string) (string, error)
 		return "", fmt.Errorf("file is not attached to this session: %s", resolved)
 	}
 	if store := a.runtime.SessionStore(); store != nil {
-		if err := store.UpdateSession(ctx, sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, store, sess, false); err != nil {
 			slog.WarnContext(ctx, "Failed to sync session store after dropping attachment", "session_id", sess.ID, "path", resolved, "error", err)
 		}
 	}
@@ -1775,7 +1792,10 @@ func resolveAttachedFile(attached []string, path string) (string, error) {
 // Returns nil if no permissions are configured at either level.
 func (a *App) PermissionsInfo() *runtime.PermissionsInfo {
 	// Get team-level permissions from runtime
-	teamPerms := a.runtime.PermissionsInfo()
+	var teamPerms *runtime.PermissionsInfo
+	if pp, ok := a.runtime.(runtime.PermissionsProvider); ok {
+		teamPerms = pp.PermissionsInfo()
+	}
 
 	// Get session-level permissions
 	var sessionPerms *runtime.PermissionsInfo
@@ -1846,7 +1866,7 @@ func (a *App) SetCurrentAgentModel(ctx context.Context, modelRef string) error {
 
 	// Persist the session
 	if store := a.runtime.SessionStore(); store != nil {
-		if err := store.UpdateSession(ctx, a.session); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, store, a.session, false); err != nil {
 			return fmt.Errorf("failed to persist model override: %w", err)
 		}
 		overrides, _ := a.session.ModelStateSnapshot()
@@ -2040,6 +2060,7 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 		a.cancel()
 		a.cancel = nil
 	}
+	a.applyAgentLimits(sess)
 	a.session = sess
 	a.notifySessionChange(ctx, sess)
 	// Clear first message so it won't be re-sent on re-init
@@ -2051,6 +2072,15 @@ func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
 
 	// Reset and re-emit startup info so the sidebar shows agent/tools info
 	a.reEmitStartupInfo(ctx)
+}
+
+// applyAgentLimits gives a session the limits of the selected agent, not those
+// of a subagent that is still stopping. Call it before anything else can see
+// the session. A remote server applies its own.
+func (a *App) applyAgentLimits(sess *session.Session) {
+	if rt, ok := a.runtime.(interface{ SelectedAgent() *agent.Agent }); ok {
+		session.WithAgentLimits(rt.SelectedAgent())(sess)
+	}
 }
 
 // applySessionModelOverrides applies any stored model overrides from a loaded session.
@@ -2186,7 +2216,7 @@ func (a *App) ExportHTML(ctx context.Context, filename string) (string, error) {
 }
 
 // ErrTitleGenerating is returned when attempting to set a title while generation is in progress.
-var ErrTitleGenerating = errors.New("title generation in progress, please wait")
+var ErrTitleGenerating = sessiontitle.ErrTitleGenerating
 
 // UpdateSessionTitle updates the current session's title and persists it.
 // It works with both local and remote runtimes, and supersedes any in-flight
@@ -2199,18 +2229,14 @@ func (a *App) UpdateSessionTitle(ctx context.Context, title string) error {
 
 	// Persist BEFORE cancelling any in-flight job so a failed save never strands
 	// a running initial title spinner without a completion event.
-	a.titleMu.Lock()
+	a.titleCommitMu.Lock()
 	if err := a.runtime.UpdateSessionTitle(ctx, sess, title); err != nil {
-		a.titleMu.Unlock()
+		a.titleCommitMu.Unlock()
 		return fmt.Errorf("failed to update session title: %w", err)
 	}
-
-	if job := a.titleJobs[sess.ID]; job != nil {
-		job.cancel()
-		delete(a.titleJobs, sess.ID)
-	}
+	a.titleJobs.Cancel(sess.ID)
 	st := sess.TitleState()
-	a.titleMu.Unlock()
+	a.titleCommitMu.Unlock()
 	a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, st.Title, st.Version, st.Source))
 	return nil
 }
@@ -2221,59 +2247,27 @@ func (a *App) IsTitleGenerating() bool {
 	if a.session == nil {
 		return false
 	}
-	return a.hasActiveSpinnerTitleJob(a.session.ID)
-}
-
-func (a *App) hasActiveSpinnerTitleJob(sessionID string) bool {
-	a.titleMu.Lock()
-	defer a.titleMu.Unlock()
-	job := a.titleJobs[sessionID]
-	return job != nil && job.showSpin
-}
-
-func (a *App) startTitleJob(ctx context.Context, sess *session.Session, showSpin, manual bool) (context.Context, *activeTitleJob) {
-	a.titleMu.Lock()
-	defer a.titleMu.Unlock()
-	if prev := a.titleJobs[sess.ID]; prev != nil {
-		if !manual || prev.manual {
-			return nil, nil
-		}
-		prev.cancel()
-	}
-	if a.titleJobs == nil {
-		a.titleJobs = make(map[string]*activeTitleJob)
-	}
-	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	job := &activeTitleJob{cancel: cancel, showSpin: showSpin, manual: manual, version: sess.TitleState().Version}
-	a.titleJobs[sess.ID] = job
-	return ctx, job
+	return a.titleJobs.HasSpinner(a.session.ID)
 }
 
 func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
 	if a.titleGen == nil {
 		return
 	}
-	attempt := sessiontitle.Prepare(sess, a.titleGen)
-	if attempt == nil {
-		return
-	}
-	ctx, job := a.startTitleJob(ctx, sess, attempt.Start.Source == session.TitleSourceUnset, false)
-	if job == nil {
-		return
-	}
-	guard := a.currentStreamGuard()
-	go func() {
-		claim, title := attempt.Generate(ctx, sess, a.SessionStore())
-		a.finishTitleJob(ctx, sess, job, guard, claim, title)
-	}()
+	a.titleCommitMu.Lock()
+	defer a.titleCommitMu.Unlock()
+	a.titleJobs.StartAuto(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
 }
 
 // maybeRefineTitle catches the refinement turn when steer or follow-up messages
 // reached it mid-stream, or when the initial title job was still running.
 func (a *App) maybeRefineTitle(ctx context.Context, sess *session.Session) {
-	if sess.TitleState().Source == session.TitleSourceAuto {
-		a.maybeStartAutoTitle(ctx, sess)
+	if a.titleGen == nil {
+		return
 	}
+	a.titleCommitMu.Lock()
+	defer a.titleCommitMu.Unlock()
+	a.titleJobs.StartRefinement(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
 }
 
 // RegenerateSessionTitle supersedes automatic generation but never another manual request.
@@ -2286,51 +2280,62 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 		return errors.New("title regeneration not available")
 	}
 	// Stamp the job so a result landing after the session is replaced is discarded.
-	ctx, job := a.startTitleJob(a.ensureEventContext(ctx), sess, true, true)
-	if job == nil {
-		return ErrTitleGenerating
-	}
-	guard := a.currentStreamGuard()
-	conversation, _ := sess.TitleConversationMessages()
-	go func() {
-		title, err := a.titleGen.Generate(ctx, sess.ID, sessiontitle.BuildInitialMessages(conversation))
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to regenerate session title", "session_id", sess.ID, "error", err)
-			title = ""
-		}
-		a.finishTitleJob(ctx, sess, job, guard, session.TitleState{}, title)
-	}()
-	return nil
+	ctx = a.ensureEventContext(ctx)
+	return a.titleJobs.StartManual(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
 }
 
-func (a *App) finishTitleJob(ctx context.Context, sess *session.Session, job *activeTitleJob, guard sync.Locker, claim session.TitleState, title string) {
-	a.titleMu.Lock()
-	if a.titleJobs[sess.ID] != job {
-		a.titleMu.Unlock()
+func (a *App) titleHooks(sess *session.Session, guard sync.Locker) sessiontitle.Hooks {
+	return sessiontitle.Hooks{
+		RefinementHooks: func() sessiontitle.Hooks {
+			return a.titleHooks(sess, a.currentStreamGuard())
+		},
+		SyncManual: func(fn func()) {
+			a.titleCommitMu.Lock()
+			defer a.titleCommitMu.Unlock()
+			fn()
+		},
+		Persist: func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, onFailed func() (session.TitleState, bool)) bool {
+			a.titleCommitMu.Lock()
+			state, applied, err := a.persistGeneratedTitle(guard, save)
+			var (
+				committed    bool
+				clearSpinner bool
+				fallback     session.TitleState
+			)
+			if applied {
+				committed = onCommitted(state)
+			} else {
+				fallback, clearSpinner = onFailed()
+			}
+			a.titleCommitMu.Unlock()
+
+			if err != nil {
+				slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
+			}
+			if committed {
+				a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
+				return true
+			}
+			if clearSpinner {
+				a.sendTitleClearOrFallback(ctx, sess.ID, fallback)
+			}
+			return false
+		},
+		Clear: func(ctx context.Context, doClear func() (session.TitleState, bool)) {
+			a.titleCommitMu.Lock()
+			fallback, cleared := doClear()
+			a.titleCommitMu.Unlock()
+			if cleared {
+				a.sendTitleClearOrFallback(ctx, sess.ID, fallback)
+			}
+		},
+	}
+}
+
+func (a *App) sendTitleClearOrFallback(ctx context.Context, sessionID string, fallback session.TitleState) {
+	if fallback.Title != "" {
+		a.sendEvent(ctx, runtime.SessionTitleVersioned(sessionID, fallback.Title, fallback.Version, fallback.Source))
 		return
 	}
-	defer job.cancel()
-	var state session.TitleState
-	var applied bool
-	var err error
-	if strings.TrimSpace(title) != "" {
-		state, applied, err = a.persistGeneratedTitle(guard, func() (session.TitleState, bool, error) {
-			if job.manual {
-				return sess.SaveManualTitle(ctx, a.SessionStore(), title, job.version)
-			}
-			return sess.SaveAutoTitle(ctx, a.SessionStore(), claim, title)
-		})
-	}
-	delete(a.titleJobs, sess.ID)
-	a.titleMu.Unlock()
-
-	if err != nil {
-		slog.ErrorContext(ctx, "Failed to persist title", "session_id", sess.ID, "error", err)
-	}
-	if applied && state.Version > job.version {
-		a.sendEvent(ctx, runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
-		a.maybeRefineTitle(ctx, sess)
-	} else if job.showSpin && sess.TitleState().Version == job.version {
-		a.sendEvent(ctx, runtime.SessionTitle(sess.ID, ""))
-	}
+	a.sendEvent(ctx, runtime.SessionTitle(sessionID, ""))
 }

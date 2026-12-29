@@ -39,40 +39,177 @@ const defaultPlanMutationTimeout = 5 * time.Second
 // refresh pipeline's in-flight flag is always cleared.
 const defaultPlanReadTimeout = 10 * time.Second
 
+type planController struct {
+	// svc is the host-facing plan service behind /plans. Built lazily by
+	// service() so plan.SharedStorage() only resolves its directory after
+	// path configuration; tests inject one via WithPlansService.
+	svc plans.Service
+
+	sidebarData           messages.PlanSidebarDataMsg
+	sidebarEditGeneration uint64
+	sidebarEditInFlight   bool
+
+	// mutationTimeout and readTimeout override the bounded timeouts of plan
+	// persistence and plan read commands. Zero means the package defaults
+	// (defaultPlanMutationTimeout / defaultPlanReadTimeout); tests set them
+	// per-model so timeout scenarios stay fast and parallel-safe.
+	mutationTimeout time.Duration
+	readTimeout     time.Duration
+
+	// refreshInFlight coalesces plan-dialog refreshes: at most one read
+	// command runs at a time, and requests arriving meanwhile only mark
+	// refreshQueued (plus refreshQueuedWarnings when the request wanted
+	// listing warnings notified) so a single follow-up reload is launched
+	// when the in-flight result lands. All three fields are touched
+	// exclusively from Update.
+	refreshInFlight       bool
+	refreshQueued         bool
+	refreshQueuedWarnings bool
+
+	// browserLoadInFlight guards the /plans browser-opening read: a repeated
+	// request while its List is in flight is dropped, so duplicate browsers
+	// can never stack and no redundant read starts. Touched exclusively from
+	// Update.
+	browserLoadInFlight bool
+
+	// detailLoadsInFlight tracks the refs of running detail-opening reads,
+	// so repeated open requests for the same plan cannot pile up redundant
+	// Gets or stack duplicate detail dialogs. Refs are registered in
+	// beginDetailLoad and always cleared in finishDetailLoad; the map is
+	// touched exclusively from Update.
+	detailLoadsInFlight map[plans.Ref]struct{}
+
+	// exportsInFlight tracks the destination paths of running plan export
+	// commands, so a duplicate export cannot race the no-overwrite pre-check
+	// against the write. Keys are registered in beginExport and always
+	// cleared in finishExport; the map is touched exclusively from Update.
+	exportsInFlight map[string]struct{}
+}
+
+// service returns the host-facing plan service, building it on first use.
+// The lazy build matters: plan.SharedStorage() memoizes the plans directory
+// process-wide, so it must not be touched before the CLI pre-run has applied
+// path configuration (e.g. --data-dir).
+func (c *planController) service() plans.Service {
+	if c.svc == nil {
+		c.svc = plans.NewService(plan.SharedStorage())
+	}
+	return c.svc
+}
+
+func (c *planController) mutationTimeoutOrDefault() time.Duration {
+	return cmp.Or(c.mutationTimeout, defaultPlanMutationTimeout)
+}
+
+func (c *planController) readTimeoutOrDefault() time.Duration {
+	return cmp.Or(c.readTimeout, defaultPlanReadTimeout)
+}
+
+func (c *planController) beginBrowserLoad() bool {
+	if c.browserLoadInFlight {
+		return false
+	}
+	c.browserLoadInFlight = true
+	return true
+}
+
+func (c *planController) finishBrowserLoad() {
+	c.browserLoadInFlight = false
+}
+
+func (c *planController) beginRefresh(notifyWarnings bool) bool {
+	if c.refreshInFlight {
+		c.refreshQueued = true
+		c.refreshQueuedWarnings = c.refreshQueuedWarnings || notifyWarnings
+		return false
+	}
+	c.refreshInFlight = true
+	return true
+}
+
+func (c *planController) finishRefresh() {
+	c.refreshInFlight = false
+}
+
+func (c *planController) dropPendingRefresh() {
+	c.refreshQueued = false
+	c.refreshQueuedWarnings = false
+	c.sidebarData.Loading = false
+}
+
+func (c *planController) takeQueuedRefresh() (notifyWarnings, ok bool) {
+	if !c.refreshQueued {
+		return false, false
+	}
+	notifyWarnings = c.refreshQueuedWarnings
+	c.refreshQueued = false
+	c.refreshQueuedWarnings = false
+	return notifyWarnings, true
+}
+
+func (c *planController) beginDetailLoad(ref plans.Ref) bool {
+	if _, inFlight := c.detailLoadsInFlight[ref]; inFlight {
+		return false
+	}
+	if c.detailLoadsInFlight == nil {
+		c.detailLoadsInFlight = make(map[plans.Ref]struct{})
+	}
+	c.detailLoadsInFlight[ref] = struct{}{}
+	return true
+}
+
+func (c *planController) finishDetailLoad(ref plans.Ref) {
+	delete(c.detailLoadsInFlight, ref)
+}
+
+func (c *planController) beginExport(path string) bool {
+	if _, inFlight := c.exportsInFlight[path]; inFlight {
+		return false
+	}
+	if c.exportsInFlight == nil {
+		c.exportsInFlight = make(map[string]struct{})
+	}
+	c.exportsInFlight[path] = struct{}{}
+	return true
+}
+
+func (c *planController) finishExport(path string) {
+	delete(c.exportsInFlight, path)
+}
+
+func (c *planController) beginSidebarEdit() (uint64, bool) {
+	if c.sidebarEditInFlight {
+		return 0, false
+	}
+	c.sidebarEditGeneration++
+	c.sidebarEditInFlight = true
+	return c.sidebarEditGeneration, true
+}
+
+func (c *planController) cancelSidebarEdit() {
+	c.sidebarEditGeneration++
+	c.sidebarEditInFlight = false
+}
+
+func (c *planController) sidebarEditActive(gen uint64) bool {
+	return gen != 0 && gen == c.sidebarEditGeneration && c.sidebarEditInFlight
+}
+
+func (c *planController) finishSidebarEdit(gen uint64) {
+	if gen != 0 && gen == c.sidebarEditGeneration {
+		c.sidebarEditInFlight = false
+	}
+}
+
 // WithPlansService injects the plans host service, replacing the lazily
 // built default over plan.SharedStorage(). Intended for tests, which run
 // against temp-backed storage instead of the user's data directory.
 func WithPlansService(svc plans.Service) Option {
 	return func(m *appModel) {
 		if svc != nil {
-			m.plansSvc = svc
+			m.plans.svc = svc
 		}
 	}
-}
-
-// planMutationTimeoutOrDefault returns the persistence timeout for this
-// model, falling back to the package default. Tests set the field to keep
-// timeout scenarios fast.
-func (m *appModel) planMutationTimeoutOrDefault() time.Duration {
-	return cmp.Or(m.planMutationTimeout, defaultPlanMutationTimeout)
-}
-
-// planReadTimeoutOrDefault returns the read timeout for this model, falling
-// back to the package default. Tests set the field to keep timeout scenarios
-// fast.
-func (m *appModel) planReadTimeoutOrDefault() time.Duration {
-	return cmp.Or(m.planReadTimeout, defaultPlanReadTimeout)
-}
-
-// plansService returns the host-facing plan service, building it on first
-// use. The lazy build matters: plan.SharedStorage() memoizes the plans
-// directory process-wide, so it must not be touched before the CLI pre-run
-// has applied path configuration (e.g. --data-dir).
-func (m *appModel) plansService() plans.Service {
-	if m.plansSvc == nil {
-		m.plansSvc = plans.NewService(plan.SharedStorage())
-	}
-	return m.plansSvc
 }
 
 // planDialogOpen reports whether any dialog of the /plans flow is on the
@@ -107,12 +244,11 @@ func (m *appModel) handleShowPlanBrowser() (tea.Model, tea.Cmd) {
 	// One browser only: with a browser already on the stack (even buried) or
 	// its opening read already in flight, a repeated /plans must not start a
 	// second List or stack a duplicate browser.
-	if m.planBrowserOpen() || m.planBrowserLoadInFlight {
+	if m.planBrowserOpen() || !m.plans.beginBrowserLoad() {
 		return m, nil
 	}
-	m.planBrowserLoadInFlight = true
-	svc, ctx := m.plansService(), m.ctx()
-	timeout := m.planReadTimeoutOrDefault()
+	svc, ctx := m.plans.service(), m.ctx()
+	timeout := m.plans.readTimeoutOrDefault()
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -126,7 +262,7 @@ func (m *appModel) handleShowPlanBrowser() (tea.Model, tea.Cmd) {
 func (m *appModel) handlePlanBrowserLoaded(msg planBrowserLoadedMsg) (tea.Model, tea.Cmd) {
 	// Clear the guard first, whatever the outcome, so a failed open never
 	// wedges /plans.
-	m.planBrowserLoadInFlight = false
+	m.plans.finishBrowserLoad()
 	if msg.err != nil {
 		cmd := m.planReadFailureCmd(msg.err)
 		return m, cmd
@@ -156,20 +292,17 @@ func (m *appModel) handleRefreshPlans() (tea.Model, tea.Cmd) {
 // in-flight result lands, so event bursts cannot pile up redundant reads.
 // Returns nil when the request was coalesced.
 func (m *appModel) planRefreshCmd(notifyWarnings bool) tea.Cmd {
-	if m.planRefreshInFlight {
-		m.planRefreshQueued = true
-		m.planRefreshQueuedWarnings = m.planRefreshQueuedWarnings || notifyWarnings
+	if !m.plans.beginRefresh(notifyWarnings) {
 		return nil
 	}
-	m.planRefreshInFlight = true
 	var sidebarCmd tea.Cmd
 	if m.planSidebarEnabled() {
-		data := m.planSidebarData
+		data := m.plans.sidebarData
 		data.Loading = true
 		sidebarCmd = m.updatePlanSidebar(data)
 	}
-	svc, ctx := m.plansService(), m.ctx()
-	timeout := m.planReadTimeoutOrDefault()
+	svc, ctx := m.plans.service(), m.ctx()
+	timeout := m.plans.readTimeoutOrDefault()
 	refs := m.openPlanDetailRefs()
 	read := func() tea.Msg {
 		// One shared deadline for the whole reload: however wedged storage
@@ -213,17 +346,15 @@ func (m *appModel) appendPlanRefreshCmd(cmds []tea.Cmd) []tea.Cmd {
 // indefinitely, so a buried failing ref is skipped silently: it is notified
 // (and closed if gone) once it surfaces and the next refresh runs.
 func (m *appModel) handlePlanRefreshed(msg planRefreshedMsg) (tea.Model, tea.Cmd) {
-	m.planRefreshInFlight = false
+	m.plans.finishRefresh()
 
 	if !m.planDataVisible() {
-		m.planRefreshQueued = false
-		m.planRefreshQueuedWarnings = false
-		m.planSidebarData.Loading = false
+		m.plans.dropPendingRefresh()
 		return m, nil
 	}
 
 	var cmds []tea.Cmd
-	data := m.planSidebarData
+	data := m.plans.sidebarData
 	data.Loading = false
 	data.Err = msg.listErr
 	if msg.listErr == nil {
@@ -256,10 +387,7 @@ func (m *appModel) handlePlanRefreshed(msg planRefreshedMsg) (tea.Model, tea.Cmd
 
 	// Replay the requests that arrived while this reload was in flight as
 	// one follow-up reload.
-	if m.planRefreshQueued {
-		m.planRefreshQueued = false
-		notify := m.planRefreshQueuedWarnings
-		m.planRefreshQueuedWarnings = false
+	if notify, ok := m.plans.takeQueuedRefresh(); ok {
 		if cmd := m.planRefreshCmd(notify); cmd != nil {
 			cmds = append(cmds, cmd)
 		}
@@ -331,18 +459,11 @@ func (m *appModel) handleOpenPlanDetail(ref plans.Ref) (tea.Model, tea.Cmd) {
 	// One detail per plan: with a detail for this ref already on the stack or
 	// its opening read already in flight, a repeated open must not start a
 	// second Get or stack a duplicate dialog.
-	if m.planDetailOpen(ref) {
+	if m.planDetailOpen(ref) || !m.plans.beginDetailLoad(ref) {
 		return m, nil
 	}
-	if _, inFlight := m.planDetailLoadsInFlight[ref]; inFlight {
-		return m, nil
-	}
-	if m.planDetailLoadsInFlight == nil {
-		m.planDetailLoadsInFlight = make(map[plans.Ref]struct{})
-	}
-	m.planDetailLoadsInFlight[ref] = struct{}{}
-	svc, ctx := m.plansService(), m.ctx()
-	timeout := m.planReadTimeoutOrDefault()
+	svc, ctx := m.plans.service(), m.ctx()
+	timeout := m.plans.readTimeoutOrDefault()
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -358,7 +479,7 @@ func (m *appModel) handleOpenPlanDetail(ref plans.Ref) (tea.Model, tea.Cmd) {
 func (m *appModel) handlePlanDetailLoaded(msg planDetailLoadedMsg) (tea.Model, tea.Cmd) {
 	// Clear the guard first, whatever the outcome, so a failed open can be
 	// retried.
-	delete(m.planDetailLoadsInFlight, msg.ref)
+	m.plans.finishDetailLoad(msg.ref)
 	if !m.planDialogOpen() {
 		return m, nil
 	}
@@ -378,19 +499,15 @@ func (m *appModel) handlePlanDetailLoaded(msg planDetailLoadedMsg) (tea.Model, t
 // runs the read and the file write in a command so a large plan or a slow
 // disk never stalls the event loop. At most one export per destination is
 // in flight: concurrent duplicates would race the no-overwrite pre-check
-// against the write and could both pass it. planExportsInFlight is only
-// touched here and in handlePlanExportResult — never from the command.
+// against the write and could both pass it. exportsInFlight is only touched
+// here and in handlePlanExportResult — never from the command.
 func (m *appModel) handleExportPlan(ref plans.Ref) (tea.Model, tea.Cmd) {
 	path := filepath.Join(m.activeWorkingDir(), planExportFilename(ref))
-	if _, inFlight := m.planExportsInFlight[path]; inFlight {
+	if !m.plans.beginExport(path) {
 		return m, notification.InfoCmd("An export to " + path + " is already running — wait for its result.")
 	}
-	if m.planExportsInFlight == nil {
-		m.planExportsInFlight = make(map[string]struct{})
-	}
-	m.planExportsInFlight[path] = struct{}{}
-	svc, ctx := m.plansService(), m.ctx()
-	timeout := m.planReadTimeoutOrDefault()
+	svc, ctx := m.plans.service(), m.ctx()
+	timeout := m.plans.readTimeoutOrDefault()
 	return m, func() tea.Msg {
 		msg := planExportResultMsg{path: path}
 		// Refuse to overwrite: the default path is deterministic, so a repeat
@@ -411,7 +528,7 @@ func (m *appModel) handleExportPlan(ref plans.Ref) (tea.Model, tea.Cmd) {
 
 func (m *appModel) handlePlanExportResult(msg planExportResultMsg) (tea.Model, tea.Cmd) {
 	// Whatever the outcome, the destination is no longer being exported to.
-	delete(m.planExportsInFlight, msg.path)
+	m.plans.finishExport(msg.path)
 	switch {
 	case msg.exists:
 		return m, notification.ErrorCmd(
@@ -482,8 +599,8 @@ type planWriteResultMsg struct {
 // contended plans lock can never freeze the event loop; the outcome arrives
 // as a planStatusResultMsg.
 func (m *appModel) handleSetPlanStatus(msg messages.SetPlanStatusMsg) (tea.Model, tea.Cmd) {
-	svc := m.plansService()
-	ctx, timeout := m.ctx(), m.planMutationTimeoutOrDefault()
+	svc := m.plans.service()
+	ctx, timeout := m.ctx(), m.plans.mutationTimeoutOrDefault()
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -510,8 +627,8 @@ func (m *appModel) handlePlanStatusResult(msg planStatusResultMsg) (tea.Model, t
 // handleDeletePlan starts the guarded delete in a command; the outcome
 // arrives as a planDeleteResultMsg.
 func (m *appModel) handleDeletePlan(msg messages.DeletePlanMsg) (tea.Model, tea.Cmd) {
-	svc := m.plansService()
-	ctx, timeout := m.ctx(), m.planMutationTimeoutOrDefault()
+	svc := m.plans.service()
+	ctx, timeout := m.ctx(), m.plans.mutationTimeoutOrDefault()
 	return m, func() tea.Msg {
 		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
@@ -564,8 +681,8 @@ func (m *appModel) handleEditPlan(msg messages.EditPlanMsg) (tea.Model, tea.Cmd)
 }
 
 func (m *appModel) preparePlanEdit(msg messages.EditPlanMsg, sidebarRequest uint64) tea.Cmd {
-	svc, ctx := m.plansService(), m.ctx()
-	timeout := m.planReadTimeoutOrDefault()
+	svc, ctx := m.plans.service(), m.ctx()
+	timeout := m.plans.readTimeoutOrDefault()
 	return func() tea.Msg {
 		ready := planEditReadyMsg{ref: msg.Ref, expectedVersion: msg.ExpectedVersion, sidebarRequest: sidebarRequest}
 		ctx, cancel := context.WithTimeout(ctx, timeout)
@@ -610,15 +727,14 @@ type planEditReadyMsg struct {
 func (m *appModel) handlePlanEditReady(msg planEditReadyMsg) (tea.Model, tea.Cmd) {
 	fromSidebar := msg.sidebarRequest != 0
 	if fromSidebar {
-		if msg.sidebarRequest != m.sidebarPlanEditGeneration || !m.sidebarPlanEditInFlight ||
-			!m.planSidebarEnabled() || m.dialogMgr.Open() {
+		if !m.plans.sidebarEditActive(msg.sidebarRequest) || !m.planSidebarEnabled() || m.dialogMgr.Open() {
 			if msg.draftPath != "" {
 				_ = os.Remove(msg.draftPath)
 			}
 			return m, nil
 		}
 		if msg.err != nil || msg.draftErr != nil || msg.currentVersion != msg.expectedVersion {
-			m.sidebarPlanEditInFlight = false
+			m.plans.finishSidebarEdit(msg.sidebarRequest)
 		}
 	}
 	if msg.err != nil {
@@ -705,9 +821,7 @@ func (m *appModel) execPlanEditor(result planEditorClosedMsg) tea.Cmd {
 }
 
 func (m *appModel) handlePlanEditorClosed(msg planEditorClosedMsg) (tea.Model, tea.Cmd) {
-	if msg.sidebarRequest != 0 && msg.sidebarRequest == m.sidebarPlanEditGeneration {
-		m.sidebarPlanEditInFlight = false
-	}
+	m.plans.finishSidebarEdit(msg.sidebarRequest)
 	if msg.err != nil {
 		// The editor may have failed after the user saved content (e.g. it
 		// exited non-zero); the draft is kept so no edit is ever lost.
@@ -722,8 +836,8 @@ func (m *appModel) handlePlanEditorClosed(msg planEditorClosedMsg) (tea.Model, t
 	// or device and allocate unbounded memory for a runaway file, and a
 	// contended plans lock could freeze it just the same. The draft file
 	// outlives the command until the service confirms the write.
-	svc := m.plansService()
-	ctx, timeout := m.ctx(), m.planMutationTimeoutOrDefault()
+	svc := m.plans.service()
+	ctx, timeout := m.ctx(), m.plans.mutationTimeoutOrDefault()
 	return m, func() tea.Msg {
 		result := planWriteResultMsg{ref: msg.ref, create: msg.create, draftPath: msg.path}
 		content, err := readPlanDraft(msg.path)
@@ -867,7 +981,7 @@ func (m *appModel) planTimeoutCmd(err error) tea.Cmd {
 	}
 	return notification.ErrorCmd(fmt.Sprintf(
 		"Plan write timed out after %s — the plan store may be locked by another process. Retry shortly.",
-		m.planMutationTimeoutOrDefault(),
+		m.plans.mutationTimeoutOrDefault(),
 	))
 }
 
@@ -881,7 +995,7 @@ func (m *appModel) planReadFailureCmd(err error) tea.Cmd {
 	}
 	return notification.ErrorCmd(fmt.Sprintf(
 		"Plan read timed out after %s — plan storage may be unavailable. Retry shortly.",
-		m.planReadTimeoutOrDefault(),
+		m.plans.readTimeoutOrDefault(),
 	))
 }
 

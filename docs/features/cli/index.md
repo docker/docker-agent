@@ -299,6 +299,8 @@ $ docker agent doctor [agent-file|registry-ref] [flags]
 
 With an agent file, also lists the environment variables that file requires (model credentials and tool secrets such as `GITHUB_PERSONAL_ACCESS_TOKEN`), whether each one is set, and from which source. When the file declares a [`claude-code` harness](../harnesses/index.md) agent, the doctor additionally checks that the official `claude` CLI is installed and logged in, reporting its version and safe login metadata (auth method, API provider, subscription type — never your email, organization, or tokens); a missing or logged-out CLI is reported as an issue with the `claude auth login --claudeai` remediation.
 
+When every agent in the file uses its own models and these have their credentials, a problem with the `auto` selection is a note, not an issue. It stays an issue for a file that uses `auto`, Docker Model Runner, model routing, external agents, hooks, skills or a toolset with its own models.
+
 | Flag                     | Default | Description                                                    |
 | ------------------------ | ------- | -------------------------------------------------------------- |
 | `--json`                 | `false` | Output the full report in JSON format (for scripting).         |
@@ -573,6 +575,8 @@ $ docker agent share pull docker.io/username/my-agent:latest --key file://~/.ssh
 | `--force`   | `pull`     | Force pull even if the configuration already exists locally                                       |
 | `--key`     | both       | Key (inline, or `file://<path>`) used to sign/encrypt the agent on push, or verify it on pull     |
 | `--encrypt` | `push`     | Also embed an encrypted copy of the agent in the manifest annotations (needs `--key`)             |
+
+`share pull` saves `myorg/agent:v1` as `myorg_agent@v1.yaml` in the current directory. Pulling again updates the file, unless you edited it: use `--force` to overwrite your edits. If the file is a symbolic link, the command fails.
 
 Signing records a DSSE envelope over an in-toto Statement v1 in the `io.docker.agent.attestation` annotation, so the attestation interoperates with cosign and in-toto tooling. On pull, the attested reference is checked against the one requested — a signed artifact copied to another repository or tag is rejected — and the verified metadata is printed:
 

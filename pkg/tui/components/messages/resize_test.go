@@ -122,7 +122,7 @@ func TestHeightResizeDuringStreaming(t *testing.T) {
 			assert.Equal(t, want.View(), got.View())
 			assert.Equal(t, want.totalHeight, got.totalHeight)
 			assert.Equal(t, want.scrollOffset, got.scrollOffset)
-			assert.Empty(t, got.deferredTail)
+			assert.Empty(t, got.deferredTail.chunks)
 		})
 	}
 }

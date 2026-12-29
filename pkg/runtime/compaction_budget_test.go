@@ -294,7 +294,7 @@ func TestCompactionHookSummaryAllowedWithExhaustedBudget(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
 		WithBudget(&latest.BudgetConfig{MaxCost: 0.001}), WithModelStore(mockModelStoreWithLimit{limit: 100_000}))
 	require.NoError(t, err)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("free-summary", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("free-summary", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{Summary: "free summary"}}, nil
 	}))
 	rt.ensureBudget()

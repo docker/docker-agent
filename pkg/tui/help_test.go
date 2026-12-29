@@ -269,6 +269,7 @@ func TestHelpInModalLeavesCtrlHToTextInput(t *testing.T) {
 }
 
 func TestHelpUsesConfiguredBindingsAndOmitsShadowedAliases(t *testing.T) {
+	setupSettingsConfigTest(t)
 	m, _, _ := wallClockRoot(t, 120, 40)
 	cfg := &userconfig.Config{Settings: &userconfig.Settings{Keybindings: []userconfig.Keybinding{
 		{Action: "help", Keys: []string{"f8", "f9"}},

@@ -22,10 +22,8 @@ import (
 	agentruntime "github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
-	"github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/mcp/oauthflow"
 )
 
@@ -938,28 +936,8 @@ func (r *Runtime) IsRemoteRuntime() bool {
 	return true
 }
 
-// PermissionsInfo returns nil for remote runtime since permissions are handled server-side.
-func (r *Runtime) PermissionsInfo() *agentruntime.PermissionsInfo {
-	return nil
-}
-
 // ResetStartupInfo is a no-op for remote runtime.
 func (r *Runtime) ResetStartupInfo() {
-}
-
-// CurrentAgentSkillsToolset returns nil for remote runtimes since skills are managed server-side.
-func (r *Runtime) CurrentAgentSkillsToolset() *skills.ToolSet {
-	return nil
-}
-
-func (r *Runtime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", agentruntime.ErrUnsupported
-}
-
-// RunSkillFork is unsupported on remote runtimes; the server owns skill
-// execution.
-func (r *Runtime) RunSkillFork(context.Context, *session.Session, skills.RunSkillArgs, agentruntime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, fmt.Errorf("run skill fork: %w", agentruntime.ErrUnsupported)
 }
 
 // UpdateSessionTitle updates the title of the current session on the remote server.
@@ -1079,11 +1057,6 @@ func (r *Runtime) ExecuteMCPPrompt(ctx context.Context, promptName string, args 
 	return r.client.ExecuteSessionMCPPrompt(ctx, sessionID, promptName, args)
 }
 
-// TitleGenerator is not supported on remote runtimes (titles are generated server-side).
-func (r *Runtime) TitleGenerator(context.Context) *sessiontitle.Generator {
-	return nil
-}
-
 // TogglePause pauses/resumes a session on the server.
 func (r *Runtime) TogglePause(ctx context.Context) (bool, error) {
 	sessionID := r.activeSessionID()
@@ -1092,11 +1065,6 @@ func (r *Runtime) TogglePause(ctx context.Context) (bool, error) {
 	}
 	return false, r.client.PauseSession(ctx, sessionID)
 }
-
-// OnToolsChanged is a no-op for remote runtimes; tool-list changes are
-// observed server-side and surface through the run-stream events rather
-// than via an out-of-band callback.
-func (r *Runtime) OnToolsChanged(func(agentruntime.Event)) {}
 
 // OnBackgroundEvent receives server-side recalls and out-of-band events.
 // The subscription outlives individual turns and stops on Close or unregister.
@@ -1321,16 +1289,6 @@ func (r *Runtime) reconcileIdleSnapshot(ctx context.Context, subscription *remot
 	}
 	return snapshot, nil
 }
-
-// OnElicitationRequest is a no-op for remote runtimes; elicitation requests
-// arrive on RunStream, or through OnBackgroundEvent when a cursor-based
-// subscription is active, so there is no additional sink to register.
-//
-// Runtime deliberately does NOT implement
-// LocalRuntime.MirrorsElicitationOnRunStream: embedders that forward
-// RunStream events verbatim (e.g. pkg/app.App) rely on that capability check
-// to forward RunStream elicitations when no background subscription is active.
-func (r *Runtime) OnElicitationRequest(func(agentruntime.Event)) {}
 
 // RetireBackgroundEvents stops deliveries for a replaced conversation.
 func (r *Runtime) RetireBackgroundEvents() {

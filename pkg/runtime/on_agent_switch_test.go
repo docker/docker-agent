@@ -79,8 +79,8 @@ func runtimeWithRecordedAgentSwitch(t *testing.T, agentName string, opts ...agen
 	// after construction, then rebuild the per-agent executors so they
 	// pick up the new builtin. This is the smallest test seam that
 	// avoids exporting a WithHooksRegistry option on LocalRuntime.
-	require.NoError(t, r.hooksRegistry.RegisterBuiltin("test_record_agent_switch", rb.hook))
-	r.buildHooksExecutors()
+	require.NoError(t, r.hooks.registry.RegisterBuiltin("test_record_agent_switch", rb.hook))
+	r.hooks.buildExecutors()
 
 	return r, rb
 }
@@ -96,7 +96,7 @@ func TestExecuteOnAgentSwitchHooks_ForwardsTransitionFields(t *testing.T) {
 	a := r.CurrentAgent()
 	require.NotNil(t, a)
 
-	r.executeOnAgentSwitchHooks(t.Context(), a, "session-x", "root", "planner", agentSwitchKindTransferTask)
+	r.hooks.onAgentSwitch(t.Context(), a, "session-x", "root", "planner", agentSwitchKindTransferTask)
 
 	got := rb.snapshot()
 	require.Len(t, got, 1, "exactly one dispatch must have happened")
@@ -122,12 +122,12 @@ func TestExecuteOnAgentSwitchHooks_NoopWhenNoHookRegistered(t *testing.T) {
 	require.NoError(t, err)
 
 	// Should be a successful no-op rather than a panic or error.
-	r.executeOnAgentSwitchHooks(t.Context(), a, "s", "root", "next", agentSwitchKindHandoff)
+	r.hooks.onAgentSwitch(t.Context(), a, "s", "root", "next", agentSwitchKindHandoff)
 }
 
 // endpointProvider is a minimal [provider.Provider] test double whose
 // BaseConfig returns a non-zero base.Config, so we can drive the
-// FromAgentModels-population branch of executeOnAgentSwitchHooks.
+// FromAgentModels-population branch of hookRunner.onAgentSwitch.
 type endpointProvider struct {
 	cfg base.Config
 }
@@ -171,10 +171,10 @@ func TestExecuteOnAgentSwitchHooks_PopulatesFromAgentModels(t *testing.T) {
 
 	r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	require.NoError(t, r.hooksRegistry.RegisterBuiltin("test_record_agent_switch", rb.hook))
-	r.buildHooksExecutors()
+	require.NoError(t, r.hooks.registry.RegisterBuiltin("test_record_agent_switch", rb.hook))
+	r.hooks.buildExecutors()
 
-	r.executeOnAgentSwitchHooks(t.Context(), from, "s", "root", "planner", agentSwitchKindTransferTask)
+	r.hooks.onAgentSwitch(t.Context(), from, "s", "root", "planner", agentSwitchKindTransferTask)
 
 	got := rb.snapshot()
 	require.Len(t, got, 1)
@@ -198,7 +198,7 @@ func TestExecuteOnAgentSwitchHooks_FromAgentModelsNilWhenFromEmpty(t *testing.T)
 	a := r.CurrentAgent()
 	require.NotNil(t, a)
 
-	r.executeOnAgentSwitchHooks(t.Context(), a, "s", "", "root", agentSwitchKindHandoff)
+	r.hooks.onAgentSwitch(t.Context(), a, "s", "", "root", agentSwitchKindHandoff)
 
 	got := rb.snapshot()
 	require.Len(t, got, 1)

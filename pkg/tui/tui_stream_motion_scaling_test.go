@@ -100,6 +100,7 @@ func waitForProgramQuiescence(t *testing.T, model *streamingMotionModel, writer 
 }
 
 func TestActualProgramLongStreamMotionWorkIsViewportBounded(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	sess, _, _ := mixedHistorySession(1000)
 	root.application.Session().Messages = sess.Messages

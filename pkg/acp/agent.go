@@ -494,7 +494,8 @@ func (a *Agent) newRuntime(ctx context.Context, sessionID, workingDir string, se
 }
 
 // registerSessionIfAbsent transfers ownership only if this session wins registration.
-func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle) (*Session, bool, error) {
+// Only the winner's opts are applied: the loser may hold the same session object.
+func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle, opts ...session.Opt) (*Session, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.stopped {
@@ -514,6 +515,9 @@ func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, l
 	}
 	if existing, ok := a.sessions[acpSess.id]; ok {
 		return existing, false, nil
+	}
+	for _, opt := range opts {
+		opt(acpSess.sess)
 	}
 	a.sessions[acpSess.id] = acpSess
 	a.owned[acpSess] = struct{}{}
@@ -571,10 +575,7 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 	if err := ctx.Err(); err != nil {
 		return acp.NewSessionResponse{}, err
 	}
-	sess.MaxIterations = defaultAgent.MaxIterations()
-	sess.MaxConsecutiveToolCalls = defaultAgent.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = defaultAgent.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = defaultAgent.MaxToolResultTokens()
+	session.WithAgentLimits(defaultAgent)(sess)
 	sess.SetTitle("ACP Session " + sess.ID)
 
 	if err := a.sessionStore.AddSession(ctx, sess); err != nil {
@@ -655,7 +656,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
-	additionalDirs, err := resolveAdditionalDirectories(params.AdditionalDirectories)
+	additionalDirs, err := validateAdditionalDirectories(params.AdditionalDirectories)
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
@@ -680,11 +681,12 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}
 		return fmt.Errorf("failed to load session %s: %w", sid, err)
 	}
-	if err := validateResumeWorkingDir(sess.WorkingDir, workingDir); err != nil {
+	resolvedAdditionalDirs, err := resolveResumeWorkspace(sess.WorkingDir, workingDir, additionalDirs)
+	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
 
-	acpSess, _, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
+	acpSess, defaultAgent, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
 	stored := false
 	defer func() {
 		if !stored && acpSess != nil {
@@ -715,7 +717,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	acpSess.id = sid
 	acpSess.sess = sess
 	acpSess.workingDir = sess.WorkingDir
-	acpSess.additionalDirs = additionalDirs
+	acpSess.additionalDirs = resolvedAdditionalDirs
 	var release func()
 	if replay {
 		acpSess.mu.Lock()
@@ -731,7 +733,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}()
 	}
 	*configuration = acpSess.configuration(ctx)
-	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle)
+	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle, session.WithAgentLimits(defaultAgent))
 	if err != nil {
 		return err
 	}
@@ -1199,7 +1201,7 @@ func (s *Session) pathRoots(fallbackWorkingDir string) (string, []string) {
 		roots = append(roots, workingDir)
 	}
 	roots = append(roots, additionalDirs...)
-	return workingDir, dedupePaths(roots)
+	return workingDir, roots
 }
 
 func dedupePaths(paths []string) []string {
@@ -1246,7 +1248,7 @@ func validateWorkingDir(workingDir string) error {
 	return nil
 }
 
-func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+func validateAdditionalDirectories(dirs []string) ([]string, error) {
 	resolved := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		dir = strings.TrimSpace(dir)
@@ -1264,6 +1266,14 @@ func resolveAdditionalDirectories(dirs []string) ([]string, error) {
 			return nil, fmt.Errorf("invalid additional directory %q: %w", dir, err)
 		}
 		resolved = append(resolved, absDir)
+	}
+	return resolved, nil
+}
+
+func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+	resolved, err := validateAdditionalDirectories(dirs)
+	if err != nil {
+		return nil, err
 	}
 	return dedupePaths(resolved), nil
 }

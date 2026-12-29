@@ -15,14 +15,20 @@ import (
 
 // replayCapacity and replayBytes bound the actions kept for reconnect;
 // older gaps get snapshots.
+// effectQueueBytes bounds the memory retained by pending and running
+// client action effects across all channels; effectEntryMinBytes charges
+// fixed per-entry overhead.
 const (
-	replayCapacity = 4096
-	replayBytes    = 64 << 20
+	replayCapacity      = 4096
+	replayBytes         = 64 << 20
+	effectQueueBytes    = 64 << 20
+	effectEntryMinBytes = 512
 )
 
 var (
-	ErrChannelExists   = errors.New("channel already exists")
-	ErrChannelNotFound = errors.New("channel not found")
+	ErrChannelExists     = errors.New("channel already exists")
+	ErrChannelNotFound   = errors.New("channel not found")
+	errEffectQueueBudget = errors.New("host action effect queue byte budget exceeded")
 )
 
 // Channel is the state behind a channel URI. The hub calls it under its
@@ -61,10 +67,12 @@ type loggedAction struct {
 // through the channel's reducer, gets the next serverSeq, and is sent to
 // subscribers while the lock is held, so every peer sees one order.
 type Hub struct {
-	mu       sync.Mutex
-	seq      int64
-	root     *ahptypes.RootState
-	channels map[ahptypes.URI]Channel
+	mu         sync.Mutex
+	seq        int64
+	root       *ahptypes.RootState
+	channels   map[ahptypes.URI]Channel
+	nextGen    uint64
+	channelGen map[ahptypes.URI]uint64
 	// reborn is the seq when each channel whose URI named an earlier one
 	// was added: a client that saw no later seq may know only the earlier
 	// one, and gets snapshots. retired are the URIs of removed channels.
@@ -74,18 +82,23 @@ type Hub struct {
 	logBytes int
 	subs     map[ahptypes.URI]map[peer]struct{}
 	// effects queues the effects of each channel's accepted actions.
-	effects map[ahptypes.URI]*effectQueue
+	effects     map[ahptypes.URI]*effectQueue
+	effectLimit int64
+	effectUsed  int64
 }
 
 func newHub() *Hub {
 	root := &ahptypes.RootState{Agents: []ahptypes.AgentInfo{}}
 	return &Hub{
-		root:     root,
-		channels: map[ahptypes.URI]Channel{ahptypes.RootResourceURI: rootChannel{root}},
-		reborn:   make(map[ahptypes.URI]int64),
-		retired:  make(map[ahptypes.URI]struct{}),
-		subs:     make(map[ahptypes.URI]map[peer]struct{}),
-		effects:  make(map[ahptypes.URI]*effectQueue),
+		root:        root,
+		channels:    map[ahptypes.URI]Channel{ahptypes.RootResourceURI: rootChannel{root}},
+		nextGen:     1,
+		channelGen:  map[ahptypes.URI]uint64{ahptypes.RootResourceURI: 1},
+		reborn:      make(map[ahptypes.URI]int64),
+		retired:     make(map[ahptypes.URI]struct{}),
+		subs:        make(map[ahptypes.URI]map[peer]struct{}),
+		effects:     make(map[ahptypes.URI]*effectQueue),
+		effectLimit: effectQueueBytes,
 	}
 }
 
@@ -125,6 +138,14 @@ func (h *Hub) Subscribed(channel ahptypes.URI) bool {
 	return len(h.subs[channel]) > 0
 }
 
+// SetEffectBudget sets the host-wide byte budget for pending and running
+// client action effects.
+func (h *Hub) SetEffectBudget(limit int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.effectLimit = max(limit, 0)
+}
+
 // Root is the root state. Features change it through actions, except
 // while the host is assembled, before it serves.
 func (tx *Tx) Root() *ahptypes.RootState { return tx.h.root }
@@ -140,6 +161,8 @@ func (tx *Tx) Add(uri ahptypes.URI, ch Channel) error {
 		return ErrChannelExists
 	}
 	tx.h.channels[uri] = ch
+	tx.h.nextGen++
+	tx.h.channelGen[uri] = tx.h.nextGen
 	if _, ok := tx.h.retired[uri]; ok {
 		delete(tx.h.retired, uri)
 		tx.h.reborn[uri] = tx.h.seq
@@ -153,10 +176,11 @@ func (tx *Tx) Remove(uri ahptypes.URI) {
 		return
 	}
 	delete(tx.h.channels, uri)
+	delete(tx.h.channelGen, uri)
 	delete(tx.h.reborn, uri)
 	tx.h.retired[uri] = struct{}{}
 	delete(tx.h.subs, uri)
-	delete(tx.h.effects, uri)
+	tx.h.discardEffectsLocked(uri)
 }
 
 // Dispatch applies a server-originated action. Actions the reducer ignores
@@ -179,12 +203,26 @@ func (tx *Tx) Notify(channel ahptypes.URI, method string, params any) {
 // dispatchClient validates and applies a client action, echoing it with its
 // origin, or with a rejection reason, and queues its effect in the order
 // the channel accepted it. Actions on unknown channels are ignored.
-func (h *Hub) dispatchClient(from peer, channel ahptypes.URI, action ahptypes.StateAction, origin ahptypes.ActionOrigin, rule Rule) (*effectQueue, error) {
+func (h *Hub) dispatchClient(from peer, channel ahptypes.URI, action ahptypes.StateAction, origin ahptypes.ActionOrigin, rule Rule, actionBytes int64) (*effectQueue, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	ch := h.channels[channel]
 	if ch == nil {
 		return nil, ErrChannelNotFound
+	}
+	gen := h.channelGen[channel]
+	var cost int64
+	if rule.Effect != nil {
+		var dynamicBytes int64
+		if rule.EffectSize != nil {
+			dynamicBytes = rule.EffectSize(ch)
+		}
+		var ok bool
+		cost, ok = h.effectChargeLocked(actionBytes, rule.EffectBytes, dynamicBytes)
+		if !ok {
+			h.rejectLocked(from, channel, action, origin, errEffectQueueBudget.Error())
+			return nil, errEffectQueueBudget
+		}
 	}
 	if rule.Validate != nil {
 		if err := rule.Validate(ch); err != nil {
@@ -193,27 +231,74 @@ func (h *Hub) dispatchClient(from peer, channel ahptypes.URI, action ahptypes.St
 		}
 	}
 	h.dispatchLocked(channel, action, &origin, from)
+	if h.channels[channel] == nil || h.channelGen[channel] != gen {
+		return nil, nil
+	}
+	if rule.Effect == nil {
+		return h.effects[channel], nil
+	}
 	q := h.effects[channel]
 	if q == nil {
-		q = &effectQueue{}
+		q = &effectQueue{hub: h}
 		h.effects[channel] = q
 	}
-	if rule.Effect != nil {
-		q.push(rule.Effect)
-	}
+	h.effectUsed += cost
+	q.push(queuedEffect{fn: rule.Effect, bytes: cost})
 	return q, nil
+}
+
+func (h *Hub) effectChargeLocked(charges ...int64) (int64, bool) {
+	if h.effectLimit <= h.effectUsed {
+		return 0, false
+	}
+	avail := h.effectLimit - h.effectUsed
+	if avail < effectEntryMinBytes {
+		return 0, false
+	}
+	cost := int64(effectEntryMinBytes)
+	for _, n := range charges {
+		if n <= 0 {
+			continue
+		}
+		if n > avail-cost {
+			return 0, false
+		}
+		cost += n
+	}
+	return cost, true
+}
+
+func (h *Hub) releaseEffect(bytes int64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.effectUsed -= bytes
+}
+
+func (h *Hub) discardEffectsLocked(uri ahptypes.URI) {
+	q := h.effects[uri]
+	if q == nil {
+		return
+	}
+	delete(h.effects, uri)
+	h.effectUsed -= q.discard()
+}
+
+type queuedEffect struct {
+	fn    func()
+	bytes int64
 }
 
 // effectQueue runs the effects of a channel's actions in the order the
 // channel accepted them, outside the hub lock: an effect may block.
 type effectQueue struct {
+	hub *Hub
 	// running is held while effects run.
 	running sync.Mutex
 	mu      sync.Mutex
-	pending []func()
+	pending []queuedEffect
 }
 
-func (q *effectQueue) push(effect func()) {
+func (q *effectQueue) push(effect queuedEffect) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.pending = append(q.pending, effect)
@@ -224,20 +309,45 @@ func (q *effectQueue) push(effect func()) {
 func (q *effectQueue) drain() {
 	q.running.Lock()
 	defer q.running.Unlock()
-	for effect := q.next(); effect != nil; effect = q.next() {
-		effect()
+	for {
+		effect, ok := q.next()
+		if !ok {
+			return
+		}
+		q.run(effect)
 	}
 }
 
-func (q *effectQueue) next() func() {
+func (q *effectQueue) run(effect queuedEffect) {
+	defer q.hub.releaseEffect(effect.bytes)
+	effect.fn()
+}
+
+func (q *effectQueue) next() (queuedEffect, bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if len(q.pending) == 0 {
-		return nil
+		return queuedEffect{}, false
 	}
 	effect := q.pending[0]
+	q.pending[0] = queuedEffect{}
 	q.pending = q.pending[1:]
-	return effect
+	if len(q.pending) == 0 {
+		q.pending = nil
+	}
+	return effect, true
+}
+
+func (q *effectQueue) discard() int64 {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var released int64
+	for i := range q.pending {
+		released += q.pending[i].bytes
+		q.pending[i] = queuedEffect{}
+	}
+	q.pending = nil
+	return released
 }
 
 // dispatchLocked applies an action, and sends it to the channel's
@@ -402,7 +512,9 @@ func (h *Hub) leaveLocked(p peer, uri ahptypes.URI) []func() {
 		return nil
 	}
 	delete(h.channels, uri)
+	delete(h.channelGen, uri)
 	delete(h.subs, uri)
+	h.discardEffectsLocked(uri)
 	return []func(){r.Release}
 }
 
@@ -415,6 +527,8 @@ func (h *Hub) ReleaseUnwatched(uri ahptypes.URI) {
 		return
 	}
 	delete(h.channels, uri)
+	delete(h.channelGen, uri)
+	h.discardEffectsLocked(uri)
 	h.mu.Unlock()
 	r.Release()
 }
@@ -426,6 +540,8 @@ func (h *Hub) releaseAll() {
 		if r, ok := ch.(Releaser); ok {
 			release = append(release, r.Release)
 			delete(h.channels, uri)
+			delete(h.channelGen, uri)
+			h.discardEffectsLocked(uri)
 		}
 	}
 	h.mu.Unlock()

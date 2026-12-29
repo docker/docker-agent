@@ -65,14 +65,15 @@ func buildInstructions(ctx context.Context, runConfig *config.RuntimeConfig, mod
 
 	for _, provider := range usableProviders {
 		model := config.DefaultModels[provider]
-		maxTokens := config.PreferredMaxTokens(provider)
 		fmt.Fprintf(&b, `
 		models:
 			%s:
 				provider: %s
 				model: %s
-				max_tokens: %d
-`, provider, provider, model, *maxTokens)
+`, provider, provider, model)
+		if maxTokens := config.PreferredMaxTokens(provider); maxTokens != nil {
+			fmt.Fprintf(&b, "\t\t\t\tmax_tokens: %d\n", *maxTokens)
+		}
 	}
 
 	appendCustomProviderInstructions(ctx, &b, runConfig, modelNameOverride)

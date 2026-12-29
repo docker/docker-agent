@@ -195,7 +195,7 @@ func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why 
 // drops the run's record. The record goes last: until the store holds the
 // session, the record is all that says where it stood.
 func (r *LocalRuntime) endRun(ctx context.Context, sess *session.Session) error {
-	if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, r.sessionStore, sess, true); err != nil {
 		return fmt.Errorf("storing session %q: %w", sess.ID, err)
 	}
 	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
@@ -278,6 +278,7 @@ type sessionState struct {
 	InputTokens        int64                            `json:"input_tokens,omitempty"`
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
+	PriorSafetyPolicy  session.SafetyPolicy             `json:"prior_safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
 	Attributes         map[string]string                `json:"attributes,omitempty"`
 	HasToolsetState    bool                             `json:"has_toolset_state,omitempty"`
@@ -301,6 +302,7 @@ func sessionStateOf(sess *session.Session) sessionState {
 	state := sessionState{
 		InstructionContext: sess.InstructionContextSnapshot(),
 		SafetyPolicy:       sess.GetSafetyPolicy(),
+		PriorSafetyPolicy:  sess.GetPriorSafetyPolicy(),
 		Permissions:        sess.ClonePermissions(),
 		Attributes:         toolsetAttributesOf(sess.AttributesSnapshot()),
 		HasToolsetState:    true,
@@ -312,7 +314,7 @@ func sessionStateOf(sess *session.Session) sessionState {
 func (state sessionState) restore(sess *session.Session) {
 	sess.InstructionContext = state.InstructionContext
 	sess.SetUsage(state.InputTokens, state.OutputTokens)
-	sess.SetSafetyPolicy(state.SafetyPolicy)
+	sess.RestoreSafetyState(state.SafetyPolicy, state.PriorSafetyPolicy)
 	sess.SetPermissions(state.Permissions)
 	toolsetAttrs := toolsetAttributesOf(state.Attributes)
 	if state.HasToolsetState || len(toolsetAttrs) > 0 {
@@ -766,6 +768,6 @@ func (r *LocalRuntime) stopUnrecorded(ctx context.Context, sess *session.Session
 	msg := fmt.Sprintf("The run stopped because its progress could not be recorded: %v", err)
 	slog.ErrorContext(ctx, "Run record failed", "agent", a.Name(), "session_id", sess.ID, "error", err)
 	r.emitError(ctx, sess, "", msg, events)
-	r.notifyError(ctx, a, sess.ID, msg)
+	r.hooks.notifyError(ctx, a, sess.ID, msg)
 	return turnEndReasonError
 }

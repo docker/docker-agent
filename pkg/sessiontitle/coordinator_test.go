@@ -248,10 +248,10 @@ func TestCoordinator_CancelPreventsLatePersistAndEvents(t *testing.T) {
 		titleCalls := 0
 		clearCalls := 0
 		require.True(t, coord.StartAuto(t.Context(), sess, src, nil, Hooks{
-			Persist: func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState), _ func() bool) bool {
+			Persist: func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, _ func() (session.TitleState, bool)) bool {
 				persistCalls++
 				if state, ok, _ := save(); ok {
-					onCommitted(state)
+					return onCommitted(state)
 				}
 				return true
 			},
@@ -302,7 +302,7 @@ func TestCoordinator_WaitClearAndClearHooks(t *testing.T) {
 					return false
 				}
 			},
-			Clear: func(_ context.Context, doClear func() bool) {
+			Clear: func(_ context.Context, doClear func() (session.TitleState, bool)) {
 				doClear()
 			},
 			OnClear: func(context.Context) {
@@ -367,10 +367,10 @@ func TestCoordinator_CancelOwnerIsolatesReplacement(t *testing.T) {
 			oldClearCalls := 0
 			require.True(t, coord.StartAuto(t.Context(), oldSess, oldSrc, nil, Hooks{
 				Owner: oldOwner,
-				Persist: func(_ context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState), _ func() bool) bool {
+				Persist: func(_ context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, _ func() (session.TitleState, bool)) bool {
 					oldPersistCalls++
 					if state, ok, _ := save(); ok {
-						onCommitted(state)
+						return onCommitted(state)
 					}
 					return true
 				},
@@ -502,5 +502,86 @@ func TestCoordinator_CancelOwnerIsolatesReplacement(t *testing.T) {
 			assert.Equal(t, "New Owner Title", newTitles[0].Title)
 			assert.Equal(t, "New Owner Title", newSess.TitleSnapshot())
 		})
+	})
+}
+
+type blockingNthUpdateStore struct {
+	session.Store
+
+	mu      sync.Mutex
+	calls   int
+	blockOn int
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *blockingNthUpdateStore) UpdateTitleState(ctx context.Context, id, origin string, change session.TitleChange) (session.TitleState, bool, error) {
+	s.mu.Lock()
+	s.calls++
+	shouldBlock := s.calls == s.blockOn
+	s.mu.Unlock()
+	if shouldBlock {
+		close(s.started)
+		<-s.release
+	}
+	return s.Store.UpdateTitleState(ctx, id, origin, change)
+}
+
+func TestCoordinator_StartManualDoesNotBlockOnInFlightAutoSave(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		var coord Coordinator
+		baseStore := session.NewInMemorySessionStore()
+		sess := session.New()
+		sess.AddMessage(session.UserMessage("hello"))
+		require.NoError(t, baseStore.AddSession(t.Context(), sess))
+
+		// Block the 2nd UpdateTitleState call (SaveAutoTitle, after ClaimAutoTitle).
+		store := &blockingNthUpdateStore{
+			Store:   baseStore,
+			blockOn: 2,
+			started: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		var closeRelease sync.Once
+		releaseSave := func() { closeRelease.Do(func() { close(store.release) }) }
+		defer releaseSave()
+
+		call := 0
+		src := &coordinatorTestSource{
+			genFn: func(context.Context, string, []string) (string, error) {
+				call++
+				if call == 1 {
+					return "Auto Title", nil
+				}
+				return "Manual Title", nil
+			},
+		}
+
+		var titles []session.TitleState
+		hooks := Hooks{
+			OnTitle: func(_ context.Context, state session.TitleState) {
+				titles = append(titles, state)
+			},
+		}
+
+		require.True(t, coord.StartAuto(t.Context(), sess, src, store, hooks))
+		<-store.started
+
+		// StartManual must return immediately even while SaveAutoTitle holds persistMu.
+		require.NoError(t, coord.StartManual(t.Context(), sess, src, store, hooks))
+		assert.True(t, coord.HasSpinner(sess.ID))
+		require.ErrorIs(t, coord.StartManual(t.Context(), sess, src, store, hooks), ErrTitleGenerating)
+
+		releaseSave()
+		synctest.Wait()
+
+		assert.False(t, coord.HasSpinner(sess.ID))
+		require.Len(t, titles, 1)
+		assert.Equal(t, "Manual Title", titles[0].Title)
+		assert.Equal(t, session.TitleSourceManual, titles[0].Source)
+		assert.Equal(t, int64(2), titles[0].Version)
+		assert.Equal(t, "Manual Title", sess.TitleSnapshot())
 	})
 }

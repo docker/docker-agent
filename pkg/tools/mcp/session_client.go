@@ -148,11 +148,15 @@ func (c *sessionClient) Wait() error {
 func (c *sessionClient) Close(context.Context) error {
 	c.closeEvents()
 	c.closeSkills()
-	c.closeTasks()
-	if s := c.getSession(); s != nil {
-		return s.Close()
+	s, tasks := c.getSessionAndTasks()
+	var err error
+	if s != nil {
+		err = s.Close()
 	}
-	return nil
+	if tasks != nil {
+		tasks.close()
+	}
+	return err
 }
 
 func (c *sessionClient) ListTools(ctx context.Context, request *gomcp.ListToolsParams) iter.Seq2[*gomcp.Tool, error] {
@@ -233,18 +237,58 @@ func (c *sessionClient) callOnSession(ctx context.Context, expected *gomcp.Clien
 		otelmcp.InjectMeta(spanCtx, request.Meta)
 	}
 
+	var taskCall *taskCallHandle
+	if tasks != nil {
+		spanCtx, taskCall = tasks.beginCall(spanCtx)
+		defer taskCall.release()
+	}
+
 	callID := c.registerCallContext(spanCtx)
 	defer c.unregisterCallContext(callID)
 	result, err := s.CallTool(spanCtx, request)
-	if err == nil && result != nil && tasks != nil {
-		if token, ok := result.Meta[internalTaskTokenMeta].(string); ok && tasks.ownsToken(token) {
+	callState := taskCall.state()
+	if callState.rejectedTaskID != "" && tasks != nil && tasksSupported(s.InitializeResult()) {
+		tasks.cancelBestEffort(spanCtx, s, callState.rejectedTaskID)
+	}
+	if err != nil && taskCall != nil {
+		if spanCtx.Err() == nil && !errors.Is(err, context.Canceled) {
+			if callState.rejectedErr != nil {
+				err = &taskExecutionError{err: callState.rejectedErr}
+			} else if callState.taskSeen && !isTaskExecutionError(err) {
+				err = &taskExecutionError{err: err}
+			}
+		}
+	} else if err == nil && result != nil && tasks != nil {
+		if marker, ok := result.Meta[internalTaskRejectedMeta].(string); ok && tasks.ownsRejectionMarker(marker) {
+			delete(result.Meta, internalTaskRejectedMeta)
+			result = nil
+			if spanCtx.Err() != nil {
+				err = spanCtx.Err()
+			} else {
+				rejErr := callState.rejectedErr
+				if rejErr == nil {
+					if tasks.isClosed() {
+						rejErr = errTaskClientClosed
+					} else {
+						rejErr = errTaskHandoffLimitExceeded
+					}
+				}
+				err = &taskExecutionError{err: rejErr}
+			}
+		} else if token, ok := result.Meta[internalTaskTokenMeta].(string); ok && tasks.ownsToken(token) {
 			delete(result.Meta, internalTaskTokenMeta)
 			if task, found := tasks.takeCreatedTask(token); found {
 				result, err = tasks.waitForTask(spanCtx, s, task, c.invokeElicitationHandler)
+			} else if spanCtx.Err() != nil {
+				result = nil
+				err = spanCtx.Err()
 			} else {
 				result = nil
 				err = &taskExecutionError{err: errors.New("MCP task state was cleared before task execution could start")}
 			}
+		} else if callState.droppedOnDone && spanCtx.Err() != nil {
+			result = nil
+			err = spanCtx.Err()
 		}
 	}
 	if err != nil {

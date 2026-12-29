@@ -217,6 +217,8 @@
       url: /providers/fluence/
     - title: GitHub Copilot
       url: /providers/github-copilot/
+    - title: GMI Cloud
+      url: /providers/gmicloud/
     - title: Google Gemini
       url: /providers/google/
     - title: Groq
@@ -279,6 +281,8 @@
       url: /providers/runcrate/
     - title: Scrokroad
       url: /providers/scrokroad/
+    - title: Sidehop
+      url: /providers/sidehop/
     - title: Straitly
       url: /providers/straitly/
     - title: Synap402

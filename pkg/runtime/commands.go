@@ -255,7 +255,7 @@ func (rt sessionCommandRuntime) RunTool(ctx context.Context, tc tools.ToolCall, 
 		in := toolexec.NewHooksInput(rt.sess, tc)
 		in.ToolCategory = tool.Category
 		in.ToolInputHidden = true
-		result := rt.runtime.dispatchHook(ctx, rt.agent, hooks.EventToolInputTransform, in, nil)
+		result := rt.runtime.hooks.dispatch(ctx, rt.agent, hooks.EventToolInputTransform, in, nil)
 		if result != nil && !result.Allowed {
 			// The reason may quote the denied input, which would reach the
 			// session in the command's text.

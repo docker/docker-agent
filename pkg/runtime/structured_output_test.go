@@ -614,8 +614,8 @@ func TestStructuredOutputToolMode_StopHooksReceiveJSON(t *testing.T) {
 	require.NoError(t, err)
 
 	rb := &recordingBuiltin{}
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_stop", rb.hook))
-	rt.buildHooksExecutors()
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_stop", rb.hook))
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Answer me"))
 	events := runAndCollect(t, rt, sess)

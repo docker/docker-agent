@@ -2865,7 +2865,7 @@ func TestTransferTaskRejectsNonSubAgent(t *testing.T) {
 		},
 	}
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.True(t, result.IsError, "transfer to non-sub-agent should return an error result")
@@ -2905,7 +2905,7 @@ func TestTransferTaskAllowsSubAgent(t *testing.T) {
 		},
 	}
 
-	result, err := rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	result, err := rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.False(t, result.IsError, "transfer to valid sub-agent should succeed")
@@ -2953,7 +2953,7 @@ func TestTransferTaskPersistsSubSessionOnError(t *testing.T) {
 
 	// runForwarding returns an error because the child emitted an ErrorEvent,
 	// but only *after* persisting the sub-session.
-	_, err = rt.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
+	_, err = rt.delegation.handleTaskTransfer(t.Context(), sess, toolCall, NewChannelSink(evts), rt.resolveSessionAgent(sess))
 	require.Error(t, err, "transfer should surface the sub-session error to the caller")
 
 	// The parent session must now hold a sub-session item — without the fix
@@ -4523,10 +4523,10 @@ func TestDrainAndEmitSteered_MultipleMessages(t *testing.T) {
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	// Enqueue three plain-text steer messages before draining.
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "first"}))
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "second"}))
-	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{Content: "third"}))
+	// Enqueue three plain-text steer messages with distinct IDs before draining.
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-1", Content: "first"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-2", Content: "second"}))
+	require.NoError(t, rt.Steer(t.Context(), QueuedMessage{ID: "steer-3", Content: "third"}))
 
 	sess := session.New()
 	events := make(chan Event, 16)
@@ -4550,17 +4550,20 @@ func TestDrainAndEmitSteered_MultipleMessages(t *testing.T) {
 	assert.Equal(t, "second\n", userMsgs[1])
 	assert.Equal(t, "third", userMsgs[2])
 
-	// The UserMessageEvent contents must mirror the session messages.
+	// The UserMessageEvent contents and handoff IDs must mirror the drained messages.
 	var eventMsgs []string
+	var eventIDs []string
 	for ev := range events {
 		if ue, ok := ev.(*UserMessageEvent); ok {
 			eventMsgs = append(eventMsgs, ue.Message)
+			eventIDs = append(eventIDs, ue.QueuedMessageID)
 		}
 	}
 	require.Len(t, eventMsgs, 3)
 	assert.Equal(t, "first\n", eventMsgs[0])
 	assert.Equal(t, "second\n", eventMsgs[1])
 	assert.Equal(t, "third", eventMsgs[2])
+	assert.Equal(t, []string{"steer-1", "steer-2", "steer-3"}, eventIDs)
 }
 
 // TestDrainAndEmitSteered_MultiContent verifies that the "\n" separator is
@@ -4656,8 +4659,8 @@ func TestPostToolHookReceivesToolResult(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{
@@ -4710,8 +4713,8 @@ func TestPostToolHookEmitsLifecycleEvents(t *testing.T) {
 	tm := team.New(team.WithAgents(root))
 	rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	rt.hooksRegistry = registry
-	rt.buildHooksExecutors()
+	rt.hooks.registry = registry
+	rt.hooks.buildExecutors()
 
 	sess := session.New(session.WithUserMessage("Test"), session.WithToolsApproved(true))
 	calls := []tools.ToolCall{{

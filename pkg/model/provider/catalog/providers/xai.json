@@ -1,0 +1,8 @@
+{
+  "name": "xai",
+  "api_type": "openai",
+  "base_url": "https://api.x.ai/v1",
+  "token_env_vars": [
+    "XAI_API_KEY"
+  ]
+}

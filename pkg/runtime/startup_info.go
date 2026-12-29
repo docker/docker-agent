@@ -29,7 +29,7 @@ func (r *LocalRuntime) emitAgentAndTeamInfo(ctx context.Context, a *agent.Agent,
 	var primaryLimit int64
 	if a.CompactionModel() != nil {
 		var compactionLimit int64
-		compactionModel, primaryLimit, compactionLimit = r.compactionCapAttribution(ctx, a, modelID)
+		compactionModel, primaryLimit, compactionLimit = r.compaction.capAttribution(ctx, a, modelID)
 		if !compactionCaps(primaryLimit, compactionLimit) {
 			compactionModel, primaryLimit = "", 0
 		}
@@ -54,7 +54,7 @@ func (r *LocalRuntime) contextLimitForAgentModel(ctx context.Context, a *agent.A
 	if a == nil || modelID.IsZero() {
 		return 0
 	}
-	return r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
+	return r.compaction.effectiveContextLimit(ctx, a, r.compaction.resolveContextLimit(ctx, a.Model(ctx), modelID))
 }
 
 // EmitAgentInfo implements [Runtime.EmitAgentInfo]: it refreshes the agent and

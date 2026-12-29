@@ -170,3 +170,118 @@ func TestOptsDirtyTrackingAndCloneRouteAgent(t *testing.T) {
 	assert.Equal(t, "new", cloned.Attributes["custom"])
 	assert.Equal(t, "from-store", cloned.Attributes["store.only"])
 }
+
+func TestPreserveStoreMetadataFrom_PriorSafetyPolicyAndTurnUpdate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// Stored policy matches live policy with empty SQLite PriorSafetyPolicy -> keep toggle memory.
+	live := New(WithSafetyPolicy(SafetyPolicyStrict))
+	live.ToggleYolo()
+	live.ClearDirtyState()
+
+	fromSQLite := New(WithSafetyPolicy(SafetyPolicyAutonomous))
+	live.PreserveStoreMetadataFrom(fromSQLite)
+	assert.Equal(t, SafetyPolicyStrict, live.GetPriorSafetyPolicy())
+
+	// Stored policy actually changed concurrently -> clear stale toggle memory.
+	concurrentChange := New(WithSafetyPolicy(SafetyPolicyBalanced))
+	live.PreserveStoreMetadataFrom(concurrentChange)
+	assert.Empty(t, live.GetPriorSafetyPolicy())
+	assert.Equal(t, SafetyPolicyBalanced, live.GetSafetyPolicy())
+
+	// UpdateTurnSession preserves Starred and untouched host attributes across stores.
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	sqlStore, err := newSQLiteStoreForTest(t, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlStore.(*SQLiteSessionStore).Close()) })
+
+	for _, tc := range []struct {
+		name  string
+		store Store
+	}{
+		{name: "in-memory", store: NewInMemorySessionStore()},
+		{name: "sqlite", store: sqlStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			updater, ok := tc.store.(TurnSessionUpdater)
+			require.True(t, ok)
+
+			base := New(
+				WithOrigin(OriginAGUI),
+				WithAttributes(map[string]string{"daw.host": "keep"}),
+			)
+			require.NoError(t, tc.store.AddSession(ctx, base))
+
+			staleCaller := base.Clone()
+			staleCaller.ClearDirtyState()
+
+			// Concurrent star + external host attribute update on store after caller read.
+			require.NoError(t, tc.store.SetSessionStarred(ctx, base.ID, true))
+			base.SetAttribute("daw.extra", "fresh")
+			require.NoError(t, tc.store.UpdateSession(ctx, base))
+			require.NoError(t, tc.store.SetSessionStarred(ctx, base.ID, true))
+
+			staleCaller.SetAttribute("ag-ui.batches", "b1")
+			staleCaller.SetToolsetState("root", "deferred", `[{"name":"t1"}]`)
+			require.NoError(t, updater.UpdateTurnSession(ctx, staleCaller, true))
+
+			reloaded, err := tc.store.GetSession(ctx, base.ID)
+			require.NoError(t, err)
+			assert.True(t, reloaded.Starred)
+			assert.Equal(t, "keep", reloaded.Attributes["daw.host"])
+			assert.Equal(t, "fresh", reloaded.Attributes["daw.extra"])
+			assert.Equal(t, "b1", reloaded.Attributes["ag-ui.batches"])
+			assert.JSONEq(t, `[{"name":"t1"}]`, reloaded.Attributes[ToolsetAttributeKey("root", "deferred")])
+		})
+	}
+
+	// InMemory UpdateTurnSession must preserve PriorSafetyPolicy, MaxIterations,
+	// HideToolResults, and attached files (matching SQLite storeSnapshotLocked
+	// schema parity, while keeping live session fields untouched).
+	mem := NewInMemorySessionStore()
+	liveMem := New(
+		WithSafetyPolicy(SafetyPolicyStrict),
+		WithMaxIterations(9),
+		WithHideToolResults(true),
+		WithAttachedFiles([]string{"/tmp/a.txt", "/tmp/b.txt"}),
+	)
+	liveMem.ToggleYolo()
+	require.NoError(t, mem.AddSession(ctx, liveMem))
+	require.NoError(t, UpdateTurnMetadata(ctx, mem, liveMem, false))
+
+	gotMem, err := mem.GetSession(ctx, liveMem.ID)
+	require.NoError(t, err)
+	assert.Equal(t, SafetyPolicyStrict, gotMem.GetPriorSafetyPolicy())
+	assert.Equal(t, 9, gotMem.MaxIterations)
+	assert.True(t, gotMem.HideToolResults)
+	assert.Equal(t, []string{"/tmp/a.txt", "/tmp/b.txt"}, gotMem.AttachedFilesSnapshot())
+
+	// Cross-store parity when dirtyToolsApproved=true updates a session with unset safety policy.
+	dbPath2 := filepath.Join(t.TempDir(), "parity.db")
+	sqlStore2, err := newSQLiteStoreForTest(t, dbPath2)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlStore2.(*SQLiteSessionStore).Close()) })
+	for _, tc := range []struct {
+		name  string
+		store Store
+	}{
+		{name: "in-memory-promote", store: NewInMemorySessionStore()},
+		{name: "sqlite-promote", store: sqlStore2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			base := New()
+			require.NoError(t, tc.store.AddSession(ctx, base))
+			stale := base.Clone()
+			stale.ClearDirtyState()
+			WithToolsApproved(true)(stale)
+			require.NoError(t, UpdateTurnMetadata(ctx, tc.store, stale, false))
+			loaded, err := tc.store.GetSession(ctx, base.ID)
+			require.NoError(t, err)
+			assert.Equal(t, SafetyPolicyAutonomous, loaded.GetSafetyPolicy())
+			assert.True(t, loaded.ToolsApproved)
+		})
+	}
+}

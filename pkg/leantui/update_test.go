@@ -22,9 +22,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
@@ -84,14 +82,6 @@ func (r *cycleThinkingRuntime) ResumeElicitation(context.Context, tools.Elicitat
 func (r *cycleThinkingRuntime) SessionStore() session.Store { return r.store }
 func (r *cycleThinkingRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (r *cycleThinkingRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (r *cycleThinkingRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (r *cycleThinkingRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (r *cycleThinkingRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return nil
@@ -105,8 +95,6 @@ func (r *cycleThinkingRuntime) UpdateSessionTitle(_ context.Context, sess *sessi
 	sess.Title = title
 	return nil
 }
-
-func (r *cycleThinkingRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
 
 func (r *cycleThinkingRuntime) Close() error { return nil }
 func (r *cycleThinkingRuntime) Stop()        {}
@@ -175,10 +163,8 @@ func (r *cycleThinkingRuntime) SetAgentThinkingLevel(ctx context.Context, _ stri
 func (r *cycleThinkingRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice {
 	return r.models
 }
-func (r *cycleThinkingRuntime) SupportsModelSwitching() bool             { return r.supports }
-func (r *cycleThinkingRuntime) OnToolsChanged(func(runtime.Event))       {}
-func (r *cycleThinkingRuntime) OnBackgroundEvent(func(runtime.Event))    {}
-func (r *cycleThinkingRuntime) OnElicitationRequest(func(runtime.Event)) {}
+func (r *cycleThinkingRuntime) SupportsModelSwitching() bool          { return r.supports }
+func (r *cycleThinkingRuntime) OnBackgroundEvent(func(runtime.Event)) {}
 
 var _ runtime.Runtime = (*cycleThinkingRuntime)(nil)
 
@@ -1091,10 +1077,6 @@ func TestCopyCommandReportsMissingAssistantResponse(t *testing.T) {
 	assert.False(t, called)
 	transcript := strings.Join(m.screen.Transcript.Lines(80, 0, false, m.sessionState, nil), "\n")
 	assert.Contains(t, transcript, "No assistant response to copy.")
-}
-
-func (r *cycleThinkingRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }
 
 func TestSlashModelFallback(t *testing.T) {

@@ -161,6 +161,19 @@ func (r *agentRouter) Current() *agent.Agent {
 	return a
 }
 
+// Selected returns the agent that new turns run on: the one that active
+// transfers return to, otherwise Current.
+func (r *agentRouter) Selected() *agent.Agent {
+	r.mu.Lock()
+	name := r.Name()
+	if len(r.transfers) > 0 {
+		name = r.transferBase
+	}
+	r.mu.Unlock()
+	a, _ := r.team.Agent(name)
+	return a
+}
+
 // ResolveSession returns the agent for sess: a hook-routed session's selected
 // agent wins; then a session-local handoff agent; otherwise, when sess pins a specific
 // agent (e.g. background agent tasks), that agent is returned directly

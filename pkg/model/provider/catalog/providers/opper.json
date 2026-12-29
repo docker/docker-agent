@@ -1,0 +1,11 @@
+{
+  "name": "opper",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://api.opper.ai/v3/compat",
+  "default_model": "claude-sonnet-4-6",
+  "token_env_vars": [
+    "OPPER_API_KEY"
+  ],
+  "priority": 130
+}

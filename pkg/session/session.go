@@ -907,7 +907,8 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 
 // InheritPersistedMetadata copies the metadata UpdateSession writes from src
 // onto s. A same-ID replacement cloned before those writes committed must not
-// persist its stale snapshot over them. Messages and identity stay put.
+// persist its stale snapshot over them. Messages, identity and the limits of the
+// current agent stay put.
 func (s *Session) InheritPersistedMetadata(src *Session) {
 	if s == nil || src == nil || s == src {
 		return
@@ -921,7 +922,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	hideToolResults := src.HideToolResults
 	workingDir := src.WorkingDir
 	sendUserMessage := src.SendUserMessage
-	maxIterations := src.MaxIterations
 	inputTokens := src.InputTokens
 	outputTokens := src.OutputTokens
 	cost := src.persistenceCostLocked()
@@ -944,7 +944,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.HideToolResults = hideToolResults
 	s.WorkingDir = workingDir
 	s.SendUserMessage = sendUserMessage
-	s.MaxIterations = maxIterations
 	// Starred is updated directly in the store (SetSessionStarred) rather than
 	// on the live session, so preserve the replacement's loaded value.
 	s.InputTokens = inputTokens
@@ -1464,6 +1463,7 @@ func (s *Session) RemoveAttachedFile(absPath string) bool {
 		return false
 	}
 	s.AttachedFiles = slices.Delete(s.AttachedFiles, i, i+1)
+	s.dirtyFields |= dirtyAttachedFiles
 	return true
 }
 
@@ -1482,7 +1482,7 @@ func (s *Session) AttributesSnapshot() map[string]string {
 	return maps.Clone(s.Attributes)
 }
 
-type dirtyField uint8
+type dirtyField uint16
 
 const (
 	dirtySafety dirtyField = 1 << iota
@@ -1490,6 +1490,10 @@ const (
 	dirtyPermissions
 	dirtyModels
 	dirtyMaxIterations
+	dirtyWorkingDir
+	dirtySendUserMessage
+	dirtyToolset
+	dirtyAttachedFiles
 )
 
 // ClearDirtyState resets dirty-attribute and dirty-field markers after
@@ -1604,6 +1608,8 @@ func WithMaxIterations(maxIterations int) Opt {
 func WithMaxConsecutiveToolCalls(n int) Opt {
 	return func(s *Session) {
 		if n >= 0 {
+			s.mu.Lock()
+			defer s.mu.Unlock()
 			s.MaxConsecutiveToolCalls = n
 		}
 	}
@@ -1613,6 +1619,8 @@ func WithMaxConsecutiveToolCalls(n int) Opt {
 // Positive values enable truncation; 0 and -1 disable truncation (unlimited tool content).
 func WithMaxOldToolCallTokens(n int) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.MaxOldToolCallTokens = n
 	}
 }
@@ -1622,7 +1630,24 @@ func WithMaxOldToolCallTokens(n int) Opt {
 // the cap (unbounded tool results).
 func WithMaxToolResultTokens(n int) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.MaxToolResultTokens = n
+	}
+}
+
+// WithAgentLimits applies the limits configured on the agent. Apply it to a
+// session loaded from a store too: the configuration may have changed, and
+// stores keep only MaxIterations.
+func WithAgentLimits(a *agent.Agent) Opt {
+	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.MaxIterations = a.MaxIterations()
+		s.MaxConsecutiveToolCalls = a.MaxConsecutiveToolCalls()
+		s.MaxOldToolCallTokens = a.MaxOldToolCallTokens()
+		s.MaxToolResultTokens = a.MaxToolResultTokens()
+		s.dirtyFields |= dirtyMaxIterations
 	}
 }
 
@@ -1634,7 +1659,10 @@ func WithOrigin(origin string) Opt {
 
 func WithWorkingDir(workingDir string) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.WorkingDir = workingDir
+		s.dirtyFields |= dirtyWorkingDir
 	}
 }
 
@@ -1691,6 +1719,8 @@ func WithSafetyPolicy(policy SafetyPolicy) Opt {
 
 func WithNonInteractive(nonInteractive bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.NonInteractive = nonInteractive
 	}
 }
@@ -1699,19 +1729,26 @@ func WithNonInteractive(nonInteractive bool) Opt {
 // confirmation. See [Session.ToolApproval].
 func WithToolApproval(toolApproval bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.ToolApproval = toolApproval
 	}
 }
 
 func WithHideToolResults(hideToolResults bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.HideToolResults = hideToolResults
 	}
 }
 
 func WithSendUserMessage(sendUserMessage bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.SendUserMessage = sendUserMessage
+		s.dirtyFields |= dirtySendUserMessage
 	}
 }
 

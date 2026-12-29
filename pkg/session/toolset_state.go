@@ -139,6 +139,7 @@ func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
 	if encoded, err := json.Marshal(entries); err == nil {
 		s.Attributes[histKey] = string(encoded)
 	}
+	s.dirtyFields |= dirtyToolset
 	return true
 }
 
@@ -226,6 +227,7 @@ func replaceToolsetAttributesLocked(s *Session, agentName string, attrs map[stri
 		}
 		s.Attributes[k] = v
 	}
+	s.dirtyFields |= dirtyToolset
 }
 
 // ReplaceToolsetAttributesForAgent updates only runtime-managed toolset
@@ -387,6 +389,8 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	otherCustomModels := slices.Clone(other.CustomModelsUsed)
 	otherInstruction := cloneInstructionContext(other.InstructionContext)
 	otherMaxIterations := other.MaxIterations
+	otherWorkingDir := other.WorkingDir
+	otherSendUserMessage := other.SendUserMessage
 	var otherAttrs map[string]string
 	if len(other.Attributes) > 0 {
 		otherAttrs = make(map[string]string, len(other.Attributes))
@@ -407,8 +411,14 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	s.OutputTokens = max(s.OutputTokens, otherOutput)
 	s.Cost = max(s.Cost, otherCost)
 	if s.dirtyFields&dirtySafety == 0 {
+		policyChanged := s.SafetyPolicy != otherSafety
 		s.SafetyPolicy = otherSafety
-		s.PriorSafetyPolicy = otherPriorSafety
+		// PriorSafetyPolicy is not stored in SQLite, so keep live toggle memory
+		// when the stored policy is unchanged; clear it only when the store holds
+		// a different safety policy or explicitly supplies a prior value.
+		if otherPriorSafety != "" || policyChanged {
+			s.PriorSafetyPolicy = otherPriorSafety
+		}
 	}
 	if s.dirtyFields&dirtyToolsApproved == 0 {
 		s.ToolsApproved = otherToolsApproved
@@ -422,6 +432,12 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 	}
 	if s.dirtyFields&dirtyMaxIterations == 0 {
 		s.MaxIterations = otherMaxIterations
+	}
+	if s.dirtyFields&dirtyWorkingDir == 0 {
+		s.WorkingDir = otherWorkingDir
+	}
+	if s.dirtyFields&dirtySendUserMessage == 0 {
+		s.SendUserMessage = otherSendUserMessage
 	}
 	if s.InstructionContext == nil && otherInstruction != nil {
 		s.InstructionContext = otherInstruction
@@ -452,6 +468,71 @@ func (s *Session) PreserveStoreMetadataFrom(other *Session) {
 type ToolsetAttributeUpdater interface {
 	UpdateToolsetAttributes(ctx context.Context, sessionID, origin string, attrs map[string]string) error
 	UpdateAgentToolsetAttributes(ctx context.Context, sessionID, origin, agentName string, attrs map[string]string) error
+}
+
+// TurnSessionUpdater atomically merges turn-changed metadata and attributes of
+// sess onto an existing session row inside a single store transaction (or
+// inserts a new row when absent) so independent concurrent store writes such as
+// SetSessionStarred committed after a read are not overwritten.
+type TurnSessionUpdater interface {
+	UpdateTurnSession(ctx context.Context, sess *Session, saveToolset bool) error
+}
+
+// UpdateTurnMetadata persists only the turn/caller-changed fields and dirty
+// attributes of sess (preserving concurrent Starred, unrelated host attributes,
+// and stored toolset attributes when saveToolset is false) via TurnSessionUpdater
+// when implemented, falling back to store.UpdateSession, and clears dirty markers
+// on success.
+func UpdateTurnMetadata(ctx context.Context, store Store, sess *Session, saveToolset bool) error {
+	if updater, ok := store.(TurnSessionUpdater); ok {
+		if err := updater.UpdateTurnSession(ctx, sess, saveToolset); err != nil {
+			return err
+		}
+		sess.ClearDirtyState()
+		return nil
+	}
+	if err := store.UpdateSession(ctx, sess); err != nil {
+		return err
+	}
+	sess.ClearDirtyState()
+	return nil
+}
+
+func (s *Session) hasDirtyToolset() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dirtyFields&dirtyToolset != 0
+}
+
+func mergeTurnAttributes(existing, caller map[string]string, dirtyAttrs map[string]struct{}, saveToolset bool) map[string]string {
+	merged := make(map[string]string, len(existing)+len(dirtyAttrs))
+	for k, v := range existing {
+		if saveToolset && IsToolsetAttributeKey(k) {
+			continue
+		}
+		merged[k] = v
+	}
+	if saveToolset {
+		for k, v := range caller {
+			if IsToolsetAttributeKey(k) {
+				merged[k] = v
+			}
+		}
+	}
+	for k := range dirtyAttrs {
+		if saveToolset && IsToolsetAttributeKey(k) {
+			continue
+		}
+		if v, ok := caller[k]; ok {
+			merged[k] = v
+		} else {
+			delete(merged, k)
+		}
+	}
+	return merged
 }
 
 // reconcileBranchedToolsetAttributes adjusts toolset attributes on a newly

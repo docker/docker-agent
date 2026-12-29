@@ -36,9 +36,11 @@ func generated(t *testing.T) []*def {
 func TestGenerateIsDeterministic(t *testing.T) {
 	t.Parallel()
 
-	first, err := generate(t.Context(), defaultConfig(), t.TempDir())
+	src, err := loadSource()
 	require.NoError(t, err)
-	second, err := generate(t.Context(), defaultConfig(), t.TempDir())
+	first, err := generate(t.Context(), defaultConfig(), src, t.TempDir())
+	require.NoError(t, err)
+	second, err := generate(t.Context(), defaultConfig(), src, t.TempDir())
 	require.NoError(t, err)
 	assert.Equal(t, first, second)
 }
@@ -153,14 +155,19 @@ func TestStreamIdleTimeoutSchema(t *testing.T) {
 	for _, d := range generated(t) {
 		defs[d.name] = d.schema
 	}
+	resolvedByRef := map[string]*jsonschema.Resolved{}
 	for _, name := range []string{"RuntimeDefaults", "ModelConfig"} {
 		t.Run(name, func(t *testing.T) {
 			require.Contains(t, defs, name)
 			field := defs[name].Properties["stream_idle_timeout"]
 			require.NotNil(t, field)
-			root := &jsonschema.Schema{Ref: field.Ref, Defs: defs}
-			resolved, err := root.Resolve(nil)
-			require.NoError(t, err)
+			resolved, ok := resolvedByRef[field.Ref]
+			if !ok {
+				var err error
+				resolved, err = (&jsonschema.Schema{Ref: field.Ref, Defs: defs}).Resolve(nil)
+				require.NoError(t, err)
+				resolvedByRef[field.Ref] = resolved
+			}
 			for _, tc := range []struct {
 				value any
 				valid bool
@@ -203,24 +210,31 @@ func fillEnums(v reflect.Value, cfg *config, src *goSource) {
 // closed so that a field the schema misses fails too.
 func validator(t *testing.T, defs []*def) func(t *testing.T, name string, v any) {
 	t.Helper()
-	all := map[string]*jsonschema.Schema{}
+	all := make(map[string]*jsonschema.Schema, len(defs))
+	props := make(map[string]*jsonschema.Schema, len(defs))
 	for _, d := range defs {
 		all[d.name] = d.schema.CloneSchemas()
 		closeObjects(all[d.name])
+		props[d.name] = &jsonschema.Schema{Ref: "#/$defs/" + d.name}
 	}
+	root := &jsonschema.Schema{
+		Schema:     "https://json-schema.org/draft/2020-12/schema",
+		Type:       "object",
+		Properties: props,
+		Defs:       all,
+	}
+	resolved, err := root.Resolve(nil)
+	require.NoError(t, err)
 
 	return func(t *testing.T, name string, v any) {
 		t.Helper()
 		require.Contains(t, all, name)
-		root := (&jsonschema.Schema{Schema: "https://json-schema.org/draft/2020-12/schema", Ref: "#/$defs/" + name, Defs: all}).CloneSchemas()
-		resolved, err := root.Resolve(nil)
-		require.NoError(t, err)
 
 		data, err := json.Marshal(v)
 		require.NoError(t, err)
 		var instance any
 		require.NoError(t, json.Unmarshal(data, &instance))
-		assert.NoErrorf(t, resolved.Validate(instance), "%s does not match the %s schema", data, name)
+		assert.NoErrorf(t, resolved.Validate(map[string]any{name: instance}), "%s does not match the %s schema", data, name)
 	}
 }
 

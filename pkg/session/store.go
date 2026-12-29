@@ -401,8 +401,96 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 	if !exists {
 		return ErrNotFound
 	}
+	session.mu.Lock()
 	session.Starred = starred
+	session.mu.Unlock()
 	s.sessions.Store(id, session)
+	return nil
+}
+
+// UpdateTurnSession merges dirty metadata and attributes of session onto any
+// existing in-memory session without overwriting Starred or non-dirty fields.
+func (s *InMemorySessionStore) UpdateTurnSession(_ context.Context, session *Session, saveToolset bool) error {
+	if session.ID == "" {
+		return ErrEmptyID
+	}
+
+	session.mu.RLock()
+	newSession := session.storeSnapshotLocked(session.persistenceCostLocked())
+	newSession.Evals = session.Evals
+	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
+	priorSafety := session.PriorSafetyPolicy
+	dirtyFields := session.dirtyFields
+	dirtyAttrs := maps.Clone(session.dirtyAttrs)
+	session.mu.RUnlock()
+
+	s.titleMu.Lock()
+	defer s.titleMu.Unlock()
+
+	existing, exists := s.sessions.Load(session.ID)
+	if !exists {
+		newSession.PriorSafetyPolicy = priorSafety
+		s.sessions.Store(session.ID, newSession)
+		return nil
+	}
+	if existing == session {
+		// Decouple stored snapshot from live session pointer (matching
+		// UpdateSession) so subsequent store.AddMessage calls never append
+		// twice to the live session's Messages slice.
+		existing.mu.RLock()
+		decoupled := existing.storeSnapshotLocked(existing.persistenceCostLocked())
+		decoupled.Evals = existing.Evals
+		decoupled.AttachedFiles = slices.Clone(existing.AttachedFiles)
+		decoupled.PriorSafetyPolicy = priorSafety
+		decoupled.Messages = make([]Item, len(existing.Messages))
+		copy(decoupled.Messages, existing.Messages)
+		existing.mu.RUnlock()
+		s.sessions.Store(session.ID, decoupled)
+		return nil
+	}
+
+	existing.mu.Lock()
+	defer existing.mu.Unlock()
+	if existing.Origin != newSession.Origin {
+		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+	}
+	existing.setTitleStateLocked(mergeTitleState(existing.titleStateLocked(), newSession.titleStateLocked()))
+	existing.InputTokens = max(existing.InputTokens, newSession.InputTokens)
+	existing.OutputTokens = max(existing.OutputTokens, newSession.OutputTokens)
+	existing.Cost = max(existing.Cost, newSession.Cost)
+	if dirtyFields&dirtySafety != 0 {
+		existing.SafetyPolicy = newSession.SafetyPolicy
+		existing.PriorSafetyPolicy = priorSafety
+		existing.ToolsApproved = newSession.ToolsApproved
+	} else if dirtyFields&dirtyToolsApproved != 0 {
+		existing.ToolsApproved = newSession.ToolsApproved
+		if newSession.ToolsApproved && existing.SafetyPolicy == "" {
+			existing.SafetyPolicy = SafetyPolicyAutonomous
+		}
+	}
+	if dirtyFields&dirtyPermissions != 0 {
+		existing.Permissions = newSession.Permissions.Clone()
+	}
+	if dirtyFields&dirtyModels != 0 {
+		existing.AgentModelOverrides = cloneStringMap(newSession.AgentModelOverrides)
+		existing.CustomModelsUsed = slices.Clone(newSession.CustomModelsUsed)
+	}
+	if dirtyFields&dirtyMaxIterations != 0 {
+		existing.MaxIterations = newSession.MaxIterations
+	}
+	if dirtyFields&dirtyWorkingDir != 0 {
+		existing.WorkingDir = newSession.WorkingDir
+	}
+	if dirtyFields&dirtySendUserMessage != 0 {
+		existing.SendUserMessage = newSession.SendUserMessage
+	}
+	if dirtyFields&dirtyAttachedFiles != 0 {
+		existing.AttachedFiles = slices.Clone(newSession.AttachedFiles)
+	}
+	if existing.InstructionContext == nil && newSession.InstructionContext != nil {
+		existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
+	}
+	existing.Attributes = mergeTurnAttributes(existing.Attributes, newSession.Attributes, dirtyAttrs, saveToolset)
 	return nil
 }
 
@@ -532,6 +620,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		CreatedAt:           s.CreatedAt,
 		ToolsApproved:       s.ToolsApproved,
 		SafetyPolicy:        s.SafetyPolicy,
+		PriorSafetyPolicy:   s.PriorSafetyPolicy,
 		HideToolResults:     s.HideToolResults,
 		WorkingDir:          s.WorkingDir,
 		SendUserMessage:     s.SendUserMessage,
@@ -1370,6 +1459,160 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 	// Note: Messages are NOT persisted here. They are persisted via events
 	// (UserMessageEvent, MessageAddedEvent, etc.) to avoid duplication.
 
+	return nil
+}
+
+// UpdateTurnSession merges turn-changed metadata and attributes of session onto
+// an existing SQLite row inside a single write transaction without overwriting
+// independent columns such as starred or non-dirty host attributes.
+func (s *SQLiteSessionStore) UpdateTurnSession(ctx context.Context, session *Session, saveToolset bool) error {
+	if session.ID == "" {
+		return ErrEmptyID
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := s.updateTurnSessionTx(ctx, tx, session, saveToolset); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx, session *Session, saveToolset bool) error {
+	session.mu.RLock()
+	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
+	dirtyFields := session.dirtyFields
+	dirtyAttrs := maps.Clone(session.dirtyAttrs)
+	session.mu.RUnlock()
+
+	fields, err := sessionPersistedFieldsOf(snapshot)
+	if err != nil {
+		return err
+	}
+
+	// Acquire the write lock first via ON CONFLICT DO NOTHING so concurrent
+	// writes (SetSessionStarred, UpdateToolsetAttributes) cannot commit
+	// between reading attributes and writing the merged row.
+	insertRes, err := tx.ExecContext(ctx,
+		`INSERT INTO sessions (
+			id, origin, tools_approved, safety_policy, input_tokens, output_tokens,
+			title, title_source, title_version, title_auto_attempts, title_refined,
+			cost, send_user_message, max_iterations, working_dir, created_at, starred, permissions,
+			agent_model_overrides, custom_models_used, thinking, parent_id, instruction_context, attributes
+		)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO NOTHING`,
+		snapshot.ID, snapshot.Origin, snapshot.ToolsApproved, string(snapshot.SafetyPolicy), snapshot.InputTokens, snapshot.OutputTokens,
+		snapshot.Title, string(snapshot.titleSource), snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		snapshot.Cost, snapshot.SendUserMessage, snapshot.MaxIterations, snapshot.WorkingDir,
+		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
+		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
+	if err != nil {
+		return err
+	}
+	inserted, err := insertRes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if inserted > 0 {
+		return nil
+	}
+
+	var storedOrigin string
+	var rawAttrs sql.NullString
+	if err := tx.QueryRowContext(ctx, "SELECT origin, attributes FROM sessions WHERE id = ?", snapshot.ID).Scan(&storedOrigin, &rawAttrs); err != nil {
+		return err
+	}
+	if storedOrigin != snapshot.Origin {
+		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+	}
+
+	existingAttrs := make(map[string]string)
+	if rawAttrs.Valid && rawAttrs.String != "" && rawAttrs.String != "{}" {
+		if err := json.Unmarshal([]byte(rawAttrs.String), &existingAttrs); err != nil {
+			return fmt.Errorf("decoding session %q attributes: %w", session.ID, err)
+		}
+	}
+	mergedAttrs := mergeTurnAttributes(existingAttrs, snapshot.Attributes, dirtyAttrs, saveToolset)
+	encodedAttrs := "{}"
+	if len(mergedAttrs) > 0 {
+		bytes, err := json.Marshal(mergedAttrs)
+		if err != nil {
+			return fmt.Errorf("encoding session %q attributes: %w", session.ID, err)
+		}
+		encodedAttrs = string(bytes)
+	}
+
+	updateSafety := dirtyFields&dirtySafety != 0
+	updateToolsApproved := dirtyFields&(dirtyToolsApproved|dirtySafety) != 0
+	updatePermissions := dirtyFields&dirtyPermissions != 0
+	updateModels := dirtyFields&dirtyModels != 0
+	updateMaxIterations := dirtyFields&dirtyMaxIterations != 0
+	updateWorkingDir := dirtyFields&dirtyWorkingDir != 0
+	updateSendUserMessage := dirtyFields&dirtySendUserMessage != 0
+
+	res, err := tx.ExecContext(ctx,
+		`UPDATE sessions SET
+		   title = CASE
+		     WHEN title_source = 'manual' AND ? != 'manual' THEN title
+		     WHEN ? = 'manual' AND title_source != 'manual' THEN ?
+		     WHEN title_version > ? THEN title
+		     WHEN title_version = ? AND title_source = 'manual' AND TRIM(title) != '' AND TRIM(?) = '' THEN title
+		     ELSE ?
+		   END,
+		   title_source = CASE
+		     WHEN title_source = 'manual' OR ? = 'manual' THEN 'manual'
+		     WHEN title_version > ? THEN title_source
+		     ELSE ?
+		   END,
+		   title_version = MAX(title_version, ?),
+		   title_auto_attempts = MAX(title_auto_attempts, ?),
+		   title_refined = MAX(title_refined, ?),
+		   tools_approved = CASE WHEN ? THEN ? ELSE tools_approved END,
+		   safety_policy = CASE WHEN ? THEN ? WHEN ? AND ? AND safety_policy = '' THEN 'autonomous' ELSE safety_policy END,
+		   input_tokens = MAX(input_tokens, ?),
+		   output_tokens = MAX(output_tokens, ?),
+		   cost = MAX(cost, ?),
+		   send_user_message = CASE WHEN ? THEN ? ELSE send_user_message END,
+		   max_iterations = CASE WHEN ? THEN ? ELSE max_iterations END,
+		   working_dir = CASE WHEN ? THEN ? ELSE working_dir END,
+		   permissions = CASE WHEN ? THEN ? ELSE permissions END,
+		   agent_model_overrides = CASE WHEN ? THEN ? ELSE agent_model_overrides END,
+		   custom_models_used = CASE WHEN ? THEN ? ELSE custom_models_used END,
+		   instruction_context = CASE WHEN COALESCE(instruction_context, '') = '' THEN ? ELSE instruction_context END,
+		   attributes = ?
+		 WHERE id = ? AND origin = ?`,
+		string(snapshot.titleSource), string(snapshot.titleSource), snapshot.Title, snapshot.titleVersion, snapshot.titleVersion, snapshot.Title, snapshot.Title,
+		string(snapshot.titleSource), snapshot.titleVersion, string(snapshot.titleSource),
+		snapshot.titleVersion, snapshot.titleAutoAttempts, snapshot.titleRefined,
+		updateToolsApproved, snapshot.ToolsApproved,
+		updateSafety, string(snapshot.SafetyPolicy),
+		!updateSafety && updateToolsApproved, snapshot.ToolsApproved,
+		snapshot.InputTokens, snapshot.OutputTokens, snapshot.Cost,
+		updateSendUserMessage, snapshot.SendUserMessage,
+		updateMaxIterations, snapshot.MaxIterations,
+		updateWorkingDir, snapshot.WorkingDir,
+		updatePermissions, fields.PermissionsJSON,
+		updateModels, fields.AgentModelOverridesJSON,
+		updateModels, fields.CustomModelsUsedJSON,
+		fields.InstructionContextJSON,
+		encodedAttrs,
+		snapshot.ID, snapshot.Origin,
+	)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
+		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+	}
 	return nil
 }
 

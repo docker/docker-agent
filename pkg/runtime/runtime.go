@@ -21,11 +21,9 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
-	"github.com/docker/docker-agent/pkg/evaluator"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
-	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/dmr/dmrmodels"
 	"github.com/docker/docker-agent/pkg/modelsdev"
@@ -37,9 +35,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
-	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
-	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 	"github.com/docker/docker-agent/pkg/tools/builtin/skills"
 )
 
@@ -107,23 +103,6 @@ type Runtime interface {
 	// Summarize generates a summary for the session
 	Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink)
 
-	// PermissionsInfo returns the team-level permission patterns (allow/ask/deny).
-	// Returns nil if no permissions are configured.
-	PermissionsInfo() *PermissionsInfo
-
-	// ReadSkillContent loads a skill for sess without executing embedded commands.
-	ReadSkillContent(ctx context.Context, sess *session.Session, name string) (string, error)
-
-	// CurrentAgentSkillsToolset returns the skills toolset for the current agent, or nil if skills are not enabled.
-	CurrentAgentSkillsToolset() *skills.ToolSet
-
-	// RunSkillFork executes a `context: fork` skill as an isolated
-	// sub-session of sess. Used by the run_skill tool and the App's
-	// slash-command path. Returns a ToolCallResult carrying the sub-agent's
-	// last assistant message, or a user-facing error reason; err is non-nil
-	// only for unexpected runtime failures.
-	RunSkillFork(ctx context.Context, sess *session.Session, args skills.RunSkillArgs, events EventSink) (*tools.ToolCallResult, error)
-
 	// CurrentMCPPrompts returns MCP prompts available from the current agent's toolsets.
 	// Returns an empty map if no MCP prompts are available.
 	CurrentMCPPrompts(ctx context.Context) map[string]tools.PromptInfo
@@ -133,11 +112,6 @@ type Runtime interface {
 
 	// UpdateSessionTitle persists a new title for the current session.
 	UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error
-
-	// TitleGenerator returns a generator for automatic session titles, or nil
-	// if the runtime does not support local title generation (e.g. remote
-	// runtimes) or no configured model is a usable title candidate.
-	TitleGenerator(ctx context.Context) *sessiontitle.Generator
 
 	// Steer enqueues a user message for urgent mid-turn injection into the
 	// running agent loop. Returns an error if the queue is full or steering
@@ -183,26 +157,12 @@ type Runtime interface {
 	// cost of AvailableModels.
 	SupportsModelSwitching() bool
 
-	// OnToolsChanged registers a handler invoked outside of any RunStream
-	// when a toolset reports a tool list change (e.g. after an MCP
-	// ToolListChanged notification). A nil handler unregisters. Runtimes
-	// that don't emit such events can implement this as a no-op.
-	OnToolsChanged(handler func(Event))
-
 	// OnBackgroundEvent registers a handler invoked outside of any RunStream
 	// for events surfaced from detached background work (e.g. token usage
 	// from background agent tasks started via run_background_agent), which
 	// has no live event channel of its own. Runtimes that don't run local
 	// background work can implement this as a no-op.
 	OnBackgroundEvent(handler func(Event))
-
-	// OnElicitationRequest registers a handler invoked whenever an MCP
-	// toolset raises an elicitation request, regardless of which stream
-	// (foreground or a detached background job) is currently "active" for
-	// the runtime's internal elicitation bridge. This is the reliable
-	// delivery route for background-job elicitations (#3584); runtimes
-	// that don't run local background work can implement this as a no-op.
-	OnElicitationRequest(handler func(Event))
 
 	// QueueStatus returns the current depth and capacity of message queues
 	QueueStatus() QueueStatus
@@ -241,17 +201,8 @@ type ModelStore interface {
 
 // LocalRuntime manages the execution of agents
 type LocalRuntime struct {
-	apps *appRegistry
-	// opts configured the runtime. A background agent's runtime is
-	// configured with them too: see deriveBackground.
-	opts []Opt
-	// parent is the runtime a background runtime runs a task for. Live
-	// sessions, background tasks, questions to the user and /pause are
-	// its parent's.
-	parent           *LocalRuntime
-	isolatedWorktree bool
-	worktreePrompt   worktreePrompt
-	worktreeRoot     string
+	apps             *appRegistry
+	delegation       delegationRunner
 	harnessFactory   *harness.Factory
 	commandEvaluator *CommandEvaluatorFactory
 
@@ -268,7 +219,6 @@ type LocalRuntime struct {
 	tracer                    trace.Tracer
 	modelsDevFallback         func() *modelsdev.Database
 	modelsStore               ModelStore
-	sessionCompaction         bool
 	managedOAuth              bool
 	unmanagedOAuthRedirectURI string
 	nonInteractive            bool
@@ -287,8 +237,7 @@ type LocalRuntime struct {
 	// materialization, filled lazily for restored sessions.
 	artifactsOnce    sync.Once
 	artifactService  *artifacts.Service
-	workingDir       string   // Working directory for hooks execution
-	env              []string // Environment variables for hooks execution
+	workingDir       string // Working directory for hooks execution
 	modelSwitcherCfg *modelcatalog.Config
 	deferChatGPTAuth bool
 	providerRegistry *provider.Registry
@@ -296,30 +245,17 @@ type LocalRuntime struct {
 	modelCatalog     *modelcatalog.Catalog
 	modelContexts    modelContextCache
 
-	// hooksRegistry is the runtime-private hooks.Registry used to build
-	// every Executor. It carries the stock builtins from [builtins.RegisterRuntime]
-	// plus the runtime-owned ones (e.g. cache_response), registered once
-	// during NewLocalRuntime, so they're available to every agent without
-	// touching any process-wide state.
-	hooksRegistry *hooks.Registry
+	// hooks owns hook registry setup, auto-injectors, per-agent executors,
+	// and lifecycle hook dispatch.
+	hooks hookRunner
 
-	// autoInjectors run on every per-agent hook config during
-	// [LocalRuntime.buildHooksExecutors] so embedders can plug in builtins (today
-	// snapshot via [builtins.SnapshotController]) without the runtime
-	// hard-coding their wiring. Set via [WithAutoInjector].
-	autoInjectors []builtins.AutoInjector
+	// routing owns control-hook routing state transitions, decision
+	// recording, session-local agent switching, and routing stop handling.
+	routing routingCoordinator
 
 	// toolApproval is the embedder's addition to tool call approval. Set
 	// via [WithToolApproval].
 	toolApproval toolexec.Approval
-
-	// hooksExecByAgent holds the per-agent [hooks.Executor], keyed by
-	// agent name. Built once in [LocalRuntime.buildHooksExecutors]
-	// after team and runtime config are finalized; every agent has an entry
-	// (the tool-result limiter is always on), so [LocalRuntime.hooksExec]
-	// returns nil only for a nil or unknown agent. Read-only after
-	// construction, so no locking is needed.
-	hooksExecByAgent map[string]*hooks.Executor
 
 	// transforms is the runtime's [MessageTransform] chain, applied to
 	// every LLM call in registration order. Populated by
@@ -371,14 +307,12 @@ type LocalRuntime struct {
 	// stream has gone idle.
 	activeRootStreams atomic.Int32
 
-	// liveSessions is the registry of sessions with an active RunStream,
-	// keyed by session ID. It backs the /context team view (LiveSessions)
-	// and targeted manual compaction (CompactLiveSession). Guarded by
-	// liveSessionsMu; see live_sessions.go for the enqueue/drain contract.
-	liveSessionsMu sync.Mutex
-	liveSessions   map[string]*liveSessionEntry
+	// liveSessions owns the registry of sessions with an active RunStream.
+	liveSessions liveSessionRegistry
 
-	activeCompactions sync.Map // session ID -> struct{}
+	// compaction owns session-compaction configuration, in-flight guards,
+	// orchestration, and context-window resolution.
+	compaction compactionCoordinator
 
 	// recallHandler wakes embedders (TUI/App) when a tool recall arrives after
 	// the active RunStream has gone idle. Protected by recallMu because tool
@@ -388,26 +322,14 @@ type LocalRuntime struct {
 
 	// onToolsChanged is called when an MCP toolset reports a tool list
 	// change. Protected by toolsChangedMu because MCP change-notification
-	// goroutines call emitToolsChanged concurrently, mirroring
-	// onBackgroundEvent/backgroundEventMu below. toolsChangedUnsubs holds
+	// goroutines call emitToolsChanged concurrently. toolsChangedUnsubs holds
 	// this runtime's subscriptions on ChangeSubscriber toolsets, released
 	// on re-registration and at Close.
 	toolsChangedMu     sync.RWMutex
 	onToolsChanged     func(Event)
 	toolsChangedUnsubs []func()
 
-	// onBackgroundEvent is called for events surfaced from detached
-	// background work (e.g. background agent tasks). Protected by
-	// backgroundEventMu because background tasks read it from their own
-	// goroutines.
-	backgroundEventMu   sync.RWMutex
-	onBackgroundEvent   func(Event)
-	onBackgroundContext func(context.Context, Event)
-
-	bgAgents *agenttool.Handler
-
 	extraToolsetRuns extraToolsetRuns
-	recallRetries    recallRetries
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -550,7 +472,7 @@ func WithFollowUpQueue(q MessageQueue) Opt {
 
 func WithSessionCompaction(sessionCompaction bool) Opt {
 	return func(r *LocalRuntime) {
-		r.sessionCompaction = sessionCompaction
+		r.compaction.setEnabled(sessionCompaction)
 	}
 }
 
@@ -590,7 +512,7 @@ func WithWorkingDir(dir string) Opt {
 // WithEnv sets the environment variables for hooks execution
 func WithEnv(env []string) Opt {
 	return func(r *LocalRuntime) {
-		r.env = env
+		r.hooks.env = env
 	}
 }
 
@@ -714,7 +636,7 @@ func WithRetryOnRateLimit() Opt {
 func WithAutoInjector(inj builtins.AutoInjector) Opt {
 	return func(r *LocalRuntime) {
 		if inj != nil {
-			r.autoInjectors = append(r.autoInjectors, inj)
+			r.hooks.autoInjectors = append(r.hooks.autoInjectors, inj)
 		}
 	}
 }
@@ -732,7 +654,7 @@ func WithAutoInjector(inj builtins.AutoInjector) Opt {
 func WithHooksRegistry(reg *hooks.Registry) Opt {
 	return func(r *LocalRuntime) {
 		if reg != nil {
-			r.hooksRegistry = reg
+			r.hooks.registry = reg
 		}
 	}
 }
@@ -761,16 +683,14 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
-		opts:                         slices.Clone(opts),
 		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
 		toolMap:                      make(map[string]ToolHandlerFunc),
-		liveSessions:                 make(map[string]*liveSessionEntry),
 		team:                         agents,
 		agents:                       newAgentRouter(agents, defaultAgent.Name()),
 		resumeChan:                   make(chan ResumeRequest, 1),
 		steerQueue:                   NewInMemoryMessageQueue(defaultSteerQueueCapacity),
 		followUpQueue:                NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
-		sessionCompaction:            true,
+		compaction:                   compactionCoordinator{enabled: true},
 		managedOAuth:                 true,
 		sessionStore:                 session.NewInMemorySessionStore(),
 		fallback:                     newFallbackExecutor(),
@@ -783,7 +703,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		streamStoppedDeliveryTimeout: defaultStreamStoppedDeliveryTimeout,
 		dmrModelLister:               dmrmodels.ListModelsWithMetadata,
 	}
-	r.bgAgents = agenttool.NewHandler(r)
+	r.delegation.init(r, opts)
 	r.fallback.prepareMessages = r.prepareMessagesForModel
 
 	// stripUnsupportedModalitiesTransform drops image, audio and video
@@ -831,43 +751,28 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		opt(r)
 	}
 
-	// Set up the hooks registry. Use the embedder-supplied registry
-	// (via [WithHooksRegistry]) when present so any builtins the
-	// embedder pre-registered — typically the snapshot builtin from
-	// [builtins.RegisterSnapshot] — are visible to the runtime, then
-	// register the runtime-owned builtins on top.
-	if r.hooksRegistry == nil {
-		r.hooksRegistry = hooks.NewRegistry()
+	r.routing = routingCoordinator{
+		team:           r.team,
+		agents:         r.agents,
+		hooks:          &r.hooks,
+		transferEmitMu: &r.transferEmitMu,
+		now:            r.now,
+		updateSession: func(ctx context.Context, sess *session.Session) error {
+			return r.persistSessionWithSyncErr(ctx, sess, "the routing activation")
+		},
+		persist:    r.persist,
+		addMessage: r.addMessage,
+		withEvaluatorAccounting: func(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) context.Context {
+			r.ensureBudget()
+			return context.WithValue(ctx, evaluatorAccountingKey{}, &evaluatorAccounting{r: r, sess: sess, a: a, events: events})
+		},
+		enforceBudget:          r.enforceBudget,
+		emitHookDrivenShutdown: r.emitHookDrivenShutdown,
+		emitError:              r.emitError,
 	}
-	if err := builtins.RegisterRuntime(r.hooksRegistry); err != nil {
-		return nil, fmt.Errorf("register builtin hooks: %w", err)
-	}
-	RegisterModelHook(r.hooksRegistry, r.providerRegistry)
-	r.hooksRegistry.Register(hooks.HookTypeEvaluator, hooks.NewEvaluatorFactory(func(agentName, name string) (evaluator.Evaluator, bool) {
-		a, err := r.team.Agent(agentName)
-		if err != nil {
-			return nil, false
-		}
-		var client evaluator.Evaluator
-		var ok bool
-		if a.HasEvaluatorScope() {
-			client, ok = a.Evaluator(name)
-		} else {
-			client, ok = r.team.Evaluator(name)
-		}
-		if !ok || client == nil {
-			return nil, false
-		}
-		return &accountedEvaluator{client: client, name: name}, true
-	}, hooks.WithRoutingDefaults(r.routingDefaultAgent)))
 
-	// cache_response is registered here (not in pkg/hooks/builtins)
-	// because it needs to capture the runtime to resolve the agent
-	// referenced by Input.AgentName. The other builtins are stateless
-	// and can stay as package-level functions registered via
-	// [builtins.RegisterRuntime] above.
-	if err := r.hooksRegistry.RegisterBuiltin(BuiltinCacheResponse, r.cacheResponseBuiltin); err != nil {
-		return nil, fmt.Errorf("register %q builtin: %w", BuiltinCacheResponse, err)
+	if err := r.hooks.initRegistry(r.team, r.providerRegistry, r.routing.defaultAgent, r.cacheResponseBuiltin, r.skipsResponseCache); err != nil {
+		return nil, err
 	}
 
 	// Build cooldowns after opts so they pick up [WithClock].
@@ -911,7 +816,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 		return nil, err
 	}
 
-	if r.apps != nil && r.parent == nil {
+	if r.apps != nil && !r.delegation.isBackground() {
 		r.enableMCPApps()
 	}
 
@@ -922,7 +827,9 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 
 	// Pre-build per-agent hook executors now that workingDir, env and
 	// the team are finalized. Read-only afterwards.
-	r.buildHooksExecutors()
+	r.hooks.workingDir = r.workingDir
+	r.hooks.buildExecutors()
+	r.compaction.init(r.compactionDeps())
 
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
 
@@ -1180,6 +1087,12 @@ func (r *LocalRuntime) CurrentAgent() *agent.Agent {
 	return r.agents.Current()
 }
 
+// SelectedAgent returns the agent that new turns run on. During a delegation,
+// CurrentAgent returns the subagent instead.
+func (r *LocalRuntime) SelectedAgent() *agent.Agent {
+	return r.agents.Selected()
+}
+
 // resolveSessionAgent returns the agent for the given session. Delegates to
 // agentRouter.ResolveSession; kept on LocalRuntime for the existing callsites
 // in loop.go and elsewhere.
@@ -1389,11 +1302,8 @@ func (r *LocalRuntime) Close() error {
 	if r.apps != nil {
 		r.apps.close()
 	}
-	if r.ownsBackgroundTasks() {
-		r.bgAgents.StopAll()
-	}
 	r.OnToolsChanged(nil)
-	r.recallRetries.close()
+	r.delegation.close()
 	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
 }
 
@@ -1498,34 +1408,12 @@ func (r *LocalRuntime) emitToolsChanged() {
 
 // OnBackgroundEvent receives lifecycle and usage events from detached agent tasks.
 func (r *LocalRuntime) OnBackgroundEvent(handler func(Event)) {
-	r.backgroundEventMu.Lock()
-	defer r.backgroundEventMu.Unlock()
-	r.onBackgroundEvent = handler
-	r.onBackgroundContext = nil
+	r.delegation.setEventHandler(handler)
 }
 
 // OnBackgroundEventWithContext preserves detached producer ownership.
 func (r *LocalRuntime) OnBackgroundEventWithContext(handler func(context.Context, Event)) {
-	r.backgroundEventMu.Lock()
-	defer r.backgroundEventMu.Unlock()
-	r.onBackgroundContext = handler
-	r.onBackgroundEvent = nil
-}
-
-// emitBackgroundEvent forwards an event from detached background work to the
-// registered handler, if any.
-func (r *LocalRuntime) emitBackgroundEvent(ctx context.Context, event Event) {
-	r.backgroundEventMu.RLock()
-	handler := r.onBackgroundEvent
-	contextual := r.onBackgroundContext
-	r.backgroundEventMu.RUnlock()
-	if contextual != nil {
-		contextual(ctx, event)
-		return
-	}
-	if handler != nil {
-		handler(event)
-	}
+	r.delegation.setContextualEventHandler(handler)
 }
 
 // armResume discards an earlier decision before publishing a new prompt.
@@ -1658,116 +1546,4 @@ func (r *LocalRuntime) startSpan(ctx context.Context, name string, opts ...trace
 		return ctx, trace.SpanFromContext(ctx)
 	}
 	return r.tracer.Start(ctx, name, opts...)
-}
-
-// Summarize generates a summary for the session based on the conversation history.
-// The additionalPrompt parameter allows users to provide additional instructions
-// for the summarization (e.g., "focus on code changes" or "include action items").
-//
-// Summarize is the public entry point used by user-driven /compact actions; it
-// reports compactionReasonManual to BeforeCompaction / AfterCompaction hooks
-// and "manual" to PreCompact hooks.
-// Internal callers (proactive threshold, overflow recovery) use
-// [LocalRuntime.compactWithReason] directly to forward a more specific reason.
-func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) {
-	// Manual compaction bypasses RunStream, but native compaction may start tools.
-	ctx = genai.WithConversationID(ctx, sess.ID)
-	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
-		Elicitation: r.elicitationHandler,
-		OAuthSuccess: func() {
-			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
-		},
-	})
-	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
-	if err := r.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
-		r.emitError(ctx, sess, "", err.Error(), events)
-	}
-}
-
-// compactWithReason runs a session compaction with the supplied reason and
-// emits a TokenUsageEvent so the UI immediately reflects the new context
-// pressure.
-//
-// reason is reported to BeforeCompaction / AfterCompaction hooks as
-// CompactionReason. Use [compactionReasonThreshold] for proactive
-// threshold-of-context triggers (90% by default, tunable via
-// compaction_threshold), [compactionReasonOverflow] for post-overflow
-// auto-recovery, or [compactionReasonManual] for user-invoked compactions.
-//
-// PreCompact hooks fire first via the legacy [hooks.Input.Source] field
-// ("auto" / "tool_overflow" / "overflow" / "manual"); they may cancel the
-// compaction or contribute additional steering text. BeforeCompaction
-// hooks then fire inside [LocalRuntime.doCompact] with [Input.CompactionReason]
-// set to the canonical reason; they may veto or supply a custom summary.
-func (r *LocalRuntime) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
-	if !r.acquireCompaction(sess.ID) {
-		return ErrCompactionInProgress
-	}
-	defer r.activeCompactions.Delete(sess.ID)
-	// Stamp the session ID on ctx so the compaction LLM call carries
-	// `X-Cagent-Session-Id` to the gateway. Manual compaction
-	// (via `Summarize` from the App) bypasses `runStreamLoop`'s seed;
-	// internal callers (proactive threshold, overflow recovery) already
-	// run with a stamped ctx, but re-stamping is idempotent.
-	ctx = httpclient.ContextWithSessionID(ctx, sess.ID)
-	a := r.resolveSessionAgent(sess)
-
-	source := preCompactSourceFor(reason)
-	skip, msg, extraPrompt := r.executePreCompactHooks(ctx, sess, a, source, events)
-	if skip {
-		slog.WarnContext(ctx, "pre_compact hook signalled skip",
-			"agent", a.Name(), "session_id", sess.ID, "source", source, "reason", msg)
-		if msg != "" {
-			events.Emit(Warning(msg, a.Name()))
-		}
-		return nil
-	}
-	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
-
-	r.doCompact(ctx, sess, a, additionalPrompt, reason, events)
-
-	// Emit a TokenUsageEvent so the sidebar immediately reflects the
-	// compaction: tokens drop to the summary size, context % drops, and
-	// cost increases by the summary generation cost.
-	modelID := r.getEffectiveModelID(ctx, a)
-	contextLimit := r.effectiveContextLimit(ctx, a, r.resolveContextLimit(ctx, a.Model(ctx), modelID))
-	r.storeUsage(ctx, sess)
-	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
-	return nil
-}
-
-// preCompactSourceFor maps the canonical compaction reason
-// ([compactionReasonThreshold] / [compactionReasonOverflow] /
-// [compactionReasonManual]) onto the [hooks.Input.Source] string
-// surfaced by the pre_compact hook ("auto" / "overflow" / "manual").
-// Unknown reasons fall through unchanged so future, more specific
-// reasons (e.g. "tool_overflow") can be forwarded verbatim without
-// touching this map.
-func preCompactSourceFor(reason string) string {
-	switch reason {
-	case compactionReasonThreshold:
-		return "auto"
-	case compactionReasonOverflow:
-		return "overflow"
-	case compactionReasonManual:
-		return "manual"
-	default:
-		return reason
-	}
-}
-
-// joinPrompts concatenates two non-empty prompt fragments with a blank
-// line, returning whichever is non-empty when the other isn't. Used by
-// compactWithReason to splice pre_compact's additional_context into
-// the caller's additionalPrompt without having to special-case empty
-// strings at the callsite.
-func joinPrompts(a, b string) string {
-	switch {
-	case a == "":
-		return b
-	case b == "":
-		return a
-	default:
-		return a + "\n\n" + b
-	}
 }

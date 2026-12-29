@@ -12,6 +12,7 @@ import (
 	goruntime "runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"charm.land/bubbles/v2/help"
@@ -19,13 +20,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	uv "github.com/charmbracelet/ultraviolet"
-	"github.com/charmbracelet/x/ansi"
 
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/history"
 	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/path"
-	"github.com/docker/docker-agent/pkg/plans"
 	"github.com/docker/docker-agent/pkg/programstatus"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -89,17 +88,18 @@ const (
 
 // Model is the top-level TUI model that wraps the chat page.
 type appModel struct {
-	toolRenderers    *tool.Registry
-	ar               *animation.Runtime
-	shutdownDone     <-chan struct{}
-	cleanupOnce      sync.Once
-	explicitSession  bool
-	isolateTabState  bool
-	instanceTabs     []InstanceTab
-	instanceActiveID string
-	resumeUpdate     func(ProgramResumeSnapshot)
-	resumeClear      func()
-	resumeContinued  func()
+	toolRenderers         *tool.Registry
+	ar                    *animation.Runtime
+	shutdownDone          <-chan struct{}
+	cleanupOnce           sync.Once
+	explicitSession       bool
+	isolateTabState       bool
+	disableTabPersistence bool
+	instanceTabs          []InstanceTab
+	instanceActiveID      string
+	resumeUpdate          func(ProgramResumeSnapshot)
+	resumeClear           func()
+	resumeContinued       func()
 
 	// cleanupAllOnce guards the full cleanupAll shutdown sequence so repeat
 	// invocations (ExitSessionMsg followed by ExitConfirmedMsg, …) are no-ops:
@@ -114,55 +114,13 @@ type appModel struct {
 	// parallel without mutating package globals.
 	exitFunc        func(int)
 	shutdownTimeout time.Duration
+	safetyNetArmed  atomic.Bool
 
 	supervisor *supervisor.Supervisor
 	tabBar     *tabbar.TabBar
 	tuiStore   *tuistate.Store
 
-	// plansSvc is the host-facing plan service behind /plans. Built lazily
-	// by plansService() so plan.SharedStorage() only resolves its directory
-	// after path configuration; tests inject one via WithPlansService.
-	plansSvc                  plans.Service
-	planSidebarData           messages.PlanSidebarDataMsg
-	sidebarPlanEditGeneration uint64
-	sidebarPlanEditInFlight   bool
-
-	// planMutationTimeout and planReadTimeout override the bounded timeouts
-	// of plan persistence and plan read commands. Zero means the package
-	// defaults (defaultPlanMutationTimeout / defaultPlanReadTimeout); tests
-	// set them per-model so timeout scenarios stay fast and parallel-safe.
-	planMutationTimeout time.Duration
-	planReadTimeout     time.Duration
-
-	// planRefreshInFlight coalesces plan-dialog refreshes: at most one read
-	// command runs at a time, and requests arriving meanwhile only mark
-	// planRefreshQueued (plus planRefreshQueuedWarnings when the request
-	// wanted listing warnings notified) so a single follow-up reload is
-	// launched when the in-flight result lands. All three fields are touched
-	// exclusively from Update.
-	planRefreshInFlight       bool
-	planRefreshQueued         bool
-	planRefreshQueuedWarnings bool
-
-	// planBrowserLoadInFlight guards the /plans browser-opening read: a
-	// repeated request while its List is in flight is dropped, so duplicate
-	// browsers can never stack and no redundant read starts. Touched
-	// exclusively from Update.
-	planBrowserLoadInFlight bool
-
-	// planDetailLoadsInFlight tracks the refs of running detail-opening
-	// reads, so repeated open requests for the same plan cannot pile up
-	// redundant Gets or stack duplicate detail dialogs. Refs are registered
-	// in handleOpenPlanDetail and always cleared in handlePlanDetailLoaded;
-	// the map is touched exclusively from Update.
-	planDetailLoadsInFlight map[plans.Ref]struct{}
-
-	// planExportsInFlight tracks the destination paths of running plan
-	// export commands, so a duplicate export cannot race the no-overwrite
-	// pre-check against the write. Keys are registered in handleExportPlan
-	// and always cleared in handlePlanExportResult; the map is touched
-	// exclusively from Update.
-	planExportsInFlight map[string]struct{}
+	plans planController
 
 	// Tabs retain UI components and pending restore state across switches.
 	tabs map[string]*tabModel
@@ -244,15 +202,7 @@ type appModel struct {
 	// perform a full terminal release/restore cycle on focus events.
 	program *tea.Program
 
-	// The lifetime context is immutable; themeMu guards run replacement and joining.
-	themeMu        sync.Mutex
-	themeCtx       context.Context //nolint:containedctx // Owns theme watching across UI and external shutdown.
-	cancelThemes   context.CancelFunc
-	themeWatcher   themeFileWatcher
-	themeChanges   chan messages.ThemeFileChangedMsg
-	cancelThemeRun context.CancelFunc
-	themeRunDone   <-chan struct{}
-	themeRunRef    string
+	theme themeController
 
 	// dockerDesktop enables terminal mode restoration after a focus change.
 	dockerDesktop bool
@@ -267,11 +217,6 @@ type appModel struct {
 	markdown     *markdowntransform.Display
 	stopMarkdown context.CancelFunc
 	markdownDone <-chan struct{}
-
-	// lightDarkModeSet is true while DEC mode 2031 (terminal color-scheme
-	// reports) is enabled. Set when the auto theme turns the mode on, so the
-	// quit path knows to reset it and leave no stray reports in the shell.
-	lightDarkModeSet bool
 
 	programStatus            *programstatus.Reporter
 	programStatusClosing     bool
@@ -311,29 +256,7 @@ type appModel struct {
 	// carried by the spawn request still wins.
 	defaultNewSessionDir string
 
-	// layoutSettings is the active TUI layout customization (sidebar position
-	// and section visibility). Shared by every tab and managed via /settings.
-	layoutSettings messages.LayoutSettings
-
-	// sendMode is what happens to messages sent while the agent is working:
-	// steer into the ongoing stream (default) or queue until the turn ends.
-	// Shared by every tab and managed via /settings.
-	sendMode messages.SendMode
-
-	// interruptMode is how Esc interrupts a running stream (confirmation
-	// dialog, double-tap, or immediate). Shared by every tab and managed
-	// via /settings.
-	interruptMode messages.InterruptMode
-
-	// showBanner displays the ASCII-art startup banner on an empty
-	// conversation. Shared by every tab and managed via /settings.
-	showBanner             bool
-	startupBannerAnimation bool
-	bannerSnow             bool
-	// compactWorkLog groups agent activity into Work blocks on new and existing tabs.
-	compactWorkLog bool
-	// visibleReplies is the prose-retention policy applied to every tab's transcript.
-	visibleReplies messages.VisibleReplies
+	prefs uiPreferences
 
 	// buildCommandCategories is a function that returns the list of command categories.
 	buildCommandCategories func(context.Context, tea.Model) []commands.Category
@@ -348,12 +271,20 @@ type appModel struct {
 	imageWriter *tuiimage.Writer
 }
 
-type themeFileWatcher interface {
-	Run(ctx context.Context, themeRef string, ready func()) error
-}
-
 // Option configures the TUI.
 type Option func(*appModel)
+
+func withNoTabPersistence() Option {
+	return func(m *appModel) {
+		m.disableTabPersistence = true
+	}
+}
+
+func withHistory(h *history.History) Option {
+	return func(m *appModel) {
+		m.history = h
+	}
+}
 
 // WithExplicitSession gives a requested session precedence over saved tabs.
 func WithExplicitSession() Option {
@@ -378,12 +309,12 @@ func WithProgramResume(update func(ProgramResumeSnapshot), clearReport, continue
 
 // WithStartupBannerAnimation enables the one-time startup animation.
 func WithStartupBannerAnimation() Option {
-	return func(m *appModel) { m.startupBannerAnimation = true }
+	return func(m *appModel) { m.prefs.startupBannerAnimation = true }
 }
 
 // WithBannerSnow lets snow fall around the startup banner while it is shown.
 func WithBannerSnow() Option {
-	return func(m *appModel) { m.bannerSnow = true }
+	return func(m *appModel) { m.prefs.bannerSnow = true }
 }
 
 // WithProgramStatusProbe detects support through the running UI input parser.
@@ -546,7 +477,6 @@ func WithToolRenderers(renderers map[string]tool.Builder) Option {
 // New creates a new Model.
 func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initialWorkingDir string, cleanup func(), opts ...Option) tea.Model {
 	tuiCtx := func() context.Context { return context.WithoutCancel(ctx) }
-	themeCtx, cancelThemes := context.WithCancel(ctx)
 	loginCtx, cancelLogins := context.WithCancel(ctx)
 
 	ar := animation.NewRuntime()
@@ -562,21 +492,6 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	tb.SetCanSpawn(spawner != nil)
 	tb.SetHideSingle(userSettings.GetHideSingleTab())
 
-	// Initialize tab store
-	var ts *tuistate.Store
-	var tsErr error
-	ts, tsErr = tuistate.New(tuiCtx())
-	if tsErr != nil {
-		slog.WarnContext(ctx, "Failed to open TUI state store, tabs won't persist", "error", tsErr)
-	}
-
-	// Initialize shared command history. Init reads it in the background: a
-	// large history would otherwise delay the first frame.
-	historyStore, err := history.New("")
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to initialize command history", "error", err)
-	}
-
 	initialSessionState := service.NewSessionState(initialApp.Session())
 	markdownCtx, stopMarkdown := context.WithCancel(ctx)
 	sessID := initialApp.Session().ID
@@ -586,36 +501,26 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		ar:            ar,
 		composerGrip:  resizegrip.NewReveal(ar),
 		shutdownDone:  ctx.Done(),
-		themeCtx:      themeCtx,
-		cancelThemes:  cancelThemes,
 		loginCtx:      loginCtx,
 		cancelLogins:  cancelLogins,
-		themeChanges:  make(chan messages.ThemeFileChangedMsg),
 		toolRenderers: tooldefaults.NewRegistry(),
 		buildCommandCategories: func(ctx context.Context, _ tea.Model) []commands.Category {
 			return commanddefaults.BuildCommandCategories(ctx, initialApp)
 		},
 		supervisor:                    sv,
 		tabBar:                        tb,
-		tuiStore:                      ts,
 		tabs:                          map[string]*tabModel{sessID: initialTab},
 		application:                   initialApp,
 		ctx:                           tuiCtx,
 		activeTab:                     initialTab,
-		history:                       historyStore,
 		notification:                  notification.New(),
 		dialogMgr:                     dialog.NewWithAnimation(ar),
 		completions:                   completion.New(),
 		tour:                          tour.New(),
 		workingSpinner:                newWorkingSpinner(ar),
 		focusedPanel:                  PanelEditor,
-		layoutSettings:                layoutSettingsFromConfig(userSettings.GetLayout()),
-		sendMode:                      messages.ParseSendMode(userSettings.GetBusySendMode()),
-		interruptMode:                 messages.ParseInterruptMode(userSettings.GetInterruptConfirmation()),
-		showBanner:                    userSettings.GetShowBanner(),
+		prefs:                         uiPreferencesFromConfig(userSettings),
 		showTopMargin:                 userSettings.GetTopMargin(),
-		compactWorkLog:                userSettings.GetCompactWorkLog(),
-		visibleReplies:                messages.ParseVisibleReplies(userSettings.GetVisibleReplies()),
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		dockerDesktop:                 os.Getenv("TERM_PROGRAM") == "docker_desktop",
 		markdown:                      markdowntransform.Start(markdownCtx, userSettings.MarkdownTransformers),
@@ -624,21 +529,43 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		appName:                       "docker agent",
 		appVersion:                    version.Version,
 	}
+	m.theme.init(ctx)
 
 	// Apply options
 	for _, opt := range opts {
 		opt(m)
 	}
 
+	// Initialize shared command history unless provided by an option. Init reads
+	// it in the background: a large history would otherwise delay the first frame.
+	if m.history == nil {
+		historyStore, err := history.New("")
+		if err != nil {
+			slog.WarnContext(ctx, "Failed to initialize command history", "error", err)
+		}
+		m.history = historyStore
+	}
+
+	// Initialize tab store unless disabled (e.g. parallel test harnesses).
+	var ts *tuistate.Store
+	if !m.disableTabPersistence {
+		var tsErr error
+		ts, tsErr = tuistate.New(tuiCtx())
+		if tsErr != nil {
+			slog.WarnContext(ctx, "Failed to open TUI state store, tabs won't persist", "error", tsErr)
+		}
+		m.tuiStore = ts
+	}
+
 	// Create initial editor (after options are applied so command builder is set)
-	initialEditor := editor.New(historyStore, m.editorOpts()...)
+	initialEditor := editor.New(m.history, m.editorOpts()...)
 	initialTab.editor = initialEditor
 
 	// Create initial chat page (after options are applied so leanMode is set)
 	initialChatPage := chat.New(m.ar, m.ctx(), initialApp, initialSessionState, append(m.chatPageOpts(), m.runLifecycleOption(initialTab))...)
 	initialChatPage.SetRoutingID(sessID)
-	initialChatPage.SetCompactWorkLog(m.compactWorkLog)
-	initialChatPage.SetVisibleReplies(m.visibleReplies)
+	initialChatPage.SetCompactWorkLog(m.prefs.compactWorkLog)
+	initialChatPage.SetVisibleReplies(m.prefs.visibleReplies)
 	initialTab.chatPage = initialChatPage
 
 	// Initialize status bar (pass m as help provider)
@@ -684,76 +611,7 @@ func (m *appModel) SetProgram(p *tea.Program) {
 	m.program = p
 	m.supervisor.SetProgram(p)
 
-	m.themeWatcher = styles.NewThemeWatcher(m.sendThemeChange)
-	m.watchCurrentTheme()
-}
-
-// watchCurrentTheme points the theme watcher at the currently applied theme
-// so edits to its backing file hot-reload it. The watcher no-ops for themes
-// without a user theme file (e.g. built-ins).
-func (m *appModel) watchCurrentTheme() {
-	m.themeMu.Lock()
-	defer m.themeMu.Unlock()
-
-	themeRef := styles.CurrentTheme().Ref
-	if m.cancelThemeRun != nil {
-		select {
-		case <-m.themeRunDone:
-		default:
-			// Restarting would drop an edit still in the watcher's debounce window.
-			if themeRef == m.themeRunRef {
-				return
-			}
-		}
-		m.cancelThemeRun()
-		<-m.themeRunDone
-	}
-	if m.themeWatcher == nil || m.themeCtx.Err() != nil {
-		return
-	}
-	if themeRef == "" {
-		return
-	}
-	ctx, cancel := context.WithCancel(m.themeCtx)
-	m.cancelThemeRun = cancel
-	watcher := m.themeWatcher
-	ready, done := make(chan struct{}), make(chan struct{})
-	m.themeRunDone = done
-	m.themeRunRef = themeRef
-	go func() {
-		defer close(done)
-		defer cancel()
-		if err := watcher.Run(ctx, themeRef, func() { close(ready) }); err != nil {
-			slog.WarnContext(ctx, "Failed to watch theme file", "theme", themeRef, "error", err)
-		}
-	}()
-	select {
-	case <-ready:
-	case <-done:
-	}
-}
-
-// sendThemeChange never ties filesystem cleanup to the UI consuming a message.
-func (m *appModel) sendThemeChange(ctx context.Context, themeRef string) {
-	select {
-	case m.themeChanges <- messages.ThemeFileChangedMsg{ThemeRef: themeRef}:
-	case <-ctx.Done():
-	}
-}
-
-func (m *appModel) waitForThemeChange() tea.Cmd {
-	ctx, changes := m.themeCtx, m.themeChanges
-	if changes == nil {
-		return nil
-	}
-	return func() tea.Msg {
-		select {
-		case msg := <-changes:
-			return msg
-		case <-ctx.Done():
-			return nil
-		}
-	}
+	m.theme.startWatcher()
 }
 
 // reapplyKeyboardEnhancements forwards the cached keyboard enhancements message
@@ -796,12 +654,12 @@ func (m *appModel) chatPageOpts() []chat.PageOption {
 	opts := []chat.PageOption{
 		chat.WithToolRenderers(m.toolRenderers),
 		chat.WithCommandParser(commands.NewParser(m.commandCategories()...)),
-		chat.WithLayoutSettings(m.layoutSettings),
-		chat.WithSendMode(m.sendMode),
-		chat.WithInterruptMode(m.interruptMode),
-		chat.WithShowBanner(m.showBanner),
-		chat.WithBannerInteraction(m.startupBannerAnimation),
-		chat.WithBannerSnow(m.bannerSnow),
+		chat.WithLayoutSettings(m.prefs.layoutSettings),
+		chat.WithSendMode(m.prefs.sendMode),
+		chat.WithInterruptMode(m.prefs.interruptMode),
+		chat.WithShowBanner(m.prefs.showBanner),
+		chat.WithBannerInteraction(m.prefs.startupBannerAnimation),
+		chat.WithBannerSnow(m.prefs.bannerSnow),
 		chat.WithMarkdownDisplay(m.markdown),
 	}
 
@@ -855,10 +713,10 @@ func (m *appModel) initSessionComponents(tabID string, a *app.App, sess *session
 	ss.SetCurrentAgentName(sess.AgentName)
 	opts := append(m.chatPageOpts(), m.runLifecycleOption(tab))
 	cp := chat.New(m.ar, m.ctx(), a, ss, opts...)
-	cp.Update(m.planSidebarData)
+	cp.Update(m.plans.sidebarData)
 	cp.SetRoutingID(tabID)
-	cp.SetCompactWorkLog(m.compactWorkLog)
-	cp.SetVisibleReplies(m.visibleReplies)
+	cp.SetCompactWorkLog(m.prefs.compactWorkLog)
+	cp.SetVisibleReplies(m.prefs.visibleReplies)
 	ed := editor.New(m.history, m.editorOpts()...)
 
 	tab.chatPage = cp
@@ -917,18 +775,6 @@ func (m *appModel) loadHistoryCmd() tea.Cmd {
 	}
 }
 
-// autoThemeInitCmd enables DEC mode 2031 (terminal color-scheme reports) so
-// terminals that support it push light/dark changes live while the auto
-// theme is active. Terminals without the mode ignore the sequence. When the
-// auto theme is off nothing is emitted, keeping default runs byte-identical.
-func (m *appModel) autoThemeInitCmd() tea.Cmd {
-	if !styles.AutoThemeEnabled() {
-		return nil
-	}
-	m.lightDarkModeSet = true
-	return tea.Raw(ansi.SetModeLightDark)
-}
-
 // quitCmd returns tea.Quit, first resetting DEC mode 2031 when the auto
 // theme enabled it, so the terminal stops sending color-scheme reports
 // after exit.
@@ -940,11 +786,10 @@ func (m *appModel) quitCmd() tea.Cmd {
 	m.paneHidden, m.viewCacheValid = false, false
 	m.tmuxVisibilityProbe = nil
 	m.visibilityGeneration++
-	if !m.lightDarkModeSet {
-		return tea.Sequence(statusCmd, tea.Quit)
+	if resetCmd := m.theme.resetLightDarkModeCmd(); resetCmd != nil {
+		return tea.Sequence(statusCmd, resetCmd, tea.Quit)
 	}
-	m.lightDarkModeSet = false
-	return tea.Sequence(statusCmd, tea.Raw(ansi.ResetModeLightDark), tea.Quit)
+	return tea.Sequence(statusCmd, tea.Quit)
 }
 
 // tourStartupCmd applies the configured startup tour mode: start the tour
@@ -2657,7 +2502,7 @@ func (m *appModel) handleWindowResize(width, height int) tea.Cmd {
 	firstSize := !m.ready
 	m.ready = true
 	resize := m.resizeAll()
-	if firstSize && m.startupBannerAnimation && !m.paneHidden && !m.leanMode {
+	if firstSize && m.prefs.startupBannerAnimation && !m.paneHidden && !m.leanMode {
 		return tea.Batch(resize, chat.StartStartupBanner(m.activeTab.chatPage))
 	}
 	return resize
@@ -2705,7 +2550,7 @@ func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.composerGrip.Reset()
 		return m, chat.CancelSidebarDrag(m.activeTab.chatPage)
 	}
-	if key.Matches(msg, sidebarPlanCancelKey) && m.sidebarPlanEditInFlight {
+	if key.Matches(msg, sidebarPlanCancelKey) && m.plans.sidebarEditInFlight {
 		m.cancelSidebarPlanEdit()
 		return m, nil
 	}
@@ -3645,14 +3490,7 @@ func (m *appModel) cleanupManagedResources() {
 		if m.cancelLogins != nil {
 			m.cancelLogins()
 		}
-		if m.cancelThemes != nil {
-			m.cancelThemes()
-		}
-		m.themeMu.Lock()
-		if m.themeRunDone != nil {
-			<-m.themeRunDone
-		}
-		m.themeMu.Unlock()
+		m.theme.shutdown()
 		if m.tuiStore != nil {
 			_ = m.tuiStore.Close()
 		}
@@ -3723,6 +3561,7 @@ func (m *appModel) cleanupAll() {
 		m.program = nil
 		timeout := m.shutdownTimeoutOrDefault()
 		exit := m.exitFn()
+		m.safetyNetArmed.Store(true)
 		go func() {
 			done := make(chan struct{})
 			go func() {

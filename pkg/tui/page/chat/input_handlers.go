@@ -72,7 +72,7 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 
 	case key.Matches(msg, p.keyMap.ToggleSidebar):
 		p.sidebar.ToggleCollapsed()
-		cmd := p.SetSize(p.width, p.height)
+		cmd := p.SetSize(p.layout.width, p.layout.height)
 		return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 	}
 
@@ -127,7 +127,7 @@ func (p *chatPage) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cm
 	case TargetSidebarToggle:
 		if msg.Button == tea.MouseLeft {
 			p.sidebar.ToggleCollapsed()
-			cmd := p.SetSize(p.width, p.height)
+			cmd := p.SetSize(p.layout.width, p.layout.height)
 			return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 		}
 
@@ -230,8 +230,8 @@ func (p *chatPage) handleMouseMotion(msg tea.MouseMotionMsg) (layout.Model, tea.
 		if msg.Button == tea.MouseNone {
 			return p, CancelSidebarDrag(p)
 		}
-		if msg.Button == tea.MouseLeft && p.sidebarResize.dragMotion(msg.X, p.appliedLayout, p.sidebar.ClampWidth) {
-			cmd := p.setSize(p.width, p.height, true)
+		if msg.Button == tea.MouseLeft && p.sidebarResize.dragMotion(msg.X, p.layout.applied, p.sidebar.ClampWidth) {
+			cmd := p.setSize(p.layout.width, p.layout.height, true)
 			return p, cmd
 		}
 		return p, nil
@@ -274,7 +274,7 @@ func (p *chatPage) handleMouseRelease(msg tea.MouseReleaseMsg) (layout.Model, te
 		if msg.Button != tea.MouseLeft && msg.Button != tea.MouseNone {
 			return p, nil
 		}
-		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.appliedLayout))
+		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.layout.applied))
 		return p, tea.Batch(drop, p.SetScrollbarPointer(msg.X, msg.Y), p.updateSidebarGrip(msg.X, msg.Y))
 	}
 

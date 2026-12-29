@@ -1,0 +1,11 @@
+{
+  "name": "uncensoredlabs",
+  "api_type": "openai",
+  "base_url": "https://uncensoredlabs.dev/v1",
+  "default_model": "deepseek-v4.1-flash-fast",
+  "token_env_vars": [
+    "UNCENSOREDLABS_API_KEY"
+  ],
+  "models_dev_absent": true,
+  "priority": 200
+}

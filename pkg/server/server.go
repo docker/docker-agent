@@ -90,6 +90,7 @@ func NewWithManager(sm *SessionManager, authToken string, opts ...Option) *Serve
 	if authToken != "" {
 		e.Use(BearerTokenMiddleware(authToken))
 	}
+	e.Use(decodePathParams)
 
 	s := &Server{e: e, sm: sm, authToken: authToken, heartbeatInterval: defaultEventsHeartbeatInterval}
 	s.registerRoutes()

@@ -193,12 +193,15 @@ func TestAgentRouter_SetDuringActiveTransferUpdatesBase(t *testing.T) {
 		agent.New("reviewer", "", agent.WithModel(prov)),
 	))
 	r := newAgentRouter(tm, "root")
+	assert.Equal(t, "root", r.Selected().Name())
 
 	tok := r.pushTransfer("sess-alpha", "alpha")
 	assert.Equal(t, "alpha", r.Name())
+	assert.Equal(t, "root", r.Selected().Name())
 
 	r.Set("reviewer")
 	assert.Equal(t, "alpha", r.Name())
+	assert.Equal(t, "reviewer", r.Selected().Name())
 
 	restored, remaining := r.popTransfer(tok, "root")
 	assert.False(t, remaining)

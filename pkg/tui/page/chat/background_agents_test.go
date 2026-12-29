@@ -66,11 +66,11 @@ func TestBackgroundAgentCountRelayoutsSidebarBand(t *testing.T) {
 			p.Update(runtime.BackgroundAgentStatus("child", "worker", true))
 			during := p.computeSidebarLayout()
 			assert.NotEqual(t, before, during, "the count needs more space in a narrow band")
-			assert.Equal(t, during, p.appliedLayout)
+			assert.Equal(t, during, p.layout.applied)
 			assert.Contains(t, ansi.Strip(p.sidebar.View()), "Background: 1 running")
 			p.Update(runtime.BackgroundAgentStatus("child", "worker", false))
 			assert.Equal(t, before, p.computeSidebarLayout())
-			assert.Equal(t, before, p.appliedLayout)
+			assert.Equal(t, before, p.layout.applied)
 		})
 	}
 }
@@ -93,7 +93,7 @@ func TestBackgroundAgentCountBandHeightMatchesRendering(t *testing.T) {
 				p.Update(runtime.BackgroundAgentStatus("child", "worker", running))
 				sl := p.computeSidebarLayout()
 				assert.Equal(t, sl.sidebarHeight, lipgloss.Height(p.renderCollapsedSidebar(sl)), "running=%v", running)
-				assert.Equal(t, p.height, lipgloss.Height(p.View()), "running=%v", running)
+				assert.Equal(t, p.layout.height, lipgloss.Height(p.View()), "running=%v", running)
 			}
 		})
 	}

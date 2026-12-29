@@ -805,8 +805,8 @@ func TestDurableRuntime_SlashCommandTakesOverInFlightAddTool(t *testing.T) {
 					hold(hookCtx)
 					return nil, nil
 				}))
-				rt.hooksRegistry = reg
-				rt.buildHooksExecutors()
+				rt.hooks.registry = reg
+				rt.hooks.buildExecutors()
 			}
 
 			// The run calls add_tool and is held before recording its result.
@@ -1061,8 +1061,8 @@ func TestDurableRuntime_CancelledAddToolFollowsRecordedResult(t *testing.T) {
 					cancelRun()
 					return nil, nil
 				}))
-				rt.hooksRegistry = reg
-				rt.buildHooksExecutors()
+				rt.hooks.registry = reg
+				rt.hooks.buildExecutors()
 			}
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
@@ -3004,5 +3004,213 @@ func TestLocalRuntime_CallerVsConcurrentStoreMetadataColumnsAndMidRunSync(t *tes
 		})
 		require.NoError(t, err)
 		assert.Contains(t, missing.Attributes[key], "root_live")
+	})
+
+	t.Run("Strict to YOLO to two turns to Strict round trip preserves prior safety policy", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: "root-src",
+			list: []tools.Tool{{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+		m := &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().AddContent("turn 1").AddStopWithUsage(1, 1).Build(),
+				newStreamBuilder().AddContent("turn 2").AddStopWithUsage(1, 1).Build(),
+				newStreamBuilder().AddContent("turn 3").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+		root := agent.New("root", "test",
+			agent.WithModel(m),
+			agent.WithToolSets(dt),
+		)
+		rt := durableRuntime(t, store, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(
+			session.WithSafetyPolicy(session.SafetyPolicyStrict),
+			session.WithUserMessage("msg-1"),
+		)
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		// Toggle YOLO on: autonomous active, Strict held in PriorSafetyPolicy.
+		sess.ToggleYolo()
+		require.Equal(t, session.SafetyPolicyAutonomous, sess.GetSafetyPolicy())
+		require.Equal(t, session.SafetyPolicyStrict, sess.GetPriorSafetyPolicy())
+
+		// Turn 1 saves Autonomous and clears dirty bits.
+		drain(rt.RunStream(ctx, sess))
+		afterTurn1, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, session.SafetyPolicyAutonomous, afterTurn1.GetSafetyPolicy())
+
+		// Turn 2 hydrates from SQLite (which does not persist PriorSafetyPolicy).
+		sess.AddMessage(session.UserMessage("msg-2"))
+		drain(rt.RunStream(ctx, sess))
+		assert.Equal(t, session.SafetyPolicyStrict, sess.GetPriorSafetyPolicy(),
+			"second-turn SQLite hydration must not wipe live YOLO-toggle memory when stored policy is unchanged")
+
+		// Toggling YOLO off must restore Strict rather than falling back to legacy empty mode.
+		sess.ToggleYolo()
+		assert.Equal(t, session.SafetyPolicyStrict, sess.GetSafetyPolicy())
+		assert.Empty(t, sess.GetPriorSafetyPolicy())
+
+		sess.AddMessage(session.UserMessage("msg-3"))
+		drain(rt.RunStream(ctx, sess))
+		afterTurn3, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Equal(t, session.SafetyPolicyStrict, afterTurn3.GetSafetyPolicy())
+		assert.False(t, afterTurn3.ToolsApproved)
+	})
+
+	t.Run("SetSessionStarred between hydration read and write is not undone", func(t *testing.T) {
+		t.Parallel()
+		rawStore := durableStore(t)
+		hooked := &getHookStore{SQLiteSessionStore: rawStore.(*session.SQLiteSessionStore)}
+
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: "root-src",
+			list: []tools.Tool{{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+		root := agent.New("root", "test",
+			agent.WithModel(&queueProvider{
+				id: "test/mock-model",
+				streams: []chat.MessageStream{
+					newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+				},
+			}),
+			agent.WithToolSets(dt),
+		)
+		rt := durableRuntime(t, hooked, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithUserMessage("msg-1"), session.WithToolsApproved(true))
+		require.NoError(t, hooked.AddSession(ctx, sess))
+
+		// Commit SetSessionStarred right after the hydration GetSession read
+		// returns Starred=false and before persistRoot writes.
+		var starErr error
+		hooked.mu.Lock()
+		hooked.afterGet = func() {
+			starErr = hooked.SetSessionStarred(ctx, sess.ID, true)
+		}
+		hooked.mu.Unlock()
+
+		drain(rt.RunStream(ctx, sess))
+		require.NoError(t, starErr)
+
+		afterRun, err := hooked.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.True(t, afterRun.Starred, "RunStream persistRoot must not undo SetSessionStarred committed between read and write")
+
+		// Same read/write gap on persistSessionWithSync: commit unstar between GetSession and UpdateTurnSession.
+		var unstarErr error
+		hooked.mu.Lock()
+		hooked.afterGet = func() {
+			unstarErr = hooked.SetSessionStarred(ctx, sess.ID, false)
+		}
+		hooked.mu.Unlock()
+
+		afterRun.SetAttribute("runtime.route", "v2")
+		rt.persistSessionWithSync(ctx, afterRun, "route sync")
+		require.NoError(t, unstarErr)
+
+		afterSync, err := hooked.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.False(t, afterSync.Starred, "persistSessionWithSync must not undo SetSessionStarred committed between read and write")
+		assert.Equal(t, "v2", afterSync.Attributes["runtime.route"])
+	})
+
+	t.Run("BeginRun preserves concurrent slash command saved after persistRoot", func(t *testing.T) {
+		t.Parallel()
+		rawStore := durableStore(t)
+		sqlStore := rawStore.(*session.SQLiteSessionStore)
+		sess := session.New(session.WithOrigin(session.OriginAGUI), session.WithUserMessage("msg-1"))
+		require.NoError(t, sqlStore.AddSession(ctx, sess))
+
+		// Simulate persistRoot completing cleanly and clearing dirtyToolset.
+		sess.SetToolsetState("root", "deferred", `[{"name":"initial"}]`)
+		require.NoError(t, session.UpdateTurnMetadata(ctx, sqlStore, sess, true))
+
+		// Concurrent slash command writes a new toolset activation before BeginRun starts.
+		key := session.ToolsetAttributeKey("root", "deferred")
+		require.NoError(t, sqlStore.UpdateAgentToolsetAttributes(ctx, sess.ID, sess.Origin, "root", map[string]string{
+			key: `[{"name":"initial"},{"name":"slash_cmd"}]`,
+		}))
+
+		// Now BeginRun commits with stale in-memory sess (dirtyToolset == false).
+		require.NoError(t, sqlStore.BeginRun(ctx, sess, nil, []byte(`{}`)))
+
+		reloaded, err := sqlStore.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		assert.Contains(t, reloaded.Attributes[key], "slash_cmd",
+			"BeginRun must not clobber concurrent slash-command activations saved after persistRoot")
+	})
+
+	t.Run("ContinueStream preserves PriorSafetyPolicy across suspend and resume", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		dt := deferred.New()
+		dt.AddSource(&describedStaticToolSet{
+			desc: "root-src",
+			list: []tools.Tool{{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+
+		hooked := hooks.NewRegistry()
+		runCtx, cancelRun := context.WithCancelCause(ctx)
+		require.NoError(t, hooked.RegisterBuiltin("cancel_on_add", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			cancelRun(ErrSuspended)
+			return nil, nil
+		}))
+		hookCfg := &latest.HooksConfig{
+			PostToolUse: []latest.HookMatcherConfig{{
+				Matcher: deferred.ToolNameAddTool,
+				Hooks:   []latest.HookDefinition{{Type: hooks.HookTypeBuiltin, Command: "cancel_on_add"}},
+			}},
+		}
+		rt1 := durableRuntime(t, store, agent.New("root", "test",
+			agent.WithModel(&queueProvider{
+				id: "test/mock-model",
+				streams: []chat.MessageStream{
+					newStreamBuilder().
+						AddToolCallName("call_1", deferred.ToolNameAddTool).
+						AddToolCallArguments("call_1", `{"name":"root_extra"}`).
+						AddToolCallStopWithUsage(1, 1).
+						Build(),
+				},
+			}),
+			agent.WithToolSets(dt),
+			agent.WithHooks(hookCfg),
+		))
+		rt1.hooks.registry = hooked
+		rt1.hooks.buildExecutors()
+		t.Cleanup(func() { require.NoError(t, rt1.Close()) })
+
+		sess := session.New(session.WithSafetyPolicy(session.SafetyPolicyStrict), session.WithUserMessage("suspend"))
+		sess.ToggleYolo()
+		require.Equal(t, session.SafetyPolicyStrict, sess.GetPriorSafetyPolicy())
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		drain(rt1.RunStream(runCtx, sess))
+
+		rt2 := durableRuntime(t, store, agent.New("root", "test",
+			agent.WithModel(&queueProvider{
+				id:      "test/mock-model",
+				streams: []chat.MessageStream{newStreamBuilder().AddContent("resumed").AddStopWithUsage(1, 1).Build()},
+			}),
+			agent.WithToolSets(dt),
+		))
+		t.Cleanup(func() { require.NoError(t, rt2.Close()) })
+
+		resumed, events, err := rt2.ContinueStream(ctx, sess.ID)
+		require.NoError(t, err)
+		drain(events)
+
+		assert.Equal(t, session.SafetyPolicyStrict, resumed.GetPriorSafetyPolicy())
+		resumed.ToggleYolo()
+		assert.Equal(t, session.SafetyPolicyStrict, resumed.GetSafetyPolicy())
 	})
 }

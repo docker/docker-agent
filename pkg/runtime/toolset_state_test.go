@@ -468,8 +468,8 @@ func TestDurableRuntime_DeferredToolsSurviveCallRecordedSuspendInPostHook(t *tes
 		},
 	}
 	rt1 := durableRuntime(t, store, newDeferredAgentWithHooks(model1, &pingCalls, hookCfg))
-	rt1.hooksRegistry = makeRegistry(true)
-	rt1.buildHooksExecutors()
+	rt1.hooks.registry = makeRegistry(true)
+	rt1.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
 
 	sess := session.New(session.WithUserMessage("activate with post hook"), session.WithToolsApproved(true))
@@ -491,8 +491,8 @@ func TestDurableRuntime_DeferredToolsSurviveCallRecordedSuspendInPostHook(t *tes
 		},
 	}
 	rt2 := durableRuntime(t, store, newDeferredAgentWithHooks(model2, &pingCalls, hookCfg))
-	rt2.hooksRegistry = makeRegistry(false)
-	rt2.buildHooksExecutors()
+	rt2.hooks.registry = makeRegistry(false)
+	rt2.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
 
 	continued(t, rt2, sess.ID)
@@ -1033,8 +1033,8 @@ func TestDurableRuntime_AddToolTransformHeldWhileSiblingCheckpointsSuspendsClean
 		},
 	}
 	rt1 := durableRuntime(t, store, newDeferredAgentWithHooks(model1, &pingCalls, hookCfg, siblingTool))
-	rt1.hooksRegistry = makeRegistry(true)
-	rt1.buildHooksExecutors()
+	rt1.hooks.registry = makeRegistry(true)
+	rt1.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
 
 	sess := session.New(session.WithUserMessage("parallel batch suspend"), session.WithToolsApproved(true))
@@ -1051,8 +1051,8 @@ func TestDurableRuntime_AddToolTransformHeldWhileSiblingCheckpointsSuspendsClean
 		},
 	}
 	rt2 := durableRuntime(t, store, newDeferredAgentWithHooks(model2, &pingCalls, hookCfg, siblingTool))
-	rt2.hooksRegistry = makeRegistry(false)
-	rt2.buildHooksExecutors()
+	rt2.hooks.registry = makeRegistry(false)
+	rt2.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
 
 	continued(t, rt2, sess.ID)
@@ -1259,8 +1259,8 @@ func TestDurableRuntime_ParallelSameNameAddToolFirstRecordedCommits(t *testing.T
 	}
 
 	rt1 := durableRuntime(t, store, newDeferredAgentWithHooks(model1, &pingCalls, hookCfg))
-	rt1.hooksRegistry = makeRegistry(true)
-	rt1.buildHooksExecutors()
+	rt1.hooks.registry = makeRegistry(true)
+	rt1.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt1.Close()) })
 
 	sess := session.New(session.WithUserMessage("parallel same-name add_tool"), session.WithToolsApproved(true))
@@ -1279,8 +1279,8 @@ func TestDurableRuntime_ParallelSameNameAddToolFirstRecordedCommits(t *testing.T
 		},
 	}
 	rt2 := durableRuntime(t, store, newDeferredAgentWithHooks(model2, &pingCalls, hookCfg))
-	rt2.hooksRegistry = makeRegistry(false)
-	rt2.buildHooksExecutors()
+	rt2.hooks.registry = makeRegistry(false)
+	rt2.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt2.Close()) })
 
 	continued(t, rt2, sess.ID)
@@ -1727,8 +1727,8 @@ func TestLocalRuntime_OffStreamCallDuringStreamStartRetainsPersistedTools(t *tes
 		WithModelStore(mockModelStore{}),
 	)
 	require.NoError(t, err)
-	rt.hooksRegistry = reg
-	rt.buildHooksExecutors()
+	rt.hooks.registry = reg
+	rt.hooks.buildExecutors()
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 	// Seed session with secret_ping already activated and persisted.

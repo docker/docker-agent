@@ -55,11 +55,7 @@ func (r *recallRuntime) RunStream(_ context.Context, _ *session.Session) <-chan 
 	return ch
 }
 
-func (r *recallRuntime) OnToolsChanged(func(runtime.Event)) {}
-
 func (r *recallRuntime) OnBackgroundEvent(func(runtime.Event)) {}
-
-func (r *recallRuntime) OnElicitationRequest(func(runtime.Event)) {}
 
 // testListenFlags builds the flags for a control-plane test with an isolated
 // run registry: the listener writes a discovery record under the data dir, and

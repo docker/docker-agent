@@ -76,6 +76,11 @@ models:
 >
 > The `/context` header and the sidebar's context gauge surface this cap when it applies: the `/context` header shows a second line reading "compaction cap: `<model>` • `<N>` tokens", and the sidebar shows a short "⚠ capped" marker.
 
+> [!NOTE]
+> **Too-large requests and attachments aren't auto-compacted**
+>
+> Post-overflow auto-recovery only applies when the conversation has too many tokens for the context window. If the provider instead rejects the request because the message, an image, or a file is too large (for example HTTP 413), Docker Agent reports the error right away: the summary request would contain the same content and be rejected too. The content stays in the conversation. If many smaller items add up to an oversized request, running [`/compact`](#compact-on-demand) yourself may still help.
+
 Disable compaction only when you specifically want a session to keep full, unabridged history and are willing to risk hitting the context limit:
 
 ```yaml

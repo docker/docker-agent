@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"text/template"
+	"unicode/utf8"
 )
 
 // parsePrompt compiles a model-hook prompt as a [text/template] over [Input].
@@ -38,11 +39,15 @@ var promptFuncs = template.FuncMap{
 		}
 		return string(b), nil
 	},
-	// truncate caps a string at n bytes, appending "…" when cut. A
-	// safety net for prompts that interpolate large tool inputs.
+	// truncate caps a string at n bytes on a UTF-8 rune boundary,
+	// appending "…" when cut. A safety net for prompts that
+	// interpolate large tool inputs.
 	"truncate": func(n int, s string) string {
 		if n <= 0 || len(s) <= n {
 			return s
+		}
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
 		}
 		return s[:n] + "…"
 	},

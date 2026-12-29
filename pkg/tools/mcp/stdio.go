@@ -97,6 +97,7 @@ func (c *stdioMCPClient) Initialize(ctx context.Context, req *gomcp.InitializeRe
 			return nil, err
 		}
 		events.sanitizeError = c.safeError
+		events.eofLiveness = true
 		events.nextID = &c.nextEventID
 		c.mu.Lock()
 		c.events = events

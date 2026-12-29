@@ -45,13 +45,21 @@ func (r *LocalRuntime) recordPromptAcceptance(ctx context.Context, sess *session
 // command activations saved after sess was read, while keeping live-scope
 // activations intact.
 func (r *LocalRuntime) persistSessionWithSync(ctx context.Context, sess *session.Session, what string) {
-	r.persistMetadata(ctx, sess, what, func(ctx context.Context, store session.Store) error {
+	_ = r.persistSessionWithSyncErr(ctx, sess, what)
+}
+
+func (r *LocalRuntime) persistSessionWithSyncErr(ctx context.Context, sess *session.Session, what string) error {
+	if sess.IsSubSession() || r.sessionStore == nil {
+		return nil
+	}
+	return r.writeStore(ctx, sess.ID, what, func(ctx context.Context, store session.Store) error {
 		entry := r.liveToolsetScope(sess.ID)
 		if entry != nil {
 			entry.saveMu.Lock()
 			defer entry.saveMu.Unlock()
 		}
 		var base *session.Session
+		synced := false
 		if fresh, err := store.GetSession(ctx, sess.ID); err == nil && fresh != nil && fresh != sess {
 			sess.PreserveStoreMetadataFrom(fresh)
 			if fresh.ConversationLength() >= sess.ConversationLength() {
@@ -64,14 +72,15 @@ func (r *LocalRuntime) persistSessionWithSync(ctx context.Context, sess *session
 				sess.ReplaceToolsetAttributes(attrs)
 				base = sess
 			}
+			synced = true
 		}
 		if entry != nil {
 			r.snapshotAgentToolsetStates(ctx, sess, base, r.teamAgents(), sess.ExtraToolSets, false)
 		}
-		if err := store.UpdateSession(ctx, sess); err != nil {
+		saveToolset := synced || entry != nil
+		if err := session.UpdateTurnMetadata(ctx, store, sess, saveToolset); err != nil {
 			return err
 		}
-		sess.ClearDirtyState()
 		if entry != nil {
 			r.toolsetSaveSeq.Add(1)
 		}

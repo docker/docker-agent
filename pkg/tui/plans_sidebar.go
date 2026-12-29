@@ -7,7 +7,7 @@ import (
 )
 
 func (m *appModel) planSidebarEnabled() bool {
-	return m.layoutSettings.ShowPlans && !m.leanMode && !m.hideSidebar
+	return m.prefs.layoutSettings.ShowPlans && !m.leanMode && !m.hideSidebar
 }
 
 func (m *appModel) planDataVisible() bool {
@@ -22,7 +22,7 @@ func (m *appModel) refreshPlanSidebarCmd() tea.Cmd {
 }
 
 func (m *appModel) updatePlanSidebar(data messages.PlanSidebarDataMsg) tea.Cmd {
-	m.planSidebarData = data
+	m.plans.sidebarData = data
 	var cmds []tea.Cmd
 	activeUpdated := false
 	for _, tab := range m.tabs {
@@ -44,21 +44,22 @@ func (m *appModel) updatePlanSidebar(data messages.PlanSidebarDataMsg) tea.Cmd {
 }
 
 func (m *appModel) cancelSidebarPlanEdit() {
-	m.sidebarPlanEditGeneration++
-	m.sidebarPlanEditInFlight = false
+	m.plans.cancelSidebarEdit()
 }
 
 func (m *appModel) handleEditSidebarPlan(msg messages.EditSidebarPlanMsg) (tea.Model, tea.Cmd) {
 	if msg.TabID != "" && (m.supervisor == nil || m.supervisor.ActiveID() != msg.TabID) {
 		return m, nil
 	}
-	if !m.planSidebarEnabled() || m.dialogMgr.Open() || m.sidebarPlanEditInFlight {
+	if !m.planSidebarEnabled() || m.dialogMgr.Open() {
 		return m, nil
 	}
-	m.sidebarPlanEditGeneration++
-	m.sidebarPlanEditInFlight = true
+	gen, ok := m.plans.beginSidebarEdit()
+	if !ok {
+		return m, nil
+	}
 	cmd := m.preparePlanEdit(messages.EditPlanMsg{
 		Ref: msg.Ref, ExpectedVersion: msg.ExpectedVersion,
-	}, m.sidebarPlanEditGeneration)
+	}, gen)
 	return m, cmd
 }

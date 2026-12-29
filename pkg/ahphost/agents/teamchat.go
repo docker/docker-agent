@@ -66,7 +66,11 @@ func (c *teamChat) Continue(ctx context.Context) <-chan runtime.Event {
 func (c *teamChat) Resume(ctx context.Context, req runtime.ResumeRequest) { c.rt.Resume(ctx, req) }
 
 func (c *teamChat) OnElicitation(handle func(*runtime.ElicitationRequestEvent)) {
-	c.rt.OnElicitationRequest(func(event runtime.Event) {
+	sub, ok := c.rt.(runtime.ElicitationRequestSubscriber)
+	if !ok {
+		return
+	}
+	sub.OnElicitationRequest(func(event runtime.Event) {
 		if e, ok := event.(*runtime.ElicitationRequestEvent); ok {
 			handle(e)
 		}

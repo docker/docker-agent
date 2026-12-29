@@ -13,15 +13,15 @@ import (
 // compactionController belongs to one stream. Its methods run only on its
 // owner goroutine, at boundaries where no model or tool call is in flight.
 type compactionController struct {
-	runtime             *LocalRuntime
+	compaction          *compactionCoordinator
 	session             *session.Session
 	events              EventSink
 	backgroundThreshold float64
 	job                 *backgroundCompaction
 }
 
-func newCompactionController(r *LocalRuntime, sess *session.Session, events EventSink, settings *userconfig.Settings) *compactionController {
-	c := &compactionController{runtime: r, session: sess, events: events}
+func newCompactionController(coord *compactionCoordinator, sess *session.Session, events EventSink, settings *userconfig.Settings) *compactionController {
+	c := &compactionController{compaction: coord, session: sess, events: events}
 	if settings != nil && settings.BackgroundCompaction {
 		c.backgroundThreshold = float64(settings.GetBackgroundCompactionThreshold()) / 100
 	}
@@ -40,7 +40,7 @@ func (c *compactionController) check(ctx context.Context, a *agent.Agent, limit,
 	if c.collect(ctx, false) {
 		added = 0
 	}
-	if !c.runtime.sessionCompactionEnabled(a) || limit <= 0 || ctx.Err() != nil {
+	if !c.compaction.isEnabled(a) || limit <= 0 || ctx.Err() != nil {
 		return
 	}
 	input, output := c.session.Usage()
@@ -51,7 +51,7 @@ func (c *compactionController) check(ctx context.Context, a *agent.Agent, limit,
 		}
 		input, output = c.session.Usage()
 		if ctx.Err() == nil && blocking.ShouldCompact(input, output, added, limit) {
-			if err := c.runtime.compactWithReason(ctx, c.session, "", compactionReasonThreshold, c.events); err != nil {
+			if err := c.compaction.compactWithReason(ctx, c.session, "", compactionReasonThreshold, c.events); err != nil {
 				c.events.Emit(Warning(err.Error(), a.Name()))
 			}
 		}
@@ -60,7 +60,7 @@ func (c *compactionController) check(ctx context.Context, a *agent.Agent, limit,
 	if c.backgroundThreshold > 0 && c.job == nil && !hasPendingCompactionTools(c.session) {
 		blockingLimit := blocking.TokenLimit(limit)
 		if compaction.ShouldCompact(input, output, added, blockingLimit, c.backgroundThreshold) {
-			c.job = c.runtime.startBackgroundCompaction(ctx, c.session, a)
+			c.job = c.compaction.startBackground(ctx, c.session, a)
 		}
 	}
 }
@@ -71,9 +71,9 @@ func (c *compactionController) collect(ctx context.Context, wait bool) bool {
 		return false
 	}
 	if wait {
-		c.job.wait(ctx, c.runtime, c.session, c.events)
+		c.job.wait(ctx, c.compaction, c.session, c.events)
 	} else {
-		c.job.poll(ctx, c.runtime, c.session, c.events)
+		c.job.poll(ctx, c.compaction, c.session, c.events)
 	}
 	if c.job.done != nil {
 		return false

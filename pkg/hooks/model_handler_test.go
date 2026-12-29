@@ -3,8 +3,10 @@ package hooks
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -338,4 +340,61 @@ func TestPromptTemplateTruncateHelper(t *testing.T) {
 	}, &Input{HookEventName: EventTurnStart, Cwd: long})
 	require.NoError(t, err)
 	assert.Contains(t, client.gotUser, "cwd: aaaaaaaaaaaaaaaa…")
+}
+
+func TestPromptTemplateTruncateUTF8(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name  string
+		limit int
+		input string
+		want  string
+	}{
+		{
+			name:  "2-byte rune split",
+			limit: 2,
+			input: "héllo",
+			want:  "h…",
+		},
+		{
+			name:  "3-byte CJK rune split",
+			limit: 5,
+			input: "日本語テスト",
+			want:  "日…",
+		},
+		{
+			name:  "3-byte CJK exact boundary",
+			limit: 6,
+			input: "日本語テスト",
+			want:  "日本…",
+		},
+		{
+			name:  "4-byte emoji split",
+			limit: 5,
+			input: "🚀🔥🎉",
+			want:  "🚀…",
+		},
+		{
+			name:  "limit smaller than first multi-byte rune",
+			limit: 2,
+			input: "🚀🔥",
+			want:  "…",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			client := &fakeClient{reply: "ok"}
+			_, err := runModelHook(t, client, Hook{
+				Type:   HookTypeModel,
+				Model:  "openai/gpt-4o-mini",
+				Prompt: fmt.Sprintf("{{ truncate %d .Cwd }}", tc.limit),
+			}, &Input{HookEventName: EventTurnStart, Cwd: tc.input})
+			require.NoError(t, err)
+			assert.True(t, utf8.ValidString(client.gotUser), "truncated output must be valid UTF-8: %q", client.gotUser)
+			assert.Equal(t, tc.want, client.gotUser)
+		})
+	}
 }

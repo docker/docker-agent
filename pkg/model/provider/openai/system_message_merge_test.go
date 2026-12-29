@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -224,7 +225,7 @@ func assertMergesConsecutiveMessages(t *testing.T, cfg *latest.ModelConfig) {
 func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 	t.Parallel()
 
-	tests := []struct {
+	edgeCases := []struct {
 		name string
 		cfg  *latest.ModelConfig
 		want bool
@@ -232,52 +233,29 @@ func TestShouldMergeConsecutiveMessages_Gating(t *testing.T) {
 		{"nil config", nil, false},
 		{"official openai, no base_url", &latest.ModelConfig{Provider: "openai", Model: "gpt-4o"}, false},
 		{"openai with custom base_url (vLLM)", &latest.ModelConfig{Provider: "openai", Model: "Qwen/Qwen3.6-35B", BaseURL: "http://box:8000/v1"}, true},
-		{"open-model host alias openrouter", &latest.ModelConfig{Provider: "openrouter", Model: "qwen/qwen3.6-35b"}, true},
-		{"open-model host alias atlascloud", &latest.ModelConfig{Provider: "atlascloud", Model: "qwen/qwen3.8-max"}, true},
-		{"open-model host alias popnow", &latest.ModelConfig{Provider: "popnow", Model: "deepseek/v4-flash/chat"}, true},
-		{"open-model host alias nebius", &latest.ModelConfig{Provider: "nebius", Model: "Qwen/Qwen3"}, true},
-		{"lunaroute, no base_url", &latest.ModelConfig{Provider: "lunaroute", Model: "glm-5.3"}, true},
-		{"api-route, no base_url", &latest.ModelConfig{Provider: "api-route", Model: "gpt-6.1-sol"}, true},
-		{"baseten", &latest.ModelConfig{Provider: "baseten", Model: "zai-org/GLM-5.2"}, true},
-		{"daoxe, no base_url", &latest.ModelConfig{Provider: "daoxe", Model: "claude-sonnet-4-6"}, true},
-		{"opper, no base_url", &latest.ModelConfig{Provider: "opper", Model: "claude-sonnet-4-6"}, true},
-		{"runcrate, no base_url", &latest.ModelConfig{Provider: "runcrate", Model: "deepseek-ai/DeepSeek-V4.1-Flash"}, true},
-		{"cloudgpu, no base_url", &latest.ModelConfig{Provider: "cloudgpu", Model: "deepseek-v4.1-flash"}, true},
-		{"obscurify, no base_url", &latest.ModelConfig{Provider: "obscurify", Model: "deepseek/deepseek-v4-flash"}, true},
-		{"hopbase, no base_url", &latest.ModelConfig{Provider: "hopbase", Model: "glm-5.3"}, true},
-		{"straitly, no base_url", &latest.ModelConfig{Provider: "straitly", Model: "deepseek/deepseek-v4-1-flash"}, false},
-		{"morse, no base_url", &latest.ModelConfig{Provider: "morse", Model: "deepseek/deepseek-v4.1-flash"}, false},
-		{"uncensoredlabs, no base_url", &latest.ModelConfig{Provider: "uncensoredlabs", Model: "deepseek-v4.1-flash-fast"}, false},
-		{"lunomi, no base_url", &latest.ModelConfig{Provider: "lunomi", Model: "deepseek-v4.1-flash-uncensored"}, false},
-		{"droprouter, no base_url", &latest.ModelConfig{Provider: "droprouter", Model: "deepseek-v4.1-flash"}, false},
-		{"airub, no base_url", &latest.ModelConfig{Provider: "airub", Model: "claude-sonnet-5-5"}, false},
-		{"hopscotch, no base_url", &latest.ModelConfig{Provider: "hopscotch", Model: "z-ai/glm-5.3"}, false},
-		{"infer, no base_url", &latest.ModelConfig{Provider: "infer", Model: "infer/claude-opus-5-5:low-cost"}, false},
-		{"trustedrouter, no base_url", &latest.ModelConfig{Provider: "trustedrouter", Model: "trustedrouter/auto"}, true},
-		{"nodecode, no base_url", &latest.ModelConfig{Provider: "nodecode", Model: "nodecode-cyber-v1"}, false},
-		{"scrokroad, no base_url", &latest.ModelConfig{Provider: "scrokroad", Model: "deepseek-v4.1-flash"}, false},
-		{"fluence, no base_url", &latest.ModelConfig{Provider: "fluence", Model: "z-ai/glm-5.3-flashx"}, false},
-		{"inference, no base_url", &latest.ModelConfig{Provider: "inference", Model: "glm-5.3"}, false},
-		{"bf16, no base_url", &latest.ModelConfig{Provider: "bf16", Model: "deepseek/deepseek-v4.1-flash-uncensored-fast"}, false},
-		{"niceai, no base_url", &latest.ModelConfig{Provider: "niceai", Model: "gpt-6.2-sol"}, false},
-		{"ovhcloud", &latest.ModelConfig{Provider: "ovhcloud", Model: "Qwen3.5-397B-A17B"}, true},
-		{"open-model host alias cerebras", &latest.ModelConfig{Provider: "cerebras", Model: "qwen-3-coder-480b"}, true},
-		{"open-model host fireworks", &latest.ModelConfig{Provider: "fireworks", Model: "accounts/fireworks/models/kimi-k3"}, true},
-		{"open-model host together", &latest.ModelConfig{Provider: "together", Model: "Qwen/Qwen3-235B-A22B-Instruct-2507-tput"}, true},
-		{"open-model host huggingface", &latest.ModelConfig{Provider: "huggingface", Model: "meta-llama/Llama-3.3-70B-Instruct"}, true},
-		{"open-model host gateway vercel", &latest.ModelConfig{Provider: "vercel", Model: "openai/gpt-5"}, true},
 		{"explicit api_type openai_chatcompletions", &latest.ModelConfig{Provider: "custom", Model: "qwen3", ProviderOpts: map[string]any{"api_type": "openai_chatcompletions"}}, true},
-		// First-party APIs with fixed model lineups: unchanged (no merge).
-		{"first-party mistral", &latest.ModelConfig{Provider: "mistral", Model: "mistral-small"}, false},
-		{"first-party xai", &latest.ModelConfig{Provider: "xai", Model: "grok-4"}, false},
-		{"first-party deepseek", &latest.ModelConfig{Provider: "deepseek", Model: "deepseek-v4-pro"}, false},
-		{"first-party moonshot", &latest.ModelConfig{Provider: "moonshot", Model: "kimi-k2-0905-preview"}, false},
+		// Independent regression pin for #3145: OVHcloud returns an empty stream on separate system messages.
+		{"ovhcloud", &latest.ModelConfig{Provider: "ovhcloud", Model: "Qwen3.5-397B-A17B"}, true},
+		{"legacy alias fireworks", &latest.ModelConfig{Provider: "fireworks", Model: "accounts/fireworks/models/kimi-k3"}, true},
+		{"legacy alias together", &latest.ModelConfig{Provider: "together", Model: "Qwen/Qwen3-235B-A22B-Instruct-2507-tput"}, true},
+		{"legacy alias moonshot", &latest.ModelConfig{Provider: "moonshot", Model: "kimi-k2-0905-preview"}, false},
 	}
 
-	for _, tt := range tests {
+	for _, tt := range edgeCases {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, tt.want, shouldMergeConsecutiveMessages(tt.cfg))
+		})
+	}
+
+	for _, p := range catalog.Ordered() {
+		t.Run("catalog/"+p.Name, func(t *testing.T) {
+			t.Parallel()
+			cfg := &latest.ModelConfig{
+				Provider: p.Name,
+				Model:    cmp.Or(p.DefaultModel, "test-model"),
+			}
+			assert.Equal(t, p.MergeConsecutiveMessages, shouldMergeConsecutiveMessages(cfg))
 		})
 	}
 }
