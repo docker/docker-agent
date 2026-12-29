@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,10 +13,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/scheduler"
+	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
+	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
 type extraRecallRuntime struct {
@@ -286,5 +291,93 @@ func TestExtraToolsetSignInEndsWithCanceledRun(t *testing.T) {
 		synctest.Wait()
 		_, inFlight = managed.TryState()
 		assert.False(t, inFlight, "canceling the run must end the sign-in")
+	})
+}
+
+// The fork answers before the user signs in, so its tool batch ends first.
+func TestRunSkillSignInOutlivesToolBatch(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		nested, cancel bool
+	}{
+		{name: "authorized after the batch"},
+		{name: "authorized after nested batches", nested: true},
+		{name: "run canceled after the batch", cancel: true},
+		{name: "run canceled after nested batches", nested: true, cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				signIn := &signInExtra{authorized: make(chan struct{})}
+				managed := tools.NewStartable(signIn)
+				st := skillstool.New([]skills.Skill{{Name: "triage", Context: "fork", InlineContent: "Triage."}}, "")
+				st.SetForkToolSets(map[string][]tools.ToolSet{"triage": {managed}})
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var pending, started, inFlight bool
+				probe := newStubToolSet(nil, probeTool(func() {
+					_, pending = managed.TryState()
+					if tc.cancel {
+						cancel()
+					} else {
+						close(signIn.authorized)
+					}
+					time.Sleep(time.Second) //nolint:forbidigo // fake time in a synctest bubble
+					started, inFlight = managed.TryState()
+				}), nil)
+
+				answer := func(content string) chat.MessageStream {
+					return newStreamBuilder().AddContent(content).AddStopWithUsage(1, 1).Build()
+				}
+				runSkill := newStreamBuilder().AddToolCallWithStop("skill", "run_skill", `{"name":"triage","task":"go"}`).Build()
+				callProbe := newStreamBuilder().AddToolCallWithStop("probe", "probe", "{}").Build()
+
+				var root *agent.Agent
+				agents := make([]*agent.Agent, 0, 2)
+				if tc.nested {
+					worker := agent.New("worker", "", agent.WithToolSets(st), agent.WithModel(&queueProvider{id: "test/worker", streams: []chat.MessageStream{
+						runSkill, answer("fork done"), answer("worker done"),
+					}}))
+					root = agent.New("root", "", agent.WithSubAgents(worker), agent.WithToolSets(transfertask.New(), probe), agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+						newStreamBuilder().AddToolCallWithStop("transfer", "transfer_task", `{"agent":"worker","task":"go"}`).Build(), callProbe, answer("done"),
+					}}))
+					agents = append(agents, root, worker)
+				} else {
+					root = agent.New("root", "", agent.WithToolSets(st, probe), agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+						runSkill, answer("fork done"), callProbe, answer("done"),
+					}}))
+					agents = append(agents, root)
+				}
+				r, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(agents...)), WithModelStore(mockModelStore{}), WithSessionCompaction(false))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+				for range r.RunStream(ctx, session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))) {
+				}
+
+				assert.True(t, pending, "the end of the batch must not abort the sign-in")
+				assert.Equal(t, !tc.cancel, started)
+				assert.False(t, inFlight, "the sign-in must end once authorized or canceled")
+				assert.EqualValues(t, 1, signIn.starts.Load())
+			})
+		})
+	}
+}
+
+// A batch that is cut short, unlike one that ends, aborts the sign-in.
+func TestOutliveBatchFollowsRealCancellation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		cause := errors.New("stopped")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		out, release := outliveBatch(ctx)
+		defer release()
+		synctest.Wait()
+		require.NoError(t, out.Err())
+		cancel(cause)
+		synctest.Wait()
+		require.ErrorIs(t, context.Cause(out), cause)
 	})
 }

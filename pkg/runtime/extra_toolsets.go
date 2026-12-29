@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -65,16 +66,18 @@ func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slo
 }
 
 // startBounded waits as long as an agent toolset would, but bounds only the
-// wait: the start keeps the caller's context, because an OAuth sign-in lasts
-// until that context ends and the user may need more than the budget.
+// wait: an OAuth sign-in lasts until the start's context ends, and the user may
+// need more than the budget, or than the tool batch that runs the fork.
 func startBounded(ctx context.Context, ts *tools.StartableToolSet) error {
 	type result struct {
 		started bool
 		err     error
 	}
 	done := make(chan result, 1) // buffered so a late send never blocks
+	startCtx, release := outliveBatch(ctx)
 	go func() {
-		started, err := ts.TryStart(ctx)
+		defer release()
+		started, err := ts.TryStart(startCtx)
 		done <- result{started, err}
 	}()
 
@@ -91,6 +94,30 @@ func startBounded(ctx context.Context, ts *tools.StartableToolSet) error {
 		}
 		return res.err
 	}
+}
+
+// outliveBatch returns a context that is canceled like ctx, except that the
+// normal end of a tool batch hands it over to the context the batch ran under.
+// release stops following without canceling: what was started may keep using it.
+func outliveBatch(ctx context.Context) (_ context.Context, release func()) {
+	out, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
+	released := make(chan struct{})
+	go func() {
+		for parent := ctx; ; {
+			select {
+			case <-released:
+				return
+			case <-parent.Done():
+			}
+			next := toolexec.AfterBatch(parent)
+			if next == nil {
+				cancel(context.Cause(parent))
+				return
+			}
+			parent = next
+		}
+	}()
+	return out, func() { close(released) }
 }
 
 func (e *extraToolsetRuns) close(ctx context.Context) error {
