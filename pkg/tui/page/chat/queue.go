@@ -77,8 +77,8 @@ func (q *messageQueue) nextOrder() uint64 {
 }
 
 func (q *messageQueue) enqueue(msg msgtypes.SendMsg) (int, bool) {
-	// If queue is full, reject user messages; a recall falling back from a
-	// rejected steer stays pending until a slot opens.
+	// If queue is full, reject user messages; recalls stay queued for a root
+	// turn so they are not stranded in the runtime steer queue.
 	if len(q.queued) >= maxQueuedMessages && !msg.Recall {
 		return q.len(), false
 	}

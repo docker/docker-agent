@@ -189,16 +189,10 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 
 	// The runtime steers a recall itself while its loop runs, so one that gets
 	// here found the loop over, even if StreamStopped is still on its way to
-	// this page. Steering it now would leave it waiting for some later run:
-	// queue it as the next turn. When the queue is full a next turn is already
-	// due, and it picks up a steered recall; if that steer is rejected, the
-	// fallback sets Queue=true and keeps the recall pending in the local queue
-	// rather than retrying steering.
-	if msg.Recall && !msg.Queue && p.app != nil {
-		if len(p.queue.queued) >= maxQueuedMessages {
-			cmd := p.tabLocal(p.steerMessage(msg))
-			return p, cmd
-		}
+	// this page. Steering it now could leave it stranded (e.g. if queued
+	// prompts are served from the response cache or run in a fork), so always
+	// queue it for a root turn even when the user queue cap is reached.
+	if msg.Recall {
 		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}

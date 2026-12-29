@@ -781,67 +781,76 @@ func TestRecallFlow_BeforeStreamStopped_StartsNextTurn(t *testing.T) {
 	})
 }
 
-// With the local queue full a next turn is already due, so the recall is
-// steered into it instead of being rejected, whatever the send mode. If the
-// runtime steer queue is also full, the rejected recall stays pending in the
-// local queue rather than spinning on steer retries.
-func TestRecallFlow_QueueFull_Steers(t *testing.T) {
+// With the local queue full, a recall must still be queued for a root turn
+// rather than steered: queued prompts may finish without draining steering
+// (for example, when served from the response cache), so steering would leave
+// the recall stranded until another user message arrives.
+func TestRecallFlow_QueueFull_QueuesForRootTurn(t *testing.T) {
 	t.Parallel()
 
 	for _, mode := range []messages.SendMode{messages.SendModeSteer, messages.SendModeQueue} {
-		rt := &steerRecordingRuntime{}
-		sess := session.New()
-		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-		p.sendMode = mode
-		p.run.working = true
-		for range maxQueuedMessages {
-			_, _ = p.handleSendMsg(messages.SendMsg{Content: "message", Queue: true})
-		}
+		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
 
-		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				rt := &gatedStopRuntime{stop: make(chan struct{})}
+				defer func() {
+					select {
+					case <-rt.stop:
+					default:
+						close(rt.stop)
+					}
+				}()
+				sess := session.New()
+				a := app.New(ctx, rt, sess)
+				p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+				p.sendMode = mode
 
-		require.NotNil(t, cmd)
-		assert.IsType(t, steerSentMsg{}, cmd())
-		require.Len(t, rt.steered(), 1)
-		assert.True(t, rt.steered()[0].Recall)
-	}
-
-	t.Run("rejected steer stays pending without retrying", func(t *testing.T) {
-		t.Parallel()
-
-		rt := &steerRecordingRuntime{steerErr: errors.New("steer queue full")}
-		sess := session.New()
-		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-		p.run.working = true
-		for range maxQueuedMessages {
-			_, _ = p.handleSendMsg(messages.SendMsg{Content: "message", Queue: true})
-		}
-
-		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
-		require.NotNil(t, cmd)
-		failed, ok := cmd().(steerFailedMsg)
-		require.True(t, ok, "a rejected steer must come back as steerFailedMsg")
-
-		_, cmd = p.Update(failed)
-		require.NotNil(t, cmd)
-		// Run every command in the batch to confirm none retries steering.
-		if batch, ok := cmd().(tea.BatchMsg); ok {
-			for _, sub := range batch {
-				if sub != nil {
-					msg := sub()
-					_, isFailed := msg.(steerFailedMsg)
-					assert.False(t, isFailed, "rejected recall must not retry steering")
-					_, isSent := msg.(steerSentMsg)
-					assert.False(t, isSent, "rejected recall must not retry steering")
+				received := make(chan tea.Msg, 64)
+				go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+				deliver := func() {
+					time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+					synctest.Wait()
+					for {
+						select {
+						case msg := <-received:
+							_, _ = p.Update(msg)
+						default:
+							return
+						}
+					}
 				}
-			}
-		}
 
-		require.Len(t, p.queue.queued, maxQueuedMessages+1)
-		last := p.queue.queued[len(p.queue.queued)-1]
-		assert.Equal(t, "job finished", last.content)
-		assert.True(t, last.recall)
-	})
+				_, _ = p.handleSendMsg(messages.SendMsg{Content: "initial"})
+				deliver()
+				require.True(t, p.run.working)
+
+				for range maxQueuedMessages {
+					_, _ = p.handleSendMsg(messages.SendMsg{Content: "queued", Queue: true})
+				}
+
+				_, _ = p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+				assert.Empty(t, rt.steered(), "overflow recall must not be steered into the runtime queue")
+				require.Len(t, p.queue.queued, maxQueuedMessages+1)
+
+				// Release the active turn and let every queued turn finish without
+				// draining steering or sending another user message.
+				close(rt.stop)
+				for range maxQueuedMessages + 2 {
+					deliver()
+				}
+
+				assert.Empty(t, p.queue.queued)
+				msgs := sess.GetAllMessages()
+				require.Len(t, msgs, 1+maxQueuedMessages+1, "the overflow recall must run as its own root turn")
+				last := msgs[len(msgs)-1].Message
+				assert.Equal(t, "job finished", last.Content)
+				assert.True(t, last.Recall)
+			})
+		})
+	}
 }
 
 func TestOptionUpRecallsStartupPrompts(t *testing.T) {
