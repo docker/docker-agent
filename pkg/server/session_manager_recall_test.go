@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net/http/httptest"
 	"testing"
 	"testing/synctest"
@@ -108,5 +109,21 @@ func TestRecallSession_KeepsRecallProvenance(t *testing.T) {
 		require.NoError(t, sm.recallSession(t.Context(), sess.ID, recall))
 		assert.Equal(t, "job finished", gotContent)
 		assert.True(t, gotRecall)
+	})
+
+	t.Run("attached session propagates recall injector error", func(t *testing.T) {
+		t.Parallel()
+		sess := session.New()
+		sm := newTestSessionManager(t, sess, &fakeRuntime{})
+		wantErr := errors.New("recall queue is full")
+		sm.RegisterFollowUpInjector(sess.ID, func(context.Context, string) {
+			t.Fatal("follow-up injector must not be called when recall injector is registered")
+		})
+		sm.RegisterRecallInjector(sess.ID, func(ctx context.Context, content string) error {
+			assert.Equal(t, "job finished", content)
+			assert.True(t, runtime.IsRecall(ctx))
+			return wantErr
+		})
+		require.ErrorIs(t, sm.recallSession(t.Context(), sess.ID, recall), wantErr)
 	})
 }

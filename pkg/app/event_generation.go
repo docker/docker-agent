@@ -21,6 +21,7 @@ type generationEvent struct {
 // nothing could answer them, and the tools that raised them would hang.
 func (a *App) RetireEvents() {
 	generation := a.eventGeneration.Add(1)
+	a.resetRecallSlots()
 	if canceler, ok := a.runtime.(interface{ CancelElicitations() }); ok {
 		canceler.CancelElicitations()
 	}

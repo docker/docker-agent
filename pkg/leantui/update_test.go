@@ -845,16 +845,58 @@ func TestInjectedRecallKeepsProvenance(t *testing.T) {
 		m.sessionState = service.NewSessionState(sess)
 		m.busy = true
 
-		m.handleEvent(t.Context(), msgtypes.SendMsg{Content: "job finished", Recall: true})
+		released := false
+		m.handleEvent(t.Context(), msgtypes.SendMsg{
+			Content:       "job finished",
+			Recall:        true,
+			ReleaseRecall: func() { released = true },
+		})
+		assert.False(t, released, "recall slot must stay held while queued in lean TUI")
 		require.Len(t, m.queue, 1)
 		assert.True(t, m.queue[0].Recall)
 
 		require.True(t, m.finishBusy(t.Context()))
+		assert.True(t, released, "recall slot must be released once dequeued in finishBusy")
 		synctest.Wait()
 		msgs := sess.GetAllMessages()
 		require.Len(t, msgs, 1)
 		assert.True(t, msgs[0].Message.Recall)
 	})
+}
+
+func TestQueuedRecallReleasedOnInterruptAndReset(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name  string
+		clear func(*model)
+	}{
+		{name: "interrupt", clear: func(m *model) { m.handleInterrupt() }},
+		{name: "resetConversation", clear: func(m *model) { m.resetConversation() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			sess := session.New()
+			m := bareModel(24)
+			m.app = app.New(t.Context(), &cycleThinkingRuntime{}, sess)
+			m.sessionState = service.NewSessionState(sess)
+			m.busy = true
+
+			released := false
+			m.handleEvent(t.Context(), msgtypes.SendMsg{
+				Content:       "job finished",
+				Recall:        true,
+				ReleaseRecall: func() { released = true },
+			})
+			require.False(t, released)
+			require.Len(t, m.queue, 1)
+
+			tc.clear(m)
+			assert.True(t, released, "clearing the queue must release held recall slots")
+			assert.Empty(t, m.queue)
+		})
+	}
 }
 
 func TestBusyRecallKeepsProvenanceInRuntimeQueues(t *testing.T) {

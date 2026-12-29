@@ -147,17 +147,29 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	if !msg.BypassQueue {
 		switch strings.TrimSpace(msg.Content) {
 		case "exit", "quit", ":q":
+			if msg.ReleaseRecall != nil {
+				msg.ReleaseRecall()
+			}
 			return p.immediate(msgtypes.ExitSessionMsg{})
 		}
 
 		if cmd, messageOnly := p.parseImmediateCommand(msg.Content); cmd != nil {
 			if !messageOnly || p.effects == nil {
+				if msg.ReleaseRecall != nil {
+					msg.ReleaseRecall()
+				}
 				return p, cmd
 			}
 			action := cmd()
 			// Skills submit to this page even when its tab is hidden.
 			if resolved, ok := action.(msgtypes.SendMsg); ok && resolved.BypassQueue {
+				if resolved.ReleaseRecall == nil {
+					resolved.ReleaseRecall = msg.ReleaseRecall
+				}
 				return p.handleSendMsg(resolved)
+			}
+			if msg.ReleaseRecall != nil {
+				msg.ReleaseRecall()
 			}
 			return p.immediate(action)
 		}
@@ -167,6 +179,9 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 	// reject: normal input, bang commands, and resolved agent/skill commands
 	// flagged BypassQueue.
 	if p.app != nil && p.app.IsReadOnly() {
+		if msg.ReleaseRecall != nil {
+			msg.ReleaseRecall()
+		}
 		return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
 	}
 
@@ -353,6 +368,9 @@ func (p *chatPage) extractAttachmentsFromSession(position int) []msgtypes.Attach
 
 // processMessage processes a message with the runtime
 func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
+	if msg.ReleaseRecall != nil {
+		defer msg.ReleaseRecall()
+	}
 	// Handle slash commands (e.g., /eval, /compact, /exit) BEFORE cancelling any ongoing stream.
 	// These are UI commands that shouldn't interrupt the running agent.
 	if !msg.BypassQueue {

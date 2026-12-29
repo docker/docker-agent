@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/core"
@@ -21,7 +22,7 @@ const maxQueuedMessages = 5
 
 // maxQueuedRecalls bounds the number of tool-produced recalls held in the
 // local queue when draining is blocked (e.g. by a startup dialog or slow hook).
-const maxQueuedRecalls = maxQueuedMessages
+const maxQueuedRecalls = app.MaxQueuedRecalls
 
 type queuedMessage struct {
 	id             string
@@ -30,6 +31,7 @@ type queuedMessage struct {
 	attachments    []msgtypes.Attachment
 	followUp       bool
 	recall         bool
+	releaseRecall  func()
 	order          uint64
 }
 
@@ -102,10 +104,11 @@ func (q *messageQueue) enqueue(msg msgtypes.SendMsg) (int, bool) {
 		return q.len(), false
 	}
 	q.queued = append(q.queued, queuedMessage{
-		content:     msg.Content,
-		attachments: msg.Attachments,
-		recall:      msg.Recall,
-		order:       q.nextOrder(),
+		content:       msg.Content,
+		attachments:   msg.Attachments,
+		recall:        msg.Recall,
+		releaseRecall: msg.ReleaseRecall,
+		order:         q.nextOrder(),
 	})
 	return q.len(), true
 }
@@ -212,6 +215,11 @@ func (q *messageQueue) reset() {
 	if q.startupOrder != 0 {
 		q.startupCancelled = true
 	}
+	for _, m := range q.queued {
+		if m.releaseRecall != nil {
+			m.releaseRecall()
+		}
+	}
 	q.queued = nil
 	q.startupPrompts = msgtypes.StartupPromptsMsg{}
 	q.startupOrder = 0
@@ -252,6 +260,9 @@ func (p *chatPage) QueueLength() int {
 func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
 	queueLen, ok := p.queue.enqueue(msg)
 	if !ok {
+		if msg.ReleaseRecall != nil {
+			msg.ReleaseRecall()
+		}
 		if msg.Recall {
 			slog.Warn("Recall queue full; dropping excess recall", "max", maxQueuedRecalls)
 			return notification.WarningCmd(fmt.Sprintf("Recall queue full (max %d recalls). Please wait.", maxQueuedRecalls))
@@ -425,9 +436,10 @@ func (p *chatPage) processNextQueuedMessage() tea.Cmd {
 	p.syncQueueToSidebar()
 
 	msg := msgtypes.SendMsg{
-		Content:     queued.content,
-		Attachments: queued.attachments,
-		Recall:      queued.recall,
+		Content:       queued.content,
+		Attachments:   queued.attachments,
+		Recall:        queued.recall,
+		ReleaseRecall: queued.releaseRecall,
 	}
 
 	return p.processMessage(msg)

@@ -145,6 +145,11 @@ type SessionManager struct {
 	// SSE subscriber. Keyed by session ID; set via RegisterFollowUpInjector.
 	followUpInjectors *concurrent.Map[string, FollowUpInjector]
 
+	// recallInjectors routes background recalls for an attached session to its
+	// owner with error propagation so a full recall backlog can be retried.
+	// Keyed by session ID; set via RegisterRecallInjector.
+	recallInjectors *concurrent.Map[string, RecallInjector]
+
 	// followUpKeys deduplicates follow-up requests per session by their
 	// caller-supplied Idempotency-Key, so a retried request that already
 	// landed is not delivered twice. Created lazily per session.
@@ -163,6 +168,12 @@ type EventSource func(ctx context.Context, send func(any))
 // Registered by the attached control plane via
 // [SessionManager.RegisterFollowUpInjector].
 type FollowUpInjector func(ctx context.Context, content string)
+
+// RecallInjector delivers a background recall message to the session's owner
+// and returns an error if the owner cannot accept it (e.g. its recall backlog
+// is full) so the caller can retry later. Registered via
+// [SessionManager.RegisterRecallInjector].
+type RecallInjector func(ctx context.Context, content string) error
 
 // SessionManagerOpt configures a SessionManager created by NewSessionManager.
 type SessionManagerOpt func(*SessionManager)
@@ -205,6 +216,7 @@ func NewSessionManager(ctx context.Context, sources config.Sources, sessionStore
 		deletedEventLogs:      make(map[string]struct{}),
 		eventLogLastSeq:       make(map[string]uint64),
 		followUpInjectors:     concurrent.NewMap[string, FollowUpInjector](),
+		recallInjectors:       concurrent.NewMap[string, RecallInjector](),
 		followUpKeys:          concurrent.NewMap[string, *idempotencyCache](),
 		pendingSafetyDefaults: concurrent.NewMap[string, struct{}](),
 		sessionStore:          sessionStore,
@@ -237,6 +249,9 @@ func (sm *SessionManager) attachmentCoord() *attachmentCoordinator {
 				if sm.followUpInjectors != nil {
 					sm.followUpInjectors.Delete(sessionID)
 				}
+				if sm.recallInjectors != nil {
+					sm.recallInjectors.Delete(sessionID)
+				}
 				if sm.followUpKeys != nil {
 					sm.followUpKeys.Delete(sessionID)
 				}
@@ -246,6 +261,9 @@ func (sm *SessionManager) attachmentCoord() *attachmentCoordinator {
 				sm.dropEventLog(sessionID)
 				if sm.followUpInjectors != nil {
 					sm.followUpInjectors.Delete(sessionID)
+				}
+				if sm.recallInjectors != nil {
+					sm.recallInjectors.Delete(sessionID)
 				}
 				if sm.followUpKeys != nil {
 					sm.followUpKeys.Delete(sessionID)
@@ -481,6 +499,21 @@ func (sm *SessionManager) LastEventSeq(sessionID string) (uint64, bool) {
 // instead of the runtime follow-up queue. Used by the --listen control plane.
 func (sm *SessionManager) RegisterFollowUpInjector(sessionID string, fn FollowUpInjector) {
 	sm.followUpInjectors.Store(sessionID, fn)
+}
+
+// RegisterRecallInjector registers fn as the error-returning recall delivery
+// path for an attached sessionID. When set, recallSession prefers it over
+// [SessionManager.RegisterFollowUpInjector] so backpressure propagates to the
+// caller.
+func (sm *SessionManager) RegisterRecallInjector(sessionID string, fn RecallInjector) {
+	if sm.recallInjectors == nil {
+		return
+	}
+	if fn == nil {
+		sm.recallInjectors.Delete(sessionID)
+		return
+	}
+	sm.recallInjectors.Store(sessionID, fn)
 }
 
 type recallHandlerSetter interface {
@@ -1121,6 +1154,9 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 	}
 	sm.dropEventLog(sessionID)
 	sm.followUpInjectors.Delete(sessionID)
+	if sm.recallInjectors != nil {
+		sm.recallInjectors.Delete(sessionID)
+	}
 	sm.followUpKeys.Delete(sessionID)
 	sm.pendingSafetyDefaults.Delete(sessionID)
 }
@@ -1568,6 +1604,11 @@ func (sm *SessionManager) FollowUpSession(ctx context.Context, sessionID string,
 }
 
 func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, msg runtime.QueuedMessage) error {
+	if sm.recallInjectors != nil {
+		if inject, ok := sm.recallInjectors.Load(sessionID); ok {
+			return inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
+		}
+	}
 	if inject, ok := sm.followUpInjectors.Load(sessionID); ok {
 		inject(runtime.WithRecall(ctx, msg.Recall), msg.Content)
 		return nil

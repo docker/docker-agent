@@ -831,7 +831,11 @@ func TestRecallFlow_QueueFull_QueuesForRootTurn(t *testing.T) {
 					_, _ = p.handleSendMsg(messages.SendMsg{Content: "queued", Queue: true})
 				}
 
-				_, _ = p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+				_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+				require.NotNil(t, cmd)
+				if show, ok := cmd().(notification.ShowMsg); ok {
+					assert.Equal(t, notification.TypeInfo, show.Type)
+				}
 				assert.Empty(t, rt.steered(), "overflow recall must not be steered into the runtime queue")
 				require.Len(t, p.queue.queued, maxQueuedMessages+1)
 
@@ -856,18 +860,51 @@ func TestRecallFlow_QueueFull_QueuesForRootTurn(t *testing.T) {
 func TestRecallFlow_QueueCap_BoundsBacklog(t *testing.T) {
 	t.Parallel()
 
-	p := newTestChatPage(t)
-	ReserveStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"startup"}})
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		sess := session.New()
+		a := app.New(ctx, &gatedStopRuntime{stop: make(chan struct{})}, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+		ReserveStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"startup"}})
 
-	for range maxQueuedRecalls {
-		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		received := make(chan tea.Msg, 32)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		recallCtx := runtime.WithRecall(ctx, true)
+		for range maxQueuedRecalls {
+			require.NoError(t, a.InjectRecall(recallCtx, "job finished"))
+		}
+		deliver()
+		require.Len(t, p.queue.queued, maxQueuedRecalls)
+
+		err := a.InjectRecall(recallCtx, "excess recall")
+		require.ErrorIs(t, err, app.ErrRecallQueueFull, "InjectRecall must return ErrRecallQueueFull when the recall backlog is full")
+
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "excess recall", Recall: true})
 		require.NotNil(t, cmd)
-	}
-	require.Len(t, p.queue.queued, maxQueuedRecalls)
+		show, ok := cmd().(notification.ShowMsg)
+		require.True(t, ok, "excess recall should produce a notification")
+		assert.Equal(t, notification.TypeWarning, show.Type)
+		assert.Len(t, p.queue.queued, maxQueuedRecalls, "excess recalls must not grow the queue beyond maxQueuedRecalls")
 
-	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "excess recall", Recall: true})
-	require.NotNil(t, cmd)
-	assert.Len(t, p.queue.queued, maxQueuedRecalls, "excess recalls must not grow the queue beyond maxQueuedRecalls")
+		// Clearing the queue releases the reserved recall slots so subsequent
+		// recalls are accepted again.
+		p.resetQueue()
+		require.NoError(t, a.InjectRecall(recallCtx, "after drain"))
+	})
 }
 
 func TestRecallFlow_AfterBudgetExceeded_BeforeStreamStopped_QueuesForNextTurn(t *testing.T) {

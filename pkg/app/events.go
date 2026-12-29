@@ -17,18 +17,25 @@ const subscriberBufferSize = 1024
 // sendEvent sends an event to the TUI, respecting context cancellation to
 // avoid blocking on the channel when the consumer has stopped reading.
 func (a *App) sendEvent(ctx context.Context, event tea.Msg) {
+	_ = a.sendEventErr(ctx, event)
+}
+
+func (a *App) sendEventErr(ctx context.Context, event tea.Msg) error {
 	select {
 	case <-a.eventsDone:
-		return
+		return context.Canceled
 	default:
 	}
 	if a.cancelRetiredElicitation(ctx, event) {
-		return
+		return nil
 	}
 	select {
 	case a.events <- a.stampEvent(ctx, operationEvent(ctx, event)):
+		return nil
 	case <-ctx.Done():
+		return ctx.Err()
 	case <-a.eventsDone:
+		return context.Canceled
 	}
 }
 
