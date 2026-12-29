@@ -519,7 +519,7 @@ func (s *Session) storeSnapshotLocked(cost float64) *Session {
 		Attributes:          maps.Clone(s.Attributes),
 		AgentModelOverrides: cloneStringMap(s.AgentModelOverrides),
 		CustomModelsUsed:    slices.Clone(s.CustomModelsUsed),
-		InstructionContext:  cloneInstructionContext(s.InstructionContext),
+		InstructionContext:  s.InstructionContext.Clone(),
 		ParentID:            s.ParentID,
 	}
 }

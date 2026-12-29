@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,4 +87,38 @@ func TestSessionPromptMethodCompatibility(t *testing.T) {
 	assert.Equal(t, count, countExplicit)
 	assert.Len(t, msgsExplicit, len(msgsWithCount))
 	assert.True(t, containsText(msgsExplicit, "project instructions"), "GetMessagesWithInstructionContext should include explicit instruction snapshot")
+}
+
+func TestLatestSummaryWindowSharedWithCompactionInput(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	compaction := &chat.CompactionResult{Provider: "anthropic", Block: json.RawMessage(`"signed"`)}
+	items := []session.Item{
+		session.NewMessageItem(session.UserMessage("old-0")),
+		session.NewMessageItem(session.UserMessage("kept-1")),
+		{
+			Summary:        "summary text",
+			FirstKeptEntry: 1,
+			Compaction:     compaction,
+		},
+		session.NewMessageItem(session.UserMessage("after-3")),
+	}
+
+	w := session.LatestSummaryWindow(items, now)
+	assert.Equal(t, 2, w.Index)
+	assert.Equal(t, 1, w.StartIndex)
+	assert.Equal(t, "summary text", w.Summary)
+	assert.Equal(t, session.SummaryMessageContent("summary text"), w.Message.Content)
+	assert.Equal(t, now.Format(time.RFC3339), w.Message.CreatedAt)
+	assert.Equal(t, compaction, w.Message.Compaction)
+
+	s := &session.Session{Messages: items}
+	compMsgs, indices, itemCount := s.CompactionInput()
+	assert.Equal(t, len(items), itemCount)
+	require.Len(t, compMsgs, 3)
+	assert.Equal(t, []int{2, 1, 3}, indices)
+	assert.Nil(t, compMsgs[0].Compaction, "CompactionInput must strip native compaction data")
+	assert.Equal(t, "kept-1", compMsgs[1].Content)
+	assert.Equal(t, "after-3", compMsgs[2].Content)
 }

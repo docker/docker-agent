@@ -51,20 +51,49 @@ type InstructionContextState struct {
 	Updates    []InstructionUpdate         `json:"updates,omitempty"`
 }
 
-// PrepareInstructionContext observes dynamic context before a model call. The
-// initial snapshot remains frozen until compaction; later changes become
-// append-only wrapped-user updates at the current history position.
-func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// Clone returns a deep copy of the instruction context state.
+func (state *InstructionContextState) Clone() *InstructionContextState {
+	if state == nil {
+		return nil
+	}
+	return &InstructionContextState{
+		EpochStart: state.EpochStart,
+		Order:      slices.Clone(state.Order),
+		Initial:    maps.Clone(state.Initial),
+		Current:    maps.Clone(state.Current),
+		Updates:    slices.Clone(state.Updates),
+	}
+}
 
-	if s.InstructionContext == nil {
+// Messages returns the frozen initial system messages and a copy of the
+// chronological instruction updates for prompt assembly.
+func (state *InstructionContextState) Messages() ([]chat.Message, []InstructionUpdate) {
+	if state == nil {
+		return nil, nil
+	}
+
+	initial := make([]chat.Message, 0, len(state.Initial))
+	for _, key := range state.Order {
+		value, ok := state.Initial[key]
+		if !ok || strings.TrimSpace(value.Content) == "" {
+			continue
+		}
+		initial = append(initial, chat.Message{Role: chat.MessageRoleSystem, Content: value.Content})
+	}
+	return initial, slices.Clone(state.Updates)
+}
+
+// ObserveInstructionContext advances state with newly observed sources at the given conversation
+// itemCount and latestSummary index. When state is nil, it initializes a fresh
+// epoch snapshot once all sources are available.
+func ObserveInstructionContext(state *InstructionContextState, sources []InstructionSource, itemCount, latestSummary int) (*InstructionContextState, bool) {
+	if state == nil {
 		for _, source := range sources {
 			if !source.Available {
-				return false
+				return nil, false
 			}
 		}
-		state := &InstructionContextState{
+		next := &InstructionContextState{
 			EpochStart: -1,
 			Initial:    make(map[string]InstructionValue),
 			Current:    make(map[string]InstructionValue),
@@ -74,29 +103,20 @@ func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
 				continue
 			}
 			value := instructionValue(source)
-			state.Order = append(state.Order, source.Key)
-			state.Initial[source.Key] = value
-			state.Current[source.Key] = value
+			next.Order = append(next.Order, source.Key)
+			next.Initial[source.Key] = value
+			next.Current[source.Key] = value
 		}
-		s.InstructionContext = state
-		return true
+		return next, true
 	}
 
-	state := s.InstructionContext
 	if state.Initial == nil {
 		state.Initial = make(map[string]InstructionValue)
 	}
 	if state.Current == nil {
 		state.Current = make(map[string]InstructionValue)
 	}
-	items := ConversationItems(s.Messages)
-	latestSummary := -1
-	for i := range slices.Backward(items) {
-		if items[i].Summary != "" {
-			latestSummary = i
-			break
-		}
-	}
+
 	changed := false
 	if latestSummary > state.EpochStart {
 		state.EpochStart = latestSummary
@@ -163,14 +183,14 @@ func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
 		}
 	}
 	if len(rendered) == 0 {
-		return changed
+		return state, changed
 	}
 
 	state.Updates = append(state.Updates, InstructionUpdate{
-		Position: len(items),
+		Position: itemCount,
 		Content:  "<system-update>\n" + strings.Join(rendered, "\n\n") + "\n</system-update>",
 	})
-	return true
+	return state, true
 }
 
 func instructionValue(source InstructionSource) InstructionValue {
@@ -200,17 +220,27 @@ func appendMissing(values []string, value string) []string {
 	return values
 }
 
-func cloneInstructionContext(state *InstructionContextState) *InstructionContextState {
-	if state == nil {
-		return nil
+// PrepareInstructionContext observes dynamic context before a model call. The
+// initial snapshot remains frozen until compaction; later changes become
+// append-only wrapped-user updates at the current history position.
+func (s *Session) PrepareInstructionContext(sources []InstructionSource) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	items := ConversationItems(s.Messages)
+	latestSummary := -1
+	for i := range slices.Backward(items) {
+		if items[i].Summary != "" {
+			latestSummary = i
+			break
+		}
 	}
-	return &InstructionContextState{
-		EpochStart: state.EpochStart,
-		Order:      slices.Clone(state.Order),
-		Initial:    maps.Clone(state.Initial),
-		Current:    maps.Clone(state.Current),
-		Updates:    slices.Clone(state.Updates),
+	next, changed := ObserveInstructionContext(s.InstructionContext, sources, len(items), latestSummary)
+	if !changed {
+		return false
 	}
+	s.InstructionContext = next
+	return true
 }
 
 // ClearInstructionContext removes a previously prepared cache-stable snapshot.
@@ -229,21 +259,5 @@ func (s *Session) ClearInstructionContext() bool {
 func (s *Session) InstructionContextSnapshot() *InstructionContextState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return cloneInstructionContext(s.InstructionContext)
-}
-
-func instructionMessages(state *InstructionContextState) ([]chat.Message, []InstructionUpdate) {
-	if state == nil {
-		return nil, nil
-	}
-
-	initial := make([]chat.Message, 0, len(state.Initial))
-	for _, key := range state.Order {
-		value, ok := state.Initial[key]
-		if !ok || strings.TrimSpace(value.Content) == "" {
-			continue
-		}
-		initial = append(initial, chat.Message{Role: chat.MessageRoleSystem, Content: value.Content})
-	}
-	return initial, slices.Clone(state.Updates)
+	return s.InstructionContext.Clone()
 }

@@ -124,7 +124,7 @@ func (s *Session) Clone() *Session {
 		routed:                  s.routed,
 		ParentID:                s.ParentID,
 		DelegationLineage:       slices.Clone(s.DelegationLineage),
-		InstructionContext:      cloneInstructionContext(s.InstructionContext),
+		InstructionContext:      s.InstructionContext.Clone(),
 		MessageUsageHistory:     slices.Clone(s.MessageUsageHistory),
 		EvaluationUsageHistory:  cloneEvaluations(s.EvaluationUsageHistory),
 	}

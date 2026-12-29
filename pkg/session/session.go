@@ -772,7 +772,7 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	customModels := slices.Clone(src.CustomModelsUsed)
 	evals := cloneEvalCriteria(src.Evals)
 	attached := slices.Clone(src.AttachedFiles)
-	instruction := cloneInstructionContext(src.InstructionContext)
+	instruction := src.InstructionContext.Clone()
 	parentID := src.ParentID
 	src.mu.RUnlock()
 
