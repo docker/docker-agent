@@ -21,6 +21,8 @@ var errExtraToolsetStarting = errors.New("toolset is still starting")
 // wait ran out, as opposed to one that did not wait at all.
 var errExtraToolsetStartBudget = fmt.Errorf("%w after %s", errExtraToolsetStarting, tools.DefaultStartTimeout)
 
+var errRuntimeClosed = errors.New("runtime is closed")
+
 // extraToolsetRuns owns raw runnable extras; prewrapped extras remain borrowed
 // from their team or embedder. Only lifecycle is cached, never filtered tools.
 type extraToolsetRuns struct {
@@ -42,6 +44,7 @@ type extraToolsetRun struct {
 // extraStart is a start in flight, shared by the sessions that use the toolset.
 type extraStart struct {
 	begin   time.Time
+	cancel  context.CancelCauseFunc
 	done    chan struct{}
 	started bool
 	err     error
@@ -61,7 +64,7 @@ func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slo
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
-		return errors.New("runtime is closed")
+		return errRuntimeClosed
 	}
 	keyComparable := reflect.ValueOf(provider).Comparable()
 	for _, entry := range e.entries {
@@ -80,14 +83,18 @@ func (e *extraToolsetRuns) start(ctx context.Context, sess *session.Session, slo
 }
 
 // startBounded waits as long as an agent toolset would, but bounds only the
-// wait: an OAuth sign-in lasts until the start's context ends, and the user may
-// need more than the budget, or than the tool batch that runs the fork.
+// wait: the user may need more time to sign in than the budget, the tool batch
+// that runs the fork, or the whole run. Canceling the run or closing the runtime
+// ends the start.
 // Sessions sharing the toolset join the start in flight; once it is older than
 // the budget nobody waits for it again.
 func (e *extraToolsetRuns) startBounded(ctx context.Context, ts *tools.StartableToolSet) error {
 	giveUp := time.Now().Add(tools.DefaultStartTimeout)
 	for {
-		start, own := e.joinStart(ctx, ts)
+		start, own, err := e.joinStart(ctx, ts)
+		if err != nil {
+			return err
+		}
 		wait := min(time.Until(giveUp), time.Until(start.begin.Add(tools.DefaultStartTimeout)))
 		if wait <= 0 {
 			return errExtraToolsetStarting
@@ -113,18 +120,21 @@ func (e *extraToolsetRuns) startBounded(ctx context.Context, ts *tools.Startable
 	}
 }
 
-func (e *extraToolsetRuns) joinStart(ctx context.Context, ts *tools.StartableToolSet) (_ *extraStart, own bool) {
+func (e *extraToolsetRuns) joinStart(ctx context.Context, ts *tools.StartableToolSet) (_ *extraStart, own bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if start := e.starts[ts]; start != nil {
-		return start, false
+	if e.closed {
+		return nil, false, errRuntimeClosed
 	}
-	start := &extraStart{begin: time.Now(), done: make(chan struct{})}
+	if start := e.starts[ts]; start != nil {
+		return start, false, nil
+	}
+	startCtx, cancel, release := outliveRun(ctx)
+	start := &extraStart{begin: time.Now(), cancel: cancel, done: make(chan struct{})}
 	if e.starts == nil {
 		e.starts = make(map[*tools.StartableToolSet]*extraStart)
 	}
 	e.starts[ts] = start
-	startCtx, release := outliveBatch(ctx)
 	go func() {
 		defer release()
 		start.started, start.err = ts.TryStart(startCtx)
@@ -138,31 +148,40 @@ func (e *extraToolsetRuns) joinStart(ctx context.Context, ts *tools.StartableToo
 		e.mu.Unlock()
 		close(start.done)
 	}()
-	return start, true
+	return start, true, nil
 }
 
-// outliveBatch returns a context that is canceled like ctx, except that the
-// normal end of a tool batch hands it over to the context the batch ran under.
+// outliveRun returns a context that is canceled like ctx, except that the
+// normal end of a tool batch hands it over to the context the batch ran under,
+// and the normal end of the run leaves it to cancel.
 // release stops following without canceling: what was started may keep using it.
-func outliveBatch(ctx context.Context) (_ context.Context, release func()) {
+func outliveRun(ctx context.Context) (_ context.Context, cancel context.CancelCauseFunc, release func()) {
 	out, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	released := make(chan struct{})
+	ended := runEnded(ctx)
 	go func() {
 		for parent := ctx; ; {
 			select {
 			case <-released:
 				return
+			case <-ended:
+				return
 			case <-parent.Done():
 			}
-			next := toolexec.AfterBatch(parent)
-			if next == nil {
-				cancel(context.Cause(parent))
-				return
+			if next := toolexec.AfterBatch(parent); next != nil {
+				parent = next
+				continue
 			}
-			parent = next
+			select {
+			case <-ended:
+				// Canceled as part of the ended run's cleanup.
+			default:
+				cancel(context.Cause(parent))
+			}
+			return
 		}
 	}()
-	return out, func() { close(released) }
+	return out, cancel, func() { close(released) }
 }
 
 func (e *extraToolsetRuns) close(ctx context.Context) error {
@@ -177,6 +196,10 @@ func (e *extraToolsetRuns) close(ctx context.Context) error {
 	e.done = make(chan struct{})
 	entries := e.entries
 	e.entries = nil
+	// Not waited for: a start may ignore cancellation (RAG indexing).
+	for _, start := range e.starts {
+		start.cancel(nil)
+	}
 	e.mu.Unlock()
 
 	var errs []error

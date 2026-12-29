@@ -43,6 +43,7 @@ type streamRun struct {
 	resume            *checkpoint
 	events            chan Event
 	late              *lateEvents
+	lifetime          *runLifetime
 	releaseRootStream func()
 	streamID          string
 	sink              EventSink
@@ -112,6 +113,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
 		ctx = withConfiguredModelAgents(ctx, nil)
 	}
+	ctx, lifetime := withRunLifetime(ctx, r, sess)
 
 	return ctx, &streamRun{
 		r:                 r,
@@ -120,6 +122,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		resume:            resume,
 		events:            events,
 		late:              newLateEvents(events),
+		lifetime:          lifetime,
 		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
@@ -140,6 +143,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 			sr.streamReason = sr.r.stopUnrecorded(ctx, sr.sess, sr.r.resolveSessionAgent(sr.sess), err, sr.sink)
 		}
 	}
+	sr.lifetime.end(ctx)
 	spanReason := sr.streamReason
 	if crash != nil {
 		spanReason = turnEndReasonError

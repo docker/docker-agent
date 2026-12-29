@@ -456,18 +456,44 @@ func TestRunSkillSignInOutlivesToolBatch(t *testing.T) {
 }
 
 // A batch that is cut short, unlike one that ends, aborts the sign-in.
-func TestOutliveBatchFollowsRealCancellation(t *testing.T) {
+func TestOutliveRunFollowsRealCancellation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		cause := errors.New("stopped")
 		ctx, cancel := context.WithCancelCause(t.Context())
-		out, release := outliveBatch(ctx)
+		out, _, release := outliveRun(ctx)
 		defer release()
 		synctest.Wait()
 		require.NoError(t, out.Err())
 		cancel(cause)
 		synctest.Wait()
 		require.ErrorIs(t, context.Cause(out), cause)
+	})
+}
+
+// Closing the runtime is what ends a sign-in whose run is over.
+func TestExtraToolsetSignInAfterRunEndsWithRuntime(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, root := newExtraToolsRuntime(t)
+		managed := tools.NewStartable(&signInExtra{authorized: make(chan struct{})})
+		sess := session.New(session.WithExtraToolSets([]tools.ToolSet{managed}))
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx, run := withRunLifetime(ctx, r, sess)
+
+		assert.Empty(t, r.toolsets.skillSubSessionTools(ctx, sess, root, nil))
+		run.end(ctx)
+		cancel()
+		synctest.Wait()
+		_, inFlight := managed.TryState()
+		assert.True(t, inFlight, "the cleanup of an ended run must not abort the sign-in")
+
+		require.NoError(t, r.Close())
+		synctest.Wait()
+		_, inFlight = managed.TryState()
+		assert.False(t, inFlight, "closing the runtime must end the sign-in")
+		require.ErrorIs(t, r.toolsets.extraToolsetRuns.start(t.Context(), sess, 0, managed), errRuntimeClosed)
 	})
 }
 
