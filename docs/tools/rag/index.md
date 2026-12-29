@@ -387,7 +387,9 @@ To rebuild an index, give the strategy a new database file:
 
 2. Restart the agent. It indexes all documents into the new file. Embedding
    strategies call their models again for every document.
-3. Delete the old database file once the new index is complete.
+3. Optionally delete the old database file once the new index is complete,
+   but only if no other strategy or agent still uses it. Strategies can share
+   a database file; keep it if any of them still rely on it.
 
 ## Debugging RAG
 
