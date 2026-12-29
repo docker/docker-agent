@@ -300,11 +300,6 @@ func (t *ToolSet) handleQueryRAG(ctx context.Context, args queryRAGArgs) (*tools
 		return cmp.Compare(b.Similarity, a.Similarity)
 	})
 
-	const maxResults = 10
-	if len(out) > maxResults {
-		out = out[:maxResults]
-	}
-
 	resultJSON, err := json.Marshal(out)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal results: %w", err)

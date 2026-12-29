@@ -41,7 +41,7 @@ func newEnteredTurn(t *testing.T) *enteredTurn {
 		sess: sess, a: root, model: e.model, modelID: e.model.ID(), sessionSpan: span,
 		agentTools: probeTool(func() { e.probed.Add(1) }),
 		ls: &loopState{
-			compaction:   newCompactionController(rt, sess, sink, nil),
+			compaction:   newCompactionController(&rt.compaction, sess, sink, nil),
 			loopDetector: toolexec.NewLoopDetector(5),
 		},
 		events: sink,

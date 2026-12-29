@@ -1,0 +1,9 @@
+{
+  "name": "nvidia",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://integrate.api.nvidia.com/v1",
+  "token_env_vars": [
+    "NVIDIA_API_KEY"
+  ]
+}

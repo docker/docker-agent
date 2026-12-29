@@ -17,7 +17,7 @@ import (
 
 // BuiltinCacheResponse is the name of the builtin stop hook that persists
 // an agent's response into its configured response cache. It is
-// auto-injected by [LocalRuntime.hooksExec] when the agent has a cache
+// auto-injected by [hookRunner.buildExecutors] when the agent has a cache
 // configured, mirroring the way [builtins.AddDate] et al. are
 // auto-injected from agent flags via [builtins.ApplyAgentDefaults].
 const BuiltinCacheResponse = "cache_response"
@@ -118,7 +118,7 @@ func (r *LocalRuntime) tryReplayCachedResponse(
 		CreatedAt: time.Now().Format(time.RFC3339),
 		Model:     modelID,
 	}, events)
-	r.executeStopHooks(ctx, sess, a, cached, events)
+	r.hooks.stop(ctx, sess, a, cached, events)
 	return true
 }
 

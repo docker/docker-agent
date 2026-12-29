@@ -92,7 +92,7 @@ type ContextBreakdown struct {
 	// of whether its window actually caps ContextLimit) — renderers need the
 	// unresolved-primary edge case (PrimaryContextLimit == 0) too. Use
 	// CompactionContextLimit and PrimaryContextLimit together with
-	// [LocalRuntime.effectiveContextLimit]'s cap predicate to decide whether
+	// [compactionCoordinator.effectiveContextLimit]'s cap predicate to decide whether
 	// to attribute a reduction.
 	CompactionModel string `json:"compaction_model,omitempty"`
 	// CompactionContextLimit is the dedicated compaction model's own context
@@ -137,7 +137,7 @@ func (r *LocalRuntime) ContextBreakdown(ctx context.Context, sess *session.Sessi
 		modelID := r.getEffectiveModelID(ctx, a)
 		b.ContextLimit = r.contextLimitForAgentModel(ctx, a, modelID)
 		if a.CompactionModel() != nil {
-			b.CompactionModel, b.PrimaryContextLimit, b.CompactionContextLimit = r.compactionCapAttribution(ctx, a, modelID)
+			b.CompactionModel, b.PrimaryContextLimit, b.CompactionContextLimit = r.compaction.capAttribution(ctx, a, modelID)
 		}
 	}
 

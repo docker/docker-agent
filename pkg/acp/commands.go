@@ -78,8 +78,8 @@ func commandSkillToolset(s *Session) *skillstool.ToolSet {
 	var st *skillstool.ToolSet
 	if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
 		st = rt.SessionAgentSkillsToolset(s.sess)
-	} else {
-		st = s.rt.CurrentAgentSkillsToolset()
+	} else if sr, ok := s.rt.(runtime.SkillsRuntime); ok {
+		st = sr.CurrentAgentSkillsToolset()
 	}
 	return st
 }
@@ -231,8 +231,10 @@ func (a *Agent) dispatchCommand(ctx context.Context, s *Session, prompt []acp.Co
 		var err error
 		if rt, ok := s.rt.(sessionCommandRuntime); ok && s.sess != nil {
 			content, err = rt.ReadSessionAgentInlineSkillContent(ctx, s.sess, name, ref)
+		} else if sr, ok := s.rt.(runtime.SkillsRuntime); ok {
+			content, err = sr.ReadSkillContent(ctx, s.sess, ref)
 		} else {
-			content, err = s.rt.ReadSkillContent(ctx, s.sess, ref)
+			err = runtime.ErrUnsupported
 		}
 		if err != nil {
 			return nil, true, fmt.Errorf("reading skill %q: %w", name, err)
@@ -294,7 +296,7 @@ func (a *Agent) emitUsage(ctx context.Context, sid string, usage *runtime.Usage)
 	if usage == nil || usage.ContextLimit <= 0 {
 		return nil
 	}
-	update := acp.SessionUsageUpdate{SessionUpdate: "usage_update", Size: int(usage.ContextLimit), Used: int(usage.ContextLength)}
+	update := acp.SessionUsageUpdate{SessionUpdate: "usage_update", Size: usage.ContextLimit, Used: usage.ContextLength}
 	if usage.Cost > 0 {
 		update.Cost = &acp.Cost{Amount: usage.Cost, Currency: "USD"}
 	}
@@ -331,7 +333,7 @@ func (a *Agent) compactSession(ctx context.Context, s *Session, instruction stri
 		case *runtime.TokenUsageEvent:
 			resultErr = a.emitUsage(compactCtx, s.id, usage)
 		case *runtime.WarningEvent:
-			resultErr = a.sendUpdate(compactCtx, s.id, acp.UpdateAgentMessageText("Warning: "+e.Message))
+			resultErr = a.sendWarning(compactCtx, s.id, e.Message, "Warning: "+e.Message)
 		}
 		if resultErr != nil {
 			cancel()

@@ -24,8 +24,8 @@ The webhook toolset owns *delivery*:
   slow or retrying endpoint never stalls the agent's turn. The agent is messaged
   back **only if delivery ultimately fails**.
 - **Storm protection.** An identical message to the same destination inside a short
-  window is suppressed, and notifications are rate limited, so a looping agent
-  cannot flood a channel.
+  window is suppressed, unless its delivery failed, and notifications are rate
+  limited, so a looping agent cannot flood a channel.
 - **Provider-shaped payloads.** Each service's wire format is applied for you.
 
 ## Configuration
@@ -120,7 +120,9 @@ toolsets:
 | `value2`, `value3` | No | Extra IFTTT data fields (`provider: ifttt`). |
 
 Returns immediately once queued. On success nothing further happens; if delivery
-ultimately fails, the agent receives a message saying so.
+ultimately fails, the agent receives a message with the status, but not the server's
+answer. A server that did not answer, or answered with a `5xx`, may still have delivered
+the notification: the message then warns that sending it again can duplicate it.
 
 ## Example
 

@@ -11,17 +11,18 @@ import (
 )
 
 // deriveBackground builds the runtime a background agent's session runs on.
-// It is configured as r was, then as a task of r's: on its own queues and
-// hook registry, sharing r's stores and run budget, with r as its parent.
+// It is configured as d.rt was, then as a task of d.rt's: on its own queues and
+// hook registry, sharing d.rt's stores and run budget, with d.rt as its parent.
 // opts then say how the task differs, such as its working directory.
-func (r *LocalRuntime) deriveBackground(ctx context.Context, agents *team.Team, agentName string, opts ...Opt) (*LocalRuntime, error) {
+func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Team, agentName string, opts ...Opt) (*LocalRuntime, error) {
+	r := d.rt
 	r.ensureBudget()
-	derived := append(slices.Clone(r.opts),
+	derived := append(slices.Clone(d.opts),
 		WithCurrentAgent(agentName),
 		WithSteerQueue(NewInMemoryMessageQueue(defaultSteerQueueCapacity)),
 		WithFollowUpQueue(NewInMemoryMessageQueue(defaultFollowUpQueueCapacity)),
 		// Runtime builtins capture their runtime: each registers its own.
-		WithHooksRegistry(r.hooksRegistry.Clone()),
+		WithHooksRegistry(r.hooks.registry.Clone()),
 		WithSessionStore(r.sessionStore),
 		WithModelStore(r.modelsStore),
 		withSharedBudget(r.currentBudget()),
@@ -31,7 +32,7 @@ func (r *LocalRuntime) deriveBackground(ctx context.Context, agents *team.Team, 
 	if err != nil {
 		return nil, err
 	}
-	child.OnBackgroundEventWithContext(r.emitBackgroundEvent)
+	child.OnBackgroundEventWithContext(d.emitEvent)
 	return child, nil
 }
 
@@ -39,7 +40,7 @@ func (r *LocalRuntime) deriveBackground(ctx context.Context, agents *team.Team, 
 // provider's, so the task keeps to its parent's fallback cooldowns.
 func withParent(parent *LocalRuntime) Opt {
 	return func(r *LocalRuntime) {
-		r.parent = parent
+		r.delegation.parent = parent
 		r.fallback.cooldowns = parent.fallback.cooldowns
 	}
 }
@@ -47,8 +48,8 @@ func withParent(parent *LocalRuntime) Opt {
 // root is the runtime that started r's background task, or r itself. A
 // task pauses with it and asks the user through it.
 func (r *LocalRuntime) root() *LocalRuntime {
-	if r.parent != nil {
-		return r.parent.root()
+	if r.delegation.parent != nil {
+		return r.delegation.parent.root()
 	}
 	return r
 }
@@ -56,13 +57,13 @@ func (r *LocalRuntime) root() *LocalRuntime {
 // withParentBackgroundTasks has r start background tasks as its parent:
 // they run beside r's, on runtimes of the parent's, and outlive r.
 func withParentBackgroundTasks() Opt {
-	return func(r *LocalRuntime) { r.bgAgents = r.parent.bgAgents }
+	return func(r *LocalRuntime) { r.delegation.bgAgents = r.delegation.parent.delegation.bgAgents }
 }
 
 // ownsBackgroundTasks reports whether the runtime's background tasks end
 // with it.
-func (r *LocalRuntime) ownsBackgroundTasks() bool {
-	return r.parent == nil || r.bgAgents != r.parent.bgAgents
+func (d *delegationRunner) ownsBackgroundTasks() bool {
+	return d.parent == nil || d.bgAgents != d.parent.delegation.bgAgents
 }
 
 // recallHandOverRetryDelay spaces attempts to hand a finished task's
@@ -74,19 +75,20 @@ const recallHandOverRetryDelay = time.Second
 // every later one, to its parent: a schedule can outlive the task that made
 // it. The scheduler has already let go of the undelivered ones, so they are
 // retried until the parent takes them.
-func (r *LocalRuntime) handOverRecalls(ctx context.Context) {
-	parent := r.parent
+func (d *delegationRunner) handOverRecalls(ctx context.Context) {
+	r := d.rt
+	parent := d.parent
 	r.recallMu.Lock()
 	defer r.recallMu.Unlock()
 	r.recallHandler = func(ctx context.Context, msg QueuedMessage) bool {
 		return parent.recall(ctx, msg) == nil
 	}
-	pending := parent.takeRecalls(ctx, r.steerQueue.Drain(ctx))
+	pending := parent.delegation.takeRecalls(ctx, r.steerQueue.Drain(ctx))
 	if len(pending) == 0 {
 		return
 	}
 	slog.WarnContext(ctx, "Parent refused a finished background task's recalls; retrying", "count", len(pending))
-	retrying := parent.recallRetries.run(func(stop <-chan struct{}) {
+	retrying := parent.delegation.recallRetries.run(func(stop <-chan struct{}) {
 		ticker := time.NewTicker(recallHandOverRetryDelay)
 		defer ticker.Stop()
 		for len(pending) > 0 {
@@ -95,7 +97,7 @@ func (r *LocalRuntime) handOverRecalls(ctx context.Context) {
 				slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
 				return
 			case <-ticker.C:
-				pending = parent.takeRecalls(ctx, pending)
+				pending = parent.delegation.takeRecalls(ctx, pending)
 			}
 		}
 	})
@@ -142,8 +144,8 @@ func (g *recallRetries) close() {
 
 // takeRecalls recalls msgs in order and returns those from the first refused
 // one on.
-func (r *LocalRuntime) takeRecalls(ctx context.Context, msgs []QueuedMessage) []QueuedMessage {
-	for len(msgs) > 0 && r.recall(ctx, msgs[0]) == nil {
+func (d *delegationRunner) takeRecalls(ctx context.Context, msgs []QueuedMessage) []QueuedMessage {
+	for len(msgs) > 0 && d.rt.recall(ctx, msgs[0]) == nil {
 		msgs = msgs[1:]
 	}
 	return msgs
@@ -152,7 +154,7 @@ func (r *LocalRuntime) takeRecalls(ctx context.Context, msgs []QueuedMessage) []
 // closeBackgroundRuntime releases a background task's runtime, and the team
 // it ran when the task had one of its own.
 func closeBackgroundRuntime(ctx context.Context, rt *LocalRuntime, ownsTeam bool) {
-	rt.handOverRecalls(context.WithoutCancel(ctx))
+	rt.delegation.handOverRecalls(context.WithoutCancel(ctx))
 	if err := rt.Close(); err != nil {
 		slog.WarnContext(ctx, "Failed to close background runtime", "error", err)
 	}

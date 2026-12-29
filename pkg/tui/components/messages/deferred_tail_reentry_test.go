@@ -37,7 +37,7 @@ func deferredTailFixture(t *testing.T) (*model, string) {
 	m.scrollToTop()
 	chunk := strings.Repeat("deferred marker line\n", 16)
 	m.AppendToLastMessage("root", chunk)
-	require.NotEmpty(t, m.deferredTail)
+	require.NotEmpty(t, m.deferredTail.chunks)
 	return m, chunk
 }
 
@@ -56,11 +56,11 @@ func TestDeferredTailMaterializesWhenDownwardRangeIntersects(t *testing.T) {
 			if tc.name != "end" {
 				// Put the requested viewport/overscan immediately before the
 				// stale final item so this operation is the reentry boundary.
-				start := m.lineOffsets[m.deferredTailIndex]
+				start := m.lineOffsets[m.deferredTail.index]
 				m.setScrollOffset(max(0, start-m.height))
 			}
 			tc.move(m)
-			require.Empty(t, m.deferredTail)
+			require.Empty(t, m.deferredTail.chunks)
 			require.True(t, strings.HasSuffix(m.messages[len(m.messages)-1].Content, chunk))
 			var exactLines []string
 			for i := range m.totalHeight {
@@ -75,7 +75,7 @@ func TestDeferredTailMaterializesBeforeScrollbarGeometryAndDrag(t *testing.T) {
 	m, chunk := deferredTailFixture(t)
 	x := m.scrollview.ScrollbarX()
 	_, _ = m.handleMouseClick(tea.MouseClickMsg{X: x, Y: m.yPos, Button: tea.MouseLeft})
-	require.Empty(t, m.deferredTail, "scrollbar click must use exact total height")
+	require.Empty(t, m.deferredTail.chunks, "scrollbar click must use exact total height")
 	require.True(t, strings.HasSuffix(m.messages[0].Content, chunk))
 
 	// A motion after grabbing the thumb continues to use reconciled geometry.
@@ -88,7 +88,7 @@ func TestFinalizeStreamMaterializesDeferredTailWithoutJumping(t *testing.T) {
 	m, chunk := deferredTailFixture(t)
 	offset := m.scrollOffset
 	m.FinalizeStream()
-	require.Empty(t, m.deferredTail)
+	require.Empty(t, m.deferredTail.chunks)
 	require.Equal(t, offset, m.scrollOffset, "finalization preserves the scrolled-up viewport")
 	require.True(t, strings.HasSuffix(m.messages[0].Content, chunk))
 }

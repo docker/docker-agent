@@ -110,6 +110,9 @@ func sessionToData(sess *session.Session) SessionData {
 			AgentName:        msg.AgentName,
 			Implicit:         msg.Implicit,
 		}
+		if msg.Message.Role == chat.MessageRoleUser {
+			exportMessages[i].Content = userContent(msg.Message.Content, msg.Message.MultiContent)
+		}
 	}
 	return SessionData{
 		Title:        sess.Title,
@@ -119,6 +122,50 @@ func sessionToData(sess *session.Session) SessionData {
 		Cost:         sess.TotalCost(),
 		Messages:     exportMessages,
 	}
+}
+
+func userContent(content string, parts []chat.MessagePart) string {
+	var images, pdfs, files int
+	for _, part := range parts {
+		var mimeType string
+		switch {
+		case part.Type == chat.MessagePartTypeImageURL && part.ImageURL != nil:
+			images++
+			continue
+		case part.Type == chat.MessagePartTypeFile && part.File != nil:
+			mimeType = part.File.MimeType
+		case part.Type == chat.MessagePartTypeDocument && part.Document != nil && part.Document.Source.InlineText == "":
+			mimeType = part.Document.MimeType
+		default:
+			continue
+		}
+		switch {
+		case chat.IsImageMimeType(mimeType):
+			images++
+		case mimeType == "application/pdf":
+			pdfs++
+		case !strings.HasPrefix(mimeType, "text/"):
+			files++
+		}
+	}
+
+	var labels []string
+	if images > 0 {
+		labels = append(labels, fmt.Sprintf("[Image × %d]", images))
+	}
+	if pdfs > 0 {
+		labels = append(labels, fmt.Sprintf("[PDF × %d]", pdfs))
+	}
+	if files > 0 {
+		labels = append(labels, fmt.Sprintf("[File × %d]", files))
+	}
+	if len(labels) == 0 {
+		return content
+	}
+	if content != "" {
+		content += "\n"
+	}
+	return content + strings.Join(labels, " ")
 }
 
 // ToFile exports session data to an HTML file.

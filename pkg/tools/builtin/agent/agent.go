@@ -17,6 +17,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/telemetry/genai"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -407,9 +408,11 @@ func (h *Handler) HandleRun(ctx context.Context, sess *session.Session, toolCall
 	t.storeStatus(taskRunning)
 	h.tasks.Store(taskID, t)
 
+	releaseSession := sessioncleanup.Retain(ctx)
 	h.wg.Go(func() {
 		defer close(t.done)
 		defer h.releaseAdmission()
+		defer releaseSession()
 		defer cancel()
 
 		// Each background task starts its own trace (WithNewRoot)

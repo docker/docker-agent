@@ -87,6 +87,16 @@ func (t *Team) ForWorkingDir(ctx context.Context, dir string) (_ *Team, err erro
 // including tools that were never started. StopToolSets remains restartable.
 func (t *Team) Dispose(ctx context.Context) error {
 	var toolsets []tools.ToolSet
+	for _, a := range t.ReachableAgents() {
+		toolsets = append(toolsets, a.DisposableToolSets()...)
+	}
+	return tools.Dispose(ctx, toolsets...)
+}
+
+// ReachableAgents returns once each agent of the team and each agent linked
+// from them, such as those of an external team that [Team.AgentNames] leaves out.
+func (t *Team) ReachableAgents() []*agent.Agent {
+	var reachable []*agent.Agent
 	seen := make(map[*agent.Agent]bool)
 	agents := slices.Concat(t.agents, t.linkedAgents)
 	for i := 0; i < len(agents); i++ {
@@ -95,10 +105,10 @@ func (t *Team) Dispose(ctx context.Context) error {
 			continue
 		}
 		seen[a] = true
-		toolsets = append(toolsets, a.DisposableToolSets()...)
+		reachable = append(reachable, a)
 		agents = append(agents, a.SubAgents()...)
 		agents = append(agents, a.Handoffs()...)
 		agents = append(agents, a.ForceHandoff())
 	}
-	return tools.Dispose(ctx, toolsets...)
+	return reachable
 }

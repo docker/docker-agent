@@ -1,0 +1,12 @@
+{
+  "name": "api-route",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://global.api-route.com/v1",
+  "default_model": "gpt-6.1-sol",
+  "token_env_vars": [
+    "API_ROUTE_API_KEY"
+  ],
+  "models_dev_absent": true,
+  "priority": 80
+}

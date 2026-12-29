@@ -634,19 +634,19 @@ func codeModeTodoDenial(t *testing.T, deny hooks.Hook, logged string) {
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(caller)), WithCurrentAgent("root"), WithSessionStore(store),
 		WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithTracer(tp.Tracer("test")), WithProviderRegistry(judges))
 	require.NoError(t, err)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_deny_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		description := fmt.Sprint(in.ToolInput["description"])
 		quoted.Store(description)
 		return &hooks.Output{Decision: hooks.DecisionBlockValue, Reason: "no todo " + description, SystemMessage: "denied " + description}, nil
 	}))
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_fail_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_fail_todo", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		description := fmt.Sprint(in.ToolInput["description"])
 		quoted.Store(description)
 		return nil, fmt.Errorf("invalid description %q", description)
 	}))
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_approval", approvals.hook))
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("test_record_tool_response", responses.hook))
-	rt.buildHooksExecutors()
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_tool_approval", approvals.hook))
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("test_record_tool_response", responses.hook))
+	rt.hooks.buildExecutors()
 	available, err := wrapped.Tools(t.Context())
 	require.NoError(t, err)
 	sess := session.New()

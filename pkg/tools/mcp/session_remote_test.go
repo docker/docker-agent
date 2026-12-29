@@ -95,13 +95,13 @@ func TestSessionRemoteLifetimeAndLiteralHeaders(t *testing.T) {
 
 func TestSessionRemoteCancelsSetup(t *testing.T) {
 	t.Parallel()
-	for _, phase := range []string{"headers", "endpoint", "initialize", "subscription"} {
+	for _, phase := range []string{"headers", "endpoint", "initialize", "legacy-initialize"} {
 		t.Run(phase, func(t *testing.T) {
 			t.Parallel()
 			entered := make(chan struct{})
 			var once sync.Once
 			hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if phase == "subscription" {
+				if phase == "legacy-initialize" {
 					var request struct {
 						ID     json.RawMessage `json:"id"`
 						Method string          `json:"method"`
@@ -112,10 +112,10 @@ func TestSessionRemoteCancelsSetup(t *testing.T) {
 					}
 					if request.Method == "server/discover" {
 						w.Header().Set("Content-Type", "application/json")
-						_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}`, request.ID)
+						_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"legacy"}}`, request.ID)
 						return
 					}
-					assert.Equal(t, "subscriptions/listen", request.Method)
+					assert.Equal(t, "initialize", request.Method)
 				}
 				if phase == "endpoint" || phase == "initialize" {
 					w.Header().Set("Content-Type", "text/event-stream")
@@ -125,7 +125,7 @@ func TestSessionRemoteCancelsSetup(t *testing.T) {
 				once.Do(func() { close(entered) })
 				<-r.Context().Done()
 			}))
-			defer hs.Close()
+			t.Cleanup(hs.Close)
 			transport := "streamable"
 			if phase == "headers" || phase == "endpoint" {
 				transport = "sse"
@@ -149,6 +149,43 @@ func TestSessionRemoteCancelsSetup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSessionRemoteStopCancelsBackgroundSubscription(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	var once sync.Once
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Error(err)
+			return
+		}
+		if request.Method == "server/discover" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}`, request.ID)
+			return
+		}
+		assert.Equal(t, "subscriptions/listen", request.Method)
+		once.Do(func() { close(entered) })
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hs.Close)
+	ts := localSessionRemote(t, hs.URL, "streamable", nil)
+	c := ts.mcpClient.(*sessionRemoteClient)
+	require.NoError(t, ts.Start(t.Context()))
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background subscription did not enter request")
+	}
+	require.NoError(t, ts.Stop(t.Context()))
+	c.http.mu.Lock()
+	defer c.http.mu.Unlock()
+	assert.True(t, c.http.closed, "stop must drain HTTP ownership")
 }
 
 func TestSessionRemoteRejectsAuthRedirectsAndDiscoveredOrigins(t *testing.T) {
@@ -352,6 +389,7 @@ func TestSessionRemoteLegacyDelete(t *testing.T) {
 func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 	t.Parallel()
 	breakStream := make(chan struct{})
+	sentInvalid := make(chan struct{})
 	subscriptionCtx := make(chan context.Context, 1)
 	var requests atomic.Int32
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -376,12 +414,13 @@ func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 			<-breakStream
 			_, _ = fmt.Fprint(w, "event: message\ndata: invalid-json\n\n")
 			w.(http.Flusher).Flush()
+			close(sentInvalid)
 			<-r.Context().Done()
 			return
 		}
 		w.WriteHeader(http.StatusAccepted)
 	}))
-	defer hs.Close()
+	t.Cleanup(hs.Close)
 	ts := localSessionRemote(t, hs.URL, "streamable", nil)
 	c := ts.mcpClient.(*sessionRemoteClient)
 	base := c.base
@@ -396,17 +435,95 @@ func TestSessionRemoteFailedSubscriptionCleanup(t *testing.T) {
 	require.NoError(t, ts.Start(t.Context()))
 	ctx := <-subscriptionCtx
 	close(breakStream)
+	<-sentInvalid
+	// Independent 2026-07-28 request errors do not tear down the session; Stop still drains the request.
+	assert.True(t, ts.IsStarted())
+	_ = ts.Stop(t.Context())
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("subscription request still live after stop")
+	}
+	c.http.mu.Lock()
+	assert.True(t, c.http.closed, "stop must drain HTTP ownership")
+	c.http.mu.Unlock()
+	assert.EqualValues(t, 2, requests.Load(), "failed stream must not reconnect")
+}
+
+func TestSessionRemoteFailedLegacyStreamCleanup(t *testing.T) {
+	t.Parallel()
+	breakStream := make(chan struct{})
+	callCtx := make(chan context.Context, 1)
+	var requests atomic.Int32
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Error(err)
+			return
+		}
+		switch req.Method {
+		case "server/discover":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":-32601,"message":"legacy"}}`, req.ID)
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "legacy-1")
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"legacy","version":"1"}}}`, req.ID)
+		case "tools/list":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-breakStream
+			_, _ = fmt.Fprint(w, "event: message\ndata: invalid-json\n\n")
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(hs.Close)
+	ts := localSessionRemote(t, hs.URL, "streamable", nil)
+	c := ts.mcpClient.(*sessionRemoteClient)
+	base := c.base
+	c.base = remoteRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			data, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(strings.NewReader(string(data)))
+			if strings.Contains(string(data), `"tools/list"`) {
+				callCtx <- r.Context()
+			}
+		}
+		return base.RoundTrip(r)
+	})
+	require.NoError(t, ts.Start(t.Context()))
+	listDone := make(chan error, 1)
+	go func() {
+		_, err := ts.Tools(t.Context())
+		listDone <- err
+	}()
+	ctx := <-callCtx
+	close(breakStream)
+	require.Error(t, <-listDone)
 	require.Eventually(t, func() bool { return !ts.IsStarted() }, time.Second, time.Millisecond)
 	_ = ts.Stop(t.Context())
 	select {
 	case <-ctx.Done():
 	default:
-		t.Fatal("subscription request still live after failed connection cleanup")
+		t.Fatal("failed legacy call request still live after cleanup")
 	}
 	c.http.mu.Lock()
 	assert.True(t, c.http.closed, "failed connections must drain HTTP ownership")
 	c.http.mu.Unlock()
-	assert.EqualValues(t, 2, requests.Load(), "failed stream must not reconnect")
+	// server/discover + initialize + notifications/initialized + tools/list (+ optional DELETE on close).
+	assert.LessOrEqual(t, requests.Load(), int32(5), "failed stream must not reconnect")
 }
 
 type remoteRoundTripper func(*http.Request) (*http.Response, error)

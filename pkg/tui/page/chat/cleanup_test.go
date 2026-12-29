@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
+	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -70,7 +71,7 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				synctest.Wait()
 				require.NoError(t, runCtx.Err())
 				_, _ = p.handleSendMsg(messages.SendMsg{Content: "must not start", Queue: true})
-				require.Len(t, p.messageQueue, 1)
+				require.Len(t, p.queue.queued, 1)
 
 				Cleanup(p)
 				Cleanup(p)
@@ -87,7 +88,7 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				require.True(t, streamGuard.TryLock(), "App forwarding must release turn ownership after draining")
 				streamGuard.Unlock()
 				assert.Equal(t, 1, rt.calls, "teardown must not launch queued work")
-				assert.Equal(t, []queuedMessage{{content: "must not start", order: 1}}, p.messageQueue)
+				assert.Equal(t, []queuedMessage{{content: "must not start", order: 1}}, p.queue.queued)
 				assert.False(t, p.streamCancelled, "teardown must not invoke the UI cancellation handler")
 			})
 		})
@@ -125,6 +126,14 @@ func (r *delayedForegroundRuntime) CurrentAgentSkillsToolset() *skillstool.ToolS
 		<-r.release
 	})
 	return r.skillset
+}
+
+func (r *delayedForegroundRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
+	return "", nil
+}
+
+func (r *delayedForegroundRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
+	return nil, nil
 }
 
 func TestProcessMessageCapturesRunCancel(t *testing.T) {

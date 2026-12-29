@@ -393,7 +393,7 @@ func (r *LocalRuntime) enforceBudget(
 	}
 
 	events.Emit(BudgetExceeded(sess.ID, a.Name(), *breach, stopMsg))
-	r.notifyBudgetExceeded(ctx, a, sess.ID, breach.Message())
+	r.hooks.notifyBudgetExceeded(ctx, a, sess.ID, breach.Message())
 
 	r.addAgentMessage(ctx, sess, a, nil, stopMsg, events)
 

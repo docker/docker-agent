@@ -31,7 +31,7 @@ require (
 	github.com/charmbracelet/x/ansi v0.12.0
 	github.com/clipperhouse/displaywidth v0.11.0
 	github.com/clipperhouse/uax29/v2 v2.7.0
-	github.com/coder/acp-go-sdk v0.13.5
+	github.com/coder/acp-go-sdk v0.20.0
 	github.com/creack/pty v1.1.24
 	github.com/dgageot/rubocop-go v1.6.0
 	github.com/docker/aijson v0.1.0
@@ -59,7 +59,7 @@ require (
 	github.com/mattn/go-isatty v0.0.24
 	github.com/mattn/go-runewidth v0.0.31
 	github.com/microsoft/agent-host-protocol/clients/go v1.1.0
-	github.com/modelcontextprotocol/go-sdk v1.8.0
+	github.com/modelcontextprotocol/go-sdk v1.9.1
 	github.com/muesli/cancelreader v0.2.2
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/rivo/uniseg v0.4.7

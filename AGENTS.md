@@ -72,7 +72,7 @@ is a quick reference.
 - `task build` — Build the application binary (outputs to `./bin/docker-agent`)
 - `task build-debug` — Build the application binary with DWARF debug symbols
 - `task quick` — Run lint and tests on changed Go packages only (fast local loop)
-- `task test` — Run Go tests (clears API keys to ensure deterministic tests)
+- `task test` — Run Go tests (clears API keys and proxies for determinism)
 - `task lint` — Run golangci-lint (uses `.golangci.yml` configuration)
 - `task format` — Format code using golangci-lint fmt
 - `task dev` — Run lint, test, and build sequentially
@@ -172,3 +172,10 @@ commit with a GPG or SSH key; `-s` adds the `Signed-off-by` trailer for the DCO.
   cache), `setup-hugo`, `setup-buildx` (Hub OIDC login and builder). Pin tool
   versions there, not in workflows
 - `scripts/workflow-lint.sh` enforces the above and runs in the `lint` job
+- The `image` job pushes to the internal `:ci-staging` tag before `gate` finishes.
+  `publish` then moves `:edge` (`main`) or the version tag and `:latest` (`v*`
+  tags) to the digests of the same run, never to what `:ci-staging` points at.
+  See `scripts/ci-image-mode.sh` and `scripts/ci-publish-images.sh`
+- A job that needs `gate` must use `!cancelled()` with explicit
+  `needs.<job>.result` checks: the implicit `success()` is false when the tests
+  are skipped

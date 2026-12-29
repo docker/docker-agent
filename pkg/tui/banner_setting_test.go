@@ -42,10 +42,10 @@ func TestChatPageOpts_PassesShowBanner(t *testing.T) {
 	m, _ := newTestModel(t)
 	m.buildCommandCategories = func(context.Context, tea.Model) []commands.Category { return nil }
 
-	m.showBanner = true
+	m.prefs.showBanner = true
 	assert.True(t, bannerVisible(t, m))
 
-	m.showBanner = false
+	m.prefs.showBanner = false
 	assert.False(t, bannerVisible(t, m), "a disabled banner must not be drawn")
 }
 
@@ -62,7 +62,7 @@ func TestHandleApplySettings_AppliesShowBanner(t *testing.T) {
 	prefs.ShowBanner = false
 	_, _ = m.handleApplySettings(messages.ApplySettingsMsg{Preferences: prefs})
 
-	assert.False(t, m.showBanner, "the preference is retained for future pages")
+	assert.False(t, m.prefs.showBanner, "the preference is retained for future pages")
 	assert.False(t, m.activeTab.chatPage.(*mockChatPage).showBanner, "the active page hides the banner")
 	assert.False(t, second.showBanner, "background pages hide the banner")
 	assert.False(t, userconfig.Get().GetShowBanner(), "the preference is persisted")
@@ -89,7 +89,7 @@ func TestNew_AppliesPersistedShowBannerAtStartup(t *testing.T) {
 	m := New(t.Context(), nil, app.New(t.Context(), stubRuntime{}, sess), dir, func() {}).(*appModel)
 	t.Cleanup(m.cleanupManagedResources)
 
-	assert.False(t, m.showBanner)
+	assert.False(t, m.prefs.showBanner)
 	m.activeTab.chatPage.SetSize(160, 40)
 	assert.NotContains(t, ansi.Strip(m.activeTab.chatPage.View()), tuibanner.Lines[0],
 		"the initial page must honor the persisted setting")

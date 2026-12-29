@@ -58,7 +58,7 @@ func visibleBoxTitle(m *model) string {
 // hop identified by from→to.
 func fireHopTimer(t *testing.T, m *model, from, to string, kind transferTimerKind) {
 	t.Helper()
-	for _, hop := range m.agentTransfers {
+	for _, hop := range m.transfer.transfers {
 		if hop.from == from && hop.to == to {
 			_, _ = m.Update(transferTimerMsg{gen: hop.gen, kind: kind})
 			return
@@ -70,8 +70,8 @@ func fireHopTimer(t *testing.T, m *model, from, to string, kind transferTimerKin
 // expireReturn fires the live Return presentation's timer.
 func expireReturn(t *testing.T, m *model) {
 	t.Helper()
-	require.NotNil(t, m.agentReturn, "a Return presentation should be live")
-	_, _ = m.Update(transferTimerMsg{gen: m.agentReturn.gen, kind: transferTimerReturn})
+	require.NotNil(t, m.transfer.ret, "a Return presentation should be live")
+	_, _ = m.Update(transferTimerMsg{gen: m.transfer.ret.gen, kind: transferTimerReturn})
 }
 
 // TestTransferPanelContentAndPlacement verifies the in-flight transfer renders
@@ -95,7 +95,7 @@ func TestTransferPanelContentAndPlacement(t *testing.T) {
 		"Scout", "Scout", "Scout", "",
 		"Coder", "Coder", "Coder",
 		"", "", "", "",
-	}, m.agentLineOwners)
+	}, m.agents.lineOwners)
 	require.Len(t, body, 15)
 	assert.Equal(t, len(body)-2, idx, "the relation line is the box's middle line")
 	assert.Empty(t, strings.TrimSpace(body[len(body)-4]), "a blank breathing line precedes the box")
@@ -142,7 +142,7 @@ func TestTransferPanelBelowRosterAnyOrder(t *testing.T) {
 		"middle", "middle", "middle", "",
 		"Scout", "Scout", "Scout",
 		"", "", "", "",
-	}, m.agentLineOwners, "nothing is inserted inside the roster")
+	}, m.agents.lineOwners, "nothing is inserted inside the roster")
 	assert.Equal(t, len(body)-2, idx, "the box stays at the bottom of the panel body")
 
 	count := 0
@@ -169,7 +169,7 @@ func TestTransferPanelKeepsRosterMarkers(t *testing.T) {
 	line1, _ := agentLines(m, "Coder")
 	assert.Contains(t, line1, "▶", "the destination keeps its current-agent marker")
 
-	m.workingAgent = "Coder"
+	m.stream.workingAgent = "Coder"
 	line1, _ = agentLines(m, "Coder")
 	assert.Contains(t, line1, m.spinner.RawFrame(), "the working destination keeps the native spinner")
 
@@ -192,7 +192,7 @@ func TestTransferPanelNotClickable(t *testing.T) {
 	_ = m.View()
 
 	relationY := -1
-	for y, l := range m.cachedLines {
+	for y, l := range m.cache.lines {
 		if strings.Contains(ansi.Strip(l), transferArrowHead) {
 			relationY = y
 			break
@@ -208,7 +208,7 @@ func TestTransferPanelNotClickable(t *testing.T) {
 	}
 
 	clicked := map[string]bool{}
-	for y := range len(m.cachedLines) {
+	for y := range len(m.cache.lines) {
 		if r, n := m.HandleClickType(x, y); r == ClickAgent {
 			clicked[n] = true
 		}
@@ -297,10 +297,10 @@ func TestTransferPanelPathologicalWidths(t *testing.T) {
 	m := newAgentPanelSidebar(t, 40, transferRoster()...)
 	m.SetAgentSwitching(true, "Scout", "Coder")
 
-	pres, ok := m.visibleTransfer()
+	pres, ok := m.transfer.visible()
 	require.True(t, ok)
 	for width := 1; width <= 16; width++ {
-		for _, line := range m.renderTransferPanel(pres, width) {
+		for _, line := range m.transfer.renderPanel(pres, width) {
 			assert.LessOrEqualf(t, lipgloss.Width(line), width, "box line must fit width %d", width)
 		}
 	}
@@ -336,13 +336,13 @@ func TestTransferCollapsedSummaryFitsNarrowWidths(t *testing.T) {
 			m.SetAgentSwitching(true, tc.from, tc.to)
 
 			for width := 1; width <= 30; width++ {
-				summary := m.transferSummaryCollapsed(width)
+				summary := m.transfer.summaryCollapsed(width)
 				assert.LessOrEqualf(t, lipgloss.Width(summary), width,
 					"summary must fit content width %d", width)
 			}
 
 			contentWidth := m.contentWidth(false)
-			summary := ansi.Strip(m.transferSummaryCollapsed(contentWidth))
+			summary := ansi.Strip(m.transfer.summaryCollapsed(contentWidth))
 			assert.Contains(t, summary, transferArrowHead, "the rail survives truncation")
 			assert.Contains(t, summary, "…", "overflowing names are truncated with ellipses")
 
@@ -411,17 +411,17 @@ func TestTransferAnimationTickKeepsLayoutClean(t *testing.T) {
 	m.SetAgentSwitching(true, "Scout", "Coder")
 
 	_ = m.View() // settle the cache and the scrollbar probe
-	require.False(t, m.layoutDirty)
-	linesBefore := len(m.cachedLines)
+	require.False(t, m.cache.layoutDirty)
+	linesBefore := len(m.cache.lines)
 
 	for range 2 {
 		tickTransferRail(t, m)
 	}
-	assert.True(t, m.cacheDirty, "a rendered phase boundary refreshes the frame")
-	assert.False(t, m.layoutDirty, "a tick is animation-only and keeps the layout clean")
+	assert.True(t, m.cache.dirty, "a rendered phase boundary refreshes the frame")
+	assert.False(t, m.cache.layoutDirty, "a tick is animation-only and keeps the layout clean")
 
 	_ = m.View()
-	assert.Len(t, m.cachedLines, linesBefore, "the line count is constant across frames")
+	assert.Len(t, m.cache.lines, linesBefore, "the line count is constant across frames")
 }
 
 // TestTransferStackNestedRestore replays nested transfers: A→B then B→C shows
@@ -442,10 +442,10 @@ func TestTransferStackNestedRestore(t *testing.T) {
 	for range 2 {
 		tickTransferRail(t, m)
 	}
-	require.NotZero(t, m.transferPhase())
+	require.NotZero(t, m.transfer.phase())
 
 	m.SetAgentSwitching(true, "B", "C")
-	assert.Zero(t, m.transferPhase(), "a nested hop restarts the dot on the left")
+	assert.Zero(t, m.transfer.phase(), "a nested hop restarts the dot on the left")
 	idx := transferRelationIndex(m)
 	require.GreaterOrEqual(t, idx, 0)
 	assert.Contains(t, agentBody(m)[idx], "B ●──► C", "the innermost hop is shown, dot on the left")
@@ -454,8 +454,8 @@ func TestTransferStackNestedRestore(t *testing.T) {
 		tickTransferRail(t, m)
 	}
 	m.SetAgentSwitching(false, "C", "B") // stop of B→C carries the inverse pair
-	assert.Zero(t, m.transferPhase(), "the Return restarts the dot on the left")
-	assert.True(t, m.transferAnimation.IsActive(), "the animation keeps running for the Return")
+	assert.Zero(t, m.transfer.phase(), "the Return restarts the dot on the left")
+	assert.True(t, m.transfer.anim.IsActive(), "the animation keeps running for the Return")
 	assert.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m), "the stop presents a Return box first")
 	idx = transferRelationIndex(m)
 	require.GreaterOrEqual(t, idx, 0)
@@ -466,13 +466,13 @@ func TestTransferStackNestedRestore(t *testing.T) {
 	idx = transferRelationIndex(m)
 	require.GreaterOrEqual(t, idx, 0)
 	assert.Contains(t, agentBody(m)[idx], "A ●──► B", "the outer hop's box reappears")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	m.SetAgentSwitching(false, "B", "A")
 	assert.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m))
 	expireReturn(t, m)
 	assert.Equal(t, -1, transferRelationIndex(m), "no box once all hops returned")
-	assert.False(t, m.transferAnimation.IsActive(), "the final Return's expiry ends the animation subscription")
+	assert.False(t, m.transfer.anim.IsActive(), "the final Return's expiry ends the animation subscription")
 	assert.NotContains(t, renderAgentPanel(m)[0], "↔", "the header marker clears with the stack")
 }
 
@@ -493,21 +493,21 @@ func TestTransferStackOutOfOrderStop(t *testing.T) {
 	_, _ = m.Update(animation.TickMsg{})
 
 	m.SetAgentSwitching(false, "B", "A") // the outer stop arrives first
-	require.Len(t, m.agentTransfers, 1)
-	assert.Equal(t, "B", m.agentTransfers[0].from, "the matching outer hop was removed, not the top")
-	assert.Equal(t, "C", m.agentTransfers[0].to)
+	require.Len(t, m.transfer.transfers, 1)
+	assert.Equal(t, "B", m.transfer.transfers[0].from, "the matching outer hop was removed, not the top")
+	assert.Equal(t, "C", m.transfer.transfers[0].to)
 	assert.Equal(t, transferReturnBoxTitle, visibleBoxTitle(m), "the stop presents its Return")
 
 	expireReturn(t, m)
 	idx := transferRelationIndex(m)
 	require.GreaterOrEqual(t, idx, 0)
 	assert.Contains(t, agentBody(m)[idx], "B ●──► C", "the unmatched inner hop resumes")
-	assert.True(t, m.transferAnimation.IsActive())
+	assert.True(t, m.transfer.anim.IsActive())
 
 	m.SetAgentSwitching(false, "C", "B")
 	expireReturn(t, m)
 	assert.Equal(t, -1, transferRelationIndex(m))
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.False(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferStopFallbackPop verifies a legacy nameless stop still pops the
@@ -523,16 +523,16 @@ func TestTransferStopFallbackPop(t *testing.T) {
 	res := m.SetAgentSwitching(false, "", "")
 	assert.False(t, res.Accepted, "a nameless stop is never accepted")
 	assert.Empty(t, res.Timers, "a nameless stop arms no Return timer")
-	assert.Empty(t, m.agentTransfers, "a nameless stop pops the innermost hop")
-	assert.Nil(t, m.agentReturn, "a nameless stop presents no Return")
-	assert.False(t, m.transferAnimation.IsActive(), "an emptied stack stops the animation")
-	assert.Zero(t, m.transferPhase())
+	assert.Empty(t, m.transfer.transfers, "a nameless stop pops the innermost hop")
+	assert.Nil(t, m.transfer.ret, "a nameless stop presents no Return")
+	assert.False(t, m.transfer.anim.IsActive(), "an emptied stack stops the animation")
+	assert.Zero(t, m.transfer.phase())
 
 	res = m.SetAgentSwitching(false, "Coder", "Scout")
 	assert.False(t, res.Accepted)
-	assert.Empty(t, m.agentTransfers, "a stop on an empty stack is a no-op")
-	assert.Nil(t, m.agentReturn, "a stop on an empty stack (e.g. after a cancel) presents no Return")
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.Empty(t, m.transfer.transfers, "a stop on an empty stack is a no-op")
+	assert.Nil(t, m.transfer.ret, "a stop on an empty stack (e.g. after a cancel) presents no Return")
+	assert.False(t, m.transfer.anim.IsActive())
 }
 
 // TestTransferStaleNamedStopIsNoOp verifies a named stop that closes no
@@ -555,16 +555,16 @@ func TestTransferStaleNamedStopIsNoOp(t *testing.T) {
 	assert.False(t, res.Accepted, "the duplicate stop matches no live hop")
 	assert.Nil(t, res.Cmd)
 	assert.Empty(t, res.Timers)
-	require.Len(t, m.agentTransfers, 1, "the live hop is not stolen")
-	assert.Equal(t, "root", m.agentTransfers[0].to)
-	assert.Nil(t, m.agentReturn, "no Return is presented for a stale stop")
+	require.Len(t, m.transfer.transfers, 1, "the live hop is not stolen")
+	assert.Equal(t, "root", m.transfer.transfers[0].to)
+	assert.Nil(t, m.transfer.ret, "no Return is presented for a stale stop")
 	assert.Equal(t, transferBoxTitle, visibleBoxTitle(m), "the live hop's box stays up")
 
 	// A stop from an unrelated pair is equally ignored.
 	res = m.SetAgentSwitching(false, "root", "Coder")
 	assert.False(t, res.Accepted)
-	require.Len(t, m.agentTransfers, 1)
-	assert.Nil(t, m.agentReturn)
+	require.Len(t, m.transfer.transfers, 1)
+	assert.Nil(t, m.transfer.ret)
 }
 
 // TestTransferBoundariesIgnoredWhileCancelled verifies hop boundaries
@@ -580,13 +580,13 @@ func TestTransferBoundariesIgnoredWhileCancelled(t *testing.T) {
 
 	res := m.SetAgentSwitching(false, "Coder", "Scout")
 	assert.False(t, res.Accepted, "a stop of the dying stream is dropped")
-	assert.Nil(t, m.agentReturn)
+	assert.Nil(t, m.transfer.ret)
 
 	res = m.SetAgentSwitching(true, "Scout", "Coder")
 	assert.False(t, res.Accepted, "a late start of the dying stream is dropped")
-	assert.Empty(t, m.agentTransfers)
+	assert.Empty(t, m.transfer.transfers)
 	assert.Equal(t, -1, transferRelationIndex(m), "no box reappears after the cancel")
-	assert.False(t, m.transferAnimation.IsActive())
+	assert.False(t, m.transfer.anim.IsActive())
 
 	// The next stream start clears the flag: delegation works again.
 	_, _ = m.Update(runtime.StreamStarted("root-session", "root"))
@@ -602,25 +602,25 @@ func TestTransferSubscriptionLifecycle(t *testing.T) {
 	t.Parallel()
 
 	m := newAgentPanelSidebar(t, 40, transferRoster()...)
-	require.False(t, m.transferAnimation.IsActive())
+	require.False(t, m.transfer.anim.IsActive())
 
 	m.SetAgentSwitching(true, "Scout", "Coder")
-	assert.True(t, m.transferAnimation.IsActive(), "the first hop starts the subscription")
+	assert.True(t, m.transfer.anim.IsActive(), "the first hop starts the subscription")
 
 	m.SetAgentSwitching(true, "Coder", "root")
-	assert.True(t, m.transferAnimation.IsActive(), "a nested hop reuses the single subscription")
+	assert.True(t, m.transfer.anim.IsActive(), "a nested hop reuses the single subscription")
 
 	m.SetAgentSwitching(false, "root", "Coder")
-	assert.True(t, m.transferAnimation.IsActive(), "the subscription survives for the Return and the remaining hop")
+	assert.True(t, m.transfer.anim.IsActive(), "the subscription survives for the Return and the remaining hop")
 
 	expireReturn(t, m)
-	assert.True(t, m.transferAnimation.IsActive(), "the outer hop is still inside its own window")
+	assert.True(t, m.transfer.anim.IsActive(), "the outer hop is still inside its own window")
 
 	m.SetAgentSwitching(false, "Coder", "Scout")
-	assert.True(t, m.transferAnimation.IsActive(), "the last stop still animates its Return")
+	assert.True(t, m.transfer.anim.IsActive(), "the last stop still animates its Return")
 
 	expireReturn(t, m)
-	assert.False(t, m.transferAnimation.IsActive(), "the last Return's expiry ends the subscription")
+	assert.False(t, m.transfer.anim.IsActive(), "the last Return's expiry ends the subscription")
 }
 
 // TestTransferClearedOnCancelResetAndLoad verifies a stream cancel, a
@@ -634,11 +634,11 @@ func TestTransferClearedOnCancelResetAndLoad(t *testing.T) {
 
 	assertCleared := func(context string) {
 		t.Helper()
-		assert.Empty(t, m.agentTransfers, context)
-		assert.Nil(t, m.agentReturn, context)
+		assert.Empty(t, m.transfer.transfers, context)
+		assert.Nil(t, m.transfer.ret, context)
 		assert.Equal(t, -1, transferRelationIndex(m), context)
-		assert.False(t, m.transferAnimation.IsActive(), context)
-		assert.Zero(t, m.transferPhase(), context)
+		assert.False(t, m.transfer.anim.IsActive(), context)
+		assert.Zero(t, m.transfer.phase(), context)
 	}
 
 	// The timers armed before each clear must be stale afterwards.
@@ -650,7 +650,7 @@ func TestTransferClearedOnCancelResetAndLoad(t *testing.T) {
 	}
 
 	m.SetAgentSwitching(true, "Scout", "Coder")
-	hopGen := m.agentTransfers[0].gen
+	hopGen := m.transfer.transfers[0].gen
 	_, _ = m.Update(animation.TickMsg{})
 	require.GreaterOrEqual(t, transferRelationIndex(m), 0)
 	_, _ = m.Update(messages.StreamCancelledMsg{})
@@ -662,14 +662,14 @@ func TestTransferClearedOnCancelResetAndLoad(t *testing.T) {
 	_, _ = m.Update(runtime.StreamStarted("root-session", "root"))
 	m.SetAgentSwitching(true, "Scout", "Coder")
 	m.SetAgentSwitching(false, "Coder", "Scout") // leaves a live Return
-	returnGen := m.agentReturn.gen
+	returnGen := m.transfer.ret.gen
 	m.ResetStreamTracking()
 	assertCleared("a new top-level run clears the box and stops the animation")
 	fireStaleTimers(returnGen)
 	assertCleared("stale timers after a reset reactivate nothing")
 
 	m.SetAgentSwitching(true, "Scout", "Coder")
-	hopGen = m.agentTransfers[0].gen
+	hopGen = m.transfer.transfers[0].gen
 	m.LoadFromSession(session.New())
 	assertCleared("loading a session starts from a clean slate")
 	fireStaleTimers(hopGen)

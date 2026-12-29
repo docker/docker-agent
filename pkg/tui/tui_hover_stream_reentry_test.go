@@ -13,6 +13,7 @@ import (
 )
 
 func TestBlurFocusDoesNotMaterializeStreamTail(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.StreamStarted("profile", "root")})
 	chunk := "Paragraph with **markdown**, Unicode λ界, and a [link](https://example.com).\n\n"
@@ -47,6 +48,7 @@ func programAck(t *testing.T, program *tea.Program) {
 }
 
 func TestActualProgramPendingSpinnerHoverIsFrameIsolated(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.StreamStarted("profile", "root")})
 	model := &streamingMotionModel{root: root, ready: make(chan struct{})}
@@ -67,6 +69,7 @@ func TestActualProgramPendingSpinnerHoverIsFrameIsolated(t *testing.T) {
 }
 
 func TestActualProgramVirtualSuffixKeyWheelPageMatrixNeverBlanks(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.StreamStarted("profile", "root")})
 	chunk := "stream marker **bold** `code` λ界\n\n"
@@ -99,6 +102,7 @@ func TestActualProgramVirtualSuffixKeyWheelPageMatrixNeverBlanks(t *testing.T) {
 }
 
 func TestActualProgramHoverThenBottomReentryStaysBounded(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.StreamStarted("profile", "root")})
 	chunk := "Paragraph with **markdown**, `code`, Unicode λ界, and a [link](https://example.com).\n\n"

@@ -95,7 +95,7 @@ func TestPendingAssistantHoverDoesNotChangeFrameGeometry(t *testing.T) {
 	m.messages = append(m.messages, msg)
 	m.views = append(m.views, m.createMessageView(msg))
 	before := m.View()
-	beforeTotal, beforeOffset, beforeDeferred := m.totalHeight, m.scrollOffset, len(m.deferredTail)
+	beforeTotal, beforeOffset, beforeDeferred := m.totalHeight, m.scrollOffset, len(m.deferredTail.chunks)
 
 	for range 20 {
 		_, _ = m.handleMouseMotion(tea.MouseMotionMsg{X: 12, Y: 0})
@@ -107,7 +107,7 @@ func TestPendingAssistantHoverDoesNotChangeFrameGeometry(t *testing.T) {
 		require.Equal(t, before, m.View(), "same elapsed animation state must be hover-isolated")
 		require.Equal(t, beforeTotal, m.totalHeight)
 		require.Equal(t, beforeOffset, m.scrollOffset)
-		require.Len(t, m.deferredTail, beforeDeferred)
+		require.Len(t, m.deferredTail.chunks, beforeDeferred)
 	}
 }
 
@@ -153,12 +153,12 @@ func TestDeferredTailBottomReentryMaterializesAndRefreshesOnce(t *testing.T) {
 				deferred.WriteString(chunk)
 				m.AppendToLastMessage("root", chunk)
 			}
-			require.NotEmpty(t, m.deferredTail)
+			require.NotEmpty(t, m.deferredTail.chunks)
 
 			m.scrollToBottom()
 			_ = m.View()
-			require.Empty(t, m.deferredTail, "bottom reentry materializes the deferred tail")
-			require.Equal(t, -1, m.deferredTailIndex)
+			require.Empty(t, m.deferredTail.chunks, "bottom reentry materializes the deferred tail")
+			require.Equal(t, -1, m.deferredTail.index)
 			require.NotNil(t, m.activeSegments, "materialized tail retains segmented representation")
 			require.False(t, m.userHasScrolled)
 			require.True(t, strings.HasSuffix(m.messages[0].Content, deferred.String()))
@@ -168,7 +168,7 @@ func TestDeferredTailBottomReentryMaterializesAndRefreshesOnce(t *testing.T) {
 				m.AppendToLastMessage("root", fmt.Sprintf("follow-%03d `code`\n\n", i))
 				_ = m.View()
 			}
-			require.Empty(t, m.deferredTail)
+			require.Empty(t, m.deferredTail.chunks)
 			require.NotNil(t, m.activeSegments)
 			require.GreaterOrEqual(t, len(m.activeSegments.stable), stableLen, "completed stable lines are retained")
 			require.LessOrEqual(t, len(m.activeSegments.tail), 32, "mutable suffix remains bounded")

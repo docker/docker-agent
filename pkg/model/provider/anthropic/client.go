@@ -563,6 +563,13 @@ func (c *Client) convertToolResultBlock(ctx context.Context, msg *chat.Message) 
 	if !hasRichToolResultMultiContent(msg.MultiContent) {
 		return anthropic.NewToolResultBlock(msg.ToolCallID, toolResultText(msg.Content), msg.IsError), nil
 	}
+	if msg.IsError {
+		text, err := c.errorResultText(ctx, msg)
+		if err != nil {
+			return anthropic.ContentBlockParamUnion{}, err
+		}
+		return anthropic.NewToolResultBlock(msg.ToolCallID, text, true), nil
+	}
 
 	var content []anthropic.ToolResultBlockParamContentUnion
 	for _, part := range msg.MultiContent {
@@ -599,6 +606,44 @@ func (c *Client) convertToolResultBlock(ctx context.Context, msg *chat.Message) 
 		IsError:   anthropic.Bool(msg.IsError),
 	}
 	return anthropic.ContentBlockParamUnion{OfToolResult: &toolBlock}, nil
+}
+
+// errorResultText keeps text diagnostics while omitting blocks the API rejects.
+func (c *Client) errorResultText(ctx context.Context, msg *chat.Message) (string, error) {
+	var texts []string
+	omitted := false
+	for _, part := range msg.MultiContent {
+		switch part.Type {
+		case chat.MessagePartTypeText:
+			if strings.TrimSpace(part.Text) != "" {
+				texts = append(texts, part.Text)
+			}
+		case chat.MessagePartTypeDocument:
+			if part.Document == nil {
+				continue
+			}
+			blocks, err := c.convertDoc(ctx, *part.Document)
+			if err != nil {
+				return "", fmt.Errorf("failed to convert tool result document %q: %w", part.Document.Name, err)
+			}
+			for _, block := range blocks {
+				if block.OfText != nil {
+					texts = append(texts, block.OfText.Text)
+				} else {
+					omitted = true
+				}
+			}
+		case chat.MessagePartTypeImageURL:
+			omitted = true
+		}
+	}
+	if len(texts) == 0 {
+		texts = append(texts, toolResultText(msg.Content))
+	}
+	if omitted {
+		texts = append(texts, "(attachments of this failed call were omitted)")
+	}
+	return strings.Join(texts, "\n"), nil
 }
 
 func toolResultText(text string) string {

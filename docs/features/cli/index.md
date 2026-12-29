@@ -57,7 +57,7 @@ $ docker agent run [config] [message...] [flags]
 | `--no-kit`                              | Disable the [auto-kit](../../configuration/sandbox/index.md#auto-kit): do not stage skills or prompt files into the sandbox    |
 | `--agent-picker [refs]`                 | Show a full-screen interactive picker before launching, letting you browse and select an agent. Accepts an optional comma-separated list of agent references to show (defaults to the built-in `default` and `minimal` agents plus any agent configs found in `~/.agents`). Arrow keys navigate; `?` toggles the YAML preview panel; `l` (or mouse-click) toggles the **Lean Mode** checkbox to launch in the lean TUI; `b` (or clicking **[ Open Board ]**) opens the Kanban board (`docker agent board`) instead of running an agent; Enter confirms. Not available in `--exec` or non-TTY modes. |
 | `-w, --worktree [name]`                 | Run the agent in a fresh git worktree of the working directory, isolating its changes from your checkout. Optionally name it (`--worktree=my-feature`); otherwise a name is generated. Requires the working directory to be inside a git repository. Every tool (the shell included) runs inside the worktree. Combine with `--working-dir` to branch from another repository, and with `--session` to resume into the same worktree later. Cannot be combined with `--remote` or `--sandbox`. When the session ends, a clean worktree is removed automatically; one with work prompts to keep or remove (never in `--exec`). |
-| `--worktree-base <ref>`                  | Branch the `--worktree` from `<ref>` (a branch, tag, commit, or remote-tracking ref like `origin/main`) instead of the current `HEAD`. A remote-tracking ref is fetched first so the worktree starts from the latest remote state. Requires `--worktree`; cannot be combined with `--worktree-pr`, `--remote`, or `--sandbox`. |
+| `--worktree-base <ref>`                  | Branch the `--worktree` from `<ref>` (a branch, tag, commit, or remote-tracking ref like `origin/main`) instead of the current `HEAD`. A remote-tracking ref is fetched first so the worktree starts from the latest remote state. The new branch does not track `<ref>`. Requires `--worktree`; cannot be combined with `--worktree-pr`, `--remote`, or `--sandbox`. |
 | `--worktree-pr <number\|url>`            | Run the agent in a git worktree checked out on an existing GitHub pull request (PR number, `#123`, or PR URL). Continues the PR's branch so commits push back to it. Requires the [GitHub CLI](https://cli.github.com/) (`gh`). Cannot be combined with `--worktree`, `--remote`, or `--sandbox`. |
 | `--working-dir <path>`                  | Set the working directory for the session (applies to tools and relative paths). In the full TUI, an explicitly supplied path also becomes the default directory for new sessions (`/new`, Ctrl+T, the `+` buttons); `/new <dir>` overrides it for one session |
 | `--env-from-file <path>`                | Load environment variables from file (repeatable)                                                                                         |
@@ -170,7 +170,7 @@ When the interactive session ends, the worktree is cleaned up based on its state
 - **Has work** (uncommitted changes, untracked files, or new commits): you're prompted to keep or remove it. Keeping preserves the directory and branch so you can return later; removing discards the worktree, its branch, and all that work.
 - **Non-interactive runs** (`--exec`): the worktree is never cleaned up — it's left in place for inspection.
 
-A worktree is only ever removed if `--worktree` created it for this run; a pre-existing worktree is never touched.
+A worktree is only ever removed if `--worktree` or `--worktree-pr` created it for this run; a pre-existing worktree is never touched. With `--worktree-pr`, removing the worktree keeps the pull request's branch and its commits.
 
 A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't re-pass `--worktree` on resume — that would try to create a new worktree and fail because it already exists.
 
@@ -298,6 +298,8 @@ $ docker agent doctor [agent-file|registry-ref] [flags]
 ```
 
 With an agent file, also lists the environment variables that file requires (model credentials and tool secrets such as `GITHUB_PERSONAL_ACCESS_TOKEN`), whether each one is set, and from which source. When the file declares a [`claude-code` harness](../harnesses/index.md) agent, the doctor additionally checks that the official `claude` CLI is installed and logged in, reporting its version and safe login metadata (auth method, API provider, subscription type — never your email, organization, or tokens); a missing or logged-out CLI is reported as an issue with the `claude auth login --claudeai` remediation.
+
+When every agent in the file uses its own models and these have their credentials, a problem with the `auto` selection is a note, not an issue. It stays an issue for a file that uses `auto`, Docker Model Runner, model routing, external agents, hooks, skills or a toolset with its own models.
 
 | Flag                     | Default | Description                                                    |
 | ------------------------ | ------- | -------------------------------------------------------------- |
@@ -574,6 +576,8 @@ $ docker agent share pull docker.io/username/my-agent:latest --key file://~/.ssh
 | `--key`     | both       | Key (inline, or `file://<path>`) used to sign/encrypt the agent on push, or verify it on pull     |
 | `--encrypt` | `push`     | Also embed an encrypted copy of the agent in the manifest annotations (needs `--key`)             |
 
+`share pull` saves `myorg/agent:v1` as `myorg_agent@v1.yaml` in the current directory. Pulling again updates the file, unless you edited it: use `--force` to overwrite your edits. If the file is a symbolic link, the command fails.
+
 Signing records a DSSE envelope over an in-toto Statement v1 in the `io.docker.agent.attestation` annotation, so the attestation interoperates with cosign and in-toto tooling. On pull, the attested reference is checked against the one requested — a signed artifact copied to another repository or tag is rejected — and the verified metadata is printed:
 
 ```console
@@ -644,7 +648,7 @@ $ docker agent eval <agent-file>|<registry-ref> [<eval-dir>|./evals] [flags]
 | `--judge-model`     | Depends on `--judge-type` | Judge model (`provider/model`) or named evaluator; defaults to `openai/gpt-5.6-terra` for `llm`, `typesafe/jev-latest` for `evaluator`      |
 | `--judge-type`      | `llm` | Judge backend: `llm` or `evaluator` |
 | `--output <dir>`    | `<eval-dir>/results`                 | Directory for results, logs, and session databases                         |
-| `--only <pattern>`  | (all)                                | Only run evals with file names matching these patterns (repeatable)        |
+| `--only <pattern>`  | (all)                                | Only run evals whose file name contains this text or matches this pattern, such as `"auth*"` (repeatable). Fails when nothing matches |
 | `--base-image`      | (default)                            | Custom base image for eval containers                                      |
 | `--agent-image`     | (this CLI's version)                 | docker-agent image injected into eval containers; `none` skips injection   |
 | `--container-runtime` | `docker`                           | Container runtime executable for building and running evaluations (e.g. `podman`) |

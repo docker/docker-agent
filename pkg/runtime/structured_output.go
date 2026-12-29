@@ -356,7 +356,7 @@ func (r *LocalRuntime) structuredOutputStop(
 	slog.WarnContext(ctx, "Structured output failed: reminders exhausted",
 		"agent", a.Name(), "session_id", sess.ID, "max", maxStructuredOutputReminders)
 	r.emitError(ctx, sess, ErrorCodeStructuredOutputFailed, errMsg, events)
-	r.notifyError(ctx, a, sess.ID, errMsg)
+	r.hooks.notifyError(ctx, a, sess.ID, errMsg)
 	// The non-conforming plain-text answer is the last assistant message at
 	// this point; record an explicit termination message so
 	// GetLastAssistantMessageContent() — what parents, MCP, and the API read

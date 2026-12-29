@@ -89,6 +89,8 @@ $ docker agent run agent.yaml --session -2
 - **A relative offset** (`-1`, `-2`, …): sessions are ordered by **creation time**, newest first — `-1` is the most recently *created* session, `-2` the one created before it, and so on. This is creation order, not last-used order: resuming an older session with `--session <id>` does not make it the new `-1`; the next `-1` still resolves to whichever session was created most recently. A relative offset that has no matching session (for example `-1` with an empty database) is an error.
 - **An explicit ID**: if a session with that ID already exists, it is resumed. If it doesn't exist yet, docker agent **creates it with that ID** instead of failing. This lets a supervisor (for example a board or a script) choose a session ID up front and reuse it across runs — the first run creates the session, later runs resume it.
 
+A resumed session uses the limits of the current agent file (`max_iterations`, `max_consecutive_tool_calls`, `max_old_tool_call_tokens`, `max_tool_result_tokens`), not those it started with.
+
 ## Read-Only Sessions
 
 Add `--session-read-only` to open a session for viewing without sending new messages — useful for reviewing a past conversation without accidentally continuing it:

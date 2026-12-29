@@ -68,7 +68,7 @@ func (cs *Chats) addChat(ctx context.Context, owner sessionRef, state *ahptypes.
 	// Under the session's settings before any client can see it, and so
 	// start a turn in it.
 	cs.applySession(sessionURI, runner)
-	if err := cs.store.addChat(owner, state, makeDefault); err != nil {
+	if err := cs.store.addChat(owner, state, runner, makeDefault); err != nil {
 		cs.mu.Lock()
 		delete(cs.runners, uri)
 		cs.mu.Unlock()
@@ -251,8 +251,8 @@ func modelID(m ahptypes.Message) string {
 func (cs *Chats) consumeQueued(ctx context.Context, chat ahptypes.URI) {
 	for {
 		turnID, startedAt := newTurnID(), cs.now()
-		message, ok := cs.store.takeQueued(chat, turnID, wire.Timestamp(startedAt))
-		if !ok || cs.startTurn(ctx, chat, turnID, message, startedAt) {
+		message, prompt, ok := cs.store.takeQueued(chat, turnID, wire.Timestamp(startedAt))
+		if !ok || cs.runTurn(ctx, chat, turnID, prompt, modelID(message), startedAt) {
 			return
 		}
 	}

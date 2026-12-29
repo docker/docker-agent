@@ -72,34 +72,13 @@ func TestChatGPTAliasMatchesLogin(t *testing.T) {
 func TestProviderIDsMatchEmbeddedCatalog(t *testing.T) {
 	t.Parallel()
 	db := embedded.Snapshot()
-	absent := map[string]string{
-		"synap402":       "model IDs come from Synap402's /v1/models endpoint, not models.dev",
-		"api-route":      "model IDs come from API Route's /v1/models endpoint, not models.dev",
-		"atlascloud":     "model IDs come from Atlas Cloud's /v1/models endpoint, not models.dev",
-		"popnow":         "model IDs come from PopNow's /v1/models endpoint, not models.dev",
-		"cloudgpu":       "model IDs come from CloudGPU's /v1/models endpoint, not models.dev",
-		"chatgpt":        "subscription backend, distinct from OpenAI",
-		"hopbase":        "model IDs come from HopBase's /v1/models endpoint, not models.dev",
-		"straitly":       "model IDs come from Straitly's /v1/models endpoint, not models.dev",
-		"morse":          "model IDs come from Morse's /v1/models endpoint, not models.dev",
-		"uncensoredlabs": "model IDs come from UncensoredLabs' /v1/models endpoint, not models.dev",
-		"lunomi":         "model IDs come from Lunomi's /v1/models endpoint, not models.dev",
-		"airub":          "model IDs come from airub's /v1/models endpoint, not models.dev",
-		"bf16":           "model IDs come from bf16.ai's /v1/models endpoint, not models.dev",
-		"niceai":         "model IDs come from NiceAI's /v1/models endpoint, not models.dev",
-		"scrokroad":      "model IDs come from Scrokroad's /v1/models endpoint until its models.dev entry is in the snapshot",
-		"hopscotch":      "model IDs come from Hopscotch's /v1/models endpoint, not models.dev",
-		"lunaroute":      "model IDs come from Lunaroute’s /v1/models endpoint, not models.dev",
-		"dmr":            "local Docker Model Runner",
-		"ollama":         "local Ollama server",
-	}
 	for _, name := range catalog.AllProviders() {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, name, modelsdev.CanonicalProviderID(name))
 			_, exists := db.Providers[name]
-			if reason, exempt := absent[name]; exempt {
-				assert.False(t, exists, "remove stale exemption: %s", reason)
+			if catalog.Lookup(name).ModelsDevAbsent {
+				assert.False(t, exists, "provider %q is marked models_dev_absent but exists in models.dev; remove models_dev_absent", name)
 			} else {
 				assert.True(t, exists, "built-in provider must use its models.dev ID")
 			}

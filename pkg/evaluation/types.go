@@ -245,8 +245,8 @@ func (c *Config) containerRuntimeOrDefault() string {
 
 func getUserMessages(sess *session.Session) []string {
 	var messages []string
-	for _, msg := range sess.GetAllMessages() {
-		if msg.Message.Role == "user" {
+	for _, msg := range sess.OwnMessages() {
+		if msg.Message.Role == "user" && !msg.Implicit && !msg.Message.Recall {
 			messages = append(messages, msg.Message.Content)
 		}
 	}

@@ -174,6 +174,7 @@ func TestRootHiddenDoesNotHideErrors(t *testing.T) {
 }
 
 func TestActualProgramHiddenSuppressesStreamWrites(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))
 	_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "prefix "))
@@ -236,8 +237,10 @@ func TestRootHiddenMouseReleasePreservesFollowTail(t *testing.T) {
 }
 
 func TestActualProgramHiddenHoverPreservesFollowTail(t *testing.T) {
+	t.Parallel()
 	for _, stopped := range []bool{false, true} {
 		t.Run(map[bool]string{false: "streaming", true: "completed"}[stopped], func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := frozenClockRoot(t, 120, 40)
 			_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "START-OF-CONVERSATION\n\n"+strings.Repeat("history paragraph\n\n", 40)))
 			_, _ = root.Update(agentruntime.StreamStarted("profile", "root"))

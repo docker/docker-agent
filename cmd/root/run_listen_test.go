@@ -55,11 +55,7 @@ func (r *recallRuntime) RunStream(_ context.Context, _ *session.Session) <-chan 
 	return ch
 }
 
-func (r *recallRuntime) OnToolsChanged(func(runtime.Event)) {}
-
 func (r *recallRuntime) OnBackgroundEvent(func(runtime.Event)) {}
-
-func (r *recallRuntime) OnElicitationRequest(func(runtime.Event)) {}
 
 // testListenFlags builds the flags for a control-plane test with an isolated
 // run registry: the listener writes a discovery record under the data dir, and
@@ -297,7 +293,9 @@ func TestBindCoordinator_RebindsOnNewSessionAndReplaceSession(t *testing.T) {
 	loadedSess := session.New()
 	require.NoError(t, store.AddSession(ctx, loadedSess))
 	a.ReplaceSession(ctx, loadedSess)
-	require.Equal(t, []string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+	require.Eventually(t, func() bool {
+		return slices.Equal([]string{loadedSess.ID}, activeSessionIDs(flags.listenSM))
+	}, 5*time.Second, 10*time.Millisecond, "replacing the session must leave only the loaded session attached")
 
 	// Deleting the previously cleared session must leave the loaded session attached.
 	require.NoError(t, flags.listenSM.DeleteSession(ctx, clearedSess.ID))
@@ -312,7 +310,9 @@ func TestBindCoordinator_RebindsOnNewSessionAndReplaceSession(t *testing.T) {
 
 	// Closing the tab detaches the latest active session.
 	detach()
-	assert.Empty(t, activeSessionIDs(flags.listenSM))
+	require.Eventually(t, func() bool {
+		return len(activeSessionIDs(flags.listenSM)) == 0
+	}, 5*time.Second, 10*time.Millisecond, "closing the tab must detach the loaded session")
 }
 
 type gatedRecallTitleGen struct {

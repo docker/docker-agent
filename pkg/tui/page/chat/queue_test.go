@@ -19,7 +19,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
@@ -81,14 +80,6 @@ func (queueTestRuntime) ResumeElicitation(context.Context, tools.ElicitationActi
 func (queueTestRuntime) SessionStore() session.Store { return nil }
 func (queueTestRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (queueTestRuntime) PermissionsInfo() *runtime.PermissionsInfo { return nil }
-func (queueTestRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet {
-	return nil
-}
-
-func (queueTestRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (queueTestRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return nil
@@ -101,10 +92,9 @@ func (queueTestRuntime) ExecuteMCPPrompt(context.Context, string, map[string]str
 func (queueTestRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
-func (queueTestRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
-func (queueTestRuntime) Steer(context.Context, runtime.QueuedMessage) error     { return nil }
-func (queueTestRuntime) FollowUp(context.Context, runtime.QueuedMessage) error  { return nil }
-func (queueTestRuntime) SetAgentModel(context.Context, string, string) error    { return nil }
+func (queueTestRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
+func (queueTestRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
+func (queueTestRuntime) SetAgentModel(context.Context, string, string) error   { return nil }
 func (queueTestRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
 	return "", runtime.ErrUnsupported
 }
@@ -114,9 +104,7 @@ func (queueTestRuntime) SetAgentThinkingLevel(context.Context, string, effort.Le
 }
 func (queueTestRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
 func (queueTestRuntime) SupportsModelSwitching() bool                               { return false }
-func (queueTestRuntime) OnToolsChanged(func(runtime.Event))                         {}
 func (queueTestRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (queueTestRuntime) OnElicitationRequest(func(runtime.Event))                   {}
 func (queueTestRuntime) QueueStatus() runtime.QueueStatus                           { return runtime.QueueStatus{} }
 
 func (queueTestRuntime) TogglePause(context.Context) (bool, error) { return false, nil }
@@ -211,7 +199,7 @@ func TestQueueFlow_BusyAgent_ImmediateSlashCommandBypassesQueue(t *testing.T) {
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "/now please"})
 
-	require.Empty(t, p.messageQueue)
+	require.Empty(t, p.queue.queued)
 	require.NotNil(t, cmd)
 	assert.Equal(t, immediateCommandMsg{arg: "please"}, cmd())
 }
@@ -228,9 +216,9 @@ func TestEditorWaitsForStartupPromptsAfterShellCommand(t *testing.T) {
 	require.False(t, p.working)
 	require.Equal(t, 3, p.QueueLength())
 	_, _ = p.handleRuntimeEvent(runtime.ShellCommandFinished("running", "echo test", "test", nil))
-	require.True(t, p.startupDispatching)
-	require.Equal(t, pending, p.startupPrompts)
-	require.Len(t, p.messageQueue, 1)
+	require.True(t, p.queue.startupDispatching)
+	require.Equal(t, pending, p.queue.startupPrompts)
+	require.Len(t, p.queue.queued, 1)
 }
 
 func TestQueueFlow_BusyAgent_BangCommandBypassesQueue(t *testing.T) {
@@ -245,7 +233,7 @@ func TestQueueFlow_BusyAgent_BangCommandBypassesQueue(t *testing.T) {
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "!"})
 
-	require.Empty(t, p.messageQueue)
+	require.Empty(t, p.queue.queued)
 	require.NotNil(t, cmd)
 	select {
 	case <-ctx.Done():
@@ -300,7 +288,7 @@ func TestQueueFlow_SkillCommand_DispatchesOnceWithoutLooping(t *testing.T) {
 	// back into the command (which would invoke Execute again and loop).
 	_, cmd = p.handleSendMsg(redispatch)
 	require.NotNil(t, cmd)
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.Equal(t, 1, calls, "BypassQueue message must not be re-parsed into the command again")
 }
 
@@ -315,8 +303,8 @@ func TestQueueFlow_BusyAgent_QueuesMessage(t *testing.T) {
 	_, cmd := p.handleSendMsg(msg1)
 
 	// Should be queued
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "first message", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "first message", p.queue.queued[0].content)
 	// Command should be a notification (not processMessage)
 	assert.NotNil(t, cmd)
 
@@ -324,15 +312,15 @@ func TestQueueFlow_BusyAgent_QueuesMessage(t *testing.T) {
 	msg2 := messages.SendMsg{Content: "second message", Queue: true}
 	_, _ = p.handleSendMsg(msg2)
 
-	require.Len(t, p.messageQueue, 2)
-	assert.Equal(t, "first message", p.messageQueue[0].content)
-	assert.Equal(t, "second message", p.messageQueue[1].content)
+	require.Len(t, p.queue.queued, 2)
+	assert.Equal(t, "first message", p.queue.queued[0].content)
+	assert.Equal(t, "second message", p.queue.queued[1].content)
 
 	// Send third message
 	msg3 := messages.SendMsg{Content: "third message", Queue: true}
 	_, _ = p.handleSendMsg(msg3)
 
-	require.Len(t, p.messageQueue, 3)
+	require.Len(t, p.queue.queued, 3)
 }
 
 func TestQueueFlow_QueueFull_RejectsMessage(t *testing.T) {
@@ -345,17 +333,17 @@ func TestQueueFlow_QueueFull_RejectsMessage(t *testing.T) {
 	for i := range maxQueuedMessages {
 		msg := messages.SendMsg{Content: "message", Queue: true}
 		_, _ = p.handleSendMsg(msg)
-		assert.Len(t, p.messageQueue, i+1)
+		assert.Len(t, p.queue.queued, i+1)
 	}
 
-	require.Len(t, p.messageQueue, maxQueuedMessages)
+	require.Len(t, p.queue.queued, maxQueuedMessages)
 
 	// Try to add one more - should be rejected
 	msg := messages.SendMsg{Content: "overflow message", Queue: true}
 	_, cmd := p.handleSendMsg(msg)
 
 	// Queue size should not change
-	assert.Len(t, p.messageQueue, maxQueuedMessages)
+	assert.Len(t, p.queue.queued, maxQueuedMessages)
 	// Should return a warning notification command
 	assert.NotNil(t, cmd)
 }
@@ -370,33 +358,33 @@ func TestQueueFlow_PopFromQueue(t *testing.T) {
 	p.handleSendMsg(messages.SendMsg{Content: "second", Queue: true})
 	p.handleSendMsg(messages.SendMsg{Content: "third", Queue: true})
 
-	require.Len(t, p.messageQueue, 3)
+	require.Len(t, p.queue.queued, 3)
 
 	// Manually pop messages (simulating what processNextQueuedMessage does internally)
 	// Pop first
-	popped := p.messageQueue[0]
-	p.messageQueue = p.messageQueue[1:]
+	popped := p.queue.queued[0]
+	p.queue.queued = p.queue.queued[1:]
 	p.syncQueueToSidebar()
 
 	assert.Equal(t, "first", popped.content)
-	require.Len(t, p.messageQueue, 2)
-	assert.Equal(t, "second", p.messageQueue[0].content)
-	assert.Equal(t, "third", p.messageQueue[1].content)
+	require.Len(t, p.queue.queued, 2)
+	assert.Equal(t, "second", p.queue.queued[0].content)
+	assert.Equal(t, "third", p.queue.queued[1].content)
 
 	// Pop second
-	popped = p.messageQueue[0]
-	p.messageQueue = p.messageQueue[1:]
+	popped = p.queue.queued[0]
+	p.queue.queued = p.queue.queued[1:]
 
 	assert.Equal(t, "second", popped.content)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "third", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "third", p.queue.queued[0].content)
 
 	// Pop last
-	popped = p.messageQueue[0]
-	p.messageQueue = p.messageQueue[1:]
+	popped = p.queue.queued[0]
+	p.queue.queued = p.queue.queued[1:]
 
 	assert.Equal(t, "third", popped.content)
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 }
 
 func TestQueueFlow_ClearQueue(t *testing.T) {
@@ -410,17 +398,17 @@ func TestQueueFlow_ClearQueue(t *testing.T) {
 	p.handleSendMsg(messages.SendMsg{Content: "second", Queue: true})
 	p.handleSendMsg(messages.SendMsg{Content: "third", Queue: true})
 
-	require.Len(t, p.messageQueue, 3)
+	require.Len(t, p.queue.queued, 3)
 
 	// Clear the queue
 	_, cmd := p.handleClearQueue()
 
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.NotNil(t, cmd) // Success notification
 
 	// Clearing empty queue
 	_, cmd = p.handleClearQueue()
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.NotNil(t, cmd) // Info notification
 }
 
@@ -435,7 +423,7 @@ func TestReadOnly_RejectsMessages(t *testing.T) {
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "hello"})
 
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.NotNil(t, cmd)
 }
 
@@ -579,7 +567,7 @@ func TestReadOnly_RejectsBypassQueueCommands(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "/myskill", BypassQueue: true})
 
 	require.NotNil(t, cmd)
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.False(t, p.working, "read-only must not start processing a BypassQueue message")
 	assert.Nil(t, p.msgCancel, "read-only must not start a stream for a BypassQueue message")
 }
@@ -668,7 +656,7 @@ func TestFollowUpFlow_BusyAgent_UsesRuntimeFollowUpQueue(t *testing.T) {
 
 	require.NotNil(t, cmd)
 	assert.IsType(t, followUpSentMsg{}, cmd())
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.queued)
 	assert.Empty(t, rt.steered())
 	if assert.Len(t, rt.followedUp(), 1) {
 		assert.Equal(t, "do this next", rt.followedUp()[0].Content)
@@ -689,7 +677,7 @@ func TestSteerFlow_BusyAgent_SteersMessage(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "extra context"})
 
 	require.NotNil(t, cmd)
-	assert.Empty(t, p.messageQueue, "steered messages must not enter the local queue")
+	assert.Empty(t, p.queue.queued, "steered messages must not enter the local queue")
 
 	// Run the async steer command and verify the runtime received the message.
 	result := cmd()
@@ -717,7 +705,7 @@ func TestRecallFlow_KeepsProvenance(t *testing.T) {
 		assert.True(t, rt.followedUp()[0].Recall)
 
 		_, _ = p.handleSendMsg(recall)
-		require.Len(t, p.messageQueue, 1)
+		require.Len(t, p.queue.queued, 1)
 		p.working = false
 		require.NotNil(t, p.processNextQueuedMessage())
 		synctest.Wait()
@@ -781,7 +769,7 @@ func TestRecallFlow_BeforeStreamStopped_StartsNextTurn(t *testing.T) {
 
 		a.InjectUserMessage(runtime.WithRecall(ctx, true), "job finished")
 		deliver()
-		assert.Len(t, p.messageQueue, 1, "the recall must wait for the next turn")
+		assert.Len(t, p.queue.queued, 1, "the recall must wait for the next turn")
 
 		close(rt.stop)
 		deliver()
@@ -849,8 +837,8 @@ func TestRecallFlow_QueueFull_Steers(t *testing.T) {
 			}
 		}
 
-		require.Len(t, p.messageQueue, maxQueuedMessages+1)
-		last := p.messageQueue[len(p.messageQueue)-1]
+		require.Len(t, p.queue.queued, maxQueuedMessages+1)
+		last := p.queue.queued[len(p.queue.queued)-1]
 		assert.Equal(t, "job finished", last.content)
 		assert.True(t, last.recall)
 	})
@@ -890,8 +878,8 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 
 	assert.Empty(t, rt.steered())
 	assert.Empty(t, rt.followedUp())
-	assert.Empty(t, p.pendingMessages)
-	assert.Empty(t, p.messageQueue)
+	assert.Empty(t, p.queue.pending)
+	assert.Empty(t, p.queue.queued)
 	msgs := runTimerCmd(t, cmd)
 	assert.Contains(t, msgs, messages.RestorePendingMessagesMsg{Content: "first steer\nthen follow up\nstartup one\nstartup two\nlocally queued"})
 	assert.Zero(t, p.QueueLength())
@@ -907,12 +895,12 @@ func TestConsumedSteerIsNotRestored(t *testing.T) {
 
 	_, steerCmd := p.handleSendMsg(messages.SendMsg{Content: "already consumed"})
 	_, _ = p.Update(steerCmd())
-	require.Len(t, p.pendingMessages, 1)
+	require.Len(t, p.queue.pending, 1)
 	p.consumePendingMessage("already consumed")
 
 	_, cmd := p.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 
-	assert.Empty(t, p.pendingMessages)
+	assert.Empty(t, p.queue.pending)
 	assert.Contains(t, runTimerCmd(t, cmd), notification.ShowMsg{Text: "No pending messages", Type: notification.TypeInfo})
 }
 
@@ -931,8 +919,8 @@ func TestSteerFlow_ExplicitQueue_SkipsSteering(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "for later", Queue: true})
 
 	require.NotNil(t, cmd)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "for later", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "for later", p.queue.queued[0].content)
 	assert.Empty(t, rt.steered())
 }
 
@@ -950,8 +938,8 @@ func TestSteerFlow_QueueSendMode_QueuesPlainSend(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "for later"})
 
 	require.NotNil(t, cmd)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "for later", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "for later", p.queue.queued[0].content)
 	assert.Empty(t, rt.steered())
 
 	// Switching back to steer mid-session restores steering.
@@ -983,8 +971,8 @@ func TestSteerFlow_SteerRejected_FallsBackToQueue(t *testing.T) {
 
 	_, cmd = p.Update(failed)
 	require.NotNil(t, cmd)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "extra context", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "extra context", p.queue.queued[0].content)
 }
 
 // TestSteerFlow_ForkSkillWhileBusy_Queues verifies fork-mode skill commands
@@ -1007,8 +995,8 @@ func TestSteerFlow_ForkSkillWhileBusy_Queues(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "/services please"})
 
 	require.NotNil(t, cmd)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "/services please", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "/services please", p.queue.queued[0].content)
 	assert.Zero(t, rt.forkCallCount(), "fork skill must not run while another stream is active")
 }
 
@@ -1022,8 +1010,8 @@ func TestSteerFlow_NoApp_FallsBackToQueue(t *testing.T) {
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "hello"})
 
 	require.NotNil(t, cmd)
-	require.Len(t, p.messageQueue, 1)
-	assert.Equal(t, "hello", p.messageQueue[0].content)
+	require.Len(t, p.queue.queued, 1)
+	assert.Equal(t, "hello", p.queue.queued[0].content)
 }
 
 func (r *skillDispatchRuntime) ReadSkillContent(ctx context.Context, sess *session.Session, name string) (string, error) {
@@ -1032,10 +1020,6 @@ func (r *skillDispatchRuntime) ReadSkillContent(ctx context.Context, sess *sessi
 		return "", nil
 	}
 	return st.ReadSkillContent(ctx, name, tools.NopRuntime{})
-}
-
-func (queueTestRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }
 
 func TestHandleSendMsg_BypassQueueExecutesWhileWorking(t *testing.T) {

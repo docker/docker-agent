@@ -5,11 +5,16 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
+
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/compaction"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/httpclient"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelerrors"
@@ -17,17 +22,14 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
+	"github.com/docker/docker-agent/pkg/telemetry/genai"
+	"github.com/docker/docker-agent/pkg/tools"
 )
 
 var errCompactionBudgetExceeded = errors.New("compaction budget exhausted")
 
 // ErrCompactionInProgress indicates that the session already has an active compaction.
 var ErrCompactionInProgress = errors.New("compaction already in progress")
-
-func (r *LocalRuntime) acquireCompaction(sessionID string) bool {
-	_, loaded := r.activeCompactions.LoadOrStore(sessionID, struct{}{})
-	return !loaded
-}
 
 // Compaction reasons reported to BeforeCompaction / AfterCompaction hooks.
 const (
@@ -36,12 +38,164 @@ const (
 	compactionReasonManual    = "manual"
 )
 
-// sessionCompactionEnabled reports whether automatic compaction (proactive
-// threshold trigger, post-overflow recovery) is active for the given agent:
-// the runtime-wide option ANDed with the agent's own `session_compaction`
+// compactionBudget bridges compaction orchestration to the owning runtime's
+// budget tracking without coupling compactionCoordinator to budget internals.
+type compactionBudget struct {
+	prepareChild  func() (shareOpt Opt, finish func(parent *session.Session, a *agent.Agent, events EventSink))
+	checkExceeded func(a *agent.Agent, events EventSink) error
+	recordNative  func(sess *session.Session, a *agent.Agent, usage *chat.Usage, cost *float64, elapsed time.Duration, events EventSink)
+}
+
+type compactionDeps struct {
+	hooks                  *hookRunner
+	toolDeferrals          *tools.DeferralTracker
+	modelsStore            func() ModelStore
+	persistCompaction      func(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error
+	now                    func() time.Time
+	resolveSessionAgent    func(sess *session.Session) *agent.Agent
+	getEffectiveModelID    func(ctx context.Context, a *agent.Agent) modelsdev.ID
+	discoveredContextLimit func(ctx context.Context, p provider.Provider) int64
+	storeUsage             func(ctx context.Context, sess *session.Session)
+	emitError              func(ctx context.Context, sess *session.Session, code, msg string, events EventSink)
+	getTools               func(ctx context.Context, sess *session.Session, a *agent.Agent, span trace.Span, events EventSink, allowStart bool) ([]tools.Tool, error)
+	prepareMessages        func(ctx context.Context, sess *session.Session, a *agent.Agent, p provider.Provider, msgs []chat.Message) []chat.Message
+	budget                 compactionBudget
+}
+
+// compactionCoordinator owns session-compaction configuration, in-flight
+// guards, orchestration, and context-window resolution for a LocalRuntime.
+type compactionCoordinator struct {
+	enabled bool
+	active  sync.Map // session ID -> struct{}
+	deps    compactionDeps
+}
+
+func (c *compactionCoordinator) init(deps compactionDeps) {
+	c.deps = deps
+}
+
+func (c *compactionCoordinator) setEnabled(v bool) {
+	c.enabled = v
+}
+
+// isEnabled reports whether automatic compaction (proactive threshold
+// trigger, post-overflow recovery) is active for the given agent: the
+// runtime-wide option ANDed with the agent's own `session_compaction`
 // config. Manual /compact is intentionally not gated by either flag.
-func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
-	return r.sessionCompaction && a.SessionCompaction()
+func (c *compactionCoordinator) isEnabled(a *agent.Agent) bool {
+	return c.enabled && a.SessionCompaction()
+}
+
+func (c *compactionCoordinator) acquire(sessionID string) bool {
+	_, loaded := c.active.LoadOrStore(sessionID, struct{}{})
+	return !loaded
+}
+
+func (c *compactionCoordinator) release(sessionID string) {
+	c.active.Delete(sessionID)
+}
+
+func (c *compactionCoordinator) isActive(sessionID string) bool {
+	_, running := c.active.Load(sessionID)
+	return running
+}
+
+func (c *compactionCoordinator) sessionAgentName(sess *session.Session) string {
+	if c.deps.resolveSessionAgent != nil {
+		if a := c.deps.resolveSessionAgent(sess); a != nil {
+			return a.Name()
+		}
+	}
+	return ""
+}
+
+// compactWithReason runs a session compaction with the supplied reason and
+// emits a TokenUsageEvent so the UI immediately reflects the new context
+// pressure.
+//
+// reason is reported to BeforeCompaction / AfterCompaction hooks as
+// CompactionReason. Use [compactionReasonThreshold] for proactive
+// threshold-of-context triggers (90% by default, tunable via
+// compaction_threshold), [compactionReasonOverflow] for post-overflow
+// auto-recovery, or [compactionReasonManual] for user-invoked compactions.
+//
+// PreCompact hooks fire first via the legacy [hooks.Input.Source] field
+// ("auto" / "tool_overflow" / "overflow" / "manual"); they may cancel the
+// compaction or contribute additional steering text. BeforeCompaction
+// hooks then fire inside [compactionCoordinator.doCompact] with
+// [Input.CompactionReason] set to the canonical reason; they may veto or
+// supply a custom summary.
+func (c *compactionCoordinator) compactWithReason(ctx context.Context, sess *session.Session, additionalPrompt, reason string, events EventSink) error {
+	if !c.acquire(sess.ID) {
+		return ErrCompactionInProgress
+	}
+	defer c.release(sess.ID)
+	// Stamp the session ID on ctx so the compaction LLM call carries
+	// `X-Cagent-Session-Id` to the gateway. Manual compaction
+	// (via `Summarize` from the App) bypasses `runStreamLoop`'s seed;
+	// internal callers (proactive threshold, overflow recovery) already
+	// run with a stamped ctx, but re-stamping is idempotent.
+	ctx = httpclient.ContextWithSessionID(ctx, sess.ID)
+	a := c.deps.resolveSessionAgent(sess)
+
+	source := preCompactSourceFor(reason)
+	skip, msg, extraPrompt := c.deps.hooks.preCompact(ctx, sess, a, source, events)
+	if skip {
+		slog.WarnContext(ctx, "pre_compact hook signalled skip",
+			"agent", a.Name(), "session_id", sess.ID, "source", source, "reason", msg)
+		if msg != "" {
+			events.Emit(Warning(msg, a.Name()))
+		}
+		return nil
+	}
+	additionalPrompt = joinPrompts(additionalPrompt, extraPrompt)
+
+	c.doCompact(ctx, sess, a, additionalPrompt, reason, events)
+
+	// Emit a TokenUsageEvent so the sidebar immediately reflects the
+	// compaction: tokens drop to the summary size, context % drops, and
+	// cost increases by the summary generation cost.
+	modelID := c.deps.getEffectiveModelID(ctx, a)
+	contextLimit := c.effectiveContextLimit(ctx, a, c.resolveContextLimit(ctx, a.Model(ctx), modelID))
+	c.deps.storeUsage(ctx, sess)
+	events.Emit(NewTokenUsageEvent(sess.ID, a.Name(), SessionUsage(sess, contextLimit, a.CompactionTrigger().EffectiveFraction(contextLimit))))
+	return nil
+}
+
+// runLiveRequest performs one queued manual compaction, forwarding all
+// resulting events to the request's sink. When no terminal compaction event
+// was emitted (a pre_compact or before_compaction hook vetoed the run), a
+// completed/skipped event is synthesized, mirroring App.CompactSession's
+// behavior for the root /compact path.
+func (c *compactionCoordinator) runLiveRequest(ctx context.Context, sess *session.Session, req liveCompactionRequest) {
+	// With ctx already cancelled (a teardown drain after Ctrl+C), attempting
+	// the compaction model call would fail immediately and emit a noisy
+	// started/failed pair. Consume the request and report a single terminal
+	// skipped event instead, so the requester still observes a terminal
+	// signal without a phantom failure.
+	if ctx.Err() != nil {
+		slog.InfoContext(ctx, "Skipping explicit compaction for live session: context already cancelled",
+			"session_id", sess.ID, "agent", c.sessionAgentName(sess))
+		req.events.Emit(SessionCompactionCompleted(sess.ID, CompactionOutcomeSkipped, c.sessionAgentName(sess)))
+		return
+	}
+
+	slog.InfoContext(ctx, "Running explicit compaction for live session",
+		"session_id", sess.ID, "agent", c.sessionAgentName(sess))
+
+	completed := false
+	sink := EventSinkFunc(func(event Event) {
+		if e, ok := event.(*SessionCompactionEvent); ok && e.Status == "completed" {
+			completed = true
+		}
+		req.events.Emit(event)
+	})
+	if err := c.compactWithReason(ctx, sess, req.additionalPrompt, compactionReasonManual, sink); err != nil {
+		c.deps.emitError(ctx, sess, "", err.Error(), sink)
+	}
+	if !completed {
+		req.events.Emit(SessionCompactionCompleted(sess.ID, CompactionOutcomeSkipped, c.sessionAgentName(sess)))
+	}
 }
 
 // doCompact orchestrates a session compaction. It is intentionally thin:
@@ -64,7 +218,7 @@ func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
 //     skips both native and LLM-based summarization. The kept-tail policy
 //     stays consistent across the hook and LLM paths via
 //     [compactor.ComputeFirstKeptEntry]; native compaction keeps no tail
-//     (see [LocalRuntime.compactNatively]).
+//     (see [compactionCoordinator.compactNatively]).
 //   - AfterCompaction fires after the summary has been applied; it is
 //     observational.
 //
@@ -73,23 +227,23 @@ func (r *LocalRuntime) sessionCompactionEnabled(a *agent.Agent) bool {
 //
 // Note: the runtime does NOT re-fire session_start with Source="compact".
 // session_start hook output is held as transient context that is threaded
-// into every model call (see [LocalRuntime.executeSessionStartHooks]), so
+// into every model call (see [hookRunner.sessionStart]), so
 // env / cwd / OS info is automatically present after a compaction without
 // any extra dispatch.
-func (r *LocalRuntime) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) {
-	result := r.generateCompaction(ctx, sess, a, additionalPrompt, reason, events)
+func (c *compactionCoordinator) doCompact(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) {
+	result := c.generate(ctx, sess, a, additionalPrompt, reason, events)
 	if result == nil {
 		return
 	}
-	outcome := r.applyCompactionResult(ctx, sess, a, result, reason, events)
+	outcome := c.applyResult(ctx, sess, a, result, reason, events)
 	events.Emit(SessionCompactionCompleted(sess.ID, outcome, a.Name()))
 }
 
-func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result) {
-	contextLimit, limitErr := r.compactionContextLimitChecked(ctx, a)
+func (c *compactionCoordinator) generate(ctx context.Context, sess *session.Session, a *agent.Agent, additionalPrompt, reason string, events EventSink) (result *compactor.Result) {
+	contextLimit, limitErr := c.contextLimitChecked(ctx, a)
 
 	// before_compaction: hooks can veto or supply a custom summary.
-	pre := r.executeBeforeCompactionHooks(ctx, sess, a, reason, contextLimit, events)
+	pre := c.deps.hooks.beforeCompaction(ctx, sess, a, reason, contextLimit, events)
 	if pre != nil && !pre.Allowed {
 		slog.InfoContext(ctx, "Session compaction skipped by before_compaction hook",
 			"session_id", sess.ID, "agent", a.Name(), "reason", reason,
@@ -120,15 +274,15 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		native, err := nativeCompactor(ctx, a)
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
-			r.emitError(ctx, sess, "", err.Error(), events)
+			c.deps.emitError(ctx, sess, "", err.Error(), events)
 			outcome = CompactionOutcomeFailed
 			return nil
 		}
 		if native != nil {
-			result, err = r.compactNatively(ctx, sess, a, native, additionalPrompt, events)
+			result, err = c.compactNatively(ctx, sess, a, native, additionalPrompt, events)
 		} else {
 			if limitErr != nil {
-				r.emitError(ctx, sess, "", limitErr.Error(), events)
+				c.deps.emitError(ctx, sess, "", limitErr.Error(), events)
 				outcome = CompactionOutcomeFailed
 				return nil
 			}
@@ -145,7 +299,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 				AdditionalPrompt: additionalPrompt,
 				ContextLimit:     contextLimit,
 				RunAgent: func(ctx context.Context, summaryAgent *agent.Agent, summarySession *session.Session) error {
-					return r.runCompactionAgent(ctx, summaryAgent, summarySession, sess, events)
+					return c.runCompactionAgent(ctx, summaryAgent, summarySession, sess, events)
 				},
 			})
 		}
@@ -155,7 +309,7 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 		}
 		if err != nil {
 			slog.ErrorContext(ctx, "Failed to generate session summary", "error", err)
-			r.emitError(ctx, sess, "", err.Error(), events)
+			c.deps.emitError(ctx, sess, "", err.Error(), events)
 			outcome = CompactionOutcomeFailed
 			return nil
 		}
@@ -169,8 +323,8 @@ func (r *LocalRuntime) generateCompaction(ctx context.Context, sess *session.Ses
 	return result
 }
 
-func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
-	contextLimit := r.compactionContextLimit(ctx, a)
+func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.Session, a *agent.Agent, result *compactor.Result, reason string, events EventSink) string {
+	contextLimit := c.contextLimit(ctx, a)
 	// Capture the pre-compaction token counts so the after_compaction
 	// hook can observe what was summarized ("compacted from X to Y").
 	// We snapshot before applying the result because the apply step
@@ -191,14 +345,14 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// Atomically persist the metadata and summary before mutating the live
 	// session. A failed write is a failed compaction: no success summary event
 	// is emitted and the in-memory continuation remains unchanged.
-	if err := r.sessionStore.PersistCompaction(ctx, sess, result.InputTokens, 0, item); err != nil {
+	if err := c.deps.persistCompaction(ctx, sess, result.InputTokens, 0, item); err != nil {
 		slog.ErrorContext(ctx, "Failed to persist session compaction", "session_id", sess.ID, "error", err)
-		r.emitError(ctx, sess, "", fmt.Sprintf("Failed to persist session compaction: %v", err), events)
+		c.deps.emitError(ctx, sess, "", fmt.Sprintf("Failed to persist session compaction: %v", err), events)
 		return CompactionOutcomeFailed
 	}
 
-	if result.Compaction != nil {
-		r.toolDeferrals.Reset(sess.ID)
+	if result.Compaction != nil && c.deps.toolDeferrals != nil {
+		c.deps.toolDeferrals.Reset(sess.ID)
 	}
 	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(result.Summary))
 	events.Emit(SessionSummary(sess.ID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
@@ -209,7 +363,7 @@ func (r *LocalRuntime) applyCompactionResult(ctx context.Context, sess *session.
 	// handlers can compute "compacted from X to Y"; the new (lower)
 	// counts live on sess.InputTokens / sess.OutputTokens after this
 	// returns and are exposed via the next TokenUsageEvent.
-	r.executeAfterCompactionHooks(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
+	c.deps.hooks.afterCompaction(ctx, sess, a, reason, contextLimit, preInputTokens, preOutputTokens, result.Summary, events)
 	return CompactionOutcomeApplied
 }
 
@@ -251,25 +405,25 @@ func summaryFromHook(sess *session.Session, a *agent.Agent, pre *hooks.Result, c
 	}
 }
 
-// compactionContextLimit returns the context-window limit of the model that
-// generates the summary: the dedicated compaction model when one is
-// configured, otherwise the agent's own model. Returns 0 when it can't be
-// resolved. Failure is non-fatal: a before_compaction hook may supply its own
-// summary and never need the model definition. The LLM strategy itself
-// enforces ContextLimit > 0.
+// contextLimit returns the context-window limit of the model that generates
+// the summary: the dedicated compaction model when one is configured,
+// otherwise the agent's own model. Returns 0 when it can't be resolved.
+// Failure is non-fatal: a before_compaction hook may supply its own summary
+// and never need the model definition. The LLM strategy itself enforces
+// ContextLimit > 0.
 //
-// See [LocalRuntime.resolveContextLimit] for the resolution order; we
-// pass the cloned summary-call provider so its provider_opts (which
-// match the underlying model) are considered.
-func (r *LocalRuntime) compactionContextLimit(ctx context.Context, a *agent.Agent) int64 {
-	limit, err := r.compactionContextLimitChecked(ctx, a)
+// See [compactionCoordinator.resolveContextLimit] for the resolution order;
+// we pass the cloned summary-call provider so its provider_opts (which match
+// the underlying model) are considered.
+func (c *compactionCoordinator) contextLimit(ctx context.Context, a *agent.Agent) int64 {
+	limit, err := c.contextLimitChecked(ctx, a)
 	if err != nil {
 		slog.DebugContext(ctx, "Compaction context window unresolvable", "error", err)
 	}
 	return limit
 }
 
-func (r *LocalRuntime) compactionContextLimitChecked(ctx context.Context, a *agent.Agent) (int64, error) {
+func (c *compactionCoordinator) contextLimitChecked(ctx context.Context, a *agent.Agent) (int64, error) {
 	if a == nil {
 		return 0, nil
 	}
@@ -284,7 +438,7 @@ func (r *LocalRuntime) compactionContextLimitChecked(ctx context.Context, a *age
 	if err != nil {
 		return 0, fmt.Errorf("resolving compaction context window: %w", err)
 	}
-	return r.resolveContextLimit(ctx, summaryModel, summaryModel.ID()), nil
+	return c.resolveContextLimit(ctx, summaryModel, summaryModel.ID()), nil
 }
 
 // compactionSummaryModel returns the model that makes the summary call: the
@@ -326,11 +480,11 @@ func unknownContextWindowMessage(ctx context.Context, a *agent.Agent) string {
 // never suppresses compaction; conversely, when only the compaction model's
 // window is resolvable (e.g. a local primary absent from the catalogue), that
 // window is used so compaction still runs.
-func (r *LocalRuntime) effectiveContextLimit(ctx context.Context, a *agent.Agent, primaryLimit int64) int64 {
+func (c *compactionCoordinator) effectiveContextLimit(ctx context.Context, a *agent.Agent, primaryLimit int64) int64 {
 	if a == nil || a.CompactionModel() == nil {
 		return primaryLimit
 	}
-	compactionLimit := r.compactionContextLimit(ctx, a)
+	compactionLimit := c.contextLimit(ctx, a)
 	if compactionLimit <= 0 {
 		return primaryLimit
 	}
@@ -340,12 +494,12 @@ func (r *LocalRuntime) effectiveContextLimit(ctx context.Context, a *agent.Agent
 	return min(primaryLimit, compactionLimit)
 }
 
-// compactionCapAttribution resolves the identity of the agent's dedicated
-// compaction model together with both models' context windows, for callers
-// that need to attribute a possibly-capped effective context limit to the
-// model that imposes it. Returns a zero compactionModel and zero limits when
-// the agent has no dedicated compaction model configured.
-func (r *LocalRuntime) compactionCapAttribution(ctx context.Context, a *agent.Agent, modelID modelsdev.ID) (compactionModel string, primaryLimit, compactionLimit int64) {
+// capAttribution resolves the identity of the agent's dedicated compaction
+// model together with both models' context windows, for callers that need to
+// attribute a possibly-capped effective context limit to the model that
+// imposes it. Returns a zero compactionModel and zero limits when the agent
+// has no dedicated compaction model configured.
+func (c *compactionCoordinator) capAttribution(ctx context.Context, a *agent.Agent, modelID modelsdev.ID) (compactionModel string, primaryLimit, compactionLimit int64) {
 	if a == nil {
 		return "", 0, 0
 	}
@@ -353,7 +507,7 @@ func (r *LocalRuntime) compactionCapAttribution(ctx context.Context, a *agent.Ag
 	if cm == nil {
 		return "", 0, 0
 	}
-	return cm.ID().String(), r.resolveContextLimit(ctx, a.Model(ctx), modelID), r.compactionContextLimit(ctx, a)
+	return cm.ID().String(), c.resolveContextLimit(ctx, a.Model(ctx), modelID), c.contextLimit(ctx, a)
 }
 
 // compactionCaps reports whether a dedicated compaction model's window
@@ -375,16 +529,22 @@ func compactionCaps(primaryLimit, compactionLimit int64) bool {
 //  2. Otherwise, the provider's discovered runtime context window.
 //  3. Otherwise, the models.dev catalogue limit looked up by id.
 //  4. Otherwise, 0 (caller treats this as "can't compact").
-func (r *LocalRuntime) resolveContextLimit(ctx context.Context, p provider.Provider, id modelsdev.ID) int64 {
+func (c *compactionCoordinator) resolveContextLimit(ctx context.Context, p provider.Provider, id modelsdev.ID) int64 {
 	if n := declaredContextLimit(p); n > 0 {
 		return n
 	}
-	if n := r.discoveredContextLimit(ctx, p); n > 0 {
-		return n
+	if c.deps.discoveredContextLimit != nil {
+		if n := c.deps.discoveredContextLimit(ctx, p); n > 0 {
+			return n
+		}
 	}
-	m, err := r.modelsStore.GetModel(ctx, id)
-	if err == nil && m != nil && m.Limit.Context > 0 {
-		return int64(m.Limit.Context)
+	if c.deps.modelsStore != nil {
+		if store := c.deps.modelsStore(); store != nil {
+			m, err := store.GetModel(ctx, id)
+			if err == nil && m != nil && m.Limit.Context > 0 {
+				return int64(m.Limit.Context)
+			}
+		}
 	}
 	return 0
 }
@@ -407,17 +567,31 @@ func declaredContextLimit(p provider.Provider) int64 {
 // which avoids creating an import cycle on pkg/runtime.
 //
 // The summary uses the parent's pricing and budgets, even when invoked manually.
-func (r *LocalRuntime) runCompactionAgent(ctx context.Context, a *agent.Agent, sess, parent *session.Session, events EventSink) error {
-	r.ensureBudget()
-	budget := r.currentBudget()
+func (c *compactionCoordinator) runCompactionAgent(ctx context.Context, a *agent.Agent, sess, parent *session.Session, events EventSink) error {
+	opts := []Opt{WithSessionCompaction(false)}
+	if c.deps.modelsStore != nil {
+		if store := c.deps.modelsStore(); store != nil {
+			opts = append(opts, WithModelStore(store))
+		}
+	}
+	if c.deps.now != nil {
+		opts = append(opts, WithClock(c.deps.now))
+	}
+	var finishBudget func(parent *session.Session, a *agent.Agent, events EventSink)
+	if c.deps.budget.prepareChild != nil {
+		var shareOpt Opt
+		shareOpt, finishBudget = c.deps.budget.prepareChild()
+		if shareOpt != nil {
+			opts = append(opts, shareOpt)
+		}
+	}
+
 	t := team.New(team.WithAgents(a))
-	rt, err := New(ctx, t, WithSessionCompaction(false), WithModelStore(r.modelsStore),
-		WithClock(r.now), withSharedBudget(budget))
+	rt, err := New(ctx, t, opts...)
 	if err != nil {
 		return err
 	}
 
-	warnUnpriced := !budget.unpricedSpend()
 	var runErr error
 	for event := range rt.RunStream(ctx, sess) {
 		switch e := event.(type) {
@@ -435,11 +609,8 @@ func (r *LocalRuntime) runCompactionAgent(ctx context.Context, a *agent.Agent, s
 			}
 		}
 	}
-	if budget != nil {
-		if warnUnpriced && budget.unpricedSpend() {
-			events.Emit(Warning(unpricedSpendWarning, a.Name()))
-		}
-		events.Emit(BudgetUsage(parent.ID, a.Name(), budget.snapshot()))
+	if finishBudget != nil {
+		finishBudget(parent, a, events)
 	}
 	return runErr
 }
@@ -453,4 +624,108 @@ func (e childTokenOverflowError) Error() string { return e.msg }
 
 func (e childTokenOverflowError) Unwrap() error {
 	return &modelerrors.ContextOverflowError{Underlying: errors.New(e.msg), Kind: modelerrors.OverflowKindTokens}
+}
+
+// preCompactSourceFor maps the canonical compaction reason
+// ([compactionReasonThreshold] / [compactionReasonOverflow] /
+// [compactionReasonManual]) onto the [hooks.Input.Source] string
+// surfaced by the pre_compact hook ("auto" / "overflow" / "manual").
+// Unknown reasons fall through unchanged so future, more specific
+// reasons (e.g. "tool_overflow") can be forwarded verbatim without
+// touching this map.
+func preCompactSourceFor(reason string) string {
+	switch reason {
+	case compactionReasonThreshold:
+		return "auto"
+	case compactionReasonOverflow:
+		return "overflow"
+	case compactionReasonManual:
+		return "manual"
+	default:
+		return reason
+	}
+}
+
+// joinPrompts concatenates two non-empty prompt fragments with a blank
+// line, returning whichever is non-empty when the other isn't. Used by
+// compactWithReason to splice pre_compact's additional_context into
+// the caller's additionalPrompt without having to special-case empty
+// strings at the callsite.
+func joinPrompts(a, b string) string {
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "\n\n" + b
+	}
+}
+
+func (r *LocalRuntime) compactionDeps() compactionDeps {
+	return compactionDeps{
+		hooks:         &r.hooks,
+		toolDeferrals: &r.toolDeferrals,
+		modelsStore:   func() ModelStore { return r.modelsStore },
+		persistCompaction: func(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error {
+			return r.sessionStore.PersistCompaction(ctx, sess, input, output, item)
+		},
+		now:                    func() time.Time { return r.now() },
+		resolveSessionAgent:    r.resolveSessionAgent,
+		getEffectiveModelID:    r.getEffectiveModelID,
+		discoveredContextLimit: r.discoveredContextLimit,
+		storeUsage:             r.storeUsage,
+		emitError:              r.emitError,
+		getTools:               r.getTools,
+		prepareMessages:        r.prepareMessagesForCompaction,
+		budget: compactionBudget{
+			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
+				r.ensureBudget()
+				budget := r.currentBudget()
+				warnUnpriced := !budget.unpricedSpend()
+				return withSharedBudget(budget), func(parent *session.Session, a *agent.Agent, events EventSink) {
+					if budget == nil {
+						return
+					}
+					if warnUnpriced && budget.unpricedSpend() {
+						events.Emit(Warning(unpricedSpendWarning, a.Name()))
+					}
+					events.Emit(BudgetUsage(parent.ID, a.Name(), budget.snapshot()))
+				}
+			},
+			checkExceeded: func(a *agent.Agent, events EventSink) error {
+				r.ensureBudget()
+				if breach := r.currentBudget().exceededFor(a.Name()); breach != nil {
+					events.Emit(Warning(fmt.Sprintf("Compaction skipped: %s limit reached (used %s of %s).", breach.configPath(), breach.Used, breach.Max), a.Name()))
+					return errCompactionBudgetExceeded
+				}
+				return nil
+			},
+			recordNative: r.recordBudget,
+		},
+	}
+}
+
+// Summarize generates a summary for the session based on the conversation history.
+// The additionalPrompt parameter allows users to provide additional instructions
+// for the summarization (e.g., "focus on code changes" or "include action items").
+//
+// Summarize is the public entry point used by user-driven /compact actions; it
+// reports compactionReasonManual to BeforeCompaction / AfterCompaction hooks
+// and "manual" to PreCompact hooks.
+// Internal callers (proactive threshold, overflow recovery) use
+// [compactionCoordinator.compactWithReason] directly to forward a more specific reason.
+func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink) {
+	// Manual compaction bypasses RunStream, but native compaction may start tools.
+	ctx = genai.WithConversationID(ctx, sess.ID)
+	ctx = tools.WithHandlerScope(ctx, tools.HandlerScope{
+		Elicitation: r.elicitationHandler,
+		OAuthSuccess: func() {
+			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
+		},
+	})
+	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
+	if err := r.compaction.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
+		r.emitError(ctx, sess, "", err.Error(), events)
+	}
 }

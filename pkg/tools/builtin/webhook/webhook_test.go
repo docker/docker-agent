@@ -1,10 +1,12 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
@@ -35,8 +37,9 @@ func (f *fakeDoer) Do(req *http.Request) (*http.Response, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reqs = append(f.reqs, req)
+	var b []byte
 	if req.Body != nil {
-		b, _ := io.ReadAll(req.Body)
+		b, _ = io.ReadAll(req.Body)
 		f.bodies = append(f.bodies, b)
 	}
 	if f.err != nil {
@@ -56,7 +59,7 @@ func (f *fakeDoer) Do(req *http.Request) (*http.Response, error) {
 	}
 	return &http.Response{
 		StatusCode: status,
-		Body:       io.NopCloser(strings.NewReader("resp")),
+		Body:       io.NopCloser(bytes.NewReader(b)), // some servers repeat what they refuse
 		Header:     h,
 	}, nil
 }
@@ -214,7 +217,7 @@ func TestDeliverSucceedsFirstAttempt(t *testing.T) {
 	fd := &fakeDoer{statuses: []int{200}}
 	ts, slept := newTS(t, fd)
 
-	msg, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	msg, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.False(t, failed, msg)
 	require.Equal(t, 1, fd.calls())
 	require.Empty(t, *slept)
@@ -227,7 +230,7 @@ func TestDeliverRetriesTransientThenSucceeds(t *testing.T) {
 	fd := &fakeDoer{statuses: []int{500, 503, 200}}
 	ts, slept := newTS(t, fd)
 
-	msg, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	msg, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.False(t, failed, msg)
 	require.Equal(t, 3, fd.calls())
 	require.Len(t, *slept, 2)
@@ -239,7 +242,7 @@ func TestDeliverHonoursRetryAfter(t *testing.T) {
 	fd := &fakeDoer{statuses: []int{429, 200}, retryAft: "2"}
 	ts, slept := newTS(t, fd)
 
-	_, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	_, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.False(t, failed)
 	require.Equal(t, []time.Duration{2 * time.Second}, *slept)
 }
@@ -250,9 +253,10 @@ func TestDeliverPermanentFailureDoesNotRetry(t *testing.T) {
 	fd := &fakeDoer{statuses: []int{400}}
 	ts, _ := newTS(t, fd)
 
-	msg, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	msg, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.True(t, failed)
 	require.Contains(t, msg, "permanently")
+	require.NotContains(t, msg, "may have received")
 	require.Equal(t, 1, fd.calls())
 }
 
@@ -262,9 +266,10 @@ func TestDeliverExhaustsAttempts(t *testing.T) {
 	fd := &fakeDoer{statuses: []int{500}}
 	ts, _ := newTS(t, fd)
 
-	msg, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	msg, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.True(t, failed)
 	require.Contains(t, msg, "failed after")
+	require.Contains(t, msg, "may have received")
 	require.Equal(t, ts.maxAttempts, fd.calls())
 }
 
@@ -289,20 +294,28 @@ func TestParseRetryAfter(t *testing.T) {
 func TestSendIsNonBlockingAndRecallsOnFailure(t *testing.T) {
 	t.Parallel()
 
-	fd := &fakeDoer{statuses: []int{500}}
+	fd := &fakeDoer{statuses: []int{500, 500, 400}}
 	ts, _ := newTS(t, fd)
-	rt := &fakeRuntime{recall: true}
+	ts.minInterval = 0
+	ts.sleep = func(context.Context, time.Duration) bool { return true }
+	rt, otherSession := &fakeRuntime{recall: true}, &fakeRuntime{recall: true}
 
 	res, err := ts.send(t.Context(), SendArgs{Message: "alert"}, rt)
 	require.NoError(t, err)
 	require.False(t, res.IsError, res.Output)
 	require.Contains(t, res.Output, "Queued")
+	_, err = ts.send(t.Context(), SendArgs{Message: "other"}, otherSession)
+	require.NoError(t, err)
 
 	require.NoError(t, ts.Stop(t.Context()))
 
 	msgs := rt.messages()
 	require.Len(t, msgs, 1)
-	require.Contains(t, msgs[0], "failed after")
+	require.Contains(t, msgs[0], "failed permanently: HTTP 400")
+	id := strings.Fields(res.Output)[2] // "Queued delivery <id> to ..."
+	require.Contains(t, msgs[0], "(delivery "+id+")")
+	require.NotContains(t, msgs[0], "alert")
+	require.Len(t, otherSession.messages(), 1)
 }
 
 func TestSendAsyncSuccessDoesNotRecall(t *testing.T) {
@@ -347,6 +360,90 @@ func TestSendSuppressesDuplicates(t *testing.T) {
 	require.Equal(t, 1, fd.calls())
 }
 
+func TestSendAgainAfterFailedDelivery(t *testing.T) {
+	t.Parallel()
+
+	for _, async := range []bool{false, true} {
+		fd := &fakeDoer{statuses: []int{404, 200}}
+		ts, _ := newTS(t, fd)
+		ts.minInterval = 0
+
+		_, err := ts.send(t.Context(), SendArgs{Message: "alert"}, &fakeRuntime{recall: async})
+		require.NoError(t, err)
+		require.NoError(t, ts.Stop(t.Context()))
+
+		res, err := ts.send(t.Context(), SendArgs{Message: "alert"}, &fakeRuntime{recall: false})
+		require.NoError(t, err)
+		require.Contains(t, res.Output, "Delivered")
+		require.Equal(t, 2, fd.calls())
+	}
+}
+
+func TestSendWarnsWhenDeliveryIsUnconfirmed(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.URL.Path == "/moved" {
+			http.Redirect(w, r, "http://127.0.0.1:0", http.StatusTemporaryRedirect) // nothing listens there
+			return
+		}
+		panic(http.ErrAbortHandler) // closes the connection without an answer
+	}))
+	defer server.Close()
+	send := func(url string) string {
+		ts, _ := newTS(t, server.Client())
+		ts.cfg.URL = url
+		res, err := ts.send(t.Context(), SendArgs{Message: "alert"}, nil)
+		require.NoError(t, err)
+		require.True(t, res.IsError)
+		return res.Output
+	}
+
+	const warning = "may have received the message"
+	require.Contains(t, send(server.URL), warning)
+	require.Contains(t, send(server.URL+"/moved"), warning)
+	require.NotContains(t, send("http://127.0.0.1:0"), warning)
+}
+
+func TestSendRefusesDuplicateOfPendingDelivery(t *testing.T) {
+	t.Parallel()
+
+	fd := &fakeDoer{statuses: []int{429, 200}}
+	ts, _ := newTS(t, fd)
+	now := testNow
+	ts.now = func() time.Time { return now }
+	var duplicate *tools.ToolCallResult
+	ts.sleep = func(ctx context.Context, _ time.Duration) bool {
+		now = now.Add(time.Hour) // a retry can take longer than the dedupe window
+		duplicate, _ = ts.send(ctx, SendArgs{Message: "alert"}, nil)
+		return true
+	}
+
+	res, err := ts.send(t.Context(), SendArgs{Message: "alert"}, nil)
+	require.NoError(t, err)
+	require.Contains(t, res.Output, "Delivered")
+	require.Contains(t, duplicate.Output, "still being delivered")
+	require.Equal(t, 2, fd.calls())
+}
+
+func TestSendSuppressesParallelDuplicates(t *testing.T) {
+	t.Parallel()
+
+	fd := &fakeDoer{}
+	ts, _ := newTS(t, fd)
+	ts.minInterval = 0
+
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			_, _ = ts.send(t.Context(), SendArgs{Message: "same"}, &fakeRuntime{recall: false})
+		})
+	}
+	wg.Wait()
+	require.Equal(t, 1, fd.calls())
+}
+
 func TestSendRateLimits(t *testing.T) {
 	t.Parallel()
 
@@ -379,7 +476,7 @@ func TestRequestCarriesHeadersAndUserAgent(t *testing.T) {
 	ts, _ := newTS(t, fd)
 	ts.cfg.Headers = map[string]string{"Authorization": "Bearer tok"}
 
-	_, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
+	_, _, failed := ts.deliver(t.Context(), SendArgs{Message: "hi"})
 	require.False(t, failed)
 
 	req := fd.reqs[0]

@@ -184,6 +184,9 @@ func TestHistorySuggestionFollowsComposerResize(t *testing.T) {
 
 func sidebarResizeTestRoot(t *testing.T, position messages.SidebarPosition) (*appModel, int) {
 	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	scheduler := &rootImmediateScheduler{now: time.Unix(1, 0)}
 	ar := animation.NewRuntimeWithScheduler(scheduler)
 	m, _, _ := harnessRoot(t, 160, 40, ar)

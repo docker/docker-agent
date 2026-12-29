@@ -1,0 +1,12 @@
+{
+  "name": "openrouter",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://openrouter.ai/api/v1",
+  "default_model": "meta-llama/llama-4-maverick",
+  "token_env_vars": [
+    "OPENROUTER_API_KEY"
+  ],
+  "priority": 70
+}

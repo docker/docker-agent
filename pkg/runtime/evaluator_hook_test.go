@@ -125,10 +125,10 @@ func TestEvaluatorHookApprovalIntegration(t *testing.T) {
 			rt, err := NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
-			factory, ok := rt.hooksRegistry.Lookup(hooks.HookTypeEvaluator)
+			factory, ok := rt.hooks.registry.Lookup(hooks.HookTypeEvaluator)
 			require.True(t, ok)
 			require.NotNil(t, factory)
-			require.True(t, rt.hooksExec(root).Has(hooks.EventToolGuard))
+			require.True(t, rt.hooks.exec(root).Has(hooks.EventToolGuard))
 			assert.Zero(t, requests.Load(), "constructing a runtime must not evaluate tools")
 
 			policy := session.SafetyPolicyStrict
@@ -332,7 +332,7 @@ func TestEvaluatorHookTeamFallbackOnlyForUnboundAgents(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, rt.Close()) })
 
-			res := rt.dispatchHook(t.Context(), root, hooks.EventToolGuard, &hooks.Input{ToolName: "the_tool"}, nil)
+			res := rt.hooks.dispatch(t.Context(), root, hooks.EventToolGuard, &hooks.Input{ToolName: "the_tool"}, nil)
 			require.NotNil(t, res)
 			switch scope {
 			case "unbound":

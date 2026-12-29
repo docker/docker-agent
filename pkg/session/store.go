@@ -17,6 +17,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/concurrent"
+	"github.com/docker/docker-agent/pkg/internal/sessioncleanup"
 	todo "github.com/docker/docker-agent/pkg/tools/builtin/todo/types"
 )
 
@@ -76,6 +77,21 @@ func ResolveSessionID(ctx context.Context, store Store, ref string) (string, err
 	}
 
 	return summaries[index].ID, nil
+}
+
+type titlesOnlyKey struct{}
+
+// GetSessionTitles requests unordered top-level titles so in-memory stores can skip counting messages.
+func GetSessionTitles(ctx context.Context, store Store) ([]string, error) {
+	summaries, err := store.GetSessionSummaries(context.WithValue(ctx, titlesOnlyKey{}, true))
+	if err != nil {
+		return nil, err
+	}
+	titles := make([]string, len(summaries))
+	for index, summary := range summaries {
+		titles[index] = summary.Title
+	}
+	return titles, nil
 }
 
 // Summary contains lightweight session metadata for listing purposes.
@@ -223,10 +239,15 @@ func (s *InMemorySessionStore) GetSessions(_ context.Context) ([]*Session, error
 	return sessions, nil
 }
 
-func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary, error) {
+func (s *InMemorySessionStore) GetSessionSummaries(ctx context.Context) ([]Summary, error) {
+	titlesOnly, _ := ctx.Value(titlesOnlyKey{}).(bool)
 	summaries := make([]Summary, 0, s.sessions.Length())
 	s.sessions.Range(func(_ string, value *Session) bool {
 		if value.ParentID != "" {
+			return true
+		}
+		if titlesOnly {
+			summaries = append(summaries, Summary{ID: value.ID, Title: value.TitleSnapshot()})
 			return true
 		}
 		_, _, cost := value.TokensAndCost()
@@ -242,6 +263,9 @@ func (s *InMemorySessionStore) GetSessionSummaries(_ context.Context) ([]Summary
 		})
 		return true
 	})
+	if titlesOnly {
+		return summaries, nil
+	}
 	slices.SortFunc(summaries, func(a, b Summary) int {
 		return b.CreatedAt.Compare(a.CreatedAt)
 	})
@@ -257,10 +281,15 @@ func (s *InMemorySessionStore) DeleteSession(ctx context.Context, id string) err
 	}
 	children := make(map[string][]string)
 	var sessions []*Session
-	s.sessions.Range(func(_ string, sess *Session) bool {
-		sessions = append(sessions, sess)
-		return true
-	})
+	if root, ok := ctx.Value(sessioncleanup.CompletedTreeKey{}).(*Session); ok && root.ID == id {
+		// A drained chat run already has every descendant, including nested agents.
+		sessions = append(sessions, root)
+	} else {
+		s.sessions.Range(func(_ string, sess *Session) bool {
+			sessions = append(sessions, sess)
+			return true
+		})
+	}
 	visited := make(map[*Session]bool)
 	for len(sessions) > 0 {
 		sess := sessions[len(sessions)-1]

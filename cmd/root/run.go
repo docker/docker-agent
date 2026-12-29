@@ -896,7 +896,11 @@ func (f *runExecFlags) cleanupWorktree(ctx context.Context, out *cli.Printer, wt
 		out.Println("Failed to remove git worktree " + wt.Dir + ": " + err.Error())
 		return
 	}
-	out.Println("Removed git worktree " + wt.Dir + " (branch " + wt.Branch + ").")
+	branch := "branch "
+	if wt.KeepBranch {
+		branch = "kept branch "
+	}
+	out.Println("Removed git worktree " + wt.Dir + " (" + branch + wt.Branch + ").")
 }
 
 // promptRemoveDirtyWorktree asks the user whether to discard a worktree that
@@ -915,7 +919,11 @@ func promptRemoveDirtyWorktree(ctx context.Context, out *cli.Printer, wt *worktr
 	}
 
 	out.Println("\nThe git worktree " + wt.Dir + " (branch " + wt.Branch + ") still has " + strings.Join(held, ", ") + ".")
-	out.Println("  y: delete the worktree, its branch, and all of this work")
+	if wt.KeepBranch {
+		out.Println("  y: delete the worktree and all work that is not committed to branch " + wt.Branch)
+	} else {
+		out.Println("  y: delete the worktree, its branch, and all of this work")
+	}
 	out.Println("  N: keep them so you can return later")
 	out.Print("Delete this worktree and discard the work? (y/N) ")
 
@@ -1104,6 +1112,7 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 				session.WithSafetyPolicy(req.SafetyPolicy)(sess)
 			}
 			sess.HideToolResults = req.HideToolResults
+			session.WithAgentLimits(agt)(sess)
 
 			// Apply any stored model overrides from the session
 			applyStoredModelOverrides(ctx, localRt, sess)
@@ -1255,9 +1264,7 @@ func (f *runExecFlags) shouldOfferTour(args []string) bool {
 // (no alternate screen) and sends the first/queued messages itself rather than
 // through the App's bubbletea command pipeline.
 func (f *runExecFlags) runLeanTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, cleanup func(), args []string, opts ...app.Opt) error {
-	if gen := rt.TitleGenerator(ctx); gen != nil {
-		opts = append(opts, app.WithTitleGenerator(gen))
-	}
+	opts = appendTitleGeneratorOpt(ctx, rt, opts)
 	a := app.New(ctx, rt, sess, opts...)
 
 	firstMessage, err := readInitialMessage(args)
@@ -1333,10 +1340,7 @@ func (f *runExecFlags) buildAppOpts(args []string) ([]app.Opt, error) {
 // sessions use this method so their options never drift apart.
 func (f *runExecFlags) buildSessionOpts(agt *agent.Agent, t *team.Team, req runtime.CreateSessionRequest) []session.Opt {
 	return []session.Opt{
-		session.WithMaxIterations(agt.MaxIterations()),
-		session.WithMaxConsecutiveToolCalls(agt.MaxConsecutiveToolCalls()),
-		session.WithMaxOldToolCallTokens(agt.MaxOldToolCallTokens()),
-		session.WithMaxToolResultTokens(agt.MaxToolResultTokens()),
+		session.WithAgentLimits(agt),
 		// WithToolsApproved before WithSafetyPolicy so a resolved safety
 		// policy wins over the legacy yolo boolean; an empty policy is a
 		// no-op and leaves the yolo-derived state alone.
@@ -1469,10 +1473,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		newSess := session.New(f.buildSessionOpts(agt, t, spawnReq)...)
 
 		// Create the app
-		var appOpts []app.Opt
-		if gen := localRt.TitleGenerator(spawnCtx); gen != nil {
-			appOpts = append(appOpts, app.WithTitleGenerator(gen))
-		}
+		appOpts := appendTitleGeneratorOpt(spawnCtx, localRt, nil)
 		if ctrl != nil {
 			appOpts = append(appOpts, app.WithSnapshotController(ctrl))
 		}
@@ -1482,7 +1483,7 @@ func (f *runExecFlags) createSessionSpawner(agentSource config.Source, sessStore
 		}
 
 		// Create cleanup function
-		cleanup := detachOnClose(func() { stopToolSets(spawnCtx, t) }, detachRuntime)
+		cleanup := detachOnClose(func() { closeRuntime(spawnCtx, t, localRt) }, detachRuntime)
 
 		a := app.New(spawnCtx, localRt, newSess, appOpts...)
 
@@ -1504,6 +1505,17 @@ func stopToolSets(ctx context.Context, t toolStopper) {
 	defer cancel()
 	if err := t.StopToolSets(ctx); err != nil {
 		slog.ErrorContext(ctx, "Failed to stop tool sets", "error", err)
+	}
+}
+
+// closeRuntime stops the tools while the runtime closes. Only Close stops the
+// background agents, which must not go on while a slow tool shuts down.
+func closeRuntime(ctx context.Context, t toolStopper, rt io.Closer) {
+	closed := make(chan error, 1)
+	go func() { closed <- rt.Close() }()
+	stopToolSets(ctx, t)
+	if err := <-closed; err != nil {
+		slog.ErrorContext(ctx, "Failed to close runtime", "error", err)
 	}
 }
 

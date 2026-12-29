@@ -67,10 +67,10 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 		return r.handleRevertModel(ctx, sess, caller, events)
 	}
 	handlers[transfertask.ToolNameTransferTask] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-		return r.handleTaskTransfer(ctx, sess, tc, events, caller)
+		return r.delegation.handleTaskTransfer(ctx, sess, tc, events, caller)
 	}
 	handlers[handoff.ToolNameHandoff] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-		return r.handleHandoff(ctx, sess, tc, events, caller)
+		return r.delegation.handleHandoff(ctx, sess, tc, events, caller)
 	}
 	handlers[skills.ToolNameRunSkill] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, rt tools.Runtime) (*tools.ToolCallResult, error) {
 		return r.handleRunSkill(ctx, sess, tc, events, rt, caller)
@@ -96,7 +96,7 @@ func (r *LocalRuntime) processToolCalls(ctx context.Context, sess *session.Sessi
 func (r *LocalRuntime) toolDispatcher(caller *agent.Agent, events EventSink) *toolexec.Dispatcher {
 	return &toolexec.Dispatcher{
 		Tracer:              r.tracer,
-		Hooks:               &hookDispatcher{r: r, events: events},
+		Hooks:               &hookDispatcher{hooks: &r.hooks, events: events},
 		Resume:              r.resumeChan,
 		PrepareConfirmation: r.armResume,
 		AgentFor:            func(*session.Session) *agent.Agent { return caller },
@@ -154,7 +154,7 @@ func (e *sinkEmitter) EmitToolCallOutput(toolCallID string, tool tools.Tool, out
 func (e *sinkEmitter) EmitToolCallResponse(toolCallID string, tool tools.Tool, result *tools.ToolCallResult, output, agentName string) {
 	var app *MCPAppEvent
 	if result != nil && result.MCPApp != nil {
-		if e.r.apps != nil && e.session != nil && !e.session.IsSubSession() && !e.session.NonInteractive && e.r.parent == nil && result.MCPApp.Source != nil {
+		if e.r.apps != nil && e.session != nil && !e.session.IsSubSession() && !e.session.NonInteractive && !e.r.delegation.isBackground() && result.MCPApp.Source != nil {
 			app = e.r.apps.register(e.session, e.caller, toolCallID, result.MCPApp)
 		}
 		public := *result
@@ -181,24 +181,24 @@ func (e *sinkEmitter) AddMessage(ctx context.Context, sess *session.Session, msg
 
 // hookDispatcher adapts the runtime's per-agent [hooks.Executor] machinery
 // into the small [toolexec.HookDispatcher] interface. The EventSink
-// is captured here so [LocalRuntime.dispatchHook] can surface SystemMessage
+// is captured here so [hookRunner.dispatch] can surface SystemMessage
 // as a Warning event during dispatch.
 type hookDispatcher struct {
-	r      *LocalRuntime
+	hooks  *hookRunner
 	events EventSink
 }
 
 func (h *hookDispatcher) Dispatch(ctx context.Context, a *agent.Agent, event hooks.EventType, in *hooks.Input) *hooks.Result {
-	return h.r.dispatchHook(ctx, a, event, in, h.events)
+	return h.hooks.dispatch(ctx, a, event, in, h.events)
 }
 
 // DispatchQuiet is Dispatch for a call whose input no event carries: its
 // events leave out the hooks' messages, errors and warnings, which may quote it.
 func (h *hookDispatcher) DispatchQuiet(ctx context.Context, a *agent.Agent, event hooks.EventType, in *hooks.Input) *hooks.Result {
 	if h.events == nil {
-		return h.r.dispatchHook(ctx, a, event, in, nil)
+		return h.hooks.dispatch(ctx, a, event, in, nil)
 	}
-	return h.r.dispatchHook(ctx, a, event, in, EventSinkFunc(func(e Event) {
+	return h.hooks.dispatch(ctx, a, event, in, EventSinkFunc(func(e Event) {
 		switch e := e.(type) {
 		case *HookFinishedEvent:
 			quiet := *e
@@ -212,11 +212,11 @@ func (h *hookDispatcher) DispatchQuiet(ctx context.Context, a *agent.Agent, even
 }
 
 func (h *hookDispatcher) NotifyUserInput(ctx context.Context, a *agent.Agent, sessionID, label string) {
-	h.r.executeOnUserInputHooks(ctx, a, sessionID, label)
+	h.hooks.onUserInput(ctx, a, sessionID, label)
 }
 
 func (h *hookDispatcher) NotifyApprovalDecision(ctx context.Context, sess *session.Session, a *agent.Agent, tc tools.ToolCall, decision, source, safetyLabel string) {
-	h.r.executeOnToolApprovalDecisionHooks(ctx, sess, a, tc, decision, source, safetyLabel)
+	h.hooks.onToolApprovalDecision(ctx, sess, a, tc, decision, source, safetyLabel)
 }
 
 // addMessage appends msg to sess, stores it and emits MessageAdded.

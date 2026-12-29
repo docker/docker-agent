@@ -65,7 +65,7 @@ func TestDeferredTailKeepsMessageOwnerAcrossTransitions(t *testing.T) {
 					_ = m.View()
 					m.scrollToTop()
 					m.AppendToLastMessage("root", " complete.")
-					require.NotEmpty(t, m.deferredTail)
+					require.NotEmpty(t, m.deferredTail.chunks)
 
 					transition.apply(m)
 					_ = m.View()
@@ -77,7 +77,7 @@ func TestDeferredTailKeepsMessageOwnerAcrossTransitions(t *testing.T) {
 
 					require.Equal(t, "Commentary complete.", commentary.Content)
 					require.Equal(t, "Final answer with its ending.", answer.Content)
-					require.Empty(t, m.deferredTail)
+					require.Empty(t, m.deferredTail.chunks)
 					if finish.name != "scroll to bottom" {
 						require.True(t, m.userHasScrolled)
 						require.Zero(t, m.scrollOffset, "finalization must not move the scrolled-up viewport")

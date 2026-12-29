@@ -1,0 +1,6 @@
+{
+  "name": "ollama",
+  "api_type": "openai",
+  "base_url": "http://localhost:11434/v1",
+  "models_dev_absent": true
+}

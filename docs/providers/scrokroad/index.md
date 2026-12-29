@@ -11,9 +11,10 @@ _Use Scrokroad's open-weight and uncensored models with Docker Agent._
 ## Overview
 
 [Scrokroad](https://scrokroad.com) is an OpenAI- and Anthropic-compatible API
-for open-weight models, including uncensored variants (refusal behaviour removed
-from the weights, otherwise the same model), for security teams, red teamers,
-researchers and builders. Use is governed by its
+for open-weight models, including uncensored variants, for security teams, red
+teamers, researchers and builders. Uncensored variants have refusal behaviour
+removed from the weights, and their results can differ from the original model.
+Use is governed by its
 [Acceptable Use Policy](https://scrokroad.com/acceptable-use). Billing is
 prepaid in USD. Docker Agent includes Scrokroad as a built-in provider in its
 embedded provider catalog.
@@ -75,6 +76,7 @@ Examples:
 | `deepseek-v4.1-flash` | DeepSeek V4.1 Flash (1,048,576-token context, reasoning, tool calling) |
 | `deepseek-v4.1-flash-uncensored` | DeepSeek V4.1 Flash 1214 Uncensored (1,048,576-token context, reasoning, tool calling) |
 | `qwen4-35b-uncensored` | Qwen4 35B Uncensored (1,048,576-token context) |
+| `glm-5.4-uncensored` | GLM-5.4 Uncensored (1,048,576-token context, reasoning, tool calling) |
 | `glm-5.3-flash-uncensored` | GLM-5.3 Flash Uncensored (1,048,576-token context) |
 | `kimi-k3.1-pro-uncensored` | Kimi K3.1 Pro Uncensored (1,048,576-token context) |
 | `minimax-m3.1-flash` | MiniMax M3.1 Flash (1,048,576-token context) |

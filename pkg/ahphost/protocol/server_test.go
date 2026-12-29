@@ -3,6 +3,7 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,18 @@ type releasableNote struct {
 }
 
 func (n releasableNote) Release() { n.released.Store(true) }
+
+// countingNote counts its snapshots.
+type countingNote struct {
+	*note
+
+	snapshots atomic.Int32
+}
+
+func (n *countingNote) Snapshot() ahptypes.SnapshotState {
+	n.snapshots.Add(1)
+	return n.note.Snapshot()
+}
 
 func readAction(read bool) ahptypes.StateAction {
 	return ahptypes.StateAction{Value: &ahptypes.ChatIsReadChangedAction{Type: ahptypes.ActionTypeChatIsReadChanged, IsRead: read}}
@@ -270,6 +283,91 @@ func TestReconnectFallsBackToSnapshots(t *testing.T) {
 	assert.Equal(t, leader, snapshots.Snapshots[0].Resource)
 }
 
+func serveCounted(t *testing.T) (*ahptest.Host, *countingNote) {
+	t.Helper()
+	counted := &countingNote{note: newNote(leader)}
+	h := ahptest.Serve(t, func(s *protocol.Server) {
+		s.Hub().Do(func(tx *protocol.Tx) { _ = tx.Add(leader, counted) })
+	})
+	return h, counted
+}
+
+func TestReconnectReplaySkipsSnapshots(t *testing.T) {
+	for name, missed := range map[string][]bool{
+		"nothing missed": {},
+		"actions missed": {true, false, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, counted := serveCounted(t)
+			_, init := h.Connect(t, leader)
+			require.Equal(t, int32(1), counted.snapshots.Load(), "initialize snapshots")
+			for _, read := range missed {
+				h.Server.Hub().Dispatch(leader, readAction(read))
+			}
+
+			client := h.Dial(t)
+			sub := client.AttachSubscription(leader)
+			result, err := client.Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{leader, "ahp-chat:/gone"})
+			require.NoError(t, err)
+			replay, ok := result.Value.(*ahptypes.ReconnectReplayResult)
+			require.True(t, ok, "got %T", result.Value)
+			assert.Len(t, replay.Actions, len(missed))
+			assert.Equal(t, []string{"ahp-chat:/gone"}, replay.Missing)
+			assert.Equal(t, int32(1), counted.snapshots.Load(), "replay does not snapshot")
+
+			h.Server.Hub().Dispatch(leader, readAction(true))
+			assert.Equal(t, init.ServerSeq+int64(len(missed))+1, next(t, sub).ServerSeq, "the peer is subscribed")
+		})
+	}
+}
+
+func TestReconnectFallbackSnapshotsCurrentState(t *testing.T) {
+	const replayCapacity = 4096
+	markRead := func(h *ahptest.Host, times int) {
+		h.Server.Hub().Do(func(tx *protocol.Tx) {
+			for i := range times {
+				tx.Dispatch(leader, readAction((times-i)%2 == 1))
+			}
+		})
+	}
+	for name, tc := range map[string]struct {
+		actions  int
+		recreate bool
+		lastSeen int64
+	}{
+		"unknown sequence":  {actions: 1, lastSeen: 1 << 40},
+		"log gap":           {actions: replayCapacity + 1, lastSeen: 0},
+		"recreated channel": {actions: 1, recreate: true, lastSeen: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, counted := serveCounted(t)
+			markRead(h, tc.actions)
+			if tc.recreate {
+				counted = &countingNote{note: newNote(leader)}
+				counted.state.Title = "recreated"
+				counted.state.Status = ahptypes.SessionStatusIsRead
+				h.Server.Hub().Do(func(tx *protocol.Tx) {
+					tx.Remove(leader)
+					assert.NoError(t, tx.Add(leader, counted))
+				})
+			}
+
+			result, err := h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, tc.lastSeen, []string{leader})
+			require.NoError(t, err)
+			fallback, ok := result.Value.(*ahptypes.ReconnectSnapshotResult)
+			require.True(t, ok, "got %T", result.Value)
+			require.Len(t, fallback.Snapshots, 1)
+			snapshot := fallback.Snapshots[0]
+			assert.Equal(t, leader, snapshot.Resource)
+			assert.Equal(t, int64(tc.actions), snapshot.FromSeq)
+			require.NotNil(t, snapshot.State.Chat)
+			assert.Equal(t, counted.state.Title, snapshot.State.Chat.Title)
+			assert.NotZero(t, snapshot.State.Chat.Status&ahptypes.SessionStatusIsRead, "the last action is in")
+			assert.Equal(t, int32(1), counted.snapshots.Load())
+		})
+	}
+}
+
 func TestQueriesDoNotHoldUpWhatFollows(t *testing.T) {
 	h, f := serveNotes(t)
 	client, _ := h.Connect(t)
@@ -295,4 +393,128 @@ func TestQueriesDoNotHoldUpWhatFollows(t *testing.T) {
 
 	f.release()
 	assert.Equal(t, "done", <-answered)
+}
+
+func TestEffectQueueBudgetEnforcedAcrossChannels(t *testing.T) {
+	const (
+		chanA = "ahp-chat:/a"
+		chanB = "ahp-chat:/b"
+	)
+	noteA, noteB := newNote(chanA), newNote(chanB)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+
+	var validateCalls atomic.Int32
+	ran := make(chan string, 10)
+
+	h := ahptest.Serve(t, func(s *protocol.Server) {
+		s.Hub().SetEffectBudget(2500)
+		s.Hub().Do(func(tx *protocol.Tx) {
+			_ = tx.Add(chanA, noteA)
+			_ = tx.Add(chanB, noteB)
+		})
+		protocol.OnAction(s, func(_ context.Context, channel ahptypes.URI, a *ahptypes.ChatDraftChangedAction) protocol.Rule {
+			return protocol.Rule{
+				Validate: func(protocol.Channel) error {
+					validateCalls.Add(1)
+					return nil
+				},
+				Effect: func() {
+					text := ""
+					if a.Draft != nil {
+						text = a.Draft.Text
+					}
+					if text == "block" {
+						close(started)
+						<-release
+					}
+					ran <- channel + ":" + text
+				},
+			}
+		})
+	})
+
+	c1, _ := h.Connect(t)
+	c2, _ := h.Connect(t)
+	c3, _ := h.Connect(t, chanA, chanB)
+	t.Cleanup(unblock)
+	subA := c3.AttachSubscription(chanA)
+	subB := c3.AttachSubscription(chanB)
+
+	draftAction := func(text string) *ahptypes.ChatDraftChangedAction {
+		return &ahptypes.ChatDraftChangedAction{
+			Type:  ahptypes.ActionTypeChatDraftChanged,
+			Draft: &ahptypes.Message{Text: text, Origin: ahptypes.MessageOrigin{Kind: ahptypes.MessageKindUser}},
+		}
+	}
+	waitRan := func() string {
+		t.Helper()
+		select {
+		case got := <-ran:
+			return got
+		case <-time.After(ahptest.WaitTimeout):
+			t.Fatal("timed out waiting for effect")
+			return ""
+		}
+	}
+
+	// 1. Block channel A's effect queue with action 1.
+	ahptest.Dispatch(t, c1, chanA, draftAction("block"))
+	env := next(t, subA)
+	require.Nil(t, env.RejectionReason)
+	select {
+	case <-started:
+	case <-time.After(ahptest.WaitTimeout):
+		t.Fatal("blocked effect did not start")
+	}
+
+	// 2. Queue action 2 behind action 1 on channel A.
+	ahptest.Dispatch(t, c2, chanA, draftAction("second"))
+	env = next(t, subA)
+	require.Nil(t, env.RejectionReason)
+
+	// 3. Channel B stays independent while channel A is blocked.
+	ahptest.Dispatch(t, c3, chanB, draftAction("b-small"))
+	env = next(t, subB)
+	require.Nil(t, env.RejectionReason)
+	assert.Equal(t, chanB+":b-small", waitRan())
+	require.NoError(t, c3.Ping(t.Context()))
+
+	// 4. Overflowing actions on channel B and channel A are rejected without
+	// invoking Validate or mutating channel state.
+	validatedBefore := validateCalls.Load()
+	largeDraft := strings.Repeat("x", 1500)
+
+	ahptest.Dispatch(t, c3, chanB, draftAction(largeDraft))
+	env = next(t, subB)
+	require.NotNil(t, env.RejectionReason)
+	assert.Contains(t, *env.RejectionReason, "effect queue byte budget")
+
+	ahptest.Dispatch(t, c3, chanA, draftAction(largeDraft))
+	env = next(t, subA)
+	require.NotNil(t, env.RejectionReason)
+	assert.Contains(t, *env.RejectionReason, "effect queue byte budget")
+
+	assert.Equal(t, validatedBefore, validateCalls.Load(), "rejected actions skip Validate")
+	h.Server.Hub().Do(func(*protocol.Tx) {
+		require.NotNil(t, noteA.state.Draft)
+		assert.Equal(t, "second", noteA.state.Draft.Text)
+		require.NotNil(t, noteB.state.Draft)
+		assert.Equal(t, "b-small", noteB.state.Draft.Text)
+	})
+
+	// 5. Unblock channel A; its accepted effects run in acceptance order.
+	unblock()
+	assert.Equal(t, chanA+":block", waitRan())
+	assert.Equal(t, chanA+":second", waitRan())
+	require.NoError(t, c1.Ping(t.Context()))
+	require.NoError(t, c2.Ping(t.Context()))
+
+	// 6. Capacity is reusable after completion.
+	ahptest.Dispatch(t, c3, chanB, draftAction(largeDraft))
+	env = next(t, subB)
+	require.Nil(t, env.RejectionReason)
+	assert.Equal(t, chanB+":"+largeDraft, waitRan())
 }

@@ -1,0 +1,8 @@
+{
+  "name": "requesty",
+  "api_type": "openai",
+  "base_url": "https://router.requesty.ai/v1",
+  "token_env_vars": [
+    "REQUESTY_API_KEY"
+  ]
+}

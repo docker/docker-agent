@@ -213,8 +213,10 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | ------------------------ | ---------------------------------------------- | ---------- | --------------------------------- |
 | GitHub                   | `https://api.githubcopilot.com/mcp`            | sse        | Version control and collaboration |
 | Buildkite                | `https://mcp.buildkite.com/mcp`                | streamable | CI/CD platform                    |
+| Zipline                  | `https://zipline.fast/mcp`                     | streamable | Hosted GitHub Actions runners and job logs (account required; see [official docs](https://zipline.fast/docs/mcp)) |
 | Netlify                  | `https://netlify-mcp.netlify.app/mcp`          | streamable | Web hosting and deployment        |
 | Vercel                   | `https://mcp.vercel.com/`                      | sse        | Web deployment platform           |
+| Pethost                  | `https://mcp.pethost.dev/mcp`                  | streamable | Docker Compose app hosting (see [official docs](https://pethost.dev/docs/api/#calling)) |
 | Cloudflare Bindings      | `https://bindings.mcp.cloudflare.com/sse`      | sse        | Edge computing resources          |
 | Cloudflare Observability | `https://observability.mcp.cloudflare.com/sse` | sse        | Monitoring and analytics          |
 | Grafbase                 | `https://api.grafbase.com/mcp`                 | streamable | GraphQL backend platform          |
@@ -230,15 +232,19 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | Miro       | `https://mcp.miro.com/`                           | streamable | Collaborative whiteboard platform (Enterprise plan required; see [official docs](https://developers.miro.com/docs/miro-mcp)) |
 | Cloudinary | `https://asset-management.mcp.cloudinary.com/sse` | sse        | Media management and optimization |
 | InVideo    | `https://mcp.invideo.io/sse`                      | sse        | Video creation platform           |
+| Magic Hour | `https://mcp.magichour.ai/`                       | streamable | AI video, image, and audio creation (generation uses account credits; see [official docs](https://docs.magichour.ai/integration/model-context-protocol)) |
+| Mint       | `https://mcp.mint.gg/mcp`                         | streamable | 3D model, image, video and audio generation (generation uses paid Credits) |
 | Webflow    | `https://mcp.webflow.com/sse`                     | sse        | Website builder and CMS           |
 | Wix        | `https://mcp.wix.com/sse`                         | sse        | Website builder platform          |
 | Notion     | `https://mcp.notion.com/mcp`                      | streamable | Documentation and knowledge base  |
+| MartLLM    | `https://api.martllm.com/mcp/connect`             | streamable | AI video, image, music and speech generation (generation uses prepaid account credit; see [official docs](https://martllm.com/docs/mcp)) |
 
 ## Communication &amp; Voice
 
 | Service     | URL                                 | Transport  | Description                 |
 | ----------- | ----------------------------------- | ---------- | --------------------------- |
 | Fireflies   | `https://api.fireflies.ai/mcp`      | streamable | Meeting transcription       |
+| Roam Virtual Office | `https://api.ro.am/mcp` | streamable | Meetings, transcripts, chat, and calendar |
 | Listenetic  | `https://mcp.listenetic.com/v1/mcp` | streamable | Audio intelligence platform |
 | Carbonvoice | `https://mcp.carbonvoice.app`       | sse        | Voice communication tools   |
 | Telnyx      | `https://api.telnyx.com/v2/mcp`     | streamable | Communications platform     |

@@ -116,15 +116,16 @@ session. Discard restores the session to the checkpoint. External tool effects,
 such as file writes or payments, remain. Review uncertain external operations
 before starting new work.
 
-A checkpoint with an unreadable payload or incompatible version is retained by
-`ContinueStream`. `DiscardRun` can explicitly remove it;
-the store still truncates the transcript to its recorded boundary, but an
-unreadable checkpoint cannot restore its session metadata. Back up the database
-before attempting continuation or discard of a suspect record. Both operations
-first call the store's `ResumeRun`: it truncates entries after the checkpoint,
-deletes associated sub-session trees, increments the crash count for an
-unmarked run, and clears the suspension marker. These changes commit before
-checkpoint decoding, so even a decoding error can follow transcript removal.
+`ContinueStream` checks the checkpoint before it changes anything. If the
+payload is unreadable, its version is incompatible, or its step is unknown, it
+returns an error and retains the record. The conversation, sub-sessions,
+suspension marker, and crash count are untouched too, however often you call it,
+so a compatible binary can still continue the run.
+
+`DiscardRun` can explicitly remove such a record. It still truncates the
+transcript to the recorded boundary and deletes the sub-sessions stored after
+it, but an unreadable checkpoint cannot restore its session metadata. Back up
+the database before discarding a run that another version might continue.
 
 ## Storage and Security
 
@@ -140,7 +141,8 @@ checkpoint decoding, so even a decoding error can follow transcript removal.
   SQLite backup procedure that includes committed writes in the WAL.
 - **Plan upgrades.** Opening the store applies schema migrations, including the
   `session_runs` table. Checkpoint payloads are separately versioned and the
-  runtime rejects versions it cannot read. Back up before upgrades and verify
+  runtime rejects versions it cannot read, leaving those runs untouched for a
+  compatible binary. Back up before upgrades and verify
   database and checkpoint compatibility before switching binaries.
 - **Watch startup logs.** For some migration failures, `sqlitestore.New` moves
   the database and associated WAL/SHM files to a `.bak` path and creates a fresh

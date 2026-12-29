@@ -75,3 +75,18 @@ func TestSynap402Catalog(t *testing.T) {
 		return p.Name == "synap402"
 	}))
 }
+
+func TestMartLLMCatalog(t *testing.T) {
+	t.Parallel()
+
+	martllm := Lookup("martllm")
+	assert.Equal(t, "openai", martllm.APIType)
+	assert.Equal(t, APIFlavorOpenAICompatible, martllm.APIFlavor)
+	assert.Equal(t, "https://api.martllm.com/v1", martllm.BaseURL)
+	assert.Equal(t, []string{"MARTLLM_API_KEY"}, martllm.TokenEnvVars)
+	assert.Equal(t, "deepseek/deepseek-v4-flash", DefaultModels()["martllm"])
+	assert.False(t, martllm.AutoResponses)
+	assert.True(t, slices.ContainsFunc(CredentialProviders(), func(p Provider) bool {
+		return p.Name == "martllm"
+	}))
+}

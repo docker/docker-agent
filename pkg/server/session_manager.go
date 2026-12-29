@@ -1447,13 +1447,9 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 
 	// Sibling-aware title so repeated forks of the same parent get
 	// (fork 1), (fork 2), … instead of colliding on (fork 1).
-	siblings, err := sm.sessionStore.GetSessions(ctx)
+	siblingTitles, err := sm.forkSiblingTitles(ctx)
 	if err != nil {
 		return nil, err
-	}
-	siblingTitles := make([]string, 0, len(siblings))
-	for _, s := range siblings {
-		siblingTitles = append(siblingTitles, s.TitleSnapshot())
 	}
 	parentTitle := parent.TitleState()
 	forked.SetDerivedTitle(session.NextForkTitle(parentTitle.Title, siblingTitles), parentTitle)
@@ -1462,6 +1458,25 @@ func (sm *SessionManager) ForkSession(ctx context.Context, sessionID string, use
 		return nil, err
 	}
 	return forked, nil
+}
+
+func (sm *SessionManager) forkSiblingTitles(ctx context.Context) ([]string, error) {
+	titles, err := session.GetSessionTitles(ctx, sm.sessionStore)
+	if !errors.Is(err, runtime.ErrUnsupported) {
+		return titles, err
+	}
+
+	sessions, err := sm.sessionStore.GetSessions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	titles = make([]string, 0, len(sessions))
+	for _, sess := range sessions {
+		if sess.ParentID == "" {
+			titles = append(titles, sess.TitleSnapshot())
+		}
+	}
+	return titles, nil
 }
 
 // userMessageOrdinalToItemIndex maps a 0-based user-message ordinal
@@ -1632,7 +1647,9 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		// or route anymore. Attached runtimes' sinks belong to their embedder
 		// (pkg/app) and outlive this session, so they are left alone.
 		if sessionRuntime.done == nil {
-			sessionRuntime.runtime.OnElicitationRequest(nil)
+			if sub, ok := sessionRuntime.runtime.(runtime.ElicitationRequestSubscriber); ok {
+				sub.OnElicitationRequest(nil)
+			}
 			sessionRuntime.runtime.OnBackgroundEvent(nil)
 		}
 		if sessionRuntime.cancel != nil {
@@ -2506,10 +2523,7 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 		return nil, nil, nil, err
 	}
 	currentAgent = agt.Name()
-	sess.MaxIterations = agt.MaxIterations()
-	sess.MaxConsecutiveToolCalls = agt.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = agt.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = agt.MaxToolResultTokens()
+	session.WithAgentLimits(agt)(sess)
 
 	// Select (but do not yet commit) the author-declared safety default:
 	// the selected agent's safety first, then the config-wide
@@ -2586,7 +2600,9 @@ func (sm *SessionManager) runtimeForSession(ctx context.Context, sess *session.S
 	// creating the log if this session was never attached with
 	// RegisterEventSource) and answerable through the existing elicitation
 	// route (#3584).
-	run.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	if sub, ok := run.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(sm.sessionElicitationSink(sess.ID))
+	}
 	run.OnBackgroundEvent(sm.sessionElicitationSink(sess.ID))
 
 	// Apply any stored per-agent model overrides so that a session
@@ -2850,9 +2866,13 @@ func (sm *SessionManager) GetAgentToolCount(ctx context.Context, agentFilename, 
 	if err != nil {
 		return 0, err
 	}
+	return countAgentToolsAndDispose(ctx, t, agentName)
+}
+
+func countAgentToolsAndDispose(ctx context.Context, t *team.Team, agentName string) (int, error) {
 	defer func() {
-		if stopErr := t.StopToolSets(ctx); stopErr != nil {
-			slog.ErrorContext(ctx, "Failed to stop tool sets", "error", stopErr)
+		if err := t.Dispose(ctx); err != nil {
+			slog.ErrorContext(ctx, "Failed to dispose toolsets after counting agent tools", "error", err)
 		}
 	}()
 

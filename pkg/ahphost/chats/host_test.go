@@ -65,7 +65,10 @@ func (b *fakeBackend) NewChat(_ context.Context, _, workingDir string) (Conversa
 }
 
 func (b *fakeBackend) newChat(history []string) *fakeChat {
-	c := &fakeChat{backend: b, history: history, resumes: make(chan runtime.ResumeRequest, 1), answers: make(chan fakeAnswer, 1)}
+	c := &fakeChat{
+		backend: b, history: history, resumes: make(chan runtime.ResumeRequest, 1),
+		resuming: make(chan struct{}, 1), answers: make(chan fakeAnswer, 1),
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.chats = append(b.chats, c)
@@ -116,31 +119,46 @@ func (t *fakeTurn) ask(e *runtime.ElicitationRequestEvent) (fakeAnswer, bool) {
 
 // readSteers reads the steered messages, as the runtime does between steps.
 func (t *fakeTurn) readSteers() {
+	t.emitSteers(t.takeSteers())
+}
+
+func (t *fakeTurn) takeSteers() []runtime.QueuedMessage {
 	t.chat.mu.Lock()
+	defer t.chat.mu.Unlock()
 	steers := t.chat.steers
 	t.chat.steers = nil
+	t.chat.deliveredSteers = append(t.chat.deliveredSteers, steers...)
 	t.chat.history = append(t.chat.history, "steer")
-	t.chat.mu.Unlock()
+	return steers
+}
+
+func (t *fakeTurn) emitSteers(steers []runtime.QueuedMessage) {
 	for _, m := range steers {
-		t.emit(runtime.UserMessage(m.Content, "s", nil))
+		ev := runtime.UserMessage(m.Content, "s", nil).(*runtime.UserMessageEvent)
+		ev.QueuedMessageID = m.ID
+		t.emit(ev)
 	}
 }
 
 // fakeChat keeps a history of one entry per message and one per reply.
 type fakeChat struct {
-	backend *fakeBackend
-	resumes chan runtime.ResumeRequest
-	answers chan fakeAnswer
-	closed  atomic.Bool
+	backend  *fakeBackend
+	resumes  chan runtime.ResumeRequest
+	resuming chan struct{}
+	answers  chan fakeAnswer
+	closed   atomic.Bool
 
-	mu      sync.Mutex
-	history []string
-	prompts []*session.Message
-	models  []string
-	safety  session.SafetyPolicy
-	tools   []tools.Tool
-	steers  []runtime.QueuedMessage
-	elicit  func(*runtime.ElicitationRequestEvent)
+	mu               sync.Mutex
+	history          []string
+	prompts          []*session.Message
+	models           []string
+	safety           session.SafetyPolicy
+	tools            []tools.Tool
+	steers           []runtime.QueuedMessage
+	steerCalls       []runtime.QueuedMessage
+	cancelSteerCalls []string
+	deliveredSteers  []runtime.QueuedMessage
+	elicit           func(*runtime.ElicitationRequestEvent)
 }
 
 func (c *fakeChat) Run(ctx context.Context, prompt *session.Message) <-chan runtime.Event {
@@ -191,7 +209,13 @@ func (c *fakeChat) record(entry string) {
 	c.history = append(c.history, entry)
 }
 
-func (c *fakeChat) Resume(_ context.Context, req runtime.ResumeRequest) { c.resumes <- req }
+func (c *fakeChat) Resume(_ context.Context, req runtime.ResumeRequest) {
+	select {
+	case c.resuming <- struct{}{}:
+	default:
+	}
+	c.resumes <- req
+}
 
 func (c *fakeChat) OnElicitation(handle func(*runtime.ElicitationRequestEvent)) {
 	c.mu.Lock()
@@ -210,13 +234,16 @@ func (c *fakeChat) AnswerElicitation(_ context.Context, id string, action tools.
 func (c *fakeChat) Steer(_ context.Context, id string, message *session.Message) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.steers = append(c.steers, runtime.QueuedMessage{ID: id, Content: message.Message.Content})
+	m := runtime.QueuedMessage{ID: id, Content: message.Message.Content, MultiContent: message.Message.MultiContent}
+	c.steers = append(c.steers, m)
+	c.steerCalls = append(c.steerCalls, m)
 	return nil
 }
 
 func (c *fakeChat) CancelSteer(_ context.Context, id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelSteerCalls = append(c.cancelSteerCalls, id)
 	for i, m := range c.steers {
 		if m.ID == id {
 			c.steers = append(c.steers[:i], c.steers[i+1:]...)
@@ -224,6 +251,12 @@ func (c *fakeChat) CancelSteer(_ context.Context, id string) bool {
 		}
 	}
 	return false
+}
+
+func (c *fakeChat) steerSnapshot() (calls []runtime.QueuedMessage, cancelCalls []string, delivered []runtime.QueuedMessage) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.steerCalls), slices.Clone(c.cancelSteerCalls), slices.Clone(c.deliveredSteers)
 }
 
 func (c *fakeChat) Tools(context.Context) ([]tools.Tool, error) {
@@ -294,18 +327,21 @@ type testHost struct {
 	*ahptest.Host
 
 	backend *fakeBackend
+	chats   *Chats
 }
 
 // startHost serves sessions of a fake agent that plays s, under workspace trust.
 func startHost(t *testing.T, s script) *testHost {
 	t.Helper()
 	backend := &fakeBackend{script: s}
+	var chats *Chats
 	host := ahptest.Serve(t, func(srv *protocol.Server) {
 		folders := trust.New(srv.Hub())
 		folders.Register(srv)
-		New(srv.Hub(), backend, "/work", folders).Register(srv)
+		chats = New(srv.Hub(), backend, "/work", folders)
+		chats.Register(srv)
 	})
-	return &testHost{Host: host, backend: backend}
+	return &testHost{Host: host, backend: backend, chats: chats}
 }
 
 // chatMirror is a client's copy of a chat, kept with the client reducers.

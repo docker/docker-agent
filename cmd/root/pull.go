@@ -1,17 +1,23 @@
 package root
 
 import (
+	"crypto/sha256"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
 
+	"github.com/docker/docker-agent/pkg/atomicfile"
 	"github.com/docker/docker-agent/pkg/cli"
 	"github.com/docker/docker-agent/pkg/content"
+	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/protect"
 	"github.com/docker/docker-agent/pkg/remote"
 	"github.com/docker/docker-agent/pkg/telemetry"
@@ -102,16 +108,69 @@ func (f *pullFlags) runPullCommand(cmd *cobra.Command, args []string) (commandEr
 		printAttestation(out, verified.Statement)
 	}
 
-	agentName := strings.ReplaceAll(registryRef, "/", "_")
-	fileName := agentName + ".yaml"
-
-	if err := os.WriteFile(fileName, []byte(yamlFile), 0o644); err != nil { //nolint:gosec // pulled agent yaml is meant to be readable
+	// Windows does not allow ":" in a file name.
+	fileName := strings.NewReplacer("/", "_", ":", "@").Replace(registryRef) + ".yaml"
+	absPath, err := filepath.Abs(fileName)
+	if err != nil {
+		return err
+	}
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(absPath)); err == nil {
+		absPath = filepath.Join(dir, fileName)
+	}
+	// The checksum of the last version pulled to this file tells whether it was edited.
+	record := filepath.Join(paths.GetDataDir(), "pulled", checksum(absPath))
+	info, err := os.Lstat(fileName)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		err = createFile(fileName, yamlFile)
+	case err != nil:
+	case !info.Mode().IsRegular():
+		err = fmt.Errorf("%s is not a regular file", fileName)
+	default:
+		if !f.force {
+			err = checkUnedited(fileName, yamlFile, record)
+		}
+		if err == nil {
+			err = atomicfile.Write(fileName, strings.NewReader(yamlFile), info.Mode().Perm())
+		}
+	}
+	if err != nil {
 		return err
 	}
 
 	out.Printf("Agent saved to %s\n", fileName)
 
+	if err := os.MkdirAll(filepath.Dir(record), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(record, []byte(checksum(yamlFile)), 0o600)
+}
+
+// createFile fails when the name is taken, even by a link to a missing file.
+func createFile(name, yaml string) error {
+	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // pulled agent yaml is meant to be readable
+	if err != nil {
+		return err
+	}
+	_, err = file.WriteString(yaml)
+	return errors.Join(err, file.Close())
+}
+
+// checkUnedited fails when the file is neither the new version nor the last one pulled.
+func checkUnedited(name, newContent, record string) error {
+	local, err := os.ReadFile(name)
+	if err != nil {
+		return err
+	}
+	pulled, _ := os.ReadFile(record)
+	if string(local) != newContent && checksum(string(local)) != string(pulled) {
+		return fmt.Errorf("%s has local changes, use --force to overwrite it", name)
+	}
 	return nil
+}
+
+func checksum(s string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(s)))
 }
 
 // printAttestation reports the authenticated metadata of a verified artifact.

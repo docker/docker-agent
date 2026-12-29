@@ -33,9 +33,9 @@ func TestPlanSidebar_DisabledDoesNotLoad(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			m, _ := newPlansTestModel(t)
-			m.layoutSettings.ShowPlans, m.leanMode, m.hideSidebar = tc.show, tc.lean, tc.hidden
+			m.prefs.layoutSettings.ShowPlans, m.leanMode, m.hideSidebar = tc.show, tc.lean, tc.hidden
 			assert.Nil(t, m.refreshPlanSidebarCmd())
-			assert.False(t, m.planRefreshInFlight)
+			assert.False(t, m.plans.refreshInFlight)
 			_, cmd := m.handleEditSidebarPlan(messages.EditSidebarPlanMsg{Ref: plans.SharedRef("p"), ExpectedVersion: 1})
 			assert.Nil(t, cmd)
 		})
@@ -45,7 +45,7 @@ func TestPlanSidebar_DisabledDoesNotLoad(t *testing.T) {
 func TestPlanSidebar_EditIntentFromAnotherTabIsIgnored(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "content")
 	m.supervisor = supervisor.New(nil)
 	activeID := m.supervisor.AddSession(t.Context(), nil, session.New(), "", nil)
@@ -55,48 +55,48 @@ func TestPlanSidebar_EditIntentFromAnotherTabIsIgnored(t *testing.T) {
 		TabID: otherID, Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version,
 	})
 	assert.Nil(t, cmd)
-	assert.False(t, m.sidebarPlanEditInFlight)
+	assert.False(t, m.plans.sidebarEditInFlight)
 }
 
 func TestPlanSidebar_RefreshWithoutDialogs(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "first")
 	cmd := m.refreshPlanSidebarCmd()
-	assert.True(t, m.planSidebarData.Loading)
+	assert.True(t, m.plans.sidebarData.Loading)
 	drainPlanFlow(t, m, cmd)
-	assert.False(t, m.planSidebarData.Loading)
-	require.Len(t, m.planSidebarData.Result.Plans, 1)
-	assert.Equal(t, p.Name, m.planSidebarData.Result.Plans[0].Name)
+	assert.False(t, m.plans.sidebarData.Loading)
+	require.Len(t, m.plans.sidebarData.Result.Plans, 1)
+	assert.Equal(t, p.Name, m.plans.sidebarData.Result.Plans[0].Name)
 	assert.False(t, m.planDialogOpen(), "loading a sidebar must not open the browser")
 
 	_, err := svc.SetStatus(t.Context(), plans.SetStatusRequest{Ref: plans.SharedRef(p.Name), Status: "awaiting-special-review", ExpectedVersion: p.Version})
 	require.NoError(t, err)
 	runPlanFlow(t, m, runtime.PlanChanged("shared", p.Name, "status", 2, ""))
-	assert.Equal(t, "awaiting-special-review", m.planSidebarData.Result.Plans[0].Status)
+	assert.Equal(t, "awaiting-special-review", m.plans.sidebarData.Result.Plans[0].Status)
 }
 
 func TestPlanSidebar_RefreshFailureRetainsRowsAndRecovers(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	mustCreatePlan(t, svc, "release", "first")
 	drainPlanFlow(t, m, m.refreshPlanSidebarCmd())
 	_, cmd := m.handlePlanRefreshed(planRefreshedMsg{listErr: errors.New("offline")})
 	assert.Empty(t, notificationTexts(collectMsgs(cmd)), "background errors live in the section, not repeated toasts")
-	require.Len(t, m.planSidebarData.Result.Plans, 1)
-	require.Error(t, m.planSidebarData.Err)
+	require.Len(t, m.plans.sidebarData.Result.Plans, 1)
+	require.Error(t, m.plans.sidebarData.Err)
 	_, cmd = m.handlePlanRefreshed(planRefreshedMsg{listErr: errors.New("offline"), notifyWarnings: true})
 	assert.NotEmpty(t, notificationTexts(collectMsgs(cmd)), "explicit refresh failures notify")
 	drainPlanFlow(t, m, m.refreshPlanSidebarCmd())
-	assert.NoError(t, m.planSidebarData.Err)
+	assert.NoError(t, m.plans.sidebarData.Err)
 }
 
 func TestPlanSidebar_EditOpensWithoutBrowserAndDeduplicates(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "draft content")
 	blocking := newBlockingReadPlansService(svc)
 	WithPlansService(blocking)(m)
@@ -122,7 +122,7 @@ func TestPlanSidebar_EditOpensWithoutBrowserAndDeduplicates(t *testing.T) {
 	_, duplicate = m.Update(msg)
 	assert.Nil(t, duplicate, "keep duplicate guard until editor closes")
 	runPlanFlow(t, m, planEditorClosedMsg{ref: ready.ref, expectedVersion: ready.expectedVersion, path: ready.draftPath, sidebarRequest: ready.sidebarRequest})
-	assert.False(t, m.sidebarPlanEditInFlight)
+	assert.False(t, m.plans.sidebarEditInFlight)
 }
 
 func TestPlanSidebar_CancelledEditDoesNotTakeOverTerminal(t *testing.T) {
@@ -131,7 +131,7 @@ func TestPlanSidebar_CancelledEditDoesNotTakeOverTerminal(t *testing.T) {
 		t.Run(cause, func(t *testing.T) {
 			t.Parallel()
 			m, svc := newPlansTestModel(t)
-			m.layoutSettings.ShowPlans = true
+			m.prefs.layoutSettings.ShowPlans = true
 			p := mustCreatePlan(t, svc, "release", "content")
 			_, cmd := m.Update(messages.EditSidebarPlanMsg{Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version})
 			ready := cmd().(planEditReadyMsg)
@@ -141,7 +141,7 @@ func TestPlanSidebar_CancelledEditDoesNotTakeOverTerminal(t *testing.T) {
 			case "escape":
 				m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyEscape})
 			case "disabled":
-				m.layoutSettings.ShowPlans = false
+				m.prefs.layoutSettings.ShowPlans = false
 				m.cancelSidebarPlanEdit()
 			case "modal":
 				m.Update(dialog.OpenDialogMsg{Model: dialog.NewPlanBrowserDialog(plans.ListResult{})})
@@ -159,7 +159,7 @@ func TestPlanSidebar_CancelledEditDoesNotTakeOverTerminal(t *testing.T) {
 func TestPlanSidebar_HelpCancelsPendingEdit(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "content")
 	edit := messages.EditSidebarPlanMsg{Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version}
 	_, cmd := m.Update(edit)
@@ -175,7 +175,7 @@ func TestPlanSidebar_HelpCancelsPendingEdit(t *testing.T) {
 	require.Nil(t, cmd, "a pending edit must not open the editor over Help")
 	_, err := os.Stat(ready.draftPath)
 	require.ErrorIs(t, err, os.ErrNotExist)
-	assert.False(t, m.sidebarPlanEditInFlight)
+	assert.False(t, m.plans.sidebarEditInFlight)
 
 	_, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
 	closeMsg, ok := firstOfType[dialog.CloseDialogMsg](collectMsgs(cmd))
@@ -188,34 +188,34 @@ func TestPlanSidebar_HelpCancelsPendingEdit(t *testing.T) {
 func TestPlanSidebar_StaleRevisionAndMissingPlan(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "v1")
 	_, err := svc.Update(t.Context(), plans.UpdateRequest{Ref: plans.SharedRef(p.Name), ExpectedVersion: p.Version, Content: "v2"})
 	require.NoError(t, err)
 	msgs := runPlanFlow(t, m, messages.EditSidebarPlanMsg{Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version})
 	assert.Contains(t, strings.Join(notificationTexts(msgs), "\n"), "click the plan again")
-	require.Len(t, m.planSidebarData.Result.Plans, 1)
-	assert.Equal(t, 2, *m.planSidebarData.Result.Plans[0].Version)
-	assert.False(t, m.sidebarPlanEditInFlight)
+	require.Len(t, m.plans.sidebarData.Result.Plans, 1)
+	assert.Equal(t, 2, *m.plans.sidebarData.Result.Plans[0].Version)
+	assert.False(t, m.plans.sidebarEditInFlight)
 	msgs = runPlanFlow(t, m, messages.EditSidebarPlanMsg{Ref: plans.SharedRef("deleted"), ExpectedVersion: 1})
 	assert.Contains(t, strings.Join(notificationTexts(msgs), "\n"), "deleted")
-	assert.False(t, m.sidebarPlanEditInFlight)
+	assert.False(t, m.plans.sidebarEditInFlight)
 }
 
 func TestPlanSidebar_DisabledDuringRefreshDropsResult(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	mustCreatePlan(t, svc, "release", "content")
 	cmd := m.refreshPlanSidebarCmd()
 	assert.Nil(t, m.refreshPlanSidebarCmd(), "coalesce repeated requests")
-	m.layoutSettings.ShowPlans = false
+	m.prefs.layoutSettings.ShowPlans = false
 	msgs := drainPlanFlow(t, m, cmd)
 	assert.Empty(t, msgs)
-	assert.False(t, m.planRefreshInFlight)
-	assert.False(t, m.planRefreshQueued)
-	assert.False(t, m.planSidebarData.Loading)
-	assert.Empty(t, m.planSidebarData.Result.Plans)
+	assert.False(t, m.plans.refreshInFlight)
+	assert.False(t, m.plans.refreshQueued)
+	assert.False(t, m.plans.sidebarData.Loading)
+	assert.Empty(t, m.plans.sidebarData.Result.Plans)
 }
 
 type planSidebarTestPage struct {
@@ -274,7 +274,7 @@ func TestPlanSidebar_TabLifecycleCancelsPendingEdit(t *testing.T) {
 			_, _ = m.handleSpawnSession("/second")
 			secondID := m.supervisor.ActiveID()
 			_, _ = m.handleSwitchTab(firstID)
-			m.layoutSettings.ShowPlans = true
+			m.prefs.layoutSettings.ShowPlans = true
 			p := mustCreatePlan(t, svc, "release", "content")
 			_, cmd := m.Update(messages.EditSidebarPlanMsg{
 				TabID: firstID, Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version,
@@ -295,7 +295,7 @@ func TestPlanSidebar_TabLifecycleCancelsPendingEdit(t *testing.T) {
 				m.initSessionComponents(firstID, m.application, m.application.Session())
 			}
 
-			assert.False(t, m.sidebarPlanEditInFlight)
+			assert.False(t, m.plans.sidebarEditInFlight)
 			_, cmd = m.Update(ready)
 			assert.Nil(t, cmd, "an old page must not start an editor on its replacement")
 			_, err := os.Stat(ready.draftPath)
@@ -307,8 +307,8 @@ func TestPlanSidebar_TabLifecycleCancelsPendingEdit(t *testing.T) {
 func TestPlanSidebar_RecreatedPageInheritsSharedSnapshot(t *testing.T) {
 	t.Parallel()
 	m := newTabLifecycleModel(t)
-	m.layoutSettings.ShowPlans = true
-	m.planSidebarData = messages.PlanSidebarDataMsg{Result: plans.ListResult{
+	m.prefs.layoutSettings.ShowPlans = true
+	m.plans.sidebarData = messages.PlanSidebarDataMsg{Result: plans.ListResult{
 		Plans: []plans.Plan{{Name: "fresh-plan", Version: new(1)}},
 	}}
 	id := m.supervisor.ActiveID()
@@ -323,7 +323,7 @@ func TestPlanSidebar_RecreatedPageInheritsSharedSnapshot(t *testing.T) {
 func TestPlanSidebar_BackgroundEventsUpdateEveryPage(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "content")
 	sv := supervisor.New(nil)
 	activeID := sv.AddSession(t.Context(), nil, session.New(), "", nil)
@@ -357,7 +357,7 @@ func TestPlanSidebar_BackgroundEventsUpdateEveryPage(t *testing.T) {
 func TestPlanSidebar_CancelledBrowserEditStaysCancelled(t *testing.T) {
 	t.Parallel()
 	m, svc := newPlansTestModel(t)
-	m.layoutSettings.ShowPlans = true
+	m.prefs.layoutSettings.ShowPlans = true
 	p := mustCreatePlan(t, svc, "release", "content")
 	openPlanBrowser(t, m, plans.ListResult{})
 	_, cmd := m.Update(messages.EditPlanMsg{Ref: plans.SharedRef(p.Name), ExpectedVersion: *p.Version})

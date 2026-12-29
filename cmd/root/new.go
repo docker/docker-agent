@@ -156,12 +156,19 @@ func runTUI(ctx context.Context, rt runtime.Runtime, sess *session.Session, spaw
 	return runTUIWrapped(ctx, rt, sess, spawner, cleanup, tuiOpts, nil, opts...)
 }
 
+func appendTitleGeneratorOpt(ctx context.Context, rt runtime.Runtime, opts []app.Opt) []app.Opt {
+	if tp, ok := rt.(runtime.TitleGeneratorProvider); ok {
+		if gen := tp.TitleGenerator(ctx); gen != nil {
+			opts = append(opts, app.WithTitleGenerator(gen))
+		}
+	}
+	return opts
+}
+
 // runTUIWrapped is runTUI with an optional model wrapper, used by --record to
 // interpose the input recorder between the terminal and the real model.
 func runTUIWrapped(ctx context.Context, rt runtime.Runtime, sess *session.Session, spawner tui.SessionSpawner, cleanup func(), tuiOpts []tui.Option, wrap func(tea.Model) tea.Model, opts ...app.Opt) error {
-	if gen := rt.TitleGenerator(ctx); gen != nil {
-		opts = append(opts, app.WithTitleGenerator(gen))
-	}
+	opts = appendTitleGeneratorOpt(ctx, rt, opts)
 
 	a := app.New(ctx, rt, sess, opts...)
 

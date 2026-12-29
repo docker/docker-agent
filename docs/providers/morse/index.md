@@ -97,7 +97,7 @@ models:
 ## How It Works
 
 Morse is an entry in Docker Agent's built-in provider catalog
-(`pkg/model/provider/catalog/providers.json`) that uses the existing OpenAI
+(`pkg/model/provider/catalog/providers/morse.json`) that uses the existing OpenAI
 implementation:
 
 - **API type:** OpenAI-compatible Chat Completions (`openai_chatcompletions`)

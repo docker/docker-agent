@@ -97,7 +97,7 @@ func TestDialogRestoresHistorySearchCursor(t *testing.T) {
 		require.NotEqual(t, focused, composer.View())
 		_, resume := root.Update(dialog.CloseAllDialogsMsg{})
 		require.Equal(t, focused, composer.View(), "history search rather than the composer textarea regains the cursor")
-		for _, msg := range collectMsgs(resume) {
+		for _, msg := range collectAllMsgs(resume) {
 			root.Update(msg)
 		}
 		require.NotEqual(t, focused, composer.View(), "the restored history cursor blinks again")
@@ -143,7 +143,7 @@ func TestCursorSuspendsUntilVisibleAndFocused(t *testing.T) {
 					for _, msg := range tc.pause {
 						update(msg)
 					}
-					require.False(t, hasMsg[*input.BlinkMsg](collectMsgs(update(oldTick))), "a queued tick must not sustain blinking while suspended")
+					require.False(t, hasMsg[*input.BlinkMsg](collectAllMsgs(update(oldTick))), "a queued tick must not sustain blinking while suspended")
 					require.NotEqual(t, visible, view(), "suspension suppresses cursor rendering")
 					require.Contains(t, ansi.Strip(view()), draft)
 
@@ -190,7 +190,7 @@ func TestSwitchTabRestartsInlineEditCursor(t *testing.T) {
 
 func cursorTick(t *testing.T, cmd tea.Cmd) *input.BlinkMsg {
 	t.Helper()
-	for _, msg := range collectMsgs(cmd) {
+	for _, msg := range collectAllMsgs(cmd) {
 		if tick, ok := msg.(*input.BlinkMsg); ok {
 			return tick
 		}

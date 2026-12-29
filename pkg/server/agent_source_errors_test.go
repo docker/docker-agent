@@ -48,8 +48,9 @@ func TestAgentSourceHTTPStatus(t *testing.T) {
 	require.NoError(t, store.AddSession(t.Context(), sess))
 	fetchErr := fmt.Errorf("load source: %w", config.ErrSourceFetchFailed)
 	sm := NewSessionManager(t.Context(), config.Sources{
-		"broken":  &mockSource{name: "broken", err: fetchErr},
-		"invalid": &mockSource{name: "invalid", err: errors.New("invalid configuration")},
+		"broken":     &mockSource{name: "broken", err: fetchErr},
+		"broken;dev": &mockSource{name: "broken;dev", err: fetchErr},
+		"invalid":    &mockSource{name: "invalid", err: errors.New("invalid configuration")},
 	}, store, 0, &config.RuntimeConfig{})
 	srv := NewWithManager(sm, "")
 
@@ -63,6 +64,9 @@ func TestAgentSourceHTTPStatus(t *testing.T) {
 		{"tool count unavailable", http.MethodGet, "/api/agents/broken/root/tools/count", http.StatusBadGateway},
 		{"run missing", http.MethodPost, "/api/sessions/" + sess.ID + "/agent/missing", http.StatusNotFound},
 		{"run unavailable", http.MethodPost, "/api/sessions/" + sess.ID + "/agent/broken", http.StatusBadGateway},
+		{"config escaped ID", http.MethodGet, "/api/agents/broken%3Bdev", http.StatusBadGateway},
+		{"tool count escaped ID", http.MethodGet, "/api/agents/broken%3Bdev/root/tools/count", http.StatusBadGateway},
+		{"run escaped ID", http.MethodPost, "/api/sessions/" + sess.ID + "/agent/broken%3Bdev", http.StatusBadGateway},
 		{"config invalid", http.MethodGet, "/api/agents/invalid", http.StatusInternalServerError},
 		{"tool count invalid", http.MethodGet, "/api/agents/invalid/root/tools/count", http.StatusInternalServerError},
 		{"run invalid", http.MethodPost, "/api/sessions/" + sess.ID + "/agent/invalid", http.StatusInternalServerError},

@@ -110,7 +110,7 @@ func makeJudgedRuntime(
 	var err error
 	rt, err = NewLocalRuntime(t.Context(), tm, WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		if in == nil || in.HookEventName != hooks.EventPreToolUse {
 			return nil, nil
 		}
@@ -283,7 +283,7 @@ func TestPreToolUseHook_ReceivesAgentName(t *testing.T) {
 	require.NoError(t, err)
 
 	var gotAgentName string
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(hookName, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		if in != nil && in.HookEventName == hooks.EventPreToolUse {
 			gotAgentName = in.AgentName
 		}
@@ -311,10 +311,10 @@ func TestPreToolUseHookPipelinePreservesUnchangedArguments(t *testing.T) {
 	}))
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithSessionCompaction(false), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("rewrite", func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("rewrite", func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{UpdatedInput: map[string]any{"cmd": "rewritten"}}}, nil
 	}))
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin("approve", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin("approve", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		assert.Equal(t, map[string]any{"cmd": "rewritten", "cwd": "work"}, in.ToolInput)
 		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
 			PermissionDecision: hooks.DecisionAllow,

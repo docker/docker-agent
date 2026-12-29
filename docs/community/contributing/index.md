@@ -45,7 +45,7 @@ export ANTHROPIC_API_KEY=your_key_here
 | `task build`       | Build the binary to `./bin/docker-agent`        |
 | `task build-debug` | Build the binary with DWARF debug symbols       |
 | `task quick`       | Run lint and tests on changed Go packages only  |
-| `task test`        | Run all tests (clears API keys for determinism) |
+| `task test`        | Run all tests (clears API keys and proxies for determinism) |
 | `task lint`        | Run golangci-lint, custom checks, and module tidiness checks |
 | `task format`      | Format code                                     |
 | `task dev`         | Run lint, test, and build sequentially          |
@@ -62,15 +62,15 @@ adding a built-in provider; see [provider definitions](../../providers/custom/in
 
 ### Compatible providers
 
-For a built-in provider using an existing API, start with the embedded
-[provider catalog](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/providers.json).
-Choose a canonical provider ID (the models.dev ID where available), API type,
-endpoint, credentials and default model as appropriate. The
+For a built-in provider using an existing API, add a `<name>.json` file under
+the embedded [provider catalog](https://github.com/docker/docker-agent/tree/main/pkg/model/provider/catalog/providers)
+directory. Choose a canonical provider ID (the models.dev ID where available),
+API type, endpoint, credentials and default model as appropriate. The
 [catalog type](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog/catalog.go)
 documents the metadata and selection rules; use behavior flags only when they
-apply to the provider. Catalog order affects automatic provider selection. Check
-the [models.dev ID tests](https://github.com/docker/docker-agent/blob/main/pkg/model/provider/catalog_test.go)
-if the provider is absent from the embedded snapshot.
+apply to the provider. Omit `priority` for new providers (they sort
+alphabetically after prioritized providers), and set `models_dev_absent: true`
+if the provider is not in the embedded models.dev snapshot.
 
 For an OpenAI-compatible provider, `api_type: openai` selects the client.
 Set `api_flavor: openai-compatible` for third-party providers such as Mistral,

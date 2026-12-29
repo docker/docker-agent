@@ -1,6 +1,8 @@
 package chats
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -62,6 +64,56 @@ func (cs *Chats) prompt(m ahptypes.Message) (*session.Message, error) {
 	}
 	parts := append([]chat.MessagePart{{Type: chat.MessagePartTypeText, Text: content}}, docs...)
 	return session.UserMessage(content, parts...), nil
+}
+
+func promptBytes(prompt *session.Message) int64 {
+	// Allow for the message, map entry, and parts even when the payload is empty.
+	const messageOverhead, partOverhead = 512, 256
+	m := &prompt.Message
+	size := int64(messageOverhead) + int64(len(m.Content)) + int64(cap(m.MultiContent))*partOverhead
+	for _, part := range m.MultiContent {
+		if doc := part.Document; doc != nil {
+			size += int64(len(doc.Name)) + int64(len(doc.MimeType)) +
+				int64(len(doc.Source.InlineText)) + int64(cap(doc.Source.InlineData))
+		}
+	}
+	return size
+}
+
+func equalWireMessage(a, b ahptypes.Message) bool {
+	rawA, errA := json.Marshal(a)
+	rawB, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(rawA, rawB)
+}
+
+func equalSessionMessage(a, b *session.Message) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Message.Content == b.Message.Content &&
+		slices.EqualFunc(a.Message.MultiContent, b.Message.MultiContent, equalMessagePart)
+}
+
+func equalMessagePart(a, b chat.MessagePart) bool {
+	return a.Type == b.Type &&
+		a.Text == b.Text &&
+		equalDocument(a.Document, b.Document) &&
+		equalPtr(a.ImageURL, b.ImageURL) &&
+		equalPtr(a.File, b.File)
+}
+
+func equalDocument(a, b *chat.Document) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Name == b.Name &&
+		a.MimeType == b.MimeType &&
+		a.Size == b.Size &&
+		a.Source.InlineText == b.Source.InlineText &&
+		bytes.Equal(a.Source.InlineData, b.Source.InlineData) &&
+		a.Source.ArtifactPath == b.Source.ArtifactPath &&
+		a.Source.ArtifactRoot == b.Source.ArtifactRoot &&
+		a.Source.ArtifactOwnerSessionID == b.Source.ArtifactOwnerSessionID
 }
 
 // document validates attached content as a chat document; a note on what

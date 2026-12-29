@@ -34,7 +34,8 @@ func (w *backgroundWorktree) prompt() worktreePrompt {
 
 // prepareBackgroundWorktree creates a background task's isolated checkout,
 // and the runtime the task runs on there, with a team of its own.
-func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params agenttool.RunParams) (*backgroundWorktree, *LocalRuntime, error) {
+func (d *delegationRunner) prepareBackgroundWorktree(ctx context.Context, params agenttool.RunParams) (*backgroundWorktree, *LocalRuntime, error) {
+	r := d.rt
 	ctx = tools.WithoutInteractivePrompts(ctx)
 	target, err := r.team.Agent(params.AgentName)
 	if err != nil {
@@ -51,7 +52,7 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating background worktree: %w", err)
 	}
-	wt, err := worktree.Create(ctx, dir, "agent-"+uuid.NewV4().String(), worktree.WithRoot(r.worktreeRoot))
+	wt, err := worktree.Create(ctx, dir, "agent-"+uuid.NewV4().String(), worktree.WithRoot(d.worktreeRoot))
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating background worktree: %w", err)
 	}
@@ -66,7 +67,7 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 		return nil, nil, fmt.Errorf("background worktree retained at %s (branch %s): %w", wt.Dir, wt.Branch, err)
 	}
 	var instructions string
-	if executor := r.hooksExec(target); executor != nil && executor.Has(hooks.EventWorktreeCreate) {
+	if executor := r.hooks.exec(target); executor != nil && executor.Has(hooks.EventWorktreeCreate) {
 		result, err := executor.ForWorkingDir(wt.Dir).Dispatch(ctx, hooks.EventWorktreeCreate, &hooks.Input{
 			AgentName: params.AgentName, Cwd: wt.Dir, ParentSessionID: params.ParentSession.ID,
 			WorktreePath: wt.Dir, WorktreeBranch: wt.Branch, WorktreeSourceDir: wt.SourceDir,
@@ -95,7 +96,7 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 		agent.WithCache(nil)(a)
 	}
 	// Nobody answers an isolated task's questions; it refuses nested tasks.
-	isolated, err := r.deriveBackground(ctx, isolatedTeam, params.AgentName,
+	isolated, err := d.deriveBackground(ctx, isolatedTeam, params.AgentName,
 		WithWorkingDir(wt.Dir), WithNonInteractive(true))
 	if err != nil {
 		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
@@ -105,8 +106,8 @@ func (r *LocalRuntime) prepareBackgroundWorktree(ctx context.Context, params age
 		}
 		return fail(err)
 	}
-	isolated.isolatedWorktree = true
+	isolated.delegation.isolatedWorktree = true
 	workspace := &backgroundWorktree{tree: wt, instructions: instructions}
-	isolated.worktreePrompt = workspace.prompt()
+	isolated.delegation.worktreePrompt = workspace.prompt()
 	return workspace, isolated, nil
 }

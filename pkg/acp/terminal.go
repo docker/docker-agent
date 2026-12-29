@@ -23,7 +23,7 @@ type terminalManager struct {
 	sid        acp.SessionId
 	mu         sync.Mutex
 	active     map[*terminalOperation]struct{}
-	unreleased map[string]error
+	unreleased map[acp.TerminalId]error
 	uncertain  error
 	closing    bool
 	pending    sync.WaitGroup
@@ -32,11 +32,11 @@ type terminalManager struct {
 type terminalOperation struct {
 	manager *terminalManager
 	cancel  context.CancelFunc
-	id      string
+	id      acp.TerminalId
 }
 
 func newTerminalManager(conn *acp.AgentSideConnection, sid string) *terminalManager {
-	return &terminalManager{conn: conn, sid: acp.SessionId(sid), active: make(map[*terminalOperation]struct{}), unreleased: make(map[string]error)}
+	return &terminalManager{conn: conn, sid: acp.SessionId(sid), active: make(map[*terminalOperation]struct{}), unreleased: make(map[acp.TerminalId]error)}
 }
 
 func (m *terminalManager) acquire(ctx context.Context) (context.Context, *terminalOperation, error) {
@@ -123,7 +123,7 @@ func (op *terminalOperation) release(ctx context.Context) error {
 	return op.manager.release(ctx, op.id)
 }
 
-func (m *terminalManager) release(ctx context.Context, id string) error {
+func (m *terminalManager) release(ctx context.Context, id acp.TerminalId) error {
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), terminalCleanupBudget)
 	defer cancel()
 	_, err := m.conn.ReleaseTerminal(cleanup, acp.ReleaseTerminalRequest{Meta: traceMeta(cleanup, nil), SessionId: m.sid, TerminalId: id})
@@ -163,7 +163,7 @@ func (m *terminalManager) cleanup(ctx context.Context) error {
 	m.pending.Wait()
 	// Operations have relinquished ownership; only this final sweep can release now.
 	m.mu.Lock()
-	ids := make([]string, 0, len(m.unreleased))
+	ids := make([]acp.TerminalId, 0, len(m.unreleased))
 	for id := range m.unreleased {
 		ids = append(ids, id)
 	}

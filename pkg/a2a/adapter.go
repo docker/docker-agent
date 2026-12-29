@@ -83,10 +83,7 @@ func runDockerAgent(ctx agent.InvocationContext, t *team.Team, agentName string,
 		case err == nil:
 			sess = existing
 			// Reapply agent configuration; tool/history limits are not persisted.
-			session.WithMaxIterations(a.MaxIterations())(sess)
-			session.WithMaxConsecutiveToolCalls(a.MaxConsecutiveToolCalls())(sess)
-			session.WithMaxOldToolCallTokens(a.MaxOldToolCallTokens())(sess)
-			session.WithMaxToolResultTokens(a.MaxToolResultTokens())(sess)
+			session.WithAgentLimits(a)(sess)
 			sess.AddMessage(session.UserMessage(message))
 			sess.SetSafetyPolicy(servesafety.ResumeCeiling(sess.GetSafetyPolicy(), safety.Policy))
 			sess.NonInteractive = true
@@ -108,10 +105,7 @@ func runDockerAgent(ctx agent.InvocationContext, t *team.Team, agentName string,
 					session.WithID(sessionID),
 					session.WithOrigin("a2a"),
 					session.WithUserMessage(message),
-					session.WithMaxIterations(a.MaxIterations()),
-					session.WithMaxConsecutiveToolCalls(a.MaxConsecutiveToolCalls()),
-					session.WithMaxOldToolCallTokens(a.MaxOldToolCallTokens()),
-					session.WithMaxToolResultTokens(a.MaxToolResultTokens()),
+					session.WithAgentLimits(a),
 					session.WithSafetyPolicy(safety.Policy),
 					session.WithNonInteractive(true),
 					session.WithToolApproval(reg.toolApproval()),
@@ -273,10 +267,18 @@ func pumpEvents(ctx agent.InvocationContext, yield func(*adksession.Event, error
 			return true
 
 		case *runtime.ErrorEvent:
+			// A sub-agent failure is reported to its parent as a tool result.
+			if e.SessionID != "" && e.SessionID != run.sess.ID {
+				continue
+			}
 			yield(nil, fmt.Errorf("%s", e.Error))
 			return false
 
 		case *runtime.StreamStoppedEvent:
+			// Sub-sessions (transfer_task, run_skill) stop before the run does.
+			if e.SessionID != run.sess.ID {
+				continue
+			}
 			if contentBuilder.Len() > 0 {
 				yield(textEvent(false, true, contentBuilder.String()), nil)
 				return false

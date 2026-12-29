@@ -18,7 +18,7 @@ func TestStartupBannerAnimationRootLifecycle(t *testing.T) {
 	ar := animation.NewRuntimeWithScheduler(scheduler)
 	root, _, _ := harnessRoot(t, 120, 40, ar)
 	root.ready = false
-	root.startupBannerAnimation = true
+	root.prefs.startupBannerAnimation = true
 	_, cmd := root.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
 	require.EqualValues(t, 1, ar.ActiveCount())
 	frames := []string{root.View().Content}
@@ -66,7 +66,7 @@ func TestStartupBannerAnimationOnlyFirstEligibleSize(t *testing.T) {
 			ar := animation.NewRuntimeWithScheduler(&rootImmediateScheduler{now: time.Unix(1, 0)})
 			root, _, _ := harnessRoot(t, 120, 40, ar)
 			root.ready = false
-			root.startupBannerAnimation, root.leanMode, root.paneHidden = tc.enabled, tc.lean, tc.hidden
+			root.prefs.startupBannerAnimation, root.leanMode, root.paneHidden = tc.enabled, tc.lean, tc.hidden
 			root.handleWindowResize(tc.width, 40)
 			assert.EqualValues(t, 0, ar.ActiveCount())
 			root.leanMode, root.paneHidden = false, false

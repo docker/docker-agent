@@ -432,7 +432,7 @@ Look for log tags: `[RAG Manager]`, `[Chunked-Embeddings Strategy]`, `[BM25 Stra
 | `database`         | string | —       | Path to local SQLite database                   |
 | `k1`               | float  | `1.5`   | Term frequency saturation (1.2–2.0 recommended) |
 | `b`                | float  | `0.75`  | Length normalization (0–1)                      |
-| `threshold`        | float  | `0.0`   | Minimum BM25 score                              |
+| `threshold`        | float  | `0.0`   | Minimum BM25 score; non-matches never returned  |
 | `limit`            | int    | `5`     | Max results                                     |
 | `chunking.size`    | int    | `1500`  | Chunk size in characters                        |
 | `chunking.overlap` | int    | `75`    | Overlap between chunks                          |

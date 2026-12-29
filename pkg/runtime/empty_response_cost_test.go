@@ -76,7 +76,7 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 			)
 			require.NoError(t, err)
 			var hookInput *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-empty-cost",
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-empty-cost",
 				func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 					snapshot := *in
 					hookInput = &snapshot
@@ -193,7 +193,7 @@ func TestDelegationRetainsOutputAfterBilledEmptyStop(t *testing.T) {
 				require.Empty(t, result.ErrMsg)
 				assert.Equal(t, "task result", result.Result)
 			} else {
-				result, err := rt.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
+				result, err := rt.delegation.runForwarding(t.Context(), parent, rt.resolveSessionAgent(parent), EventSinkFunc(func(Event) {}), delegationRequest{
 					SubSessionConfig:   SubSessionConfig{AgentName: "worker", Task: "do the task", ToolsApproved: true},
 					SwitchCurrentAgent: true,
 				})

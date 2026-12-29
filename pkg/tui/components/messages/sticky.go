@@ -110,7 +110,7 @@ func (m *model) jumpToStickyUserMessage(x, y int) bool {
 		return false
 	}
 	m.userHasScrolled = true
-	m.bottomSlack = 0
+	m.slack.reset()
 	m.setScrollOffset(m.lineOffsets[idx])
 	return true
 }

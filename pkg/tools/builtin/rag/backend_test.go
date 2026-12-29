@@ -71,7 +71,7 @@ func TestBackendQuery(t *testing.T) {
 	assert.Equal(t, "needle", b.query)
 	var results []queryResult
 	require.NoError(t, json.Unmarshal([]byte(result.Output), &results))
-	require.Len(t, results, 10)
+	require.Len(t, results, 12, "the backend already applies the limit")
 	assert.Equal(t, "11.txt", results[0].SourcePath)
 	assert.Equal(t, "content 11", results[0].Content)
 	assert.Equal(t, 11, results[0].ChunkIndex)

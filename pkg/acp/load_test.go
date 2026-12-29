@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -92,7 +94,8 @@ func TestLoadReplaysHistoryWithoutExecution(t *testing.T) {
 	assert.NotEqual(t, updates[3].ToolCall.ToolCallId, updates[5].ToolCall.ToolCallId)
 	assert.Equal(t, updates[5].ToolCall.ToolCallId, updates[6].ToolCallUpdate.ToolCallId)
 	assert.Equal(t, updates[3].ToolCall.ToolCallId, updates[7].ToolCallUpdate.ToolCallId)
-	assert.Equal(t, "transformed output", updates[7].ToolCallUpdate.Content[0].Content.Content.Text.Text)
+	toolContent, _ := updates[7].ToolCallUpdate.Content.Value()
+	assert.Equal(t, "transformed output", toolContent[0].Content.Content.Text.Text)
 	require.NotNil(t, updates[8].AvailableCommandsUpdate)
 	wire := strings.Join(out.lines(), "\n")
 	for _, hidden := range []string{"hidden user", "hidden instructions", "hidden child prompt", "private signature", "raw secret", "internal summary", "in_progress", "pending"} {
@@ -782,4 +785,150 @@ func TestLoadColdReplayFailureClosesCandidate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, a.sessions)
 	assert.Equal(t, int32(1), ts.stops.Load())
+}
+
+func TestLoadReorderedRoots(t *testing.T) {
+	t.Parallel()
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, oldRoot, web, docs := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			a, s := newResumeFixture(t, api, oldRoot)
+			s.sess.AddMessage(session.UserMessage("saved history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold load must stay anchored on saved directory")
+					return loaded, nil
+				}
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{api, docs, web},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			require.NoError(t, err)
+			updates := replayUpdates(t, out, s.id)
+			require.NotEmpty(t, updates)
+			assert.Equal(t, "saved history", updates[0].UserMessageChunk.Content.Text.Text)
+
+			current := a.sessions[s.id]
+			require.NotNil(t, current)
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web, docs}, roots)
+
+			realAPI, err := filepath.EvalSymlinks(api)
+			require.NoError(t, err)
+			relResolved, err := a.resolveSessionPath(s.id, "note.txt")
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(realAPI, "note.txt"), relResolved)
+			for _, allowed := range []string{api, web, docs} {
+				_, err := a.resolveSessionPath(s.id, filepath.Join(allowed, "file.txt"))
+				require.NoError(t, err)
+			}
+			_, err = a.resolveSessionPath(s.id, filepath.Join(oldRoot, "file.txt"))
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestLoadReorderedRootsAlias(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink privileges vary on Windows")
+	}
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, web := t.TempDir(), t.TempDir()
+			alias := filepath.Join(t.TempDir(), "api-alias")
+			require.NoError(t, os.Symlink(api, alias))
+			a, s := newResumeFixture(t, api)
+			s.sess.AddMessage(session.UserMessage("alias history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+				loaded, _ := loadedLifecycleTeam(t)
+				a.loadTeam = func(_ context.Context, workingDir string) (*teamloader.LoadResult, error) {
+					assert.Equal(t, api, workingDir, "cold load must retain saved spelling")
+					return loaded, nil
+				}
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{alias},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			require.NoError(t, err)
+			updates := replayUpdates(t, out, s.id)
+			require.NotEmpty(t, updates)
+			assert.Equal(t, "alias history", updates[0].UserMessageChunk.Content.Text.Text)
+			current := a.sessions[s.id]
+			cwd, roots := current.workspaceSnapshot()
+			assert.Equal(t, api, cwd)
+			assert.Equal(t, api, current.sess.WorkingDir)
+			assert.Equal(t, []string{web}, roots)
+		})
+	}
+}
+
+func TestLoadRejectsReorderedListMissingAnchorBeforeReplay(t *testing.T) {
+	t.Parallel()
+	for _, cold := range []bool{false, true} {
+		name := "warm"
+		if cold {
+			name = "cold"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			api, oldRoot, web, docs := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+			a, s := newResumeFixture(t, api, oldRoot)
+			s.sess.AddMessage(session.UserMessage("saved history"))
+			out := &captureWriter{}
+			captureReplay(t, a, out)
+			if cold {
+				_, err := a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+				require.NoError(t, err)
+				<-s.close(t.Context())
+			}
+			_, err := a.LoadSession(t.Context(), acpsdk.LoadSessionRequest{
+				SessionId:             acpsdk.SessionId(s.id),
+				Cwd:                   web,
+				AdditionalDirectories: []string{docs},
+				McpServers:            []acpsdk.McpServer{},
+			})
+			var rpcErr *acpsdk.RequestError
+			require.ErrorAs(t, err, &rpcErr)
+			assert.Equal(t, -32602, rpcErr.Code)
+			require.ErrorContains(t, err, "must match")
+			assert.Empty(t, out.lines(), "rejected load must not emit replay notifications")
+			_, roots := s.workspaceSnapshot()
+			assert.Equal(t, []string{oldRoot}, roots)
+			if cold {
+				assert.Empty(t, a.sessions)
+			} else {
+				assert.Same(t, s, a.sessions[s.id])
+			}
+		})
+	}
 }
