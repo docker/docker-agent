@@ -78,6 +78,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | CloudGPU       | [`cloudgpu`](../cloudgpu/index.md) | `CLOUDGPU_API_KEY`                  |
 | Obscurify.ai   | [`obscurify`](../obscurify/index.md) | `OBSCURIFY_API_KEY`                 |
 | HopBase        | [`hopbase`](../hopbase/index.md) | `HOPBASE_API_KEY`                   |
+| SparkRay       | [`sparkray`](../sparkray/index.md) | `SPARKRAY_API_KEY`                  |
 | Straitly       | [`straitly`](../straitly/index.md) | `STRAITLY_API_KEY`                  |
 | Morse          | [`morse`](../morse/index.md) | `MORSE_API_KEY`                     |
 | UncensoredLabs | [`uncensoredlabs`](../uncensoredlabs/index.md) | `UNCENSOREDLABS_API_KEY` |

@@ -236,6 +236,7 @@ remote MCP endpoints.
 | [`cloudgpu.yaml`](cloudgpu.yaml) | CloudGPU OpenAI-compatible provider (`cloudgpu`). |
 | [`obscurify.yaml`](obscurify.yaml) | Obscurify.ai multi-model provider (`obscurify`). |
 | [`hopbase.yaml`](hopbase.yaml) | HopBase multi-model gateway (`hopbase`). |
+| [`sparkray.yaml`](sparkray.yaml) | SparkRay OpenAI-compatible multi-model API (`sparkray`). |
 | [`straitly.yaml`](straitly.yaml) | Straitly multi-model gateway (`straitly`). |
 | [`morse.yaml`](morse.yaml) | Morse open-weight model provider (`morse`). |
 | [`uncensoredlabs.yaml`](uncensoredlabs.yaml) | UncensoredLabs standard and abliterated model provider (`uncensoredlabs`). |
