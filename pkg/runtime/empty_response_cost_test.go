@@ -13,6 +13,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -134,8 +135,8 @@ func TestEmptyResponseRetainsUsage(t *testing.T) {
 				assert.InDelta(t, wantCost, s.TotalCost(), 1e-9)
 				assert.Equal(t, tt.unpriced, messages[1].Message.Unpriced)
 				assert.Equal(t, tt.unpriced, s.HasUnpricedUsage())
-				for _, prompt := range s.GetMessages(root) {
-					assert.NotEqual(t, chat.MessageRoleAssistant, prompt.Role, "empty responses must never be replayed to providers")
+				for _, msg := range prompt.Messages(s, root) {
+					assert.NotEqual(t, chat.MessageRoleAssistant, msg.Role, "empty responses must never be replayed to providers")
 				}
 			}
 			summaries, err := reopened.GetSessionSummaries(t.Context())

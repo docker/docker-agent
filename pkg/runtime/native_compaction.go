@@ -19,6 +19,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/contracts"
 	"github.com/docker/docker-agent/pkg/model/provider/providerutil"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/runtime/pricing"
 	"github.com/docker/docker-agent/pkg/session"
@@ -89,7 +90,8 @@ func (c *compactionCoordinator) compactNatively(ctx context.Context, sess *sessi
 	if err := c.deps.hooks.checkStoredPromptFiles(ctx, sess, a, instructions); err != nil {
 		return nil, err
 	}
-	messages, itemCount := sess.GetMessagesWithInstructionContext(a, instructions)
+	built := prompt.Build(sess, a, prompt.WithInstructionContext(instructions))
+	messages, itemCount := built.Messages, built.ItemCount
 	if !slices.ContainsFunc(messages, func(m chat.Message) bool { return m.Role != chat.MessageRoleSystem }) {
 		slog.WarnContext(ctx, "Compaction skipped: no conversation messages to compact", "session_id", sess.ID)
 		return nil, nil
