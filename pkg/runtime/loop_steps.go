@@ -42,6 +42,7 @@ type streamRun struct {
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
 	events            chan Event
+	late              *lateEvents
 	releaseRootStream func()
 	streamID          string
 	sink              EventSink
@@ -118,6 +119,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		liveEntry:         liveEntry,
 		resume:            resume,
 		events:            events,
+		late:              newLateEvents(events),
 		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
@@ -151,10 +153,19 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
-		sr.releaseRootStream,
+		sr.beforeClose,
 	)
 	if crash != nil {
 		panic(crash)
+	}
+}
+
+func (sr *streamRun) beforeClose() {
+	sr.late.close()
+	// Decrement activeRootStreams before closing events so closing the channel
+	// happens-before consumers observe stream completion.
+	if sr.releaseRootStream != nil {
+		sr.releaseRootStream()
 	}
 }
 
@@ -283,10 +294,19 @@ func (sr *streamRun) emitInitialBudget() {
 }
 
 func (sr *streamRun) withHandlerScope(ctx context.Context) context.Context {
+	parent, _ := tools.HandlerScopeFrom(ctx)
 	return tools.WithHandlerScope(ctx, tools.HandlerScope{
 		Elicitation: sr.r.elicitationHandler,
+		// A sign-in may outlive this stream: the nearest open one reports it.
 		OAuthSuccess: func() {
-			sr.sink.Emit(Authorization(tools.ElicitationActionAccept, sr.r.resolveSessionAgent(sr.sess).Name()))
+			ev := Authorization(tools.ElicitationActionAccept, sr.r.resolveSessionAgent(sr.sess).Name())
+			switch {
+			case sr.late.send(ev):
+			case parent.OAuthSuccess != nil:
+				parent.OAuthSuccess()
+			default:
+				sr.r.delegation.emitEvent(context.WithoutCancel(ctx), ev)
+			}
 		},
 	})
 }

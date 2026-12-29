@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"log/slog"
+	"sync"
 	"time"
 )
 
@@ -105,6 +106,41 @@ func (s boundedChannelSink) Emit(e Event) {
 	case <-t.C:
 		slog.Warn("dropping event: consumer did not drain within the delivery deadline", "wait", s.wait)
 	}
+}
+
+// lateEvents sends events that may come after their stream has closed.
+type lateEvents struct {
+	events  chan<- Event
+	closing chan struct{}
+	mu      sync.RWMutex // held to send, so that the stream cannot close meanwhile
+	closed  bool
+}
+
+func newLateEvents(events chan<- Event) *lateEvents {
+	return &lateEvents{events: events, closing: make(chan struct{})}
+}
+
+// send reports whether the stream took ev before closing.
+func (l *lateEvents) send(ev Event) bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return false
+	}
+	select {
+	case l.events <- ev:
+		return true
+	case <-l.closing:
+		return false
+	}
+}
+
+// close releases pending sends; the stream may close once it returns.
+func (l *lateEvents) close() {
+	close(l.closing)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.closed = true
 }
 
 // EventSinkFunc adapts a plain function into an [EventSink], following

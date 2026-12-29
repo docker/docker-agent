@@ -320,6 +320,7 @@ func (s *signInExtra) Start(ctx context.Context) error {
 	s.starts.Add(1)
 	select {
 	case <-s.authorized:
+		tools.NotifyScopedOAuthSuccess(ctx)
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
@@ -430,9 +431,21 @@ func TestRunSkillSignInOutlivesToolBatch(t *testing.T) {
 				require.NoError(t, err)
 				t.Cleanup(func() { require.NoError(t, r.Close()) })
 
-				for range r.RunStream(ctx, session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))) {
+				var background []Event
+				r.OnBackgroundEvent(func(ev Event) { background = append(background, ev) })
+				authorized := 0
+				for ev := range r.RunStream(ctx, session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))) {
+					if _, ok := ev.(*AuthorizationEvent); ok {
+						authorized++
+					}
 				}
 
+				wantAuthorized := 1
+				if tc.cancel {
+					wantAuthorized = 0
+				}
+				assert.Equal(t, wantAuthorized, authorized, "the open parent stream must report the sign-in")
+				assert.Empty(t, background)
 				assert.True(t, pending, "the end of the batch must not abort the sign-in")
 				assert.Equal(t, !tc.cancel, started)
 				assert.False(t, inFlight, "the sign-in must end once authorized or canceled")
@@ -455,5 +468,21 @@ func TestOutliveBatchFollowsRealCancellation(t *testing.T) {
 		cancel(cause)
 		synctest.Wait()
 		require.ErrorIs(t, context.Cause(out), cause)
+	})
+}
+
+func TestLateEventsReleasesPendingSendOnClose(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		events := make(chan Event)
+		late := newLateEvents(events)
+		sent := make(chan bool, 1)
+		go func() { sent <- late.send(Warning("late", "root")) }()
+		synctest.Wait()
+
+		late.close()
+		close(events)
+		assert.False(t, <-sent, "nobody read the event")
+		assert.False(t, late.send(Warning("later", "root")))
 	})
 }
