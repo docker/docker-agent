@@ -28,7 +28,10 @@ agents:
     model: openai/gpt-4o
     instruction: test
 `
-	loaded, err := LoadWithConfig(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}}, withTestProviderRegistry(WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
+	loaded, err := LoadWithConfig(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{
+		Config:                 config.Config{WorkingDir: t.TempDir()},
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}, withTestProviderRegistry(WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
 		return config.NewBytesSource("child.yaml", []byte(child)), nil
 	}))...)
 	require.NoError(t, err)
