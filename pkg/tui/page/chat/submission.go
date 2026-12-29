@@ -87,26 +87,13 @@ func (g *interruptGuard) onPress(now time.Time) interruptDecision {
 	}
 }
 
-func (p *chatPage) resetStreamState() {
-	p.streamDepth = 0
-	p.agentStack = nil
-	p.sessionStreams.Reset()
-	p.contentIdentity.Reset()
-}
-
 // cancelStream cancels the current stream and cleans up associated state
 func (p *chatPage) cancelStream(showCancelMessage bool) tea.Cmd {
-	if p.msgCancel == nil {
+	if !p.run.cancel() {
 		return nil
 	}
 
-	p.msgCancel()
-	if p.onRunCancel != nil {
-		p.onRunCancel()
-	}
-	p.msgCancel = nil
-	p.streamCancelled = true
-	p.resetStreamState()
+	p.stream.markCancelled()
 	p.setPendingResponse(false)
 	// Send StreamCancelledMsg to all components to handle cleanup
 	return tea.Batch(
@@ -188,14 +175,14 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
-	if msg.BypassQueue || isBangCommand(msg.Content) || !p.working {
+	if msg.BypassQueue || isBangCommand(msg.Content) || !p.run.isWorking() {
 		cmd := p.processMessage(msg)
 		return p, cmd
 	}
 
 	// Alt+Enter explicitly requests a separate end-of-turn follow-up. When the
 	// agent is idle there is no active turn to follow, so process it normally.
-	if msg.FollowUp && p.working && p.app != nil {
+	if msg.FollowUp && p.run.isWorking() && p.app != nil {
 		cmd := p.tabLocal(p.followUpMessage(msg))
 		return p, cmd
 	}
@@ -244,7 +231,7 @@ func (p *chatPage) handleInlineEditCommitted(msg messages.InlineEditCommittedMsg
 	}
 
 	var cancelCmd tea.Cmd
-	if p.msgCancel != nil {
+	if p.run.hasCancel() {
 		cancelCmd = p.cancelStream(false)
 	}
 
@@ -358,29 +345,21 @@ func (p *chatPage) processMessage(msg msgtypes.SendMsg) tea.Cmd {
 	}
 
 	if isBangCommand(msg.Content) {
-		if id := p.app.RunBangCommand(p.ctx(), msg.Content[1:]); id != "" {
-			if p.shellCommands == nil {
-				p.shellCommands = make(map[string]bool)
-			}
-			p.shellCommands[id] = true
-		}
+		p.run.startShellCommand(p.app.RunBangCommand(p.ctx(), msg.Content[1:]))
 		return p.messages.ScrollToBottom()
 	}
 
-	if p.msgCancel != nil {
-		p.msgCancel()
-	}
+	p.run.cancelDetached()
 
-	p.resetStreamState()
+	p.stream.reset()
 	p.sidebar.ResetStreamTracking()
 
 	ctx, cancel := context.WithCancel(p.ctx())
 	ctx = runtime.WithRecall(p.app.BeginOperation(ctx), msg.Recall)
-	p.msgCancel = cancel
 
 	// Start working state immediately to show the user something is happening.
 	// This provides visual feedback while the runtime loads tools and prepares the stream.
-	p.startedRun()
+	p.run.begin(cancel, time.Now())
 	spinnerCmd := p.setWorking(true)
 	// Check if this is an agent command that needs resolution
 	// If so, show a loading message with the command description
@@ -414,24 +393,21 @@ func (p *chatPage) handleRetry() (layout.Model, tea.Cmd) {
 	}
 
 	// Ignore retry requests while a turn is already in flight.
-	if p.working {
+	if p.run.isWorking() {
 		return p, nil
 	}
 
-	if p.msgCancel != nil {
-		p.msgCancel()
-	}
+	p.run.cancelDetached()
 
-	p.resetStreamState()
+	p.stream.reset()
 	p.sidebar.ResetStreamTracking()
 
-	var ctx context.Context
-	ctx, p.msgCancel = context.WithCancel(p.ctx())
+	ctx, cancel := context.WithCancel(p.ctx())
 	ctx = p.app.BeginOperation(ctx)
 
-	p.startedRun()
+	p.run.begin(cancel, time.Now())
 	spinnerCmd := p.setWorking(true)
-	p.app.Retry(ctx, p.msgCancel)
+	p.app.Retry(ctx, cancel)
 
 	return p, tea.Batch(p.messages.ScrollToBottom(), spinnerCmd)
 }
@@ -441,11 +417,10 @@ func (p *chatPage) CompactSession(additionalPrompt string) tea.Cmd {
 	// Cancel any active stream without showing cancellation message
 	cancelCmd := p.cancelStream(false)
 
-	var ctx context.Context
-	ctx, p.msgCancel = context.WithCancel(p.ctx())
+	ctx, cancel := context.WithCancel(p.ctx())
 	ctx = p.app.BeginOperation(ctx)
-	p.startedRun()
-	p.app.CompactSession(ctx, p.msgCancel, additionalPrompt)
+	p.run.begin(cancel, time.Now())
+	p.app.CompactSession(ctx, cancel, additionalPrompt)
 
 	return tea.Batch(
 		cancelCmd,

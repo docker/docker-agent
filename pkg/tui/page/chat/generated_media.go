@@ -61,16 +61,16 @@ func (p *chatPage) handleMessageAdded(msg *runtime.MessageAddedEvent) tea.Cmd {
 		// remote runtime carry only IDs. Nothing to resolve or render.
 		return nil
 	}
-	if p.streamCancelled || msg.Message.Message.Role != chat.MessageRoleAssistant {
+	if p.stream.isCancelled() || msg.Message.Message.Role != chat.MessageRoleAssistant {
 		return nil
 	}
 	if msg.Message.Implicit {
 		return nil
 	}
 	sessionID := p.contentSession(msg.SessionID)
-	identity := p.contentIdentity.ResolveStream(sessionID, msg.StreamID, msg.Message.Message.MessageID)
+	identity := p.stream.resolveContent(sessionID, msg.StreamID, msg.Message.Message.MessageID)
 	if msg.Message.Message.Content != "" {
-		defer p.contentIdentity.FinishReply(sessionID, msg.StreamID)
+		defer p.stream.finishReply(sessionID, msg.StreamID)
 	}
 	agentName := msg.Message.AgentName
 	if agentName == "" {
