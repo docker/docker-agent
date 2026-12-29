@@ -47,13 +47,9 @@ type activeRuntimes struct {
 	session  *session.Session        // The actual session object used by the runtime
 	titleGen *sessiontitle.Generator // Title generator (includes fallback models)
 
-	snapshotBoundary sync.Mutex // Separates idle snapshot ownership from live turn state.
-	streaming        sync.Mutex // Held while a RunStream is in progress; serialises concurrent requests
-	modelSwitch      sync.Mutex // Serialises model changes with manager-owned session persistence
-	titleMu          sync.Mutex // Guards in-flight automatic title job state
-	titleJobID       uint64
-	titleJobCancel   context.CancelFunc
-	titleJobInitial  bool
+	snapshotBoundary sync.Mutex  // Separates idle snapshot ownership from live turn state.
+	streaming        sync.Mutex  // Held while a RunStream is in progress; serialises concurrent requests
+	modelSwitch      sync.Mutex  // Serialises model changes with manager-owned session persistence
 	deleting         atomic.Bool // Set before deletion waits for an in-flight model transaction
 	deleted          atomic.Bool // Set once DeleteSession removes the store row; never cleared
 	closing          atomic.Bool // Set when the owning view detached; the entry stays registered until the stream releases streaming (see RuntimeAttachment.Detach).
@@ -112,45 +108,6 @@ func (rs *activeRuntimes) recordClearedModel(agent string) {
 		rs.clearedModels = make(map[string]struct{})
 	}
 	rs.clearedModels[agent] = struct{}{}
-}
-
-func (rs *activeRuntimes) startTitleJob(parentCtx context.Context, isInitial bool) (context.Context, uint64, bool) {
-	rs.titleMu.Lock()
-	defer rs.titleMu.Unlock()
-	if rs.titleJobCancel != nil {
-		return nil, 0, false
-	}
-	rs.titleJobID++
-	jobCtx, cancel := context.WithCancel(parentCtx)
-	rs.titleJobCancel = cancel
-	rs.titleJobInitial = isInitial
-	return jobCtx, rs.titleJobID, true
-}
-
-func (rs *activeRuntimes) finishTitleJob(jobID uint64) {
-	rs.titleMu.Lock()
-	defer rs.titleMu.Unlock()
-	if rs.titleJobID == jobID {
-		rs.titleJobCancel = nil
-		rs.titleJobInitial = false
-	}
-}
-
-func (rs *activeRuntimes) cancelTitleJob() {
-	rs.titleMu.Lock()
-	cancel := rs.titleJobCancel
-	rs.titleJobCancel = nil
-	rs.titleJobInitial = false
-	rs.titleMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-}
-
-func (rs *activeRuntimes) hasInitialTitleJob() bool {
-	rs.titleMu.Lock()
-	defer rs.titleMu.Unlock()
-	return rs.titleJobCancel != nil && rs.titleJobInitial
 }
 
 // SessionManager manages sessions for the HTTP API server and the --listen
@@ -251,6 +208,8 @@ type SessionManager struct {
 	// caller-supplied Idempotency-Key, so a retried request that already
 	// landed is not delivered twice. Created lazily per session.
 	followUpKeys *concurrent.Map[string, *idempotencyCache]
+
+	titleJobs sessiontitle.Coordinator
 }
 
 // EventSource pushes session events to send for the lifetime of ctx. The
@@ -661,10 +620,16 @@ func (sm *SessionManager) AttachRuntimeAfter(ctx context.Context, sessionID stri
 			rs.awaitingDelete = deleteWait
 			waitAsync = true
 		case prev.modelSwitch.TryLock():
-			if prev.deleted.Load() || rs.deleted.Load() {
+			switch {
+			case prev.deleted.Load() || rs.deleted.Load():
 				prev.modelSwitch.Unlock()
 				sm.clearDeletedReplacementLocked(sessionID, rs)
-			} else {
+			case sm.titleJobs.HasOwner(sessionID, prev):
+				// Drain prev's title job asynchronously so AttachRuntimeAfter never
+				// blocks sm.mux or the caller on title-store I/O.
+				prev.modelSwitch.Unlock()
+				waitAsync = true
+			default:
 				// The lock is free, so a write that committed before
 				// handoffWaiting is already on prev.session. Inherit it
 				// before returning: an idle replacement must detach inline.
@@ -737,6 +702,7 @@ func (sm *SessionManager) handoffReplacement(ctx context.Context, sessionID stri
 		return
 	}
 	prev.modelSwitch.Lock()
+	sm.titleJobs.CancelOwner(sessionID, prev)
 	if prev.deleted.Load() || rs.deleted.Load() {
 		prev.modelSwitch.Unlock()
 		sm.tearDownDeletedReplacement(sessionID, rs)
@@ -935,7 +901,6 @@ func (a *RuntimeAttachment) Detach() {
 	if a.rs.cancel != nil {
 		a.rs.cancel()
 	}
-	a.rs.cancelTitleJob()
 	if setter, ok := a.rs.runtime.(recallHandlerSetter); ok {
 		setter.SetRecallHandler(nil)
 	}
@@ -943,6 +908,8 @@ func (a *RuntimeAttachment) Detach() {
 	sm.followUpKeys.Delete(a.sessionID)
 	sm.detachEventLog(a.sessionID)
 	sm.mux.Unlock()
+
+	sm.titleJobs.CancelOwner(a.sessionID, a.rs)
 
 	// With no stream in progress the attachment is gone right away; otherwise the
 	// stream's Unlock finishes the detach once the guard is released.
@@ -1572,6 +1539,7 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 		}
 		sm.finishSessionDeletion(ctx, sess.ID, nil, trackStopped)
 		sm.mux.Unlock()
+		sm.titleJobs.Cancel(sess.ID)
 		return nil
 	}
 	sessionRuntime.deleting.Store(true)
@@ -1616,13 +1584,14 @@ func (sm *SessionManager) deleteSession(ctx context.Context, sessionID string, t
 	}
 
 	sm.mux.Lock()
-	defer sm.mux.Unlock()
 	sm.finishSessionDeletion(ctx, sess.ID, sessionRuntime, trackStopped)
 	sessionRuntime.deleteInFlight--
 	if sessionRuntime.deleteDone != nil {
 		close(sessionRuntime.deleteDone)
 		sessionRuntime.deleteDone = nil
 	}
+	sm.mux.Unlock()
+	sm.titleJobs.Cancel(sess.ID)
 	return nil
 }
 
@@ -1655,7 +1624,6 @@ func (sm *SessionManager) finishSessionDeletion(ctx context.Context, sessionID s
 		if sessionRuntime.cancel != nil {
 			sessionRuntime.cancel()
 		}
-		sessionRuntime.cancelTitleJob()
 		if current, ok := sm.runtimeSessions.Load(sessionID); ok && current == sessionRuntime {
 			sm.runtimeSessions.Delete(sessionID)
 		}
@@ -1939,7 +1907,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 				}
 				if ss, ok := event.(*runtime.StreamStartedEvent); ok && (ss.SessionID == "" || ss.SessionID == sess.ID) {
 					releaseTitle()
-					if !titleStarted && (runtimeSession.done == nil || titleGen != nil) && !runtimeSession.hasInitialTitleJob() && sess.TitleSnapshot() == "" {
+					if !titleStarted && (runtimeSession.done == nil || titleGen != nil) && !sm.titleJobs.HasSpinnerForOwner(sess.ID, runtimeSession) && sess.TitleSnapshot() == "" {
 						event := runtime.SessionTitle(sess.ID, "")
 						sm.appendTitleEvent(runtimeSession, sess.ID, event)
 						if !sendStreamEvent(streamCtx, streamChan, event) {
@@ -1962,9 +1930,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 			}
 		}
 		// Steer and follow-up messages can reach the refinement turn mid-stream.
-		if sess.TitleState().Source == session.TitleSourceAuto {
-			sm.startAutoTitle(ctx, runtimeSession, sess, rootStarted, titleEvents)
-		}
+		sm.titleJobs.StartRefinement(ctx, sess, runtimeSession.titleGen, sm.sessionStore, sm.autoTitleHooks(runtimeSession, sess, rootStarted, titleEvents))
 
 		if err := sm.persistActiveSession(ctx, sessionID, runtimeSession, sess); err != nil {
 			return
@@ -2401,7 +2367,7 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 			return session.TitleState{}, err
 		}
 		committed = func(s *session.Session) { s.MergeTitleState(st) }
-		rt.cancelTitleJob()
+		sm.titleJobs.Cancel(sessionID)
 		sm.appendTitleEvent(rt, sessionID, runtime.SessionTitleVersioned(sessionID, st.Title, st.Version, st.Source))
 		return st, nil
 	}
@@ -2418,72 +2384,69 @@ func (sm *SessionManager) UpdateSessionTitleWithState(ctx context.Context, sessi
 // startAutoTitle starts an eligible title job. API-owned sessions get their
 // replay log now so clients can tail /events while the job runs.
 func (sm *SessionManager) startAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) bool {
-	attempt := sessiontitle.Prepare(sess, rs.titleGen)
-	if attempt == nil {
-		return false
-	}
-	jobCtx, jobID, ok := rs.startTitleJob(context.WithoutCancel(ctx), attempt.Start.Source == session.TitleSourceUnset)
-	if !ok {
-		return false
-	}
-	if rs.done == nil {
-		sm.ensureEventLog(sess.ID)
-	}
-	go sm.runAutoTitle(jobCtx, rs, sess, attempt, jobID, rootStarted, events)
-	return true
+	return sm.titleJobs.StartAuto(ctx, sess, rs.titleGen, sm.sessionStore, sm.autoTitleHooks(rs, sess, rootStarted, events))
 }
 
-func (sm *SessionManager) runAutoTitle(ctx context.Context, rs *activeRuntimes, sess *session.Session,
-	attempt *sessiontitle.Attempt, jobID uint64, rootStarted <-chan struct{}, events chan<- runtime.Event,
-) {
-	defer rs.finishTitleJob(jobID)
-	// Retire the job first: a turn starting after the event must not see it running.
+func (sm *SessionManager) autoTitleHooks(rs *activeRuntimes, sess *session.Session, rootStarted <-chan struct{}, events chan<- runtime.Event) sessiontitle.Hooks {
 	publish := func(event runtime.Event) {
-		rs.finishTitleJob(jobID)
 		sm.appendTitleEvent(rs, sess.ID, event)
 		select {
 		case events <- event:
 		default: // No turn stream left to read it; the replay log has it.
 		}
 	}
-	claim, title := attempt.Generate(ctx, sess, sm.sessionStore)
-	if sm.beforePersistActiveSession != nil {
-		sm.beforePersistActiveSession()
-	}
-
-	rs.modelSwitch.Lock()
-	if ctx.Err() != nil || !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
-		rs.modelSwitch.Unlock()
-		return
-	}
-	if strings.TrimSpace(title) != "" {
-		state, applied, err := sess.SaveAutoTitle(ctx, sm.sessionStore, claim, title)
-		if err != nil {
-			slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
-		}
-		if applied && state.Version > claim.Version {
+	return sessiontitle.Hooks{
+		Owner: rs,
+		OnStart: func() {
+			if rs.done == nil {
+				sm.ensureEventLog(sess.ID)
+			}
+		},
+		Persist: func(ctx context.Context, save func() (session.TitleState, bool, error), onCommitted func(session.TitleState) bool, _ func() (session.TitleState, bool)) bool {
+			if sm.beforePersistActiveSession != nil {
+				sm.beforePersistActiveSession()
+			}
+			rs.modelSwitch.Lock()
+			var committed func(*session.Session)
+			defer func() {
+				rs.unlockModelSwitch(committed)
+			}()
+			if ctx.Err() != nil || !sm.runtimeActive(sess.ID, rs) || rs.session != sess {
+				return false
+			}
+			state, applied, err := save()
+			if err != nil {
+				slog.ErrorContext(ctx, "Failed to persist session title", "session_id", sess.ID, "error", err)
+			}
+			if applied {
+				onCommitted(state)
+				committed = func(s *session.Session) { s.MergeTitleState(state) }
+				return sm.runtimeActive(sess.ID, rs)
+			}
+			return true
+		},
+		WaitClear: func(ctx context.Context) bool {
+			// A clear sent before the root stream starts would leave its spinner running.
+			select {
+			case <-rootStarted:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		},
+		Clear: func(ctx context.Context, doClear func() (session.TitleState, bool)) {
+			rs.modelSwitch.Lock()
+			defer rs.modelSwitch.Unlock()
+			if ctx.Err() == nil && sm.runtimeActive(sess.ID, rs) && rs.session == sess && sess.TitleSnapshot() == "" {
+				doClear()
+			}
+		},
+		OnTitle: func(_ context.Context, state session.TitleState) {
 			publish(runtime.SessionTitleVersioned(sess.ID, state.Title, state.Version, state.Source))
-			rs.unlockModelSwitch(func(s *session.Session) { s.MergeTitleState(state) })
-			// The refinement turn may have arrived while this job ran.
-			sm.startAutoTitle(ctx, rs, sess, rootStarted, events)
-			return
-		}
-	}
-	rs.modelSwitch.Unlock()
-
-	if attempt.Start.Source != session.TitleSourceUnset {
-		return
-	}
-	// A clear sent before the root stream starts would leave its spinner running.
-	select {
-	case <-rootStarted:
-	case <-ctx.Done():
-		return
-	}
-	rs.modelSwitch.Lock()
-	defer rs.modelSwitch.Unlock()
-	if ctx.Err() == nil && sm.runtimeActive(sess.ID, rs) && rs.session == sess && sess.TitleSnapshot() == "" {
-		publish(runtime.SessionTitle(sess.ID, ""))
+		},
+		OnClear: func(context.Context) {
+			publish(runtime.SessionTitle(sess.ID, ""))
+		},
 	}
 }
 
