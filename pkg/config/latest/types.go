@@ -2334,6 +2334,9 @@ func (s *RAGStrategyConfig) UnmarshalYAML(unmarshal func(any) error) error {
 
 	// Everything else goes into Params for strategy-specific configuration
 	s.Params = raw
+	if s.isEmbeddingStrategy() {
+		return s.ValidateEmbeddingParams()
+	}
 
 	return nil
 }
@@ -2395,14 +2398,16 @@ func (s *RAGStrategyConfig) UnmarshalJSON(data []byte) error {
 		delete(raw, "chunking")
 	}
 
-	if _, ok := raw["limit"]; ok {
-		// Read the limit from its token, as a float64 rounds large numbers
-		// and some fractions.
-		var tokens map[string]json.RawMessage
+	var tokens map[string]json.RawMessage
+	if _, ok := raw["limit"]; ok || s.isEmbeddingStrategy() {
 		if err := json.Unmarshal(data, &tokens); err != nil {
 			return err
 		}
-		n, err := parseRAGStrategyLimit(tokens["limit"])
+	}
+	if limit, ok := tokens["limit"]; ok {
+		// Read the limit from its token, as a float64 rounds large numbers
+		// and some fractions.
+		n, err := parseRAGStrategyLimit(limit)
 		if err != nil {
 			return err
 		}
@@ -2412,6 +2417,19 @@ func (s *RAGStrategyConfig) UnmarshalJSON(data []byte) error {
 
 	// Everything else goes into Params for strategy-specific configuration
 	s.Params = raw
+	if s.isEmbeddingStrategy() {
+		// Preserve integer literals that cannot be represented exactly as
+		// float64, notably MaxInt. Other values retain normal decoding.
+		for _, name := range embeddingPositiveIntParams {
+			if n, err := strconv.ParseInt(string(tokens[name]), 10, strconv.IntSize); err == nil && n > 0 {
+				f := float64(n)
+				if f >= math.Ldexp(1, strconv.IntSize-1) || int64(f) != n {
+					s.Params[name] = int(n)
+				}
+			}
+		}
+		return s.ValidateEmbeddingParams()
+	}
 
 	return nil
 }

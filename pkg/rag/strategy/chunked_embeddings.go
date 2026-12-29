@@ -16,6 +16,10 @@ import (
 func NewChunkedEmbeddingsFromConfig(ctx context.Context, cfg latest.RAGStrategyConfig, buildCtx BuildContext, events chan<- types.Event) (*Config, error) {
 	const strategyName = "chunked-embeddings"
 
+	if err := cfg.ValidateEmbeddingParams(); err != nil {
+		return nil, err
+	}
+
 	// Extract required parameters
 	modelName := GetParam(cfg.Params, "embedding_model", "")
 	if modelName == "" {

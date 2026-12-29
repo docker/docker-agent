@@ -3,8 +3,10 @@ package latest
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -558,11 +560,54 @@ func (t *Toolset) validate() error {
 	return nil
 }
 
-// validate rejects an invalid RAGConfig. Currently only IndexingTimeout is
-// checked; a negative value would make context.WithTimeout fire immediately.
 func (c *RAGConfig) validate() error {
 	if c.IndexingTimeout != nil && c.IndexingTimeout.Duration < 0 {
 		return errors.New("indexing_timeout must not be negative")
+	}
+	for i, strategy := range c.Strategies {
+		if strategy.isEmbeddingStrategy() {
+			if err := strategy.ValidateEmbeddingParams(); err != nil {
+				return fmt.Errorf("strategies[%d]: %w", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+var embeddingPositiveIntParams = [...]string{"embedding_batch_size", "max_embedding_concurrency", "max_indexing_concurrency"}
+
+func (s RAGStrategyConfig) isEmbeddingStrategy() bool {
+	return s.Type == "chunked-embeddings" || s.Type == "semantic-embeddings"
+}
+
+// ValidateEmbeddingParams rejects batch sizes and concurrency limits that
+// cannot safely be used as positive ints, including for Go SDK callers.
+func (s RAGStrategyConfig) ValidateEmbeddingParams() error {
+	for _, name := range embeddingPositiveIntParams {
+		value := s.Params[name]
+		switch v := value.(type) {
+		case nil:
+			continue // omitted or null uses the strategy's default
+		case int:
+			if v >= 1 {
+				continue
+			}
+		case int64:
+			if v >= 1 && v <= math.MaxInt {
+				continue
+			}
+		case uint64:
+			if v >= 1 && v <= math.MaxInt {
+				continue
+			}
+		case float64:
+			// MaxInt rounds to 2^63 as float64 on 64-bit platforms.
+			// Compare against the exclusive upper bound before conversion.
+			if v >= 1 && v < math.Ldexp(1, strconv.IntSize-1) && math.Trunc(v) == v {
+				continue
+			}
+		}
+		return fmt.Errorf("%s must be an integer of at least 1 and at most %d, got %v (%T)", name, math.MaxInt, value, value)
 	}
 	return nil
 }

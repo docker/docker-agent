@@ -58,6 +58,10 @@ import (
 func NewSemanticEmbeddingsFromConfig(ctx context.Context, cfg latest.RAGStrategyConfig, buildCtx BuildContext, events chan<- types.Event) (*Config, error) {
 	const strategyName = "semantic-embeddings"
 
+	if err := cfg.ValidateEmbeddingParams(); err != nil {
+		return nil, err
+	}
+
 	// Extract required embedding model parameter
 	embeddingModelName := GetParam(cfg.Params, "embedding_model", "")
 	if embeddingModelName == "" {
