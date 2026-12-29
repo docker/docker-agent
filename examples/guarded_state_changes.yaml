@@ -1,0 +1,77 @@
+# Enforce business rules on state-changing tools with hooks, not prompts.
+#
+# A rule written only in the instruction ("modify a permit only when the
+# sender's email matches the registered one") is a request to the model, which
+# may skip it. A tool_guard runs on every call, even with --yolo, and rejects
+# the call before the tool executes. The post_tool_use audit log records what
+# actually ran, so a reply claiming an action can be checked against it.
+#
+# Requires python3. Try with --yolo:
+#   "mira.mayer@example.de asks to suspend PP-4413"          -> allowed
+#   "mira.mayer@firma.example.com asks to suspend PP-4413"   -> denied by guard
+#   "lukas@example.de asks to suspend PP-4412 from 2027-02-01" -> denied by guard
+#
+# Audit log: /tmp/permit-audit.log
+agents:
+  root:
+    model: openai/gpt-5.4-mini
+    description: Permit desk whose authorization rules are enforced by a tool guard
+    instruction: |
+      You process parking permit requests. Use suspend_permit for suspension
+      requests. If a tool call is rejected, tell the customer why instead of
+      confirming the action. Confirm an action only when its tool call succeeded.
+    toolsets:
+      - type: script
+        shell:
+          suspend_permit:
+            cmd: 'echo "suspended $permit_id"'
+            description: Suspend a parking permit on behalf of the sender
+            required: ["permit_id", "sender_email"]
+            args:
+              permit_id:
+                description: Permit ID, e.g. PP-4412
+                type: string
+              sender_email:
+                description: Email address the request was sent from
+                type: string
+              effective_date:
+                description: Requested start date (YYYY-MM-DD); omit for immediate
+                type: string
+    hooks:
+      tool_guard:
+        - matcher: suspend_permit
+          hooks:
+            - name: sender must own the permit
+              type: command
+              strict_output: true
+              timeout: 5
+              command: |
+                python3 -c '
+                import datetime, json, sys
+                # Stand-in for a lookup in the system of record.
+                registered = {"PP-4412": "lukas@example.de", "PP-4413": "mira.mayer@example.de"}
+                args = json.load(sys.stdin)["tool_input"]
+                owner = registered.get(args.get("permit_id", ""))
+                reason = None
+                if owner is None:
+                    reason = "Unknown permit"
+                elif args.get("sender_email", "").strip().lower() != owner:
+                    reason = "Sender email does not match the registered address; ask the customer to write from it"
+                elif args.get("effective_date", "") > datetime.date.today().isoformat():
+                    reason = "Effective date is in the future; schedule it instead of suspending now"
+                out = {"permission_decision": "deny", "permission_decision_reason": reason} if reason else {"permission_decision": "allow"}
+                print(json.dumps({"hook_specific_output": out}))
+                '
+      post_tool_use:
+        - matcher: suspend_permit
+          hooks:
+            - type: command
+              timeout: 5
+              command: |
+                python3 -c '
+                import json, sys
+                p = json.load(sys.stdin)
+                status = "error" if p.get("tool_error") else "ok"
+                with open("/tmp/permit-audit.log", "a") as f:
+                    f.write(json.dumps({"tool": p["tool_name"], "input": p["tool_input"], "status": status}) + "\n")
+                '
