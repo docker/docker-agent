@@ -253,6 +253,7 @@ remote MCP endpoints.
 | [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |
 | [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
 | [`sidehop.yaml`](sidehop.yaml) | Sidehop OpenAI-compatible open-weight and uncensored model API (`sidehop`). |
+| [`gutsverse.yaml`](gutsverse.yaml) | Guts Verse OpenAI-compatible multi-model API gateway (`gutsverse`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |
 | [`grok.yaml`](grok.yaml) | xAI Grok model. |

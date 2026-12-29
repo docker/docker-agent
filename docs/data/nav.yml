@@ -223,6 +223,8 @@
       url: /providers/google/
     - title: Groq
       url: /providers/groq/
+    - title: Guts Verse
+      url: /providers/gutsverse/
     - title: HopBase
       url: /providers/hopbase/
     - title: Hopscotch

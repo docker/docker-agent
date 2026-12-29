@@ -1,0 +1,18 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  gutsverse_model:
+    provider: gutsverse
+    model: deepseek-v4.1-flash
+    context_window: 1000000
+
+agents:
+  root:
+    model: gutsverse_model
+    description: Assistant using Guts Verse
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
