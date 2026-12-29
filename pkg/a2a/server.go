@@ -95,19 +95,13 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	if err != nil {
 		return fmt.Errorf("failed to expand session db path: %w", err)
 	}
-	sessStore, err := sqlitestore.New(ctx, expandedSessionDB)
-	if err != nil {
-		return fmt.Errorf("failed to open session store: %w", err)
-	}
-	defer func() {
-		if err := sessStore.Close(); err != nil {
-			slog.ErrorContext(ctx, "Failed to close session store", "error", err)
-		}
-	}()
 
-	// Tasks and their push configs persist so webhooks survive a restart (the
-	// SDK checks the task exists before any push-config operation). The store
-	// is scoped to this session database: tasks carry no per-server owner.
+	// Acquire the exclusive A2A store lock before opening SQLite so a second
+	// server on an in-use --session-db fails fast without touching the live
+	// server's session database. Tasks and their push configs persist so
+	// webhooks survive a restart (the SDK checks the task exists before any
+	// push-config operation). The store is scoped to this session database:
+	// tasks carry no per-server owner.
 	a2aStore, err := a2astore.New(ctx, a2astore.DirFor(expandedSessionDB))
 	if errors.Is(err, a2astore.ErrInUse) {
 		return fmt.Errorf("%w; give each A2A server its own --session-db", err)
@@ -118,6 +112,16 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	defer func() {
 		if err := a2aStore.Close(); err != nil {
 			slog.ErrorContext(ctx, "Failed to close A2A task store", "error", err)
+		}
+	}()
+
+	sessStore, err := sqlitestore.New(ctx, expandedSessionDB)
+	if err != nil {
+		return fmt.Errorf("failed to open session store: %w", err)
+	}
+	defer func() {
+		if err := sessStore.Close(); err != nil {
+			slog.ErrorContext(ctx, "Failed to close session store", "error", err)
 		}
 	}()
 
