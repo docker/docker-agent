@@ -2,6 +2,7 @@ package agui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"maps"
@@ -25,6 +26,8 @@ import (
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
@@ -737,7 +740,7 @@ func TestRun_RetryOfUnansweredPrompt(t *testing.T) {
 func TestRun_ThreadSurvivesRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
@@ -761,7 +764,7 @@ func TestRun_ThreadSurvivesRestart(t *testing.T) {
 func TestRun_ResentBatchMemberIsNotReplayed(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := script(text("one"), text("two"), text("three"))
 
 	store, err := sqlitestore.New(t.Context(), dbPath)
@@ -1110,7 +1113,7 @@ func TestServe_ShutdownWaitsForRuns(t *testing.T) {
 	var canceled atomic.Bool
 	prov := script(toolCall("wait", "{}"))
 	tm := singleAgentTeam(prov, dagent.WithTools(blockingTool(started, &canceled)))
-	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	ln := listen(t)
 	handler, err := srv.handler(RunOptions{}, ln.Addr())
 	require.NoError(t, err)
@@ -1315,7 +1318,7 @@ func TestRun_SafetyPolicyDeniesTools(t *testing.T) {
 func TestRun_ResumedThreadFollowsTheServerSafetyPolicy(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	var executions atomic.Int32
 	prov := script(toolCall("lookup", "{}"), text("one"), toolCall("lookup", "{}"), text("two"))
 	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
@@ -1353,7 +1356,7 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 			return tools.ResultSuccess("late"), nil
 		},
 	}
-	srv := newServer(singleAgentTeam(script(toolCall("stubborn", "{}")), dagent.WithTools(stubborn)), "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(singleAgentTeam(script(toolCall("stubborn", "{}")), dagent.WithTools(stubborn)), session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	srv.drainTimeout = 50 * time.Millisecond
 	ln := listen(t)
 	handler, err := srv.handler(RunOptions{}, ln.Addr())
@@ -1387,4 +1390,179 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 			assert.NotContains(t, []string{"RUN_FINISHED", "RUN_ERROR"}, event.kind())
 		}
 	}
+}
+
+type countingModelStore struct {
+	calls atomic.Int32
+}
+
+func (s *countingModelStore) GetModel(context.Context, modelsdev.ID) (*modelsdev.Model, error) {
+	s.calls.Add(1)
+	return nil, errors.New("not found")
+}
+
+func (s *countingModelStore) GetDatabase(context.Context) (*modelsdev.Database, error) {
+	s.calls.Add(1)
+	return &modelsdev.Database{}, nil
+}
+
+func TestRun_UsesConfiguredModelStore(t *testing.T) {
+	t.Parallel()
+
+	modelStore := &countingModelStore{}
+	prov := script(text("hello"))
+	srv := startServerWithSafety(t, singleAgentTeam(prov), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	srv.run(t, userInput("thread-1", "run-1", "u1:hi"))
+	assert.Positive(t, modelStore.calls.Load())
+}
+
+func TestRun_SharedModelStoreRefreshesAfterExpiry(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var nowMu sync.Mutex
+	clock := func() time.Time {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		nowMu.Lock()
+		defer nowMu.Unlock()
+		now = now.Add(d)
+	}
+
+	cachePath := filepath.Join(t.TempDir(), "catalog.json")
+	cached, err := json.Marshal(modelsdev.CachedData{
+		Database: modelsdev.Database{Providers: map[string]modelsdev.Provider{
+			"openai": {Models: map[string]modelsdev.Model{
+				"gpt-4o": {Name: "v1", Limit: modelsdev.Limit{Context: 1000}, Cost: &modelsdev.Cost{Input: 1_000_000, Output: 1_000_000}},
+			}},
+		}},
+		LastRefresh: now.Add(-1 * time.Hour),
+		ETag:        `"v1"`,
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(cachePath, cached, 0o600))
+
+	var (
+		fetches   atomic.Int32
+		failFetch atomic.Bool
+		nextDB    atomic.Pointer[modelsdev.Database]
+	)
+	modelStore, err := modelsdev.NewStore(
+		modelsdev.WithCache(cachePath),
+		modelsdev.WithNow(clock),
+		modelsdev.WithKnownProvider(catalog.IsKnownProvider),
+		modelsdev.WithFetcher(func(context.Context, string) (*modelsdev.Database, string, error) {
+			fetches.Add(1)
+			if failFetch.Load() {
+				return nil, "", errors.New("offline")
+			}
+			return nextDB.Load(), `"v2"`, nil
+		}),
+	)
+	require.NoError(t, err)
+
+	prov := script(text("one"), text("two"), text("three"))
+	prov.id = modelsdev.NewID("openai", "gpt-4o")
+	sessStore := session.NewInMemorySessionStore()
+	srv := startServerWithSafety(t, singleAgentTeam(prov), sessStore, session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	// Run 1: fresh cache on disk -> v1 cost ($10 for 3 input + 7 output tokens).
+	srv.run(t, userInput("thread-1", "run-1", "u1:one"))
+	s1, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	assert.InDelta(t, 10.0, s1.TotalCost(), 1e-6)
+	assert.Zero(t, fetches.Load())
+
+	// Expire cache and fail the refresh -> stale cache serves v1 cost and is
+	// reused across all lookups in the turn without retrying on every lookup.
+	advance(24 * time.Hour)
+	failFetch.Store(true)
+	srv.run(t, userInput("thread-2", "run-2", "u2:two"))
+	s2, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-2"))
+	require.NoError(t, err)
+	assert.InDelta(t, 10.0, s2.TotalCost(), 1e-6)
+	assert.EqualValues(t, 1, fetches.Load())
+
+	// Once cooldown elapses and the network recovers with v2 pricing -> later
+	// run picks up updated metadata without restarting AG-UI.
+	advance(5 * time.Minute)
+	failFetch.Store(false)
+	nextDB.Store(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
+		"openai": {Models: map[string]modelsdev.Model{
+			"gpt-4o": {Name: "v2", Limit: modelsdev.Limit{Context: 2000}, Cost: &modelsdev.Cost{Input: 2_000_000, Output: 2_000_000}},
+		}},
+	}})
+	srv.run(t, userInput("thread-3", "run-3", "u3:three"))
+	s3, err := sessStore.GetSession(t.Context(), sessionIDFor("thread-3"))
+	require.NoError(t, err)
+	assert.InDelta(t, 20.0, s3.TotalCost(), 1e-6)
+	assert.EqualValues(t, 2, fetches.Load())
+}
+
+func TestRun_StalledCatalogFetchDoesNotBlockCustomProvider(t *testing.T) {
+	t.Parallel()
+
+	fetchStarted := make(chan struct{})
+	releaseFetch := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFetch) }) }
+	t.Cleanup(release)
+	var fetches atomic.Int32
+	modelStore, err := modelsdev.NewStore(
+		modelsdev.WithCache(filepath.Join(t.TempDir(), "missing.json")),
+		modelsdev.WithKnownProvider(catalog.IsKnownProvider),
+		modelsdev.WithFetcher(func(context.Context, string) (*modelsdev.Database, string, error) {
+			if fetches.Add(1) == 1 {
+				close(fetchStarted)
+			}
+			<-releaseFetch
+			return nil, "", errors.New("stalled")
+		}),
+	)
+	require.NoError(t, err)
+
+	knownProv := script(text("from-known"))
+	knownProv.id = modelsdev.NewID("openai", "gpt-4o")
+	knownSrv := startServerWithSafety(t, singleAgentTeam(knownProv), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	customProv := script(text("from-custom"))
+	customProv.id = modelsdev.NewID("my_custom_provider", "local-model")
+	customSrv := startServerWithSafety(t, singleAgentTeam(customProv), session.NewInMemorySessionStore(), session.SafetyPolicyAutonomous, RunOptions{}, func(s *server) {
+		s.modelStore = modelStore
+	})
+
+	// Start a run on a known provider that stalls waiting on models.dev.
+	knownErr := make(chan error, 1)
+	go func() {
+		_, reqErr := knownSrv.exchange(t.Context(), request{body: userInput("thread-known", "run-known", "u1:hi")})
+		knownErr <- reqErr
+	}()
+	select {
+	case <-fetchStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for models.dev fetch to start")
+	}
+
+	// A run on a custom provider using the same shared store must complete without waiting.
+	customCtx, cancelCustom := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancelCustom()
+	got, err := customSrv.exchange(customCtx, request{body: userInput("thread-custom", "run-custom", "u1:hi")})
+	require.NoError(t, err, "custom-provider run blocked behind stalled models.dev fetch")
+	lines := render(got.events)
+	require.NotEmpty(t, lines)
+	assert.Equal(t, "RUN_FINISHED runId=run-custom threadId=thread-custom", lines[len(lines)-1])
+	assert.EqualValues(t, 1, fetches.Load())
+
+	release()
+	require.NoError(t, <-knownErr)
 }

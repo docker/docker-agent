@@ -11,7 +11,6 @@ import (
 	"image/png"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -409,7 +408,7 @@ func TestAttachments_MediaOnlyMessageForATextOnlyModel(t *testing.T) {
 func TestAttachments_SurviveRestart(t *testing.T) {
 	t.Parallel()
 
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := sqliteDBPath(t)
 	prov := multimodal(text("A gray square"), text("Still gray"))
 	asked := userWith(textPart("What is this?"), dataPart("image", "image/png", pngImage(t)))
 
