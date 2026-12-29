@@ -42,6 +42,7 @@ type streamRun struct {
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
 	events            chan Event
+	releaseRootStream func()
 	streamID          string
 	sink              EventSink
 	sessionSpan       trace.Span
@@ -62,7 +63,7 @@ type streamRun struct {
 	recorded bool
 }
 
-func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event) (context.Context, *streamRun) {
+func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) (context.Context, *streamRun) {
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
@@ -112,6 +113,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		liveEntry:         liveEntry,
 		resume:            resume,
 		events:            events,
+		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
 		sessionSpan:       sessionSpan,
@@ -144,6 +146,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
+		sr.releaseRootStream,
 	)
 	if crash != nil {
 		panic(crash)
