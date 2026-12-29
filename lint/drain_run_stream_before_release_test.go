@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/dgageot/rubocop-go/cop"
-	"github.com/dgageot/rubocop-go/coptest"
 	"github.com/dgageot/rubocop-go/prog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -109,7 +108,7 @@ func runDrainCop(t *testing.T, filename, body string) []cop.Offense {
 
 func TestDrainRunStreamBeforeReleaseImportedRuntime(t *testing.T) {
 	t.Parallel()
-	offenses := coptest.RunProgram(t, DrainRunStreamBeforeRelease, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, DrainRunStreamBeforeRelease, map[string]string{
 		"go.mod": "module github.com/docker/docker-agent\n\ngo 1.27\n",
 		"pkg/runtime/runtime.go": `package runtime
    type Event interface{ GetAgentName() string }
