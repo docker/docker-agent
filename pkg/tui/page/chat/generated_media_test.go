@@ -534,7 +534,7 @@ func TestMessageAdded_CancelledStreamIsNoOp(t *testing.T) {
 
 	const owner = "sess-cancelled"
 	p, rec := newGeneratedMediaTestPage(t, &resolverTestRuntime{})
-	p.streamCancelled = true
+	p.stream.cancelled = true
 
 	handled, cmd := p.handleRuntimeEvent(assistantMessageAdded(owner, workspaceImagePart("cat.png", "cat.png", owner)))
 	assert.True(t, handled)

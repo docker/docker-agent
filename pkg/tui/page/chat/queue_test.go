@@ -43,7 +43,7 @@ func newTestChatPage(t *testing.T) *chatPage {
 	return &chatPage{
 		sidebar:      sidebar.New(animation.NewRuntime(), t.Context(), sessionState),
 		sessionState: sessionState,
-		working:      true, // Start busy so messages get queued
+		run:          runLifecycle{working: true}, // Start busy so messages get queued
 	}
 }
 
@@ -208,11 +208,11 @@ func TestEditorWaitsForStartupPromptsAfterShellCommand(t *testing.T) {
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
 	t.Cleanup(func() { Cleanup(p) })
-	p.shellCommands = map[string]bool{"running": true}
+	p.run.shellCommands = map[string]bool{"running": true}
 	pending := messages.StartupPromptsMsg{SessionID: sess.ID, Prompts: []string{"/login", "task"}}
 	require.True(t, DeferStartupPrompts(p, pending))
 	_, _ = p.handleSendMsg(messages.SendMsg{Content: "editor"})
-	require.False(t, p.working)
+	require.False(t, p.run.working)
 	require.Equal(t, 3, p.QueueLength())
 	_, _ = p.handleRuntimeEvent(runtime.ShellCommandFinished("running", "echo test", "test", nil))
 	require.True(t, p.queue.startupDispatching)
@@ -225,10 +225,10 @@ func TestQueueFlow_BusyAgent_BangCommandBypassesQueue(t *testing.T) {
 
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	p.msgCancel = cancel
+	p.run.msgCancel = cancel
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "!"})
 
@@ -567,8 +567,8 @@ func TestReadOnly_RejectsBypassQueueCommands(t *testing.T) {
 
 	require.NotNil(t, cmd)
 	assert.Empty(t, p.queue.queued)
-	assert.False(t, p.working, "read-only must not start processing a BypassQueue message")
-	assert.Nil(t, p.msgCancel, "read-only must not start a stream for a BypassQueue message")
+	assert.False(t, p.run.working, "read-only must not start processing a BypassQueue message")
+	assert.Nil(t, p.run.msgCancel, "read-only must not start a stream for a BypassQueue message")
 }
 
 // steerRecordingRuntime records Steer calls so tests can assert that busy
@@ -649,7 +649,7 @@ func TestFollowUpFlow_BusyAgent_UsesRuntimeFollowUpQueue(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "do this next", FollowUp: true})
 
@@ -671,7 +671,7 @@ func TestSteerFlow_BusyAgent_SteersMessage(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "extra context"})
 
@@ -693,7 +693,7 @@ func TestRecallFlow_KeepsProvenance(t *testing.T) {
 		rt := &steerRecordingRuntime{}
 		sess := session.New()
 		p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-		p.working = true
+		p.run.working = true
 		recall := messages.SendMsg{Content: "job finished", Recall: true}
 
 		_, cmd := p.handleSendMsg(recall)
@@ -709,7 +709,7 @@ func TestRecallFlow_KeepsProvenance(t *testing.T) {
 		assert.True(t, rt.followedUp()[0].Recall)
 
 		p.enqueueMessage(recall)
-		p.working = false
+		p.run.working = false
 		require.NotNil(t, p.processNextQueuedMessage())
 		synctest.Wait()
 		msgs := sess.GetAllMessages()
@@ -722,12 +722,12 @@ func TestOptionUpRecallsStartupPrompts(t *testing.T) {
 	t.Parallel()
 
 	p := newTestChatPage(t)
-	p.working = true
+	p.run.working = true
 	require.True(t, DeferStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"first", "second"}}))
 	_, recalled := p.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyUp, Mod: tea.ModAlt})
 	assert.Contains(t, runTimerCmd(t, recalled), messages.RestorePendingMessagesMsg{Content: "first\nsecond"})
 	assert.Zero(t, p.QueueLength())
-	p.working = false
+	p.run.working = false
 	assert.Nil(t, p.processNextQueuedMessage())
 }
 
@@ -737,7 +737,7 @@ func TestOptionUpRestoresAllPendingMessageTypes(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, steerCmd := p.handleSendMsg(messages.SendMsg{Content: "first steer"})
 	steerResult := steerCmd()
@@ -765,7 +765,7 @@ func TestConsumedSteerIsNotRestored(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, steerCmd := p.handleSendMsg(messages.SendMsg{Content: "already consumed"})
 	_, _ = p.Update(steerCmd())
@@ -788,7 +788,7 @@ func TestSteerFlow_ExplicitQueue_SkipsSteering(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "for later", Queue: true})
 
@@ -807,7 +807,7 @@ func TestSteerFlow_QueueSendMode_QueuesPlainSend(t *testing.T) {
 	rt := &steerRecordingRuntime{}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess), WithSendMode(messages.SendModeQueue)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "for later"})
 
@@ -834,7 +834,7 @@ func TestSteerFlow_SteerRejected_FallsBackToQueue(t *testing.T) {
 	rt := &steerRecordingRuntime{steerErr: errors.New("steer queue full")}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "extra context"})
 	require.NotNil(t, cmd)
@@ -864,7 +864,7 @@ func TestSteerFlow_ForkSkillWhileBusy_Queues(t *testing.T) {
 	rt := &skillDispatchRuntime{skillset: skillSet}
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "/services please"})
 
@@ -900,7 +900,7 @@ func TestHandleSendMsg_BypassQueueExecutesWhileWorking(t *testing.T) {
 	t.Parallel()
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
-	p.working = true
+	p.run.working = true
 	p.sendMode = messages.SendModeQueue
 
 	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "resolved skill prompt", BypassQueue: true})

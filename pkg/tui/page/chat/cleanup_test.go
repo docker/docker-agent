@@ -66,7 +66,7 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				} else {
 					p.processMessage(messages.SendMsg{Content: "pause this run"})
 				}
-				defer p.msgCancel()
+				defer p.run.msgCancel()
 				runCtx := <-rt.started
 				synctest.Wait()
 				require.NoError(t, runCtx.Err())
@@ -77,7 +77,7 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				Cleanup(p)
 				require.ErrorIs(t, runCtx.Err(), context.Canceled)
 				require.ErrorIs(t, p.inputScope.ctx.Err(), context.Canceled)
-				require.Nil(t, p.msgCancel)
+				require.Nil(t, p.run.msgCancel)
 				synctest.Wait()
 
 				select {
@@ -89,7 +89,7 @@ func TestCleanupCancelsPausedRunAndDrains(t *testing.T) {
 				streamGuard.Unlock()
 				assert.Equal(t, 1, rt.calls, "teardown must not launch queued work")
 				assert.Equal(t, []queuedMessage{{content: "must not start", order: 1}}, p.queue.queued)
-				assert.False(t, p.streamCancelled, "teardown must not invoke the UI cancellation handler")
+				assert.False(t, p.stream.cancelled, "teardown must not invoke the UI cancellation handler")
 			})
 		})
 	}
@@ -107,7 +107,7 @@ func TestCleanupIdleAndRepeated(t *testing.T) {
 	Cleanup(nil)
 
 	require.ErrorIs(t, pageCtx.Err(), context.Canceled)
-	assert.Nil(t, p.msgCancel)
+	assert.Nil(t, p.run.msgCancel)
 	assert.NoError(t, t.Context().Err())
 }
 
@@ -152,14 +152,14 @@ func TestProcessMessageCapturesRunCancel(t *testing.T) {
 				p := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess)).(*chatPage)
 				defer Cleanup(p)
 				p.processMessage(messages.SendMsg{Content: "/work"})
-				defer p.msgCancel()
+				defer p.run.msgCancel()
 				<-rt.resolving
 
 				Cleanup(p)
 				// Simulate another turn replacing the page's cancel slot before dispatch.
 				replacementCtx, replacementCancel := context.WithCancel(t.Context())
 				defer replacementCancel()
-				p.msgCancel = replacementCancel
+				p.run.msgCancel = replacementCancel
 				close(rt.release)
 				synctest.Wait()
 
