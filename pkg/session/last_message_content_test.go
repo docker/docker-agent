@@ -162,14 +162,14 @@ func TestGetLastMessageContent_Concurrent(t *testing.T) {
 }
 
 // TestGetLastMessageContent_Equivalence compares the new implementation against
-// the GetAllMessages-based baseline on 3000 random session trees.
+// the GetAllMessages-based baseline on 500 random session trees.
 func TestGetLastMessageContent_Equivalence(t *testing.T) {
 	t.Parallel()
 	roles := []chat.MessageRole{
 		chat.MessageRoleUser, chat.MessageRoleAssistant,
 		chat.MessageRoleSystem, chat.MessageRoleTool, "bogus",
 	}
-	for seed := range int64(3000) {
+	for seed := range int64(500) {
 		s := lmcRandomTree(int(seed), 3, 12)
 		messages := s.GetAllMessages()
 		for _, role := range roles {

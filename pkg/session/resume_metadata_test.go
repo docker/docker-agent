@@ -12,6 +12,7 @@ import (
 )
 
 func TestResumeMetadataStores(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		open func(*testing.T) session.Store
@@ -25,6 +26,7 @@ func TestResumeMetadataStores(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			store := tc.open(t)
 			defer store.Close()
 			reader, ok := store.(session.ResumeMetadataStore)

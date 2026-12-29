@@ -14,7 +14,9 @@ import (
 func TestSQLiteSessionStore_CloseWaitsForInFlightConnection(t *testing.T) {
 	t.Parallel()
 
-	db, err := sqliteutil.OpenDB(t.Context(), filepath.Join(t.TempDir(), "close.db"))
+	dbPath := filepath.Join(t.TempDir(), "close.db")
+	seedSQLiteDBForTest(t, dbPath)
+	db, err := sqliteutil.OpenDB(t.Context(), dbPath)
 	require.NoError(t, err)
 	store, err := NewSQLiteSessionStoreFromDB(t.Context(), db)
 	require.NoError(t, err)

@@ -112,34 +112,50 @@ func (m *MigrationManager) checkForUnknownMigrations(ctx context.Context) error 
 
 // RunPendingMigrations executes all migrations that haven't been applied yet
 func (m *MigrationManager) RunPendingMigrations(ctx context.Context) error {
+	applied, err := m.appliedMigrationNames(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to query applied migrations: %w", err)
+	}
+
 	for _, migration := range m.migrations {
-		applied, err := m.isMigrationApplied(ctx, migration.Name)
-		if err != nil {
-			return fmt.Errorf("failed to check if migration %s is applied: %w", migration.Name, err)
+		if applied[migration.Name] {
+			continue
 		}
 
-		if !applied {
-			err = m.applyMigration(ctx, &migration)
-			if err != nil {
-				return fmt.Errorf("failed to apply migration %s: %w", migration.Name, err)
-			}
+		err = m.applyMigration(ctx, &migration)
+		if err != nil {
+			return fmt.Errorf("failed to apply migration %s: %w", migration.Name, err)
 		}
 	}
 
 	return nil
 }
 
-// isMigrationApplied checks if a migration has already been applied
-func (m *MigrationManager) isMigrationApplied(ctx context.Context, name string) (bool, error) {
-	var count int
-	err := m.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations WHERE name = ?", name).Scan(&count)
+// appliedMigrationNames returns the set of migration names already recorded in the migrations table.
+func (m *MigrationManager) appliedMigrationNames(ctx context.Context) (map[string]bool, error) {
+	rows, err := m.db.QueryContext(ctx, "SELECT name FROM migrations")
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return count > 0, nil
+	defer rows.Close()
+
+	applied := make(map[string]bool, len(m.migrations))
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		applied[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return applied, nil
 }
 
-// applyMigration applies a single migration
+// applyMigration applies a single migration. It rechecks the migrations table
+// inside the transaction so a stale pre-loop snapshot cannot re-run a migration
+// committed by another handle mid-loop.
 func (m *MigrationManager) applyMigration(ctx context.Context, migration *Migration) error {
 	tx, err := m.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -150,6 +166,14 @@ func (m *MigrationManager) applyMigration(ctx context.Context, migration *Migrat
 			slog.ErrorContext(ctx, "failed to rollback migration transaction", "error", err)
 		}
 	}()
+
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations WHERE name = ?", migration.Name).Scan(&count); err != nil {
+		return fmt.Errorf("failed to check if migration %s is applied: %w", migration.Name, err)
+	}
+	if count > 0 {
+		return nil
+	}
 
 	// Execute SQL migration if present
 	if migration.UpSQL != "" {
