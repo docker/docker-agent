@@ -297,7 +297,7 @@ func TestRunCommandCancellationWithInheritedPipes(t *testing.T) {
 func TestRunCommandPreservesDelayedBackgroundOutput(t *testing.T) {
 	skipOnWindows(t)
 	t.Setenv("SHELL", "/bin/sh")
-	output, err := runCommand(t.Context(), "printf foreground; (sleep 1; printf background) &", t.TempDir())
+	output, err := runCommand(t.Context(), "printf foreground; (sleep 0.05; printf background) &", t.TempDir())
 	require.NoError(t, err)
 	assert.Equal(t, "foregroundbackground", output)
 }

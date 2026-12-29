@@ -4,13 +4,12 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/dgageot/rubocop-go/coptest"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestTUIAnimationDuration(t *testing.T) {
 	t.Parallel()
-	offenses := coptest.RunProgram(t, TUIAnimationDuration, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, TUIAnimationDuration, map[string]string{
 		"go.mod": `module github.com/docker/docker-agent
 
 go 1.27

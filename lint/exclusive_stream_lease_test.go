@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/dgageot/rubocop-go/cop"
-	"github.com/dgageot/rubocop-go/coptest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -217,7 +216,7 @@ func (*Conn) Close() error { return nil }
 
 func TestExclusiveStreamLeaseResolvesImports(t *testing.T) {
 	t.Parallel()
-	offenses := coptest.RunProgram(t, ExclusiveStreamLease, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, ExclusiveStreamLease, map[string]string{
 		"go.mod":  "module github.com/gorilla/websocket\n\ngo 1.27\n",
 		"conn.go": "package websocket; type Conn struct{}",
 		"pool/pool.go": `package pool
