@@ -197,8 +197,8 @@ func (a *appSource) Tool(name string) (tools.Tool, error) {
 		if current != t || !a.live() {
 			return nil, tools.ErrMCPAppUnavailable
 		}
-		var args map[string]any
-		if err := tools.UnmarshalToolArguments(ctx, tc, &args); err != nil {
+		args, err := decodeToolArguments(tc.Function.Arguments)
+		if err != nil {
 			return nil, err
 		}
 		if ts.callTimeout > 0 {

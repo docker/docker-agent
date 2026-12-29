@@ -890,23 +890,29 @@ func (ts *Toolset) refreshPromptCache(ctx context.Context) {
 	}
 }
 
+func decodeToolArguments(raw string) (map[string]any, error) {
+	var args map[string]any
+	dec := json.NewDecoder(strings.NewReader(cmp.Or(raw, "{}")))
+	dec.UseNumber()
+	if err := dec.Decode(&args); err != nil {
+		return nil, err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, errors.New("unexpected trailing data after JSON object")
+		}
+		return nil, err
+	}
+	return args, nil
+}
+
 func (ts *Toolset) callTool(ctx context.Context, toolCall tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
 	slog.DebugContext(ctx, "Calling MCP tool", "tool", toolCall.Function.Name, "arguments", toolCall.Function.Arguments)
 
 	start := time.Now()
 
-	toolCall.Function.Arguments = cmp.Or(toolCall.Function.Arguments, "{}")
-	var args map[string]any
-	dec := json.NewDecoder(strings.NewReader(toolCall.Function.Arguments))
-	dec.UseNumber()
-	if err := dec.Decode(&args); err != nil {
-		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
-		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("unexpected trailing data after JSON object")
-		}
+	args, err := decodeToolArguments(toolCall.Function.Arguments)
+	if err != nil {
 		slog.ErrorContext(ctx, "Failed to parse tool arguments", "tool", toolCall.Function.Name, "error", err)
 		return nil, fmt.Errorf("failed to parse tool arguments: %w", err)
 	}

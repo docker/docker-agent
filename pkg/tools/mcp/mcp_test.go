@@ -403,6 +403,97 @@ func TestCallToolPreservesLargeIntegers(t *testing.T) {
 	assert.Equal(t, []any{json.Number("9007199254740995")}, nested["ids"])
 }
 
+func TestAppToolPreservesLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	var capturedRaw json.RawMessage
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	showTool := &mcp.Tool{
+		Name:        "show",
+		Meta:        mcp.Meta{"ui": map[string]any{"resourceUri": "ui://board/view.html"}},
+		InputSchema: map[string]any{"type": "object"},
+	}
+	refreshTool := &mcp.Tool{
+		Name:        "refresh",
+		Meta:        mcp.Meta{"ui": map[string]any{"visibility": []any{"app"}}},
+		InputSchema: map[string]any{"type": "object"},
+	}
+	server.AddTool(showTool, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	server.AddTool(refreshTool, func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		capturedRaw = slices.Clone(req.Params.Arguments)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+
+	clientTransport, serverTransport := mcp.NewInMemoryTransports()
+	ss, err := server.Connect(t.Context(), serverTransport, nil)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ss.Close()) }()
+
+	client := &sessionClient{}
+	sdkClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1"}, nil)
+	cs, err := sdkClient.Connect(t.Context(), clientTransport, nil)
+	require.NoError(t, err)
+	client.setSession(cs)
+	defer func() { require.NoError(t, cs.Close()) }()
+
+	ts := newTestToolset("db", "test", struct {
+		mcpClient
+		appClient
+	}{&mockMCPClient{}, client})
+	ts.EnableMCPApps()
+	ts.appTools = map[string]*mcp.Tool{
+		"show":    showTool,
+		"refresh": refreshTool,
+	}
+	ts.markStartedForTesting()
+
+	origin := ts.appSource("show")
+	require.NotNil(t, origin)
+	tool, err := origin.Tool("refresh")
+	require.NoError(t, err)
+
+	res, err := tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{
+			Name:      tool.Name,
+			Arguments: `{"id": 9007199254740993, "nested": {"snowflake": 1234567890123456789, "ids": [9007199254740995]}, "optional": null}`,
+		},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+
+	var got map[string]any
+	dec := json.NewDecoder(bytes.NewReader(capturedRaw))
+	dec.UseNumber()
+	require.NoError(t, dec.Decode(&got))
+
+	assert.Equal(t, json.Number("9007199254740993"), got["id"])
+	assert.Contains(t, got, "optional")
+	assert.Nil(t, got["optional"])
+
+	nested, ok := got["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
+	assert.Equal(t, []any{json.Number("9007199254740995")}, nested["ids"])
+
+	// Optional empty arguments still decode as an empty object.
+	capturedRaw = nil
+	res, err = tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{Name: tool.Name},
+	}, tools.NopRuntime{})
+	require.NoError(t, err)
+	assert.Equal(t, "ok", res.Output)
+	assert.JSONEq(t, `{}`, string(capturedRaw))
+
+	// Invalid or trailing JSON arguments fail.
+	_, err = tool.Handler(t.Context(), tools.ToolCall{
+		Function: tools.FunctionCall{Name: tool.Name, Arguments: `{"id": 1} trailing`},
+	}, tools.NopRuntime{})
+	require.Error(t, err)
+}
+
 func TestProcessMCPContent(t *testing.T) {
 	t.Parallel()
 

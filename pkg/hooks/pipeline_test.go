@@ -44,6 +44,36 @@ func TestPipelineToolInputPatchesCompose(t *testing.T) {
 	assert.Equal(t, original, in.ToolInput)
 }
 
+func TestPipelineCommandHookPatchPreservesLargeNestedInteger(t *testing.T) {
+	t.Parallel()
+
+	exec := NewExecutorWithRegistry(&Config{PreToolUse: []MatcherConfig{
+		{Matcher: "demo", Hooks: []Hook{
+			{Type: HookTypeCommand, Command: `echo '{"hook_specific_output":{"updated_input":{"nested":{"snowflake":1234567890123456789,"ids":[9007199254740993],"note":"rewritten"}}}}'`},
+		}},
+	}}, t.TempDir(), nil, NewRegistry())
+
+	in := &Input{
+		ToolName: "demo",
+		ToolInput: map[string]any{
+			"id":     json.Number("9007199254740995"),
+			"nested": map[string]any{"snowflake": json.Number("1234567890123456789"), "ids": []any{json.Number("9007199254740993")}, "note": "original"},
+		},
+	}
+
+	result, err := exec.Dispatch(t.Context(), EventPreToolUse, in)
+	require.NoError(t, err)
+	assert.True(t, result.Allowed)
+	require.NotNil(t, result.ModifiedInput)
+
+	assert.Equal(t, json.Number("9007199254740995"), result.ModifiedInput["id"])
+	nested, ok := result.ModifiedInput["nested"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "rewritten", nested["note"])
+	assert.Equal(t, json.Number("1234567890123456789"), nested["snowflake"])
+	assert.Equal(t, []any{json.Number("9007199254740993")}, nested["ids"])
+}
+
 func TestPipelineMessagesCompose(t *testing.T) {
 	t.Parallel()
 

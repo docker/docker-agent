@@ -24,6 +24,7 @@ func parseStdoutJSON(stdout string, strict bool) (*Output, error) {
 	}
 	var parsed Output
 	decoder := json.NewDecoder(strings.NewReader(s))
+	decoder.UseNumber()
 	if strict {
 		decoder.DisallowUnknownFields()
 	}
