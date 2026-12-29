@@ -499,6 +499,8 @@ $ git commit -S -s -m "Your commit message"
 
 `-S` cryptographically signs the commit. The separate `-s` adds a `Signed-off-by` trailer for the DCO; it is not a cryptographic signature.
 
+The `commits` check fails if a commit in your pull request lacks a verified signature or a sign-off, and its summary lists the commits to fix.
+
 ## Community
 
 Find us on [Slack](https://dockercommunity.slack.com/archives/C09DASHHRU4) for questions and discussions.
