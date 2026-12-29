@@ -82,7 +82,7 @@ func TestBackgroundElicitationCopyOverTabBar(t *testing.T) {
 		}
 	}
 	require.NotZero(t, y)
-	m.contentHeight = y - 1
+	m.layout.contentHeight = y - 1
 	require.Equal(t, regionTabBar, m.hitTestRegion(y))
 	_, cmd := m.handleMouseClick(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
 	require.NotNil(t, cmd)
@@ -95,7 +95,7 @@ func TestBackgroundElicitationCopyOverTabBar(t *testing.T) {
 	_, _ = m.dialogMgr.Update(tea.MouseReleaseMsg{Button: tea.MouseLeft})
 	x += 5
 	y += 2
-	m.contentHeight = y - 1
+	m.layout.contentHeight = y - 1
 	copied = ""
 	_, cmd = m.handleMouseClick(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
 	require.NotNil(t, cmd)

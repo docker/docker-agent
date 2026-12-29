@@ -36,6 +36,6 @@ func (m *appModel) waitMarkdownTransform() tea.Cmd {
 
 func (m *appModel) handleMarkdownTransformed() (tea.Model, tea.Cmd) {
 	wait := m.waitMarkdownTransform()
-	m.viewCacheValid = false
+	m.view.invalidate()
 	return m, tea.Batch(wait, m.updateAllChatsCmd(messages.MarkdownTransformedMsg{}))
 }

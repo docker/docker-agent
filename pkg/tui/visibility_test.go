@@ -87,7 +87,7 @@ func TestTmuxVisibilityProbeFailureResumesHiddenPane(t *testing.T) {
 		t.Cleanup(sub.Stop)
 		require.Nil(t, sub.Start())
 		_, cmd := root.Update(root.checkTmuxVisibilityCmd()())
-		require.False(t, root.paneHidden)
+		require.False(t, root.view.paneHidden)
 		msgs := collectAllMsgs(cmd)
 		require.True(t, hasMsg[animation.TickMsg](msgs))
 		require.True(t, hasMsg[tmuxVisibilityPollMsg](msgs))
@@ -135,7 +135,7 @@ func TestTmuxVisibilityPolling(t *testing.T) {
 		require.Zero(t, calls, "subprocess work must stay outside Update")
 		_, poll := root.Update(probe())
 		require.Equal(t, 1, calls)
-		require.True(t, root.paneHidden, "detached startup needs no BlurMsg")
+		require.True(t, root.view.paneHidden, "detached startup needs no BlurMsg")
 		require.Equal(t, before, root.View())
 		sub := root.ar.Subscribe()
 		t.Cleanup(sub.Stop)
@@ -149,7 +149,7 @@ func TestTmuxVisibilityPolling(t *testing.T) {
 		require.Equal(t, 1, calls)
 		_, cmd := root.Update(probe())
 		require.Equal(t, 2, calls)
-		require.False(t, root.paneHidden)
+		require.False(t, root.view.paneHidden)
 		require.Equal(t, before, root.View())
 		require.Equal(t, 2, page.views)
 		msgs := collectAllMsgs(cmd)
@@ -157,7 +157,7 @@ func TestTmuxVisibilityPolling(t *testing.T) {
 		require.True(t, hasMsg[tmuxVisibilityPollMsg](msgs), "continue polling when visible")
 
 		_, _ = root.Update(tmuxVisibilityMsg{})
-		require.True(t, root.viewCacheValid, "unchanged polls do not compose an idle frame")
+		require.True(t, root.view.valid, "unchanged polls do not compose an idle frame")
 		require.Equal(t, before, root.View())
 		require.Equal(t, 2, page.views)
 	})
@@ -171,16 +171,16 @@ func TestTmuxVisibilityFocusOverridesStaleProbe(t *testing.T) {
 	stale := root.checkTmuxVisibilityCmd()
 	_, _ = root.Update(tmuxVisibilityMsg{hidden: true})
 	_, _ = root.Update(tea.FocusMsg{})
-	require.False(t, root.paneHidden)
+	require.False(t, root.view.paneHidden)
 	_, poll := root.Update(stale())
-	require.False(t, root.paneHidden, "late snapshot cannot freeze a newly visible pane")
+	require.False(t, root.view.paneHidden, "late snapshot cannot freeze a newly visible pane")
 	require.NotNil(t, poll, "stale results must not stop polling")
 
 	// A later probe can hide even a focused terminal: focus-events may be off.
 	_, _ = root.Update(root.checkTmuxVisibilityCmd()())
-	require.True(t, root.paneHidden)
+	require.True(t, root.view.paneHidden)
 	_, _ = root.Update(tea.FocusMsg{})
-	require.False(t, root.paneHidden, "even duplicate focus proves visibility")
+	require.False(t, root.view.paneHidden, "even duplicate focus proves visibility")
 }
 
 func TestTmuxHiddenRejectsQueuedAnimationTick(t *testing.T) {
@@ -192,10 +192,10 @@ func TestTmuxHiddenRejectsQueuedAnimationTick(t *testing.T) {
 	queued := sub.Start()
 	require.NotNil(t, queued)
 	_, _ = root.Update(tmuxVisibilityMsg{hidden: true})
-	root.viewCacheValid = true
+	root.view.valid = true
 	_, cmd := root.Update(queued())
 	assert.Nil(t, cmd)
-	assert.True(t, root.viewCacheValid)
+	assert.True(t, root.view.valid)
 	assert.Zero(t, root.ar.Now())
 }
 
@@ -209,7 +209,7 @@ func TestTmuxVisibilityQuitIgnoresPendingProbe(t *testing.T) {
 	_ = root.quitCmd()
 	_, cmd := root.Update(probe())
 	assert.Nil(t, cmd)
-	assert.False(t, root.paneHidden)
+	assert.False(t, root.view.paneHidden)
 	_, cmd = root.Update(tmuxVisibilityPollMsg{})
 	assert.Nil(t, cmd)
 }

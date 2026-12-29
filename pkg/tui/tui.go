@@ -18,7 +18,6 @@ import (
 	"charm.land/bubbles/v2/help"
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 	uv "github.com/charmbracelet/ultraviolet"
 
 	"github.com/docker/docker-agent/pkg/app"
@@ -32,7 +31,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	commanddefaults "github.com/docker/docker-agent/pkg/tui/commands/defaults"
 	"github.com/docker/docker-agent/pkg/tui/components/completion"
-	"github.com/docker/docker-agent/pkg/tui/components/contextbar"
 	"github.com/docker/docker-agent/pkg/tui/components/editor"
 	"github.com/docker/docker-agent/pkg/tui/components/editor/completions"
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
@@ -79,11 +77,6 @@ const (
 	PanelContent     FocusedPanel = "content"
 	PanelEditor      FocusedPanel = "editor"
 	PanelAttachments FocusedPanel = "attachments"
-
-	// resizeHandleWidth is the width of the compact visual grip on the resize row
-	resizeHandleWidth = 8
-	// appPaddingHorizontal is total horizontal padding from AppStyle (left + right)
-	appPaddingHorizontal = 2 * styles.AppPadding
 )
 
 // Model is the top-level TUI model that wraps the chat page.
@@ -161,31 +154,11 @@ type appModel struct {
 	workingSpinner spinner.Spinner
 	cassetteMode   bool
 
-	// Exact root view cache. Unchanged accepted ticks return this complete value,
-	// preserving metadata and function fields as well as content.
-	viewCache              tea.View
-	viewCacheValid         bool
-	viewCacheInitialized   bool
-	viewCacheSensitive     bool
-	foreground             viewForeground
-	paneHidden             bool
+	view                   rootViewState
+	layout                 viewportLayout
 	terminalExecInProgress bool
 	tmuxVisibilityProbe    func(context.Context) bool
 	visibilityGeneration   uint64
-
-	// Window state
-	width, height int
-	topRow        string
-	showTopMargin bool
-
-	// Content area height (height minus editor, tab bar, resize handle, status bar)
-	contentHeight int
-
-	// Editor resize state
-	composer     composerHeight
-	contextBar   *contextbar.Model
-	isDragging   bool
-	composerGrip resizegrip.Reveal
 
 	startupContextPage chat.Page
 
@@ -498,8 +471,11 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 	initialTab := &tabModel{sessionState: initialSessionState}
 
 	m := &appModel{
-		ar:            ar,
-		composerGrip:  resizegrip.NewReveal(ar),
+		ar: ar,
+		layout: viewportLayout{
+			showTopMargin: userSettings.GetTopMargin(),
+			composerGrip:  resizegrip.NewReveal(ar),
+		},
 		shutdownDone:  ctx.Done(),
 		loginCtx:      loginCtx,
 		cancelLogins:  cancelLogins,
@@ -520,7 +496,6 @@ func New(ctx context.Context, spawner SessionSpawner, initialApp *app.App, initi
 		workingSpinner:                newWorkingSpinner(ar),
 		focusedPanel:                  PanelEditor,
 		prefs:                         uiPreferencesFromConfig(userSettings),
-		showTopMargin:                 userSettings.GetTopMargin(),
 		keyboardEnhancementsSupported: termfeatures.SupportsModifiedEnter(os.Getenv),
 		dockerDesktop:                 os.Getenv("TERM_PROGRAM") == "docker_desktop",
 		markdown:                      markdowntransform.Start(markdownCtx, userSettings.MarkdownTransformers),
@@ -612,17 +587,6 @@ func (m *appModel) SetProgram(p *tea.Program) {
 	m.supervisor.SetProgram(p)
 
 	m.theme.startWatcher()
-}
-
-// reapplyKeyboardEnhancements forwards the cached keyboard enhancements message
-// to the active chat page and editor so new/replaced instances pick up the
-// terminal's key disambiguation support.
-func (m *appModel) reapplyKeyboardEnhancements() {
-	if m.keyboardEnhancements == nil {
-		return
-	}
-	_ = m.updateChatCmd(*m.keyboardEnhancements)
-	_ = m.updateEditorCmd(*m.keyboardEnhancements)
 }
 
 func (m *appModel) commandCategories() []commands.Category {
@@ -783,7 +747,8 @@ func (m *appModel) quitCmd() tea.Cmd {
 	m.notification.ResetAvoidance()
 	statusCmd := m.retireProgramStatus()
 	// Bubble Tea leaves the final frame in scrollback in lean mode.
-	m.paneHidden, m.viewCacheValid = false, false
+	m.view.paneHidden = false
+	m.view.invalidate()
 	m.tmuxVisibilityProbe = nil
 	m.visibilityGeneration++
 	if resetCmd := m.theme.resetLightDarkModeCmd(); resetCmd != nil {
@@ -925,7 +890,7 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		visible := m.exposedInput != nil && m.exposedInput.VirtualCursor()
 		cmd := tick.Apply(m.exposedInput)
 		if m.exposedInput != nil && visible != m.exposedInput.VirtualCursor() {
-			m.viewCacheValid = false
+			m.view.invalidate()
 		}
 		return m, cmd
 	}
@@ -936,7 +901,7 @@ func (m *appModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	var resume tea.Cmd
 	if m.terminalExecInProgress {
 		m.terminalExecInProgress = false
-		if !m.paneHidden {
+		if !m.view.paneHidden {
 			resume = m.ar.Resume()
 		}
 	}
@@ -989,32 +954,7 @@ func (m *appModel) syncBannerSnow(previousPage chat.Page) tea.Cmd {
 	if previousPage != m.activeTab.chatPage {
 		chat.SyncBannerSnow(previousPage, false)
 	}
-	return chat.SyncBannerSnow(m.activeTab.chatPage, m.ready && !m.paneHidden && !m.leanMode && m.err == nil)
-}
-
-// syncInputCursor supplies the input with the app's visibility/focus decision.
-// Timing and delivery to the individual input do not depend on screen updates.
-func (m *appModel) syncInputCursor() tea.Cmd {
-	var current input.Cursor
-	if !m.paneHidden && m.terminalFocus != terminalBlurred {
-		switch {
-		case m.dialogMgr != nil && m.dialogMgr.Open():
-			current = input.CursorOf(m.dialogMgr.TopDialog())
-		case m.focusedPanel == PanelEditor:
-			current = input.CursorOf(m.activeTab.editor)
-		case m.focusedPanel == PanelContent:
-			current = input.CursorOf(m.activeTab.chatPage)
-		}
-	}
-	if current != nil && !current.Focused() {
-		current = nil
-	}
-	cmd := input.Expose(m.exposedInput, current)
-	if m.exposedInput != current {
-		m.exposedInput = current
-		m.viewCacheValid = false
-	}
-	return cmd
+	return chat.SyncBannerSnow(m.activeTab.chatPage, m.ready && !m.view.paneHidden && !m.leanMode && m.err == nil)
 }
 
 func tabVisualGeneration(tabBar *tabbar.TabBar) uint64 {
@@ -1022,6 +962,13 @@ func tabVisualGeneration(tabBar *tabbar.TabBar) uint64 {
 		return 0
 	}
 	return tabBar.VisualGeneration()
+}
+
+func sidebarVisualGeneration(page chat.Page) uint64 {
+	if page, ok := page.(interface{ SidebarVisualGeneration() uint64 }); ok {
+		return page.SidebarVisualGeneration()
+	}
+	return 0
 }
 
 func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -1040,21 +987,20 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	beforeVisual := m.activeTab.chatPage.VisualGeneration()
 	beforeSidebarVisual := sidebarVisualGeneration(m.activeTab.chatPage)
 	beforeTabVisual := tabVisualGeneration(m.tabBar)
-	beforeResizeGrip := m.composerGrip.Generation()
-	beforeContentHeight := m.contentHeight
-	wasCached := m.viewCacheValid
-	cached := m.viewCache
+	beforeResizeGrip := m.layout.composerGrip.Generation()
+	beforeContentHeight := m.layout.contentHeight
+	cached, wasCached := m.view.snapshot()
 	canRestore := m.canRestorePointerCache(msg)
 	defer func() {
 		if canRestore && wasCached && m.activeTab.chatPage.VisualGeneration() == beforeVisual &&
 			sidebarVisualGeneration(m.activeTab.chatPage) == beforeSidebarVisual &&
 			tabVisualGeneration(m.tabBar) == beforeTabVisual &&
-			m.composerGrip.Generation() == beforeResizeGrip && m.contentHeight == beforeContentHeight {
-			m.viewCache, m.viewCacheValid = cached, true
+			m.layout.composerGrip.Generation() == beforeResizeGrip && m.layout.contentHeight == beforeContentHeight {
+			m.view.restore(cached)
 		}
 	}()
 	if _, isTick := msg.(animation.TickMsg); !isTick && !m.canReuseUsageView(msg) {
-		m.viewCacheValid = false
+		m.view.invalidate()
 	}
 	// In lean mode, silently drop messages for features that don't exist.
 	if m.leanMode {
@@ -1091,7 +1037,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		msg = accepted
-		m.composerGrip.Tick(msg)
+		m.layout.composerGrip.Tick(msg)
 		if m.tabBar != nil {
 			m.tabBar.TickHover(msg)
 		}
@@ -1099,8 +1045,8 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if bar := m.attachmentBar(); bar != nil {
 			bar.Tick(msg)
 		}
-		if m.contextBar != nil {
-			m.contextBar.Update(msg)
+		if m.layout.contextBar != nil {
+			m.layout.contextBar.Update(msg)
 		}
 		// Update working spinner
 		if m.leanMode && m.activeTab.chatPage.IsWorking() {
@@ -1124,7 +1070,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.notification = updated
 		cmds = append(cmds, notificationCmd, m.ar.Continue())
 		if msg.Dirty() {
-			m.viewCacheValid = false
+			m.view.invalidate()
 		}
 		return m, tea.Batch(cmds...)
 
@@ -1212,7 +1158,7 @@ func (m *appModel) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, func() tea.Msg { return msg.exec }
 
 	case tea.SuspendMsg:
-		if goruntime.GOOS == "windows" || m.paneHidden {
+		if goruntime.GOOS == "windows" || m.view.paneHidden {
 			return m, nil
 		}
 		return m, m.ar.Resume()
@@ -2466,67 +2412,6 @@ func (m *appModel) handleCloseTab(sessionID string) (tea.Model, tea.Cmd) {
 	return m, tea.Batch(append(cmds, m.refreshTabs())...)
 }
 
-func (m *appModel) topMargin() int { return min(1, len(m.topRow)) }
-
-func (m *appModel) topMarginForHeight(height int) int {
-	if m.showTopMargin && height > 24 {
-		return 1
-	}
-	return 0
-}
-
-// handleWindowResize lays out the UI from the full terminal dimensions.
-func (m *appModel) handleWindowResize(width, height int) tea.Cmd {
-	margin := m.topMarginForHeight(height)
-	m.topRow = ""
-	if margin != 0 {
-		m.topRow = strings.Repeat(" ", max(0, width)) + "\n"
-	}
-	height -= margin
-	if m.imageWriter != nil {
-		m.imageWriter.SetRowOffset(margin)
-	}
-	// Old geometry can push stale lean-mode lines into scrollback.
-	m.viewCacheInitialized = false
-	m.viewCacheSensitive = false
-	m.viewCacheValid = false
-	if !m.isDragging && (width != m.width || height != m.height) {
-		m.composerGrip.Reset()
-	}
-
-	m.statusBar.SetWidth(width)
-
-	m.width = width
-	m.height = height
-
-	firstSize := !m.ready
-	m.ready = true
-	resize := m.resizeAll()
-	if firstSize && m.prefs.startupBannerAnimation && !m.paneHidden && !m.leanMode {
-		return tea.Batch(resize, chat.StartStartupBanner(m.activeTab.chatPage))
-	}
-	return resize
-}
-
-// resizeAll recalculates all component sizes based on current window dimensions.
-func (m *appModel) resizeAll() tea.Cmd {
-	var cmds []tea.Cmd
-
-	width, height := m.width, m.height
-	chrome, extra := m.composerChromeRows(), m.composerExtraRows()
-	m.prepareComposerBanner(chrome)
-	floor, ceiling := m.composerRowLimits(chrome, extra)
-	target := m.composerTextTarget(m.composerEditorWidth(), floor, ceiling)
-	// Overlay coordinates share the viewport in full and lean modes.
-	cmds = append(cmds, m.resizeComposer(chrome, extra, target, ceiling, false), m.updateDialogCmd(tea.WindowSizeMsg{Width: width, Height: height}))
-
-	m.completions.Update(tea.WindowSizeMsg{Width: width, Height: height})
-
-	m.notification.SetSize(width, height)
-
-	return tea.Batch(cmds...)
-}
-
 // Help returns help information for the status bar.
 func (m *appModel) Help() help.KeyMap {
 	return core.NewSimpleHelp(m.Bindings())
@@ -2541,726 +2426,6 @@ func (m *appModel) Bindings() []key.Binding {
 	return []key.Binding{keys.Help}
 }
 
-var sidebarPlanCancelKey = key.NewBinding(key.WithKeys("esc"))
-
-// handleKeyPress handles all keyboard input with proper priority routing.
-func (m *appModel) handleKeyPress(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	if msg.Key().Code == tea.KeyEscape && (m.isDragging || chat.IsResizingSidebar(m.activeTab.chatPage)) {
-		m.isDragging = false
-		m.composerGrip.Reset()
-		return m, chat.CancelSidebarDrag(m.activeTab.chatPage)
-	}
-	if key.Matches(msg, sidebarPlanCancelKey) && m.plans.sidebarEditInFlight {
-		m.cancelSidebarPlanEdit()
-		return m, nil
-	}
-
-	keys := core.GetKeys()
-
-	// The quit key is intercepted before any dialog handling so that every
-	// dialog reacts to it consistently:
-	//   - With no dialog open: open the exit confirmation dialog.
-	//   - With any other dialog open: stack the exit confirmation on top so
-	//     that the user can confirm exit (a second quit key or Y exits) or
-	//     cancel it (N/Esc) and return to the original dialog.
-	//   - With the exit confirmation already on top: forward the key so it
-	//     can exit the program via its own Yes binding.
-	if key.Matches(msg, keys.Quit) {
-		if m.dialogMgr.TopIsExitConfirmation() {
-			return m.forwardDialog(msg)
-		}
-		return m, core.CmdHandler(dialog.OpenDialogMsg{
-			Model: dialog.NewExitConfirmationDialog(),
-		})
-	}
-
-	// Dialog gets priority when open, EXCEPT for background dialogs (e.g.
-	// pending elicitations) which let tab-navigation keys keep working so
-	// the user can switch to another conversation while the prompt waits.
-	if m.dialogMgr.Open() {
-		// Only F1 is intercepted in modals: Ctrl+H is also a text-editing key.
-		if !m.leanMode && msg.String() == "f1" {
-			return m.openHelp()
-		}
-		if m.dialogMgr.TopIsBackground() && !m.leanMode && !m.activeTab.editor.IsHistorySearchActive() {
-			if cmd := m.tabBar.Update(msg); cmd != nil {
-				return m, cmd
-			}
-		}
-		return m.forwardDialog(msg)
-	}
-
-	// Tab bar keys (Ctrl+t, Ctrl+p, Ctrl+n, Ctrl+w) are suppressed during
-	// history search so that ctrl+n/ctrl+p cycle through matches instead.
-	if !m.leanMode && !m.activeTab.editor.IsHistorySearchActive() &&
-		(m.focusedPanel != PanelEditor || !key.Matches(msg, keys.CloseTab)) {
-		if cmd := m.tabBar.Update(msg); cmd != nil {
-			return m, cmd
-		}
-	}
-
-	// Help is also available without dismissing the completion popup.
-	if m.completions.Open() {
-		if !m.leanMode && key.Matches(msg, keys.Help) {
-			return m.openHelp()
-		}
-		if core.IsNavigationKey(msg) {
-			return m.forwardCompletions(msg)
-		}
-		// For all other keys (typing), send to both completion (for filtering) and editor
-		return m, tea.Batch(m.updateCompletionsCmd(msg), m.updateEditorCmd(msg))
-	}
-
-	// Global keyboard shortcuts (active even during history search)
-	switch {
-	case key.Matches(msg, keys.Suspend):
-		return m, tea.Suspend
-
-	case key.Matches(msg, keys.Commands):
-		return m, core.CmdHandler(dialog.OpenDialogMsg{
-			Model: dialog.NewCommandPaletteDialog(m.commandCategories()),
-		})
-
-	case key.Matches(msg, keys.ToggleYolo):
-		return m, core.CmdHandler(messages.ToggleYoloMsg{})
-
-	case key.Matches(msg, keys.ToggleHideToolResults):
-		return m, core.CmdHandler(messages.ToggleHideToolResultsMsg{})
-
-	case key.Matches(msg, keys.CycleAgent):
-		return m.handleCycleAgent()
-
-	case key.Matches(msg, keys.ModelPicker):
-		return m.handleOpenModelPicker()
-
-	case key.Matches(msg, keys.ClearQueue):
-		return m.forwardChat(messages.ClearQueueMsg{})
-
-	case key.Matches(msg, keys.Help):
-		return m.openHelp()
-	}
-
-	// History search is a modal state — capture all remaining keys before normal routing
-	if m.focusedPanel == PanelEditor && m.activeTab.editor.IsHistorySearchActive() {
-		return m.forwardEditor(msg)
-	}
-
-	// Getting-started tour controls (Esc to quit, Enter on an empty editor
-	// to advance) sit below dialogs and completions but above normal routing.
-	if cmd, handled := m.handleTourKey(msg); handled {
-		return m, cmd
-	}
-
-	switch {
-	case key.Matches(msg, keys.EditExternal):
-		return m.openExternalEditor()
-
-	case key.Matches(msg, keys.HistorySearch):
-		if m.focusedPanel == PanelEditor {
-			model, cmd := m.activeTab.editor.EnterHistorySearch()
-			m.activeTab.editor = model.(editor.Editor)
-			return m, tea.Batch(cmd, m.syncComposerHeight())
-		}
-
-	// Toggle sidebar (propagates to content view regardless of focus)
-	case key.Matches(msg, keys.ToggleSidebar):
-		if m.leanMode || m.hideSidebar {
-			return m, nil
-		}
-		model, cmd := m.forwardChat(msg)
-		return model, tea.Batch(cmd, m.syncComposerHeight())
-
-	// Shift+Tab cycles the current model's thinking-effort level
-	case key.Matches(msg, key.NewBinding(key.WithKeys("shift+tab"))):
-		return m.handleCycleThinkingLevel()
-
-	// Focus switching: Tab key toggles between content and editor
-	case key.Matches(msg, keys.SwitchFocus):
-		return m.switchFocus()
-
-	// Esc: exit attachment focus or cancel stream
-	case key.Matches(msg, key.NewBinding(key.WithKeys("esc"))):
-		if m.focusedPanel == PanelAttachments {
-			cmd := m.setPanelFocus(PanelEditor)
-			return m, cmd
-		}
-		// Forward to content view for stream cancellation
-		return m.forwardChat(msg)
-
-	default:
-		// Handle ctrl+1 through ctrl+9 for quick agent switching
-		if index := parseCtrlNumberKey(msg); index >= 0 {
-			return m.handleSwitchToAgentByIndex(index)
-		}
-	}
-
-	// Focus-based routing
-	switch m.focusedPanel {
-	case PanelEditor:
-		return m.forwardEditor(msg)
-	case PanelContent:
-		return m.forwardChat(msg)
-	case PanelAttachments:
-		if bar := m.attachmentBar(); bar != nil && key.Matches(msg, core.GetKeys().EditorSend) {
-			bar.Toggle()
-			cmd := m.syncComposerHeight()
-			return m, cmd
-		}
-	}
-
-	return m, nil
-}
-
-// lockModifiers are the keyboard lock states (Caps/Num/Scroll Lock). They ride
-// along in a key event's modifier set under the Kitty protocol but must be
-// ignored when matching shortcuts, since whether Caps Lock is on has no bearing
-// on whether the user pressed ctrl+1.
-const lockModifiers = tea.ModCapsLock | tea.ModNumLock | tea.ModScrollLock
-
-// parseCtrlNumberKey checks if msg is ctrl+1 through ctrl+9 and returns the index (0-8), or -1 if not matched.
-//
-// It inspects the key's modifiers and code directly rather than msg.String():
-// terminals with keyboard enhancements (e.g. the Kitty protocol) populate the
-// key's Text field, which makes String() return the bare digit ("1") instead of
-// "ctrl+1", silently breaking string-based matching.
-func parseCtrlNumberKey(msg tea.KeyPressMsg) int {
-	// Require Ctrl and no other active modifier. Lock states (Caps/Num/Scroll)
-	// are masked out first so the shortcut still fires when, e.g., Caps Lock is on.
-	if msg.Mod&^lockModifiers != tea.ModCtrl {
-		return -1
-	}
-	// Prefer BaseCode (the PC-101 layout key) when present so the shortcut
-	// works on international keyboards; fall back to Code otherwise.
-	code := msg.Code
-	if msg.BaseCode != 0 {
-		code = msg.BaseCode
-	}
-	if code >= '1' && code <= '9' {
-		return int(code - '1')
-	}
-	return -1
-}
-
-// switchFocus toggles between content and editor panels.
-func (m *appModel) switchFocus() (tea.Model, tea.Cmd) {
-	switch m.focusedPanel {
-	case PanelEditor:
-		// Tab-triggered argument completion (e.g. "/toolset-restart ") takes
-		// priority over both suggestion-acceptance and switching focus; it's a
-		// no-op when not applicable. Checked first so a stale ghost suggestion
-		// left over from history (e.g. a previous "/toolset-restart <toolset>")
-		// never gets silently accepted in place of opening a fresh, current
-		// candidate popup - see regression test for the bug this guards against.
-		if cmd := m.activeTab.editor.TryStartArgumentCompletion(); cmd != nil {
-			return m, cmd
-		}
-		// Otherwise, accept a pending suggestion if there is one.
-		if suggestionCmd := m.activeTab.editor.AcceptSuggestion(); suggestionCmd != nil {
-			return m, tea.Batch(suggestionCmd, m.syncComposerHeight())
-		}
-		if bar := m.attachmentBar(); bar != nil && bar.CanExpand() {
-			cmd := m.setPanelFocus(PanelAttachments)
-			return m, cmd
-		}
-		cmd := m.setPanelFocus(PanelContent)
-		return m, cmd
-	case PanelAttachments:
-		cmd := m.setPanelFocus(PanelContent)
-		return m, cmd
-	case PanelContent:
-		cmd := m.setPanelFocus(PanelEditor)
-		return m, cmd
-	}
-	return m, nil
-}
-
-func (m *appModel) canReuseUsageView(msg tea.Msg) bool {
-	// Usage only changes accounting and sidebar state; dialogs may show live costs.
-	if (!m.leanMode && !m.hideSidebar) || m.dialogMgr.Open() {
-		return false
-	}
-	if routed, ok := msg.(messages.RoutedMsg); ok {
-		msg = routed.Inner
-	}
-	usage, ok := msg.(*runtime.TokenUsageEvent)
-	return ok && (m.leanMode || usage.Usage == nil || usage.Usage.ContextLimit == 0)
-}
-
-func sidebarVisualGeneration(page chat.Page) uint64 {
-	if page, ok := page.(interface{ SidebarVisualGeneration() uint64 }); ok {
-		return page.SidebarVisualGeneration()
-	}
-	return 0
-}
-
-func (m *appModel) canRestorePointerCache(msg tea.Msg) bool {
-	if !m.viewCacheValid || m.activeTab.chatPage == nil {
-		return false
-	}
-	// A changed composer divider invalidates via contentHeight.
-	if motion, ok := msg.(tea.MouseMotionMsg); ok && motion.Button == tea.MouseLeft &&
-		m.isDragging {
-		return true
-	}
-	if m.tabBar == nil || m.dialogMgr == nil || m.dialogMgr.Open() || m.activeTab.chatPage.IsSelecting() || m.notification.Open() {
-		return false
-	}
-	var x, y int
-	switch msg := msg.(type) {
-	case tea.MouseMotionMsg:
-		if chat.IsResizingSidebar(m.activeTab.chatPage) || (msg.Button == tea.MouseLeft && !m.tabBar.IsDragging()) {
-			return false
-		}
-		x, y = msg.X, msg.Y
-	case messages.WheelCoalescedMsg:
-		x, y = msg.X, msg.Y
-	case *runtime.AgentChoiceEvent:
-		return true
-	case messages.RoutedMsg:
-		_, ok := msg.Inner.(*runtime.AgentChoiceEvent)
-		return ok
-	default:
-		return false
-	}
-	if m.hitTestRegion(y) != regionContent {
-		switch msg.(type) {
-		case tea.MouseMotionMsg:
-			return true
-		case messages.WheelCoalescedMsg:
-			return true
-		}
-		return false
-	}
-	_, motion := msg.(tea.MouseMotionMsg)
-	if motion {
-		return true
-	}
-	if _, wheel := msg.(messages.WheelCoalescedMsg); wheel {
-		return true
-	}
-	page, ok := m.activeTab.chatPage.(interface{ PointerTargetsMessages(x, y int) bool })
-	return ok && page.PointerTargetsMessages(x, y)
-}
-
-// helpCovers uses the painted bounds, including any dialog drag offset.
-func (m *appModel) helpCovers(x, y int) bool {
-	return !m.leanMode && m.ready && m.err == nil &&
-		dialog.IsHelpDialog(m.dialogMgr.TopDialog()) && image.Pt(x, y).In(m.foreground.helpBounds)
-}
-
-// handleMouseClick routes mouse clicks to the appropriate component based on Y coordinate.
-func (m *appModel) handleMouseClick(msg tea.MouseClickMsg) (model tea.Model, cmd tea.Cmd) {
-	var bannerCmd tea.Cmd
-	if msg.Button == tea.MouseLeft && msg.Mod == 0 {
-		bannerCmd = m.pointBanner(msg.X, msg.Y, true)
-	}
-	defer func() { cmd = tea.Batch(bannerCmd, cmd) }()
-	if m.helpCovers(msg.X, msg.Y) {
-		return m.forwardDialog(msg)
-	}
-	if !m.leanMode && m.ready && m.err == nil {
-		if cmd := m.notification.HandleClick(msg.X, msg.Y); cmd != nil {
-			return m, cmd
-		}
-		if id, text, ok := m.notification.CopyHit(msg.X, msg.Y); ok {
-			return m, copyNotificationToClipboard(id, text)
-		}
-		// An unhovered body does not copy, but still covers controls behind it.
-		if _, _, hit := m.notification.BodyHit(msg.X, msg.Y); hit && msg.Button == tea.MouseLeft {
-			return m, nil
-		}
-	}
-
-	d := m.composerDock()
-	// Dialogs use full-window coordinates (they're positioned over the entire screen)
-	if m.dialogMgr.Open() {
-		// Background dialogs (e.g. pending elicitations) let tab-bar clicks
-		// pass through so the user can keep navigating between tabs.
-		if m.dialogMgr.TopIsBackground() && m.hitTestRegion(msg.Y) == regionTabBar && d.containsTabX(msg.X) && !m.dialogMgr.ContainsTop(msg.X, msg.Y) {
-			adjustedMsg := msg
-			adjustedMsg.X -= d.tabOrigin()
-			adjustedMsg.Y -= d.tabsTop
-			if cmd := m.tabBar.Update(adjustedMsg); cmd != nil {
-				return m, cmd
-			}
-			return m, nil
-		}
-		return m.forwardDialog(msg)
-	}
-
-	switch m.hitTestRegion(msg.Y) {
-	case regionContent:
-		return m.forwardChat(msg)
-	case regionAttachments:
-		if bar := m.attachmentBar(); bar != nil && d.containsX(msg.X) && msg.Button == tea.MouseLeft {
-			x, y := msg.X, msg.Y-d.bannerTop
-			if preview, ok := bar.AttachmentAtPosition(x, y); ok && !m.leanMode {
-				return m.forwardDialog(dialog.OpenDialogMsg{Model: dialog.NewAttachmentPreviewDialog(preview, m.imageWriter != nil && m.imageWriter.RenderingEnabled())})
-			}
-			if bar.ToggleAt(x, y) {
-				wasContent := m.focusedPanel == PanelContent
-				cmd := m.setPanelFocus(PanelAttachments)
-				bar.Toggle()
-				return m, tea.Batch(cmd, m.syncComposerHeightForFocus(wasContent))
-			}
-		}
-	case regionResizeHandle:
-		if msg.Button == tea.MouseLeft && m.composerResizeHit(msg.X, msg.Y) && !m.activeTab.chatPage.IsSelecting() &&
-			!m.tabBar.IsDragging() && !chat.IsResizingSidebar(m.activeTab.chatPage) {
-			m.isDragging = true
-			cmd := m.updateComposerGrip(msg.X, msg.Y)
-			return m, cmd
-		}
-	case regionTabBar:
-		if d.containsTabX(msg.X) {
-			adjustedMsg := msg
-			adjustedMsg.X -= d.tabOrigin()
-			adjustedMsg.Y -= d.tabsTop
-			return m, m.tabBar.Update(adjustedMsg)
-		}
-	case regionEditor:
-		if d.containsX(msg.X) {
-			cmd := m.setPanelFocus(PanelEditor)
-			adjustedMsg := msg
-			adjustedMsg.X, adjustedMsg.Y = m.editorMouse(msg.X, msg.Y)
-			return m, tea.Batch(cmd, m.updateEditorCmd(adjustedMsg))
-		}
-	case regionComposerStrip:
-		if !m.leanMode && d.containsX(msg.X) {
-			_, limit, _ := m.activeTab.chatPage.ActiveContextUsage()
-			if msg.Button == tea.MouseLeft && limit > 0 {
-				return m.handleShowContextDialog()
-			}
-		}
-	case regionStatusBar:
-		if m.ready && m.err == nil && m.composer.footerRows > 0 && msg.Y == d.footerTop &&
-			msg.Button == tea.MouseLeft && m.statusBar.ClickedNewTab(msg.X) {
-			return m.handleSpawnSession("")
-		}
-	}
-	return m, nil
-}
-
-func (m *appModel) updateTabHover(d composerDock, region layoutRegion, x int) tea.Cmd {
-	if region == regionTabBar && d.containsTabX(x) && !m.isDragging && !m.activeTab.chatPage.IsSelecting() &&
-		(!m.dialogMgr.Open() || (m.dialogMgr.TopIsBackground() && !m.dialogMgr.ContainsTop(x, d.tabsTop))) {
-		return m.tabBar.UpdateHover(x - d.tabOrigin())
-	}
-	return m.tabBar.UpdateHover(-1)
-}
-
-// handleMouseMotion routes mouse motion events with adjusted coordinates.
-func (m *appModel) handleMouseMotion(msg tea.MouseMotionMsg) (model tea.Model, cmd tea.Cmd) {
-	var bannerCmd tea.Cmd
-	if msg.Button == tea.MouseNone {
-		bannerCmd = m.pointBanner(msg.X, msg.Y, false)
-	} else {
-		bannerCmd = chat.LeaveBanner(m.activeTab.chatPage)
-	}
-	defer func() { cmd = tea.Batch(bannerCmd, cmd) }()
-	if m.isDragging {
-		switch msg.Button {
-		case tea.MouseLeft:
-			cmd := m.handleEditorResize(msg.Y)
-			return m, cmd
-		case tea.MouseNone:
-			m.resetResizeGrips()
-		default:
-			return m, nil
-		}
-	}
-	if chat.IsResizingSidebar(m.activeTab.chatPage) {
-		return m.forwardChat(msg)
-	}
-
-	var cmds []tea.Cmd
-	batchWith := func(cmd tea.Cmd) tea.Cmd {
-		if cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		return tea.Batch(cmds...)
-	}
-
-	if !m.leanMode {
-		x, y := msg.X, msg.Y
-		covered := m.helpCovers(x, y)
-		if covered {
-			// Moving from a visible toast into Help is a hover leave.
-			x, y = -1, -1
-		}
-		updated, cmd := m.notification.HandleMouseMotion(x, y)
-		m.notification = updated
-		if cmd != nil {
-			cmds = append(cmds, cmd)
-		}
-		if covered {
-			model, cmd := m.forwardDialog(msg)
-			return model, batchWith(cmd)
-		}
-	}
-
-	d := m.composerDock()
-	region := m.hitTestRegion(msg.Y)
-	cmds = append(cmds, m.updateTabHover(d, region, msg.X))
-	if bar := m.attachmentBar(); bar != nil {
-		x, y := -1, -1
-		if !m.dialogMgr.Open() {
-			x, y = msg.X, msg.Y-d.bannerTop
-		}
-		cmds = append(cmds, bar.Hover(x, y))
-	}
-
-	// Forward drag motion to tab bar when a tab drag is active.
-	if m.tabBar.IsDragging() {
-		cmds = append(cmds, m.composerGrip.Set(false, false, false), chat.ClearSidebarGripHover(m.activeTab.chatPage))
-		adjustedMsg := msg
-		adjustedMsg.X -= d.tabOrigin()
-		if cmd := m.tabBar.Update(adjustedMsg); cmd != nil {
-			return m, batchWith(cmd)
-		}
-		return m, tea.Batch(cmds...)
-	}
-
-	if m.dialogMgr.Open() {
-		model, cmd := m.forwardDialog(msg)
-		return model, batchWith(cmd)
-	}
-
-	// A captured thumb and a text selection both keep receiving motion
-	// outside the chat region.
-	if chatScrollbarDragging(m.activeTab.chatPage) {
-		cmds = append(cmds, m.composerGrip.Set(false, false, false))
-		model, cmd := m.forwardChat(msg)
-		return model, batchWith(cmd)
-	}
-
-	// A text-selection drag must keep receiving motion wherever the cursor
-	// goes (editor, tab bar, status bar), otherwise the selection freezes
-	// and the release-copy pair is lost.
-	if m.activeTab.chatPage.IsSelecting() {
-		cmds = append(cmds, m.composerGrip.Set(false, false, false))
-		model, cmd := m.forwardChat(msg)
-		return model, batchWith(cmd)
-	}
-
-	// The sidebar does not receive pointer motion routed to the bottom panel.
-	cmds = append(cmds, m.updateComposerGrip(msg.X, msg.Y))
-	if region != regionContent || msg.Y < 0 {
-		cmds = append(cmds, chat.ClearSidebarGripHover(m.activeTab.chatPage))
-	}
-	switch region {
-	case regionContent:
-		model, cmd := m.forwardChat(msg)
-		return model, batchWith(cmd)
-	case regionEditor:
-		// bubbles/textarea has no motion behavior; clicks, releases, wheel and
-		// keyboard input still take their normal routed paths.
-		return m, tea.Batch(cmds...)
-	}
-
-	return m, tea.Batch(cmds...)
-}
-
-// handleMouseRelease routes mouse release events with adjusted coordinates.
-func (m *appModel) handleMouseRelease(msg tea.MouseReleaseMsg) (tea.Model, tea.Cmd) {
-	if m.isDragging {
-		if msg.Button != tea.MouseLeft && msg.Button != tea.MouseNone {
-			return m, nil
-		}
-		m.isDragging = false
-		cmd := m.updateComposerGrip(msg.X, msg.Y)
-		return m, cmd
-	}
-	if chat.IsResizingSidebar(m.activeTab.chatPage) {
-		return m.forwardChat(msg)
-	}
-
-	// Forward release to tab bar when a tab drag is active.
-	if m.tabBar.IsDragging() {
-		adjustedMsg := msg
-		adjustedMsg.X = msg.X - m.composerDock().tabOrigin()
-		if cmd := m.tabBar.Update(adjustedMsg); cmd != nil {
-			return m, cmd
-		}
-		return m, nil
-	}
-
-	d := m.composerDock()
-	region := m.hitTestRegion(msg.Y)
-	hoverCmd := m.updateTabHover(d, region, msg.X)
-	if m.dialogMgr.Open() {
-		model, cmd := m.forwardDialog(msg)
-		return model, tea.Batch(hoverCmd, cmd)
-	}
-
-	// Finish text selection or scrollbar capture even outside chat.
-	if m.activeTab.chatPage.IsSelecting() || chatScrollbarDragging(m.activeTab.chatPage) {
-		return m, tea.Batch(hoverCmd, m.updateChatCmd(msg))
-	}
-
-	switch region {
-	case regionContent:
-		return m, tea.Batch(hoverCmd, m.updateChatCmd(msg))
-	case regionEditor:
-		adjustedMsg := msg
-		adjustedMsg.X, adjustedMsg.Y = m.editorMouse(msg.X, msg.Y)
-		return m, tea.Batch(hoverCmd, m.updateEditorCmd(adjustedMsg))
-	}
-
-	return m, hoverCmd
-}
-
-// handleWheelCoalesced routes coalesced wheel events with adjusted coordinates.
-func (m *appModel) handleWheelCoalesced(msg messages.WheelCoalescedMsg) (tea.Model, tea.Cmd) {
-	if msg.Delta == 0 {
-		return m, nil
-	}
-
-	if m.dialogMgr.Open() {
-		return m.forwardDialog(msg)
-	}
-
-	region := m.hitTestRegion(msg.Y)
-	switch region {
-	case regionContent:
-		return m.forwardChat(msg)
-	case regionEditor:
-		if m.composerDock().containsX(msg.X) {
-			m.activeTab.editor.ScrollByWheel(msg.Delta)
-		}
-		return m, nil
-	}
-
-	return m, nil
-}
-
-// layoutRegion represents a vertical region in the TUI layout.
-type layoutRegion int
-
-const (
-	regionContent layoutRegion = iota
-	regionAttachments
-	regionResizeHandle
-	regionTabBar
-	regionEditor
-	regionStatusBar
-	regionOutside
-	regionComposerStrip
-)
-
-// hitTestRegion determines which layout region a Y coordinate falls in.
-func (m *appModel) hitTestRegion(y int) layoutRegion {
-	if y < 0 {
-		return regionOutside
-	}
-	d := m.composerDock()
-	switch {
-	case y < d.bannerTop:
-		return regionContent
-	case y < d.separatorTop:
-		return regionAttachments
-	case y < d.tabsTop:
-		return regionResizeHandle
-	case y < d.editorTop:
-		if m.composer.indicatorRows > 0 {
-			return regionComposerStrip
-		}
-		return regionTabBar
-	case y < d.stripTop:
-		return regionEditor
-	case y < d.footerTop:
-		return regionComposerStrip
-	default:
-		return regionStatusBar
-	}
-}
-
-// handleEditorResize adjusts editor height based on drag position.
-func (m *appModel) handleEditorResize(y int) tea.Cmd {
-	chrome, extra := m.composerChromeRows(), m.composerExtraRows()
-	floor, ceiling := m.composerRowLimits(chrome, extra)
-	// Move by the delta from the painted separator, which can sit below
-	// the attachment banner rather than directly below the transcript.
-	rows := m.composer.rows + (m.composerDock().separatorTop - y)
-	rows = min(max(floor, rows), ceiling)
-	if m.composer.rows == rows {
-		return nil
-	}
-	var focusCmd tea.Cmd
-	if m.focusedPanel == PanelContent {
-		focusCmd = m.setPanelFocus(PanelEditor)
-	}
-	m.composer.motion.Cancel()
-	m.composer.manualRows = rows
-	return tea.Batch(focusCmd, m.resizeComposer(chrome, extra, m.composerTextTarget(m.composerEditorWidth(), floor, ceiling), ceiling, false))
-}
-
-func newWorkingSpinner(ar *animation.Runtime) spinner.Spinner {
-	return spinner.NewThemed(ar, spinner.ModeSpinnerOnly, func() lipgloss.Style { return styles.SpinnerDotsHighlightStyle })
-}
-
-// renderLeanWorkingIndicator renders a single-line working/pause indicator for
-// lean mode.
-func (m *appModel) renderLeanWorkingIndicator() string {
-	innerWidth := m.width - appPaddingHorizontal
-	var line string
-	switch m.activeTab.sessionState.PauseState() {
-	case service.PausePaused:
-		line = styles.WarningStyle.Render("⏸ Paused") + " " + styles.MutedStyle.Render("(/pause to resume)")
-	case service.PausePausing:
-		line = m.workingSpinner.View() + " " + styles.WarningStyle.Render("Pausing… (finishing current request)")
-	default:
-		workingText := "Working\u2026"
-		if queueLen := m.activeTab.chatPage.QueueLength(); queueLen > 0 {
-			workingText = fmt.Sprintf("Working\u2026 (%d queued)", queueLen)
-		}
-		line = m.workingSpinner.View() + " " + styles.SpinnerDotsHighlightStyle.Render(workingText)
-	}
-	return lipgloss.NewStyle().Padding(0, styles.AppPadding).Width(innerWidth + appPaddingHorizontal).Render(line)
-}
-
-// renderResizeHandle renders the draggable separator between content and bottom panel.
-func (m *appModel) renderResizeHandle(width int) string {
-	innerWidth := width - appPaddingHorizontal
-	if innerWidth <= 0 {
-		return ""
-	}
-
-	left, end := resizegrip.Segment(innerWidth, resizeHandleWidth)
-	line := strings.Repeat(" ", left) + m.composerGrip.Render("─", end-left) + strings.Repeat(" ", innerWidth-end)
-	return lipgloss.NewStyle().Padding(0, styles.AppPadding).Render(line)
-}
-
-func (m *appModel) composerResizeHit(x, y int) bool {
-	if m.leanMode || m.dialogMgr.Open() || !m.ready || m.err != nil || m.composer.separatorRows == 0 {
-		return false
-	}
-	d := m.composerDock()
-	return d.width > appPaddingHorizontal && d.containsX(x) && y == d.separatorTop && y < m.height
-}
-
-func (m *appModel) updateComposerGrip(x, y int) tea.Cmd {
-	onEdge := m.composerResizeHit(x, y) && !chat.IsResizingSidebar(m.activeTab.chatPage)
-	onGrip := false
-	if onEdge && !m.isDragging {
-		d := m.composerDock()
-		left, end := resizegrip.Segment(d.width-appPaddingHorizontal, resizeHandleWidth)
-		x -= styles.AppPadding
-		onGrip = x >= left && x < end
-	}
-	return m.composerGrip.Set(onEdge, onGrip, m.isDragging)
-}
-
-func (m *appModel) resetResizeGrips() {
-	m.isDragging = false
-	m.composerGrip.Reset()
-	m.viewCacheValid = false
-	if m.activeTab != nil {
-		chat.ResetSidebarGrip(m.activeTab.chatPage)
-		chat.ResetBanner(m.activeTab.chatPage)
-	}
-}
-
 func anyRunningTab(tabs []messages.TabInfo) bool {
 	for _, tab := range tabs {
 		if tab.IsRunning {
@@ -3268,189 +2433,6 @@ func anyRunningTab(tabs []messages.TabInfo) bool {
 		}
 	}
 	return false
-}
-
-// View renders the model.
-func (m *appModel) View() tea.View {
-	if m.viewCacheValid {
-		return m.viewCache
-	}
-	if m.paneHidden && m.viewCacheInitialized && m.err == nil {
-		// An invalidated auth frame can contain details from a dialog that
-		// was dismissed or replaced while the pane was hidden.
-		if m.viewCacheSensitive {
-			m.viewCache = tea.View{}
-			m.viewCacheInitialized = false
-			m.viewCacheSensitive = false
-		} else {
-			// Keep completion signals live without composing the hidden transcript.
-			view := m.viewCache
-			view.WindowTitle = m.windowTitle()
-			view.ProgressBar = nil
-			if m.activeTab.chatPage.IsWorking() {
-				view.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
-			}
-			return view
-		}
-	}
-	view := m.composeView()
-	view.Content = m.topRow + view.Content
-	if m.ready && m.err == nil && !m.leanMode && !m.paneHidden {
-		masks := foregroundBounds(m.foreground.layers)
-		for i := range masks {
-			masks[i] = masks[i].Add(image.Pt(0, m.topMargin()))
-		}
-		view.Content = chat.CompositeBanner(m.activeTab.chatPage, view.Content, m.width, m.height+m.topMargin(), m.topMargin(), masks)
-	}
-	m.viewCache = view
-	m.viewCacheValid = true
-	m.viewCacheInitialized = true
-	m.viewCacheSensitive = m.dialogMgr != nil && m.dialogMgr.HasDialog(dialog.IsAuthDialog)
-	return view
-}
-
-func (m *appModel) composeView() tea.View {
-	m.foreground = viewForeground{}
-	windowTitle := m.windowTitle()
-
-	if (m.err != nil || !m.ready) && m.imageWriter != nil {
-		// The standalone frame replaces the chat, including its Kitty placements.
-		m.imageWriter.SetContent("")
-	}
-	if m.err != nil {
-		return toFullscreenView(styles.ErrorStyle.Render(m.err.Error()), windowTitle, false, m.leanMode)
-	}
-
-	if !m.ready {
-		return toFullscreenView(
-			styles.CenterStyle.
-				Width(m.width).
-				Height(m.height).
-				Render(styles.MutedStyle.Render("Loading…")),
-			windowTitle,
-			false,
-			m.leanMode,
-		)
-	}
-
-	// Content area (messages + sidebar) -- swaps per tab
-	contentView := m.activeTab.chatPage.View()
-
-	// Lean transcripts still bottom-align, so the same dock coordinates work
-	// for pointer input in both modes.
-	if m.leanMode && m.contentHeight > 0 {
-		contentView = lipgloss.PlaceVertical(m.contentHeight, lipgloss.Bottom, contentView)
-	}
-	var viewParts []string
-	if m.contentHeight > 0 {
-		viewParts = append(viewParts, composerRows(contentView, 0, m.width, m.contentHeight))
-	}
-	if m.height == 0 {
-		viewParts = append(viewParts, contentView)
-	}
-	viewParts = append(viewParts, m.composerView())
-	if m.composer.footerRows > 0 {
-		// Keep persistent pause state in the footer, not in the resize grip.
-		var pauseStatus string
-		switch m.activeTab.sessionState.PauseState() {
-		case service.PausePausing:
-			pauseStatus = styles.WarningStyle.Render("Pausing…") + " " + styles.MutedStyle.Render("(/pause to cancel)")
-		case service.PausePaused:
-			pauseStatus = styles.WarningStyle.Render("⏸ Paused") + " " + styles.MutedStyle.Render("(/pause to resume)")
-		}
-		m.statusBar.SetStatus(pauseStatus)
-		viewParts = append(viewParts, m.statusBar.View())
-	}
-	baseView := lipgloss.JoinVertical(lipgloss.Top, viewParts...)
-
-	// Handle overlays
-	hasOverlays := !m.leanMode && (m.dialogMgr.Open() || m.notification.Open() || m.completions.Open() || m.tour.Active())
-
-	plainCopy := m.dialogMgr != nil && dialog.UsesNativeTextSelection(m.dialogMgr.TopDialog())
-	if hasOverlays {
-		var layers []*lipgloss.Layer
-
-		// The tour card sits above the base UI but below dialogs, so the
-		// step it teaches (palette, tool approval…) is never hidden by it.
-		if tourLayer := m.tour.Layer(); tourLayer != nil {
-			layers = append(layers, tourLayer)
-		}
-
-		dialogLayers := m.dialogMgr.GetLayers()
-		var helpLayer *lipgloss.Layer
-		if dialog.IsHelpDialog(m.dialogMgr.TopDialog()) {
-			helpLayer = dialogLayers[len(dialogLayers)-1]
-			dialogLayers = dialogLayers[:len(dialogLayers)-1]
-		}
-		var completionLayers []*lipgloss.Layer
-		hasHelp := helpLayer != nil || m.dialogMgr.HasDialog(dialog.IsHelpDialog)
-		if m.completions.Open() && (!m.dialogMgr.Open() || hasHelp) {
-			completionLayers = m.completions.GetLayers()
-			// Keep completion below Help even when another dialog is stacked above it.
-			if helpLayer == nil && hasHelp {
-				layers = append(layers, completionLayers...)
-				completionLayers = nil
-			}
-		}
-		if plainCopy {
-			// Paint the borderless copy surface above notifications so runtime
-			// toasts cannot overwrite URL segments or the copy-view help line.
-			layers = append(layers, m.notification.GetLayers()...)
-			layers = append(layers, dialogLayers...)
-		} else {
-			layers = append(layers, dialogLayers...)
-			layers = append(layers, m.notification.GetLayers()...)
-		}
-		layers = append(layers, completionLayers...)
-
-		// Help covers the completion it describes, without changing its state.
-		if helpLayer != nil {
-			layers = append(layers, helpLayer)
-			m.foreground.helpBounds = foregroundLayerBounds(helpLayer)
-		}
-		m.foreground.layers = layers
-	}
-
-	if m.imageWriter != nil {
-		// Extract markers before the compositor consumes their APC sequences.
-		layers := imageLayers(m.foreground.layers)
-		if mask := chat.SidebarDragImageMask(m.activeTab.chatPage); !mask.Empty() {
-			layers = append(layers, tuiimage.ForegroundLayer{Bounds: mask})
-		}
-		baseView = m.imageWriter.SetContent(baseView, layers...)
-	}
-	if len(m.foreground.layers) > 0 {
-		baseView = m.foreground.compose(baseView)
-	}
-	view := toFullscreenView(baseView, windowTitle, m.activeTab.chatPage.IsWorking(), m.leanMode)
-	if plainCopy {
-		// Disable terminal mouse reporting so ordinary drag-to-select copies
-		// the borderless authorization URL natively.
-		view.MouseMode = tea.MouseModeNone
-	}
-	return view
-}
-
-// windowTitle returns the terminal window title for the current model state.
-// When the agent is working, a rotating spinner character is prepended so that
-// terminal multiplexers (tmux) can detect activity in the pane.
-func (m *appModel) windowTitle() string {
-	return formatWindowTitle(m.ar.Now(), m.appName, m.activeTab.sessionState.SessionTitle(), m.activeTab.chatPage.IsWorking())
-}
-
-// formatWindowTitle assembles the terminal window title string from the
-// individual inputs that contribute to it. Pure function — extracted from the
-// windowTitle method so that it can be unit-tested without constructing a
-// full appModel.
-func formatWindowTitle(elapsed time.Duration, appName, sessionTitle string, working bool) string {
-	title := appName
-	if sessionTitle != "" {
-		title = sessionTitle + " - " + appName
-	}
-	if working {
-		title = animation.Chat.FrameAt(elapsed) + " " + title
-	}
-	return title
 }
 
 // defaultExitFunc is the process-exit function used by the shutdown safety
@@ -3519,7 +2501,7 @@ func (m *appModel) Shutdown() {
 // wedged cleanup or arm parallel safety nets.
 func (m *appModel) cleanupAll() {
 	m.cleanupAllOnce.Do(func() {
-		m.composer.motion.Cancel()
+		m.layout.composer.motion.Cancel()
 		if m.dialogMgr != nil {
 			_, _ = m.dialogMgr.Update(dialog.CloseAllDialogsMsg{})
 		}
@@ -3640,24 +2622,4 @@ func externalEditorCallback(ed editor.Editor, tmpPath string) func(error) tea.Ms
 		// never sent (or queued while the agent is working).
 		return messages.RequestFocusMsg{Target: messages.PanelEditor}
 	}
-}
-
-func toFullscreenView(content, windowTitle string, working, leanMode bool) tea.View {
-	view := tea.NewView(content)
-	view.AltScreen = !leanMode
-	view.MouseMode = tea.MouseModeAllMotion
-	view.BackgroundColor = styles.Background
-	view.WindowTitle = windowTitle
-	view.ReportFocus = true
-	if working {
-		view.ProgressBar = tea.NewProgressBar(tea.ProgressBarIndeterminate, 0)
-	}
-	return view
-}
-
-func (m *appModel) pointBanner(x, y int, click bool) tea.Cmd {
-	if m.leanMode || m.paneHidden || !m.ready || m.err != nil || m.dialogMgr.Open() || m.completions.Open() || m.notification.Open() || m.tour.Active() || m.isDragging || chat.IsResizingSidebar(m.activeTab.chatPage) || m.activeTab.chatPage.IsSelecting() {
-		return chat.LeaveBanner(m.activeTab.chatPage)
-	}
-	return chat.PointBanner(m.activeTab.chatPage, x, y, click)
 }

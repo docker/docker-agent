@@ -57,9 +57,9 @@ func (m *streamingMotionModel) View() tea.View {
 	defer m.mu.Unlock()
 
 	m.views.Add(1)
-	wasCached := m.root.viewCacheValid
+	wasCached := m.root.view.valid
 	v := m.root.View()
-	if !wasCached && m.root.viewCacheValid {
+	if !wasCached && m.root.view.valid {
 		m.compositions.Add(1)
 	}
 	// Bubble Tea's initial view does not wait for its asynchronous startup resize.

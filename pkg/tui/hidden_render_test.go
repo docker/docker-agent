@@ -51,7 +51,7 @@ func TestRootHiddenDefersViewUntilVisible(t *testing.T) {
 		require.Equal(t, before, root.View(), "streaming must not compose a hidden frame")
 	}
 	require.Equal(t, 1, page.views)
-	require.False(t, root.viewCacheValid, "pending visual changes must survive deferral")
+	require.False(t, root.view.valid, "pending visual changes must survive deferral")
 
 	_, _ = root.Update(tmuxVisibilityMsg{})
 	after := root.View()

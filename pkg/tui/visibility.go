@@ -64,11 +64,11 @@ func (m *appModel) handleTmuxVisibility(msg tmuxVisibilityMsg) tea.Cmd {
 }
 
 func (m *appModel) setPaneHidden(hidden bool) tea.Cmd {
-	if m.paneHidden == hidden {
+	if m.view.paneHidden == hidden {
 		return nil
 	}
-	m.paneHidden = hidden
-	m.viewCacheValid = false
+	m.view.paneHidden = hidden
+	m.view.invalidate()
 	if hidden {
 		m.resetResizeGrips()
 		if m.tabBar != nil {
@@ -80,14 +80,14 @@ func (m *appModel) setPaneHidden(hidden bool) tea.Cmd {
 		if m.activeTab != nil {
 			chat.CancelStartupBanner(m.activeTab.chatPage)
 		}
-		if m.contextBar != nil {
-			m.contextBar.Cancel()
+		if m.layout.contextBar != nil {
+			m.layout.contextBar.Cancel()
 		}
 		m.ar.Pause()
-		if m.composer.motion.Running() {
-			m.composer.motion.Cancel()
-			m.composer.historyValue = ""
-			m.composer.rows = m.composer.target
+		if m.layout.composer.motion.Running() {
+			m.layout.composer.motion.Cancel()
+			m.layout.composer.historyValue = ""
+			m.layout.composer.rows = m.layout.composer.target
 			return m.layoutComposer()
 		}
 		return nil

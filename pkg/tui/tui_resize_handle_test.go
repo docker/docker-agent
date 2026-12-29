@@ -47,18 +47,18 @@ func TestComposerGripFollowsDragFromPaddedEdge(t *testing.T) {
 	for _, chrome := range []string{"plain", "tabs and attachment"} {
 		t.Run(chrome, func(t *testing.T) {
 			m, _, _ := frozenClockRoot(t, 320, 40)
-			m.showTopMargin = true
+			m.layout.showTopMargin = true
 			m.Update(tea.WindowSizeMsg{Width: 320, Height: 40})
-			m.composerGrip = resizegrip.Reveal{} // Snap to targets; timed fades are tested in resizegrip.
+			m.layout.composerGrip = resizegrip.Reveal{} // Snap to targets; timed fades are tested in resizegrip.
 			if chrome != "plain" {
 				m.tabBar.SetTabs([]messages.TabInfo{{SessionID: "profile", Title: "One"}, {SessionID: "second", Title: "Two"}}, 0)
 				m.Update(tea.WindowSizeMsg{Width: 320, Height: 40})
 				file := filepath.Join(t.TempDir(), "attachment.txt")
 				require.NoError(t, os.WriteFile(file, []byte("attached"), 0o600))
-				before := m.contentHeight
+				before := m.layout.contentHeight
 				m.Update(messages.InsertFileRefMsg{FilePath: file})
 				require.Positive(t, m.activeTab.editor.BannerHeight())
-				require.Equal(t, before-m.activeTab.editor.BannerHeight(), m.contentHeight, "attachment adds a row without taking an editable row")
+				require.Equal(t, before-m.activeTab.editor.BannerHeight(), m.layout.contentHeight, "attachment adds a row without taking an editable row")
 			}
 			textRows := func() int {
 				_, editorHeight := m.activeTab.editor.GetSize()
@@ -66,34 +66,34 @@ func TestComposerGripFollowsDragFromPaddedEdge(t *testing.T) {
 			}
 			assert.Equal(t, composerMinRows, textRows(), "empty draft stays at the composer floor")
 			y := m.topMargin() + m.composerDock().separatorTop
-			start := (m.width - resizeHandleWidth) / 2
+			start := (m.layout.width - resizeHandleWidth) / 2
 			segment := strings.Repeat("─", resizeHandleWidth)
-			blank := strings.Repeat(" ", m.width)
+			blank := strings.Repeat(" ", m.layout.width)
 			shown := blank[:start] + segment + blank[start+resizeHandleWidth:]
-			assert.Equal(t, blank, m.renderResizeHandle(m.width))
+			assert.Equal(t, blank, m.renderResizeHandle(m.layout.width))
 			m.Update(tea.MouseMotionMsg{X: start - 1, Y: y})
-			edge := m.renderResizeHandle(m.width)
+			edge := m.renderResizeHandle(m.layout.width)
 			assert.Equal(t, shown, ansi.Strip(edge), "only the compact segment is revealed")
 			m.Update(tea.MouseMotionMsg{X: start, Y: y})
-			assert.Contains(t, m.renderResizeHandle(m.width), styles.ResizeHandleHoverStyle.Render(segment))
+			assert.Contains(t, m.renderResizeHandle(m.layout.width), styles.ResizeHandleHoverStyle.Render(segment))
 
-			assert.False(t, m.composerResizeHit(m.width/2, m.composerDock().editorTop+styles.EditorStyle.GetPaddingTop()))
+			assert.False(t, m.composerResizeHit(m.layout.width/2, m.composerDock().editorTop+styles.EditorStyle.GetPaddingTop()))
 			m.Update(tea.MouseClickMsg{X: -1, Y: y, Button: tea.MouseLeft})
-			require.False(t, m.isDragging)
+			require.False(t, m.layout.isDragging)
 			m.Update(tea.MouseClickMsg{X: 0, Y: y, Button: tea.MouseLeft})
-			require.True(t, m.isDragging, "the padded edge remains draggable")
-			assert.NotEqual(t, edge, m.renderResizeHandle(m.width), "press darkens the grip")
+			require.True(t, m.layout.isDragging, "the padded edge remains draggable")
+			assert.NotEqual(t, edge, m.renderResizeHandle(m.layout.width), "press darkens the grip")
 			for _, row := range []int{y, y - 4} {
 				m.Update(tea.MouseMotionMsg{X: 0, Y: row, Button: tea.MouseLeft})
 				require.Equal(t, row, m.topMargin()+m.composerDock().separatorTop, "divider follows the pointer")
 				assert.Equal(t, shown, strings.Split(ansi.Strip(m.View().Content), "\n")[row])
 			}
-			m.Update(tea.MouseMotionMsg{X: 0, Y: m.height - 1, Button: tea.MouseLeft})
+			m.Update(tea.MouseMotionMsg{X: 0, Y: m.layout.height - 1, Button: tea.MouseLeft})
 			assert.Equal(t, y, m.topMargin()+m.composerDock().separatorTop, "manual minimum matches the default")
 			assert.Equal(t, composerMinRows, textRows(), "drag floor preserves the editable cursor row")
 			m.Update(tea.MouseReleaseMsg{X: -1, Y: y, Button: tea.MouseLeft})
-			assert.False(t, m.isDragging)
-			assert.Equal(t, blank, m.renderResizeHandle(m.width))
+			assert.False(t, m.layout.isDragging)
+			assert.Equal(t, blank, m.renderResizeHandle(m.layout.width))
 		})
 	}
 }
@@ -108,11 +108,11 @@ func TestComposerGripLosesCapture(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _, _ := frozenClockRoot(t, 160, 40)
-			m.Update(tea.MouseClickMsg{X: m.width / 2, Y: m.topMargin() + m.contentHeight, Button: tea.MouseLeft})
-			require.True(t, m.isDragging)
+			m.Update(tea.MouseClickMsg{X: m.layout.width / 2, Y: m.topMargin() + m.layout.contentHeight, Button: tea.MouseLeft})
+			require.True(t, m.layout.isDragging)
 			tc.lose(m)
-			assert.False(t, m.isDragging)
-			assert.Equal(t, strings.Repeat(" ", m.width), m.renderResizeHandle(m.width))
+			assert.False(t, m.layout.isDragging)
+			assert.Equal(t, strings.Repeat(" ", m.layout.width), m.renderResizeHandle(m.layout.width))
 		})
 	}
 }
@@ -124,10 +124,10 @@ func TestComposerSeparatorStaysBlankWhilePauseMovesToStatus(t *testing.T) {
 	check := func(want string) {
 		t.Helper()
 		rows := strings.Split(ansi.Strip(m.View().Content), "\n")
-		assert.Empty(t, strings.TrimSpace(rows[m.topMargin()+m.contentHeight]))
+		assert.Empty(t, strings.TrimSpace(rows[m.topMargin()+m.layout.contentHeight]))
 		status := rows[len(rows)-1]
 		assert.Contains(t, status, want)
-		assert.LessOrEqual(t, lipgloss.Width(status), m.width)
+		assert.LessOrEqual(t, lipgloss.Width(status), m.layout.width)
 	}
 	m.activeTab.sessionState.SetPauseState(service.PausePausing)
 	m.Update(tea.WindowSizeMsg{Width: 24, Height: 12})
@@ -155,7 +155,7 @@ func TestHistorySuggestionFollowsComposerResize(t *testing.T) {
 		rows := strings.Split(frame, "\n")
 		require.Len(t, rows, height)
 		assert.Equal(t, status, rows[height-1], "status remains on the last terminal row")
-		assert.Equal(t, ansi.Strip(m.renderResizeHandle(m.width)), rows[m.topMargin()+m.contentHeight])
+		assert.Equal(t, ansi.Strip(m.renderResizeHandle(m.layout.width)), rows[m.topMargin()+m.layout.contentHeight])
 		firstTextRow := m.topMargin() + m.composerDock().editorTop + styles.EditorStyle.GetPaddingTop()
 		for i, want := range preview[:visible] {
 			assert.Contains(t, rows[firstTextRow+i], want)
@@ -168,9 +168,9 @@ func TestHistorySuggestionFollowsComposerResize(t *testing.T) {
 	m.Update(tea.KeyPressMsg{Code: 'h', Text: "h"})
 	checkPreview(composerMinRows)
 
-	x, y := width/2, m.topMargin()+m.contentHeight
+	x, y := width/2, m.topMargin()+m.layout.contentHeight
 	m.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
-	require.True(t, m.isDragging)
+	require.True(t, m.layout.isDragging)
 	m.Update(tea.MouseMotionMsg{X: x, Y: y - 2, Button: tea.MouseLeft})
 	checkPreview(composerMinRows + 2)
 	m.Update(tea.MouseMotionMsg{X: x, Y: y, Button: tea.MouseLeft})
@@ -196,7 +196,7 @@ func sidebarResizeTestRoot(t *testing.T, position messages.SidebarPosition) (*ap
 	m.activeTab.chatPage = p
 	t.Cleanup(func() { chat.Cleanup(p) })
 	p.SetSidebarSettings(chat.SidebarSettings{PreferredWidth: 45})
-	m.showTopMargin = true
+	m.layout.showTopMargin = true
 	m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
 	return m, renderedSidebarDivider(t, m.View().Content, position)
 }
@@ -231,7 +231,7 @@ func TestSidebarDividerMovesWhileDragging(t *testing.T) {
 			for _, cancel := range []bool{true, false} {
 				m.Update(tea.MouseClickMsg{X: x, Y: 2, Button: tea.MouseLeft})
 				for _, delta := range []int{4, 7, 3} {
-					m.Update(tea.MouseMotionMsg{X: x + delta, Y: m.height + 1, Button: tea.MouseLeft})
+					m.Update(tea.MouseMotionMsg{X: x + delta, Y: m.layout.height + 1, Button: tea.MouseLeft})
 					require.Equal(t, x+delta, renderedSidebarDivider(t, m.View().Content, dock))
 					require.Equal(t, initial, p.GetSidebarSettings())
 				}
@@ -252,12 +252,12 @@ func TestSidebarDividerMovesWhileDragging(t *testing.T) {
 func TestSidebarGripFadesWhenPointerLeavesChat(t *testing.T) {
 	m, x := sidebarResizeTestRoot(t, messages.SidebarRight)
 	rest := m.View().Content
-	y := m.contentHeight / 2
+	y := m.layout.contentHeight / 2
 	_, cmd := m.Update(tea.MouseMotionMsg{X: x, Y: y})
 	require.True(t, m.ar.HasActive())
 	settleSidebarGrip(t, m, cmd)
 	assert.Contains(t, m.View().Content, styles.ResizeHandleHoverStyle.Render("│"))
-	_, cmd = m.Update(tea.MouseMotionMsg{X: x, Y: m.height - 1})
+	_, cmd = m.Update(tea.MouseMotionMsg{X: x, Y: m.layout.height - 1})
 	require.True(t, m.ar.HasActive())
 	settleSidebarGrip(t, m, cmd)
 	assert.Equal(t, rest, m.View().Content, "fade needs no second motion inside chat")
@@ -295,7 +295,7 @@ func TestTopMarginAppliesOnSaveAndSurvivesRestart(t *testing.T) {
 		frame := m.View().Content
 		assert.Equal(t, visible, strings.HasPrefix(frame, row))
 		assert.Equal(t, height, lipgloss.Height(frame))
-		assert.Equal(t, height, m.height+m.topMargin())
+		assert.Equal(t, height, m.layout.height+m.topMargin())
 	}
 	check(m, false)
 
