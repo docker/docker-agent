@@ -113,9 +113,12 @@ func TestExecuteExportsSpansBeforeReturning(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", collector.URL)
 	t.Setenv("TELEMETRY_ENABLED", "false")
 
+	dataDir := otelDataDir(t)
+	seedTestSessionDB(t, filepath.Join(dataDir, "session.db"))
+
 	var stdout, stderr strings.Builder
 	err := Execute(t.Context(), strings.NewReader(""), &stdout, &stderr,
-		"--otel", "--data-dir", otelDataDir(t), "run", "--exec", agentFile, "hello")
+		"--otel", "--data-dir", dataDir, "run", "--exec", agentFile, "hello")
 	require.NoError(t, err, stderr.String())
 
 	assert.Contains(t, stdout.String(), "hi")
@@ -153,9 +156,13 @@ func TestPluginExportsCommandMetric(t *testing.T) {
 		os.Exit(0)
 	}
 
+	t.Parallel()
+
 	collector := newOTLPCollector(t)
 	agentFile := writeFakeModelAgent(t)
-	args := []string{"agent", "--otel", "--data-dir", t.TempDir(), "run", "--exec", agentFile, "hello"}
+	dataDir := t.TempDir()
+	seedTestSessionDB(t, filepath.Join(dataDir, "session.db"))
+	args := []string{"agent", "--otel", "--data-dir", dataDir, "run", "--exec", agentFile, "hello"}
 
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPluginExportsCommandMetric$")
 	cmd.Env = append(os.Environ(),

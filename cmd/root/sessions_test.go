@@ -85,8 +85,7 @@ func diffFixtureWithMessages(t *testing.T, first, second []session.Item) (string
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "s.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := openTestSessionStore(t, dbPath)
 
 	mk := func(id string, messages []session.Item, created time.Time) *session.Session {
 		s := &session.Session{ID: id, CreatedAt: created, Messages: messages}
@@ -104,6 +103,11 @@ func diffFixtureWithMessages(t *testing.T, first, second []session.Item) (string
 
 func runSessionsDiff(t *testing.T, dbPath string, args ...string) (string, error) {
 	t.Helper()
+	return runSessionsDiffIDs(t, dbPath, "aaaaaaaa11111111", "bbbbbbbb22222222", args...)
+}
+
+func runSessionsDiffIDs(t *testing.T, dbPath, idA, idB string, args ...string) (string, error) {
+	t.Helper()
 
 	cmd := newSessionsDiffCmd()
 	var out bytes.Buffer
@@ -116,7 +120,7 @@ func runSessionsDiff(t *testing.T, dbPath string, args ...string) (string, error
 	}
 	// Run first: operands of a return statement are evaluated left to right, so
 	// reading the buffer in the same statement would capture it before the run.
-	err := cmd.RunE(cmd, []string{"aaaaaaaa11111111", "bbbbbbbb22222222"})
+	err := cmd.RunE(cmd, []string{idA, idB})
 	return out.String(), err
 }
 
@@ -152,16 +156,24 @@ func TestSessionsDiff_Retry(t *testing.T) {
 	retry.Message.Message.MessageID = "m2"
 	retry.Message.Message.RetryOf = "m1"
 
-	dbPath, _, _ := diffFixtureWithMessages(t, []session.Item{final(), final()}, []session.Item{draft, retry, final()})
-	out, err := runSessionsDiff(t, dbPath, "json", "true", "fail-on-divergence", "true")
+	dbPath := filepath.Join(t.TempDir(), "s.db")
+	store := openTestSessionStore(t, dbPath)
+	now := time.Now()
+	for _, s := range []*session.Session{
+		{ID: "aaaaaaaa11111111", CreatedAt: now.Add(-4 * time.Hour), Messages: []session.Item{final(), final()}},
+		{ID: "bbbbbbbb22222222", CreatedAt: now.Add(-3 * time.Hour), Messages: []session.Item{draft, retry, final()}},
+		{ID: "cccccccc33333333", CreatedAt: now.Add(-2 * time.Hour), Messages: []session.Item{final(), replaySession("read_file").Messages[0]}},
+		{ID: "dddddddd44444444", CreatedAt: now.Add(-time.Hour), Messages: []session.Item{draft, retry, replaySession("shell").Messages[0]}},
+	} {
+		require.NoError(t, store.AddSession(t.Context(), s))
+	}
+	require.NoError(t, store.Close())
+
+	out, err := runSessionsDiffIDs(t, dbPath, "aaaaaaaa11111111", "bbbbbbbb22222222", "json", "true", "fail-on-divergence", "true")
 	require.NoError(t, err, out)
 	assert.JSONEq(t, `{"turns_a":2,"turns_b":2,"turns_matched":2}`, out)
 
-	dbPath, _, _ = diffFixtureWithMessages(t,
-		[]session.Item{final(), replaySession("read_file").Messages[0]},
-		[]session.Item{draft, retry, replaySession("shell").Messages[0]},
-	)
-	out, err = runSessionsDiff(t, dbPath, "json", "true", "fail-on-divergence", "true")
+	out, err = runSessionsDiffIDs(t, dbPath, "cccccccc33333333", "dddddddd44444444", "json", "true", "fail-on-divergence", "true")
 	require.ErrorContains(t, err, "diverged")
 	var result replay.Result
 	require.NoError(t, json.Unmarshal([]byte(out), &result))

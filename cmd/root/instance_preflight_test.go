@@ -13,6 +13,7 @@ import (
 )
 
 func TestPreflightInstanceChecksEveryTab(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	agent := filepath.Join(base, "agent.yaml")
 	require.NoError(t, os.WriteFile(agent, []byte("agents:\n  root:\n    model: openai/gpt-4o\n"), 0o600))
@@ -84,6 +85,7 @@ func TestPreflightInstanceChecksEveryTab(t *testing.T) {
 }
 
 func TestResumeWorkspacePolicyRejectsPresentOrUninspectablePolicies(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	child := filepath.Join(base, "child")
 	require.NoError(t, os.Mkdir(child, 0o700))
@@ -108,6 +110,7 @@ func TestResumeWorkspacePolicyRejectsPresentOrUninspectablePolicies(t *testing.T
 }
 
 func TestPreflightInstanceRejectsRetargetedSymlinks(t *testing.T) {
+	t.Parallel()
 	base := t.TempDir()
 	agentA := filepath.Join(base, "agent-a.yaml")
 	agentB := filepath.Join(base, "agent-b.yaml")

@@ -30,9 +30,9 @@ func newPlansTestService(t *testing.T) (svc plans.Service, sharedDir string) {
 	return svc, sharedDir
 }
 
-func executePlansIn(t *testing.T, svc plans.Service, stdin io.Reader, args ...string) (stdout, stderr string, err error) {
+func executePlansInWithOpts(t *testing.T, svc plans.Service, stdin io.Reader, opts []plansCmdOption, args ...string) (stdout, stderr string, err error) {
 	t.Helper()
-	cmd := newPlansCmd(func() plans.Service { return svc })
+	cmd := newPlansCmd(func() plans.Service { return svc }, opts...)
 	var outBuf, errBuf bytes.Buffer
 	cmd.SetOut(&outBuf)
 	cmd.SetErr(&errBuf)
@@ -41,6 +41,17 @@ func executePlansIn(t *testing.T, svc plans.Service, stdin io.Reader, args ...st
 	cmd.SetContext(t.Context())
 	err = cmd.Execute()
 	return outBuf.String(), errBuf.String(), err
+}
+
+func executePlansIn(t *testing.T, svc plans.Service, stdin io.Reader, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	return executePlansInWithOpts(t, svc, stdin, nil, args...)
+}
+
+func withTestPlansMaxContentSize(n int) plansCmdOption {
+	return func(cfg *plansConfig) {
+		cfg.maxContentSize = n
+	}
 }
 
 func executePlans(t *testing.T, svc plans.Service, args ...string) (stdout, stderr string, err error) {
@@ -361,26 +372,41 @@ func TestPlansCreate_StdinAtSizeLimit(t *testing.T) {
 	// persist it, since the advertised content cap is separate from the
 	// stored file's encoded bound.
 	content := strings.Repeat("a", plan.MaxPlanContentSize)
-	stdout, stderr, err := executePlansIn(t, svc, strings.NewReader(content), "create", "p", "--file", "-", "--json")
+	_, stderr, err := executePlansIn(t, svc, strings.NewReader(content), "create", "p", "--file", "-")
 	require.NoError(t, err, "stderr: %s", stderr)
 
-	var doc plansTestPlanDocument
-	require.NoError(t, json.Unmarshal([]byte(stdout), &doc))
-	require.NotNil(t, doc.Plan.Version)
-	assert.Equal(t, 1, *doc.Plan.Version)
-
 	p := mustGetPlan(t, svc, plans.SharedRef("p"))
+	require.NotNil(t, p.Version)
+	assert.Equal(t, 1, *p.Version)
 	assert.Len(t, p.Content, plan.MaxPlanContentSize)
 }
 
 func TestPlansCreate_FileAtSizeLimit(t *testing.T) {
 	t.Parallel()
+	const testLimit = 4096
 	svc, _ := newPlansTestService(t)
-	file := writePlanContentFile(t, strings.Repeat("b", plan.MaxPlanContentSize))
+	file := writePlanContentFile(t, strings.Repeat("b", testLimit))
 
-	_, stderr, err := executePlans(t, svc, "create", "p", "--file", file)
+	_, stderr, err := executePlansInWithOpts(t, svc, strings.NewReader(""), []plansCmdOption{withTestPlansMaxContentSize(testLimit)}, "create", "p", "--file", file)
 	require.NoError(t, err, "stderr: %s", stderr)
-	assert.Len(t, mustGetPlan(t, svc, plans.SharedRef("p")).Content, plan.MaxPlanContentSize)
+	assert.Len(t, mustGetPlan(t, svc, plans.SharedRef("p")).Content, testLimit)
+}
+
+type repeatingByteReader struct {
+	b         byte
+	remaining int
+}
+
+func (r *repeatingByteReader) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), r.remaining)
+	for i := range n {
+		p[i] = r.b
+	}
+	r.remaining -= n
+	return n, nil
 }
 
 func TestPlansCreate_StdinOverSizeLimit(t *testing.T) {
@@ -388,8 +414,8 @@ func TestPlansCreate_StdinOverSizeLimit(t *testing.T) {
 	svc, _ := newPlansTestService(t)
 
 	// One byte over the cap must be detected and refused.
-	content := strings.Repeat("a", plan.MaxPlanContentSize+1)
-	stdout, stderr, err := executePlansIn(t, svc, strings.NewReader(content), "create", "p", "--file", "-", "--json")
+	in := &repeatingByteReader{b: 'a', remaining: plan.MaxPlanContentSize + 1}
+	stdout, stderr, err := executePlansIn(t, svc, in, "create", "p", "--file", "-", "--json")
 	requirePlansStatusCode(t, err, 1)
 	assert.Empty(t, stdout)
 	body := decodePlansError(t, stderr)
@@ -418,7 +444,10 @@ func TestPlansCreate_OversizedFile(t *testing.T) {
 	t.Parallel()
 	svc, _ := newPlansTestService(t)
 	big := filepath.Join(t.TempDir(), "big.md")
-	require.NoError(t, os.WriteFile(big, make([]byte, plan.MaxPlanContentSize+1), 0o600))
+	f, err := os.Create(big)
+	require.NoError(t, err)
+	require.NoError(t, f.Truncate(plan.MaxPlanContentSize+1))
+	require.NoError(t, f.Close())
 
 	_, stderr, err := executePlans(t, svc, "create", "p", "--file", big, "--json")
 	requirePlansStatusCode(t, err, 1)

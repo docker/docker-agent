@@ -51,6 +51,17 @@ type mcpFlags struct {
 	// mcp.StartAttachStdio; tests inject a recorder so the advertised command
 	// can be executed without starting a stdio server.
 	startAttach func(ctx context.Context, addr, sessionID string) error
+
+	// liveAttachSessions queries a run's live tabs. Nil means
+	// mcp.LiveAttachSessions; tests wrap it to observe probe completion.
+	liveAttachSessions func(ctx context.Context, addr string) ([]string, error)
+}
+
+func (f *mcpFlags) attachLiveSessions() func(ctx context.Context, addr string) ([]string, error) {
+	if f.liveAttachSessions != nil {
+		return f.liveAttachSessions
+	}
+	return mcp.LiveAttachSessions
 }
 
 // mcpCmdOption customises the mcp command's flags before they are bound.
@@ -155,7 +166,7 @@ func (f *mcpFlags) runMCPCommand(cmd *cobra.Command, args []string) (commandErr 
 }
 
 func (f *mcpFlags) runAttach(ctx context.Context) error {
-	addr, sessionID, err := resolveAttachTarget(ctx, f.attachRuns(), f.attach)
+	addr, sessionID, err := resolveAttachTargetWithProbe(ctx, f.attachRuns(), f.attach, f.attachLiveSessions())
 	if err != nil {
 		return err
 	}
@@ -204,6 +215,10 @@ type attachSession struct {
 // work. An explicitly selected session that is attached nowhere fails clearly
 // instead of being silently redirected to another tab.
 func resolveAttachTarget(ctx context.Context, runs attachRuns, target string) (addr, sessionID string, err error) {
+	return resolveAttachTargetWithProbe(ctx, runs, target, mcp.LiveAttachSessions)
+}
+
+func resolveAttachTargetWithProbe(ctx context.Context, runs attachRuns, target string, liveSessions func(context.Context, string) ([]string, error)) (addr, sessionID string, err error) {
 	target = strings.TrimSpace(target)
 	if target == attachLatest {
 		target = ""
@@ -221,7 +236,7 @@ func resolveAttachTarget(ctx context.Context, runs attachRuns, target string) (a
 		return rec.Addr, sessionID, nil
 	}
 
-	return resolveExplicitAttachSession(ctx, runs, target)
+	return resolveExplicitAttachSession(ctx, runs, target, liveSessions)
 }
 
 // resolveExplicitAttachSession resolves an explicitly named session ID against
@@ -244,7 +259,7 @@ func resolveAttachTarget(ctx context.Context, runs attachRuns, target string) (a
 //     not known to be unique - the unanswered run may host another tab whose ID
 //     contains the target - so the lookup asks for the full session ID or a
 //     retry instead of binding the proxy.
-func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target string) (addr, sessionID string, err error) {
+func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target string, liveSessions func(context.Context, string) ([]string, error)) (addr, sessionID string, err error) {
 	records, err := runs.List()
 	if err != nil {
 		return "", "", fmt.Errorf("listing live runs: %w", err)
@@ -252,7 +267,7 @@ func resolveExplicitAttachSession(ctx context.Context, runs attachRuns, target s
 
 	// Probe every discovered run concurrently: an unrelated suspended TUI can
 	// otherwise consume the full HTTP timeout before a healthy run is queried.
-	probes := probeAttachSessions(ctx, records)
+	probes := probeAttachSessions(ctx, records, liveSessions)
 
 	var sessions []attachSession
 	var unreachable []string
@@ -329,7 +344,7 @@ type attachProbe struct {
 // that accepts the connection but never answers, so the per-request timeout is
 // what makes a serial scan slow; probing concurrently and canceling the whole
 // discovery at attachDiscoveryTimeout bounds that wait for every run at once.
-func probeAttachSessions(ctx context.Context, records []runregistry.Record) []attachProbe {
+func probeAttachSessions(ctx context.Context, records []runregistry.Record, liveSessions func(context.Context, string) ([]string, error)) []attachProbe {
 	probes := make([]attachProbe, len(records))
 
 	ctx, cancel := context.WithTimeout(ctx, attachDiscoveryTimeout)
@@ -338,7 +353,7 @@ func probeAttachSessions(ctx context.Context, records []runregistry.Record) []at
 	var group sync.WaitGroup
 	for i, rec := range records {
 		group.Go(func() {
-			ids, err := mcp.LiveAttachSessions(ctx, rec.Addr)
+			ids, err := liveSessions(ctx, rec.Addr)
 			probes[i] = attachProbe{ids: ids, err: err}
 		})
 	}
