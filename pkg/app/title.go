@@ -85,7 +85,7 @@ func (a *App) maybeStartAutoTitle(ctx context.Context, sess *session.Session) {
 	}
 	a.titleCommitMu.Lock()
 	defer a.titleCommitMu.Unlock()
-	a.titleJobs.StartAuto(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
+	a.titleJobs.StartAuto(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.streams.currentStreamGuard()))
 }
 
 // maybeRefineTitle catches the refinement turn when steer or follow-up messages
@@ -96,7 +96,7 @@ func (a *App) maybeRefineTitle(ctx context.Context, sess *session.Session) {
 	}
 	a.titleCommitMu.Lock()
 	defer a.titleCommitMu.Unlock()
-	a.titleJobs.StartRefinement(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
+	a.titleJobs.StartRefinement(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.streams.currentStreamGuard()))
 }
 
 // RegenerateSessionTitle supersedes automatic generation but never another manual request.
@@ -109,14 +109,14 @@ func (a *App) RegenerateSessionTitle(ctx context.Context) error {
 		return errors.New("title regeneration not available")
 	}
 	// Stamp the job so a result landing after the session is replaced is discarded.
-	ctx = a.ensureEventContext(ctx)
-	return a.titleJobs.StartManual(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.currentStreamGuard()))
+	ctx = a.events.ensureEventContext(ctx)
+	return a.titleJobs.StartManual(ctx, sess, a.titleGen, a.SessionStore(), a.titleHooks(sess, a.streams.currentStreamGuard()))
 }
 
 func (a *App) titleHooks(sess *session.Session, guard sync.Locker) sessiontitle.Hooks {
 	return sessiontitle.Hooks{
 		RefinementHooks: func() sessiontitle.Hooks {
-			return a.titleHooks(sess, a.currentStreamGuard())
+			return a.titleHooks(sess, a.streams.currentStreamGuard())
 		},
 		SyncManual: func(fn func()) {
 			a.titleCommitMu.Lock()

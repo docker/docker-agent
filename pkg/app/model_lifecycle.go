@@ -32,10 +32,7 @@ func (a *App) applyAgentLimits(sess *session.Session) {
 
 func (a *App) retireActiveRun() {
 	a.RetireEvents()
-	if a.cancel != nil {
-		a.cancel()
-		a.cancel = nil
-	}
+	a.streams.cancelActive()
 }
 
 func (a *App) switchSession(ctx context.Context, sess *session.Session) {
@@ -48,34 +45,38 @@ func (a *App) switchSession(ctx context.Context, sess *session.Session) {
 }
 
 func (a *App) NewSession() {
-	a.retireActiveRun()
-	// Preserve user-controlled session flags
-	// so they don't reset to default on /new
-	var opts []session.Opt
-	var priorPolicy session.SafetyPolicy
-	if a.session != nil {
-		// WithSafetyPolicy("") is a no-op, so a legacy session (no explicit
-		// mode) keeps relying on the ToolsApproved flag alone; an explicit
-		// strict/balanced choice — which leaves ToolsApproved=false — must be
-		// carried over here or /new silently falls back to legacy behavior.
-		opts = append(opts,
-			session.WithToolsApproved(a.session.ToolsApproved),
-			session.WithSafetyPolicy(a.session.GetSafetyPolicy()),
-			session.WithHideToolResults(a.session.HideToolResults),
-			session.WithWorkingDir(a.session.WorkingDir),
-		)
-		priorPolicy = a.session.GetPriorSafetyPolicy()
-	}
-	// There is no WithPriorSafetyPolicy option; writing the field before the
-	// session is published via a.session keeps the write on an unshared
-	// value, so it is safe. Preserving the toggle memory keeps an autonomous
-	// escalation able to toggle back to its prior mode.
-	sess := session.New(opts...)
-	sess.PriorSafetyPolicy = priorPolicy
-	a.switchSession(a.ctx(), sess)
+	baseCtx := a.ctx()
+	a.streams.withTransition(func() {
+		a.retireActiveRun()
+		startupCtx := a.events.eventContext(baseCtx)
+		// Preserve user-controlled session flags
+		// so they don't reset to default on /new
+		var opts []session.Opt
+		var priorPolicy session.SafetyPolicy
+		if a.session != nil {
+			// WithSafetyPolicy("") is a no-op, so a legacy session (no explicit
+			// mode) keeps relying on the ToolsApproved flag alone; an explicit
+			// strict/balanced choice — which leaves ToolsApproved=false — must be
+			// carried over here or /new silently falls back to legacy behavior.
+			opts = append(opts,
+				session.WithToolsApproved(a.session.ToolsApproved),
+				session.WithSafetyPolicy(a.session.GetSafetyPolicy()),
+				session.WithHideToolResults(a.session.HideToolResults),
+				session.WithWorkingDir(a.session.WorkingDir),
+			)
+			priorPolicy = a.session.GetPriorSafetyPolicy()
+		}
+		// There is no WithPriorSafetyPolicy option; writing the field before the
+		// session is published via a.session keeps the write on an unshared
+		// value, so it is safe. Preserving the toggle memory keeps an autonomous
+		// escalation able to toggle back to its prior mode.
+		sess := session.New(opts...)
+		sess.PriorSafetyPolicy = priorPolicy
+		a.switchSession(baseCtx, sess)
 
-	// Re-emit startup info so the sidebar shows agent/tools info in the new session
-	a.reEmitStartupInfo(a.ctx())
+		// Re-emit startup info so the sidebar shows agent/tools info in the new session
+		a.reEmitStartupInfoFor(startupCtx, sess)
+	})
 }
 
 // ReplaceSession replaces the current session with the given session.
@@ -83,14 +84,19 @@ func (a *App) NewSession() {
 // so the sidebar displays the agent and tool information.
 // If the session has stored model overrides, they are applied to the runtime.
 func (a *App) ReplaceSession(ctx context.Context, sess *session.Session) {
-	a.retireActiveRun()
-	a.switchSession(ctx, sess)
+	a.streams.withTransition(func() {
+		a.retireActiveRun()
+		startupCtx := a.events.eventContext(ctx)
+		a.switchSession(ctx, sess)
 
-	// Apply any stored model overrides from the session
-	a.applySessionModelOverrides(ctx, sess)
+		// Apply stored model overrides before reopening run admission so the
+		// replacement's model is installed first and overlapping replacements
+		// cannot overwrite each other's runtime model.
+		a.applySessionModelOverrides(startupCtx, sess)
 
-	// Reset and re-emit startup info so the sidebar shows agent/tools info
-	a.reEmitStartupInfo(ctx)
+		// Reset and re-emit startup info so the sidebar shows agent/tools info
+		a.reEmitStartupInfoFor(startupCtx, sess)
+	})
 }
 
 // applySessionModelOverrides applies any stored model overrides from a loaded session.

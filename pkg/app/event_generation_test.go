@@ -23,7 +23,7 @@ func TestReplacementDiscardsOldThrottledContentAndLateStop(t *testing.T) {
 		ready := make(chan struct{})
 		go a.SubscribeReliable(ctx, func(msg tea.Msg) { got = append(got, msg) }, WithSubscriptionReady(func() { close(ready) }))
 		<-ready
-		oldCtx := a.eventContext(ctx)
+		oldCtx := a.events.eventContext(ctx)
 		a.sendEvent(oldCtx, runtime.AgentChoice("root", a.session.ID, "OLD-ANSWER", "old"))
 		synctest.Wait()
 		require.Empty(t, got, "fixture must leave text in the throttle buffer")
@@ -45,7 +45,7 @@ func TestRetireEventsDiscardsRawAndThrottledDeliveries(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		a := New(ctx, &mockRuntime{}, session.New())
-		oldCtx := a.eventContext(ctx)
+		oldCtx := a.events.eventContext(ctx)
 		a.sendEvent(oldCtx, runtime.AgentChoice("root", a.session.ID, "RAW-OLD-ANSWER", "old"))
 		a.RetireEvents()
 		var got []tea.Msg
@@ -118,11 +118,11 @@ func TestDetachedCallbacksKeepOriginAcrossReplacement(t *testing.T) {
 		ready := make(chan struct{})
 		go a.SubscribeReliable(ctx, func(msg tea.Msg) { got = append(got, msg) }, WithSubscriptionReady(func() { close(ready) }))
 		<-ready
-		old := a.eventContext(ctx)
+		old := a.events.eventContext(ctx)
 		a.ReplaceSession(ctx, session.New())
 		rt.background(old, runtime.StreamStopped("old-child", "root", "normal"))
 		rt.elicitation(old, runtime.ElicitationRequest("OLD REQUEST", "form", nil, "", "old", "", "old-child", nil, "root"))
-		current := a.eventContext(ctx)
+		current := a.events.eventContext(ctx)
 		request := runtime.ElicitationRequest("CURRENT REQUEST", "form", nil, "", "new", "", "new-child", nil, "root")
 		rt.elicitation(current, request)
 		synctest.Wait()
@@ -142,7 +142,7 @@ func TestCanceledDetachedAccountingStillDeliversWithOriginalGeneration(t *testin
 		ready := make(chan struct{})
 		go a.SubscribeReliable(ctx, func(msg tea.Msg) { got = append(got, msg) }, WithSubscriptionReady(func() { close(ready) }))
 		<-ready
-		origin, stop := context.WithCancel(a.eventContext(ctx))
+		origin, stop := context.WithCancel(a.events.eventContext(ctx))
 		stop()
 		for range 100 {
 			rt.background(origin, runtime.NewTokenUsageEvent("child", "root", &runtime.Usage{}))
@@ -167,7 +167,7 @@ func (m *cancelingElicitationRuntime) CancelElicitations() { m.cancelAll++ }
 func TestRetireEventsCancelsPendingElicitations(t *testing.T) {
 	t.Parallel()
 	rt := &cancelingElicitationRuntime{}
-	a := &App{runtime: rt, events: make(chan tea.Msg, 16)}
+	a := &App{runtime: rt, events: eventHub{events: make(chan tea.Msg, 16)}}
 
 	a.RetireEvents()
 
@@ -178,8 +178,8 @@ func TestRetiredConversationElicitationIsCancelledNotDelivered(t *testing.T) {
 	t.Parallel()
 	rt := &cancelingElicitationRuntime{}
 	events := make(chan tea.Msg, 16)
-	a := &App{runtime: rt, events: events}
-	oldCtx := a.eventContext(t.Context())
+	a := &App{runtime: rt, events: eventHub{events: events}}
+	oldCtx := a.events.eventContext(t.Context())
 	a.RetireEvents()
 
 	a.sendEvent(oldCtx, runtime.ElicitationRequest("late", "form", nil, "", "old", "", "bg", nil, "worker"))
@@ -187,7 +187,7 @@ func TestRetiredConversationElicitationIsCancelledNotDelivered(t *testing.T) {
 	require.Equal(t, []string{"old"}, rt.resumedIDs)
 	require.Equal(t, []tools.ElicitationAction{tools.ElicitationActionCancel}, rt.resumedActions)
 
-	a.sendEvent(a.eventContext(t.Context()), runtime.ElicitationRequest("fresh", "form", nil, "", "new", "", "root", nil, "root"))
+	a.sendEvent(a.events.eventContext(t.Context()), runtime.ElicitationRequest("fresh", "form", nil, "", "new", "", "root", nil, "root"))
 	require.Len(t, events, 1)
 	require.Equal(t, []string{"old"}, rt.resumedIDs)
 }
