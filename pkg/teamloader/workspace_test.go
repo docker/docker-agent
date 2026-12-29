@@ -49,7 +49,10 @@ agents:
       - type: shell
       - type: filesystem
 `)
-	runConfig := &config.RuntimeConfig{Config: config.Config{WorkingDir: originalDir}}
+	runConfig := &config.RuntimeConfig{
+		Config:                 config.Config{WorkingDir: originalDir},
+		ModelsDevStoreOverride: testModelsDevStore(),
+	}
 	tm, err := Load(t.Context(), config.NewBytesSource("workspace.yaml", data), runConfig,
 		withTestProviderRegistry(WithProviderRegistry(registry), WithToolsetRegistry(NewToolsetRegistry(map[string]ToolsetCreator{
 			"shell": shell.Creator, "filesystem": filesystem.Creator,
@@ -127,7 +130,10 @@ agents:
         instructions: test
 `)
 	tm, err := Load(t.Context(), config.NewBytesSource("filtered.yaml", data),
-		&config.RuntimeConfig{Config: config.Config{WorkingDir: originalDir}},
+		&config.RuntimeConfig{
+			Config:                 config.Config{WorkingDir: originalDir},
+			ModelsDevStoreOverride: testModelsDevStore(),
+		},
 		withTestProviderRegistry(WithToolsetRegistry(NewToolsetRegistry(map[string]ToolsetCreator{"filesystem": filesystem.Creator})))...)
 	require.NoError(t, err)
 	rebuilt, err := tm.ForWorkingDir(t.Context(), workspaceDir)
@@ -187,7 +193,7 @@ func TestWorkspaceRejectsToolCreationWarnings(t *testing.T) {
 			return nil, failure
 		},
 	})
-	tm, err := Load(t.Context(), config.NewBytesSource("warning.yaml", data), &config.RuntimeConfig{},
+	tm, err := Load(t.Context(), config.NewBytesSource("warning.yaml", data), offlineRuntimeConfig(),
 		withTestProviderRegistry(WithToolsetRegistry(registry))...)
 	require.NoError(t, err, "initial load still permits tool creation warnings")
 	a, err := tm.DefaultAgent()
@@ -207,7 +213,7 @@ func TestWorkspaceConcurrentFactories(t *testing.T) {
     toolsets:
       - type: filesystem
 `)
-	tm, err := Load(t.Context(), config.NewBytesSource("concurrent.yaml", data), &config.RuntimeConfig{},
+	tm, err := Load(t.Context(), config.NewBytesSource("concurrent.yaml", data), offlineRuntimeConfig(),
 		withTestProviderRegistry(WithToolsetRegistry(NewToolsetRegistry(map[string]ToolsetCreator{"filesystem": filesystem.Creator})))...)
 	require.NoError(t, err)
 	var wg sync.WaitGroup

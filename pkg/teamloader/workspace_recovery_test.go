@@ -62,7 +62,10 @@ func TestWorkspaceNestedOwnersRecoverUnhealthyTools(t *testing.T) {
         tools: [recovering]
         readonly: true
 `))
-			tm, err := Load(t.Context(), source, &config.RuntimeConfig{Config: config.Config{GlobalCodeMode: codeMode}},
+			tm, err := Load(t.Context(), source, &config.RuntimeConfig{
+				Config:                 config.Config{GlobalCodeMode: codeMode},
+				ModelsDevStoreOverride: testModelsDevStore(),
+			},
 				withTestProviderRegistry(WithToolsetRegistry(registry), WithCodeMode(codemode.Wrap))...)
 			require.NoError(t, err)
 			t.Cleanup(func() { assert.NoError(t, tm.Dispose(context.WithoutCancel(t.Context()))) })

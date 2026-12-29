@@ -102,6 +102,7 @@ agents:
 		EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{
 			"OPENAI_API_KEY": "fake-chat-key", "ROUTE_KEY": "secret",
 		}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}, withTestProviderRegistry(WithSourceResolver(func(ref string, _ environment.Provider) (config.Source, error) {
 		assert.Equal(t, "example/imported", ref)
 		return config.NewBytesSource("child.yaml", []byte(childYAML)), nil
@@ -143,7 +144,8 @@ func TestLoadRoutingRejectsExternalTargets(t *testing.T) {
 	yaml = strings.Replace(yaml, "allowed_agents: [helper]", "allowed_agents: [child:example/imported]", 1)
 
 	_, err := LoadWithConfig(t.Context(), config.NewBytesSource("parent.yaml", []byte(yaml)), &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key", "ROUTE_KEY": "secret"}),
+		EnvProviderForTests:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key", "ROUTE_KEY": "secret"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}, withTestProviderRegistry(WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
 		t.Error("an external routing target must be rejected before it is resolved")
 		return nil, assert.AnError
@@ -162,7 +164,8 @@ func TestLoadRejectsRoutedImport(t *testing.T) {
 	parentYAML := routedConfig(server.URL) + "    sub_agents: [child:example/imported]\n"
 
 	_, err := LoadWithConfig(t.Context(), config.NewBytesSource("parent.yaml", []byte(parentYAML)), &config.RuntimeConfig{
-		EnvProviderForTests: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key", "ROUTE_KEY": "secret"}),
+		EnvProviderForTests:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "fake-chat-key", "ROUTE_KEY": "secret"}),
+		ModelsDevStoreOverride: testModelsDevStore(),
 	}, withTestProviderRegistry(WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
 		return config.NewBytesSource("child.yaml", []byte(routedConfig(server.URL))), nil
 	}))...)

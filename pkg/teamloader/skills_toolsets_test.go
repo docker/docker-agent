@@ -36,7 +36,7 @@ agents:
         instructions: Do the build.
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("fork_toolsets.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("fork_toolsets.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	root, err := team.Agent("root")
@@ -77,7 +77,7 @@ func TestForkSkillToolsets_AllowedToolsThreaded(t *testing.T) {
         instructions: Inspect only.
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("fork_allowed.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("fork_allowed.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	root, err := team.Agent("root")
@@ -130,7 +130,7 @@ agents:
         instructions: Do the build.
 `)
 
-	team, err := Load(t.Context(), config.NewBytesSource("fork_readonly.yaml", data), &config.RuntimeConfig{}, withTestProviderRegistry()...)
+	team, err := Load(t.Context(), config.NewBytesSource("fork_readonly.yaml", data), offlineRuntimeConfig(), withTestProviderRegistry()...)
 	require.NoError(t, err)
 
 	root, err := team.Agent("root")
@@ -188,7 +188,7 @@ agents:
 			return inner, nil
 		},
 	})
-	tm, err := Load(t.Context(), config.NewBytesSource("fork_worker.yaml", data), &config.RuntimeConfig{},
+	tm, err := Load(t.Context(), config.NewBytesSource("fork_worker.yaml", data), offlineRuntimeConfig(),
 		withTestProviderRegistry(WithToolsetRegistry(registry))...)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, tm.StopToolSets(t.Context())) })
