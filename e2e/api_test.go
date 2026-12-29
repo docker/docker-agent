@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -24,6 +25,8 @@ type Session struct {
 }
 
 func TestCagentAPI_ListSessions(t *testing.T) {
+	t.Parallel()
+
 	type testcase struct {
 		db            string
 		expectedCount int
@@ -38,6 +41,8 @@ func TestCagentAPI_ListSessions(t *testing.T) {
 		{"desktop.db", 2},
 	} {
 		t.Run(tc.db, func(t *testing.T) {
+			t.Parallel()
+
 			socketPath := startCagentAPI(t, filepath.Join("testdata", "db", tc.db))
 
 			transport := &http.Transport{
@@ -63,24 +68,56 @@ func TestCagentAPI_ListSessions(t *testing.T) {
 	}
 }
 
+// maxUnixSocketPath stays below macOS's 104-byte and Linux/Windows's 108-byte sun_path limit.
+const maxUnixSocketPath = 100
+
+func shortSocketPath(t *testing.T) string {
+	t.Helper()
+
+	if p := filepath.Join(t.TempDir(), "c.sock"); len(p) <= maxUnixSocketPath {
+		return p
+	}
+
+	// Try increasingly short roots until the resulting socket path fits within
+	// the platform sun_path limit (including Windows with a long %TMP%).
+	roots := []string{""}
+	if runtime.GOOS != "windows" {
+		roots = append(roots, "/tmp")
+	}
+	roots = append(roots, ".")
+
+	for _, root := range roots {
+		dir, err := os.MkdirTemp(root, "ca-*") //nolint:forbidigo,usetesting // short path keeps Unix socket under sun_path limit without t.Chdir
+		if err != nil {
+			continue
+		}
+		p := filepath.Join(dir, "c.sock")
+		if len(p) <= maxUnixSocketPath {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return p
+		}
+		_ = os.RemoveAll(dir)
+	}
+
+	t.Fatalf("could not create a Unix socket path within %d bytes", maxUnixSocketPath)
+	return ""
+}
+
 func startCagentAPI(t *testing.T, db string) string {
 	t.Helper()
 
-	// Get absolute path to db before changing directory
 	absDB, err := filepath.Abs(db)
 	require.NoError(t, err)
 
-	tmpDir := t.TempDir()
-	t.Chdir(tmpDir) // Use relative socket path to avoid Unix socket path length limit
-
 	// Copy database files to temp directory
-	dbCopy := tmpDir + "/session.db"
+	dbCopy := filepath.Join(t.TempDir(), "session.db")
 	copyFile(t, dbCopy, absDB)
 	if _, err := os.Stat(absDB + "-wal"); err == nil {
 		copyFile(t, dbCopy+"-wal", absDB+"-wal")
 	}
 
-	ln, err := server.Listen(t.Context(), "unix://cagent.sock")
+	socketPath := shortSocketPath(t)
+	ln, err := server.Listen(t.Context(), "unix://"+socketPath)
 	require.NoError(t, err)
 
 	sessionStore, err := sqlitestore.New(t.Context(), dbCopy)
@@ -108,7 +145,7 @@ func startCagentAPI(t *testing.T, db string) string {
 		}
 	})
 
-	return "cagent.sock"
+	return socketPath
 }
 
 func copyFile(t *testing.T, dst, src string) {

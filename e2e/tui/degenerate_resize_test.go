@@ -2,7 +2,6 @@ package tui_test
 
 import (
 	"testing"
-	"time"
 
 	"github.com/docker/docker-agent/pkg/tui/tuitest"
 )
@@ -23,7 +22,6 @@ func TestChat_DegenerateResizeDoesNotPanic(t *testing.T) {
 	d.Type("What's 2+2?").Enter()
 	for _, size := range [][2]int{{0, 0}, {1, 1}, {2, 2}, {1, 40}, {120, 1}, {3, 3}} {
 		d.Resize(size[0], size[1])
-		d.WaitForStable(50 * time.Millisecond)
 	}
 
 	d.Resize(120, 40)

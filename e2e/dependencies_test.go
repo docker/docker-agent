@@ -1,12 +1,16 @@
 package e2e
 
 import (
+	"fmt"
 	"go/parser"
 	"go/token"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -167,13 +171,9 @@ func TestDependencies(t *testing.T) {
 // dependencies, which intentionally exercise providers unavailable in WASM.
 func TestWasmProviderDependencies(t *testing.T) {
 	t.Parallel()
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps",
+	deps := listWasmTransitiveDeps(t,
 		"./pkg/model/provider", "./pkg/teamloader", "./pkg/runtime",
 		"./pkg/model/provider/anthropic")
-	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "%s", out)
 	forbidden := []string{
 		"github.com/docker/docker-agent/pkg/model/provider/openai",
 		"github.com/docker/docker-agent/pkg/model/provider/gemini",
@@ -183,7 +183,7 @@ func TestWasmProviderDependencies(t *testing.T) {
 		"google.golang.org/grpc",
 		"cloud.google.com/go",
 	}
-	for dep := range strings.FieldsSeq(string(out)) {
+	for dep := range deps {
 		for _, prefix := range forbidden {
 			assert.False(t, dep == prefix || strings.HasPrefix(dep, prefix+"/"), "unrequested provider dependency: %s", dep)
 		}
@@ -195,11 +195,7 @@ func TestWasmProviderDependencies(t *testing.T) {
 // portable tool and hook builds keep sqlite and the fzf fork out.
 func TestWasmDefaultBinaryDependencies(t *testing.T) {
 	t.Parallel()
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./cmd/wasm")
-	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "%s", out)
+	deps := listWasmTransitiveDeps(t, "./cmd/wasm")
 	forbidden := []string{
 		"github.com/docker/docker-agent/pkg/model/provider/bedrock",
 		"github.com/docker/docker-agent/pkg/model/provider/vertexai",
@@ -209,7 +205,7 @@ func TestWasmDefaultBinaryDependencies(t *testing.T) {
 		"modernc.org/sqlite",
 		"github.com/junegunn/fzf",
 	}
-	for dep := range strings.FieldsSeq(string(out)) {
+	for dep := range deps {
 		for _, prefix := range forbidden {
 			assert.False(t, dep == prefix || strings.HasPrefix(dep, prefix+"/"), "opt-in dependency in the default WASM binary: %s", dep)
 		}
@@ -278,21 +274,29 @@ func TestWasmRAGDependencies(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-tags", tc.tags, "./cmd/wasm")
-			cmd.Dir = ".."
-			cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
-			out, err := cmd.CombinedOutput()
-			require.NoError(t, err, "%s", out)
+			var deps map[string]bool
+			if tc.tags == "" {
+				deps = listWasmTransitiveDeps(t, "./cmd/wasm")
+			} else {
+				cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-tags", tc.tags, "./cmd/wasm")
+				cmd.Dir = ".."
+				cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
+				out, err := cmd.CombinedOutput()
+				require.NoError(t, err, "%s", out)
+				deps = map[string]bool{}
+				for dep := range strings.FieldsSeq(string(out)) {
+					deps[dep] = true
+				}
+			}
 
 			const rag = "github.com/docker/docker-agent/pkg/rag"
 			const builtinRAG = "github.com/docker/docker-agent/pkg/tools/builtin/rag"
-			deps := strings.Fields(string(out))
 			if tc.rag {
 				assert.Contains(t, deps, rag)
 				assert.Contains(t, deps, builtinRAG)
 				return
 			}
-			for _, dep := range deps {
+			for dep := range deps {
 				if dep == rag+"/types" || dep == rag+"/prompts" {
 					continue
 				}
@@ -304,21 +308,156 @@ func TestWasmRAGDependencies(t *testing.T) {
 	}
 }
 
-// listTransitiveDeps returns the full (non-test) dependency closure of the
-// given packages, as reported by `go list -deps`.
-func listTransitiveDeps(t *testing.T, pkgs ...string) map[string]bool {
+const modulePrefix = "github.com/docker/docker-agent/"
+
+// depBatch resolves the transitive dependency closure for a fixed set of
+// packages in a single `go list` subprocess, avoiding dozens of repeated
+// invocations across dependency tests.
+type depBatch struct {
+	once     sync.Once
+	extraEnv []string
+	pkgs     []string
+	byImport map[string]map[string]bool
+	err      error
+}
+
+var nativeDepBatch = &depBatch{
+	pkgs: []string{
+		"./cmd/root",
+		"./examples/golibrary/leanapi",
+		"./pkg/agent",
+		"./pkg/bootstrap",
+		"./pkg/config",
+		"./pkg/config/legacy",
+		"./pkg/embeddedchat",
+		"./pkg/model/provider/anthropic",
+		"./pkg/modelsdev",
+		"./pkg/modelsdev/embedded",
+		"./pkg/runtime",
+		"./pkg/runtime/remote",
+		"./pkg/session",
+		"./pkg/team",
+		"./pkg/teamloader",
+		"./pkg/tools",
+		"./pkg/tools/builtin/api/client",
+		"./pkg/tools/builtin/fetch/types",
+		"./pkg/tools/builtin/filesystem/types",
+		"./pkg/tools/builtin/handoff/types",
+		"./pkg/tools/builtin/plan/types",
+		"./pkg/tools/builtin/shell/types",
+		"./pkg/tools/builtin/think",
+		"./pkg/tools/builtin/todo/types",
+		"./pkg/tools/builtin/transfertask/types",
+		"./pkg/tools/builtin/userprompt/types",
+		"./pkg/tui/commands",
+		"./pkg/tui/components/editor",
+		"./pkg/tui/components/editor/completions",
+		"./pkg/tui/components/messages",
+		"./pkg/tui/components/reasoningblock",
+		"./pkg/tui/components/tool",
+		"./pkg/tui/components/tool/api",
+		"./pkg/tui/components/tool/defaulttool",
+		"./pkg/tui/components/transcript",
+		"./pkg/tui/dialog/common",
+		"./pkg/tui/dialog/toolconfirmation",
+	},
+}
+
+var wasmDepBatch = &depBatch{
+	extraEnv: []string{"GOOS=js", "GOARCH=wasm"},
+	pkgs: []string{
+		"./cmd/wasm",
+		"./pkg/config",
+		"./pkg/embeddedchat",
+		"./pkg/model/provider",
+		"./pkg/model/provider/anthropic",
+		"./pkg/modelsdev",
+		"./pkg/runtime",
+		"./pkg/teamloader",
+	},
+}
+
+func (b *depBatch) containsAll(pkgs []string) bool {
+	for _, pkg := range pkgs {
+		if !slices.Contains(b.pkgs, pkg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *depBatch) depsFor(t *testing.T, pkgs []string) map[string]bool {
+	t.Helper()
+	if !b.containsAll(pkgs) {
+		return runGoListDeps(t, b.extraEnv, pkgs...)
+	}
+	b.once.Do(func() {
+		args := append([]string{"list", "-f", `{{.ImportPath}} {{join .Deps " "}}`}, b.pkgs...)
+		cmd := exec.CommandContext(t.Context(), "go", args...)
+		cmd.Dir = ".."
+		if len(b.extraEnv) > 0 {
+			cmd.Env = append(os.Environ(), b.extraEnv...)
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			b.err = fmt.Errorf("go list: %w\n%s", err, out)
+			return
+		}
+		b.byImport = make(map[string]map[string]bool, len(b.pkgs))
+		for line := range strings.SplitSeq(strings.TrimSpace(string(out)), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 0 {
+				continue
+			}
+			set := make(map[string]bool, len(fields))
+			for _, f := range fields {
+				set[f] = true
+			}
+			b.byImport[fields[0]] = set
+		}
+	})
+	require.NoError(t, b.err)
+
+	deps := map[string]bool{}
+	for _, pkg := range pkgs {
+		imp := modulePrefix + strings.TrimPrefix(pkg, "./")
+		pkgDeps, ok := b.byImport[imp]
+		require.True(t, ok, "missing package %s in batched go list output", imp)
+		maps.Copy(deps, pkgDeps)
+	}
+	return deps
+}
+
+func runGoListDeps(t *testing.T, extraEnv []string, pkgs ...string) map[string]bool {
 	t.Helper()
 
 	cmd := exec.CommandContext(t.Context(), "go", append([]string{"list", "-deps"}, pkgs...)...)
 	cmd.Dir = ".."
-	out, err := cmd.Output()
-	require.NoError(t, err)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
 
 	deps := map[string]bool{}
 	for dep := range strings.FieldsSeq(string(out)) {
 		deps[dep] = true
 	}
 	return deps
+}
+
+// listTransitiveDeps returns the full (non-test) dependency closure of the
+// given packages, as reported by `go list`.
+func listTransitiveDeps(t *testing.T, pkgs ...string) map[string]bool {
+	t.Helper()
+	return nativeDepBatch.depsFor(t, pkgs)
+}
+
+// listWasmTransitiveDeps returns the full (non-test) dependency closure of the
+// given packages for GOOS=js GOARCH=wasm.
+func listWasmTransitiveDeps(t *testing.T, pkgs ...string) map[string]bool {
+	t.Helper()
+	return wasmDepBatch.depsFor(t, pkgs)
 }
 
 func listImports(t *testing.T, pkg string) map[string]bool {
