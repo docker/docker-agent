@@ -206,14 +206,14 @@ func TestDeleteSession_WaitsForInFlightStreamBeforeRelease(t *testing.T) {
 	rs := &activeRuntimes{runtime: rt, team: tm, cancel: func() {}, session: sess}
 	sm.runtimeSessions.Store(sess.ID, rs)
 
-	rs.streaming.Lock() // a turn is in flight
+	rs.state.streaming.Lock() // a turn is in flight
 	require.NoError(t, sm.DeleteSession(ctx, sess.ID))
 
 	assert.Never(t, func() bool {
 		return ts.stopped.Load() != 0 || rt.closed.Load() != 0
 	}, 500*time.Millisecond, 10*time.Millisecond, "the runtime must not be released while its stream is running")
 
-	rs.streaming.Unlock() // the turn ends
+	rs.state.streaming.Unlock() // the turn ends
 
 	require.Eventually(t, func() bool {
 		return ts.stopped.Load() == 1 && rt.closed.Load() == 1
