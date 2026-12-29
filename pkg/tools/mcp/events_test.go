@@ -682,8 +682,13 @@ func (f *heartbeatFixture) holdFrames() (release func()) {
 		queue, sub.messages = sub.messages, held
 	}
 	return func() {
-		for len(held) > 0 {
-			queue <- <-held
+		for {
+			select {
+			case frame := <-held:
+				queue <- frame
+			default:
+				return
+			}
 		}
 	}
 }
