@@ -32,6 +32,7 @@ type modelsListFlags struct {
 	format         string
 	all            bool
 	runConfig      config.RuntimeConfig
+	findProvider   func(string) (catalog.Provider, bool)
 }
 
 // listTimeout bounds the live /v1/models request for the `models list` command
@@ -67,7 +68,11 @@ type modelRow struct {
 type modelsCmdOption func(*config.RuntimeConfig)
 
 func newModelsCmd(opts ...modelsCmdOption) *cobra.Command {
-	var flags modelsListFlags
+	return newModelsCmdWithProviderLookup(catalog.Find, opts...)
+}
+
+func newModelsCmdWithProviderLookup(findProvider func(string) (catalog.Provider, bool), opts ...modelsCmdOption) *cobra.Command {
+	flags := modelsListFlags{findProvider: findProvider}
 	for _, opt := range opts {
 		opt(&flags.runConfig)
 	}
@@ -367,7 +372,7 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 	// credentials for the alias.
 	if f.providerFilter != "" && !f.isCustomProvider(f.providerFilter) && (f.all || availableProviders[f.providerFilter]) && liveFetchProviders[f.providerFilter] {
 		if catalogModelsAdded[f.providerFilter] == 0 {
-			rows = appendLiveModelRows(rows, seen, f.providerFilter, fetchProviderModels(ctx, f.providerFilter, env))
+			rows = appendLiveModelRows(rows, seen, f.providerFilter, f.fetchProviderModels(ctx, f.providerFilter, env))
 		}
 	}
 
@@ -443,8 +448,8 @@ type openAIModelsResponse struct {
 //     authenticated user does not silently receive an empty list from a
 //     provider that requires the API key on /v1/models.
 //   - Bounded by listTimeout (5s) so a slow endpoint cannot stall `models list`.
-func fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
-	alias, ok := catalog.Find(providerName)
+func (f *modelsListFlags) fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
+	alias, ok := f.findProvider(providerName)
 	if !ok || alias.BaseURL == "" || alias.APIType != "openai" {
 		return nil
 	}
