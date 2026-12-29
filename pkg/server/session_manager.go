@@ -2172,7 +2172,8 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 	if modelRef == "" {
 		return noop, nil
 	}
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return noop, ErrModelSwitchingNotSupported
 	}
 
@@ -2184,7 +2185,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 	}
 	prevOverride, hadPrev := previousOverrides[agentName]
 
-	if err := rs.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
+	if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 		return noop, err
 	}
 
@@ -2197,7 +2198,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 		if !hadPrev {
 			rollback = ""
 		}
-		if rbErr := rs.runtime.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
+		if rbErr := ms.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
 			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "agent", agentName, "error", rbErr)
 		}
 		if sess != nil {
@@ -2261,11 +2262,12 @@ func (sm *SessionManager) applyAgentSwitchCommands(ctx context.Context, rt runti
 // model was removed from the agent's config) must not prevent the
 // session from being resumed with the agent's default model.
 func applyStoredOverrides(ctx context.Context, sessionID string, run runtime.Runtime, overrides map[string]string) {
-	if len(overrides) == 0 || !run.SupportsModelSwitching() {
+	ms, ok := run.(runtime.ModelSwitcher)
+	if len(overrides) == 0 || !ok || !ms.SupportsModelSwitching() {
 		return
 	}
 	for agentName, modelRef := range overrides {
-		if err := run.SetAgentModel(ctx, agentName, modelRef); err != nil {
+		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 			slog.WarnContext(ctx, "Failed to apply stored model override", "session_id", sessionID, "agent", agentName, "model", modelRef, "error", err)
 		}
 	}
@@ -2432,7 +2434,8 @@ func (sm *SessionManager) AvailableSessionModels(ctx context.Context, sessionID 
 		return "", "", nil, ErrSessionNotRunning
 	}
 
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return "", "", nil, ErrModelSwitchingNotSupported
 	}
 
@@ -2453,7 +2456,7 @@ func (sm *SessionManager) AvailableSessionModels(ctx context.Context, sessionID 
 		}
 	})
 
-	choices := modelcatalog.DecorateModelChoices(rs.runtime.AvailableModels(ctx), current, customRefs)
+	choices := modelcatalog.DecorateModelChoices(ms.AvailableModels(ctx), current, customRefs)
 	return agentName, current, choices, nil
 }
 
@@ -2474,7 +2477,8 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 		return "", "", ErrSessionNotRunning
 	}
 
-	if !rs.runtime.SupportsModelSwitching() {
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return "", "", ErrModelSwitchingNotSupported
 	}
 
@@ -2501,7 +2505,7 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 			prevOverride, hadOverride = sess.AgentModelOverride(agentName)
 		}
 
-		if err := rs.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
+		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 			setErr = err
 			return nil
 		}
@@ -2516,7 +2520,7 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 			if !hadOverride {
 				rollback = ""
 			}
-			if rbErr := rs.runtime.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); rbErr != nil {
+			if rbErr := ms.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); rbErr != nil {
 				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
 			}
 			setErr = err
@@ -2527,7 +2531,7 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 			if !hadOverride {
 				rollback = ""
 			}
-			if err := rs.runtime.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); err != nil {
+			if err := ms.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); err != nil {
 				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", err)
 			}
 			setErr = ErrSessionNotRunning
@@ -2545,7 +2549,7 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 			if !hadOverride {
 				rollback = ""
 			}
-			if rbErr := rs.runtime.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
+			if rbErr := ms.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
 				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
 			}
 			setErr = fmt.Errorf("failed to persist model override: %w", err)

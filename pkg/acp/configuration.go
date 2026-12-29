@@ -15,6 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/effort"
+	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -74,7 +75,8 @@ func (s *Session) configuration(ctx context.Context) sessionConfiguration {
 		values = append(values, acp.SessionConfigSelectOption{Value: acp.SessionConfigValueId(mode.Id), Name: mode.Name, Description: mode.Description})
 	}
 	state.Options = append(state.Options, selectOption("mode", "Docker Agent tool safety", acp.SessionConfigOptionCategoryMode, current, values))
-	if s.team == nil || !s.rt.SupportsModelSwitching() {
+	ms, ok := s.rt.(runtime.ModelSwitcher)
+	if s.team == nil || !ok || !ms.SupportsModelSwitching() {
 		return state
 	}
 	if rt, ok := s.rt.(configurationRuntime); ok && rt.HasActiveWork() {
@@ -266,7 +268,11 @@ func (a *Agent) setConfiguration(ctx context.Context, sid, id, value string) (se
 					ref = ""
 				}
 				if string(option.CurrentValue) != value || value == "default" {
-					err = s.rt.SetAgentModel(ctx, name, ref)
+					if ms, ok := s.rt.(runtime.ModelSwitcher); ok {
+						err = ms.SetAgentModel(ctx, name, ref)
+					} else {
+						err = runtime.ErrUnsupported
+					}
 					modelChanged = true
 				}
 			case value == "default":
@@ -275,9 +281,17 @@ func (a *Agent) setConfiguration(ctx context.Context, sid, id, value string) (se
 						ref = strings.TrimPrefix(string(o.Select.CurrentValue), "model:")
 					}
 				}
-				err = s.rt.SetAgentModel(ctx, name, ref)
+				if ms, ok := s.rt.(runtime.ModelSwitcher); ok {
+					err = ms.SetAgentModel(ctx, name, ref)
+				} else {
+					err = runtime.ErrUnsupported
+				}
 			default:
-				_, err = s.rt.SetAgentThinkingLevel(ctx, name, effort.Level(value))
+				if tc, ok := s.rt.(runtime.ThinkingLevelController); ok {
+					_, err = tc.SetAgentThinkingLevel(ctx, name, effort.Level(value))
+				} else {
+					err = runtime.ErrUnsupported
+				}
 			}
 			if err != nil {
 				if ref != "" {

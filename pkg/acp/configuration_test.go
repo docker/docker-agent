@@ -293,7 +293,9 @@ func TestSessionConfigurationPersistsMatchingRuntimeSelection(t *testing.T) {
 	_, err = a.SetSessionConfigOption(t.Context(), configRequest(created.SessionId, "model", "model:default"))
 	require.NoError(t, err)
 	// model_picker and runtime callers change providers without persisting a session selection.
-	require.NoError(t, s.rt.SetAgentModel(t.Context(), "root", "alternative"))
+	ms, ok := s.rt.(runtime.ModelSwitcher)
+	require.True(t, ok)
+	require.NoError(t, ms.SetAgentModel(t.Context(), "root", "alternative"))
 	before := creations.Load()
 	_, err = a.SetSessionConfigOption(t.Context(), configRequest(created.SessionId, "model", "model:alternative"))
 	require.NoError(t, err)
@@ -307,6 +309,7 @@ func TestSessionConfigurationPersistsMatchingRuntimeSelection(t *testing.T) {
 
 type activeConfigRuntime struct {
 	runtime.Runtime
+	runtime.ModelSwitcher
 
 	active bool
 }
@@ -323,7 +326,7 @@ func TestSessionConfigurationBackgroundWorkBlocksMutationAndHidesVolatileSelecto
 	created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
 	require.NoError(t, err)
 	s := a.sessions[string(created.SessionId)]
-	s.rt = &activeConfigRuntime{Runtime: s.rt, active: true}
+	s.rt = &activeConfigRuntime{Runtime: s.rt, ModelSwitcher: s.rt.(runtime.ModelSwitcher), active: true}
 	for id, value := range map[string]string{"mode": "autonomous", "model": "model:alternative", "thought_level": "high"} {
 		_, err := a.SetSessionConfigOption(t.Context(), configRequest(created.SessionId, id, value))
 		require.ErrorContains(t, err, "active work")
@@ -432,7 +435,7 @@ func TestSessionConfigurationSelectorsReturnAfterBusyReconnect(t *testing.T) {
 		require.NoError(t, err)
 		s := a.sessions[string(created.SessionId)]
 		a.refreshConfiguration(t.Context(), s)
-		wrapper := &activeConfigRuntime{Runtime: s.rt, active: true}
+		wrapper := &activeConfigRuntime{Runtime: s.rt, ModelSwitcher: s.rt.(runtime.ModelSwitcher), active: true}
 		s.rt = wrapper
 		if load {
 			_, err = a.LoadSession(t.Context(), loadRequest(s))

@@ -714,19 +714,28 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	}
 
 	overrides, _ := sess.ModelStateSnapshot()
-	for name, ref := range overrides {
-		if err := acpSess.rt.SetAgentModel(ctx, name, ref); err != nil {
-			if authErr := a.modelAuthenticationError(ctx, acpSess, ref); authErr != nil {
-				return authErr
+	if len(overrides) > 0 {
+		ms, ok := acpSess.rt.(runtime.ModelSwitcher)
+		for name, ref := range overrides {
+			var setErr error
+			if !ok {
+				setErr = runtime.ErrUnsupported
+			} else {
+				setErr = ms.SetAgentModel(ctx, name, ref)
 			}
-			return fmt.Errorf("restoring model override for %s: %w", name, err)
+			if setErr != nil {
+				if authErr := a.modelAuthenticationError(ctx, acpSess, ref); authErr != nil {
+					return authErr
+				}
+				return fmt.Errorf("restoring model override for %s: %w", name, setErr)
+			}
+			selected, _ := acpSess.team.Agent(name)
+			value := "current"
+			if _, ok := acpSess.configModels[ref]; ok {
+				value = "model:" + ref
+			}
+			acpSess.rememberModelSelection(name, value, "", selected.SnapshotModelOverride())
 		}
-		selected, _ := acpSess.team.Agent(name)
-		value := "current"
-		if _, ok := acpSess.configModels[ref]; ok {
-			value = "model:" + ref
-		}
-		acpSess.rememberModelSelection(name, value, "", selected.SnapshotModelOverride())
 	}
 	acpSess.id = sid
 	acpSess.sess = sess

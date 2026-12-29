@@ -1009,10 +1009,12 @@ func TestRemoteRuntime_DoesNotImplementLocalCapabilities(t *testing.T) {
 	_, hasPerms := rt.(agentruntime.PermissionsProvider)
 	_, hasToolsChanged := rt.(agentruntime.ToolsChangedSubscriber)
 	_, hasElicitation := rt.(agentruntime.ElicitationRequestSubscriber)
+	_, hasThinkingLevel := rt.(agentruntime.ThinkingLevelController)
 
 	assert.False(t, hasSkills, "remote.Runtime must not implement SkillsRuntime")
 	assert.False(t, hasTitleGen, "remote.Runtime must not implement TitleGeneratorProvider")
 	assert.False(t, hasPerms, "remote.Runtime must not implement PermissionsProvider")
 	assert.False(t, hasToolsChanged, "remote.Runtime must not implement ToolsChangedSubscriber")
 	assert.False(t, hasElicitation, "remote.Runtime must not implement ElicitationRequestSubscriber")
+	assert.False(t, hasThinkingLevel, "remote.Runtime must not implement ThinkingLevelController")
 }

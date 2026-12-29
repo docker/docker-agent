@@ -1141,9 +1141,10 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 }
 
 func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session) {
-	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && rt.SupportsModelSwitching() {
+	ms, ok := rt.(runtime.ModelSwitcher)
+	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && ok && ms.SupportsModelSwitching() {
 		for agentName, modelRef := range overrides {
-			if err := rt.SetAgentModel(ctx, agentName, modelRef); err != nil {
+			if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
 			}
 		}

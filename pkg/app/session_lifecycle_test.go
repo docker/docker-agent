@@ -13,6 +13,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
 	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
@@ -537,7 +538,13 @@ type modelTrackingCaptureRuntime struct {
 	lastModel string
 }
 
+var _ runtime.ModelSwitcher = (*modelTrackingCaptureRuntime)(nil)
+
 func (*modelTrackingCaptureRuntime) SupportsModelSwitching() bool { return true }
+
+func (*modelTrackingCaptureRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice {
+	return nil
+}
 
 func (r *modelTrackingCaptureRuntime) SetAgentModel(_ context.Context, _, modelRef string) error {
 	r.mu.Lock()

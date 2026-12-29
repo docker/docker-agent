@@ -170,7 +170,9 @@ func createCLIRuntimeConfig(t *testing.T, f *runExecFlags, loaded *teamloader.Lo
 
 func cliRuntimeModelChoice(t *testing.T, rt runtime.Runtime, ref string) modelcatalog.ModelChoice {
 	t.Helper()
-	choices := rt.AvailableModels(t.Context())
+	ms, ok := rt.(runtime.ModelSwitcher)
+	require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+	choices := ms.AvailableModels(t.Context())
 	index := slices.IndexFunc(choices, func(choice modelcatalog.ModelChoice) bool { return choice.Ref == ref })
 	require.NotEqual(t, -1, index, "model %q missing from CLI runtime picker", ref)
 	return choices[index]
@@ -191,7 +193,9 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, wantEncrypted, loaded.EncryptedConfig)
 			assert.Equal(t, explicit, f.runConfig.EncryptedConfig, "source resolution must not mutate shared config")
 			rt, sess := createCLIRuntimeConfig(t, f, loaded, runtime.CreateSessionRequest{AgentName: "reviewer", WorkingDir: f.runConfig.WorkingDir})
-			assert.True(t, rt.SupportsModelSwitching())
+			ms, ok := rt.(runtime.ModelSwitcher)
+			require.True(t, ok, "CLI runtime must implement ModelSwitcher")
+			assert.True(t, ms.SupportsModelSwitching())
 			assert.Equal(t, "reviewer", rt.CurrentAgentName(t.Context()))
 			reviewer, err := loaded.Team.Agent("reviewer")
 			require.NoError(t, err)
@@ -203,7 +207,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.True(t, cliRuntimeModelChoice(t, rt, "secondary").IsDefault)
 			assert.False(t, cliRuntimeModelChoice(t, rt, "primary").IsDefault)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "primary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "primary"))
 			switched := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "primary", switched.ModelConfig.Name)
 			assert.Equal(t, f.runConfig.ModelsGateway, switched.ModelOptions.Gateway())
@@ -215,7 +219,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			require.NotNil(t, switched.ModelConfig.MaxTokens)
 			assert.Equal(t, int64(456), *switched.ModelConfig.MaxTokens)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
 			inline := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "gpt-4o-mini", inline.ModelConfig.Model)
 			assert.Equal(t, f.runConfig.ModelsGateway, inline.ModelOptions.Gateway())
@@ -229,7 +233,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Equal(t, int64(2048), catalog.OutputLimit)
 			assert.InDelta(t, 2, catalog.InputCost, 1e-9)
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
 			inherited := reviewer.Model(t.Context()).BaseConfig()
 			require.NotNil(t, inherited.ModelConfig.Temperature)
 			assert.InDelta(t, 0.7, *inherited.ModelConfig.Temperature, 1e-9)
@@ -241,7 +245,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Same(t, f.runConfig.EnvProviderOverride, inherited.Env)
 			assert.Empty(t, inherited.ModelOptions.Gateway())
 
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", "secondary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "secondary"))
 			custom := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, initial.ModelConfig, custom.ModelConfig)
 			assert.Empty(t, custom.ModelOptions.Gateway(), "custom endpoints bypass the gateway")
@@ -270,7 +274,7 @@ func TestCLIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			default:
 				t.Fatal("runtime never reached the configured provider")
 			}
-			require.NoError(t, rt.SetAgentModel(t.Context(), "reviewer", ""))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", ""))
 			assert.False(t, reviewer.HasModelOverride())
 			assert.Equal(t, initial.ModelConfig, reviewer.Model(t.Context()).BaseConfig().ModelConfig)
 			require.NoError(t, rt.SetCurrentAgent(t.Context(), "root"))

@@ -108,14 +108,15 @@ func (a *App) applySessionModelOverrides(ctx context.Context, sess *session.Sess
 	}
 
 	// Check if runtime supports model switching
-	if !a.runtime.SupportsModelSwitching() {
+	ms, ok := a.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		slog.DebugContext(ctx, "Runtime does not support model switching, skipping overrides")
 		return
 	}
 
 	slog.DebugContext(ctx, "Applying model overrides from session", "session_id", sess.ID, "overrides", overrides)
 	for agentName, modelRef := range overrides {
-		if err := a.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
+		if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 			// Log but don't fail - the session can still be used with default models
 			slog.WarnContext(ctx, "Failed to apply model override from session", "agent", agentName, "model", modelRef, "error", err)
 			a.sendEvent(ctx, runtime.Warning(fmt.Sprintf("Failed to apply model override for agent %q: %v", agentName, err), agentName))
@@ -171,10 +172,15 @@ func (a *App) TrackCurrentAgentModel(model string) {
 // supported by the runtime (e.g., remote runtimes).
 // Pass an empty modelRef to clear the override and use the agent's default model.
 func (a *App) SetCurrentAgentModel(ctx context.Context, modelRef string) error {
+	ms, ok := a.runtime.(runtime.ModelSwitcher)
+	if !ok {
+		return errors.New("model switching not supported by this runtime")
+	}
+
 	agentName := a.runtime.CurrentAgentName(ctx)
 
 	// Set the model override on the runtime (empty modelRef clears the override)
-	if err := a.runtime.SetAgentModel(ctx, agentName, modelRef); err != nil {
+	if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
 		if errors.Is(err, runtime.ErrUnsupported) {
 			return errors.New("model switching not supported by this runtime")
 		}
@@ -247,8 +253,12 @@ func (a *App) CurrentAgentThinkingLevels(ctx context.Context) []effort.Level {
 // as a model override). Returns an error wrapping [runtime.ErrUnsupported]
 // when the runtime or model cannot cycle thinking levels.
 func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error) {
+	tc, ok := a.runtime.(runtime.ThinkingLevelController)
+	if !ok {
+		return "", runtime.ErrUnsupported
+	}
 	agentName := a.runtime.CurrentAgentName(ctx)
-	level, err := a.runtime.CycleAgentThinkingLevel(ctx, agentName)
+	level, err := tc.CycleAgentThinkingLevel(ctx, agentName)
 	if err != nil {
 		return "", err
 	}
@@ -265,8 +275,12 @@ func (a *App) CycleAgentThinkingLevel(ctx context.Context) (effort.Level, error)
 // only. Returns an error wrapping [runtime.ErrUnsupported] when the runtime
 // or model cannot switch thinking levels.
 func (a *App) SetAgentThinkingLevel(ctx context.Context, level effort.Level) (effort.Level, error) {
+	tc, ok := a.runtime.(runtime.ThinkingLevelController)
+	if !ok {
+		return "", runtime.ErrUnsupported
+	}
 	agentName := a.runtime.CurrentAgentName(ctx)
-	applied, err := a.runtime.SetAgentThinkingLevel(ctx, agentName, level)
+	applied, err := tc.SetAgentThinkingLevel(ctx, agentName, level)
 	if err != nil {
 		return "", err
 	}
@@ -292,7 +306,8 @@ func (a *App) RefreshModelsCatalog(ctx context.Context) error {
 // Returns nil if model switching is not supported.
 func (a *App) AvailableModels(ctx context.Context) []modelcatalog.ModelChoice {
 	start := time.Now()
-	if !a.runtime.SupportsModelSwitching() {
+	ms, ok := a.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		slog.DebugContext(ctx, "App available models skipped; model switching unsupported", "duration", time.Since(start))
 		return nil
 	}
@@ -307,7 +322,7 @@ func (a *App) AvailableModels(ctx context.Context) []modelcatalog.ModelChoice {
 	}
 
 	runtimeStart := time.Now()
-	baseModels := a.runtime.AvailableModels(ctx)
+	baseModels := ms.AvailableModels(ctx)
 	runtimeDuration := time.Since(runtimeStart)
 	decorateStart := time.Now()
 	models := modelcatalog.DecorateModelChoices(baseModels, currentRef, customRefs)
@@ -325,5 +340,6 @@ func (a *App) AvailableModels(ctx context.Context) []modelcatalog.ModelChoice {
 
 // SupportsModelSwitching returns true if the runtime supports model switching.
 func (a *App) SupportsModelSwitching() bool {
-	return a.runtime.SupportsModelSwitching()
+	ms, ok := a.runtime.(runtime.ModelSwitcher)
+	return ok && ms.SupportsModelSwitching()
 }
