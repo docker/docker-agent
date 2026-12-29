@@ -380,8 +380,12 @@ func (c *toolsetCoordinator) skillSubSessionTools(ctx context.Context, sess *ses
 		)
 		err := c.extraToolsetRuns.start(ctx, sess, i, ts)
 		if errors.Is(err, errExtraToolsetStarting) {
+			desc := tools.DescribeToolSet(ts)
 			slog.DebugContext(ctx, "Skill toolset start still running; skipping for this turn",
-				"agent", a.Name(), "toolset", tools.DescribeToolSet(ts))
+				"agent", a.Name(), "toolset", desc)
+			if errors.Is(err, errExtraToolsetStartBudget) {
+				a.AddToolWarning(desc + " is still starting: the skill runs without its tools until it is ready")
+			}
 			continue
 		}
 		if err != nil {

@@ -223,7 +223,10 @@ func TestExtraToolsetSlowStart(t *testing.T) {
 
 			begin = time.Now()
 			assert.Equal(t, []string{"fetch"}, toolNames(r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil)))
-			assert.Zero(t, time.Since(begin), "a start in flight must not be waited for again")
+			assert.Equal(t, tools.DefaultStartTimeout-budget, time.Since(begin), "a start older than the budget must not be waited for again")
+			warnings := root.DrainWarnings()
+			require.Len(t, warnings, 1, "the skipped toolset is reported once")
+			assert.Contains(t, warnings[0], "still starting")
 
 			<-slow.release
 			synctest.Wait()
@@ -231,6 +234,52 @@ func TestExtraToolsetSlowStart(t *testing.T) {
 			assert.EqualValues(t, 1, slow.starts.Load())
 		})
 	}
+}
+
+// Two forks of one skill share its toolsets: the second joins the first's start.
+func TestExtraToolsetSharedStartIsJoined(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, root := newExtraToolsRuntime(t)
+		slow := &slowExtra{release: make(chan struct{})}
+		shared := []tools.ToolSet{tools.NewStartable(slow)}
+		time.AfterFunc(500*time.Millisecond, func() { close(slow.release) })
+
+		var wg sync.WaitGroup
+		for range 3 {
+			wg.Go(func() {
+				sess := session.New(session.WithExtraToolSets(shared))
+				assert.Equal(t, []string{"kb"}, toolNames(r.toolsets.skillSubSessionTools(t.Context(), sess, root, nil)))
+			})
+		}
+		wg.Wait()
+		assert.EqualValues(t, 1, slow.starts.Load())
+		assert.Empty(t, root.DrainWarnings())
+	})
+}
+
+// A fork arriving late waits only for what is left of the start's budget.
+func TestExtraToolsetSharedStartBudget(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		r, root := newExtraToolsRuntime(t)
+		slow := &slowExtra{release: make(chan struct{})}
+		shared := []tools.ToolSet{tools.NewStartable(slow)}
+		time.AfterFunc(time.Hour, func() { close(slow.release) })
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			r.toolsets.skillSubSessionTools(t.Context(), session.New(session.WithExtraToolSets(shared)), root, nil)
+		})
+		late := 20 * time.Second
+		time.Sleep(late) //nolint:forbidigo // fake time in a synctest bubble
+
+		begin := time.Now()
+		assert.Empty(t, r.toolsets.skillSubSessionTools(t.Context(), session.New(session.WithExtraToolSets(shared)), root, nil))
+		assert.Equal(t, tools.DefaultStartTimeout-late, time.Since(begin))
+		wg.Wait()
+		<-slow.release
+	})
 }
 
 // signInExtra waits for the user like an MCP server's unmanaged OAuth flow: it
