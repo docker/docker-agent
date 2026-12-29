@@ -106,9 +106,8 @@ func (a *App) SkillCommandFork(ctx context.Context, input string) (skillName, ta
 // opens the child; the sub-session's first user message is the expanded
 // SKILL.md body. Companion of SkillCommandFork.
 func (a *App) RunSkillFork(ctx context.Context, cancel context.CancelFunc, skillName, task string, _ []messages.Attachment) {
-	ctx = a.operationContext(ctx)
-	ctx = a.ensureEventContext(ctx)
-	a.cancel = cancel
+	ctx = a.streams.prepareRun(ctx, cancel)
+	ctx = a.events.ensureEventContext(ctx)
 	// Snapshot the session like Run does: the goroutines below outlive any
 	// concurrent ReplaceSession and must keep working against this session.
 	sess := a.session

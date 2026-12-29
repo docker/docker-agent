@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"sync"
 
+	tea "charm.land/bubbletea/v2"
+
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
@@ -15,49 +17,23 @@ import (
 // wide enough that a fork-skill sub-session won't block the producer.
 const defaultRuntimeEventBuffer = 100
 
+// BeginOperation binds asynchronous lifecycle events to accepted foreground work.
+func (a *App) BeginOperation(ctx context.Context) context.Context {
+	return a.streams.beginOperation(ctx)
+}
+
+// IsCurrentOperation rejects events tagged with a replaced foreground run.
+func (a *App) IsCurrentOperation(msg tea.Msg) bool {
+	if a == nil {
+		return (*streamController)(nil).isCurrentOperation(msg)
+	}
+	return a.streams.isCurrentOperation(msg)
+}
+
 // SetStreamGuard replaces the stream guard held around direct RunStream calls
 // and title persistence.
 func (a *App) SetStreamGuard(l sync.Locker) {
-	a.streamGuardMu.Lock()
-	defer a.streamGuardMu.Unlock()
-	a.streamGuard = l
-}
-
-func (a *App) currentStreamGuard() sync.Locker {
-	a.streamGuardMu.RLock()
-	defer a.streamGuardMu.RUnlock()
-	return a.streamGuard
-}
-
-// deletableStreamGuard is optionally implemented by a streamGuard backed by a
-// SessionManager attachment so direct runs abort when the attachment was torn
-// down by a session deletion (including one inherited from a handoff).
-type deletableStreamGuard interface {
-	Deleted() bool
-}
-
-// acquireStreamGuard locks a.streamGuard (set via WithStreamGuard) and
-// returns the matching release func and whether the run may proceed, or a
-// no-op release and true when no guard is attached (a bare App with no
-// SessionManager to race against). Callers must hold the lock for the entire
-// direct RunStream call — acquire it before mutating the session and defer the
-// release only after the stream ends — mirroring the order
-// SessionManager.RunSession already uses so a concurrent AddMessage/
-// UpdateMessage/RunSession sees this stream as busy the same way (#3590).
-func (a *App) acquireStreamGuard() (func(), bool) {
-	return a.acquireStreamGuardFor(a.currentStreamGuard())
-}
-
-func (a *App) acquireStreamGuardFor(guard sync.Locker) (func(), bool) {
-	if guard == nil {
-		return func() {}, true
-	}
-	guard.Lock()
-	if g, ok := guard.(deletableStreamGuard); ok && g.Deleted() {
-		guard.Unlock()
-		return func() {}, false
-	}
-	return guard.Unlock, true
+	a.streams.setStreamGuard(l)
 }
 
 // rejectDirectRun finishes a Run, Retry or RunWithMessage whose stream guard
@@ -70,24 +46,29 @@ func (a *App) rejectDirectRun(ctx context.Context, sess *session.Session) {
 }
 
 func (a *App) runGuardedStream(ctx context.Context, cancel context.CancelFunc, run func(ctx context.Context, sess *session.Session)) {
-	ctx = a.operationContext(ctx)
-	ctx = a.ensureEventContext(ctx)
-	a.cancel = cancel
-	sess := a.session
-	guard := a.currentStreamGuard()
-
-	go func() {
-		release, ok := a.acquireStreamGuardFor(guard)
-		if !ok {
+	ctx = a.events.ensureEventContext(ctx)
+	ctx = a.streams.operationContext(ctx)
+	var sess *session.Session
+	a.streams.runGuarded(
+		ctx,
+		cancel,
+		func() bool {
+			if ctx.Err() != nil || a.events.isRetired(ctx) {
+				return false
+			}
+			sess = a.session
+			return true
+		},
+		func() bool {
+			return !a.events.isRetired(ctx)
+		},
+		func(ctx context.Context) {
+			run(ctx, sess)
+		},
+		func(ctx context.Context) {
 			a.rejectDirectRun(ctx, sess)
-			return
-		}
-		defer release()
-		if ctx.Err() != nil {
-			return
-		}
-		run(ctx, sess)
-	}()
+		},
+	)
 }
 
 // Run one agent loop
@@ -148,9 +129,8 @@ func (a *App) RunWithMessage(ctx context.Context, cancel context.CancelFunc, msg
 }
 
 func (a *App) CompactSession(ctx context.Context, cancel context.CancelFunc, additionalPrompt string) {
-	ctx = a.operationContext(ctx)
-	ctx = a.ensureEventContext(ctx)
-	a.cancel = cancel
+	ctx = a.streams.prepareRun(ctx, cancel)
+	ctx = a.events.ensureEventContext(ctx)
 
 	sess := a.session
 	if sess == nil {
@@ -236,7 +216,7 @@ func mustSkipMirroredElicitation(rt runtime.Runtime) bool {
 // suppress the pre-StreamStarted re-emitted user message; Run and
 // RunWithMessage pass nil.
 func (a *App) forwardRunStreamEvents(ctx context.Context, sess *session.Session, ch <-chan runtime.Event, filter func(event runtime.Event) (forward bool)) {
-	ctx = a.ensureEventContext(ctx)
+	ctx = a.events.ensureEventContext(ctx)
 	skipMirroredElicitation := mustSkipMirroredElicitation(a.runtime)
 
 	// sawRootStop/sawRootError/agentName drive the #4136 fallback below: the

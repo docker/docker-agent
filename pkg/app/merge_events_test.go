@@ -21,7 +21,7 @@ func TestMergeEventsMergesUnstampedRuns(t *testing.T) {
 		runtime.ToolCallOutput("call-1", tools.Tool{}, "2", "root"),
 	}
 
-	merged := (&App{}).mergeEvents(events)
+	merged := (&eventHub{}).mergeEvents(events)
 
 	require.Len(t, merged, 2)
 	assert.Equal(t, "ab", merged[0].(*runtime.AgentChoiceEvent).Content)
@@ -42,7 +42,7 @@ func TestMergeEventsNeverMergesAcrossGenerations(t *testing.T) {
 		stamp(2, "e"),
 	}
 
-	merged := (&App{}).mergeEvents(events)
+	merged := (&eventHub{}).mergeEvents(events)
 
 	require.Len(t, merged, 4)
 	for i, want := range []struct {

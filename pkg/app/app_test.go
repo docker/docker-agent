@@ -165,10 +165,10 @@ func TestApp_Run_HoldsStreamGuardForStreamDuration(t *testing.T) {
 		var guard sync.Mutex
 
 		app := &App{
-			runtime:     rt,
-			session:     session.New(),
-			events:      make(chan tea.Msg, 16),
-			streamGuard: &guard,
+			runtime: rt,
+			session: session.New(),
+			events:  eventHub{events: make(chan tea.Msg, 16)},
+			streams: streamController{streamGuard: &guard},
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -203,7 +203,7 @@ func TestApp_AcquireStreamGuard_NoopWhenUnset(t *testing.T) {
 	t.Parallel()
 
 	app := &App{}
-	release, ok := app.acquireStreamGuard()
+	release, ok := app.streams.acquireStreamGuardFor(app.streams.currentStreamGuard())
 	require.True(t, ok)
 	require.NotPanics(t, release)
 }
@@ -216,7 +216,7 @@ func TestApp_Retry_SuppressesReEmittedUserMessage(t *testing.T) {
 		app := &App{
 			runtime: &retryMockRuntime{},
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -275,7 +275,7 @@ func TestApp_Start_ForwardsBackgroundEvents(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		app.Start(t.Context())
@@ -344,7 +344,7 @@ func TestApp_Start_ForwardsElicitationRequests(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: session.New(),
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		app.Start(t.Context())
@@ -375,7 +375,7 @@ func TestApp_SendEvent_DeliversElicitationWithoutDedupe(t *testing.T) {
 	t.Parallel()
 
 	events := make(chan tea.Msg, 16)
-	app := &App{events: events}
+	app := &App{events: eventHub{events: events}}
 	ctx := t.Context()
 
 	ev := runtime.ElicitationRequest("need input", "form", nil, "", "eid-dup", "", "sess-1", nil, "worker")
@@ -398,7 +398,7 @@ func TestApp_ResumeElicitation_ForwardsID(t *testing.T) {
 	t.Parallel()
 
 	rt := &elicitationRequestMockRuntime{}
-	app := &App{runtime: rt, events: make(chan tea.Msg, 16)}
+	app := &App{runtime: rt, events: eventHub{events: make(chan tea.Msg, 16)}}
 
 	require.NoError(t, app.ResumeElicitation(t.Context(), tools.ElicitationActionAccept, nil, "eid-clear"))
 
@@ -515,7 +515,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 		}
 
 		err := app.UpdateSessionTitle(ctx, "New Title")
@@ -562,7 +562,7 @@ func TestApp_UpdateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
 				close(started)
 				select {
@@ -686,9 +686,9 @@ func TestApp_SubscribeWith_FanOutToMultipleSubscribers(t *testing.T) {
 
 		// Wait until both subscribers are registered before publishing.
 		synctest.Wait()
-		require.Len(t, app.subs, 2)
+		require.Len(t, app.events.subs, 2)
 
-		app.events <- runtime.SessionTitle("sess", "hello")
+		app.events.events <- runtime.SessionTitle("sess", "hello")
 
 		for _, ch := range []chan tea.Msg{a, b} {
 			select {
@@ -732,7 +732,7 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 			// titleGen is nil - no title generator available
 		}
 
@@ -754,7 +754,7 @@ func TestApp_RegenerateSessionTitle(t *testing.T) {
 		app := &App{
 			runtime: rt,
 			session: sess,
-			events:  events,
+			events:  eventHub{events: events},
 			titleGen: &scriptedTitleGen{genFn: func(ctx context.Context, _ string, _ []string) (string, error) {
 				close(started)
 				select {
@@ -785,7 +785,7 @@ func TestApp_InjectUserMessage(t *testing.T) {
 		ctx:     t.Context,
 		runtime: &mockRuntime{},
 		session: session.New(),
-		events:  events,
+		events:  eventHub{events: events},
 	}
 
 	app.InjectUserMessage(runtime.WithRecall(t.Context(), true), "do the thing")
@@ -808,7 +808,7 @@ func TestApp_WithRecallFlagsUserMessages(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		sess := session.New()
 		rt := &mockRuntime{}
-		app := &App{runtime: rt, session: sess, events: make(chan tea.Msg, 16)}
+		app := &App{runtime: rt, session: sess, events: eventHub{events: make(chan tea.Msg, 16)}}
 		ctx, cancel := context.WithCancel(runtime.WithRecall(t.Context(), true))
 		defer cancel()
 
@@ -1033,7 +1033,7 @@ func TestApp_CompactLiveSession_BridgesEventsIntoStream(t *testing.T) {
 		assert.Equal(t, "child-1", rt.compactedID)
 
 		select {
-		case msg := <-app.events:
+		case msg := <-app.events.events:
 			msg = unwrappedTestEvent(msg)
 			evt, ok := msg.(*runtime.SessionCompactionEvent)
 			require.True(t, ok, "expected SessionCompactionEvent, got %T", msg)
@@ -1161,7 +1161,7 @@ func TestReview_RemoteRuntimeElicitationIsStillDelivered(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := &remoteLikeMockRuntime{}
 		events := make(chan tea.Msg, 16)
-		app := &App{runtime: rt, session: session.New(), events: events}
+		app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 
 		app.Start(t.Context())
 
@@ -1185,7 +1185,7 @@ func TestReview_ForegroundElicitationIsNotDeliveredTwice(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		rt := &composedElicitationMockRuntime{}
 		events := make(chan tea.Msg, 16)
-		app := &App{runtime: rt, session: session.New(), events: events}
+		app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 
 		app.Start(t.Context())
 		require.NotNil(t, rt.handler, "Start must register the OnElicitationRequest handler")
@@ -1274,7 +1274,7 @@ func TestElicitationDeliveryAcrossEntryPoints(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					rt := &composedElicitationMockRuntime{}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: session.New(), events: events}
+					app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 					app.Start(t.Context())
 					require.NotNil(t, rt.handler, "Start must register the OnElicitationRequest handler")
 
@@ -1293,7 +1293,7 @@ func TestElicitationDeliveryAcrossEntryPoints(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					rt := &remoteLikeMockRuntime{}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: session.New(), events: events}
+					app := &App{runtime: rt, session: session.New(), events: eventHub{events: events}}
 					app.Start(t.Context())
 
 					ctx, cancel := context.WithCancel(t.Context())
@@ -1403,7 +1403,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.AgentChoice("mock", sess.ID, "partial content"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1432,7 +1432,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.StreamStopped(sess.ID, "mock", "normal"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1457,7 +1457,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.StreamStopped(subSessionID, "worker", "normal"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1491,7 +1491,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						cancelAfterScript: cancel,
 					}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ep.invoke(app, ctx, cancel)
 
@@ -1513,7 +1513,7 @@ func TestForwardRunStreamEvents_SynthesizesRootStreamStopped(t *testing.T) {
 						runtime.ErrorForSession(sess.ID, "boom"),
 					}}
 					events := make(chan tea.Msg, 16)
-					app := &App{runtime: rt, session: sess, events: events}
+					app := &App{runtime: rt, session: sess, events: eventHub{events: events}}
 
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
@@ -1566,10 +1566,10 @@ func TestApp_DirectRunOnDeletedSessionEmitsStreamStopped(t *testing.T) {
 				sess := session.New()
 				// A nil-embedded Runtime panics if the run reaches RunStream.
 				a := &App{
-					runtime:     &namedOnlyRuntime{},
-					session:     sess,
-					events:      events,
-					streamGuard: &deletedStreamGuard{},
+					runtime: &namedOnlyRuntime{},
+					session: sess,
+					events:  eventHub{events: events},
+					streams: streamController{streamGuard: &deletedStreamGuard{}},
 				}
 
 				ctx, cancel := context.WithCancel(t.Context())
