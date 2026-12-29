@@ -428,9 +428,6 @@ jobs:
           persist-credentials: false
 
       - uses: $/.github/actions/setup-go
-        with:
-          save: 'false'
-          build-cache: 'false'
 
       - name: Test with the race detector
         run: task test-race-ci
