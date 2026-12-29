@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/docker/docker-agent/pkg/concurrent"
 	"github.com/docker/docker-agent/pkg/path"
@@ -236,6 +237,7 @@ type commandHandler struct {
 	shell      string
 	shellArgs  []string
 	command    string
+	waitDelay  time.Duration
 }
 
 func (h *commandHandler) Run(ctx context.Context, input []byte) (HandlerResult, error) {
@@ -256,6 +258,10 @@ func (h *commandHandler) Run(ctx context.Context, input []byte) (HandlerResult, 
 	envCopy = append(envCopy, traceEnv...)
 	cmd.Env = envCopy
 	cmd.Stdin = bytes.NewReader(input)
+	cmd.WaitDelay = h.waitDelay
+	if cmd.WaitDelay <= 0 {
+		cmd.WaitDelay = time.Second
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -265,7 +271,8 @@ func (h *commandHandler) Run(ctx context.Context, input []byte) (HandlerResult, 
 	res := HandlerResult{Stdout: stdout.String(), Stderr: stderr.String()}
 	if err != nil {
 		// ExitError → structured exit code; anything else (binary
-		// missing, ...) bubbles up so PreToolUse fails closed.
+		// missing, ErrWaitDelay from an inherited pipe, ...) bubbles
+		// up so fail-closed events do not allow incomplete output.
 		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 			res.ExitCode = exitErr.ExitCode()
 			return res, nil

@@ -43,12 +43,6 @@ func printStdinJSONFieldCmd(t *testing.T, field string) string {
 	return `cat | jq -r '.` + field + `'`
 }
 
-// stderrExit2Cmd returns a command writing msg to stderr and exiting with
-// code 2 (the blocking exit code of the hook protocol).
-func stderrExit2Cmd(msg string) string {
-	return "echo '" + msg + "' >&2; exit 2"
-}
-
 // assertSamePath asserts that want and got refer to the same directory.
 // EvalSymlinks makes the comparison stable on macOS, where TempDir lives
 // under /var -> /private/var.

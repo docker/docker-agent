@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -345,4 +348,50 @@ func TestRegistryClonePreservesBuiltinFactoryOverride(t *testing.T) {
 	_, err := factory(HandlerEnv{}, Hook{})
 	require.ErrorContains(t, err, "custom policy")
 	assert.True(t, invoked)
+}
+
+func TestCommandHandlerWaitDelay(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell grandchild pipe inheritance; skipped on Windows")
+	}
+	t.Parallel()
+
+	t.Run("cancelled command does not hang on grandchild pipes", func(t *testing.T) {
+		t.Parallel()
+		h := &commandHandler{
+			workingDir: t.TempDir(),
+			shell:      "/bin/sh",
+			shellArgs:  []string{"-c"},
+			command:    "sleep 10",
+			waitDelay:  50 * time.Millisecond,
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		res, err := h.Run(ctx, []byte(`{}`))
+		assert.Less(t, time.Since(start), 2*time.Second)
+		assert.Equal(t, -1, res.ExitCode)
+		require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+		if err != nil {
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+		}
+	})
+
+	t.Run("live context with held pipe returns ErrWaitDelay error", func(t *testing.T) {
+		t.Parallel()
+		h := &commandHandler{
+			workingDir: t.TempDir(),
+			shell:      "/bin/sh",
+			shellArgs:  []string{"-c"},
+			command:    "sleep 10 &",
+			waitDelay:  50 * time.Millisecond,
+		}
+
+		start := time.Now()
+		res, err := h.Run(t.Context(), []byte(`{}`))
+		assert.Less(t, time.Since(start), 2*time.Second)
+		require.ErrorIs(t, err, osexec.ErrWaitDelay)
+		assert.Equal(t, -1, res.ExitCode)
+	})
 }

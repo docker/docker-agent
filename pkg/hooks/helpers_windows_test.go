@@ -50,12 +50,6 @@ func printStdinJSONFieldCmd(t *testing.T, field string) string {
 	return `([Console]::In.ReadToEnd() | ConvertFrom-Json).` + field
 }
 
-// stderrExit2Cmd returns a command writing msg to stderr and exiting with
-// code 2 (the blocking exit code of the hook protocol).
-func stderrExit2Cmd(msg string) string {
-	return "[Console]::Error.WriteLine('" + msg + "'); exit 2"
-}
-
 // assertSamePath asserts that want and got refer to the same directory.
 // EvalSymlinks maps Windows 8.3 short names (RUNNER~1) onto long names;
 // EqualFold absorbs the case-insensitive filesystem (drive-letter case).
