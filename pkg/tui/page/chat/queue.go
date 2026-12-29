@@ -19,6 +19,10 @@ import (
 // maxQueuedMessages is the maximum number of messages that can be queued
 const maxQueuedMessages = 5
 
+// maxQueuedRecalls bounds the number of tool-produced recalls held in the
+// local queue when draining is blocked (e.g. by a startup dialog or slow hook).
+const maxQueuedRecalls = maxQueuedMessages
+
 type queuedMessage struct {
 	id             string
 	content        string
@@ -76,10 +80,25 @@ func (q *messageQueue) nextOrder() uint64 {
 	return q.sequence
 }
 
+func (q *messageQueue) queuedRecalls() int {
+	n := 0
+	for _, m := range q.queued {
+		if m.recall {
+			n++
+		}
+	}
+	return n
+}
+
 func (q *messageQueue) enqueue(msg msgtypes.SendMsg) (int, bool) {
-	// If queue is full, reject user messages; recalls stay queued for a root
-	// turn so they are not stranded in the runtime steer queue.
-	if len(q.queued) >= maxQueuedMessages && !msg.Recall {
+	// If queue is full, reject user messages; recalls get their own bounded
+	// reserve so they can still queue behind a full user queue without allowing
+	// unbounded in-memory growth when draining is blocked.
+	if msg.Recall {
+		if q.queuedRecalls() >= maxQueuedRecalls {
+			return q.len(), false
+		}
+	} else if len(q.queued) >= maxQueuedMessages {
 		return q.len(), false
 	}
 	q.queued = append(q.queued, queuedMessage{
@@ -233,6 +252,10 @@ func (p *chatPage) QueueLength() int {
 func (p *chatPage) enqueueMessage(msg msgtypes.SendMsg) tea.Cmd {
 	queueLen, ok := p.queue.enqueue(msg)
 	if !ok {
+		if msg.Recall {
+			slog.Warn("Recall queue full; dropping excess recall", "max", maxQueuedRecalls)
+			return notification.WarningCmd(fmt.Sprintf("Recall queue full (max %d recalls). Please wait.", maxQueuedRecalls))
+		}
 		return notification.WarningCmd(fmt.Sprintf("Queue full (max %d messages). Please wait.", maxQueuedMessages))
 	}
 	p.syncQueueToSidebar()

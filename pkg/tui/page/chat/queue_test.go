@@ -853,6 +853,85 @@ func TestRecallFlow_QueueFull_QueuesForRootTurn(t *testing.T) {
 	}
 }
 
+func TestRecallFlow_QueueCap_BoundsBacklog(t *testing.T) {
+	t.Parallel()
+
+	p := newTestChatPage(t)
+	ReserveStartupPrompts(p, messages.StartupPromptsMsg{Prompts: []string{"startup"}})
+
+	for range maxQueuedRecalls {
+		_, cmd := p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		require.NotNil(t, cmd)
+	}
+	require.Len(t, p.queue.queued, maxQueuedRecalls)
+
+	_, cmd := p.handleSendMsg(messages.SendMsg{Content: "excess recall", Recall: true})
+	require.NotNil(t, cmd)
+	assert.Len(t, p.queue.queued, maxQueuedRecalls, "excess recalls must not grow the queue beyond maxQueuedRecalls")
+}
+
+func TestRecallFlow_AfterBudgetExceeded_BeforeStreamStopped_QueuesForNextTurn(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		rt := &gatedStopRuntime{stop: make(chan struct{})}
+		defer func() {
+			select {
+			case <-rt.stop:
+			default:
+				close(rt.stop)
+			}
+		}()
+		sess := session.New()
+		a := app.New(ctx, rt, sess)
+		p := New(animation.NewRuntime(), ctx, a, service.NewSessionState(sess)).(*chatPage)
+
+		received := make(chan tea.Msg, 64)
+		go a.SubscribeReliable(ctx, func(msg tea.Msg) { received <- msg })
+		deliver := func() {
+			time.Sleep(time.Second) //nolint:forbidigo // Lets the app's batching timers fire in fake time.
+			synctest.Wait()
+			for {
+				select {
+				case msg := <-received:
+					_, _ = p.Update(msg)
+				default:
+					return
+				}
+			}
+		}
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "initial"})
+		deliver()
+		require.True(t, p.run.isWorking())
+		require.True(t, p.stream.isActive())
+
+		_, _ = p.Update(&runtime.BudgetExceededEvent{
+			ConfigPath: "budget.max_cost",
+			Used:       "$1.00",
+			Max:        "$1.00",
+		})
+		require.False(t, p.run.isWorking())
+		require.True(t, p.run.hasCancel())
+		require.True(t, p.stream.isActive())
+
+		_, _ = p.handleSendMsg(messages.SendMsg{Content: "job finished", Recall: true})
+		assert.Len(t, p.queue.queued, 1, "recall must queue while the stream is still unfinished")
+		assert.Equal(t, 1, p.stream.depth, "recall must not cancel or reset the unfinished stream")
+		assert.Len(t, sess.GetAllMessages(), 1)
+
+		close(rt.stop)
+		deliver()
+		deliver()
+		msgs := sess.GetAllMessages()
+		require.Len(t, msgs, 2, "recall must start its own turn after StreamStopped")
+		assert.Equal(t, "job finished", msgs[1].Message.Content)
+		assert.True(t, msgs[1].Message.Recall)
+	})
+}
+
 func TestOptionUpRecallsStartupPrompts(t *testing.T) {
 	t.Parallel()
 

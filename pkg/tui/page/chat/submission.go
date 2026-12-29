@@ -175,6 +175,13 @@ func (p *chatPage) handleSendMsg(msg msgtypes.SendMsg) (layout.Model, tea.Cmd) {
 		cmd := p.enqueueMessage(msg)
 		return p, cmd
 	}
+	// A budget/iteration/elicitation stop clears working before StreamStopped
+	// arrives. Queue recalls while the page still owns an unfinished stream so
+	// they do not cancel and replace the stream before its completion runs.
+	if !msg.BypassQueue && msg.Recall && !p.run.isWorking() && (p.run.hasCancel() || p.stream.isActive()) {
+		cmd := p.enqueueMessage(msg)
+		return p, cmd
+	}
 	if msg.BypassQueue || isBangCommand(msg.Content) || !p.run.isWorking() {
 		cmd := p.processMessage(msg)
 		return p, cmd
