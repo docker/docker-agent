@@ -28,10 +28,11 @@ import (
 )
 
 type modelsListFlags struct {
-	providerFilter string
-	format         string
-	all            bool
-	runConfig      config.RuntimeConfig
+	providerFilter   string
+	format           string
+	all              bool
+	runConfig        config.RuntimeConfig
+	providerBaseURLs map[string]string
 }
 
 // listTimeout bounds the live /v1/models request for the `models list` command
@@ -59,17 +60,17 @@ type modelRow struct {
 	Default  bool   `json:"default,omitempty"`
 }
 
-// modelsCmdOption pre-seeds the RuntimeConfig backing the models command
+// modelsCmdOption pre-seeds the modelsListFlags backing the models command
 // before its flags are wired. It is the seam tests use to inject a hermetic
-// env provider and an in-memory models.dev store, so listing models never
-// shells out to secret helper CLIs or reaches the network. Production calls
-// newModelsCmd with no options, leaving behavior unchanged.
-type modelsCmdOption func(*config.RuntimeConfig)
+// env provider, an in-memory models.dev store, or test provider base URLs, so
+// listing models never shells out to secret helper CLIs or reaches the network.
+// Production calls newModelsCmd with no options, leaving behavior unchanged.
+type modelsCmdOption func(*modelsListFlags)
 
 func newModelsCmd(opts ...modelsCmdOption) *cobra.Command {
 	var flags modelsListFlags
 	for _, opt := range opts {
-		opt(&flags.runConfig)
+		opt(&flags)
 	}
 
 	cmd := &cobra.Command{
@@ -367,7 +368,7 @@ func (f *modelsListFlags) collectModels(ctx context.Context, env environment.Pro
 	// credentials for the alias.
 	if f.providerFilter != "" && !f.isCustomProvider(f.providerFilter) && (f.all || availableProviders[f.providerFilter]) && liveFetchProviders[f.providerFilter] {
 		if catalogModelsAdded[f.providerFilter] == 0 {
-			rows = appendLiveModelRows(rows, seen, f.providerFilter, fetchProviderModels(ctx, f.providerFilter, env))
+			rows = appendLiveModelRows(rows, seen, f.providerFilter, f.fetchProviderModels(ctx, f.providerFilter, env))
 		}
 	}
 
@@ -443,10 +444,15 @@ type openAIModelsResponse struct {
 //     authenticated user does not silently receive an empty list from a
 //     provider that requires the API key on /v1/models.
 //   - Bounded by listTimeout (5s) so a slow endpoint cannot stall `models list`.
-func fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
+func (f *modelsListFlags) fetchProviderModels(ctx context.Context, providerName string, env environment.Provider) []string {
 	alias, ok := catalog.Find(providerName)
 	if !ok || alias.BaseURL == "" || alias.APIType != "openai" {
 		return nil
+	}
+
+	baseURL := alias.BaseURL
+	if override := f.providerBaseURLs[providerName]; override != "" {
+		baseURL = override
 	}
 
 	var token string
@@ -458,7 +464,7 @@ func fetchProviderModels(ctx context.Context, providerName string, env environme
 		}
 	}
 
-	return fetchOpenAICompatibleModels(ctx, alias.BaseURL, token)
+	return fetchOpenAICompatibleModels(ctx, baseURL, token)
 }
 
 // fetchOpenAICompatibleModels fetches the model list from an OpenAI-compatible

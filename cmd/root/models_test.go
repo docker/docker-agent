@@ -62,9 +62,9 @@ func testCatalog() *modelsdev.Database {
 // for every missing API key and the store fetches https://models.dev, making
 // the tests slow and non-parallelizable.
 func withTestConfig(env map[string]string) modelsCmdOption {
-	return func(rc *config.RuntimeConfig) {
-		rc.EnvProviderForTests = environment.NewMapEnvProvider(env)
-		rc.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(testCatalog())
+	return func(f *modelsListFlags) {
+		f.runConfig.EnvProviderForTests = environment.NewMapEnvProvider(env)
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(testCatalog())
 	}
 }
 
@@ -346,8 +346,8 @@ func TestModelsListCommand_NoCredentials(t *testing.T) {
 // withProviders seeds user-defined custom providers into the models command,
 // standing in for the user-config providers the gateway pre-run would load.
 func withProviders(providers map[string]latest.ProviderConfig) modelsCmdOption {
-	return func(rc *config.RuntimeConfig) {
-		rc.Providers = providers
+	return func(f *modelsListFlags) {
+		f.runConfig.Providers = providers
 	}
 }
 
@@ -513,8 +513,19 @@ func TestModelsListCommand_GatewayListsServedModels(t *testing.T) {
 // withCatalog overrides the in-memory models.dev catalog injected by
 // withTestConfig; it must come after withTestConfig in the options list.
 func withCatalog(db *modelsdev.Database) modelsCmdOption {
-	return func(rc *config.RuntimeConfig) {
-		rc.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(db)
+	return func(f *modelsListFlags) {
+		f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(db)
+	}
+}
+
+// withProviderBaseURL redirects live /v1/models discovery for a built-in
+// catalog alias to a test server without mutating catalog.Providers.
+func withProviderBaseURL(provider, baseURL string) modelsCmdOption {
+	return func(f *modelsListFlags) {
+		if f.providerBaseURLs == nil {
+			f.providerBaseURLs = make(map[string]string)
+		}
+		f.providerBaseURLs[provider] = baseURL
 	}
 }
 
@@ -821,10 +832,10 @@ func TestModelsListCommand_LegacyProviderFilter(t *testing.T) {
 			alias, ok := catalog.Find(canonical)
 			require.True(t, ok)
 			var buf bytes.Buffer
-			cmd := newModelsCmd(func(rc *config.RuntimeConfig) {
-				rc.EnvProviderForTests = environment.NewMapEnvProvider(map[string]string{alias.TokenEnvVars[0]: "test-key"})
-				rc.Providers = map[string]latest.ProviderConfig{}
-				rc.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
+			cmd := newModelsCmd(func(f *modelsListFlags) {
+				f.runConfig.EnvProviderForTests = environment.NewMapEnvProvider(map[string]string{alias.TokenEnvVars[0]: "test-key"})
+				f.runConfig.Providers = map[string]latest.ProviderConfig{}
+				f.runConfig.ModelsDevStoreOverride = modelsdev.NewDatabaseStore(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
 					canonical: {Models: map[string]modelsdev.Model{"catalog-only": {Modalities: modelsdev.Modalities{Output: []string{"text"}}}}},
 				}})
 			})
@@ -997,12 +1008,6 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 	}))
 	defer server.Close()
 
-	alias := catalog.Providers["lunaroute"]
-	defer func() { catalog.Providers["lunaroute"] = alias }()
-	localAlias := alias
-	localAlias.BaseURL = server.URL + "/v1"
-	catalog.Providers["lunaroute"] = localAlias
-
 	tests := []struct {
 		name         string
 		env          map[string]string
@@ -1018,7 +1023,10 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			requests.Store(0)
 			var buf bytes.Buffer
-			cmd := newModelsCmd(withTestConfig(tt.env))
+			cmd := newModelsCmd(
+				withTestConfig(tt.env),
+				withProviderBaseURL("lunaroute", server.URL+"/v1"),
+			)
 			cmd.SetOut(&buf)
 			cmd.SetErr(&buf)
 			cmd.SetArgs(tt.args)
@@ -1051,12 +1059,6 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	}))
 	defer server.Close()
 
-	alias := catalog.Providers["inference"]
-	defer func() { catalog.Providers["inference"] = alias }()
-	localAlias := alias
-	localAlias.BaseURL = server.URL + "/v1"
-	catalog.Providers["inference"] = localAlias
-
 	staleIDs := []string{
 		"google/gemma-3",
 		"meta/llama-3.2-1b-instruct",
@@ -1069,6 +1071,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 		cmd := newModelsCmd(
 			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
 			withCatalog(embedded.Snapshot()),
+			withProviderBaseURL("inference", server.URL+"/v1"),
 		)
 		cmd.SetOut(&buf)
 		cmd.SetErr(&buf)
@@ -1098,6 +1101,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 		cmd := newModelsCmd(
 			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
 			withCatalog(embedded.Snapshot()),
+			withProviderBaseURL("inference", server.URL+"/v1"),
 		)
 		cmd.SetOut(&buf)
 		cmd.SetErr(&buf)
@@ -1129,6 +1133,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 					"deepseek-v4.1-flash":        {Name: "DeepSeek V4.1 Flash", Modalities: modelsdev.Modalities{Output: []string{"text"}}},
 				}},
 			}}),
+			withProviderBaseURL("inference", server.URL+"/v1"),
 		)
 		cmd.SetOut(&buf)
 		cmd.SetErr(&buf)
@@ -1161,6 +1166,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 						withProviders(map[string]latest.ProviderConfig{
 							customName: {BaseURL: customServer.URL},
 						}),
+						withProviderBaseURL("inference", server.URL+"/v1"),
 					)
 					cmd.SetOut(&buf)
 					cmd.SetErr(&buf)
