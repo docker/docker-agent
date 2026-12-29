@@ -257,6 +257,12 @@ func (e *fallbackExecutor) classifyAttemptError(
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return retryDecisionContinue, 0, err
 	}
+	// If the caller's context was canceled while the provider returned a
+	// non-context error (e.g. a final 429), preserve cancellation immediately
+	// rather than falling through to exhaustion.
+	if ctx.Err() != nil {
+		return retryDecisionContinue, 0, ctx.Err()
+	}
 	decision, retryAfter = e.handleModelError(ctx, err, a, modelEntry, attempt, hasFallbacks, primaryFailedWithNonRetryable)
 	return decision, retryAfter, nil
 }

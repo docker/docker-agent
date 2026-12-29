@@ -47,11 +47,15 @@ type countingProvider struct {
 	callCount int
 	err       error
 	stream    chat.MessageStream
+	onCall    func()
 }
 
 func (p *countingProvider) ID() modelsdev.ID { return modelsdev.ParseIDOrZero(p.id) }
 func (p *countingProvider) CreateChatCompletionStream(context.Context, []chat.Message, []tools.Tool) (chat.MessageStream, error) {
 	p.callCount++
+	if p.onCall != nil {
+		p.onCall()
+	}
 	if p.callCount <= p.failCount {
 		return nil, p.err
 	}
@@ -679,6 +683,74 @@ func TestFallback429NoSleepWhenNotRetrying(t *testing.T) {
 			assert.Equal(t, 1, primary.callCount)
 			assert.Equal(t, 1, admissionChecks)
 			assert.Zero(t, time.Since(start), "must not sleep when pre-retry budget admission rejects")
+		})
+	})
+
+	t.Run("preserves cancellation on final 429 without sleeping", func(t *testing.T) {
+		t.Parallel()
+		synctest.Test(t, func(t *testing.T) {
+			rateLimitErr := &modelerrors.StatusError{
+				StatusCode: http.StatusTooManyRequests,
+				RetryAfter: 10 * time.Second,
+				Err:        errors.New("429 Too Many Requests"),
+			}
+
+			// Direct executor check: final 429 after context cancellation returns context.Canceled immediately.
+			execCtx, execCancel := context.WithCancel(t.Context())
+			execProvider := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err:       rateLimitErr,
+				onCall:    execCancel,
+			}
+			a := agent.New("root", "test",
+				agent.WithModel(execProvider),
+				agent.WithFallbackRetries(-1),
+			)
+			executor := newFallbackExecutor()
+			executor.cooldowns = newCooldownManager(time.Now)
+			executor.retryOnRateLimit = true
+
+			start := time.Now()
+			_, _, err := executor.execute(
+				execCtx, a, execProvider, nil, nil, session.New(),
+				&collectSink{}, nil, "", nil, nil,
+			)
+			require.ErrorIs(t, err, context.Canceled)
+			assert.Equal(t, 1, execProvider.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep when context is canceled")
+
+			// End-to-end RunStream check: handleStreamError stops quietly without emitting ErrorEvent.
+			runCtx, runCancel := context.WithCancel(t.Context())
+			runProvider := &countingProvider{
+				id:        "primary/rate-limited",
+				failCount: 10,
+				err:       rateLimitErr,
+				onCall:    runCancel,
+			}
+			root := agent.New("root", "test",
+				agent.WithModel(runProvider),
+				agent.WithFallbackRetries(-1),
+			)
+			tm := team.New(team.WithAgents(root))
+			rt, err := NewLocalRuntime(t.Context(), tm,
+				WithSessionCompaction(false),
+				WithModelStore(mockModelStore{}),
+				WithRetryOnRateLimit(),
+			)
+			require.NoError(t, err)
+
+			start = time.Now()
+			sess := session.New(session.WithUserMessage("test"))
+			var gotError bool
+			for ev := range rt.RunStream(runCtx, sess) {
+				if _, ok := ev.(*ErrorEvent); ok {
+					gotError = true
+				}
+			}
+			assert.False(t, gotError, "canceled run must stop quietly without emitting ErrorEvent")
+			assert.Equal(t, 1, runProvider.callCount)
+			assert.Zero(t, time.Since(start), "must not sleep when context is canceled")
 		})
 	})
 }
