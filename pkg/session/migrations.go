@@ -551,6 +551,12 @@ func getAllMigrations() []Migration {
 			Description: "Distinguish unpriced compaction summaries from known zero cost",
 			UpSQL:       `ALTER TABLE session_items ADD COLUMN unpriced BOOLEAN NOT NULL DEFAULT 0`,
 		},
+		{
+			ID:          36,
+			Name:        "036_add_compaction_id_to_session_items",
+			Description: "Persist opaque compaction IDs for committed summary items",
+			UpSQL:       `ALTER TABLE session_items ADD COLUMN compaction_id TEXT NOT NULL DEFAULT ''`,
+		},
 	}
 }
 
