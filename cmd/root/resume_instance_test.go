@@ -80,8 +80,7 @@ settings:
 
 	// Persist two sessions with non-UUID explicit IDs (including "-1") and distinct safety/permissions.
 	sessionDB := filepath.Join(dataDir, "session.db")
-	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
-	require.NoError(t, err)
+	dbStore := openTestSessionStore(t, sessionDB)
 	sessA := session.New(
 		session.WithID("custom-alpha"),
 		session.WithTitle("Alpha Tab"),
@@ -211,6 +210,8 @@ settings:
 }
 
 func TestResumeInstanceValidationRejectsInvalidInvocations(t *testing.T) {
+	t.Parallel()
+
 	validID := "0123456789abcdef0123456789abcdef"
 	dir := t.TempDir()
 
@@ -268,8 +269,7 @@ func TestResumeInstanceFailsClosedOnBadHooksOrWorkspacePolicy(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionDB := filepath.Join(dataDir, "session.db")
-	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
-	require.NoError(t, err)
+	dbStore := openTestSessionStore(t, sessionDB)
 	sess := session.New(session.WithWorkingDir(workDir))
 	require.NoError(t, dbStore.AddSession(t.Context(), sess))
 	require.NoError(t, dbStore.Close())
@@ -301,6 +301,8 @@ func TestResumeInstanceFailsClosedOnBadHooksOrWorkspacePolicy(t *testing.T) {
 }
 
 func TestOrdinaryExplicitSessionIDBehaviorUnchanged(t *testing.T) {
+	t.Parallel()
+
 	f := &runExecFlags{}
 	rt, sess, err := f.createLocalRuntimeAndSession(
 		t.Context(),
@@ -335,8 +337,7 @@ func TestResumeInstanceIgnoresAliasAndRejectsRuntimeSandbox(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, ".env"), []byte("CLI_RUNTIME_TEST_TOKEN=test-token\nOPENAI_API_KEY=test-key\n"), 0o600))
 
 	sessionDB := filepath.Join(dataDir, "session.db")
-	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
-	require.NoError(t, err)
+	dbStore := openTestSessionStore(t, sessionDB)
 	sess := session.New(session.WithID("alias-test"), session.WithWorkingDir(workDir))
 	require.NoError(t, dbStore.AddSession(t.Context(), sess))
 	require.NoError(t, dbStore.Close())
@@ -388,8 +389,7 @@ func TestResumeInstanceWiresRecallCoordinatorForAllTabs(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionDB := filepath.Join(dataDir, "session.db")
-	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
-	require.NoError(t, err)
+	dbStore := openTestSessionStore(t, sessionDB)
 	sessA := session.New(session.WithID("tab-a"), session.WithWorkingDir(dirA))
 	sessB := session.New(session.WithID("tab-b"), session.WithWorkingDir(dirB))
 	require.NoError(t, dbStore.AddSession(t.Context(), sessA))
@@ -489,8 +489,7 @@ func TestResumeInstanceValidatesEnvOverridesAgainstRestoredConfigDir(t *testing.
 	require.NoError(t, err)
 
 	sessionDB := filepath.Join(dataDir, "session.db")
-	dbStore, err := sqlitestore.New(t.Context(), sessionDB)
-	require.NoError(t, err)
+	dbStore := openTestSessionStore(t, sessionDB)
 	sess := session.New(session.WithID("cfg-dir-env"), session.WithWorkingDir(workDir))
 	require.NoError(t, dbStore.AddSession(t.Context(), sess))
 	require.NoError(t, dbStore.Close())

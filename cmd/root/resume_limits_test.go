@@ -12,7 +12,6 @@ import (
 	"github.com/docker/docker-agent/pkg/programresume"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
 
 const resumeLimitsManifest = `agents:
@@ -58,8 +57,7 @@ func TestResumeUsesSelectedAgentLimits(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
 
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
+			store := openTestSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
 			t.Cleanup(func() { require.NoError(t, store.Close()) })
 			saved := session.New(session.WithWorkingDir(t.TempDir()), session.WithMaxIterations(50))
 			require.NoError(t, store.AddSession(t.Context(), saved))
