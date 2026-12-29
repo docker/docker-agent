@@ -369,7 +369,7 @@ func (c *remoteMCPClient) headerTransport() http.RoundTripper {
 		origin = "http://localhost/"
 	}
 	if len(c.headers) > 0 {
-		return upstream.NewHeaderTransportWithResolverForOrigin(base, origin, c.headers, c.expandHeaders)
+		return upstream.NewHeaderTransportWithResolverForOrigin(&eventHeaderEnforcerTransport{base: base}, origin, c.headers, c.expandHeaders)
 	}
 	return base
 }

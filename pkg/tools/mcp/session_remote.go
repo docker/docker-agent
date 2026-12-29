@@ -236,6 +236,7 @@ func (h *sessionRemoteHTTP) RoundTrip(req *http.Request) (*http.Response, error)
 	for name, value := range h.headers {
 		clone.Header.Set(name, value)
 	}
+	applyEventParamHeaderRules(clone.Context(), clone.Header)
 	resp, err := h.base.RoundTrip(clone)
 	if err != nil {
 		finish()
