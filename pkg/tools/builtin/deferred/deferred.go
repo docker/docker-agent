@@ -119,6 +119,13 @@ func (d *ToolSet) snapshotPendingSources(ctx context.Context) {
 	d.mu.RUnlock()
 
 	for _, source := range pending {
+		// Listing would wait until a start in progress ends.
+		if startable, ok := tools.As[*tools.StartableToolSet](source.toolset); ok {
+			if _, inFlight := startable.TryState(); inFlight {
+				continue
+			}
+		}
+
 		allTools, err := source.toolset.Tools(ctx)
 		if err != nil {
 			slog.DebugContext(ctx, "Deferred source unavailable; skipping", "source", tools.DescribeToolSet(source.toolset), "error", err)

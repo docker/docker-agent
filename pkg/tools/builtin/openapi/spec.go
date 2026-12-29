@@ -75,7 +75,12 @@ var httpMethods = []struct {
 func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 	var raw any
 	if err := yaml.UnmarshalWithOptions(body, &raw, yaml.UseOrderedMap()); err != nil {
-		return nil, fmt.Errorf("failed to parse OpenAPI spec: %w", err)
+		// The message of err may hold credentials: it quotes the spec.
+		msg := "invalid YAML or JSON"
+		if yamlErr, ok := errors.AsType[yaml.Error](err); ok {
+			msg = yaml.FormatErrorWithToken(msg, yamlErr.GetToken(), false, false)
+		}
+		return nil, errors.New("failed to parse OpenAPI spec: " + msg)
 	}
 
 	root, ok := asMapSlice(raw)
@@ -92,7 +97,7 @@ func parseOpenAPISpec(body []byte) (*openAPIDocument, error) {
 	version, ok := rawVersion.(string)
 	version = strings.TrimSpace(version)
 	if !ok || !strings.HasPrefix(version, "3.") {
-		return nil, fmt.Errorf("failed to parse OpenAPI spec: unsupported openapi version %q (expected 3.x)", rawVersion)
+		return nil, errors.New("failed to parse OpenAPI spec: unsupported openapi version (expected 3.x)")
 	}
 
 	r := &specResolver{
