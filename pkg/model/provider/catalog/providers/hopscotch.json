@@ -1,5 +1,6 @@
 {
   "name": "hopscotch",
+  "display_name": "Hopscotch",
   "api_type": "openai",
   "base_url": "https://api.hopscotchlabs.ai/v1",
   "default_model": "z-ai/glm-5.3",

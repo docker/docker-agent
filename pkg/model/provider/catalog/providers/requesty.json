@@ -1,5 +1,6 @@
 {
   "name": "requesty",
+  "display_name": "Requesty",
   "api_type": "openai",
   "base_url": "https://router.requesty.ai/v1",
   "token_env_vars": [

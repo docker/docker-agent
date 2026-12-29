@@ -59,6 +59,10 @@ func TestEmbeddedProviders(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			assert.Equal(t, alias, Lookup(name))
+			if alias.DocsSlug != "" {
+				assert.NotContains(t, alias.DocsSlug, "/")
+				assert.NotContains(t, alias.DocsSlug, "..")
+			}
 			for header, value := range alias.Headers {
 				assert.NotEmpty(t, header)
 				assert.Equal(t, http.CanonicalHeaderKey(header), header)

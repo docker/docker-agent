@@ -1,5 +1,6 @@
 {
   "name": "runcrate",
+  "display_name": "Runcrate",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.runcrate.ai/v1",

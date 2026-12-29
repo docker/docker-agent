@@ -1,5 +1,6 @@
 {
   "name": "straitly",
+  "display_name": "Straitly",
   "api_type": "openai",
   "base_url": "https://api.straitly.ai/v1",
   "default_model": "deepseek/deepseek-v4-1-flash",

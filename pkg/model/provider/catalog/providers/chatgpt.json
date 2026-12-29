@@ -1,5 +1,6 @@
 {
   "name": "chatgpt",
+  "display_name": "ChatGPT (OpenAI account)",
   "auto_responses": true,
   "api_type": "openai",
   "api_flavor": "openai",

@@ -1,5 +1,6 @@
 {
   "name": "synap402",
+  "display_name": "Synap402",
   "api_type": "openai",
   "api_flavor": "openai-compatible",
   "base_url": "https://synap402.com/v1",

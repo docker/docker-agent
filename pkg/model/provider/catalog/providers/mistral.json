@@ -1,5 +1,6 @@
 {
   "name": "mistral",
+  "display_name": "Mistral",
   "api_type": "openai",
   "api_flavor": "openai-compatible",
   "base_url": "https://api.mistral.ai/v1",

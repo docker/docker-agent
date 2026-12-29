@@ -1,5 +1,6 @@
 {
   "name": "sidehop",
+  "display_name": "Sidehop",
   "api_type": "openai",
   "api_flavor": "gateway",
   "base_url": "https://api.sidehop.com/v1",

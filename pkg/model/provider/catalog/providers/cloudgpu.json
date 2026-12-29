@@ -1,5 +1,6 @@
 {
   "name": "cloudgpu",
+  "display_name": "CloudGPU",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://cloudgpu.app/v1",

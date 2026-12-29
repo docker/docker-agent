@@ -1,5 +1,7 @@
 {
   "name": "fireworks-ai",
+  "display_name": "Fireworks AI",
+  "docs_slug": "fireworks",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://api.fireworks.ai/inference/v1",

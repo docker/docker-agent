@@ -1,5 +1,6 @@
 {
   "name": "xai",
+  "display_name": "xAI (Grok)",
   "api_type": "openai",
   "base_url": "https://api.x.ai/v1",
   "token_env_vars": [

@@ -1,5 +1,6 @@
 {
   "name": "huggingface",
+  "display_name": "Hugging Face",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://router.huggingface.co/v1",
