@@ -27,6 +27,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/permissions"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/safety"
 	"github.com/docker/docker-agent/pkg/session"
@@ -321,7 +322,7 @@ func TestSubSessionInheritsAttachedFiles(t *testing.T) {
 	assert.Equal(t, []string{fooPath, barPath}, s.AttachedFilesSnapshot())
 
 	// The system message lists them so the sub-agent sees them up-front.
-	sysMsg := s.GetMessages(childAgent)
+	sysMsg := prompt.Messages(s, childAgent)
 	require.NotEmpty(t, sysMsg)
 	var joined strings.Builder
 	for _, m := range sysMsg {
@@ -345,7 +346,7 @@ func TestSubSessionWithoutAttachedFilesOmitsBlock(t *testing.T) {
 	s := newSubSession(parent, cfg, childAgent)
 	assert.Empty(t, s.AttachedFilesSnapshot())
 
-	msgs := s.GetMessages(childAgent)
+	msgs := prompt.Messages(s, childAgent)
 	require.NotEmpty(t, msgs)
 	for _, m := range msgs {
 		assert.NotContains(t, m.Content, "<attached_files>")

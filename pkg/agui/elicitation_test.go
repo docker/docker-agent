@@ -660,7 +660,7 @@ func TestElicitation_Shutdown(t *testing.T) {
 		return handler(ctx, call, rt)
 	}
 	prov := script(toolCall("ask", "{}"), text("ok"))
-	srv := newServer(singleAgentTeam(prov, dagent.WithTools(tool)), "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+	srv := newTestServer(singleAgentTeam(prov, dagent.WithTools(tool)), session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 	srv.approvals = newApprovals(false)
 	srv.approvals.elicitation = true
 	ln := listen(t)

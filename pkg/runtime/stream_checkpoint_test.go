@@ -15,6 +15,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 )
@@ -67,7 +68,7 @@ func TestRunStreamCoalescesAnswerWrites(t *testing.T) {
 		require.Len(t, msgs, 2)
 		assert.Equal(t, strings.Repeat(delta, chunks), msgs[1].Message.Content)
 		assert.Equal(t, chat.FinishReasonStop, msgs[1].Message.FinishReason)
-		assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+		assert.Equal(t, prompt.Messages(sess, root), prompt.Messages(reloaded, root))
 	})
 }
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
@@ -92,7 +93,7 @@ func TestRunStreamPersistsPromptCreatedAt(t *testing.T) {
 	msgs := reloaded.GetAllMessages()
 	require.Len(t, msgs, 2)
 	assert.Equal(t, "2020-01-02T03:04:05Z", msgs[0].Message.CreatedAt)
-	assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+	assert.Equal(t, sessionprompt.Messages(sess, root), sessionprompt.Messages(reloaded, root))
 }
 
 func TestRunStreamPersistsPromptRecall(t *testing.T) {
@@ -207,5 +208,5 @@ func TestDurableRunStreamPersistsPromptCreatedAt(t *testing.T) {
 	msgs := reloaded.GetAllMessages()
 	require.Len(t, msgs, 4)
 	assert.Equal(t, "2020-01-02T03:04:05Z", msgs[2].Message.CreatedAt)
-	assert.Equal(t, sess.GetMessages(root), reloaded.GetMessages(root))
+	assert.Equal(t, sessionprompt.Messages(sess, root), sessionprompt.Messages(reloaded, root))
 }
