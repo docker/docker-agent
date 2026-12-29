@@ -249,8 +249,32 @@ jobs:
       - name: Optional build-tag variants
         run: task check-tag-variants
 
+  test-wasm-js:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
+
       - name: WASM runtime, tools and providers
         run: task test-wasm-js
+
+  test-wasm-bridge:
+    needs: changes
+    if: needs.changes.outputs.code == 'true' && needs.changes.outputs.tested != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: $/.github/actions/setup-go
 
       - uses: $/.github/actions/setup-binaryen
 
@@ -364,7 +388,8 @@ jobs:
         run: task test-race-ci
 
   # Non-blocking triage for test failures on the canonical repository's main
-  # branch. cross-compile orders this after all test jobs but is not reported.
+  # branch. cross-compile, test-wasm-js and test-wasm-bridge order this after
+  # all test jobs but are not reported.
   report-main-failures:
     if: >-
       always() &&
@@ -374,7 +399,7 @@ jobs:
       (needs.test-linux.result == 'failure' ||
        needs.test-windows.result == 'failure' ||
        needs.test-race.result == 'failure')
-    needs: [ test-linux, test-windows, test-race, cross-compile ]
+    needs: [ test-linux, test-windows, test-race, cross-compile, test-wasm-js, test-wasm-bridge ]
     permissions:
       contents: read
       actions: read
@@ -512,7 +537,7 @@ jobs:
   # Single required status check; see the header comment.
   gate:
     if: always()
-    needs: [ changes, lint, lint-cops, test-linux, test-windows, cross-compile, typescript, licenses, image ]
+    needs: [ changes, lint, lint-cops, test-linux, test-windows, cross-compile, test-wasm-js, test-wasm-bridge, typescript, licenses, image ]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
