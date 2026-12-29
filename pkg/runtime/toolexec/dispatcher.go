@@ -357,6 +357,9 @@ type batchDoneError struct {
 
 func (*batchDoneError) Error() string { return "tool batch done" }
 
+// Is keeps the cause a cancellation for callers that return context.Cause.
+func (*batchDoneError) Is(target error) bool { return target == context.Canceled }
+
 // AfterBatch returns the context a batch ran under when ctx ended only because
 // that batch is done, and nil when ctx is live or was really canceled.
 func AfterBatch(ctx context.Context) context.Context {

@@ -282,6 +282,33 @@ func TestExtraToolsetSharedStartBudget(t *testing.T) {
 	})
 }
 
+// A context derived from a finished batch must still read as canceled.
+func TestBatchDoneCauseIsCancellation(t *testing.T) {
+	t.Parallel()
+	var cause func() error
+	probe := newStubToolSet(nil, []tools.Tool{{
+		Name:       "probe",
+		Parameters: map[string]any{},
+		Handler: func(ctx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
+			cause = func() error { return context.Cause(ctx) }
+			return tools.ResultSuccess("probed"), nil
+		},
+	}}, nil)
+	root := agent.New("root", "", agent.WithToolSets(probe), agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+		newStreamBuilder().AddToolCallWithStop("probe", "probe", "{}").Build(),
+		newStreamBuilder().AddContent("done").AddStopWithUsage(1, 1).Build(),
+	}}))
+	r, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStore{}), WithSessionCompaction(false))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+	for range r.RunStream(t.Context(), session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))) {
+	}
+
+	require.NotNil(t, cause)
+	require.ErrorIs(t, cause(), context.Canceled)
+}
+
 // signInExtra waits for the user like an MCP server's unmanaged OAuth flow: it
 // gives up as soon as the context passed to Start ends.
 type signInExtra struct {
