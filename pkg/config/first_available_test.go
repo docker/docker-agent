@@ -671,3 +671,44 @@ func TestResolveFirstAvailableModels_SkillToolsets(t *testing.T) {
 	require.Error(t, ResolveFirstAvailableModels(t.Context(), newConfig(fork("other")), "", env),
 		"a toolset the config is known to use reports its missing credentials")
 }
+
+// A discovered skill's toolset and the agent may name the same selector, which
+// can be resolved only once.
+func TestResolveFirstAvailableModels_SkillToolsetSharesAgentSelector(t *testing.T) {
+	t.Parallel()
+
+	newConfig := func(primary latest.ModelConfig) *latest.Config {
+		primary.Provider, primary.Model = "dmr", "ai/qwen3"
+		return &latest.Config{
+			Agents: []latest.AgentConfig{{
+				Name: "root", Model: "primary",
+				Skills: latest.SkillsConfig{Sources: []string{latest.SkillSourceLocal}},
+			}},
+			Toolsets: map[string]latest.Toolset{
+				"docs": {Type: "rag", RAGConfig: &latest.RAGConfig{
+					Results: latest.RAGResultsConfig{Reranking: &latest.RAGRerankingConfig{Model: "shared"}},
+				}},
+			},
+			Models: map[string]latest.ModelConfig{
+				"primary": primary,
+				"shared":  {FirstAvailable: []string{"anthropic/claude-sonnet-4-6", "openai/gpt-5"}},
+			},
+		}
+	}
+
+	for name, primary := range map[string]latest.ModelConfig{
+		"compaction": {CompactionModel: "shared"},
+		"title":      {TitleModel: "shared"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cfg := newConfig(primary)
+			env := environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})
+			require.NoError(t, ResolveFirstAvailableModels(t.Context(), cfg, "", env))
+			assert.Equal(t, "openai", cfg.Models["shared"].Provider)
+
+			err := ResolveFirstAvailableModels(t.Context(), newConfig(primary), "", environment.NewMapEnvProvider(nil))
+			require.ErrorContains(t, err, "ANTHROPIC_API_KEY", "a selector the agent needs still reports its missing credentials")
+		})
+	}
+}

@@ -50,12 +50,6 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 		}
 	}
 
-	for _, name := range sortedKeys(optional) {
-		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
-			slog.DebugContext(ctx, "Shared toolset model left unresolved", "model_name", name, "error", err)
-		}
-	}
-
 	// Determine effective title and compaction references only after the
 	// agent's primary selectors are resolved: a winning candidate may carry
 	// its own title_model or compaction_model (which can name another
@@ -71,6 +65,17 @@ func ResolveFirstAvailableModels(ctx context.Context, cfg *latest.Config, models
 		}
 		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
 			return err
+		}
+	}
+
+	// Last, so that a selector also required above reports its error, and is
+	// not resolved twice: resolving consumes its candidate list.
+	for _, name := range sortedKeys(optional) {
+		if effective[name] {
+			continue
+		}
+		if err := resolveFirstAvailableModel(ctx, cfg, name, selectors, modelsGateway, env, modelOpts.DeferChatGPTAuth()); err != nil {
+			slog.DebugContext(ctx, "Shared toolset model left unresolved", "model_name", name, "error", err)
 		}
 	}
 
