@@ -204,6 +204,13 @@ tasks:
       - go test -ldflags="-w" -count=1 -tags docker_agent_no_hook_templates -run HookTemplatesDisabled ./pkg/hooks ./pkg/hooks/builtins
       - go test -ldflags="-w" -count=1 -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
 
+  warm-cross-cache:
+    desc: Compile cross-compile targets without executing tests to warm the CI build cache
+    cmds:
+      - task: check-plan-cross
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_hook_templates ./pkg/hooks ./pkg/hooks/builtins
+      - go test -ldflags="-w" -c -o /dev/null -tags docker_agent_no_js_expansion ./pkg/js ./pkg/upstream ./pkg/tools/builtin/fetch ./pkg/tools/builtin/api/...
+
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
     cmds:
@@ -261,6 +268,26 @@ tasks:
       - node --test cmd/wasm/web/events_test.js
       - node cmd/wasm/smoke_test.js
       - node --test cmd/wasm/node/bridge_test.js cmd/wasm/node/rag_off_test.js
+
+  warm-wasm-js-cache:
+    desc: Compile WASM JS test targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null ./cmd/wasm ./pkg/hooks/builtins ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy ./pkg/tools/builtin/plan ./pkg/httpclient ./pkg/tools/mcp
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_rag ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -tags docker_agent_wasm_cloud ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+      - GOOS=js GOARCH=wasm go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} ./cmd/wasm
+      - go test -c -o /dev/null -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2 github.com/openai/openai-go/v3
+
+  warm-wasm-bridge-cache:
+    desc: Compile WASM bridge targets without executing tests to warm the CI build cache
+    deps: [prepare-wasm-small]
+    cmds:
+      - GOOS=js GOARCH=wasm go build -tags docker_agent_wasm_rag -o /dev/null ./cmd/wasm
+      - GOOS=js GOARCH=wasm go build -mod=readonly -modfile=bin/wasm-small/small.mod -trimpath -gcflags=all=-l -ldflags="-s -w" -tags {{.WASM_SMALL_TAGS}} -o /dev/null ./cmd/wasm
+      - go build -o /dev/null ./scripts/wasmpack
+      - GOOS=js GOARCH=wasm go build -o /dev/null ./cmd/wasm
 
   build-wasm-small:
     desc: Build the size-optimised browser binary (requires Binaryen's wasm-opt)
