@@ -13,6 +13,6 @@ func (m *appModel) syncImageRendering(before bool) tea.Cmd {
 	if before == enabled {
 		return nil
 	}
-	m.viewCacheValid = false
+	m.view.invalidate()
 	return m.updateAllChatsCmd(messages.ImageRenderingChangedMsg{})
 }

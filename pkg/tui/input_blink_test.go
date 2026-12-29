@@ -99,18 +99,18 @@ func TestComposerInputWakesHiddenCursor(t *testing.T) {
 				require.True(t, caret.VirtualCursor(), "the input immediately wakes the caret")
 				woke := time.Now()
 
-				root.viewCacheValid = true
+				root.view.valid = true
 				_, pending = root.Update(cursorTick(t, pending))
 				require.Equal(t, 300*time.Millisecond, time.Since(woke))
 				require.True(t, caret.VirtualCursor(), "the outstanding tick must honor the new deadline")
-				require.True(t, root.viewCacheValid, "a deferred blink does not invalidate the frame")
+				require.True(t, root.view.valid, "a deferred blink does not invalidate the frame")
 
 				<-time.NewTimer(100 * time.Millisecond).C
 				root.Update(tea.KeyboardEnhancementsMsg{}) // Forwarded to the editor, but not input.
 				root.Update(cursorTick(t, pending))
 				require.Equal(t, 500*time.Millisecond, time.Since(woke))
 				require.False(t, caret.VirtualCursor(), "background messages do not extend the refreshed deadline")
-				require.False(t, root.viewCacheValid)
+				require.False(t, root.view.valid)
 			})
 		})
 	}

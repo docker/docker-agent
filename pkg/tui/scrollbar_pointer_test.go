@@ -18,8 +18,8 @@ func TestTranscriptScrollbarRevealsOnPointerAndReleasesOutsideChat(t *testing.T)
 	ar := animation.NewRuntimeWithScheduler(scheduler)
 	root, _, _ := harnessRoot(t, 100, 35, ar)
 	fillScrollableRoot(root)
-	x := root.width - styles.AppPadding - 1
-	y := root.contentHeight - 1
+	x := root.layout.width - styles.AppPadding - 1
+	y := root.layout.contentHeight - 1
 	cell := func() string {
 		line := strings.Split(root.View().Content, "\n")[y]
 		return ansi.Cut(line, x, x+1)
@@ -62,9 +62,9 @@ func TestTranscriptScrollbarRevealsOnPointerAndReleasesOutsideChat(t *testing.T)
 
 	root.Update(tea.MouseClickMsg{X: x, Y: y, Button: tea.MouseLeft})
 	require.True(t, chatScrollbarDragging(root.activeTab.chatPage))
-	root.Update(tea.MouseMotionMsg{X: x, Y: root.contentHeight, Button: tea.MouseLeft})
+	root.Update(tea.MouseMotionMsg{X: x, Y: root.layout.contentHeight, Button: tea.MouseLeft})
 	require.True(t, chatScrollbarDragging(root.activeTab.chatPage))
-	root.Update(tea.MouseReleaseMsg{X: x, Y: root.contentHeight, Button: tea.MouseLeft})
+	root.Update(tea.MouseReleaseMsg{X: x, Y: root.layout.contentHeight, Button: tea.MouseLeft})
 	require.False(t, chatScrollbarDragging(root.activeTab.chatPage))
 }
 
@@ -73,8 +73,8 @@ func TestTranscriptScrollbarCaptureEndsOnButtonlessReleaseOutsideChat(t *testing
 	ar := animation.NewRuntimeWithScheduler(scheduler)
 	root, _, _ := harnessRoot(t, 100, 35, ar)
 	fillScrollableRoot(root)
-	x := root.width - styles.AppPadding - 1
-	y := root.contentHeight - 1
+	x := root.layout.width - styles.AppPadding - 1
+	y := root.layout.contentHeight - 1
 	editorY := root.composerDock().editorTop
 	root.View() // lay out the transcript for hit-testing
 

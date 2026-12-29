@@ -37,12 +37,12 @@ func TestImagePreferenceInvalidatesEveryTab(t *testing.T) {
 	t.Cleanup(func() { tuiimage.SetRenderingEnabled(true) })
 
 	for _, enabled := range []bool{false, true} {
-		m.viewCacheValid = true
+		m.view.valid = true
 		before := m.imageWriter.RenderingEnabled()
 		m.imageWriter.SetEnabled(enabled)
 		_ = m.syncImageRendering(before)
 		assert.Equal(t, enabled, m.imageWriter.RenderingEnabled())
-		assert.False(t, m.viewCacheValid)
+		assert.False(t, m.view.valid)
 	}
 	assert.Equal(t, 2, active.changes)
 	assert.Equal(t, 2, background.changes)

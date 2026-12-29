@@ -44,7 +44,7 @@ func TestTokenUsageWithoutSidebarReusesRootView(t *testing.T) {
 						msg = messages.RoutedMsg{SessionID: "profile", Inner: msg}
 					}
 					_, _ = root.Update(msg)
-					require.True(t, root.viewCacheValid, "accounting alone must not invalidate the frame")
+					require.True(t, root.view.valid, "accounting alone must not invalidate the frame")
 					require.Equal(t, before, root.View())
 				}
 				require.Equal(t, views, page.views, "usage backlog must not compose frames")
@@ -84,7 +84,7 @@ func TestTokenUsageRefreshesVisibleUsage(t *testing.T) {
 				InputTokens: 100, OutputTokens: 20, ContextLength: 120, ContextLimit: 1000, Cost: 0.25,
 				LastMessage: &agentruntime.MessageUsage{Model: "test-model", Cost: 0.25, Usage: chattypes.Usage{InputTokens: 100, OutputTokens: 20}},
 			})})
-			require.False(t, root.viewCacheValid, "visible accounting must refresh")
+			require.False(t, root.view.valid, "visible accounting must refresh")
 			after := root.View().Content
 			require.NotEqual(t, before.Content, after)
 			require.Contains(t, ansi.Strip(after), "$0.25")
@@ -96,6 +96,6 @@ func TestTokenUsagePreservesPendingVisualChanges(t *testing.T) {
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	_, _ = root.Update(agentruntime.AgentChoice("root", "profile", "PENDING-CONTENT"))
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.NewTokenUsageEvent("profile", "root", &agentruntime.Usage{})})
-	require.False(t, root.viewCacheValid)
+	require.False(t, root.view.valid)
 	require.Contains(t, ansi.Strip(root.View().Content), "PENDING-CONTENT")
 }

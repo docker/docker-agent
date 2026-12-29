@@ -21,7 +21,7 @@ func (m *appModel) handleStartTour() (tea.Model, tea.Cmd) {
 	if err := tourstate.MarkDone(); err != nil {
 		slog.Warn("Failed to persist tour state", "error", err)
 	}
-	m.tour.SetSize(m.width, m.height, m.contentHeight)
+	m.tour.SetSize(m.layout.width, m.layout.height, m.layout.contentHeight)
 	m.tour.Start()
 	return m, nil
 }

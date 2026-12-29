@@ -34,7 +34,7 @@ func TestFadeScrollEdgesSetting(t *testing.T) {
 	start := func() *appModel {
 		m := New(t.Context(), nil, app.New(t.Context(), stubRuntime{}, session.New()), t.TempDir(), func() {}).(*appModel)
 		t.Cleanup(m.cleanupManagedResources)
-		m.width, m.height = 100, 40
+		m.layout.width, m.layout.height = 100, 40
 		return m
 	}
 	m := start()

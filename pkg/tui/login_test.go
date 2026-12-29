@@ -528,10 +528,10 @@ func TestLoginCommand_HiddenPanePurgesCachedOAuthFrameAfterDismissal(t *testing.
 	openLoginToAuthorizing(t, m, "chatgpt")
 	rendered := ansi.Strip(m.View().Content)
 	require.Contains(t, rendered, "hiddencachesecret88")
-	require.True(t, m.viewCacheSensitive)
+	require.True(t, m.view.sensitive)
 
 	// Simulate tmux pane becoming hidden, then dismiss the login dialog while hidden.
-	m.paneHidden = true
+	m.view.paneHidden = true
 	_, escCmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEsc})
 	for _, msg := range drainNonTick(escCmd) {
 		_, _ = m.Update(msg)

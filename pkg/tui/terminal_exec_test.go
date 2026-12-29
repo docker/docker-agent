@@ -62,7 +62,7 @@ func TestTerminalExecExcludesTimeAway(t *testing.T) {
 			require.NotNil(t, unfiltered, "hosts without a filter still dispatch the process")
 			require.IsType(t, queued.(terminalExecMsg).exec, unfiltered())
 			staleTick := pending()
-			if !m.paneHidden {
+			if !m.view.paneHidden {
 				_, pending = m.Update(staleTick)
 				require.Equal(t, 2*animation.TickRate, m.ar.Now(), "queuing the handoff must not pause the clock")
 				staleTick = pending()
