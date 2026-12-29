@@ -179,7 +179,7 @@ func WithPermissions(perms *PermissionsConfig) Opt {
 
 // WithAgentHandoffs permits in-session routing for an otherwise pinned skill fork.
 func WithAgentHandoffs() Opt {
-	return func(s *Session) { s.allowAgentHandoffs = true }
+	return func(s *Session) { s.routing.allowHandoffs = true }
 }
 
 // WithAgentName pins this session to a specific agent. When set, RunStream

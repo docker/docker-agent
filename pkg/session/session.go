@@ -230,11 +230,8 @@ type Session struct {
 	// mu: shared-session callers must go through SetTitle/TitleSnapshot.
 	Title string `json:"title"`
 
-	// Title provenance and automatic-generation state, protected by mu.
-	titleSource       TitleSource
-	titleVersion      int64
-	titleAutoAttempts int
-	titleRefined      bool
+	// titleMeta tracks title provenance and automatic-generation state, protected by mu.
+	titleMeta titleMetadata
 
 	// Evals contains evaluation criteria for this session (used by eval framework)
 	Evals *EvalCriteria `json:"evals,omitempty"`
@@ -394,14 +391,8 @@ type Session struct {
 	// concurrently on different agents.
 	AgentName string `json:"-"`
 
-	// Skill forks route handoffs locally without changing their immutable initial pin.
-	allowAgentHandoffs bool
-	handoffAgent       string
-
-	// Hook-routed conversations switch agents per session, never through the
-	// shared runtime agent, so the shared entry agent survives every request.
-	routed     bool
-	routeAgent string
+	// routing tracks per-session handoff and hook-routing state.
+	routing routingState
 
 	// ParentID indicates this is a sub-session created by task transfer.
 	// Sub-sessions are not persisted as standalone entries; they are embedded
@@ -819,8 +810,8 @@ func (s *Session) SetTitle(title string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Title = title
-	s.titleSource = TitleSourceManual
-	s.titleVersion++
+	s.titleMeta.source = TitleSourceManual
+	s.titleMeta.version++
 }
 
 // TitleSnapshot returns the session title under s.mu, the read-side
@@ -1198,24 +1189,24 @@ func (s *Session) DelegationLineageSnapshot() []string {
 func (s *Session) AllowsAgentHandoffs() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.allowAgentHandoffs
+	return s.routing.allowHandoffs
 }
 
 // HandoffAgent returns the session-local agent selected by an intentional handoff.
 func (s *Session) HandoffAgent() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.handoffAgent
+	return s.routing.handoffAgent
 }
 
 // TryAgentHandoff changes only opted-in session routing, never the initial pin.
 func (s *Session) TryAgentHandoff(name string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.allowAgentHandoffs || name == "" {
+	if !s.routing.allowHandoffs || name == "" {
 		return false
 	}
-	s.handoffAgent = name
+	s.routing.handoffAgent = name
 	return true
 }
 
@@ -1298,14 +1289,14 @@ func visibleExchanges(items []Item) []chat.Message {
 func (s *Session) Routed() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.routed
+	return s.routing.routed
 }
 
 // SetRouted opts the session into hook routing for its lifetime.
 func (s *Session) SetRouted() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.routed = true
+	s.routing.routed = true
 }
 
 // RouteAgent returns the session-local agent selected by routing, or "" when
@@ -1313,14 +1304,14 @@ func (s *Session) SetRouted() {
 func (s *Session) RouteAgent() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.routeAgent
+	return s.routing.routeAgent
 }
 
 // SetRouteAgent selects the session-local active agent; "" returns to the entry agent.
 func (s *Session) SetRouteAgent(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.routeAgent = name
+	s.routing.routeAgent = name
 }
 
 // IsSubSession returns true if this session is a sub-session (has a parent).
@@ -1540,6 +1531,20 @@ func (s *Session) now() time.Time {
 		return s.clock()
 	}
 	return time.Now()
+}
+
+type titleMetadata struct {
+	source       TitleSource
+	version      int64
+	autoAttempts int
+	refined      bool
+}
+
+type routingState struct {
+	allowHandoffs bool
+	handoffAgent  string
+	routed        bool
+	routeAgent    string
 }
 
 // newID returns a fresh session ID using the session's generator, falling back
