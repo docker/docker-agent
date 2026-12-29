@@ -86,7 +86,7 @@ PDF attachments are dropped, with a warning logged once per model.
 ## How It Works
 
 Sidehop is an entry in Docker Agent's built-in provider catalog
-(`pkg/model/provider/catalog/providers.json`) that uses the existing OpenAI
+(`pkg/model/provider/catalog/providers/sidehop.json`) that uses the existing OpenAI
 implementation:
 
 - **API type:** OpenAI-compatible Chat Completions

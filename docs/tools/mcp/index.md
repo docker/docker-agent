@@ -131,7 +131,7 @@ MCP servers can expose **prompts** — named, parameterized templates that the s
 
 MCP tool results can include embedded resources — images, PDFs, and text files returned directly in the tool response. Docker Agent preserves these as attachments and forwards them to the model as native content blocks:
 
-- **Anthropic** — images become `image` blocks in the `tool_result`; PDFs and other documents become `document` blocks.
+- **Anthropic** — images become `image` blocks in the `tool_result`; PDFs and other documents become `document` blocks. Anthropic rejects these blocks in a failed tool result, so for a failed call Docker Agent sends only the text (including text documents) and notes that the attachments were omitted.
 - **OpenAI** — images are forwarded as `input_image` data URIs; PDFs as `input_file` data URIs in the tool result content.
 - **OpenAI Chat Completions** (`api_type: openai_chatcompletions`, selected automatically for models without Responses API support or set explicitly) — tool messages only accept text, so images (including image documents) are sent as text in the tool message as their data URI or URL. PDFs and other documents are attached in a follow-up user message labeled "Attached content from tool result:".
 - **Bedrock** and **Gemini** — receive equivalent provider-native representations.
