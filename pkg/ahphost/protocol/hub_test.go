@@ -1,7 +1,10 @@
 package protocol
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
@@ -279,4 +282,211 @@ func TestHubSetEffectBudgetClampsNegative(t *testing.T) {
 	h.effectUsed = 100
 	_, ok := h.effectChargeLocked(10)
 	assert.False(t, ok)
+}
+
+func TestHubChannelChurnRetainsNoRemovedURIs(t *testing.T) {
+	h := newHub()
+	h.Do(func(tx *Tx) {
+		h.retiredLimit = 64 << 10
+		tx.Remove("ahp-chat:/never-existed")
+		tx.Remove(ahptypes.RootResourceURI)
+		assert.Empty(t, h.retired)
+		assert.Zero(t, h.retiredBytes)
+		assert.False(t, h.retiredOverflow)
+	})
+
+	longPrefix := "ahp-chat:/" + strings.Repeat("x", 512) + "/"
+
+	// AddUnique channels (e.g. UUIDv4 resource watches) do not consume retired budget on removal.
+	for i := range 20 {
+		uri := fmt.Sprintf("%sunique-%d", longPrefix, i)
+		r := &stubReleaser{}
+		h.Do(func(tx *Tx) { require.NoError(t, tx.AddUnique(uri, r)) })
+		h.ReleaseUnwatched(uri)
+		assert.True(t, r.released)
+	}
+	h.Do(func(*Tx) {
+		assert.Empty(t, h.retired)
+		assert.Zero(t, h.retiredBytes)
+		assert.False(t, h.retiredOverflow)
+		assert.Empty(t, h.unique)
+	})
+
+	// Direct Tx.Remove churn: retiredBytes stays within retiredLimit and clears on overflow.
+	for i := range 200 {
+		uri := fmt.Sprintf("%sdirect-%d", longPrefix, i)
+		h.Do(func(tx *Tx) {
+			require.NoError(t, tx.Add(uri, stubChannel{}))
+			tx.Remove(uri)
+			assert.LessOrEqual(t, h.retiredBytes, h.retiredLimit)
+		})
+	}
+
+	// Releaser removed via unsubscribe, drop, ReleaseUnwatched, and releaseAll.
+	for i := range 20 {
+		p := discardPeer{}
+
+		uUnsub := fmt.Sprintf("%sunsub-%d", longPrefix, i)
+		rUnsub := &stubReleaser{}
+		h.Do(func(tx *Tx) { require.NoError(t, tx.Add(uUnsub, rUnsub)) })
+		h.subscribe(p, []ahptypes.URI{uUnsub}, func(int64, []ahptypes.Snapshot) {})
+		h.unsubscribe(p, uUnsub)
+		assert.True(t, rUnsub.released)
+
+		uDrop := fmt.Sprintf("%sdrop-%d", longPrefix, i)
+		rDrop := &stubReleaser{}
+		h.Do(func(tx *Tx) { require.NoError(t, tx.Add(uDrop, rDrop)) })
+		h.subscribe(p, []ahptypes.URI{uDrop}, func(int64, []ahptypes.Snapshot) {})
+		h.drop(p)
+		assert.True(t, rDrop.released)
+
+		uUnwatched := fmt.Sprintf("%sunwatched-%d", longPrefix, i)
+		rUnwatched := &stubReleaser{}
+		h.Do(func(tx *Tx) { require.NoError(t, tx.Add(uUnwatched, rUnwatched)) })
+		h.ReleaseUnwatched(uUnwatched)
+		assert.True(t, rUnwatched.released)
+	}
+
+	uAll := longPrefix + "release-all"
+	rAll := &stubReleaser{}
+	h.Do(func(tx *Tx) { require.NoError(t, tx.Add(uAll, rAll)) })
+	h.releaseAll()
+	assert.True(t, rAll.released)
+
+	// Non-releasable channel unsubscribe clears its empty subs entry.
+	uPlain := longPrefix + "plain"
+	p := discardPeer{}
+	h.Do(func(tx *Tx) { require.NoError(t, tx.Add(uPlain, stubChannel{})) })
+	h.subscribe(p, []ahptypes.URI{uPlain}, func(int64, []ahptypes.Snapshot) {})
+	h.unsubscribe(p, uPlain)
+	h.Do(func(tx *Tx) {
+		assert.Empty(t, h.subs)
+		tx.Remove(uPlain)
+	})
+
+	h.Do(func(*Tx) {
+		assert.True(t, h.retiredOverflow)
+		assert.Empty(t, h.retired)
+		assert.Zero(t, h.retiredBytes)
+		assert.Len(t, h.channels, 1)
+		assert.Contains(t, h.channels, ahptypes.RootResourceURI)
+		assert.Len(t, h.channelGen, 1)
+		assert.Contains(t, h.channelGen, ahptypes.RootResourceURI)
+		assert.Empty(t, h.reborn)
+		assert.Empty(t, h.unique)
+		assert.Empty(t, h.subs)
+		assert.Empty(t, h.effects)
+	})
+}
+
+func TestHubReleasableChannelRecreationFallsBackToSnapshot(t *testing.T) {
+	for name, remove := range map[string]func(h *Hub, uri ahptypes.URI, p peer){
+		"last subscriber leaves": func(h *Hub, uri ahptypes.URI, p peer) {
+			h.subscribe(p, []ahptypes.URI{uri}, func(int64, []ahptypes.Snapshot) {})
+			h.unsubscribe(p, uri)
+		},
+		"release unwatched": func(h *Hub, uri ahptypes.URI, _ peer) {
+			h.ReleaseUnwatched(uri)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const uri = "ahp-chat:/releasable"
+			h := newHub()
+			r := &stubReleaser{}
+			h.Do(func(tx *Tx) {
+				require.NoError(t, tx.Add(uri, r))
+			})
+			var seq int64
+			h.Do(func(*Tx) { seq = h.seq })
+
+			remove(h, uri, discardPeer{})
+			assert.True(t, r.released)
+
+			h.Do(func(tx *Tx) {
+				require.NoError(t, tx.Add(uri, stubChannel{}))
+			})
+
+			var (
+				gotReplay    []json.RawMessage
+				gotSnapshots []ahptypes.Snapshot
+				gotMissing   []ahptypes.URI
+			)
+			h.resume(discardPeer{}, seq, []ahptypes.URI{uri}, func(replay []json.RawMessage, snapshots []ahptypes.Snapshot, missing []ahptypes.URI) {
+				gotReplay = replay
+				gotSnapshots = snapshots
+				gotMissing = missing
+			})
+			assert.Nil(t, gotReplay)
+			require.Len(t, gotSnapshots, 1)
+			assert.Equal(t, uri, gotSnapshots[0].Resource)
+			assert.Empty(t, gotMissing)
+
+			h.Do(func(tx *Tx) {
+				tx.Remove(uri)
+				assert.Empty(t, h.reborn)
+			})
+		})
+	}
+}
+
+func TestHubLostSubscribeAndReconnectReplyPreserveSnapshotFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lostReply func(h *Hub, p peer, uri ahptypes.URI, seq int64)
+	}{
+		{
+			name: "lost subscribe reply",
+			lostReply: func(h *Hub, p peer, uri ahptypes.URI, _ int64) {
+				// Subscribe queues a snapshot that is dropped before reaching the client.
+				h.subscribe(p, []ahptypes.URI{uri}, func(int64, []ahptypes.Snapshot) {})
+				h.drop(p)
+			},
+		},
+		{
+			name: "lost reconnect reply",
+			lostReply: func(h *Hub, p peer, uri ahptypes.URI, seq int64) {
+				// First reconnect queues a snapshot that is dropped before reaching the client.
+				var replay []json.RawMessage
+				var snapshots []ahptypes.Snapshot
+				h.resume(p, seq, []ahptypes.URI{uri}, func(r []json.RawMessage, s []ahptypes.Snapshot, _ []ahptypes.URI) {
+					replay = r
+					snapshots = s
+				})
+				assert.Nil(t, replay)
+				require.Len(t, snapshots, 1)
+				h.drop(p)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const uri = "ahp-chat:/recreated"
+			p := discardPeer{}
+
+			h := newHub()
+			h.Do(func(tx *Tx) {
+				require.NoError(t, tx.Add(uri, stubChannel{}))
+			})
+			var seq int64
+			h.subscribe(p, []ahptypes.URI{uri}, func(s int64, _ []ahptypes.Snapshot) { seq = s })
+
+			// Remove and recreate at the same serverSeq.
+			h.Do(func(tx *Tx) {
+				tx.Remove(uri)
+				require.NoError(t, tx.Add(uri, stubChannel{}))
+			})
+
+			tc.lostReply(h, p, uri, seq)
+
+			// Same-cursor retry must still fall back to snapshot, not empty replay.
+			var retryReplay []json.RawMessage
+			var retrySnapshots []ahptypes.Snapshot
+			h.resume(p, seq, []ahptypes.URI{uri}, func(replay []json.RawMessage, snapshots []ahptypes.Snapshot, _ []ahptypes.URI) {
+				retryReplay = replay
+				retrySnapshots = snapshots
+			})
+			assert.Nil(t, retryReplay)
+			require.Len(t, retrySnapshots, 1)
+			assert.Equal(t, uri, retrySnapshots[0].Resource)
+		})
+	}
 }
