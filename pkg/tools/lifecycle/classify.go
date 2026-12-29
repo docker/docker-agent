@@ -73,6 +73,7 @@ func classifyByMessage(err error) error {
 	case strings.Contains(lower, "connection reset"),
 		strings.Contains(lower, "connection refused"),
 		strings.Contains(lower, "broken pipe"),
+		strings.Contains(lower, "request terminated without response"),
 		strings.Contains(msg, "EOF"):
 		return wrap(ErrTransport, err)
 	// Map server-side OAuth token rejection to ErrAuthRequired. We match
