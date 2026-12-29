@@ -30,7 +30,7 @@ func captureTranscriptInvariant(m *model) transcriptInvariant {
 	return transcriptInvariant{
 		total: m.totalHeight, offset: m.scrollOffset, max: max(0, m.totalScrollableHeight()-m.height),
 		userHasScrolled: m.userHasScrolled, activeStart: activeStart, activeEnd: activeEnd,
-		deferredIndex: m.deferredTailIndex, deferredN: len(m.deferredTail),
+		deferredIndex: m.deferredTail.index, deferredN: len(m.deferredTail.chunks),
 	}
 }
 

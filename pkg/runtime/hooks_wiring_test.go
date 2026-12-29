@@ -8,11 +8,12 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
 // TestHooksExecWiresAgentFlagsToBuiltins verifies the wiring performed
-// by [LocalRuntime.buildHooksExecutors] (and the underlying
+// by [hookRunner.buildExecutors] (and the underlying
 // [builtins.ApplyAgentDefaults]): the always-on large result limiter must
 // be present, and agent.AddDate / AddEnvironmentInfo / AddPromptFiles flags
 // must translate into builtin hook entries on the right event:
@@ -81,12 +82,12 @@ func TestHooksExecWiresAgentFlagsToBuiltins(t *testing.T) {
 			r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 			require.NoError(t, err)
 
-			exec := r.hooksExec(a)
+			exec := r.hooks.exec(a)
 			require.NotNil(t, exec)
 
-			// hooksExec is read-only after [LocalRuntime.buildHooksExecutors],
+			// hooksExec is read-only after [hookRunner.buildExecutors],
 			// so calling it twice returns the same pointer.
-			assert.Same(t, exec, r.hooksExec(a), "hooksExec must be stable across calls")
+			assert.Same(t, exec, r.hooks.exec(a), "hooksExec must be stable across calls")
 
 			assert.True(t, exec.Has(hooks.EventToolResponseTransform),
 				"large-result limiter must be wired for every agent")
@@ -140,7 +141,30 @@ func TestModelHookFactoryIsRegistered(t *testing.T) {
 	r, err := NewLocalRuntime(t.Context(), tm, WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	factory, ok := r.hooksRegistry.Lookup(hooks.HookTypeModel)
+	factory, ok := r.hooks.registry.Lookup(hooks.HookTypeModel)
 	assert.True(t, ok, "model hook factory must be registered by NewLocalRuntime")
 	assert.NotNil(t, factory)
+}
+
+func TestHookRunner_ZeroValueSafe(t *testing.T) {
+	t.Parallel()
+
+	rt := &LocalRuntime{}
+	a := agent.New("root", "instructions")
+	sess := session.New(session.WithAgentName("root"))
+	ctx := t.Context()
+
+	rt.hooks.buildExecutors()
+	assert.Nil(t, rt.hooks.exec(a))
+	assert.Nil(t, rt.hooks.exec(nil))
+	assert.Nil(t, rt.hooks.dispatch(ctx, a, hooks.EventTurnStart, &hooks.Input{SessionID: sess.ID}, nil))
+	rt.hooks.onUserInput(ctx, a, sess.ID, "test")
+	rt.hooks.onAgentSwitch(ctx, a, sess.ID, "root", "other", agentSwitchKindHandoff)
+	assert.Nil(t, rt.hooks.fromAgentModels("root"))
+	rt.hooks.stop(ctx, sess, a, "done", nil)
+	stop, msg, rewritten := rt.hooks.beforeLLMCall(ctx, sess, a, "m", 1, nil)
+	assert.False(t, stop)
+	assert.Empty(t, msg)
+	assert.Nil(t, rewritten)
+	require.NoError(t, rt.hooks.checkPromptFiles(ctx, sess, a, nil, true))
 }

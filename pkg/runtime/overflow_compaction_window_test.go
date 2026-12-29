@@ -167,7 +167,7 @@ func TestRunCompactionAgent_PreservesTokenOverflow(t *testing.T) {
 
 			parent := session.New()
 			child := session.New(session.WithUserMessage("summarize"))
-			runErr := rt.runCompactionAgent(t.Context(), root, child, parent, NewChannelSink(make(chan Event, 64)))
+			runErr := rt.compaction.runCompactionAgent(t.Context(), root, child, parent, NewChannelSink(make(chan Event, 64)))
 			require.Error(t, runErr)
 			assert.Contains(t, runErr.Error(), tt.wantMsg, "the provider's error must be what surfaced")
 			assert.Equal(t, tt.wantOverflow, modelerrors.OverflowKindOf(runErr) == modelerrors.OverflowKindTokens)

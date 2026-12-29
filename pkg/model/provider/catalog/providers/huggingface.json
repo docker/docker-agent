@@ -1,0 +1,11 @@
+{
+  "name": "huggingface",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://router.huggingface.co/v1",
+  "default_model": "meta-llama/Llama-3.3-70B-Instruct",
+  "token_env_vars": [
+    "HF_TOKEN"
+  ],
+  "priority": 410
+}

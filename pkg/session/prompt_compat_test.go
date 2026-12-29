@@ -1,0 +1,89 @@
+package session_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/docker/docker-agent/pkg/agent"
+	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/session"
+)
+
+func TestSessionPromptMethodCompatibility(t *testing.T) {
+	t.Parallel()
+
+	// Compile-time check for the original *session.Session prompt method set.
+	type promptSession interface {
+		GetMessages(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message
+		GetMessagesWithoutInstructionContext(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message
+		GetMessagesAndLastSummary(a *agent.Agent, extraSystemMessages ...chat.Message) ([]chat.Message, string)
+		GetMessagesAndItemCount(a *agent.Agent) ([]chat.Message, int)
+		GetMessagesWithInstructionContext(a *agent.Agent, state *session.InstructionContextState) ([]chat.Message, int)
+	}
+	var _ promptSession = (*session.Session)(nil)
+
+	a := agent.New("root", "system instruction")
+	s := session.New(session.WithUserMessage("hello"))
+	require.True(t, s.PrepareInstructionContext([]session.InstructionSource{{
+		Key:       "env",
+		Label:     "Environment",
+		Content:   "project instructions",
+		Available: true,
+	}}))
+	s.Messages = append(s.Messages, session.Item{
+		Summary: "earlier summary",
+		Compaction: &chat.CompactionResult{
+			Provider: "anthropic",
+			Block:    json.RawMessage(`"opaque-block"`),
+		},
+	})
+	s.AddMessage(session.UserMessage("follow-up"))
+
+	extra := chat.Message{Role: chat.MessageRoleSystem, Content: "turn-scoped extra"}
+
+	containsText := func(msgs []chat.Message, needle string) bool {
+		for _, m := range msgs {
+			if strings.Contains(m.Content, needle) {
+				return true
+			}
+		}
+		return false
+	}
+
+	msgs := s.GetMessages(a, extra)
+	require.NotEmpty(t, msgs)
+	assert.Equal(t, "system instruction", msgs[0].Content)
+	assert.True(t, containsText(msgs, "project instructions"), "GetMessages should include saved instruction context")
+
+	msgsWithSummary, summary := s.GetMessagesAndLastSummary(a, extra)
+	assert.Equal(t, "earlier summary", summary)
+	assert.Len(t, msgsWithSummary, len(msgs))
+	assert.True(t, containsText(msgsWithSummary, "project instructions"))
+
+	var sawCompaction bool
+	for _, m := range msgsWithSummary {
+		if m.Compaction != nil && string(m.Compaction.Block) == `"opaque-block"` {
+			sawCompaction = true
+		}
+	}
+	assert.True(t, sawCompaction, "prompt summary message should retain native compaction payload")
+
+	legacy := s.GetMessagesWithoutInstructionContext(a, extra)
+	assert.False(t, containsText(legacy, "project instructions"), "GetMessagesWithoutInstructionContext should exclude saved instruction context")
+
+	msgsWithCount, count := s.GetMessagesAndItemCount(a)
+	assert.Equal(t, 3, count)
+	assert.NotEmpty(t, msgsWithCount)
+	assert.True(t, containsText(msgsWithCount, "project instructions"))
+
+	snap := s.InstructionContextSnapshot()
+	require.NotNil(t, snap)
+	msgsExplicit, countExplicit := s.GetMessagesWithInstructionContext(a, snap)
+	assert.Equal(t, count, countExplicit)
+	assert.Len(t, msgsExplicit, len(msgsWithCount))
+	assert.True(t, containsText(msgsExplicit, "project instructions"), "GetMessagesWithInstructionContext should include explicit instruction snapshot")
+}

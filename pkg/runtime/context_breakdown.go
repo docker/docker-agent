@@ -10,6 +10,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/compaction"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/promptfiles"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -92,7 +93,7 @@ type ContextBreakdown struct {
 	// of whether its window actually caps ContextLimit) — renderers need the
 	// unresolved-primary edge case (PrimaryContextLimit == 0) too. Use
 	// CompactionContextLimit and PrimaryContextLimit together with
-	// [LocalRuntime.effectiveContextLimit]'s cap predicate to decide whether
+	// [compactionCoordinator.effectiveContextLimit]'s cap predicate to decide whether
 	// to attribute a reduction.
 	CompactionModel string `json:"compaction_model,omitempty"`
 	// CompactionContextLimit is the dedicated compaction model's own context
@@ -117,7 +118,7 @@ func (b *ContextBreakdown) TotalTokens() int64 {
 
 // ContextBreakdown computes the estimated context-window composition for
 // sess, categorizing the output of
-// [session.Session.GetMessagesAndLastSummary] and adding the tool
+// [prompt.Build] and adding the tool
 // definitions and prompt files that accompany every model call.
 //
 // Tool listing failures and unreadable prompt files degrade gracefully: the
@@ -137,11 +138,12 @@ func (r *LocalRuntime) ContextBreakdown(ctx context.Context, sess *session.Sessi
 		modelID := r.getEffectiveModelID(ctx, a)
 		b.ContextLimit = r.contextLimitForAgentModel(ctx, a, modelID)
 		if a.CompactionModel() != nil {
-			b.CompactionModel, b.PrimaryContextLimit, b.CompactionContextLimit = r.compactionCapAttribution(ctx, a, modelID)
+			b.CompactionModel, b.PrimaryContextLimit, b.CompactionContextLimit = r.compaction.capAttribution(ctx, a, modelID)
 		}
 	}
 
-	messages, summary := sess.GetMessagesAndLastSummary(a)
+	built := prompt.Build(sess, a)
+	messages, summary := built.Messages, built.LastSummary
 	// Calibrate the heuristic against the provider-reported usage already
 	// recorded on this conversation, mirroring what the proactive
 	// compaction controller does (see addedContextTokens).

@@ -63,7 +63,7 @@ func TestRunStreamServiceTierCost(t *testing.T) {
 				WithSessionCompaction(false), WithTelemetry(rec), WithBudget(&latest.BudgetConfig{MaxCost: 100}))
 			require.NoError(t, err)
 			var captured *hooks.Input
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("capture-tier-cost",
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("capture-tier-cost",
 				func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 					snapshot := *in
 					captured = &snapshot

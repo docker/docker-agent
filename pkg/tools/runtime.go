@@ -86,6 +86,12 @@ type ScratchpadAppender interface {
 	AppendThought(ctx context.Context, owner any, thought string) ([]string, error)
 }
 
+// CallIdentity is an optional runtime facility that reports the executing
+// agent's runtime name for the current tool call.
+type CallIdentity interface {
+	AgentName() string
+}
+
 // ErrRecallNotSupported is returned by [Runtime.Recall] implementations that
 // cannot steer an agent loop.
 var ErrRecallNotSupported = errors.New("recall is not supported by this host")

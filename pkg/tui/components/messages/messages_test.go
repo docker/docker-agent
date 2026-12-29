@@ -70,7 +70,7 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	}
 	m := newEditor("draft")
 	_, _ = m.Update(tea.PasteMsg{Content: " text"})
-	before := m.inlineEditTextarea.View()
+	before := m.inlineEdit.textarea.View()
 
 	theme := styles.DefaultTheme()
 	theme.Colors.TextPrimary = "#123456"
@@ -78,11 +78,11 @@ func TestThemeChangedRestylesInlineEdit(t *testing.T) {
 	styles.ApplyTheme(theme)
 	_, _ = m.Update(tuimessages.ThemeChangedMsg{})
 
-	require.Equal(t, "draft text", m.inlineEditTextarea.Value())
-	want := newEditor("draft text").inlineEditTextarea.View()
+	require.Equal(t, "draft text", m.inlineEdit.textarea.Value())
+	want := newEditor("draft text").inlineEdit.textarea.View()
 	require.NotEqual(t, want, before)
 	require.Equal(t, ansi.Strip(before), ansi.Strip(want))
-	assert.Equal(t, want, m.inlineEditTextarea.View())
+	assert.Equal(t, want, m.inlineEdit.textarea.View())
 }
 
 func TestViewDoesNotWrapWideLines(t *testing.T) {
@@ -1570,22 +1570,22 @@ func TestKeyGAndGDuringInlineEdit(t *testing.T) {
 
 	// Start inline edit
 	m.StartInlineEdit(0, 0, "test")
-	require.Equal(t, 0, m.inlineEditMsgIndex, "should be in inline edit mode")
+	require.Equal(t, 0, m.inlineEdit.msgIndex, "should be in inline edit mode")
 
-	initialValue := m.inlineEditTextarea.Value()
+	initialValue := m.inlineEdit.textarea.Value()
 	initialOffset := m.scrollOffset
 
 	// 'g' should be forwarded to textarea, not trigger scroll
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'g', Text: "g"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "g", "g should be typed into textarea during inline edit")
-	assert.NotEqual(t, initialValue, m.inlineEditTextarea.Value(), "textarea value should change")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "g", "g should be typed into textarea during inline edit")
+	assert.NotEqual(t, initialValue, m.inlineEdit.textarea.Value(), "textarea value should change")
 
 	// Scroll offset should not change
 	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
 
 	// 'G' should also be forwarded to textarea
 	m.Update(tea.KeyPressMsg(tea.Key{Code: 'G', Text: "G"}))
-	assert.Contains(t, m.inlineEditTextarea.Value(), "G", "G should be typed into textarea during inline edit")
+	assert.Contains(t, m.inlineEdit.textarea.Value(), "G", "G should be typed into textarea during inline edit")
 	assert.Equal(t, initialOffset, m.scrollOffset, "scroll offset should not change during inline edit")
 }
 

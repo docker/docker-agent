@@ -30,10 +30,8 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
-	skillstool "github.com/docker/docker-agent/pkg/tools/builtin/skills"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
 	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 )
@@ -103,11 +101,6 @@ func (f *fakeRuntime) ResumeElicitation(context.Context, tools.ElicitationAction
 func (f *fakeRuntime) SessionStore() session.Store { return nil }
 func (f *fakeRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
-func (f *fakeRuntime) PermissionsInfo() *runtime.PermissionsInfo      { return nil }
-func (f *fakeRuntime) CurrentAgentSkillsToolset() *skillstool.ToolSet { return nil }
-func (f *fakeRuntime) RunSkillFork(context.Context, *session.Session, skillstool.RunSkillArgs, runtime.EventSink) (*tools.ToolCallResult, error) {
-	return nil, nil
-}
 
 func (f *fakeRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
 	return nil
@@ -120,12 +113,11 @@ func (f *fakeRuntime) ExecuteMCPPrompt(context.Context, string, map[string]strin
 func (f *fakeRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
-func (f *fakeRuntime) TitleGenerator(context.Context) *sessiontitle.Generator { return nil }
-func (f *fakeRuntime) Steer(context.Context, runtime.QueuedMessage) error     { return nil }
-func (f *fakeRuntime) FollowUp(context.Context, runtime.QueuedMessage) error  { return nil }
-func (f *fakeRuntime) QueueStatus() runtime.QueueStatus                       { return runtime.QueueStatus{} }
-func (f *fakeRuntime) TogglePause(context.Context) (bool, error)              { return false, nil }
-func (f *fakeRuntime) SetAgentModel(context.Context, string, string) error    { return nil }
+func (f *fakeRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
+func (f *fakeRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
+func (f *fakeRuntime) QueueStatus() runtime.QueueStatus                      { return runtime.QueueStatus{} }
+func (f *fakeRuntime) TogglePause(context.Context) (bool, error)             { return false, nil }
+func (f *fakeRuntime) SetAgentModel(context.Context, string, string) error   { return nil }
 func (f *fakeRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
 	return "", runtime.ErrUnsupported
 }
@@ -135,9 +127,7 @@ func (f *fakeRuntime) SetAgentThinkingLevel(context.Context, string, effort.Leve
 }
 func (f *fakeRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
 func (f *fakeRuntime) SupportsModelSwitching() bool                               { return false }
-func (f *fakeRuntime) OnToolsChanged(func(runtime.Event))                         {}
 func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (f *fakeRuntime) OnElicitationRequest(func(runtime.Event))                   {}
 func (f *fakeRuntime) Close() error                                               { return nil }
 
 type blockingPromptRuntime struct {
@@ -233,7 +223,7 @@ func TestPrompt_EscapingGeneratedMediaCompletesWithoutElicitation(t *testing.T) 
 		runtime.WithSessionCompaction(false), runtime.WithSessionStore(store))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
-	rt.OnElicitationRequest(func(runtime.Event) { t.Error("generated media escape must not elicit") })
+	rt.(runtime.ElicitationRequestSubscriber).OnElicitationRequest(func(runtime.Event) { t.Error("generated media escape must not elicit") })
 	agent, sess, peer := newPromptTestAgent(t, rt)
 	sess.sess.ID = testSessionID
 	sess.sess.WorkingDir = workspace
@@ -714,8 +704,9 @@ func TestRunAgent_SessionTitleUpdate(t *testing.T) {
 		updates := f.sessionUpdates(t)
 		require.Len(t, updates, 2)
 		require.NotNil(t, updates[1].SessionInfoUpdate)
-		require.NotNil(t, updates[1].SessionInfoUpdate.Title)
-		assert.Equal(t, "Refactor plan", *updates[1].SessionInfoUpdate.Title)
+		title, ok := updates[1].SessionInfoUpdate.Title.Value()
+		require.True(t, ok)
+		assert.Equal(t, "Refactor plan", title)
 	})
 }
 
@@ -740,8 +731,8 @@ func TestRunAgent_TokenUsageUpdates(t *testing.T) {
 			updates := f.sessionUpdates(t)
 			require.Len(t, updates, 2)
 			require.NotNil(t, updates[1].UsageUpdate)
-			assert.Equal(t, 200000, updates[1].UsageUpdate.Size)
-			assert.Equal(t, 1234, updates[1].UsageUpdate.Used)
+			assert.Equal(t, int64(200000), updates[1].UsageUpdate.Size)
+			assert.Equal(t, int64(1234), updates[1].UsageUpdate.Used)
 			require.NotNil(t, updates[1].UsageUpdate.Cost)
 			assert.Equal(t, acpsdk.Cost{Amount: 0.75, Currency: "USD"}, *updates[1].UsageUpdate.Cost)
 		})
@@ -764,8 +755,8 @@ func TestRunAgent_TokenUsageUpdates(t *testing.T) {
 			updates := f.sessionUpdates(t)
 			require.Len(t, updates, 2)
 			require.NotNil(t, updates[1].UsageUpdate)
-			assert.Equal(t, 1000, updates[1].UsageUpdate.Size)
-			assert.Equal(t, 42, updates[1].UsageUpdate.Used)
+			assert.Equal(t, int64(1000), updates[1].UsageUpdate.Size)
+			assert.Equal(t, int64(42), updates[1].UsageUpdate.Used)
 			assert.Nil(t, updates[1].UsageUpdate.Cost)
 		})
 	})
@@ -831,26 +822,32 @@ func TestRunAgent_ToolCallLifecycle(t *testing.T) {
 		assert.Equal(t, "Run Shell: ls", start.Title)
 		assert.Equal(t, acpsdk.ToolKindExecute, start.Kind)
 		assert.Equal(t, acpsdk.ToolCallStatusInProgress, start.Status)
-		assert.Equal(t, map[string]any{"command": "ls", "path": "."}, start.RawInput)
+		assert.JSONEq(t, `{"command":"ls","path":"."}`, string(start.RawInput))
 		assert.Equal(t, []acpsdk.ToolCallLocation{{Path: wd}}, start.Locations)
 
 		completed := updates[2].ToolCallUpdate
 		require.NotNil(t, completed)
 		assert.Equal(t, start.ToolCallId, completed.ToolCallId)
-		require.NotNil(t, completed.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *completed.Status)
-		require.Len(t, completed.Content, 1)
-		require.NotNil(t, completed.Content[0].Content)
-		require.NotNil(t, completed.Content[0].Content.Content.Text)
-		assert.Equal(t, "file.txt", completed.Content[0].Content.Content.Text.Text)
-		assert.Equal(t, map[string]any{"content": "file.txt"}, completed.RawOutput)
+		status, ok := completed.Status.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, status)
+		completedContent, ok := completed.Content.Value()
+		require.True(t, ok)
+		require.Len(t, completedContent, 1)
+		require.NotNil(t, completedContent[0].Content)
+		require.NotNil(t, completedContent[0].Content.Content.Text)
+		assert.Equal(t, "file.txt", completedContent[0].Content.Content.Text.Text)
+		rawOut, ok := completed.RawOutput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, `{"content":"file.txt"}`, string(rawOut))
 
 		require.NotNil(t, updates[3].ToolCall)
 		failed := updates[4].ToolCallUpdate
 		require.NotNil(t, failed)
 		assert.Equal(t, updates[3].ToolCall.ToolCallId, failed.ToolCallId)
-		require.NotNil(t, failed.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusFailed, *failed.Status)
+		failedStatus, ok := failed.Status.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolCallStatusFailed, failedStatus)
 
 		editStart := updates[5].ToolCall
 		require.NotNil(t, editStart)
@@ -858,10 +855,13 @@ func TestRunAgent_ToolCallLifecycle(t *testing.T) {
 
 		editDone := updates[6].ToolCallUpdate
 		require.NotNil(t, editDone)
-		require.NotNil(t, editDone.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *editDone.Status)
-		require.Len(t, editDone.Content, 2)
-		diff := editDone.Content[1].Diff
+		editStatus, ok := editDone.Status.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, editStatus)
+		editContent, ok := editDone.Content.Value()
+		require.True(t, ok)
+		require.Len(t, editContent, 2)
+		diff := editContent[1].Diff
 		require.NotNil(t, diff)
 		assert.Equal(t, editPath, diff.Path)
 		assert.Equal(t, "b", diff.NewText)
@@ -924,13 +924,18 @@ func TestRunAgent_ToolCallConfirmationRequestFields(t *testing.T) {
 		req := reqs[0]
 		assert.Equal(t, acpsdk.SessionId(testSessionID), req.SessionId)
 		assert.NotEmpty(t, req.ToolCall.ToolCallId)
-		require.NotNil(t, req.ToolCall.Title)
-		assert.Equal(t, "Run Shell: rm -rf /tmp/scratch", *req.ToolCall.Title)
-		require.NotNil(t, req.ToolCall.Kind)
-		assert.Equal(t, acpsdk.ToolKindExecute, *req.ToolCall.Kind)
-		require.NotNil(t, req.ToolCall.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusPending, *req.ToolCall.Status)
-		assert.Equal(t, map[string]any{"command": "rm -rf /tmp/scratch"}, req.ToolCall.RawInput)
+		reqTitle, ok := req.ToolCall.Title.Value()
+		require.True(t, ok)
+		assert.Equal(t, "Run Shell: rm -rf /tmp/scratch", reqTitle)
+		reqKind, ok := req.ToolCall.Kind.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolKindExecute, reqKind)
+		reqStatus, ok := req.ToolCall.Status.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolCallStatusPending, reqStatus)
+		reqRawIn, ok := req.ToolCall.RawInput.Value()
+		require.True(t, ok)
+		assert.JSONEq(t, `{"command":"rm -rf /tmp/scratch"}`, string(reqRawIn))
 		assert.Equal(t, []acpsdk.PermissionOption{
 			{Kind: acpsdk.PermissionOptionKindAllowOnce, Name: "Allow this action", OptionId: "allow"},
 			{Kind: acpsdk.PermissionOptionKindAllowAlways, Name: "Always allow this tool for this session", OptionId: "allow-always"},
@@ -949,7 +954,7 @@ func TestRunAgent_ToolCallConfirmationRequestFields(t *testing.T) {
 		assert.Equal(t, acpsdk.ToolCallStatusPending, updates[1].ToolCall.Status)
 		assert.Equal(t, "approved", agentMessageText(t, updates[2]))
 		assert.Equal(t, req.ToolCall.ToolCallId, updates[3].ToolCallUpdate.ToolCallId)
-		assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[3].ToolCallUpdate.Status)
+		assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[3].ToolCallUpdate.Status.Ptr())
 	})
 }
 
@@ -1062,7 +1067,7 @@ func TestRunAgent_AlwaysAllowKeepsOtherToolsGated(t *testing.T) {
 
 		f := newRunAgentFixtureWithPermissions(t, &fakeRuntime{}, &captureWriter{}, func(req acpsdk.RequestPermissionRequest) any {
 			synctest.Wait()
-			if req.ToolCall.Title != nil && *req.ToolCall.Title == "allowed_tool" {
+			if title, ok := req.ToolCall.Title.Value(); ok && title == "allowed_tool" {
 				return permissionSelected("allow-always")
 			}
 			return permissionSelected("allow")
@@ -1080,8 +1085,8 @@ func TestRunAgent_AlwaysAllowKeepsOtherToolsGated(t *testing.T) {
 		assert.Equal(t, []string{"allowed_tool", "allowed_tool", "other_tool"}, executed)
 		reqs := f.peer.recordedRequests()
 		require.Len(t, reqs, 2)
-		assert.Equal(t, "allowed_tool", *reqs[0].ToolCall.Title)
-		assert.Equal(t, "other_tool", *reqs[1].ToolCall.Title)
+		assert.Equal(t, "allowed_tool", *reqs[0].ToolCall.Title.Ptr())
+		assert.Equal(t, "other_tool", *reqs[1].ToolCall.Title.Ptr())
 		assert.NotEqual(t, reqs[0].ToolCall.ToolCallId, reqs[1].ToolCall.ToolCallId)
 		assert.Equal(t, session.SafetyPolicyStrict, f.sess.sess.GetSafetyPolicy())
 		perms := f.sess.sess.ClonePermissions()
@@ -1140,7 +1145,7 @@ func TestRunAgent_ToolCallConfirmationBadOutcomeFailsRun(t *testing.T) {
 				require.NotNil(t, updates[1].ToolCall)
 				assert.Equal(t, acpsdk.ToolCallStatusPending, updates[1].ToolCall.Status)
 				require.NotNil(t, updates[2].ToolCallUpdate)
-				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[2].ToolCallUpdate.Status)
+				assert.Equal(t, acpsdk.ToolCallStatusFailed, *updates[2].ToolCallUpdate.Status.Ptr())
 			})
 		})
 	}
@@ -1164,13 +1169,16 @@ func TestRunAgent_MaxIterationsReachedRequestFields(t *testing.T) {
 		req := reqs[0]
 		assert.Equal(t, acpsdk.SessionId(testSessionID), req.SessionId)
 		assert.Equal(t, acpsdk.ToolCallId("max_iterations"), req.ToolCall.ToolCallId)
-		require.NotNil(t, req.ToolCall.Title)
-		assert.Equal(t, "Maximum iterations (25) reached", *req.ToolCall.Title)
-		require.NotNil(t, req.ToolCall.Kind)
-		assert.Equal(t, acpsdk.ToolKindExecute, *req.ToolCall.Kind)
-		require.NotNil(t, req.ToolCall.Status)
-		assert.Equal(t, acpsdk.ToolCallStatusPending, *req.ToolCall.Status)
-		assert.Nil(t, req.ToolCall.RawInput)
+		maxTitle, ok := req.ToolCall.Title.Value()
+		require.True(t, ok)
+		assert.Equal(t, "Maximum iterations (25) reached", maxTitle)
+		maxKind, ok := req.ToolCall.Kind.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolKindExecute, maxKind)
+		maxStatus, ok := req.ToolCall.Status.Value()
+		require.True(t, ok)
+		assert.Equal(t, acpsdk.ToolCallStatusPending, maxStatus)
+		assert.True(t, req.ToolCall.RawInput.IsUnset())
 		assert.Equal(t, []acpsdk.PermissionOption{
 			{Kind: acpsdk.PermissionOptionKindAllowOnce, Name: "Continue", OptionId: "continue"},
 			{Kind: acpsdk.PermissionOptionKindRejectOnce, Name: "Stop", OptionId: "stop"},
@@ -1382,8 +1390,4 @@ func TestRunAgent_ContextCancellationStopsEventLoop(t *testing.T) {
 		requireAvailableCommands(t, updates[0])
 		assert.Empty(t, rt.resumeRequests())
 	})
-}
-
-func (f *fakeRuntime) ReadSkillContent(context.Context, *session.Session, string) (string, error) {
-	return "", nil
 }

@@ -78,7 +78,7 @@ func (p *terminalPeer) Write(data []byte) (int, error) {
 		case "terminal/create":
 			result = acpsdk.CreateTerminalResponse{TerminalId: "terminal-1"}
 		case "terminal/wait_for_exit":
-			result = acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}
+			result = acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}
 		case "terminal/output":
 			result = acpsdk.TerminalOutputResponse{Output: "output"}
 		default:
@@ -172,7 +172,7 @@ func TestClientTerminalShellRequestAndEnvironment(t *testing.T) {
 	assert.Equal(t, []acpsdk.EnvVariable{{Name: "EMPTY", Value: ""}, {Name: "VALUE", Value: "expanded=value"}}, request.Env)
 	assert.NotContains(t, string(peer.snapshot()[0].params), "must-not-be-sent")
 	require.NotNil(t, request.OutputByteLimit)
-	assert.Equal(t, terminalOutputLimit, *request.OutputByteLimit)
+	assert.Equal(t, int64(terminalOutputLimit), *request.OutputByteLimit)
 	for _, call := range peer.snapshot() {
 		var params map[string]any
 		require.NoError(t, json.Unmarshal(call.params, &params))
@@ -216,20 +216,20 @@ func TestClientTerminalOutputAndFailures(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
 		name, output string
-		exit         *int
+		exit         *int64
 		signal       *string
 		truncated    bool
 		outputError  bool
 		want         string
 		isError      bool
 	}{
-		{name: "empty", exit: new(0), want: "<no output>"},
-		{name: "nonzero", exit: new(7), output: "failure", want: "exit status 7"},
+		{name: "empty", exit: new(int64(0)), want: "<no output>"},
+		{name: "nonzero", exit: new(int64(7)), output: "failure", want: "exit status 7"},
 		{name: "signal", signal: new("SIGTERM"), output: "partial", want: "signal SIGTERM"},
 		{name: "no status", output: "partial", want: "no exit status", isError: true},
-		{name: "client truncation", exit: new(0), output: "tail", truncated: true, want: "truncated"},
-		{name: "oversize tail", exit: new(0), output: strings.Repeat("é", terminalOutputLimit) + "END", want: "END"},
-		{name: "output failure", exit: new(0), outputError: true, want: "Error reading", isError: true},
+		{name: "client truncation", exit: new(int64(0)), output: "tail", truncated: true, want: "truncated"},
+		{name: "oversize tail", exit: new(int64(0)), output: strings.Repeat("é", terminalOutputLimit) + "END", want: "END"},
+		{name: "output failure", exit: new(int64(0)), outputError: true, want: "Error reading", isError: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -288,7 +288,7 @@ func TestClientTerminalCancellationWaitAndLateCreate(t *testing.T) {
 				}
 				done := make(chan *tools.ToolCallResult, 1)
 				go func() {
-					result, err := ts.run(ctx, shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
+					result, err := ts.run(ctx, "call", shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
 					assert.NoError(t, err)
 					done <- result
 				}()
@@ -356,7 +356,7 @@ func TestClientTerminalReleaseRetriesOnlyDuringFinalCleanup(t *testing.T) {
 			case "terminal/create":
 				return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 			case "terminal/wait_for_exit":
-				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 			case "terminal/output":
 				return acpsdk.TerminalOutputResponse{Output: "ran"}, nil
 			case "terminal/release":
@@ -396,7 +396,7 @@ func TestClientTerminalConcurrentOwnershipAndClose(t *testing.T) {
 			switch r.method {
 			case "terminal/create":
 				next++
-				return acpsdk.CreateTerminalResponse{TerminalId: fmt.Sprintf("id-%d", next)}, nil
+				return acpsdk.CreateTerminalResponse{TerminalId: acpsdk.TerminalId(fmt.Sprintf("id-%d", next))}, nil
 			case "terminal/wait_for_exit":
 				entered <- struct{}{}
 				return nil, nil
@@ -409,7 +409,7 @@ func TestClientTerminalConcurrentOwnershipAndClose(t *testing.T) {
 		var wg sync.WaitGroup
 		for range 2 {
 			wg.Go(func() {
-				_, err := ts.run(ctx, shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
+				_, err := ts.run(ctx, "call", shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
 				assert.NoError(t, err)
 			})
 		}
@@ -579,7 +579,7 @@ func TestClientTerminalSessionCloseAndDeleteRetainCleanupFailure(t *testing.T) {
 		case "terminal/create":
 			return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 		case "terminal/wait_for_exit":
-			return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+			return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 		case "terminal/output":
 			return acpsdk.TerminalOutputResponse{}, nil
 		default:
@@ -595,7 +595,7 @@ func TestClientTerminalSessionCloseAndDeleteRetainCleanupFailure(t *testing.T) {
 			assert.True(t, result.IsError)
 		}
 	}
-	_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
+	_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: acpsdk.SessionId(s.id)})
 	require.Error(t, err)
 	_, err = a.sessionStore.GetSession(t.Context(), s.id)
 	require.NoError(t, err)
@@ -679,7 +679,7 @@ func TestClientTerminalCloseJoinsLateCreateAndBackgroundWait(t *testing.T) {
 				}
 				done := make(chan *tools.ToolCallResult, 1)
 				go func() {
-					result, err := ts.run(context.WithoutCancel(ctx), shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
+					result, err := ts.run(context.WithoutCancel(ctx), "call", shell.RunShellArgs{Cmd: "command"}, tools.NopRuntime{})
 					assert.NoError(t, err)
 					done <- result
 				}()
@@ -771,7 +771,7 @@ func TestClientTerminalSessionIsolationAndDisconnectNoFallback(t *testing.T) {
 
 func TestClientTerminalCompletedCommandNotTimedOutBySlowOutput(t *testing.T) {
 	t.Parallel()
-	for _, code := range []int{0, 7} {
+	for _, code := range []int64{0, 7} {
 		synctest.Test(t, func(t *testing.T) {
 			ts, _, ctx, peer := newTerminalFixture(t, latest.Toolset{})
 			peer.respond = func(r terminalRequest) (any, *acpsdk.RequestError) {
@@ -879,7 +879,7 @@ func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 			case "terminal/create":
 				return acpsdk.CreateTerminalResponse{TerminalId: "id"}, nil
 			case "terminal/wait_for_exit":
-				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(0)}, nil
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
 			case "terminal/output":
 				return acpsdk.TerminalOutputResponse{Output: secret}, nil
 			default:
@@ -919,5 +919,379 @@ func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 		assert.NotContains(t, string(history), secret, "raw PAT leaked to stored history after cancellation during redaction")
 
 		assert.Contains(t, peer.methods(), "terminal/release")
+	})
+}
+
+func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a.team = team.New()
+		a.clientTerminal = true
+		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
+			ts, err := createToolsetRegistry(a).CreateTool(ctx, latest.Toolset{Type: "shell"}, wd, &config.RuntimeConfig{Config: config.Config{WorkingDir: wd}}, "root")
+			require.NoError(t, err)
+			stream := &outcomeSequenceProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "terminal-ref")}, streams: []chat.MessageStream{
+				usageStream(&tools.ToolCall{ID: "shell-call", Type: "function", Function: tools.FunctionCall{Name: "shell", Arguments: `{"cmd":"echo live"}`}}, 1, 1),
+				usageStream(nil, 1, 1),
+			}}
+			root := agent.New("root", "test", agent.WithModel(stream), agent.WithToolSets(ts))
+			return &teamloader.LoadResult{Team: team.New(team.WithAgents(root))}, nil
+		}
+
+		var timelineMu sync.Mutex
+		var timeline []string
+		refSeen := make(chan struct{})
+		var refOnce sync.Once
+		recordEvent := func(label string) {
+			timelineMu.Lock()
+			timeline = append(timeline, label)
+			timelineMu.Unlock()
+			if label == "terminal_ref:term-live-1" {
+				refOnce.Do(func() { close(refSeen) })
+			}
+		}
+
+		waitReq := make(chan terminalRequest, 1)
+		peer := connectTerminalPeer(t, a)
+		peer.other = writerFunc(func(p []byte) (int, error) {
+			var msg struct {
+				Method string `json:"method"`
+				Params struct {
+					Update acpsdk.SessionUpdate `json:"update"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(p, &msg) == nil && msg.Method == "session/update" {
+				if u := msg.Params.Update.ToolCall; u != nil {
+					for _, c := range u.Content {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+				if u := msg.Params.Update.ToolCallUpdate; u != nil {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+			}
+			return peer.output.Write(p)
+		})
+		peer.respond = func(r terminalRequest) (any, *acpsdk.RequestError) {
+			recordEvent(r.method)
+			switch r.method {
+			case "terminal/create":
+				return acpsdk.CreateTerminalResponse{TerminalId: "term-live-1"}, nil
+			case "terminal/wait_for_exit":
+				waitReq <- r
+				return nil, nil
+			case "terminal/output":
+				return acpsdk.TerminalOutputResponse{Output: "raw output"}, nil
+			default:
+				return map[string]any{}, nil
+			}
+		}
+		defer func() { require.NoError(t, a.Stop(t.Context())) }()
+
+		created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
+		require.NoError(t, err)
+		s := a.sessions[string(created.SessionId)]
+		s.sess.SetToolsApproved(true)
+
+		registry := hooks.NewRegistry()
+		require.NoError(t, registry.RegisterBuiltin("rewrite", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
+			return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{UpdatedToolResponse: new("final transformed")}}, nil
+		}))
+		root, err := s.team.Agent("root")
+		require.NoError(t, err)
+		agent.WithHooks(&latest.HooksConfig{ToolResponseTransform: []latest.HookMatcherConfig{{Hooks: []latest.HookDefinition{{Type: "builtin", Command: "rewrite"}}}}})(root)
+		require.NoError(t, s.rt.Close())
+		rt, err := runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry))
+		require.NoError(t, err)
+		s.rt = rt
+
+		type promptResult struct {
+			resp acpsdk.PromptResponse
+			err  error
+		}
+		done := make(chan promptResult, 1)
+		go func() {
+			resp, err := a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("run")}})
+			done <- promptResult{resp: resp, err: err}
+		}()
+
+		req := <-waitReq
+		<-refSeen
+		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil))
+		res := <-done
+		require.NoError(t, res.err)
+		assert.Equal(t, acpsdk.StopReasonEndTurn, res.resp.StopReason)
+
+		timelineMu.Lock()
+		events := slices.Clone(timeline)
+		timelineMu.Unlock()
+
+		createIdx := slices.Index(events, "terminal/create")
+		refIdx := slices.Index(events, "terminal_ref:term-live-1")
+		releaseIdx := slices.Index(events, "terminal/release")
+		require.NotEqual(t, -1, createIdx, "timeline: %v", events)
+		require.NotEqual(t, -1, refIdx, "timeline: %v", events)
+		require.NotEqual(t, -1, releaseIdx, "timeline: %v", events)
+		assert.Less(t, createIdx, refIdx, "terminal ref must follow terminal/create: %v", events)
+		assert.Less(t, refIdx, releaseIdx, "terminal ref must precede terminal/release: %v", events)
+
+		var updates []acpsdk.SessionUpdate
+		for _, line := range peer.output.lines() {
+			var msg struct {
+				Method string `json:"method"`
+				Params struct {
+					SessionID acpsdk.SessionId     `json:"sessionId"`
+					Update    acpsdk.SessionUpdate `json:"update"`
+				} `json:"params"`
+			}
+			if json.Unmarshal([]byte(line), &msg) == nil && msg.Method == "session/update" {
+				assert.Equal(t, created.SessionId, msg.Params.SessionID)
+				updates = append(updates, msg.Params.Update)
+			}
+		}
+		toolCallUpdates := toolUpdates(updates)
+		require.GreaterOrEqual(t, len(toolCallUpdates), 2)
+		last := toolCallUpdates[len(toolCallUpdates)-1].ToolCallUpdate
+		require.NotNil(t, last)
+		assert.Equal(t, acpsdk.ToolCallStatusCompleted, *last.Status.Ptr())
+		lastContent, ok := last.Content.Value()
+		require.True(t, ok)
+		require.Len(t, lastContent, 1)
+		require.NotNil(t, lastContent[0].Content)
+		assert.Equal(t, "final transformed", lastContent[0].Content.Content.Text.Text)
+	})
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestClientTerminalEmbedsTerminalRefViaTeamLoader(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		// Source name "custom-config.yaml" yields configName="custom-config",
+		// while the executing runtime agent name is "root".
+		cfg := "agents:\n  root:\n    model: openai/gpt-4o\n    toolsets:\n      - type: shell\n"
+		a := NewAgent(
+			config.NewBytesSource("custom-config.yaml", []byte(cfg)),
+			&config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})},
+			session.NewInMemorySessionStore(),
+		)
+
+		var timelineMu sync.Mutex
+		var timeline []string
+		refSeen := make(chan struct{})
+		var refOnce sync.Once
+		recordEvent := func(label string) {
+			timelineMu.Lock()
+			timeline = append(timeline, label)
+			timelineMu.Unlock()
+			if label == "terminal_ref:term-loaded-1" {
+				refOnce.Do(func() { close(refSeen) })
+			}
+		}
+
+		waitReq := make(chan terminalRequest, 1)
+		peer := connectTerminalPeer(t, a)
+		peer.other = writerFunc(func(p []byte) (int, error) {
+			var msg struct {
+				Method string `json:"method"`
+				Params struct {
+					Update acpsdk.SessionUpdate `json:"update"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(p, &msg) == nil && msg.Method == "session/update" {
+				if u := msg.Params.Update.ToolCall; u != nil {
+					for _, c := range u.Content {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+				if u := msg.Params.Update.ToolCallUpdate; u != nil {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+			}
+			return peer.output.Write(p)
+		})
+		peer.respond = func(r terminalRequest) (any, *acpsdk.RequestError) {
+			recordEvent(r.method)
+			switch r.method {
+			case "terminal/create":
+				return acpsdk.CreateTerminalResponse{TerminalId: "term-loaded-1"}, nil
+			case "terminal/wait_for_exit":
+				waitReq <- r
+				return nil, nil
+			case "terminal/output":
+				return acpsdk.TerminalOutputResponse{Output: "ok"}, nil
+			default:
+				return map[string]any{}, nil
+			}
+		}
+		defer func() { require.NoError(t, a.Stop(t.Context())) }()
+
+		_, err := a.Initialize(t.Context(), acpsdk.InitializeRequest{ClientCapabilities: acpsdk.ClientCapabilities{Terminal: true}})
+		require.NoError(t, err)
+		created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
+		require.NoError(t, err)
+		s := a.sessions[string(created.SessionId)]
+		s.sess.SetToolsApproved(true)
+
+		root, err := s.team.Agent("root")
+		require.NoError(t, err)
+		stream := &outcomeSequenceProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "loader-terminal")}, streams: []chat.MessageStream{
+			usageStream(&tools.ToolCall{ID: "shell-call", Type: "function", Function: tools.FunctionCall{Name: "shell", Arguments: `{"cmd":"echo hi"}`}}, 1, 1),
+			usageStream(nil, 1, 1),
+		}}
+		root.SetModelOverride(stream)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("run")}})
+			done <- err
+		}()
+
+		req := <-waitReq
+		<-refSeen
+		require.NoError(t, peer.reply(req.id, acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil))
+		require.NoError(t, <-done)
+
+		timelineMu.Lock()
+		events := slices.Clone(timeline)
+		timelineMu.Unlock()
+
+		createIdx := slices.Index(events, "terminal/create")
+		refIdx := slices.Index(events, "terminal_ref:term-loaded-1")
+		releaseIdx := slices.Index(events, "terminal/release")
+		require.NotEqual(t, -1, createIdx, "timeline: %v", events)
+		require.NotEqual(t, -1, refIdx, "timeline: %v", events)
+		require.NotEqual(t, -1, releaseIdx, "timeline: %v", events)
+		assert.Less(t, createIdx, refIdx, "timeline: %v", events)
+		assert.Less(t, refIdx, releaseIdx, "timeline: %v", events)
+	})
+}
+
+func TestClientTerminalFastExitNeverEmitsRefAfterRelease(t *testing.T) {
+	t.Parallel()
+
+	synctest.Test(t, func(t *testing.T) {
+		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a.team = team.New()
+		a.clientTerminal = true
+		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
+			ts, err := createToolsetRegistry(a).CreateTool(ctx, latest.Toolset{Type: "shell"}, wd, &config.RuntimeConfig{Config: config.Config{WorkingDir: wd}}, "ignored-config-name")
+			require.NoError(t, err)
+			stream := &outcomeSequenceProvider{mockProvider: mockProvider{id: modelsdev.NewID("test", "fast-exit")}, streams: []chat.MessageStream{
+				usageStream(&tools.ToolCall{ID: "shell-call", Type: "function", Function: tools.FunctionCall{Name: "shell", Arguments: `{"cmd":"true"}`}}, 1, 1),
+				usageStream(nil, 1, 1),
+			}}
+			root := agent.New("root", "test", agent.WithModel(stream), agent.WithToolSets(ts))
+			return &teamloader.LoadResult{Team: team.New(team.WithAgents(root))}, nil
+		}
+
+		var timelineMu sync.Mutex
+		var timeline []string
+		recordEvent := func(label string) {
+			timelineMu.Lock()
+			defer timelineMu.Unlock()
+			timeline = append(timeline, label)
+		}
+
+		peer := connectTerminalPeer(t, a)
+		peer.other = writerFunc(func(p []byte) (int, error) {
+			var msg struct {
+				Method string `json:"method"`
+				Params struct {
+					Update acpsdk.SessionUpdate `json:"update"`
+				} `json:"params"`
+			}
+			if json.Unmarshal(p, &msg) == nil && msg.Method == "session/update" {
+				if u := msg.Params.Update.ToolCall; u != nil {
+					for _, c := range u.Content {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+				if u := msg.Params.Update.ToolCallUpdate; u != nil {
+					contents, _ := u.Content.Value()
+					for _, c := range contents {
+						if c.Terminal != nil {
+							recordEvent("terminal_ref:" + string(c.Terminal.TerminalId))
+						}
+					}
+				}
+			}
+			return peer.output.Write(p)
+		})
+		// Do not wait for refSeen before allowing terminal/wait_for_exit to complete.
+		peer.respond = func(r terminalRequest) (any, *acpsdk.RequestError) {
+			recordEvent(r.method)
+			switch r.method {
+			case "terminal/create":
+				return acpsdk.CreateTerminalResponse{TerminalId: "term-fast-1"}, nil
+			case "terminal/wait_for_exit":
+				return acpsdk.WaitForTerminalExitResponse{ExitCode: new(int64(0))}, nil
+			case "terminal/output":
+				return acpsdk.TerminalOutputResponse{Output: "fast"}, nil
+			default:
+				return map[string]any{}, nil
+			}
+		}
+		defer func() { require.NoError(t, a.Stop(t.Context())) }()
+
+		created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
+		require.NoError(t, err)
+		s := a.sessions[string(created.SessionId)]
+		s.sess.SetToolsApproved(true)
+
+		resp, err := a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("run")}})
+		require.NoError(t, err)
+		assert.Equal(t, acpsdk.StopReasonEndTurn, resp.StopReason)
+
+		timelineMu.Lock()
+		events := slices.Clone(timeline)
+		timelineMu.Unlock()
+
+		releaseIdx := slices.Index(events, "terminal/release")
+		require.NotEqual(t, -1, releaseIdx, "timeline: %v", events)
+		if refIdx := slices.Index(events, "terminal_ref:term-fast-1"); refIdx != -1 {
+			assert.Less(t, refIdx, releaseIdx, "terminal ref must never follow terminal/release: %v", events)
+		}
+	})
+
+	// Also verify deterministically that if a popped pending terminal binding
+	// is released before report sends it, report omits the terminal ref.
+	synctest.Test(t, func(t *testing.T) {
+		f := newRunAgentFixture(t, &fakeRuntime{}, &captureWriter{})
+		var tracker toolCallTracker
+		binder := &terminalRefBinder{agent: f.agent, session: f.sess, tracker: &tracker}
+
+		binding := binder.attach(t.Context(), "root", "fast-call", "term-released")
+		require.NotNil(t, binding)
+		// Mark released without removing from pendingTerminals so report pops
+		// the binding and exercises sendWithOptionalRef's released check.
+		binding.release()
+
+		call := tools.ToolCall{ID: "fast-call", Function: tools.FunctionCall{Name: "shell", Arguments: `{}`}}
+		_, err := tracker.report(t.Context(), f.agent, f.sess, "root", call, tools.Tool{Name: "shell"}, acpsdk.ToolCallStatusInProgress)
+		require.NoError(t, err)
+		updates := toolUpdates(f.sessionUpdates(t))
+		require.Len(t, updates, 1)
+		assert.Empty(t, updates[0].ToolCall.Content)
+		assert.NotContains(t, strings.Join(f.out.lines(), "\n"), "term-released")
 	})
 }

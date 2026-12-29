@@ -34,6 +34,8 @@ import (
 	"github.com/docker/docker-agent/pkg/httpsec"
 	"github.com/docker/docker-agent/pkg/internal/serveteam"
 	"github.com/docker/docker-agent/pkg/jsonpatch"
+	"github.com/docker/docker-agent/pkg/model/provider/catalog"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	pathx "github.com/docker/docker-agent/pkg/path"
 	"github.com/docker/docker-agent/pkg/runtime"
@@ -126,13 +128,7 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 		return err
 	}
 
-	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
-	srv.headers = forwardedHeaders(loaded.Team)
-	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
-	warnIgnoredCache(ctx, slog.Default(), loaded.Team, srv.headers)
-	srv.approvals = newApprovals(options.ToolApproval)
-	srv.approvals.elicitation = options.Elicitation
-	srv.sharedState = options.SharedState
+	srv := newRunServer(ctx, loaded, sessStore, workingDir, runConfig, options)
 	handler, err := srv.handler(options, ln.Addr())
 	if err != nil {
 		return fmt.Errorf("failed to create AG-UI server: %w", err)
@@ -140,10 +136,41 @@ func Run(ctx context.Context, agentFilename, agentName, sessionDB string, runCon
 	return srv.serve(ctx, &http.Server{Handler: handler, ReadHeaderTimeout: 30 * time.Second}, ln)
 }
 
+func newRunServer(ctx context.Context, loaded *serveteam.Loaded, sessStore session.Store, workingDir string, runConfig *config.RuntimeConfig, options RunOptions) *server {
+	srv := newServer(loaded.Team, loaded.AgentName, sessStore, loaded.Safety, workingDir)
+	srv.modelStore = resolveModelStore(runConfig)
+	srv.headers = forwardedHeaders(loaded.Team)
+	warnUnforwardedAuthorization(ctx, slog.Default(), srv.headers.names, options.AuthToken)
+	warnIgnoredCache(ctx, slog.Default(), loaded.Team, srv.headers)
+	srv.approvals = newApprovals(options.ToolApproval)
+	srv.approvals.elicitation = options.Elicitation
+	srv.sharedState = options.SharedState
+	return srv
+}
+
+// resolveModelStore returns a shared models.dev store for the server.
+// Callers that supply their own store override or fallback reuse runConfig's
+// shared store; otherwise AG-UI builds one with the embedded catalog fallback.
+func resolveModelStore(runConfig *config.RuntimeConfig) runtime.ModelStore {
+	if runConfig != nil && (runConfig.ModelsDevStoreOverride != nil || runConfig.ModelsDevFallback != nil) {
+		if store, err := runConfig.ModelsDevStore(); err == nil {
+			return store
+		}
+	}
+	if store, err := modelsdev.NewStore(
+		modelsdev.WithKnownProvider(catalog.IsKnownProvider),
+		modelsdev.WithFallback(embedded.Snapshot),
+	); err == nil {
+		return store
+	}
+	return nil
+}
+
 type server struct {
 	team       *team.Team
 	agentName  string
 	store      session.Store
+	modelStore runtime.ModelStore
 	safety     servesafety.Resolved
 	workingDir string
 	// headers is what the toolsets read of a request's headers. When they
@@ -437,6 +464,9 @@ func (s *server) handleRun(c echo.Context) error {
 		runtime.WithMessageTransform("ag-ui-context", appContext.transform(sess.ID)),
 		runtime.WithResponseCacheBypass(appContext.bypassCache(sess.ID)),
 	}
+	if s.modelStore != nil {
+		opts = append(opts, runtime.WithModelStore(s.modelStore))
+	}
 	if state != nil {
 		opts = append(opts, runtime.WithMessageTransform("ag-ui-state", state.transform(sess.ID)))
 	}
@@ -499,7 +529,9 @@ func (s *server) startRun(ctx context.Context, rt runner, sess *session.Session,
 	run := &liveRun{rt: rt, sess: sess, ctx: runCtx, cancel: cancel, elicitations: newElicitations(), release: release}
 	// The sink is the runtime's exactly-once delivery: the copy on the
 	// stream is best effort.
-	rt.OnElicitationRequest(s.onElicitation(run))
+	if sub, ok := rt.(runtime.ElicitationRequestSubscriber); ok {
+		sub.OnElicitationRequest(s.onElicitation(run))
+	}
 	// Closures come out of band: they reach a parked run too.
 	rt.OnBackgroundEvent(onClosed(run))
 	run.events = rt.RunStream(runCtx, sess)
@@ -1004,7 +1036,6 @@ type runner interface {
 	RunStream(ctx context.Context, sess *session.Session) <-chan runtime.Event
 	Resume(ctx context.Context, req runtime.ResumeRequest)
 	ResumeElicitation(ctx context.Context, action tools.ElicitationAction, content map[string]any, elicitationID ...string) error
-	OnElicitationRequest(handler func(runtime.Event))
 	OnBackgroundEvent(handler func(runtime.Event))
 }
 

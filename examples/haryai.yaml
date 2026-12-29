@@ -5,6 +5,8 @@ models:
     provider: haryai
     model: deepseek-flash
     context_window: 1048576
+    capabilities:
+      image: true
 
 agents:
   root:

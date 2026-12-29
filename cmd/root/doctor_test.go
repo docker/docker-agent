@@ -695,6 +695,57 @@ agents:
 	assert.NotContains(t, output, "runs through a coding harness")
 }
 
+// An unusable auto model only blocks a file that may need it.
+func TestDoctorCommand_AutoModelIssueDependsOnFile(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, gateway, file string
+		ready               bool
+	}{
+		{name: "own model and harness", ready: true, file: `agents: {root: {model: local/m}, coder: {harness: {type: codex}}}`},
+		{name: "first_available", ready: true, file: `{models: {main: {first_available: [openai/gpt-5, local/m]}}, agents: {root: {model: main}}}`},
+		{name: "provider defined in the model", ready: true, file: `{models: {main: {provider: mine, model: m, base_url: "http://localhost:9999/v1", provider_opts: {api_type: openai_chatcompletions}}}, agents: {root: {model: main}}}`},
+		{name: "unknown provider", file: `{models: {main: {provider: mine, model: m, base_url: "http://localhost:9999/v1"}}, agents: {root: {model: main}}}`},
+		{name: "auto", file: `agents: {root: {model: "local/m,auto"}}`},
+		{name: "dmr compaction model with a base_url", file: `{models: {small: {provider: dmr, model: ai/qwen3, base_url: "http://127.0.0.1:12434/engines/v1"}}, agents: {root: {model: local/m, compaction_model: small}}}`},
+		{name: "routing", file: `{models: {main: {provider: local, model: m, routing: [{model: local/n, examples: [hi]}]}}, agents: {root: {model: main}}}`},
+		{name: "model picker", file: `agents: {root: {model: local/m, toolsets: [{type: model_picker, models: [dmr/ai/qwen3]}]}}`},
+		{name: "toolset model of a harness", file: `agents: {root: {model: local/m}, coder: {harness: {type: codex}, toolsets: [{type: think, model: dmr/ai/qwen3}]}}`},
+		{name: "skills", file: `agents: {root: {model: local/m, skills: true}}`},
+		{name: "hook", file: `agents: {root: {model: local/m, hooks: {pre_tool_use: [{hooks: [{type: model, model: dmr/ai/qwen3, prompt: p, schema: pre_tool_use_decision}]}]}}}`},
+		{name: "external agent", file: `agents: {root: {model: local/m, sub_agents: ["example/agent:latest"]}}`},
+		{name: "fallback without credential", file: `agents: {root: {model: local/m, fallback: {models: [openai/gpt-5]}}}`},
+		{name: "openai with a base_url", file: `{models: {main: {provider: openai, model: gpt-5, base_url: "http://localhost:9998/v1"}}, agents: {root: {model: main}}}`},
+		{name: "base_url with a missing variable", file: `{models: {main: {provider: local, model: m, base_url: "${env.MISSING_URL}/v1"}}, agents: {root: {model: main}}}`},
+		{name: "token_key of the provider", file: `{providers: {keyed: {base_url: "http://localhost:9999/v1", token_key: LOCAL_KEY}}, models: {main: {provider: keyed, model: m, base_url: "http://localhost:9998/v1"}}, agents: {root: {model: main}}}`},
+		{name: "title model without credential", file: `{models: {main: {provider: local, model: m, title_model: openai/gpt-5}}, agents: {root: {model: main}}}`},
+		{name: "gateway sign-in", gateway: "https://api.docker.com/gateway", file: `agents: {root: {model: local/m}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			path := filepath.Join(t.TempDir(), "agent.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.file), 0o600))
+
+			output, err := executeDoctor(t, []string{"--models-gateway", tc.gateway, path},
+				withDoctorTestEnv(nil, nil, dmr.ErrNotInstalled), func(f *doctorFlags) {
+					f.loadUserConfig = func() (*userconfig.Config, error) {
+						return &userconfig.Config{Providers: map[string]latest.ProviderConfig{"local": {BaseURL: "http://localhost:9999/v1"}}}, nil
+					}
+				})
+
+			if tc.ready {
+				require.NoError(t, err, output)
+				assert.Contains(t, output, "not required: the agents in "+path+" use their own models")
+			} else {
+				require.Error(t, err)
+				assert.NotContains(t, output, "not required")
+			}
+		})
+	}
+}
+
 func TestCredentialCandidates(t *testing.T) {
 	t.Parallel()
 

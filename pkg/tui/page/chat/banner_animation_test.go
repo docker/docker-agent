@@ -163,8 +163,8 @@ func TestBannerPointerInteraction(t *testing.T) {
 		t.Run(string(position), func(t *testing.T) {
 			p, ar := bannerPage(t)
 			p.bannerInteractive = true
-			p.hideSidebar = false
-			p.layoutSettings.SidebarPosition = position
+			p.layout.hideSidebar = false
+			p.layout.settings.SidebarPosition = position
 			p.SetSize(160, 35)
 			sl := p.computeSidebarLayout()
 			chatY := 0

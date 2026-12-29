@@ -59,8 +59,9 @@ func TestResolveContextLimitDiscovery(t *testing.T) {
 				p.ModelConfig.ProviderOpts = map[string]any{"context_size": tt.explicit}
 			}
 			r := &LocalRuntime{modelsStore: stubModelStore{models: map[string]*modelsdev.Model{"dmr/ai/qwen3": {Limit: modelsdev.Limit{Context: 32768}}}}}
+			r.compaction.init(r.compactionDeps())
 			for range 3 {
-				assert.Equal(t, tt.want, r.resolveContextLimit(t.Context(), p, p.ID()))
+				assert.Equal(t, tt.want, r.compaction.resolveContextLimit(t.Context(), p, p.ID()))
 			}
 			assert.Equal(t, tt.calls, calls)
 			if tt.explicit == 0 {
@@ -129,5 +130,6 @@ func TestCompactionUsesDiscoveredWindow(t *testing.T) {
 	p := newContextProvider("http://local", func(context.Context) (int64, error) { return 8192, nil })
 	a := agent.New("root", "test", agent.WithModel(p))
 	r := &LocalRuntime{modelsStore: stubModelStore{}}
-	require.Equal(t, int64(8192), r.compactionContextLimit(t.Context(), a))
+	r.compaction.init(r.compactionDeps())
+	require.Equal(t, int64(8192), r.compaction.contextLimit(t.Context(), a))
 }

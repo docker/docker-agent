@@ -34,6 +34,7 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
@@ -89,10 +90,6 @@ func (f *fakeRuntime) FollowUp(_ context.Context, _ runtime.QueuedMessage) error
 func (f *fakeRuntime) ResumeElicitation(_ context.Context, _ tools.ElicitationAction, _ map[string]any, _ ...string) error {
 	return nil
 }
-
-// OnElicitationRequest is a no-op: DeleteSession/BatchDeleteSessions call it
-// (with nil) on server-owned runtimes to silence the manager's sink.
-func (f *fakeRuntime) OnElicitationRequest(func(runtime.Event)) {}
 
 func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event)) {}
 
@@ -1486,7 +1483,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	reloaded.MaxToolResultTokens = agt.MaxToolResultTokens()
 
 	var got string
-	for _, msg := range reloaded.GetMessages(agt) {
+	for _, msg := range sessionprompt.Messages(reloaded, agt) {
 		if msg.Role == chat.MessageRoleTool && msg.ToolCallID == "tc" {
 			got = msg.Content
 		}

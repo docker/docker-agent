@@ -44,6 +44,8 @@ type chatRunner struct {
 	now     func() time.Time
 	// idle runs after each turn, to start the next queued message.
 	idle func()
+	// onConsumeSteer is an optional test hook run just before consumeSteer acquires the hub lock.
+	onConsumeSteer func()
 
 	wake chan struct{}
 	stop chan struct{}
@@ -84,6 +86,9 @@ type turnRun struct {
 	// streaming marks a turn whose message is in the history: what is
 	// steered to it comes after.
 	streaming bool
+	// cancelled marks a turn whose cancellation or truncation was accepted,
+	// before its cancel effect runs.
+	cancelled bool
 }
 
 type pendingConfirmation struct {
@@ -258,6 +263,9 @@ func (r *chatRunner) execute(run *turnRun, startedAt time.Time, resuming bool, s
 			r.observe(run, event, tr)
 			r.publish(r.uri, actions...)
 		}
+		r.mu.Lock()
+		run.streaming = false
+		r.mu.Unlock()
 	}
 	r.mu.Lock()
 	r.spans[run.id] = turnSpan{start: start, end: r.chat.Position()}
@@ -284,40 +292,48 @@ func (r *chatRunner) begin(run *turnRun) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	run.streaming = true
-	held := r.held
-	r.held = nil
-	for i, s := range held {
-		if err := r.chat.Steer(run.ctx, s.id, s.message); err != nil {
-			r.held = append(r.held, held[i:]...)
-			return
-		}
-		r.steers = append(r.steers, s)
-	}
+	r.deliverSteersLocked()
 }
 
-// end retires run. Steers it did not read wait for the next turn, and its
-// unanswered questions are declined.
+// end retires run. Steers it did not read wait for the next turn, steers
+// it read without an event leave the pending list, and unanswered questions
+// are declined.
 func (r *chatRunner) end(run *turnRun) {
-	r.mu.Lock()
-	// A resume may have registered the turn again already.
-	if r.runs[run.id] == run {
-		delete(r.runs, run.id)
-	}
-	if r.active == run {
-		r.active = nil
-		clear(r.callIDs)
-	}
-	var unread []steer
-	for _, s := range r.steers {
-		if r.chat.CancelSteer(context.WithoutCancel(run.ctx), s.id) {
-			unread = append(unread, s)
+	var inputs map[string]*translate.Elicitation
+	r.hub.Do(func(tx *protocol.Tx) {
+		var consumed []string
+		r.mu.Lock()
+		// A resume may have registered the turn again already.
+		if r.runs[run.id] == run {
+			delete(r.runs, run.id)
 		}
-	}
-	r.held = append(unread, r.held...)
-	r.steers = nil
-	inputs := r.inputs
-	r.inputs = make(map[string]*translate.Elicitation)
-	r.mu.Unlock()
+		if r.active == run {
+			r.active = nil
+			clear(r.callIDs)
+		}
+		var unread []steer
+		for _, s := range r.steers {
+			if r.chat.CancelSteer(context.WithoutCancel(run.ctx), s.id) {
+				unread = append(unread, s)
+			} else {
+				consumed = append(consumed, s.id)
+			}
+		}
+		r.held = append(unread, r.held...)
+		r.steers = nil
+		inputs = r.inputs
+		r.inputs = make(map[string]*translate.Elicitation)
+		r.mu.Unlock()
+
+		if r.channel(tx) == nil {
+			return
+		}
+		for _, id := range consumed {
+			tx.Dispatch(r.uri, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
+				Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: id,
+			}})
+		}
+	})
 
 	for _, in := range inputs {
 		_ = r.chat.AnswerElicitation(context.WithoutCancel(run.ctx), in.ElicitationID, tools.ElicitationActionDecline, nil)
@@ -337,10 +353,8 @@ func (r *chatRunner) observe(run *turnRun, event runtime.Event, tr *translate.Tu
 		run.pending = &pendingConfirmation{toolCallID: e.ToolCall.ID, toolName: e.ToolCall.Function.Name}
 		r.mu.Unlock()
 	case *runtime.UserMessageEvent:
-		if id, ok := r.readSteer(e.Message); ok {
-			r.publish(r.uri, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
-				Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: id,
-			}})
+		if r.consumeSteer(e.QueuedMessageID) {
+			r.deliverSteers()
 		}
 	case *runtime.SessionTitleEvent:
 		if e.Title != "" {
@@ -351,21 +365,42 @@ func (r *chatRunner) observe(run *turnRun, event runtime.Event, tr *translate.Tu
 	}
 }
 
-// readSteer matches a message the agent read to the oldest unread steer:
-// the runtime reads them in order.
-func (r *chatRunner) readSteer(text string) (string, bool) {
+// consumeSteer pops a read steer and removes it from the chat's pending
+// list atomically under the hub lock.
+func (r *chatRunner) consumeSteer(id string) bool {
+	if id == "" {
+		return false
+	}
+	if r.onConsumeSteer != nil {
+		r.onConsumeSteer()
+	}
+	consumed := false
+	r.hub.Do(func(tx *protocol.Tx) {
+		if r.channel(tx) == nil {
+			return
+		}
+		if !r.readSteer(id) {
+			return
+		}
+		tx.Dispatch(r.uri, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
+			Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindSteering, Id: id,
+		}})
+		consumed = true
+	})
+	return consumed
+}
+
+// readSteer matches a steered message the agent read by its handoff ID.
+func (r *chatRunner) readSteer(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.steers) == 0 {
-		return "", false
+	for i, s := range r.steers {
+		if s.id == id {
+			r.steers = append(r.steers[:i:i], r.steers[i+1:]...)
+			return true
+		}
 	}
-	// The runtime may end a steered message with a newline.
-	if content := r.steers[0].message.Message.Content; text != content && text != content+"\n" {
-		return "", false
-	}
-	id := r.steers[0].id
-	r.steers = r.steers[1:]
-	return id, true
+	return false
 }
 
 func (r *chatRunner) span(turnID string) (turnSpan, bool) {
@@ -380,7 +415,26 @@ func (r *chatRunner) cancel(turnID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if run := r.runs[turnID]; run != nil {
+		run.cancelled = true
 		run.cancel()
+	}
+}
+
+// markCancelled stops new steers from reaching turnID before its cancel effect runs.
+func (r *chatRunner) markCancelled(turnID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if run := r.runs[turnID]; run != nil {
+		run.cancelled = true
+	}
+}
+
+// markAllCancelled stops new steers from reaching any running turn before a truncation effect runs.
+func (r *chatRunner) markAllCancelled() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, run := range r.runs {
+		run.cancelled = true
 	}
 }
 
@@ -496,18 +550,71 @@ func (r *chatRunner) confirm(ctx context.Context, a *ahptypes.ChatToolCallConfir
 	return true
 }
 
-// steer hands a message to the running turn, or holds it for the next one.
-func (r *chatRunner) steer(id string, message *session.Message) {
+// sameSteer reports whether id is tracked with the same materialized message.
+func (r *chatRunner) sameSteer(id string, message *session.Message) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	s := steer{id: id, message: message}
-	if r.active != nil && r.active.streaming {
-		if err := r.chat.Steer(r.active.ctx, id, message); err == nil {
-			r.steers = append(r.steers, s)
-			return
+	for _, s := range r.held {
+		if s.id == id {
+			return equalSessionMessage(s.message, message)
 		}
 	}
-	r.held = append(r.held, s)
+	for _, s := range r.steers {
+		if s.id == id {
+			return equalSessionMessage(s.message, message)
+		}
+	}
+	return false
+}
+
+// stageSteer records or replaces a steering submission while validated under
+// the hub lock. Handoff to the runtime happens in deliverSteers outside it.
+func (r *chatRunner) stageSteer(id string, message *session.Message, replacing bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i, s := range r.held {
+		if s.id == id {
+			r.held[i].message = message
+			return nil
+		}
+	}
+	for i, s := range r.steers {
+		if s.id == id {
+			if !r.chat.CancelSteer(r.ctx, id) {
+				return errSteerHandedIn
+			}
+			r.steers = append(r.steers[:i:i], r.steers[i+1:]...)
+			r.held = append(r.held, steer{id: id, message: message})
+			return nil
+		}
+	}
+	if replacing {
+		return errSteerHandedIn
+	}
+	r.held = append(r.held, steer{id: id, message: message})
+	return nil
+}
+
+// deliverSteers hands staged steers to the active streaming turn.
+func (r *chatRunner) deliverSteers() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deliverSteersLocked()
+}
+
+func (r *chatRunner) deliverSteersLocked() {
+	if r.active == nil || !r.active.streaming || r.active.cancelled || r.active.ctx.Err() != nil || len(r.held) == 0 {
+		return
+	}
+	held := r.held
+	r.held = nil
+	for i, s := range held {
+		if err := r.chat.Steer(r.active.ctx, s.id, s.message); err != nil {
+			r.held = append(r.held, held[i:]...)
+			return
+		}
+		r.steers = append(r.steers, s)
+	}
 }
 
 // withdrawSteer takes back a steered message, which fails once the agent
@@ -530,8 +637,7 @@ func (r *chatRunner) withdrawSteer(id string) error {
 			return nil
 		}
 	}
-	// Never steered: queued, or already read.
-	return nil
+	return errSteerHandedIn
 }
 
 // newTurnID names a turn the host starts.

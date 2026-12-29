@@ -2,13 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"go/ast"
 	"go/constant"
+	"go/parser"
+	"go/token"
 	"go/types"
 	"reflect"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -20,6 +24,24 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/mcpcatalog"
 )
+
+// Omitting NeedSyntax loads pkg.Types from export data instead of
+// source-checking every builtin tool package.
+var loadBuiltinPackages = sync.OnceValues(func() ([]*packages.Package, error) {
+	pkgs, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedTypes,
+	}, "github.com/docker/docker-agent/pkg/tools/builtin/...")
+	if err != nil {
+		return nil, err
+	}
+	var errs []error
+	for _, pkg := range pkgs {
+		for _, e := range pkg.Errors {
+			errs = append(errs, e)
+		}
+	}
+	return pkgs, errors.Join(errs...)
+})
 
 func collected(t *testing.T) []toolsetInfo {
 	t.Helper()
@@ -142,7 +164,7 @@ func TestEveryBuiltinToolNameIsGenerated(t *testing.T) {
 	// The structured output tool takes the agent's own schema.
 	dynamic := map[string]bool{"github.com/docker/docker-agent/pkg/tools/builtin/structuredoutput.ToolName": true}
 
-	pkgs, err := packages.Load(&packages.Config{Mode: loadMode}, "github.com/docker/docker-agent/pkg/tools/builtin/...")
+	pkgs, err := loadBuiltinPackages()
 	require.NoError(t, err)
 
 	var generatedNames []string
@@ -211,14 +233,23 @@ func TestMCPCatalogExtrasMatchToolset(t *testing.T) {
 	t.Parallel()
 
 	const pkgPath = "github.com/docker/docker-agent/pkg/tools/builtin/mcpcatalog"
-	pkgs, err := packages.Load(&packages.Config{Mode: loadMode}, pkgPath)
+	pkgs, err := loadBuiltinPackages()
 	require.NoError(t, err)
-	require.Len(t, pkgs, 1)
-	pkg := pkgs[0]
+	var pkg *packages.Package
+	for _, p := range pkgs {
+		if p.PkgPath == pkgPath {
+			pkg = p
+			break
+		}
+	}
+	require.NotNil(t, pkg)
 
+	fset := token.NewFileSet()
 	// Tool name -> name of the type its Parameters are built from.
 	declared := map[string]string{}
-	for _, file := range pkg.Syntax {
+	for _, path := range pkg.GoFiles {
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		require.NoError(t, err)
 		ast.Inspect(file, func(n ast.Node) bool {
 			lit, ok := n.(*ast.CompositeLit)
 			if !ok {

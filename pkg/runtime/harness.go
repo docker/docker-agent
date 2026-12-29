@@ -23,7 +23,7 @@ import (
 )
 
 func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Session, a *agent.Agent, pendingPrompt *session.Message, events EventSink) string {
-	if r.isolatedWorktree {
+	if r.delegation.isolatedWorktree {
 		r.emitError(ctx, sess, ErrorCodeModelError, "external harness agents do not support isolated background worktrees", events)
 		return turnEndReasonError
 	}
@@ -34,7 +34,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	if err != nil {
 		msg := fmt.Sprintf("failed to configure harness: %v", err)
 		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
-		r.notifyError(ctx, a, sess.ID, msg)
+		r.hooks.notifyError(ctx, a, sess.ID, msg)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "harness configuration error")
 		return turnEndReasonError
@@ -53,14 +53,14 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 		if ctx.Err() != nil && endReason == turnEndReasonNormal {
 			endReason = turnEndReasonCanceled
 		}
-		r.executeTurnEndHooks(context.WithoutCancel(ctx), sess, a, endReason, events)
+		r.hooks.turnEnd(context.WithoutCancel(ctx), sess, a, endReason, events)
 	}()
 
 	// Harnesses accept one user prompt; run lifecycle hooks but do not forward injected instructions.
-	r.executeTurnStartHooks(ctx, sess, a, events)
+	r.hooks.turnStart(ctx, sess, a, events)
 	harnessSessionID := harnessSessionIDFor(sess, a)
 	messages := harnessInputMessages(sess, harnessSessionID)
-	stop, msg, rewritten := r.executeBeforeLLMCallHooks(ctx, sess, a, modelID, 1, messages)
+	stop, msg, rewritten := r.hooks.beforeLLMCall(ctx, sess, a, modelID, 1, messages)
 	if stop {
 		slog.WarnContext(ctx, "before_llm_call hook signalled run termination",
 			"agent", a.Name(), "session_id", sess.ID, "reason", msg)
@@ -83,7 +83,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	if prompt == "" {
 		msg := "cannot run external harness without a user prompt"
 		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
-		r.notifyError(ctx, a, sess.ID, msg)
+		r.hooks.notifyError(ctx, a, sess.ID, msg)
 		span.SetStatus(codes.Error, "harness prompt is empty")
 		endReason = turnEndReasonError
 		return endReason
@@ -218,7 +218,7 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 		msg := fmt.Sprintf("harness %s failed: %v", provider.Name(), err)
 		completeRemainingToolCalls(tools.ResultError(msg))
 		r.emitError(ctx, sess, ErrorCodeModelError, msg, events)
-		r.notifyError(ctx, a, sess.ID, msg)
+		r.hooks.notifyError(ctx, a, sess.ID, msg)
 		span.RecordError(err)
 		span.SetStatus(codes.Error, "harness run error")
 		endReason = turnEndReasonError
@@ -245,9 +245,9 @@ func (r *LocalRuntime) runHarnessAgent(ctx context.Context, sess *session.Sessio
 	if cost != 0 {
 		reportedCost = &cost
 	}
-	r.executeAfterLLMCallHooks(ctx, sess, a, modelID, content, usage, reportedCost)
+	r.hooks.afterLLMCall(ctx, sess, a, modelID, content, usage, reportedCost)
 	r.recordHarnessAssistantMessage(ctx, sess, a, draft, content, reasoning.String(), messageID, modelID, usage, reportedCost, events)
-	r.executeStopHooks(ctx, sess, a, content, events)
+	r.hooks.stop(ctx, sess, a, content, events)
 
 	span.SetAttributes(attribute.Int("content.length", len(content)))
 	span.SetStatus(codes.Ok, "harness completed")

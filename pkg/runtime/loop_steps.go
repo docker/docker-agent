@@ -152,7 +152,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 
 func (sr *streamRun) beginRun(ctx context.Context) (context.Context, runPrompt, bool) {
 	if sr.starting {
-		sr.route = sr.r.startRouting(ctx, sr.sess)
+		sr.route = sr.r.routing.start(ctx, sr.sess)
 	} else {
 		sr.route = sr.resume.State.Route
 	}
@@ -185,14 +185,14 @@ func (sr *streamRun) beginRun(ctx context.Context) (context.Context, runPrompt, 
 	var stop *routeStop
 	switch {
 	case sr.route == nil:
-		stop = sr.r.routingUnsupported(sr.route, sr.agent)
+		stop = sr.r.routing.unsupported(sr.route, sr.agent)
 	case sr.starting:
 		// The prompt precedes any route taken by a before_agent_run hook.
 		sr.emitPrompt(ctx, prompt)
-		sr.agent, stop = sr.r.activateAgent(ctx, sr.sess, sr.agent, sr.route, sr.sink)
+		sr.agent, stop = sr.r.routing.activateAgent(ctx, sr.sess, sr.agent, sr.route, sr.sink)
 	}
 	if stop != nil {
-		sr.streamReason = sr.r.stopRouting(ctx, sr.sess, sr.agent, stop, sr.sink)
+		sr.streamReason = sr.r.routing.stop(ctx, sr.sess, sr.agent, stop, sr.sink)
 		return ctx, prompt, false
 	}
 
@@ -222,12 +222,12 @@ func (sr *streamRun) emitPrompt(ctx context.Context, prompt runPrompt) {
 func (sr *streamRun) initLoopState(ctx context.Context) {
 	sr.ls = &loopState{
 		idleRetry:  sr.liveEntry.idleRetry,
-		compaction: newCompactionController(sr.r, sr.sess, sr.sink, userconfig.Get()),
+		compaction: newCompactionController(&sr.r.compaction, sr.sess, sr.sink, userconfig.Get()),
 	}
 	if sr.starting {
 		// session_start fires once per run; its AdditionalContext rides as
 		// transient extras rather than entering the visible transcript.
-		sessionStart := sr.r.executeSessionStartHooks(ctx, sr.sess, sr.agent, sr.sink)
+		sessionStart := sr.r.hooks.sessionStart(ctx, sr.sess, sr.agent, sr.sink)
 		sr.ls.runState = runState{
 			MaxIterations:          sr.sess.MaxIterations,
 			SessionStartMsgs:       sessionStart.messages,
@@ -309,7 +309,7 @@ func (sr *streamRun) startStream(ctx context.Context, prompt runPrompt) (done bo
 	}
 	if prompt.msg.Role == chat.MessageRoleUser {
 		text, attached := promptText(prompt.msg.Content, prompt.msg.MultiContent)
-		stop, msg, ctxMsgs := sr.r.executeUserPromptSubmitHooks(promptHookContext(ctx, attached), sr.sess, sr.agent, text, sr.sink)
+		stop, msg, ctxMsgs := sr.r.hooks.userPromptSubmit(promptHookContext(ctx, attached), sr.sess, sr.agent, text, sr.sink)
 		if stop {
 			slog.WarnContext(ctx, "user_prompt_submit hook signalled run termination",
 				"agent", sr.agent.Name(), "session_id", sr.sess.ID, "reason", msg)
@@ -334,10 +334,10 @@ func (sr *streamRun) startStream(ctx context.Context, prompt runPrompt) (done bo
 		if sr.ls.Route == nil {
 			return true
 		}
-		outcome, stop := sr.r.routeCompletion(ctx, sr.sess, sr.agent, sr.sess.GetLastAssistantMessageContent(), sr.ls, sr.sink)
+		outcome, stop := sr.r.routing.routeCompletion(ctx, sr.sess, sr.agent, sr.sess.GetLastAssistantMessageContent(), sr.ls, sr.sink)
 		switch outcome {
 		case routeStopped:
-			sr.streamReason = sr.r.stopRouting(ctx, sr.sess, sr.agent, stop, sr.sink)
+			sr.streamReason = sr.r.routing.stop(ctx, sr.sess, sr.agent, stop, sr.sink)
 			return true
 		case routeFinished:
 			return true
@@ -376,7 +376,7 @@ func (sr *streamRun) runIteration(ctx context.Context) bool {
 		return false
 	}
 	if entering {
-		sr.r.runQueuedCompaction(iterCtx, sr.liveEntry)
+		sr.r.liveSessions.runQueuedCompaction(iterCtx, sr.liveEntry, sr.r.compaction.runLiveRequest)
 	}
 
 	iterCtx, agentTools, ok := sr.prepareIterationAgent(iterCtx, entering)
@@ -420,13 +420,13 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 	case !entering:
 		a = sr.r.turnAgent(sr.sess, sr.resume)
 	case sr.ls.Route != nil:
-		a, stop = sr.r.activateAgent(ctx, sr.sess, a, sr.ls.Route, sr.sink)
+		a, stop = sr.r.routing.activateAgent(ctx, sr.sess, a, sr.ls.Route, sr.sink)
 	default:
-		stop = sr.r.routingUnsupported(sr.ls.Route, a)
+		stop = sr.r.routing.unsupported(sr.ls.Route, a)
 	}
 	sr.agent = a
 	if stop != nil {
-		sr.streamReason = sr.r.stopRouting(ctx, sr.sess, a, stop, sr.sink)
+		sr.streamReason = sr.r.routing.stop(ctx, sr.sess, a, stop, sr.sink)
 		return ctx, nil, false
 	}
 	ctx = sr.ar.enter(ctx, a)
@@ -515,7 +515,7 @@ func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, m
 	}
 	// m is kept for per-turn cost computation; effectiveContextLimit caps the
 	// primary window to a dedicated compaction model's window when configured (#3241).
-	contextLimit := sr.r.effectiveContextLimit(ctx, sr.agent, sr.r.resolveContextLimit(ctx, model, modelID))
+	contextLimit := sr.r.compaction.effectiveContextLimit(ctx, sr.agent, sr.r.compaction.resolveContextLimit(ctx, model, modelID))
 	return model, modelID, m, contextLimit
 }
 
@@ -607,7 +607,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 	events.Emit(MaxIterationsReached(runtimeMaxIterations))
 
 	maxIterMsg := fmt.Sprintf("Maximum iterations reached (%d)", runtimeMaxIterations)
-	r.notifyMaxIterations(ctx, a, sess.ID, maxIterMsg)
+	r.hooks.notifyMaxIterations(ctx, a, sess.ID, maxIterMsg)
 
 	stopMsg := fmt.Sprintf(
 		"Execution stopped after reaching the configured max_iterations limit (%d).",
@@ -643,7 +643,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 
 	// Only now is the runtime actually waiting for the user; the
 	// non-interactive auto-stop above never is (#4004).
-	r.executeOnUserInputHooks(ctx, a, sess.ID, "max iterations reached")
+	r.hooks.onUserInput(ctx, a, sess.ID, "max iterations reached")
 
 	// Wait for user decision (resume / reject)
 	select {
@@ -651,7 +651,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 		if req.Type == ResumeTypeApprove {
 			slog.DebugContext(ctx, "User chose to continue after max iterations", "agent", a.Name())
 			newMax := iteration + 10
-			r.executeOnSessionResumeHooks(ctx, a, sess.ID, runtimeMaxIterations, newMax)
+			r.hooks.onSessionResume(ctx, a, sess.ID, runtimeMaxIterations, newMax)
 			return newMax, iterationContinue
 		}
 		slog.DebugContext(ctx, "User rejected continuation", "agent", a.Name())
@@ -719,7 +719,7 @@ func (r *LocalRuntime) handleStreamError(
 	// loop when compaction cannot reduce the context enough.
 	// A request or attachment that is too large is not compacted: the summary
 	// request would contain it too, and be refused as well.
-	if modelerrors.OverflowKindOf(err) == modelerrors.OverflowKindTokens && r.sessionCompactionEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
+	if modelerrors.OverflowKindOf(err) == modelerrors.OverflowKindTokens && r.compaction.isEnabled(a) && *overflowCompactions < r.maxOverflowCompactions {
 		*overflowCompactions++
 		inputTokens, outputTokens := sess.Usage()
 		slog.WarnContext(ctx, "Context window overflow detected, attempting auto-compaction",
@@ -734,7 +734,7 @@ func (r *LocalRuntime) handleStreamError(
 			"The conversation has exceeded the model's context window. Automatically compacting the conversation history...",
 			a.Name(),
 		))
-		if err := r.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
+		if err := r.compaction.compactWithReason(ctx, sess, "", compactionReasonOverflow, events); err != nil {
 			r.emitError(ctx, sess, "", err.Error(), events)
 			return streamErrorFatal
 		}
@@ -747,7 +747,7 @@ func (r *LocalRuntime) handleStreamError(
 	r.telemetry.RecordError(ctx, err.Error())
 	errMsg := modelerrors.FormatError(err)
 	r.emitError(ctx, sess, classifyErrorCode(err), errMsg, events)
-	r.notifyError(ctx, a, sess.ID, errMsg)
+	r.hooks.notifyError(ctx, a, sess.ID, errMsg)
 	return streamErrorFatal
 }
 

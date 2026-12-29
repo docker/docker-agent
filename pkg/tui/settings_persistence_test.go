@@ -349,3 +349,83 @@ func TestSavePreferences_ActiveAgentsOnlyRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, cfg.GetSettings().Layout, "the default (off) filter is not written out")
 }
+
+func TestUIPreferencesFromConfig(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, uiPreferences{
+		layoutSettings: messages.LayoutSettings{
+			SidebarPosition: messages.SidebarRight,
+			SectionSpacing:  messages.SpacingNormal,
+			SidebarInfoMode: messages.InfoModeCompact,
+		},
+		sendMode:       messages.SendModeSteer,
+		interruptMode:  messages.InterruptModeAlways,
+		showBanner:     true,
+		compactWorkLog: false,
+		visibleReplies: messages.VisibleRepliesThree,
+	}, uiPreferencesFromConfig(nil), "nil settings use defaults")
+
+	showBanner := false
+	compactWorkLog := true
+	got := uiPreferencesFromConfig(&userconfig.Settings{
+		Layout: &userconfig.LayoutSettings{
+			SidebarPosition: "left",
+			SectionSpacing:  "relaxed",
+			SidebarInfoMode: "detailed",
+			ShowPlans:       true,
+		},
+		BusySendMode:          "queue",
+		InterruptConfirmation: "double-tap",
+		ShowBanner:            &showBanner,
+		CompactWorkLog:        &compactWorkLog,
+		VisibleReplies:        "5",
+	})
+	assert.Equal(t, uiPreferences{
+		layoutSettings: messages.LayoutSettings{
+			SidebarPosition: messages.SidebarLeft,
+			SectionSpacing:  messages.SpacingRelaxed,
+			SidebarInfoMode: messages.InfoModeDetailed,
+			ShowPlans:       true,
+		},
+		sendMode:       messages.SendModeQueue,
+		interruptMode:  messages.InterruptModeDoubleTap,
+		showBanner:     false,
+		compactWorkLog: true,
+		visibleReplies: messages.VisibleRepliesFive,
+	}, got)
+
+	normalized := uiPreferencesFromConfig(&userconfig.Settings{
+		Layout: &userconfig.LayoutSettings{
+			SidebarPosition: "bogus",
+			SectionSpacing:  "bogus",
+			SidebarInfoMode: "bogus",
+		},
+		BusySendMode:          "bogus",
+		InterruptConfirmation: "bogus",
+		VisibleReplies:        "bogus",
+	})
+	assert.Equal(t, uiPreferences{
+		layoutSettings: messages.LayoutSettings{
+			SidebarPosition: messages.SidebarRight,
+			SectionSpacing:  messages.SpacingNormal,
+			SidebarInfoMode: messages.InfoModeCompact,
+		},
+		sendMode:       messages.SendModeSteer,
+		interruptMode:  messages.InterruptModeAlways,
+		showBanner:     true,
+		compactWorkLog: false,
+		visibleReplies: messages.VisibleRepliesThree,
+	}, normalized, "invalid enum values normalize to defaults")
+}
+
+func TestBannerOptionsSetPreferences(t *testing.T) {
+	t.Parallel()
+
+	m := &appModel{}
+	WithStartupBannerAnimation()(m)
+	WithBannerSnow()(m)
+
+	assert.True(t, m.prefs.startupBannerAnimation)
+	assert.True(t, m.prefs.bannerSnow)
+}

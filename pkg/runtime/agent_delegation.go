@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -20,6 +21,108 @@ import (
 	agenttool "github.com/docker/docker-agent/pkg/tools/builtin/agent"
 	"github.com/docker/docker-agent/pkg/tools/builtin/handoff"
 )
+
+// delegationRunner owns agent delegation (transfer_task, handoff) and detached
+// background agent execution (run_background_agent, derived background
+// runtimes, isolated worktrees, recall handover, and background event dispatch)
+// for a [LocalRuntime]. Its zero value is safe for struct-literal test
+// runtimes.
+type delegationRunner struct {
+	rt *LocalRuntime
+
+	// opts configured the runtime. A background agent's runtime is
+	// configured with them too: see deriveBackground.
+	opts []Opt
+	// parent is the runtime a background runtime runs a task for. Live
+	// sessions, background tasks, questions to the user and /pause are
+	// its parent's.
+	parent           *LocalRuntime
+	isolatedWorktree bool
+	worktreePrompt   worktreePrompt
+	worktreeRoot     string
+
+	bgAgents *agenttool.Handler
+
+	// onBackgroundEvent is called for events surfaced from detached
+	// background work (e.g. background agent tasks). Protected by
+	// backgroundEventMu because background tasks read it from their own
+	// goroutines.
+	backgroundEventMu   sync.RWMutex
+	onBackgroundEvent   func(Event)
+	onBackgroundContext func(context.Context, Event)
+
+	recallRetries recallRetries
+}
+
+func (d *delegationRunner) init(rt *LocalRuntime, opts []Opt) {
+	d.rt = rt
+	d.opts = slices.Clone(opts)
+	d.bgAgents = agenttool.NewHandler(d)
+}
+
+func (d *delegationRunner) registerTools(toolMap map[string]ToolHandlerFunc) {
+	if d.bgAgents == nil {
+		return
+	}
+	d.bgAgents.RegisterHandlers(func(name string, fn func(context.Context, *session.Session, tools.ToolCall) (*tools.ToolCallResult, error)) {
+		toolMap[name] = func(ctx context.Context, sess *session.Session, tc tools.ToolCall, _ EventSink, _ tools.Runtime) (*tools.ToolCallResult, error) {
+			return fn(ctx, sess, tc)
+		}
+	})
+}
+
+func (d *delegationRunner) close() {
+	if d.ownsBackgroundTasks() && d.bgAgents != nil {
+		d.bgAgents.StopAll()
+	}
+	d.recallRetries.close()
+}
+
+func (d *delegationRunner) isBackground() bool {
+	return d.parent != nil
+}
+
+func (d *delegationRunner) hasActiveTasks() bool {
+	return d.bgAgents != nil && d.bgAgents.HasActiveTasks()
+}
+
+func (d *delegationRunner) setEventHandler(handler func(Event)) {
+	d.backgroundEventMu.Lock()
+	defer d.backgroundEventMu.Unlock()
+	d.onBackgroundEvent = handler
+	d.onBackgroundContext = nil
+}
+
+func (d *delegationRunner) setContextualEventHandler(handler func(context.Context, Event)) {
+	d.backgroundEventMu.Lock()
+	defer d.backgroundEventMu.Unlock()
+	d.onBackgroundContext = handler
+	d.onBackgroundEvent = nil
+}
+
+// emitEvent forwards an event from detached background work to the
+// registered handler, if any.
+func (d *delegationRunner) emitEvent(ctx context.Context, event Event) {
+	d.backgroundEventMu.RLock()
+	handler := d.onBackgroundEvent
+	contextual := d.onBackgroundContext
+	d.backgroundEventMu.RUnlock()
+	if contextual != nil {
+		contextual(ctx, event)
+		return
+	}
+	if handler != nil {
+		handler(event)
+	}
+}
+
+// Preserve accounting during cancellation drains, including nested children.
+func (d *delegationRunner) forwardUsage(ctx context.Context, event Event) {
+	switch event.(type) {
+	case *TokenUsageEvent, *EvaluationUsageEvent:
+		d.emitEvent(ctx, event)
+	}
+}
 
 // agentNames returns the names of the given agents.
 func agentNames(agents []*agent.Agent) []string {
@@ -113,7 +216,7 @@ func buildTaskSystemMessage(task, expectedOutput string, attachedFiles []string)
 // implicit user message, agent identity, tool approval, exclusions, etc.
 // It is the data input to [newSubSession]; the orchestration around running
 // such a session (telemetry, current-agent switching, event forwarding)
-// lives in [LocalRuntime.runForwarding] and [LocalRuntime.runCollecting].
+// lives in [delegationRunner.runForwarding] and [delegationRunner.runCollecting].
 type SubSessionConfig struct {
 	// workspace owns the isolated checkout and execution resources, when requested.
 	workspace *backgroundWorktree
@@ -184,7 +287,7 @@ type SubSessionConfig struct {
 }
 
 // delegationRequest bundles a [SubSessionConfig] with the single
-// orchestration knob [LocalRuntime.runForwarding] needs: whether to
+// orchestration knob [delegationRunner.runForwarding] needs: whether to
 // swap the runtime's current agent for the lifetime of the call.
 //
 // Adding a new "spawn a sub-agent" feature is a matter of building one
@@ -331,17 +434,18 @@ func mergeExcludedTools(parent, child []string) []string {
 // transfer, and emits AgentSwitching/AgentInfo for the remaining transfer or
 // the parent session's resolved agent.
 //
-// Use as `defer r.swapCurrentAgent(ctx, parent, childSessionID, from, to, evts)()` so the
+// Use as `defer d.swapCurrentAgent(ctx, parent, childSessionID, from, to, evts)()` so the
 // swap takes effect immediately and the restore runs at function exit.
-func (r *LocalRuntime) swapCurrentAgent(ctx context.Context, parent *session.Session, childSessionID string, from, to *agent.Agent, evts EventSink) func() {
+func (d *delegationRunner) swapCurrentAgent(ctx context.Context, parent *session.Session, childSessionID string, from, to *agent.Agent, evts EventSink) func() {
+	r := d.rt
 	evts.Emit(AgentSwitching(true, from.Name(), to.Name()))
-	r.executeOnAgentSwitchHooks(ctx, from, parent.ID, from.Name(), to.Name(), agentSwitchKindTransferTask)
+	r.hooks.onAgentSwitch(ctx, from, parent.ID, from.Name(), to.Name(), agentSwitchKindTransferTask)
 	r.transferEmitMu.Lock()
 	defer r.transferEmitMu.Unlock()
 	token := r.agents.pushTransfer(childSessionID, to.Name())
 	evts.Emit(AgentInfo(to.Name(), agentModelLabel(ctx, to), to.Description(), to.WelcomeMessage()))
 	return func() {
-		r.executeOnAgentSwitchHooks(ctx, from, parent.ID, to.Name(), from.Name(), agentSwitchKindTransferTaskReturn)
+		r.hooks.onAgentSwitch(ctx, from, parent.ID, to.Name(), from.Name(), agentSwitchKindTransferTaskReturn)
 		r.transferEmitMu.Lock()
 		defer r.transferEmitMu.Unlock()
 		restored, remaining := r.agents.popTransfer(token, from.Name())
@@ -379,7 +483,8 @@ func (r *LocalRuntime) swapCurrentAgent(ctx context.Context, parent *session.Ses
 // swapping the current agent (when foreground or an active transfer),
 // resolving the child agent, building the sub-session, driving RunStream,
 // and recording the sub-session on the parent.
-func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Session, callerAgent *agent.Agent, evts EventSink, req delegationRequest) (*tools.ToolCallResult, error) {
+func (d *delegationRunner) runForwarding(ctx context.Context, parent *session.Session, callerAgent *agent.Agent, evts EventSink, req delegationRequest) (*tools.ToolCallResult, error) {
+	r := d.rt
 	span := trace.SpanFromContext(ctx)
 
 	// Retain the requesting agent for completion hooks, even if routing changed during preparation.
@@ -402,11 +507,11 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 		}
 	}
 
-	req.worktreePrompt = r.worktreePrompt
+	req.worktreePrompt = d.worktreePrompt
 	s := newSubSession(parent, req.SubSessionConfig, child)
 
 	if switchCurrent {
-		defer r.swapCurrentAgent(ctx, parent, s.ID, callerAgent, child, evts)()
+		defer d.swapCurrentAgent(ctx, parent, s.ID, callerAgent, child, evts)()
 	}
 
 	// subagent_stop fires after the child's stream has fully drained,
@@ -415,7 +520,7 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 	// failure. On failure, stop_response carries any assistant content the
 	// child produced before stopping; an empty value means no content existed.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
+		r.hooks.subagentStop(ctx, parent, s, callerAgent, req.AgentName, s.GetLastAssistantMessageContent())
 	}()
 
 	idleRetryPolicy := defaultIdleStreamRetryPolicy()
@@ -471,13 +576,14 @@ func (r *LocalRuntime) runForwarding(ctx context.Context, parent *session.Sessio
 // Unlike runForwarding it does not emit AgentSwitching/AgentInfo events:
 // callers like background agents PinAgent the child session so the
 // runtime never mutates the shared currentAgent state.
-func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
+func (d *delegationRunner) runCollecting(ctx context.Context, executionRuntime *LocalRuntime, parent *session.Session, cfg SubSessionConfig, onContent func(string)) *agenttool.RunResult {
+	r := d.rt
 	ctx = withBackgroundAgent(ctx)
 	var s *session.Session
 	defer func() {
 		closeBackgroundRuntime(ctx, executionRuntime, cfg.workspace != nil)
 		if s != nil {
-			r.emitBackgroundEvent(context.WithoutCancel(ctx), BackgroundAgentStatus(s.ID, cfg.AgentName, false))
+			d.emitEvent(context.WithoutCancel(ctx), BackgroundAgentStatus(s.ID, cfg.AgentName, false))
 		}
 	}()
 	// The caller resolves from the parent session, not the shared current
@@ -496,7 +602,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	}
 
 	s = newSubSession(parent, cfg, child)
-	r.emitBackgroundEvent(ctx, BackgroundAgentStatus(s.ID, cfg.AgentName, true))
+	d.emitEvent(ctx, BackgroundAgentStatus(s.ID, cfg.AgentName, true))
 
 	// subagent_stop fires after the background sub-session has fully
 	// drained — success or failure. The caller agent (whoever dispatched
@@ -504,13 +610,13 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	// the hook fires even when an ErrorEvent or ctx cancellation breaks
 	// us out of the loop.
 	defer func() {
-		r.executeSubagentStopHooks(ctx, parent, s, callerAgent, cfg.AgentName, s.GetLastAssistantMessageContent())
+		r.hooks.subagentStop(ctx, parent, s, callerAgent, cfg.AgentName, s.GetLastAssistantMessageContent())
 	}()
 
 	var errMsg string
 	events := executionRuntime.RunStream(ctx, s)
 	for event := range events {
-		r.forwardBackgroundUsage(ctx, event)
+		d.forwardUsage(ctx, event)
 		if ctx.Err() != nil {
 			break
 		}
@@ -548,7 +654,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 	// Drain remaining events so the RunStream goroutine can complete and
 	// close the channel without blocking on a full buffer.
 	for event := range events {
-		r.forwardBackgroundUsage(ctx, event)
+		d.forwardUsage(ctx, event)
 	}
 
 	// Emit one authoritative final snapshot before the child
@@ -567,7 +673,7 @@ func (r *LocalRuntime) runCollecting(ctx context.Context, executionRuntime *Loca
 		// cancelled task.
 		finalUsage.ContextLimit = r.contextLimitForAgentModel(usageCtx, child, r.getEffectiveModelID(usageCtx, child))
 		finalUsage.CompactionThreshold = child.CompactionTrigger().EffectiveFraction(finalUsage.ContextLimit)
-		r.emitBackgroundEvent(ctx, NewTokenUsageEvent(s.ID, cfg.AgentName, finalUsage))
+		d.emitEvent(ctx, NewTokenUsageEvent(s.ID, cfg.AgentName, finalUsage))
 	}
 
 	// Persist the sub-session unconditionally — the partial transcript is
@@ -640,11 +746,11 @@ func backgroundAuthRequiredNote(child *agent.Agent) string {
 // dispatched from a detached background task is validated against the
 // actual caller, not whatever the concurrent foreground loop's shared
 // current agent points at (#3886).
-func (r *LocalRuntime) SubAgentNames(sess *session.Session) []string {
+func (d *delegationRunner) SubAgentNames(sess *session.Session) []string {
 	if sess == nil {
 		return nil
 	}
-	a := r.resolveSessionAgent(sess)
+	a := d.rt.resolveSessionAgent(sess)
 	if a == nil {
 		return nil
 	}
@@ -655,8 +761,8 @@ func (r *LocalRuntime) SubAgentNames(sess *session.Session) []string {
 // shared current-agent resolver, kept so the Runner contract stays
 // source-compatible; HandleRun never takes this path for LocalRuntime
 // because the session-aware SubAgentNames above is preferred.
-func (r *LocalRuntime) CurrentAgentSubAgentNames() []string {
-	a := r.CurrentAgent()
+func (d *delegationRunner) CurrentAgentSubAgentNames() []string {
+	a := d.rt.CurrentAgent()
 	if a == nil {
 		return nil
 	}
@@ -670,11 +776,12 @@ func (r *LocalRuntime) CurrentAgentSubAgentNames() []string {
 // present to respond to interactive approval prompts during async execution.
 // Tool calls that result in an "Ask" outcome will be auto-denied by the dispatcher
 // due to the non-interactive context.
-func (r *LocalRuntime) RunAgent(ctx context.Context, params agenttool.RunParams) *agenttool.RunResult {
+func (d *delegationRunner) RunAgent(ctx context.Context, params agenttool.RunParams) *agenttool.RunResult {
+	r := d.rt
 	// Caller identity must come from the parent session, not the shared
 	// current agent: nested background delegation runs on pinned sessions
 	// whose agent can differ from whatever the foreground loop points at.
-	if r.isolatedWorktree {
+	if d.isolatedWorktree {
 		return &agenttool.RunResult{ErrMsg: "nested background agents are not supported inside an isolated worktree; dispatch sibling worktree tasks from the top-level agent or use transfer_task"}
 	}
 	caller := r.resolveSessionAgent(params.ParentSession)
@@ -700,28 +807,44 @@ func (r *LocalRuntime) RunAgent(ctx context.Context, params agenttool.RunParams)
 	var executionRuntime *LocalRuntime
 	var err error
 	if params.Worktree {
-		cfg.workspace, executionRuntime, err = r.prepareBackgroundWorktree(ctx, params)
+		cfg.workspace, executionRuntime, err = d.prepareBackgroundWorktree(ctx, params)
 	} else {
-		executionRuntime, err = r.deriveBackground(ctx, r.team, params.AgentName, withParentBackgroundTasks())
+		executionRuntime, err = d.deriveBackground(ctx, r.team, params.AgentName, withParentBackgroundTasks())
 	}
 	if err != nil {
 		return &agenttool.RunResult{ErrMsg: err.Error()}
 	}
-	return r.runCollecting(ctx, executionRuntime, params.ParentSession, cfg, params.OnContent)
+	return d.runCollecting(ctx, executionRuntime, params.ParentSession, cfg, params.OnContent)
+}
+
+// SubAgentNames implements agenttool.SessionSubAgentResolver.
+func (r *LocalRuntime) SubAgentNames(sess *session.Session) []string {
+	return r.delegation.SubAgentNames(sess)
+}
+
+// CurrentAgentSubAgentNames implements agenttool.Runner.
+func (r *LocalRuntime) CurrentAgentSubAgentNames() []string {
+	return r.delegation.CurrentAgentSubAgentNames()
+}
+
+// RunAgent implements agenttool.Runner.
+func (r *LocalRuntime) RunAgent(ctx context.Context, params agenttool.RunParams) *agenttool.RunResult {
+	return r.delegation.RunAgent(ctx, params)
 }
 
 // transferAttributes describes a transfer attempt on its execute_tool span.
 // The target is model input, which may hold conversation text: it is named
 // only when it is one of the team's agents.
-func (r *LocalRuntime) transferAttributes(mode, target string) []attribute.KeyValue {
+func (d *delegationRunner) transferAttributes(mode, target string) []attribute.KeyValue {
 	attrs := []attribute.KeyValue{attribute.String(genai.AttrTransferMode, mode)}
-	if a, err := r.team.Agent(target); err == nil {
+	if a, err := d.rt.team.Agent(target); err == nil {
 		attrs = append(attrs, attribute.String(genai.AttrTransferTargetName, a.Name()))
 	}
 	return attrs
 }
 
-func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, evts EventSink, a *agent.Agent) (*tools.ToolCallResult, error) {
+func (d *delegationRunner) handleTaskTransfer(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, evts EventSink, a *agent.Agent) (*tools.ToolCallResult, error) {
+	r := d.rt
 	var params struct {
 		Agent          string `json:"agent"`
 		Task           string `json:"task"`
@@ -739,7 +862,7 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 	// its execute_tool span, with no span of its own; the target's run is
 	// the invoke_agent span of the sub-session. The mode and a known target
 	// describe a refused transfer too.
-	r.toolSpan(ctx).SetAttributes(r.transferAttributes(genai.TransferModeReturnToCaller, params.Agent)...)
+	r.toolSpan(ctx).SetAttributes(d.transferAttributes(genai.TransferModeReturnToCaller, params.Agent)...)
 
 	if errResult := validateAgentInList(a.Name(), params.Agent, "transfer task to", "sub-agents list", a.SubAgents()); errResult != nil {
 		return errResult, nil
@@ -768,22 +891,25 @@ func (r *LocalRuntime) handleTaskTransfer(ctx context.Context, sess *session.Ses
 
 	slog.DebugContext(ctx, "Transferring task to agent", "from_agent", a.Name(), "to_agent", params.Agent, "task", params.Task)
 
-	return r.runForwarding(ctx, sess, a, evts, delegationRequest{
-		Task:                 params.Task,
-		ExpectedOutput:       params.ExpectedOutput,
-		AgentName:            params.Agent,
-		Title:                "Transferred task",
-		ToolsApproved:        sess.IsToolsApproved(),
-		SafetyPolicy:         sess.GetSafetyPolicy(),
-		Permissions:          sess.ClonePermissions(),
-		NonInteractive:       sess.NonInteractive,
-		DelegationLineage:    childLineage,
+	return d.runForwarding(ctx, sess, a, evts, delegationRequest{
+		SubSessionConfig: SubSessionConfig{
+			Task:              params.Task,
+			ExpectedOutput:    params.ExpectedOutput,
+			AgentName:         params.Agent,
+			Title:             "Transferred task",
+			ToolsApproved:     sess.IsToolsApproved(),
+			SafetyPolicy:      sess.GetSafetyPolicy(),
+			Permissions:       sess.ClonePermissions(),
+			NonInteractive:    sess.NonInteractive,
+			DelegationLineage: childLineage,
+		},
 		SwitchCurrentAgent:   true,
 		directNativeTransfer: true,
 	})
 }
 
-func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, evts EventSink, currentAgent *agent.Agent) (*tools.ToolCallResult, error) {
+func (d *delegationRunner) handleHandoff(ctx context.Context, sess *session.Session, toolCall tools.ToolCall, evts EventSink, currentAgent *agent.Agent) (*tools.ToolCallResult, error) {
+	r := d.rt
 	var params handoff.Args
 	if err := tools.UnmarshalToolArguments(ctx, toolCall, &params); err != nil {
 		return nil, fmt.Errorf("invalid arguments: %w", err)
@@ -794,7 +920,7 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 	// A handoff swaps the agent in place: the tool span carries the
 	// transfer, refused or not, and the loop opens the target's invoke_agent
 	// span on the next turn.
-	r.toolSpan(ctx).SetAttributes(r.transferAttributes(genai.TransferModePassControl, params.Agent)...)
+	r.toolSpan(ctx).SetAttributes(d.transferAttributes(genai.TransferModePassControl, params.Agent)...)
 
 	if sess.AgentName != "" && !sess.AllowsAgentHandoffs() {
 		return tools.ResultError("handoffs are disabled for this pinned session"), nil
@@ -815,8 +941,8 @@ func (r *LocalRuntime) handleHandoff(ctx context.Context, sess *session.Session,
 		attribute.String("cagent.delegation.kind", "handoff"),
 	)
 
-	r.executeOnAgentSwitchHooks(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
-	r.switchSessionAgent(ctx, sess, next, evts)
+	r.hooks.onAgentSwitch(ctx, currentAgent, sess.ID, ca, next.Name(), agentSwitchKindHandoff)
+	r.routing.switchSessionAgent(ctx, sess, next, evts)
 	handoffMessage := "The agent " + ca + " handed off the conversation to you. " +
 		"Your available handoff agents and tools are specified in the system messages that follow. " +
 		"Only use those capabilities - do not attempt to use tools or hand off to agents that you see " +
@@ -836,12 +962,4 @@ func forcedHandoffNote(from string) string {
 		"available to different agents with different capabilities. Look at the conversation history " +
 		"for context, continue the work from where the previous agent stopped, and complete your " +
 		"part of the task."
-}
-
-// Preserve accounting during cancellation drains, including nested children.
-func (r *LocalRuntime) forwardBackgroundUsage(ctx context.Context, event Event) {
-	switch event.(type) {
-	case *TokenUsageEvent, *EvaluationUsageEvent:
-		r.emitBackgroundEvent(ctx, event)
-	}
 }

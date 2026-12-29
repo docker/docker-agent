@@ -121,7 +121,7 @@ func (r *LocalRuntime) runSkillFork(ctx context.Context, sess *session.Session, 
 	// runtime's currentAgent stays put and the delegation lineage is
 	// inherited unchanged (no DelegationLineage: not a delegation edge).
 	// Pin the child so a concurrent agent switch cannot change which agent consumes the skill.
-	return r.runForwarding(ctx, sess, caller, evts, delegationRequest{
+	return r.delegation.runForwarding(ctx, sess, caller, evts, delegationRequest{
 		Task:                prepared.Task,
 		SystemMessage:       skills.BuildSkillSystemMessage(prepared, sess.AttachedFilesSnapshot()),
 		ImplicitUserMessage: skills.BuildSkillUserMessage(prepared),

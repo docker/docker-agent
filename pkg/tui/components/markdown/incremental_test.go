@@ -72,6 +72,7 @@ func TestIncrementalRenderedPartsMatchJoinedOutputAtEveryStep(t *testing.T) {
 // final output matches a single full render. This is the correctness contract
 // the optimization must preserve.
 func TestIncrementalRendererScalingBound(t *testing.T) {
+	t.Parallel()
 	const chunk = "Paragraph with **markdown**, Unicode λ界, and `code`.\n\n"
 	for _, target := range []int{1 << 10, 10 << 10, 50 << 10, 100 << 10, 200 << 10} {
 		r := NewIncrementalRenderer(100)
@@ -91,10 +92,65 @@ func TestIncrementalRendererScalingBound(t *testing.T) {
 	}
 }
 
+// splitStreamingChunksForEquivalence splits content into 2-5 byte chunks
+// outside fenced code blocks and across the opening/closing edges of each
+// fence (first 2 and last 2 lines), while grouping interior lines of long
+// fenced blocks into 3-line chunks so equivalence tests exercise every
+// boundary transition without re-lexing identical code bodies hundreds of times.
+func splitStreamingChunksForEquivalence(content string) []string {
+	lines := strings.SplitAfter(content, "\n")
+	inFence, _ := classifyFenceLines(content)
+
+	var chunks []string
+	var prose strings.Builder
+	flushProse := func() {
+		if prose.Len() > 0 {
+			chunks = append(chunks, splitIntoStreamingChunks(prose.String())...)
+			prose.Reset()
+		}
+	}
+
+	for i := 0; i < len(lines); {
+		if !inFenceAt(inFence, i) {
+			prose.WriteString(lines[i])
+			i++
+			continue
+		}
+		j := i
+		for j < len(lines) && inFenceAt(inFence, j) {
+			j++
+		}
+		// Keep opening fence + 2 lines and last 2 lines + closing fence at
+		// token granularity; group only deep interior code lines.
+		const edgeLines = 3
+		if j-i <= 2*edgeLines {
+			for k := i; k < j; k++ {
+				prose.WriteString(lines[k])
+			}
+			i = j
+			continue
+		}
+		for k := i; k < i+edgeLines; k++ {
+			prose.WriteString(lines[k])
+		}
+		flushProse()
+		for k := i + edgeLines; k < j-edgeLines; k += 3 {
+			end := min(k+3, j-edgeLines)
+			chunks = append(chunks, strings.Join(lines[k:end], ""))
+		}
+		for k := j - edgeLines; k < j; k++ {
+			prose.WriteString(lines[k])
+		}
+		i = j
+	}
+	flushProse()
+	return chunks
+}
+
 func TestIncrementalRendererMatchesFullRender(t *testing.T) {
 	t.Parallel()
 
-	chunks := splitIntoStreamingChunks(streamingBenchmarkContent)
+	chunks := splitStreamingChunksForEquivalence(streamingBenchmarkContent)
 
 	full := NewFastRenderer(80)
 	expected, err := full.Render(streamingBenchmarkContent)
@@ -119,7 +175,7 @@ func TestIncrementalRendererMatchesFullRender(t *testing.T) {
 func TestIncrementalRendererMatchesFullRenderForEachStep(t *testing.T) {
 	t.Parallel()
 
-	chunks := splitIntoStreamingChunks(streamingBenchmarkContent)
+	chunks := splitStreamingChunksForEquivalence(streamingBenchmarkContent)
 
 	full := NewFastRenderer(80)
 	inc := NewIncrementalRenderer(80)

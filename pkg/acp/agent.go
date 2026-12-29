@@ -3,6 +3,7 @@ package acp
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -40,6 +41,7 @@ type Agent struct {
 	clientFS          acp.FileSystemCapabilities
 	clientTerminal    bool
 	clientElicitation acp.ElicitationCapabilities
+	clientNotices     bool
 	elicitationConn   *acp.AgentSideConnection
 	team              *team.Team // Initialization validation only; sessions load their own teams.
 	loadTeam          func(context.Context, string) (*teamloader.LoadResult, error)
@@ -378,6 +380,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 	if caps := params.ClientCapabilities.Elicitation; caps != nil {
 		a.clientElicitation = *caps
 	}
+	a.clientNotices = params.ClientCapabilities.Session != nil && params.ClientCapabilities.Session.Notices != nil
 	a.initialized = true
 	a.authBlocked = err != nil
 	if loadResult != nil {
@@ -414,7 +417,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 				Sse:  true,
 			},
 		},
-		Meta: map[string]any{steeringCapabilityKey: map[string]any{"supported": true}},
+		Meta: acp.Meta{steeringCapabilityKey: json.RawMessage(`{"supported":true}`)},
 	}, nil
 }
 
@@ -493,7 +496,8 @@ func (a *Agent) newRuntime(ctx context.Context, sessionID, workingDir string, se
 }
 
 // registerSessionIfAbsent transfers ownership only if this session wins registration.
-func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle) (*Session, bool, error) {
+// Only the winner's opts are applied: the loser may hold the same session object.
+func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, lifecycle *sessionLifecycle, opts ...session.Opt) (*Session, bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.stopped {
@@ -513,6 +517,9 @@ func (a *Agent) registerSessionIfAbsent(ctx context.Context, acpSess *Session, l
 	}
 	if existing, ok := a.sessions[acpSess.id]; ok {
 		return existing, false, nil
+	}
+	for _, opt := range opts {
+		opt(acpSess.sess)
 	}
 	a.sessions[acpSess.id] = acpSess
 	a.owned[acpSess] = struct{}{}
@@ -570,10 +577,7 @@ func (a *Agent) NewSession(ctx context.Context, params acp.NewSessionRequest) (_
 	if err := ctx.Err(); err != nil {
 		return acp.NewSessionResponse{}, err
 	}
-	sess.MaxIterations = defaultAgent.MaxIterations()
-	sess.MaxConsecutiveToolCalls = defaultAgent.MaxConsecutiveToolCalls()
-	sess.MaxOldToolCallTokens = defaultAgent.MaxOldToolCallTokens()
-	sess.MaxToolResultTokens = defaultAgent.MaxToolResultTokens()
+	session.WithAgentLimits(defaultAgent)(sess)
 	sess.SetTitle("ACP Session " + sess.ID)
 
 	if err := a.sessionStore.AddSession(ctx, sess); err != nil {
@@ -654,7 +658,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
-	additionalDirs, err := resolveAdditionalDirectories(params.AdditionalDirectories)
+	additionalDirs, err := validateAdditionalDirectories(params.AdditionalDirectories)
 	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
@@ -679,11 +683,12 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}
 		return fmt.Errorf("failed to load session %s: %w", sid, err)
 	}
-	if err := validateResumeWorkingDir(sess.WorkingDir, workingDir); err != nil {
+	resolvedAdditionalDirs, err := resolveResumeWorkspace(sess.WorkingDir, workingDir, additionalDirs)
+	if err != nil {
 		return acp.NewInvalidParams(err.Error())
 	}
 
-	acpSess, _, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
+	acpSess, defaultAgent, err := a.newRuntime(ctx, sid, sess.WorkingDir, servers)
 	stored := false
 	defer func() {
 		if !stored && acpSess != nil {
@@ -714,7 +719,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 	acpSess.id = sid
 	acpSess.sess = sess
 	acpSess.workingDir = sess.WorkingDir
-	acpSess.additionalDirs = additionalDirs
+	acpSess.additionalDirs = resolvedAdditionalDirs
 	var release func()
 	if replay {
 		acpSess.mu.Lock()
@@ -730,7 +735,7 @@ func (a *Agent) reconnectSession(ctx context.Context, params acp.ResumeSessionRe
 		}()
 	}
 	*configuration = acpSess.configuration(ctx)
-	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle)
+	existing, stored, err = a.registerSessionIfAbsent(ctx, acpSess, op.lifecycle, session.WithAgentLimits(defaultAgent))
 	if err != nil {
 		return err
 	}
@@ -888,9 +893,13 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 	}
 
 	a.refreshConfiguration(ctx, acpSess)
-	runCtx, cancel := context.WithCancel(ctx)
-	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var toolCalls toolCallTracker
+	runCtx, cancel := context.WithCancel(context.WithValue(ctx, terminalRefBinderKey{}, &terminalRefBinder{
+		agent:   a,
+		session: acpSess,
+		tracker: &toolCalls,
+	}))
+	eventsChan := acpSess.rt.RunStream(runCtx, acpSess.sess)
 	var messages liveMessages
 	// Cancel before draining; final tool updates must precede the prompt response.
 	defer func() {
@@ -946,13 +955,18 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 				return "", err
 			}
 			rejected, err := a.handleToolCallConfirmation(ctx, acpSess, e, state.id)
-			state.rejected = rejected
+			toolCalls.setRejected(e.AgentName, e.ToolCall.ID, rejected)
 			if err != nil {
 				return "", err
 			}
 
 		case *runtime.ToolCallEvent:
 			if _, err := toolCalls.report(ctx, a, acpSess, e.AgentName, e.ToolCall, e.ToolDefinition, acp.ToolCallStatusInProgress); err != nil {
+				return "", err
+			}
+
+		case *runtime.ToolCallOutputEvent:
+			if err := toolCalls.output(ctx, a, acpSess, e); err != nil {
 				return "", err
 			}
 
@@ -975,7 +989,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.WarningEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(fmt.Sprintf("\nWarning: %s\n", e.Message))); err != nil {
+			if err := a.sendWarning(ctx, acpSess.id, e.Message, fmt.Sprintf("\nWarning: %s\n", e.Message)); err != nil {
 				return "", err
 			}
 
@@ -998,7 +1012,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			if err := a.sendUpdate(ctx, acpSess.id, acp.SessionUpdate{
 				SessionInfoUpdate: &acp.SessionSessionInfoUpdate{
 					SessionUpdate: "session_info_update",
-					Title:         &e.Title,
+					Title:         acp.PatchSet(e.Title),
 				},
 			}); err != nil {
 				return "", err
@@ -1015,9 +1029,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.ModelFallbackEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(
-				fmt.Sprintf("\nModel %s failed, falling back to %s (%s)\n", e.FailedModel, e.FallbackModel, e.Reason),
-			)); err != nil {
+			if err := a.sendModelFallback(ctx, acpSess.id, e); err != nil {
 				return "", err
 			}
 
@@ -1098,9 +1110,9 @@ func (a *Agent) handleMaxIterationsReached(ctx context.Context, acpSess *Session
 		SessionId: acp.SessionId(acpSess.id),
 		ToolCall: acp.ToolCallUpdate{
 			ToolCallId: "max_iterations",
-			Title:      &title,
-			Kind:       acp.Ptr(acp.ToolKindExecute),
-			Status:     acp.Ptr(acp.ToolCallStatusPending),
+			Title:      acp.PatchSet(title),
+			Kind:       acp.PatchSet(acp.ToolKindExecute),
+			Status:     acp.PatchSet(acp.ToolCallStatusPending),
 		},
 		Options: []acp.PermissionOption{
 			{
@@ -1189,7 +1201,7 @@ func (s *Session) pathRoots(fallbackWorkingDir string) (string, []string) {
 		roots = append(roots, workingDir)
 	}
 	roots = append(roots, additionalDirs...)
-	return workingDir, dedupePaths(roots)
+	return workingDir, roots
 }
 
 func dedupePaths(paths []string) []string {
@@ -1236,7 +1248,7 @@ func validateWorkingDir(workingDir string) error {
 	return nil
 }
 
-func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+func validateAdditionalDirectories(dirs []string) ([]string, error) {
 	resolved := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		dir = strings.TrimSpace(dir)
@@ -1254,6 +1266,14 @@ func resolveAdditionalDirectories(dirs []string) ([]string, error) {
 			return nil, fmt.Errorf("invalid additional directory %q: %w", dir, err)
 		}
 		resolved = append(resolved, absDir)
+	}
+	return resolved, nil
+}
+
+func resolveAdditionalDirectories(dirs []string) ([]string, error) {
+	resolved, err := validateAdditionalDirectories(dirs)
+	if err != nil {
+		return nil, err
 	}
 	return dedupePaths(resolved), nil
 }

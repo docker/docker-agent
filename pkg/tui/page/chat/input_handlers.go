@@ -18,7 +18,7 @@ import (
 // handleKeyPress handles keyboard input events for the chat page.
 // Returns the updated model and command. All key presses are handled (forwarded to messages if no match).
 func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar && msg.Key().Code == tea.KeyEscape {
+	if p.sidebarResize.isDragging() && msg.Key().Code == tea.KeyEscape {
 		return p, CancelSidebarDrag(p)
 	}
 	// When editing title, route keypresses to the sidebar
@@ -72,7 +72,7 @@ func (p *chatPage) handleKeyPress(msg tea.KeyPressMsg) (layout.Model, tea.Cmd) {
 
 	case key.Matches(msg, p.keyMap.ToggleSidebar):
 		p.sidebar.ToggleCollapsed()
-		cmd := p.SetSize(p.width, p.height)
+		cmd := p.SetSize(p.layout.width, p.layout.height)
 		return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 	}
 
@@ -127,7 +127,7 @@ func (p *chatPage) handleMouseClick(msg tea.MouseClickMsg) (layout.Model, tea.Cm
 	case TargetSidebarToggle:
 		if msg.Button == tea.MouseLeft {
 			p.sidebar.ToggleCollapsed()
-			cmd := p.SetSize(p.width, p.height)
+			cmd := p.SetSize(p.layout.width, p.layout.height)
 			return p, tea.Batch(cmd, core.CmdHandler(msgtypes.ToggleSidebarMsg{}))
 		}
 
@@ -226,19 +226,13 @@ func (p *chatPage) agentClickCmd(agentName string, button tea.MouseButton, mod t
 
 // handleMouseMotion handles mouse motion events.
 func (p *chatPage) handleMouseMotion(msg tea.MouseMotionMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar {
+	if p.sidebarResize.isDragging() {
 		if msg.Button == tea.MouseNone {
 			return p, CancelSidebarDrag(p)
 		}
-		if msg.Button == tea.MouseLeft {
-			delta := msg.X - p.sidebarDragStartX
-			p.sidebarDragMoved = p.sidebarDragMoved || max(delta, -delta) >= dragThreshold
-			width := max(sidebar.MinWidth, p.sidebarDropWidth(msg.X, p.appliedLayout))
-			if width != p.sidebarDragWidth {
-				p.sidebarDragWidth = width
-				cmd := p.setSize(p.width, p.height, true)
-				return p, cmd
-			}
+		if msg.Button == tea.MouseLeft && p.sidebarResize.dragMotion(msg.X, p.layout.applied, p.sidebar.ClampWidth) {
+			cmd := p.setSize(p.layout.width, p.layout.height, true)
+			return p, cmd
 		}
 		return p, nil
 	}
@@ -276,11 +270,11 @@ func (p *chatPage) handleMouseMotion(msg tea.MouseMotionMsg) (layout.Model, tea.
 // Release is broadcast to all scrollable components so that a scrollbar drag
 // that ends outside the component's bounds still terminates correctly.
 func (p *chatPage) handleMouseRelease(msg tea.MouseReleaseMsg) (layout.Model, tea.Cmd) {
-	if p.isDraggingSidebar {
+	if p.sidebarResize.isDragging() {
 		if msg.Button != tea.MouseLeft && msg.Button != tea.MouseNone {
 			return p, nil
 		}
-		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.appliedLayout))
+		drop := p.finishSidebarDrag(p.sidebarDropWidth(msg.X, p.layout.applied))
 		return p, tea.Batch(drop, p.SetScrollbarPointer(msg.X, msg.Y), p.updateSidebarGrip(msg.X, msg.Y))
 	}
 

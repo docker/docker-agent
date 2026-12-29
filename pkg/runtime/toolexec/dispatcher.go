@@ -1374,6 +1374,13 @@ type callRuntime struct {
 	c *call
 }
 
+func (r callRuntime) AgentName() string {
+	if r.c == nil || r.c.a == nil {
+		return ""
+	}
+	return r.c.a.Name()
+}
+
 func (r callRuntime) EmitOutput(ctx context.Context, output string) {
 	output = r.c.applyToolResponseTransform(ctx, output, false)
 	r.c.em.EmitToolCallOutput(r.c.tc.ID, r.c.tool, output, r.c.a.Name())

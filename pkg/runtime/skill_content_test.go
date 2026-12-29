@@ -285,10 +285,10 @@ func TestSkillGuardUsesAgentThatRequestedTool(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, rt.Close()) })
 			checks := 0
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("switch", func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("switch", func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 				return nil, rt.SetCurrentAgent(ctx, "other")
 			}))
-			require.NoError(t, rt.hooksRegistry.RegisterBuiltin("deny", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+			require.NoError(t, rt.hooks.registry.RegisterBuiltin("deny", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 				checks++
 				assert.Equal(t, "root", in.AgentName)
 				assert.Equal(t, body, in.Skill.Content)

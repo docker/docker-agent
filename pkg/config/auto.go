@@ -270,12 +270,19 @@ func looksLikeEmbeddingModel(modelID string) bool {
 	return strings.Contains(strings.ToLower(modelID), "embed")
 }
 
+const defaultMaxTokens int64 = 32000
+
+// PreferredMaxTokens returns the default output budget for a provider, or nil
+// to leave the limit to its API.
 func PreferredMaxTokens(providerName string) *int64 {
-	var mt int64 = 32000
-	if providerName == "dmr" {
-		mt = 16000
+	if p, ok := catalog.Find(providerName); ok && p.DefaultMaxTokens != nil {
+		if *p.DefaultMaxTokens == 0 {
+			return nil
+		}
+		return new(*p.DefaultMaxTokens)
 	}
-	return &mt
+
+	return new(defaultMaxTokens)
 }
 
 // AutoEmbeddingModelConfigs returns the ordered list of embedding-capable models

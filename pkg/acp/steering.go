@@ -34,7 +34,7 @@ const (
 type steerRequest struct {
 	SessionID string             `json:"sessionId"`
 	Prompt    []acp.ContentBlock `json:"prompt"`
-	Meta      map[string]any     `json:"_meta,omitempty"`
+	Meta      acp.Meta           `json:"_meta,omitempty"`
 }
 
 type steerResponse struct {
@@ -67,7 +67,8 @@ func parseSteerRequest(params json.RawMessage) (steerRequest, string, error) {
 		return steerRequest{}, "", acp.NewInvalidParams(map[string]any{"error": "steer params require a non-empty prompt array"})
 	}
 	var idleBehavior string
-	if steering, ok := req.Meta["steering"].(map[string]any); ok {
+	var steering map[string]any
+	if err := req.Meta.Get("steering", &steering); err == nil {
 		if raw, present := steering["idleBehavior"]; present {
 			value, _ := raw.(string)
 			if value != idleBehaviorPromptRequired {

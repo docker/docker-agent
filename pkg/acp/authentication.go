@@ -14,7 +14,7 @@ import (
 	"github.com/docker/docker-agent/pkg/environment"
 )
 
-const hostCredentialsMethod = "host-credentials"
+const hostCredentialsMethod acp.AuthMethodId = "host-credentials"
 
 func hostCredentialMethods() []acp.AuthMethod {
 	description := "Use credentials configured on the agent host. Configure keys or sign in outside ACP, then retry. This checks configuration availability, not remote token validity."
@@ -22,7 +22,7 @@ func hostCredentialMethods() []acp.AuthMethod {
 }
 
 func hostCredentialsRequired() *acp.RequestError {
-	return acp.NewAuthRequired(map[string]any{"methodId": hostCredentialsMethod, "message": "Configure credentials on the agent host, then authenticate with host-credentials."})
+	return acp.NewAuthRequired(map[string]any{"methodId": string(hostCredentialsMethod), "message": "Configure credentials on the agent host, then authenticate with host-credentials."})
 }
 
 func isAuthenticationRequired(err error) bool {

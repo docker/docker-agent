@@ -72,7 +72,7 @@ is a quick reference.
 - `task build` — Build the application binary (outputs to `./bin/docker-agent`)
 - `task build-debug` — Build the application binary with DWARF debug symbols
 - `task quick` — Run lint and tests on changed Go packages only (fast local loop)
-- `task test` — Run Go tests (clears API keys to ensure deterministic tests)
+- `task test` — Run Go tests (clears API keys and proxies for determinism)
 - `task lint` — Run golangci-lint (uses `.golangci.yml` configuration)
 - `task format` — Format code using golangci-lint fmt
 - `task dev` — Run lint, test, and build sequentially

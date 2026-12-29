@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -10,29 +11,108 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/attachment"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/evaluator"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
+	"github.com/docker/docker-agent/pkg/model/provider"
+	sessionprompt "github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/promptfiles"
 	"github.com/docker/docker-agent/pkg/runtime/toolexec"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/userconfig"
 )
 
-// buildHooksExecutors builds a [hooks.Executor] for every agent in the
+// hookRunner owns hook registry setup, auto-injector registration, per-agent
+// executor construction, and lifecycle hook dispatch for a [LocalRuntime].
+// Its zero value is safe to dispatch against (all lookups miss and no-op).
+type hookRunner struct {
+	team       *team.Team
+	workingDir string
+	env        []string
+
+	// registry is the runtime-private hooks.Registry used to build every
+	// Executor. Carries builtins from [builtins.RegisterRuntime] plus
+	// runtime-owned ones (e.g. cache_response), registered once during
+	// [NewLocalRuntime].
+	registry *hooks.Registry
+
+	// autoInjectors run on every per-agent hook config during
+	// [hookRunner.buildExecutors]. Set via [WithAutoInjector].
+	autoInjectors []builtins.AutoInjector
+
+	// execByAgent holds the per-agent [hooks.Executor], keyed by agent name.
+	// Built once in [hookRunner.buildExecutors] and read-only afterwards.
+	execByAgent map[string]*hooks.Executor
+
+	skipsResponseCache func(*session.Session) bool
+}
+
+// initRegistry configures the runtime-private hooks registry, layering
+// runtime-owned builtins and hook factories onto any embedder-supplied
+// registry (from [WithHooksRegistry]).
+func (h *hookRunner) initRegistry(
+	t *team.Team,
+	providerRegistry *provider.Registry,
+	routingDefaultAgent func(string) string,
+	cacheResponse hooks.BuiltinFunc,
+	skipsResponseCache func(*session.Session) bool,
+) error {
+	h.team = t
+	h.skipsResponseCache = skipsResponseCache
+
+	if h.registry == nil {
+		h.registry = hooks.NewRegistry()
+	}
+	if err := builtins.RegisterRuntime(h.registry); err != nil {
+		return fmt.Errorf("register builtin hooks: %w", err)
+	}
+	RegisterModelHook(h.registry, providerRegistry)
+	h.registry.Register(hooks.HookTypeEvaluator, hooks.NewEvaluatorFactory(func(agentName, name string) (evaluator.Evaluator, bool) {
+		a, err := h.team.Agent(agentName)
+		if err != nil {
+			return nil, false
+		}
+		var client evaluator.Evaluator
+		var ok bool
+		if a.HasEvaluatorScope() {
+			client, ok = a.Evaluator(name)
+		} else {
+			client, ok = h.team.Evaluator(name)
+		}
+		if !ok || client == nil {
+			return nil, false
+		}
+		return &accountedEvaluator{client: client, name: name}, true
+	}, hooks.WithRoutingDefaults(routingDefaultAgent)))
+
+	// cache_response is registered here (not in pkg/hooks/builtins)
+	// because it needs to capture the runtime to resolve the agent
+	// referenced by Input.AgentName.
+	if err := h.registry.RegisterBuiltin(BuiltinCacheResponse, cacheResponse); err != nil {
+		return fmt.Errorf("register %q builtin: %w", BuiltinCacheResponse, err)
+	}
+	return nil
+}
+
+// buildExecutors builds a [hooks.Executor] for every agent in the
 // team. Every agent receives the always-on limit_large_tool_results
 // tool_response_transform hook; user-configured hooks, agent-flag builtins,
 // [builtins.AutoInjector]s, and response-cache hooks are layered onto that
 // base configuration.
 //
-// Called once from [NewLocalRuntime] after r.workingDir, r.env and
-// r.hooksRegistry are finalized; the resulting map is read-only for
+// Called once from [NewLocalRuntime] after workingDir, env and
+// registry are finalized; the resulting map is read-only for
 // the lifetime of the runtime, so per-dispatch lookups don't need to
 // lock.
-func (r *LocalRuntime) buildHooksExecutors() {
-	r.hooksExecByAgent = make(map[string]*hooks.Executor)
-	for _, name := range r.team.AgentNames() {
-		a, err := r.team.Agent(name)
+func (h *hookRunner) buildExecutors() {
+	if h.team == nil {
+		return
+	}
+	h.execByAgent = make(map[string]*hooks.Executor)
+	for _, name := range h.team.AgentNames() {
+		a, err := h.team.Agent(name)
 		if err != nil {
 			continue
 		}
@@ -44,14 +124,14 @@ func (r *LocalRuntime) buildHooksExecutors() {
 			AddPromptFilesDepth: a.AddPromptFilesDepth(),
 			RedactSecrets:       a.RedactSecrets(),
 		})
-		cfg = applyAutoInjectors(cfg, r.autoInjectors)
+		cfg = applyAutoInjectors(cfg, h.autoInjectors)
 		cfg = applyCacheDefault(cfg, a)
 		cfg = builtins.GuardPromptFiles(cfg)
 		if cfg == nil {
 			continue
 		}
 		builtins.WarnIfSaferShellConfigured(cfg)
-		r.hooksExecByAgent[name] = hooks.NewExecutorWithRegistry(cfg, r.workingDir, r.env, r.hooksRegistry)
+		h.execByAgent[name] = hooks.NewExecutorWithRegistry(cfg, h.workingDir, h.env, h.registry)
 	}
 }
 
@@ -77,16 +157,16 @@ func applyAutoInjectors(cfg *hooks.Config, injectors []builtins.AutoInjector) *h
 	return cfg
 }
 
-// hooksExec returns the pre-built [hooks.Executor] for a, or nil for a
-// nil or unknown agent (see [LocalRuntime.buildHooksExecutors]).
-func (r *LocalRuntime) hooksExec(a *agent.Agent) *hooks.Executor {
+// exec returns the pre-built [hooks.Executor] for a, or nil for a
+// nil or unknown agent (see [hookRunner.buildExecutors]).
+func (h *hookRunner) exec(a *agent.Agent) *hooks.Executor {
 	if a == nil {
 		return nil
 	}
-	return r.hooksExecByAgent[a.Name()]
+	return h.execByAgent[a.Name()]
 }
 
-// dispatchHook is the common dispatch path shared by every hook
+// dispatch is the common dispatch path shared by every hook
 // callsite: resolve the pre-built executor, dispatch, and emit any
 // [hooks.Result.SystemMessage] as a Warning event. Errors are logged at warn
 // level; for blockable events they become a deny Result (fail-closed),
@@ -98,14 +178,14 @@ func (r *LocalRuntime) hooksExec(a *agent.Agent) *hooks.Executor {
 // to emit on; the SystemMessage is then dropped by design rather than
 // silently logged, since those events are themselves the user-facing
 // notification mechanism.
-func (r *LocalRuntime) dispatchHook(
+func (h *hookRunner) dispatch(
 	ctx context.Context,
 	a *agent.Agent,
 	event hooks.EventType,
 	input *hooks.Input,
 	events EventSink,
 ) *hooks.Result {
-	exec := r.hooksExec(a)
+	exec := h.exec(a)
 	if exec == nil || !exec.Has(event) {
 		return nil
 	}
@@ -139,23 +219,23 @@ func (r *LocalRuntime) dispatchHook(
 	return result
 }
 
-// executeSessionStartHooks fires session_start once at the top of RunStream.
+// sessionStart fires session_start once at the top of RunStream.
 // Its context is fed into the cache-stable instruction snapshot rather than
 // appended to the visible transcript.
-func (r *LocalRuntime) executeSessionStartHooks(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) instructionObservation {
-	return observeInstructions(r.dispatchHook(ctx, a, hooks.EventSessionStart, &hooks.Input{
+func (h *hookRunner) sessionStart(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) instructionObservation {
+	return observeInstructions(h.dispatch(ctx, a, hooks.EventSessionStart, &hooks.Input{
 		SessionID: sess.ID,
 		Source:    "startup",
-	}, events), r.hasPromptFileGuard(a))
+	}, events), h.hasPromptFileGuard(a))
 }
 
-// executeTurnStartHooks fires turn_start before each model call. Recomputing
+// turnStart fires turn_start before each model call. Recomputing
 // its context each turn lets the instruction layer detect date and prompt-file
 // changes without mutating the initial system prefix.
-func (r *LocalRuntime) executeTurnStartHooks(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) instructionObservation {
-	return observeInstructions(r.dispatchHook(ctx, a, hooks.EventTurnStart, &hooks.Input{
+func (h *hookRunner) turnStart(ctx context.Context, sess *session.Session, a *agent.Agent, events EventSink) instructionObservation {
+	return observeInstructions(h.dispatch(ctx, a, hooks.EventTurnStart, &hooks.Input{
 		SessionID: sess.ID,
-	}, events), r.hasPromptFileGuard(a))
+	}, events), h.hasPromptFileGuard(a))
 }
 
 // Reason values reported in [hooks.Input.Reason] when [hooks.EventTurnEnd]
@@ -223,12 +303,12 @@ const (
 	turnEndReasonBudgetExceeded = "budget_exceeded"
 )
 
-// executeTurnEndHooks fires turn_end once per turn — symmetric to
+// turnEnd fires turn_end once per turn — symmetric to
 // turn_start. Observational; the result is discarded. Reason is one
 // of the turnEndReason* constants above and is reported via
 // [hooks.Input.Reason] so handlers can branch on the exit path.
-func (r *LocalRuntime) executeTurnEndHooks(ctx context.Context, sess *session.Session, a *agent.Agent, reason string, events EventSink) {
-	r.dispatchHook(ctx, a, hooks.EventTurnEnd, &hooks.Input{
+func (h *hookRunner) turnEnd(ctx context.Context, sess *session.Session, a *agent.Agent, reason string, events EventSink) {
+	h.dispatch(ctx, a, hooks.EventTurnEnd, &hooks.Input{
 		SessionID: sess.ID,
 		AgentName: a.Name(),
 		Reason:    reason,
@@ -237,7 +317,7 @@ func (r *LocalRuntime) executeTurnEndHooks(ctx context.Context, sess *session.Se
 
 // contextMessages converts a context-providing hook's AdditionalContext
 // into a one-element transient system-message slice ready to thread
-// through [session.Session.GetMessages]. Returns nil for empty results
+// through [sessionprompt.Messages]. Returns nil for empty results
 // so callers can pass it straight to [slices.Concat] without a guard.
 func contextMessages(result *hooks.Result) []chat.Message {
 	if result == nil || result.AdditionalContext == "" {
@@ -311,7 +391,7 @@ func (r *LocalRuntime) messagesWithDynamicContext(
 	legacyExtras []chat.Message,
 ) ([]chat.Message, error) {
 	stable := userconfig.Get().CacheStablePromptsEnabled()
-	if err := r.checkPromptFiles(ctx, sess, a, sources, stable); err != nil {
+	if err := r.hooks.checkPromptFiles(ctx, sess, a, sources, stable); err != nil {
 		return nil, err
 	}
 	if !stable {
@@ -320,14 +400,14 @@ func (r *LocalRuntime) messagesWithDynamicContext(
 				slog.WarnContext(ctx, "Failed to clear instruction context", "session_id", sess.ID, "error", err)
 			}
 		}
-		return sess.GetMessagesWithoutInstructionContext(a, legacyExtras...), nil
+		return sessionprompt.Messages(sess, a, sessionprompt.WithoutInstructionContext(), sessionprompt.WithExtraSystemMessages(legacyExtras...)), nil
 	}
 	if sess.PrepareInstructionContext(sources) {
 		if err := r.sessionStore.UpdateSession(ctx, sess); err != nil {
 			slog.WarnContext(ctx, "Failed to persist instruction context", "session_id", sess.ID, "error", err)
 		}
 	}
-	return sess.GetMessages(a), nil
+	return sessionprompt.Messages(sess, a), nil
 }
 
 func instructionSource(key, label string, messages []chat.Message) session.InstructionSource {
@@ -347,24 +427,28 @@ func instructionSource(key, label string, messages []chat.Message) session.Instr
 	}
 }
 
-// executeSessionEndHooks fires session_end when the run loop exits.
-func (r *LocalRuntime) executeSessionEndHooks(ctx context.Context, sess *session.Session, a *agent.Agent) {
-	r.dispatchHook(ctx, a, hooks.EventSessionEnd, &hooks.Input{
+// sessionEnd fires session_end when the run loop exits.
+func (h *hookRunner) sessionEnd(ctx context.Context, sess *session.Session, a *agent.Agent) {
+	h.dispatch(ctx, a, hooks.EventSessionEnd, &hooks.Input{
 		SessionID: sess.ID,
 		Reason:    "stream_ended",
 	}, nil)
 }
 
-// executeStopHooks fires stop hooks when the model finishes responding,
+// stop fires stop hooks when the model finishes responding,
 // passing the final response content as stop_response. SystemMessage is
-// surfaced as a Warning by [dispatchHook]. AgentName + LastUserMessage
+// surfaced as a Warning by [hookRunner.dispatch]. AgentName + LastUserMessage
 // are populated so builtins like cache_response can key on the user's
 // question and resolve the agent through the runtime closure.
-func (r *LocalRuntime) executeStopHooks(ctx context.Context, sess *session.Session, a *agent.Agent, responseContent string, events EventSink) {
-	if a.Cache() != nil {
-		ctx = context.WithValue(ctx, responseCacheBypassKey{}, r.skipsResponseCache(sess))
+func (h *hookRunner) stop(ctx context.Context, sess *session.Session, a *agent.Agent, responseContent string, events EventSink) {
+	if a == nil {
+		return
 	}
-	r.dispatchHook(ctx, a, hooks.EventStop, &hooks.Input{
+	if a.Cache() != nil {
+		bypass := h.skipsResponseCache != nil && h.skipsResponseCache(sess)
+		ctx = context.WithValue(ctx, responseCacheBypassKey{}, bypass)
+	}
+	h.dispatch(ctx, a, hooks.EventStop, &hooks.Input{
 		SessionID:       sess.ID,
 		AgentName:       a.Name(),
 		StopResponse:    responseContent,
@@ -376,17 +460,17 @@ func (r *LocalRuntime) executeStopHooks(ctx context.Context, sess *session.Sessi
 // call. They're always emitted together (an error is always also a
 // user-facing notification), so collapsing them into one call expresses
 // intent more directly than firing two events at every callsite.
-func (r *LocalRuntime) notifyError(ctx context.Context, a *agent.Agent, sessionID, message string) {
-	r.notify(ctx, a, hooks.EventNotification, sessionID, "error", message)
-	r.notify(ctx, a, hooks.EventOnError, sessionID, "error", message)
+func (h *hookRunner) notifyError(ctx context.Context, a *agent.Agent, sessionID, message string) {
+	h.notify(ctx, a, hooks.EventNotification, sessionID, "error", message)
+	h.notify(ctx, a, hooks.EventOnError, sessionID, "error", message)
 }
 
 // notifyMaxIterations fires both notification(level=warning) and
-// on_max_iterations. Same rationale as [notifyError]: the two are
+// on_max_iterations. Same rationale as [hookRunner.notifyError]: the two are
 // always emitted together when the iteration limit is reached.
-func (r *LocalRuntime) notifyMaxIterations(ctx context.Context, a *agent.Agent, sessionID, message string) {
-	r.notify(ctx, a, hooks.EventNotification, sessionID, "warning", message)
-	r.notify(ctx, a, hooks.EventOnMaxIterations, sessionID, "warning", message)
+func (h *hookRunner) notifyMaxIterations(ctx context.Context, a *agent.Agent, sessionID, message string) {
+	h.notify(ctx, a, hooks.EventNotification, sessionID, "warning", message)
+	h.notify(ctx, a, hooks.EventOnMaxIterations, sessionID, "warning", message)
 }
 
 // notifyBudgetExceeded fires notification(level=warning) when a run is
@@ -396,16 +480,16 @@ func (r *LocalRuntime) notifyMaxIterations(ctx context.Context, a *agent.Agent, 
 // (limit, used, max) that an audit consumer wants, so a second hook
 // surface would duplicate it for no gain. A dedicated event is easy to
 // add later if hook authors ask to match on it specifically.
-func (r *LocalRuntime) notifyBudgetExceeded(ctx context.Context, a *agent.Agent, sessionID, message string) {
-	r.notify(ctx, a, hooks.EventNotification, sessionID, "warning", message)
+func (h *hookRunner) notifyBudgetExceeded(ctx context.Context, a *agent.Agent, sessionID, message string) {
+	h.notify(ctx, a, hooks.EventNotification, sessionID, "warning", message)
 }
 
 // notify is the shared dispatch path for the (level, message)-shaped
 // hook events: notification, on_error, on_max_iterations. They all
 // take the same Input fields and are observational (no Result is
 // honored), so a single helper covers them all.
-func (r *LocalRuntime) notify(ctx context.Context, a *agent.Agent, event hooks.EventType, sessionID, level, message string) {
-	r.dispatchHook(ctx, a, event, &hooks.Input{
+func (h *hookRunner) notify(ctx context.Context, a *agent.Agent, event hooks.EventType, sessionID, level, message string) {
+	h.dispatch(ctx, a, event, &hooks.Input{
 		SessionID:           sessionID,
 		NotificationLevel:   level,
 		NotificationMessage: message,
@@ -424,7 +508,7 @@ const (
 	agentSwitchKindForceHandoff       = "force_handoff"
 )
 
-// executeOnAgentSwitchHooks fires on_agent_switch when the runtime
+// onAgentSwitch fires on_agent_switch when the runtime
 // changes the active agent. Observational; failures are logged. The
 // hook runs alongside the existing [AgentSwitching] event, so users
 // who already consume that event see no behaviour change.
@@ -434,17 +518,17 @@ const (
 // deployments don't pay the team-lookup + per-model allocation on
 // every agent switch (matches the cheap-when-unused property of the
 // other hook callsites).
-func (r *LocalRuntime) executeOnAgentSwitchHooks(ctx context.Context, a *agent.Agent, sessionID, fromAgent, toAgent, kind string) {
-	exec := r.hooksExec(a)
+func (h *hookRunner) onAgentSwitch(ctx context.Context, a *agent.Agent, sessionID, fromAgent, toAgent, kind string) {
+	exec := h.exec(a)
 	if exec == nil || !exec.Has(hooks.EventOnAgentSwitch) {
 		return
 	}
-	r.dispatchHook(ctx, a, hooks.EventOnAgentSwitch, &hooks.Input{
+	h.dispatch(ctx, a, hooks.EventOnAgentSwitch, &hooks.Input{
 		SessionID:       sessionID,
 		FromAgent:       fromAgent,
 		ToAgent:         toAgent,
 		AgentSwitchKind: kind,
-		FromAgentModels: r.fromAgentModels(fromAgent),
+		FromAgentModels: h.fromAgentModels(fromAgent),
 	}, nil)
 }
 
@@ -456,11 +540,11 @@ func (r *LocalRuntime) executeOnAgentSwitchHooks(ctx context.Context, a *agent.A
 //
 // Returns nil when there is no previous agent or the lookup fails so
 // the JSON wire payload omits the field via `omitempty`.
-func (r *LocalRuntime) fromAgentModels(fromAgent string) []hooks.ModelEndpoint {
-	if fromAgent == "" {
+func (h *hookRunner) fromAgentModels(fromAgent string) []hooks.ModelEndpoint {
+	if fromAgent == "" || h.team == nil {
 		return nil
 	}
-	from, err := r.team.Agent(fromAgent)
+	from, err := h.team.Agent(fromAgent)
 	if err != nil {
 		slog.Debug("on_agent_switch: from-agent lookup failed",
 			"agent", fromAgent, "error", err)
@@ -480,14 +564,14 @@ func (r *LocalRuntime) fromAgentModels(fromAgent string) []hooks.ModelEndpoint {
 	return out
 }
 
-// executeOnSessionResumeHooks fires on_session_resume when the user
+// onSessionResume fires on_session_resume when the user
 // explicitly approves continuation past the configured
 // max_iterations limit. Observational; failures are logged. The hook
 // runs alongside the existing event-channel signalling so audit /
 // quota / alerting pipelines can react without subscribing to the
 // per-session channel.
-func (r *LocalRuntime) executeOnSessionResumeHooks(ctx context.Context, a *agent.Agent, sessionID string, prevMax, newMax int) {
-	r.dispatchHook(ctx, a, hooks.EventOnSessionResume, &hooks.Input{
+func (h *hookRunner) onSessionResume(ctx context.Context, a *agent.Agent, sessionID string, prevMax, newMax int) {
+	h.dispatch(ctx, a, hooks.EventOnSessionResume, &hooks.Input{
 		SessionID:             sessionID,
 		PreviousMaxIterations: prevMax,
 		NewMaxIterations:      newMax,
@@ -525,12 +609,12 @@ const (
 	ApprovalSourceContextCanceled         = "context_canceled"
 )
 
-// executeOnToolApprovalDecisionHooks fires on_tool_approval_decision
+// onToolApprovalDecision fires on_tool_approval_decision
 // after the runtime's approval chain has resolved a verdict for a
 // tool call. Fired once per call from each return path of
 // [executeWithApproval], so a single hook gets one record per tool
 // call regardless of which step decided.
-func (r *LocalRuntime) executeOnToolApprovalDecisionHooks(
+func (h *hookRunner) onToolApprovalDecision(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
@@ -541,10 +625,10 @@ func (r *LocalRuntime) executeOnToolApprovalDecisionHooks(
 	input.ApprovalDecision = decision
 	input.ApprovalSource = source
 	input.SafetyLabel = safetyLabel
-	r.dispatchHook(ctx, a, hooks.EventOnToolApprovalDecision, input, nil)
+	h.dispatch(ctx, a, hooks.EventOnToolApprovalDecision, input, nil)
 }
 
-// executeBeforeLLMCallHooks fires before_llm_call just before each
+// beforeLLMCall fires before_llm_call just before each
 // model call. A terminating verdict (decision="block" / continue=false
 // / exit 2) stops the run loop — see [hooks.EventBeforeLLMCall] for
 // the contract. Hooks that just want to contribute system messages
@@ -563,7 +647,7 @@ func (r *LocalRuntime) executeOnToolApprovalDecisionHooks(
 // in the third tuple value when present, nil otherwise. Callers must
 // swap the rewrite in BEFORE the model call so the LLM never sees the
 // original content.
-func (r *LocalRuntime) executeBeforeLLMCallHooks(
+func (h *hookRunner) beforeLLMCall(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
@@ -571,14 +655,14 @@ func (r *LocalRuntime) executeBeforeLLMCallHooks(
 	iteration int,
 	messages []chat.Message,
 ) (stop bool, message string, rewritten []chat.Message) {
-	exec := r.hooksExec(a)
+	exec := h.exec(a)
 	if exec == nil || !exec.Has(hooks.EventBeforeLLMCall) {
 		return false, "", nil
 	}
 	// Only carry the conversation snapshot when at least one hook is
-	// actually wired — dispatchHook short-circuits before then, but the
+	// actually wired — dispatch short-circuits before then, but the
 	// JSON-encoded copy of `messages` would still be paid here.
-	result := r.dispatchHook(ctx, a, hooks.EventBeforeLLMCall, &hooks.Input{
+	result := h.dispatch(ctx, a, hooks.EventBeforeLLMCall, &hooks.Input{
 		SessionID: sess.ID,
 		AgentName: a.Name(),
 		ModelID:   modelID,
@@ -594,7 +678,7 @@ func (r *LocalRuntime) executeBeforeLLMCallHooks(
 	return false, "", result.UpdatedMessages
 }
 
-// executeAfterLLMCallHooks fires after_llm_call after a successful
+// afterLLMCall fires after_llm_call after a successful
 // model call, before the response is recorded into the session and
 // tool calls are dispatched. The assistant text content is passed via
 // stop_response (matching the stop event), so handlers can reuse the
@@ -605,8 +689,8 @@ func (r *LocalRuntime) executeBeforeLLMCallHooks(
 // the wire from a priced free call (a pointer to 0); the caller owns
 // that distinction. Failed model calls fire on_error instead and skip
 // this event.
-func (r *LocalRuntime) executeAfterLLMCallHooks(ctx context.Context, sess *session.Session, a *agent.Agent, modelID, responseContent string, usage *chat.Usage, cost *float64) {
-	r.dispatchHook(ctx, a, hooks.EventAfterLLMCall, &hooks.Input{
+func (h *hookRunner) afterLLMCall(ctx context.Context, sess *session.Session, a *agent.Agent, modelID, responseContent string, usage *chat.Usage, cost *float64) {
+	h.dispatch(ctx, a, hooks.EventAfterLLMCall, &hooks.Input{
 		SessionID:       sess.ID,
 		AgentName:       a.Name(),
 		ModelID:         modelID,
@@ -617,24 +701,24 @@ func (r *LocalRuntime) executeAfterLLMCallHooks(ctx context.Context, sess *sessi
 	}, nil)
 }
 
-// executeOnUserInputHooks fires on_user_input when the runtime is about
+// onUserInput fires on_user_input when the runtime is about
 // to wait for the user (tool confirmation, elicitation, max iterations,
 // stream stopped). The agent is passed explicitly so callsites that
 // already resolved the session's agent (pinned sessions included)
 // attribute the event to that agent; paths without an agent handle
 // (like the elicitation handler) fall back to CurrentAgent at the
 // callsite. A nil agent is a no-op.
-func (r *LocalRuntime) executeOnUserInputHooks(ctx context.Context, a *agent.Agent, sessionID, logContext string) {
+func (h *hookRunner) onUserInput(ctx context.Context, a *agent.Agent, sessionID, logContext string) {
 	if a == nil {
 		return
 	}
 	slog.DebugContext(ctx, "Executing on-user-input hooks", "context", logContext)
-	r.dispatchHook(ctx, a, hooks.EventOnUserInput, &hooks.Input{
+	h.dispatch(ctx, a, hooks.EventOnUserInput, &hooks.Input{
 		SessionID: sessionID,
 	}, nil)
 }
 
-// executeBeforeCompactionHooks fires before a session compaction. The
+// beforeCompaction fires before a session compaction. The
 // hook may veto the compaction (Decision: "block") or supply a custom
 // summary string via [hooks.HookSpecificOutput.Summary] to skip the
 // LLM-based summarization. The Result is returned verbatim so the
@@ -643,7 +727,7 @@ func (r *LocalRuntime) executeOnUserInputHooks(ctx context.Context, a *agent.Age
 // Returns nil when no hook is configured for this event so the caller
 // can use a single nil check to mean "nothing to do, fall through to
 // the default LLM-based path".
-func (r *LocalRuntime) executeBeforeCompactionHooks(
+func (h *hookRunner) beforeCompaction(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
@@ -652,7 +736,7 @@ func (r *LocalRuntime) executeBeforeCompactionHooks(
 	events EventSink,
 ) *hooks.Result {
 	inputTokens, outputTokens := sess.Usage()
-	return r.dispatchHook(ctx, a, hooks.EventBeforeCompaction, &hooks.Input{
+	return h.dispatch(ctx, a, hooks.EventBeforeCompaction, &hooks.Input{
 		SessionID:        sess.ID,
 		InputTokens:      inputTokens,
 		OutputTokens:     outputTokens,
@@ -661,7 +745,7 @@ func (r *LocalRuntime) executeBeforeCompactionHooks(
 	}, events)
 }
 
-// executeAfterCompactionHooks fires after a successful compaction has
+// afterCompaction fires after a successful compaction has
 // applied a summary to the session. Purely observational — the result
 // is discarded.
 //
@@ -669,7 +753,7 @@ func (r *LocalRuntime) executeBeforeCompactionHooks(
 // summarized), not the new ones, so handlers can naturally express
 // "compacted from X to Y". The post-compaction counts are reflected
 // in the next [NewTokenUsageEvent] the runtime emits.
-func (r *LocalRuntime) executeAfterCompactionHooks(
+func (h *hookRunner) afterCompaction(
 	ctx context.Context,
 	sess *session.Session,
 	a *agent.Agent,
@@ -679,7 +763,7 @@ func (r *LocalRuntime) executeAfterCompactionHooks(
 	summary string,
 	events EventSink,
 ) {
-	r.dispatchHook(ctx, a, hooks.EventAfterCompaction, &hooks.Input{
+	h.dispatch(ctx, a, hooks.EventAfterCompaction, &hooks.Input{
 		SessionID:        sess.ID,
 		InputTokens:      preInputTokens,
 		OutputTokens:     preOutputTokens,
@@ -721,21 +805,21 @@ func promptHookContext(ctx context.Context, attached bool) context.Context {
 	return ctx
 }
 
-// executeUserPromptSubmitHooks fires user_prompt_submit once per user
+// userPromptSubmit fires user_prompt_submit once per user
 // message, after the prompt has been added to the session and before
 // the first model call of the turn. A terminating verdict
 // (decision="block" / continue=false / exit 2) stops the run loop;
 // AdditionalContext is returned as a transient system message that
 // callers splice into the conversation for that turn only.
-func (r *LocalRuntime) executeUserPromptSubmitHooks(ctx context.Context, sess *session.Session, a *agent.Agent, prompt string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
-	result := r.dispatchHook(ctx, a, hooks.EventUserPromptSubmit, &hooks.Input{
+func (h *hookRunner) userPromptSubmit(ctx context.Context, sess *session.Session, a *agent.Agent, prompt string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
+	result := h.dispatch(ctx, a, hooks.EventUserPromptSubmit, &hooks.Input{
 		SessionID: sess.ID,
 		Prompt:    prompt,
 	}, events)
 	return submissionResult(result)
 }
 
-// executeUserSteeringMessagesSubmitHooks fires
+// userSteeringMessagesSubmit fires
 // user_steering_messages_submit each time the runtime drains the
 // steering queue and appends the queued user messages to the session.
 // It is the steering-queue analogue of user_prompt_submit: the drained
@@ -743,15 +827,15 @@ func (r *LocalRuntime) executeUserPromptSubmitHooks(ctx context.Context, sess *s
 // (decision="block" / continue=false / exit 2) stops the run loop, and
 // AdditionalContext is returned as a transient system message that the
 // caller threads into the steered turn only — never persisted.
-func (r *LocalRuntime) executeUserSteeringMessagesSubmitHooks(ctx context.Context, sess *session.Session, a *agent.Agent, steeringMessages []string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
-	result := r.dispatchHook(ctx, a, hooks.EventUserSteeringMessagesSubmit, &hooks.Input{
+func (h *hookRunner) userSteeringMessagesSubmit(ctx context.Context, sess *session.Session, a *agent.Agent, steeringMessages []string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
+	result := h.dispatch(ctx, a, hooks.EventUserSteeringMessagesSubmit, &hooks.Input{
 		SessionID:        sess.ID,
 		SteeringMessages: steeringMessages,
 	}, events)
 	return submissionResult(result)
 }
 
-// executeUserFollowupSubmitHooks fires user_followup_submit each time
+// userFollowupSubmit fires user_followup_submit each time
 // the runtime dequeues a follow-up message at the end of a turn and
 // starts a fresh turn for it. Follow-ups are user messages queued for
 // end-of-turn processing (the FollowUp API / queue), distinct from
@@ -760,21 +844,21 @@ func (r *LocalRuntime) executeUserSteeringMessagesSubmitHooks(ctx context.Contex
 // continue=false / exit 2) stops the run loop, and AdditionalContext is
 // returned as a transient system message that the caller threads into
 // the follow-up turn only — never persisted.
-func (r *LocalRuntime) executeUserFollowupSubmitHooks(ctx context.Context, sess *session.Session, a *agent.Agent, prompt string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
-	result := r.dispatchHook(ctx, a, hooks.EventUserFollowupSubmit, &hooks.Input{
+func (h *hookRunner) userFollowupSubmit(ctx context.Context, sess *session.Session, a *agent.Agent, prompt string, events EventSink) (stop bool, message string, contextMsgs []chat.Message) {
+	result := h.dispatch(ctx, a, hooks.EventUserFollowupSubmit, &hooks.Input{
 		SessionID: sess.ID,
 		Prompt:    prompt,
 	}, events)
 	return submissionResult(result)
 }
 
-// executePreCompactHooks fires pre_compact just before compaction.
+// preCompact fires pre_compact just before compaction.
 // The trigger reason ("manual", "auto", "overflow", "tool_overflow")
 // is reported in [hooks.Input.Source]. A terminating verdict skips
 // compaction entirely; AdditionalContext is appended to the
 // compaction prompt so handlers can steer the summary.
-func (r *LocalRuntime) executePreCompactHooks(ctx context.Context, sess *session.Session, a *agent.Agent, source string, events EventSink) (skip bool, message, additionalPrompt string) {
-	result := r.dispatchHook(ctx, a, hooks.EventPreCompact, &hooks.Input{
+func (h *hookRunner) preCompact(ctx context.Context, sess *session.Session, a *agent.Agent, source string, events EventSink) (skip bool, message, additionalPrompt string) {
+	result := h.dispatch(ctx, a, hooks.EventPreCompact, &hooks.Input{
 		SessionID: sess.ID,
 		Source:    source,
 	}, events)
@@ -787,14 +871,14 @@ func (r *LocalRuntime) executePreCompactHooks(ctx context.Context, sess *session
 	return false, "", result.AdditionalContext
 }
 
-// executeSubagentStopHooks fires subagent_stop when a sub-agent
+// subagentStop fires subagent_stop when a sub-agent
 // (transferred task, background agent, skill sub-session) finishes.
 // It always runs against the *parent* agent's executor: subagent_stop
 // is by design observed by whoever spawned the sub-agent, so handlers
 // configured on the parent see every child completion in one place
 // without having to be replicated on each child.
-func (r *LocalRuntime) executeSubagentStopHooks(ctx context.Context, parent, child *session.Session, parentAgent *agent.Agent, subAgentName, response string) {
-	r.dispatchHook(ctx, parentAgent, hooks.EventSubagentStop, &hooks.Input{
+func (h *hookRunner) subagentStop(ctx context.Context, parent, child *session.Session, parentAgent *agent.Agent, subAgentName, response string) {
+	h.dispatch(ctx, parentAgent, hooks.EventSubagentStop, &hooks.Input{
 		SessionID:       child.ID,
 		ParentSessionID: parent.ID,
 		AgentName:       subAgentName,

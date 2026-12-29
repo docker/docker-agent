@@ -12,6 +12,9 @@ vars:
   # The small browser profile and the companion tags it needs; see cmd/wasm/README.md.
   WASM_SMALL_TAGS: docker_agent_wasm_small,docker_agent_no_hook_templates,docker_agent_no_js_expansion,nethttpomithttp2
 
+  # go_js_wasm_exec minus V8's background JIT, which can deadlock process.exit() in Node 24 (nodejs/node#66171).
+  WASM_EXEC: node --stack-size=8192 --no-maglev --no-concurrent-sparkplug $(go env GOROOT)/lib/wasm/wasm_exec_node.js
+
 env:
   GIT_TAG: "{{.GIT_TAG}}"
   GIT_COMMIT: "{{.GIT_COMMIT}}"
@@ -36,7 +39,7 @@ tasks:
     aliases: [b]
     sources:
       - "**/*.go"
-      - pkg/model/provider/catalog/providers.json
+      - pkg/model/provider/catalog/providers/*.json
       - "**/*.template"
       - "**/*.txt"
       - "**/*.yml"
@@ -179,16 +182,14 @@ tasks:
 
   test:
     desc: Run tests
-    dotenv: [.env.test]
     cmds:
-      - go test -ldflags="-w" ./... {{.CLI_ARGS}}
+      - . ./scripts/test-env.sh ./... {{.CLI_ARGS}} && go test -ldflags="-w" ./... {{.CLI_ARGS}}
 
   test-ci:
     desc: Run tests with CI timing reports
     deps: [build-gotestreport]
-    dotenv: [.env.test]
     cmds:
-      - set -o pipefail; go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+      - set -o pipefail; . ./scripts/test-env.sh {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} && go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
 
   test-windows-pr:
     desc: Run Windows CI timing tests on OS-sensitive packages
@@ -205,15 +206,13 @@ tasks:
 
   test-race:
     desc: Run tests with the race detector and shuffled order (slow; CI runs it on main only)
-    dotenv: [.env.test]
     cmds:
-      - go test -race -shuffle=on ./...
+      - . ./scripts/test-env.sh -race ./... && go test -race -shuffle=on ./...
 
   test-race-ci:
     desc: Run Linux CI race tests with the generator isolated
-    dotenv: [.env.test]
     cmds:
-      - bash ./scripts/test-race-ci.sh
+      - . ./scripts/test-env.sh -race ./... && bash ./scripts/test-race-ci.sh
 
   test-wasm-providers:
     desc: Test explicit provider registration in the WASM demo (requires Node)
@@ -238,17 +237,17 @@ tasks:
     desc: Run portable runtime, tool and provider tests under GOOS=js (requires Node)
     deps: [prepare-wasm-small]
     cmds:
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_rag -exec="{{.WASM_EXEC}}" ./cmd/wasm
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod github.com/anthropics/anthropic-sdk-go/internal/apijson github.com/openai/openai-go/v3/internal/apijson github.com/pb33f/ordered-map/v2
       - go test -mod=readonly -modfile=bin/wasm-small/small.mod -run '^Test(ChatCompletionParamsPreserveUnknown|DecisionInputMessagesWithoutType|ParamUnionListRoot|StandaloneParamUnion)' github.com/openai/openai-go/v3
-      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" pkg/model/provider/factory_js_openai_vendor_test.go
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
-      - GOOS=js GOARCH=wasm go test -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
-      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
+      - GOOS=js GOARCH=wasm go test -mod=readonly -modfile=bin/wasm-small/small.mod -tags {{.WASM_SMALL_TAGS}} -run '^Test(SmallProfile|DemoProviders)' -exec="{{.WASM_EXEC}}" ./cmd/wasm
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" pkg/model/provider/factory_js_openai_vendor_test.go
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run '^TestLimitLargeToolResults|^TestEnvironmentInfo' ./pkg/hooks/builtins
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" ./pkg/embeddedchat ./pkg/fuzzy/... ./pkg/tools/builtin/calculator ./pkg/tools/builtin/datetime ./pkg/tools/builtin/deferred ./pkg/tools/builtin/think ./pkg/tools/builtin/random ./pkg/tools/builtin/todo ./pkg/tools/builtin/memory ./pkg/memory/database/inmemory ./pkg/tools/codemode ./pkg/tools/toon ./pkg/rag ./pkg/rag/strategy
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'MemoryStorage|Conformance' ./pkg/tools/builtin/plan
+      - GOOS=js GOARCH=wasm go test -exec="{{.WASM_EXEC}}" -run 'Egress|TestWithOAuthTokenStore' ./pkg/httpclient ./pkg/tools/mcp
+      - GOOS=js GOARCH=wasm go test -tags docker_agent_wasm_cloud -exec="{{.WASM_EXEC}}" ./cmd/wasm ./pkg/model/provider/bedrock ./pkg/model/provider/gemini ./pkg/model/provider/anthropic/vertex ./pkg/model/provider/vertexai
 
   test-wasm-bridge:
     desc: Build WASM variants and test their JavaScript API under Node
@@ -284,9 +283,8 @@ tasks:
   test-binary:
     desc: Run tests on build binary
     deps: [deploy-local]
-    dotenv: [.env.test]
     cmds:
-      - go test -tags=binary_required ./e2e/binary/...
+      - . ./scripts/test-env.sh -tags=binary_required ./e2e/binary/... && go test -tags=binary_required ./e2e/binary/...
 
   build-local:
     desc: Build binaries for local host platform

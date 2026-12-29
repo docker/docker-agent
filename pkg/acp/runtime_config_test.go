@@ -255,7 +255,7 @@ func TestACPRuntimeConfig_DeclaredBudgetsRemainOmittedAcrossTurns(t *testing.T) 
 	assert.InDelta(t, 0.003, s.sess.TotalCost(), 1e-9)
 	updates := usageUpdates(t, out)
 	require.NotEmpty(t, updates)
-	assert.Equal(t, 8192, updates[len(updates)-1].Size)
+	assert.Equal(t, int64(8192), updates[len(updates)-1].Size)
 	require.NotNil(t, updates[len(updates)-1].Cost)
 	assert.InDelta(t, 0.003, updates[len(updates)-1].Cost.Amount, 1e-9)
 }

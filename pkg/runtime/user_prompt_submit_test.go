@@ -102,7 +102,7 @@ func TestUserSteeringMessagesSubmitFiresOnDrain(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		counterName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			calls.Add(1)
@@ -166,7 +166,7 @@ func setupUserPromptSubmitCounter(t *testing.T, opts ...session.Opt) (*atomic.In
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		counterName,
 		func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 			calls.Add(1)
@@ -222,7 +222,7 @@ func TestUserFollowupSubmitFiresOnDequeue(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 		counterName,
 		func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 			calls.Add(1)
@@ -272,7 +272,7 @@ func TestUserPromptSubmitSeesTextDocuments(t *testing.T) {
 		WithModelStore(mockModelStore{}),
 	)
 	require.NoError(t, err)
-	require.NoError(t, rt.hooksRegistry.RegisterBuiltin(name, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+	require.NoError(t, rt.hooks.registry.RegisterBuiltin(name, func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
 		seen.Store(in.Prompt)
 		return nil, nil
 	}))

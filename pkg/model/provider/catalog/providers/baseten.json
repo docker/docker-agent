@@ -1,0 +1,11 @@
+{
+  "name": "baseten",
+  "merge_consecutive_messages": true,
+  "api_type": "openai",
+  "base_url": "https://inference.baseten.co/v1",
+  "default_model": "deepseek-ai/DeepSeek-V4-Pro-0813",
+  "token_env_vars": [
+    "BASETEN_API_KEY"
+  ],
+  "priority": 330
+}

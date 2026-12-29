@@ -169,7 +169,7 @@ func (a *Agent) emitConfiguration(ctx context.Context, s *Session, state session
 
 // SetSessionConfigOption accepts stable select values only.
 func (a *Agent) SetSessionConfigOption(ctx context.Context, params acp.SetSessionConfigOptionRequest) (acp.SetSessionConfigOptionResponse, error) {
-	var meta map[string]any
+	var meta acp.Meta
 	if params.ValueId != nil {
 		meta = params.ValueId.Meta
 	} else if params.Boolean != nil {

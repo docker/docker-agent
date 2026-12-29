@@ -22,6 +22,7 @@ func rootFrameWidths(frame string) []int {
 }
 
 func TestActualProgramScrolledUpStreamDefersOffscreenTail(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	sess, _, _ := mixedHistorySession(1000)
 	root.application.Session().Messages = sess.Messages

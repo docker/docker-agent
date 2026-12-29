@@ -19,7 +19,9 @@ func (r *LocalRuntime) addUserMessage(ctx context.Context, sess *session.Session
 	msg.Message.Recall = qm.Recall
 	pos := sess.AddMessage(msg)
 	r.storeMessage(ctx, sess, msg)
-	events.Emit(userMessageEvent(msg.Message, sess.ID, pos))
+	ev := userMessageEvent(msg.Message, sess.ID, pos).(*UserMessageEvent)
+	ev.QueuedMessageID = qm.ID
+	events.Emit(ev)
 }
 
 // drainAndEmitSteered defers to drainSteeredQueue unless the session is
@@ -78,7 +80,7 @@ func (r *LocalRuntime) drainSteeredQueue(ctx context.Context, sess *session.Sess
 		}
 		r.addUserMessage(ctx, sess, sm, events)
 	}
-	stop, stopMsg, ctxMsgs := r.executeUserSteeringMessagesSubmitHooks(promptHookContext(ctx, attached), sess, a, contents, events)
+	stop, stopMsg, ctxMsgs := r.hooks.userSteeringMessagesSubmit(promptHookContext(ctx, attached), sess, a, contents, events)
 	return steerResult{
 		drained:            true,
 		messageCountBefore: messageCountBefore,

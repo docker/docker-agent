@@ -38,7 +38,12 @@ func run(ctx context.Context, dir string) error {
 	}
 	defer os.RemoveAll(workDir)
 
-	out, err := generate(ctx, defaultConfig(), workDir)
+	cfg := defaultConfig()
+	src, err := loadGoSource(sortedKeys(cfg.modules))
+	if err != nil {
+		return err
+	}
+	out, err := generate(ctx, cfg, src, workDir)
 	if err != nil {
 		return err
 	}
@@ -55,11 +60,7 @@ type output struct {
 }
 
 // generate builds toolsets in workDir to read their tools.
-func generate(ctx context.Context, cfg *config, workDir string) (*output, error) {
-	src, err := loadGoSource(sortedKeys(cfg.modules))
-	if err != nil {
-		return nil, err
-	}
+func generate(ctx context.Context, cfg *config, src *goSource, workDir string) (*output, error) {
 	defs, err := build(cfg, src)
 	if err != nil {
 		return nil, err

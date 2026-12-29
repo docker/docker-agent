@@ -184,7 +184,6 @@ func TestElicitationRejectsUnsafeOrLossyRequests(t *testing.T) {
 	})
 	handler := a.elicitationHandler("sid")
 	for _, change := range []func(*mcp.ElicitParams){
-		func(r *mcp.ElicitParams) { r.Meta = mcp.Meta{elicitationSessionKey: "wrong-session"} },
 		func(r *mcp.ElicitParams) { r.Meta = mcp.Meta{"docker-agent/type": "oauth_flow"} },
 		func(r *mcp.ElicitParams) { r.Meta = mcp.Meta{"docker-agent/type": "oauth_client_credentials"} },
 		func(r *mcp.ElicitParams) { r.Meta = mcp.Meta{"big": int64(9007199254740993)} },
@@ -249,21 +248,23 @@ type shortElicitationWriter struct{}
 func (shortElicitationWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
 func TestElicitationTransportScopeAndWrites(t *testing.T) {
 	t.Parallel()
-	input := []byte(`{"jsonrpc":"2.0","id":9007199254740993,"method":"elicitation/create","params":{"mode":"url","_meta":{"docker-agent/internal-acp-session":"sid","number":9007199254740993}}}` + "\n")
+	input := []byte(`{"jsonrpc":"2.0","id":9007199254740993,"method":"elicitation/create","params":{"mode":"url","sessionId":"sid","_meta":{"number":9007199254740993}}}` + "\n")
 	var out bytes.Buffer
-	writer := &elicitationWriter{output: &out}
+	pending := &elicitationRequests{ids: make(map[string]string)}
+	writer := &elicitationWriter{output: &out, pending: pending}
 	n, err := writer.Write(input)
 	require.NoError(t, err)
 	assert.Equal(t, len(input), n)
 	assert.Contains(t, out.String(), `"id":9007199254740993`)
 	assert.Contains(t, out.String(), `"number":9007199254740993`)
 	assert.Contains(t, out.String(), `"sessionId":"sid"`)
-	assert.NotContains(t, out.String(), elicitationSessionKey)
+	assert.Equal(t, "url", pending.take(json.RawMessage("9007199254740993")))
 	writer.output = shortElicitationWriter{}
 	_, err = writer.Write(input)
 	require.ErrorIs(t, err, io.ErrShortWrite)
-	for _, params := range []string{`{}`, `{"_meta":{}}`, `{"sessionId":"spoof","_meta":{"docker-agent/internal-acp-session":"sid"}}`} {
-		_, err = writer.Write([]byte(`{"method":"elicitation/create","params":` + params + `}`))
+	assert.Empty(t, pending.take(json.RawMessage("9007199254740993")))
+	for _, params := range []string{`{}`, `{"mode":""}`} {
+		_, err = writer.Write([]byte(`{"id":1,"method":"elicitation/create","params":` + params + `}`))
 		require.Error(t, err)
 	}
 	out.Reset()
@@ -538,7 +539,7 @@ func TestElicitationPromptCancelCloseDeleteAndStop(t *testing.T) {
 				case "close":
 					_, err = a.CloseSession(t.Context(), acpsdk.CloseSessionRequest{SessionId: created.SessionId})
 				case "delete":
-					_, err = a.UnstableDeleteSession(t.Context(), acpsdk.UnstableDeleteSessionRequest{SessionId: created.SessionId})
+					_, err = a.DeleteSession(t.Context(), acpsdk.DeleteSessionRequest{SessionId: created.SessionId})
 				case "stop":
 					err = a.Stop(t.Context())
 				}
@@ -740,4 +741,52 @@ func TestElicitationOversizedNormalizedReplyDoesNotDisconnect(t *testing.T) {
 			assert.Equal(t, map[string]any{"answer": "yes"}, outcome.result.Content)
 		}
 	}
+}
+
+func TestElicitationIntegerFractionalBounds(t *testing.T) {
+	t.Parallel()
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"quantity": map[string]any{"type": "integer", "minimum": 1.5, "maximum": 10.5},
+			"offset":   map[string]any{"type": "integer", "minimum": -1.5, "maximum": -0.5},
+		},
+		"required": []string{"quantity", "offset"},
+	}
+
+	t.Run("valid answer accepted with translated inclusive integer bounds on wire", func(t *testing.T) {
+		t.Parallel()
+		a := &Agent{}
+		peer := newElicitationPeer(t, a, &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}}, func(map[string]any) any {
+			return map[string]any{"action": "accept", "content": map[string]any{"quantity": 2, "offset": -1}}
+		})
+		req := &mcp.ElicitParams{Message: "Select counts", Mode: "form", RequestedSchema: schema}
+		result, err := a.elicitationHandler("sid")(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionAccept, result.Action)
+		assert.Equal(t, map[string]any{"quantity": float64(2), "offset": float64(-1)}, result.Content)
+
+		requests := peer.snapshot()
+		require.Len(t, requests, 1)
+		requestedSchema, ok := requests[0]["requestedSchema"].(map[string]any)
+		require.True(t, ok)
+		props, ok := requestedSchema["properties"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, map[string]any{"type": "integer", "minimum": float64(2), "maximum": float64(10)}, props["quantity"])
+		assert.Equal(t, map[string]any{"type": "integer", "minimum": float64(-1), "maximum": float64(-1)}, props["offset"])
+	})
+
+	t.Run("out-of-bounds answer declined by original schema", func(t *testing.T) {
+		t.Parallel()
+		a := &Agent{}
+		peer := newElicitationPeer(t, a, &acpsdk.ElicitationCapabilities{Form: &acpsdk.ElicitationFormCapabilities{}}, func(map[string]any) any {
+			return map[string]any{"action": "accept", "content": map[string]any{"quantity": 1, "offset": -1}}
+		})
+		req := &mcp.ElicitParams{Message: "Select counts", Mode: "form", RequestedSchema: schema}
+		result, err := a.elicitationHandler("sid")(t.Context(), req)
+		require.NoError(t, err)
+		assert.Equal(t, tools.ElicitationActionDecline, result.Action)
+		assert.Nil(t, result.Content)
+		require.Len(t, peer.snapshot(), 1)
+	})
 }

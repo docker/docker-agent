@@ -1,0 +1,10 @@
+{
+  "name": "opencode-go",
+  "api_type": "openai",
+  "base_url": "https://opencode.ai/zen/go/v1",
+  "default_model": "deepseek-v4.1-flash",
+  "token_env_vars": [
+    "OPENCODE_API_KEY"
+  ],
+  "priority": 460
+}

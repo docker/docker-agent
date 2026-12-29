@@ -1,0 +1,12 @@
+{
+  "name": "azure",
+  "requires_configuration": true,
+  "api_flavor": "openai",
+  "query_params": {
+    "api_version": "api-version"
+  },
+  "api_type": "openai",
+  "token_env_vars": [
+    "AZURE_API_KEY"
+  ]
+}

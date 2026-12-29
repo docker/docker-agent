@@ -27,6 +27,12 @@ type Rule struct {
 	// Effect runs once the action is applied and echoed, after the effects
 	// of the actions the channel accepted before it.
 	Effect func()
+	// EffectBytes is the byte size of materialized data owned by Effect
+	// beyond the received action payload.
+	EffectBytes int64
+	// EffectSize, if non-nil, runs read-only under the hub lock before
+	// Validate to add channel-dependent bytes retained by Effect.
+	EffectSize func(ch Channel) int64
 }
 
 // Reject is the rule of an action that is always refused.
@@ -302,7 +308,7 @@ func (s *Server) handleNotification(ctx context.Context, c *conn, msg *rpcMessag
 		}
 	case "dispatchAction":
 		if p, err := decodeParams[ahptypes.DispatchActionParams](msg.Params); err == nil {
-			s.dispatchAction(context.WithValue(ctx, callerKey{}, c.clientID), c, p)
+			s.dispatchAction(context.WithValue(ctx, callerKey{}, c.clientID), c, p, int64(len(msg.Params)))
 		}
 	}
 }
@@ -310,17 +316,19 @@ func (s *Server) handleNotification(ctx context.Context, c *conn, msg *rpcMessag
 // dispatchAction validates a client action, applies and echoes it, then
 // carries out its effect. A rejected action is echoed with its reason and
 // has no effect.
-func (s *Server) dispatchAction(ctx context.Context, c *conn, p ahptypes.DispatchActionParams) {
+func (s *Server) dispatchAction(ctx context.Context, c *conn, p ahptypes.DispatchActionParams, actionBytes int64) {
 	rule := s.rule(ctx, p.Channel, p.Action)
 	origin := ahptypes.ActionOrigin{ClientId: c.clientID, ClientSeq: p.ClientSeq}
-	effects, err := s.hub.dispatchClient(c, p.Channel, p.Action, origin, rule)
+	effects, err := s.hub.dispatchClient(c, p.Channel, p.Action, origin, rule, actionBytes)
 	if err != nil {
 		if !errors.Is(err, ErrChannelNotFound) {
 			slog.WarnContext(ctx, "Rejected AHP action", "action", actionType(p.Action), "channel", p.Channel, "client_id", c.clientID, "reason", err)
 		}
 		return
 	}
-	effects.drain()
+	if effects != nil {
+		effects.drain()
+	}
 }
 
 func (s *Server) rule(ctx context.Context, channel ahptypes.URI, action ahptypes.StateAction) Rule {

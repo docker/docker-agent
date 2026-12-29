@@ -93,7 +93,7 @@ func TestEvaluatorUsageAccounting(t *testing.T) {
 			sess.SetUsage(50, 5)
 			sink := &collectSink{}
 			ctx := context.WithValue(t.Context(), evaluatorAccountingKey{}, &evaluatorAccounting{r: rt, sess: sess, a: root, events: sink})
-			result := rt.dispatchHook(ctx, root, hooks.EventToolGuard, &hooks.Input{SessionID: sess.ID, ToolName: "shell"}, sink)
+			result := rt.hooks.dispatch(ctx, root, hooks.EventToolGuard, &hooks.Input{SessionID: sess.ID, ToolName: "shell"}, sink)
 			require.NotNil(t, result)
 			assert.Equal(t, tc.wantError, result.ExitCode != 0)
 			records := evaluationItems(sess)

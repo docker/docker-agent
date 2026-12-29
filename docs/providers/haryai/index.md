@@ -48,6 +48,8 @@ models:
     model: deepseek-flash
     context_window: 1048576
     max_tokens: 8192
+    capabilities:
+      image: true
 
 agents:
   root:
@@ -60,6 +62,11 @@ HaryAI is not in the `models.dev` catalog, so Docker Agent cannot infer the
 model's context window. Use a named model with an explicit `context_window` if
 you need context-usage percentage reporting or automatic session compaction.
 The model list reports each model's limit as `contextTokens`.
+
+For the same reason, Docker Agent treats HaryAI models as text-only and strips
+image attachments before it sends the request. `deepseek-flash` accepts images:
+to use them, use a named model with `capabilities.image: true`, as above. The
+inline syntax can't set it.
 
 When HaryAI is selected automatically from available credentials, the default
 model is `deepseek-flash`. Model IDs are passed through as supplied.
@@ -78,7 +85,7 @@ It also contains image, video and audio models. Pick one whose `model_type` is
 ## How It Works
 
 HaryAI is an entry in Docker Agent's built-in provider catalog
-(`pkg/model/provider/catalog/providers.json`) that uses the existing OpenAI
+(`pkg/model/provider/catalog/providers/haryai.json`) that uses the existing OpenAI
 implementation:
 
 - **API type:** OpenAI-compatible Chat Completions

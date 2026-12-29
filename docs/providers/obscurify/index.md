@@ -88,7 +88,7 @@ attachment type, set `models.<name>.capabilities` to override detection. See
 ## How It Works
 
 Obscurify.ai is an entry in Docker Agent's built-in provider catalog
-(`pkg/model/provider/catalog/providers.json`) that uses the existing OpenAI
+(`pkg/model/provider/catalog/providers/obscurify.json`) that uses the existing OpenAI
 implementation:
 
 - **API Type:** OpenAI-compatible Chat Completions (`openai_chatcompletions`)

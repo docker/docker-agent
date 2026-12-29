@@ -336,7 +336,7 @@ func TestRunStreamClosesChannelAndRestoresElicitationOnEarlyReturn(t *testing.T)
 		)
 		require.NoError(t, err)
 
-		require.NoError(t, rt.hooksRegistry.RegisterBuiltin(
+		require.NoError(t, rt.hooks.registry.RegisterBuiltin(
 			hookName,
 			func(_ context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
 				return &hooks.Output{Continue: &dontContinue, StopReason: "stop the run"}, nil

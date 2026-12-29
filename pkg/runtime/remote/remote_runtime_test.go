@@ -1000,3 +1000,19 @@ func TestRemoteMessageHistoryBoundsUnmatchedStreamStarts(t *testing.T) {
 		t.Fatal("overflowed history must not replay messages")
 	}), "retention limit")
 }
+
+func TestRemoteRuntime_DoesNotImplementLocalCapabilities(t *testing.T) {
+	t.Parallel()
+	var rt agentruntime.Runtime = &Runtime{}
+	_, hasSkills := rt.(agentruntime.SkillsRuntime)
+	_, hasTitleGen := rt.(agentruntime.TitleGeneratorProvider)
+	_, hasPerms := rt.(agentruntime.PermissionsProvider)
+	_, hasToolsChanged := rt.(agentruntime.ToolsChangedSubscriber)
+	_, hasElicitation := rt.(agentruntime.ElicitationRequestSubscriber)
+
+	assert.False(t, hasSkills, "remote.Runtime must not implement SkillsRuntime")
+	assert.False(t, hasTitleGen, "remote.Runtime must not implement TitleGeneratorProvider")
+	assert.False(t, hasPerms, "remote.Runtime must not implement PermissionsProvider")
+	assert.False(t, hasToolsChanged, "remote.Runtime must not implement ToolsChangedSubscriber")
+	assert.False(t, hasElicitation, "remote.Runtime must not implement ElicitationRequestSubscriber")
+}

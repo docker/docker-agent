@@ -31,106 +31,6 @@ const (
 	OriginAGUI = "ag-ui"
 )
 
-// SafetyPolicy is the per-session safety mode. The runtime routes
-// tool calls to allow/ask/deny through the (mode × safety-label)
-// table in pkg/runtime/toolexec; custom permission rules always win
-// over the mode.
-//
-// Empty means "never explicitly chosen": tool calls behave like the
-// pre-modes default (read-only-annotated tools auto-approve, everything
-// else asks), except that ToolsApproved=true upgrades it to Autonomous.
-type SafetyPolicy string
-
-const (
-	// SafetyPolicyStrict prompts on every tool call, including
-	// read-only ones. Only custom allow rules silence a prompt.
-	SafetyPolicyStrict SafetyPolicy = "strict"
-	// SafetyPolicyBalanced auto-approves classifier-safe calls
-	// (safe-listed shell commands, read-only-annotated tools); asks
-	// on destructive and unknown.
-	SafetyPolicyBalanced SafetyPolicy = "balanced"
-	// SafetyPolicyRestricted is the fail-closed mode for unattended /
-	// headless runs: classifier-safe calls auto-approve, destructive
-	// and unknown calls are denied without ever prompting. Custom
-	// rules still win (an explicit allow can approve a destructive
-	// call, a deny always blocks, a session ask still prompts).
-	SafetyPolicyRestricted SafetyPolicy = "restricted"
-	// SafetyPolicyAutonomous auto-approves every call (legacy yolo).
-	// Only custom deny/ask rules and preempt hooks still gate.
-	SafetyPolicyAutonomous SafetyPolicy = "autonomous"
-)
-
-// Legacy safety-policy values accepted on input (API requests,
-// persisted sessions) and normalized by [SafetyPolicy.Normalize].
-// Never emitted by new code.
-const (
-	legacyPolicyUnsafe   SafetyPolicy = "unsafe"
-	legacyPolicySafer    SafetyPolicy = "safer"
-	legacyPolicySafeAuto SafetyPolicy = "safe-auto"
-)
-
-// Normalize maps legacy policy values onto the current mode
-// vocabulary: unsafe → autonomous, safer / safe-auto → balanced
-// (the cautious mapping: old "safer" also waved unknown calls
-// through, balanced asks about them). Current values and empty pass
-// through unchanged; unrecognised values collapse to strict so an
-// unknown input can never widen approval.
-func (p SafetyPolicy) Normalize() SafetyPolicy {
-	switch p {
-	case "", SafetyPolicyStrict, SafetyPolicyBalanced, SafetyPolicyRestricted, SafetyPolicyAutonomous:
-		return p
-	case legacyPolicyUnsafe:
-		return SafetyPolicyAutonomous
-	case legacyPolicySafer, legacyPolicySafeAuto:
-		return SafetyPolicyBalanced
-	default:
-		return SafetyPolicyStrict
-	}
-}
-
-// MinSafetyPolicy returns the more restrictive of two concrete safety modes.
-// Under NonInteractive, strict and balanced deny calls that need confirmation,
-// restricted permits only classifier-safe calls, and autonomous never asks.
-// Empty is an unset legacy mode rather than an ordered policy, so an empty input
-// yields empty; callers applying a policy ceiling must handle it explicitly.
-func MinSafetyPolicy(a, b SafetyPolicy) SafetyPolicy {
-	a = a.Normalize()
-	b = b.Normalize()
-	if a == "" || b == "" {
-		return ""
-	}
-
-	if safetyPolicyRank(a) <= safetyPolicyRank(b) {
-		return a
-	}
-	return b
-}
-
-func safetyPolicyRank(policy SafetyPolicy) int {
-	switch policy {
-	case SafetyPolicyStrict:
-		return 0
-	case SafetyPolicyBalanced:
-		return 1
-	case SafetyPolicyRestricted:
-		return 2
-	case SafetyPolicyAutonomous:
-		return 3
-	default:
-		return 0
-	}
-}
-
-// IsValid accepts current values, the legacy aliases, and empty.
-func (p SafetyPolicy) IsValid() bool {
-	switch p {
-	case "", SafetyPolicyStrict, SafetyPolicyBalanced, SafetyPolicyRestricted, SafetyPolicyAutonomous,
-		legacyPolicyUnsafe, legacyPolicySafer, legacyPolicySafeAuto:
-		return true
-	}
-	return false
-}
-
 // Item represents a conversation entry or a recorded runtime operation.
 type Item struct {
 	// Message holds a regular conversation message
@@ -587,30 +487,6 @@ type MessageUsageRecord struct {
 	Usage     chat.Usage `json:"usage"`
 }
 
-// PermissionsConfig defines session-level tool permission overrides
-// using pattern-based rules (Allow/Ask/Deny arrays).
-type PermissionsConfig struct {
-	// Allow lists tool name patterns that are auto-approved without user confirmation.
-	Allow []string `json:"allow,omitempty"`
-	// Ask lists tool name patterns that always require user confirmation,
-	// even for tools that are normally auto-approved (e.g. read-only tools).
-	Ask []string `json:"ask,omitempty"`
-	// Deny lists tool name patterns that are always rejected.
-	Deny []string `json:"deny,omitempty"`
-}
-
-// Clone returns a deep copy of the permissions configuration.
-func (c *PermissionsConfig) Clone() *PermissionsConfig {
-	if c == nil {
-		return nil
-	}
-	return &PermissionsConfig{
-		Allow: slices.Clone(c.Allow),
-		Ask:   slices.Clone(c.Ask),
-		Deny:  slices.Clone(c.Deny),
-	}
-}
-
 // Message is a message from an agent
 type Message struct {
 	// ID is the database ID of the message (used for persistence tracking)
@@ -1024,7 +900,8 @@ func (s *Session) SetTokensAndCost(inputTokens, outputTokens int64, cost float64
 
 // InheritPersistedMetadata copies the metadata UpdateSession writes from src
 // onto s. A same-ID replacement cloned before those writes committed must not
-// persist its stale snapshot over them. Messages and identity stay put.
+// persist its stale snapshot over them. Messages, identity and the limits of the
+// current agent stay put.
 func (s *Session) InheritPersistedMetadata(src *Session) {
 	if s == nil || src == nil || s == src {
 		return
@@ -1038,7 +915,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	hideToolResults := src.HideToolResults
 	workingDir := src.WorkingDir
 	sendUserMessage := src.SendUserMessage
-	maxIterations := src.MaxIterations
 	inputTokens := src.InputTokens
 	outputTokens := src.OutputTokens
 	cost := src.persistenceCostLocked()
@@ -1061,7 +937,6 @@ func (s *Session) InheritPersistedMetadata(src *Session) {
 	s.HideToolResults = hideToolResults
 	s.WorkingDir = workingDir
 	s.SendUserMessage = sendUserMessage
-	s.MaxIterations = maxIterations
 	// Starred is updated directly in the store (SetSessionStarred) rather than
 	// on the live session, so preserve the replacement's loaded value.
 	s.InputTokens = inputTokens
@@ -1699,6 +1574,20 @@ func WithMaxToolResultTokens(n int) Opt {
 	}
 }
 
+// WithAgentLimits applies the limits configured on the agent. Apply it to a
+// session loaded from a store too: the configuration may have changed, and
+// stores keep only MaxIterations.
+func WithAgentLimits(a *agent.Agent) Opt {
+	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.MaxIterations = a.MaxIterations()
+		s.MaxConsecutiveToolCalls = a.MaxConsecutiveToolCalls()
+		s.MaxOldToolCallTokens = a.MaxOldToolCallTokens()
+		s.MaxToolResultTokens = a.MaxToolResultTokens()
+	}
+}
+
 func WithOrigin(origin string) Opt {
 	return func(s *Session) {
 		s.Origin = origin
@@ -2182,28 +2071,6 @@ func (s *Session) EmbeddedSubSessionCost() float64 {
 	return min(math.MaxFloat64, cost)
 }
 
-// IsToolsApproved reports whether every tool call auto-approves. It is
-// derived from the effective safety mode — [SafetyPolicyAutonomous] —
-// so a mode downgrade takes effect even if the legacy ToolsApproved
-// flag was left behind by an older writer. Safe for concurrent use.
-func (s *Session) IsToolsApproved() bool {
-	return s.GetSafetyPolicy() == SafetyPolicyAutonomous
-}
-
-// GetSafetyPolicy returns the session's effective safety mode: the
-// normalized explicit policy or, when none was ever chosen,
-// [SafetyPolicyAutonomous] if the legacy ToolsApproved flag is set and
-// the empty legacy default otherwise. Safe for concurrent use.
-func (s *Session) GetSafetyPolicy() SafetyPolicy {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	policy := s.SafetyPolicy.Normalize()
-	if policy == "" && s.ToolsApproved {
-		return SafetyPolicyAutonomous
-	}
-	return policy
-}
-
 // ModelStateSnapshot returns independent copies of the session's model state.
 func (s *Session) ModelStateSnapshot() (map[string]string, []string) {
 	s.mu.RLock()
@@ -2242,114 +2109,6 @@ func (s *Session) ReplaceModelState(overrides map[string]string, customModels []
 	defer s.mu.Unlock()
 	s.AgentModelOverrides = cloneStringMap(overrides)
 	s.CustomModelsUsed = slices.Clone(customModels)
-}
-
-// ClonePermissions returns a deep copy of the session's PermissionsConfig.
-// This is safe to call concurrently with session mutations.
-func (s *Session) ClonePermissions() *PermissionsConfig {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.Permissions.Clone()
-}
-
-// SetPermissions safely updates the session's PermissionsConfig.
-func (s *Session) SetPermissions(perms *PermissionsConfig) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.Permissions = perms.Clone()
-}
-
-// SetToolsApproved is the legacy --yolo toggle. Prefer
-// [Session.SetSafetyPolicy]; this maps true → Autonomous (when no
-// explicit mode was chosen) so the two signals cannot disagree.
-func (s *Session) SetToolsApproved(approved bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.ToolsApproved = approved
-	if approved && s.SafetyPolicy == "" {
-		s.SafetyPolicy = SafetyPolicyAutonomous
-	}
-}
-
-// SetSafetyPolicy updates the session's safety mode under s.mu,
-// normalizing legacy aliases. ToolsApproved is synced in the same
-// critical section (Autonomous → true, anything else → false) so a
-// mode downgrade genuinely revokes the blanket approval, serialized
-// state stays coherent for legacy readers, and no concurrent
-// GetSafetyPolicy can observe a half-updated combination.
-//
-// SetSafetyPolicy("") is NOT a no-op: it is a full reset to the legacy
-// default (read-only tools auto-approve, everything else asks) and
-// CLEARS ToolsApproved, demoting a --yolo session. Callers that want
-// to keep a blanket approval must pass [SafetyPolicyAutonomous]; the
-// [WithSafetyPolicy] option is the empty-means-unset variant.
-//
-// Runtime callers use this to persist a user's mid-session mode change
-// (e.g. opting into Balanced from a confirmation prompt).
-func (s *Session) SetSafetyPolicy(policy SafetyPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.SafetyPolicy = policy.Normalize()
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-	// An explicit choice invalidates the yolo-toggle memory: toggling
-	// off later must not resurrect a mode the user has since replaced.
-	s.PriorSafetyPolicy = ""
-}
-
-// GetPriorSafetyPolicy returns the yolo-toggle memory (see
-// [Session.ToggleYolo]). Safe for concurrent use.
-func (s *Session) GetPriorSafetyPolicy() SafetyPolicy {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.PriorSafetyPolicy
-}
-
-// RestoreSafetyState sets the safety policy and yolo-toggle memory atomically,
-// keeping ToolsApproved in sync.
-func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.SafetyPolicy = policy.Normalize()
-	s.PriorSafetyPolicy = prior.Normalize()
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-}
-
-// ToggleYolo flips the session between Autonomous and the mode that was
-// active before the escalation, so an explicit Balanced/Strict choice
-// survives a toggle round-trip. A session that was never escalated from
-// a named mode drops back to the legacy default (""). The method is its
-// own inverse, which callers use to roll back a toggle whose
-// persistence failed.
-func (s *Session) ToggleYolo() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current := s.SafetyPolicy.Normalize()
-	if current == "" && s.ToolsApproved {
-		current = SafetyPolicyAutonomous
-	}
-	if current == SafetyPolicyAutonomous {
-		s.SafetyPolicy = s.PriorSafetyPolicy.Normalize()
-		s.PriorSafetyPolicy = ""
-	} else {
-		s.PriorSafetyPolicy = current
-		s.SafetyPolicy = SafetyPolicyAutonomous
-	}
-	s.ToolsApproved = s.SafetyPolicy == SafetyPolicyAutonomous
-}
-
-// AppendPermissionAllow adds toolName to the session's Allow list if not
-// already present, initializing Permissions when nil. Guarded by s.mu so
-// concurrent readers (ClonePermissions, permissionCheckers) see a
-// consistent snapshot.
-func (s *Session) AppendPermissionAllow(toolName string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.Permissions == nil {
-		s.Permissions = &PermissionsConfig{}
-	}
-	if !slices.Contains(s.Permissions.Allow, toolName) {
-		s.Permissions.Allow = append(s.Permissions.Allow, toolName)
-	}
 }
 
 // now returns the session's current time, falling back to time.Now for
@@ -2391,91 +2150,6 @@ func New(opts ...Opt) *Session {
 
 	slog.Debug("Creating new session", "session_id", s.ID)
 	return s
-}
-
-func markLastMessageAsCacheControl(messages []chat.Message) {
-	if len(messages) > 0 {
-		messages[len(messages)-1].CacheControl = true
-	}
-}
-
-// buildInvariantSystemMessages builds system messages that are identical
-// for all users of a given agent configuration. These messages can be
-// cached efficiently as they don't change between sessions, users, or projects.
-//
-// These messages are determined solely by the agent configuration and
-// remain constant across different sessions, users, and working directories.
-func buildInvariantSystemMessages(a *agent.Agent) []chat.Message {
-	var messages []chat.Message
-
-	if a.HasSubAgents() {
-		subAgents := a.SubAgents()
-
-		var text strings.Builder
-		var validAgentIDs []string
-		for _, subAgent := range subAgents {
-			text.WriteString("Name: ")
-			text.WriteString(subAgent.Name())
-			text.WriteString(" | Description: ")
-			text.WriteString(subAgent.Description())
-			text.WriteString("\n")
-
-			validAgentIDs = append(validAgentIDs, subAgent.Name())
-		}
-
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: "You are a multi-agent system, make sure to answer the user query in the most helpful way possible. You have access to these sub-agents:\n" + text.String() + "\nIMPORTANT: You can ONLY transfer tasks to the agents listed above using their ID. The valid agent names are: " + strings.Join(validAgentIDs, ", ") + ". You MUST NOT attempt to transfer to any other agent IDs - doing so will cause system errors.\n\nIf you are the best to answer the question according to your description, you can answer it.\n\nIf another agent is better for answering the question according to its description, call `transfer_task` function to transfer the question to that agent using the agent's ID. When transferring, do not generate any text other than the function call.\n\nWhen the task involves files, always include their absolute paths in the `task` description (never just bare filenames). Sub-agents start in a fresh session and do not see the conversation history or files attached by the user, so a non-absolute path may resolve to the wrong file or force the sub-agent to scan the filesystem.\n\n",
-		})
-	}
-
-	if handoffs := a.Handoffs(); len(handoffs) > 0 {
-		var text strings.Builder
-		var validAgentIDs []string
-		for _, agent := range handoffs {
-			text.WriteString("Name: ")
-			text.WriteString(agent.Name())
-			text.WriteString(" | Description: ")
-			text.WriteString(agent.Description())
-			text.WriteString("\n")
-
-			validAgentIDs = append(validAgentIDs, agent.Name())
-		}
-
-		handoffPrompt := "You are part of a multi-agent team. Your goal is to answer the user query in the most helpful way possible.\n\n" +
-			"Available agents in your team:\n" + text.String() + "\n" +
-			"You can hand off the conversation to any of these agents at any time by using the `handoff` function with their ID. " +
-			"The valid agent IDs are: " + strings.Join(validAgentIDs, ", ") + ".\n\n" +
-			"When to hand off:\n" +
-			"- If another agent's description indicates they are better suited for the current task or question\n" +
-			"- If the user explicitly asks for a specific agent\n" +
-			"- If you need specialized capabilities that another agent provides\n\n" +
-			"If you are the best agent to handle the current request based on your capabilities, respond directly. " +
-			"When handing off to another agent, only handoff without talking about the handoff."
-
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: handoffPrompt,
-		})
-	}
-
-	if instructions := a.Instruction(); instructions != "" {
-		messages = append(messages, chat.Message{
-			Role:    chat.MessageRoleSystem,
-			Content: instructions,
-		})
-	}
-
-	for _, toolSet := range a.ToolSets() {
-		if instructions := tools.GetInstructions(toolSet); instructions != "" {
-			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleSystem,
-				Content: instructions,
-			})
-		}
-	}
-
-	return messages
 }
 
 // SummaryMessageContent returns the content of the synthetic user message
@@ -2683,153 +2357,4 @@ func instructionMessages(state *InstructionContextState) ([]chat.Message, []Inst
 		initial = append(initial, chat.Message{Role: chat.MessageRoleSystem, Content: value.Content})
 	}
 	return initial, slices.Clone(state.Updates)
-}
-
-func (s *Session) GetMessages(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message {
-	messages, _, _ := s.getMessages(a, s.InstructionContextSnapshot(), extraSystemMessages...)
-	return messages
-}
-
-// GetMessagesWithoutInstructionContext assembles the legacy prompt where
-// dynamic context is supplied directly as extra system messages.
-func (s *Session) GetMessagesWithoutInstructionContext(a *agent.Agent, extraSystemMessages ...chat.Message) []chat.Message {
-	messages, _, _ := s.getMessages(a, nil, extraSystemMessages...)
-	return messages
-}
-
-// GetMessagesAndLastSummary is GetMessages plus the most recent compaction
-// summary that assembly used, both derived from the same snapshot of
-// s.Messages: the returned summary is exactly the text behind the synthetic
-// "Session Summary: ..." user message in the returned prompt ("" when the
-// snapshot holds no summary), even if a compaction lands concurrently.
-// Separate GetMessages and LastSummary calls cannot promise that. The
-// guarantee covers only the session-history snapshot, not the other state
-// read during assembly (instruction context, agent configuration).
-func (s *Session) GetMessagesAndLastSummary(a *agent.Agent, extraSystemMessages ...chat.Message) ([]chat.Message, string) {
-	messages, summary, _ := s.getMessages(a, s.InstructionContextSnapshot(), extraSystemMessages...)
-	return messages, summary
-}
-
-// GetMessagesAndItemCount is GetMessages plus the conversation item count at the instant
-// the prompt's history snapshot was taken. A compaction that replaces the
-// whole prompt must record this count as FirstKeptEntry rather than a fresh
-// ItemCount(): the live count can already include an append that landed
-// after the snapshot, which the summary does not cover.
-func (s *Session) GetMessagesAndItemCount(a *agent.Agent) ([]chat.Message, int) {
-	return s.GetMessagesWithInstructionContext(a, s.InstructionContextSnapshot())
-}
-
-// GetMessagesWithInstructionContext assembles from an explicitly checked instruction snapshot.
-func (s *Session) GetMessagesWithInstructionContext(a *agent.Agent, state *InstructionContextState) ([]chat.Message, int) {
-	messages, _, itemCount := s.getMessages(a, state)
-	return messages, itemCount
-}
-
-func (s *Session) getMessages(a *agent.Agent, state *InstructionContextState, extraSystemMessages ...chat.Message) ([]chat.Message, string, int) {
-	slog.Debug("Getting messages for agent", "agent", a.Name(), "session_id", s.ID)
-
-	// Build invariant system messages (cacheable across sessions/users/projects)
-	invariantMessages := buildInvariantSystemMessages(a)
-	markLastMessageAsCacheControl(invariantMessages)
-
-	// Take a snapshot of Messages under the lock, copying Message structs
-	// to avoid racing with UpdateMessage which may modify the pointed-to objects.
-	items := ConversationItems(s.snapshotItems())
-	var instructionInitial []chat.Message
-	var instructionUpdates []InstructionUpdate
-	if state != nil {
-		instructionInitial, instructionUpdates = instructionMessages(state)
-	}
-
-	// Build session summary messages (vary per session)
-	summaryMessages, startIndex, summary := s.buildSessionSummaryMessages(items)
-
-	messages := slices.Concat(invariantMessages, instructionInitial)
-	markLastMessageAsCacheControl(messages)
-	// extraSystemMessages are caller-supplied transient system messages
-	// (e.g. turn_start hook output) inserted after the invariant cache
-	// checkpoint and before the conversation. The last extra carries a
-	// cache_control marker so that stable per-session/per-day extras
-	// (AddPromptFiles, AddEnvironmentInfo) participate in prompt caching.
-	// Volatile extras (the daily date) live behind the same marker, which
-	// is acceptable: the cache simply rotates when the date rolls over,
-	// matching the behavior of the previous inline
-	// buildContextSpecificSystemMessages path. The copies are marked
-	// TurnScoped so a provider that can keep them out of the cached
-	// prefix does; the caller's messages are left untouched.
-	if len(extraSystemMessages) > 0 {
-		start := len(messages)
-		messages = append(messages, extraSystemMessages...)
-		for i := start; i < len(messages); i++ {
-			messages[i].TurnScoped = true
-		}
-		markLastMessageAsCacheControl(messages[start:])
-	}
-	messages = append(messages, summaryMessages...)
-
-	// Begin adding conversation messages, interleaving instruction changes at
-	// the history position where they were observed.
-	updateIndex := 0
-	for updateIndex < len(instructionUpdates) && instructionUpdates[updateIndex].Position < startIndex {
-		updateIndex++
-	}
-	for i := startIndex; i <= len(items); i++ {
-		for updateIndex < len(instructionUpdates) && instructionUpdates[updateIndex].Position == i {
-			messages = append(messages, chat.Message{
-				Role:    chat.MessageRoleUser,
-				Content: instructionUpdates[updateIndex].Content,
-			})
-			updateIndex++
-		}
-		if i < len(items) && items[i].IsMessage() && !chat.IsUsageOnlyMessage(&items[i].Message.Message) {
-			msg := items[i].Message.Message
-			msg.RetryOf = ""
-			messages = append(messages, msg)
-		}
-	}
-
-	maxItems := a.NumHistoryItems()
-	if maxItems > 0 {
-		messages = chat.TrimMessages(messages, maxItems)
-	}
-
-	// Truncation of old tool-call content is opt-in: only a positive token
-	// budget truncates. 0 (unset/omitted) and -1 both disable truncation.
-	if s.MaxOldToolCallTokens > 0 {
-		messages = chat.TruncateOldToolContent(messages, s.MaxOldToolCallTokens)
-	}
-
-	messages = chat.NormalizeMessages(messages)
-	messages = chat.SanitizeToolCalls(messages)
-
-	// Read-time backstop: tool results that entered the history without
-	// passing through AddMessage (e.g. persisted via the API/SQLite path and
-	// reloaded) may still be unbounded, so reapply the cap to the assembled
-	// messages just before they reach a provider. These are snapshot copies
-	// (snapshotItems), so the stored history is never mutated by a read.
-	if s.MaxToolResultTokens > 0 {
-		for i := range messages {
-			chat.CapToolResultContent(&messages[i], s.MaxToolResultTokens)
-		}
-	}
-
-	systemCount := 0
-	conversationCount := 0
-	for i := range messages {
-		if messages[i].Role == chat.MessageRoleSystem {
-			systemCount++
-		} else {
-			conversationCount++
-		}
-	}
-
-	slog.Debug("Retrieved messages for agent",
-		"agent", a.Name(),
-		"session_id", s.ID,
-		"total_messages", len(messages),
-		"system_messages", systemCount,
-		"conversation_messages", conversationCount,
-		"max_history_items", maxItems)
-
-	return messages, summary, len(items)
 }

@@ -323,7 +323,7 @@ func TestServe_ShutdownWaitsForTheToolsetsOfARejectedRequest(t *testing.T) {
 			}
 
 			tm := whoamiTeam(script(), m.url, map[string]string{"Authorization": "Bearer ${headers." + forwardedToken + "}"})
-			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
+			srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, testWorkspaceRoot)
 			isolated(forwardedToken)(srv)
 			ln := listen(t)
 			handler, err := srv.handler(RunOptions{}, ln.Addr())
@@ -559,7 +559,7 @@ func TestWarnUnforwardedAuthorization(t *testing.T) {
 // An imported agent is inspected like a declared one: a team that imports one
 // shares its toolsets unless a placeholder, in the import or its links, reads a header.
 func TestForwardedHeaders_ImportedAgent(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	const placeholder = `
     toolsets:
@@ -622,11 +622,13 @@ agents:
 		"placeholder in the import's link": {child: child("", placeholder), forwards: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
 			opts := append(loaderdefaults.Opts(), teamloader.WithSourceResolver(func(ref string, _ environment.Provider) (config.Source, error) {
 				assert.Equal(t, "example/imported", ref)
 				return config.NewBytesSource("child.yaml", []byte(tc.child)), nil
 			}))
-			tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{}, opts...)
+			tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), testRuntimeConfig(), opts...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
 
@@ -637,7 +639,7 @@ agents:
 			var out bytes.Buffer
 			warnIgnoredCache(t.Context(), slog.New(slog.NewTextHandler(&out, nil)), tm, use)
 
-			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+			srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, t.TempDir())
 			srv.headers = use
 			run, err := srv.runTeam(t.Context())
 			require.NoError(t, err)
@@ -658,7 +660,7 @@ agents:
 // An expression with nested braces is detected: the imported agent's MCP
 // server gets the caller's header, and only it.
 func TestForwardedHeaders_ImportedAgentNestedBraces(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	m := newWhoamiMCP(t)
 	const parent = `
@@ -687,11 +689,11 @@ agents:
 	opts := append(loaderdefaults.Opts(), teamloader.WithSourceResolver(func(string, environment.Provider) (config.Source, error) {
 		return config.NewBytesSource("child.yaml", []byte(child)), nil
 	}))
-	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), &config.RuntimeConfig{}, opts...)
+	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("parent.yaml", []byte(parent)), testRuntimeConfig(), opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
 
-	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+	srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, t.TempDir())
 	srv.headers = forwardedHeaders(tm)
 	require.True(t, srv.headers.forwards)
 	require.True(t, srv.headers.exact)
@@ -727,14 +729,16 @@ agents:
 
 // The team loader's agents rebuild their toolsets for a run.
 func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	// The only placeholder is in the agent's toolset, a shared one, or a fork skill's.
 	for _, file := range []string{"forwarded_headers.yaml", "forwarded_headers_use_toolsets.yaml", "forwarded_headers_fork_skill.yaml"} {
 		t.Run(file, func(t *testing.T) {
+			t.Parallel()
+
 			source, err := sources.Resolve("testdata/"+file, nil)
 			require.NoError(t, err)
-			tm, err := teamloader.Load(t.Context(), source, &config.RuntimeConfig{}, loaderdefaults.Opts()...)
+			tm, err := teamloader.Load(t.Context(), source, testRuntimeConfig(), loaderdefaults.Opts()...)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
 
@@ -743,7 +747,7 @@ func TestForwardedHeaders_LoadedTeamIsolatesItsToolsets(t *testing.T) {
 			assert.True(t, use.exact)
 			assert.Equal(t, []string{forwardedToken}, use.names)
 
-			srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+			srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, t.TempDir())
 			srv.headers = use
 			run, err := srv.runTeam(t.Context())
 			require.NoError(t, err)
@@ -804,7 +808,7 @@ func (r unavailableToolsets) CreateTool(ctx context.Context, toolset latest.Tool
 
 // A toolset the loader skips at startup is skipped in the run's copy too.
 func TestRunTeam_SkipsAnUnavailableToolset(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	m := newWhoamiMCP(t)
 	data := []byte(`agents:
@@ -823,11 +827,11 @@ func TestRunTeam_SkipsAnUnavailableToolset(t *testing.T) {
             Authorization: Bearer ${headers.` + forwardedToken + `}
 `)
 	opts := append(loaderdefaults.Opts(), teamloader.WithToolsetRegistry(unavailableToolsets{toolsets.NewDefaultToolsetRegistry()}))
-	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("unavailable.yaml", data), &config.RuntimeConfig{}, opts...)
+	tm, err := teamloader.Load(t.Context(), config.NewBytesSource("unavailable.yaml", data), testRuntimeConfig(), opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tm.StopToolSets(context.WithoutCancel(t.Context())) })
 
-	srv := newServer(tm, "root", session.NewInMemorySessionStore(), autonomous, t.TempDir())
+	srv := newTestServer(tm, session.NewInMemorySessionStore(), autonomous, t.TempDir())
 	srv.headers = forwardedHeaders(tm)
 	require.True(t, srv.headers.forwards)
 

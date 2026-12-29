@@ -11,6 +11,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/runtime/compactor"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -36,7 +37,7 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	ctx := t.Context()
 	var events []Event
 	sink := EventSinkFunc(func(e Event) { events = append(events, e) })
-	c := newCompactionController(rt, sess, sink, &userconfig.Settings{BackgroundCompaction: true, BackgroundCompactionThreshold: 60})
+	c := newCompactionController(&rt.compaction, sess, sink, &userconfig.Settings{BackgroundCompaction: true, BackgroundCompactionThreshold: 60})
 	defer c.Close(ctx)
 	c.BeforeTurn(ctx, root, 100_000)
 	assert.Nil(t, c.job, "threshold is strictly greater than the configured percentage")
@@ -71,7 +72,7 @@ func TestBackgroundCompactionOverlapsAndPreservesTail(t *testing.T) {
 	c.BeforeTurn(ctx, root, 100_000)
 	assert.Nil(t, c.job)
 	assert.Equal(t, "native summary", sess.LastSummary())
-	messages := sess.GetMessages(root)
+	messages := prompt.Messages(sess, root)
 	require.GreaterOrEqual(t, len(messages), 2)
 	assert.Equal(t, "message added while compacting", messages[len(messages)-1].Content)
 	input, _ := sess.Usage()
@@ -114,7 +115,7 @@ func TestBackgroundCompactionRejectsStaleResults(t *testing.T) {
 			case "persistence failure":
 				rt.sessionStore = failingCompactionStore{Store: rt.sessionStore, err: errors.New("disk full")}
 			}
-			c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), nil)
+			c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), nil)
 			c.job = b
 			c.BeforeTurn(ctx, root, 100_000)
 			assert.NotEqual(t, "stale", sess.LastSummary())
@@ -165,7 +166,7 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	b := &backgroundCompaction{done: done, cancel: jobCancel, snapshot: snapshot, agent: root}
 	go func() {
 		defer close(done)
-		b.result = rt.generateCompaction(ctx, snapshot, root, "", compactionReasonThreshold, b)
+		b.result = rt.compaction.generate(ctx, snapshot, root, "", compactionReasonThreshold, b)
 	}()
 	<-done
 	require.NotNil(t, b.result)
@@ -173,12 +174,12 @@ func TestBackgroundCompactionLLMAndPersistence(t *testing.T) {
 	sess.AddMessage(tail)
 	_, err = store.AddMessage(t.Context(), sess.ID, tail)
 	require.NoError(t, err)
-	b.wait(ctx, rt, sess, EventSinkFunc(func(Event) {}))
+	b.wait(ctx, &rt.compaction, sess, EventSinkFunc(func(Event) {}))
 	assert.Equal(t, "LLM summary", sess.LastSummary())
 	loaded, err := store.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "LLM summary", loaded.LastSummary())
-	messages := loaded.GetMessages(root)
+	messages := prompt.Messages(loaded, root)
 	assert.Equal(t, "after the snapshot", messages[len(messages)-1].Content)
 }
 
@@ -201,7 +202,7 @@ func TestBackgroundCompactionScalesWithBlockingThreshold(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 		sess := nativeTestSession()
-		c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
+		c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
 			BackgroundCompaction:          true,
 			BackgroundCompactionThreshold: 80,
 		})
@@ -234,7 +235,7 @@ func TestBackgroundCompactionScalesWithBlockingThreshold(t *testing.T) {
 		t.Cleanup(func() { require.NoError(t, rt.Close()) })
 
 		sess := nativeTestSession()
-		c := newCompactionController(rt, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
+		c := newCompactionController(&rt.compaction, sess, EventSinkFunc(func(Event) {}), &userconfig.Settings{
 			BackgroundCompaction:          true,
 			BackgroundCompactionThreshold: 70,
 		})
