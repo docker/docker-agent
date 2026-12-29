@@ -82,6 +82,7 @@ type jobKey struct {
 }
 
 type titleJob struct {
+	persistMu       sync.Mutex // Serializes this job's auto-title claim and default save+retire with superseded manual jobs and Cancel/CancelOwner
 	cancel          context.CancelFunc
 	showSpin        bool
 	manual          bool
@@ -92,9 +93,16 @@ type titleJob struct {
 // Coordinator tracks per-session title generation jobs and runs automatic,
 // refinement, and manual regeneration workflows. The zero value is ready to use.
 type Coordinator struct {
-	persistMu sync.Mutex // Serializes auto-title claims and default save+retire with superseded manual jobs and Cancel/CancelOwner
-	mu        sync.Mutex
-	jobs      map[jobKey]*titleJob
+	mu   sync.Mutex
+	jobs map[jobKey]*titleJob
+}
+
+// HasOwner reports whether any title job scoped to (sessionID, owner) is
+// currently active.
+func (c *Coordinator) HasOwner(sessionID string, owner any) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.jobs[jobKey{sessionID: sessionID, owner: owner}] != nil
 }
 
 // HasSpinner reports whether a spinner-showing title job with a nil owner is
@@ -112,22 +120,24 @@ func (c *Coordinator) HasSpinnerForOwner(sessionID string, owner any) bool {
 	return job != nil && job.showSpin
 }
 
+type jobEntry struct {
+	key jobKey
+	job *titleJob
+}
+
 // Cancel cancels and removes all active title jobs for sessionID across all
 // owners.
 func (c *Coordinator) Cancel(sessionID string) {
-	c.persistMu.Lock()
 	c.mu.Lock()
-	var cancelled []*titleJob
+	var targets []jobEntry
 	for key, job := range c.jobs {
 		if key.sessionID == sessionID {
-			delete(c.jobs, key)
-			cancelled = append(cancelled, job)
+			targets = append(targets, jobEntry{key: key, job: job})
 		}
 	}
 	c.mu.Unlock()
-	c.persistMu.Unlock()
-	for _, job := range cancelled {
-		job.cancel()
+	for _, target := range targets {
+		c.cancelJob(target.key, target.job)
 	}
 }
 
@@ -135,18 +145,30 @@ func (c *Coordinator) Cancel(sessionID string) {
 // (sessionID, owner).
 func (c *Coordinator) CancelOwner(sessionID string, owner any) {
 	key := jobKey{sessionID: sessionID, owner: owner}
-	c.persistMu.Lock()
 	c.mu.Lock()
 	job := c.jobs[key]
+	c.mu.Unlock()
 	if job == nil {
-		c.mu.Unlock()
-		c.persistMu.Unlock()
 		return
 	}
-	delete(c.jobs, key)
-	c.mu.Unlock()
-	c.persistMu.Unlock()
-	job.cancel()
+	c.cancelJob(key, job)
+}
+
+func (c *Coordinator) cancelJob(key jobKey, job *titleJob) {
+	for job != nil {
+		job.persistMu.Lock()
+		c.mu.Lock()
+		var next *titleJob
+		if current := c.jobs[key]; current == job {
+			delete(c.jobs, key)
+		} else if current != nil {
+			next = current
+		}
+		c.mu.Unlock()
+		job.persistMu.Unlock()
+		job.cancel()
+		job = next
+	}
 }
 
 // StartAuto starts an eligible automatic title generation or refinement job.
@@ -167,7 +189,7 @@ func (c *Coordinator) StartAuto(ctx context.Context, sess *session.Session, gen 
 	if hooks.OnStart != nil {
 		hooks.OnStart()
 	}
-	go c.runJob(jobCtx, key, sess, gen, store, job, false, attempt, nil, hooks)
+	go c.runJob(jobCtx, key, sess, gen, store, job, nil, attempt, nil, hooks)
 	return true
 }
 
@@ -203,13 +225,13 @@ func (c *Coordinator) StartManual(ctx context.Context, sess *session.Session, ge
 	return nil
 }
 
-func (c *Coordinator) start(ctx context.Context, key jobKey, sess *session.Session, version int64, showSpin, manual bool) (context.Context, *titleJob, bool) {
+func (c *Coordinator) start(ctx context.Context, key jobKey, sess *session.Session, version int64, showSpin, manual bool) (context.Context, *titleJob, *titleJob) {
 	c.mu.Lock()
 	var prev *titleJob
 	if existing := c.jobs[key]; existing != nil {
 		if !manual || existing.manual {
 			c.mu.Unlock()
-			return nil, nil, false
+			return nil, nil, nil
 		}
 		prev = existing
 	}
@@ -234,17 +256,17 @@ func (c *Coordinator) start(ctx context.Context, key jobKey, sess *session.Sessi
 	if prev != nil {
 		prev.cancel()
 	}
-	return jobCtx, job, prev != nil
+	return jobCtx, job, prev
 }
 
-func (c *Coordinator) syncSupersededManual(key jobKey, sess *session.Session, job *titleJob, hooks Hooks) (session.TitleState, bool) {
+func (c *Coordinator) syncSupersededManual(key jobKey, sess *session.Session, job, prev *titleJob, hooks Hooks) (session.TitleState, bool) {
 	var (
 		current  bool
 		fallback session.TitleState
 	)
 	fn := func() {
-		c.persistMu.Lock()
-		defer c.persistMu.Unlock()
+		prev.persistMu.Lock()
+		defer prev.persistMu.Unlock()
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if c.jobs[key] != job {
@@ -304,7 +326,7 @@ func (c *Coordinator) runJob(
 	gen Source,
 	store session.Store,
 	job *titleJob,
-	superseded bool,
+	superseded *titleJob,
 	attempt *Attempt,
 	manualMessages []string,
 	hooks Hooks,
@@ -319,9 +341,9 @@ func (c *Coordinator) runJob(
 		minVersion = job.version
 	)
 	if job.manual {
-		if superseded {
+		if superseded != nil {
 			var ok bool
-			fallback, ok = c.syncSupersededManual(key, sess, job, hooks)
+			fallback, ok = c.syncSupersededManual(key, sess, job, superseded, hooks)
 			if !ok {
 				return
 			}
@@ -339,11 +361,11 @@ func (c *Coordinator) runJob(
 		}
 	} else {
 		var claimed bool
-		c.persistMu.Lock()
+		job.persistMu.Lock()
 		if c.isCurrent(key, job) && ctx.Err() == nil {
 			claim, claimed = attempt.claim(ctx, sess, store)
 		}
-		c.persistMu.Unlock()
+		job.persistMu.Unlock()
 		if claimed {
 			if !c.isCurrent(key, job) {
 				return
@@ -399,8 +421,8 @@ func (c *Coordinator) runJob(
 			proceed = hooks.Persist(ctx, save, onCommitted, onFailed)
 		} else {
 			state, retired, err := func() (session.TitleState, bool, error) {
-				c.persistMu.Lock()
-				defer c.persistMu.Unlock()
+				job.persistMu.Lock()
+				defer job.persistMu.Unlock()
 				state, ok, err := save()
 				if !ok {
 					return state, false, err

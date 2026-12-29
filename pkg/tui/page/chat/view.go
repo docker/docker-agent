@@ -7,7 +7,6 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	tuibanner "github.com/docker/docker-agent/pkg/tui/banner"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/sidebar"
 	"github.com/docker/docker-agent/pkg/tui/styles"
@@ -58,28 +57,10 @@ func (p *chatPage) renderCollapsedSidebar(sl sidebarLayout) string {
 }
 
 func (p *chatPage) messagesView(sl sidebarLayout) string {
-	messagesView := p.messages.View()
-	if messagesView != "" || !p.showStartupBanner || p.hideBanner {
+	if messagesView := p.messages.View(); messagesView != "" {
 		return messagesView
 	}
-	if sl.chatWidth < tuibanner.Width || sl.chatHeight < tuibanner.Height {
-		return ""
-	}
-
-	lines := tuibanner.Render()
-	if p.bannerFlock.Displaced() {
-		return ""
-	} else if p.bannerTransition.Running() {
-		lines = tuibanner.RenderFrame(p.bannerTransition.Progress(), sl.chatWidth)
-	}
-	banner := strings.Join(lines, "\n")
-	return lipgloss.Place(
-		sl.chatWidth,
-		sl.chatHeight,
-		lipgloss.Center,
-		lipgloss.Center,
-		banner,
-	)
+	return p.banner.render(sl)
 }
 
 // View renders the chat page (messages + sidebar only, no editor or resize handle)

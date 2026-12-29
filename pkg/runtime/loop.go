@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -92,7 +93,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // is bounded rather than unbounded). Consumers must still rely on the channel
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
-func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event) {
+func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event, releaseRootStream func()) {
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -128,6 +129,11 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 
 	if !sess.IsSubSession() && r.apps != nil {
 		r.apps.end()
+	}
+	// Decrement activeRootStreams before closing events so closing the channel
+	// happens-before consumers observe stream completion.
+	if releaseRootStream != nil {
+		releaseRootStream()
 	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }
@@ -167,6 +173,8 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	slog.DebugContext(ctx, "Starting runtime stream", "agent", r.streamStartAgentName(sess), "session_id", sess.ID)
 	events := make(chan Event, defaultEventChannelCapacity)
 	rootStream := !sess.IsSubSession()
+	var releaseRootStream func()
+	goroutineStarted := false
 	if rootStream {
 		if r.apps != nil {
 			if err := r.apps.begin(nil); err != nil {
@@ -175,12 +183,22 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 				return events
 			}
 		}
+		r.activeRootStreams.Add(1)
+		releaseRootStream = sync.OnceFunc(func() {
+			r.activeRootStreams.Add(-1)
+		})
+		// Release the count if synchronous startup panics before the goroutine
+		// takes ownership; OnceFunc prevents double-decrement.
+		defer func() {
+			if !goroutineStarted {
+				releaseRootStream()
+			}
+		}()
 		// Install a fresh budget for this run. Sub-sessions deliberately
 		// skip this: they share the root's tracker so a fan-out spends
 		// against one wallet rather than one allowance per child.
 		r.ensureBudget()
 	}
-	markIdle := r.trackRootStream(sess)
 
 	// Register before the run goroutine starts so the session is listed in
 	// the /context team view (and targetable for explicit compaction) for
@@ -191,26 +209,24 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
 		return store.UpdateSession(ctx, sess)
 	})
-	go r.runStreamLoop(ctx, sess, entry, resume, markIdle, events)
-	return events
-}
 
-// trackRootStream counts sess as an active root stream until the returned
-// function is called. A sub-session is not counted: its root already is.
-func (r *LocalRuntime) trackRootStream(sess *session.Session) (markIdle func()) {
-	if sess.IsSubSession() {
-		return func() {}
-	}
-	r.activeRootStreams.Add(1)
-	return func() { r.activeRootStreams.Add(-1) }
+	goroutineStarted = true
+	go func() {
+		// Fallback release if a panic unwinds before finalizeEventChannel
+		// reaches releaseRootStream; OnceFunc prevents double-decrement.
+		if releaseRootStream != nil {
+			defer releaseRootStream()
+		}
+		r.runStreamLoop(ctx, sess, entry, resume, events, releaseRootStream)
+	}()
+	return events
 }
 
 // runStreamLoop is the body of RunStream. Pulled out of the anonymous
 // goroutine so it has a real name in stack traces and is easier to navigate
-// in editors. It calls markIdle, from [LocalRuntime.trackRootStream], once the
-// loop is over.
-func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, markIdle func(), events chan Event) {
-	ctx, sr := r.newStreamRun(ctx, sess, liveEntry, resume, markIdle, events)
+// in editors.
+func (r *LocalRuntime) runStreamLoop(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) {
+	ctx, sr := r.newStreamRun(ctx, sess, liveEntry, resume, events, releaseRootStream)
 	// Keep recover() in this deferred closure and register cleanup first so
 	// every exit path (including early returns and panics) settles and closes
 	// the stream after the LIFO defers below finish.

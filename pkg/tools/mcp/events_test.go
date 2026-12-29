@@ -1494,4 +1494,68 @@ func TestEventStateMachineTimeoutDrainsQueuedNotifications(t *testing.T) {
 	})
 }
 
+func TestStdioEventsIgnoreInvalidParamHeaderAnnotations(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	invalidDescriptor := eventDescriptor{
+		Name:     "stdio.invalid.header",
+		Delivery: []string{"push"},
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"region": map[string]any{"type": "number", "x-mcp-header": "Bad Header"},
+			},
+		},
+		PayloadSchema: map[string]any{"type": "object"},
+	}
+
+	events := &eventClient{
+		subscriptions: make(map[string]*eventSubscription),
+		httpHeaders:   false,
+		listCall: func(_ context.Context, _ *gomcp.ClientSession) ([]eventDescriptor, error) {
+			return []eventDescriptor{invalidDescriptor}, nil
+		},
+	}
+
+	descriptors, err := events.discoverEvents(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, descriptors, 1)
+	assert.Equal(t, "stdio.invalid.header", descriptors[0].Name)
+
+	// Stdio prepareRequest strips local metadata and emits no HTTP parameter headers.
+	sub := &eventSubscription{
+		name:          "stdio.invalid.header",
+		cancel:        cancel,
+		messages:      make(chan *jsonrpc.Request, 1),
+		paramBindings: []eventParamHeaderBinding{{path: []string{"region"}, header: "Region", valueType: "string"}},
+	}
+	events.subscriptions["event-1"] = sub
+	msg, err := jsonrpc.DecodeMessage([]byte(`{"jsonrpc":"2.0","id":5,"method":"events/stream","params":{"name":"stdio.invalid.header","arguments":{"region":"us-east-1"},"_meta":{"docker-agent/eventSubscription":"event-1"}}}`))
+	require.NoError(t, err)
+
+	prepared, err := events.prepareRequest(msg)
+	require.NoError(t, err)
+	assert.Empty(t, prepared.paramHeaders)
+	assert.Equal(t, "5", sub.wireID)
+	wire, err := jsonrpc.EncodeMessage(prepared.msg)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), localSubscriptionMeta)
+	assert.Contains(t, string(wire), `"region":"us-east-1"`)
+
+	// Non-object arguments fail unmarshaling before discovery/sending, while null and {} are omitted on the wire.
+	var bad eventParams
+	require.ErrorContains(t, json.Unmarshal([]byte(`{"name":"stdio.invalid.header","arguments":[]}`), &bad), "JSON object")
+
+	for _, omitted := range []string{`null`, `{}`} {
+		omittedMsg, decodeErr := jsonrpc.DecodeMessage([]byte(`{"jsonrpc":"2.0","id":6,"method":"events/stream","params":{"name":"stdio.invalid.header","arguments":` + omitted + `,"_meta":{"docker-agent/eventSubscription":"event-1"}}}`))
+		require.NoError(t, decodeErr)
+		omittedPrepared, prepErr := events.prepareRequest(omittedMsg)
+		require.NoError(t, prepErr)
+		omittedWire, encErr := jsonrpc.EncodeMessage(omittedPrepared.msg)
+		require.NoError(t, encErr)
+		assert.NotContains(t, string(omittedWire), `"arguments"`)
+	}
+}
+
 var _ io.Closer = (*eventConnection)(nil)

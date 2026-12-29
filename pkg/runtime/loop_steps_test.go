@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -594,12 +595,10 @@ func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
 	sess := session.New()
 	events := make(chan Event, 16)
 	entry := dr.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
-	markIdle := dr.trackRootStream(sess)
 
 	assert.PanicsWithValue(t, "boom", func() {
-		dr.runStreamLoop(ctx, sess, entry, nil, markIdle, events)
+		dr.runStreamLoop(ctx, sess, entry, nil, events, nil)
 	})
-	assert.Zero(t, dr.activeRootStreams.Load())
 
 	// Channel must already be closed without blocking once runStreamLoop returns.
 	drained := assertChannelClosed(t, events)
@@ -619,4 +618,40 @@ func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
 	run, err := runs.ResumeRun(t.Context(), sess.ID, nil)
 	require.NoError(t, err)
 	assert.Equal(t, sess.ID, run.SessionID)
+}
+
+func TestStreamRun_Teardown_PanicReleasesActiveRootStreamsOnce(t *testing.T) {
+	t.Parallel()
+
+	prov := &mockProvider{id: "test/mock-model"}
+	root := agent.New(
+		"root",
+		"test",
+		agent.WithModel(prov),
+		agent.WithToolSets(panickingElicitableToolSet{}),
+	)
+	rt, err := NewLocalRuntime(
+		t.Context(),
+		team.New(team.WithAgents(root)),
+		WithSessionCompaction(false),
+		WithModelStore(mockModelStore{}),
+	)
+	require.NoError(t, err)
+
+	sess := session.New()
+	events := make(chan Event, 16)
+	entry := rt.registerLiveSessionWithIdleRetry(sess, defaultIdleStreamRetryPolicy())
+
+	rt.activeRootStreams.Add(1)
+	releaseRootStream := sync.OnceFunc(func() {
+		rt.activeRootStreams.Add(-1)
+	})
+
+	assert.PanicsWithValue(t, "boom", func() {
+		defer releaseRootStream()
+		rt.runStreamLoop(t.Context(), sess, entry, nil, events, releaseRootStream)
+	})
+
+	assertChannelClosed(t, events)
+	assert.Equal(t, int32(0), rt.activeRootStreams.Load(), "panic teardown must decrement activeRootStreams exactly once")
 }

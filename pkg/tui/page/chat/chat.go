@@ -14,7 +14,6 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/tui/animation"
-	tuibanner "github.com/docker/docker-agent/pkg/tui/banner"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -27,7 +26,6 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/dialog"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
-	"github.com/docker/docker-agent/pkg/tui/streamcontent"
 )
 
 // Page represents the main chat content area (messages + sidebar).
@@ -93,9 +91,6 @@ type Page interface {
 
 // chatPage implements Page
 type chatPage struct {
-	onRunStart    func()
-	onRunCancel   func()
-	onRunFinish   func(string)
 	toolRenderers *tool.Registry
 	ar            *animation.Runtime
 
@@ -108,24 +103,12 @@ type chatPage struct {
 	sessionState *service.SessionState
 
 	// State
-	working bool
-	// workStartedAt is when the current turn began; it feeds the Work header duration.
-	workStartedAt time.Time
-	sendMode      msgtypes.SendMode
+	run      runLifecycle
+	stream   streamState
+	sendMode msgtypes.SendMode
 
-	msgCancel       context.CancelFunc
-	cancel          context.CancelFunc
-	streamCancelled bool
-	// streamDepth is the nesting depth of active streams (StreamStarted++,
-	// StreamStopped--). >0 during a root compaction marks it as automatic
-	// (nested mid-run); standalone /compact emits no StreamStarted.
-	streamDepth      int
-	agentStack       []string // agent per active stream level; len(agentStack)==streamDepth
-	streamStartTime  time.Time
-	contentSessionID string
-	contentIdentity  streamcontent.Tracker
-	sessionStreams   streamcontent.Streams // active streams per session, for reply completion
-	mediaKeys        map[string]uint64
+	cancel context.CancelFunc
+	media  mediaTracker
 
 	// routingID is the tab identity this page's routed UI timers are
 	// addressed to; empty for standalone pages (timers then fire unrouted,
@@ -138,21 +121,10 @@ type chatPage struct {
 	// Track whether we've received content from an assistant response
 	// Used by --exit-after-response to ensure we don't exit before receiving content
 	hasReceivedAssistantContent bool
-	showStartupBanner           bool
-	// hideBanner mirrors the user's show_banner setting; the zero value
-	// keeps the banner so page literals stay banner-enabled.
-	hideBanner        bool
-	bannerTransition  animation.Transition
-	bannerInteractive bool
-	bannerFlock       tuibanner.Flock
-	bannerMotion      animation.Subscription
-	bannerSnowEnabled bool
-	bannerSnow        tuibanner.Snow
-	bannerSnowMotion  animation.Subscription
+	banner                      startupBanner
 
 	// Message queue for enqueuing messages while agent is working
-	queue         messageQueue
-	shellCommands map[string]bool
+	queue messageQueue
 
 	inlineEdit inlineEditState
 
@@ -213,22 +185,19 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 	pageCtx, cancel := context.WithCancel(ctx)
 	registry := tooldefaults.NewRegistry()
 	p := &chatPage{
-		toolRenderers:     registry,
-		ar:                ar,
-		cancel:            cancel,
-		ctx:               func() context.Context { return context.WithoutCancel(ctx) },
-		inputScope:        newInputScope(context.WithoutCancel(ctx), a),
-		sidebar:           sidebar.New(ar, pageCtx, sessionState),
-		messages:          messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
-		app:               a,
-		keyMap:            defaultKeyMap(),
-		commandParser:     commands.NewParser(),
-		sessionState:      sessionState,
-		showStartupBanner: true,
-		bannerTransition:  ar.Transition(),
-		bannerMotion:      ar.Subscribe(),
-		bannerSnowMotion:  ar.Subscribe(),
-		sidebarResize:     newSidebarResize(ar),
+		toolRenderers: registry,
+		ar:            ar,
+		cancel:        cancel,
+		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
+		inputScope:    newInputScope(context.WithoutCancel(ctx), a),
+		sidebar:       sidebar.New(ar, pageCtx, sessionState),
+		messages:      messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
+		app:           a,
+		keyMap:        defaultKeyMap(),
+		commandParser: commands.NewParser(),
+		sessionState:  sessionState,
+		banner:        newStartupBanner(ar),
+		sidebarResize: newSidebarResize(ar),
 	}
 
 	for _, opt := range opts {
@@ -258,14 +227,7 @@ func WithMarkdownDisplay(display *markdowntransform.Display) PageOption {
 
 // WithRunLifecycle observes accepted foreground work on the UI loop.
 func WithRunLifecycle(start, cancel func(), finish func(string)) PageOption {
-	return func(p *chatPage) { p.onRunStart, p.onRunCancel, p.onRunFinish = start, cancel, finish }
-}
-
-func (p *chatPage) startedRun() {
-	p.workStartedAt = time.Now()
-	if p.onRunStart != nil {
-		p.onRunStart()
-	}
+	return func(p *chatPage) { p.run.setCallbacks(start, cancel, finish) }
 }
 
 // WithLeanMode creates a lean chat page with no sidebar.
@@ -286,19 +248,19 @@ func WithHideSidebar() PageOption {
 
 // WithBannerInteraction enables pointer-driven motion on the startup wordmark.
 func WithBannerInteraction(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerInteractive = enabled }
+	return func(p *chatPage) { p.banner.interactive = enabled }
 }
 
 // WithBannerSnow lets snow fall around the startup wordmark.
 func WithBannerSnow(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerSnowEnabled = enabled }
+	return func(p *chatPage) { p.banner.snowEnabled = enabled }
 }
 
 // WithShowBanner controls whether the ASCII-art startup banner is drawn on
 // an empty conversation.
 func WithShowBanner(show bool) PageOption {
 	return func(p *chatPage) {
-		p.hideBanner = !show
+		p.banner.hidden = !show
 	}
 }
 
@@ -333,7 +295,7 @@ func WithInterruptMode(mode msgtypes.InterruptMode) PageOption {
 
 // Init initializes the chat page
 func (p *chatPage) Init() tea.Cmd {
-	p.contentSessionID = ""
+	p.stream.resetContentSession()
 	var cmds []tea.Cmd
 
 	cmds = append(cmds, p.messages.Init())
@@ -364,7 +326,7 @@ func Cleanup(page Page) {
 	if p, ok := page.(*chatPage); ok {
 		p.ClearScrollbarPointer()
 		ResetSidebarGrip(p)
-		p.cancelBanner()
+		p.banner.cancel()
 		if p.messages != nil {
 			p.messages.StopAnimations()
 		}
@@ -372,10 +334,7 @@ func Cleanup(page Page) {
 			p.inputScope.close()
 		}
 		// Cancel detached foreground work without advancing the UI message queue.
-		if p.msgCancel != nil {
-			p.msgCancel()
-			p.msgCancel = nil
-		}
+		p.run.cancelDetached()
 		p.cancel()
 	}
 }
@@ -391,9 +350,7 @@ func (p *chatPage) UpdateEffects(msg tea.Msg) (Page, Effects) {
 	p.effects = &effects
 	defer func() { p.effects = nil }()
 	model, cmd := p.update(msg)
-	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(p.computeSidebarLayout()) {
-		p.cancelBanner()
-	}
+	p.banner.cancelIfHidden(p.computeSidebarLayout, p.messagesViewEmpty)
 	// State changes (async sidebar updates, streaming indicators) can move
 	// child components without any resize. Child positions are only applied
 	// in SetSize, so reapply the geometry when the live layout drifted from
@@ -422,25 +379,8 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		slog.Warn("Failed to persist session title", "title", msg.failedTitle, "error", msg.err)
 		return p, notification.ErrorCmd(fmt.Sprintf("Failed to set session title: %v", msg.err))
 	case animation.TickMsg:
-		before, after := msg.ElapsedBounds()
-		if p.bannerSnowMotion.IsActive() {
-			p.advanceSnow(after - before)
-			msg.MarkDirty()
-		}
-		if p.bannerMotion.IsActive() {
-			active, changed := p.bannerFlock.Step(after-before, p.bannerProgress(), p.computeSidebarLayout().chatWidth)
-			if !active && !p.bannerTransition.Running() {
-				p.bannerMotion.Stop()
-			}
-			if changed {
-				msg.MarkDirty()
-			}
-		}
+		p.banner.tick(msg, p.computeSidebarLayout)
 		p.sidebarResize.tick(msg)
-		if p.bannerTransition.Running() {
-			p.bannerTransition.Tick()
-			msg.MarkDirty()
-		}
 	case msgtypes.PlanSidebarDataMsg:
 		updated, cmd := p.sidebar.Update(msg)
 		p.sidebar = updated.(sidebar.Model)
@@ -450,7 +390,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return p, cmd
 
 	case tea.BlurMsg:
-		cmd := p.leaveBanner()
+		cmd := p.banner.leave()
 		ResetSidebarGrip(p)
 		return p, cmd
 
@@ -510,8 +450,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 			return p, notification.WarningCmd("Session is read-only. No new messages can be sent.")
 		}
 		ctx, cancel := context.WithCancel(p.ctx())
-		p.msgCancel = cancel
-		p.startedRun()
+		p.run.begin(cancel, time.Now())
 		working := p.setWorking(true)
 		p.app.RunWithMessage(ctx, cancel, msg.Content)
 		return p, working
@@ -611,31 +550,24 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 }
 
 func (p *chatPage) setWorking(working bool) tea.Cmd {
-	if working && p.workStartedAt.IsZero() {
-		p.workStartedAt = time.Now()
-	}
-	return p.updateWorkingStatus(working, 0)
+	changed := p.run.setWorking(working, time.Now())
+	return p.workingStatusCmd(changed, working, 0)
 }
 
 // finishWorkTurn settles elapsed wall time at the turn boundary, even when
 // working is already false because the user was answering an attention prompt.
 func (p *chatPage) finishWorkTurn() tea.Cmd {
-	var elapsed time.Duration
-	if !p.workStartedAt.IsZero() {
-		elapsed = time.Since(p.workStartedAt)
-		p.workStartedAt = time.Time{}
-	}
-	return p.updateWorkingStatus(false, elapsed)
+	changed, elapsed := p.run.finishTurn(time.Now())
+	return p.workingStatusCmd(changed, false, elapsed)
 }
 
-func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.Cmd {
-	if working == p.working {
+func (p *chatPage) workingStatusCmd(changed, working bool, elapsed time.Duration) tea.Cmd {
+	if !changed {
 		if elapsed > 0 {
 			return p.messages.SetWorkStatus(working, elapsed)
 		}
 		return nil
 	}
-	p.working = working
 	return tea.Batch(p.messages.SetWorkStatus(working, elapsed), core.CmdHandler(msgtypes.WorkingStateChangedMsg{
 		Working:     working,
 		QueueLength: p.QueueLength(),
@@ -647,22 +579,11 @@ func (p *chatPage) updateWorkingStatus(working bool, elapsed time.Duration) tea.
 // the scrollable list; when stopping, it explicitly removes any lingering spinner.
 func (p *chatPage) setPendingResponse(pending bool) tea.Cmd {
 	if pending {
-		sender, label := p.pendingSpinnerContext()
+		sender, label := p.stream.pendingSpinnerContext()
 		return p.messages.AddAssistantMessage(sender, label)
 	}
 	p.messages.RemoveSpinner()
 	return nil
-}
-
-// pendingSpinnerContext labels the waiting spinner during delegation only.
-// Depth < 2 → empty (default playful spinner); nested → child + "parent → child".
-func (p *chatPage) pendingSpinnerContext() (sender, label string) {
-	n := len(p.agentStack)
-	if n < 2 {
-		return "", ""
-	}
-	child := p.agentStack[n-1]
-	return child, p.agentStack[n-2] + " → " + child
 }
 
 // Bindings returns key bindings for the chat page
@@ -694,29 +615,7 @@ func (p *chatPage) SetInterruptMode(mode msgtypes.InterruptMode) {
 }
 
 func (p *chatPage) SetShowBanner(show bool) {
-	p.hideBanner = !show
-	if !show {
-		p.cancelBanner()
-	}
-}
-
-func (p *chatPage) bannerVisible(sl sidebarLayout) bool {
-	return p.showStartupBanner && !p.hideBanner && sl.chatWidth >= tuibanner.Width && sl.chatHeight >= tuibanner.Height && p.messages.View() == ""
-}
-
-// StartStartupBanner animates only the first visible startup banner.
-func StartStartupBanner(page Page) tea.Cmd {
-	if p, ok := page.(*chatPage); ok && p.bannerVisible(p.computeSidebarLayout()) {
-		return p.bannerTransition.Start(2*time.Second, animation.Linear)
-	}
-	return nil
-}
-
-// CancelStartupBanner stops the animation without affecting the static banner.
-func CancelStartupBanner(page Page) {
-	if p, ok := page.(*chatPage); ok {
-		p.cancelBanner()
-	}
+	p.banner.setShow(show)
 }
 
 // SetCompactWorkLog groups this tab's agent activity into Work blocks, or restores
@@ -775,7 +674,7 @@ func (p *chatPage) routedTimerCmd(timer sidebar.TransferTimer) tea.Cmd {
 
 // IsWorking returns whether the agent is currently working
 func (p *chatPage) IsWorking() bool {
-	return p.working
+	return p.run.isWorking()
 }
 
 // IsTitleEditing reports whether the page is editing its sidebar session title.

@@ -371,7 +371,7 @@ func DeferStartupPrompts(page Page, msg msgtypes.StartupPromptsMsg) bool {
 }
 
 func (p *chatPage) readyForNextTurn() bool {
-	return !p.working && p.msgCancel == nil && p.streamDepth == 0 && len(p.shellCommands) == 0
+	return p.run.isIdle() && !p.stream.isActive()
 }
 
 // FinishStartupPrompts resumes editor input when the final argument was a UI

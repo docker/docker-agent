@@ -1,0 +1,11 @@
+{
+  "name": "sparkray",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://api.sparkray.ai/v1",
+  "token_env_vars": [
+    "SPARKRAY_API_KEY"
+  ],
+  "default_model": "deepseek/v4.1-flash/chat",
+  "models_dev_absent": true
+}

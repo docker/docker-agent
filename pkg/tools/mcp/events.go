@@ -53,17 +53,20 @@ func formatSubscriptionID(v any) string {
 // Stdio uses a connection adapter; HTTP intercepts response bodies instead to
 // preserve the SDK's private sessionUpdated hook.
 type eventClient struct {
-	mu             sync.Mutex
-	subscriptions  map[string]*eventSubscription
-	nextID         *atomic.Uint64
-	localNextID    atomic.Uint64
-	closed         bool
-	sanitizeError  func(error) error
-	eofLiveness    bool
-	idleTimeout    time.Duration
-	retryBaseDelay time.Duration
-	retryMaxDelay  time.Duration
-	streamCall     func(ctx context.Context, s *gomcp.ClientSession, p *eventParams) error
+	mu                  sync.Mutex
+	subscriptions       map[string]*eventSubscription
+	retainedHeaderBytes int
+	nextID              *atomic.Uint64
+	localNextID         atomic.Uint64
+	closed              bool
+	httpHeaders         bool
+	sanitizeError       func(error) error
+	eofLiveness         bool
+	idleTimeout         time.Duration
+	retryBaseDelay      time.Duration
+	retryMaxDelay       time.Duration
+	listCall            func(ctx context.Context, s *gomcp.ClientSession) ([]eventDescriptor, error)
+	streamCall          func(ctx context.Context, s *gomcp.ClientSession, p *eventParams) error
 }
 
 func (c *eventClient) nextSubscriptionID() string {
@@ -114,35 +117,68 @@ func (c *eventConnection) Read(ctx context.Context) (jsonrpc.Message, error) {
 }
 
 func (c *eventConnection) Write(ctx context.Context, msg jsonrpc.Message) error {
-	msg, _, err := c.events.prepareRequest(msg)
+	prepared, err := c.events.prepareRequest(msg)
 	if err != nil {
 		return err
 	}
-	return c.Connection.Write(ctx, msg)
+	return c.Connection.Write(ctx, prepared.msg)
 }
 
-func (c *eventClient) prepareRequest(msg jsonrpc.Message) (jsonrpc.Message, string, error) {
+type preparedEventRequest struct {
+	msg            jsonrpc.Message
+	eventName      string
+	paramHeaders   []eventParamHeader
+	managedHeaders []string
+}
+
+func (c *eventClient) bindSubscriptionForRequest(token, wireID string) []eventParamHeaderBinding {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	sub := c.subscriptions[token]
+	if sub == nil {
+		return nil
+	}
+	sub.wireID = wireID
+	if !c.httpHeaders || len(sub.paramBindings) == 0 {
+		return nil
+	}
+	return sub.paramBindings
+}
+
+func (c *eventClient) prepareRequest(msg jsonrpc.Message) (preparedEventRequest, error) {
 	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "events/stream" {
 		var p eventParams
 		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return nil, "", err
+			return preparedEventRequest{}, err
 		}
 		token, _ := p.Meta[localSubscriptionMeta].(string)
-		c.mu.Lock()
-		if sub := c.subscriptions[token]; sub != nil {
-			sub.wireID = formatSubscriptionID(req.ID.Raw())
-		}
-		c.mu.Unlock()
+		bindings := c.bindSubscriptionForRequest(token, formatSubscriptionID(req.ID.Raw()))
 		delete(p.Meta, localSubscriptionMeta)
 		data, err := json.Marshal(&p)
 		if err != nil {
-			return nil, "", err
+			return preparedEventRequest{}, err
 		}
 		clone := *req
 		clone.Params = data
-		return &clone, p.Name, nil
+		var (
+			paramHeaders   []eventParamHeader
+			managedHeaders []string
+		)
+		if c.httpHeaders && len(bindings) > 0 {
+			managedHeaders = make([]string, len(bindings))
+			for i, b := range bindings {
+				managedHeaders[i] = mcpParamHeaderPrefix + b.header
+			}
+			paramHeaders = extractEventParamHeaders(json.RawMessage(p.Arguments), bindings)
+		}
+		return preparedEventRequest{
+			msg:            &clone,
+			eventName:      p.Name,
+			paramHeaders:   paramHeaders,
+			managedHeaders: managedHeaders,
+		}, nil
 	}
-	return msg, "", nil
+	return preparedEventRequest{msg: msg}, nil
 }
 
 func (c *eventConnection) Close() error {
@@ -150,11 +186,29 @@ func (c *eventConnection) Close() error {
 	return c.Connection.Close()
 }
 
+type eventArguments json.RawMessage
+
+func (a *eventArguments) UnmarshalJSON(data []byte) error {
+	norm, err := normalizeEventArguments(data)
+	if err != nil {
+		return err
+	}
+	*a = eventArguments(norm)
+	return nil
+}
+
+func (a eventArguments) MarshalJSON() ([]byte, error) {
+	if len(a) == 0 {
+		return []byte("null"), nil
+	}
+	return a, nil
+}
+
 type eventParams struct {
 	gomcp.ParamsBase
 
 	Name      string         `json:"name,omitempty"`
-	Arguments map[string]any `json:"arguments,omitempty"`
+	Arguments eventArguments `json:"arguments,omitempty"`
 	Cursor    *string        `json:"cursor,omitempty"`
 	MaxAgeMs  *int64         `json:"maxAgeMs,omitempty"`
 }
@@ -195,16 +249,18 @@ type eventNotification struct {
 }
 
 type eventSubscription struct {
-	name            string
-	wireID          string
-	cancel          context.CancelFunc
-	messages        chan *jsonrpc.Request
-	ready           chan error
-	startupDeadline time.Time
-	firstActiveAt   time.Time
-	lastFrameAt     time.Time
-	receivedTimeout time.Duration
-	hasActiveGrant  bool
+	name              string
+	wireID            string
+	cancel            context.CancelFunc
+	messages          chan *jsonrpc.Request
+	ready             chan error
+	startupDeadline   time.Time
+	firstActiveAt     time.Time
+	lastFrameAt       time.Time
+	receivedTimeout   time.Duration
+	hasActiveGrant    bool
+	paramBindings     []eventParamHeaderBinding
+	paramBindingBytes int
 }
 
 func (c *eventClient) livenessState(sub *eventSubscription) (lastFrameAt time.Time, timeout time.Duration, hasGrant bool) {
@@ -286,6 +342,25 @@ func (c *eventClient) maxDelay() time.Duration {
 		return c.retryMaxDelay
 	}
 	return 30 * time.Second
+}
+
+func (c *eventClient) discoverEvents(ctx context.Context, s *gomcp.ClientSession) ([]eventDescriptor, error) {
+	var (
+		descriptors []eventDescriptor
+		err         error
+	)
+	if c.listCall != nil {
+		descriptors, err = c.listCall(ctx, s)
+	} else {
+		descriptors, err = listEvents(ctx, s, c.safeError)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if c.httpHeaders {
+		return filterEventDescriptorsForHTTP(ctx, descriptors), nil
+	}
+	return descriptors, nil
 }
 
 func (c *eventClient) callStream(ctx context.Context, s *gomcp.ClientSession, p *eventParams) error {
@@ -409,11 +484,11 @@ func (c *sessionClient) eventTools(prefix string) []tools.Tool {
 	}
 	return []tools.Tool{
 		{Name: prefix + "mcp_events_list", Category: "mcp", Description: "List this server's experimental MCP event types and their subscription argument schemas. This client supports push delivery over stdio and Streamable HTTP.", Parameters: map[string]any{"type": "object"}, Handler: func(ctx context.Context, _ tools.ToolCall, _ tools.Runtime) (*tools.ToolCallResult, error) {
-			curSession, _, err := c.currentEvents()
+			curSession, curEvents, err := c.currentEvents()
 			if err != nil {
 				return nil, err
 			}
-			descriptors, err := listEvents(ctx, curSession, c.safeError)
+			descriptors, err := curEvents.discoverEvents(ctx, curSession)
 			if err != nil {
 				return nil, err
 			}
@@ -464,15 +539,22 @@ func (c *sessionClient) eventTools(prefix string) []tools.Tool {
 			if err := tools.UnmarshalToolArguments(ctx, call, &p); err != nil {
 				return nil, err
 			}
-			descriptors, err := listEvents(ctx, curSession, c.safeError)
+			descriptors, err := curEvents.discoverEvents(ctx, curSession)
 			if err != nil {
 				return nil, err
 			}
-			found := slices.ContainsFunc(descriptors, func(d eventDescriptor) bool { return d.Name == p.Name && slices.Contains(d.Delivery, "push") })
-			if !found {
+			idx := slices.IndexFunc(descriptors, func(d eventDescriptor) bool { return d.Name == p.Name && slices.Contains(d.Delivery, "push") })
+			if idx < 0 {
 				return nil, fmt.Errorf("event %q does not support push delivery", p.Name)
 			}
-			id, err := curEvents.subscribe(ctx, curSession, &p, prefix, rt)
+			var bindings []eventParamHeaderBinding
+			if curEvents.httpHeaders {
+				bindings, err = parseEventParamHeaderBindings(descriptors[idx].InputSchema)
+				if err != nil {
+					return nil, err
+				}
+			}
+			id, err := curEvents.subscribe(ctx, curSession, &p, prefix, rt, bindings...)
 			if err != nil {
 				return nil, err
 			}
@@ -530,23 +612,43 @@ func listEvents(ctx context.Context, s *gomcp.ClientSession, sanitize func(error
 	}
 }
 
-func (c *eventClient) subscribe(ctx context.Context, s *gomcp.ClientSession, p *eventParams, source string, rt tools.Runtime) (string, error) {
-	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
+func (c *eventClient) registerSubscription(name string, cancel context.CancelFunc, bindings []eventParamHeaderBinding, bindingBytes int) (string, *eventSubscription, error) {
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed || len(c.subscriptions) >= 16 {
-		c.mu.Unlock()
-		cancel()
-		return "", errors.New("MCP event connection closed or subscription limit reached")
+		return "", nil, errors.New("MCP event connection closed or subscription limit reached")
+	}
+	if c.retainedHeaderBytes+bindingBytes > maxEventParamHeaderBytes {
+		return "", nil, errors.New("MCP event header binding memory limit reached")
 	}
 	id := c.nextSubscriptionID()
-	sub := &eventSubscription{name: p.Name, cancel: cancel, messages: make(chan *jsonrpc.Request, 32), ready: make(chan error, 1)}
+	sub := &eventSubscription{
+		name:              name,
+		cancel:            cancel,
+		messages:          make(chan *jsonrpc.Request, 32),
+		ready:             make(chan error, 1),
+		paramBindings:     bindings,
+		paramBindingBytes: bindingBytes,
+	}
 	c.subscriptions[id] = sub
-	c.mu.Unlock()
+	c.retainedHeaderBytes += bindingBytes
+	return id, sub, nil
+}
+
+func (c *eventClient) subscribe(ctx context.Context, s *gomcp.ClientSession, p *eventParams, source string, rt tools.Runtime, bindings ...eventParamHeaderBinding) (string, error) {
+	lifetime, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	bindingBytes := eventParamHeaderBindingsBytes(bindings)
+	id, sub, err := c.registerSubscription(p.Name, cancel, bindings, bindingBytes)
+	if err != nil {
+		cancel()
+		return "", err
+	}
 	go func() {
 		defer cancel()
 		defer func() {
 			c.mu.Lock()
 			defer c.mu.Unlock()
+			c.retainedHeaderBytes -= sub.paramBindingBytes
 			delete(c.subscriptions, id)
 		}()
 		c.run(lifetime, s, p, id, source, sub, rt)
@@ -574,6 +676,39 @@ func (c *eventClient) subscribe(ctx context.Context, s *gomcp.ClientSession, p *
 	}
 }
 
+func (c *eventClient) refreshParamBindings(ctx context.Context, s *gomcp.ClientSession, sub *eventSubscription) bool {
+	refreshCtx, cancel := context.WithTimeout(ctx, c.timeout())
+	defer cancel()
+	descriptors, err := c.discoverEvents(refreshCtx, s)
+	if err != nil {
+		return false
+	}
+	idx := slices.IndexFunc(descriptors, func(d eventDescriptor) bool {
+		return d.Name == sub.name && slices.Contains(d.Delivery, "push")
+	})
+	if idx < 0 {
+		return false
+	}
+	newBindings, err := parseEventParamHeaderBindings(descriptors[idx].InputSchema)
+	if err != nil {
+		return false
+	}
+	newBytes := eventParamHeaderBindingsBytes(newBindings)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sameEventParamBindings(sub.paramBindings, newBindings) {
+		return false
+	}
+	if c.retainedHeaderBytes-sub.paramBindingBytes+newBytes > maxEventParamHeaderBytes {
+		slog.WarnContext(ctx, "MCP event header binding refresh exceeds memory limit; keeping existing bindings", "event", sub.name)
+		return false
+	}
+	c.retainedHeaderBytes = c.retainedHeaderBytes - sub.paramBindingBytes + newBytes
+	sub.paramBindings = newBindings
+	sub.paramBindingBytes = newBytes
+	return true
+}
+
 const maxConsecutiveEventRetryFailures = 5
 
 func isEventProtocolError(err error) bool {
@@ -585,6 +720,7 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 	seen := make(map[string]bool)
 	var order []string
 	confirmed := false
+	headerMismatchRetried := false
 	backoff := c.baseDelay()
 	consecutiveFailures := 0
 
@@ -602,6 +738,7 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 		timer := time.NewTimer(livenessTimeout)
 		timerC := timer.C
 		retry := false
+		skipBackoff := false
 
 		messages := make(chan *jsonrpc.Request, 32)
 		c.mu.Lock()
@@ -658,6 +795,7 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				}
 				active = true
 				confirmed = true
+				headerMismatchRetried = false
 				consecutiveFailures = 0
 				backoff = c.baseDelay()
 				p.Cursor = n.Cursor
@@ -763,6 +901,19 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 				if ctx.Err() != nil {
 					return
 				}
+				// The Go MCP SDK only implements Mcp-Param-* injection and HeaderMismatch
+				// retry for built-in tools/call, not custom methods like events/stream.
+				// Plain-text HTTP 400 intermediary errors without a JSON-RPC -32020 body
+				// surface as opaque errors, so refresh/retry triggers only on explicit
+				// CodeHeaderMismatch before the stream becomes active.
+				if !active && c.httpHeaders && !headerMismatchRetried && isHeaderMismatchError(err) {
+					headerMismatchRetried = true
+					if c.refreshParamBindings(ctx, s, sub) {
+						skipBackoff = true
+						retry = true
+						continue
+					}
+				}
 				if !confirmed {
 					if err == nil {
 						err = errors.New("MCP event stream closed before confirmation")
@@ -835,6 +986,9 @@ func (c *eventClient) run(ctx context.Context, s *gomcp.ClientSession, p *eventP
 			}
 		}
 		cancel()
+		if skipBackoff {
+			continue
+		}
 		retryTimer := time.NewTimer(backoff)
 		select {
 		case <-ctx.Done():

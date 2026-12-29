@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -38,6 +39,55 @@ func encodeMCPHeaderName(s string) string {
 		return s
 	}
 	return mcpBase64Prefix + base64.StdEncoding.EncodeToString([]byte(s)) + mcpBase64Suffix
+}
+
+type eventParamHeaderRules struct {
+	managed []string
+	values  []eventParamHeader
+}
+
+type eventParamHeaderRulesKey struct{}
+
+func withEventParamHeaderRules(ctx context.Context, rules *eventParamHeaderRules) context.Context {
+	return context.WithValue(ctx, eventParamHeaderRulesKey{}, rules)
+}
+
+func eventParamHeaderRulesFromContext(ctx context.Context) *eventParamHeaderRules {
+	rules, _ := ctx.Value(eventParamHeaderRulesKey{}).(*eventParamHeaderRules)
+	return rules
+}
+
+func (r *eventParamHeaderRules) apply(h http.Header) {
+	if r == nil {
+		return
+	}
+	for _, name := range r.managed {
+		h.Del(name)
+	}
+	for _, kv := range r.values {
+		h.Set(mcpParamHeaderPrefix+kv.name, kv.value)
+	}
+}
+
+func applyEventParamHeaderRules(ctx context.Context, h http.Header) {
+	eventParamHeaderRulesFromContext(ctx).apply(h)
+}
+
+// eventHeaderEnforcerTransport sits beneath configured-header transports so
+// derived Mcp-Param-* values and omissions remain authoritative over manual
+// headers while leaving unrelated custom and auth headers untouched.
+type eventHeaderEnforcerTransport struct {
+	base http.RoundTripper
+}
+
+func (t *eventHeaderEnforcerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rules := eventParamHeaderRulesFromContext(req.Context())
+	if rules == nil {
+		return t.base.RoundTrip(req)
+	}
+	clone := req.Clone(req.Context())
+	rules.apply(clone.Header)
+	return t.base.RoundTrip(clone)
 }
 
 // Intercept events/stream POSTs and SSE GET streams, preserving the SDK's
@@ -97,17 +147,25 @@ func (t *eventHTTPTransport) RoundTrip(req *http.Request) (*http.Response, error
 	if err != nil {
 		return nil, err
 	}
-	msg, eventName, err := t.events.prepareRequest(msg)
+	prepared, err := t.events.prepareRequest(msg)
 	if err != nil {
 		return nil, err
 	}
-	data, err = jsonrpc.EncodeMessage(msg)
+	data, err = jsonrpc.EncodeMessage(prepared.msg)
 	if err != nil {
 		return nil, err
 	}
 	clone := req.Clone(req.Context())
-	if eventName != "" {
-		clone.Header.Set(mcpNameHeader, encodeMCPHeaderName(eventName))
+	if prepared.eventName != "" {
+		clone.Header.Set(mcpNameHeader, encodeMCPHeaderName(prepared.eventName))
+	}
+	if len(prepared.managedHeaders) > 0 || len(prepared.paramHeaders) > 0 {
+		rules := &eventParamHeaderRules{
+			managed: prepared.managedHeaders,
+			values:  prepared.paramHeaders,
+		}
+		rules.apply(clone.Header)
+		clone = clone.WithContext(withEventParamHeaderRules(clone.Context(), rules))
 	}
 	clone.Body = io.NopCloser(bytes.NewReader(data))
 	clone.ContentLength = int64(len(data))
@@ -135,6 +193,7 @@ func (c *sessionClient) enableHTTPEvents(client *gomcp.Client, httpClient *http.
 	}
 	events.sanitizeError = c.safeError
 	events.nextID = &c.nextEventID
+	events.httpHeaders = true
 	c.mu.Lock()
 	c.events = events
 	c.mu.Unlock()

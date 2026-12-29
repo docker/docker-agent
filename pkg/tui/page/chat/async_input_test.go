@@ -66,7 +66,7 @@ func TestAsyncInputRoutesToOriginatingTab(t *testing.T) {
 				p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
 				t.Cleanup(func() { Cleanup(p) })
 				p.SetRoutingID("origin")
-				p.working = true
+				p.run.working = true
 				_, cmd := p.handleSendMsg(messages.SendMsg{Content: "original input", FollowUp: follow})
 				done := make(chan tea.Msg, 1)
 				go func() { done <- cmd() }()
@@ -97,13 +97,13 @@ func TestAsyncInputRejectsReplacementPage(t *testing.T) {
 			rt := &steerRecordingRuntime{steerErr: errors.New("rejected")}
 			a := app.New(t.Context(), rt, sess)
 			old := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess)).(*chatPage)
-			old.working = true
+			old.run.working = true
 			_, cmd := old.handleSendMsg(messages.SendMsg{Content: "old input", FollowUp: follow})
 			result := cmd()
 			Cleanup(old)
 			replacement := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess)).(*chatPage)
 			t.Cleanup(func() { Cleanup(replacement) })
-			replacement.working = true
+			replacement.run.working = true
 			_, next := replacement.Update(result)
 			assert.Nil(t, next)
 			assert.Empty(t, replacement.queue.queued)
@@ -121,7 +121,7 @@ func TestAsyncInputRetiredWhileEnqueueIsBlocked(t *testing.T) {
 			rt := &delayedQueueRuntime{started: make(chan struct{}), release: make(chan struct{})}
 			sess := session.New()
 			p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-			p.working = true
+			p.run.working = true
 			_, cmd := p.handleSendMsg(messages.SendMsg{Content: "old input", FollowUp: follow})
 			done := make(chan tea.Msg, 1)
 			go func() { done <- cmd() }()
@@ -143,7 +143,7 @@ func TestAsyncInputRetiredBeforeCommandStarts(t *testing.T) {
 			rt := &steerRecordingRuntime{}
 			sess := session.New()
 			p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), rt, sess), service.NewSessionState(sess)).(*chatPage)
-			p.working = true
+			p.run.working = true
 			_, cmd := p.handleSendMsg(messages.SendMsg{Content: "cancelled", FollowUp: follow})
 			Cleanup(p)
 			assert.Nil(t, cmd())
@@ -158,7 +158,7 @@ func TestStaleInputResultDoesNotRedispatchTimers(t *testing.T) {
 	sess := session.New()
 	a := app.New(t.Context(), &steerRecordingRuntime{}, sess)
 	old := New(animation.NewRuntime(), t.Context(), a, service.NewSessionState(sess)).(*chatPage)
-	old.working = true
+	old.run.working = true
 	_, cmd := old.handleSendMsg(messages.SendMsg{Content: "old"})
 	result := cmd()
 	Cleanup(old)

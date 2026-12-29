@@ -985,10 +985,25 @@ func TestModelsListCommand_CaseDuplicateCustomProviderFilter(t *testing.T) {
 	assert.Equal(t, "lower-model", rows[1].Model)
 }
 
+// providerLookupWithEndpoint redirects only this command's copy of the
+// built-in metadata, leaving the shared catalog immutable for other runtimes.
+func providerLookupWithEndpoint(provider, endpoint string) func(string) (catalog.Provider, bool) {
+	return func(name string) (catalog.Provider, bool) {
+		alias, ok := catalog.Find(name)
+		if ok && alias.Name == provider {
+			alias.BaseURL = endpoint
+		}
+		return alias, ok
+	}
+}
+
 func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 	var requests atomic.Int32
+	original, ok := catalog.Find("lunaroute")
+	require.True(t, ok)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		assert.Equal(t, original.BaseURL, catalog.Lookup("lunaroute").BaseURL, "live discovery must not mutate the shared provider catalog")
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/v1/models", r.URL.Path)
 		assert.Equal(t, "Bearer lr_test", r.Header.Get("Authorization"))
@@ -997,11 +1012,7 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 	}))
 	defer server.Close()
 
-	alias := catalog.Providers["lunaroute"]
-	defer func() { catalog.Providers["lunaroute"] = alias }()
-	localAlias := alias
-	localAlias.BaseURL = server.URL + "/v1"
-	catalog.Providers["lunaroute"] = localAlias
+	lookup := providerLookupWithEndpoint("lunaroute", server.URL+"/v1")
 
 	tests := []struct {
 		name         string
@@ -1018,7 +1029,7 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			requests.Store(0)
 			var buf bytes.Buffer
-			cmd := newModelsCmd(withTestConfig(tt.env))
+			cmd := newModelsCmdWithProviderLookup(lookup, withTestConfig(tt.env))
 			cmd.SetOut(&buf)
 			cmd.SetErr(&buf)
 			cmd.SetArgs(tt.args)
@@ -1042,8 +1053,11 @@ func TestModelsListCommand_LunarouteLiveDiscovery(t *testing.T) {
 // discovery when models.dev has no usable entries left.
 func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	var requests atomic.Int32
+	original, ok := catalog.Find("inference")
+	require.True(t, ok)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
+		assert.Equal(t, original.BaseURL, catalog.Lookup("inference").BaseURL, "live discovery must not mutate the shared provider catalog")
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/v1/models", r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
@@ -1051,11 +1065,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	}))
 	defer server.Close()
 
-	alias := catalog.Providers["inference"]
-	defer func() { catalog.Providers["inference"] = alias }()
-	localAlias := alias
-	localAlias.BaseURL = server.URL + "/v1"
-	catalog.Providers["inference"] = localAlias
+	lookup := providerLookupWithEndpoint("inference", server.URL+"/v1")
 
 	staleIDs := []string{
 		"google/gemma-3",
@@ -1066,7 +1076,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	t.Run("embedded snapshot filtered with key uses live discovery", func(t *testing.T) {
 		requests.Store(0)
 		var buf bytes.Buffer
-		cmd := newModelsCmd(
+		cmd := newModelsCmdWithProviderLookup(lookup,
 			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
 			withCatalog(embedded.Snapshot()),
 		)
@@ -1095,7 +1105,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	t.Run("embedded snapshot unfiltered omits stale models without live fetch", func(t *testing.T) {
 		requests.Store(0)
 		var buf bytes.Buffer
-		cmd := newModelsCmd(
+		cmd := newModelsCmdWithProviderLookup(lookup,
 			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
 			withCatalog(embedded.Snapshot()),
 		)
@@ -1120,7 +1130,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 	t.Run("models.dev entry with valid model skips live fetch and still omits stale IDs", func(t *testing.T) {
 		requests.Store(0)
 		var buf bytes.Buffer
-		cmd := newModelsCmd(
+		cmd := newModelsCmdWithProviderLookup(lookup,
 			withTestConfig(map[string]string{"INFERENCE_API_KEY": "inf_test"}),
 			withCatalog(&modelsdev.Database{Providers: map[string]modelsdev.Provider{
 				"inference": {Models: map[string]modelsdev.Model{
@@ -1155,7 +1165,7 @@ func TestModelsListCommand_InferenceFiltersStaleCatalogModels(t *testing.T) {
 				t.Run(customName+"/"+filter, func(t *testing.T) {
 					requests.Store(0)
 					var buf bytes.Buffer
-					cmd := newModelsCmd(
+					cmd := newModelsCmdWithProviderLookup(lookup,
 						withTestConfig(map[string]string{}),
 						withCatalog(embedded.Snapshot()),
 						withProviders(map[string]latest.ProviderConfig{

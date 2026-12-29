@@ -48,7 +48,7 @@ func newSpawnTestModel(t *testing.T, spy *spySpawner, opts ...Option) *appModel 
 	m.supervisor = supervisor.New(spy.spawn)
 	// Mirror New: the initial session is registered with the supervisor.
 	m.supervisor.AddSession(t.Context(), m.application, m.application.Session(), "/initial", func() {})
-	m.width, m.height = 120, 40
+	m.layout.width, m.layout.height = 120, 40
 	for _, opt := range opts {
 		opt(m)
 	}

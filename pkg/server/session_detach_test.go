@@ -31,9 +31,7 @@ func (r *recallRuntime) SetRecallHandler(handler runtime.RecallHandler) { r.hand
 // waitForHandoff blocks until the attachment's same-ID handoff, if any, has
 // completed.
 func waitForHandoff(a *RuntimeAttachment) {
-	if a.rs.handoffDone != nil {
-		<-a.rs.handoffDone
-	}
+	a.rs.state.waitHandoff()
 }
 
 // runStreamRecordingRuntime records RunStream invocations and mimics
@@ -395,9 +393,9 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 
 	// Park the snapshot on its modelSwitch lock after it has taken the idle
 	// streaming guard, so the detach below deterministically overlaps it.
-	attached.modelSwitch.Lock()
+	attached.state.modelSwitch.Lock()
 	var releaseOnce sync.Once
-	releaseSnapshot := func() { releaseOnce.Do(attached.modelSwitch.Unlock) }
+	releaseSnapshot := func() { releaseOnce.Do(attached.state.modelSwitch.Unlock) }
 	t.Cleanup(releaseSnapshot)
 
 	snapshotErr := make(chan error, 1)
@@ -409,11 +407,7 @@ func TestDetachRuntime_IdleSnapshotOverlapFinishesTeardown(t *testing.T) {
 	// Wait until the snapshot owns the guard. A failed TryLock means someone
 	// holds it, and the parked snapshot is the only holder here.
 	require.Eventually(t, func() bool {
-		if attached.streaming.TryLock() {
-			attached.streaming.Unlock()
-			return false
-		}
-		return true
+		return !attached.state.probeStreamIdle()
 	}, 10*time.Second, time.Millisecond, "the idle snapshot must take the streaming guard")
 
 	// Closing the tab now cannot finish: the guard is held by the snapshot, not
@@ -947,10 +941,16 @@ func TestDetachRuntime_ReattachAfterStoreDeleteIsDeleted(t *testing.T) {
 	sess := session.New()
 	require.NoError(t, store.AddSession(ctx, sess))
 	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
-	attachment := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess)
+	rt := &recallRuntime{}
+	attachment := sm.AttachRuntime(ctx, sess.ID, rt, sess)
+	require.NotNil(t, rt.handler, "AttachRuntime must install the recall handler")
 
 	sm.afterStoreDelete = func() {
 		attachment.Detach()
+		assert.Nil(t, rt.handler, "first Detach after store delete must still clear the recall handler")
+		require.ErrorIs(t, sm.SteerSession(ctx, sess.ID, []api.Message{{Content: "late steer"}}), ErrSessionNotRunning)
+		_, _, followErr := sm.FollowUpSession(ctx, sess.ID, []api.Message{{Content: "late follow-up"}}, "")
+		require.ErrorIs(t, followErr, ErrSessionNotRunning)
 		replacement := sm.AttachRuntime(ctx, sess.ID, &fakeRuntime{}, sess.Clone())
 		require.ErrorIs(t, sm.UpdateSessionTitle(ctx, sess.ID, "resurrected"), ErrSessionNotRunning)
 		replacement.Detach()
@@ -1020,23 +1020,23 @@ func TestDetachRuntime_FailedDeleteRetryRemovesAttachment(t *testing.T) {
 	rs := attachment.rs
 
 	sm.mux.Lock()
-	rs.closing.Store(true)
-	rs.deleteInFlight = 1
+	rs.state.markClosing()
+	rs.state.deleteInFlight = 1
 	sm.mux.Unlock()
 
 	retried := false
 	sm.onDetachDeleteSkip = func() {
 		retried = true
 		sm.mux.Lock()
-		rs.deleteInFlight = 0
+		rs.state.deleteInFlight = 0
 		sm.mux.Unlock()
 		// The failed delete's callback: it runs once, so it must be able to
 		// finish the teardown on its own.
-		sm.finishDetach(sess.ID, rs)
+		sm.attachments.finishDetach(sess.ID, rs)
 		_, stillRegistered := sm.runtimeSessions.Load(sess.ID)
 		assert.False(t, stillRegistered, "a failed delete must not leave the closed attachment registered")
 	}
-	sm.finishDetach(sess.ID, rs)
+	sm.attachments.finishDetach(sess.ID, rs)
 	assert.True(t, retried)
 }
 
@@ -1209,7 +1209,7 @@ func TestFinishDetach_CoalescesModelSwitchDrains(t *testing.T) {
 
 	attachment.Detach()
 	for range 20 {
-		sm.finishDetach(sess.ID, attachment.rs)
+		sm.attachments.finishDetach(sess.ID, attachment.rs)
 	}
 	assert.Equal(t, int32(1), drains.Load(), "idle probes must not queue one drain goroutine each")
 
@@ -1739,8 +1739,7 @@ func TestAttachRuntimeAfter_StreamIsBusyWhenPublished(t *testing.T) {
 	rt.onPublish = func() {
 		rs, ok := sm.runtimeSessions.Load(saved.ID)
 		require.True(t, ok)
-		if rs.streaming.TryLock() {
-			rs.streaming.Unlock()
+		if rs.state.probeStreamIdle() {
 			return
 		}
 		busyOnPublish = true
@@ -1754,7 +1753,7 @@ func TestAttachRuntimeAfter_StreamIsBusyWhenPublished(t *testing.T) {
 
 	old.Unlock()
 	require.Eventually(t, func() bool {
-		if !next.rs.streaming.TryLock() {
+		if !next.rs.state.tryAcquireStream() {
 			return false
 		}
 		next.Unlock()

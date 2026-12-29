@@ -10,7 +10,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/docker/docker-agent/pkg/api"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -54,15 +56,11 @@ func TestGetSessionSnapshotHoldsIdleBoundaryThroughMessagesAndCursor(t *testing.
 	<-rt.reading
 	rs, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	unlocked := rs.streaming.TryLock()
-	if unlocked {
-		rs.streaming.Unlock()
-	}
+	unlocked := rs.state.probeStreamIdle()
 	assert.False(t, unlocked, "new recall/run must not change messages or cursor during an idle snapshot")
 	close(rt.release)
 	<-done
-	require.True(t, rs.streaming.TryLock(), "snapshot must release ownership")
-	rs.streaming.Unlock()
+	require.True(t, rs.state.probeStreamIdle(), "snapshot must release ownership")
 }
 
 func TestGetSessionSnapshotRunningCannotSupplyIdleCursor(t *testing.T) {
@@ -71,8 +69,8 @@ func TestGetSessionSnapshotRunningCannotSupplyIdleCursor(t *testing.T) {
 	sm := newTestSessionManager(t, sess, &fakeRuntime{})
 	rs, ok := sm.runtimeSessions.Load(sess.ID)
 	require.True(t, ok)
-	rs.streaming.Lock()
-	defer rs.streaming.Unlock()
+	rs.state.streaming.Lock()
+	defer rs.state.streaming.Unlock()
 	snapshot, err := sm.GetSessionSnapshot(t.Context(), sess.ID)
 	require.NoError(t, err)
 	assert.True(t, snapshot.Streaming)
@@ -120,4 +118,114 @@ func TestRecallWaitsForIdleSnapshotInsteadOfSteeringAbsentRun(t *testing.T) {
 		t.Fatal("idle recall never started")
 	}
 	require.Zero(t, rt.steers.Load())
+}
+
+type pausingGetSessionStore struct {
+	session.Store
+
+	once     sync.Once
+	captured chan struct{}
+	release  chan struct{}
+}
+
+func (s *pausingGetSessionStore) GetSession(ctx context.Context, id string) (*session.Session, error) {
+	sess, err := s.Store.GetSession(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	s.once.Do(func() {
+		close(s.captured)
+		<-s.release
+	})
+	return sess, nil
+}
+
+type recallEventRuntime struct {
+	fakeRuntime
+
+	runs chan struct{}
+}
+
+func (r *recallEventRuntime) RunStream(_ context.Context, s *session.Session) <-chan runtime.Event {
+	r.runs <- struct{}{}
+	events := make(chan runtime.Event, 1)
+	events <- runtime.StreamStopped(s.ID, "root", "")
+	close(events)
+	return events
+}
+
+func TestGetSessionSnapshotNilSessionFallbackHoldsIdleBoundary(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	mem := session.NewInMemorySessionStore()
+	saved := session.New()
+	saved.AddMessage(&session.Message{Message: chat.Message{Role: chat.MessageRoleAssistant, MessageID: "before", Content: "before"}})
+	require.NoError(t, mem.AddSession(ctx, saved))
+
+	store := &pausingGetSessionStore{
+		Store:    mem,
+		captured: make(chan struct{}),
+		release:  make(chan struct{}),
+	}
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &recallEventRuntime{runs: make(chan struct{}, 1)}
+	att := sm.AttachRuntime(ctx, saved.ID, rt, nil)
+	defer att.Detach()
+
+	sm.appendSessionEvent(saved.ID, runtime.StreamStopped(saved.ID, "root", ""))
+
+	snapshotDone := make(chan struct{})
+	var (
+		snapshot *api.SessionSnapshotResponse
+		snapErr  error
+	)
+	go func() {
+		defer close(snapshotDone)
+		snapshot, snapErr = sm.GetSessionSnapshot(ctx, saved.ID)
+	}()
+
+	// Wait until the store fallback has captured the stored session and paused.
+	select {
+	case <-store.captured:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot never entered store fallback")
+	}
+
+	rs, ok := sm.runtimeSessions.Load(saved.ID)
+	require.True(t, ok)
+	assert.False(t, rs.state.probeStreamIdle(), "nil-session fallback must keep holding the idle stream guard")
+
+	// Start a recall while the fallback is paused: it must wait for the snapshot
+	// instead of persisting a message and advancing LastEventSeq before cursor capture.
+	recalled := make(chan error, 1)
+	go func() {
+		recalled <- sm.recallSession(ctx, saved.ID, runtime.QueuedMessage{Content: "after"})
+	}()
+
+	close(store.release)
+	select {
+	case <-snapshotDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot did not finish")
+	}
+
+	require.NoError(t, snapErr)
+	require.NotNil(t, snapshot)
+	assert.False(t, snapshot.Streaming)
+	assert.Equal(t, uint64(1), snapshot.LastEventSeq, "cursor must not advance past the captured messages")
+	require.Len(t, snapshot.Messages, 1)
+	assert.Equal(t, "before", snapshot.Messages[0].Message.Content)
+
+	select {
+	case err := <-recalled:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("recall did not finish after snapshot")
+	}
+	select {
+	case <-rt.runs:
+	case <-time.After(5 * time.Second):
+		t.Fatal("recalled run never started")
+	}
 }

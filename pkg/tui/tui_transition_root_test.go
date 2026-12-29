@@ -46,7 +46,7 @@ func (m *transitionOwner) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.value = m.transition.Lerp(0, 10)
 		if before != m.value {
 			accepted.MarkDirty()
-			m.root.viewCacheValid = false
+			m.root.view.valid = false
 		}
 		m.frames = append(m.frames, m.value)
 		return m, m.root.ar.Continue()

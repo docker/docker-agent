@@ -21,7 +21,7 @@ func (m *appModel) syncNotificationAvoidance() tea.Cmd {
 	default:
 	}
 	cells := m.notificationOccupied[:0]
-	if m.focusedPanel == PanelEditor && !m.dialogMgr.Open() && !m.paneHidden && m.composerDock().editorTop < m.height {
+	if m.focusedPanel == PanelEditor && !m.dialogMgr.Open() && !m.view.paneHidden && m.composerDock().editorTop < m.layout.height {
 		if input, ok := m.activeTab.editor.(editor.TextOccupancy); ok {
 			d := m.composerDock()
 			cells = input.AppendOccupiedTextCells(cells, image.Pt(0, d.editorTop))

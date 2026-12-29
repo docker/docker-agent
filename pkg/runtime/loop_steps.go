@@ -41,8 +41,8 @@ type streamRun struct {
 	sess              *session.Session
 	liveEntry         *liveSessionEntry
 	resume            *checkpoint
-	markIdle          func()
 	events            chan Event
+	releaseRootStream func()
 	streamID          string
 	sink              EventSink
 	sessionSpan       trace.Span
@@ -63,7 +63,7 @@ type streamRun struct {
 	recorded bool
 }
 
-func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, markIdle func(), events chan Event) (context.Context, *streamRun) {
+func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, liveEntry *liveSessionEntry, resume *checkpoint, events chan Event, releaseRootStream func()) (context.Context, *streamRun) {
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
@@ -112,8 +112,8 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 		sess:              sess,
 		liveEntry:         liveEntry,
 		resume:            resume,
-		markIdle:          markIdle,
 		events:            events,
+		releaseRootStream: releaseRootStream,
 		streamID:          streamID,
 		sink:              sink,
 		sessionSpan:       sessionSpan,
@@ -137,11 +137,10 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 	if crash != nil {
 		spanReason = turnEndReasonError
 	}
+	if sr.releaseRootStream != nil {
+		sr.releaseRootStream()
+	}
 	sr.ar.finish(spanReason, sr.finishReason)
-	// Idle from here on, before StreamStopped says so: nothing reads the
-	// steer queue any more, and session-end hooks can hold up the
-	// teardown. A recall must wake the embedder instead.
-	sr.markIdle()
 	sr.r.finalizeEventChannel(
 		trace.ContextWithSpan(ctx, sr.sessionSpan),
 		sr.sess,
@@ -150,6 +149,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
+		sr.releaseRootStream,
 	)
 	if crash != nil {
 		panic(crash)
