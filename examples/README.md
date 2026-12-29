@@ -252,6 +252,7 @@ remote MCP endpoints.
 | [`bf16.yaml`](bf16.yaml) | bf16.ai 1M-context uncensored open-weight model provider (`bf16`). |
 | [`niceai.yaml`](niceai.yaml) | NiceAI OpenAI-compatible API gateway for Claude, GPT and Gemini models (`niceai`). |
 | [`hopscotch.yaml`](hopscotch.yaml) | Hopscotch OpenAI-compatible LLM router (`hopscotch`). |
+| [`haryai.yaml`](haryai.yaml) | HaryAI prepaid multi-model gateway (`haryai`). |
 | [`sidehop.yaml`](sidehop.yaml) | Sidehop OpenAI-compatible open-weight and uncensored model API (`sidehop`). |
 | [`cloudflare-workers-ai.yaml`](cloudflare-workers-ai.yaml) | Cloudflare Workers AI edge-hosted open models. |
 | [`cloudflare-ai-gateway.yaml`](cloudflare-ai-gateway.yaml) | Cloudflare AI Gateway multi-provider router. |

@@ -1,0 +1,11 @@
+{
+  "name": "haryai",
+  "api_type": "openai",
+  "api_flavor": "gateway",
+  "base_url": "https://api.haryai.com/v1",
+  "default_model": "deepseek-flash",
+  "token_env_vars": [
+    "HARYAI_API_KEY"
+  ],
+  "models_dev_absent": true
+}

@@ -94,6 +94,7 @@ Use this table to find a built-in provider's config key and authentication metho
 | BF16           | [`bf16`](../bf16/index.md) | `BF16_API_KEY`                      |
 | NiceAI         | [`niceai`](../niceai/index.md) | `NICEAI_API_KEY`                    |
 | Hopscotch      | [`hopscotch`](../hopscotch/index.md) | `HOPSCOTCH_API_KEY`         |
+| HaryAI         | [`haryai`](../haryai/index.md) | `HARYAI_API_KEY`               |
 | Sidehop        | [`sidehop`](../sidehop/index.md) | `SIDEHOP_API_KEY`               |
 | Azure OpenAI   | `azure`          | `AZURE_API_KEY` + `base_url` (override the key with `token_key`) |
 | [Ollama](../local/index.md) | `ollama` | None (local; optional `base_url`) |

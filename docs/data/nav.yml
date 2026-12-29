@@ -223,6 +223,8 @@
       url: /providers/google/
     - title: Groq
       url: /providers/groq/
+    - title: HaryAI
+      url: /providers/haryai/
     - title: HopBase
       url: /providers/hopbase/
     - title: Hopscotch

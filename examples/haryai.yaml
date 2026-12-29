@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=../agent-schema.json
+
+models:
+  haryai_model:
+    provider: haryai
+    model: deepseek-flash
+    context_window: 1048576
+    capabilities:
+      image: true
+
+agents:
+  root:
+    model: haryai_model
+    description: Assistant using HaryAI
+    instruction: |
+      You are a helpful assistant.
+    toolsets:
+      - type: filesystem
+      - type: shell
+      - type: think
