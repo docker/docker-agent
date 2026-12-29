@@ -30,8 +30,7 @@ func awaitStreamIdle(rs *activeRuntimes, timeout time.Duration) bool {
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
 	for {
-		if rs.streaming.TryLock() {
-			rs.streaming.Unlock()
+		if rs.state.probeStreamIdle() {
 			return true
 		}
 		select {

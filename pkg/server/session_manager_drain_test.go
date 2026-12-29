@@ -58,10 +58,7 @@ func TestRunSession_CancellationDrainsBeforeUnlock(t *testing.T) {
 		synctest.Wait()
 		rs, ok := sm.runtimeSessions.Load(sess.ID)
 		require.True(t, ok)
-		unlocked := rs.streaming.TryLock()
-		if unlocked {
-			rs.streaming.Unlock()
-		}
+		unlocked := rs.state.probeStreamIdle()
 		assert.False(t, unlocked, "turn ownership released before runtime teardown")
 		if !unlocked {
 			_, err = sm.RunSession(t.Context(), sess.ID, "agent", "root", []api.Message{{Content: "second"}}, "")
