@@ -137,7 +137,7 @@ $ docker agent run agent.yaml --worktree=auth-refactor
 $ docker agent run agent.yaml --worktree=auth-refactor --worktree-base origin/main
 
 # Resume a worktree run later: the session remembers its worktree, so you
-# don't pass --worktree again (which would fail — the worktree already exists).
+# don't pass --worktree again (a session cannot move to a new worktree).
 $ docker agent run agent.yaml --worktree=auth-refactor   # first run, creates it
 $ docker agent run agent.yaml --session -1               # resumes into the same worktree
 
@@ -172,7 +172,7 @@ When the interactive session ends, the worktree is cleaned up based on its state
 
 A worktree is only ever removed if `--worktree` or `--worktree-pr` created it for this run; a pre-existing worktree is never touched. With `--worktree-pr`, removing the worktree keeps the pull request's branch and its commits.
 
-A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't re-pass `--worktree` on resume — that would try to create a new worktree and fail because it already exists.
+A kept worktree can be resumed: pass `--session` (a relative ref like `-1`, or the session id) and the run reattaches to the same worktree directory and branch automatically. Don't pass `--worktree` or `--worktree-pr` on resume: a session cannot move to a new worktree, so the run stops with an error.
 
 ### `docker agent run --exec`
 

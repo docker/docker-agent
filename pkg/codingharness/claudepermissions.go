@@ -45,13 +45,13 @@ func (p claudeCodeProvider) WithElicitation(elicit tools.ElicitationHandler) har
 
 func (p claudeCodeProvider) Run(ctx context.Context, prompt string, handle func(harness.Event)) error {
 	return p.withPermissionPrompts(ctx, func(cli baseharness.Provider) error {
-		return baseharness.Run(ctx, cli, prompt, adapt(handle))
+		return baseharness.Run(inWorkingDir(ctx), cli, prompt, adapt(handle))
 	})
 }
 
 func (p claudeCodeProvider) Resume(ctx context.Context, sessionID, prompt string, handle func(harness.Event)) error {
 	return p.withPermissionPrompts(ctx, func(cli baseharness.Provider) error {
-		return baseharness.Resume(ctx, cli, sessionID, prompt, adapt(handle))
+		return baseharness.Resume(inWorkingDir(ctx), cli, sessionID, prompt, adapt(handle))
 	})
 }
 

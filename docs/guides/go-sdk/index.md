@@ -595,6 +595,9 @@ rt, err := runtime.New(ctx, team,
 ```
 
 Import `pkg/codingharness` or `pkg/runtime/jscommands` only when needed.
+A custom harness factory must return a provider whose `Run` and `Resume` both
+start the harness in `harness.WorkingDir(ctx)`, the session's directory. If it
+is empty, use the directory of the process.
 Passing `nil` to either factory option explicitly disables that feature for
 this runtime, even if another caller registered a global default. Omitting the
 options retains the legacy global fallback, including registrations made after

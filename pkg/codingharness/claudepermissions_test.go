@@ -99,6 +99,9 @@ func TestClaudeCodeTurnAsksThroughThePermissionTool(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
+			cwd, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			ctx = harness.WithWorkingDir(ctx, cwd)
 			if resume {
 				require.NoError(t, p.Resume(ctx, "claude-session", "pick a color", handle))
 			} else {
@@ -106,6 +109,7 @@ func TestClaudeCodeTurnAsksThroughThePermissionTool(t *testing.T) {
 			}
 
 			require.Empty(t, fakeClaudeReport(t, dir, "error"))
+			assert.Equal(t, cwd, fakeClaudeReport(t, dir, "cwd"))
 			args := strings.Split(fakeClaudeReport(t, dir, "args"), "\n")
 			assert.Equal(t, []string{"--mcp-config"}, args[:1])
 			assert.Equal(t, []string{"--permission-prompt-tool", "mcp__docker-agent-harness__permission_prompt", "--print"}, args[2:5])
@@ -113,7 +117,7 @@ func TestClaudeCodeTurnAsksThroughThePermissionTool(t *testing.T) {
 			assert.Equal(t, resume, slices.Contains(args, "--resume"))
 			assert.Equal(t, "600 700", fakeClaudeReport(t, dir, "modes"))
 			assert.Equal(t, "401", fakeClaudeReport(t, dir, "unauthorized"))
-			_, err := os.Stat(args[1])
+			_, err = os.Stat(args[1])
 			require.ErrorIs(t, err, os.ErrNotExist, "the config must not outlive the turn")
 
 			require.Len(t, *requests, 1)
@@ -252,6 +256,8 @@ func fakeClaudeReport(t *testing.T, dir, name string) string {
 func runFakeClaude(dir string, args []string) int {
 	report := func(name, value string) { _ = os.WriteFile(filepath.Join(dir, name), []byte(value), 0o600) }
 	report("args", strings.Join(args, "\n"))
+	cwd, _ := os.Getwd()
+	report("cwd", cwd)
 	fail := func(err error) int {
 		report("error", err.Error())
 		return 1
