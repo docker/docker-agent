@@ -104,7 +104,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 
 	// ===== Content Events =====
 	case *runtime.UserMessageEvent:
-		p.showStartupBanner = false
+		p.banner.dismiss()
 		p.consumePendingMessage(msg.Message)
 		return true, p.messages.ReplaceLoadingWithUser(msg.Message, msg.SessionPosition)
 
@@ -165,7 +165,7 @@ func (p *chatPage) handleRuntimeEvent(msg tea.Msg) (bool, tea.Cmd) {
 	case *runtime.AgentInfoEvent:
 		sidebarCmd := p.forwardToSidebar(msg)
 		if msg.WelcomeMessage != "" {
-			p.showStartupBanner = false
+			p.banner.dismiss()
 		}
 		p.messages.AddWelcomeMessage(msg.WelcomeMessage)
 		return true, sidebarCmd

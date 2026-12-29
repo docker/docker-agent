@@ -14,7 +14,6 @@ import (
 	"github.com/docker/docker-agent/pkg/app"
 	"github.com/docker/docker-agent/pkg/markdowntransform"
 	"github.com/docker/docker-agent/pkg/tui/animation"
-	tuibanner "github.com/docker/docker-agent/pkg/tui/banner"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
@@ -108,8 +107,8 @@ type chatPage struct {
 	stream   streamState
 	sendMode msgtypes.SendMode
 
-	cancel    context.CancelFunc
-	mediaKeys map[string]uint64
+	cancel context.CancelFunc
+	media  mediaTracker
 
 	// routingID is the tab identity this page's routed UI timers are
 	// addressed to; empty for standalone pages (timers then fire unrouted,
@@ -122,17 +121,7 @@ type chatPage struct {
 	// Track whether we've received content from an assistant response
 	// Used by --exit-after-response to ensure we don't exit before receiving content
 	hasReceivedAssistantContent bool
-	showStartupBanner           bool
-	// hideBanner mirrors the user's show_banner setting; the zero value
-	// keeps the banner so page literals stay banner-enabled.
-	hideBanner        bool
-	bannerTransition  animation.Transition
-	bannerInteractive bool
-	bannerFlock       tuibanner.Flock
-	bannerMotion      animation.Subscription
-	bannerSnowEnabled bool
-	bannerSnow        tuibanner.Snow
-	bannerSnowMotion  animation.Subscription
+	banner                      startupBanner
 
 	// Message queue for enqueuing messages while agent is working
 	queue messageQueue
@@ -196,22 +185,19 @@ func New(ar *animation.Runtime, ctx context.Context, a *app.App, sessionState *s
 	pageCtx, cancel := context.WithCancel(ctx)
 	registry := tooldefaults.NewRegistry()
 	p := &chatPage{
-		toolRenderers:     registry,
-		ar:                ar,
-		cancel:            cancel,
-		ctx:               func() context.Context { return context.WithoutCancel(ctx) },
-		inputScope:        newInputScope(context.WithoutCancel(ctx), a),
-		sidebar:           sidebar.New(ar, pageCtx, sessionState),
-		messages:          messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
-		app:               a,
-		keyMap:            defaultKeyMap(),
-		commandParser:     commands.NewParser(),
-		sessionState:      sessionState,
-		showStartupBanner: true,
-		bannerTransition:  ar.Transition(),
-		bannerMotion:      ar.Subscribe(),
-		bannerSnowMotion:  ar.Subscribe(),
-		sidebarResize:     newSidebarResize(ar),
+		toolRenderers: registry,
+		ar:            ar,
+		cancel:        cancel,
+		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
+		inputScope:    newInputScope(context.WithoutCancel(ctx), a),
+		sidebar:       sidebar.New(ar, pageCtx, sessionState),
+		messages:      messages.New(ar, sessionState, messages.WithToolRenderers(registry)),
+		app:           a,
+		keyMap:        defaultKeyMap(),
+		commandParser: commands.NewParser(),
+		sessionState:  sessionState,
+		banner:        newStartupBanner(ar),
+		sidebarResize: newSidebarResize(ar),
 	}
 
 	for _, opt := range opts {
@@ -262,19 +248,19 @@ func WithHideSidebar() PageOption {
 
 // WithBannerInteraction enables pointer-driven motion on the startup wordmark.
 func WithBannerInteraction(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerInteractive = enabled }
+	return func(p *chatPage) { p.banner.interactive = enabled }
 }
 
 // WithBannerSnow lets snow fall around the startup wordmark.
 func WithBannerSnow(enabled bool) PageOption {
-	return func(p *chatPage) { p.bannerSnowEnabled = enabled }
+	return func(p *chatPage) { p.banner.snowEnabled = enabled }
 }
 
 // WithShowBanner controls whether the ASCII-art startup banner is drawn on
 // an empty conversation.
 func WithShowBanner(show bool) PageOption {
 	return func(p *chatPage) {
-		p.hideBanner = !show
+		p.banner.hidden = !show
 	}
 }
 
@@ -340,7 +326,7 @@ func Cleanup(page Page) {
 	if p, ok := page.(*chatPage); ok {
 		p.ClearScrollbarPointer()
 		ResetSidebarGrip(p)
-		p.cancelBanner()
+		p.banner.cancel()
 		if p.messages != nil {
 			p.messages.StopAnimations()
 		}
@@ -364,9 +350,7 @@ func (p *chatPage) UpdateEffects(msg tea.Msg) (Page, Effects) {
 	p.effects = &effects
 	defer func() { p.effects = nil }()
 	model, cmd := p.update(msg)
-	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(p.computeSidebarLayout()) {
-		p.cancelBanner()
-	}
+	p.banner.cancelIfHidden(p.computeSidebarLayout, p.messagesViewEmpty)
 	// State changes (async sidebar updates, streaming indicators) can move
 	// child components without any resize. Child positions are only applied
 	// in SetSize, so reapply the geometry when the live layout drifted from
@@ -395,25 +379,8 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		slog.Warn("Failed to persist session title", "title", msg.failedTitle, "error", msg.err)
 		return p, notification.ErrorCmd(fmt.Sprintf("Failed to set session title: %v", msg.err))
 	case animation.TickMsg:
-		before, after := msg.ElapsedBounds()
-		if p.bannerSnowMotion.IsActive() {
-			p.advanceSnow(after - before)
-			msg.MarkDirty()
-		}
-		if p.bannerMotion.IsActive() {
-			active, changed := p.bannerFlock.Step(after-before, p.bannerProgress(), p.computeSidebarLayout().chatWidth)
-			if !active && !p.bannerTransition.Running() {
-				p.bannerMotion.Stop()
-			}
-			if changed {
-				msg.MarkDirty()
-			}
-		}
+		p.banner.tick(msg, p.computeSidebarLayout)
 		p.sidebarResize.tick(msg)
-		if p.bannerTransition.Running() {
-			p.bannerTransition.Tick()
-			msg.MarkDirty()
-		}
 	case msgtypes.PlanSidebarDataMsg:
 		updated, cmd := p.sidebar.Update(msg)
 		p.sidebar = updated.(sidebar.Model)
@@ -423,7 +390,7 @@ func (p *chatPage) update(msg tea.Msg) (layout.Model, tea.Cmd) {
 		return p, cmd
 
 	case tea.BlurMsg:
-		cmd := p.leaveBanner()
+		cmd := p.banner.leave()
 		ResetSidebarGrip(p)
 		return p, cmd
 
@@ -648,29 +615,7 @@ func (p *chatPage) SetInterruptMode(mode msgtypes.InterruptMode) {
 }
 
 func (p *chatPage) SetShowBanner(show bool) {
-	p.hideBanner = !show
-	if !show {
-		p.cancelBanner()
-	}
-}
-
-func (p *chatPage) bannerVisible(sl sidebarLayout) bool {
-	return p.showStartupBanner && !p.hideBanner && sl.chatWidth >= tuibanner.Width && sl.chatHeight >= tuibanner.Height && p.messages.View() == ""
-}
-
-// StartStartupBanner animates only the first visible startup banner.
-func StartStartupBanner(page Page) tea.Cmd {
-	if p, ok := page.(*chatPage); ok && p.bannerVisible(p.computeSidebarLayout()) {
-		return p.bannerTransition.Start(2*time.Second, animation.Linear)
-	}
-	return nil
-}
-
-// CancelStartupBanner stops the animation without affecting the static banner.
-func CancelStartupBanner(page Page) {
-	if p, ok := page.(*chatPage); ok {
-		p.cancelBanner()
-	}
+	p.banner.setShow(show)
 }
 
 // SetCompactWorkLog groups this tab's agent activity into Work blocks, or restores

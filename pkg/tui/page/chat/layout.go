@@ -290,7 +290,7 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 	// Compute layout once and use it for all sizing
 	sl := p.computeSidebarLayout()
 	if sl != p.layout.applied {
-		ResetBanner(p)
+		p.banner.reset()
 	}
 	if p.layout.shouldResetResize(sl, fromSidebarDrag, p.sidebarResize.isDragging()) {
 		p.sidebarResize.cancel()
@@ -325,9 +325,7 @@ func (p *chatPage) setSize(width, height int, fromSidebarDrag bool) tea.Cmd {
 	if !p.sidebarResize.isDragging() {
 		cmds = append(cmds, p.messages.SetSize(sl.chatWidth, sl.chatHeight))
 	}
-	if (p.bannerTransition.Running() || p.bannerFlock.Displaced()) && !p.bannerVisible(sl) {
-		p.cancelBanner()
-	}
+	p.banner.cancelIfHidden(func() sidebarLayout { return sl }, p.messagesViewEmpty)
 
 	return tea.Batch(cmds...)
 }
