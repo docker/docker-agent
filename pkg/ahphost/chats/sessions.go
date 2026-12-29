@@ -35,6 +35,9 @@ func (cs *Chats) close() {
 	cs.closing = true
 	runners := cs.runners
 	cs.runners = map[ahptypes.URI]*chatRunner{}
+	cs.blockedQueued = nil
+	cs.queuedRetries = nil
+	cs.drainBlocked = false
 	cs.mu.Unlock()
 
 	cs.tasks.Wait()
@@ -110,7 +113,7 @@ func (cs *Chats) createSession(ctx context.Context, p ahptypes.CreateSessionPara
 		defer cs.tasks.Done()
 		owner := sessionRef{uri: p.Channel, state: state}
 		chatURI := chatScheme + "/" + uuid.NewV4().String()
-		if err := cs.openChat(ctx, owner, chatURI, provider, workingDir, defaultTitle, true); err != nil {
+		if err := cs.openChat(ctx, owner, chatURI, provider, workingDir, defaultTitle, true, nil); err != nil {
 			slog.ErrorContext(ctx, "Failed to create AHP session", "session", p.Channel, "error", err)
 			cs.store.dispatchOn(owner, ahptypes.StateAction{Value: &ahptypes.SessionCreationFailedAction{
 				Type:  ahptypes.ActionTypeSessionCreationFailed,
@@ -156,6 +159,8 @@ func (cs *Chats) disposeSession(uri ahptypes.URI) error {
 	cs.mu.Lock()
 	runners := make([]*chatRunner, 0, len(chats))
 	for _, c := range chats {
+		delete(cs.blockedQueued, c)
+		delete(cs.queuedRetries, c)
 		if r := cs.runners[c]; r != nil {
 			runners = append(runners, r)
 			delete(cs.runners, c)
@@ -163,6 +168,7 @@ func (cs *Chats) disposeSession(uri ahptypes.URI) error {
 	}
 	cs.mu.Unlock()
 	for _, r := range runners {
+		r.discardPending()
 		go r.close()
 	}
 	for _, fn := range cs.disposed {

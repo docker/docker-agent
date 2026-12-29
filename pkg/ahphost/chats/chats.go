@@ -71,20 +71,25 @@ type FolderPolicy interface {
 
 // Chats serves the agents of a backend.
 type Chats struct {
-	hub        *protocol.Hub
-	store      store
-	backend    Backend
-	trust      FolderPolicy
-	workingDir string
-	now        func() time.Time
+	hub          *protocol.Hub
+	store        store
+	backend      Backend
+	trust        FolderPolicy
+	workingDir   string
+	now          func() time.Time
+	runnerBudget *runnerWorkBudget
 	// applying serializes [Chats.applySession].
 	applying sync.Mutex
 
-	mu       sync.Mutex
-	runners  map[ahptypes.URI]*chatRunner
-	disposed []func(ahptypes.URI)
-	closing  bool
-	tasks    sync.WaitGroup
+	mu             sync.Mutex
+	runners        map[ahptypes.URI]*chatRunner
+	blockedQueued  map[ahptypes.URI]uint64
+	queuedRetries  map[ahptypes.URI]struct{}
+	drainBlocked   bool
+	drainingQueued bool
+	disposed       []func(ahptypes.URI)
+	closing        bool
+	tasks          sync.WaitGroup
 }
 
 // New lists the backend's agents on the root channel. Sessions work in
@@ -95,10 +100,121 @@ func New(hub *protocol.Hub, backend Backend, workingDir string, trust FolderPoli
 		root.Agents = agentsOf(backend)
 		root.ActiveSessions = new(int64(0))
 	})
-	return &Chats{
-		hub: hub, store: store{hub: hub, queuedBudget: &queuedPromptBudget{limit: maxQueuedPromptBytes}},
+	cs := &Chats{
+		hub: hub, store: store{hub: hub, queuedBudget: &queuedPromptBudget{limit: maxQueuedPromptBytes}, queuedAttempts: new(uint64)},
 		backend: backend, trust: trust, workingDir: workingDir,
-		now: time.Now, runners: make(map[ahptypes.URI]*chatRunner),
+		now: time.Now, runnerBudget: &runnerWorkBudget{limit: maxRunnerWorkBytes},
+		runners:       make(map[ahptypes.URI]*chatRunner),
+		blockedQueued: make(map[ahptypes.URI]uint64),
+		queuedRetries: make(map[ahptypes.URI]struct{}),
+	}
+	cs.store.onQueuedHeadChanged = cs.scheduleQueuedRetry
+	cs.runnerBudget.onRelease = cs.scheduleBlockedQueued
+	return cs
+}
+
+func (cs *Chats) markQueuedBlocked(uri ahptypes.URI, gen, attempt uint64) bool {
+	if !cs.addBlockedQueued(uri, attempt) {
+		return false
+	}
+	if cs.runnerBudget.releaseGeneration() != gen {
+		cs.clearQueuedBlocked(uri, attempt)
+		return true
+	}
+	return false
+}
+
+func (cs *Chats) addBlockedQueued(uri ahptypes.URI, attempt uint64) bool {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.closing {
+		return false
+	}
+	if attempt > cs.blockedQueued[uri] {
+		cs.blockedQueued[uri] = attempt
+	}
+	return true
+}
+
+func (cs *Chats) clearQueuedBlocked(uri ahptypes.URI, attempt uint64) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cur, ok := cs.blockedQueued[uri]; ok && cur <= attempt {
+		delete(cs.blockedQueued, uri)
+	}
+}
+
+func (cs *Chats) scheduleBlockedQueued() {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.closing || len(cs.blockedQueued) == 0 {
+		return
+	}
+	cs.drainBlocked = true
+	if cs.drainingQueued {
+		return
+	}
+	cs.drainingQueued = true
+	cs.tasks.Add(1)
+	go cs.drainQueued()
+}
+
+func (cs *Chats) scheduleQueuedRetry(uri ahptypes.URI) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.closing {
+		return
+	}
+	cs.queuedRetries[uri] = struct{}{}
+	if cs.drainingQueued {
+		return
+	}
+	cs.drainingQueued = true
+	cs.tasks.Add(1)
+	go cs.drainQueued()
+}
+
+func (cs *Chats) takeQueuedWork() []ahptypes.URI {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	var uris []ahptypes.URI
+	var seen map[ahptypes.URI]struct{}
+	if len(cs.queuedRetries) > 0 {
+		seen = make(map[ahptypes.URI]struct{}, len(cs.queuedRetries))
+		for uri := range cs.queuedRetries {
+			uris = append(uris, uri)
+			seen[uri] = struct{}{}
+		}
+		cs.queuedRetries = make(map[ahptypes.URI]struct{})
+	}
+	if cs.drainBlocked {
+		cs.drainBlocked = false
+		for uri := range cs.blockedQueued {
+			if _, ok := seen[uri]; !ok {
+				uris = append(uris, uri)
+			}
+		}
+		cs.blockedQueued = make(map[ahptypes.URI]uint64)
+	}
+	if len(uris) == 0 {
+		cs.drainingQueued = false
+		return nil
+	}
+	return uris
+}
+
+func (cs *Chats) drainQueued() {
+	defer cs.tasks.Done()
+	for {
+		uris := cs.takeQueuedWork()
+		if len(uris) == 0 {
+			return
+		}
+		for _, uri := range uris {
+			if r := cs.runner(uri); r != nil {
+				cs.consumeQueued(r.ctx, uri)
+			}
+		}
 	}
 }
 
