@@ -41,6 +41,7 @@ type Agent struct {
 	clientFS          acp.FileSystemCapabilities
 	clientTerminal    bool
 	clientElicitation acp.ElicitationCapabilities
+	clientNotices     bool
 	elicitationConn   *acp.AgentSideConnection
 	team              *team.Team // Initialization validation only; sessions load their own teams.
 	loadTeam          func(context.Context, string) (*teamloader.LoadResult, error)
@@ -379,6 +380,7 @@ func (a *Agent) Initialize(ctx context.Context, params acp.InitializeRequest) (a
 	if caps := params.ClientCapabilities.Elicitation; caps != nil {
 		a.clientElicitation = *caps
 	}
+	a.clientNotices = params.ClientCapabilities.Session != nil && params.ClientCapabilities.Session.Notices != nil
 	a.initialized = true
 	a.authBlocked = err != nil
 	if loadResult != nil {
@@ -987,7 +989,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.WarningEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(fmt.Sprintf("\nWarning: %s\n", e.Message))); err != nil {
+			if err := a.sendWarning(ctx, acpSess.id, e.Message, fmt.Sprintf("\nWarning: %s\n", e.Message)); err != nil {
 				return "", err
 			}
 
@@ -1027,9 +1029,7 @@ func (a *Agent) runAgent(ctx context.Context, acpSess *Session) (stopReason acp.
 			}
 
 		case *runtime.ModelFallbackEvent:
-			if err := a.sendUpdate(ctx, acpSess.id, acp.UpdateAgentMessageText(
-				fmt.Sprintf("\nModel %s failed, falling back to %s (%s)\n", e.FailedModel, e.FallbackModel, e.Reason),
-			)); err != nil {
+			if err := a.sendModelFallback(ctx, acpSess.id, e); err != nil {
 				return "", err
 			}
 
