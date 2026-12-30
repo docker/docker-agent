@@ -24,7 +24,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -404,9 +403,9 @@ func TestDoCompactPersistenceFailureReportsFailedWithoutApplying(t *testing.T) {
 }
 
 func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
+	t.Parallel()
 	dbPath := filepath.Join(t.TempDir(), "sessions.db")
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := openFileSQLiteStore(t, dbPath)
 
 	summaryStream := newStreamBuilder().AddContent("persisted summary").AddStopWithUsage(12, 3).Build()
 	prov := &queueProvider{id: "test/mock-model", streams: []chat.MessageStream{summaryStream}}
@@ -434,9 +433,7 @@ func TestDoCompactPersistsSummaryForSQLiteReload(t *testing.T) {
 	}
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+	reopened := openFileSQLiteStore(t, dbPath)
 	reloaded, err := reopened.GetSession(t.Context(), sess.ID)
 	require.NoError(t, err)
 	require.Len(t, reloaded.Messages, 3)

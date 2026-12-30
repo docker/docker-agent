@@ -16,7 +16,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -118,9 +117,7 @@ func TestServiceTierMixedTurnsPersistCost(t *testing.T) {
 			model := &configuredProvider{cfg: latest.ModelConfig{Provider: "openai", Model: modelID, BaseURL: "https://api.openai.com/v1", ProviderOpts: map[string]any{"service_tier": "fast"}}}
 			root := agent.New("root", "test", agent.WithModel(model))
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
-			store, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, store.Close()) })
+			store := openFileSQLiteStore(t, dbPath)
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
 				WithModelStore(modelsdev.NewDatabaseStore(embedded.Snapshot())),
 				WithSessionStore(store), WithSessionCompaction(false), WithBudget(&latest.BudgetConfig{MaxCost: 100}))
@@ -158,9 +155,7 @@ func TestServiceTierMixedTurnsPersistCost(t *testing.T) {
 				assert.InDelta(t, wantTotal, sess.TotalCost(), 1e-9)
 				assert.InDelta(t, wantTotal, rt.currentBudget().trackers[runBudgetName].snapshot().Cost, 1e-9)
 			}
-			reopened, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			reopened := openFileSQLiteStore(t, dbPath)
 			loaded, err := reopened.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			assert.InDelta(t, wantTotal, loaded.TotalCost(), 1e-9)

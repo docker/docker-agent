@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"path/filepath"
 	"testing"
 	"testing/synctest"
 
@@ -16,7 +15,6 @@ import (
 	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/sqliteutil"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -69,7 +67,7 @@ func TestOverflowRetryPersistsOnlyActualReplacement(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+			store := openMemorySQLiteStore(t)
 			primary := &queueProvider{id: "test/main", streams: []chat.MessageStream{
 				&failingReplyStream{
 					mockStream: newStreamBuilder().AddContent("unfinished answer").Build(),
@@ -129,7 +127,7 @@ func TestEmptyStreamRetryPersistsCompletion(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+			store := openMemorySQLiteStore(t)
 			retry := newStreamBuilder().AddContent(tc.content)
 			if tc.usage {
 				retry.AddStopWithUsage(12, 3)
@@ -168,7 +166,7 @@ func TestEmptyStreamRetryPersistsCompletion(t *testing.T) {
 func TestStreamRetryWaitsForOutputBeforeReplacingPartial(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	store := openMemorySQLiteStore(t)
 	sess := session.New()
 	require.NoError(t, store.AddSession(ctx, sess))
 	r := &LocalRuntime{sessionStore: store}
@@ -203,7 +201,7 @@ func TestStreamRetryWaitsForOutputBeforeReplacingPartial(t *testing.T) {
 
 func TestStreamRetryReasoningResetKeepsPreviousPartialOnFailure(t *testing.T) {
 	t.Parallel()
-	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	store := openMemorySQLiteStore(t)
 	first := newStreamBuilder().AddContent("first partial").Build()
 	retry := newStreamBuilder().
 		AddReasoning("discarded reasoning").
@@ -250,12 +248,8 @@ func TestSQLiteRetryInsertFailure(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			db, err := sqliteutil.OpenDB(ctx, filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			store, err := session.NewSQLiteSessionStoreFromDB(ctx, db)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, store.Close()) })
-			_, err = db.ExecContext(ctx, `
+			store, db := openMemorySQLiteStoreWithDB(t)
+			_, err := db.ExecContext(ctx, `
 				CREATE TRIGGER fail_retry_insert
 				BEFORE INSERT ON session_items
 				WHEN NEW.item_type = 'message' AND json_extract(NEW.message_json, '$.retry_of') IS NOT NULL

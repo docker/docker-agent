@@ -34,31 +34,65 @@ type Server struct {
 
 func NewServer(t *testing.T, replies ...string) *Server {
 	t.Helper()
-	s := &Server{replies: replies}
-	s.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
-		req := Request{Path: r.URL.Path, Raw: string(raw)}
-		for _, h := range r.Header.Values("anthropic-beta") {
-			for b := range strings.SplitSeq(h, ",") {
-				req.Betas = append(req.Betas, strings.TrimSpace(b))
-			}
-		}
-		_ = json.Unmarshal(raw, &req.Body)
-		s.mu.Lock()
-		s.requests = append(s.requests, req)
-		reply := ""
-		if n := len(s.replies); n > 0 {
-			reply = s.replies[min(len(s.requests), n)-1]
-		}
-		s.mu.Unlock()
-		w.Header().Set("content-type", "text/event-stream")
-		_, _ = w.Write([]byte(reply))
-	}))
+	s := NewHandler(replies...)
+	s.srv = httptest.NewServer(s)
 	t.Cleanup(s.srv.Close)
 	return s
 }
 
-func (s *Server) URL() string { return s.srv.URL }
+// NewHandler returns a Server without starting a TCP httptest.Server. Use it
+// with RoundTrip (for example inside testing/synctest bubbles).
+func NewHandler(replies ...string) *Server {
+	return &Server{replies: replies}
+}
+
+func (s *Server) recordAndReply(req Request) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests = append(s.requests, req)
+	if n := len(s.replies); n > 0 {
+		return s.replies[min(len(s.requests), n)-1]
+	}
+	return ""
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
+	req := Request{Path: r.URL.Path, Raw: string(raw)}
+	for _, h := range r.Header.Values("anthropic-beta") {
+		for b := range strings.SplitSeq(h, ",") {
+			req.Betas = append(req.Betas, strings.TrimSpace(b))
+		}
+	}
+	_ = json.Unmarshal(raw, &req.Body)
+	reply := s.recordAndReply(req)
+	w.Header().Set("content-type", "text/event-stream")
+	_, _ = w.Write([]byte(reply))
+}
+
+// RoundTrip dispatches req directly to ServeHTTP without a network socket.
+func (s *Server) RoundTrip(req *http.Request) (*http.Response, error) {
+	serverReq := req
+	if req.Body == nil {
+		cloned := *req
+		cloned.Body = http.NoBody
+		serverReq = &cloned
+	} else {
+		defer func() { _ = req.Body.Close() }()
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, serverReq)
+	resp := rec.Result()
+	resp.Request = req
+	return resp, nil
+}
+
+func (s *Server) URL() string {
+	if s.srv == nil {
+		return ""
+	}
+	return s.srv.URL
+}
 
 // Requests returns a copy of the requests received so far.
 func (s *Server) Requests() []Request {
