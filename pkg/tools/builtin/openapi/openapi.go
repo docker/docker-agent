@@ -500,18 +500,17 @@ func (h *openAPIHandler) classifyParams(params openAPICallArgs) (string, url.Val
 			continue
 		}
 
-		// Some models (e.g. OpenAI) send null for optional parameters they leave out.
-		if value == nil {
-			continue
-		}
-
-		// Body parameter? (prefixed with "body_")
+		// Body parameter? (prefixed with "body_") A null is kept: it can clear a nullable field.
 		if after, ok := strings.CutPrefix(key, "body_"); ok {
 			bodyParams[after] = value
 			continue
 		}
 
-		// Otherwise it's a query parameter.
+		// Otherwise it's a query parameter. Some models (e.g. OpenAI) send null for the
+		// optional ones they leave out.
+		if value == nil {
+			continue
+		}
 		queryParams.Set(key, fmt.Sprintf("%v", value))
 	}
 

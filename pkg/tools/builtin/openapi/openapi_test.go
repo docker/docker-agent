@@ -2025,20 +2025,53 @@ func TestOpenAPIHandler_ForwardsArgumentsAsWritten(t *testing.T) {
 	}
 }
 
-func TestOpenAPIHandler_OmitsNullArguments(t *testing.T) {
+func TestOpenAPITool_NullArguments(t *testing.T) {
 	t.Parallel()
 
-	var args openAPICallArgs
-	require.NoError(t, json.Unmarshal([]byte(`{
-		"id": 1, "limit": null, "offset": 0, "all": false, "q": "",
-		"body_nickname": null, "body_age": 0, "body_sold": false, "body_note": ""
-	}`), &args))
+	var receivedQuery url.Values
+	var receivedBody string
+	apiServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		receivedQuery, receivedBody = r.URL.Query(), string(body)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	t.Cleanup(apiServer.Close)
 
-	path, query, body := (&openAPIHandler{path: "/items/{id}"}).classifyParams(args)
+	spec := `{
+		"openapi": "3.0.0",
+		"info": { "title": "Test", "version": "1.0.0" },
+		"servers": [{"url": "` + apiServer.URL + `"}],
+		"paths": {
+			"/users/{id}": {
+				"patch": {
+					"operationId": "updateUser",
+					"parameters": [
+						{"name": "id", "in": "path", "required": true, "schema": {"type": "integer"}},
+						{"name": "limit", "in": "query", "schema": {"type": "integer"}},
+						{"name": "offset", "in": "query", "schema": {"type": "integer"}},
+						{"name": "all", "in": "query", "schema": {"type": "boolean"}},
+						{"name": "q", "in": "query", "schema": {"type": "string"}}
+					],
+					"requestBody": {"content": {"application/json": {"schema": {
+						"type": "object",
+						"properties": {"nickname": {"type": "string", "nullable": true}}
+					}}}},
+					"responses": { "200": {"description": "ok"} }
+				}
+			}
+		}
+	}`
 
-	assert.Equal(t, "/items/1", path)
-	assert.Equal(t, url.Values{"offset": {"0"}, "all": {"false"}, "q": {""}}, query)
-	assert.Equal(t, map[string]any{"age": json.Number("0"), "sold": false, "note": ""}, body)
+	specServer := serveSpec(t, spec)
+	toolsList, err := newOpenAPIToolForTest(specServer.URL+"/openapi.json", nil).Tools(t.Context())
+	require.NoError(t, err)
+	require.Len(t, toolsList, 1)
+
+	result := callTool(t, toolsList[0], `{"id": 1, "limit": null, "offset": 0, "all": false, "q": "", "body_nickname": null}`)
+
+	assert.False(t, result.IsError)
+	assert.Equal(t, url.Values{"offset": {"0"}, "all": {"false"}, "q": {""}}, receivedQuery, "a null query argument is left out")
+	assert.JSONEq(t, `{"nickname":null}`, receivedBody, "a null in the body is sent")
 }
 
 // The fetched spec picks the API server: a header read from the caller's
