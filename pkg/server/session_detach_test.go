@@ -119,6 +119,10 @@ func TestDetachRuntime_TitleFinishingAfterDeleteIsNotPersisted(t *testing.T) {
 		close(gen.release)
 		<-gen.done
 
+		// Let the background awaitStreamIdle goroutine observe the now-idle
+		// stream on its 100ms retry tick before the synctest bubble exits.
+		synctest.Wait()
+		synctest.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 		_, err := store.GetSession(ctx, sess.ID)
 		assert.Error(t, err, "a late title must not recreate the deleted session")
