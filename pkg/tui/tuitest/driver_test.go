@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -172,6 +173,70 @@ func (m *quitModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func TestDriver_SendSyncReturnsWhenMessageQuitsProgram(t *testing.T) {
 	d := New(t, &quitModel{}, 80, 24, WithTimeout(2*time.Second))
 	d.Press('q') // must not hang or fail even though no frame follows
+}
+
+type countingEchoModel struct {
+	echoModel
+
+	views atomic.Int32
+}
+
+func (m *countingEchoModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	_, cmd := m.echoModel.Update(msg)
+	return m, cmd
+}
+
+func (m *countingEchoModel) View() tea.View {
+	m.views.Add(1)
+	return m.echoModel.View()
+}
+
+func TestDriver_TypeBatchesRender(t *testing.T) {
+	origLive := *liveFrames
+	origDump := *dumpFrames
+	t.Cleanup(func() {
+		*liveFrames = origLive
+		*dumpFrames = origDump
+	})
+	*liveFrames = false
+	*dumpFrames = false
+
+	m := &countingEchoModel{}
+	d := New(t, m, 80, 24)
+	d.Type("hello")
+	assert.Equal(t, int32(1), m.views.Load())
+	assert.Contains(t, d.frames.latest(), "echo: hello")
+}
+
+func TestDriver_TypeReturnsWhenKeyQuitsProgram(t *testing.T) {
+	d := New(t, &quitModel{}, 80, 24, WithTimeout(2*time.Second))
+	d.Type("aqb")
+}
+
+func TestDriver_TypeTimesOutWhenIntermediateUpdateStalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		var sends int
+		d := &Driver{
+			tb: recordingTB{t},
+			program: testProgram{send: func(tea.Msg) {
+				sends++
+				if sends > 1 {
+					// Simulate Bubble Tea's Send blocking while an earlier key's Update stalls.
+					<-unblock
+				}
+			}},
+			frames:      &frameStore{},
+			waitTimeout: time.Second,
+			runDone:     make(chan struct{}),
+		}
+		require.PanicsWithValue(t,
+			"tuitest: timed out after 1s waiting for Type(\"ab\") to be processed",
+			func() { d.Type("ab") },
+		)
+	})
 }
 
 // shutdownModel records whether the harness released its resources, and

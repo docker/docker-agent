@@ -254,10 +254,55 @@ func (d *Driver) Resize(width, height int) *Driver {
 	return d
 }
 
-// Type sends s to the model one key press at a time, mirroring real typing.
+// Type sends s to the model one key press at a time, mirroring real typing,
+// and captures a single frame once all runes have been processed.
 func (d *Driver) Type(s string) *Driver {
-	for _, r := range s {
-		d.sendSync(tea.KeyPressMsg{Code: r, Text: string(r)})
+	d.tb.Helper()
+	if s == "" {
+		return d
+	}
+
+	done := make(chan struct{})
+	cancel := make(chan struct{})
+	// Send all runes and the final barrier from one goroutine so FIFO order is
+	// preserved while the whole batch stays bounded by waitTimeout even if an
+	// intermediate Update stalls.
+	go func() {
+		for _, r := range s {
+			select {
+			case <-d.runDone:
+				return
+			case <-cancel:
+				return
+			default:
+			}
+			d.program.Send(tea.KeyPressMsg{Code: r, Text: string(r)})
+		}
+		select {
+		case <-d.runDone:
+			return
+		case <-cancel:
+			return
+		default:
+		}
+		d.program.Send(syncMsg{done: done})
+	}()
+
+	timer := time.NewTimer(d.waitTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return d
+	case <-d.runDone:
+		return d
+	case <-timer.C:
+		close(cancel)
+		select {
+		case <-d.runDone:
+			// A key press can quit the program before the barrier is processed.
+		default:
+			d.tb.Fatalf("tuitest: timed out after %s waiting for Type(%q) to be processed", d.waitTimeout, s)
+		}
 	}
 	return d
 }

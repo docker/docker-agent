@@ -12,6 +12,8 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/fake"
+	"github.com/docker/docker-agent/pkg/modelsdev"
+	"github.com/docker/docker-agent/pkg/modelsdev/embedded"
 )
 
 func startRecordingAIProxy(t *testing.T) (*httptest.Server, *config.RuntimeConfig) {
@@ -44,6 +46,7 @@ func startRecordingAIProxy(t *testing.T) (*httptest.Server, *config.RuntimeConfi
 		EnvProviderForTests: &testEnvProvider{
 			environment.DockerDesktopTokenEnv: "DUMMY",
 		},
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(embedded.Snapshot()),
 	}
 }
 

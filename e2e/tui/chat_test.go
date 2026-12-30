@@ -142,6 +142,7 @@ func TestGolden_Chat_BasicMath(t *testing.T) {
 	d.Type("What's 2+2?").
 		Enter().
 		WaitFor(tuitest.Contains("2 + 2 equals 4.")).
-		WaitForStable(200 * time.Millisecond).
+		WaitForIdle().
+		WaitForStable(50 * time.Millisecond).
 		AssertGolden("chat_basic_math")
 }

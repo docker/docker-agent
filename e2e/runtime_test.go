@@ -1,7 +1,6 @@
 package e2e_test
 
 import (
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -64,7 +63,7 @@ func TestRuntime_MultiAgent_SessionReload(t *testing.T) {
 	require.NoError(t, err)
 
 	// Use a SQLite store so we test real persistence and reload.
-	dbPath := filepath.Join(t.TempDir(), "session.db")
+	dbPath := newEmptySessionDB(t)
 	store, err := sqlitestore.New(t.Context(), dbPath)
 	require.NoError(t, err)
 	t.Cleanup(func() { store.Close() })

@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -178,7 +177,7 @@ func startA2AServer(t *testing.T, agentFile string, runConfig *config.RuntimeCon
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	sessionDB := filepath.Join(t.TempDir(), "session.db")
+	sessionDB := newEmptySessionDB(t)
 
 	done := make(chan struct{})
 	go func() {
