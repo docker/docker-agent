@@ -323,20 +323,12 @@ type builtinHandler struct {
 
 func (h *builtinHandler) Run(ctx context.Context, input []byte) (HandlerResult, error) {
 	var in Input
-	if err := json.Unmarshal(input, &in); err != nil {
+	// Preserve exact JSON numbers (and numbers outside float64 range) so
+	// input/response hooks like redact_secrets neither round IDs nor fail open.
+	decoder := json.NewDecoder(bytes.NewReader(input))
+	decoder.UseNumber()
+	if err := decoder.Decode(&in); err != nil {
 		return HandlerResult{ExitCode: -1}, fmt.Errorf("decode hook input: %w", err)
-	}
-	if in.HookEventName == EventToolInputTransform && in.ToolInput != nil {
-		// Rewrites must not round untouched integers in nested tool arguments.
-		var numbered struct {
-			ToolInput map[string]any `json:"tool_input"`
-		}
-		decoder := json.NewDecoder(bytes.NewReader(input))
-		decoder.UseNumber()
-		if err := decoder.Decode(&numbered); err != nil {
-			return HandlerResult{ExitCode: -1}, fmt.Errorf("decode hook tool input: %w", err)
-		}
-		in.ToolInput = numbered.ToolInput
 	}
 	// A working_dir override repoints Input.Cwd, the directory every
 	// builtin keys off. With no override Input.Cwd is left as-is so
