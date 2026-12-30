@@ -87,6 +87,7 @@ func TestStartupBannerColorsSurviveChatLayout(t *testing.T) {
 }
 
 func TestStartupBannerAnimationFinishesAndUnregisters(t *testing.T) {
+	t.Parallel()
 	p, ar := bannerPage(t)
 	static := p.messagesView(p.computeSidebarLayout())
 	cmd := StartStartupBanner(p)
@@ -112,6 +113,7 @@ func TestStartupBannerAnimationFinishesAndUnregisters(t *testing.T) {
 }
 
 func TestStartupBannerAnimationCancelsOnHide(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		hide func(*chatPage)
@@ -127,6 +129,7 @@ func TestStartupBannerAnimationCancelsOnHide(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			p, ar := bannerPage(t)
 			tickCmd := StartStartupBanner(p)
 			require.NotNil(t, tickCmd)
@@ -140,6 +143,7 @@ func TestStartupBannerAnimationCancelsOnHide(t *testing.T) {
 }
 
 func TestStartupBannerNotStartedWhenNotVisible(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		setup func(*chatPage)
@@ -150,6 +154,7 @@ func TestStartupBannerNotStartedWhenNotVisible(t *testing.T) {
 		{"welcome", func(p *chatPage) { p.Update(runtime.AgentInfo("root", "", "", "welcome")) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			p, ar := bannerPage(t)
 			tc.setup(p)
 			assert.Nil(t, StartStartupBanner(p))
@@ -159,8 +164,10 @@ func TestStartupBannerNotStartedWhenNotVisible(t *testing.T) {
 }
 
 func TestBannerPointerInteraction(t *testing.T) {
+	t.Parallel()
 	for _, position := range []msgtypes.SidebarPosition{msgtypes.SidebarLeft, msgtypes.SidebarRight, msgtypes.SidebarTop, msgtypes.SidebarBottom} {
 		t.Run(string(position), func(t *testing.T) {
+			t.Parallel()
 			p, ar := bannerPage(t)
 			p.banner.interactive = true
 			p.layout.hideSidebar = false
@@ -199,6 +206,7 @@ func TestBannerPointerInteraction(t *testing.T) {
 }
 
 func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
+	t.Parallel()
 	p, ar := bannerPage(t)
 	render := func() string { return CompositeBanner(p, p.View(), 100, 20, 0, nil) }
 	static := render()
@@ -234,6 +242,7 @@ func TestBannerSnowTicksOnlyWhileBannerOnScreen(t *testing.T) {
 }
 
 func TestBannerSnowSettlesOnWordmark(t *testing.T) {
+	t.Parallel()
 	p, ar := bannerPage(t)
 	p.banner.snowEnabled = true
 	cmd := SyncBannerSnow(p, true)
@@ -293,6 +302,7 @@ func TestBannerSnowSettlesOnWordmark(t *testing.T) {
 }
 
 func TestBannerSnowStopsWhenCancelled(t *testing.T) {
+	t.Parallel()
 	p, ar := bannerPage(t)
 	p.banner.snowEnabled = true
 	require.NotNil(t, SyncBannerSnow(p, true))
@@ -301,6 +311,7 @@ func TestBannerSnowStopsWhenCancelled(t *testing.T) {
 }
 
 func TestBannerSnowParallaxFollowsPointer(t *testing.T) {
+	t.Parallel()
 	pBase, arBase := bannerPage(t)
 	pBase.banner.snowEnabled = true
 	cmdBase := SyncBannerSnow(pBase, true)
@@ -350,6 +361,7 @@ func (m *viewCountingMessages) View() string {
 }
 
 func TestBannerSnowSyncSkipsTranscriptRender(t *testing.T) {
+	t.Parallel()
 	p, ar := bannerPage(t)
 	p.banner.snowEnabled = true
 	// Restored sessions keep banner.show while the transcript has content.

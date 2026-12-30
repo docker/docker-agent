@@ -16,6 +16,7 @@ import (
 )
 
 func TestNestedStreamStopDoesNotFinalizeScrolledUpParentTail(t *testing.T) {
+	t.Parallel()
 	sess := session.New()
 	p := New(animation.NewRuntime(), t.Context(), app.New(t.Context(), queueTestRuntime{}, sess), service.NewSessionState(sess)).(*chatPage)
 	p.messages.SetSize(60, 8)

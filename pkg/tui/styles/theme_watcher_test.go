@@ -92,6 +92,7 @@ func TestThemeWatcher_RunFileChanges(t *testing.T) {
 			refs := make(chan string, 10)
 			watcher := NewThemeWatcher(func(_ context.Context, ref string) { refs <- ref })
 			watcher.themesDir = dir
+			watcher.debounce = 20 * time.Millisecond
 			cancel, done := runThemeWatcher(t, watcher, tc.ref)
 
 			// A single write immediately after attachment must be observed, even for invalid YAML.
@@ -130,6 +131,7 @@ func TestThemeWatcher_ConcurrentRuns(t *testing.T) {
 			refs := make(chan string, 20)
 			watcher := NewThemeWatcher(func(_ context.Context, ref string) { refs <- ref })
 			watcher.themesDir = dir
+			watcher.debounce = 20 * time.Millisecond
 			cancelFirst, firstDone := runThemeWatcher(t, watcher, "first")
 			_, secondDone := runThemeWatcher(t, watcher, secondRef)
 
@@ -148,7 +150,7 @@ func TestThemeWatcher_ConcurrentRuns(t *testing.T) {
 						return seen["first"] > 0 && seen["second"] > 0
 					}
 				}
-			}, 5*time.Second, 700*time.Millisecond)
+			}, 5*time.Second, 30*time.Millisecond)
 
 			cancelFirst()
 			waitThemeWatcher(t, firstDone)
@@ -178,7 +180,7 @@ func TestThemeWatcher_ConcurrentRuns(t *testing.T) {
 				default:
 					return false
 				}
-			}, 5*time.Second, 700*time.Millisecond)
+			}, 5*time.Second, 30*time.Millisecond)
 		})
 	}
 }
@@ -313,6 +315,7 @@ func TestThemeWatcher_FileReplacement(t *testing.T) {
 			refs := make(chan string, 10)
 			watcher := &ThemeWatcher{
 				themesDir:      dir,
+				debounce:       20 * time.Millisecond,
 				onThemeChanged: func(_ context.Context, ref string) { refs <- ref },
 			}
 			runThemeWatcher(t, watcher, "test")
