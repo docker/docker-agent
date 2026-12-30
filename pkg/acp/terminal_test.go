@@ -456,7 +456,10 @@ func terminalAgent(t *testing.T, capability, readonly bool, cleanupFailure ...bo
 		options = "        readonly: true\n"
 	}
 	cfg := "agents:\n  root:\n    model: openai/gpt-4o\n    toolsets:\n      - type: shell\n" + options + "      - type: environment\n"
-	a := NewAgent(config.NewBytesSource("agent.yaml", []byte(cfg)), &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})}, session.NewInMemorySessionStore())
+	a := NewAgent(config.NewBytesSource("agent.yaml", []byte(cfg)), &config.RuntimeConfig{
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}),
+		ModelsDevStoreOverride: testEmbeddedModelsStore(),
+	}, session.NewInMemorySessionStore())
 	peer := connectTerminalPeer(t, a)
 	t.Cleanup(func() {
 		err := a.Stop(t.Context())
@@ -518,7 +521,7 @@ func TestClientTerminalRealRuntimeTransformsOutputAndKeepsApproval(t *testing.T)
 	for _, allow := range []bool{false, true} {
 		t.Run(map[bool]string{false: "denied", true: "allowed"}[allow], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+				a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 				a.team = team.New()
 				a.clientTerminal = true
 				a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
@@ -553,7 +556,7 @@ func TestClientTerminalRealRuntimeTransformsOutputAndKeepsApproval(t *testing.T)
 				require.NoError(t, err)
 				agent.WithHooks(&latest.HooksConfig{ToolResponseTransform: []latest.HookMatcherConfig{{Hooks: []latest.HookDefinition{{Type: "builtin", Command: "rewrite"}}}}})(root)
 				require.NoError(t, s.rt.Close())
-				rt, err := runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry))
+				rt, err := runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry), runtime.WithModelStore(testEmptyModelsStore))
 				require.NoError(t, err)
 				s.rt = rt
 				response, err := a.Prompt(t.Context(), acpsdk.PromptRequest{SessionId: created.SessionId, Prompt: []acpsdk.ContentBlock{acpsdk.TextBlock("execute")}})
@@ -800,7 +803,7 @@ func TestClientTerminalCompletedCommandNotTimedOutBySlowOutput(t *testing.T) {
 func TestClientTerminalCancellationDoesNotLeakUntransformedOutput(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		a.clientTerminal = true
 		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
@@ -857,7 +860,7 @@ func TestClientTerminalCancellationDoesNotLeakUntransformedOutput(t *testing.T) 
 func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		a.clientTerminal = true
 		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
@@ -894,7 +897,7 @@ func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 		// Stall the real redaction hook to cancel at its execution boundary.
 		registry := hooks.NewRegistry()
 		require.NoError(t, s.rt.Close())
-		s.rt, err = runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry))
+		s.rt, err = runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		redact, ok := registry.LookupBuiltin("redact_secrets")
 		require.True(t, ok)
@@ -925,7 +928,7 @@ func TestClientTerminalCancellationDuringRedaction(t *testing.T) {
 func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		a.clientTerminal = true
 		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {
@@ -1009,7 +1012,7 @@ func TestClientTerminalEmbedsTerminalRefBeforeRelease(t *testing.T) {
 		require.NoError(t, err)
 		agent.WithHooks(&latest.HooksConfig{ToolResponseTransform: []latest.HookMatcherConfig{{Hooks: []latest.HookDefinition{{Type: "builtin", Command: "rewrite"}}}}})(root)
 		require.NoError(t, s.rt.Close())
-		rt, err := runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry))
+		rt, err := runtime.New(t.Context(), s.team, runtime.WithSessionCompaction(false), runtime.WithSessionStore(a.sessionStore), runtime.WithHooksRegistry(registry), runtime.WithModelStore(testEmptyModelsStore))
 		require.NoError(t, err)
 		s.rt = rt
 
@@ -1082,7 +1085,10 @@ func TestClientTerminalEmbedsTerminalRefViaTeamLoader(t *testing.T) {
 		cfg := "agents:\n  root:\n    model: openai/gpt-4o\n    toolsets:\n      - type: shell\n"
 		a := NewAgent(
 			config.NewBytesSource("custom-config.yaml", []byte(cfg)),
-			&config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"})},
+			&config.RuntimeConfig{
+				EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "test-key"}),
+				ModelsDevStoreOverride: testEmbeddedModelsStore(),
+			},
 			session.NewInMemorySessionStore(),
 		)
 
@@ -1188,7 +1194,7 @@ func TestClientTerminalFastExitNeverEmitsRefAfterRelease(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+		a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 		a.team = team.New()
 		a.clientTerminal = true
 		a.loadTeam = func(ctx context.Context, wd string) (*teamloader.LoadResult, error) {

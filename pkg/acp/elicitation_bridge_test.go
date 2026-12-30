@@ -280,7 +280,7 @@ func TestNegotiatedElicitationRealRuntimeAndColdResume(t *testing.T) {
 	for _, atStart := range []bool{false, true} {
 		t.Run(map[bool]string{false: "tool", true: "start"}[atStart], func(t *testing.T) {
 			t.Parallel()
-			a := NewAgent(config.NewBytesSource("agent.yaml", nil), &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+			a := NewAgent(config.NewBytesSource("agent.yaml", nil), testRuntimeConfig(), session.NewInMemorySessionStore())
 			var approved atomic.Bool
 			approved.Store(true)
 			outcomes := make(chan elicitationOutcome, 2)

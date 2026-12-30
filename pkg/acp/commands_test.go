@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,15 +20,14 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/httpclient"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
@@ -312,7 +310,7 @@ func (*commandProbeToolset) Stop(context.Context) error    { return nil }
 
 func TestCommandsAdvertisedOnSessionSetupWithoutTools(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	probe := &commandProbeToolset{}
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
@@ -387,10 +385,8 @@ func TestCompactCommandPersistsAndUsesRuntimeScope(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(strconv.FormatBool(fail), func(t *testing.T) {
 			t.Parallel()
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			defer func() { require.NoError(t, store.Close()) }()
-			a := NewAgent(nil, &config.RuntimeConfig{}, store)
+			store := sqlitestoretest.OpenMemory(t)
+			a := NewAgent(nil, testRuntimeConfig(), store)
 			if fail {
 				a.sessionStore = failingCompactStore{store}
 			}
@@ -502,7 +498,7 @@ func TestCommandAdvertisementsCannotOvertakeEachOther(t *testing.T) {
 
 func TestCommandDiscoveryFailureDoesNotFailSessionSetup(t *testing.T) {
 	t.Parallel()
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.team = team.New()
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "discovery")}))
@@ -584,6 +580,7 @@ func (p *commandMCPProvider) ListMCPSkills(ctx context.Context) ([]skills.MCPSki
 }
 
 func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		st := skillstool.New([]skills.Skill{{Name: "local-skill"}}, t.TempDir())
 		p := &commandMCPProvider{origin: "remote", started: make(chan struct{}, 2), release: make(chan struct{}), finished: make(chan error, 2)}
@@ -655,6 +652,7 @@ func TestUsageWhileRemoteSkillDiscoveryIsStalled(t *testing.T) {
 }
 
 func TestRemoteSkillDiscoveryStartsWhenProviderBecomesReady(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := &commandMCPProvider{origin: "remote", started: make(chan struct{}, 2), release: make(chan struct{}), finished: make(chan error, 2)}
 		close(p.release)
@@ -678,6 +676,7 @@ func TestRemoteSkillDiscoveryStartsWhenProviderBecomesReady(t *testing.T) {
 }
 
 func TestRemoteSkillDiscoveryDoesNotAdvertiseAfterAgentSwitch(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		p := &commandMCPProvider{origin: "old-agent", started: make(chan struct{}, 1), release: make(chan struct{}), finished: make(chan error, 1)}
 		old := skillstool.New(nil, t.TempDir())
@@ -722,6 +721,7 @@ func TestRemoteSkillDiscoveryDoesNotAdvertiseAfterAgentSwitch(t *testing.T) {
 }
 
 func TestInlineSkillCommands(t *testing.T) {
+	t.Parallel()
 	rt := &skillCommandRuntime{
 		commandRuntime: commandRuntime{current: "root", commands: map[string]types.Commands{
 			"root":  {"collision": {Instruction: "Configured wins"}, "switch": {Agent: "other"}},
@@ -778,6 +778,7 @@ func TestInlineSkillCommands(t *testing.T) {
 }
 
 func TestInlineSkillCommandsUseNextRequestAgent(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	newAgent := func(name, body string, fork bool) *agent.Agent {
 		skill := skills.Skill{Name: "shared", InlineContent: body}
@@ -789,7 +790,7 @@ func TestInlineSkillCommandsUseNextRequestAgent(t *testing.T) {
 	}
 	root := newAgent("root", "entry skill body", false)
 	worker := newAgent("worker", "isolated skill body", true)
-	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root, worker)))
+	rt, err := runtime.NewLocalRuntime(ctx, team.New(team.WithAgents(root, worker)), runtime.WithModelStore(testEmptyModelsStore))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, rt.Close()) })
 	a := &Agent{}
@@ -826,7 +827,7 @@ func TestInlineSkillCommandsUseNextRequestAgent(t *testing.T) {
 func TestNewSessionAdvertisesCommandsAfterResponse(t *testing.T) {
 	t.Parallel()
 	wd := t.TempDir()
-	a := NewAgent(nil, &config.RuntimeConfig{}, session.NewInMemorySessionStore())
+	a := NewAgent(nil, testRuntimeConfig(), session.NewInMemorySessionStore())
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		root := agent.New("root", "test",
 			agent.WithModel(&mockProvider{id: modelsdev.NewID("test", "commands")}),

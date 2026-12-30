@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -22,12 +21,12 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/teamloader"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -41,7 +40,7 @@ func (*configurationProvider) CreateChatCompletionStream(context.Context, []chat
 
 func newConfigurationAgent(t *testing.T, store session.Store) (*Agent, *atomic.Int32) {
 	t.Helper()
-	a := NewAgent(config.NewBytesSource("agent.yaml", nil), &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(nil)}, store)
+	a := NewAgent(config.NewBytesSource("agent.yaml", nil), &config.RuntimeConfig{EnvProviderOverride: environment.NewMapEnvProvider(nil), ModelsDevStoreOverride: testEmptyModelsStore}, store)
 	var creations atomic.Int32
 	a.loadTeam = func(context.Context, string) (*teamloader.LoadResult, error) {
 		budget := &latest.ThinkingBudget{Effort: "adaptive"}
@@ -81,9 +80,7 @@ func configRequest(sid acpsdk.SessionId, id, value string) acpsdk.SetSessionConf
 
 func TestSessionConfigurationPersistenceAndReasoning(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	a, creations := newConfigurationAgent(t, store)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	wd := t.TempDir()
@@ -282,9 +279,7 @@ func TestSessionConfigurationExplicitNoneAndDefaultRemainDistinct(t *testing.T) 
 
 func TestSessionConfigurationPersistsMatchingRuntimeSelection(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := sqlitestoretest.OpenMemory(t)
 	a, creations := newConfigurationAgent(t, store)
 	defer func() { require.NoError(t, a.Stop(t.Context())) }()
 	created, err := a.NewSession(t.Context(), acpsdk.NewSessionRequest{Cwd: t.TempDir()})
