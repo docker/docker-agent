@@ -399,6 +399,18 @@ func TestShellTool_RelativeCwdResolvesAgainstWorkingDir(t *testing.T) {
 	assertSamePath(t, subdir, strings.TrimSpace(result.Output))
 }
 
+func TestShellHandler_DefaultWaitDelay(t *testing.T) {
+	t.Parallel()
+
+	tool := New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+	cmd := tool.handler.buildCommand("echo hi", tool.handler.workingDir, nil)
+	assert.Equal(t, waitDelayAfterShellExit, cmd.WaitDelay)
+
+	tool.handler.waitDelay = 50 * time.Millisecond
+	cmd = tool.handler.buildCommand("echo hi", tool.handler.workingDir, nil)
+	assert.Equal(t, 50*time.Millisecond, cmd.WaitDelay)
+}
+
 // Regression test for a shell-tool hang caused by backgrounded grandchildren.
 //
 // A command like `sleep 10 &` makes the shell exit immediately, but the
@@ -416,19 +428,20 @@ func TestShellTool_BackgroundedChildDoesNotBlockReturn(t *testing.T) {
 	}
 
 	tool := New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+	tool.handler.waitDelay = 50 * time.Millisecond
 
 	start := time.Now()
 	result, err := tool.handler.RunShell(t.Context(), RunShellArgs{
 		// sleep inherits stdout/stderr from the shell and holds the pipe
-		// open for 30s. The tool must return as soon as the shell exits.
-		Cmd:     "sleep 30 &",
+		// open for 5s. The tool must return as soon as the shell exits.
+		Cmd:     "sleep 5 &",
 		Timeout: 20,
 	}, tools.NopRuntime{})
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	assert.Less(t, elapsed, 5*time.Second,
+	assert.Less(t, elapsed, 2*time.Second,
 		"shell tool must return promptly when the command backgrounds a child "+
 			"that inherits stdout/stderr; elapsed=%s", elapsed)
 }
@@ -446,6 +459,7 @@ func TestShellTool_DetachedBackgroundedChildDoesNotBlockReturn(t *testing.T) {
 	}
 
 	tool := New(nil, &config.RuntimeConfig{Config: config.Config{WorkingDir: t.TempDir()}})
+	tool.handler.waitDelay = 50 * time.Millisecond
 
 	done := make(chan struct{})
 	var result *tools.ToolCallResult
@@ -456,7 +470,7 @@ func TestShellTool_DetachedBackgroundedChildDoesNotBlockReturn(t *testing.T) {
 			// setsid places sleep in its own session/process group, so the
 			// process-group kill fallback in the timeout path cannot reach
 			// it. Only cmd.WaitDelay can unblock Wait() here.
-			Cmd:     "setsid sleep 30 &",
+			Cmd:     "setsid sleep 10 &",
 			Timeout: 20,
 		}, tools.NopRuntime{})
 	}()
@@ -465,7 +479,7 @@ func TestShellTool_DetachedBackgroundedChildDoesNotBlockReturn(t *testing.T) {
 	case <-done:
 		require.NoError(t, err)
 		require.NotNil(t, result)
-	case <-time.After(10 * time.Second):
+	case <-time.After(3 * time.Second):
 		t.Fatal("shell tool hung when command backgrounded a detached child")
 	}
 }

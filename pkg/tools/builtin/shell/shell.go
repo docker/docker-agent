@@ -48,6 +48,7 @@ type shellHandler struct {
 	shellArgsPrefix []string
 	env             []string
 	timeout         time.Duration
+	waitDelay       time.Duration
 	workingDir      string
 
 	// sudoAskpass opts this toolset into the one-time sudo privilege
@@ -145,16 +146,21 @@ func (h *shellHandler) RunShell(ctx context.Context, params RunShellArgs, rt too
 // shell itself produced is already flushed by the time it exits.
 const waitDelayAfterShellExit = 500 * time.Millisecond
 
+func (h *shellHandler) buildCommand(command, cwd string, cmdEnv []string) *exec.Cmd {
+	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, command)...) //nolint:noctx // cancellation handled manually in runNativeCommand
+	cmd.Env = cmdEnv
+	cmd.Dir = cwd
+	cmd.SysProcAttr = processgroup.SysProcAttr()
+	cmd.WaitDelay = cmp.Or(h.waitDelay, waitDelayAfterShellExit)
+	return cmd
+}
+
 func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tools.Runtime, command, cwd string, timeout time.Duration) *tools.ToolCallResult {
 	// Cancellation is handled manually below (timeoutCtx + Process.Kill +
 	// process group + WaitDelay), so we use exec.Command rather than
 	// exec.CommandContext to keep that flow in one place.
 	command, cmdEnv := h.applyAskpass(ctx, command)
-	cmd := exec.Command(h.shell, append(h.shellArgsPrefix, command)...) //nolint:noctx // see comment above
-	cmd.Env = cmdEnv
-	cmd.Dir = cwd
-	cmd.SysProcAttr = processgroup.SysProcAttr()
-	cmd.WaitDelay = waitDelayAfterShellExit
+	cmd := h.buildCommand(command, cwd, cmdEnv)
 
 	output := newCommandOutput(ctx, rt)
 	cmd.Stdout = output

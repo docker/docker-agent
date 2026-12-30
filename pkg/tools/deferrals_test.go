@@ -8,6 +8,7 @@ import (
 )
 
 func TestDeferralTracker(t *testing.T) {
+	t.Parallel()
 	var tracker DeferralTracker
 
 	initial := tracker.Mark("session", []Tool{{Name: "read"}, {Name: "write"}})
@@ -45,6 +46,7 @@ func TestDeferralTrackerCopy(t *testing.T) {
 }
 
 func TestDeferralTrackerScopesToolsBySession(t *testing.T) {
+	t.Parallel()
 	var tracker DeferralTracker
 
 	tracker.Mark("first", []Tool{{Name: "read"}})
@@ -59,6 +61,7 @@ func TestDeferralTrackerScopesToolsBySession(t *testing.T) {
 }
 
 func TestDeferralTrackerRecordsEmptyFirstCall(t *testing.T) {
+	t.Parallel()
 	var tracker DeferralTracker
 
 	assert.Empty(t, tracker.Mark("session", nil))
