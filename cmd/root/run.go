@@ -82,6 +82,7 @@ type runExecFlags struct {
 	remoteAddress     string
 	remoteAuthToken   string
 	modelOverrides    []string
+	effortOverrides   []string
 	promptFiles       []string
 	dryRun            bool
 	runConfig         config.RuntimeConfig
@@ -209,6 +210,8 @@ func addRunOrExecFlags(cmd *cobra.Command, flags *runExecFlags) {
 	cmd.PersistentFlags().StringVar(&flags.attachmentPath, "attach", "", "Attach an image file to the message")
 	cmd.PersistentFlags().StringArrayVar(&flags.promptFiles, "prompt-file", nil, "Append file contents to the prompt (repeatable)")
 	cmd.PersistentFlags().StringArrayVar(&flags.modelOverrides, "model", nil, "Override agent model: [agent=]provider/model (repeatable)")
+	cmd.PersistentFlags().StringArrayVar(&flags.effortOverrides, "effort", nil, "Override agent thinking effort: [agent=]<level> (repeatable)")
+	_ = cmd.RegisterFlagCompletionFunc("effort", completeEffort)
 	cmd.PersistentFlags().BoolVar(&flags.dryRun, "dry-run", false, "Initialize the agent without executing anything")
 	cmd.PersistentFlags().StringVar(&flags.remoteAddress, "remote", "", "Use remote runtime with specified address")
 	cmd.PersistentFlags().StringVar(&flags.remoteAuthToken, "remote-auth-token", "", "Bearer token for --remote (defaults to DOCKER_AGENT_REMOTE_AUTH_TOKEN)")
@@ -263,6 +266,7 @@ func addRunOrExecFlags(cmd *cobra.Command, flags *runExecFlags) {
 	cmd.MarkFlagsMutuallyExclusive("remote", "session")
 	cmd.MarkFlagsMutuallyExclusive("remote", "record")
 	cmd.MarkFlagsMutuallyExclusive("remote", "fake")
+	cmd.MarkFlagsMutuallyExclusive("remote", "effort")
 	// A worktree is a local directory: it has no meaning for a remote runtime
 	// and is not wired through the sandbox boundary.
 	cmd.MarkFlagsMutuallyExclusive("remote", "worktree")
@@ -323,6 +327,9 @@ func (f *runExecFlags) runRunCommand(cmd *cobra.Command, args []string) (command
 	}
 
 	if err := validateSafetyFlag(f.safety); err != nil {
+		return err
+	}
+	if err := config.ValidateEffortOverrides(f.effortOverrides); err != nil {
 		return err
 	}
 	f.safetyChanged = cmd.Flags().Changed("safety")
@@ -1034,6 +1041,9 @@ func startupCommand(args []string) string {
 
 func (f *runExecFlags) loadAgentFrom(ctx context.Context, req runtime.LoadTeamRequest) (*teamloader.LoadResult, error) {
 	opts := append(loaderdefaults.Opts(), teamloader.WithModelOverrides(req.ModelOverrides))
+	if len(req.EffortOverrides) > 0 {
+		opts = append(opts, teamloader.WithEffortOverrides(req.EffortOverrides))
+	}
 	if f.interactiveLogin {
 		opts = append(opts, teamloader.WithModelOptions(options.WithDeferredChatGPTAuth()))
 	}
@@ -1142,8 +1152,10 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 			sess.HideToolResults = req.HideToolResults
 			session.WithAgentLimits(agt)(sess)
 
-			// Apply any stored model overrides from the session
-			applyStoredModelOverrides(ctx, localRt, sess)
+			// Apply any stored model overrides from the session, preserving explicit CLI --effort overrides.
+			if err := applyStoredModelOverrides(ctx, localRt, sess, loadResult.AgentEffortOverrides); err != nil {
+				return nil, nil, err
+			}
 
 			slog.DebugContext(ctx, "Loaded existing session", "session_id", resolvedID, "session_ref", req.ResumeSessionID, "agent", agentName)
 		case errors.Is(err, session.ErrNotFound) && !session.IsRelativeSessionRef(req.ResumeSessionID):
@@ -1168,15 +1180,19 @@ func (f *runExecFlags) createLocalRuntimeAndSession(ctx context.Context, loadRes
 	return localRt, sess, nil
 }
 
-func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session) {
+func applyStoredModelOverrides(ctx context.Context, rt runtime.Runtime, sess *session.Session, effortOverrides map[string]string) error {
 	ms, ok := rt.(runtime.ModelSwitcher)
 	if overrides, _ := sess.ModelStateSnapshot(); len(overrides) > 0 && ok && ms.SupportsModelSwitching() {
 		for agentName, modelRef := range overrides {
-			if err := ms.SetAgentModel(ctx, agentName, modelRef); err != nil {
+			if err := runtime.SetAgentModelWithEffort(ctx, rt, agentName, modelRef, effortOverrides[agentName]); err != nil {
+				if errors.Is(err, dmr.ErrEffortOverrideUnsupported) {
+					return err
+				}
 				slog.WarnContext(ctx, "Failed to apply stored model override", "agent", agentName, "model", modelRef, "error", err)
 			}
 		}
 	}
+	return nil
 }
 
 func (f *runExecFlags) handleExecMode(ctx context.Context, out *cli.Printer, rt runtime.Runtime, sess *session.Session, args []string) error {

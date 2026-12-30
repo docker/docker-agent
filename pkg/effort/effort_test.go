@@ -336,3 +336,17 @@ func TestString(t *testing.T) {
 		})
 	}
 }
+
+func TestAllValid(t *testing.T) {
+	t.Parallel()
+
+	want := []string{
+		"none", "minimal", "low", "medium", "high", "xhigh", "max",
+		"adaptive", "adaptive/low", "adaptive/medium", "adaptive/high", "adaptive/xhigh", "adaptive/max",
+	}
+	got := AllValid()
+	assert.Equal(t, want, got)
+	for _, v := range got {
+		assert.True(t, IsValid(v), "expected %q to be valid", v)
+	}
+}

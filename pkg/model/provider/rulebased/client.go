@@ -84,11 +84,16 @@ func NewClient(ctx context.Context, cfg *latest.ModelConfig, models map[string]l
 	client := &Client{
 		Config: base.Config{
 			ModelConfig:  *cfg,
-			ModelOptions: options.Apply(opts...),
+			ModelOptions: effective,
 			Env:          env,
 		},
 		matcher:  newMatcher(),
 		fallback: fallback,
+	}
+	if options.EffortOverrideEnabled {
+		if eo := options.EffortOverride(&effective); eo != "" {
+			client.ModelConfig.ThinkingBudget = &latest.ThinkingBudget{Effort: eo}
+		}
 	}
 
 	// Process routing rules. Each example is indexed under its route index so

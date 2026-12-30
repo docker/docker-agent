@@ -348,6 +348,24 @@ func (m *modelSwitcher) applyAgentThinkingLevel(ctx context.Context, agentName s
 	return next, nil
 }
 
+type pendingEffortOverrideKey struct{}
+
+// SetAgentModelWithEffort applies modelRef as the agent's model override while
+// constructing every leaf provider (including alloy members and routed targets)
+// with effortOverride already attached. Kept as a package-level function rather
+// than a method on LocalRuntime so builds that never call it (e.g. wasm-small)
+// can dead-code-eliminate it.
+func SetAgentModelWithEffort(ctx context.Context, rt Runtime, agentName, modelRef, effortOverride string) error {
+	ms, ok := rt.(ModelSwitcher)
+	if !ok {
+		return nil
+	}
+	if effortOverride != "" {
+		ctx = context.WithValue(ctx, pendingEffortOverrideKey{}, effortOverride)
+	}
+	return ms.SetAgentModel(ctx, agentName, modelRef)
+}
+
 // harnessThinkingLevels resolves a harness agent's supported effort levels and
 // current active level via its [harness.EffortResolver] provider.
 func (m *modelSwitcher) harnessThinkingLevels(ctx context.Context, cfg *latest.HarnessConfig) (harness.EffortCapabilities, error) {
@@ -825,6 +843,11 @@ func (m *modelSwitcher) createProviderFromConfig(ctx context.Context, cfg *lates
 
 	if store, ok := m.store.(*modelsdev.Store); ok && store != nil {
 		opts = append(opts, options.WithModelsDevStore(store))
+	}
+	if options.EffortOverrideEnabled {
+		if eo, ok := ctx.Value(pendingEffortOverrideKey{}).(string); ok && eo != "" {
+			opts = append(opts, options.WithEffortOverride(eo))
+		}
 	}
 
 	registry := m.cfg.ProviderRegistry
