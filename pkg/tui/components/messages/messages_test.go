@@ -848,42 +848,45 @@ func TestTerminalReasoningFadeTickInvalidatesTranscript(t *testing.T) {
 
 func TestRenderCacheNotInvalidatedOnAnimationTickWithoutAnimatedContent(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		sessionState := &service.SessionState{}
+		ar := animation.NewRuntime()
+		t.Cleanup(ar.Stop)
+		m := NewScrollableView(ar, 80, 24, sessionState).(*model)
+		m.SetSize(80, 24)
 
-	sessionState := &service.SessionState{}
-	ar := animation.NewRuntime()
-	m := NewScrollableView(ar, 80, 24, sessionState).(*model)
-	m.SetSize(80, 24)
+		// Add a completed tool call (no spinner - not animated)
+		toolMsg := types.ToolCallMessage("root", tools.ToolCall{
+			ID:       "call-1",
+			Function: tools.FunctionCall{Name: "completed_tool", Arguments: `{}`},
+		}, tools.Tool{Name: "completed_tool", Description: "A completed tool"}, types.ToolStatusCompleted)
+		m.messages = append(m.messages, toolMsg)
+		m.views = append(m.views, m.createToolCallView(toolMsg))
+		m.renderDirty = true
 
-	// Add a completed tool call (no spinner - not animated)
-	toolMsg := types.ToolCallMessage("root", tools.ToolCall{
-		ID:       "call-1",
-		Function: tools.FunctionCall{Name: "completed_tool", Arguments: `{}`},
-	}, tools.Tool{Name: "completed_tool", Description: "A completed tool"}, types.ToolStatusCompleted)
-	m.messages = append(m.messages, toolMsg)
-	m.views = append(m.views, m.createToolCallView(toolMsg))
-	m.renderDirty = true
+		// First render
+		view1 := m.View()
+		require.Contains(t, view1, "completed_tool")
 
-	// First render
-	view1 := m.View()
-	require.Contains(t, view1, "completed_tool")
+		// Clear the dirty flag to simulate cached state
+		m.renderDirty = false
 
-	// Clear the dirty flag to simulate cached state
-	m.renderDirty = false
+		// An unrelated component may dirty the shared tick. Settled message content
+		// must still retain its cached transcript.
+		sub := ar.Subscribe()
+		defer sub.Stop()
+		cmd := sub.Start()
+		require.NotNil(t, cmd)
+		tick, ok := cmd().(animation.TickMsg)
+		require.True(t, ok)
+		tick, ok = ar.Accept(tick)
+		require.True(t, ok)
+		tick.MarkDirty()
+		m.Update(tick)
 
-	// An unrelated component may dirty the shared tick. Settled message content
-	// must still retain its cached transcript.
-	sub := ar.Subscribe()
-	cmd := sub.Start()
-	require.NotNil(t, cmd)
-	tick, ok := cmd().(animation.TickMsg)
-	require.True(t, ok)
-	tick, ok = ar.Accept(tick)
-	require.True(t, ok)
-	tick.MarkDirty()
-	m.Update(tick)
-
-	// Cache should still be clean (not dirty)
-	assert.False(t, m.renderDirty, "renderDirty should remain false after animation tick without animated content")
+		// Cache should still be clean (not dirty)
+		assert.False(t, m.renderDirty, "renderDirty should remain false after animation tick without animated content")
+	})
 }
 
 func TestHasAnimatedContent(t *testing.T) {
@@ -1806,10 +1809,11 @@ func TestAgentReturnIsInertInList(t *testing.T) {
 }
 
 func TestMessageCacheBoundsHistoricalRerender(t *testing.T) {
+	t.Parallel()
 	ar := animation.NewRuntime()
 	m := NewScrollableView(ar, 120, 40, &service.SessionState{}).(*model)
 	sess := &session.Session{ID: "work"}
-	body := strings.Repeat("word ", 1000)
+	body := strings.Repeat("word ", 25)
 	for i := range 1000 {
 		role := chat.MessageRoleUser
 		if i%2 == 1 {

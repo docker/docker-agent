@@ -9,6 +9,7 @@ import (
 )
 
 func TestListMarkerWhitespacePreservesFenceAndFollowingProse(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{
 		"-   step\n    ~~~\n    echo hi\n      ~~~\nafter",
 		"12.   step\n      ~~~\n      echo hi\n        ~~~\nafter",
@@ -23,6 +24,7 @@ func TestListMarkerWhitespacePreservesFenceAndFollowingProse(t *testing.T) {
 }
 
 func TestFenceStreamingReviewRegressions(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{
 		"-   step\n    ~~~\n    echo hi\n      ~~~\nafter\n\nend",
 		"- item\n  paragraph\n  ~~~\nfirst\n    ~~~\nhello\n\nsecond\n  ~~~\n\nafter",
@@ -56,6 +58,7 @@ func TestFenceStreamingReviewRegressions(t *testing.T) {
 }
 
 func TestTopLevelFenceStreamingAdvancesPrefix(t *testing.T) {
+	t.Parallel()
 	const chunk = "~~~\nx\n~~~\n\nexplanation\n\n"
 	r := NewIncrementalRenderer(60)
 	var input strings.Builder

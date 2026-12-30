@@ -25,13 +25,16 @@ import (
 //
 // IncrementalRenderer is not safe for concurrent use.
 type IncrementalRenderer struct {
-	width int
+	width     int
+	blankLine string
 
 	// inputPrefix is the longest stable prefix of the most recent input that
 	// ends at a block boundary. outputPrefix is its rendered counterpart.
 	// Both are empty until the first successful incremental render.
-	inputPrefix  string
-	outputPrefix string
+	inputPrefix       string
+	outputPrefix      string
+	outputPrefixBuf   strings.Builder
+	outputPrefixLines int
 
 	// prefixRawClean is true when inputPrefix equals the raw unsanitized prefix
 	// and contains no ESC, C1, or control bytes. When true, inputs extending
@@ -52,12 +55,20 @@ type IncrementalRenderer struct {
 	allowSGR     bool
 }
 
+func blankLineForWidth(width int) string {
+	if width <= 0 {
+		return ""
+	}
+	return strings.Repeat(" ", width)
+}
+
 // NewIncrementalRenderer creates a new incremental renderer with the given
 // terminal width.
 func NewIncrementalRenderer(width int) *IncrementalRenderer {
 	return &IncrementalRenderer{
-		width:    width,
-		fallback: NewFastRenderer(width),
+		width:     width,
+		blankLine: blankLineForWidth(width),
+		fallback:  NewFastRenderer(width),
 	}
 }
 
@@ -154,7 +165,7 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 		if err != nil {
 			return fullFallback()
 		}
-		return r.outputPrefix, renderedTail, r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, tailBlocks), nil
+		return r.outputPrefix, renderedTail, r.mergeCodeBlocks(r.outputPrefix != "", r.outputPrefixLines, r.codeBlocksPrefix, tailBlocks), nil
 	}
 
 	// We have a new boundary inside the tail. Render the new stable region
@@ -165,8 +176,7 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 	if err != nil {
 		return fullFallback()
 	}
-	newOutputPrefix := r.joinPrefixAndTail(r.outputPrefix, renderedStableTail)
-	newBlocks := r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, stableBlocks)
+	newBlocks := r.mergeCodeBlocks(r.outputPrefix != "", r.outputPrefixLines, r.codeBlocksPrefix, stableBlocks)
 
 	rest := tail[boundary:]
 	var renderedRest string
@@ -188,13 +198,13 @@ func (r *IncrementalRenderer) renderParts(input string) (string, string, []CodeB
 		r.inputPrefix += newStableTail
 		r.prefixRawClean = false
 	}
-	r.outputPrefix = newOutputPrefix
+	r.appendOutputPrefix(renderedStableTail)
 	r.codeBlocksPrefix = newBlocks
 
 	if rest == "" {
 		return r.outputPrefix, "", cloneCodeBlocks(r.codeBlocksPrefix), nil
 	}
-	return r.outputPrefix, renderedRest, r.mergeCodeBlocks(r.outputPrefix, r.codeBlocksPrefix, restBlocks), nil
+	return r.outputPrefix, renderedRest, r.mergeCodeBlocks(r.outputPrefix != "", r.outputPrefixLines, r.codeBlocksPrefix, restBlocks), nil
 }
 
 // SetWidth updates the renderer width. Width changes invalidate the cache
@@ -204,6 +214,7 @@ func (r *IncrementalRenderer) SetWidth(width int) {
 		return
 	}
 	r.width = width
+	r.blankLine = blankLineForWidth(width)
 	r.fallback = NewFastRenderer(width)
 	r.fallback.hideCopyIcon, r.fallback.allowSGR = r.hideCopyIcon, r.allowSGR
 	r.Reset()
@@ -230,8 +241,40 @@ func (r *IncrementalRenderer) AllowSGR() *IncrementalRenderer {
 func (r *IncrementalRenderer) Reset() {
 	r.inputPrefix = ""
 	r.outputPrefix = ""
+	r.outputPrefixBuf.Reset()
+	r.outputPrefixLines = 0
 	r.prefixRawClean = false
 	r.codeBlocksPrefix = nil
+}
+
+func (r *IncrementalRenderer) setOutputPrefix(rendered string) {
+	r.outputPrefixBuf.Reset()
+	r.outputPrefix = rendered
+	r.outputPrefixLines = strings.Count(rendered, "\n")
+}
+
+func (r *IncrementalRenderer) appendOutputPrefix(renderedTail string) {
+	if renderedTail == "" {
+		return
+	}
+	if r.outputPrefix == "" {
+		r.outputPrefix = renderedTail
+		r.outputPrefixLines = strings.Count(renderedTail, "\n")
+		return
+	}
+	if r.outputPrefixBuf.Len() == 0 {
+		// Seed lazily on the first growth so one-shot history renders avoid an extra copy.
+		r.outputPrefixBuf.Grow(len(r.outputPrefix) + len(r.blankLine) + 2 + len(renderedTail))
+		r.outputPrefixBuf.WriteString(r.outputPrefix)
+	}
+	r.outputPrefixBuf.WriteByte('\n')
+	if r.width > 0 {
+		r.outputPrefixBuf.WriteString(r.blankLine)
+	}
+	r.outputPrefixBuf.WriteByte('\n')
+	r.outputPrefixBuf.WriteString(renderedTail)
+	r.outputPrefixLines += joinSeparatorLines + strings.Count(renderedTail, "\n")
+	r.outputPrefix = r.outputPrefixBuf.String()
 }
 
 func (r *IncrementalRenderer) fullRenderParts(input string, inputClean bool) (string, string, []CodeBlock, error) {
@@ -253,20 +296,20 @@ func (r *IncrementalRenderer) fullRenderParts(input string, inputClean bool) (st
 	}
 	if rest == "" {
 		r.inputPrefix = prefix
-		r.outputPrefix = renderedPrefix
+		r.setOutputPrefix(renderedPrefix)
 		r.prefixRawClean = inputClean
 		r.codeBlocksPrefix = prefixBlocks
-		return renderedPrefix, "", cloneCodeBlocks(prefixBlocks), nil
+		return r.outputPrefix, "", cloneCodeBlocks(prefixBlocks), nil
 	}
 	renderedRest, restBlocks, err := r.fallback.RenderWithCodeBlocks(rest)
 	if err != nil {
 		return "", "", nil, err
 	}
 	r.inputPrefix = prefix
-	r.outputPrefix = renderedPrefix
+	r.setOutputPrefix(renderedPrefix)
 	r.prefixRawClean = inputClean
 	r.codeBlocksPrefix = prefixBlocks
-	return renderedPrefix, renderedRest, r.mergeCodeBlocks(renderedPrefix, prefixBlocks, restBlocks), nil
+	return r.outputPrefix, renderedRest, r.mergeCodeBlocks(r.outputPrefix != "", r.outputPrefixLines, prefixBlocks, restBlocks), nil
 }
 
 // joinPrefixAndTail concatenates a previously rendered prefix and a freshly
@@ -298,9 +341,7 @@ func (r *IncrementalRenderer) joinPrefixAndTail(prefix, tail string) string {
 	b.Grow(len(prefix) + len(tail) + r.width + 2)
 	b.WriteString(prefix)
 	b.WriteByte('\n')
-	for range r.width {
-		b.WriteByte(' ')
-	}
+	b.WriteString(r.blankLine)
 	b.WriteByte('\n')
 	b.WriteString(tail)
 	return b.String()
@@ -315,7 +356,7 @@ const joinSeparatorLines = 2
 // mergeCodeBlocks returns the union of code blocks from a cached prefix output
 // and a freshly rendered tail. Tail block line indices are shifted past the
 // prefix's lines and the separator that joinPrefixAndTail inserts.
-func (r *IncrementalRenderer) mergeCodeBlocks(prefixOut string, prefixBlocks, tailBlocks []CodeBlock) []CodeBlock {
+func (r *IncrementalRenderer) mergeCodeBlocks(hasPrefix bool, prefixLines int, prefixBlocks, tailBlocks []CodeBlock) []CodeBlock {
 	if len(prefixBlocks) == 0 && len(tailBlocks) == 0 {
 		return nil
 	}
@@ -325,8 +366,8 @@ func (r *IncrementalRenderer) mergeCodeBlocks(prefixOut string, prefixBlocks, ta
 		return out
 	}
 	offset := 0
-	if prefixOut != "" {
-		offset = strings.Count(prefixOut, "\n") + joinSeparatorLines
+	if hasPrefix {
+		offset = prefixLines + joinSeparatorLines
 	}
 	for _, b := range tailBlocks {
 		out = append(out, CodeBlock{Content: b.Content, Line: b.Line + offset})
