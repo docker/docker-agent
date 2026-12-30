@@ -361,7 +361,7 @@ agents:
 			tm, err := Load(t.Context(), config.NewBytesSource("fork_rag.yaml", []byte(shared+tc.skills)), runConfig,
 				withTestProviderRegistry(WithToolsetRegistry(registry))...)
 			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, tm.StopToolSets(context.WithoutCancel(t.Context()))) })
+			t.Cleanup(func() { require.NoError(t, tm.Dispose(context.WithoutCancel(t.Context()))) })
 			root, err := tm.Agent("root")
 			require.NoError(t, err)
 			assert.Empty(t, root.DrainWarnings())
