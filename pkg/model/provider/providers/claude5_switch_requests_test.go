@@ -131,13 +131,30 @@ func TestClaude5SwitchAfterReload(t *testing.T) {
 
 	t.Run("transport switch to bedrock", func(t *testing.T) {
 		t.Parallel()
-		req := captureHistoryRequest(t, latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}, bedrockEnv, reloadedClaudeAPIHistory(t), embeddedCatalog())
+		cfg := latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}
+		req := captureHistoryRequestWithTools(t, cfg, bedrockEnv, reloadedClaudeAPIHistory(t), []tools.Tool{{Name: "read", Parameters: map[string]any{"type": "object"}}}, embeddedCatalog())
 
+		assert.Contains(t, req.body, "toolConfig")
 		turn := wireBlocks(t, req, 1)
 		require.Len(t, turn, 2, "the Claude API's redacted block has no Converse form")
 		assert.Equal(t, "plan", field(turn[0], "reasoningContent", "reasoningText", "text"))
 		assert.Equal(t, "sig-1", field(turn[0], "reasoningContent", "reasoningText", "signature"), "recorded thinking is replayed as signed reasoning")
 		assert.Contains(t, turn[1], "toolUse")
+		assert.Contains(t, wireBlocks(t, req, 2)[0], "toolResult")
+		assert.True(t, slices.ContainsFunc(wireBlocks(t, req, 4), func(b map[string]any) bool { return b["document"] != nil }), "the new turn carries the attachment")
+	})
+
+	t.Run("transport switch to bedrock without tools", func(t *testing.T) {
+		t.Parallel()
+		req := captureHistoryRequest(t, latest.ModelConfig{Provider: "amazon-bedrock", Model: "anthropic.claude-sonnet-5-5"}, bedrockEnv, reloadedClaudeAPIHistory(t), embeddedCatalog())
+
+		assert.NotContains(t, req.body, "toolConfig")
+		turn := wireBlocks(t, req, 1)
+		require.Len(t, turn, 1)
+		assert.Equal(t, "[Called tool read with {}]", turn[0]["text"])
+		result := wireBlocks(t, req, 2)
+		require.Len(t, result, 1)
+		assert.Equal(t, "[Result of tool read]\nok", result[0]["text"])
 		assert.True(t, slices.ContainsFunc(wireBlocks(t, req, 4), func(b map[string]any) bool { return b["document"] != nil }), "the new turn carries the attachment")
 	})
 }
