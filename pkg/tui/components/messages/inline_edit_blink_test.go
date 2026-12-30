@@ -14,11 +14,13 @@ import (
 )
 
 func TestInlineEditBlinkPreservesTranscript(t *testing.T) {
+	t.Parallel()
 	for _, history := range []struct {
 		name string
 		size int
 	}{{"short", 4}, {"long", 1000}} {
 		t.Run(history.name, func(t *testing.T) {
+			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
 				m := NewScrollableView(animation.NewRuntime(), 72, 12, &service.SessionState{}).(*model)
 				for range history.size {

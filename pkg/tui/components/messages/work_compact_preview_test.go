@@ -16,6 +16,7 @@ import (
 // A collapsed Work block previews the newest streamed reasoning lines and keeps
 // refreshing them as reasoning arrives.
 func TestCollapsedWorkPreviewFollowsStreamedReasoning(t *testing.T) {
+	t.Parallel()
 	ar := animation.NewRuntime()
 	m := NewScrollableView(ar, 100, 80, &service.SessionState{}).(*model)
 	t.Cleanup(func() { m.StopAnimations(); ar.Stop() })
@@ -51,6 +52,7 @@ func firstWorkBlock(m *model) *workblock.Model {
 }
 
 func TestWorkPreviewKeepsReasoningThroughToolsAndRetainsHistoryAfterProse(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetCompactWorkLog(true)
 	m.AddUserMessage("request")

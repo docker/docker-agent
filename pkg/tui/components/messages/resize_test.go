@@ -48,9 +48,10 @@ func BenchmarkMessagesResize(b *testing.B) {
 func TestMessagesResizeMatchesFullInvalidation(t *testing.T) {
 	t.Parallel()
 
+	sess := resizeHistory(10)
 	for _, scrolled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("scrolled=%t", scrolled), func(t *testing.T) {
-			sess := resizeHistory(10)
+			t.Parallel()
 			newModel := func() *model {
 				m := NewScrollableView(animation.NewRuntime(), 120, 40, &service.SessionState{}).(*model)
 				m.LoadFromSession(sess, nil)
