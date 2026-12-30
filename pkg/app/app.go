@@ -362,9 +362,10 @@ func (a *App) InjectUserMessage(ctx context.Context, content string) {
 	a.sendEvent(ctx, messages.SendMsg{Content: content, Recall: runtime.IsRecall(ctx)})
 }
 
-// CurrentAgentTools returns the tools available to the current agent.
+// CurrentAgentTools returns the tools available to the current agent for the
+// active session.
 func (a *App) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
-	return a.runtime.CurrentAgentTools(ctx)
+	return runtime.ForSession(a.runtime, a.session).CurrentAgentTools(ctx)
 }
 
 // agentConfigProvider is an optional runtime capability: exposing an agent's

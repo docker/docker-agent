@@ -88,6 +88,14 @@ type commandSource interface {
 	commandTools
 }
 
+// SessionAgentToolsProvider is optionally implemented by runtimes that scope
+// toolsets per session. Callers with an active *session.Session (such as TUI
+// /tools and slash-command expansion) can obtain that session's activated tools
+// via [ForSession].
+type SessionAgentToolsProvider interface {
+	CurrentSessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error)
+}
+
 type sessionCommandTools interface {
 	SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error)
 }
@@ -120,30 +128,32 @@ func (r *LocalRuntime) requestAgent(sess *session.Session) *agent.Agent {
 }
 
 // SessionAgentTools returns the tools of the agent sess's next request starts
-// on, bound to sess: the todo tools a command runs read and write that agent's
-// lists.
+// on, bound to sess: the deferred tools and todo tools a command runs read and
+// write that agent's session state.
 func (r *LocalRuntime) SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
 	a := r.requestAgent(sess)
-	agentTools, err := a.Tools(ctx)
-	if err != nil {
-		return agentTools, err
-	}
-	rt := skillRuntime{runtime: r, agent: a, sessionID: sess.ID}
-	if !todo.ConversationListsEnabled {
-		return bindSkillRuntime(agentTools, rt), nil
-	}
-	var storeSession func(context.Context) error
-	if sess.ParentID == "" {
-		// A command can come before the session's first turn stores it.
-		storeSession = func(ctx context.Context) error { return r.sessionStore.UpdateSession(ctx, sess) }
-	}
-	lists := r.bindTodoLists(sess, a, func(ctx context.Context) (string, error) {
-		return r.stateRoot(ctx, sess, "todo", session.ErrTodoListOwner)
-	}, storeSession)
-	if lists == nil {
-		return bindSkillRuntime(agentTools, rt), nil
-	}
-	return sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists, sess: sess}.bind(agentTools), nil
+	return r.withSessionToolsetScope(ctx, sess, a, func(scopedCtx context.Context) ([]tools.Tool, error) {
+		agentTools, err := a.Tools(scopedCtx)
+		if err != nil {
+			return agentTools, err
+		}
+		rt := skillRuntime{runtime: r, agent: a, sessionID: sess.ID}
+		if !todo.ConversationListsEnabled {
+			return bindSkillRuntime(agentTools, rt), nil
+		}
+		var storeSession func(context.Context) error
+		if sess.ParentID == "" {
+			// A command can come before the session's first turn stores it.
+			storeSession = func(ctx context.Context) error { return r.sessionStore.UpdateSession(ctx, sess) }
+		}
+		lists := r.bindTodoLists(sess, a, func(ctx context.Context) (string, error) {
+			return r.stateRoot(ctx, sess, "todo", session.ErrTodoListOwner)
+		}, storeSession)
+		if lists == nil {
+			return bindSkillRuntime(agentTools, rt), nil
+		}
+		return sessionCommandRuntime{skillRuntime: rt, ConversationLists: lists, sess: sess}.bind(agentTools), nil
+	})
 }
 
 // sessionCommandRuntime lends the tools a command runs the conversation's
@@ -153,6 +163,69 @@ type sessionCommandRuntime struct {
 	todotypes.ConversationLists
 
 	sess *session.Session
+}
+
+type sessionScopedRuntime struct {
+	Runtime
+
+	sess *session.Session
+}
+
+// ForSession returns a Runtime wrapper that scopes CurrentAgentTools to sess
+// while forwarding every other Runtime operation (including
+// CommandEvaluatorFactory) to rt.
+func ForSession(rt Runtime, sess *session.Session) Runtime {
+	if rt == nil || sess == nil || sess.ID == "" {
+		return rt
+	}
+	if _, ok := rt.(SessionAgentToolsProvider); !ok {
+		return rt
+	}
+	return &sessionScopedRuntime{
+		Runtime: rt,
+		sess:    sess,
+	}
+}
+
+type sessionCommandScope interface {
+	withSessionCommandScope(ctx context.Context, fn func(scopedCtx context.Context) string) string
+}
+
+type sessionCommandProvider interface {
+	withSessionCommandScope(ctx context.Context, sess *session.Session, fn func(scopedCtx context.Context) string) string
+}
+
+func (s *sessionScopedRuntime) withSessionCommandScope(ctx context.Context, fn func(scopedCtx context.Context) string) string {
+	if p, ok := s.Runtime.(sessionCommandProvider); ok {
+		return p.withSessionCommandScope(ctx, s.sess, fn)
+	}
+	return fn(tools.WithDirectActivation(tools.WithStateScope(ctx, s.sess.ID)))
+}
+
+func (s *sessionScopedRuntime) CurrentAgentTools(ctx context.Context) ([]tools.Tool, error) {
+	if sp, ok := s.Runtime.(SessionAgentToolsProvider); ok {
+		return sp.CurrentSessionAgentTools(ctx, s.sess)
+	}
+	return s.Runtime.CurrentAgentTools(ctx)
+}
+
+func (s *sessionScopedRuntime) SessionAgentTools(ctx context.Context, sess *session.Session) ([]tools.Tool, error) {
+	if sess == nil {
+		sess = s.sess
+	}
+	if st, ok := s.Runtime.(sessionCommandTools); ok && sess != nil {
+		return st.SessionAgentTools(ctx, sess)
+	}
+	return s.CurrentAgentTools(ctx)
+}
+
+func (s *sessionScopedRuntime) CommandEvaluatorFactory() CommandEvaluatorFactory {
+	if p, ok := s.Runtime.(interface {
+		CommandEvaluatorFactory() CommandEvaluatorFactory
+	}); ok {
+		return p.CommandEvaluatorFactory()
+	}
+	return globalCommandFactory()
 }
 
 func (sessionCommandRuntime) Supports(capability tools.Capability) bool {
@@ -270,36 +343,49 @@ func ResolveSessionCommand(ctx context.Context, rt commandSource, sess *session.
 		return rest
 	}
 
-	args := tokenize(rest)
+	resolve := func(execCtx context.Context) string {
+		args := tokenize(rest)
 
-	// Execute JavaScript expressions (${...} syntax) with args array
-	// We execute JS first to prevent tool output (from !tool commands) from being evaluated as JS,
-	// which would be a security vulnerability (injection).
-	factory := globalCommandFactory()
-	if local, ok := rt.(interface {
-		CommandEvaluatorFactory() CommandEvaluatorFactory
-	}); ok {
-		factory = local.CommandEvaluatorFactory()
-	}
-	if factory == nil {
-		if strings.Contains(instruction, "${") {
-			slog.WarnContext(ctx, "No JavaScript evaluator registered; ${...} expressions left unexpanded (call jscommands.Register to enable them)")
+		// Execute JavaScript expressions (${...} syntax) with args array
+		// We execute JS first to prevent tool output (from !tool commands) from being evaluated as JS,
+		// which would be a security vulnerability (injection).
+		factory := globalCommandFactory()
+		if local, ok := rt.(interface {
+			CommandEvaluatorFactory() CommandEvaluatorFactory
+		}); ok {
+			factory = local.CommandEvaluatorFactory()
 		}
-	} else if agentTools, err := commandAgentTools(ctx, rt, sess); err != nil {
-		slog.WarnContext(ctx, "Failed to get agent tools for JS expression execution", "error", err)
-	} else {
-		instruction = factory(agentTools).Evaluate(ctx, instruction, args)
+		if factory == nil {
+			if strings.Contains(instruction, "${") {
+				slog.WarnContext(execCtx, "No JavaScript evaluator registered; ${...} expressions left unexpanded (call jscommands.Register to enable them)")
+			}
+		} else if agentTools, err := commandAgentTools(execCtx, rt, sess); err != nil {
+			slog.WarnContext(execCtx, "Failed to get agent tools for JS expression execution", "error", err)
+		} else {
+			instruction = factory(agentTools).Evaluate(execCtx, instruction, args)
+		}
+
+		// Execute tool commands and substitute their output (legacy !tool() syntax)
+		instruction = executeToolCommands(execCtx, rt, sess, instruction)
+
+		// Append remaining text if no placeholders were used
+		if rest != "" && !argsPlaceholderRegex.MatchString(command.Instruction) {
+			instruction += " " + rest
+		}
+
+		return instruction
 	}
 
-	// Execute tool commands and substitute their output (legacy !tool() syntax)
-	instruction = executeToolCommands(ctx, rt, sess, instruction)
-
-	// Append remaining text if no placeholders were used
-	if rest != "" && !argsPlaceholderRegex.MatchString(command.Instruction) {
-		instruction += " " + rest
+	if sess != nil && sess.ID != "" {
+		if p, ok := rt.(sessionCommandProvider); ok {
+			return p.withSessionCommandScope(ctx, sess, resolve)
+		}
+		return resolve(tools.WithDirectActivation(tools.WithStateScope(ctx, sess.ID)))
 	}
-
-	return instruction
+	if scoped, ok := rt.(sessionCommandScope); ok {
+		return scoped.withSessionCommandScope(ctx, resolve)
+	}
+	return resolve(ctx)
 }
 
 // tokenize splits input into tokens, respecting quoted strings.

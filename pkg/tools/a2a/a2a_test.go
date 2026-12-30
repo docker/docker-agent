@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	goa2a "github.com/a2aproject/a2a-go/a2a"
@@ -146,4 +147,30 @@ func (testEmptyA2AHandler) Execute(ctx context.Context, reqCtx *a2asrv.RequestCo
 
 func (testEmptyA2AHandler) Cancel(context.Context, *a2asrv.RequestContext, eventqueue.Queue) error {
 	return nil
+}
+
+func TestToolset_SourceIdentityOpaqueAndDistinct(t *testing.T) {
+	t.Parallel()
+
+	tsA := NewToolset("", "https://a2a.example.com/secret-token-a/agent", nil)
+	tsB := NewToolset("", "https://a2a.example.com/secret-token-b/agent", nil)
+	if tsA.SourceIdentity() == "" || tsA.SourceIdentity() == tsB.SourceIdentity() {
+		t.Fatalf("expected distinct non-empty source identities, got %q and %q", tsA.SourceIdentity(), tsB.SourceIdentity())
+	}
+	if strings.Contains(tsA.SourceIdentity(), "secret-token-a") || strings.Contains(tsB.SourceIdentity(), "secret-token-b") {
+		t.Fatalf("source identity leaked secret URL segment: %q / %q", tsA.SourceIdentity(), tsB.SourceIdentity())
+	}
+
+	tsRot1 := NewToolset("", "https://user:pass1@A2A.Example.com/agent?tenant=1&token=rot1#a", nil)
+	tsRot2 := NewToolset("", "https://user:pass2@a2a.example.com/agent?token=rot2&tenant=1#b", nil)
+	if tsRot1.SourceIdentity() != tsRot2.SourceIdentity() {
+		t.Fatalf("credential/userinfo/case rotation changed identity: %q != %q", tsRot1.SourceIdentity(), tsRot2.SourceIdentity())
+	}
+	if strings.Contains(tsRot1.SourceIdentity(), "pass1") || strings.Contains(tsRot1.SourceIdentity(), "rot1") {
+		t.Fatalf("source identity leaked secret: %q", tsRot1.SourceIdentity())
+	}
+	tsOtherTenant := NewToolset("", "https://a2a.example.com/agent?tenant=2", nil)
+	if tsRot1.SourceIdentity() == tsOtherTenant.SourceIdentity() {
+		t.Fatalf("distinct routing param should produce distinct identity")
+	}
 }

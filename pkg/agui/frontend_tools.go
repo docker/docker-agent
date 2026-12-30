@@ -107,7 +107,7 @@ func (s *server) callSaver(ctx context.Context, sess *session.Session) func([]ca
 			return err
 		}
 		sess.SetAttribute(callsAttribute, string(raw))
-		return s.store.UpdateSession(ctx, sess.Clone())
+		return session.UpdateTurnMetadata(ctx, s.store, sess.Clone(), false)
 	}
 }
 

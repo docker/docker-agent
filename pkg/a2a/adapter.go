@@ -172,7 +172,7 @@ func resumePausedRun(ctx agent.InvocationContext, yield func(*adksession.Event, 
 		// The next turn reloads the session from the store; persist the grant
 		// now, as serve api does, so it does not ask again.
 		paused.sess.AppendPermissionAllow(paused.grant)
-		if err := sessStore.UpdateSession(ctx, paused.sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, sessStore, paused.sess, false); err != nil {
 			slog.WarnContext(ctx, "Failed to persist tool approval", "session_id", paused.sess.ID, "error", err)
 		}
 	}

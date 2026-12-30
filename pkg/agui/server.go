@@ -615,7 +615,7 @@ func (s *server) resumeRun(c echo.Context, in *runInput) (bool, error) {
 		// before the call runs, or the run stays parked for a retry.
 		stored := run.sess.Clone()
 		stored.AppendPermissionAllow(run.approval.grant)
-		if err := s.store.UpdateSession(context.WithoutCancel(ctx), stored); err != nil {
+		if err := session.UpdateTurnMetadata(context.WithoutCancel(ctx), s.store, stored, false); err != nil {
 			slog.ErrorContext(ctx, "Failed to persist tool approval", "thread_id", in.threadID, "error", err)
 			if !s.approvals.park(run) {
 				run.cancelAndDrain()
@@ -812,7 +812,7 @@ func (s *server) resolveSession(ctx context.Context, sessionID string, in *runIn
 		sess.SetSafetyPolicy(servesafety.ResumeCeiling(sess.GetSafetyPolicy(), s.safety.Policy))
 		sess.NonInteractive = true
 		sess.ToolApproval = s.approvals.enabled
-		sess.SendUserMessage = true
+		session.WithSendUserMessage(true)(sess)
 		sess.ClientTools = in.tools
 		if prompt != nil && !reusedPrompt {
 			sess.AddMessage(prompt)

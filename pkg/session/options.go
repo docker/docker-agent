@@ -19,6 +19,16 @@ func WithAttributes(attributes map[string]string) Opt {
 	return func(s *Session) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		for k := range s.Attributes {
+			if !IsToolsetAttributeKey(k) {
+				s.markDirtyAttrLocked(k)
+			}
+		}
+		for k := range cloned {
+			if !IsToolsetAttributeKey(k) {
+				s.markDirtyAttrLocked(k)
+			}
+		}
 		s.Attributes = maps.Clone(cloned)
 	}
 }
@@ -43,7 +53,10 @@ func WithSystemMessage(content string) Opt {
 
 func WithMaxIterations(maxIterations int) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.MaxIterations = maxIterations
+		s.markDirtyFieldLocked(dirtyMaxIterations)
 	}
 }
 
@@ -86,6 +99,7 @@ func WithAgentLimits(a *agent.Agent) Opt {
 		s.MaxConsecutiveToolCalls = a.MaxConsecutiveToolCalls()
 		s.MaxOldToolCallTokens = a.MaxOldToolCallTokens()
 		s.MaxToolResultTokens = a.MaxToolResultTokens()
+		s.markDirtyFieldLocked(dirtyMaxIterations)
 	}
 }
 
@@ -97,7 +111,10 @@ func WithOrigin(origin string) Opt {
 
 func WithWorkingDir(workingDir string) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.WorkingDir = workingDir
+		s.markDirtyFieldLocked(dirtyWorkingDir)
 	}
 }
 
@@ -121,10 +138,15 @@ func WithMessages(messages []Item) Opt {
 // SafetyPolicy, pins the policy to [SafetyPolicyAutonomous].
 func WithToolsApproved(toolsApproved bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.ToolsApproved = toolsApproved
+		mask := dirtyToolsApproved
 		if toolsApproved && s.SafetyPolicy == "" {
 			s.SafetyPolicy = SafetyPolicyAutonomous
+			mask |= dirtySafety
 		}
+		s.markDirtyFieldLocked(mask)
 	}
 }
 
@@ -140,8 +162,11 @@ func WithSafetyPolicy(policy SafetyPolicy) Opt {
 		if policy == "" {
 			return
 		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.SafetyPolicy = policy
 		s.ToolsApproved = policy == SafetyPolicyAutonomous
+		s.markDirtyFieldLocked(dirtySafety | dirtyToolsApproved)
 	}
 }
 
@@ -167,13 +192,19 @@ func WithHideToolResults(hideToolResults bool) Opt {
 
 func WithSendUserMessage(sendUserMessage bool) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.SendUserMessage = sendUserMessage
+		s.markDirtyFieldLocked(dirtySendUserMessage)
 	}
 }
 
 func WithPermissions(perms *PermissionsConfig) Opt {
 	return func(s *Session) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
 		s.Permissions = perms.Clone()
+		s.markDirtyFieldLocked(dirtyPermissions)
 	}
 }
 

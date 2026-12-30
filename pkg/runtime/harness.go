@@ -452,16 +452,7 @@ func harnessSessionIDFor(sess *session.Session, a *agent.Agent) string {
 
 func (r *LocalRuntime) rememberHarnessSessionID(ctx context.Context, sess *session.Session, a *agent.Agent, harnessSessionID string) {
 	sess.SetAttribute(harnessSessionAttributeKey(sess, a), harnessSessionID)
-	if sess.IsSubSession() {
-		// SubSessionCompleted persists the full child after its stream drains.
-		return
-	}
-	if r.sessionStore == nil {
-		return
-	}
-	if err := r.sessionStore.UpdateSession(context.WithoutCancel(ctx), sess); err != nil {
-		slog.WarnContext(ctx, "Failed to persist harness session ID", "session_id", sess.ID, "agent", a.Name(), "error", err)
-	}
+	r.persistSessionWithSync(ctx, sess, "harness session ID")
 }
 
 // harnessInputMessages selects the messages to use as the harness prompt.

@@ -67,6 +67,8 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 	streamID := uuid.NewV4().String()
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
+	ctx = tools.WithStateScope(ctx, sess.ID)
+	ctx = tools.WithoutStateCallID(ctx)
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate
@@ -133,6 +135,7 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 			sr.streamReason = sr.r.stopUnrecorded(ctx, sr.sess, sr.r.resolveSessionAgent(sr.sess), err, sr.sink)
 		}
 	}
+	sr.r.releaseSessionToolsetScope(ctx, sr.sess)
 	spanReason := sr.streamReason
 	if crash != nil {
 		spanReason = turnEndReasonError
@@ -451,6 +454,8 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 	}
 
 	sr.r.toolsets.emitAgentWarnings(a, sr.sink)
+
+	sr.r.hydrateSessionAgent(ctx, sr.sess, a)
 
 	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
 	if err != nil {

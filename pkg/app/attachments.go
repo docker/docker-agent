@@ -213,7 +213,7 @@ func (a *App) DropAttachedFile(ctx context.Context, path string) (string, error)
 		return "", fmt.Errorf("file is not attached to this session: %s", resolved)
 	}
 	if store := a.runtime.SessionStore(); store != nil {
-		if err := store.UpdateSession(ctx, sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, store, sess, false); err != nil {
 			slog.WarnContext(ctx, "Failed to sync session store after dropping attachment", "session_id", sess.ID, "path", resolved, "error", err)
 		}
 	}

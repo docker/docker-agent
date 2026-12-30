@@ -33,6 +33,7 @@ import (
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
+	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
 	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
@@ -784,6 +785,71 @@ func TestRun_ResentBatchMemberIsNotReplayed(t *testing.T) {
 	assert.Contains(t, body, "no new user message")
 }
 
+type testDeferredSource struct {
+	list []tools.Tool
+}
+
+func (s *testDeferredSource) Tools(context.Context) ([]tools.Tool, error) {
+	return s.list, nil
+}
+
+// A multi-message batch on an already existing SQLite-backed thread with
+// deferred tools must keep the recorded ag-ui.batches attribute and any
+// concurrent store updates (such as Starred), so resending a merged member
+// is rejected rather than replayed as a new prompt (#5054100962).
+func TestRun_ResentBatchMemberOnExistingThreadWithDeferredTools(t *testing.T) {
+	t.Parallel()
+
+	dbPath := filepath.Join(t.TempDir(), "session.db")
+	store, err := sqlitestore.New(t.Context(), dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+
+	dt := deferred.New()
+	dt.AddSource(&testDeferredSource{
+		list: []tools.Tool{
+			{Name: "deferred_echo", Description: "echo", Parameters: map[string]any{"type": "object"}},
+		},
+	}, true, nil)
+
+	prov := script(text("one"), text("two"), text("three"))
+	root := dagent.New("root", "test agent", dagent.WithModel(prov), dagent.WithToolSets(dt))
+	server := startServer(t, team.New(team.WithAgents(root)), store, RunOptions{})
+
+	server.run(t, userInput("thread-1", "run-1", "u1:first"))
+	require.NoError(t, store.SetSessionStarred(t.Context(), sessionIDFor("thread-1"), true))
+
+	server.run(t, userInput("thread-1", "run-2", "u1:first", "u2:second", "u3:third"))
+	assert.Equal(t, []string{
+		"user: first", "assistant: one", "user: second\n\nthird",
+	}, prov.conversation(1))
+
+	status, _, body := server.post(t, userInput("thread-1", "run-3", "u1:first", "u2:second"))
+	assert.Equal(t, http.StatusBadRequest, status)
+	assert.Contains(t, body, "no new user message")
+	assert.Equal(t, 2, prov.callCount())
+
+	stored, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	assert.True(t, stored.Starred, "concurrent SetSessionStarred must survive alongside caller ag-ui.batches")
+	assert.NotEmpty(t, stored.Attributes[batchesAttribute])
+
+	// Single-message turn on an existing SQLite thread with deferred tools
+	// (no ag-ui.batches written) must still persist narrowed SafetyPolicy and
+	// agent limits to SQLite (#5054100962 / blocking-1).
+	prov2 := script(text("limited"))
+	root2 := dagent.New("root", "test agent", dagent.WithModel(prov2), dagent.WithToolSets(dt), dagent.WithMaxIterations(7))
+	limitedServer := startServerWithSafety(t, team.New(team.WithAgents(root2)), store, session.SafetyPolicyBalanced, RunOptions{})
+	limitedServer.run(t, userInput("thread-1", "run-4", "u1:first", "u2:second", "u3:third", "u4:single"))
+
+	reloaded, err := store.GetSession(t.Context(), sessionIDFor("thread-1"))
+	require.NoError(t, err)
+	assert.Equal(t, session.SafetyPolicyBalanced, reloaded.SafetyPolicy,
+		"single-message AG-UI resume on existing deferred thread must persist narrowed SafetyPolicy")
+	assert.Equal(t, 7, reloaded.MaxIterations,
+		"single-message AG-UI resume on existing deferred thread must persist updated MaxIterations")
+}
+
 func TestRun_ThreadCannotReachASessionOfAnotherOrigin(t *testing.T) {
 	t.Parallel()
 
@@ -1381,6 +1447,41 @@ func TestServe_ShutdownAbandonsRunsThatIgnoreCancellation(t *testing.T) {
 			assert.NotContains(t, []string{"RUN_FINISHED", "RUN_ERROR"}, event.kind())
 		}
 	}
+}
+
+func TestServe_ShutdownAbandonsRunsThatMissContext(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	sess := session.New(session.WithOrigin(session.OriginAGUI), session.WithUserMessage("hi"))
+	sess.SetAttribute("daw.host", "host-value")
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	preTurn := sess.Clone()
+	preTurn.ClearDirtyState()
+
+	// Concurrent star + slash-command toolset update land on DB after preTurn was cloned.
+	require.NoError(t, store.SetSessionStarred(ctx, sess.ID, true))
+	require.NoError(t, store.(session.ToolsetAttributeUpdater).UpdateAgentToolsetAttributes(
+		ctx, sess.ID, sess.Origin, "root", map[string]string{
+			session.ToolsetAttributeKey("root", "deferred"): `[{"name":"slash_tool"}]`,
+		},
+	))
+
+	srv := &server{store: store}
+	save := srv.callSaver(ctx, preTurn)
+	require.NoError(t, save([]callRecord{{Wire: "wire-1", Agent: "root", ID: "id-1", Frontend: true}}))
+
+	afterCallSaver, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.True(t, afterCallSaver.Starred)
+	assert.Equal(t, "host-value", afterCallSaver.Attributes["daw.host"])
+	assert.Contains(t, afterCallSaver.Attributes[session.ToolsetAttributeKey("root", "deferred")], "slash_tool")
+	assert.Contains(t, afterCallSaver.Attributes[callsAttribute], "wire-1")
 }
 
 type countingModelStore struct {

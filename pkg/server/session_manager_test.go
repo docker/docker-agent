@@ -2783,3 +2783,43 @@ func TestExportSessionForRecovery_OmitsErrorsKeyWhenNone(t *testing.T) {
 	_, present := export["errors"]
 	assert.False(t, present)
 }
+
+func TestSessionManager_PersistActiveSessionPreservesStarredAndHostAttributes(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, store.Close()) })
+
+	sess := session.New(session.WithUserMessage("hello"))
+	sess.SetToolsetState("root", "deferred", `[{"name":"kept_tool"}]`)
+	sess.SetAttribute("daw.host", "from-host")
+	require.NoError(t, store.AddSession(ctx, sess))
+
+	staleCopy := sess.Clone()
+	staleCopy.ClearDirtyState()
+
+	// Concurrent star + external host update + toolset update land on DB while staleCopy is active.
+	require.NoError(t, store.SetSessionStarred(ctx, sess.ID, true))
+	require.NoError(t, store.(session.ToolsetAttributeUpdater).UpdateAgentToolsetAttributes(
+		ctx, sess.ID, sess.Origin, "root", map[string]string{
+			session.ToolsetAttributeKey("root", "deferred"): `[{"name":"kept_tool"},{"name":"slash_tool"}]`,
+		},
+	))
+
+	sm := NewSessionManager(ctx, config.Sources{}, store, 0, &config.RuntimeConfig{})
+	rt := &activeRuntimes{cancel: func() {}, session: staleCopy}
+	sm.runtimeSessions.Store(sess.ID, rt)
+
+	// Persist active session and apply a safety policy update via SessionManager.
+	require.NoError(t, sm.persistActiveSession(ctx, sess.ID, rt, staleCopy))
+	require.NoError(t, sm.SetSessionSafetyPolicy(ctx, sess.ID, session.SafetyPolicyBalanced))
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.True(t, reloaded.Starred, "SessionManager persistence must not undo concurrent SetSessionStarred")
+	assert.Equal(t, session.SafetyPolicyBalanced, reloaded.GetSafetyPolicy())
+	assert.Equal(t, "from-host", reloaded.Attributes["daw.host"])
+	assert.Contains(t, reloaded.Attributes[session.ToolsetAttributeKey("root", "deferred")], "slash_tool")
+}

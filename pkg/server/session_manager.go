@@ -1293,7 +1293,7 @@ func (sm *SessionManager) runSession(ctx context.Context, sessionID, agentFilena
 			sess.AddMessage(session.UserMessage(msg.Content, msg.MultiContent...))
 		}
 
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 			undoModelOverride(context.WithoutCancel(ctx))
 			runErr = err
 			return nil
@@ -1437,26 +1437,29 @@ func (sm *SessionManager) ResumeSession(ctx context.Context, sessionID, confirma
 			switch resumeType {
 			case runtime.ResumeTypeApproveBalanced:
 				oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
+				dirtyBefore := rt.session.CaptureDirtyState()
 				rt.session.SetSafetyPolicy(session.SafetyPolicyBalanced)
-				rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
+				rollback = func() { rt.session.RollbackSafetyState(oldPolicy, oldPrior, dirtyBefore) }
 				applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyBalanced) }
 			case runtime.ResumeTypeApproveAutonomous:
 				oldPolicy, oldPrior := rt.session.GetSafetyPolicy(), rt.session.GetPriorSafetyPolicy()
+				dirtyBefore := rt.session.CaptureDirtyState()
 				rt.session.SetSafetyPolicy(session.SafetyPolicyAutonomous)
-				rollback = func() { rt.session.RestoreSafetyState(oldPolicy, oldPrior) }
+				rollback = func() { rt.session.RollbackSafetyState(oldPolicy, oldPrior, dirtyBefore) }
 				applyCommit = func(s *session.Session) { s.SetSafetyPolicy(session.SafetyPolicyAutonomous) }
 			case runtime.ResumeTypeApproveTool:
 				// Skip when toolName is empty — the dispatcher's own
 				// fallback (pending tool call name) isn't reachable here.
 				if toolName != "" {
 					oldPerms := rt.session.ClonePermissions()
+					dirtyBefore := rt.session.CaptureDirtyState()
 					rt.session.AppendPermissionAllow(toolName)
-					rollback = func() { rt.session.SetPermissions(oldPerms) }
+					rollback = func() { rt.session.RollbackPermissions(oldPerms, dirtyBefore) }
 					applyCommit = func(s *session.Session) { s.AppendPermissionAllow(toolName) }
 				}
 			}
 			if applyCommit != nil {
-				if err := sm.sessionStore.UpdateSession(ctx, rt.session); err != nil {
+				if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, rt.session, false); err != nil {
 					if rollback != nil {
 						rollback()
 					}
@@ -1603,7 +1606,7 @@ func (sm *SessionManager) recallSession(ctx context.Context, sessionID string, m
 		recalled := session.UserMessage(msg.Content, msg.MultiContent...)
 		recalled.Message.Recall = msg.Recall
 		sess.AddMessage(recalled)
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 			recallErr = err
 			return nil
 		}
@@ -1675,10 +1678,12 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 	if active && rt.session != nil {
 		sess := rt.session
 		sm.mux.Unlock()
+		var dirtyBefore session.DirtyMarker
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			dirtyBefore = sess.CaptureDirtyState()
 			sess.ToggleYolo()
 		}, func() {
-			sess.ToggleYolo()
+			sess.RollbackToggleYolo(dirtyBefore)
 		}, func() func(*session.Session) {
 			policy, prior := sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			return func(s *session.Session) { s.RestoreSafetyState(policy, prior) }
@@ -1691,7 +1696,7 @@ func (sm *SessionManager) ToggleToolApproval(ctx context.Context, sessionID stri
 		return err
 	}
 	sess.ToggleYolo()
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 // SetSessionSafetyPolicy updates the SafetyPolicy for a session.
@@ -1705,11 +1710,13 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		sess := rt.session
 		sm.mux.Unlock()
 		var oldPolicy, oldPrior session.SafetyPolicy
+		var dirtyBefore session.DirtyMarker
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			dirtyBefore = sess.CaptureDirtyState()
 			oldPolicy, oldPrior = sess.GetSafetyPolicy(), sess.GetPriorSafetyPolicy()
 			sess.SetSafetyPolicy(policy)
 		}, func() {
-			sess.RestoreSafetyState(oldPolicy, oldPrior)
+			sess.RollbackSafetyState(oldPolicy, oldPrior, dirtyBefore)
 		}, func() func(*session.Session) {
 			return func(s *session.Session) { s.SetSafetyPolicy(policy) }
 		})
@@ -1721,7 +1728,7 @@ func (sm *SessionManager) SetSessionSafetyPolicy(ctx context.Context, sessionID 
 		return err
 	}
 	sess.SetSafetyPolicy(policy)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 // UpdateSessionPermissions updates the permissions for a session.
@@ -1732,11 +1739,13 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 		sess := rt.session
 		sm.mux.Unlock()
 		var oldPerms *session.PermissionsConfig
+		var dirtyBefore session.DirtyMarker
 		return sm.updateActiveSession(ctx, sessionID, rt, sess, func() {
+			dirtyBefore = sess.CaptureDirtyState()
 			oldPerms = sess.ClonePermissions()
 			sess.SetPermissions(perms)
 		}, func() {
-			sess.SetPermissions(oldPerms)
+			sess.RollbackPermissions(oldPerms, dirtyBefore)
 		}, func() func(*session.Session) {
 			cloned := perms.Clone()
 			return func(s *session.Session) { s.SetPermissions(cloned) }
@@ -1749,7 +1758,7 @@ func (sm *SessionManager) UpdateSessionPermissions(ctx context.Context, sessionI
 		return err
 	}
 	sess.SetPermissions(perms)
-	return sm.sessionStore.UpdateSession(ctx, sess)
+	return session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false)
 }
 
 func (sm *SessionManager) persistActiveSession(ctx context.Context, sessionID string, rt *activeRuntimes, sess *session.Session) error {
@@ -1769,7 +1778,7 @@ func (sm *SessionManager) updateActiveSession(ctx context.Context, sessionID str
 		if update != nil {
 			update()
 		}
-		if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 			if rollback != nil {
 				rollback()
 			}
@@ -2070,7 +2079,7 @@ func (sm *SessionManager) applyAuthorSafetyDefault(ctx context.Context, sess *se
 	// Persist so the default survives resumes after this process exits.
 	// RunSession persists the session again right after building the
 	// runtime, so a failure here is logged rather than failing the run.
-	if err := sm.sessionStore.UpdateSession(ctx, sess); err != nil {
+	if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, sess, false); err != nil {
 		slog.WarnContext(ctx, "failed to persist author-declared safety default",
 			"session_id", sess.ID, "safety_policy", string(policy), "err", err)
 	}
@@ -2180,7 +2189,9 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 	sess := rs.session
 	var previousOverrides map[string]string
 	var previousCustomModels []string
+	var dirtyBefore session.DirtyMarker
 	if sess != nil {
+		dirtyBefore = sess.CaptureDirtyState()
 		previousOverrides, previousCustomModels = sess.ModelStateSnapshot()
 	}
 	prevOverride, hadPrev := previousOverrides[agentName]
@@ -2202,7 +2213,7 @@ func (sm *SessionManager) applyRunModelOverride(ctx context.Context, rs *activeR
 			slog.ErrorContext(ctx, "Failed to roll back runtime model override", "agent", agentName, "error", rbErr)
 		}
 		if sess != nil {
-			sess.ReplaceModelState(previousOverrides, previousCustomModels)
+			sess.RollbackModelState(previousOverrides, previousCustomModels, dirtyBefore)
 		}
 	}
 	return undo, nil
@@ -2544,19 +2555,19 @@ func (sm *SessionManager) SetSessionAgentModel(ctx context.Context, sessionID, m
 		updatedSess.Origin = sess.Origin
 		updatedSess.SetAgentModelOverride(agentName, modelRef)
 
-		if err := sm.sessionStore.UpdateSession(ctx, updatedSess); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, sm.sessionStore, updatedSess, false); err != nil {
 			rollback := prevOverride
 			if !hadOverride {
 				rollback = ""
 			}
-			if rbErr := ms.SetAgentModel(ctx, agentName, rollback); rbErr != nil {
+			if rbErr := ms.SetAgentModel(context.WithoutCancel(ctx), agentName, rollback); rbErr != nil {
 				slog.ErrorContext(ctx, "Failed to roll back runtime model override", "session_id", sessionID, "agent", agentName, "error", rbErr)
 			}
 			setErr = fmt.Errorf("failed to persist model override: %w", err)
 			return nil
 		}
 
-		sess.SetAgentModelOverride(agentName, modelRef)
+		sess.SyncCommittedAgentModelOverride(agentName, modelRef)
 		if modelRef == "" {
 			rs.state.recordClearedModel(agentName)
 		}

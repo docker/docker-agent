@@ -196,7 +196,7 @@ func (a *App) SetCurrentAgentModel(ctx context.Context, modelRef string) error {
 
 	// Persist the session
 	if store := a.runtime.SessionStore(); store != nil {
-		if err := store.UpdateSession(ctx, a.session); err != nil {
+		if err := session.UpdateTurnMetadata(ctx, store, a.session, false); err != nil {
 			return fmt.Errorf("failed to persist model override: %w", err)
 		}
 		overrides, _ := a.session.ModelStateSnapshot()

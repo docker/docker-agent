@@ -112,16 +112,32 @@ func (s *Session) ClonePermissions() *PermissionsConfig {
 func (s *Session) SetPermissions(perms *PermissionsConfig) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markDirtyFieldLocked(dirtyPermissions)
 	s.Permissions = perms.Clone()
+}
+
+// RollbackPermissions reverts PermissionsConfig while restoring only
+// dirtyPermissions dirtiness captured before the optimistic mutation.
+func (s *Session) RollbackPermissions(perms *PermissionsConfig, before DirtyMarker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Permissions = perms.Clone()
+	s.restoreFieldDirtyMaskLocked(before, dirtyPermissions)
 }
 
 // SetToolsApproved is the legacy --yolo toggle. Prefer [Session.SetSafetyPolicy].
 func (s *Session) SetToolsApproved(approved bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	prevPolicy := s.SafetyPolicy
 	st := s.safetyModeState()
 	st.SetToolsApproved(approved)
 	s.applySafetyModeState(st)
+	mask := dirtyToolsApproved
+	if s.SafetyPolicy != prevPolicy {
+		mask |= dirtySafety
+	}
+	s.markDirtyFieldLocked(mask)
 }
 
 // SetSafetyPolicy updates the session's safety mode under s.mu, normalizing legacy aliases.
@@ -131,6 +147,7 @@ func (s *Session) SetSafetyPolicy(policy SafetyPolicy) {
 	st := s.safetyModeState()
 	st.SetPolicy(safety.Policy(policy))
 	s.applySafetyModeState(st)
+	s.markDirtyFieldLocked(dirtySafety | dirtyToolsApproved)
 }
 
 // GetPriorSafetyPolicy returns the yolo-toggle memory. Safe for concurrent use.
@@ -147,6 +164,7 @@ func (s *Session) RestoreSafetyState(policy, prior SafetyPolicy) {
 	st := s.safetyModeState()
 	st.Restore(safety.Policy(policy), safety.Policy(prior))
 	s.applySafetyModeState(st)
+	s.markDirtyFieldLocked(dirtySafety | dirtyToolsApproved)
 }
 
 // ToggleYolo flips the session between Autonomous and the prior mode.
@@ -156,12 +174,36 @@ func (s *Session) ToggleYolo() {
 	st := s.safetyModeState()
 	st.ToggleYolo()
 	s.applySafetyModeState(st)
+	s.markDirtyFieldLocked(dirtySafety | dirtyToolsApproved)
+}
+
+// RollbackSafetyState reverts safety policy and yolo-toggle memory while
+// restoring only safety/toolsApproved dirtiness captured before mutation.
+func (s *Session) RollbackSafetyState(policy, prior SafetyPolicy, before DirtyMarker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.safetyModeState()
+	st.Restore(safety.Policy(policy), safety.Policy(prior))
+	s.applySafetyModeState(st)
+	s.restoreFieldDirtyMaskLocked(before, dirtySafety|dirtyToolsApproved)
+}
+
+// RollbackToggleYolo toggles yolo back while restoring only safety/toolsApproved
+// dirtiness captured before the optimistic toggle.
+func (s *Session) RollbackToggleYolo(before DirtyMarker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.safetyModeState()
+	st.ToggleYolo()
+	s.applySafetyModeState(st)
+	s.restoreFieldDirtyMaskLocked(before, dirtySafety|dirtyToolsApproved)
 }
 
 // AppendPermissionAllow adds toolName to the session's Allow list under s.mu.
 func (s *Session) AppendPermissionAllow(toolName string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markDirtyFieldLocked(dirtyPermissions)
 	if s.Permissions == nil {
 		s.Permissions = &PermissionsConfig{}
 	}

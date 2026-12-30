@@ -202,10 +202,22 @@ func (r *LocalRuntime) runStream(ctx context.Context, sess *session.Session, idl
 	// the whole lifetime of its stream.
 	entry := r.registerLiveSessionWithIdleRetry(sess, idleRetryPolicy)
 
-	// Persist the root before tools can append root-owned state.
-	r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
-		return store.UpdateSession(ctx, sess)
-	})
+	// Acquire the scope before persisting so any store-side toolset activations
+	// (e.g. slash commands run against another row) are hydrated into the scope
+	// and mirrored onto sess rather than overwritten by UpdateSession, carrying
+	// the store's toolset-history forward rather than re-anchoring on a stale
+	// sess snapshot. For a resumed run (continuing), keep the checkpoint
+	// authoritative while keeping any slash-command activations made since the
+	// session was read.
+	agents := r.teamAgents()
+	fresh, freshSeq := r.acquireSessionToolsetScope(tools.WithStateScope(ctx, sess.ID), sess, agents, resume != nil)
+	persistRoot := func(bool) error {
+		r.persistMetadata(ctx, sess, "session", func(ctx context.Context, store session.Store) error {
+			return session.UpdateTurnMetadata(ctx, store, sess, true)
+		})
+		return nil
+	}
+	_ = r.storeWithLiveToolsetStateWithBase(ctx, sess, fresh, freshSeq, resume == nil, resume == nil, false, persistRoot)
 
 	goroutineStarted = true
 	go func() {
@@ -787,6 +799,9 @@ func (r *LocalRuntime) runTools(ctx context.Context, t *turn, answer *modelAnswe
 		loopSink.recall(own[min(messageCountBeforeTools, len(own)):], answer.Calls, agentTools)
 	}
 	stopRun, stopMsg := r.processToolCalls(ctx, sess, a, dispatchCalls, agentTools, loopSink, t.rec.journal())
+	if len(answer.Calls) > 0 {
+		r.saveAgentToolsetState(ctx, sess, a, r.runs == nil)
+	}
 	if err := t.rec.failure(); err != nil {
 		return turnExit, r.stopUnrecorded(ctx, sess, a, err, events), true
 	}

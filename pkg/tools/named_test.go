@@ -72,3 +72,15 @@ func TestWithName_UnwrapReachesInnerCapabilities(t *testing.T) {
 	require.True(t, ok, "tools.As must walk through the WithName wrapper")
 	assert.Same(t, inner, got)
 }
+
+// Toolsets of one type identify by their configured names, so deferred
+// activations bound to one are not confused with the other's.
+func TestToolSetSourceIdentity_NamedToolsetsOfOneTypeDiffer(t *testing.T) {
+	t.Parallel()
+
+	billing := tools.ToolSetSourceIdentity(tools.WithName(fakeToolSet{}, "billing"))
+	crm := tools.ToolSetSourceIdentity(tools.WithName(fakeToolSet{}, "crm"))
+	assert.NotEqual(t, billing, crm)
+	assert.Equal(t, billing, tools.ToolSetSourceIdentity(tools.WithName(fakeToolSet{}, "billing")), "the identity must be stable")
+	assert.Equal(t, tools.DescribeToolSet(fakeToolSet{}), tools.ToolSetSourceIdentity(fakeToolSet{}), "an unnamed toolset keeps its description")
+}

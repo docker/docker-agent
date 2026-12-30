@@ -923,3 +923,49 @@ func TestNewDurableRuntimeNeedsAStoreThatRecordsRuns(t *testing.T) {
 
 	require.Error(t, err)
 }
+
+func TestDiscardRunRollsBackInstructionContextAndUsage(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	store := durableStore(t)
+	runs := store.(session.RunStore)
+
+	// Step 1 left a checkpoint with lower usage and nil InstructionContext.
+	sess := session.New(session.WithUserMessage("build it"))
+	sess.SetUsage(12, 4)
+	cp := checkpoint{
+		Version: checkpointVersion,
+		Phase:   phaseModel,
+		Agent:   agentStateOf(sess, "root"),
+		Session: sessionStateOf(sess),
+	}
+	cpBytes, err := json.Marshal(cp)
+	require.NoError(t, err)
+	require.NoError(t, runs.BeginRun(ctx, sess, nil, cpBytes))
+
+	// Simulate an interrupted step 2 that persisted a message, higher tokens, cost,
+	// and an InstructionContext to the session row before crashing.
+	step2Msg := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "partial", Cost: 0.42})
+	_, err = store.AddMessage(ctx, sess.ID, step2Msg)
+	require.NoError(t, err)
+	sess.SetUsage(900, 350)
+	sess.Cost = 0.42
+	sess.PrepareInstructionContext([]session.InstructionSource{{Key: "core/agents", Content: "step-2 system context", Available: true}})
+	require.NoError(t, session.UpdateTurnMetadata(ctx, store, sess, false))
+
+	rt, err := NewDurableRuntime(ctx, team.New(team.WithAgents(rootAgent(&transcriptProvider{}))),
+		WithSessionStore(store), WithModelStore(mockModelStore{}))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	require.NoError(t, rt.DiscardRun(ctx, sess.ID))
+
+	reloaded, err := store.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	inTok, outTok := reloaded.Usage()
+	assert.Equal(t, int64(12), inTok, "DiscardRun must roll back input tokens to checkpoint")
+	assert.Equal(t, int64(4), outTok, "DiscardRun must roll back output tokens to checkpoint")
+	assert.InDelta(t, 0.0, reloaded.Cost, 1e-9, "DiscardRun must roll back stored cost to checkpoint")
+	assert.InDelta(t, 0.0, reloaded.TotalCost(), 1e-9, "DiscardRun must roll back cost to checkpoint")
+	assert.Nil(t, reloaded.InstructionContext, "DiscardRun must roll back instruction context to checkpoint")
+}
