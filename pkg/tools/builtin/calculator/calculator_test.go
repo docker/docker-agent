@@ -77,6 +77,52 @@ func TestCalculate(t *testing.T) {
 	}
 }
 
+const (
+	// 2^4095 has exactly maxBits (4096) bits.
+	maxBitInt = "2^1023 * 2^1024 * 2^1024 * 2^1024"
+	// Pin the documented 64-level limit so tests catch drift from docs.
+	documentedMaxDepth = 64
+)
+
+func TestCalculateLimits(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name       string
+		expression string
+		want       string
+	}{
+		{name: "flat sum", expression: "1" + strings.Repeat(" + 1", 199), want: "200"},
+		{name: "max paren depth", expression: strings.Repeat("(", documentedMaxDepth-1) + "1" + strings.Repeat(")", documentedMaxDepth-1), want: "1"},
+		{name: "max unary depth", expression: strings.Repeat("-", documentedMaxDepth-1) + "1", want: "-1"},
+		{name: "max power depth", expression: strings.Repeat("1^", documentedMaxDepth-1) + "1", want: "1"},
+		{name: "max length", expression: strings.Repeat(" ", maxExpressionBytes-1) + "1", want: "1"},
+		{name: "max power exponent", expression: "2^1024"},
+		{name: "min power exponent", expression: "2^-1024"},
+		{name: "max scientific exponent", expression: "1e1024"},
+		{name: "min scientific exponent", expression: "1e-1024"},
+		{name: "max numerator bits", expression: maxBitInt},
+		{name: "max denominator bits", expression: "1 / (" + maxBitInt + ")"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			result, err := New().calculate(t.Context(), Args{Expression: tt.expression})
+			require.NoError(t, err)
+			require.False(t, result.IsError, result.Output)
+			var got Result
+			require.NoError(t, json.Unmarshal([]byte(result.Output), &got))
+			if tt.want != "" {
+				assert.Equal(t, Result{Result: tt.want, Decimal: tt.want}, got)
+			} else {
+				assert.NotEmpty(t, got.Result)
+			}
+		})
+	}
+}
+
 func TestCalculateErrors(t *testing.T) {
 	t.Parallel()
 
@@ -86,10 +132,10 @@ func TestCalculateErrors(t *testing.T) {
 		want       string
 	}{
 		{name: "empty", want: "expected a number"},
-		{name: "whitespace", expression: " \n\t", want: "expected a number"},
-		{name: "missing operand", expression: "1 +", want: "expected a number"},
-		{name: "unclosed group", expression: "(1 + 2", want: "expected ')'"},
-		{name: "extra group", expression: "1 + 2)", want: "unexpected character"},
+		{name: "whitespace", expression: " \n\t", want: "expected a number at position 4"},
+		{name: "missing operand", expression: "1 +", want: "expected a number at position 4"},
+		{name: "unclosed group", expression: "(1 + 2", want: "expected ')' at position 7"},
+		{name: "extra group", expression: "1 + 2)", want: "unexpected character at position 6;"},
 		{name: "empty group", expression: "()", want: "expected a number"},
 		{name: "dot", expression: ".", want: "expected a number"},
 		{name: "two decimals", expression: "1.2.3", want: "unexpected character"},
@@ -117,11 +163,15 @@ func TestCalculateErrors(t *testing.T) {
 		{name: "NaN", expression: "NaN", want: "expected a number"},
 		{name: "infinity", expression: "Inf", want: "expected a number"},
 		{name: "length limit", expression: strings.Repeat("1", maxExpressionBytes+1), want: "exceeds 8192 bytes"},
-		{name: "nesting limit", expression: strings.Repeat("(", maxDepth+1) + "1" + strings.Repeat(")", maxDepth+1), want: "nesting exceeds"},
-		{name: "unary limit", expression: strings.Repeat("-", maxDepth+1) + "1", want: "nesting exceeds"},
-		{name: "power nesting limit", expression: strings.Repeat("1^", maxDepth+1) + "1", want: "nesting exceeds"},
+		{name: "nesting limit", expression: strings.Repeat("(", documentedMaxDepth) + "1" + strings.Repeat(")", documentedMaxDepth), want: "nesting exceeds 64 levels"},
+		{name: "unary limit", expression: strings.Repeat("-", documentedMaxDepth) + "1", want: "nesting exceeds 64 levels"},
+		{name: "power nesting limit", expression: strings.Repeat("1^", documentedMaxDepth) + "1", want: "nesting exceeds 64 levels"},
 		{name: "power size limit", expression: "(10^1000)^1000", want: "power exceeds"},
 		{name: "value size limit", expression: "10^1000 * 10^1000 * 10^1000 * 10^1000 * 10^1000", want: "value exceeds"},
+		{name: "product size limit", expression: maxBitInt + " * 2", want: "value exceeds"},
+		{name: "sum size limit", expression: maxBitInt + " + " + maxBitInt, want: "value exceeds"},
+		{name: "denominator size limit", expression: "1 / (" + maxBitInt + ") / 2", want: "value exceeds"},
+		{name: "literal size limit", expression: strings.Repeat("9", 2000), want: "value exceeds"},
 	}
 
 	for _, tt := range tests {
