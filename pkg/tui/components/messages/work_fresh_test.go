@@ -3,6 +3,7 @@ package messages
 import (
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -27,6 +28,7 @@ func freshWorkView(t *testing.T, answer string, width int) string {
 func assistantIndex(m *model) int { return len(m.messages) - 1 }
 
 func TestCompactWorkContentAppendMatchesFreshRender(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	_ = m.View()
@@ -37,6 +39,7 @@ func TestCompactWorkContentAppendMatchesFreshRender(t *testing.T) {
 }
 
 func TestCompactWorkToolOutputChangeMatchesFreshRender(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	_ = m.View()
@@ -56,6 +59,7 @@ func TestCompactWorkToolOutputChangeMatchesFreshRender(t *testing.T) {
 }
 
 func TestCompactWorkResizeMatchesFreshRender(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	_ = m.View()
@@ -81,6 +85,7 @@ func TestCompactWorkThemeChangeMatchesFreshRender(t *testing.T) {
 }
 
 func TestCompactWorkHoverAddsAndRemovesOnlyTheHoverState(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	expandWork(t, m)
@@ -93,28 +98,33 @@ func TestCompactWorkHoverAddsAndRemovesOnlyTheHoverState(t *testing.T) {
 }
 
 func TestCompactWorkSpinnerTicksLeaveTheCachedAnswerIntact(t *testing.T) {
-	m, ar := workFixtureWith(t, "final answer")
-	m.SetCompactWorkLog(true)
-	_ = m.View()
-	answerRow := assistantIndex(m)
-	_, cached := m.renderedItems.Get(answerRow)
-	cmd := m.SetWorkStatus(true, 0)
-	first := ansi.Strip(m.View())
-	for range 30 {
-		require.NotNil(t, cmd)
-		tick, ok := ar.Accept(cmd().(animation.TickMsg))
-		require.True(t, ok)
-		m.Update(tick)
-		cmd = ar.Continue()
-	}
-	later := ansi.Strip(m.View())
-	require.NotEqual(t, first, later, "the spinner frame moves on accepted ticks")
-	require.Contains(t, later, "final answer", "the answer row is still rendered after ticks")
-	_, stillCached := m.renderedItems.Get(answerRow)
-	require.Equal(t, cached, stillCached, "ticks keep unrelated cached rows")
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		m, ar := workFixtureWith(t, "final answer")
+		m.SetCompactWorkLog(true)
+		_ = m.View()
+		answerRow := assistantIndex(m)
+		_, cached := m.renderedItems.Get(answerRow)
+		cmd := m.SetWorkStatus(true, 0)
+		first := ansi.Strip(m.View())
+		for range 30 {
+			require.NotNil(t, cmd)
+			tick, ok := ar.Accept(cmd().(animation.TickMsg))
+			require.True(t, ok)
+			m.Update(tick)
+			cmd = ar.Continue()
+		}
+		later := ansi.Strip(m.View())
+		require.NotEqual(t, first, later, "the spinner frame moves on accepted ticks")
+		require.Contains(t, later, "final answer", "the answer row is still rendered after ticks")
+		_, stillCached := m.renderedItems.Get(answerRow)
+		require.Equal(t, cached, stillCached, "ticks keep unrelated cached rows")
+		m.StopAnimations()
+	})
 }
 
 func TestCompactWorkSteadyFramesAndHoverDoNotRebuildTheProjection(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	_ = m.View()
@@ -136,6 +146,7 @@ func TestCompactWorkSteadyFramesAndHoverDoNotRebuildTheProjection(t *testing.T) 
 }
 
 func TestCompactWorkVisibleRepliesPolicyChangesTheFold(t *testing.T) {
+	t.Parallel()
 	m, _ := workFixtureWith(t, "final answer")
 	m.SetCompactWorkLog(true)
 	require.Equal(t, messages.VisibleRepliesThree, m.VisibleReplies(), "the default policy keeps three replies")

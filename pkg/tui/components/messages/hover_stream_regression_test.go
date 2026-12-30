@@ -39,6 +39,7 @@ func lineWidths(s string) []int {
 }
 
 func TestVirtualActiveSuffixContentIntersectsFlattenedPrefixBoundary(t *testing.T) {
+	t.Parallel()
 	m := activeHoverStream(t, 160)
 	require.NotNil(t, m.activeSegments)
 	m.scrollOffset = max(0, len(m.renderedLines)-m.height/2)
@@ -50,6 +51,7 @@ func TestVirtualActiveSuffixContentIntersectsFlattenedPrefixBoundary(t *testing.
 }
 
 func TestVirtualActiveSuffixMovementMatrixNeverBlanks(t *testing.T) {
+	t.Parallel()
 	moves := []struct {
 		name string
 		move func(*model)
@@ -71,6 +73,7 @@ func TestVirtualActiveSuffixMovementMatrixNeverBlanks(t *testing.T) {
 	}
 	for _, tc := range moves {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m := activeHoverStream(t, 160)
 			tc.move(m)
 			m.scrollToBottom()
@@ -89,6 +92,7 @@ func TestVirtualActiveSuffixMovementMatrixNeverBlanks(t *testing.T) {
 }
 
 func TestPendingAssistantHoverDoesNotChangeFrameGeometry(t *testing.T) {
+	t.Parallel()
 	m := NewScrollableView(animation.NewRuntime(), 48, 6, &service.SessionState{}).(*model)
 	m.SetSize(48, 6)
 	msg := types.Agent(types.MessageTypeAssistant, "root", "")
@@ -112,6 +116,7 @@ func TestPendingAssistantHoverDoesNotChangeFrameGeometry(t *testing.T) {
 }
 
 func TestActiveStreamHoverPreservesFollowGeometry(t *testing.T) {
+	t.Parallel()
 	m := activeHoverStream(t, 160)
 	require.False(t, m.userHasScrolled)
 	beforeTotal, beforeOffset := m.totalHeight, m.scrollOffset
@@ -140,8 +145,10 @@ func TestActiveStreamHoverPreservesFollowGeometry(t *testing.T) {
 }
 
 func TestDeferredTailBottomReentryMaterializesAndRefreshesOnce(t *testing.T) {
+	t.Parallel()
 	for _, paragraphs := range []int{40, 400} {
 		t.Run(strconv.Itoa(paragraphs), func(t *testing.T) {
+			t.Parallel()
 			m := activeHoverStream(t, paragraphs)
 			_, _ = m.handleMouseMotion(tea.MouseMotionMsg{X: 20, Y: m.height - 2})
 			_ = m.View()

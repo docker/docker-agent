@@ -39,8 +39,10 @@ func requireWorkBefore(t *testing.T, m *model, label string, answers ...string) 
 }
 
 func TestWorkOrderLiveProseBeforeActivity(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"reasoning", "tool"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			m := newCompactParityModel(t)
 			m.SetSize(90, 40)
 			m.SetCompactWorkLog(true)
@@ -92,6 +94,7 @@ func TestWorkOrderLiveProseBeforeActivity(t *testing.T) {
 }
 
 func TestWorkOrderPlainOnlyHeaderIsTransient(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetCompactWorkLog(true)
 	m.AddUserMessage("request")
@@ -108,8 +111,10 @@ func TestWorkOrderPlainOnlyHeaderIsTransient(t *testing.T) {
 }
 
 func TestWorkOrderReplayCombinedParts(t *testing.T) {
+	t.Parallel()
 	for _, activity := range []string{"reasoning", "tool"} {
 		t.Run(activity, func(t *testing.T) {
+			t.Parallel()
 			sess := session.New(session.WithID("s"))
 			sess.AddMessage(session.UserMessage("request"))
 			answer := &chat.Message{Role: chat.MessageRoleAssistant, Content: "firstanswer"}
@@ -129,6 +134,7 @@ func TestWorkOrderReplayCombinedParts(t *testing.T) {
 }
 
 func TestWorkOrderRefreshPreservesReorderedOffsets(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetSize(60, 40)
 	m.SetCompactWorkLog(true)

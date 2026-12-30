@@ -12,6 +12,7 @@ import (
 )
 
 func TestVisibleStreamRetainsStableLinesWithoutTranscriptCopies(t *testing.T) {
+	t.Parallel()
 	m := NewScrollableView(animation.NewRuntime(), 80, 12, &service.SessionState{}).(*model)
 	m.SetSize(80, 12)
 	msg := types.Agent(types.MessageTypeAssistant, "root", "start ")

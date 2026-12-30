@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -77,6 +78,7 @@ func clickAt(m *model, global int) {
 }
 
 func TestCompactWorkIsOffByDefaultAndTranscriptStaysUngrouped(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	require.False(t, m.CompactWorkLog())
 	view := ansi.Strip(m.View())
@@ -86,6 +88,7 @@ func TestCompactWorkIsOffByDefaultAndTranscriptStaysUngrouped(t *testing.T) {
 }
 
 func TestCompactWorkGroupsActivityIntoOneBlockBeforeTheAnswer(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	require.Nil(t, m.SetCompactWorkLog(true))
 	view := ansi.Strip(m.View())
@@ -103,6 +106,7 @@ func TestCompactWorkGroupsActivityIntoOneBlockBeforeTheAnswer(t *testing.T) {
 }
 
 func TestCompactWorkHeaderClickTogglesBlockAndChildClickDoesNotToggleHostedReasoning(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	m.View()
@@ -123,6 +127,7 @@ func TestCompactWorkHeaderClickTogglesBlockAndChildClickDoesNotToggleHostedReaso
 }
 
 func TestCompactWorkRowsRouteToTheirOwnChildWithoutHoveringTheAnchor(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	expandWork(t, m)
@@ -143,6 +148,7 @@ func TestCompactWorkRowsRouteToTheirOwnChildWithoutHoveringTheAnchor(t *testing.
 }
 
 func TestCompactWorkToolLifecycleKeepsHistoricalBlockRender(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	expandWork(t, m)
@@ -164,6 +170,7 @@ func TestCompactWorkToolLifecycleKeepsHistoricalBlockRender(t *testing.T) {
 }
 
 func TestCompactWorkStatusHeaderShowsWorkingAndSettledDuration(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	m.SetWorkStatus(true, 0)
@@ -176,6 +183,7 @@ func TestCompactWorkStatusHeaderShowsWorkingAndSettledDuration(t *testing.T) {
 }
 
 func TestCompactWorkDisablingRestoresTheUngroupedTranscript(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	before := ansi.Strip(m.View())
 	m.SetCompactWorkLog(true)
@@ -187,6 +195,7 @@ func TestCompactWorkDisablingRestoresTheUngroupedTranscript(t *testing.T) {
 }
 
 func TestCompactWorkKeepsEachExchangeDurationOnItsOwnHeader(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	m.SetWorkStatus(false, 3*time.Second)
@@ -204,6 +213,7 @@ func TestCompactWorkKeepsEachExchangeDurationOnItsOwnHeader(t *testing.T) {
 }
 
 func TestCompactWorkWheelOnGroupedChildBodyScrollsBodyAndHeaderScrollsTranscript(t *testing.T) {
+	t.Parallel()
 	m, child := newDragWorkFixture(t)
 	require.Positive(t, m.totalHeight-m.height, "the transcript is scrollable around the child body")
 	x, y := workScreen(m, 4, 6)
@@ -243,25 +253,29 @@ func TestCompactWorkWheelOnGroupedChildBodyScrollsBodyAndHeaderScrollsTranscript
 }
 
 func TestCompactWorkStartsAnimatingWhenActivityArrivesAfterTurnStart(t *testing.T) {
-	ar := animation.NewRuntime()
-	t.Cleanup(ar.Stop)
-	m := newModel(ar, 80, 40, &service.SessionState{})
-	t.Cleanup(m.StopAnimations)
-	m.SetCompactWorkLog(true)
-	m.AddUserMessage("question")
-	cmd := m.SetWorkStatus(true, 0)
-	require.NotNil(t, cmd, "the tick loop starts even before the first Work row")
-	m.AppendReasoning("root", "reasoning")
-	require.Contains(t, ansi.Strip(m.View()), "Working")
-	tick, ok := ar.Accept(cmd().(animation.TickMsg))
-	require.True(t, ok)
-	m.Update(tick)
-	require.NotNil(t, ar.Continue(), "the late Work header joins the tick loop")
-	m.StopAnimations()
-	require.False(t, ar.HasActive(), "discarding the transcript releases Work animations")
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ar := animation.NewRuntime()
+		t.Cleanup(ar.Stop)
+		m := newModel(ar, 80, 40, &service.SessionState{})
+		t.Cleanup(m.StopAnimations)
+		m.SetCompactWorkLog(true)
+		m.AddUserMessage("question")
+		cmd := m.SetWorkStatus(true, 0)
+		require.NotNil(t, cmd, "the tick loop starts even before the first Work row")
+		m.AppendReasoning("root", "reasoning")
+		require.Contains(t, ansi.Strip(m.View()), "Working")
+		tick, ok := ar.Accept(cmd().(animation.TickMsg))
+		require.True(t, ok)
+		m.Update(tick)
+		require.NotNil(t, ar.Continue(), "the late Work header joins the tick loop")
+		m.StopAnimations()
+		require.False(t, ar.HasActive(), "discarding the transcript releases Work animations")
+	})
 }
 
 func TestCompactWorkProjectionDropsRemovedToolTail(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	m.AddOrUpdateToolCall("root", tools.ToolCall{ID: "orphan", Function: tools.FunctionCall{Name: "probe"}}, tools.Tool{Name: "probe"}, types.ToolStatusPending)
@@ -277,6 +291,7 @@ func TestCompactWorkProjectionDropsRemovedToolTail(t *testing.T) {
 }
 
 func TestCompactWorkReplayCanToggleWithoutReplacingSources(t *testing.T) {
+	t.Parallel()
 	m := workFixture(t)
 	m.SetCompactWorkLog(true)
 	m.SetWorkStatus(true, 0)
@@ -301,6 +316,7 @@ func TestCompactWorkReplayCanToggleWithoutReplacingSources(t *testing.T) {
 }
 
 func TestCompactWorkVisibleRepliesPreservesRetainedReplyAnchor(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name     string
 		from, to messages.VisibleReplies
@@ -309,6 +325,7 @@ func TestCompactWorkVisibleRepliesPreservesRetainedReplyAnchor(t *testing.T) {
 		{"cancel preview", messages.VisibleRepliesLatest, messages.VisibleRepliesAll},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			m, _ := workFixtureWith(t, strings.Repeat("Earlier answer paragraph.\n\n", 20))
 			m.addMessage(&types.Message{Type: types.MessageTypeAssistant, Sender: "root", MessageID: "retained", Content: strings.Repeat("Retained answer paragraph.\n\n", 40)})
 			m.SetSize(80, 10)
@@ -333,7 +350,9 @@ func TestCompactWorkVisibleRepliesPreservesRetainedReplyAnchor(t *testing.T) {
 }
 
 func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
+	t.Parallel()
 	t.Run("retained reply round-trip without intermediate render", func(t *testing.T) {
+		t.Parallel()
 		m, _ := workFixtureWith(t, strings.Repeat("Earlier answer paragraph.\n\n", 20))
 		m.addMessage(&types.Message{Type: types.MessageTypeAssistant, Sender: "root", MessageID: "retained", Content: strings.Repeat("Retained answer paragraph.\n\n", 40)})
 		m.SetSize(80, 10)
@@ -359,6 +378,7 @@ func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
 	})
 
 	t.Run("expanded work folds and unfolds anchored reply", func(t *testing.T) {
+		t.Parallel()
 		m, _ := workFixtureWith(t, strings.Repeat("Earlier answer paragraph.\n\n", 20))
 		const earlierSource = 3
 		m.addMessage(&types.Message{Type: types.MessageTypeAssistant, Sender: "root", MessageID: "retained", Content: strings.Repeat("Retained answer paragraph.\n\n", 40)})
@@ -385,6 +405,7 @@ func TestCompactWorkVisibleRepliesPreviewCancelRoundTrip(t *testing.T) {
 	})
 
 	t.Run("bottom follow stays at bottom across preview and cancel", func(t *testing.T) {
+		t.Parallel()
 		m, _ := workFixtureWith(t, strings.Repeat("Earlier answer paragraph.\n\n", 20))
 		m.addMessage(&types.Message{Type: types.MessageTypeAssistant, Sender: "root", MessageID: "retained", Content: strings.Repeat("Retained answer paragraph.\n\n", 40)})
 		m.SetSize(80, 10)
@@ -448,12 +469,14 @@ func TestCompactWorkCopyCodeInFoldedReply(t *testing.T) {
 }
 
 func TestCompactWorkKeyboardDisclosure(t *testing.T) {
+	t.Parallel()
 	for _, toolOnly := range []bool{false, true} {
 		name := "reasoning"
 		if toolOnly {
 			name = "tool only"
 		}
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			m := workFixture(t)
 			m.addMessage(types.User("second request"))
 			if !toolOnly {
@@ -480,6 +503,7 @@ func TestCompactWorkKeyboardDisclosure(t *testing.T) {
 }
 
 func TestCompactWorkKeyboardFollowsDisplayOrder(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetCompactWorkLog(true)
 	m.AddUserMessage("question")
@@ -501,6 +525,7 @@ func TestCompactWorkKeyboardFollowsDisplayOrder(t *testing.T) {
 }
 
 func TestCompactWorkFoldingReplyClearsStandaloneHoverAndSelection(t *testing.T) {
+	t.Parallel()
 	m := newCompactParityModel(t)
 	m.SetCompactWorkLog(true)
 	m.SetVisibleReplies(messages.VisibleRepliesThree)
