@@ -144,9 +144,10 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 			}
 			msg := &item.Message.Message
 			lm := &MessageUsage{
-				Model:        msg.Model,
-				Cost:         msg.Cost,
-				FinishReason: msg.FinishReason,
+				Model:                msg.Model,
+				Cost:                 msg.Cost,
+				FinishReason:         msg.FinishReason,
+				FinishReasonInferred: msg.FinishReasonInferred,
 			}
 			if msg.Usage != nil {
 				lm.Usage = *msg.Usage

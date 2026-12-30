@@ -63,10 +63,11 @@ type streamResult struct {
 	// Media accumulates every [chat.MediaDelta] streamed during the turn
 	// (e.g. generated images). Populated regardless of provider — see
 	// chat.MessageDelta.Media.
-	Media        []chat.MediaDelta
-	Stopped      bool
-	FinishReason chat.FinishReason
-	Usage        *chat.Usage
+	Media                []chat.MediaDelta
+	Stopped              bool
+	FinishReason         chat.FinishReason
+	FinishReasonInferred bool
+	Usage                *chat.Usage
 	// UsageAttempts lists each model that ran when a server fallback spread
 	// the response across models; Usage describes only the last one.
 	UsageAttempts []chat.UsageAttempt
@@ -565,11 +566,18 @@ mainLoop:
 	//   - content but no tool calls → stop         (natural completion)
 	//   - no output at all          → null          (unknown; likely token limit)
 	finishReason := providerFinishReason
-	if finishReason == "" {
+	finishReasonInferred := finishReason == ""
+	if finishReasonInferred {
 		switch {
 		case len(toolCalls) > 0:
 			finishReason = chat.FinishReasonToolCalls
 		case fullContent.Len() > 0 || len(media) > 0:
+			slog.WarnContext(ctx, "Model stream ended with EOF without explicit finish_reason; inferring stop",
+				"agent", a.Name(),
+				"session_id", sess.ID,
+				"content_length", fullContent.Len(),
+				"media_items", len(media),
+			)
 			finishReason = chat.FinishReasonStop
 		default:
 			finishReason = chat.FinishReasonNull
@@ -584,20 +592,21 @@ mainLoop:
 	}
 
 	return streamResult{
-		MessageID:         messageID,
-		Calls:             toolCalls,
-		Content:           fullContent.String(),
-		ReasoningContent:  fullReasoningContent.String(),
-		ThinkingSignature: thinkingSignature,
-		ThoughtSignature:  thoughtSignature,
-		OpenAIResponse:    openAIResponse,
-		ProviderState:     providerState,
-		Media:             media,
-		Stopped:           stoppedNoToolCalls,
-		FinishReason:      finishReason,
-		Usage:             messageUsage,
-		UsageAttempts:     usageAttempts,
-		ResponseStarted:   responseStarted,
+		MessageID:            messageID,
+		Calls:                toolCalls,
+		Content:              fullContent.String(),
+		ReasoningContent:     fullReasoningContent.String(),
+		ThinkingSignature:    thinkingSignature,
+		ThoughtSignature:     thoughtSignature,
+		OpenAIResponse:       openAIResponse,
+		ProviderState:        providerState,
+		Media:                media,
+		Stopped:              stoppedNoToolCalls,
+		FinishReason:         finishReason,
+		FinishReasonInferred: finishReasonInferred,
+		Usage:                messageUsage,
+		UsageAttempts:        usageAttempts,
+		ResponseStarted:      responseStarted,
 	}, nil
 }
 

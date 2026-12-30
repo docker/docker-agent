@@ -90,7 +90,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // is bounded rather than unbounded). Consumers must still rely on the channel
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
-func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event, releaseRootStream func()) {
+func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, finishReasonInferred bool, prevElicitationCh chan Event, events chan<- Event, releaseRootStream func()) {
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -103,6 +103,7 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	stopped := StreamStopped(sess.ID, a.Name(), reason).(*StreamStoppedEvent)
 	stopped.StreamID = streamID
 	stopped.FinishReason = finishReason
+	stopped.FinishReasonInferred = finishReasonInferred
 	bounded(&channelSink{ch: events}, r.streamStoppedTimeout()).Emit(stopped)
 
 	// Execute session end hooks with a context that won't be cancelled so
@@ -311,10 +312,11 @@ type runState struct {
 type loopState struct {
 	runState
 
-	compaction   *compactionController
-	loopDetector *toolexec.LoopDetector
-	exitReason   string
-	finishReason chat.FinishReason
+	compaction           *compactionController
+	loopDetector         *toolexec.LoopDetector
+	exitReason           string
+	finishReason         chat.FinishReason
+	finishReasonInferred bool
 	// idleRetry is shared by every turn and fallback attempt in this child run.
 	idleRetry *idleStreamRetryAllowance
 	// Only the first model admission may mark this run's prompt accepted.
@@ -398,12 +400,13 @@ type turn struct {
 // it: the tool calls to run, and the answer the model stopped on, if it did.
 type modelAnswer struct {
 	// Agent is the agent whose turn it is.
-	Agent        string            `json:"agent,omitempty"`
-	Calls        []tools.ToolCall  `json:"calls,omitempty"`
-	Content      string            `json:"content,omitempty"`
-	HasMedia     bool              `json:"has_media,omitempty"`
-	FinishReason chat.FinishReason `json:"finish_reason,omitempty"`
-	Stopped      bool              `json:"stopped,omitempty"`
+	Agent                string            `json:"agent,omitempty"`
+	Calls                []tools.ToolCall  `json:"calls,omitempty"`
+	Content              string            `json:"content,omitempty"`
+	HasMedia             bool              `json:"has_media,omitempty"`
+	FinishReason         chat.FinishReason `json:"finish_reason,omitempty"`
+	FinishReasonInferred bool              `json:"finish_reason_inferred,omitempty"`
+	Stopped              bool              `json:"stopped,omitempty"`
 	// Model is the model that answered, which a fallback or a routing rule
 	// may have chosen over the agent's own.
 	Model modelsdev.ID `json:"model"`
@@ -437,6 +440,7 @@ type modelAnswer struct {
 func (r *LocalRuntime) runTurn(ctx context.Context, t *turn, from runPhase, answer *modelAnswer) turnControl {
 	sess, a, ls, events := t.sess, t.a, t.ls, t.events
 	ls.finishReason = ""
+	ls.finishReasonInferred = false
 	agentRunFrom(ctx).noteFinish("")
 	t.takenUp = from != phaseModel
 
@@ -757,13 +761,14 @@ func (r *LocalRuntime) callModel(ctx context.Context, t *turn) (*modelAnswer, tu
 	// offered.
 	t.agentTools = agentTools
 	return &modelAnswer{
-		Agent:        a.Name(),
-		Calls:        res.Calls,
-		Content:      res.Content,
-		HasMedia:     len(res.Media) > 0,
-		FinishReason: res.FinishReason,
-		Stopped:      res.Stopped,
-		Model:        modelID,
+		Agent:                a.Name(),
+		Calls:                res.Calls,
+		Content:              res.Content,
+		HasMedia:             len(res.Media) > 0,
+		FinishReason:         res.FinishReason,
+		FinishReasonInferred: res.FinishReasonInferred,
+		Stopped:              res.Stopped,
+		Model:                modelID,
 	}, turnContinue, turnEndReasonNormal
 }
 
@@ -924,8 +929,10 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	}
 
 	finishReason := answer.FinishReason
+	finishReasonInferred := answer.FinishReasonInferred
 	if answer.Validated {
 		finishReason = chat.FinishReasonStop
+		finishReasonInferred = false
 	}
 	agentRunFrom(ctx).noteFinish(finishReason)
 
@@ -988,6 +995,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	}
 
 	ls.finishReason = finishReason
+	ls.finishReasonInferred = finishReasonInferred
 	return turnExit, turnEndReasonNormal
 }
 
@@ -1122,22 +1130,23 @@ func (r *LocalRuntime) recordAssistantMessage(
 	messageModel := modelID
 
 	assistantMessage := chat.Message{
-		MessageID:         res.MessageID,
-		RetryOf:           res.RetryOf,
-		Role:              chat.MessageRoleAssistant,
-		Content:           res.Content,
-		ReasoningContent:  res.ReasoningContent,
-		ThinkingSignature: res.ThinkingSignature,
-		ThoughtSignature:  res.ThoughtSignature,
-		OpenAIResponse:    res.OpenAIResponse,
-		ToolCalls:         calls,
-		ToolDefinitions:   toolDefs,
-		CreatedAt:         r.now().Format(time.RFC3339),
-		Usage:             res.Usage,
-		Model:             messageModel,
-		Cost:              messageCost,
-		Unpriced:          unpriced,
-		FinishReason:      res.FinishReason,
+		MessageID:            res.MessageID,
+		RetryOf:              res.RetryOf,
+		Role:                 chat.MessageRoleAssistant,
+		Content:              res.Content,
+		ReasoningContent:     res.ReasoningContent,
+		ThinkingSignature:    res.ThinkingSignature,
+		ThoughtSignature:     res.ThoughtSignature,
+		OpenAIResponse:       res.OpenAIResponse,
+		ToolCalls:            calls,
+		ToolDefinitions:      toolDefs,
+		CreatedAt:            r.now().Format(time.RFC3339),
+		Usage:                res.Usage,
+		Model:                messageModel,
+		Cost:                 messageCost,
+		Unpriced:             unpriced,
+		FinishReason:         res.FinishReason,
+		FinishReasonInferred: res.FinishReasonInferred,
 	}
 	if len(res.Media) > 0 {
 		mediaParts := r.materializeGeneratedMedia(ctx, sess, res.Media, a.Name(), events)
@@ -1165,10 +1174,11 @@ func (r *LocalRuntime) recordAssistantMessage(
 		return nil
 	}
 	msgUsage := &MessageUsage{
-		Usage:        *res.Usage,
-		Cost:         messageCost,
-		Model:        messageModel,
-		FinishReason: res.FinishReason,
+		Usage:                *res.Usage,
+		Cost:                 messageCost,
+		Model:                messageModel,
+		FinishReason:         res.FinishReason,
+		FinishReasonInferred: res.FinishReasonInferred,
 	}
 	return msgUsage
 }

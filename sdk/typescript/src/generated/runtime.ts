@@ -407,6 +407,7 @@ export interface MessageUsage {
   Cost: number;
   Model: string;
   finish_reason?: FinishReason;
+  finish_reason_inferred?: boolean;
   attempts?: UsageAttempt[];
 }
 
@@ -593,6 +594,7 @@ export interface StreamStoppedEvent {
   session_id?: string;
   reason?: string;
   finish_reason?: FinishReason;
+  finish_reason_inferred?: boolean;
 }
 
 /** Go: pkg/runtime/event.go SubSessionCompletedEvent */

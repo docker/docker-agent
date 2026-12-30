@@ -94,7 +94,7 @@ func TestLocalRuntime_FinalizeEventChannelDeliversStreamStoppedToSlowButAliveCon
 
 		done := make(chan struct{})
 		go func() {
-			rt.finalizeEventChannel(t.Context(), sess, "test-stream", turnEndReasonNormal, "", parent, events, nil)
+			rt.finalizeEventChannel(t.Context(), sess, "test-stream", turnEndReasonNormal, "", false, parent, events, nil)
 			close(done)
 		}()
 
