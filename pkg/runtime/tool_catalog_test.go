@@ -92,7 +92,7 @@ func getToolsFor(t *testing.T, sess *session.Session, toolsets []tools.ToolSet, 
 	rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStore{}))
 	require.NoError(t, err)
 
-	got, err := rt.getTools(t.Context(), sess, root, trace.SpanFromContext(t.Context()), NewChannelSink(make(chan Event, 10)), false)
+	got, err := rt.toolsets.getTools(t.Context(), sess, root, trace.SpanFromContext(t.Context()), NewChannelSink(make(chan Event, 10)), false)
 	require.NoError(t, err)
 	return got
 }

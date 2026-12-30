@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"sync"
 	"time"
 
@@ -36,7 +37,10 @@ func DescribeToolSet(ts ToolSet) string {
 	if u, ok := ts.(Unwrapper); ok {
 		ts = u.Unwrap()
 	}
-	return fmt.Sprintf("%T", ts)
+	if ts == nil {
+		return "<nil>"
+	}
+	return reflect.TypeOf(ts).String()
 }
 
 // failureStreak implements once-per-streak warning de-duplication. A streak

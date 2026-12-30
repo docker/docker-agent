@@ -1352,11 +1352,11 @@ func TestGetTools_WarningHandling(t *testing.T) {
 			sessionSpan := trace.SpanFromContext(t.Context())
 
 			// First call
-			tools1, err := rt.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
+			tools1, err := rt.toolsets.getTools(t.Context(), session.New(), root, sessionSpan, NewChannelSink(events), true)
 			require.NoError(t, err)
 			require.Len(t, tools1, tt.wantToolCount)
 
-			rt.emitAgentWarnings(root, NewChannelSink(events))
+			rt.toolsets.emitAgentWarnings(root, NewChannelSink(events))
 			evs := collectEvents(events)
 			require.Equal(t, tt.wantWarning, hasWarningEvent(evs), "warning event mismatch on first call")
 		})
@@ -2245,7 +2245,7 @@ func TestConfigureToolsetHandlers_ReachesThroughCodeModeWrapper(t *testing.T) {
 	require.NoError(t, err)
 
 	events := make(chan Event, 8)
-	rt.configureToolsetHandlers(root)
+	rt.toolsets.configureHandlers(root)
 	close(events)
 	for range events {
 	}
@@ -2278,7 +2278,7 @@ func TestEmitAgentWarnings_OnlyEmitsFailures(t *testing.T) {
 	root.AddToolWarning("toolset_a start failed: connection refused")
 
 	var emitted []*WarningEvent
-	rt.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(e Event) {
 		if w, ok := e.(*WarningEvent); ok {
 			emitted = append(emitted, w)
 		}
@@ -2306,7 +2306,7 @@ func TestEmitAgentWarnings_NoEventsWhenQueueEmpty(t *testing.T) {
 	require.NoError(t, err)
 
 	var emitted int
-	rt.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
+	rt.toolsets.emitAgentWarnings(root, EventSinkFunc(func(Event) { emitted++ }))
 	assert.Zero(t, emitted, "empty warnings queue must produce zero events")
 }
 
@@ -3775,7 +3775,7 @@ func TestSkillSubSessionTools_ScopesAndInjects(t *testing.T) {
 		session.WithExtraToolSets([]tools.ToolSet{newStubToolSet(nil, []tools.Tool{extraTool}, nil)}),
 	)
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 
 	names := toolNames(result)
 	// read_file kept (allow-listed), shell/write_file filtered out, fetch injected.
@@ -3796,7 +3796,7 @@ func TestSkillSubSessionTools_NoOpForOrdinarySession(t *testing.T) {
 	inherited := []tools.Tool{{Name: "read_file"}, {Name: "shell"}}
 	sess := session.New()
 
-	result := rt.skillSubSessionTools(t.Context(), sess, root, inherited)
+	result := rt.toolsets.skillSubSessionTools(t.Context(), sess, root, inherited)
 	assert.Equal(t, inherited, result)
 }
 

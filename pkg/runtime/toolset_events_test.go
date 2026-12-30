@@ -75,7 +75,7 @@ func TestSubscribeToolsetEvents_StableAgentAttribution(t *testing.T) {
 	require.NoError(t, err)
 
 	events := make(chan Event, 8)
-	release := rt.subscribeToolsetEvents(session.New(), NewChannelSink(events))
+	release := rt.toolsets.subscribeToolsetEvents(session.New(), NewChannelSink(events))
 
 	rt.setCurrentAgent("helper")
 	rootRAG.fireProgress(1)
@@ -108,7 +108,7 @@ func TestSubscribeToolsetEvents_ExtraToolSetsAndDedup(t *testing.T) {
 	sess.ExtraToolSets = []tools.ToolSet{extra}
 
 	events := make(chan Event, 8)
-	release := rt.subscribeToolsetEvents(sess, NewChannelSink(events))
+	release := rt.toolsets.subscribeToolsetEvents(sess, NewChannelSink(events))
 	t.Cleanup(release)
 
 	shared.fireProgress(1)
@@ -131,8 +131,8 @@ func TestSubscribeToolsetEvents_FanOutAcrossStreams(t *testing.T) {
 
 	eventsA := make(chan Event, 8)
 	eventsB := make(chan Event, 8)
-	releaseA := rt.subscribeToolsetEvents(session.New(), NewChannelSink(eventsA))
-	releaseB := rt.subscribeToolsetEvents(session.New(), NewChannelSink(eventsB))
+	releaseA := rt.toolsets.subscribeToolsetEvents(session.New(), NewChannelSink(eventsA))
+	releaseB := rt.toolsets.subscribeToolsetEvents(session.New(), NewChannelSink(eventsB))
 	t.Cleanup(releaseB)
 
 	ragTool.fireProgress(1)

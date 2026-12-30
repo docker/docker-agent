@@ -679,7 +679,7 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		discoveredContextLimit: r.discoveredContextLimit,
 		storeUsage:             r.storeUsage,
 		emitError:              r.emitError,
-		getTools:               r.getTools,
+		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
 		budget: compactionBudget{
 			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
@@ -727,7 +727,7 @@ func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, add
 			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
 		},
 	})
-	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
+	r.toolsets.configureHandlers(r.resolveSessionAgent(sess))
 	if err := r.compaction.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
 		r.emitError(ctx, sess, "", err.Error(), events)
 	}
