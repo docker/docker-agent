@@ -27,7 +27,7 @@ type modelContextCache struct {
 	entries map[modelContextKey]modelContextEntry
 }
 
-func (r *LocalRuntime) discoveredContextLimit(ctx context.Context, p provider.Provider) int64 {
+func (m *modelSwitcher) discoveredContextLimit(ctx context.Context, p provider.Provider) int64 {
 	if p == nil {
 		return 0
 	}
@@ -42,10 +42,10 @@ func (r *LocalRuntime) discoveredContextLimit(ctx context.Context, p provider.Pr
 	}
 	key := modelContextKey{cfg.BaseURL, cfg.ModelConfig.Provider, cfg.ModelConfig.Model, string(opts)}
 	now := time.Now
-	if r.now != nil {
-		now = r.now
+	if m.deps.now != nil {
+		now = m.deps.now
 	}
-	cache := &r.modelContexts
+	cache := &m.contexts
 	read := func() (int64, bool) {
 		cache.mu.Lock()
 		defer cache.mu.Unlock()

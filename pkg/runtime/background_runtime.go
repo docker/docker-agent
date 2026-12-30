@@ -24,7 +24,7 @@ func (d *delegationRunner) deriveBackground(ctx context.Context, agents *team.Te
 		// Runtime builtins capture their runtime: each registers its own.
 		WithHooksRegistry(r.hooks.registry.Clone()),
 		WithSessionStore(r.sessionStore),
-		WithModelStore(r.modelsStore),
+		WithModelStore(r.models.store),
 		withSharedBudget(r.currentBudget()),
 		withParent(r),
 	)

@@ -29,7 +29,7 @@ func TestModelsDevFallbackIsLazyAndRespectsStorePrecedence(t *testing.T) {
 	assert.Zero(t, calls)
 	ctx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
 	defer cancel()
-	model, err := rt.modelsStore.GetModel(ctx, modelsdev.NewID("custom", "model"))
+	model, err := rt.models.store.GetModel(ctx, modelsdev.NewID("custom", "model"))
 	require.NoError(t, err)
 	assert.Equal(t, "fallback", model.Name)
 	assert.Equal(t, 1, calls)
@@ -38,8 +38,8 @@ func TestModelsDevFallbackIsLazyAndRespectsStorePrecedence(t *testing.T) {
 	for _, option := range []Opt{WithModelStore(store), WithModelSwitcherConfig(&modelcatalog.Config{ModelsStore: store})} {
 		rt, err := NewLocalRuntime(t.Context(), tm, WithModelsDevFallback(fallback), option)
 		require.NoError(t, err)
-		assert.Same(t, store, rt.modelsStore)
-		_, err = rt.modelsStore.GetModel(ctx, modelsdev.NewID("custom", "model"))
+		assert.Same(t, store, rt.models.store)
+		_, err = rt.models.store.GetModel(ctx, modelsdev.NewID("custom", "model"))
 		require.Error(t, err)
 	}
 	assert.Equal(t, 1, calls)

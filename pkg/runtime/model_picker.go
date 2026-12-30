@@ -130,7 +130,7 @@ func (r *LocalRuntime) applyModelSwitchDelivered(ctx context.Context, sess *sess
 	root.modelSwitchMu.Lock()
 	defer root.modelSwitchMu.Unlock()
 
-	snap, err := r.setAgentModelInternal(ctx, agentName, modelRef)
+	snap, err := r.models.setAgentModel(ctx, agentName, modelRef)
 	if err != nil {
 		return 0, 0, 0, err
 	}

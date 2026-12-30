@@ -58,7 +58,8 @@ func TestResolveContextLimitDiscovery(t *testing.T) {
 			if tt.explicit > 0 {
 				p.ModelConfig.ProviderOpts = map[string]any{"context_size": tt.explicit}
 			}
-			r := &LocalRuntime{modelsStore: stubModelStore{models: map[string]*modelsdev.Model{"dmr/ai/qwen3": {Limit: modelsdev.Limit{Context: 32768}}}}}
+			r := &LocalRuntime{models: modelSwitcher{store: stubModelStore{models: map[string]*modelsdev.Model{"dmr/ai/qwen3": {Limit: modelsdev.Limit{Context: 32768}}}}}}
+			r.models.init(r.modelSwitcherDeps())
 			r.compaction.init(r.compactionDeps())
 			for range 3 {
 				assert.Equal(t, tt.want, r.compaction.resolveContextLimit(t.Context(), p, p.ID()))
@@ -77,20 +78,21 @@ func TestDiscoveredContextCacheScopeAndExpiry(t *testing.T) {
 	lookup := func(context.Context) (int64, error) { calls++; return 8192, nil }
 	now := time.Now()
 	r := &LocalRuntime{now: func() time.Time { return now }}
+	r.models.init(r.modelSwitcherDeps())
 	p := newContextProvider("http://one/engines/v1", lookup)
-	assert.Equal(t, int64(8192), r.discoveredContextLimit(t.Context(), p))
+	assert.Equal(t, int64(8192), r.models.discoveredContextLimit(t.Context(), p))
 	// A rebuilt provider at the same endpoint reuses the result.
 	clone := newContextProvider("http://one/engines/v1", lookup)
-	assert.Equal(t, int64(8192), r.discoveredContextLimit(t.Context(), clone))
+	assert.Equal(t, int64(8192), r.models.discoveredContextLimit(t.Context(), clone))
 	assert.Equal(t, 1, calls)
 	other := newContextProvider("http://two/engines/v1", lookup)
-	assert.Equal(t, int64(8192), r.discoveredContextLimit(t.Context(), other))
+	assert.Equal(t, int64(8192), r.models.discoveredContextLimit(t.Context(), other))
 	assert.Equal(t, 2, calls)
 	clone.ModelConfig.ProviderOpts = map[string]any{"runtime_flags": []string{"-c", "4096"}}
-	assert.Equal(t, int64(8192), r.discoveredContextLimit(t.Context(), clone))
+	assert.Equal(t, int64(8192), r.models.discoveredContextLimit(t.Context(), clone))
 	assert.Equal(t, 3, calls, "different runtime options must not reuse an allocation")
 	now = now.Add(time.Minute)
-	assert.Equal(t, int64(8192), r.discoveredContextLimit(t.Context(), p))
+	assert.Equal(t, int64(8192), r.models.discoveredContextLimit(t.Context(), p))
 	assert.Equal(t, 4, calls)
 }
 
@@ -107,8 +109,8 @@ func TestDiscoveredContextDoesNotCacheCancellation(t *testing.T) {
 	r := &LocalRuntime{}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	assert.Zero(t, r.discoveredContextLimit(ctx, p))
-	assert.Equal(t, int64(4096), r.discoveredContextLimit(t.Context(), p))
+	assert.Zero(t, r.models.discoveredContextLimit(ctx, p))
+	assert.Equal(t, int64(4096), r.models.discoveredContextLimit(t.Context(), p))
 	assert.Equal(t, 2, calls)
 }
 
@@ -119,7 +121,7 @@ func TestDiscoveredContextConcurrent(t *testing.T) {
 	r := &LocalRuntime{}
 	var wg sync.WaitGroup
 	for range 20 {
-		wg.Go(func() { assert.Equal(t, int64(4096), r.discoveredContextLimit(t.Context(), p)) })
+		wg.Go(func() { assert.Equal(t, int64(4096), r.models.discoveredContextLimit(t.Context(), p)) })
 	}
 	wg.Wait()
 	assert.Equal(t, int32(1), calls.Load())
@@ -129,7 +131,8 @@ func TestCompactionUsesDiscoveredWindow(t *testing.T) {
 	t.Parallel()
 	p := newContextProvider("http://local", func(context.Context) (int64, error) { return 8192, nil })
 	a := agent.New("root", "test", agent.WithModel(p))
-	r := &LocalRuntime{modelsStore: stubModelStore{}}
+	r := &LocalRuntime{models: modelSwitcher{store: stubModelStore{}}}
+	r.models.init(r.modelSwitcherDeps())
 	r.compaction.init(r.compactionDeps())
 	require.Equal(t, int64(8192), r.compaction.contextLimit(t.Context(), a))
 }

@@ -592,14 +592,14 @@ func TestBackgroundWorktreeModelSwitchStaysLocal(t *testing.T) {
 				newStreamBuilder().AddContent("done").AddStopWithUsage(2, 1).Build(),
 			}}
 			rt := loadWorktreeRuntime(t, dir, map[string]provider.Provider{"root": &mockProvider{id: "test/mock-model"}, "first": model, "second": &mockProvider{id: "test/mock-model"}}, "")
-			rt.modelSwitcherCfg = &modelcatalog.Config{
+			rt.models.setConfig(&modelcatalog.Config{
 				Models: map[string]latest.ModelConfig{"other": {Provider: "openai", Model: "other"}},
 				ProviderRegistry: provider.NewRegistry(map[string]provider.Factory{
 					"openai": func(context.Context, *latest.ModelConfig, environment.Provider, ...options.Opt) (provider.Provider, error) {
 						return model, nil
 					},
 				}),
-			}
+			})
 			var factory func(context.Context, string) (*agent.Agent, error)
 			factory = func(ctx context.Context, _ string) (*agent.Agent, error) {
 				if err := ctx.Err(); err != nil {

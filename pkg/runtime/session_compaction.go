@@ -702,7 +702,7 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 	return compactionDeps{
 		hooks:         &r.hooks,
 		toolDeferrals: &r.toolDeferrals,
-		modelsStore:   func() ModelStore { return r.modelsStore },
+		modelsStore:   func() ModelStore { return r.models.store },
 		persistCompaction: func(ctx context.Context, sess *session.Session, input, output int64, item session.Item) error {
 			return r.sessionStore.PersistCompaction(ctx, sess, input, output, item)
 		},
@@ -710,7 +710,7 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		resolveSessionAgent:    r.resolveSessionAgent,
 		sessionModel:           r.sessionModel,
 		effectiveModelIDFor:    r.effectiveModelIDFor,
-		discoveredContextLimit: r.discoveredContextLimit,
+		discoveredContextLimit: r.models.discoveredContextLimit,
 		storeUsage:             r.storeUsage,
 		emitError:              r.emitError,
 		getTools:               r.toolsets.getTools,

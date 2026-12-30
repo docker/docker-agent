@@ -43,7 +43,7 @@ func (r *LocalRuntime) failedAttemptCost(ctx context.Context, failed streamResul
 	// The attempt may have failed because ctx was canceled.
 	ctx = context.WithoutCancel(ctx)
 	if len(failed.UsageAttempts) > 0 {
-		return attemptsCost(ctx, failed.UsageAttempts, dispatchedConfig(failed, model.BaseConfig()), r.modelsStore)
+		return attemptsCost(ctx, failed.UsageAttempts, dispatchedConfig(failed, model.BaseConfig()), r.models.store)
 	}
 	if failed.Usage == nil {
 		return nil
@@ -52,7 +52,7 @@ func (r *LocalRuntime) failedAttemptCost(ctx context.Context, failed streamResul
 	if failed.Serving != nil {
 		id, cfg = failed.Serving.ID, failed.Serving.Config
 	}
-	m, err := r.modelsStore.GetModel(ctx, id)
+	m, err := r.models.store.GetModel(ctx, id)
 	if err != nil {
 		m = nil
 	}

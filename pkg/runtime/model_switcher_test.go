@@ -124,7 +124,7 @@ func TestModelSupportsThinking(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			cfg := tt.cfg
-			assert.Equal(t, tt.want, r.modelSupportsThinking(t.Context(), &cfg))
+			assert.Equal(t, tt.want, r.models.modelSupportsThinking(t.Context(), &cfg))
 		})
 	}
 }
@@ -145,9 +145,10 @@ func TestCycleAgentThinkingLevel_Errors(t *testing.T) {
 		t.Parallel()
 		root := agent.New("root", "test")
 		r := &LocalRuntime{
-			team:             team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   team.New(team.WithAgents(root)),
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		_, err := r.CycleAgentThinkingLevel(t.Context(), "missing")
 		require.Error(t, err)
@@ -159,9 +160,10 @@ func TestCycleAgentThinkingLevel_Errors(t *testing.T) {
 		model := newConfigProvider(latest.ModelConfig{Provider: "openai", Model: "gpt-4o"})
 		root := agent.New("root", "test", agent.WithModel(model))
 		r := &LocalRuntime{
-			team:             team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   team.New(team.WithAgents(root)),
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		_, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.ErrorIs(t, err, ErrUnsupported)
@@ -191,7 +193,7 @@ func TestAgentThinkingLabel(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			a := agent.New("root", "test", agent.WithModel(newConfigProvider(tt.cfg)))
-			assert.Equal(t, tt.want, r.agentThinkingLabel(t.Context(), a))
+			assert.Equal(t, tt.want, r.models.agentThinkingLabel(t.Context(), a))
 		})
 	}
 }
@@ -203,11 +205,12 @@ func TestCycleAgentThinkingLevel_AdvancesAndOverrides(t *testing.T) {
 	root := agent.New("root", "test", agent.WithModel(model))
 	r := &LocalRuntime{
 		team: team.New(team.WithAgents(root)),
-		modelSwitcherCfg: &modelcatalog.Config{
+		models: modelSwitcher{cfg: &modelcatalog.Config{
 			ProviderRegistry: testProviderRegistry(),
 			EnvProvider:      environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
-		},
+		}},
 	}
+	r.models.init(r.modelSwitcherDeps())
 
 	// gpt-5 has no thinking budget configured → current is None, so the first
 	// cycle step lands on Minimal (the OpenAI cycle is none→minimal→…).
@@ -235,11 +238,12 @@ func TestSetAgentThinkingLevel(t *testing.T) {
 		root := agent.New("root", "test", agent.WithModel(newConfigProvider(cfg)))
 		r := &LocalRuntime{
 			team: team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider:      environment.NewMapEnvProvider(env),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 		return r, root
 	}
 
@@ -334,19 +338,20 @@ func TestSetAgentThinkingLevel_ConcurrentOverrideBetweenResolutionAndApply(t *te
 		root := agent.New("root", "test", agent.WithModel(modelA))
 		r := &LocalRuntime{
 			team: team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider: environment.NewMapEnvProvider(map[string]string{
 					"OPENAI_API_KEY":    "sk-test",
 					"ANTHROPIC_API_KEY": "sk-test",
 				}),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		// pick runs after the snapshot is resolved but before providers are
 		// re-created; a concurrent /model change landing here is exactly the
 		// race the bug exposed.
-		level, err := r.applyAgentThinkingLevel(t.Context(), "root", func(supported []effort.Level, _ effort.Level) (effort.Level, error) {
+		level, err := r.models.applyAgentThinkingLevel(t.Context(), "root", func(supported []effort.Level, _ effort.Level) (effort.Level, error) {
 			require.NotContains(t, supported, effort.Max, "resolution must see model A (gpt-5), which tops out at high")
 			root.SetModelOverride(modelB)
 			return effort.High, nil
@@ -375,13 +380,14 @@ func TestSetAgentThinkingLevel_ConcurrentOverrideBetweenResolutionAndApply(t *te
 
 		r := &LocalRuntime{
 			team: team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider:      environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
-		level, err := r.applyAgentThinkingLevel(t.Context(), "root", func(_ []effort.Level, _ effort.Level) (effort.Level, error) {
+		level, err := r.models.applyAgentThinkingLevel(t.Context(), "root", func(_ []effort.Level, _ effort.Level) (effort.Level, error) {
 			// Simulate a concurrent override reset (e.g. /model default) landing
 			// between resolution and provider recreation.
 			root.SetModelOverride()
@@ -402,14 +408,16 @@ func TestCurrentAgentThinkingLevels(t *testing.T) {
 	newThinkingRuntimeWithRouter := func(cfg latest.ModelConfig, env map[string]string) *LocalRuntime {
 		root := agent.New("root", "test", agent.WithModel(newConfigProvider(cfg)))
 		tm := team.New(team.WithAgents(root))
-		return &LocalRuntime{
+		r := &LocalRuntime{
 			team:   tm,
 			agents: newAgentRouter(tm, "root"),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider:      environment.NewMapEnvProvider(env),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
+		return r
 	}
 
 	t.Run("reasoning model returns its supported levels", func(t *testing.T) {
@@ -467,7 +475,9 @@ func TestCurrentAgentThinkingLevels(t *testing.T) {
 func newHarnessThinkingRuntime(cfg *latest.HarnessConfig) (*LocalRuntime, *agent.Agent) {
 	root := agent.New("root", "test", agent.WithHarness(cfg))
 	tm := team.New(team.WithAgents(root))
-	return &LocalRuntime{team: tm, agents: newAgentRouter(tm, "root"), modelSwitcherCfg: &modelcatalog.Config{}}, root
+	r := &LocalRuntime{team: tm, agents: newAgentRouter(tm, "root"), models: modelSwitcher{cfg: &modelcatalog.Config{}}}
+	r.models.init(r.modelSwitcherDeps())
+	return r, root
 }
 
 // A Claude Code harness agent has no models, but its effort reaches the CLI's
@@ -484,10 +494,11 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		// Read-only thinking labels do not require WithModelSwitcherConfig.
 		noSwitcherAgent := agent.New("a", "", agent.WithHarness(&latest.HarnessConfig{Type: "claude-code", Effort: "high"}))
 		noSwitcher := &LocalRuntime{team: team.New(team.WithAgents(noSwitcherAgent))}
-		assert.Equal(t, "high", noSwitcher.agentThinkingLabel(t.Context(), noSwitcherAgent))
+		noSwitcher.models.init(noSwitcher.modelSwitcherDeps())
+		assert.Equal(t, "high", noSwitcher.models.agentThinkingLabel(t.Context(), noSwitcherAgent))
 
 		assert.Equal(t, allEfforts, r.CurrentAgentThinkingLevels(t.Context()))
-		assert.Equal(t, "adaptive", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "adaptive", r.models.agentThinkingLabel(t.Context(), root))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.NoError(t, err)
@@ -496,13 +507,13 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, effort.Medium, level)
 		assert.Equal(t, "medium", root.Harness().Effort)
-		assert.Equal(t, "medium", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "medium", r.models.agentThinkingLabel(t.Context(), root))
 	})
 
 	t.Run("configured effort cycles from its level and wraps", func(t *testing.T) {
 		t.Parallel()
 		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "command-code", Effort: "max"})
-		assert.Equal(t, "max", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "max", r.models.agentThinkingLabel(t.Context(), root))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.NoError(t, err)
@@ -549,7 +560,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		assert.Equal(t, "high", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "high", r.models.agentThinkingLabel(t.Context(), root))
 		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High}, r.CurrentAgentThinkingLevels(t.Context()))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
@@ -574,15 +585,16 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 			tm := team.New(team.WithAgents(root))
 			factory := harness.Factory(func(*latest.HarnessConfig) (harness.Provider, error) { return tc.p, nil })
 			r := &LocalRuntime{
-				team:             tm,
-				agents:           newAgentRouter(tm, "root"),
-				modelSwitcherCfg: &modelcatalog.Config{},
-				harnessFactory:   &factory,
+				team:           tm,
+				agents:         newAgentRouter(tm, "root"),
+				models:         modelSwitcher{cfg: &modelcatalog.Config{}},
+				harnessFactory: &factory,
 			}
+			r.models.init(r.modelSwitcherDeps())
 
 			_, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 			require.ErrorIs(t, err, ErrUnsupported, tc.name)
-			assert.Empty(t, r.agentThinkingLabel(t.Context(), root), tc.name)
+			assert.Empty(t, r.models.agentThinkingLabel(t.Context(), root), tc.name)
 		}
 	})
 
@@ -615,7 +627,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		)
 		require.NoError(t, err)
 
-		assert.Empty(t, r.harnessThinkingLabel(t.Context(), root.Harness()))
+		assert.Empty(t, r.models.harnessThinkingLabel(t.Context(), root.Harness()))
 
 		var emitted []Event
 		r.EmitStartupInfo(t.Context(), session.New(), funcSink(func(ev Event) { emitted = append(emitted, ev) }))
@@ -946,7 +958,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		r, root := newHarnessThinkingRuntime(&latest.HarnessConfig{Type: "codex"})
 
 		assert.Equal(t, []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh}, r.CurrentAgentThinkingLevels(t.Context()))
-		assert.Equal(t, "adaptive", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "adaptive", r.models.agentThinkingLabel(t.Context(), root))
 
 		level, err := r.SetAgentThinkingLevel(t.Context(), "root", effort.XHigh)
 		require.NoError(t, err)
@@ -963,12 +975,12 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 
 		want := []effort.Level{effort.None, effort.Minimal, effort.Low, effort.Medium, effort.High, effort.XHigh, effort.Max}
 		assert.Equal(t, want, r.CurrentAgentThinkingLevels(t.Context()))
-		assert.Equal(t, "off", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "off", r.models.agentThinkingLabel(t.Context(), root))
 
 		level, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.NoError(t, err)
 		assert.Equal(t, effort.Minimal, level)
-		assert.Equal(t, "minimal", r.agentThinkingLabel(t.Context(), root))
+		assert.Equal(t, "minimal", r.models.agentThinkingLabel(t.Context(), root))
 	})
 
 	t.Run("harness without an effort flag is unsupported", func(t *testing.T) {
@@ -978,7 +990,7 @@ func TestHarnessAgentThinkingLevels(t *testing.T) {
 		_, err := r.CycleAgentThinkingLevel(t.Context(), "root")
 		require.ErrorIs(t, err, ErrUnsupported)
 		assert.Nil(t, r.CurrentAgentThinkingLevels(t.Context()))
-		assert.Empty(t, r.agentThinkingLabel(t.Context(), root))
+		assert.Empty(t, r.models.agentThinkingLabel(t.Context(), root))
 	})
 }
 
@@ -998,11 +1010,12 @@ func TestSetAgentThinkingLevel_NoneSurvivesOnGPT56(t *testing.T) {
 		root := agent.New("root", "test", agent.WithModel(model))
 		r := &LocalRuntime{
 			team: team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider:      environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		level, err := r.SetAgentThinkingLevel(t.Context(), "root", effort.None)
 		require.NoError(t, err)
@@ -1021,11 +1034,12 @@ func TestSetAgentThinkingLevel_NoneSurvivesOnGPT56(t *testing.T) {
 		root := agent.New("root", "test", agent.WithModel(model))
 		r := &LocalRuntime{
 			team: team.New(team.WithAgents(root)),
-			modelSwitcherCfg: &modelcatalog.Config{
+			models: modelSwitcher{cfg: &modelcatalog.Config{
 				ProviderRegistry: testProviderRegistry(),
 				EnvProvider:      environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
-			},
+			}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		level, err := r.SetAgentThinkingLevel(t.Context(), "root", effort.None)
 		require.NoError(t, err)
@@ -1102,11 +1116,12 @@ func TestCycleAgentThinkingLevel_PerModelTopTier(t *testing.T) {
 			root := agent.New("root", "test", agent.WithModel(model))
 			r := &LocalRuntime{
 				team: team.New(team.WithAgents(root)),
-				modelSwitcherCfg: &modelcatalog.Config{
+				models: modelSwitcher{cfg: &modelcatalog.Config{
 					ProviderRegistry: testProviderRegistry(),
 					EnvProvider:      environment.NewMapEnvProvider(map[string]string{"ANTHROPIC_API_KEY": "sk-test"}),
-				},
+				}},
 			}
+			r.models.init(r.modelSwitcherDeps())
 
 			// Walk one full cycle starting from None and record every level.
 			var got []effort.Level
@@ -1158,11 +1173,12 @@ func TestCycleAgentThinkingLevel_Gemini4(t *testing.T) {
 			root := agent.New("root", "test", agent.WithModel(model))
 			r := &LocalRuntime{
 				team: team.New(team.WithAgents(root)),
-				modelSwitcherCfg: &modelcatalog.Config{
+				models: modelSwitcher{cfg: &modelcatalog.Config{
 					ProviderRegistry: testProviderRegistry(),
 					EnvProvider:      environment.NewMapEnvProvider(map[string]string{"GOOGLE_API_KEY": "test-key"}),
-				},
+				}},
 			}
+			r.models.init(r.modelSwitcherDeps())
 
 			var got []effort.Level
 			for range tt.wantCycle {
@@ -1188,11 +1204,12 @@ func TestCycleAgentThinkingLevel_VercelQualifiedGPT56(t *testing.T) {
 	root := agent.New("root", "test", agent.WithModel(model))
 	r := &LocalRuntime{
 		team: team.New(team.WithAgents(root)),
-		modelSwitcherCfg: &modelcatalog.Config{
+		models: modelSwitcher{cfg: &modelcatalog.Config{
 			ProviderRegistry: testProviderRegistry(),
 			EnvProvider:      environment.NewMapEnvProvider(map[string]string{"AI_GATEWAY_API_KEY": "vck-test"}),
-		},
+		}},
 	}
+	r.models.init(r.modelSwitcherDeps())
 
 	wantCycle := []effort.Level{effort.Low, effort.Medium, effort.High, effort.XHigh, effort.Max, effort.None}
 	var got []effort.Level
@@ -1215,11 +1232,12 @@ func TestSetAgentThinkingLevel_VercelQualifiedGPT56Max(t *testing.T) {
 	root := agent.New("root", "test", agent.WithModel(model))
 	r := &LocalRuntime{
 		team: team.New(team.WithAgents(root)),
-		modelSwitcherCfg: &modelcatalog.Config{
+		models: modelSwitcher{cfg: &modelcatalog.Config{
 			ProviderRegistry: testProviderRegistry(),
 			EnvProvider:      environment.NewMapEnvProvider(map[string]string{"AI_GATEWAY_API_KEY": "vck-test"}),
-		},
+		}},
 	}
+	r.models.init(r.modelSwitcherDeps())
 
 	level, err := r.SetAgentThinkingLevel(t.Context(), "root", effort.Max)
 	require.NoError(t, err)
@@ -1302,16 +1320,16 @@ func TestResolveModelRef_RejectsAlloyConfig(t *testing.T) {
 	t.Parallel()
 
 	r := &LocalRuntime{
-		modelSwitcherCfg: &modelcatalog.Config{
+		models: modelSwitcher{cfg: &modelcatalog.Config{
 			ProviderRegistry: testProviderRegistry(),
 			Models: map[string]latest.ModelConfig{
 				// Alloy config: no provider, comma-separated models
 				"alloy_model": {Model: "openai/gpt-4o,anthropic/claude-sonnet-4-0"},
 			},
-		},
+		}},
 	}
 
-	_, err := r.resolveModelRef(t.Context(), "alloy_model")
+	_, err := r.models.resolveModelRef(t.Context(), "alloy_model")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "alloy")
 }
@@ -1321,7 +1339,7 @@ func TestResolveModelRef_NilConfig(t *testing.T) {
 
 	r := &LocalRuntime{}
 
-	_, err := r.resolveModelRef(t.Context(), "openai/gpt-4o")
+	_, err := r.models.resolveModelRef(t.Context(), "openai/gpt-4o")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not configured")
 }
@@ -1330,10 +1348,10 @@ func TestResolveModelRef_InvalidFormat(t *testing.T) {
 	t.Parallel()
 
 	r := &LocalRuntime{
-		modelSwitcherCfg: &modelcatalog.Config{
+		models: modelSwitcher{cfg: &modelcatalog.Config{
 			ProviderRegistry: testProviderRegistry(),
 			Models:           map[string]latest.ModelConfig{},
-		},
+		}},
 	}
 
 	tests := []struct {
@@ -1348,7 +1366,7 @@ func TestResolveModelRef_InvalidFormat(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			_, err := r.resolveModelRef(t.Context(), tt.modelRef)
+			_, err := r.models.resolveModelRef(t.Context(), tt.modelRef)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), "invalid model reference")
 		})
@@ -1498,7 +1516,8 @@ func TestAgentThinkingConfigurationIsLocalAndConservative(t *testing.T) {
 			for _, model := range models {
 				agent.WithModel(model)(a)
 			}
-			r := &LocalRuntime{team: team.New(team.WithAgents(a)), modelSwitcherCfg: &modelcatalog.Config{}}
+			r := &LocalRuntime{team: team.New(team.WithAgents(a)), models: modelSwitcher{cfg: &modelcatalog.Config{}}}
+			r.models.init(r.modelSwitcherDeps())
 			levels, current := r.AgentThinkingConfiguration("root")
 			assert.Equal(t, tc.want, len(levels) > 0)
 			if tc.want {
@@ -1506,6 +1525,184 @@ func TestAgentThinkingConfigurationIsLocalAndConservative(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestNewLocalRuntime_CustomOptModelAPIs(t *testing.T) {
+	t.Parallel()
+
+	root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "openai/gpt-4o"}))
+	root.SetModelOverride(&mockProvider{id: "anthropic/claude-sonnet-4-0"})
+	require.True(t, root.HasModelOverride())
+
+	tm := team.New(team.WithAgents(root))
+
+	now := time.Unix(1_700_000_000, 0)
+	clockA := time.Unix(1_800_000_000, 0)
+	var optErr error
+	var optChoices []modelcatalog.ModelChoice
+	customOpt := func(r *LocalRuntime) {
+		r.models.dmrModelLister = nil
+		optErr = r.SetAgentModel(t.Context(), "root", "")
+		optChoices = r.AvailableModels(t.Context())
+	}
+
+	rt, err := NewLocalRuntime(
+		t.Context(),
+		tm,
+		WithModelStore(modelsdev.NewDatabaseStore(&modelsdev.Database{})),
+		WithModelSwitcherConfig(&modelcatalog.Config{
+			Models: map[string]latest.ModelConfig{
+				"default": {Provider: "openai", Model: "gpt-4o"},
+			},
+			AgentDefaultModels: map[string]string{
+				"root": "default",
+			},
+			EnvProvider: environment.NewMapEnvProvider(nil),
+		}),
+		WithClock(func() time.Time { return clockA }),
+		customOpt,
+		WithClock(func() time.Time { return now }),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+	require.NoError(t, optErr, "custom Opt calling SetAgentModel must succeed")
+	assert.False(t, root.HasModelOverride(), "override must be cleared by SetAgentModel inside custom Opt")
+	require.NotEmpty(t, optChoices)
+	assert.True(t, optChoices[0].IsDefault, "AvailableModels inside custom Opt must resolve the active agent's default")
+	assert.Equal(t, clockA, rt.models.catalog().Now(), "catalog created during Opt must retain the clock active at creation")
+
+	// Verify WithClock registered after modelSwitcher init is observed by discoveredContextLimit.
+	calls := 0
+	p := newContextProvider("http://local/engines/v1", func(context.Context) (int64, error) {
+		calls++
+		return 8192, nil
+	})
+	assert.Equal(t, int64(8192), rt.models.discoveredContextLimit(t.Context(), p))
+	assert.Equal(t, 1, calls)
+	now = now.Add(time.Minute)
+	assert.Equal(t, int64(8192), rt.models.discoveredContextLimit(t.Context(), p))
+	assert.Equal(t, 2, calls, "WithClock must drive discoveredContextLimit cache expiry")
+}
+
+func TestNewLocalRuntime_CustomOptAvailableModelsWithoutExplicitStore(t *testing.T) {
+	t.Parallel()
+
+	newCfg := func(store ModelStore) *modelcatalog.Config {
+		return &modelcatalog.Config{
+			Models: map[string]latest.ModelConfig{
+				"default": {Provider: "openai", Model: "gpt-4o"},
+			},
+			AgentDefaultModels: map[string]string{
+				"root": "default",
+			},
+			ModelsStore: store,
+			EnvProvider: environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "sk-test"}),
+		}
+	}
+
+	t.Run("config-provided store", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "openai/gpt-4o"}))
+		tm := team.New(team.WithAgents(root))
+		cfgStore := modelsdev.NewDatabaseStore(&modelsdev.Database{
+			Providers: map[string]modelsdev.Provider{
+				"openai": {Models: map[string]modelsdev.Model{"gpt-4o-mini": {Name: "GPT-4o mini", Modalities: modelsdev.Modalities{Output: []string{"text"}}}}},
+			},
+		})
+
+		var optChoices []modelcatalog.ModelChoice
+		rt, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithModelSwitcherConfig(newCfg(cfgStore)),
+			func(r *LocalRuntime) {
+				r.models.dmrModelLister = nil
+				optChoices = r.AvailableModels(t.Context())
+			},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		require.NotEmpty(t, optChoices)
+		assert.True(t, optChoices[0].IsDefault)
+		assert.True(t, slices.ContainsFunc(optChoices, func(c modelcatalog.ModelChoice) bool {
+			return c.Ref == "openai/gpt-4o-mini"
+		}), "AvailableModels in Opt must read catalog choices from Config.ModelsStore")
+		assert.Same(t, cfgStore, rt.models.store)
+		assert.Same(t, cfgStore, rt.models.catalog().Store)
+	})
+
+	t.Run("lazy fallback store", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "openai/gpt-4o"}))
+		tm := team.New(team.WithAgents(root))
+		fallbackDB := &modelsdev.Database{
+			Providers: map[string]modelsdev.Provider{
+				"openai": {Models: map[string]modelsdev.Model{"gpt-4o-mini": {Name: "GPT-4o mini", Modalities: modelsdev.Modalities{Output: []string{"text"}}}}},
+			},
+		}
+
+		expiredCtx, cancel := context.WithDeadline(t.Context(), time.Unix(0, 0))
+		defer cancel()
+
+		var optChoices []modelcatalog.ModelChoice
+		rt, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithModelsDevFallback(func() *modelsdev.Database { return fallbackDB }),
+			WithModelSwitcherConfig(newCfg(nil)),
+			func(r *LocalRuntime) {
+				r.models.dmrModelLister = nil
+				optChoices = r.AvailableModels(expiredCtx)
+			},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		require.NotEmpty(t, optChoices)
+		assert.True(t, optChoices[0].IsDefault)
+		assert.True(t, slices.ContainsFunc(optChoices, func(c modelcatalog.ModelChoice) bool {
+			return c.Ref == "openai/gpt-4o-mini"
+		}), "AvailableModels in Opt must read catalog choices from lazy fallback store")
+		assert.IsType(t, &lazyModelStore{}, rt.models.store)
+		assert.Same(t, rt.models.store, rt.models.catalog().Store)
+	})
+
+	t.Run("explicit WithModelStore after Opt preserves precedence", func(t *testing.T) {
+		t.Parallel()
+		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "openai/gpt-4o"}))
+		tm := team.New(team.WithAgents(root))
+		cfgStore := modelsdev.NewDatabaseStore(&modelsdev.Database{})
+		explicitStore := modelsdev.NewDatabaseStore(&modelsdev.Database{
+			Providers: map[string]modelsdev.Provider{
+				"openai": {Models: map[string]modelsdev.Model{"gpt-4o-mini": {Name: "GPT-4o mini", Modalities: modelsdev.Modalities{Output: []string{"text"}}}}},
+			},
+		})
+
+		var optChoices []modelcatalog.ModelChoice
+		rt, err := NewLocalRuntime(
+			t.Context(),
+			tm,
+			WithModelSwitcherConfig(newCfg(cfgStore)),
+			func(r *LocalRuntime) {
+				r.models.dmrModelLister = nil
+				optChoices = r.AvailableModels(t.Context())
+			},
+			WithModelStore(explicitStore),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		require.NotEmpty(t, optChoices)
+		assert.Same(t, explicitStore, rt.models.store)
+		assert.Same(t, explicitStore, rt.models.catalog().Store)
+
+		postChoices := rt.AvailableModels(t.Context())
+		assert.True(t, slices.ContainsFunc(postChoices, func(c modelcatalog.ModelChoice) bool {
+			return c.Ref == "openai/gpt-4o-mini"
+		}), "AvailableModels after construction must use the explicit WithModelStore")
+	})
 }
 
 type stubPlainHarnessProvider struct{}

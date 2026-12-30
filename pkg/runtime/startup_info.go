@@ -191,7 +191,7 @@ func (r *LocalRuntime) refreshPendingHarnesses(ctx context.Context, pending []*l
 			if ctx.Err() != nil {
 				return
 			}
-			if caps, err := r.harnessThinkingLevels(lookupCtx, cfg); err == nil && len(caps.Levels) > 0 {
+			if caps, err := r.models.harnessThinkingLevels(lookupCtx, cfg); err == nil && len(caps.Levels) > 0 {
 				resolved = true
 			}
 		}

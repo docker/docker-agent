@@ -22,9 +22,10 @@ func TestWithAgentModel(t *testing.T) {
 		t.Parallel()
 		tm := team.New(team.WithAgents(agent.New("root", "test")))
 		r := &LocalRuntime{
-			team:             tm,
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   tm,
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		restore, err := r.WithAgentModel(t.Context(), "missing", "openai/gpt-4o")
 		require.Error(t, err)
@@ -51,9 +52,10 @@ func TestWithAgentModel(t *testing.T) {
 		root := agent.New("root", "test")
 		tm := team.New(team.WithAgents(root))
 		r := &LocalRuntime{
-			team:             tm,
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   tm,
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		// "invalid" has no slash → not an inline spec, and no named config
 		// matches → SetAgentModel returns an error.
@@ -75,9 +77,10 @@ func TestWithAgentModel(t *testing.T) {
 
 		tm := team.New(team.WithAgents(root))
 		r := &LocalRuntime{
-			team:             tm,
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   tm,
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		// Empty modelRef clears the override (handled inside SetAgentModel
 		// without requiring any provider resolution).
@@ -103,9 +106,10 @@ func TestWithAgentModel(t *testing.T) {
 
 		tm := team.New(team.WithAgents(root))
 		r := &LocalRuntime{
-			team:             tm,
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   tm,
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		restore, err := r.WithAgentModel(t.Context(), "root", "")
 		require.NoError(t, err)
@@ -126,9 +130,10 @@ func TestWithAgentModel(t *testing.T) {
 		root := agent.New("root", "test", agent.WithModel(&mockProvider{id: "default/model"}))
 		tm := team.New(team.WithAgents(root))
 		r := &LocalRuntime{
-			team:             tm,
-			modelSwitcherCfg: &modelcatalog.Config{},
+			team:   tm,
+			models: modelSwitcher{cfg: &modelcatalog.Config{}},
 		}
+		r.models.init(r.modelSwitcherDeps())
 
 		// Apply: clears any override (none was set).
 		restore, err := r.WithAgentModel(t.Context(), "root", "")
