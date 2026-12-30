@@ -92,6 +92,7 @@ type lspHandler struct {
 	fileTypes  []string // Empty = all files
 
 	shutdownTimeout time.Duration
+	stderrLogger    *slog.Logger
 
 	// State tracking
 	diagnosticsMu      sync.RWMutex
@@ -1655,7 +1656,7 @@ func (h *lspHandler) readNotifications(ctx context.Context, stderrBuf *concurren
 		case <-ticker.C:
 		}
 		if content := stderrBuf.Drain(); content != "" {
-			slog.DebugContext(ctx, "LSP stderr", "content", content)
+			cmp.Or(h.stderrLogger, slog.Default()).DebugContext(ctx, "LSP stderr", "content", content)
 		}
 	}
 }

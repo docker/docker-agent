@@ -75,6 +75,7 @@ func newThrottledStartable(inner tools.ToolSet) *tools.StartableToolSet {
 // backoff window the underlying Start is not invoked again; once the
 // window expires the next attempt runs.
 func TestStartableToolSet_RetryableFailureBacksOff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(retryableErr())
@@ -104,6 +105,7 @@ func TestStartableToolSet_RetryableFailureBacksOff(t *testing.T) {
 // successful TryStart resets all backoff state so the next failure starts a
 // fresh (base-delay) window rather than a longer accumulated one.
 func TestStartableToolSet_SuccessfulStartClearsBackoff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(retryableErr())
@@ -180,6 +182,7 @@ func TestStartableToolSet_NoBackoffOnContextCancellation(t *testing.T) {
 // TestStartableToolSet_RateLimitBacksOff verifies that HTTP 429 (rate
 // limit) — the primary storm signal from issue #4060 — triggers the gate.
 func TestStartableToolSet_RateLimitBacksOff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(rateLimitErr())
@@ -200,6 +203,7 @@ func TestStartableToolSet_RateLimitBacksOff(t *testing.T) {
 // TestStartableToolSet_StopClearsBackoff verifies that an explicit Stop
 // resets the backoff window so the next TryStart runs immediately.
 func TestStartableToolSet_StopClearsBackoff(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(retryableErr())
@@ -427,6 +431,7 @@ func TestStartableToolSet_PlainTextStatusShapeDoesNotArmGate(t *testing.T) {
 // delay. A partial start whose cause IS retryable instead arms the gate —
 // see TestStartableToolSet_RetryablePartialStartArmsBackoffGate.
 func TestStartableToolSet_NonRetryablePartialStartClearsBackoffGate(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &partialGateClearToolSet{}
 
@@ -463,6 +468,7 @@ func TestStartableToolSet_NonRetryablePartialStartClearsBackoffGate(t *testing.T
 // listing. Without this, a degraded code-mode composite retries its failed
 // inner subset (e.g. a RAG toolset hitting 429s) unpaced on every turn.
 func TestStartableToolSet_RetryablePartialStartArmsBackoffGate(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &partialGateClearToolSet{}
 		inner.setErr(tools.NewPartialStartError(rateLimitErr()))
@@ -497,6 +503,7 @@ func TestStartableToolSet_RetryablePartialStartArmsBackoffGate(t *testing.T) {
 // mirroring the ALL-causes semantics IsAuthorizationRequired already uses
 // for AuthOnly.
 func TestStartableToolSet_MixedAuthPartialStartArmsBackoffGate(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		authErr := &tools.AuthorizationRequiredError{URL: "https://example.test/mcp"}
 		inner := &partialGateClearToolSet{}
@@ -801,6 +808,7 @@ func TestStartableToolSet_RetryAfterCapAtMax(t *testing.T) {
 // TestStartBackoffRetryable_ErrServerUnavailable verifies that a missing binary
 // (ErrServerUnavailable) does NOT arm the gate — it fails promptly every turn.
 func TestStartBackoffRetryable_ErrServerUnavailable(t *testing.T) {
+	t.Parallel()
 	inner := &startErrToolSet{}
 	inner.setErr(fmt.Errorf("%w: no such file or directory", lifecycle.ErrServerUnavailable))
 	s := newThrottledStartable(inner)
@@ -816,6 +824,7 @@ func TestStartBackoffRetryable_ErrServerUnavailable(t *testing.T) {
 // TestStartBackoffRetryable_ErrTransport verifies that a network-level failure
 // (connection refused, no such host) does NOT arm the gate.
 func TestStartBackoffRetryable_ErrTransport(t *testing.T) {
+	t.Parallel()
 	inner := &startErrToolSet{}
 	inner.setErr(fmt.Errorf("%w: connection refused", lifecycle.ErrTransport))
 	s := newThrottledStartable(inner)
@@ -830,6 +839,7 @@ func TestStartBackoffRetryable_ErrTransport(t *testing.T) {
 // TestStartBackoffRetryable_ErrAuthRequired verifies that a permanent auth
 // failure (OAuth required / invalid token) does NOT arm the gate.
 func TestStartBackoffRetryable_ErrAuthRequired(t *testing.T) {
+	t.Parallel()
 	inner := &startErrToolSet{}
 	inner.setErr(fmt.Errorf("%w: token expired", lifecycle.ErrAuthRequired))
 	s := newThrottledStartable(inner)
@@ -845,6 +855,7 @@ func TestStartBackoffRetryable_ErrAuthRequired(t *testing.T) {
 // 4xx HTTP error (client error, not a rate-limit) wraps as *StatusError but
 // does not arm the gate.
 func TestStartBackoffRetryable_4xxStatusDoesNotArm(t *testing.T) {
+	t.Parallel()
 	inner := &startErrToolSet{}
 	inner.setErr(&modelerrors.StatusError{StatusCode: 400, Err: errors.New("bad request")})
 	s := newThrottledStartable(inner)
@@ -861,6 +872,7 @@ func TestStartBackoffRetryable_4xxStatusDoesNotArm(t *testing.T) {
 // NOT arm the gate: it is the supervisor's own restart policy's job, not
 // this gate's.
 func TestStartBackoffRetryable_ErrServerCrashed(t *testing.T) {
+	t.Parallel()
 	inner := &startErrToolSet{}
 	inner.setErr(fmt.Errorf("%w: exit status 1", lifecycle.ErrServerCrashed))
 	s := newThrottledStartable(inner)
@@ -878,6 +890,7 @@ func TestStartBackoffRetryable_ErrServerCrashed(t *testing.T) {
 // loop is underway — arms the gate exactly like a retryable HTTP status,
 // via TryStart end-to-end.
 func TestStartBackoffRetryable_ErrCrashLooping(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &startErrToolSet{}
 		inner.setErr(fmt.Errorf("%w: %w", lifecycle.ErrCrashLooping, lifecycle.ErrServerCrashed))

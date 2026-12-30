@@ -559,6 +559,7 @@ func TestScriptToolSetWorkspace(t *testing.T) {
 		{"absolute", t.TempDir(), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			want := tc.want
 			if want == "" {
 				want = tc.override
