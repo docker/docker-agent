@@ -14,6 +14,7 @@ import (
 )
 
 func TestLockLinkUnsupported(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		err  error
@@ -30,6 +31,7 @@ func TestLockLinkUnsupported(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			require.Equal(t, tt.want, isLockLinkUnsupported(tt.err))
 		})
 	}
@@ -44,6 +46,7 @@ func stubUnsupportedLockLinks(t *testing.T, linkErr error) {
 	t.Cleanup(func() { linkLockFile = previous })
 }
 
+// Sequential: mutates package-level linkLockFile hook.
 func TestFirstInitLinkUnsupportedFailsClosed(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -81,6 +84,7 @@ func TestFirstInitLinkUnsupportedFailsClosed(t *testing.T) {
 	}
 }
 
+// Sequential: mutates package-level linkLockFile hook.
 func TestFirstInitLinkUnsupportedRemovedLiveSentinel(t *testing.T) {
 	dir := t.TempDir()
 	lockPath := filepath.Join(dir, lockFile)
@@ -113,6 +117,7 @@ func TestFirstInitLinkUnsupportedRemovedLiveSentinel(t *testing.T) {
 }
 
 func TestFirstInitCandidateCleanupIgnoresRemoveFailure(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	temp := filepath.Join(dir, lockFile+".tmp.test")
 	candidate, err := createLockFile(temp)
@@ -129,6 +134,7 @@ func TestFirstInitCandidateCleanupIgnoresRemoveFailure(t *testing.T) {
 }
 
 func TestFirstInitPublishedSentinelSharesCandidateFlock(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	held, created, err := createLockSentinel(dir)
 	require.NoError(t, err)
@@ -150,6 +156,7 @@ func TestFirstInitPublishedSentinelSharesCandidateFlock(t *testing.T) {
 }
 
 func TestFirstInitIgnoresStrayLockCandidate(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	stray := filepath.Join(dir, lockFile+".tmp.0123456789abcdef")
 	require.NoError(t, os.WriteFile(stray, []byte("fake stale candidate"), 0o600))
@@ -164,6 +171,7 @@ func TestFirstInitIgnoresStrayLockCandidate(t *testing.T) {
 }
 
 func TestAcquireLockFailsAfterSentinelRemoved(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, lockFile)
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
@@ -181,6 +189,7 @@ func TestAcquireLockFailsAfterSentinelRemoved(t *testing.T) {
 }
 
 func TestNewStaleFirstInitDoesNotRecreateOrOpen(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, dbFile)
 	lockPath := filepath.Join(dir, lockFile)
@@ -201,6 +210,7 @@ func TestNewStaleFirstInitDoesNotRecreateOrOpen(t *testing.T) {
 }
 
 func TestNewConcurrentFirstInitSentinelInUse(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	held, created, err := createLockSentinel(dir)
 	require.NoError(t, err)
@@ -215,6 +225,7 @@ func TestNewConcurrentFirstInitSentinelInUse(t *testing.T) {
 }
 
 func TestNewRejectsAfterSentinelRemoved(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	first, err := New(t.Context(), dir)
 	require.NoError(t, err)

@@ -4,14 +4,19 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2aclient"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
 	"github.com/a2aproject/a2a-go/v2/a2asrv/eventqueue"
+	"github.com/labstack/echo/v4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genai"
@@ -157,30 +162,36 @@ func TestApprovalRegistry_RunContextKeepsValuesAndServerLifetime(t *testing.T) {
 func TestApprovalRegistry_CloseWaitsForRuntimes(t *testing.T) {
 	t.Parallel()
 
-	reg := newApprovalRegistry(t.Context(), true)
-	src := make(chan runtime.Event)
-	out := reg.track(src)
-	go func() {
-		for range out {
-		}
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		reg := newApprovalRegistry(t.Context(), true)
+		src := make(chan runtime.Event)
+		closeSrc := sync.OnceFunc(func() { close(src) })
+		t.Cleanup(closeSrc)
+		out := reg.track(src)
+		go func() {
+			for range out {
+			}
+		}()
 
-	closed := make(chan struct{})
-	go func() {
-		reg.close()
-		close(closed)
-	}()
-	select {
-	case <-closed:
-		t.Fatal("close returned while a runtime was still streaming")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(src)
-	select {
-	case <-closed:
-	case <-time.After(5 * time.Second):
-		t.Fatal("close did not return after the runtime stopped")
-	}
+		closed := make(chan struct{})
+		go func() {
+			reg.close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Fatal("close returned while a runtime was still streaming")
+		default:
+		}
+		closeSrc()
+		synctest.Wait()
+		select {
+		case <-closed:
+		default:
+			t.Fatal("close did not return after the runtime stopped")
+		}
+	})
 }
 
 // A run that parks after shutdown released the registry is abandoned, not leaked.
@@ -294,6 +305,38 @@ func approvalCanaryTool(executions *atomic.Int32) tools.Tool {
 			return tools.ResultSuccess("done"), nil
 		},
 	}
+}
+
+type echoRoundTripper struct {
+	e *echo.Echo
+}
+
+func (rt echoRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Host == "" {
+		req.Host = req.URL.Host
+	}
+	rec := httptest.NewRecorder()
+	rt.e.ServeHTTP(rec, req)
+	return rec.Result(), nil
+}
+
+// newInProcessApprovalClient builds an A2A client wired directly to Echo's
+// ServeHTTP without TCP sockets, so tests can run inside testing/synctest.
+func newInProcessApprovalClient(t *testing.T, ctx context.Context, tm *team.Team, store session.Store, opts RunOptions) *a2aclient.Client {
+	t.Helper()
+	return newInProcessApprovalClientWith(t, ctx, tm, store, newTestTaskDeps(t), opts)
+}
+
+func newInProcessApprovalClientWith(t *testing.T, ctx context.Context, tm *team.Team, store session.Store, deps taskDeps, opts RunOptions) *a2aclient.Client {
+	t.Helper()
+	e, err := newServer(ctx, tm, "test.yaml", "root", store, deps,
+		servesafety.Resolved{Policy: session.SafetyPolicyStrict}, testWorkspaceRoot, "127.0.0.1:0", opts)
+	require.NoError(t, err)
+	client, err := a2aclient.NewFromEndpoints(ctx, []*a2a.AgentInterface{
+		a2a.NewAgentInterface("http://127.0.0.1/invoke", a2a.TransportProtocolJSONRPC),
+	}, a2aclient.WithJSONRPCTransport(&http.Client{Transport: echoRoundTripper{e: e}}))
+	require.NoError(t, err)
+	return client
 }
 
 func startToolApprovalServer(t *testing.T, tm *team.Team, store session.Store, toolApproval bool) *a2aclient.Client {
