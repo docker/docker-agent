@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -20,13 +19,13 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -102,9 +101,7 @@ func TestServer_TitleLifecycleRefinementKeepReplayAndManualSupersession(t *testi
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "titles.db"))
-	require.NoError(t, err)
-	defer store.Close()
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New()
 	require.NoError(t, store.AddSession(ctx, sess))

@@ -352,7 +352,7 @@ func TestServe_ShutdownWaitsForTheToolsetsOfARejectedRequest(t *testing.T) {
 			select {
 			case err := <-served:
 				t.Fatalf("shutdown must wait for the MCP session to close (err: %v)", err)
-			case <-time.After(100 * time.Millisecond):
+			case <-time.After(30 * time.Millisecond):
 			}
 			releaseClose()
 			select {

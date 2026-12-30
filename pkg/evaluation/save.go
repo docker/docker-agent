@@ -39,7 +39,14 @@ func SaveRunSessions(ctx context.Context, run *EvalRun, outputDir string) (strin
 		}
 	}()
 
-	// Save each result's session to the database
+	if err := saveRunSessionsToStore(ctx, run, store); err != nil {
+		return "", err
+	}
+
+	return dbPath, nil
+}
+
+func saveRunSessionsToStore(ctx context.Context, run *EvalRun, store session.Store) error {
 	for i := range run.Results {
 		result := &run.Results[i]
 		if result.Session == nil {
@@ -47,11 +54,11 @@ func SaveRunSessions(ctx context.Context, run *EvalRun, outputDir string) (strin
 		}
 
 		if err := store.AddSession(ctx, result.Session); err != nil {
-			return "", fmt.Errorf("saving session for %q: %w", result.Title, err)
+			return fmt.Errorf("saving session for %q: %w", result.Title, err)
 		}
 	}
 
-	return dbPath, nil
+	return nil
 }
 
 // SessionFromEvents reconstructs a session from raw container output events.

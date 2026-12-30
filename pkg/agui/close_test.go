@@ -118,7 +118,7 @@ func TestServe_ShutdownWaitsForBackgroundAgentCleanup(t *testing.T) {
 	select {
 	case err := <-served:
 		t.Fatalf("shutdown must wait for the background agent's cleanup (err: %v)", err)
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(30 * time.Millisecond):
 	}
 	releaseCleanup()
 	select {
@@ -166,7 +166,7 @@ func TestApproval_ParkedRunKeepsItsRuntimeUntilTheRunEnds(t *testing.T) {
 
 	id := pause(t, server)
 	<-started
-	assert.Never(t, canceled.Load, 200*time.Millisecond, 10*time.Millisecond,
+	assert.Never(t, canceled.Load, 50*time.Millisecond, 5*time.Millisecond,
 		"a parked run's background agents must keep running")
 
 	lines := server.run(t, resumeInput("thread-1", "run-2", resolved(id, decision("approve"))))

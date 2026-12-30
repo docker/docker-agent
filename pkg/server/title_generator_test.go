@@ -7,6 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -39,21 +41,25 @@ agents:
 `
 
 func TestRuntimeForSession_TitleGeneratorKeepsImageOutputModels(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "dummy")
+	t.Parallel()
 	ctx := t.Context()
 
+	rc := &config.RuntimeConfig{
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "dummy"}),
+	}
 	sources := config.Sources{
 		"image-only.yaml": config.NewBytesSource("image-only.yaml", []byte(imageOnlyTitleConfig)),
 		"mixed.yaml":      config.NewBytesSource("mixed.yaml", []byte(mixedTitleConfig)),
 	}
 	store := session.NewInMemorySessionStore()
-	sm := NewSessionManager(ctx, sources, store, 0, &config.RuntimeConfig{})
+	sm := NewSessionManager(ctx, sources, store, 0, rc)
 
 	t.Run("image-output candidates retain title generation", func(t *testing.T) {
 		sess := session.New()
 		require.NoError(t, store.AddSession(ctx, sess))
 
-		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "image-only.yaml", "", &config.RuntimeConfig{})
+		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "image-only.yaml", "", rc)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = run.Close() })
 
@@ -64,7 +70,7 @@ func TestRuntimeForSession_TitleGeneratorKeepsImageOutputModels(t *testing.T) {
 		sess := session.New()
 		require.NoError(t, store.AddSession(ctx, sess))
 
-		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "mixed.yaml", "", &config.RuntimeConfig{})
+		run, titleGen, _, err := sm.runtimeForSession(ctx, sess, "mixed.yaml", "", rc)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = run.Close() })
 

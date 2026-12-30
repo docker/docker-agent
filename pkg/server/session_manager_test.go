@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,6 +29,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	modelprovider "github.com/docker/docker-agent/pkg/model/provider"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/model/provider/options"
@@ -38,7 +38,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/runtime/remote"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/sessiontitle"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -931,9 +930,7 @@ func (store *forkTitleStore) GetSessions(ctx context.Context) ([]*session.Sessio
 func TestForkSession_SiblingTitles(t *testing.T) {
 	t.Parallel()
 
-	db, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = db.Close() })
+	db := sqlitestoretest.OpenMemory(t)
 
 	for _, tc := range []struct {
 		name          string
@@ -1268,10 +1265,7 @@ func TestUpdateSessionPermissionsUsesActiveSession(t *testing.T) {
 			name: "sqlite",
 			new: func(t *testing.T) session.Store {
 				t.Helper()
-				store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = store.Close() })
-				return store
+				return sqlitestoretest.OpenMemory(t)
 			},
 		},
 	}
@@ -1366,9 +1360,7 @@ func TestAddMessage_AttachedSessionPreservesIDLessAppendWithoutDuplication(t *te
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("first"))
 	require.NoError(t, store.AddSession(ctx, sess))
@@ -1413,9 +1405,7 @@ func TestAddMessage_AttachedSessionPreservesRepeatedMessageID(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("first"))
 	require.NoError(t, store.AddSession(ctx, sess))
@@ -1447,9 +1437,7 @@ func TestAddMessage_SQLitePersistedToolResultCappedOnReload(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sess := session.New(session.WithUserMessage("run big-tool"))
 	sess.AddMessage(session.NewAgentMessage("root", &chat.Message{

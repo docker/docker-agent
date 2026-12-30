@@ -11,7 +11,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -26,11 +25,11 @@ import (
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/environment"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 )
@@ -190,51 +189,21 @@ func listen(t *testing.T) net.Listener {
 	return ln
 }
 
-var sqliteTemplateCache struct {
-	once sync.Once
-	data []byte
-	err  error
-}
-
-// sqliteTemplate runs sqlitestore migrations once per test process and caches
-// the resulting database bytes so per-test stores skip repeated migration fsyncs.
-func sqliteTemplate(t *testing.T) []byte {
-	t.Helper()
-
-	sqliteTemplateCache.once.Do(func() {
-		dbPath := filepath.Join(t.TempDir(), "session.db")
-		store, err := sqlitestore.New(context.WithoutCancel(t.Context()), dbPath)
-		if err != nil {
-			sqliteTemplateCache.err = err
-			return
-		}
-		if err := store.Close(); err != nil {
-			sqliteTemplateCache.err = err
-			return
-		}
-		sqliteTemplateCache.data, sqliteTemplateCache.err = os.ReadFile(dbPath)
-	})
-	require.NoError(t, sqliteTemplateCache.err)
-	return sqliteTemplateCache.data
-}
-
 // sqliteDBPath returns a fresh per-test SQLite path seeded with the migrated schema.
 func sqliteDBPath(t *testing.T) string {
 	t.Helper()
 
 	dbPath := filepath.Join(t.TempDir(), "session.db")
-	require.NoError(t, os.WriteFile(dbPath, sqliteTemplate(t), 0o600))
+	sqlitestoretest.SeedFile(t, dbPath)
 	return dbPath
 }
 
-// sqliteStore opens the store production uses, on a database of its own.
+// sqliteStore opens an isolated in-memory SQLite store seeded with the
+// production schema.
 func sqliteStore(t *testing.T) session.Store {
 	t.Helper()
 
-	store, err := sqlitestore.New(t.Context(), sqliteDBPath(t))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
-	return store
+	return sqlitestoretest.OpenMemory(t)
 }
 
 // newTestServer creates a server with an in-memory models.dev catalog so tests

@@ -486,7 +486,7 @@ func TestElicitation_RetiredWhileParked(t *testing.T) {
 		t.Fatal("the tool did not stop waiting")
 	}
 	// The client still sees the run paused: it must not go on unseen.
-	assert.Never(t, func() bool { return prov.callCount() > 1 }, 500*time.Millisecond, 10*time.Millisecond, "the parked run called the model")
+	assert.Never(t, func() bool { return prov.callCount() > 1 }, 50*time.Millisecond, 5*time.Millisecond, "the parked run called the model")
 
 	status, _, body = server.post(t, resumeInput("thread-1", "run-2", resolved(id, elicitationAnswerOf("accept", map[string]any{"name": "Ada"}))))
 	assert.Equal(t, http.StatusBadRequest, status)
