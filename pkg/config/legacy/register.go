@@ -2,6 +2,9 @@
 package legacy
 
 import (
+	"maps"
+	"slices"
+
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
 	v0 "github.com/docker/docker-agent/pkg/config/v0"
@@ -50,8 +53,49 @@ func upgradeToLatest(c any, _ []byte) (any, error) {
 		return c, nil
 	}
 	var config latest.Config
+	// The frozen parser has already decoded these numbers. Preserve their
+	// effective ints when the final JSON clone serializes large floats.
+	old = canonicalizeRAGIntegers(old)
 	if err := types.TryCloneThroughJSON(old, &config); err != nil {
 		return nil, err
 	}
 	return config, nil
+}
+
+func canonicalizeRAGIntegers(old v15.Config) v15.Config {
+	old.Agents = slices.Clone(old.Agents)
+	for i := range old.Agents {
+		agent := &old.Agents[i]
+		agent.Toolsets = slices.Clone(agent.Toolsets)
+		for j := range agent.Toolsets {
+			agent.Toolsets[j].RAGConfig = canonicalizeRAGConfig(agent.Toolsets[j].RAGConfig)
+		}
+	}
+	old.Toolsets = maps.Clone(old.Toolsets)
+	for name, toolset := range old.Toolsets {
+		toolset.RAGConfig = canonicalizeRAGConfig(toolset.RAGConfig)
+		old.Toolsets[name] = toolset
+	}
+	old.RAG = maps.Clone(old.RAG)
+	for name, toolset := range old.RAG {
+		toolset.RAGConfig = canonicalizeRAGConfig(toolset.RAGConfig)
+		old.RAG[name] = toolset
+	}
+	return old
+}
+
+func canonicalizeRAGConfig(rag *v15.RAGConfig) *v15.RAGConfig {
+	if rag == nil {
+		return nil
+	}
+	result := *rag
+	result.Strategies = slices.Clone(rag.Strategies)
+	for i := range result.Strategies {
+		strategy := &result.Strategies[i]
+		strategy.Params = maps.Clone(strategy.Params)
+		for name, value := range strategy.Params {
+			strategy.Params[name] = types.CanonicalRAGEmbeddingInteger(strategy.Type, name, value)
+		}
+	}
+	return &result
 }

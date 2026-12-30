@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"github.com/goccy/go-yaml"
+
+	"github.com/docker/docker-agent/pkg/config/types"
 )
 
 // applyFlavors applies the enabled flavor patches from the document's
@@ -76,7 +78,7 @@ func applyFlavors(ctx context.Context, data []byte, enabled []string) ([]byte, e
 		return data, nil
 	}
 
-	out, err := yaml.Marshal(doc)
+	out, err := yaml.Marshal(canonicalizeFlavorRAGIntegers(doc))
 	if err != nil {
 		return nil, fmt.Errorf("marshalling config after applying flavors: %w", err)
 	}
@@ -245,4 +247,85 @@ func lookupKey(m yaml.MapSlice, key string) (any, bool) {
 		}
 	}
 	return nil, false
+}
+
+// canonicalizeFlavorRAGIntegers preserves decoded embedding integers only in
+// actual RAG configurations after all flavor patches have been applied.
+func canonicalizeFlavorRAGIntegers(doc yaml.MapSlice) any {
+	return rewriteFlavorMapping(doc, func(key, value any) any {
+		switch key {
+		case "agents":
+			return rewriteFlavorMapping(value, func(_, agent any) any {
+				return rewriteFlavorMapping(agent, func(key, value any) any {
+					if key == "toolsets" {
+						return rewriteFlavorSequence(value, canonicalizeFlavorToolset)
+					}
+					return value
+				})
+			})
+		case "toolsets":
+			return rewriteFlavorMapping(value, func(_, toolset any) any {
+				return canonicalizeFlavorToolset(toolset)
+			})
+		case "rag":
+			return rewriteFlavorMapping(value, func(_, rag any) any {
+				return canonicalizeFlavorRAGConfig(rag)
+			})
+		default:
+			return value
+		}
+	})
+}
+
+func rewriteFlavorMapping(value any, fn func(key, value any) any) any {
+	fields, ok := value.(yaml.MapSlice)
+	if !ok {
+		return value
+	}
+	result := slices.Clone(fields)
+	for i, item := range result {
+		result[i].Value = fn(item.Key, item.Value)
+	}
+	return result
+}
+
+func rewriteFlavorSequence(value any, fn func(any) any) any {
+	items, ok := value.([]any)
+	if !ok {
+		return value
+	}
+	result := slices.Clone(items)
+	for i, item := range result {
+		result[i] = fn(item)
+	}
+	return result
+}
+
+func canonicalizeFlavorToolset(value any) any {
+	return rewriteFlavorMapping(value, func(key, value any) any {
+		if key == "rag_config" {
+			return canonicalizeFlavorRAGConfig(value)
+		}
+		return value
+	})
+}
+
+func canonicalizeFlavorRAGConfig(value any) any {
+	return rewriteFlavorMapping(value, func(key, value any) any {
+		if key != "strategies" {
+			return value
+		}
+		return rewriteFlavorSequence(value, func(value any) any {
+			strategy, ok := value.(yaml.MapSlice)
+			if !ok {
+				return value
+			}
+			kind, _ := lookupKey(strategy, "type")
+			strategyType, _ := kind.(string)
+			return rewriteFlavorMapping(strategy, func(key, value any) any {
+				name, _ := key.(string)
+				return types.CanonicalRAGEmbeddingInteger(strategyType, name, value)
+			})
+		})
+	})
 }
