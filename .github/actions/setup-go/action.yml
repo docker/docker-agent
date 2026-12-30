@@ -7,7 +7,8 @@ description: >-
   shared by every job and never refreshed once saved. Caches are saved on main
   only, when the job ends and only if `save` is true; everywhere else they are
   restore-only so PR branches never fill the cache quota. Build-cache saves
-  discard inherited entries the job did not use.
+  discard inherited entries the job did not use, and module-cache saves discard
+  downloaded zip archives.
 
 inputs:
   cache-name:
@@ -17,7 +18,7 @@ inputs:
   cache-version:
     description: All-platform module-cache invalidation version.
     required: false
-    default: '2'
+    default: '3'
   build-cache-version:
     description: Build-cache format; separate from the module-cache version.
     required: false
@@ -118,7 +119,8 @@ runs:
           gobuild-v${{ inputs.build-cache-version }}-${{ runner.os }}-${{ inputs.cache-name }}-
 
     # Post steps run in reverse order: prune after the job, before cache/save.
-    - if: inputs.build-cache == 'true' && github.ref == 'refs/heads/main' && inputs.save == 'true'
+    - if: github.ref == 'refs/heads/main'
       uses: $/.github/actions/trim-go-cache
       with:
-        path: ${{ steps.paths.outputs.build }}
+        path: ${{ inputs.build-cache == 'true' && inputs.save == 'true' && steps.paths.outputs.build || '' }}
+        mod-path: ${{ steps.paths.outputs.mod }}
