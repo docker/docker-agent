@@ -175,6 +175,12 @@ Fatal root-runtime failures return JSON-RPC internal error `-32603` with `data.s
 
 A client that sends a `clientCapabilities.session.notices` object (`{}` is enough) in `initialize` receives live runtime warnings, `/compact` warnings, and model fallbacks as `notice` session updates with `severity: "warning"`, a plain-text `title`, and an optional `description`. Other clients receive them as `agent_message_chunk` text. Errors are not sent as notices, and `session/load` does not replay notices.
 
+## Compaction Markers
+
+A client that sends a `clientCapabilities.session.compaction` object in `initialize` receives a `compaction_update` with `status: "completed"` and a `compactionId` each time a compaction of the root session is saved, whether automatic or from `/compact`. The update carries no summary text. Sub-session compactions are not reported, and failed or skipped compactions send no marker. If the client stops reading and a marker cannot be delivered in time, the connection is closed.
+
+`session/load` replays these markers at their place in the history, with the same IDs. Compactions saved by older versions get replay-only IDs.
+
 ## Steering
 
 A new `session/prompt` cancels the running turn. To add to a running turn without cancelling it, send a `_session/steering` request. This is the same extension that [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) implements. `initialize` advertises it as `_meta.steering.supported: true`.
@@ -311,7 +317,7 @@ Resuming a registered session while a foreground prompt is running, queued, or d
 
 Replay reads a captured copy of persisted history, including partial replies and errors saved before a failed turn. It does not call the model, execute historical tools, request permission, rerun hooks, or fetch attachment content. Requested MCP servers are set up as part of reconnection, as with resume. Foreground prompts and competing reconnects are rejected while a load holds the reservation; a load also rejects a running, queued, or draining foreground prompt without canceling it. Detached background work is not frozen by this reservation.
 
-Visible user/assistant messages, stored reasoning, tool results, and errors retain stored item order. Nested sessions replay at their stored positions; original cross-session streaming interleaving is not recoverable. System/implicit messages, internal compaction summaries, evaluations, and provider-private state are excluded. Historical tools use fresh opaque IDs and terminal status from stored results. Missing results use `failed` with an explicit unknown-outcome notice, not an assertion that execution failed. Historical arguments and derived locations are omitted because stored arguments can predate input transforms/redaction. Tool-result attachments, transient edit diffs, and plan snapshots are not reconstructed from raw output.
+Visible user/assistant messages, stored reasoning, tool results, and errors retain stored item order. Nested sessions replay at their stored positions; original cross-session streaming interleaving is not recoverable. System/implicit messages, internal compaction summaries, evaluations, and provider-private state are excluded; clients that support compaction receive [compaction markers](#compaction-markers) instead of summaries. Historical tools use fresh opaque IDs and terminal status from stored results. Missing results use `failed` with an explicit unknown-outcome notice, not an assertion that execution failed. Historical arguments and derived locations are omitted because stored arguments can predate input transforms/redaction. Tool-result attachments, transient edit diffs, and plan snapshots are not reconstructed from raw output.
 
 Text is chunked into UTF-8-safe updates; tool output is limited to a 64 KiB prefix with a truncation notice. Stored inline binary attachments up to 512 KiB can be replayed; user audio within that bound is replayed as audio blocks with MIME parameters preserved. Larger blobs, external file/artifact references, remote image URLs, and assistant audio use unavailable-content notices without I/O. Replay notifications are capped at 1 MiB of JSON-encoded session payload, leaving room below the transport frame limit. This is a persisted transcript view, not lossless recovery of every live notification or original resource URI.
 
