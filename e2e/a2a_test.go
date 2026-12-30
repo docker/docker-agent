@@ -152,6 +152,7 @@ func sendA2AMessage(t *testing.T, url, requestID, messageID, text string) a2aRes
 	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(a2a.SvcParamVersion, string(a2a.Version))
 
 	resp, err := newTestHTTPClient(t).Do(req)
 	require.NoError(t, err)

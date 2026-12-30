@@ -34,6 +34,23 @@ $ docker agent serve a2a myorg/agent:tag
 
 See the [CLI reference](../cli/index.md#docker-agent-serve-a2a) for all flags, defaults, and shared runtime options.
 
+## Direct JSON-RPC requests
+
+The server exposes A2A `1.0` on `/invoke` and treats requests without an
+`A2A-Version` header as `0.3`, rejecting them with `VersionNotSupported`.
+A2A SDK clients send this header automatically; direct JSON-RPC clients must
+include `A2A-Version: 1.0`:
+
+```bash
+$ curl -X POST http://127.0.0.1:8082/invoke \
+    -H "Content-Type: application/json" \
+    -H "A2A-Version: 1.0" \
+    -d '{"jsonrpc":"2.0","id":"1","method":"SendMessage","params":{"message":{"messageId":"msg-1","role":"ROLE_USER","parts":[{"text":"Hello"}]}}}'
+```
+
+Agent-card discovery (`GET /.well-known/agent-card.json`) does not require the
+`A2A-Version` header.
+
 ## Authentication and network exposure
 
 Loopback listeners may run without authentication. Non-loopback listeners require

@@ -70,6 +70,7 @@ func callAgent(t *testing.T, timeout time.Duration, invoke http.HandlerFunc) err
 	mux.HandleFunc("/invoke", func(w http.ResponseWriter, r *http.Request) {
 		// The server notices a disconnection only once the request body is read.
 		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
 		invoke(w, r)
 	})
 

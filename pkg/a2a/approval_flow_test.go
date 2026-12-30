@@ -1050,6 +1050,7 @@ func TestServer_ToolApproval_NullPartKeepsTaskWaiting(t *testing.T) {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://"+addr+"/invoke", strings.NewReader(string(body)))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(a2a.SvcParamVersion, string(a2a.Version))
 		resp, err := http.DefaultClient.Do(req)
 		require.NoError(t, err)
 		var rpc struct {
