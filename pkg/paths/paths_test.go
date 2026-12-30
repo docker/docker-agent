@@ -66,6 +66,32 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 	assert.Equal(t, filepath.Join(home, ".cagent"), paths.GetDataDir())
 }
 
+func TestGetCacheDirDefault(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("LocalAppData", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", "")
+
+	cacheDir, err := os.UserCacheDir()
+	require.NoError(t, err)
+
+	assert.Equal(t, filepath.Join(cacheDir, "cagent"), paths.GetCacheDir())
+}
+
+func TestFallbackToTempDir(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Setenv("LocalAppData", "")
+	t.Setenv("XDG_CACHE_HOME", "")
+
+	tempDir := os.TempDir()
+
+	assert.Empty(t, paths.GetHomeDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent-cache"), paths.GetCacheDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent-config"), paths.GetConfigDir())
+	assert.Equal(t, filepath.Join(tempDir, ".cagent"), paths.GetDataDir())
+}
+
 func TestSetRoot(t *testing.T) {
 	t.Cleanup(func() { paths.SetRoot("") })
 
