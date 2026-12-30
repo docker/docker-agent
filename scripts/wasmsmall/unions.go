@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"os"
@@ -101,22 +100,23 @@ func lazySource(name string, src []byte) ([]byte, error) {
 		}
 		start := fset.Position(fn.Pos()).Offset
 		out.Write(src[pos:start])
-		fmt.Fprintf(&out, "func (*%s) APIJSONUnion() (string, []apijson.UnionVariant) {\nreturn ", union)
+		fmt.Fprintf(&out, "func (*%s) APIJSONUnion() (string, []apijson.UnionVariant) {\n\treturn ", union)
 		discStart, discEnd := fset.Position(args[0].Pos()).Offset, fset.Position(args[0].End()).Offset
 		out.Write(src[discStart:discEnd])
 		out.WriteString(", []apijson.UnionVariant{\n")
 		for _, arg := range args[1:] {
+			out.WriteString("\t\t")
 			out.Write(src[fset.Position(arg.Pos()).Offset:fset.Position(arg.End()).Offset])
 			out.WriteString(",\n")
 		}
-		out.WriteString("}\n}")
+		out.WriteString("\t}\n}")
 		pos = fset.Position(fn.End()).Offset
 	}
 	if pos == 0 {
 		return nil, fmt.Errorf("%s: no eager union registrations found", name)
 	}
 	out.Write(src[pos:])
-	return format.Source(out.Bytes())
+	return out.Bytes(), nil
 }
 
 func requestUnions(file *ast.File) map[string]bool {

@@ -2,12 +2,17 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+
+	"golang.org/x/sync/errgroup"
 )
 
 type modulePatch struct {
@@ -36,13 +41,29 @@ func prepare(ctx context.Context, out string) error {
 	if err := os.MkdirAll(out, 0o750); err != nil {
 		return err
 	}
-	args := []string{"mod", "edit"}
-	for _, patch := range patches {
-		dest, err := patch.copy(ctx, out)
-		if err != nil {
-			return err
-		}
-		args = append(args, "-replace="+patch.path+"@"+patch.version+"="+dest)
+	dirs, err := resolveModules(ctx, patches)
+	if err != nil {
+		return err
+	}
+	dests := make([]string, len(patches))
+	var g errgroup.Group
+	for i, patch := range patches {
+		g.Go(func() error {
+			dest, err := patch.copy(dirs[patch.path], out)
+			if err != nil {
+				return err
+			}
+			dests[i] = dest
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	args := make([]string, 0, 2+len(patches)+1)
+	args = append(args, "mod", "edit")
+	for i, patch := range patches {
+		args = append(args, "-replace="+patch.path+"@"+patch.version+"="+dests[i])
 	}
 	for _, name := range []string{"mod", "sum"} {
 		data, err := os.ReadFile("go." + name)
@@ -53,25 +74,46 @@ func prepare(ctx context.Context, out string) error {
 			return err
 		}
 	}
-	_, err := goCommand(ctx, append(args, filepath.Join(out, "small.mod"))...)
+	_, err = goCommand(ctx, append(args, filepath.Join(out, "small.mod"))...)
 	return err
 }
 
-func (p modulePatch) copy(ctx context.Context, out string) (string, error) {
-	data, err := goCommand(ctx, "mod", "download", "-json", p.path)
+func resolveModules(ctx context.Context, patches []modulePatch) (map[string]string, error) {
+	args := make([]string, 0, 3+len(patches))
+	args = append(args, "mod", "download", "-json")
+	for _, p := range patches {
+		args = append(args, p.path)
+	}
+	data, err := goCommand(ctx, args...)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	var module struct {
-		Dir, Version string
+	type downloadedModule struct {
+		Path, Version, Dir string
 	}
-	if err := json.Unmarshal(data, &module); err != nil {
-		return "", err
+	got := make(map[string]downloadedModule, len(patches))
+	dec := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var m downloadedModule
+		if err := dec.Decode(&m); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		got[m.Path] = m
 	}
-	if module.Version != p.version || module.Dir == "" {
-		return "", fmt.Errorf("patch expects %s %s, got %s; review the patch before updating", p.path, p.version, module.Version)
+	dirs := make(map[string]string, len(patches))
+	for _, p := range patches {
+		m := got[p.path]
+		if m.Version != p.version || m.Dir == "" {
+			return nil, fmt.Errorf("patch expects %s %s, got %s; review the patch before updating", p.path, p.version, m.Version)
+		}
+		dirs[p.path] = m.Dir
 	}
+	return dirs, nil
+}
 
+func (p modulePatch) copy(srcDir, out string) (string, error) {
 	// A fresh copy avoids stale files after upgrades or interrupted runs.
 	dest, err := filepath.Abs(filepath.Join(out, p.dir))
 	if err != nil {
@@ -80,7 +122,7 @@ func (p modulePatch) copy(ctx context.Context, out string) (string, error) {
 	if err := os.RemoveAll(dest); err != nil {
 		return "", err
 	}
-	if err := os.CopyFS(dest, os.DirFS(module.Dir)); err != nil {
+	if err := os.CopyFS(dest, os.DirFS(srcDir)); err != nil {
 		return "", err
 	}
 	if err := p.apply(dest); err != nil {

@@ -32,6 +32,11 @@ func TestMain(m *testing.M) {
 	if dir := os.Getenv(fakeClaudeDir); dir != "" {
 		os.Exit(runFakeClaude(dir, os.Args[1:]))
 	}
+	if runtime.GOOS != "windows" {
+		if testdata, err := filepath.Abs("testdata"); err == nil {
+			_ = os.Setenv("PATH", testdata+string(os.PathListSeparator)+os.Getenv("PATH")) //nolint:forbidigo // TestMain sets PATH once before parallel tests.
+		}
+	}
 	os.Exit(m.Run())
 }
 

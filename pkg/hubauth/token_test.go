@@ -175,7 +175,7 @@ func TestToken(t *testing.T) {
 	t.Run("a canceled caller neither blocks nor poisons the others", func(t *testing.T) {
 		release := make(chan struct{})
 		resetState(t)
-		loginEndpoint = newServer(t, func(w http.ResponseWriter, _ *http.Request) {
+		loginEndpoint = newInMemoryServer(t, func(w http.ResponseWriter, _ *http.Request) {
 			<-release
 			_ = json.NewEncoder(w).Encode(map[string]string{"token": longLived(t)})
 		})
