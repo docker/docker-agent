@@ -74,8 +74,10 @@ func (m *stalledDeliveryModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func TestActualProgramStalledDeliveryKeepsFinalResponse(t *testing.T) {
+	t.Parallel()
 	for _, hidden := range []bool{false, true} {
 		t.Run(map[bool]string{false: "visible", true: "hidden"}[hidden], func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := frozenClockRoot(t, 120, 40)
 			rt := &stalledDeliveryRuntime{}
 			a := app.New(t.Context(), rt, root.application.Session())

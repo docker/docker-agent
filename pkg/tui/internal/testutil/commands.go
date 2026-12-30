@@ -1,17 +1,49 @@
-// Package testutil provides command inspection for dialog tests.
+// Package testutil provides command inspection for TUI tests.
 package testutil
 
 import (
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
 )
 
-// CollectMsgs executes a command (or batch/sequence of commands) and collects all returned messages.
-// It handles tea.BatchMsg and tea.Sequence (which uses an unexported slice type).
-func CollectMsgs(cmd tea.Cmd) []tea.Msg {
+// isTickCmd reports whether cmd is a timer-backed Bubble Tea Tick/Every command
+// that would block in real time if invoked synchronously in tests.
+func isTickCmd(cmd tea.Cmd) bool {
 	if cmd == nil {
+		return false
+	}
+	fn := runtime.FuncForPC(reflect.ValueOf(cmd).Pointer())
+	if fn == nil {
+		return false
+	}
+	name := fn.Name()
+	return strings.HasPrefix(name, "charm.land/bubbletea/v2.Tick.") ||
+		strings.HasPrefix(name, "charm.land/bubbletea/v2.Every.")
+}
+
+// CollectMsgs executes a command (or batch/sequence of commands) and collects
+// all returned messages, skipping timer-backed tea.Tick/tea.Every commands so
+// unit tests do not sleep in real time on unrelated spinner/blink/poll timers.
+// Use CollectAllMsgs inside synctest.Test when asserting on tick messages.
+func CollectMsgs(cmd tea.Cmd) []tea.Msg {
+	return collectMsgs(cmd, false)
+}
+
+// CollectAllMsgs executes a command (or batch/sequence of commands) including
+// timer-backed tea.Tick/tea.Every commands.
+func CollectAllMsgs(cmd tea.Cmd) []tea.Msg {
+	return collectMsgs(cmd, true)
+}
+
+func collectMsgs(cmd tea.Cmd, includeTicks bool) []tea.Msg {
+	if cmd == nil {
+		return nil
+	}
+	if !includeTicks && isTickCmd(cmd) {
 		return nil
 	}
 
@@ -25,7 +57,7 @@ func CollectMsgs(cmd tea.Cmd) []tea.Msg {
 		var msgs []tea.Msg
 		for _, innerCmd := range batchMsg {
 			if innerCmd != nil {
-				msgs = append(msgs, CollectMsgs(innerCmd)...)
+				msgs = append(msgs, collectMsgs(innerCmd, includeTicks)...)
 			}
 		}
 		return msgs
@@ -34,19 +66,17 @@ func CollectMsgs(cmd tea.Cmd) []tea.Msg {
 	// Handle Sequence (unexported type, use reflection)
 	// tea.Sequence returns a func that returns a sequenceMsg which is []tea.Cmd
 	msgValue := reflect.ValueOf(msg)
-	if msgValue.Kind() == reflect.Slice {
+	if msgValue.Kind() == reflect.Slice && msgValue.Type().Elem() == reflect.TypeFor[tea.Cmd]() {
 		var msgs []tea.Msg
 		for i := range msgValue.Len() {
 			elem := msgValue.Index(i)
 			if elem.CanInterface() {
 				if innerCmd, ok := reflect.TypeAssert[tea.Cmd](elem); ok && innerCmd != nil {
-					msgs = append(msgs, CollectMsgs(innerCmd)...)
+					msgs = append(msgs, collectMsgs(innerCmd, includeTicks)...)
 				}
 			}
 		}
-		if len(msgs) > 0 {
-			return msgs
-		}
+		return msgs
 	}
 
 	return []tea.Msg{msg}

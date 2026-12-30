@@ -2,6 +2,7 @@ package tui
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -17,7 +18,8 @@ import (
 // detector reports against unrelated tests.
 func startTestProgram(t *testing.T, root *appModel, model tea.Model, opts ...tea.ProgramOption) *tea.Program {
 	t.Helper()
-	program := tea.NewProgram(model, append([]tea.ProgramOption{tea.WithInput(nil), tea.WithWindowSize(120, 40)}, opts...)...)
+	defaults := []tea.ProgramOption{tea.WithInput(nil), tea.WithoutSignalHandler(), tea.WithWindowSize(120, 40)}
+	program := tea.NewProgram(model, append(defaults, opts...)...)
 	done := make(chan error, 1)
 	go func() { _, err := program.Run(); done <- err }()
 	t.Cleanup(func() {
@@ -35,6 +37,7 @@ func startTestProgram(t *testing.T, root *appModel, model tea.Model, opts ...tea
 }
 
 func TestStreamingMotionModelReadyAfterStartupResizeFrame(t *testing.T) {
+	t.Parallel()
 	root, _, _ := frozenClockRoot(t, 120, 40)
 	model := &streamingMotionModel{root: root, ready: make(chan struct{})}
 	isReady := func() bool {
@@ -69,4 +72,27 @@ func startStreamingMotionProgram(t *testing.T, model *streamingMotionModel, opts
 	program := startTestProgram(t, model.root, model, opts...)
 	<-model.ready
 	return program
+}
+
+// startSynctestStreamingMotionProgram is startStreamingMotionProgram for tests
+// running inside synctest.Test. Bubble Tea intentionally lets in-flight
+// tea.Tick commands outlive Program.Quit; advancing the fake clock on cleanup
+// lets those goroutines finish before the bubble exits.
+func startSynctestStreamingMotionProgram(t *testing.T, model *streamingMotionModel, opts ...tea.ProgramOption) *tea.Program {
+	t.Helper()
+	t.Cleanup(func() {
+		time.Sleep(time.Minute) //nolint:forbidigo // synctest fake clock: drain in-flight Bubble Tea ticks
+		synctest.Wait()
+	})
+	return startStreamingMotionProgram(t, model, opts...)
+}
+
+// flushSynctestRenderer acks all messages sent so far and advances the bubble's
+// fake clock past Bubble Tea's ~16.7ms (60fps) renderer tick so any pending
+// view diff flushes to the output writer mid-burst.
+func flushSynctestRenderer(t *testing.T, program *tea.Program) {
+	t.Helper()
+	programAck(t, program)
+	time.Sleep(20 * time.Millisecond) //nolint:forbidigo // synctest fake clock: trigger a 60fps Bubble Tea renderer flush
+	synctest.Wait()
 }

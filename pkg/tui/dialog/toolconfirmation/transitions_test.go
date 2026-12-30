@@ -15,7 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/core"
 	"github.com/docker/docker-agent/pkg/tui/core/layout"
 	"github.com/docker/docker-agent/pkg/tui/dialog/common"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 	tuimessages "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 )

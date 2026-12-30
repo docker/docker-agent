@@ -12,8 +12,8 @@ import (
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/components/toolconfirm"
 	"github.com/docker/docker-agent/pkg/tui/dialog/common"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
 	"github.com/docker/docker-agent/pkg/tui/dialog/toolconfirmation"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 	"github.com/docker/docker-agent/pkg/tui/service"
 )
 

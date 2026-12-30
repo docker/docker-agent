@@ -585,8 +585,9 @@ func (d *settingsDialog) renderTabBar(width int) string {
 }
 
 type settingsContent struct {
-	width, groupSpacing        int
+	width                      int
 	lines                      []string
+	groupBreaks                []int
 	selectedStart, selectedEnd int
 	rowSpans                   map[int][2]int
 }
@@ -608,27 +609,61 @@ func (c *settingsContent) addRow(row, selected int, value string) {
 
 func (c *settingsContent) addGroup(label string, width int) {
 	if len(c.lines) > 0 {
-		c.lines = append(c.lines, make([]string, c.groupSpacing)...)
+		c.groupBreaks = append(c.groupBreaks, len(c.lines))
+		c.lines = append(c.lines, "")
 	}
 	c.lines = append(c.lines, ansi.Truncate(RenderGroupSeparator(label, width), width, "…"))
 }
 
-func (d *settingsDialog) renderBody(width int) settingsContent {
-	for _, spacing := range []int{2, 1} {
-		content := settingsContent{width: width, groupSpacing: spacing}
-		switch d.tab {
-		case tabBehavior:
-			d.renderBehaviorTab(&content, width)
-		case tabNotifications:
-			d.renderNotificationsTab(&content, width)
-		default:
-			d.renderAppearanceTab(&content, width)
-		}
-		if len(content.lines) <= d.body.VisibleHeight() || spacing == 1 {
-			return content
-		}
+// expandGroupSpacing widens every group break from one blank line to two when
+// the relaxed layout fits in the viewport, avoiding a second lipgloss render.
+func (c *settingsContent) expandGroupSpacing() {
+	if len(c.groupBreaks) == 0 {
+		return
 	}
-	return settingsContent{}
+	expanded := make([]string, 0, len(c.lines)+len(c.groupBreaks))
+	breakIdx := 0
+	for i, line := range c.lines {
+		if breakIdx < len(c.groupBreaks) && i == c.groupBreaks[breakIdx] {
+			expanded = append(expanded, "")
+			breakIdx++
+		}
+		expanded = append(expanded, line)
+	}
+	c.lines = expanded
+
+	shift := func(idx int) int {
+		n := 0
+		for _, b := range c.groupBreaks {
+			if b >= idx {
+				break
+			}
+			n++
+		}
+		return idx + n
+	}
+	for row, span := range c.rowSpans {
+		offset := shift(span[0]) - span[0]
+		c.rowSpans[row] = [2]int{span[0] + offset, span[1] + offset}
+	}
+	c.selectedStart = shift(c.selectedStart)
+	c.selectedEnd = shift(c.selectedEnd)
+}
+
+func (d *settingsDialog) renderBody(width int) settingsContent {
+	content := settingsContent{width: width}
+	switch d.tab {
+	case tabBehavior:
+		d.renderBehaviorTab(&content, width)
+	case tabNotifications:
+		d.renderNotificationsTab(&content, width)
+	default:
+		d.renderAppearanceTab(&content, width)
+	}
+	if len(content.groupBreaks) > 0 && len(content.lines)+len(content.groupBreaks) <= d.body.VisibleHeight() {
+		content.expandGroupSpacing()
+	}
+	return content
 }
 
 func (d *settingsDialog) renderAppearanceTab(content *settingsContent, width int) {

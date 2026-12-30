@@ -12,7 +12,7 @@ import (
 
 	"github.com/docker/docker-agent/pkg/tui/components/markdown"
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 )
 
 func TestElicitationSmallScreenGeometry(t *testing.T) {

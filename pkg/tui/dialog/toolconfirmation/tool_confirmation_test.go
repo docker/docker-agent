@@ -1,6 +1,7 @@
 package toolconfirmation
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -14,7 +15,7 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/animation"
 	"github.com/docker/docker-agent/pkg/tui/dialog/common"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 	"github.com/docker/docker-agent/pkg/tui/service"
 )
 
@@ -244,19 +245,26 @@ func clickCell(d *toolConfirmationDialog, y, x int) tea.Cmd {
 func TestToolConfirmationDialog_ClickOnYFiresAtEveryWidth(t *testing.T) {
 	t.Parallel()
 
-	for width := 60; width <= 130; width++ {
-		dialog := NewToolConfirmationDialog(animation.NewRuntime(), newConfirmationEvent(nil), &service.SessionState{})
-		_, _ = dialog.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+	const chunkSize = 18
+	for start := 60; start <= 130; start += chunkSize {
+		end := min(start+chunkSize-1, 130)
+		t.Run(fmt.Sprintf("widths_%d_%d", start, end), func(t *testing.T) {
+			t.Parallel()
+			for width := start; width <= end; width++ {
+				dialog := NewToolConfirmationDialog(animation.NewRuntime(), newConfirmationEvent(nil), &service.SessionState{})
+				_, _ = dialog.Update(tea.WindowSizeMsg{Width: width, Height: 30})
 
-		d, ok := dialog.(*toolConfirmationDialog)
-		require.True(t, ok)
+				d, ok := dialog.(*toolConfirmationDialog)
+				require.True(t, ok)
 
-		y, x, found := locateInView(d, "Y yes")
-		require.Truef(t, found, "width %d: 'Y yes' must be visible on some options row", width)
+				y, x, found := locateInView(d, "Y yes")
+				require.Truef(t, found, "width %d: 'Y yes' must be visible on some options row", width)
 
-		resume, ok := testutil.FindMsg[RuntimeResumeMsg](testutil.CollectMsgs(clickCell(d, y, x)))
-		require.Truef(t, ok, "width %d: click on 'Y' at col %d must fire", width, x)
-		assert.Equalf(t, runtime.ResumeApprove(), resume.Request, "width %d: 'Y' must approve the single call", width)
+				resume, ok := testutil.FindMsg[RuntimeResumeMsg](testutil.CollectMsgs(clickCell(d, y, x)))
+				require.Truef(t, ok, "width %d: click on 'Y' at col %d must fire", width, x)
+				assert.Equalf(t, runtime.ResumeApprove(), resume.Request, "width %d: 'Y' must approve the single call", width)
+			}
+		})
 	}
 }
 
@@ -369,50 +377,57 @@ func assertOptionClick(t *testing.T, d *toolConfirmationDialog, seg optionSegmen
 func TestToolConfirmationDialog_TinyWidthsKeepRowsAlignedAndClickable(t *testing.T) {
 	t.Parallel()
 
-	for width := range 60 {
-		dialog := NewToolConfirmationDialog(animation.NewRuntime(), newConfirmationEvent(nil), &service.SessionState{})
-		_, _ = dialog.Update(tea.WindowSizeMsg{Width: width, Height: 30})
+	const chunkSize = 10
+	for start := 0; start < 60; start += chunkSize {
+		end := min(start+chunkSize, 60)
+		t.Run(fmt.Sprintf("widths_%d_%d", start, end-1), func(t *testing.T) {
+			t.Parallel()
+			for width := start; width < end; width++ {
+				dialog := NewToolConfirmationDialog(animation.NewRuntime(), newConfirmationEvent(nil), &service.SessionState{})
+				_, _ = dialog.Update(tea.WindowSizeMsg{Width: width, Height: 30})
 
-		d, ok := dialog.(*toolConfirmationDialog)
-		require.True(t, ok)
+				d, ok := dialog.(*toolConfirmationDialog)
+				require.True(t, ok)
 
-		_, contentWidth := d.dialogDimensions()
-		require.GreaterOrEqualf(t, contentWidth, toolConfirmMinOptionWidth,
-			"width %d: the layout width must clamp to fit a minimal segment", width)
-		rows := d.optionRows(contentWidth)
-		require.NotEmptyf(t, rows, "width %d: the options must always lay out", width)
-		for _, row := range rows {
-			assert.LessOrEqualf(t, ansi.StringWidth(optionRowText(row)), contentWidth,
-				"width %d: no row may exceed the clamped layout width", width)
-		}
-		require.Equalf(t, len(rows), lipgloss.Height(d.renderOptions(contentWidth)),
-			"width %d: each logical row must render as exactly one physical line", width)
+				_, contentWidth := d.dialogDimensions()
+				require.GreaterOrEqualf(t, contentWidth, toolConfirmMinOptionWidth,
+					"width %d: the layout width must clamp to fit a minimal segment", width)
+				rows := d.optionRows(contentWidth)
+				require.NotEmptyf(t, rows, "width %d: the options must always lay out", width)
+				for _, row := range rows {
+					assert.LessOrEqualf(t, ansi.StringWidth(optionRowText(row)), contentWidth,
+						"width %d: no row may exceed the clamped layout width", width)
+				}
+				require.Equalf(t, len(rows), lipgloss.Height(d.renderOptions(contentWidth)),
+					"width %d: each logical row must render as exactly one physical line", width)
 
-		// Walk the rows bottom-anchored, exactly like handleMouseClick.
-		dialogRow, dialogCol := d.Position()
-		view := d.View()
-		renderedLines := strings.Split(ansi.Strip(view), "\n")
-		endY := common.ContentEndRow(dialogRow, lipgloss.Height(view))
-		for i, row := range rows {
-			y := endY - (len(rows) - 1) + i
-			line := renderedLines[y-dialogRow]
-			byteStart := strings.Index(line, optionRowText(row))
-			require.GreaterOrEqualf(t, byteStart, 0,
-				"width %d: row %d must render whole on the physical line the hit-map expects", width, i)
-			x := dialogCol + ansi.StringWidth(line[:byteStart])
+				// Walk the rows bottom-anchored, exactly like handleMouseClick.
+				dialogRow, dialogCol := d.Position()
+				view := d.View()
+				renderedLines := strings.Split(ansi.Strip(view), "\n")
+				endY := common.ContentEndRow(dialogRow, lipgloss.Height(view))
+				for i, row := range rows {
+					y := endY - (len(rows) - 1) + i
+					line := renderedLines[y-dialogRow]
+					byteStart := strings.Index(line, optionRowText(row))
+					require.GreaterOrEqualf(t, byteStart, 0,
+						"width %d: row %d must render whole on the physical line the hit-map expects", width, i)
+					x := dialogCol + ansi.StringWidth(line[:byteStart])
 
-			for _, seg := range row {
-				assertOptionClick(t, d, seg, y, x+seg.startX, width)
-				assertOptionClick(t, d, seg, y, x+seg.endX-1, width)
+					for _, seg := range row {
+						assertOptionClick(t, d, seg, y, x+seg.startX, width)
+						assertOptionClick(t, d, seg, y, x+seg.endX-1, width)
+					}
+					last := row[len(row)-1]
+					assert.Nilf(t, clickCell(d, y, x-1), "width %d: the cell before row %d must be dead", width, i)
+					assert.Nilf(t, clickCell(d, y, x+last.endX), "width %d: the cell after row %d must be dead", width, i)
+					for s := 1; s < len(row); s++ {
+						assert.Nilf(t, clickCell(d, y, x+row[s].startX-1),
+							"width %d: the separator gap on row %d must be dead", width, i)
+					}
+				}
 			}
-			last := row[len(row)-1]
-			assert.Nilf(t, clickCell(d, y, x-1), "width %d: the cell before row %d must be dead", width, i)
-			assert.Nilf(t, clickCell(d, y, x+last.endX), "width %d: the cell after row %d must be dead", width, i)
-			for s := 1; s < len(row); s++ {
-				assert.Nilf(t, clickCell(d, y, x+row[s].startX-1),
-					"width %d: the separator gap on row %d must be dead", width, i)
-			}
-		}
+		})
 	}
 }
 
