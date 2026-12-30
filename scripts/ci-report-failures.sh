@@ -312,7 +312,7 @@ main() {
   }
 
   gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
-    --jq '.jobs[] | select(.conclusion == "failure") | select(.name == "test-linux" or .name == "test-windows" or .name == "test-race") | [.id, .name, .html_url] | @tsv' \
+    --jq '.jobs[] | select(.conclusion == "failure") | select(.name == "test-linux" or .name == "test-windows" or (.name | startswith("test-windows (")) or .name == "test-race") | [.id, .name, .html_url] | @tsv' \
     > "$jobs_file"
 
   if [ ! -s "$jobs_file" ]; then

@@ -200,6 +200,17 @@ tasks:
     cmds:
       - go build -ldflags="-s -w" -o .cache/bin/gotestreport{{exeExt}} ./scripts/gotestreport
 
+  build-testshard:
+    internal: true
+    sources:
+      - scripts/testshard/**/*.go
+      - go.mod
+      - go.sum
+    generates:
+      - .cache/bin/testshard{{exeExt}}
+    cmds:
+      - go build -ldflags="-s -w" -o .cache/bin/testshard{{exeExt}} ./scripts/testshard
+
   lint:
     desc: Run the linters
     deps: [build-lint-runner]
@@ -231,6 +242,20 @@ tasks:
     deps: [build-gotestreport]
     cmds:
       - set -o pipefail; . ./scripts/test-env.sh {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} && go test -ldflags="-w" -json {{.PACKAGES | default "./..."}} {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
+
+  test-ci-shard:
+    desc: Run a single shard of the test suite with CI timing reports
+    deps: [build-gotestreport, build-testshard]
+    requires:
+      vars: [SHARD, SHARDS]
+    cmds:
+      - |
+        set -euo pipefail
+        pkgs=$(./.cache/bin/testshard{{exeExt}} -shard "{{.SHARD}}" -total "{{.SHARDS}}")
+        if [ -z "$pkgs" ]; then
+          exit 0
+        fi
+        . ./scripts/test-env.sh $pkgs {{.CLI_ARGS}} && go test -ldflags="-w" -json $pkgs {{.CLI_ARGS}} | ./.cache/bin/gotestreport{{exeExt}} -out "${RUNNER_TEMP:-/tmp}/go-test.json"
 
   test-windows-pr:
     desc: Run Windows CI timing tests on OS-sensitive packages

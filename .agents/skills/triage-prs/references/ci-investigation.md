@@ -77,13 +77,19 @@ omits `success`/`skipped` dependencies inherited from earlier attempts:
      `gate`; missing or duplicate → unmatched/inconclusive).
    - For each dependency `D` in the selected run's `gate.needs` (using `gate`'s
      `Check results` output and/or `.github/workflows/ci.yml` as the source of truth,
-     not a fixed list), select the record with the **highest
-     `job.run_attempt <= run_attempt`** (at most one per attempt; missing or duplicate →
+     not a fixed list), match jobs by exact name `D` — except matrix-sharded jobs such
+     as `test-windows`, which appear in the Actions API as `test-windows (1)` on
+     `pull_request` runs (or `test-windows (<shard>)` when multi-sharded; older runs
+     used `test-windows`). Map `test-windows (1)` (and any `test-windows (<shard>)`
+     shards, tracking each shard's effective record) back to the `test-windows`
+     dependency. Select the record with the **highest `job.run_attempt <= run_attempt`**
+     (at most one per attempt per job/shard; missing or duplicate →
      unmatched/inconclusive) and retain its **`effective_attempt`** provenance (noting
      e.g. `attempt 1, inherited into attempt 2` when `< run_attempt`). Every effective
-     dependency must have `status == "completed"` (wait per Section 1 if any job is
-     still active, or classify as **unmatched / inconclusive** if the run already
-     completed with a non-completed dependency).
+     dependency (and every shard of a matrix dependency) must have
+     `status == "completed"` (wait per Section 1 if any job is still active, or
+     classify as **unmatched / inconclusive** if the run already completed with a
+     non-completed dependency).
 3. **Verify `gate`'s dependency predicate (when `gate` concluded `failure`):** inspect
    `gate`'s log (`GET /actions/jobs/{gate_job_id}/logs`) to confirm only `Check results`
    failed with `exit code 1` on its `jq -e` predicate and its recorded results agree
@@ -98,11 +104,12 @@ Inspect **every** `gate.needs` dependency whose effective conclusion is neither
 - **`cancelled`, `timed_out`, `startup_failure`, `action_required`, `neutral`, `stale`,
   or missing:** always **unmatched / inconclusive** with dependency name, conclusion,
   `effective_attempt` (if inherited), and job URL. Never omit alongside a flaky match.
-- **Failed Go test jobs (`test-linux`, `test-windows`, `conclusion == failure`):**
+- **Failed Go test jobs (`test-linux`, `test-windows` / `test-windows (<shard>)`, `conclusion == failure`):**
   - Identify the job's actual Go test-running step — e.g. `Test` (`test-linux`),
-    `Test (OS-sensitive packages on PR)` (`test-windows` on PRs), `Test (full suite)`
-    (`test-windows` on non-PRs), or an equivalent Go test step running `task test-ci`
-    / `task test-windows-pr` — rather than requiring literal `name == "Test"`.
+    `Test (OS-sensitive packages on PR)` (`test-windows (1)` on PRs), `Test (full suite)`
+    (`test-windows (<shard>)` on non-PRs), or an equivalent Go test step running
+    `task test-ci` / `task test-ci-shard` / `task test-windows-pr` — rather than
+    requiring literal `name == "Test"`.
   - Check complete `steps`: any non-`success`/non-`skipped` **non-test-running step**
     (e.g., checkout, `setup-go`, `Build`, `Upload test report`, `Test binary`, or post
     steps) is **unmatched / inconclusive** (even if the test-running step also failed
@@ -114,10 +121,13 @@ Inspect **every** `gate.needs` dependency whose effective conclusion is neither
     `panic: test timed out` / `test timed out after`, `[build failed]`, compile
     errors). Any failure signal not accounted for by extracted top-level test names is
     **unmatched / inconclusive**.
-  - **Optional `go-test-<job>` artifact (`go-test.json`):** use only if unexpired, its
-    `created_at`/`updated_at` falls uniquely inside the selected effective job's
-    `started_at`..`completed_at` window (matching `Upload test report` and overlapping
-    no other attempt), and failing tests agree with the log when available.
+  - **Optional `go-test-<job>` / `go-test-<job>-<shard>` artifact (`go-test.json`):**
+    for sharded jobs like `test-windows (1)`, match the shard-suffixed artifact name
+    `go-test-test-windows-<shard>` (falling back to `go-test-<job>` for unsharded jobs
+    or older runs). Use only if unexpired, its `created_at`/`updated_at` falls uniquely
+    inside the selected effective job's `started_at`..`completed_at` window (matching
+    `Upload test report` and overlapping no other attempt), and failing tests agree with
+    the log when available.
 - **Failed `commits` job:** when its log has a `Commits to fix` table, leave it out of
   the comment, since its job summary already lists the commits and the problem. If it is the
   only non-passing dependency, take no Rule 6 action. Any other failure (checkout, API
