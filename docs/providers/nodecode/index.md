@@ -15,7 +15,7 @@ inference API operated by Foresight Labs (EU, GDPR) with memory-only
 [Zero Data Retention](https://nodecode.ai/zero-data-retention) (prompts and
 responses are processed in memory and not logged to disk or databases;
 per-account salted KV caches expire after 30 minutes of idle time). Its flagship
-agent model, `nodecode-cyber-v1`, is an abliterated DeepSeek V4.1 Flash 1017
+agent model, `nodecode-cyber-v1`, is an abliterated DeepSeek V4.1 Flash 1214
 model tuned for authorized security testing and coding workflows with a
 1,048,576-token context window. Docker Agent includes Nodecode as a built-in
 provider in its embedded provider catalog.
@@ -72,7 +72,7 @@ curl https://api.nodecode.ai/v1/models
 
 | Model | Description |
 | --- | --- |
-| `nodecode-cyber-v1` | Abliterated DeepSeek V4.1 Flash 1017 for authorized security testing and coding agents (1,048,576-token context, 131,072-token max output, reasoning, tool calling, image input) |
+| `nodecode-cyber-v1` | Abliterated DeepSeek V4.1 Flash 1214 for authorized security testing and coding agents (1,048,576-token context, 131,072-token max output, reasoning, tool calling, image input) |
 
 The `/v1/models` endpoint also lists `nodecode-decide-v1` (a binary classifier)
 and `nodecode-image-v1` (image generation); use `nodecode-cyber-v1` for Docker
