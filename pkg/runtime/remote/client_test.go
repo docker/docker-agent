@@ -524,3 +524,39 @@ func TestClient_GetAgent_LiteralPercentInID(t *testing.T) {
 	assert.Equal(t, "/api/agents/100%25", <-gotURI)
 	assert.Equal(t, "/api/agents/100%", <-gotPath)
 }
+
+func TestClient_EscapesPathSegments(t *testing.T) {
+	t.Parallel()
+
+	uris := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uris <- r.RequestURI
+		fmt.Fprint(w, `{}`)
+	}))
+	t.Cleanup(srv.Close)
+	c := newTestClient(t, srv.URL+"/prefix")
+
+	_, err := c.GetAgent(t.Context(), "dir/100%?.yaml")
+	require.NoError(t, err)
+	assert.Equal(t, "/prefix/api/agents/dir%2F100%25%3F.yaml", <-uris)
+
+	events, err := c.RunAgent(t.Context(), "s", "dir/team.yaml", nil, "")
+	require.NoError(t, err)
+	for range events {
+	}
+	assert.Equal(t, "/prefix/api/sessions/s/agent/dir%2Fteam.yaml", <-uris)
+
+	events, err = c.RunAgentWithAgentName(t.Context(), "s", "dir/team.yaml", "root/sub", nil, "")
+	require.NoError(t, err)
+	for range events {
+	}
+	assert.Equal(t, "/prefix/api/sessions/s/agent/dir%2Fteam.yaml/root%2Fsub", <-uris)
+
+	_, err = c.ExecuteSessionMCPPrompt(t.Context(), "s", "review/a?", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "/prefix/api/sessions/s/mcp/prompts/review%2Fa%3F/execute", <-uris)
+
+	err = c.RestartSessionToolset(t.Context(), "s", "org/tools?")
+	require.NoError(t, err)
+	assert.Equal(t, "/prefix/api/sessions/s/toolsets/org%2Ftools%3F/restart", <-uris)
+}

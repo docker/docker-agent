@@ -179,7 +179,8 @@ func (c *Client) GetAgents(ctx context.Context) ([]api.Agent, error) {
 // GetAgent retrieves an agent by ID
 func (c *Client) GetAgent(ctx context.Context, id string) (*latest.Config, error) {
 	var config latest.Config
-	err := c.doRequest(ctx, http.MethodGet, "/api/agents/"+id, nil, &config)
+	u := c.baseURL.JoinPath("api", "agents", url.PathEscape(id))
+	err := c.doURLWithTimeout(ctx, http.MethodGet, u, nil, &config, "crud")
 	return &config, err
 }
 
@@ -331,18 +332,15 @@ func (c *Client) RunAgentWithAgentName(ctx context.Context, sessionID, agent, ag
 }
 
 func (c *Client) runAgentWithAgentName(ctx context.Context, sessionID, agent, agentName string, messages []api.Message, model string) (<-chan agentruntime.Event, error) {
-	endpoint := "/api/sessions/" + sessionID + "/agent/" + agent
+	u := c.baseURL.JoinPath("api", "sessions", url.PathEscape(sessionID), "agent", url.PathEscape(agent))
 	if agentName != "" {
-		endpoint += "/" + agentName
+		u = u.JoinPath(url.PathEscape(agentName))
 	}
 
 	jsonBody, err := json.Marshal(api.RunAgentRequest{Messages: messages, Model: model})
 	if err != nil {
 		return nil, fmt.Errorf("marshaling messages: %w", err)
 	}
-
-	u := *c.baseURL
-	u.Path = path.Join(u.Path, endpoint)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(jsonBody))
 	if err != nil {
@@ -731,11 +729,11 @@ func (c *Client) GetSessionMCPPrompts(ctx context.Context, sessionID string) (ma
 
 // ExecuteSessionMCPPrompt executes an MCP prompt in a session.
 func (c *Client) ExecuteSessionMCPPrompt(ctx context.Context, sessionID, promptName string, args map[string]string) (string, error) {
-	endpoint := fmt.Sprintf("/api/sessions/%s/mcp/prompts/%s/execute", sessionID, promptName)
+	u := c.baseURL.JoinPath("api", "sessions", url.PathEscape(sessionID), "mcp", "prompts", url.PathEscape(promptName), "execute")
 	var result struct {
 		Result string `json:"result"`
 	}
-	err := c.doRequest(ctx, http.MethodPost, endpoint, args, &result)
+	err := c.doURLWithTimeout(ctx, http.MethodPost, u, args, &result, "crud")
 	return result.Result, err
 }
 
@@ -763,8 +761,8 @@ func (c *Client) GetSessionToolsets(ctx context.Context, sessionID string) ([]ma
 
 // RestartSessionToolset restarts a toolset in a session.
 func (c *Client) RestartSessionToolset(ctx context.Context, sessionID, toolsetName string) error {
-	endpoint := fmt.Sprintf("/api/sessions/%s/toolsets/%s/restart", sessionID, toolsetName)
-	return c.doRequest(ctx, http.MethodPost, endpoint, nil, nil)
+	u := c.baseURL.JoinPath("api", "sessions", url.PathEscape(sessionID), "toolsets", url.PathEscape(toolsetName), "restart")
+	return c.doURLWithTimeout(ctx, http.MethodPost, u, nil, nil, "crud")
 }
 
 // PauseSession pauses a session.
