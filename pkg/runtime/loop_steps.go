@@ -577,7 +577,7 @@ const (
 // drives the appropriate exit/resume flow:
 //
 //   - non-interactive sessions auto-stop with an assistant message,
-//   - interactive sessions block on r.resumeChan until the user approves
+//   - interactive sessions block on r.control.resumeChan until the user approves
 //     (raising the limit by 10 more iterations) or rejects (auto-stop).
 //
 // The newMax return is what the run loop should use as its iteration cap
@@ -605,7 +605,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 	)
 
 	if !sess.NonInteractive && ctx.Err() == nil {
-		r.armResume()
+		r.control.armResume()
 	}
 	events.Emit(MaxIterationsReached(runtimeMaxIterations))
 
@@ -650,7 +650,7 @@ func (r *LocalRuntime) enforceMaxIterations(
 
 	// Wait for user decision (resume / reject)
 	select {
-	case req := <-r.resumeChan:
+	case req := <-r.control.resumeChan:
 		if req.Type == ResumeTypeApprove {
 			slog.DebugContext(ctx, "User chose to continue after max iterations", "agent", a.Name())
 			newMax := iteration + 10

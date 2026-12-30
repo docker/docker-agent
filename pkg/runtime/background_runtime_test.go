@@ -46,7 +46,7 @@ func TestDeriveBackground_InheritsConfigurationAndAnswersThroughParent(t *testin
 
 	assert.True(t, child.fallback.retryOnRateLimit, "options are inherited")
 	assert.Equal(t, "child", child.currentAgentName())
-	assert.NotSame(t, parent.steerQueue, child.steerQueue, "steering the parent must not reach the task")
+	assert.NotSame(t, parent.control.steerQueue, child.control.steerQueue, "steering the parent must not reach the task")
 	assert.Same(t, parent.delegation.bgAgents, child.delegation.bgAgents)
 	assert.Same(t, parent.currentBudget(), child.currentBudget())
 
