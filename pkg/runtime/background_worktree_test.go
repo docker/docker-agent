@@ -329,7 +329,7 @@ func TestBackgroundWorktreeRuntimeState(t *testing.T) {
 	nested := child.RunAgent(t.Context(), agenttool.RunParams{})
 	assert.Contains(t, nested.ErrMsg, "nested background agents")
 	assert.NotSame(t, rt.hooks.registry, child.hooks.registry)
-	assert.NotSame(t, rt.steerQueue, child.steerQueue)
+	assert.NotSame(t, rt.control.steerQueue, child.control.steerQueue)
 	assert.Equal(t, wt.Dir, child.workingDir)
 	assert.Equal(t, dir, rt.workingDir)
 	harnessAgent := agent.New("harness", "", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))

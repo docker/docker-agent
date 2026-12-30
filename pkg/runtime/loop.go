@@ -966,7 +966,7 @@ func (r *LocalRuntime) afterAnswer(ctx context.Context, t *turn, answer *modelAn
 	// a new turn — the model sees them as fresh input, not a
 	// mid-stream interruption. Each follow-up gets a full
 	// undivided agent turn.
-	if followUp, ok := r.followUpQueue.Dequeue(ctx); ok {
+	if followUp, ok := r.control.dequeueFollowUp(ctx); ok {
 		r.addUserMessage(ctx, sess, followUp, events)
 		text, attached := promptText(followUp.Content, followUp.MultiContent)
 		stop, msg, ctxMsgs := r.hooks.userFollowupSubmit(promptHookContext(ctx, attached), sess, a, text, events)

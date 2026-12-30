@@ -97,8 +97,8 @@ func (r *LocalRuntime) toolDispatcher(caller *agent.Agent, events EventSink) *to
 	return &toolexec.Dispatcher{
 		Tracer:              r.tracer,
 		Hooks:               &hookDispatcher{hooks: &r.hooks, events: events},
-		Resume:              r.resumeChan,
-		PrepareConfirmation: r.armResume,
+		Resume:              r.control.resumeChan,
+		PrepareConfirmation: r.control.armResume,
 		AgentFor:            func(*session.Session) *agent.Agent { return caller },
 		Permissions:         r.permissionCheckers,
 		Approval:            r.toolApproval,

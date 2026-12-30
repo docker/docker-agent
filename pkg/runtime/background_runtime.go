@@ -78,32 +78,31 @@ const recallHandOverRetryDelay = time.Second
 func (d *delegationRunner) handOverRecalls(ctx context.Context) {
 	r := d.rt
 	parent := d.parent
-	r.recallMu.Lock()
-	defer r.recallMu.Unlock()
-	r.recallHandler = func(ctx context.Context, msg QueuedMessage) bool {
+	r.control.redirectRecalls(ctx, func(ctx context.Context, msg QueuedMessage) bool {
 		return parent.recall(ctx, msg) == nil
-	}
-	pending := parent.delegation.takeRecalls(ctx, r.steerQueue.Drain(ctx))
-	if len(pending) == 0 {
-		return
-	}
-	slog.WarnContext(ctx, "Parent refused a finished background task's recalls; retrying", "count", len(pending))
-	retrying := parent.delegation.recallRetries.run(func(stop <-chan struct{}) {
-		ticker := time.NewTicker(recallHandOverRetryDelay)
-		defer ticker.Stop()
-		for len(pending) > 0 {
-			select {
-			case <-stop:
-				slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
-				return
-			case <-ticker.C:
-				pending = parent.delegation.takeRecalls(ctx, pending)
+	}, func(drained []QueuedMessage) {
+		pending := parent.delegation.takeRecalls(ctx, drained)
+		if len(pending) == 0 {
+			return
+		}
+		slog.WarnContext(ctx, "Parent refused a finished background task's recalls; retrying", "count", len(pending))
+		retrying := parent.delegation.recallRetries.run(func(stop <-chan struct{}) {
+			ticker := time.NewTicker(recallHandOverRetryDelay)
+			defer ticker.Stop()
+			for len(pending) > 0 {
+				select {
+				case <-stop:
+					slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
+					return
+				case <-ticker.C:
+					pending = parent.delegation.takeRecalls(ctx, pending)
+				}
 			}
+		})
+		if !retrying {
+			slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
 		}
 	})
-	if !retrying {
-		slog.WarnContext(ctx, "Dropping a finished background task's recalls: its parent closed", "count", len(pending))
-	}
 }
 
 // recallRetries are the retries of recalls a runtime's finished tasks

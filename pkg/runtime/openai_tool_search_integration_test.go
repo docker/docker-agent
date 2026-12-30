@@ -220,7 +220,7 @@ func runUnapprovedNativeSearch(t *testing.T, decision ResumeRequest) *unapproved
 		case *ToolCallConfirmationEvent:
 			assert.Equal(t, int64(0), run.handlerCalls.Load(), "the prompt must precede the handler")
 			prompts = append(prompts, e)
-			rt.resumeChan <- decision
+			rt.control.resumeChan <- decision
 		case *ToolCallResponseEvent:
 			run.response = e
 		}
