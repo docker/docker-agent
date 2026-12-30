@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
-ARG GO_VERSION="1.27.4"
-ARG ALPINE_VERSION="3.23"
+ARG GO_VERSION="1.27.5"
+ARG ALPINE_VERSION="3.24"
 ARG XX_VERSION="1.9.0"
 
 # xx is a helper for cross-compilation
@@ -52,7 +52,7 @@ RUN --mount=type=bind,from=osxcross,src=/osxsdk,target=/xx-sdk \
     if [ "$TARGETOS" != "darwin" ]; then
       export XX_GO_PREFER_C_COMPILER=zig
     else
-      # clang 21 (alpine 3.23) rejects xx's default "10.16" Big Sur alias with
+      # clang 21+ (alpine 3.23+) rejects xx's default "10.16" Big Sur alias with
       # -Werror,-Woverriding-deployment-version when targeting arm64.
       export MACOSX_VERSION_MIN=11.0
     fi
