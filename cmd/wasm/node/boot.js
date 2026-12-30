@@ -17,6 +17,12 @@ function goroot() {
   return process.env.GOROOT || execFileSync("go", ["env", "GOROOT"], { encoding: "utf8" }).trim();
 }
 
+function wasmPath() {
+  return process.env.DOCKER_AGENT_WASM
+    ? path.resolve(process.env.DOCKER_AGENT_WASM)
+    : path.join(__dirname, "..", "web", "docker-agent.wasm");
+}
+
 async function bootDockerAgent() {
   if (globalThis.dockerAgent) return globalThis.dockerAgent;
 
@@ -29,7 +35,7 @@ async function bootDockerAgent() {
   globalThis.crypto ??= require("node:crypto").webcrypto;
   require(path.join(goroot(), "lib", "wasm", "wasm_exec.js"));
 
-  const wasm = fs.readFileSync(path.join(__dirname, "..", "web", "docker-agent.wasm"));
+  const wasm = fs.readFileSync(wasmPath());
   const go = new Go();
   go.argv = ["docker-agent.wasm"];
   const { instance } = await WebAssembly.instantiate(wasm, go.importObject);
@@ -45,4 +51,4 @@ async function bootDockerAgent() {
   return globalThis.dockerAgent;
 }
 
-module.exports = { bootDockerAgent };
+module.exports = { bootDockerAgent, wasmPath };
