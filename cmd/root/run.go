@@ -167,7 +167,9 @@ func (f *runExecFlags) discoveryRegistry() *runregistry.Registry {
 	return runregistry.Default()
 }
 
-func newRunCmd() *cobra.Command {
+type runCmdOption func(*runExecFlags)
+
+func newRunCmd(opts ...runCmdOption) *cobra.Command {
 	var flags runExecFlags
 
 	cmd := &cobra.Command{
@@ -191,6 +193,10 @@ func newRunCmd() *cobra.Command {
 
 	addRunOrExecFlags(cmd, &flags)
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
+
+	for _, opt := range opts {
+		opt(&flags)
+	}
 
 	return cmd
 }

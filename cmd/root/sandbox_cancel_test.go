@@ -32,8 +32,46 @@ func TestCloudCancellationCleansOwnedSandbox(t *testing.T) {
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	fakeDir := t.TempDir()
-	script := fmt.Sprintf("#!/bin/sh\nexec %q -test.run=^TestCloudCancellationHelper$ -- \"$@\"\n", executable)
+	// Handle non-blocking sbx commands in /bin/sh to avoid spawning the test
+	// binary repeatedly; delegate blocking SIGINT-waiting commands to the Go
+	// helper so signal.Notify handles inherited SIG_IGN reliably.
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+PATH="$SANDBOX_CANCEL_ORIG_PATH"
+subcmd="${2:-}"
+case "$subcmd" in
+  run)
+    if [ "$SANDBOX_CANCEL_PHASE" = "exec" ]; then
+      name=""
+      prev=""
+      for arg in "$@"; do
+        if [ "$prev" = "--name" ]; then
+          name="$arg"
+          break
+        fi
+        prev="$arg"
+      done
+      printf '[{"name":"someone-else","id":"sbx_unrelated"},{"name":"%%s","id":"sbx_owned123"}]' "$name" > "$SANDBOX_CANCEL_STATE"
+      printf 'sbx_owned123\n'
+      exit 0
+    fi
+    ;;
+  ls)
+    cat "$SANDBOX_CANCEL_STATE"
+    exit 0
+    ;;
+  stop)
+    if [ "$SANDBOX_CANCEL_PHASE" = "exec" ] && [ ! -f "$SANDBOX_CANCEL_STATE.exec-cleaned" ]; then
+      exit 98
+    fi
+    printf '%%s' "${3:-}" > "$SANDBOX_CANCEL_STATE.stopped"
+    exit 0
+    ;;
+esac
+exec %q -test.run=^TestCloudCancellationHelper$ -- "$@"
+`, executable)
 	writeMockCLI(t, filepath.Join(fakeDir, "sbx"), script)
+	t.Setenv("SANDBOX_CANCEL_ORIG_PATH", os.Getenv("PATH"))
 	t.Setenv("PATH", fakeDir)
 	t.Setenv("SANDBOX_CANCEL_HELPER", "1")
 	for _, phase := range []string{"create-with-id", "create-without-id", "exec"} {
@@ -89,21 +127,6 @@ func TestCloudCancellationHelper(*testing.T) {
 		if phase != "create-without-id" {
 			_, _ = os.Stdout.WriteString("sbx_owned123\n")
 		}
-		if phase == "exec" {
-			os.Exit(0)
-		}
-	case "ls":
-		data, _ := os.ReadFile(state)
-		_, _ = os.Stdout.Write(data)
-		os.Exit(0)
-	case "stop":
-		if phase == "exec" {
-			if _, err := os.Stat(state + ".exec-cleaned"); err != nil {
-				os.Exit(98)
-			}
-		}
-		_ = os.WriteFile(state+".stopped", []byte(args[2]), 0o600)
-		os.Exit(0)
 	case "exec":
 	default:
 		os.Exit(99)

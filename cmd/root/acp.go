@@ -14,7 +14,9 @@ type acpFlags struct {
 	sessionDB string
 }
 
-func newACPCmd() *cobra.Command {
+type acpCmdOption func(*acpFlags)
+
+func newACPCmd(opts ...acpCmdOption) *cobra.Command {
 	var flags acpFlags
 
 	cmd := &cobra.Command{
@@ -31,6 +33,10 @@ func newACPCmd() *cobra.Command {
 
 	cmd.Flags().StringVarP(&flags.sessionDB, "session-db", "s", "", "Path to the session database (default: <data-dir>/session.db)")
 	addRuntimeConfigFlags(cmd, &flags.runConfig)
+
+	for _, opt := range opts {
+		opt(&flags)
+	}
 
 	return cmd
 }

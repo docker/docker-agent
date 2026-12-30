@@ -86,13 +86,21 @@ func TestDMRDockerConnection(t *testing.T) {
 	testBinary, err := os.Executable()
 	require.NoError(t, err)
 	t.Setenv("DMR_DOCKER_HELPER", "1")
-	script := "#!/bin/sh\nexec \"" + testBinary + "\" -test.run=^TestDMRDockerHelper$ -- \"$@\"\n"
+	script := "#!/bin/sh\n" +
+		"for arg in \"$@\"; do\n" +
+		"  if [ \"$arg\" = \"dial-stdio\" ]; then\n" +
+		"    exec \"" + testBinary + "\" -test.run=^TestDMRDockerHelper$ -- \"$@\"\n" +
+		"  fi\n" +
+		"done\n" +
+		"printf '%s\\n' \"$@\" > \"$DMR_ARGS_FILE\"\n" +
+		"printf '%s' '{\"endpoint\":\"http://model-runner.docker.internal/engines/v1/\"}'\n"
 	writeMockCLI(t, filepath.Join(shimDir, "docker"), script)
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	relativeConfig, err := filepath.Rel(wd, configDir)
 	require.NoError(t, err)
-	workspace := t.TempDir()
+	workspace := filepath.Join(t.TempDir(), "nested")
+	require.NoError(t, os.Mkdir(workspace, 0o700))
 	for _, tt := range []struct {
 		name, envName, envValue string
 		args                    []string
@@ -137,6 +145,9 @@ func TestDMRDockerConnection(t *testing.T) {
 			models, err := dmrmodels.ListModels(ctx)
 			require.NoError(t, err)
 			assert.Equal(t, []string{"ai/test"}, models)
+			gotArgs, err := os.ReadFile(argsFile)
+			require.NoError(t, err)
+			assertValidDMRStatusArgs(t, string(gotArgs))
 			if tt.name == "standalone current context" || tt.name == "empty context pins current selection" {
 				baseURL, transport := dmrmodels.ResolveBaseURL(ctx, nil, "http://model-runner.docker.internal/engines/v1/")
 				require.NotNil(t, transport)
@@ -149,8 +160,6 @@ func TestDMRDockerConnection(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, []string{"ai/test"}, models)
 			}
-			gotArgs, err := os.ReadFile(argsFile)
-			require.NoError(t, err)
 			for _, arg := range tt.args {
 				if arg == "--context=" {
 					arg = "--context=desktop-test"
@@ -181,6 +190,26 @@ func TestDMRDockerConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func assertValidDMRStatusArgs(t *testing.T, rawArgs string) {
+	t.Helper()
+	parsedArgs := strings.Split(strings.TrimSuffix(rawArgs, "\n"), "\n")
+	opts := cliflags.NewClientOptions()
+	flags := pflag.NewFlagSet("docker", pflag.ContinueOnError)
+	opts.InstallFlags(flags)
+	flags.SetInterspersed(false)
+	require.NoError(t, flags.Parse(parsedArgs))
+	opts.SetDefaultOptions(flags)
+	assert.Equal(t, []string{"model", "status", "--json"}, flags.Args())
+	prevConfigDir := dockerconfig.Dir()
+	dockerconfig.SetDir(opts.ConfigDir)
+	defer dockerconfig.SetDir(prevConfigDir)
+	cfg, err := dockerconfig.Load(dockerconfig.Dir())
+	require.NoError(t, err)
+	client, err := command.NewAPIClientFromFlags(opts, cfg)
+	require.NoError(t, err)
+	require.NoError(t, client.Close())
 }
 
 func TestDMRDockerConnectionOverridesRemainLazy(t *testing.T) {
