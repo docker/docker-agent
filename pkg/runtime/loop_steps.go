@@ -106,6 +106,11 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 
 	rec := r.newRunRecord(sess, resume)
 	ctx = withRunRecord(ctx, rec)
+	if resume != nil {
+		ctx = withConfiguredModelAgents(ctx, resume.configuredModelAgents)
+	} else if !sess.IsSubSession() || r.delegation.isolatedWorktree || r.team != r.root().team {
+		ctx = withConfiguredModelAgents(ctx, nil)
+	}
 
 	return ctx, &streamRun{
 		r:                 r,
@@ -489,7 +494,7 @@ func (sr *streamRun) checkTurnGates(ctx context.Context, entering bool) bool {
 }
 
 func (sr *streamRun) resolveTurnModel(ctx context.Context) (provider.Provider, modelsdev.ID, *modelsdev.Model, int64) {
-	model := sr.agent.Model(ctx)
+	model := sr.r.turnModel(ctx, sr.sess, sr.agent)
 
 	// Per-tool model routing: use a cheaper model for this turn if the previous
 	// tool calls specified one.

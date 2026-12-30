@@ -159,6 +159,32 @@ type LocalRuntime struct {
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
 	runs session.RunStore
+	// switchedFor records, by agent, who last installed the live model
+	// override and the snapshot it stored, so rollback only undoes an
+	// override still in force for that session. Background runtimes use
+	// root()'s map. Guarded by modelSwitchMu.
+	switchedFor map[string]liveModelSwitch
+	// activeModelScopes tracks in-flight WithAgentModel scopes by agent so
+	// rollback can invalidate a hidden predecessor without clobbering the
+	// active scope. Guarded by modelSwitchMu.
+	activeModelScopes map[string][]*scopedModelOverride
+	// modelSwitchMu serializes live model changes and durable model snapshots.
+	modelSwitchMu sync.Mutex
+	// modelPersistMu serializes model-switch session writes against durable
+	// recovery and discard so a pre-rollback write cannot publish afterward.
+	modelPersistMu sync.Mutex
+	// modelRecoveryEpoch is bumped per session on recovery or discard, under
+	// modelSwitchMu on root().
+	modelRecoveryEpoch map[string]uint64
+	// modelSwitchSeq and modelSwitchRev track the latest mutation revision per
+	// (session, agent) under modelSwitchMu on root(), so out-of-order writes
+	// cannot overwrite a newer selection.
+	modelSwitchSeq uint64
+	modelSwitchRev map[string]map[string]uint64
+	// Background calls can outlive a run. Their switches are tracked by root
+	// session ID and agent, under modelSwitchMu on root().
+	pendingModelSwitches map[string]map[string]*agentModelSwitches
+	settledDefaultSeq    uint64
 	// generatedFiles caches per-owner-session workspace roots and manifest
 	// records for [LocalRuntime.ResolveGeneratedFile]. Seeded by
 	// materialization, filled lazily for restored sessions.
@@ -294,10 +320,11 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
-		ctx:     func() context.Context { return context.WithoutCancel(ctx) },
-		toolMap: make(map[string]ToolHandlerFunc),
-		team:    agents,
-		agents:  newAgentRouter(agents, defaultAgent.Name()),
+		switchedFor: make(map[string]liveModelSwitch),
+		ctx:         func() context.Context { return context.WithoutCancel(ctx) },
+		toolMap:     make(map[string]ToolHandlerFunc),
+		team:        agents,
+		agents:      newAgentRouter(agents, defaultAgent.Name()),
 		control: streamControl{
 			resumeChan:    make(chan ResumeRequest, 1),
 			steerQueue:    NewInMemoryMessageQueue(defaultSteerQueueCapacity),
@@ -663,12 +690,19 @@ func getAgentModelID(ctx context.Context, a *agent.Agent) modelsdev.ID {
 // for any active fallback cooldown. During a cooldown period, this returns the fallback
 // model ID instead of the configured primary model, so the UI reflects the actual model in use.
 func (r *LocalRuntime) getEffectiveModelID(ctx context.Context, a *agent.Agent) modelsdev.ID {
+	return r.effectiveModelIDFor(ctx, a, nil)
+}
+
+func (r *LocalRuntime) effectiveModelIDFor(ctx context.Context, a *agent.Agent, convModel provider.Provider) modelsdev.ID {
 	cooldownState := r.fallback.cooldowns.Get(a.Name())
 	if cooldownState != nil {
 		fallbacks := a.FallbackModels()
 		if cooldownState.fallbackIndex >= 0 && cooldownState.fallbackIndex < len(fallbacks) {
 			return fallbacks[cooldownState.fallbackIndex].ID()
 		}
+	}
+	if convModel != nil {
+		return convModel.ID()
 	}
 	return getAgentModelID(ctx, a)
 }
