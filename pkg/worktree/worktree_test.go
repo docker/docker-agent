@@ -99,11 +99,8 @@ func TestCreateWithInvalidBase(t *testing.T) {
 
 func TestCreateWithRemoteBaseFetches(t *testing.T) {
 	t.Parallel()
-	// A bare "remote" repo with one extra commit beyond what the clone has.
+	// A "remote" repo whose branch advances after the clone is created.
 	remote := bootstrapRepo(t)
-	require.NoError(t, os.WriteFile(filepath.Join(remote, "remote-only.txt"), []byte("R"), 0o644))
-	runGit(t, remote, "add", ".")
-	runGit(t, remote, "commit", "-m", "remote work")
 	remoteBranch := gitOut(t, remote, "rev-parse", "--abbrev-ref", "HEAD")
 
 	// A clone that is behind: it lacks the remote's latest commit until
@@ -111,10 +108,7 @@ func TestCreateWithRemoteBaseFetches(t *testing.T) {
 	clone, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	runGit(t, clone, "clone", remote, ".")
-	runGit(t, clone, "config", "user.email", "test@example.com")
-	runGit(t, clone, "config", "user.name", "Test User")
-	runGit(t, clone, "config", "commit.gpgsign", "false")
-	// Move the remote forward again so the clone's remote-tracking ref is
+	// Move the remote forward so the clone's remote-tracking ref is
 	// stale; only an explicit fetch (done by WithBase) brings it up to date.
 	require.NoError(t, os.WriteFile(filepath.Join(remote, "newer.txt"), []byte("N"), 0o644))
 	runGit(t, remote, "add", ".")
@@ -141,9 +135,6 @@ func TestCreateWithRemoteBaseUpdatesTrackingRefWithoutFetchConfig(t *testing.T) 
 	clone, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
 	runGit(t, clone, "clone", remote, ".")
-	runGit(t, clone, "config", "user.email", "test@example.com")
-	runGit(t, clone, "config", "user.name", "Test User")
-	runGit(t, clone, "config", "commit.gpgsign", "false")
 	// Drop the default fetch refspec so a bare "git fetch origin <branch>"
 	// would only write FETCH_HEAD and leave refs/remotes/origin/<branch>
 	// stale. fetchBase must use an explicit refspec to update it anyway.
@@ -256,15 +247,19 @@ func TestStatusIgnoresGitSettings(t *testing.T) {
 	runGit(t, dir, "config", "status.showUntrackedFiles", "no")
 	runGit(t, dir, "config", "submodule.sub.ignore", "all")
 
+	wt, err := Create(t.Context(), dir, "", WithRoot(t.TempDir()))
+	require.NoError(t, err)
+	runGit(t, wt.Dir, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+
 	for _, file := range []string{"new.txt", "sub/new.txt"} {
-		wt, err := Create(t.Context(), dir, "", WithRoot(t.TempDir()))
-		require.NoError(t, err)
-		runGit(t, wt.Dir, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
-		require.NoError(t, os.WriteFile(filepath.Join(wt.Dir, file), []byte("x"), 0o644))
+		p := filepath.Join(wt.Dir, file)
+		require.NoError(t, os.WriteFile(p, []byte("x"), 0o644))
 
 		st, err := wt.Status(t.Context())
 		require.NoError(t, err)
 		assert.True(t, st.IsDirty(), file)
+
+		require.NoError(t, os.Remove(p))
 	}
 }
 
@@ -341,16 +336,33 @@ func TestRemoveDiscardsDirtyWork(t *testing.T) {
 	assert.NoDirExists(t, wt.Dir)
 }
 
+const templateGitConfig = `
+[user]
+	email = test@example.com
+	name = Test User
+[commit]
+	gpgsign = false
+[gc]
+	auto = 0
+[maintenance]
+	auto = false
+`
+
 var (
-	templateRepoOnce sync.Once
-	templateRepoDir  string
-	errTemplateRepo  error
+	templateRepoOnce  sync.Once
+	templateRepoDir   string
+	errTemplateRepo   error
+	envIgnoreRepoOnce sync.Once
+	envIgnoreRepoDir  string
+	errEnvIgnoreRepo  error
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	if templateRepoDir != "" {
-		_ = os.RemoveAll(templateRepoDir)
+	for _, dir := range []string{templateRepoDir, envIgnoreRepoDir} {
+		if dir != "" {
+			_ = os.RemoveAll(dir)
+		}
 	}
 	os.Exit(code)
 }
@@ -360,17 +372,20 @@ func initTemplateRepo(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, args := range [][]string{
-		{"init"},
-		{"config", "user.email", "test@example.com"},
-		{"config", "user.name", "Test User"},
-		{"config", "commit.gpgsign", "false"},
-		{"config", "gc.auto", "0"},
-		{"config", "maintenance.auto", "false"},
-	} {
-		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
-		}
+	if out, err := exec.CommandContext(ctx, "git", "-C", tmp, "init").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git init: %w: %s", err, out)
+	}
+	f, err := os.OpenFile(filepath.Join(tmp, ".git", "config"), os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := f.WriteString(templateGitConfig)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", writeErr
+	}
+	if closeErr != nil {
+		return "", closeErr
 	}
 	if err := os.WriteFile(filepath.Join(tmp, "a.txt"), []byte("A"), 0o644); err != nil {
 		return "", err
@@ -386,7 +401,7 @@ func initTemplateRepo(ctx context.Context) (string, error) {
 	return tmp, nil
 }
 
-func bootstrapRepo(t *testing.T) string {
+func ensureTemplateRepo(t *testing.T) string {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
@@ -395,10 +410,61 @@ func bootstrapRepo(t *testing.T) string {
 		templateRepoDir, errTemplateRepo = initTemplateRepo(t.Context())
 	})
 	require.NoError(t, errTemplateRepo)
+	return templateRepoDir
+}
 
+func initEnvIgnoreTemplateRepo(ctx context.Context, base string) (string, error) {
+	tmp, err := os.MkdirTemp("", "worktree-envignore-*") //nolint:forbidigo // Shared across parallel tests; cleaned up in TestMain.
+	if err != nil {
+		return "", err
+	}
+	if err := os.CopyFS(tmp, os.DirFS(base)); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(tmp, ".gitignore"), []byte("*.env\n"), 0o644); err != nil {
+		return "", err
+	}
+	for _, args := range [][]string{
+		{"add", ".gitignore"},
+		{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "ignore env files"},
+	} {
+		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
+			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
+		}
+	}
+	return tmp, nil
+}
+
+func ensureEnvIgnoreTemplateRepo(t *testing.T) string {
+	t.Helper()
+	base := ensureTemplateRepo(t)
+	envIgnoreRepoOnce.Do(func() {
+		envIgnoreRepoDir, errEnvIgnoreRepo = initEnvIgnoreTemplateRepo(t.Context(), base)
+	})
+	require.NoError(t, errEnvIgnoreRepo)
+	return envIgnoreRepoDir
+}
+
+func copyTemplateRepo(t *testing.T, templateDir, destDir string) {
+	t.Helper()
+	require.NoError(t, os.CopyFS(destDir, os.DirFS(templateDir)))
+}
+
+func bootstrapRepo(t *testing.T) string {
+	t.Helper()
+	src := ensureTemplateRepo(t)
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	require.NoError(t, err)
-	require.NoError(t, os.CopyFS(dir, os.DirFS(templateRepoDir)))
+	copyTemplateRepo(t, src, dir)
+	return dir
+}
+
+func bootstrapEnvIgnoreRepo(t *testing.T) string {
+	t.Helper()
+	src := ensureEnvIgnoreTemplateRepo(t)
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	copyTemplateRepo(t, src, dir)
 	return dir
 }
 

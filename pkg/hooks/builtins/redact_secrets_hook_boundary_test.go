@@ -167,19 +167,31 @@ func TestFinalRedactionPassSurvivesExplicitRedactorEntry(t *testing.T) {
 	}
 }
 
+type captureInputHandler struct {
+	raw *[]byte
+}
+
+func (h captureInputHandler) Run(_ context.Context, input []byte) (hooks.HandlerResult, error) {
+	*h.raw = append((*h.raw)[:0], input...)
+	return hooks.HandlerResult{}, nil
+}
+
 // TestExplicitRedactorCopyingLeadingPassNameRunsInPlace pins the other half
 // of the dedup contract: an explicit redactor whose label copies the
 // auto-injected leading pass must still run at its configured position. A
-// command hook placed after it records the hook input on stdin; without the
+// command hook placed after it records the serialized hook input; without the
 // explicit redactor, a secret reintroduced by the preceding transform would
 // reach that hook even though the automatic passes bracket the sequence.
 func TestExplicitRedactorCopyingLeadingPassNameRunsInPlace(t *testing.T) {
 	t.Parallel()
 
 	secret := fakeGitHubPAT()
-	capture := filepath.Join(t.TempDir(), "hook-stdin.json")
+	var raw []byte
 	registry := hooks.NewRegistry()
 	require.NoError(t, Register(registry))
+	registry.Register(hooks.HookTypeCommand, func(hooks.HandlerEnv, hooks.Hook) (hooks.Handler, error) {
+		return captureInputHandler{raw: &raw}, nil
+	})
 	require.NoError(t, registry.RegisterBuiltin("reintroduce_secret", func(context.Context, *hooks.Input, []string) (*hooks.Output, error) {
 		return &hooks.Output{HookSpecificOutput: &hooks.HookSpecificOutput{
 			UpdatedToolDocuments: []tools.DocumentContent{
@@ -207,7 +219,7 @@ func TestExplicitRedactorCopyingLeadingPassNameRunsInPlace(t *testing.T) {
 			},
 			{
 				Matcher: "*",
-				Hooks:   []hooks.Hook{{Type: hooks.HookTypeCommand, Command: captureStdinCommand(t, capture)}},
+				Hooks:   []hooks.Hook{{Type: hooks.HookTypeCommand, Command: "capture"}},
 			},
 		},
 	}, AgentDefaults{RedactSecrets: true})
@@ -224,8 +236,7 @@ func TestExplicitRedactorCopyingLeadingPassNameRunsInPlace(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result)
 
-	raw, err := os.ReadFile(capture)
-	require.NoError(t, err, "the configured command hook must have run and captured its stdin")
+	require.NotEmpty(t, raw, "the configured command hook must have run and captured its input")
 	stdin := string(raw)
 	assert.NotContains(t, stdin, secret,
 		"the explicit redactor copying the leading pass name must still run at its configured position")

@@ -96,14 +96,20 @@ func TestHTTPPostSwallowsErrors(t *testing.T) {
 	}))
 	t.Cleanup(serverError.Close)
 
-	// Bind, capture URL, then close: the port is now guaranteed-unreachable.
-	unreachable := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-	unreachableURL := unreachable.URL
-	unreachable.Close()
+	// Hijack and drop the connection immediately so the client gets an
+	// instant transport error without Windows's ~2s WSAECONNREFUSED SYN retry.
+	dropped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	t.Cleanup(dropped.Close)
 
 	cases := map[string]string{
 		"non-2xx response":     serverError.URL,
-		"unreachable receiver": unreachableURL,
+		"unreachable receiver": dropped.URL,
 	}
 
 	fn := lookup(t, builtins.HTTPPost)
