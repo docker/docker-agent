@@ -22,7 +22,6 @@ import (
 	"github.com/docker/docker-agent/pkg/paths"
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/testutil"
 	"github.com/docker/docker-agent/pkg/tools"
@@ -274,9 +273,7 @@ func TestHarnessSubSessionIDSurvivesReconstruction(t *testing.T) {
 {"type":"item.completed","item":{"type":"agent_message","text":"done"}}
 {"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}
 `)
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := openMemorySQLiteStore(t)
 	parent := session.New(session.WithID("parent"))
 	require.NoError(t, store.AddSession(t.Context(), parent))
 
@@ -648,8 +645,7 @@ func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			dbPath := filepath.Join(t.TempDir(), "sessions.db")
-			store, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
+			store := openFileSQLiteStore(t, dbPath)
 			root := agent.New("root", "test", agent.WithHarness(&latest.HarnessConfig{Type: "codex"}))
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
 				WithSessionCompaction(false), WithModelStore(mockModelStore{}), WithSessionStore(store),
@@ -664,9 +660,7 @@ func TestHarnessCostKnownnessSurvivesSQLiteReload(t *testing.T) {
 				}
 			}
 			require.NoError(t, store.Close())
-			reopened, err := sqlitestore.New(t.Context(), dbPath)
-			require.NoError(t, err)
-			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			reopened := openFileSQLiteStore(t, dbPath)
 			loaded, err := reopened.GetSession(t.Context(), sess.ID)
 			require.NoError(t, err)
 			messages := loaded.OwnMessages()

@@ -46,28 +46,30 @@ func TestBudgetCountsSchemaFailures(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			server := anthropictest.NewServer(t, tc.replies...)
-			rt := anthropicRuntime(t, server, "claude-sonnet-5-6", nil, session.NewInMemorySessionStore(),
-				mockModelStoreWithCostAndLimit{limit: million, cost: modelsdev.Cost{Input: million, Output: million}})
-			WithBudget(&tc.budget)(rt)
+			synctest.Test(t, func(t *testing.T) {
+				server := anthropictest.NewHandler(tc.replies...)
+				rt := anthropicRuntime(t, server, "claude-sonnet-5-6", nil, session.NewInMemorySessionStore(),
+					mockModelStoreWithCostAndLimit{limit: million, cost: modelsdev.Cost{Input: million, Output: million}})
+				WithBudget(&tc.budget)(rt)
 
-			var limit string
-			var failed bool
-			for _, ev := range drainRunStream(t, rt, session.New(session.WithUserMessage("go"))) {
-				switch ev := ev.(type) {
-				case *BudgetExceededEvent:
-					limit = ev.Limit
-				case *ErrorEvent:
-					failed = true
+				var limit string
+				var failed bool
+				for _, ev := range drainRunStream(t, rt, session.New(session.WithUserMessage("go"))) {
+					switch ev := ev.(type) {
+					case *BudgetExceededEvent:
+						limit = ev.Limit
+					case *ErrorEvent:
+						failed = true
+					}
 				}
-			}
 
-			assert.Len(t, server.Requests(), tc.wantRequests)
-			assert.Equal(t, tc.wantLimit, limit)
-			assert.Equal(t, name == "every attempt fails", failed)
-			spent := rt.currentBudget().snapshot()[0].Snapshot
-			assert.Equal(t, int64(17*tc.wantRequests), spent.Tokens)
-			assert.InDelta(t, float64(17*tc.wantRequests), spent.Cost, 1e-9)
+				assert.Len(t, server.Requests(), tc.wantRequests)
+				assert.Equal(t, tc.wantLimit, limit)
+				assert.Equal(t, name == "every attempt fails", failed)
+				spent := rt.currentBudget().snapshot()[0].Snapshot
+				assert.Equal(t, int64(17*tc.wantRequests), spent.Tokens)
+				assert.InDelta(t, float64(17*tc.wantRequests), spent.Cost, 1e-9)
+			})
 		})
 	}
 }

@@ -6,7 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
@@ -76,40 +76,48 @@ func TestDeriveBackground_InheritsConfigurationAndAnswersThroughParent(t *testin
 func TestBackgroundTaskRecallsReachParentAfterItEnds(t *testing.T) {
 	t.Parallel()
 
-	parent, err := NewLocalRuntime(t.Context(), newTestTeam(t), WithModelStore(mockModelStore{}))
-	require.NoError(t, err)
-	var (
-		mu       sync.Mutex
-		accept   bool
-		recalled []string
-	)
-	parent.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
-		mu.Lock()
-		defer mu.Unlock()
-		if accept {
-			recalled = append(recalled, msg.Content)
+	synctest.Test(t, func(t *testing.T) {
+		parent, err := NewLocalRuntime(t.Context(), newTestTeam(t), WithModelStore(mockModelStore{}))
+		require.NoError(t, err)
+		defer func() { assert.NoError(t, parent.Close()) }()
+		var (
+			mu       sync.Mutex
+			accept   bool
+			recalled []string
+		)
+		parent.SetRecallHandler(func(_ context.Context, msg QueuedMessage) bool {
+			mu.Lock()
+			defer mu.Unlock()
+			if accept {
+				recalled = append(recalled, msg.Content)
+			}
+			return accept
+		})
+		setAccept := func(v bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			accept = v
 		}
-		return accept
+		delivered := func() []string {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(recalled)
+		}
+		child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
+		require.NoError(t, err)
+
+		require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "undelivered"}))
+		closeBackgroundRuntime(t.Context(), child, false)
+		assert.Empty(t, delivered(), "the parent refuses recalls for now")
+
+		setAccept(true)
+		synctest.Sleep(recallHandOverRetryDelay)
+		synctest.Wait()
+		require.Equal(t, []string{"undelivered"}, delivered())
+		require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "scheduled"}))
+
+		assert.Equal(t, []string{"undelivered", "scheduled"}, delivered(), "each recall reaches the parent exactly once")
 	})
-	delivered := func() []string {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(recalled)
-	}
-	child, err := parent.delegation.deriveBackground(t.Context(), parent.team, "child", withParentBackgroundTasks())
-	require.NoError(t, err)
-
-	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "undelivered"}))
-	closeBackgroundRuntime(t.Context(), child, false)
-	assert.Empty(t, delivered(), "the parent refuses recalls for now")
-
-	mu.Lock()
-	accept = true
-	mu.Unlock()
-	require.Eventually(t, func() bool { return len(delivered()) > 0 }, 5*time.Second, 10*time.Millisecond)
-	require.NoError(t, child.recall(t.Context(), QueuedMessage{Content: "scheduled"}))
-
-	assert.Equal(t, []string{"undelivered", "scheduled"}, delivered(), "each recall reaches the parent exactly once")
 }
 
 func TestBackgroundTasksShareFallbackCooldown(t *testing.T) {

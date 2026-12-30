@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -14,15 +13,12 @@ import (
 	"github.com/docker/docker-agent/pkg/model/provider/anthropic/anthropictest"
 	"github.com/docker/docker-agent/pkg/prompt"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
 func TestPersistentMessageIDsSeparateStreamAttempts(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := openMemorySQLiteStore(t)
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
 	r := &LocalRuntime{now: time.Now, sessionStore: store}
@@ -152,7 +148,7 @@ func TestSideQueryAfterStreamRetry(t *testing.T) {
 func persistRetryHistory(t *testing.T, reply chat.Message) (*session.Session, session.Store) {
 	t.Helper()
 	ctx := t.Context()
-	store := openSessionStore(t, filepath.Join(t.TempDir(), "session.db"))
+	store := openMemorySQLiteStore(t)
 	live := session.New()
 	require.NoError(t, store.AddSession(ctx, live))
 	user := session.UserMessage("build it")
@@ -212,9 +208,7 @@ func TestPersistentMessageIDsStreamEvents(t *testing.T) {
 
 func TestPersistentMessageIDsHarnessFinalization(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, store.Close()) }()
+	store := openMemorySQLiteStore(t)
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
 	r := &LocalRuntime{now: time.Now, sessionStore: store}

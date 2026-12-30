@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -11,7 +10,6 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -39,9 +37,7 @@ func TestRunStream_AnnouncesOnlyAUsersMessageAsThePrompt(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			store, err := sqlitestore.New(t.Context(), filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
+			store := openMemorySQLiteStore(t)
 			prov := &mockProvider{id: "test/mock-model", stream: newStreamBuilder().AddContent("and done").AddStopWithUsage(1, 1).Build()}
 			root := agent.New("root", "You are a test agent", agent.WithModel(prov))
 			rt, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)),
@@ -102,15 +98,16 @@ func TestRunStream_PersistsEachPromptOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
-			store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "session.db"))
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = store.Close() })
+			store := openMemorySQLiteStore(t)
 
 			prov := &countingProvider{id: "test/failing", failCount: 100, err: errors.New("400 bad request")}
 			root := agent.New("root", "test agent", agent.WithModel(prov), agent.WithFallbackRetries(-1))
 			agents := team.New(team.WithAgents(root))
 			opts := []Opt{WithSessionStore(store), WithSessionCompaction(false), WithModelStore(mockModelStore{})}
-			var rt Runtime
+			var (
+				rt  Runtime
+				err error
+			)
 			if durable {
 				rt, err = NewDurableRuntime(ctx, agents, opts...)
 			} else {

@@ -9,7 +9,6 @@ import (
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -77,9 +76,7 @@ func TestServerFallbackWithoutReasoningDoesNotReset(t *testing.T) {
 
 func TestPersistenceReasoningResetBeforeCompletion(t *testing.T) {
 	t.Parallel()
-	store, err := sqlitestore.New(t.Context(), t.TempDir()+"/sessions.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, store.Close()) })
+	store := openMemorySQLiteStore(t)
 	sess := session.New()
 	require.NoError(t, store.AddSession(t.Context(), sess))
 	r := &LocalRuntime{sessionStore: store}
