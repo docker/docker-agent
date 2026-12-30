@@ -135,7 +135,8 @@ func TestFixArtifactEvents_StopsSourceWhenConsumerStops(t *testing.T) {
 		}
 	}
 
-	for range fixArtifactEvents(source) {
+	for _, err := range fixArtifactEvents(source) {
+		require.NoError(t, err)
 		break
 	}
 

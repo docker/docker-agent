@@ -190,10 +190,10 @@ func (h *shellHandler) runNativeCommand(timeoutCtx, ctx context.Context, rt tool
 		// goroutines finish writing to output before we read it.
 		// Use a grace period: if SIGTERM is ignored, escalate to SIGKILL.
 		select {
-		case <-done:
+		case cmdErr = <-done:
 		case <-time.After(3 * time.Second):
 			_ = cmd.Process.Kill()
-			<-done
+			cmdErr = <-done
 		}
 	case cmdErr = <-done:
 	}

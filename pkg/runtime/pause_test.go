@@ -83,8 +83,8 @@ func TestWaitIfPaused_BlocksUntilResumed(t *testing.T) {
 		synctest.Sleep(50 * time.Millisecond)
 
 		select {
-		case <-done:
-			t.Fatal("waitIfPaused returned before resume")
+		case err := <-done:
+			t.Fatalf("waitIfPaused returned before resume: %v", err)
 		default:
 		}
 
@@ -118,8 +118,8 @@ func TestWaitIfPaused_ContextCancellation(t *testing.T) {
 		synctest.Sleep(50 * time.Millisecond)
 
 		select {
-		case <-done:
-			t.Fatal("waitIfPaused returned before cancellation")
+		case err := <-done:
+			t.Fatalf("waitIfPaused returned before cancellation: %v", err)
 		default:
 		}
 

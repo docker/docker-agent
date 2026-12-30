@@ -353,8 +353,8 @@ func TestLSPSession_CloseDoesNotKillExitedServer(t *testing.T) {
 	closed := make(chan error, 1)
 	go func() { closed <- sess.Close(t.Context()) }()
 	select {
-	case <-closed:
-		t.Fatal("Close returned before the last logs were written")
+	case err := <-closed:
+		t.Fatalf("Close returned before the last logs were written: %v", err)
 	case <-timerFired:
 	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for kill timer callback")

@@ -159,8 +159,11 @@ func TestServerTCPHost(t *testing.T) {
 			ln, err := Listen(t.Context(), "127.0.0.1:0")
 			require.NoError(t, err)
 			srv := NewWithManager(nil, token)
-			done := make(chan error, 1)
-			go func() { done <- srv.Serve(t.Context(), ln) }()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = srv.Serve(t.Context(), ln)
+			}()
 			t.Cleanup(func() {
 				_ = ln.Close()
 				<-done
@@ -222,8 +225,11 @@ func TestServerLocalSocketHost(t *testing.T) {
 
 	ln, err := Listen(t.Context(), "unix://"+shortTempDir(t)+"/api.sock")
 	require.NoError(t, err)
-	done := make(chan error, 1)
-	go func() { done <- NewWithManager(nil, "").Serve(t.Context(), ln) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = NewWithManager(nil, "").Serve(t.Context(), ln)
+	}()
 	t.Cleanup(func() {
 		_ = ln.Close()
 		<-done
@@ -268,8 +274,11 @@ func TestServerInheritedListenerAuth(t *testing.T) {
 				require.ErrorContains(t, srv.Serve(t.Context(), ln), "require --auth-token")
 				return
 			}
-			done := make(chan error, 1)
-			go func() { done <- srv.Serve(t.Context(), ln) }()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = srv.Serve(t.Context(), ln)
+			}()
 			t.Cleanup(func() {
 				_ = ln.Close()
 				<-done

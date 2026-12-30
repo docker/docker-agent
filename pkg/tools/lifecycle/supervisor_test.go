@@ -373,7 +373,8 @@ func TestSupervisor_GivesUpAfterMaxAttempts(t *testing.T) {
 		sess1.fail(errors.New("crash"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.ErrorContains(t, err, "fail-3")
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not call OnFailed")
 		}
@@ -1026,7 +1027,8 @@ func TestSupervisor_RestartAlwaysCleanCloseStillHonorsFailedReconnectBudget(t *t
 		sess1.fail(nil)
 
 		select {
-		case <-failedCh:
+		case err := <-failedCh:
+			assert.ErrorContains(t, err, "fail-2")
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not give up after failed reconnect budget")
 		}
@@ -1324,7 +1326,8 @@ func TestSupervisor_CrashLoopStopIsClean(t *testing.T) {
 		sess3.fail(crashErr("boom a third time"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.Check(t, errors.Is(err, lifecycle.ErrCrashLooping))
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not report a crash loop")
 		}
@@ -1372,7 +1375,8 @@ func TestSupervisor_PendingCrashLoopErrorIsNonConsuming(t *testing.T) {
 		sess3.fail(crashErr("boom a third time"))
 
 		select {
-		case <-failed:
+		case err := <-failed:
+			assert.Check(t, errors.Is(err, lifecycle.ErrCrashLooping))
 		case <-time.After(2 * time.Second):
 			t.Fatal("supervisor did not report a crash loop")
 		}

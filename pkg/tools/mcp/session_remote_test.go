@@ -281,7 +281,8 @@ func TestSessionRemoteCloseDeadlineAndNoReconnect(t *testing.T) {
 			defer cancel()
 			_ = ts.Stop(ctx)
 			select {
-			case <-done:
+			case err := <-done:
+				require.Error(t, err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("close did not join call")
 			}
