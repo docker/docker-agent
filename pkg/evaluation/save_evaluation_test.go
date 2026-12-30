@@ -10,8 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
 
 func TestSessionFromEventsEvaluationUsage(t *testing.T) {
@@ -101,11 +101,8 @@ func TestSessionFromEventsEvaluationUsage(t *testing.T) {
 				assert.Equal(t, evaluation, exported.Sessions[0].Messages[evaluationIndex].Evaluation)
 				assert.InDelta(t, wantCost, exported.Sessions[0].TotalCost(), 1e-12)
 
-				path, err = SaveRunSessions(t.Context(), run, t.TempDir())
-				require.NoError(t, err)
-				store, err := sqlitestore.New(t.Context(), path)
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = store.Close() })
+				store := sqlitestoretest.OpenMemory(t)
+				require.NoError(t, saveRunSessionsToStore(t.Context(), run, store))
 				loaded, err := store.GetSession(t.Context(), sess.ID)
 				require.NoError(t, err)
 				assert.Equal(t, evaluation, loaded.Messages[evaluationIndex].Evaluation)

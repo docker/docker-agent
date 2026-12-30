@@ -13,7 +13,9 @@ import (
 
 	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/config/legacy"
+	"github.com/docker/docker-agent/pkg/environment"
 	"github.com/docker/docker-agent/pkg/model/provider/providers"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/teamloader"
 )
 
@@ -215,6 +217,7 @@ func TestSourceLoader_SuccessThenError(t *testing.T) {
 }
 
 func TestSourceLoaderRetriesFailedStartup(t *testing.T) {
+	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		inner := &mockSource{name: "test.yaml", err: errors.New("unavailable")}
 		sl := newSourceLoader(t.Context(), inner, 0)
@@ -235,6 +238,7 @@ func TestSourceLoaderRetriesFailedStartup(t *testing.T) {
 }
 
 func TestSourceRetryScheduleOutlivesDesktopDetectionCache(t *testing.T) {
+	t.Parallel()
 	var total time.Duration
 	for _, delay := range sourceRetrySchedule {
 		total += delay
@@ -327,14 +331,18 @@ models:
 // always a sourceLoader. It is the assertion that silently failed before the
 // passthrough existed, leaving the gateway with nothing to verify.
 func TestTeamloaderAdoptsEncryptedConfigThroughSourceLoader(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 	inner := &encryptedMockSource{
 		mockSource: &mockSource{name: "gordon-agent", data: []byte(envelopeTestAgent)},
 		enc:        "packed-signed-config",
 	}
 	sl := newSourceLoader(t.Context(), inner, 0)
 
-	res, err := teamloader.LoadWithConfig(t.Context(), sl, &config.RuntimeConfig{},
+	rc := &config.RuntimeConfig{
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+		EnvProviderOverride:    environment.NewMapEnvProvider(map[string]string{"OPENAI_API_KEY": "DUMMY"}),
+	}
+	res, err := teamloader.LoadWithConfig(t.Context(), sl, rc,
 		teamloader.WithProviderRegistry(providers.NewDefaultRegistry()), teamloader.WithConfigVersions(legacy.Register))
 	require.NoError(t, err)
 	assert.Equal(t, "packed-signed-config", res.EncryptedConfig,

@@ -3,16 +3,16 @@ package server
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/config"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
+	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 )
 
@@ -58,20 +58,24 @@ const strictRootConfig = `agents:
       type: claude-code
 `
 
+func offlineRuntimeConfig() *config.RuntimeConfig {
+	return &config.RuntimeConfig{
+		ModelsDevStoreOverride: modelsdev.NewDatabaseStore(&modelsdev.Database{}),
+	}
+}
+
 func newAuthorSafetySessionManager(t *testing.T) (*SessionManager, session.Store) {
 	t.Helper()
 
 	ctx := t.Context()
-	store, err := sqlitestore.New(ctx, filepath.Join(t.TempDir(), "sessions.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = store.Close() })
+	store := sqlitestoretest.OpenMemory(t)
 
 	sources := config.Sources{
 		"agent.yaml":  config.NewBytesSource("agent.yaml", []byte(authorSafetyConfig)),
 		"plain.yaml":  config.NewBytesSource("plain.yaml", []byte(plainConfig)),
 		"strict.yaml": config.NewBytesSource("strict.yaml", []byte(strictRootConfig)),
 	}
-	return NewSessionManager(ctx, sources, store, 0, &config.RuntimeConfig{}), store
+	return NewSessionManager(ctx, sources, store, 0, offlineRuntimeConfig()), store
 }
 
 // buildRuntime builds a runtime for the session the way RunSession's first
@@ -79,7 +83,7 @@ func newAuthorSafetySessionManager(t *testing.T) (*SessionManager, session.Store
 func buildRuntime(t *testing.T, sm *SessionManager, sess *session.Session, agentFilename, currentAgent string) {
 	t.Helper()
 
-	run, _, _, err := sm.runtimeForSession(t.Context(), sess, agentFilename, currentAgent, &config.RuntimeConfig{})
+	run, _, _, err := sm.runtimeForSession(t.Context(), sess, agentFilename, currentAgent, offlineRuntimeConfig())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = run.Close() })
 }
@@ -266,7 +270,7 @@ func TestAuthorSafetyDefault_FailedBuildKeepsMarkerForRetry(t *testing.T) {
 	sm.newRuntime = func(context.Context, *team.Team, ...runtime.Opt) (runtime.Runtime, error) {
 		return nil, buildErr
 	}
-	run, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "root", &config.RuntimeConfig{})
+	run, _, _, err := sm.runtimeForSession(ctx, sess, "agent.yaml", "root", offlineRuntimeConfig())
 	require.ErrorIs(t, err, buildErr)
 	require.Nil(t, run, "a failed build must not hand back a runtime")
 

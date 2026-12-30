@@ -19,9 +19,9 @@ import (
 
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
@@ -607,8 +607,7 @@ func TestApproval_ShutdownAndRestart(t *testing.T) {
 	prov := script(toolCall("lookup", "{}"), text("after restart"))
 	tm := singleAgentTeam(prov, dagent.WithTools(echoTool(&executions)))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	srv := newTestServer(tm, store, autonomous, testWorkspaceRoot)
 	srv.safety.Policy = session.SafetyPolicyStrict
 	srv.approvals = newApprovals(true)
@@ -638,9 +637,7 @@ func TestApproval_ShutdownAndRestart(t *testing.T) {
 	assert.True(t, srv.approvals.closed)
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	restarted := startServerWithSafety(t, tm, reopened, session.SafetyPolicyStrict, RunOptions{ToolApproval: true})
 
 	status, _, body := restarted.post(t, resumeInput("thread-1", "run-2", resolved(id, decision("approve"))))

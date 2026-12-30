@@ -23,11 +23,11 @@ import (
 	"github.com/docker/docker-agent/pkg/chat"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/hooks"
+	"github.com/docker/docker-agent/pkg/internal/sqlitestoretest"
 	"github.com/docker/docker-agent/pkg/modelerrors"
 	"github.com/docker/docker-agent/pkg/permissions"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
-	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/handoff"
@@ -357,16 +357,13 @@ func TestFrontendTools_PendingCallSurvivesRestart(t *testing.T) {
 	dbPath := sqliteDBPath(t)
 	prov := script(calls(call("c1", "pick_date", `{}`)), calls(call("c1", "pick_date", `{}`)), text("Booked"))
 
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	before := startServer(t, singleAgentTeam(prov), store, RunOptions{})
 	_, events, _ := before.post(t, frontendInput("thread-1", "run-1", userMsg("u1", "Book")))
 	assert.Equal(t, []any{"c1"}, pendingOf(t, events))
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
 
 	history := []map[string]any{userMsg("u1", "Book"), assistantCall("c1", "pick_date"), toolMsg("c1", "2026-12-25")}
@@ -812,8 +809,7 @@ func TestFrontendTools_AnswerKeepsTheRoutingActivation(t *testing.T) {
 		return team.New(team.WithAgents(root, booker))
 	}
 	dbPath := sqliteDBPath(t)
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	before := startServer(t, newTeam(), store, RunOptions{})
 	before.srv.runtimeOpts = registry
 
@@ -822,9 +818,7 @@ func TestFrontendTools_AnswerKeepsTheRoutingActivation(t *testing.T) {
 	require.NoError(t, store.Close())
 
 	// Taken up after a restart.
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	server := startServer(t, newTeam(), reopened, RunOptions{})
 	server.srv.runtimeOpts = registry
 
@@ -1319,15 +1313,12 @@ func TestFrontendTools_NewThreadWithoutCallsRefusesUnknownResults(t *testing.T) 
 	t.Parallel()
 
 	dbPath := sqliteDBPath(t)
-	store, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
+	store := sqlitestoretest.OpenFile(t, dbPath)
 	prov := script(text("hi"))
 	startServer(t, singleAgentTeam(prov), store, RunOptions{}).run(t, frontendInput("thread-1", "run-1", userMsg("u1", "Hello")))
 	require.NoError(t, store.Close())
 
-	reopened, err := sqlitestore.New(t.Context(), dbPath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
+	reopened := sqlitestoretest.OpenFile(t, dbPath)
 	after := startServer(t, singleAgentTeam(prov), reopened, RunOptions{})
 	status, _, body := after.post(t, frontendInput("thread-1", "run-2",
 		userMsg("u1", "Hello"), map[string]any{"id": "m1", "role": "assistant", "content": "hi"}, toolMsg("nope", "x"), userMsg("u2", "Again")))
