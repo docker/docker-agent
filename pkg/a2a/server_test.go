@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/agent"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/servesafety"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
@@ -48,14 +47,14 @@ func TestRoutableAddr(t *testing.T) {
 }
 
 func TestRun_RejectsAutonomousYAMLSafety(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	var lc net.ListenConfig
 	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
 
-	err = Run(t.Context(), "testdata/autonomous.yaml", "root", filepath.Join(t.TempDir(), "session.db"), &config.RuntimeConfig{}, ln, RunOptions{})
+	err = Run(t.Context(), "testdata/autonomous.yaml", "root", filepath.Join(t.TempDir(), "session.db"), offlineRuntimeConfig(), ln, RunOptions{})
 	require.ErrorContains(t, err, "--safety autonomous")
 }
 
@@ -63,7 +62,7 @@ func TestRun_RejectsAutonomousYAMLSafety(t *testing.T) {
 // serving and return, releasing the session store's file handles (otherwise
 // t.TempDir cleanup fails on Windows with an open session.db).
 func TestRun_StopsOnContextCancel(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -76,7 +75,7 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, RunOptions{})
+		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, offlineRuntimeConfig(), ln, RunOptions{})
 	}()
 
 	// Cancel only once the server actually serves, so the test exercises a
@@ -106,7 +105,7 @@ func TestRun_StopsOnContextCancel(t *testing.T) {
 }
 
 func TestRun_LoopbackHostGuard(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	for _, tc := range []struct {
 		name       string
@@ -119,6 +118,8 @@ func TestRun_LoopbackHostGuard(t *testing.T) {
 		{name: "non_loopback_unauthenticated", listenAddr: "0.0.0.0:0", wantRebind: http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 
@@ -130,7 +131,7 @@ func TestRun_LoopbackHostGuard(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				defer ln.Close()
-				done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, RunOptions{AuthToken: tc.token})
+				done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, offlineRuntimeConfig(), ln, RunOptions{AuthToken: tc.token})
 			}()
 			t.Cleanup(func() {
 				cancel()
