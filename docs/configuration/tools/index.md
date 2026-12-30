@@ -176,6 +176,14 @@ settings:
 Compatible servers expose event discovery, subscription, and cancellation tools.
 Events enter the agent's recall/steering queue. Push delivery supports stdio and
 Streamable HTTP; polling, webhooks, and legacy SSE are not supported.
+
+Over Streamable HTTP, a subscription argument whose input schema property has an
+`x-mcp-header` annotation is also sent as an `Mcp-Param-<name>` header on
+`events/stream` requests, replacing any configured header of that name. The
+annotation is valid only on `string`, `integer`, or `boolean` properties reached
+from the schema root through `properties`, with a header name that is unique
+(ignoring case). Events with invalid annotations are left out of event discovery
+and subscription, and a warning is logged.
 See [`examples/mcp-events`](https://github.com/docker/docker-agent/tree/main/examples/mcp-events)
 for runnable demos.
 
