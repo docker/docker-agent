@@ -13,6 +13,7 @@ import (
 )
 
 func TestNormalizeProjectPath(t *testing.T) {
+	t.Parallel()
 	input := filepath.Join(t.TempDir(), "repo")
 	abs, err := normalizeProjectPath(input)
 	require.NoError(t, err)

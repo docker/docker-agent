@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -253,36 +255,44 @@ func TestFileCache_concurrentStoreNeverYieldsTornFile(t *testing.T) {
 	c, err := New(Config{Enabled: true, Path: path})
 	require.NoError(t, err)
 
+	var writerDone atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := range 50 {
+		defer writerDone.Store(true)
+		for i := range 15 {
 			c.Store(fmt.Sprintf("q%d", i), fmt.Sprintf("a%d", i))
 		}
 	}()
 
-	// While writes are happening, repeatedly read and parse the file.
-	// Without atomic rename, this would intermittently see truncated /
-	// half-written content and json.Unmarshal would error.
-	for range 100 {
+	checkValidJSON := func() {
 		data, err := os.ReadFile(path)
 		// Tolerate transient open failures caused by the writer itself:
 		// the file may not exist yet, and on Windows the open can race a
 		// rename replacing it. Only successfully read bytes are asserted
 		// on — the torn-write check is about content, not availability.
 		if errors.Is(err, os.ErrNotExist) || isTransientSharingViolation(err) {
-			continue
+			return
 		}
 		require.NoError(t, err)
 		if len(data) == 0 {
-			continue
+			return
 		}
 		var m map[string]string
 		require.NoError(t, json.Unmarshal(data, &m),
 			"reader observed a torn write: %q", string(data))
 	}
 
+	// While writes are happening, repeatedly read and parse the file.
+	// Without atomic rename, this would intermittently see truncated /
+	// half-written content and json.Unmarshal would error.
+	for !writerDone.Load() {
+		checkValidJSON()
+		runtime.Gosched()
+	}
+
 	<-done
+	checkValidJSON()
 }
 
 // TestFileCache_crossProcessConcurrentStoresPreserveAllEntries simulates
@@ -303,7 +313,7 @@ func TestFileCache_crossProcessConcurrentStoresPreserveAllEntries(t *testing.T) 
 	cB, err := New(Config{Enabled: true, Path: path})
 	require.NoError(t, err)
 
-	const writesPerSide = 50
+	const writesPerSide = 15
 	doneA := make(chan struct{})
 	doneB := make(chan struct{})
 

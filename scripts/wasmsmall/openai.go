@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	"go/format"
 	"go/parser"
 	"go/token"
 	"maps"
@@ -57,6 +56,9 @@ func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string
 	if err != nil {
 		return err
 	}
+	if !bytes.Contains(src, []byte("init(")) {
+		return nil
+	}
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, path, src, parser.SkipObjectResolution)
 	if err != nil {
@@ -76,14 +78,14 @@ func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string
 		// Every SDK init registers metadata. One left as is would stay linked.
 		updated.Write(src[pos:fset.Position(fn.Pos()).Offset])
 		if typ, args, ok := registration(fn); ok && unions[typ] {
-			fmt.Fprintf(&updated, "func (*%s) APIJSONUnion() (string, []apijson.UnionVariant) {\nreturn %s, []apijson.UnionVariant{\n", typ, text(args[0]))
+			fmt.Fprintf(&updated, "func (*%s) APIJSONUnion() (string, []apijson.UnionVariant) {\n\treturn %s, []apijson.UnionVariant{\n", typ, text(args[0]))
 			for _, variant := range args[1:] {
 				if !recordOpenAIVariant(variant, pkg, variants) {
 					return fmt.Errorf("unexpected OpenAI union variant at %s", fset.Position(variant.Pos()))
 				}
-				fmt.Fprintf(&updated, "%s,\n", text(variant))
+				fmt.Fprintf(&updated, "\t\t%s,\n", text(variant))
 			}
-			updated.WriteString("}\n}")
+			updated.WriteString("\t}\n}")
 		} else if !writeOpenAIValidators(&updated, fn.Body.List, text) {
 			return fmt.Errorf("unexpected OpenAI init at %s", fset.Position(fn.Pos()))
 		}
@@ -93,11 +95,7 @@ func rewriteOpenAIRegistrations(path, pkg string, variants map[string]map[string
 		return nil
 	}
 	updated.Write(src[pos:])
-	formatted, err := format.Source(updated.Bytes())
-	if err != nil {
-		return fmt.Errorf("format OpenAI registrations in %s: %w", path, err)
-	}
-	return os.WriteFile(path, formatted, 0o600)
+	return os.WriteFile(path, updated.Bytes(), 0o600)
 }
 
 func recordOpenAIVariant(expr ast.Expr, pkg string, variants map[string]map[string]bool) bool {
@@ -150,14 +148,14 @@ func writeOpenAIValidators(out *bytes.Buffer, stmts []ast.Stmt, text func(ast.No
 		}
 		if typ == "" {
 			typ = id.Name
-			fmt.Fprintf(out, "func (*%s) APIJSONValidators() []apijson.FieldValidator {\nreturn []apijson.FieldValidator{\n", typ)
+			fmt.Fprintf(out, "func (*%s) APIJSONValidators() []apijson.FieldValidator {\n\treturn []apijson.FieldValidator{\n", typ)
 		}
-		fmt.Fprintf(out, "apijson.NewFieldValidator%s,\n", strings.TrimPrefix(text(call), "apijson.RegisterFieldValidator"))
+		fmt.Fprintf(out, "\t\tapijson.NewFieldValidator%s,\n", strings.TrimPrefix(text(call), "apijson.RegisterFieldValidator"))
 	}
 	if typ == "" {
 		return false
 	}
-	out.WriteString("}\n}")
+	out.WriteString("\t}\n}")
 	return true
 }
 

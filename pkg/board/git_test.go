@@ -1,21 +1,56 @@
 package board
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+var (
+	templateRepoOnce sync.Once
+	templateRepoDir  string
+	errTemplateRepo  error
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if templateRepoDir != "" {
+		_ = os.RemoveAll(templateRepoDir)
+	}
+	os.Exit(code)
+}
+
+func initTemplateRepo(ctx context.Context) (string, error) {
+	tmp, err := os.MkdirTemp("", "board-template-*") //nolint:forbidigo // Shared across parallel tests; cleaned up in TestMain.
+	if err != nil {
+		return "", err
+	}
+	cmd := exec.CommandContext(ctx, "git", "init", "-q", "-b", "main")
+	cmd.Dir = tmp
+	if out, err := cmd.CombinedOutput(); err != nil {
+		_ = os.RemoveAll(tmp)
+		return "", fmt.Errorf("git init: %w: %s", err, out)
+	}
+	return tmp, nil
+}
+
 // newLocalRepo creates a git repository with no remotes.
 func newLocalRepo(t *testing.T) string {
 	t.Helper()
+	templateRepoOnce.Do(func() {
+		templateRepoDir, errTemplateRepo = initTemplateRepo(t.Context())
+	})
+	require.NoError(t, errTemplateRepo)
 	dir := t.TempDir()
-	git(t, dir, "init", "-q", "-b", "main")
+	require.NoError(t, os.CopyFS(dir, os.DirFS(templateRepoDir)))
 	return dir
 }
 

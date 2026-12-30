@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -122,10 +123,6 @@ func TestTrackPatchFromSubfolder(t *testing.T) {
 	t.Parallel()
 	root := bootstrapRepo(t)
 	sub := filepath.Join(root, "assistant")
-	require.NoError(t, os.MkdirAll(sub, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(sub, "gogo.yaml"), []byte("hello"), 0o644))
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-m", "add subfolder")
 
 	repo := openRepo(t, sub)
 	assert.Equal(t, root, repo.Worktree())
@@ -161,10 +158,6 @@ func TestSubfolderScopeIgnoresSiblingChanges(t *testing.T) {
 	t.Parallel()
 	root := bootstrapRepo(t)
 	sub := filepath.Join(root, "assistant")
-	require.NoError(t, os.MkdirAll(sub, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(sub, "gogo.yaml"), []byte("hello"), 0o644))
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-m", "add subfolder")
 
 	repo := openRepo(t, sub)
 	before, err := repo.Track(t.Context())
@@ -190,10 +183,6 @@ func TestOpenCanonicalizesSymlinkedDirectory(t *testing.T) {
 	t.Parallel()
 	root := bootstrapRepo(t)
 	sub := filepath.Join(root, "assistant")
-	require.NoError(t, os.MkdirAll(sub, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(sub, "gogo.yaml"), []byte("hello"), 0o644))
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-m", "add subfolder")
 
 	link := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(sub, link); err != nil {
@@ -216,6 +205,31 @@ func TestOpenCanonicalizesSymlinkedDirectory(t *testing.T) {
 	}, patch.Files)
 }
 
+func TestOpenPreservesNewlineInWorktreePath(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("newlines are not valid in Windows paths")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	templateRepoOnce.Do(func() {
+		templateRepoDir, errTemplateRepo = initTemplateRepo(t.Context())
+	})
+	require.NoError(t, errTemplateRepo)
+
+	parent, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	dirName := "line\nbreak"
+	dir := filepath.Join(parent, dirName)
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	require.NoError(t, os.CopyFS(dir, os.DirFS(templateRepoDir)))
+
+	repo := openRepo(t, dir)
+	assert.Equal(t, dir, repo.Worktree())
+	assert.Equal(t, filepath.Join(dir, ".git", "info", "exclude"), repo.excludeFile)
+}
+
 var (
 	templateRepoOnce sync.Once
 	templateRepoDir  string
@@ -235,26 +249,24 @@ func initTemplateRepo(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	for _, args := range [][]string{
-		{"init"},
-		{"config", "user.email", "test@example.com"},
-		{"config", "user.name", "Test User"},
-		{"config", "commit.gpgsign", "false"},
-		{"config", "gc.auto", "0"},
-		{"config", "maintenance.auto", "false"},
-	} {
-		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
-			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
-		}
+	if out, err := exec.CommandContext(ctx, "git", "-C", tmp, "init").CombinedOutput(); err != nil {
+		return "", fmt.Errorf("git init: %w: %s", err, out)
 	}
-	for name, content := range map[string]string{"a.txt": "A", "b.txt": "B"} {
-		if err := os.WriteFile(filepath.Join(tmp, name), []byte(content), 0o644); err != nil {
+	if err := os.MkdirAll(filepath.Join(tmp, "assistant"), 0o755); err != nil {
+		return "", err
+	}
+	for name, content := range map[string]string{
+		"a.txt":               "A",
+		"b.txt":               "B",
+		"assistant/gogo.yaml": "hello",
+	} {
+		if err := os.WriteFile(filepath.Join(tmp, filepath.FromSlash(name)), []byte(content), 0o644); err != nil {
 			return "", err
 		}
 	}
 	for _, args := range [][]string{
 		{"add", "."},
-		{"-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "init"},
+		{"-c", "user.email=test@example.com", "-c", "user.name=Test User", "-c", "commit.gpgsign=false", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-m", "init"},
 	} {
 		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", tmp}, args...)...).CombinedOutput(); err != nil {
 			return "", fmt.Errorf("git %v: %w: %s", args, err, out)
@@ -286,13 +298,6 @@ func openRepo(t *testing.T, dir string) *Repo {
 	repo, err := NewManager(t.TempDir()).Open(t.Context(), dir)
 	require.NoError(t, err)
 	return repo
-}
-
-func runGit(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
-	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(out))
 }
 
 func diffFiles(diffs []FileDiff) []string {
