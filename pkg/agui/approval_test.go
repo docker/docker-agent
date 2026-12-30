@@ -885,26 +885,16 @@ func (r *openRunner) RunStream(ctx context.Context, _ *session.Session) <-chan r
 	return ch
 }
 
-// An interrupt held for a running call of its batch is sent once the hold
-// ends: that call may be a tool waiting to ask its own approval.
-func TestStream_HeldInterruptDoesNotWaitForAToolAsking(t *testing.T) {
-	t.Parallel()
+func streamApprovalEvents(t *testing.T, hold time.Duration, runtimeEvents []runtime.Event, timeoutMsg string) []wireEvent {
+	t.Helper()
 
-	expand := tools.ToolCall{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "expand", Arguments: "{}"}}
-	lookup := tools.ToolCall{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
-	rt := &openRunner{stubRunner{events: []runtime.Event{
-		runtime.StreamStarted("thread-1", "root"),
-		runtime.PartialToolCall(expand, tools.Tool{Name: "expand"}, "root"),
-		runtime.PartialToolCall(lookup, tools.Tool{Name: "lookup"}, "root"),
-		runtime.ToolCall(expand, tools.Tool{Name: "expand"}, "root"),
-		runtime.ToolCallConfirmation(lookup, tools.Tool{Name: "lookup"}, "root", nil),
-	}}}
+	rt := &openRunner{stubRunner{events: runtimeEvents}}
 	rec := httptest.NewRecorder()
 	c := echo.New().NewContext(httptest.NewRequestWithContext(t.Context(), http.MethodPost, Path, http.NoBody), rec)
 
 	srv := newServer(nil, "root", nil, autonomous, testWorkspaceRoot)
 	srv.approvals = newApprovals(true)
-	srv.approvals.hold = 50 * time.Millisecond
+	srv.approvals.hold = hold
 	sess := session.New(session.WithID("thread-1"))
 	run := srv.startRun(t.Context(), rt, sess, func() {})
 	t.Cleanup(run.cancel)
@@ -917,10 +907,50 @@ func TestStream_HeldInterruptDoesNotWaitForAToolAsking(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the interrupt waits for the running call")
+		t.Fatal(timeoutMsg)
 	}
 
 	events, err := readEvents(rec.Body, nil)
 	require.NoError(t, err)
+	return events
+}
+
+// An interrupt held for a running call of its batch is sent once the hold
+// ends: that call may be a tool waiting to ask its own approval.
+func TestStream_HeldInterruptDoesNotWaitForAToolAsking(t *testing.T) {
+	t.Parallel()
+
+	expand := tools.ToolCall{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "expand", Arguments: "{}"}}
+	lookup := tools.ToolCall{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	events := streamApprovalEvents(t, 50*time.Millisecond, []runtime.Event{
+		runtime.StreamStarted("thread-1", "root"),
+		runtime.PartialToolCall(expand, tools.Tool{Name: "expand"}, "root"),
+		runtime.PartialToolCall(lookup, tools.Tool{Name: "lookup"}, "root"),
+		runtime.ToolCall(expand, tools.Tool{Name: "expand"}, "root"),
+		runtime.ToolCallConfirmation(lookup, tools.Tool{Name: "lookup"}, "root", nil),
+	}, "the interrupt waits for the running call")
+
 	assert.Equal(t, "call-2", interruptOf(t, events)["toolCallId"])
+}
+
+// An interrupt arriving while another call of its batch is still running waits
+// for that call's result before parking the run.
+func TestStream_HeldInterruptFollowsRunningCallResult(t *testing.T) {
+	t.Parallel()
+
+	lookup := tools.Tool{Name: "lookup"}
+	call1 := tools.ToolCall{ID: "call-1", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	call2 := tools.ToolCall{ID: "call-2", Type: "function", Function: tools.FunctionCall{Name: "lookup", Arguments: "{}"}}
+	events := streamApprovalEvents(t, time.Hour, []runtime.Event{
+		runtime.StreamStarted("thread-1", "root"),
+		runtime.PartialToolCall(call1, lookup, "root"),
+		runtime.PartialToolCall(call2, lookup, "root"),
+		runtime.ToolCall(call1, lookup, "root"),
+		runtime.ToolCallConfirmation(call2, lookup, "root", nil),
+		runtime.ToolCallResponse("call-1", lookup, tools.ResultSuccess("sunny"), "sunny", "root"),
+	}, "the held interrupt waits past the running call's result")
+
+	interrupt := interruptOf(t, events)
+	assert.Equal(t, "call-2", interrupt["toolCallId"])
+	assert.Contains(t, render(events[:len(events)-1]), "TOOL_CALL_RESULT content=sunny messageId=call-1-result role=tool toolCallId=call-1")
 }
