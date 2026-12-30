@@ -3,6 +3,7 @@ package protocol_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -517,4 +518,142 @@ func TestEffectQueueBudgetEnforcedAcrossChannels(t *testing.T) {
 	env = next(t, subB)
 	require.Nil(t, env.RejectionReason)
 	assert.Equal(t, chanB+":"+largeDraft, waitRan())
+}
+
+func TestReconnectAfterChannelChurn(t *testing.T) {
+	const target = "ahp-chat:/target"
+	unaffected := &countingNote{note: newNote(leader)}
+	original := newNote(target)
+	original.state.Title = "original"
+
+	h := ahptest.Serve(t, func(s *protocol.Server) {
+		s.Hub().Do(func(tx *protocol.Tx) {
+			_ = tx.Add(leader, unaffected)
+			_ = tx.Add(target, original)
+		})
+	})
+
+	// Client observes both channels via initial snapshot only (no actions dispatched).
+	origClient, init := h.Connect(t, leader, target)
+	origLeaderSub := origClient.AttachSubscription(leader)
+	require.Equal(t, int32(1), unaffected.snapshots.Load())
+
+	// Remove target, churn many unrelated channels with long URIs, then recreate target at the same serverSeq.
+	recreated := &countingNote{note: newNote(target)}
+	recreated.state.Title = "recreated"
+	longPrefix := "ahp-chat:/" + strings.Repeat("c", 6<<10) + "/"
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		tx.Remove(target)
+		for i := range 200 {
+			uri := fmt.Sprintf("%s%d", longPrefix, i)
+			require.NoError(t, tx.Add(uri, newNote(uri)))
+			tx.Remove(uri)
+		}
+		require.NoError(t, tx.Add(target, recreated))
+	})
+
+	// Reconnecting for the recreated target at init.ServerSeq must fall back to snapshot with new state.
+	firstReconnect := h.Dial(t)
+	res, err := firstReconnect.Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{target})
+	require.NoError(t, err)
+	snap, ok := res.Value.(*ahptypes.ReconnectSnapshotResult)
+	require.True(t, ok, "got %T", res.Value)
+	require.Len(t, snap.Snapshots, 1)
+	assert.Equal(t, target, snap.Snapshots[0].Resource)
+	assert.Equal(t, init.ServerSeq, snap.Snapshots[0].FromSeq)
+	require.NotNil(t, snap.Snapshots[0].State.Chat)
+	assert.Equal(t, "recreated", snap.Snapshots[0].State.Chat.Title)
+	assert.Equal(t, int32(1), recreated.snapshots.Load())
+
+	// If that reconnect connection drops and the client retries with the same ID and cursor,
+	// it must still receive a snapshot rather than empty replay.
+	require.NoError(t, firstReconnect.Shutdown(t.Context()))
+	res, err = h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{target})
+	require.NoError(t, err)
+	snap, ok = res.Value.(*ahptypes.ReconnectSnapshotResult)
+	require.True(t, ok, "got %T", res.Value)
+	require.Len(t, snap.Snapshots, 1)
+	assert.Equal(t, target, snap.Snapshots[0].Resource)
+	require.NotNil(t, snap.Snapshots[0].State.Chat)
+	assert.Equal(t, "recreated", snap.Snapshots[0].State.Chat.Title)
+	assert.Equal(t, int32(2), recreated.snapshots.Load())
+
+	// Unaffected existing channel still gets empty replay without snapshots, and missing is reported.
+	res, err = h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{leader, "ahp-chat:/gone"})
+	require.NoError(t, err)
+	replay, ok := res.Value.(*ahptypes.ReconnectReplayResult)
+	require.True(t, ok, "got %T", res.Value)
+	assert.Empty(t, replay.Actions)
+	assert.Equal(t, []string{"ahp-chat:/gone"}, replay.Missing)
+	assert.Equal(t, int32(1), unaffected.snapshots.Load(), "empty replay must not snapshot")
+
+	// Advance the original client's global cursor via an action on the unaffected channel.
+	// Reconnecting for the recreated target with that higher lastSeen must still fall back to snapshot.
+	h.Server.Hub().Dispatch(leader, readAction(true))
+	advancedSeq := next(t, origLeaderSub).ServerSeq
+	require.Greater(t, advancedSeq, init.ServerSeq)
+
+	res, err = h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, advancedSeq, []string{target})
+	require.NoError(t, err)
+	snap, ok = res.Value.(*ahptypes.ReconnectSnapshotResult)
+	require.True(t, ok, "got %T", res.Value)
+	require.Len(t, snap.Snapshots, 1)
+	assert.Equal(t, target, snap.Snapshots[0].Resource)
+	assert.Equal(t, advancedSeq, snap.Snapshots[0].FromSeq)
+	require.NotNil(t, snap.Snapshots[0].State.Chat)
+	assert.Equal(t, "recreated", snap.Snapshots[0].State.Chat.Title)
+	assert.Equal(t, int32(3), recreated.snapshots.Load())
+
+	// Ordinary replay after churn delivers missed actions on the unaffected channel without building snapshots.
+	res, err = h.Dial(t).Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{leader})
+	require.NoError(t, err)
+	replay, ok = res.Value.(*ahptypes.ReconnectReplayResult)
+	require.True(t, ok, "got %T", res.Value)
+	require.Len(t, replay.Actions, 1)
+	assert.Equal(t, leader, replay.Actions[0].Channel)
+	assert.Equal(t, int32(1), unaffected.snapshots.Load(), "ordinary replay must not snapshot")
+}
+
+func TestReconnectUniqueChannelFullBacklogAfterChurnOverflow(t *testing.T) {
+	const (
+		uniqueURI = "ahp-chat:/unique-after-overflow"
+		backlog   = 4096
+	)
+	h := ahptest.Serve(t, func(*protocol.Server) {})
+
+	// Overflow retired URI tracking before registering the unique channel.
+	longPrefix := "ahp-chat:/" + strings.Repeat("z", 6<<10) + "/"
+	h.Server.Hub().Do(func(tx *protocol.Tx) {
+		for i := range 200 {
+			uri := fmt.Sprintf("%s%d", longPrefix, i)
+			require.NoError(t, tx.Add(uri, newNote(uri)))
+			tx.Remove(uri)
+		}
+		require.NoError(t, tx.AddUnique(uniqueURI, newNote(uniqueURI)))
+	})
+
+	_, init := h.Connect(t, uniqueURI)
+
+	// Fill the entire replay log (4096 actions) while disconnected.
+	for i := range backlog {
+		h.Server.Hub().Dispatch(uniqueURI, readAction(i%2 == 0))
+	}
+
+	// Reconnect must deliver the entire replayable backlog in the replay response
+	// without overflowing the outbound frame queue or disconnecting the client.
+	reconnected := h.Dial(t)
+	sub := reconnected.AttachSubscription(uniqueURI)
+	res, err := reconnected.Reconnect(t.Context(), ahptest.ClientID, init.ServerSeq, []string{uniqueURI})
+	require.NoError(t, err)
+
+	replay, ok := res.Value.(*ahptypes.ReconnectReplayResult)
+	require.True(t, ok, "got %T", res.Value)
+	require.Len(t, replay.Actions, backlog)
+	assert.Equal(t, init.ServerSeq+1, replay.Actions[0].ServerSeq)
+	assert.Equal(t, init.ServerSeq+backlog, replay.Actions[backlog-1].ServerSeq)
+
+	// Connection remains healthy and receives subsequent live actions.
+	h.Server.Hub().Dispatch(uniqueURI, readAction(true))
+	live := next(t, sub)
+	assert.Equal(t, init.ServerSeq+backlog+1, live.ServerSeq)
 }

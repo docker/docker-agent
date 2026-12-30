@@ -18,10 +18,7 @@ import (
 func TestAddGitDiffStatModeShowsTouchedFile(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	writeFile(t, dir, "README.md", "first")
-	runGit(t, dir, "add", "README.md")
-	runGit(t, dir, "commit", "--quiet", "-m", "init")
+	dir := initCommittedGitRepo(t)
 	// Modify the tracked file so `git diff` (working-tree vs HEAD)
 	// has something to report.
 	writeFile(t, dir, "README.md", "second")
@@ -49,10 +46,7 @@ func TestAddGitDiffStatModeShowsTouchedFile(t *testing.T) {
 func TestAddGitDiffFullModeShowsHunks(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	writeFile(t, dir, "README.md", "first\n")
-	runGit(t, dir, "add", "README.md")
-	runGit(t, dir, "commit", "--quiet", "-m", "init")
+	dir := initCommittedGitRepo(t)
 	writeFile(t, dir, "README.md", "second\n")
 
 	fn := lookup(t, builtins.AddGitDiff)
@@ -71,10 +65,7 @@ func TestAddGitDiffFullModeShowsHunks(t *testing.T) {
 func TestAddGitDiffCleanTreeIsNoop(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	writeFile(t, dir, "README.md", "first")
-	runGit(t, dir, "add", "README.md")
-	runGit(t, dir, "commit", "--quiet", "-m", "init")
+	dir := sharedCommittedGitRepo(t)
 
 	fn := lookup(t, builtins.AddGitDiff)
 

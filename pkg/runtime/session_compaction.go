@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync"
 	"time"
+	"uuid"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -333,7 +334,9 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 	preInputTokens, preOutputTokens := sess.Usage()
 
 	// Apply and persist the summary as one intrinsic successful-compaction step.
+	compactionID := uuid.NewV4().String()
 	item := session.Item{
+		CompactionID:   compactionID,
 		Summary:        result.Summary,
 		FirstKeptEntry: result.FirstKeptEntry,
 		Cost:           result.Cost,
@@ -355,7 +358,7 @@ func (c *compactionCoordinator) applyResult(ctx context.Context, sess *session.S
 		c.deps.toolDeferrals.Reset(sess.ID)
 	}
 	slog.DebugContext(ctx, "Generated session summary", "session_id", sess.ID, "summary_length", len(result.Summary))
-	events.Emit(SessionSummary(sess.ID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
+	events.Emit(SessionSummaryWithID(sess.ID, compactionID, result.Summary, a.Name(), result.FirstKeptEntry, result.Cost, result.Model, summaryUsage(result)))
 
 	// after_compaction: observational. Fired only when a summary was
 	// actually applied to the session. The hook receives the
@@ -676,7 +679,7 @@ func (r *LocalRuntime) compactionDeps() compactionDeps {
 		discoveredContextLimit: r.discoveredContextLimit,
 		storeUsage:             r.storeUsage,
 		emitError:              r.emitError,
-		getTools:               r.getTools,
+		getTools:               r.toolsets.getTools,
 		prepareMessages:        r.prepareMessagesForCompaction,
 		budget: compactionBudget{
 			prepareChild: func() (Opt, func(parent *session.Session, a *agent.Agent, events EventSink)) {
@@ -724,7 +727,7 @@ func (r *LocalRuntime) Summarize(ctx context.Context, sess *session.Session, add
 			events.Emit(Authorization(tools.ElicitationActionAccept, r.resolveSessionAgent(sess).Name()))
 		},
 	})
-	r.configureToolsetHandlers(r.resolveSessionAgent(sess))
+	r.toolsets.configureHandlers(r.resolveSessionAgent(sess))
 	if err := r.compaction.compactWithReason(ctx, sess, additionalPrompt, compactionReasonManual, events); err != nil {
 		r.emitError(ctx, sess, "", err.Error(), events)
 	}

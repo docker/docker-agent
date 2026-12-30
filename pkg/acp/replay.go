@@ -132,6 +132,14 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 				return err
 			}
 		}
+		if item.Summary != "" || item.Compaction != nil {
+			if history.ID == s.id {
+				if err := a.replayCompaction(ctx, s.id, history.ID, item); err != nil {
+					return err
+				}
+			}
+			continue
+		}
 		msg := item.Message
 		if msg == nil || msg.Implicit {
 			continue
@@ -189,6 +197,24 @@ func (a *Agent) replayHistory(ctx context.Context, s *Session, history *session.
 		}
 	}
 	return nil
+}
+
+// replayCompaction replays a persisted compaction marker. Legacy rows without a
+// CompactionID derive a replay-only ID from their SQLite row ID, which stays
+// stable for the row's lifetime but not across export/import or rewrites that
+// allocate new row IDs; legacy summaries without a row ID are skipped.
+func (a *Agent) replayCompaction(ctx context.Context, sid, owner string, item session.Item) error {
+	if !a.supportsClientCompaction() {
+		return nil
+	}
+	id := item.CompactionID
+	if id == "" {
+		if item.RowID == 0 {
+			return nil
+		}
+		id = compactionDisplayID(owner, "legacy-row:"+strconv.FormatInt(item.RowID, 10))
+	}
+	return a.sendReplayUpdate(ctx, sid, compactionCompletedUpdate(id))
 }
 
 func historicalStatus(result *session.Message) acp.ToolCallStatus {

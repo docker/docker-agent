@@ -24,16 +24,13 @@ import (
 
 	agentpkg "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/runtime"
-	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/todo"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 )
 
 const testSessionID = "acp-test-session"
@@ -85,8 +82,6 @@ func (f *fakeRuntime) CurrentAgentInfo(context.Context) runtime.CurrentAgentInfo
 func (f *fakeRuntime) CurrentAgentName(context.Context) string                 { return "fake" }
 func (f *fakeRuntime) SetCurrentAgent(context.Context, string) error           { return nil }
 func (f *fakeRuntime) CurrentAgentTools(context.Context) ([]tools.Tool, error) { return nil, nil }
-func (f *fakeRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus      { return nil }
-func (f *fakeRuntime) RestartToolset(context.Context, string) error            { return nil }
 func (f *fakeRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {
 }
 func (f *fakeRuntime) EmitAgentInfo(context.Context, runtime.EventSink) {}
@@ -102,33 +97,14 @@ func (f *fakeRuntime) SessionStore() session.Store { return nil }
 func (f *fakeRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
 }
 
-func (f *fakeRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return nil
-}
-
-func (f *fakeRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
-}
-
 func (f *fakeRuntime) UpdateSessionTitle(context.Context, *session.Session, string) error {
 	return nil
 }
 func (f *fakeRuntime) Steer(context.Context, runtime.QueuedMessage) error    { return nil }
 func (f *fakeRuntime) FollowUp(context.Context, runtime.QueuedMessage) error { return nil }
 func (f *fakeRuntime) QueueStatus() runtime.QueueStatus                      { return runtime.QueueStatus{} }
-func (f *fakeRuntime) TogglePause(context.Context) (bool, error)             { return false, nil }
-func (f *fakeRuntime) SetAgentModel(context.Context, string, string) error   { return nil }
-func (f *fakeRuntime) CycleAgentThinkingLevel(context.Context, string) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-
-func (f *fakeRuntime) SetAgentThinkingLevel(context.Context, string, effort.Level) (effort.Level, error) {
-	return "", runtime.ErrUnsupported
-}
-func (f *fakeRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
-func (f *fakeRuntime) SupportsModelSwitching() bool                               { return false }
-func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event))                      {}
-func (f *fakeRuntime) Close() error                                               { return nil }
+func (f *fakeRuntime) OnBackgroundEvent(func(runtime.Event))                 {}
+func (f *fakeRuntime) Close() error                                          { return nil }
 
 type blockingPromptRuntime struct {
 	fakeRuntime

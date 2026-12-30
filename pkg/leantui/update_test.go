@@ -23,7 +23,6 @@ import (
 	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/tools"
-	mcptools "github.com/docker/docker-agent/pkg/tools/mcp"
 	msgtypes "github.com/docker/docker-agent/pkg/tui/messages"
 	"github.com/docker/docker-agent/pkg/tui/service"
 	tuitypes "github.com/docker/docker-agent/pkg/tui/types"
@@ -56,8 +55,7 @@ func (r *cycleThinkingRuntime) SetCurrentAgent(context.Context, string) error { 
 func (r *cycleThinkingRuntime) CurrentAgentTools(context.Context) ([]tools.Tool, error) {
 	return nil, nil
 }
-func (r *cycleThinkingRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus { return nil }
-func (r *cycleThinkingRuntime) RestartToolset(context.Context, string) error       { return nil }
+
 func (r *cycleThinkingRuntime) EmitStartupInfo(context.Context, *session.Session, runtime.EventSink) {
 }
 
@@ -81,14 +79,6 @@ func (r *cycleThinkingRuntime) ResumeElicitation(context.Context, tools.Elicitat
 }
 func (r *cycleThinkingRuntime) SessionStore() session.Store { return r.store }
 func (r *cycleThinkingRuntime) Summarize(context.Context, *session.Session, string, runtime.EventSink) {
-}
-
-func (r *cycleThinkingRuntime) CurrentMCPPrompts(context.Context) map[string]mcptools.PromptInfo {
-	return nil
-}
-
-func (r *cycleThinkingRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
-	return "", nil
 }
 
 func (r *cycleThinkingRuntime) UpdateSessionTitle(_ context.Context, sess *session.Session, title string) error {
@@ -131,10 +121,6 @@ func (r *cycleThinkingRuntime) CancelFollowUp(_ context.Context, id string) bool
 	return false
 }
 func (r *cycleThinkingRuntime) QueueStatus() runtime.QueueStatus { return runtime.QueueStatus{} }
-
-func (r *cycleThinkingRuntime) TogglePause(context.Context) (bool, error) {
-	return false, nil
-}
 
 func (r *cycleThinkingRuntime) SetAgentModel(_ context.Context, _, modelRef string) error {
 	r.modelRef = modelRef

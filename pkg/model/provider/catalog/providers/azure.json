@@ -1,5 +1,6 @@
 {
   "name": "azure",
+  "display_name": "Azure OpenAI",
   "requires_configuration": true,
   "api_flavor": "openai",
   "query_params": {

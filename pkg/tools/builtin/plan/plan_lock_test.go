@@ -33,6 +33,36 @@ const (
 // enough that a torn or interleaved write would be detectable.
 const helperContentSize = 256 << 10
 
+// testSizeLimits mirrors the production 6*cap + cap ratio at KiB scale so
+// size-cap boundary tests exercise the same logic without marshaling tens of
+// MiB per test run.
+var testSizeLimits = sizeLimits{
+	maxContent: 4 << 10,
+	maxEncoded: 6*(4<<10) + 4<<10,
+}
+
+func TestSizeLimits_Defaults(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, 10<<20, MaxPlanContentSize)
+	assert.Equal(t, 6*MaxPlanContentSize+10<<20, maxEncodedPlanSize)
+
+	fs := NewFilesystemStorage(t.TempDir())
+	assert.Equal(t, MaxPlanContentSize, fs.limits.contentLimit())
+	assert.Equal(t, maxEncodedPlanSize, fs.limits.encodedLimit())
+
+	mem := NewMemoryStorage()
+	assert.Equal(t, MaxPlanContentSize, mem.limits.contentLimit())
+	assert.Equal(t, maxEncodedPlanSize, mem.limits.encodedLimit())
+
+	var zeroMem MemoryStorage
+	assert.Equal(t, MaxPlanContentSize, zeroMem.limits.contentLimit())
+	assert.Equal(t, maxEncodedPlanSize, zeroMem.limits.encodedLimit())
+
+	tool := New()
+	assert.Equal(t, MaxPlanContentSize, tool.limits.contentLimit())
+	assert.Equal(t, maxEncodedPlanSize, tool.limits.encodedLimit())
+}
+
 func TestStorage_LockSentinelPersistsAndIsNotAPlan(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -70,13 +100,13 @@ func TestStorage_WriteHonorsContextWhileLockHeld(t *testing.T) {
 	defer release()
 
 	// A write blocked on the lock gives up when its context expires...
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
 	defer cancel()
 	_, err = s.Upsert(ctx, UpsertRequest{Name: "p", Content: new("v2")})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	// ...and so does a delete.
-	ctx2, cancel2 := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 40*time.Millisecond)
 	defer cancel2()
 	_, err = s.Delete(ctx2, "p", new(1))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -142,7 +172,7 @@ func TestStorage_ReadsStayResponsiveWhileWriterWaitsForLock(t *testing.T) {
 		t.Fatalf("upsert completed while the sentinel was held externally (err=%v)", err)
 	case err := <-deleteDone:
 		t.Fatalf("delete completed while the sentinel was held externally (err=%v)", err)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	// Get and List must complete with the old, complete revisions while the
@@ -236,7 +266,7 @@ func TestStorage_BlockedWritersCancelWithoutLeak(t *testing.T) {
 		t.Fatalf("upsert completed while the sentinel was held externally (err=%v)", err)
 	case err := <-deleteDone:
 		t.Fatalf("delete completed while the sentinel was held externally (err=%v)", err)
-	case <-time.After(200 * time.Millisecond):
+	case <-time.After(50 * time.Millisecond):
 	}
 
 	cancel()
@@ -263,6 +293,7 @@ func TestStorage_BlockedWritersCancelWithoutLeak(t *testing.T) {
 // docker-agent process cannot enter its guarded write; once released, the
 // write goes through.
 func TestStorage_LockBlocksGuardedWriteAcrossProcesses(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
 
@@ -291,7 +322,7 @@ func TestStorage_LockBlocksGuardedWriteAcrossProcesses(t *testing.T) {
 	select {
 	case err := <-done:
 		t.Fatalf("helper completed a guarded write while the parent held the lock (err=%v, stderr=%s)", err, helper.stderr)
-	case <-time.After(300 * time.Millisecond):
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	// The blocked writer changed nothing.
@@ -327,6 +358,7 @@ func TestStorage_LockBlocksGuardedWriteAcrossProcesses(t *testing.T) {
 // a version conflict, the winner's content must be complete, and the revision
 // must advance only once.
 func TestStorage_CrossProcessRaceOneWinnerOneConflict(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
 
@@ -499,8 +531,9 @@ func TestStorage_OversizedPlanFileReportedCorrupt(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
+	s.limits = testSizeLimits
 
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.json"), make([]byte, maxEncodedPlanSize+1), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "big.json"), make([]byte, testSizeLimits.encodedLimit()+1), 0o600))
 
 	_, _, err := s.Get(t.Context(), "big")
 	var corrupt *CorruptPlanError
@@ -532,11 +565,13 @@ func TestStorage_ContentAtSizeCapIsStored(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
+	s.limits = testSizeLimits
 
 	// A quarter of escapable bytes (" expands to 2, \n to 2) proves escaping
 	// headroom without paying for the 6x worst case in test time.
-	content := strings.Repeat(`ab"`+"\n", MaxPlanContentSize/4)
-	require.Len(t, content, MaxPlanContentSize)
+	capBytes := testSizeLimits.contentLimit()
+	content := strings.Repeat(`ab"`+"\n", capBytes/4)
+	require.Len(t, content, capBytes)
 
 	_, err := s.Upsert(t.Context(), UpsertRequest{Name: "big", Content: &content})
 	require.NoError(t, err, "content of exactly the advertised cap must be accepted")
@@ -563,15 +598,17 @@ func TestStorage_WorstCaseEscapedContentAtSizeCapIsStored(t *testing.T) {
 
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
-	content := strings.Repeat("\x00", MaxPlanContentSize)
+	s.limits = testSizeLimits
+	capBytes := testSizeLimits.contentLimit()
+	content := strings.Repeat("\x00", capBytes)
 
 	_, err = s.Upsert(t.Context(), UpsertRequest{Name: "worst", Content: &content})
 	require.NoError(t, err, "worst-case escaped content of exactly the cap must be accepted")
 
 	info, err := os.Stat(filepath.Join(dir, "worst.json"))
 	require.NoError(t, err)
-	assert.Greater(t, info.Size(), int64(6*MaxPlanContentSize), "the stored file must carry the 6x-escaped body")
-	assert.LessOrEqual(t, info.Size(), int64(maxEncodedPlanSize), "the stored file must fit the bound load applies")
+	assert.Greater(t, info.Size(), int64(6*capBytes), "the stored file must carry the 6x-escaped body")
+	assert.LessOrEqual(t, info.Size(), int64(testSizeLimits.encodedLimit()), "the stored file must fit the bound load applies")
 
 	got, ok, err := s.Get(t.Context(), "worst")
 	require.NoError(t, err)
@@ -637,11 +674,12 @@ func TestStorage_SaveRejectsPlanOverSizeCap(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	s := NewFilesystemStorage(dir)
+	s.limits = testSizeLimits
 
 	_, err := s.Upsert(t.Context(), UpsertRequest{Name: "p", Content: new("v1")})
 	require.NoError(t, err)
 
-	huge := strings.Repeat("x", MaxPlanContentSize+1)
+	huge := strings.Repeat("x", testSizeLimits.contentLimit()+1)
 	_, err = s.Upsert(t.Context(), UpsertRequest{Name: "p", Content: &huge})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "content is too large")

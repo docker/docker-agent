@@ -26,7 +26,6 @@ import (
 	"github.com/docker/docker-agent/pkg/a2a/pushsender"
 	dagent "github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
-	"github.com/docker/docker-agent/pkg/config"
 	"github.com/docker/docker-agent/pkg/model/provider/base"
 	"github.com/docker/docker-agent/pkg/modelsdev"
 	"github.com/docker/docker-agent/pkg/servesafety"
@@ -387,6 +386,9 @@ func startLiveTask(t *testing.T, dir string) *liveTask {
 	case <-time.After(10 * time.Second):
 		t.Fatal("tool never started")
 	}
+	// Wait until the SDK has persisted and pushed TASK_STATE_WORKING before
+	// returning so callers reading the task immediately never observe SUBMITTED.
+	waitPushState(t, received, a2a.TaskStateWorking)
 	return &liveTask{task: task, server: server, endpoint: endpoint, store: store, received: received, unblock: release}
 }
 
@@ -435,7 +437,7 @@ func TestServer_InFlightTaskFailedAfterRestart(t *testing.T) {
 // A second server on the same session DB must not recover, and so fail, the
 // tasks a live server is running.
 func TestRun_SecondServerOnSameSessionDBLeavesLiveTasks(t *testing.T) {
-	t.Setenv("OPENAI_API_KEY", "DUMMY")
+	t.Parallel()
 
 	sessionDB := filepath.Join(t.TempDir(), "session.db")
 	live := startLiveTask(t, a2astore.DirFor(sessionDB))
@@ -443,20 +445,26 @@ func TestRun_SecondServerOnSameSessionDBLeavesLiveTasks(t *testing.T) {
 
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, &config.RuntimeConfig{}, ln, RunOptions{PushAllowPrivateNetworks: true})
+		done <- Run(ctx, "testdata/basic.yaml", "root", sessionDB, offlineRuntimeConfig(), ln, RunOptions{PushAllowPrivateNetworks: true})
 	}()
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, a2astore.ErrInUse)
 	case <-time.After(10 * time.Second):
 		cancel()
-		require.NoError(t, <-done)
-		t.Fatal("second server started on a store in use")
+		select {
+		case err := <-done:
+			t.Fatalf("second server did not fail with ErrInUse within timeout (err=%v)", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("second server did not fail with ErrInUse or exit after cancel")
+		}
 	}
+	assert.NoFileExists(t, sessionDB, "second server must fail on in-use a2astore before opening SQLite session DB")
 
 	got, err := newA2AClient(t, live.endpoint).GetTask(t.Context(), &a2a.GetTaskRequest{ID: live.task.ID})
 	require.NoError(t, err)

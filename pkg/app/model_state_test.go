@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/runtime"
+	"github.com/docker/docker-agent/pkg/runtime/modelcatalog"
 	"github.com/docker/docker-agent/pkg/session"
 )
 
@@ -23,6 +24,10 @@ func (r *modelStateRuntime) SupportsModelSwitching() bool { return true }
 func (r *modelStateRuntime) SetAgentModel(context.Context, string, string) error {
 	return r.setModelErr
 }
+
+func (r *modelStateRuntime) AvailableModels(context.Context) []modelcatalog.ModelChoice { return nil }
+
+var _ runtime.ModelSwitcher = (*modelStateRuntime)(nil)
 
 func TestAppModelStateSwitching(t *testing.T) {
 	t.Parallel()

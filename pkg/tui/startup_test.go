@@ -16,6 +16,7 @@ import (
 	"github.com/docker/docker-agent/pkg/config/types"
 	"github.com/docker/docker-agent/pkg/runtime"
 	"github.com/docker/docker-agent/pkg/session"
+	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tui/commands"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
 	"github.com/docker/docker-agent/pkg/tui/messages"
@@ -414,9 +415,15 @@ type startupPromptRuntime struct {
 	asyncQueueRuntime
 }
 
+func (*startupPromptRuntime) CurrentMCPPrompts(context.Context) map[string]tools.PromptInfo {
+	return nil
+}
+
 func (*startupPromptRuntime) ExecuteMCPPrompt(context.Context, string, map[string]string) (string, error) {
 	return "from MCP", nil
 }
+
+var _ runtime.MCPPromptRunner = (*startupPromptRuntime)(nil)
 
 func checkStartupOverride(t *testing.T, name string) {
 	t.Helper()

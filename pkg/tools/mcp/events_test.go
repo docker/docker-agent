@@ -671,6 +671,28 @@ func (f *heartbeatFixture) recordCursor(cursor *string) {
 	}
 }
 
+// holdFrames keeps the current attempt's frames from the run loop until release is
+// called, as if the loop had not read them yet when a timeout fires.
+func (f *heartbeatFixture) holdFrames() (release func()) {
+	held := make(chan *jsonrpc.Request, 2)
+	var queue chan *jsonrpc.Request
+	f.events.mu.Lock()
+	defer f.events.mu.Unlock()
+	for _, sub := range f.events.subscriptions {
+		queue, sub.messages = sub.messages, held
+	}
+	return func() {
+		for {
+			select {
+			case frame := <-held:
+				queue <- frame
+			default:
+				return
+			}
+		}
+	}
+}
+
 func (f *heartbeatFixture) sendActive(wireID string, params map[string]any) {
 	f.events.receive(mustEventNotification(f.t, "notifications/events/active", wireID, maps.Clone(params)))
 }
@@ -1068,143 +1090,111 @@ func TestEventStateMachineStartupBoundary(t *testing.T) {
 	})
 
 	t.Run("on-time active with expired liveness does not confirm canceled initial attempt", func(t *testing.T) {
-		for range 16 {
-			synctest.Test(t, func(t *testing.T) {
-				var recallCalled atomic.Bool
-				var canceledBeforeRecall atomic.Bool
+		synctest.Test(t, func(t *testing.T) {
+			var recallCalled atomic.Bool
 
-				var f *heartbeatFixture
-				f = newHeartbeatFixture(t, "w-startup-expired-initial", false, 50*time.Millisecond, func(ctx context.Context, attempt int32, wireID string, _ *eventParams) error {
-					switch attempt {
-					case 1:
-						select {
-						case <-time.After(50 * time.Millisecond):
-							f.sendActive(wireID, map[string]any{"cursor": "c1", "truncated": true, "heartbeatMs": 5})
-							f.events.mu.Lock()
-							for _, sub := range f.events.subscriptions {
-								sub.lastFrameAt = time.Now().Add(-40 * time.Millisecond)
-							}
-							f.events.mu.Unlock()
-						case <-ctx.Done():
-							f.attempt1Canceled.Store(true)
-							return ctx.Err()
-						}
-						<-ctx.Done()
-						f.attempt1Canceled.Store(true)
-						return ctx.Err()
-					case 2:
-						f.sendActive(wireID, map[string]any{"cursor": "c1", "heartbeatMs": 1000})
-						return nil
-					default:
-						t.Errorf("unexpected extra attempt %d", attempt)
-						return nil
-					}
-				})
-
-				rt := &eventRuntime{
-					messages: make(chan string, 2),
-					recallErr: func(_ string) error {
-						recallCalled.Store(true)
-						if f.attempt1Canceled.Load() {
-							canceledBeforeRecall.Store(true)
-						}
-						return nil
-					},
-				}
-				_, err := f.events.subscribe(t.Context(), nil, &eventParams{Name: "demo.message"}, "demo", rt)
-				synctest.Wait()
-
-				if err == nil {
-					assert.False(t, canceledBeforeRecall.Load(), "timeout drain must not confirm an attempt it already canceled")
-					advanceFakeClock(time.Second)
-					assertNoSubscriptions(t, f.events)
-					return
-				}
-
-				require.ErrorContains(t, err, "confirmation timed out")
-				assert.True(t, f.attempt1Canceled.Load())
-				assert.False(t, recallCalled.Load())
-				assertNoSubscriptions(t, f.events)
-				assert.EqualValues(t, 1, f.attempts.Load())
+			var f *heartbeatFixture
+			f = newHeartbeatFixture(t, "w-startup-expired-initial", false, 50*time.Millisecond, func(ctx context.Context, _ int32, wireID string, _ *eventParams) error {
+				release := f.holdFrames()
+				f.sendActive(wireID, map[string]any{"cursor": "c1", "truncated": true, "heartbeatMs": 5})
+				<-ctx.Done()
+				f.attempt1Canceled.Store(true)
+				release()
+				return ctx.Err()
 			})
-		}
+
+			rt := &eventRuntime{
+				messages: make(chan string, 2),
+				recallErr: func(_ string) error {
+					recallCalled.Store(true)
+					return nil
+				},
+			}
+			_, err := f.events.subscribe(t.Context(), nil, &eventParams{Name: "demo.message"}, "demo", rt)
+			synctest.Wait()
+
+			require.ErrorContains(t, err, "confirmation timed out")
+			assert.True(t, f.attempt1Canceled.Load())
+			assert.False(t, recallCalled.Load(), "timeout drain must not confirm an attempt it already canceled")
+			assertNoSubscriptions(t, f.events)
+			assert.EqualValues(t, 1, f.attempts.Load())
+		})
 	})
 
 	t.Run("on-time active and event queued during reconnect are drained on timeout", func(t *testing.T) {
-		acceptedRuns := 0
-		for range 32 {
-			synctest.Test(t, func(t *testing.T) {
-				var deliveredMu sync.Mutex
-				var delivered []string
-				var deliveredBeforeAttempt3 int
-				var attempt2Accepted atomic.Bool
+		synctest.Test(t, func(t *testing.T) {
+			var deliveredMu sync.Mutex
+			var delivered []string
+			var deliveredBeforeAttempt3 int
 
-				var f *heartbeatFixture
-				f = newHeartbeatFixture(t, "w-reconnect-drain", false, 50*time.Millisecond, func(ctx context.Context, attempt int32, wireID string, _ *eventParams) error {
-					switch attempt {
-					case 1:
-						f.sendActive(wireID, map[string]any{"cursor": "c1", "heartbeatMs": 100})
-						return errors.New("stream dropped")
-					case 2:
-						select {
-						case <-time.After(50 * time.Millisecond):
-							f.sendActive(wireID, map[string]any{"cursor": "c2", "heartbeatMs": 5})
-							f.sendEvent(wireID, "e-reconnect", "c3", map[string]any{"ok": true})
-							f.events.mu.Lock()
-							for _, sub := range f.events.subscriptions {
-								if !sub.firstActiveAt.IsZero() {
-									attempt2Accepted.Store(true)
-									sub.lastFrameAt = time.Now().Add(-40 * time.Millisecond)
-								}
-							}
-							f.events.mu.Unlock()
-						case <-ctx.Done():
-							return ctx.Err()
-						}
-						<-ctx.Done()
-						return ctx.Err()
-					case 3:
-						deliveredMu.Lock()
-						deliveredBeforeAttempt3 = len(delivered)
-						deliveredMu.Unlock()
-						f.sendActive(wireID, map[string]any{"cursor": "c3", "heartbeatMs": 100})
-						return nil
-					default:
-						t.Errorf("unexpected extra attempt %d", attempt)
-						return nil
-					}
-				})
-
-				rt := &eventRuntime{
-					messages: make(chan string, 4),
-					recallErr: func(msg string) error {
-						deliveredMu.Lock()
-						defer deliveredMu.Unlock()
-						delivered = append(delivered, msg)
-						return nil
-					},
+			var f *heartbeatFixture
+			f = newHeartbeatFixture(t, "w-reconnect-drain", false, 50*time.Millisecond, func(ctx context.Context, attempt int32, wireID string, _ *eventParams) error {
+				switch attempt {
+				case 1:
+					f.sendActive(wireID, map[string]any{"cursor": "c1", "heartbeatMs": 100})
+					return errors.New("stream dropped")
+				case 2:
+					release := f.holdFrames()
+					f.sendActive(wireID, map[string]any{"cursor": "c2", "heartbeatMs": 5})
+					f.sendEvent(wireID, "e-reconnect", "c3", map[string]any{"ok": true})
+					<-ctx.Done()
+					release()
+					return ctx.Err()
+				case 3:
+					deliveredMu.Lock()
+					deliveredBeforeAttempt3 = len(delivered)
+					deliveredMu.Unlock()
+					f.sendActive(wireID, map[string]any{"cursor": "c3", "heartbeatMs": 100})
+					return nil
+				default:
+					t.Errorf("unexpected extra attempt %d", attempt)
+					return nil
 				}
-				_, err := f.events.subscribe(t.Context(), nil, &eventParams{Name: "demo.message"}, "demo", rt)
-				require.NoError(t, err)
-
-				// Attempt 1 fails -> 1s backoff -> Attempt 2 times out at +50ms -> backoff -> Attempt 3 finishes.
-				advanceFakeClock(time.Second)
-				advanceFakeClock(50 * time.Millisecond)
-				advanceFakeClock(2 * time.Second)
-
-				assertNoSubscriptions(t, f.events)
-				assert.EqualValues(t, 3, f.attempts.Load())
-				if !attempt2Accepted.Load() {
-					return
-				}
-				acceptedRuns++
-				assert.Equal(t, 1, deliveredBeforeAttempt3)
-				require.Len(t, delivered, 1)
-				assert.Contains(t, delivered[0], `"eventId":"e-reconnect"`)
-				assert.Equal(t, []string{"", "c1", "c3"}, f.cursors)
 			})
-		}
-		require.Positive(t, acceptedRuns, "expected at least one run where attempt 2 accepted active+event before timeout")
+
+			rt := &eventRuntime{
+				messages: make(chan string, 4),
+				recallErr: func(msg string) error {
+					deliveredMu.Lock()
+					defer deliveredMu.Unlock()
+					delivered = append(delivered, msg)
+					return nil
+				},
+			}
+			_, err := f.events.subscribe(t.Context(), nil, &eventParams{Name: "demo.message"}, "demo", rt)
+			require.NoError(t, err)
+
+			// Attempt 1 fails -> 1s backoff -> Attempt 2 times out at +50ms -> backoff -> Attempt 3 finishes.
+			advanceFakeClock(time.Second)
+			advanceFakeClock(50 * time.Millisecond)
+			advanceFakeClock(2 * time.Second)
+
+			assertNoSubscriptions(t, f.events)
+			assert.EqualValues(t, 3, f.attempts.Load())
+			assert.Equal(t, 1, deliveredBeforeAttempt3)
+			require.Len(t, delivered, 1)
+			assert.Contains(t, delivered[0], `"eventId":"e-reconnect"`)
+			assert.Equal(t, []string{"", "c1", "c3"}, f.cursors)
+		})
+	})
+
+	t.Run("active right at the startup deadline is on time", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			sub := &eventSubscription{
+				name:            "demo.message",
+				wireID:          "w-boundary",
+				messages:        make(chan *jsonrpc.Request, 1),
+				startupDeadline: time.Now().Add(50 * time.Millisecond),
+			}
+			events := &eventClient{subscriptions: map[string]*eventSubscription{"event-1": sub}}
+
+			advanceFakeClock(50 * time.Millisecond)
+			events.receive(mustEventNotification(t, "notifications/events/active", "w-boundary", map[string]any{"cursor": "c1", "heartbeatMs": 5}))
+			assert.Len(t, sub.messages, 1)
+
+			_, activated, _ := events.tryExpireStream(sub, false, time.Minute, sub.startupDeadline)
+			assert.True(t, activated)
+		})
 	})
 
 	t.Run("tryExpireStream evaluates latest liveness and detaches atomically", func(t *testing.T) {

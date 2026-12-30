@@ -43,8 +43,9 @@ type fakeBackend struct {
 	chats []*fakeChat
 	dirs  []string
 	// mcpState is the state of the fake "github" MCP server.
-	mcpState lifecycle.State
-	restarts []string
+	mcpState  lifecycle.State
+	restarts  []string
+	onNewChat func(context.Context) error
 }
 
 func (b *fakeBackend) Agents() []ahptypes.AgentInfo {
@@ -57,10 +58,16 @@ func (b *fakeBackend) Safety(string) session.SafetyPolicy { return session.Safet
 
 func (b *fakeBackend) DefaultProvider() string { return "root" }
 
-func (b *fakeBackend) NewChat(_ context.Context, _, workingDir string) (Conversation, error) {
+func (b *fakeBackend) NewChat(ctx context.Context, _, workingDir string) (Conversation, error) {
 	b.mu.Lock()
 	b.dirs = append(b.dirs, workingDir)
+	hook := b.onNewChat
 	b.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
 	return b.newChat(nil), nil
 }
 

@@ -76,8 +76,8 @@ func TestReliableSubscriberCancellationReleasesBlockedQueue(t *testing.T) {
 					a.SubscribeReliable(subCtx, func(tea.Msg) { <-release })
 				}()
 				synctest.Wait()
-				require.Len(t, a.subs, 1)
-				queue := a.subs[0].queue
+				require.Len(t, a.events.subs, 1)
+				queue := a.events.subs[0].queue
 				for range subscriberBufferSize + 2 {
 					a.sendEvent(ctx, runtime.SessionTitle(a.session.ID, "queued"))
 				}
@@ -89,7 +89,7 @@ func TestReliableSubscriberCancellationReleasesBlockedQueue(t *testing.T) {
 					cancelSub()
 				}
 				synctest.Wait()
-				require.Empty(t, a.subs, "cleanup must not wait for a blocked callback")
+				require.Empty(t, a.events.subs, "cleanup must not wait for a blocked callback")
 				require.Empty(t, queue.pending)
 				queue.pushGeneration(runtime.SessionTitle(a.session.ID, "late"), 0)
 				require.Empty(t, queue.pending, "retired fan-out snapshots cannot retain new events")

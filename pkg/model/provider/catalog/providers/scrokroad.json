@@ -1,5 +1,6 @@
 {
   "name": "scrokroad",
+  "display_name": "Scrokroad",
   "api_type": "openai",
   "api_flavor": "openai-compatible",
   "base_url": "https://api.scrokroad.com/v1",

@@ -26,6 +26,20 @@ const (
 	githubFilesLimit    = 4096
 )
 
+type githubArchiveLimits struct {
+	archive  int64
+	expanded int64
+	file     int64
+	files    int
+}
+
+var defaultGitHubArchiveLimits = githubArchiveLimits{
+	archive:  githubArchiveLimit,
+	expanded: githubExpandedLimit,
+	file:     githubFileLimit,
+	files:    githubFilesLimit,
+}
+
 func (s githubSource) download(ctx context.Context, commit, snapshot string) error {
 	resp, err := githubGet(ctx, "https://codeload.github.com/"+s.repository+"/tar.gz/"+commit, nil)
 	if err != nil {
@@ -74,8 +88,12 @@ func (s githubSource) download(ctx context.Context, commit, snapshot string) err
 }
 
 func (s githubSource) archiveRoots(ctx context.Context, archive []byte) ([]string, error) {
+	return s.archiveRootsWithLimit(ctx, archive, githubExpandedLimit)
+}
+
+func (s githubSource) archiveRootsWithLimit(ctx context.Context, archive []byte, expandedLimit int64) ([]string, error) {
 	var candidates []string
-	err := walkGitHubArchive(ctx, archive, func(header *tar.Header, name string, _ io.Reader) error {
+	err := walkGitHubArchive(ctx, archive, expandedLimit, func(header *tar.Header, name string, _ io.Reader) error {
 		if header.Typeflag != tar.TypeReg || path.Base(name) != skillFile {
 			return nil
 		}
@@ -116,13 +134,13 @@ func withinGitHubPath(name, directory string) bool {
 	return directory == "." || name == directory || strings.HasPrefix(name, directory+"/")
 }
 
-func walkGitHubArchive(ctx context.Context, archive []byte, visit func(*tar.Header, string, io.Reader) error) error {
+func walkGitHubArchive(ctx context.Context, archive []byte, expandedLimit int64, visit func(*tar.Header, string, io.Reader) error) error {
 	compressed, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
 		return fmt.Errorf("opening GitHub archive: %w", err)
 	}
 	defer compressed.Close()
-	limited := &io.LimitedReader{R: compressed, N: githubExpandedLimit + 1}
+	limited := &io.LimitedReader{R: compressed, N: expandedLimit + 1}
 	reader := tar.NewReader(limited)
 	var prefix string
 	for entries := 0; ; entries++ {
@@ -170,14 +188,14 @@ func walkGitHubArchive(ctx context.Context, archive []byte, visit func(*tar.Head
 }
 
 func extractGitHubSkills(ctx context.Context, archive []byte, roots []string, destination string) error {
-	return extractGitHubSkillsWithFileLimit(ctx, archive, roots, destination, githubFilesLimit)
+	return extractGitHubSkillsWithLimits(ctx, archive, roots, destination, defaultGitHubArchiveLimits)
 }
 
-func extractGitHubSkillsWithFileLimit(ctx context.Context, archive []byte, roots []string, destination string, fileLimit int) error {
+func extractGitHubSkillsWithLimits(ctx context.Context, archive []byte, roots []string, destination string, limits githubArchiveLimits) error {
 	seen := make(map[string]string)
 	var files int
 	var total int64
-	return walkGitHubArchive(ctx, archive, func(header *tar.Header, name string, reader io.Reader) error {
+	return walkGitHubArchive(ctx, archive, limits.expanded, func(header *tar.Header, name string, reader io.Reader) error {
 		selected := slices.ContainsFunc(roots, func(root string) bool { return withinGitHubPath(name, root) })
 		if !selected {
 			return nil
@@ -202,10 +220,10 @@ func extractGitHubSkillsWithFileLimit(ctx context.Context, archive []byte, roots
 		}
 		files++
 		total += header.Size
-		if header.Size < 0 || header.Size > githubFileLimit || total > githubArchiveLimit || files > fileLimit {
+		if header.Size < 0 || header.Size > limits.file || total > limits.archive || files > limits.files {
 			return errors.New("GitHub skill files exceed download limits")
 		}
-		body, err := readGitHubBody(reader, githubFileLimit)
+		body, err := readGitHubBody(reader, limits.file)
 		if err != nil {
 			return err
 		}

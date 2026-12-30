@@ -1,5 +1,6 @@
 {
   "name": "openai",
+  "display_name": "OpenAI",
   "api_type": "openai",
   "api_flavor": "openai",
   "auto_responses": true,

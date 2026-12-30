@@ -81,6 +81,28 @@ const MaxPlanFileSize = MaxPlanContentSize
 // only pathological aggregate metadata is ever refused, as a storage limit.
 const maxEncodedPlanSize = 6*MaxPlanContentSize + 10<<20
 
+// sizeLimits holds per-instance content and encoded-file caps. Zero fields
+// fall back to MaxPlanContentSize and maxEncodedPlanSize; tests override them
+// with KiB-scale bounds so boundary tests do not marshal tens of MiB.
+type sizeLimits struct {
+	maxContent int
+	maxEncoded int
+}
+
+func (l sizeLimits) contentLimit() int {
+	if l.maxContent > 0 {
+		return l.maxContent
+	}
+	return MaxPlanContentSize
+}
+
+func (l sizeLimits) encodedLimit() int {
+	if l.maxEncoded > 0 {
+		return l.maxEncoded
+	}
+	return maxEncodedPlanSize
+}
+
 // ErrPlanNotFound is returned by write operations that require an existing plan
 // (set_plan_status) when the named plan does not exist, so callers can tell a
 // missing plan apart from a real backend failure.
@@ -282,6 +304,7 @@ type ChangeNotifier interface {
 
 type ToolSet struct {
 	storage Storage
+	limits  sizeLimits
 
 	// subsMu guards the subscriber registry. A mutex (not an atomic slot)
 	// because the shared singleton toolset serves several sessions at once:
@@ -511,7 +534,7 @@ func (t *ToolSet) updatePlanFromFile(ctx context.Context, params UpdatePlanFromF
 		return tools.ResultError("path must not be empty"), nil
 	}
 
-	content, err := readPlanFile(params.Path)
+	content, err := readPlanFileWithLimit(params.Path, t.limits.contentLimit())
 	if err != nil {
 		return tools.ResultError(err.Error()), nil
 	}
@@ -672,6 +695,10 @@ func (t *ToolSet) deletePlan(ctx context.Context, params DeletePlanArgs) (*tools
 // trusting the stat size, which closes the race where the file grows between
 // the size check and the read.
 func readPlanFile(path string) (string, error) {
+	return readPlanFileWithLimit(path, MaxPlanContentSize)
+}
+
+func readPlanFileWithLimit(path string, maxContent int) (string, error) {
 	f, err := OpenContentFile(filepath.Clean(path))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -691,18 +718,18 @@ func readPlanFile(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("path %q is not a regular file (e.g. a device or named pipe)", path)
 	}
-	if info.Size() > MaxPlanContentSize {
-		return "", fmt.Errorf("file %q is too large (%d bytes; max %d)", path, info.Size(), MaxPlanContentSize)
+	if info.Size() > int64(maxContent) {
+		return "", fmt.Errorf("file %q is too large (%d bytes; max %d)", path, info.Size(), maxContent)
 	}
 
 	// Read one byte past the cap so an over-cap file is detected even if it grew
 	// since the size check above.
-	data, err := io.ReadAll(io.LimitReader(f, MaxPlanContentSize+1))
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxContent)+1))
 	if err != nil {
 		return "", fmt.Errorf("reading plan file: %w", err)
 	}
-	if len(data) > MaxPlanContentSize {
-		return "", fmt.Errorf("file %q is too large (max %d bytes)", path, MaxPlanContentSize)
+	if len(data) > maxContent {
+		return "", fmt.Errorf("file %q is too large (max %d bytes)", path, maxContent)
 	}
 	return string(data), nil
 }
@@ -839,8 +866,9 @@ func (t *ToolSet) Tools(context.Context) ([]tools.Tool, error) {
 // new revision, never a partial file — and a mutation blocked on wedged
 // storage can never stall readers.
 type FilesystemStorage struct {
-	mu  sync.Mutex
-	dir string
+	mu     sync.Mutex
+	dir    string
+	limits sizeLimits
 }
 
 var _ Storage = (*FilesystemStorage)(nil)
@@ -904,12 +932,13 @@ func (s *FilesystemStorage) load(path string) (Plan, bool, error) {
 
 	// Read one byte past the cap so an over-cap file is detected without
 	// trusting a stat size that could change under us.
-	data, err := io.ReadAll(io.LimitReader(f, maxEncodedPlanSize+1))
+	maxEncoded := s.limits.encodedLimit()
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxEncoded)+1))
 	if err != nil {
 		return Plan{}, false, fmt.Errorf("reading plan: %w", err)
 	}
-	if len(data) > maxEncodedPlanSize {
-		return Plan{}, false, &CorruptPlanError{File: filepath.Base(path), Err: fmt.Errorf("file exceeds %d bytes", maxEncodedPlanSize)}
+	if len(data) > maxEncoded {
+		return Plan{}, false, &CorruptPlanError{File: filepath.Base(path), Err: fmt.Errorf("file exceeds %d bytes", maxEncoded)}
 	}
 	var p Plan
 	if err := json.Unmarshal(data, &p); err != nil {
@@ -925,8 +954,9 @@ func (s *FilesystemStorage) save(path string, p Plan) error {
 	// (title, author, status) is free-form and has no per-field cap: plans
 	// stored by earlier builds must keep loading and re-saving whatever
 	// labels they carry.
-	if len(p.Content) > MaxPlanContentSize {
-		return fmt.Errorf("plan %q content is too large to store (%d bytes; max %d)", p.Name, len(p.Content), MaxPlanContentSize)
+	maxContent := s.limits.contentLimit()
+	if len(p.Content) > maxContent {
+		return fmt.Errorf("plan %q content is too large to store (%d bytes; max %d)", p.Name, len(p.Content), maxContent)
 	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("creating plans directory: %w", err)
@@ -939,8 +969,9 @@ func (s *FilesystemStorage) save(path string, p Plan) error {
 	// bound absorbs its worst-case escaping), so only pathological aggregate
 	// metadata can land here, and a plan is never persisted in a form load
 	// would then refuse to decode.
-	if len(data) > maxEncodedPlanSize {
-		return fmt.Errorf("plan %q is too large to store (%d bytes; max %d)", p.Name, len(data), maxEncodedPlanSize)
+	maxEncoded := s.limits.encodedLimit()
+	if len(data) > maxEncoded {
+		return fmt.Errorf("plan %q is too large to store (%d bytes; max %d)", p.Name, len(data), maxEncoded)
 	}
 	// Atomic write (temp file + rename): readers in other agents or processes
 	// see either the old or the new content, never a partial file, and an

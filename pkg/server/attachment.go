@@ -560,12 +560,16 @@ func snapshotHandoff(prev, rs *activeRuntimes) map[string]string {
 // stale clone still had. Failures are logged: a stored override that no longer
 // resolves must not wedge the handoff.
 func applyInheritedModels(ctx context.Context, sessionID string, rs *activeRuntimes, before map[string]string) {
-	if rs == nil || rs.runtime == nil || rs.session == nil || !rs.runtime.SupportsModelSwitching() {
+	if rs == nil || rs.runtime == nil || rs.session == nil {
+		return
+	}
+	ms, ok := rs.runtime.(runtime.ModelSwitcher)
+	if !ok || !ms.SupportsModelSwitching() {
 		return
 	}
 	after, _ := rs.session.ModelStateSnapshot()
 	for agent, model := range after {
-		if err := rs.runtime.SetAgentModel(ctx, agent, model); err != nil {
+		if err := ms.SetAgentModel(ctx, agent, model); err != nil {
 			slog.WarnContext(ctx, "Failed to apply inherited model override",
 				"session_id", sessionID, "agent", agent, "model", model, "error", err)
 		}
@@ -574,7 +578,7 @@ func applyInheritedModels(ctx context.Context, sessionID string, rs *activeRunti
 		if _, ok := after[agent]; ok {
 			continue
 		}
-		if err := rs.runtime.SetAgentModel(ctx, agent, ""); err != nil {
+		if err := ms.SetAgentModel(ctx, agent, ""); err != nil {
 			slog.WarnContext(ctx, "Failed to clear inherited model override",
 				"session_id", sessionID, "agent", agent, "error", err)
 		}

@@ -217,6 +217,17 @@ var agentPickerKeys = agentPickerKeyMap{
 	),
 }
 
+type agentPickerPanelSizeCache struct {
+	valid   bool
+	width   int
+	height  int
+	offset  int
+	lean    bool
+	choices int
+	panelW  int
+	panelH  int
+}
+
 // agentPickerModel is the bubbletea model backing the full-screen picker.
 type agentPickerModel struct {
 	choices   []agentChoice
@@ -224,6 +235,8 @@ type agentPickerModel struct {
 	width     int
 	height    int
 	cancelled bool
+
+	cachedPanelSize agentPickerPanelSizeCache
 
 	// leanMode mirrors the "Lean Mode" checkbox: when ticked the chosen
 	// agent runs in the lean TUI instead of the full one. Seeded by the
@@ -710,10 +723,24 @@ func (m *agentPickerModel) boardButtonAt(x, y int) bool {
 // called on every mouse-motion event, so it must stay cheap: cards all share
 // cardWidth, so only the (variable-width) header lines need measuring.
 func (m *agentPickerModel) panelSize() (w, h int) {
+	c := &m.cachedPanelSize
+	if c.valid && c.width == m.width && c.height == m.height && c.offset == m.offset && c.lean == m.leanMode && c.choices == len(m.choices) {
+		return c.panelW, c.panelH
+	}
 	title, subtitle, helpPairs := m.headerText()
 	// Horizontal chrome: border (1) + padding (4) on each side.
 	w = m.contentWidth(title, subtitle, helpPairs) + 2*(1+4)
 	h = m.cardRows() + agentPickerPanelOverhead
+	*c = agentPickerPanelSizeCache{
+		valid:   true,
+		width:   m.width,
+		height:  m.height,
+		offset:  m.offset,
+		lean:    m.leanMode,
+		choices: len(m.choices),
+		panelW:  w,
+		panelH:  h,
+	}
 	return w, h
 }
 

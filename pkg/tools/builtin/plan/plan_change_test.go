@@ -227,7 +227,7 @@ func TestSubscribeChanges_NilCallbackIsSafe(t *testing.T) {
 // cut-off timing for churning ones.
 func TestSubscribeChanges_ConcurrentSubscribeUnsubscribeNotify(t *testing.T) {
 	t.Parallel()
-	tool := newTestPlanTool(t)
+	tool := New(WithStorage(NewMemoryStorage()))
 
 	const (
 		writers     = 4

@@ -226,3 +226,5 @@ You can retrieve the full model catalog at any time:
 ```bash
 curl https://opencode.ai/zen/v1/models
 ```
+
+See [`examples/opencode-zen.yaml`](https://github.com/docker/docker-agent/blob/main/examples/opencode-zen.yaml) for a starter configuration.

@@ -1,5 +1,6 @@
 {
   "name": "nvidia",
+  "display_name": "NVIDIA NIM",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://integrate.api.nvidia.com/v1",

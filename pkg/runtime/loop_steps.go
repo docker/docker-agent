@@ -290,14 +290,14 @@ func (sr *streamRun) withHandlerScope(ctx context.Context) context.Context {
 }
 
 func (sr *streamRun) prepareTools(ctx context.Context) bool {
-	sr.r.emitAgentWarnings(sr.agent, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(sr.agent, sr.sink)
 	for _, name := range sr.r.team.AgentNames() {
 		if configured, err := sr.r.team.Agent(name); err == nil {
-			sr.r.configureToolsetHandlers(configured)
+			sr.r.toolsets.configureHandlers(configured)
 		}
 	}
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, sr.agent, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return false
@@ -453,9 +453,9 @@ func (sr *streamRun) prepareIterationAgent(ctx context.Context, entering bool) (
 		sr.ls.PrevAgentName = a.Name()
 	}
 
-	sr.r.emitAgentWarnings(a, sr.sink)
+	sr.r.toolsets.emitAgentWarnings(a, sr.sink)
 
-	agentTools, err := sr.r.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
+	agentTools, err := sr.r.toolsets.getTools(ctx, sr.sess, a, sr.sessionSpan, sr.sink, true)
 	if err != nil {
 		sr.r.emitError(ctx, sr.sess, ErrorCodeToolFailed, fmt.Sprintf("failed to get tools: %v", err), sr.sink)
 		return ctx, nil, false

@@ -1,29 +1,26 @@
 package e2e
 
 import (
-	"os"
-	"os/exec"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestOptionalCatalogAndConfigHistoryDependencies(t *testing.T) {
 	t.Parallel()
 	const prefix = "github.com/docker/docker-agent/pkg/"
+	corePkgs := []string{"./pkg/config", "./pkg/modelsdev", "./pkg/runtime", "./pkg/teamloader", "./pkg/embeddedchat"}
 	for _, target := range []string{"native", "wasm"} {
 		t.Run(target, func(t *testing.T) {
 			t.Parallel()
-			cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "./pkg/config", "./pkg/modelsdev", "./pkg/runtime", "./pkg/teamloader", "./pkg/embeddedchat")
-			cmd.Dir = ".."
+			var deps map[string]bool
 			if target == "wasm" {
-				cmd.Env = append(os.Environ(), "GOOS=js", "GOARCH=wasm")
+				deps = listWasmTransitiveDeps(t, corePkgs...)
+			} else {
+				deps = listTransitiveDeps(t, corePkgs...)
 			}
-			out, err := cmd.CombinedOutput()
-			require.NoError(t, err, "%s", out)
-			for dep := range strings.FieldsSeq(string(out)) {
+			for dep := range deps {
 				assert.NotEqual(t, prefix+"modelsdev/embedded", dep)
 				assert.NotEqual(t, prefix+"config/legacy", dep)
 				if tail, ok := strings.CutPrefix(dep, prefix+"config/v"); ok {

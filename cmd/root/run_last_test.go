@@ -46,9 +46,10 @@ func TestRunLastWithRecordedThinking(t *testing.T) {
 	cassettePath, err := filepath.Abs("../../e2e/testdata/cassettes/TestExec_OpenAI_WithThinkingBudget.yaml")
 	require.NoError(t, err)
 	for _, outputJSON := range []bool{false, true} {
+		sessionDB := seedTestSessionDB(t, filepath.Join(t.TempDir(), "session.db"))
 		args := []string{
 			"run", "--exec", "--last", "--env-from-file", envFile, "--fake", cassettePath,
-			"--session-db", filepath.Join(t.TempDir(), "session.db"), configPath, "What's 2+2?",
+			"--session-db", sessionDB, configPath, "What's 2+2?",
 		}
 		if outputJSON {
 			args = append(args, "--json")

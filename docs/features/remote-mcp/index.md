@@ -282,6 +282,7 @@ A per-toolset `callbackRedirectURL` (in the YAML) overrides the runtime-wide `--
 | SimpleScraper | `https://mcp.simplescraper.io/mcp` | streamable | Web scraping tool               |
 | GlobalPing    | `https://mcp.globalping.dev/sse`   | sse        | Network diagnostics             |
 | Jam           | `https://mcp.jam.dev/mcp`          | streamable | Bug reporting and collaboration |
+| Prefectures Japan Trip | `https://www.prefecturestea.com/mcp/japan-trip` | streamable | 23 read-only Japan travel tools: weather, sakura odds, 2027 holidays, customs, visas, transit, hotel tax, and food labels (no auth required; see [official docs](https://www.prefecturestea.com/japan-trip-connector)) |
 
 ## Example: Multi-Service Agent
 

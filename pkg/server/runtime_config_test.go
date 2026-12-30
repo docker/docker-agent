@@ -175,7 +175,9 @@ func newAPIRuntimeForSession(t *testing.T, sm *SessionManager, sess *session.Ses
 func apiRuntimeModelChoice(t *testing.T, run runtime.Runtime, ref string) modelcatalog.ModelChoice {
 	t.Helper()
 
-	choices := run.AvailableModels(t.Context())
+	ms, ok := run.(runtime.ModelSwitcher)
+	require.True(t, ok, "API runtime must implement ModelSwitcher")
+	choices := ms.AvailableModels(t.Context())
 	index := slices.IndexFunc(choices, func(choice modelcatalog.ModelChoice) bool { return choice.Ref == ref })
 	require.NotEqual(t, -1, index, "model %q missing from API runtime picker", ref)
 	return choices[index]
@@ -197,7 +199,9 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			sess, err := sm.CreateSession(t.Context(), session.New(session.WithTitle("Configuration regression")))
 			require.NoError(t, err)
 			run, tm := newAPIRuntimeForSession(t, sm, sess, "reviewer")
-			require.True(t, run.SupportsModelSwitching())
+			ms, ok := run.(runtime.ModelSwitcher)
+			require.True(t, ok, "API runtime must implement ModelSwitcher")
+			require.True(t, ms.SupportsModelSwitching())
 			assert.Equal(t, "reviewer", run.CurrentAgentName(t.Context()))
 			assert.Same(t, sm.sessionStore, run.SessionStore())
 
@@ -220,7 +224,7 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.InDelta(t, 3, secondary.InputCost, 1e-9)
 			assert.InDelta(t, 9, secondary.OutputCost, 1e-9)
 
-			require.NoError(t, run.SetAgentModel(t.Context(), "reviewer", "primary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "primary"))
 			switched := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "primary", switched.ModelConfig.Name)
 			require.NotNil(t, switched.ModelConfig.Temperature)
@@ -232,7 +236,7 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Same(t, rc.EnvProviderOverride, switched.Env)
 			assert.Same(t, rc.ModelsDevStoreOverride, switched.ModelOptions.ModelsDevStore())
 
-			require.NoError(t, run.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "openai/gpt-4o-mini"))
 			inline := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, "gpt-4o-mini", inline.ModelConfig.Model)
 			assert.Equal(t, int64(2048), inline.ModelOptions.MaxTokens())
@@ -247,7 +251,7 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.InDelta(t, 8, catalog.OutputCost, 1e-9)
 			assert.Equal(t, []string{"text", "image"}, catalog.InputModalities)
 
-			require.NoError(t, run.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "private/gpt-4o-mini"))
 			inherited := reviewer.Model(t.Context()).BaseConfig()
 			require.NotNil(t, inherited.ModelConfig.Temperature)
 			assert.InDelta(t, 0.7, *inherited.ModelConfig.Temperature, 1e-9)
@@ -259,7 +263,7 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			assert.Empty(t, inherited.ModelOptions.Gateway())
 			assert.Equal(t, wantEncrypted, inherited.ModelOptions.EncryptedConfig())
 
-			require.NoError(t, run.SetAgentModel(t.Context(), "reviewer", "secondary"))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", "secondary"))
 			custom := reviewer.Model(t.Context()).BaseConfig()
 			assert.Equal(t, initial.ModelConfig, custom.ModelConfig)
 			assert.Equal(t, rc.ModelsGateway+"/v1", custom.BaseURL)
@@ -287,7 +291,7 @@ func TestAPIRuntimeConfig_ModelSwitchingPropagatesLoadedConfiguration(t *testing
 			default:
 				t.Fatal("runtime never reached the configured provider")
 			}
-			require.NoError(t, run.SetAgentModel(t.Context(), "reviewer", ""))
+			require.NoError(t, ms.SetAgentModel(t.Context(), "reviewer", ""))
 			assert.False(t, reviewer.HasModelOverride())
 			assert.Equal(t, initial.ModelConfig, reviewer.Model(t.Context()).BaseConfig().ModelConfig)
 			require.NoError(t, run.SetCurrentAgent(t.Context(), "root"))

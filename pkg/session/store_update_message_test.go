@@ -9,6 +9,7 @@ import (
 )
 
 func TestStoresUpdateMessageIsScopedToSession(t *testing.T) {
+	t.Parallel()
 	for _, storeFactory := range []struct {
 		name string
 		new  func(*testing.T) Store
@@ -25,6 +26,7 @@ func TestStoresUpdateMessageIsScopedToSession(t *testing.T) {
 		}},
 	} {
 		t.Run(storeFactory.name, func(t *testing.T) {
+			t.Parallel()
 			ctx := t.Context()
 			store := storeFactory.new(t)
 			t.Cleanup(func() { require.NoError(t, store.Close()) })

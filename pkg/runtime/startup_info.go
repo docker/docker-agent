@@ -174,7 +174,7 @@ func (r *LocalRuntime) EmitStartupInfo(ctx context.Context, sess *session.Sessio
 	// persistent notice with the actual server-side explanation — otherwise
 	// the user only sees the toolset disappear from the sidebar with no clue
 	// as to why.
-	r.emitAgentWarnings(a, events)
+	r.toolsets.emitAgentWarnings(a, events)
 
 	r.refreshPendingHarnesses(ctx, pendingHarnesses, send)
 }
@@ -232,7 +232,7 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 	// Start scheduling and outcome classification are shared with the turn path.
 	// Channels retain configuration order while allowing early toolsets to be
 	// listed without waiting for slower later ones.
-	starts := a.StartToolSets(ctx, r.toolStartTimeout)
+	starts := a.StartToolSets(ctx, r.toolsets.toolStartTimeout)
 
 	// Load tools from each toolset and emit progress
 	var totalTools int
@@ -254,8 +254,8 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 			slog.DebugContext(ctx, "Toolset start canceled; skipping", "agent", a.Name(), "toolset", desc, "cause", outcome.Err)
 			continue
 		case tools.StartTimedOut:
-			slog.WarnContext(ctx, "Toolset start timed out; skipping", "agent", a.Name(), "toolset", desc, "timeout", r.toolStartTimeout)
-			a.AddToolWarning(fmt.Sprintf("%s is taking too long to start (>%s) — it keeps starting in the background and its tools appear once it is ready", desc, r.toolStartTimeout))
+			slog.WarnContext(ctx, "Toolset start timed out; skipping", "agent", a.Name(), "toolset", desc, "timeout", r.toolsets.toolStartTimeout)
+			a.AddToolWarning(fmt.Sprintf("%s is taking too long to start (>%s) — it keeps starting in the background and its tools appear once it is ready", desc, r.toolsets.toolStartTimeout))
 			continue
 		case tools.StartAuthorizationRequired:
 			if outcome.ReportRecovery {
@@ -292,7 +292,7 @@ func (r *LocalRuntime) emitToolsProgressively(ctx context.Context, a *agent.Agen
 		// this startup sidebar pass — the toolset is not torn down, so a
 		// slow-but-responsive one is listed (and counted) again on the next
 		// turn or tool-change refresh.
-		ts, err := listToolsWithTimeout(ctx, toolset, r.toolListTimeout)
+		ts, err := listToolsWithTimeout(ctx, toolset, r.toolsets.toolListTimeout)
 		if err != nil {
 			slog.WarnContext(ctx, "Failed to list tools from toolset; skipping",
 				"agent", a.Name(), "toolset", tools.DescribeToolSet(toolset), "error", err)

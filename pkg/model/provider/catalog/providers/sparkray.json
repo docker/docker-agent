@@ -1,5 +1,6 @@
 {
   "name": "sparkray",
+  "display_name": "SparkRay",
   "api_type": "openai",
   "api_flavor": "gateway",
   "base_url": "https://api.sparkray.ai/v1",

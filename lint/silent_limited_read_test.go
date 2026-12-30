@@ -10,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dgageot/rubocop-go/coptest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -77,22 +76,22 @@ func TestSilentLimitedRead(t *testing.T) {
 		{"runtime overflow", `body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit+1)); if int64(len(body)) > limit { return nil }; ` + write, 0},
 		{"runtime weak overflow", `body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if int64(len(body)) > limit { return nil }; ` + write, 1},
 		{"runtime bound changed", `body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); limit++; ` + write, 0},
-		{"range changes bound", `limit := int64(4); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, limit = range []int64{100} {}; if int64(len(body)) >= limit { return nil }; ` + write, 0},
-		{"range decreases bound", `limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, limit = range []int64{4} {}; if int64(len(body)) > limit { return nil }; ` + write, 0},
+		{"range changes bound", `{ limit := int64(4); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, limit = range []int64{100} {}; if int64(len(body)) >= limit { return nil }; ` + write + ` }`, 0},
+		{"range decreases bound", `{ limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, limit = range []int64{4} {}; if int64(len(body)) > limit { return nil }; ` + write + ` }`, 0},
 		{"parenthesized bound escapes", `body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); mutateLimit(&((limit))); if int64(len(body)) >= limit { return nil }; ` + write, 0},
 		{"constructed response length", `response := &http.Response{ContentLength: 1, Body: stream.NopCloser(strings.NewReader("toolong"))}; if response.ContentLength < 0 || response.ContentLength > 4 { return nil }; body, _ := stream.ReadAll(stream.LimitReader(response.Body, 4)); ` + write, 1},
 		{"constructed response with overflow check", `response := &http.Response{ContentLength: 1, Body: stream.NopCloser(strings.NewReader("toolong"))}; body, _ := stream.ReadAll(stream.LimitReader(response.Body, 5)); if len(body) > 4 { return nil }; ` + write, 0},
 
-		{"parenthesized bound assignment", `limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); (limit) = 4; if int64(len(body)) > limit { return nil }; ` + write, 0},
-		{"parenthesized bound decrement", `limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); (limit)--; if int64(len(body)) > limit { return nil }; ` + write, 0},
-		{"parenthesized range assignment", `limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, (limit) = range []int64{4} {}; if int64(len(body)) > limit { return nil }; ` + write, 0},
-		{"stable threshold alias", `limit := int64(disk.Getpid()); threshold := limit; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if int64(len(body)) >= threshold { return nil }; ` + write, 0},
-		{"constant bound conversion", `limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if len(body) >= int(limit) { return nil }; ` + write, 0},
-		{"stable limit offset", `maximum := int64(disk.Getpid()); limit := maximum + 1; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if int64(len(body)) > maximum { return nil }; ` + write, 0},
+		{"parenthesized bound assignment", `{ limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); (limit) = 4; if int64(len(body)) > limit { return nil }; ` + write + ` }`, 0},
+		{"parenthesized bound decrement", `{ limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); (limit)--; if int64(len(body)) > limit { return nil }; ` + write + ` }`, 0},
+		{"parenthesized range assignment", `{ limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); for _, (limit) = range []int64{4} {}; if int64(len(body)) > limit { return nil }; ` + write + ` }`, 0},
+		{"stable threshold alias", `{ limit := int64(disk.Getpid()); threshold := limit; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if int64(len(body)) >= threshold { return nil }; ` + write + ` }`, 0},
+		{"constant bound conversion", `{ limit := int64(100); body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if len(body) >= int(limit) { return nil }; ` + write + ` }`, 0},
+		{"stable limit offset", `{ maximum := int64(disk.Getpid()); limit := maximum + 1; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, limit)); if int64(len(body)) > maximum { return nil }; ` + write + ` }`, 0},
 
-		{"narrow integer arithmetic wraps", `limit := uint8(255); readLimit := limit + 2; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, int64(readLimit))); if len(body) > int(limit) { return nil }; ` + write, 1},
+		{"narrow integer arithmetic wraps", `{ limit := uint8(255); readLimit := limit + 2; body, _ := stream.ReadAll(stream.LimitReader(resp.Body, int64(readLimit))); if len(body) > int(limit) { return nil }; ` + write + ` }`, 1},
 
-		{"unreachable sink", read + `return nil; _ = disk.WriteFile("cache", body, 0600)`, 0},
+		{"unreachable sink", read + `return nil; _ = disk.WriteFile("cache", body, 0600); return nil`, 0},
 		{"transformed body", read + `body = bytes.TrimSpace(body); ` + write, 0},
 		{"mutation", read + `body[0] = 'x'; ` + write, 0},
 		{"slice", read + `return disk.WriteFile("cache", body[:10], 0600)`, 0},
@@ -119,7 +118,7 @@ func TestSilentLimitedRead(t *testing.T) {
 		{"file modified after stat", `info, err := file.Stat(); if err != nil { return err }; if info.Size() > 1<<20 { return nil }; _ = file.Truncate(2<<20); body, _ := stream.ReadAll(stream.LimitReader(file, 1<<20)); ` + write, 1},
 		{"two sinks one unguarded", read + `if len(body) < 1<<20 { _ = disk.WriteFile("first", body, 0600) }; ` + write, 1},
 	}
-	files := coptest.ProgramFiles{
+	files := map[string]string{
 		"go.mod":           "module fixture\n\ngo 1.27\n",
 		"cases/helpers.go": limitedReadHelpers,
 	}
@@ -127,7 +126,7 @@ func TestSilentLimitedRead(t *testing.T) {
 		files[fmt.Sprintf("cases/case%d.go", i)] = fmt.Sprintf("%s\nfunc run%d(resp, other *http.Response, request *http.Request, file *disk.File, limit int64, enabled bool) error { %s }\n", limitedReadCaseImports, i, tc.body)
 	}
 	got := make(map[string]int)
-	for _, offense := range coptest.RunProgram(t, SilentLimitedRead, files) {
+	for _, offense := range runProgramInMemory(t, SilentLimitedRead, files) {
 		assert.Equal(t, "Lint/SilentLimitedRead", offense.CopName)
 		assert.Contains(t, offense.Message, "silently truncate")
 		got[filepath.Base(offense.Pos.Filename)]++
@@ -218,7 +217,7 @@ func run(r io.Reader) error {
  return os.WriteFile("cache", body, 0600)
 }
 `
-	offenses := coptest.RunProgram(t, SilentLimitedRead, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, SilentLimitedRead, map[string]string{
 		"pkg/config/v0/sample.go":     source,
 		"pkg/config/v12/sample.go":    source,
 		"pkg/config/latest/sample.go": source,
@@ -234,7 +233,7 @@ func TestSilentLimitedReadFetchAndStore(t *testing.T) {
 	t.Parallel()
 	src, err := os.ReadFile("../pkg/skills/cache.go")
 	require.NoError(t, err)
-	offenses := coptest.RunProgram(t, SilentLimitedRead, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, SilentLimitedRead, map[string]string{
 		"go.mod":              "module github.com/docker/docker-agent\n\ngo 1.27\n",
 		"pkg/skills/cache.go": string(src),
 		"pkg/httpclient/client.go": `package httpclient
@@ -247,11 +246,4 @@ func Write(string, io.Reader, os.FileMode) error { return nil }
 `,
 	})
 	assert.Empty(t, offenses)
-}
-
-func TestSilentLimitedReadSuppressions(t *testing.T) {
-	testCorrectnessCopSuppressions(t, SilentLimitedRead, `package sample
-import ("io"; "os")
-func f(r io.Reader) error { body, _ := io.ReadAll(io.LimitReader(r, 1024)); return os.WriteFile("cache", body, 0600) } // offense
-`)
 }

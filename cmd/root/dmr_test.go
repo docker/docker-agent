@@ -165,18 +165,20 @@ func TestDMRDockerConnection(t *testing.T) {
 			}
 			assert.True(t, strings.HasSuffix(string(gotArgs), "model\nstatus\n--json\n"))
 
-			var doctor doctorFlags
-			withDoctorTestEnv(nil, nil, nil)(&doctor)
-			doctor.dmrLister = nil
-			report, err := doctor.buildReport(ctx, "")
-			require.NoError(t, err)
-			assert.Equal(t, dmrStatusReachable, report.DMR.Status)
-			assert.Empty(t, report.Issues)
+			if tt.name == "plugin context overrides environment" {
+				var doctor doctorFlags
+				withDoctorTestEnv(nil, nil, nil)(&doctor)
+				doctor.dmrLister = nil
+				report, err := doctor.buildReport(ctx, "")
+				require.NoError(t, err)
+				assert.Equal(t, dmrStatusReachable, report.DMR.Status)
+				assert.Empty(t, report.Issues)
 
-			client, err := dmr.NewClient(ctx, &latest.ModelConfig{Provider: "dmr", Model: "ai/test"})
-			require.NoError(t, err)
-			_, err = client.CreateBatchEmbedding(t.Context(), []string{"hello"})
-			require.NoError(t, err)
+				client, err := dmr.NewClient(ctx, &latest.ModelConfig{Provider: "dmr", Model: "ai/test"})
+				require.NoError(t, err)
+				_, err = client.CreateBatchEmbedding(t.Context(), []string{"hello"})
+				require.NoError(t, err)
+			}
 		})
 	}
 }

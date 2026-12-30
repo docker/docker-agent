@@ -71,9 +71,10 @@ func TestFitDimensions(t *testing.T) {
 func createTestPNG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	c := color.RGBA{R: 255, G: 0, B: 0, A: 255}
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{R: 255, G: 0, B: 0, A: 255})
+			img.SetRGBA(x, y, c)
 		}
 	}
 	var buf bytes.Buffer
@@ -84,9 +85,10 @@ func createTestPNG(t *testing.T, w, h int) []byte {
 func createTestJPEG(t *testing.T, w, h int) []byte {
 	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	c := color.RGBA{R: 0, G: 128, B: 255, A: 255}
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{R: 0, G: 128, B: 255, A: 255})
+			img.SetRGBA(x, y, c)
 		}
 	}
 	var buf bytes.Buffer
@@ -113,29 +115,45 @@ func TestResizeImage_NoResizeNeeded(t *testing.T) {
 func TestResizeImage_ScalesDown(t *testing.T) {
 	t.Parallel()
 
-	// Create an image larger than MaxImageDimension.
-	data := createTestPNG(t, 4000, 3000)
-	result, err := ResizeImage(data, "image/png")
-	require.NoError(t, err)
+	t.Run("width constrained", func(t *testing.T) {
+		t.Parallel()
+		data := createTestPNG(t, 4000, 30)
+		result, err := ResizeImage(data, "image/png")
+		require.NoError(t, err)
 
-	assert.True(t, result.Resized)
-	assert.Equal(t, 4000, result.OriginalWidth)
-	assert.Equal(t, 3000, result.OriginalHeight)
-	assert.Equal(t, 2000, result.Width)
-	assert.Equal(t, 1500, result.Height)
-	assert.NotEmpty(t, result.Data)
+		assert.True(t, result.Resized)
+		assert.Equal(t, 4000, result.OriginalWidth)
+		assert.Equal(t, 30, result.OriginalHeight)
+		assert.Equal(t, 2000, result.Width)
+		assert.Equal(t, 15, result.Height)
+		assert.NotEmpty(t, result.Data)
+	})
+
+	t.Run("height constrained", func(t *testing.T) {
+		t.Parallel()
+		data := createTestPNG(t, 30, 4000)
+		result, err := ResizeImage(data, "image/png")
+		require.NoError(t, err)
+
+		assert.True(t, result.Resized)
+		assert.Equal(t, 30, result.OriginalWidth)
+		assert.Equal(t, 4000, result.OriginalHeight)
+		assert.Equal(t, 15, result.Width)
+		assert.Equal(t, 2000, result.Height)
+		assert.NotEmpty(t, result.Data)
+	})
 }
 
 func TestResizeImage_JPEG(t *testing.T) {
 	t.Parallel()
 
-	data := createTestJPEG(t, 3000, 2000)
+	data := createTestJPEG(t, 3000, 20)
 	result, err := ResizeImage(data, "image/jpeg")
 	require.NoError(t, err)
 
 	assert.True(t, result.Resized)
 	assert.Equal(t, 2000, result.Width)
-	assert.LessOrEqual(t, result.Height, 1334) // 2000 * (2000/3000) ≈ 1333
+	assert.LessOrEqual(t, result.Height, 14) // 2000 * (20/3000) ≈ 13
 }
 
 func TestFormatDimensionNote(t *testing.T) {

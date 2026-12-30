@@ -55,6 +55,14 @@ type Item struct {
 	// JSON exports. Absent for runs that ended normally or with an error.
 	Termination *Termination `json:"termination,omitempty"`
 
+	// RowID holds the SQLite session_items primary key when loaded from disk,
+	// giving legacy summary rows without a persisted CompactionID a stable
+	// storage identity that does not shift if sibling rows are removed.
+	RowID int64 `json:"-"`
+
+	// CompactionID uniquely identifies a committed compaction summary.
+	CompactionID string `json:"compaction_id,omitempty"`
+
 	// Summary is a summary of the session up until this point
 	Summary string `json:"summary,omitempty"`
 

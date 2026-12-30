@@ -51,8 +51,9 @@ type AuthorizationRequiredError struct {
 	URL string
 }
 
-func (e *AuthorizationRequiredError) Error() string {
-	return e.URL + " requires interactive OAuth authorization"
+// Error leaves the URL out: it may hold credentials.
+func (*AuthorizationRequiredError) Error() string {
+	return "interactive OAuth authorization required"
 }
 
 // IsAuthorizationRequired reports whether err (or any error wrapped by it)

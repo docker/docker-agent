@@ -3,16 +3,19 @@ package chats
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/microsoft/agent-host-protocol/clients/go/ahp"
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 
+	"github.com/docker/docker-agent/pkg/ahphost/internal/wire"
 	"github.com/docker/docker-agent/pkg/ahphost/protocol"
 	"github.com/docker/docker-agent/pkg/session"
 )
@@ -82,6 +85,9 @@ type chatChannel struct {
 	needed map[string][]byte
 	// before is the summary ahead of the action being applied.
 	before ahptypes.ChatSummary
+	// queuedHeadChanged reports whether the last Reduce changed the first queued message.
+	queuedHeadChanged   bool
+	onQueuedHeadChanged func(ahptypes.URI)
 }
 
 func (c *chatChannel) Snapshot() ahptypes.SnapshotState {
@@ -90,7 +96,18 @@ func (c *chatChannel) Snapshot() ahptypes.SnapshotState {
 
 func (c *chatChannel) Reduce(action ahptypes.StateAction) ahp.ReduceOutcome {
 	c.before = chatSummaryOf(c.state)
+	c.queuedHeadChanged = false
+	var beforeHead string
+	trackHead := false
+	switch action.Value.(type) {
+	case *ahptypes.ChatPendingMessageRemovedAction, *ahptypes.ChatQueuedMessagesReorderedAction:
+		trackHead = true
+		beforeHead = firstQueuedID(c.state)
+	}
 	outcome := ahp.ApplyActionToChat(c.state, action)
+	if trackHead && outcome == ahp.ReduceOutcomeApplied {
+		c.queuedHeadChanged = firstQueuedID(c.state) != beforeHead
+	}
 	if a, ok := action.Value.(*ahptypes.ChatPendingMessageRemovedAction); ok && outcome == ahp.ReduceOutcomeApplied {
 		c.forgetQueuedPrompt(a.Id)
 	}
@@ -126,9 +143,14 @@ func (c *chatChannel) dispose(tx *protocol.Tx) {
 }
 
 func (c *chatChannel) Applied(tx *protocol.Tx, _ ahptypes.StateAction) {
+	headChanged := c.queuedHeadChanged
+	c.queuedHeadChanged = false
 	c.syncSummary(tx)
 	c.syncInputNeeded(tx)
 	c.session.publishSummary(tx)
+	if headChanged && c.onQueuedHeadChanged != nil && c.state.ActiveTurn == nil {
+		c.onQueuedHeadChanged(c.state.Resource)
+	}
 }
 
 func sessionOf(tx *protocol.Tx, uri ahptypes.URI) *sessionChannel {
@@ -344,8 +366,18 @@ func (s *sessionChannel) summary(tx *protocol.Tx) ahptypes.SessionSummary {
 
 // store is the sessions' and chats' state on the hub.
 type store struct {
-	hub          *protocol.Hub
-	queuedBudget *queuedPromptBudget
+	hub                 *protocol.Hub
+	queuedBudget        *queuedPromptBudget
+	queuedAttempts      *uint64
+	onQueuedHeadChanged func(ahptypes.URI)
+}
+
+type initialTurn struct {
+	turnID    string
+	message   ahptypes.Message
+	prompt    *session.Message
+	startedAt time.Time
+	reserved  int64
 }
 
 // addSession registers a new session and announces it on the root channel.
@@ -422,8 +454,10 @@ func (st store) dispatchOn(ref sessionRef, action ahptypes.StateAction) {
 	})
 }
 
-// addChat registers a chat and adds it to its session's catalog.
-func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, runner *chatRunner, makeDefault bool) error {
+// addChat registers a chat and adds it to its session's catalog. When initial
+// is non-nil, the initial turn is admitted and published in the same hub
+// transaction so the chat is never exposed without its initial turn active.
+func (st store) addChat(ctx context.Context, owner sessionRef, state *ahptypes.ChatState, runner *chatRunner, makeDefault bool, initial *initialTurn) error {
 	var err error
 	sessionURI := owner.uri
 	st.hub.Do(func(tx *protocol.Tx) {
@@ -432,8 +466,18 @@ func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, runner *cha
 			err = protocol.ErrChannelNotFound
 			return
 		}
+		if tx.Channel(state.Resource) != nil {
+			err = protocol.ErrChannelExists
+			return
+		}
+		if initial != nil {
+			if err = runner.startReserved(ctx, initial.turnID, initial.prompt, modelID(initial.message), initial.startedAt, initial.reserved); err != nil {
+				return
+			}
+			initial.reserved = 0
+		}
 		state.Movable = new(!makeDefault)
-		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s, runner: runner, queuedBudget: st.queuedBudget}); err != nil {
+		if err = tx.Add(state.Resource, &chatChannel{state: state, session: s, runner: runner, queuedBudget: st.queuedBudget, onQueuedHeadChanged: st.onQueuedHeadChanged}); err != nil {
 			return
 		}
 		tx.Dispatch(sessionURI, ahptypes.StateAction{Value: &ahptypes.SessionChatAddedAction{
@@ -443,6 +487,11 @@ func (st store) addChat(owner sessionRef, state *ahptypes.ChatState, runner *cha
 			uri := state.Resource
 			tx.Dispatch(sessionURI, ahptypes.StateAction{Value: &ahptypes.SessionDefaultChatChangedAction{
 				Type: ahptypes.ActionTypeSessionDefaultChatChanged, DefaultChat: &uri,
+			}})
+		}
+		if initial != nil {
+			tx.Dispatch(state.Resource, ahptypes.StateAction{Value: &ahptypes.ChatTurnStartedAction{
+				Type: ahptypes.ActionTypeChatTurnStarted, TurnId: initial.turnID, StartedAt: wire.Timestamp(initial.startedAt), Message: initial.message,
 			}})
 		}
 	})
@@ -622,13 +671,18 @@ func (st store) activeReply(chat ahptypes.URI, turnID string) string {
 
 // takeQueued starts a turn with the oldest queued message of an idle chat,
 // as the protocol asks: the message leaves the queue, then the turn starts.
-func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptypes.Message, *session.Message, bool) {
-	var message ahptypes.Message
-	var prompt *session.Message
-	found := false
+// It returns a monotonic attempt token linearized under the hub lock so
+// concurrent callers cannot clobber a newer blocked registration.
+func (st store) takeQueued(ctx context.Context, chat ahptypes.URI, turnID string, startedAt time.Time) (uint64, error) {
+	var attempt uint64
+	var err error
 	st.hub.Do(func(tx *protocol.Tx) {
+		if st.queuedAttempts != nil {
+			*st.queuedAttempts++
+			attempt = *st.queuedAttempts
+		}
 		c := chatOf(tx, chat)
-		if c == nil || c.state.ActiveTurn != nil {
+		if c == nil || c.state.ActiveTurn != nil || c.runner == nil {
 			return
 		}
 		for _, m := range c.state.QueuedMessages {
@@ -636,17 +690,20 @@ func (st store) takeQueued(chat ahptypes.URI, turnID, startedAt string) (ahptype
 				continue
 			}
 			id := m.Id
-			message, prompt, found = m.Message, c.queuedPrompts[id].message, true
+			if startErr := c.runner.start(ctx, turnID, c.queuedPrompts[id].message, modelID(m.Message), startedAt); startErr != nil {
+				err = startErr
+				return
+			}
 			tx.Dispatch(chat, ahptypes.StateAction{Value: &ahptypes.ChatPendingMessageRemovedAction{
 				Type: ahptypes.ActionTypeChatPendingMessageRemoved, Kind: ahptypes.PendingMessageKindQueued, Id: id,
 			}})
 			tx.Dispatch(chat, ahptypes.StateAction{Value: &ahptypes.ChatTurnStartedAction{
-				Type: ahptypes.ActionTypeChatTurnStarted, TurnId: turnID, StartedAt: startedAt, Message: message, QueuedMessageId: &id,
+				Type: ahptypes.ActionTypeChatTurnStarted, TurnId: turnID, StartedAt: wire.Timestamp(startedAt), Message: m.Message, QueuedMessageId: &id,
 			}})
 			return
 		}
 	})
-	return message, prompt, found
+	return attempt, err
 }
 
 // transcript renders a chat's completed turns through endTurn, or through

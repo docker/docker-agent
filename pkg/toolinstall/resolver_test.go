@@ -1,9 +1,12 @@
 package toolinstall
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -76,17 +79,45 @@ func TestEnsureCommand_FoundInBinDir(t *testing.T) {
 }
 
 func TestEnsureCommand_NonExecutableInBinDirIsSkipped(t *testing.T) {
-	toolsDir := t.TempDir()
-	t.Setenv("DOCKER_AGENT_TOOLS_DIR", toolsDir)
-	t.Setenv("DOCKER_AGENT_AUTO_INSTALL", "")
+	t.Run("directory at binary path", func(t *testing.T) {
+		toolsDir := t.TempDir()
+		t.Setenv("DOCKER_AGENT_TOOLS_DIR", toolsDir)
+		t.Setenv("DOCKER_AGENT_AUTO_INSTALL", "")
 
-	binDir := filepath.Join(toolsDir, "bin")
-	require.NoError(t, os.MkdirAll(binDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "not-executable"), []byte("data"), 0o644))
+		binDir := filepath.Join(toolsDir, "bin")
+		require.NoError(t, os.MkdirAll(filepath.Join(binDir, executableName("not-executable")), 0o755))
 
-	// Falls through to auto-install → fails → returns error.
-	_, err := EnsureCommand(t.Context(), "not-executable", "")
-	require.Error(t, err)
+		sentinelErr := errors.New("install triggered")
+		called := false
+		_, err := resolve(t.Context(), "not-executable", "", func(context.Context, string, string) (string, error) {
+			called = true
+			return "", sentinelErr
+		})
+		require.True(t, called, "directory at bin path should fall through to install")
+		require.ErrorIs(t, err, sentinelErr)
+	})
+
+	t.Run("unix non-executable file", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows does not use POSIX execute permission bits")
+		}
+		toolsDir := t.TempDir()
+		t.Setenv("DOCKER_AGENT_TOOLS_DIR", toolsDir)
+		t.Setenv("DOCKER_AGENT_AUTO_INSTALL", "")
+
+		binDir := filepath.Join(toolsDir, "bin")
+		require.NoError(t, os.MkdirAll(binDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(binDir, executableName("not-executable")), []byte("data"), 0o644))
+
+		sentinelErr := errors.New("install triggered")
+		called := false
+		_, err := resolve(t.Context(), "not-executable", "", func(context.Context, string, string) (string, error) {
+			called = true
+			return "", sentinelErr
+		})
+		require.True(t, called, "non-executable file in bin dir should fall through to install")
+		require.ErrorIs(t, err, sentinelErr)
+	})
 }
 
 // --- resolve tests ---
@@ -121,7 +152,10 @@ func TestResolve_FoundInBinDir(t *testing.T) {
 func TestResolve_NotFoundAnywhere(t *testing.T) {
 	t.Setenv("DOCKER_AGENT_TOOLS_DIR", t.TempDir())
 
-	_, err := resolve(t.Context(), "definitely-nonexistent-tool-xyz123", "", doInstall)
+	registry := newTestRegistry(t, newTestServer(t))
+	_, err := resolve(t.Context(), "definitely-nonexistent-tool-xyz123", "", func(ctx context.Context, cmd, ver string) (string, error) {
+		return doInstallWithRegistry(ctx, registry, cmd, ver)
+	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "looking up command")
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/pkg/api"
+	"github.com/docker/docker-agent/pkg/mcp"
 	"github.com/docker/docker-agent/pkg/runregistry"
 )
 
@@ -188,14 +190,47 @@ func attachSessionsServer(t *testing.T, ids ...string) *httptest.Server {
 
 // attachStalledSessionsServer mimics a TUI suspended with Ctrl+Z: the process is
 // stopped, so its listener accepts the connection but never answers and a probe
-// stalls until its request deadline.
-func attachStalledSessionsServer(t *testing.T) *httptest.Server {
+// stalls until its request deadline. The returned channel closes once the first
+// request reaches the handler.
+func attachStalledSessionsServer(t *testing.T) (*httptest.Server, <-chan struct{}) {
 	t.Helper()
+	started := make(chan struct{})
+	var once sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(started) })
 		<-r.Context().Done()
 	}))
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, started
+}
+
+// attachStalledProbeFixture returns a context and probe wrapper that cancel
+// discovery once the healthy probe completes and the stalled server has
+// received its request. The production attachDiscoveryTimeout remains the
+// watchdog so healthy responses never have to beat a tight test deadline.
+func attachStalledProbeFixture(t *testing.T, stalledAddr string, stalledStarted <-chan struct{}) (context.Context, func(context.Context, string) ([]string, error)) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	probe := func(probeCtx context.Context, addr string) ([]string, error) {
+		deadline, ok := probeCtx.Deadline()
+		assert.True(t, ok, "probeAttachSessions must bound discovery with a deadline")
+		if ok {
+			assert.LessOrEqual(t, time.Until(deadline), attachDiscoveryTimeout,
+				"discovery deadline must not exceed attachDiscoveryTimeout")
+		}
+		ids, err := mcp.LiveAttachSessions(probeCtx, addr)
+		if addr != stalledAddr {
+			select {
+			case <-stalledStarted:
+				cancel()
+			case <-probeCtx.Done():
+			}
+		}
+		return ids, err
+	}
+	return ctx, probe
 }
 
 func attachTestRecord(addr, sessionID string) runregistry.Record {
@@ -301,7 +336,7 @@ func TestResolveAttachTarget_SelectsTabOnSecondRun(t *testing.T) {
 func TestResolveAttachTarget_StalledRunDoesNotDelayHealthyExactMatch(t *testing.T) {
 	t.Parallel()
 
-	stalled := attachStalledSessionsServer(t)
+	stalled, stalledStarted := attachStalledSessionsServer(t)
 	healthy := attachSessionsServer(t, "spawned-b")
 	runs := &fakeAttachRuns{records: []runregistry.Record{
 		// The suspended unrelated run comes first, so a serial scan would stall
@@ -309,9 +344,10 @@ func TestResolveAttachTarget_StalledRunDoesNotDelayHealthyExactMatch(t *testing.
 		attachTestRecord(stalled.URL, "stalled-initial"),
 		attachTestRecord(healthy.URL, "initial-tab-spawned-b"),
 	}}
+	ctx, probe := attachStalledProbeFixture(t, stalled.URL, stalledStarted)
 
 	start := time.Now()
-	addr, sessionID, err := resolveAttachTarget(t.Context(), runs, "spawned-b")
+	addr, sessionID, err := resolveAttachTargetWithProbe(ctx, runs, "spawned-b", probe)
 	elapsed := time.Since(start)
 
 	require.NoError(t, err)
@@ -331,14 +367,15 @@ func TestResolveAttachTarget_StalledRunDoesNotDelayHealthyExactMatch(t *testing.
 func TestResolveAttachTarget_StalledRunBlocksPartialMatchBinding(t *testing.T) {
 	t.Parallel()
 
-	stalled := attachStalledSessionsServer(t)
+	stalled, stalledStarted := attachStalledSessionsServer(t)
 	healthy := attachSessionsServer(t, "ab12-spawned")
 	runs := &fakeAttachRuns{records: []runregistry.Record{
 		attachTestRecord(stalled.URL, "stalled-initial"),
 		attachTestRecord(healthy.URL, "initial-tab"),
 	}}
+	ctx, probe := attachStalledProbeFixture(t, stalled.URL, stalledStarted)
 
-	_, _, err := resolveAttachTarget(t.Context(), runs, "ab12")
+	_, _, err := resolveAttachTargetWithProbe(ctx, runs, "ab12", probe)
 	require.Error(t, err, "a timed-out probe must not turn a partial match into a unique one")
 	assert.Contains(t, err.Error(), "full session ID", "the error must ask for the full session ID")
 	assert.Contains(t, err.Error(), "retry", "the error must offer a retry")
@@ -350,14 +387,15 @@ func TestResolveAttachTarget_StalledRunStillAllowsHealthyExactMatch(t *testing.T
 
 	// Same two runs, but the target is the healthy run's complete session ID:
 	// a full-ID match does not depend on the unanswered run, so it still binds.
-	stalled := attachStalledSessionsServer(t)
+	stalled, stalledStarted := attachStalledSessionsServer(t)
 	healthy := attachSessionsServer(t, "ab12-spawned")
 	runs := &fakeAttachRuns{records: []runregistry.Record{
 		attachTestRecord(stalled.URL, "stalled-initial"),
 		attachTestRecord(healthy.URL, "initial-tab"),
 	}}
+	ctx, probe := attachStalledProbeFixture(t, stalled.URL, stalledStarted)
 
-	addr, sessionID, err := resolveAttachTarget(t.Context(), runs, "ab12-spawned")
+	addr, sessionID, err := resolveAttachTargetWithProbe(ctx, runs, "ab12-spawned", probe)
 	require.NoError(t, err)
 	assert.Equal(t, healthy.URL, addr)
 	assert.Equal(t, "ab12-spawned", sessionID)
@@ -443,9 +481,9 @@ type attachCommandRecorder struct {
 // seams: an isolated run registry and a recorder instead of the stdio proxy.
 // Tests execute it exactly as a user would (flags and positional arguments), so
 // the advertised command form is covered, not only resolveAttachTarget.
-func newAttachTestCommand(runs *fakeAttachRuns) (*cobra.Command, *attachCommandRecorder) {
+func newAttachTestCommand(runs *fakeAttachRuns, opts ...mcpCmdOption) (*cobra.Command, *attachCommandRecorder) {
 	recorder := &attachCommandRecorder{}
-	cmd := newMCPCmd(func(flags *mcpFlags) {
+	allOpts := append([]mcpCmdOption{func(flags *mcpFlags) {
 		flags.runRegistry = runs
 		flags.startAttach = func(_ context.Context, addr, sessionID string) error {
 			recorder.calls++
@@ -453,7 +491,8 @@ func newAttachTestCommand(runs *fakeAttachRuns) (*cobra.Command, *attachCommandR
 			recorder.sessionID = sessionID
 			return nil
 		}
-	})
+	}}, opts...)
+	cmd := newMCPCmd(allOpts...)
 	return cmd, recorder
 }
 
@@ -508,16 +547,19 @@ func TestMCPAttachSpaceSeparatedValueSelectsNamedTab(t *testing.T) {
 func TestMCPAttachDoesNotStartProxyOnUnverifiedPartialMatch(t *testing.T) {
 	t.Parallel()
 
-	stalled := attachStalledSessionsServer(t)
+	stalled, stalledStarted := attachStalledSessionsServer(t)
 	healthy := attachSessionsServer(t, "ab12-spawned")
 	runs := &fakeAttachRuns{records: []runregistry.Record{
 		attachTestRecord(stalled.URL, "stalled-initial"),
 		attachTestRecord(healthy.URL, "initial-tab"),
 	}}
+	ctx, probe := attachStalledProbeFixture(t, stalled.URL, stalledStarted)
 
-	cmd, recorder := newAttachTestCommand(runs)
+	cmd, recorder := newAttachTestCommand(runs, func(flags *mcpFlags) {
+		flags.liveAttachSessions = probe
+	})
 	cmd.SetArgs([]string{"--attach=ab12"})
-	err := cmd.ExecuteContext(t.Context())
+	err := cmd.ExecuteContext(ctx)
 	require.Error(t, err, "an unverified partial match must fail instead of attaching")
 	assert.Zero(t, recorder.calls, "the stdio proxy must not be started on an unverified partial match")
 	assert.Contains(t, err.Error(), "full session ID", "the error must ask for the full session ID")

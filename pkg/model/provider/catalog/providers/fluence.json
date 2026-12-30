@@ -1,5 +1,6 @@
 {
   "name": "fluence",
+  "display_name": "Fluence",
   "api_type": "openai",
   "base_url": "https://api.fluence.cloud/v1",
   "default_model": "z-ai/glm-5.3-flashx",

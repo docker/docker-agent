@@ -76,7 +76,8 @@ func (githubZeroReader) Read(data []byte) (int, error) {
 func githubTestArchive(t *testing.T, entries ...githubTestEntry) []byte {
 	t.Helper()
 	var buffer bytes.Buffer
-	compressed := gzip.NewWriter(&buffer)
+	compressed, err := gzip.NewWriterLevel(&buffer, gzip.BestSpeed)
+	require.NoError(t, err)
 	writer := tar.NewWriter(compressed)
 	for _, entry := range entries {
 		kind := entry.typeflag
@@ -423,9 +424,18 @@ func TestGitHubRejectsUnsafeArchives(t *testing.T) {
 }
 
 func TestGitHubArchiveLimits(t *testing.T) {
+	assert.Equal(t, githubArchiveLimits{
+		archive:  32 << 20,
+		expanded: 128 << 20,
+		file:     1 << 20,
+		files:    4096,
+	}, defaultGitHubArchiveLimits)
+
 	base := githubTestEntry{name: "repo-commit/skills/build/SKILL.md", body: githubTestSkill("build", "Safe skill")}
 	t.Run("file count", func(t *testing.T) {
 		const limit = 3
+		limits := defaultGitHubArchiveLimits
+		limits.files = limit
 		for _, test := range []struct {
 			name  string
 			files int
@@ -443,7 +453,7 @@ func TestGitHubArchiveLimits(t *testing.T) {
 					entries = append(entries, githubTestEntry{name: fmt.Sprintf("repo-commit/skills/build/file-%04d", i)})
 				}
 				destination := t.TempDir()
-				err := extractGitHubSkillsWithFileLimit(t.Context(), githubTestArchive(t, entries...), []string{"skills/build"}, destination, limit)
+				err := extractGitHubSkillsWithLimits(t.Context(), githubTestArchive(t, entries...), []string{"skills/build"}, destination, limits)
 				if test.files == limit {
 					require.NoError(t, err)
 				} else {
@@ -462,16 +472,32 @@ func TestGitHubArchiveLimits(t *testing.T) {
 		}
 	})
 	t.Run("total selected size", func(t *testing.T) {
-		entries := []githubTestEntry{base}
-		for i := range githubArchiveLimit / githubFileLimit {
-			entries = append(entries, githubTestEntry{name: fmt.Sprintf("repo-commit/skills/build/file-%02d", i), size: githubFileLimit})
+		limits := githubArchiveLimits{
+			archive:  1024,
+			expanded: 64 << 10,
+			file:     512,
+			files:    16,
 		}
-		err := extractGitHubSkills(t.Context(), githubTestArchive(t, entries...), []string{"skills/build"}, t.TempDir())
+		remaining := limits.archive - int64(len(base.body))
+		atLimit := githubTestArchive(t,
+			base,
+			githubTestEntry{name: "repo-commit/skills/build/file-00", size: limits.file},
+			githubTestEntry{name: "repo-commit/skills/build/file-01", size: remaining - limits.file},
+		)
+		require.NoError(t, extractGitHubSkillsWithLimits(t.Context(), atLimit, []string{"skills/build"}, t.TempDir(), limits))
+
+		overLimit := githubTestArchive(t,
+			base,
+			githubTestEntry{name: "repo-commit/skills/build/file-00", size: limits.file},
+			githubTestEntry{name: "repo-commit/skills/build/file-01", size: remaining - limits.file + 1},
+		)
+		err := extractGitHubSkillsWithLimits(t.Context(), overLimit, []string{"skills/build"}, t.TempDir(), limits)
 		require.ErrorContains(t, err, "download limits")
 	})
 	t.Run("unselected expansion bomb", func(t *testing.T) {
-		archive := githubTestArchive(t, base, githubTestEntry{name: "repo-commit/unselected/bomb", size: githubExpandedLimit + 1})
-		_, err := (githubSource{}).archiveRoots(t.Context(), archive)
+		const expandedLimit = 4096
+		archive := githubTestArchive(t, base, githubTestEntry{name: "repo-commit/unselected/bomb", size: expandedLimit + 1})
+		_, err := (githubSource{}).archiveRootsWithLimit(t.Context(), archive, expandedLimit)
 		require.ErrorContains(t, err, "expansion limit")
 	})
 	t.Run("body size boundary", func(t *testing.T) {

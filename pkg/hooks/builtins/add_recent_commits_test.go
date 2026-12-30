@@ -18,12 +18,7 @@ import (
 func TestAddRecentCommitsListsHistory(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	for _, subject := range []string{"first commit", "second commit", "third commit"} {
-		writeFile(t, dir, "log.txt", subject)
-		runGit(t, dir, "add", "log.txt")
-		runGit(t, dir, "commit", "--quiet", "-m", subject)
-	}
+	dir := sharedThreeCommitRepo(t)
 
 	fn := lookup(t, builtins.AddRecentCommits)
 
@@ -50,12 +45,7 @@ func TestAddRecentCommitsListsHistory(t *testing.T) {
 func TestAddRecentCommitsHonorsLimitArg(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	for _, subject := range []string{"alpha", "beta", "gamma"} {
-		writeFile(t, dir, "log.txt", subject)
-		runGit(t, dir, "add", "log.txt")
-		runGit(t, dir, "commit", "--quiet", "-m", subject)
-	}
+	dir := sharedThreeCommitRepo(t)
 
 	fn := lookup(t, builtins.AddRecentCommits)
 
@@ -65,9 +55,9 @@ func TestAddRecentCommitsHonorsLimitArg(t *testing.T) {
 
 	require.Len(t, out.HookSpecificOutput.InstructionContext, 1)
 	ctx := out.HookSpecificOutput.InstructionContext[0].Content
-	assert.Contains(t, ctx, "gamma", "newest commit must be present")
-	assert.NotContains(t, ctx, "beta", "limit=1 must drop the older commits")
-	assert.NotContains(t, ctx, "alpha", "limit=1 must drop the older commits")
+	assert.Contains(t, ctx, "third commit", "newest commit must be present")
+	assert.NotContains(t, ctx, "second commit", "limit=1 must drop the older commits")
+	assert.NotContains(t, ctx, "first commit", "limit=1 must drop the older commits")
 }
 
 // TestAddRecentCommitsInvalidLimitFallsBack documents the lenient-args
@@ -77,10 +67,7 @@ func TestAddRecentCommitsHonorsLimitArg(t *testing.T) {
 func TestAddRecentCommitsInvalidLimitFallsBack(t *testing.T) {
 	t.Parallel()
 
-	dir := initGitRepo(t)
-	writeFile(t, dir, "log.txt", "only commit")
-	runGit(t, dir, "add", "log.txt")
-	runGit(t, dir, "commit", "--quiet", "-m", "only commit")
+	dir := sharedThreeCommitRepo(t)
 
 	fn := lookup(t, builtins.AddRecentCommits)
 
@@ -89,7 +76,7 @@ func TestAddRecentCommitsInvalidLimitFallsBack(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNilf(t, out, "invalid arg %q must fall back to default rather than no-op", arg)
 		require.Len(t, out.HookSpecificOutput.InstructionContext, 1)
-		assert.Contains(t, out.HookSpecificOutput.InstructionContext[0].Content, "only commit",
+		assert.Contains(t, out.HookSpecificOutput.InstructionContext[0].Content, "third commit",
 			"fallback must still emit the existing history")
 	}
 }

@@ -358,6 +358,39 @@ If you see persistent `429`, `5xx`, or `408` errors in the logs:
 3. **Use a model with a higher quota.** Some providers offer higher rate limits on
    specific embedding model tiers.
 
+## Rebuilding an index
+
+Docker Agent re-indexes a file only when its content changes. Upgrading or
+changing `chunking` options leaves files that are already indexed as they are.
+
+> [!IMPORTANT]
+> **Indexes built with v1.174.0 or earlier**
+>
+> If a strategy sets `respect_word_boundaries: true`, its index can miss text.
+> This affects long passages without spaces, such as Japanese or Chinese text and
+> base64 data. Rebuild the index after you upgrade.
+
+To rebuild an index, give the strategy a new database file:
+
+1. Set `database` to a file that doesn't exist yet. If the strategy has no
+   `database` option, add one. Repeat this for each affected strategy.
+
+   ```yaml
+   strategies:
+     - type: bm25
+       database: ./bm25-v2.db # was ./bm25.db
+       chunking:
+         size: 1000
+         overlap: 100
+         respect_word_boundaries: true
+   ```
+
+2. Restart the agent. It indexes all documents into the new file. Embedding
+   strategies call their models again for every document.
+3. Optionally delete the old database file once the new index is complete,
+   but only if no other strategy or agent still uses it. Strategies can share
+   a database file; keep it if any of them still rely on it.
+
 ## Debugging RAG
 
 Enable debug logging to see retrieval details:

@@ -443,6 +443,38 @@ func TestExecutePreToolUseNoMatchingHooks(t *testing.T) {
 	assert.True(t, result.Allowed) // Should be allowed since no hooks matched
 }
 
+// processStubRegistry returns a Registry whose HookTypeCommand runs fn
+// in-process through the executor's process-protocol path without spawning
+// a shell.
+func processStubRegistry(fn func(ctx context.Context, hook Hook, input []byte) (HandlerResult, error)) *Registry {
+	r := NewRegistry()
+	r.Register(HookTypeCommand, func(_ HandlerEnv, hook Hook) (Handler, error) {
+		return pipelineHandlerFunc(func(ctx context.Context, input []byte) (HandlerResult, error) {
+			return fn(ctx, hook, input)
+		}), nil
+	})
+	return r
+}
+
+// withStdoutCommand overrides HookTypeCommand on r to return hook.Command as
+// stdout in-process (or exit code 2 for "exit 2"), avoiding shell spawns in
+// protocol and pipeline tests.
+func withStdoutCommand(r *Registry) *Registry {
+	r.Register(HookTypeCommand, func(_ HandlerEnv, hook Hook) (Handler, error) {
+		return pipelineHandlerFunc(func(context.Context, []byte) (HandlerResult, error) {
+			if hook.Command == "exit 2" {
+				return HandlerResult{ExitCode: 2}, nil
+			}
+			return HandlerResult{Stdout: hook.Command}, nil
+		}), nil
+	})
+	return r
+}
+
+func stdoutCommandRegistry() *Registry {
+	return withStdoutCommand(NewRegistry())
+}
+
 func TestExecutePreToolUseWithJSONOutput(t *testing.T) {
 	t.Parallel()
 
@@ -452,13 +484,13 @@ func TestExecutePreToolUseWithJSONOutput(t *testing.T) {
 			{
 				Matcher: "*",
 				Hooks: []Hook{
-					{Type: HookTypeCommand, Command: "echo '" + jsonOutput + "'"},
+					{Type: HookTypeCommand, Command: jsonOutput},
 				},
 			},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID: "test-session",
 		ToolName:  "shell",
@@ -479,13 +511,13 @@ func TestExecutePostToolUse(t *testing.T) {
 			{
 				Matcher: "shell",
 				Hooks: []Hook{
-					{Type: HookTypeCommand, Command: "echo 'post-hook'"},
+					{Type: HookTypeCommand, Command: "post-hook"},
 				},
 			},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:    "test-session",
 		ToolName:     "shell",
@@ -503,11 +535,11 @@ func TestExecuteSessionStart(t *testing.T) {
 
 	config := &Config{
 		SessionStart: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'session starting'"},
+			{Type: HookTypeCommand, Command: "session starting"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID: "test-session",
 		Source:    "startup",
@@ -524,11 +556,11 @@ func TestExecuteSessionEnd(t *testing.T) {
 
 	config := &Config{
 		SessionEnd: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'session ending'"},
+			{Type: HookTypeCommand, Command: "session ending"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID: "test-session",
 		Reason:    "logout",
@@ -544,11 +576,11 @@ func TestExecuteOnUserInput(t *testing.T) {
 
 	config := &Config{
 		OnUserInput: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'user input needed'"},
+			{Type: HookTypeCommand, Command: "user input needed"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID: "test-session",
 	}
@@ -563,11 +595,11 @@ func TestExecuteStop(t *testing.T) {
 
 	config := &Config{
 		Stop: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'model stopped'"},
+			{Type: HookTypeCommand, Command: "model stopped"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:    "test-session",
 		StopResponse: "Here is the answer to your question.",
@@ -598,11 +630,11 @@ func TestExecuteNotification(t *testing.T) {
 
 	config := &Config{
 		Notification: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'notification received'"},
+			{Type: HookTypeCommand, Command: "notification received"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:           "test-session",
 		NotificationLevel:   "error",
@@ -617,20 +649,25 @@ func TestExecuteNotification(t *testing.T) {
 func TestExecuteNotificationReceivesLevel(t *testing.T) {
 	t.Parallel()
 
-	// Notification stdout is observational; inspect the process protocol directly.
-	factory, ok := NewRegistry().Lookup(HookTypeCommand)
-	require.True(t, ok)
-	handler, err := factory(HandlerEnv{WorkingDir: t.TempDir()}, Hook{Command: printStdinJSONFieldCmd(t, "notification_level")})
-	require.NoError(t, err)
-	input, err := (&Input{
-		HookEventName:     EventNotification,
+	var got Input
+	registry := processStubRegistry(func(_ context.Context, _ Hook, input []byte) (HandlerResult, error) {
+		if err := json.Unmarshal(input, &got); err != nil {
+			return HandlerResult{ExitCode: -1}, err
+		}
+		return HandlerResult{Stdout: got.NotificationLevel}, nil
+	})
+	exec := NewExecutorWithRegistry(&Config{
+		Notification: []Hook{
+			{Type: HookTypeCommand, Command: "inspect"},
+		},
+	}, t.TempDir(), nil, registry)
+	result, err := exec.Dispatch(t.Context(), EventNotification, &Input{
 		NotificationLevel: "warning",
-	}).ToJSON()
+	})
 	require.NoError(t, err)
-	result, err := handler.Run(t.Context(), input)
-	require.NoError(t, err)
-	assert.Zero(t, result.ExitCode)
-	assert.Contains(t, result.Stdout, "warning")
+	assert.True(t, result.Allowed)
+	assert.Equal(t, EventNotification, got.HookEventName)
+	assert.Equal(t, "warning", got.NotificationLevel)
 }
 
 func TestExecuteHooksWithContextCancellation(t *testing.T) {
@@ -641,21 +678,25 @@ func TestExecuteHooksWithContextCancellation(t *testing.T) {
 			{
 				Matcher: "*",
 				Hooks: []Hook{
-					{Type: HookTypeCommand, Command: "sleep 10", Timeout: 30},
+					{Type: HookTypeCommand, Command: "wait", Timeout: 30},
 				},
 			},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	registry := processStubRegistry(func(ctx context.Context, _ Hook, _ []byte) (HandlerResult, error) {
+		<-ctx.Done()
+		return HandlerResult{ExitCode: -1}, ctx.Err()
+	})
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, registry)
 	input := &Input{
 		SessionID: "test-session",
 		ToolName:  "shell",
 		ToolUseID: "test-id",
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
 	result, err := exec.Dispatch(ctx, EventPreToolUse, input)
 	require.NoError(t, err)
@@ -682,7 +723,10 @@ func TestExecutePreToolUseFailsClosedOnNonzeroExit(t *testing.T) {
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	registry := processStubRegistry(func(context.Context, Hook, []byte) (HandlerResult, error) {
+		return HandlerResult{ExitCode: 1}, nil
+	})
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, registry)
 	input := &Input{
 		SessionID: "test-session",
 		ToolName:  "shell",
@@ -721,8 +765,8 @@ func TestPlainStdoutBecomesAdditionalContext(t *testing.T) {
 	for _, ev := range contextEvents {
 		t.Run(string(ev), func(t *testing.T) {
 			t.Parallel()
-			cfg := configWithFlatHook(ev, Hook{Type: HookTypeCommand, Command: "echo plain-text-context"})
-			exec := NewExecutor(cfg, t.TempDir(), nil)
+			cfg := configWithFlatHook(ev, Hook{Type: HookTypeCommand, Command: "plain-text-context"})
+			exec := NewExecutorWithRegistry(cfg, t.TempDir(), nil, stdoutCommandRegistry())
 			res, err := exec.Dispatch(t.Context(), ev, &Input{SessionID: "s", ToolName: "shell"})
 			require.NoError(t, err)
 			assert.True(t, res.Allowed)
@@ -734,8 +778,8 @@ func TestPlainStdoutBecomesAdditionalContext(t *testing.T) {
 	for _, ev := range observationalEvents {
 		t.Run(string(ev), func(t *testing.T) {
 			t.Parallel()
-			cfg := configWithFlatHook(ev, Hook{Type: HookTypeCommand, Command: "echo would-be-dropped"})
-			exec := NewExecutor(cfg, t.TempDir(), nil)
+			cfg := configWithFlatHook(ev, Hook{Type: HookTypeCommand, Command: "would-be-dropped"})
+			exec := NewExecutorWithRegistry(cfg, t.TempDir(), nil, stdoutCommandRegistry())
 			res, err := exec.Dispatch(t.Context(), ev, &Input{SessionID: "s", ToolName: "shell"})
 			require.NoError(t, err)
 			assert.True(t, res.Allowed)
@@ -797,21 +841,25 @@ func TestExecutePostToolUseDoesNotFailClosedOnError(t *testing.T) {
 			{
 				Matcher: "*",
 				Hooks: []Hook{
-					{Type: HookTypeCommand, Command: "sleep 10", Timeout: 30},
+					{Type: HookTypeCommand, Command: "wait", Timeout: 30},
 				},
 			},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	registry := processStubRegistry(func(ctx context.Context, _ Hook, _ []byte) (HandlerResult, error) {
+		<-ctx.Done()
+		return HandlerResult{ExitCode: -1}, ctx.Err()
+	})
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, registry)
 	input := &Input{
 		SessionID: "test-session",
 		ToolName:  "shell",
 		ToolUseID: "test-id",
 	}
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
 
 	result, err := exec.Dispatch(ctx, EventPostToolUse, input)
 	require.NoError(t, err)
@@ -829,11 +877,11 @@ func TestExecuteBeforeCompactionAllowedByDefault(t *testing.T) {
 
 	config := &Config{
 		BeforeCompaction: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'about to compact'"},
+			{Type: HookTypeCommand, Command: "about to compact"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:        "test-session",
 		InputTokens:      100_000,
@@ -855,11 +903,14 @@ func TestExecuteBeforeCompactionBlocksWithExitCode2(t *testing.T) {
 
 	config := &Config{
 		BeforeCompaction: []Hook{
-			{Type: HookTypeCommand, Command: stderrExit2Cmd("no compaction please")},
+			{Type: HookTypeCommand, Command: "no compaction please"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	registry := processStubRegistry(func(_ context.Context, hook Hook, _ []byte) (HandlerResult, error) {
+		return HandlerResult{ExitCode: 2, Stderr: hook.Command + "\n"}, nil
+	})
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, registry)
 	input := &Input{
 		SessionID:        "test-session",
 		CompactionReason: "manual",
@@ -882,11 +933,11 @@ func TestExecuteBeforeCompactionSurfacesSummary(t *testing.T) {
 	jsonOutput := `{"hook_specific_output":{"hook_event_name":"before_compaction","summary":"hook-supplied summary"}}`
 	config := &Config{
 		BeforeCompaction: []Hook{
-			{Type: HookTypeCommand, Command: "echo '" + jsonOutput + "'"},
+			{Type: HookTypeCommand, Command: jsonOutput},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:        "test-session",
 		CompactionReason: "manual",
@@ -908,12 +959,12 @@ func TestExecuteBeforeCompactionFirstSummaryWins(t *testing.T) {
 	second := `{"hook_specific_output":{"hook_event_name":"before_compaction","summary":"second"}}`
 	config := &Config{
 		BeforeCompaction: []Hook{
-			{Type: HookTypeCommand, Command: "echo '" + first + "'"},
-			{Type: HookTypeCommand, Command: "echo '" + second + "'"},
+			{Type: HookTypeCommand, Command: first},
+			{Type: HookTypeCommand, Command: second},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	result, err := exec.Dispatch(t.Context(), EventBeforeCompaction, &Input{
 		SessionID:        "test-session",
 		CompactionReason: "manual",
@@ -938,11 +989,11 @@ func TestExecuteAfterCompactionIsObservational(t *testing.T) {
 
 	config := &Config{
 		AfterCompaction: []Hook{
-			{Type: HookTypeCommand, Command: "echo 'compaction done'"},
+			{Type: HookTypeCommand, Command: "compaction done"},
 		},
 	}
 
-	exec := NewExecutor(config, t.TempDir(), nil)
+	exec := NewExecutorWithRegistry(config, t.TempDir(), nil, stdoutCommandRegistry())
 	input := &Input{
 		SessionID:        "test-session",
 		CompactionReason: "threshold",

@@ -1,5 +1,6 @@
 {
   "name": "minimax",
+  "display_name": "MiniMax",
   "api_type": "openai",
   "base_url": "https://api.minimax.io/v1",
   "token_env_vars": [

@@ -3564,6 +3564,9 @@
         "termination": {
           "$ref": "#/$defs/Termination"
         },
+        "compaction_id": {
+          "type": "string"
+        },
         "summary": {
           "type": "string"
         },
@@ -6679,6 +6682,9 @@
           "const": "session_summary"
         },
         "session_id": {
+          "type": "string"
+        },
+        "compaction_id": {
           "type": "string"
         },
         "summary": {

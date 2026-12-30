@@ -26,9 +26,10 @@ import (
 
 func encodeJPEGBytes(w, h int) []byte {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	c := color.RGBA{R: 200, G: 100, B: 50, A: 255}
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+			img.SetRGBA(x, y, c)
 		}
 	}
 	var buf bytes.Buffer
@@ -41,9 +42,10 @@ func encodeJPEGBytes(w, h int) []byte {
 func encodePNGBytes(w, h int, alpha bool) []byte {
 	if alpha {
 		img := image.NewNRGBA(image.Rect(0, 0, w, h))
+		c := color.NRGBA{R: 0, G: 128, B: 255, A: 128}
 		for y := range h {
 			for x := range w {
-				img.Set(x, y, color.NRGBA{R: 0, G: 128, B: 255, A: 128})
+				img.SetNRGBA(x, y, c)
 			}
 		}
 		var buf bytes.Buffer
@@ -53,9 +55,10 @@ func encodePNGBytes(w, h int, alpha bool) []byte {
 		return buf.Bytes()
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	c := color.RGBA{R: 0, G: 128, B: 255, A: 255}
 	for y := range h {
 		for x := range w {
-			img.Set(x, y, color.RGBA{R: 0, G: 128, B: 255, A: 255})
+			img.SetRGBA(x, y, c)
 		}
 	}
 	var buf bytes.Buffer
@@ -126,7 +129,7 @@ func TestProcessAttachmentWithMetadata_PNG_WithAlpha_StaysPNG(t *testing.T) {
 
 func TestProcessAttachmentWithMetadata_ImageTooLarge_Resized(t *testing.T) {
 	t.Parallel()
-	bigData := encodeJPEGBytes(chat.MaxImageDimension+200, chat.MaxImageDimension+200)
+	bigData := encodeJPEGBytes(chat.MaxImageDimension+200, 10)
 	path := writeTempFile(t, ".jpg", bigData)
 
 	doc, _, err := chat.ProcessAttachmentWithMetadata(chat.MessagePart{

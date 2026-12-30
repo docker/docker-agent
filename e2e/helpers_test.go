@@ -5,12 +5,46 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/docker/docker-agent/cmd/root"
+	"github.com/docker/docker-agent/pkg/session/sqlitestore"
 )
+
+var emptySessionDB struct {
+	once sync.Once
+	data []byte
+	err  error
+}
+
+// newEmptySessionDB returns the path to a fresh per-test SQLite session DB
+// copied from a single pre-migrated template, avoiding repeated schema
+// migrations across E2E tests.
+func newEmptySessionDB(t *testing.T) string {
+	t.Helper()
+
+	emptySessionDB.once.Do(func() {
+		templatePath := filepath.Join(t.TempDir(), "session.db")
+		store, err := sqlitestore.New(t.Context(), templatePath)
+		if err != nil {
+			emptySessionDB.err = err
+			return
+		}
+		if err := store.Close(); err != nil {
+			emptySessionDB.err = err
+			return
+		}
+		emptySessionDB.data, emptySessionDB.err = os.ReadFile(templatePath)
+	})
+	require.NoError(t, emptySessionDB.err)
+
+	dst := filepath.Join(t.TempDir(), "session.db")
+	require.NoError(t, os.WriteFile(dst, emptySessionDB.data, 0o600))
+	return dst
+}
 
 // runCLI runs a docker agent CLI command and returns its stdout.
 // The first argument is the command name ("exec", "debug", etc.).
@@ -45,8 +79,7 @@ func runCLI(t *testing.T, command string, moreArgs ...string) string {
 
 	// The exec command needs a unique session DB per test.
 	if exec {
-		sessionDB := filepath.Join(t.TempDir(), "session.db")
-		args = append(args, "--session-db", sessionDB)
+		args = append(args, "--session-db", newEmptySessionDB(t))
 	}
 
 	var stdout bytes.Buffer

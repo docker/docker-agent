@@ -530,6 +530,12 @@ func (a *Agent) StartedTools(ctx context.Context) ([]tools.Tool, error) {
 	return a.collectTools(ctx, false)
 }
 
+// StartedToolsWithCatalog is StartedTools plus the catalogs, as in
+// ToolsWithCatalog.
+func (a *Agent) StartedToolsWithCatalog(ctx context.Context) ([]tools.Tool, error) {
+	return a.collectTools(ctx, true)
+}
+
 // collectTools gathers tools from all started toolsets plus static tools.
 // Tool names must be unique across the whole set (providers such as
 // Anthropic reject requests with duplicate tool names, and the dispatcher

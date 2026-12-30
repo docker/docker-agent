@@ -6,26 +6,24 @@ import (
 	"errors"
 	"maps"
 	"strings"
-	"time"
 
 	"github.com/microsoft/agent-host-protocol/clients/go/ahptypes"
 
 	"github.com/docker/docker-agent/pkg/ahphost/internal/wire"
 	"github.com/docker/docker-agent/pkg/ahphost/protocol"
-	"github.com/docker/docker-agent/pkg/session"
 )
 
 // defaultTitle names a chat its creator did not name.
 const defaultTitle = "Chat"
 
 // openChat starts a conversation with a fresh history.
-func (cs *Chats) openChat(ctx context.Context, owner sessionRef, chatURI ahptypes.URI, provider, workingDir, title string, makeDefault bool) error {
+func (cs *Chats) openChat(ctx context.Context, owner sessionRef, chatURI ahptypes.URI, provider, workingDir, title string, makeDefault bool, initial *initialTurn) error {
 	chat, err := cs.backend.NewChat(ctx, provider, workingDir)
 	if err != nil {
 		return err
 	}
 	state := cs.newChatState(chatURI, title, ahptypes.ChatOrigin{Value: &ahptypes.ChatUserOrigin{Kind: ahptypes.ChatOriginKindUser}})
-	return cs.addChat(ctx, owner, state, chat, nil, makeDefault)
+	return cs.addChat(ctx, owner, state, chat, nil, makeDefault, initial)
 }
 
 func (cs *Chats) newChatState(uri ahptypes.URI, title string, origin ahptypes.ChatOrigin) *ahptypes.ChatState {
@@ -41,9 +39,9 @@ func (cs *Chats) newChatState(uri ahptypes.URI, title string, origin ahptypes.Ch
 
 // addChat runs chat behind a new chat channel of the session. spans locate
 // the turns state starts with in the chat's history.
-func (cs *Chats) addChat(ctx context.Context, owner sessionRef, state *ahptypes.ChatState, chat Conversation, spans map[string]turnSpan, makeDefault bool) error {
+func (cs *Chats) addChat(ctx context.Context, owner sessionRef, state *ahptypes.ChatState, chat Conversation, spans map[string]turnSpan, makeDefault bool, initial *initialTurn) error {
 	uri, sessionURI := state.Resource, owner.uri
-	runner := newChatRunner(ctx, state, sessionURI, chat, cs.hub, cs.now, func() {
+	runner := newChatRunner(ctx, state, sessionURI, chat, cs.hub, cs.runnerBudget, cs.now, func() {
 		cs.refreshCustomizations(sessionURI)
 		cs.consumeQueued(ctx, uri)
 	})
@@ -68,7 +66,7 @@ func (cs *Chats) addChat(ctx context.Context, owner sessionRef, state *ahptypes.
 	// Under the session's settings before any client can see it, and so
 	// start a turn in it.
 	cs.applySession(sessionURI, runner)
-	if err := cs.store.addChat(owner, state, runner, makeDefault); err != nil {
+	if err := cs.store.addChat(ctx, owner, state, runner, makeDefault, initial); err != nil {
 		cs.mu.Lock()
 		delete(cs.runners, uri)
 		cs.mu.Unlock()
@@ -101,39 +99,52 @@ func (cs *Chats) createChat(ctx context.Context, p ahptypes.CreateChatParams) er
 	case p.Provider != nil && *p.Provider != provider:
 		return protocol.InvalidParams("this host does not mix agent providers in a session")
 	}
+	var initial *initialTurn
 	if p.InitialMessage != nil {
 		if err := cs.checkModel(provider, *p.InitialMessage); err != nil {
 			return protocol.InvalidParams("initial message: %v", err)
 		}
+		initialPrompt, err := cs.prompt(*p.InitialMessage)
+		if err != nil {
+			return protocol.InvalidParams("initial message: %v", err)
+		}
+		turnID := newTurnID()
+		cost := startOpBytes(turnID, modelID(*p.InitialMessage), initialPrompt)
+		if !cs.runnerBudget.tryReserve(cost) {
+			return errRunnerWorkBudget
+		}
+		initial = &initialTurn{
+			turnID:    turnID,
+			message:   *p.InitialMessage,
+			prompt:    initialPrompt,
+			startedAt: cs.now(),
+			reserved:  cost,
+		}
+		defer func() {
+			if initial.reserved > 0 {
+				if cs.runnerBudget.release(initial.reserved) {
+					cs.runnerBudget.notify()
+				}
+			}
+		}()
 	}
 
 	title := labelOr(p.Title, defaultTitle)
 	var err error
 	if p.Source != nil {
-		err = cs.branchChat(ctx, owner, p.Chat, title, p.Source)
+		err = cs.branchChat(ctx, owner, p.Chat, title, p.Source, initial)
 	} else {
-		err = cs.openChat(ctx, owner, p.Chat, provider, cs.sessionDir(p.Channel), title, false)
+		err = cs.openChat(ctx, owner, p.Chat, provider, cs.sessionDir(p.Channel), title, false, initial)
 	}
 	if errors.Is(err, protocol.ErrChannelExists) {
 		return protocol.Errorf(ahptypes.ErrorCodeAlreadyExists, "%s already exists", p.Chat)
 	}
-	if err != nil {
-		return err
-	}
-
-	if p.InitialMessage != nil {
-		turnID, startedAt := newTurnID(), cs.now()
-		cs.hub.Dispatch(p.Chat, ahptypes.StateAction{Value: &ahptypes.ChatTurnStartedAction{
-			Type: ahptypes.ActionTypeChatTurnStarted, TurnId: turnID, StartedAt: wire.Timestamp(startedAt), Message: *p.InitialMessage,
-		}})
-		cs.startTurn(ctx, p.Chat, turnID, *p.InitialMessage, startedAt)
-	}
-	return nil
+	return err
 }
 
 // branchChat creates a chat on another chat's history: a fork shows the
 // turns it copies, a side chat only gives them to the agent as context.
-func (cs *Chats) branchChat(ctx context.Context, owner sessionRef, uri ahptypes.URI, title string, source *ahptypes.ChatSource) error {
+func (cs *Chats) branchChat(ctx context.Context, owner sessionRef, uri ahptypes.URI, title string, source *ahptypes.ChatSource, initial *initialTurn) error {
 	var sourceChat ahptypes.URI
 	var turnID, note string
 	var origin ahptypes.ChatOrigin
@@ -187,7 +198,7 @@ func (cs *Chats) branchChat(ctx context.Context, owner sessionRef, uri ahptypes.
 	} else {
 		spans = nil
 	}
-	return cs.addChat(ctx, owner, state, chat, spans, false)
+	return cs.addChat(ctx, owner, state, chat, spans, false, initial)
 }
 
 func (cs *Chats) disposeChat(uri ahptypes.URI) error {
@@ -200,43 +211,14 @@ func (cs *Chats) disposeChat(uri ahptypes.URI) error {
 	cs.mu.Lock()
 	r := cs.runners[uri]
 	delete(cs.runners, uri)
+	delete(cs.blockedQueued, uri)
+	delete(cs.queuedRetries, uri)
 	cs.mu.Unlock()
 	if r != nil {
+		r.discardPending()
 		go r.close()
 	}
 	return nil
-}
-
-// startTurn runs a turn the chat state has started. ctx outlives the client
-// that started it: the turn goes on for the other clients.
-func (cs *Chats) startTurn(ctx context.Context, chat ahptypes.URI, turnID string, message ahptypes.Message, startedAt time.Time) bool {
-	prompt, err := cs.prompt(message)
-	if err != nil {
-		cs.failTurn(chat, turnID, err)
-		return false
-	}
-	return cs.runTurn(ctx, chat, turnID, prompt, modelID(message), startedAt)
-}
-
-// runTurn hands a turn whose prompt is ready to its chat, and reports
-// whether the chat runs it.
-func (cs *Chats) runTurn(ctx context.Context, chat ahptypes.URI, turnID string, prompt *session.Message, model string, startedAt time.Time) bool {
-	r := cs.runner(chat)
-	if r == nil {
-		return false
-	}
-	if err := r.start(ctx, turnID, prompt, model, startedAt); err != nil {
-		cs.failTurn(chat, turnID, err)
-		return false
-	}
-	return true
-}
-
-func (cs *Chats) failTurn(chat ahptypes.URI, turnID string, err error) {
-	cs.hub.Dispatch(chat, ahptypes.StateAction{Value: &ahptypes.ChatErrorAction{
-		Type: ahptypes.ActionTypeChatError, TurnId: turnID,
-		Part: ahptypes.ErrorResponsePart{Kind: ahptypes.ResponsePartKindError, Error: ahptypes.ErrorInfo{ErrorType: "error", Message: err.Error()}},
-	}})
 }
 
 func modelID(m ahptypes.Message) string {
@@ -246,13 +228,16 @@ func modelID(m ahptypes.Message) string {
 	return m.Model.Id
 }
 
-// consumeQueued starts a turn with the oldest queued message of an idle
-// chat. A turn that fails to start ends at once: the next message follows.
+// consumeQueued starts a turn with the oldest queued message of an idle chat.
 func (cs *Chats) consumeQueued(ctx context.Context, chat ahptypes.URI) {
 	for {
-		turnID, startedAt := newTurnID(), cs.now()
-		message, prompt, ok := cs.store.takeQueued(chat, turnID, wire.Timestamp(startedAt))
-		if !ok || cs.runTurn(ctx, chat, turnID, prompt, modelID(message), startedAt) {
+		gen := cs.runnerBudget.releaseGeneration()
+		attempt, err := cs.store.takeQueued(ctx, chat, newTurnID(), cs.now())
+		if !errors.Is(err, errRunnerWorkBudget) {
+			cs.clearQueuedBlocked(chat, attempt)
+			return
+		}
+		if !cs.markQueuedBlocked(chat, gen, attempt) {
 			return
 		}
 	}

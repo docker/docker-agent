@@ -5,22 +5,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"os"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/config/latest"
 	"github.com/docker/docker-agent/pkg/config/types"
-	"github.com/docker/docker-agent/pkg/effort"
 	"github.com/docker/docker-agent/pkg/harness"
 	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/hooks/builtins"
@@ -54,17 +50,6 @@ type Runtime interface {
 	SetCurrentAgent(ctx context.Context, agentName string) error
 	// CurrentAgentTools returns the tools for the active agent
 	CurrentAgentTools(ctx context.Context) ([]tools.Tool, error)
-	// CurrentAgentToolsetStatuses returns lifecycle status for each toolset of
-	// the active agent (name, kind, state, last error, restart count).
-	// Used by the /tools dialog. Best-effort: toolsets that don't expose
-	// state appear with State == StateStopped/Ready as appropriate.
-	CurrentAgentToolsetStatuses() []tools.ToolsetStatus
-
-	// RestartToolset finds the named toolset on the active agent and asks
-	// its supervisor to drop the current session and reconnect. Returns
-	// an error if no toolset matches name or the toolset does not
-	// implement tools.Restartable.
-	RestartToolset(ctx context.Context, name string) error
 	// EmitStartupInfo emits initial agent, team, and toolset information for immediate display.
 	// When sess is non-nil and contains token data, a TokenUsageEvent is also emitted
 	// so the UI can display context usage percentage on session restore.
@@ -103,13 +88,6 @@ type Runtime interface {
 	// Summarize generates a summary for the session
 	Summarize(ctx context.Context, sess *session.Session, additionalPrompt string, events EventSink)
 
-	// CurrentMCPPrompts returns MCP prompts available from the current agent's toolsets.
-	// Returns an empty map if no MCP prompts are available.
-	CurrentMCPPrompts(ctx context.Context) map[string]tools.PromptInfo
-
-	// ExecuteMCPPrompt executes a named MCP prompt with the given arguments.
-	ExecuteMCPPrompt(ctx context.Context, promptName string, arguments map[string]string) (string, error)
-
 	// UpdateSessionTitle persists a new title for the current session.
 	UpdateSessionTitle(ctx context.Context, sess *session.Session, title string) error
 
@@ -121,42 +99,6 @@ type Runtime interface {
 	// gets a full undivided agent turn. Returns an error if the queue is full.
 	FollowUp(ctx context.Context, msg QueuedMessage) error
 
-	// SetAgentModel sets a model override for the named agent.
-	// modelRef can be:
-	//   - "" (empty) to clear the override and use the agent's default model
-	//   - A model name from the config (e.g., "my_fast_model")
-	//   - An inline spec (e.g., "openai/gpt-4o")
-	// Returns [ErrUnsupported] for runtimes that don't expose model
-	// switching (e.g. remote runtimes, where the server owns the choice).
-	SetAgentModel(ctx context.Context, agentName, modelRef string) error
-
-	// CycleAgentThinkingLevel advances the named agent's thinking-effort
-	// level to the next value in its provider's cycle (wrapping around),
-	// applies it as a runtime model override, and returns the newly
-	// selected level. Returns [ErrUnsupported] for runtimes that can't
-	// switch models (e.g. remote runtimes) or for models that don't
-	// support thinking-effort selection.
-	CycleAgentThinkingLevel(ctx context.Context, agentName string) (effort.Level, error)
-
-	// SetAgentThinkingLevel sets the named agent's thinking-effort level to
-	// the requested value, applies it as a runtime model override, and
-	// returns the applied level. The level must be one the current model
-	// supports. Returns [ErrUnsupported] for runtimes that can't switch
-	// models (e.g. remote runtimes) or for models that don't support
-	// thinking-effort selection.
-	SetAgentThinkingLevel(ctx context.Context, agentName string, level effort.Level) (effort.Level, error)
-
-	// AvailableModels returns the models the user can pick from in the
-	// /model picker. Returns nil for runtimes that don't expose model
-	// switching; see SupportsModelSwitching for a cheap pre-check.
-	AvailableModels(ctx context.Context) []modelcatalog.ModelChoice
-
-	// SupportsModelSwitching reports whether SetAgentModel and
-	// AvailableModels are wired for this runtime. Use it to gate UI
-	// affordances (e.g. show /model in the menu) without paying the
-	// cost of AvailableModels.
-	SupportsModelSwitching() bool
-
 	// OnBackgroundEvent registers a handler invoked outside of any RunStream
 	// for events surfaced from detached background work (e.g. token usage
 	// from background agent tasks started via run_background_agent), which
@@ -166,11 +108,6 @@ type Runtime interface {
 
 	// QueueStatus returns the current depth and capacity of message queues
 	QueueStatus() QueueStatus
-
-	// TogglePause toggles whether the run loop is paused at iteration
-	// boundaries. Returns the new state (true if now paused). Returns
-	// [ErrUnsupported] for runtimes that don't expose pause control.
-	TogglePause(ctx context.Context) (paused bool, err error)
 
 	// Close releases resources held by the runtime (e.g., background
 	// agents and pending lifecycles). The session store is *not* closed
@@ -214,17 +151,15 @@ type LocalRuntime struct {
 	// transferEmitMu serializes transfer stack transitions and handoffs with their
 	// AgentSwitching/AgentInfo emissions (lock order: transferEmitMu -> agents.mu;
 	// never held across hooks).
-	transferEmitMu            sync.Mutex
-	resumeChan                chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
-	tracer                    trace.Tracer
-	modelsDevFallback         func() *modelsdev.Database
-	modelsStore               ModelStore
-	managedOAuth              bool
-	unmanagedOAuthRedirectURI string
-	nonInteractive            bool
-	startupInfoEmitted        atomic.Bool // Track if startup info has been emitted to avoid unnecessary duplication
-	elicitation               elicitationCoordinator
-	sessionStore              session.Store
+	transferEmitMu     sync.Mutex
+	resumeChan         chan ResumeRequest // Queues a decision delivered before the prompt emitter parks.
+	tracer             trace.Tracer
+	modelsDevFallback  func() *modelsdev.Database
+	modelsStore        ModelStore
+	nonInteractive     bool
+	startupInfoEmitted atomic.Bool // Track if startup info has been emitted to avoid unnecessary duplication
+	elicitation        elicitationCoordinator
+	sessionStore       session.Store
 	// runs is where a durable runtime records its runs. It is nil on a
 	// runtime that keeps no record of them. See [DurableRuntime].
 	runs session.RunStore
@@ -316,16 +251,10 @@ type LocalRuntime struct {
 	recallMu      sync.RWMutex
 	recallHandler RecallHandler
 
-	// onToolsChanged is called when an MCP toolset reports a tool list
-	// change. Protected by toolsChangedMu because MCP change-notification
-	// goroutines call emitToolsChanged concurrently. toolsChangedUnsubs holds
-	// this runtime's subscriptions on ChangeSubscriber toolsets, released
-	// on re-registration and at Close.
-	toolsChangedMu     sync.RWMutex
-	onToolsChanged     func(Event)
-	toolsChangedUnsubs []func()
-
-	extraToolsetRuns extraToolsetRuns
+	// toolsets owns toolset lifecycle configuration, tool-list change
+	// subscriptions, extra skill toolset runs, MCP prompt discovery/execution,
+	// and per-turn tool listing/filtering.
+	toolsets toolsetCoordinator
 
 	// dmrModelLister lists the models pulled locally in Docker Model Runner,
 	// used to populate DMR entries in the model picker. Defaults to
@@ -354,17 +283,6 @@ type LocalRuntime struct {
 	// succeeded" and "compaction exhausted" branches.
 	maxOverflowCompactions int
 
-	// toolListTimeout bounds how long EmitStartupInfo waits for a single
-	// toolset to enumerate its tools before skipping it, so one hung toolset
-	// cannot stall the sidebar's "Loading tools…" state forever. Defaults to
-	// defaultToolListTimeout; overridden via WithToolListTimeout.
-	toolListTimeout time.Duration
-
-	// toolStartTimeout bounds how long EmitStartupInfo waits for a single
-	// toolset to start before skipping it for the startup sidebar pass.
-	// Defaults to defaultToolStartTimeout; overridden via WithToolStartTimeout.
-	toolStartTimeout time.Duration
-
 	// streamStoppedDeliveryTimeout bounds how long finalizeEventChannel
 	// blocks trying to deliver StreamStopped when the event buffer is full.
 	// Defaults to defaultStreamStoppedDeliveryTimeout; tests shrink it to
@@ -390,7 +308,7 @@ func WithCurrentAgent(agentName string) Opt {
 
 func WithManagedOAuth(managed bool) Opt {
 	return func(r *LocalRuntime) {
-		r.managedOAuth = managed
+		r.toolsets.managedOAuth = managed
 	}
 }
 
@@ -404,7 +322,7 @@ func WithManagedOAuth(managed bool) Opt {
 // where the client performs the OAuth flow and returns an access token.
 func WithUnmanagedOAuthRedirectURI(uri string) Opt {
 	return func(r *LocalRuntime) {
-		r.unmanagedOAuthRedirectURI = uri
+		r.toolsets.unmanagedOAuthRedirectURI = uri
 	}
 }
 
@@ -586,7 +504,7 @@ func WithNamedBudgets(defs map[string]latest.BudgetConfig, agentBudgets map[stri
 func WithToolListTimeout(d time.Duration) Opt {
 	return func(r *LocalRuntime) {
 		if d > 0 {
-			r.toolListTimeout = d
+			r.toolsets.toolListTimeout = d
 		}
 	}
 }
@@ -599,7 +517,7 @@ func WithToolListTimeout(d time.Duration) Opt {
 func WithToolStartTimeout(d time.Duration) Opt {
 	return func(r *LocalRuntime) {
 		if d > 0 {
-			r.toolStartTimeout = d
+			r.toolsets.toolStartTimeout = d
 		}
 	}
 }
@@ -679,27 +597,36 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	}
 
 	r := &LocalRuntime{
-		ctx:                          func() context.Context { return context.WithoutCancel(ctx) },
-		toolMap:                      make(map[string]ToolHandlerFunc),
-		team:                         agents,
-		agents:                       newAgentRouter(agents, defaultAgent.Name()),
-		resumeChan:                   make(chan ResumeRequest, 1),
-		steerQueue:                   NewInMemoryMessageQueue(defaultSteerQueueCapacity),
-		followUpQueue:                NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
-		compaction:                   compactionCoordinator{enabled: true},
-		managedOAuth:                 true,
+		ctx:           func() context.Context { return context.WithoutCancel(ctx) },
+		toolMap:       make(map[string]ToolHandlerFunc),
+		team:          agents,
+		agents:        newAgentRouter(agents, defaultAgent.Name()),
+		resumeChan:    make(chan ResumeRequest, 1),
+		steerQueue:    NewInMemoryMessageQueue(defaultSteerQueueCapacity),
+		followUpQueue: NewInMemoryMessageQueue(defaultFollowUpQueueCapacity),
+		compaction:    compactionCoordinator{enabled: true},
+		toolsets: toolsetCoordinator{
+			managedOAuth:     true,
+			toolListTimeout:  defaultToolListTimeout,
+			toolStartTimeout: defaultToolStartTimeout,
+		},
 		sessionStore:                 session.NewInMemorySessionStore(),
 		fallback:                     newFallbackExecutor(),
 		now:                          time.Now,
 		telemetry:                    defaultTelemetry{},
 		providerRegistry:             provider.EmptyRegistry(),
 		maxOverflowCompactions:       defaultMaxOverflowCompactions,
-		toolListTimeout:              defaultToolListTimeout,
-		toolStartTimeout:             defaultToolStartTimeout,
 		streamStoppedDeliveryTimeout: defaultStreamStoppedDeliveryTimeout,
 		dmrModelLister:               dmrmodels.ListModelsWithMetadata,
 	}
 	r.delegation.init(r, opts)
+	r.toolsets.init(toolsetDeps{
+		team:                r.team,
+		ctx:                 r.ctx,
+		currentAgent:        r.CurrentAgent,
+		resolveSessionAgent: r.resolveSessionAgent,
+		telemetry:           r.telemetry,
+	})
 	r.fallback.prepareMessages = r.prepareMessagesForModel
 
 	// stripUnsupportedModalitiesTransform drops image, audio and video
@@ -825,6 +752,7 @@ func NewLocalRuntime(ctx context.Context, agents *team.Team, opts ...Opt) (*Loca
 	// the team are finalized. Read-only afterwards.
 	r.hooks.workingDir = r.workingDir
 	r.hooks.buildExecutors()
+	r.toolsets.deps.telemetry = r.telemetry
 	r.compaction.init(r.compactionDeps())
 
 	slog.DebugContext(ctx, "Creating new runtime", "agent", r.agents.Name(), "available_agents", agents.Size())
@@ -906,6 +834,12 @@ func (r *LocalRuntime) AgentConfigInfo(ctx context.Context, name string) inspect
 // another (StartableToolSet, Multiplexer) are unwrapped so the inner
 // supervisor's state is visible.
 func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
+	if r.toolsets.deps.currentAgent != nil {
+		return r.toolsets.currentAgentStatuses()
+	}
+	if r.agents == nil {
+		return nil
+	}
 	return agentToolsetStatuses(r.CurrentAgent())
 }
 
@@ -915,23 +849,17 @@ func (r *LocalRuntime) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
 // lifecycle (state, kind, last error, restart count) without starting it.
 // Unknown agents yield nil, so callers degrade gracefully.
 func (r *LocalRuntime) AgentToolsetStatuses(name string) []tools.ToolsetStatus {
+	if r.toolsets.deps.team != nil {
+		return r.toolsets.agentStatuses(name)
+	}
+	if r.team == nil {
+		return nil
+	}
 	a, err := r.team.Agent(name)
 	if err != nil {
 		return nil
 	}
 	return agentToolsetStatuses(a)
-}
-
-func agentToolsetStatuses(a *agent.Agent) []tools.ToolsetStatus {
-	if a == nil {
-		return nil
-	}
-	toolSets := a.ToolSets()
-	statuses := make([]tools.ToolsetStatus, 0, len(toolSets))
-	for _, ts := range toolSets {
-		statuses = append(statuses, inspection.ToolsetStatus(ts))
-	}
-	return statuses
 }
 
 // RestartToolset locates the named toolset on the active agent and
@@ -951,97 +879,14 @@ func agentToolsetStatuses(a *agent.Agent) []tools.ToolsetStatus {
 // built-in), so non-restartable matches are skipped rather than aborting:
 // the first restartable toolset with the given name wins.
 func (r *LocalRuntime) RestartToolset(ctx context.Context, name string) error {
-	a := r.CurrentAgent()
-	if a == nil {
-		return errors.New("no active agent")
-	}
-	found := false
-	for _, ts := range a.ToolSets() {
-		if inspection.ToolsetName(ts, tools.DescribeToolSet(ts)) != name {
-			continue
-		}
-		found = true
-		startable, ok := ts.(*tools.StartableToolSet)
-		if ok && startable.CanRestart() {
-			return startable.RestartIfSupported(ctx)
-		}
-	}
-	if found {
-		return fmt.Errorf("toolset %q does not support restart", name)
-	}
-	return fmt.Errorf("toolset %q not found", name)
-}
-
-// mcpPromptToolset is the subset of the MCP toolset's API the runtime needs
-// for prompt discovery and execution. It is an interface (satisfied by
-// *mcp.Toolset) so pkg/runtime does not import the MCP toolset package,
-// which would link its whole dependency tree into every embedder.
-type mcpPromptToolset interface {
-	ListPrompts(ctx context.Context) ([]tools.PromptInfo, error)
-	GetPrompt(ctx context.Context, name string, arguments map[string]string) (*mcp.GetPromptResult, error)
+	return r.toolsets.restartToolset(ctx, name)
 }
 
 // CurrentMCPPrompts returns the available MCP prompts from all active MCP toolsets
 // for the current agent. It discovers prompts by calling ListPrompts on each MCP toolset
 // and aggregates the results into a map keyed by prompt name.
 func (r *LocalRuntime) CurrentMCPPrompts(ctx context.Context) map[string]tools.PromptInfo {
-	prompts := make(map[string]tools.PromptInfo)
-
-	// Get the current agent to access its toolsets
-	currentAgent := r.CurrentAgent()
-	if currentAgent == nil {
-		slog.WarnContext(ctx, "No current agent available for MCP prompt discovery")
-		return prompts
-	}
-
-	// Iterate through all toolsets of the current agent
-	for _, toolset := range currentAgent.ToolSets() {
-		mcpToolsets := tools.FindAll[mcpPromptToolset](toolset)
-		if len(mcpToolsets) == 0 {
-			slog.DebugContext(ctx, "Toolset contains no MCP prompt provider", "type", fmt.Sprintf("%T", toolset))
-			continue
-		}
-		for _, mcpToolset := range mcpToolsets {
-			slog.DebugContext(ctx, "Found MCP toolset", "toolset", mcpToolset)
-			maps.Copy(prompts, r.discoverMCPPrompts(ctx, mcpToolset))
-		}
-	}
-
-	slog.DebugContext(ctx, "Discovered MCP prompts", "agent", currentAgent.Name(), "prompt_count", len(prompts))
-	return prompts
-}
-
-// discoverMCPPrompts queries an MCP toolset for available prompts and converts them
-// to PromptInfo structures. This method handles the MCP protocol communication
-// and gracefully handles any errors during prompt discovery.
-func (r *LocalRuntime) discoverMCPPrompts(ctx context.Context, toolset mcpPromptToolset) map[string]tools.PromptInfo {
-	mcpPrompts, err := toolset.ListPrompts(ctx)
-	if err != nil {
-		slog.WarnContext(ctx, "Failed to list MCP prompts from toolset", "error", err)
-		return nil
-	}
-
-	prompts := make(map[string]tools.PromptInfo, len(mcpPrompts))
-	for _, mcpPrompt := range mcpPrompts {
-		promptInfo := tools.PromptInfo{
-			Name:        mcpPrompt.Name,
-			Description: mcpPrompt.Description,
-			Arguments:   make([]tools.PromptArgument, 0, len(mcpPrompt.Arguments)),
-		}
-
-		for _, arg := range mcpPrompt.Arguments {
-			promptInfo.Arguments = append(promptInfo.Arguments, tools.PromptArgument{
-				Name:        arg.Name,
-				Description: arg.Description,
-				Required:    arg.Required,
-			})
-		}
-
-		prompts[mcpPrompt.Name] = promptInfo
-		slog.DebugContext(ctx, "Discovered MCP prompt", "name", mcpPrompt.Name, "args_count", len(promptInfo.Arguments))
-	}
-
-	return prompts
+	return r.toolsets.currentMCPPrompts(ctx)
 }
 
 // CurrentAgent returns the current agent
@@ -1085,43 +930,7 @@ func agentSkillsToolset(a *agent.Agent) *skills.ToolSet {
 
 // ExecuteMCPPrompt executes an MCP prompt with provided arguments and returns the content.
 func (r *LocalRuntime) ExecuteMCPPrompt(ctx context.Context, promptName string, arguments map[string]string) (string, error) {
-	currentAgent := r.CurrentAgent()
-	if currentAgent == nil {
-		return "", errors.New("no current agent available")
-	}
-
-	for _, toolset := range currentAgent.ToolSets() {
-		for _, mcpToolset := range tools.FindAll[mcpPromptToolset](toolset) {
-			result, err := mcpToolset.GetPrompt(ctx, promptName, arguments)
-			if err != nil {
-				// If error is "prompt not found", continue to next toolset
-				if err.Error() == "prompt not found" {
-					continue
-				}
-				return "", fmt.Errorf("error executing prompt '%s': %w", promptName, err)
-			}
-
-			// Convert the MCP result to a string format
-			if len(result.Messages) == 0 {
-				return "No content returned from MCP prompt", nil
-			}
-
-			var content strings.Builder
-			for i, message := range result.Messages {
-				if i > 0 {
-					content.WriteString("\n\n")
-				}
-				if textContent, ok := message.Content.(*mcp.TextContent); ok {
-					content.WriteString(textContent.Text)
-				} else {
-					fmt.Fprintf(&content, "[Non-text content: %T]", message.Content)
-				}
-			}
-			return content.String(), nil
-		}
-	}
-
-	return "", fmt.Errorf("MCP prompt '%s' not found in any active toolset", promptName)
+	return r.toolsets.executeMCPPrompt(ctx, promptName, arguments)
 }
 
 // TitleGenerator returns a title generator for automatic session title
@@ -1264,9 +1073,12 @@ func (r *LocalRuntime) Close() error {
 	if r.apps != nil {
 		r.apps.close()
 	}
-	r.OnToolsChanged(nil)
+	r.toolsets.setOnToolsChanged(nil)
 	r.delegation.close()
-	return r.extraToolsetRuns.close(context.WithoutCancel(r.ctx()))
+	if r.ctx == nil {
+		return nil
+	}
+	return r.toolsets.close(context.WithoutCancel(r.ctx()))
 }
 
 // UpdateSessionTitle persists the session title via the session store as manual.
@@ -1335,37 +1147,7 @@ func (r *LocalRuntime) ResetStartupInfo() {
 // subscriptions so runtimes sharing a toolset do not displace each other;
 // a nil handler unsubscribes.
 func (r *LocalRuntime) OnToolsChanged(handler func(Event)) {
-	r.toolsChangedMu.Lock()
-	r.onToolsChanged = handler
-	previous := r.toolsChangedUnsubs
-	r.toolsChangedUnsubs = nil
-	if handler != nil {
-		r.toolsChangedUnsubs = r.subscribeToolsChanged()
-	}
-	r.toolsChangedMu.Unlock()
-
-	for _, unsub := range previous {
-		unsub()
-	}
-}
-
-// emitToolsChanged is the callback registered on MCP toolsets. It re-reads
-// the current agent's full tool list and pushes a ToolsetInfo event.
-func (r *LocalRuntime) emitToolsChanged() {
-	r.toolsChangedMu.RLock()
-	handler := r.onToolsChanged
-	r.toolsChangedMu.RUnlock()
-	if handler == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.ctx(), toolsChangedTimeout)
-	defer cancel()
-	a := r.CurrentAgent()
-	agentTools, err := a.StartedTools(ctx)
-	if err != nil {
-		return
-	}
-	handler(ToolsetInfo(len(agentTools), false, r.currentAgentName()))
+	r.toolsets.setOnToolsChanged(handler)
 }
 
 // OnBackgroundEvent receives lifecycle and usage events from detached agent tasks.

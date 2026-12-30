@@ -5,9 +5,7 @@
 These docs track the `main` branch and may describe unreleased features. The stable documentation lives at https://docs.docker.com/ai/docker-agent/, which publishes its own https://docs.docker.com/llms.txt.
 {{ range hugo.Data.nav }}
 ## {{ .section }}
-{{ $items := slice -}}
-{{ range .items }}{{ $items = $items | append . }}{{ end -}}
-{{ range .groups }}{{ range .items }}{{ $items = $items | append . }}{{ end }}{{ end }}
+{{ $items := partial "nav-items.html" . }}
 {{- range $items }}
 {{- $page := site.GetPage (strings.TrimSuffix "/" (strings.TrimPrefix "/" .url)) -}}
 {{- $note := "" -}}

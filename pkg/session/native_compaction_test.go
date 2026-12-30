@@ -39,6 +39,7 @@ func TestItemCompactionJSONRoundTrip(t *testing.T) {
 }
 
 func TestPersistCompactionStoresNativeBlockAcrossStores(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name  string
 		store func(*testing.T) Store
@@ -48,6 +49,7 @@ func TestPersistCompactionStoresNativeBlockAcrossStores(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			store := tt.store(t)
 			sess := New(WithID("native"), WithMessages([]Item{NewMessageItem(UserMessage("hi"))}))
 			require.NoError(t, store.AddSession(t.Context(), sess))

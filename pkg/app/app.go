@@ -8,8 +8,6 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 	"uuid"
 
 	tea "charm.land/bubbletea/v2"
@@ -31,35 +29,23 @@ import (
 )
 
 type App struct {
-	operation atomic.Uint64
-	ctx       func() context.Context
+	ctx func() context.Context
 
 	runtime                runtime.Runtime
 	session                *session.Session
 	firstMessage           *string
 	firstMessageAttach     string
 	queuedMessages         []string
-	events                 chan tea.Msg
-	eventsDone             <-chan struct{}
-	stopEvents             context.CancelFunc
-	throttleDuration       time.Duration
-	cancel                 context.CancelFunc
-	currentAgentModel      string                      // Tracks the current agent's model ID from AgentInfoEvent
-	exitAfterFirstResponse bool                        // Exit TUI after first assistant response completes
-	readOnly               bool                        // When true, no new messages can be sent to the LLM
-	titleGen               sessiontitle.Source         // Title generator for local runtime (nil for remote)
-	titleCommitMu          sync.Mutex                  // Serializes title job registration and explicit renames with generated title commits and retirement
-	titleJobs              sessiontitle.Coordinator    // Active local title generation/refinement jobs by session ID
-	snapshotController     builtins.SnapshotController // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
-	streamGuardMu          sync.RWMutex
-	streamGuard            sync.Locker                                   // Held for the duration of every direct RunStream call; nil when not attached to a SessionManager (see WithStreamGuard)
+	events                 eventHub
+	streams                streamController
+	currentAgentModel      string                                        // Tracks the current agent's model ID from AgentInfoEvent
+	exitAfterFirstResponse bool                                          // Exit TUI after first assistant response completes
+	readOnly               bool                                          // When true, no new messages can be sent to the LLM
+	titleGen               sessiontitle.Source                           // Title generator for local runtime (nil for remote)
+	titleCommitMu          sync.Mutex                                    // Serializes title job registration and explicit renames with generated title commits and retirement
+	titleJobs              sessiontitle.Coordinator                      // Active local title generation/refinement jobs by session ID
+	snapshotController     builtins.SnapshotController                   // Drives /undo, /snapshots, /reset; nil for runtimes that don't capture snapshots
 	onSessionChange        func(context.Context, *App, *session.Session) // Invoked when NewSession/ReplaceSession switches a.session so an attached SessionManager can rebind its RuntimeAttachment
-
-	eventGeneration  atomic.Uint64
-	startOnce        sync.Once
-	subsMu           sync.Mutex
-	subs             []*eventSubscriber
-	fanoutOnce       sync.Once
 	recallMu         sync.Mutex
 	pendingRecalls   int
 	recallGeneration uint64
@@ -156,6 +142,8 @@ func WithStreamGuard(l sync.Locker) Opt {
 // ReplaceSession switches the App's active session. Callers that attach the
 // App to a SessionManager use it to rebind the RuntimeAttachment, stream
 // guard, and control-plane registrations to the new session.
+// The hook runs synchronously while session replacement is serialized and must
+// not synchronously call NewSession or ReplaceSession on the same App.
 func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
 	return func(a *App) {
 		a.onSessionChange = fn
@@ -163,16 +151,12 @@ func WithOnSessionChange(fn func(context.Context, *App, *session.Session)) Opt {
 }
 
 func New(ctx context.Context, rt runtime.Runtime, sess *session.Session, opts ...Opt) *App {
-	eventsCtx, stopEvents := context.WithCancel(ctx) //nolint:gosec // G118: Start binds cancellation to the App owner.
 	app := &App{
-		ctx:              func() context.Context { return context.WithoutCancel(ctx) },
-		runtime:          rt,
-		session:          sess,
-		events:           make(chan tea.Msg, 128),
-		eventsDone:       eventsCtx.Done(),
-		stopEvents:       stopEvents,
-		throttleDuration: 50 * time.Millisecond, // Throttle rapid events
+		ctx:     func() context.Context { return context.WithoutCancel(ctx) },
+		runtime: rt,
+		session: sess,
 	}
+	app.events.init(ctx, defaultThrottleDuration)
 
 	for _, opt := range opts {
 		opt(app)
@@ -185,12 +169,7 @@ func New(ctx context.Context, rt runtime.Runtime, sess *session.Session, opts ..
 // and side-effect free; embedders call Start when the App enters a managed
 // lifecycle. Canceling the first Start context also stops the shared event bus.
 func (a *App) Start(ctx context.Context) {
-	a.startOnce.Do(func() {
-		// The shared bus belongs to the App owner, not any one subscriber.
-		if a.stopEvents != nil {
-			context.AfterFunc(ctx, a.stopEvents)
-		}
-
+	a.events.start(ctx, func() {
 		// Emit startup info (agent, team, tools) through the events channel.
 		// This runs in the background so the TUI can start immediately while
 		// slow operations (like MCP tool loading) complete asynchronously.
@@ -198,7 +177,7 @@ func (a *App) Start(ctx context.Context) {
 		// a.session concurrently, and it re-emits startup info for the new
 		// session itself.
 		sess := a.session
-		startupCtx := a.eventContext(ctx)
+		startupCtx := a.events.eventContext(ctx)
 		go func() {
 			startupEvents := make(chan runtime.Event, 10)
 			go func() {
@@ -223,7 +202,7 @@ func (a *App) Start(ctx context.Context) {
 		// account for background agents' context usage.
 		backgroundCtx := ctx
 		if _, ok := a.runtime.(interface{ RetireBackgroundEvents() }); ok {
-			backgroundCtx = a.eventContext(ctx)
+			backgroundCtx = a.events.eventContext(ctx)
 		}
 		if contextual, ok := a.runtime.(interface {
 			OnBackgroundEventWithContext(handler func(context.Context, runtime.Event))
@@ -355,7 +334,11 @@ func (a *App) Resume(req runtime.ResumeRequest) {
 // doesn't support pausing (e.g. remote runtimes), in which case the first
 // return value is meaningless.
 func (a *App) TogglePause() (paused, supported bool) {
-	p, err := a.runtime.TogglePause(a.ctx())
+	pc, ok := a.runtime.(runtime.PauseController)
+	if !ok {
+		return false, false
+	}
+	p, err := pc.TogglePause(a.ctx())
 	if errors.Is(err, runtime.ErrUnsupported) {
 		return false, false
 	}
@@ -471,12 +454,20 @@ func (a *App) AgentConfigInfo(ctx context.Context, agentName string) inspection.
 // CurrentAgentToolsetStatuses returns lifecycle status for each toolset of
 // the active agent.
 func (a *App) CurrentAgentToolsetStatuses() []tools.ToolsetStatus {
-	return a.runtime.CurrentAgentToolsetStatuses()
+	tm, ok := a.runtime.(runtime.ToolsetManager)
+	if !ok {
+		return nil
+	}
+	return tm.CurrentAgentToolsetStatuses()
 }
 
 // RestartToolset triggers a supervisor-driven restart of the named toolset.
 func (a *App) RestartToolset(ctx context.Context, name string) error {
-	return a.runtime.RestartToolset(ctx, name)
+	tm, ok := a.runtime.(runtime.ToolsetManager)
+	if !ok {
+		return runtime.ErrUnsupported
+	}
+	return tm.RestartToolset(ctx, name)
 }
 
 // CurrentAgentCommands returns the commands for the active agent
@@ -486,12 +477,20 @@ func (a *App) CurrentAgentCommands(ctx context.Context) types.Commands {
 
 // CurrentMCPPrompts returns the available MCP prompts for the active agent
 func (a *App) CurrentMCPPrompts(ctx context.Context) map[string]mcptools.PromptInfo {
-	return a.runtime.CurrentMCPPrompts(ctx)
+	runner, ok := a.runtime.(runtime.MCPPromptRunner)
+	if !ok {
+		return make(map[string]mcptools.PromptInfo)
+	}
+	return runner.CurrentMCPPrompts(ctx)
 }
 
 // ExecuteMCPPrompt executes an MCP prompt with provided arguments and returns the content
 func (a *App) ExecuteMCPPrompt(ctx context.Context, promptName string, arguments map[string]string) (string, error) {
-	return a.runtime.ExecuteMCPPrompt(ctx, promptName, arguments)
+	runner, ok := a.runtime.(runtime.MCPPromptRunner)
+	if !ok {
+		return "", runtime.ErrUnsupported
+	}
+	return runner.ExecuteMCPPrompt(ctx, promptName, arguments)
 }
 
 // ResolveCommand converts /command to its prompt text
@@ -590,7 +589,7 @@ type liveSessionCompactor interface {
 // runtime cannot target live sessions (e.g. remote runtimes), or the
 // runtime's rejection for unknown/finished sessions and duplicate requests.
 func (a *App) CompactLiveSession(ctx context.Context, sessionID, additionalPrompt string) error {
-	ctx = a.ensureEventContext(ctx)
+	ctx = a.events.ensureEventContext(ctx)
 	compactor, ok := a.runtime.(liveSessionCompactor)
 	if !ok {
 		return fmt.Errorf("targeted session compaction: %w", runtime.ErrUnsupported)
@@ -660,7 +659,7 @@ func (a *App) ExportHTML(ctx context.Context, filename string) (string, error) {
 }
 
 func (a *App) RunBangCommand(ctx context.Context, command string) string {
-	ctx = a.ensureEventContext(ctx)
+	ctx = a.events.ensureEventContext(ctx)
 	command = strings.TrimSpace(command)
 	if command == "" {
 		a.sendEvent(ctx, runtime.ShellOutput("Error: empty command"))

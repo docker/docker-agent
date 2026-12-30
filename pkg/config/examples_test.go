@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/goccy/go-yaml"
@@ -36,9 +37,7 @@ var modelsDevModelMismatchProviders = map[string]bool{
 	"cloudflare-ai-gateway": true, // multi-provider router; example model ids use the gateway's provider/model form, not guaranteed to match a models.dev id
 }
 
-func collectExamples(t *testing.T) []string {
-	t.Helper()
-
+var loadExampleFiles = sync.OnceValues(func() ([]string, error) {
 	var files []string
 	err := filepath.WalkDir(filepath.Join("..", "..", "examples"), func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -55,10 +54,37 @@ func collectExamples(t *testing.T) []string {
 		}
 		return nil
 	})
+	return files, err
+})
+
+func collectExamples(t *testing.T) []string {
+	t.Helper()
+
+	files, err := loadExampleFiles()
 	require.NoError(t, err)
 	assert.NotEmpty(t, files)
 
 	return files
+}
+
+type cachedExample struct {
+	once sync.Once
+	cfg  *latest.Config
+	err  error
+}
+
+var exampleConfigCache sync.Map
+
+func loadExampleConfig(t *testing.T, file string) *latest.Config {
+	t.Helper()
+
+	entryAny, _ := exampleConfigCache.LoadOrStore(file, &cachedExample{})
+	entry := entryAny.(*cachedExample)
+	entry.once.Do(func() {
+		entry.cfg, entry.err = Load(t.Context(), hcl.NewSource(NewFileSource(file)))
+	})
+	require.NoError(t, entry.err)
+	return entry.cfg
 }
 
 // catalogModelRefs returns the models.dev IDs that TestParseExamples and
@@ -110,9 +136,8 @@ func TestParseExamples(t *testing.T) {
 		t.Run(file, func(t *testing.T) {
 			t.Parallel()
 
-			cfg, err := Load(t.Context(), hcl.NewSource(NewFileSource(file)))
+			cfg := loadExampleConfig(t, file)
 
-			require.NoError(t, err)
 			require.Equal(t, latest.Version, cfg.Version, "Version should be %d in %s", latest.Version, file)
 			require.NotEmpty(t, cfg.Agents)
 			require.NotEmpty(t, cfg.Agents.First().Description, "Description should not be empty in %s", file)
@@ -194,8 +219,7 @@ func TestParseExamplesAfterMarshalling(t *testing.T) {
 		t.Run(file, func(t *testing.T) {
 			t.Parallel()
 
-			cfg, err := Load(t.Context(), hcl.NewSource(NewFileSource(file)))
-			require.NoError(t, err)
+			cfg := loadExampleConfig(t, file)
 
 			// Make sure that a config can be marshalled and parsed again.
 			// We've had marshalling issues in the past.
@@ -228,10 +252,8 @@ func TestHCLExamplesMatchYAML(t *testing.T) {
 		t.Run(file, func(t *testing.T) {
 			t.Parallel()
 
-			cfgHCL, err := Load(t.Context(), hcl.NewSource(NewFileSource(file)))
-			require.NoError(t, err)
-			cfgYAML, err := Load(t.Context(), NewFileSource(yamlFile))
-			require.NoError(t, err)
+			cfgHCL := loadExampleConfig(t, file)
+			cfgYAML := loadExampleConfig(t, yamlFile)
 
 			require.Equal(t, cfgYAML, cfgHCL, "HCL config %s differs from YAML sibling %s", file, yamlFile)
 		})
@@ -243,8 +265,7 @@ func TestExampleProvidersCanonical(t *testing.T) {
 	for _, example := range collectExamples(t) {
 		t.Run(example, func(t *testing.T) {
 			t.Parallel()
-			cfg, err := Load(t.Context(), hcl.NewSource(NewFileSource(example)))
-			require.NoError(t, err)
+			cfg := loadExampleConfig(t, example)
 			data, err := yaml.Marshal(cfg)
 			require.NoError(t, err)
 			var document any

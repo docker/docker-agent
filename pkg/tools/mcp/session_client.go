@@ -17,6 +17,10 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
+// errSessionNotInitialized indicates no active MCP ClientSession exists yet
+// (for example, before Connect completes or while a reconnect is in progress).
+var errSessionNotInitialized = errors.New("session not initialized")
+
 // sessionClient provides shared session-management logic for MCP client
 // implementations. Both stdioMCPClient and remoteMCPClient embed it to avoid
 // duplicating the session-nil guards, notification handlers, and delegating
@@ -74,6 +78,29 @@ func (c *sessionClient) setSessionWithTasks(s *gomcp.ClientSession, tasks *taskC
 	defer c.mu.Unlock()
 	c.session = s
 	c.tasks = tasks
+}
+
+// clearSession clears c.session and c.tasks only if s is still the active
+// session, so a concurrent reconnect is never clobbered.
+func (c *sessionClient) clearSession(s *gomcp.ClientSession) {
+	if s == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.session == s {
+		c.session = nil
+		c.tasks = nil
+	}
+}
+
+func (c *sessionClient) isCurrentSession(s *gomcp.ClientSession) bool {
+	if s == nil {
+		return false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.session == s
 }
 
 // ServerAddress returns the connection identifier captured at construction
@@ -139,22 +166,75 @@ func (c *sessionClient) SetPromptListChangedHandler(handler func()) {
 }
 
 func (c *sessionClient) Wait() error {
-	if s := c.getSession(); s != nil {
-		return s.Wait()
+	s := c.getSession()
+	if s == nil {
+		return nil
 	}
-	return nil
+	err := s.Wait()
+	c.clearSession(s)
+	return err
 }
 
 func (c *sessionClient) Close(context.Context) error {
-	c.closeEvents()
-	c.closeSkills()
-	s, tasks := c.getSessionAndTasks()
-	var err error
-	if s != nil {
-		err = s.Close()
+	return c.closeBoundSession(c.captureBoundSession())
+}
+
+// boundSession captures the per-connection state installed by a single
+// Initialize so Wait, Detach, and Close operate on that exact connection
+// without disturbing a replacement session or its events/skills.
+type boundSession struct {
+	session *gomcp.ClientSession
+	tasks   *taskClient
+	events  *eventClient
+	skills  *skillClient
+}
+
+func (c *sessionClient) captureBoundSession() boundSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return boundSession{
+		session: c.session,
+		tasks:   c.tasks,
+		events:  c.events,
+		skills:  c.skills,
 	}
-	if tasks != nil {
-		tasks.close()
+}
+
+func (c *sessionClient) waitBoundSession(b boundSession) error {
+	if b.session == nil {
+		return nil
+	}
+	err := b.session.Wait()
+	c.clearSession(b.session)
+	return err
+}
+
+func (c *sessionClient) closeBoundSession(b boundSession) error {
+	c.mu.Lock()
+	if b.session != nil && c.session == b.session {
+		c.session = nil
+		c.tasks = nil
+	}
+	if b.events != nil && c.events == b.events {
+		c.events = nil
+	}
+	if b.skills != nil && c.skills == b.skills {
+		c.skills = nil
+	}
+	c.mu.Unlock()
+
+	if b.events != nil {
+		b.events.close()
+	}
+	if b.skills != nil {
+		b.skills.reset()
+	}
+	var err error
+	if b.session != nil {
+		err = b.session.Close()
+	}
+	if b.tasks != nil {
+		b.tasks.close()
 	}
 	return err
 }
@@ -163,7 +243,7 @@ func (c *sessionClient) ListTools(ctx context.Context, request *gomcp.ListToolsP
 	s := c.getSession()
 	if s == nil {
 		return func(yield func(*gomcp.Tool, error) bool) {
-			yield(nil, errors.New("session not initialized"))
+			yield(nil, errSessionNotInitialized)
 		}
 	}
 	// Start the span and the underlying RPC inside the closure so a
@@ -219,7 +299,7 @@ func (c *sessionClient) callOnSession(ctx context.Context, expected *gomcp.Clien
 		return nil, tools.ErrMCPAppUnavailable
 	}
 	if s == nil {
-		return nil, errors.New("session not initialized")
+		return nil, errSessionNotInitialized
 	}
 	opts := otelmcp.CallOptions{
 		Method:        otelmcp.MethodToolsCall,
@@ -302,7 +382,7 @@ func (c *sessionClient) ListPrompts(ctx context.Context, request *gomcp.ListProm
 	s := c.getSession()
 	if s == nil {
 		return func(yield func(*gomcp.Prompt, error) bool) {
-			yield(nil, errors.New("session not initialized"))
+			yield(nil, errSessionNotInitialized)
 		}
 	}
 	return func(yield func(*gomcp.Prompt, error) bool) {
@@ -334,7 +414,7 @@ func (c *sessionClient) ListPrompts(ctx context.Context, request *gomcp.ListProm
 func (c *sessionClient) GetPrompt(ctx context.Context, request *gomcp.GetPromptParams) (*gomcp.GetPromptResult, error) {
 	s := c.getSession()
 	if s == nil {
-		return nil, errors.New("session not initialized")
+		return nil, errSessionNotInitialized
 	}
 	opts := otelmcp.CallOptions{
 		Method:        otelmcp.MethodPromptsGet,

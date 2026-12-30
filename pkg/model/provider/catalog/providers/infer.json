@@ -1,5 +1,6 @@
 {
   "name": "infer",
+  "display_name": "Infer",
   "api_type": "openai",
   "base_url": "https://infer.flow7.org/v1",
   "default_model": "infer/claude-opus-5-5:low-cost",

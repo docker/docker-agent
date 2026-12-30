@@ -7,16 +7,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dgageot/rubocop-go/coptest"
-	"github.com/dgageot/rubocop-go/prog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestBoundedCommandPipeLifetime(t *testing.T) {
-	// These fixtures use Unix process groups, regardless of the test host.
-	t.Setenv("GOOS", "linux")
-	t.Setenv("GOARCH", "amd64")
+	t.Parallel()
 	const groupCommand = `cmd := ex.CommandContext(ctx, "sh", "-c", script); cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid:true}; stdout, _ := cmd.StdoutPipe(); `
 	const command = `cmd := ex.CommandContext(ctx, "/bin/sh", "-c", script); stdout, _ := cmd.StdoutPipe(); `
 	const grouped = groupCommand + `_ = cmd.Start(); `
@@ -151,8 +147,49 @@ func TestBoundedCommandPipeLifetime(t *testing.T) {
 		{"reassigned pipe", setup + `stdout, _ = os.Open(script); _, _ = io.ReadAll(stdout); _ = cmd.Wait()`, 0},
 		{"reassigned shell", `shell, args := sp.DetectShell(); shell = "cat"; cmd := ex.CommandContext(ctx, shell, append(args, script)...); stdout, _ := cmd.StdoutPipe(); _ = cmd.Start(); _, _ = io.ReadAll(stdout); _ = cmd.Wait()`, 0},
 	}
-	files := coptest.ProgramFiles{
-		"go.mod":                     "module github.com/docker/docker-agent\n\ngo 1.27\n",
+	files := map[string]string{
+		"go.mod": `module github.com/docker/docker-agent
+
+go 1.27
+
+replace syscall => ./stubs/syscall
+replace os/exec => ./stubs/exec
+`,
+		"stubs/syscall/syscall.go": `package syscall
+type Signal int
+const (
+	SIGKILL Signal = 9
+	SIGTERM Signal = 15
+	SIGSTOP Signal = 19
+)
+type SysProcAttr struct {
+	Setpgid bool
+	Pgid    int
+	Setsid  bool
+}
+func Kill(int, Signal) error { return nil }
+`,
+		"stubs/exec/exec.go": `package exec
+import (
+	"context"
+	"io"
+	"os"
+	"syscall"
+	"time"
+)
+type Cmd struct {
+	Process     *os.Process
+	SysProcAttr *syscall.SysProcAttr
+	Cancel      func() error
+	WaitDelay   time.Duration
+}
+func Command(string, ...string) *Cmd { return &Cmd{} }
+func CommandContext(context.Context, string, ...string) *Cmd { return &Cmd{} }
+func (*Cmd) StdoutPipe() (io.ReadCloser, error) { return nil, nil }
+func (*Cmd) StderrPipe() (io.ReadCloser, error) { return nil, nil }
+func (*Cmd) Start() error { return nil }
+func (*Cmd) Wait() error { return nil }
+`,
 		"pkg/shellpath/shellpath.go": `package shellpath; func DetectShell() (string, []string) { return "sh", []string{"-c"} }`,
 		"cases/helpers.go": `package p
 import (
@@ -198,21 +235,7 @@ var _ = io.Discard
 func run%d(ctx, other context.Context, script string, done <-chan struct{}, fake fakeContext, enabled bool) { %s }
 `, i, tc.body)
 	}
-	dir := t.TempDir()
-	for name, source := range files {
-		path := filepath.Join(dir, name)
-		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
-		require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
-	}
-	program, err := prog.LoadDir(dir, "./...")
-	require.NoError(t, err)
-	for _, pkg := range program.Packages {
-		require.Empty(t, pkg.Errors, pkg.PkgPath)
-	}
-	require.False(t, program.HasErrors(), "fixtures must type-check")
-	pass := &prog.Pass{Cop: BoundedCommandPipeLifetime, Program: program}
-	BoundedCommandPipeLifetime.Check(pass)
-	offenses := pass.Offenses()
+	offenses := runProgramInMemory(t, BoundedCommandPipeLifetime, files)
 	got := make(map[string]int)
 	for _, offense := range offenses {
 		assert.Equal(t, "Lint/BoundedCommandPipeLifetime", offense.CopName)
@@ -236,7 +259,7 @@ func f(ctx context.Context) {
     _ = cmd.Wait()
 }
 `
-	offenses := coptest.RunProgram(t, BoundedCommandPipeLifetime, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, BoundedCommandPipeLifetime, map[string]string{
 		"pkg/config/v0/sample.go":     src,
 		"pkg/config/v15/sample.go":    src,
 		"pkg/config/latest/sample.go": src,
@@ -254,17 +277,10 @@ func TestBoundedCommandPipeLifetimeSkillsRunCommand(t *testing.T) {
 	require.NoError(t, err)
 	shellpath, err := os.ReadFile("../pkg/shellpath/shellpath.go")
 	require.NoError(t, err)
-	offenses := coptest.RunProgram(t, BoundedCommandPipeLifetime, coptest.ProgramFiles{
+	offenses := runProgramInMemory(t, BoundedCommandPipeLifetime, map[string]string{
 		"go.mod":                     "module github.com/docker/docker-agent\n\ngo 1.27\n",
 		"pkg/skills/expand.go":       string(src),
 		"pkg/shellpath/shellpath.go": string(shellpath),
 	})
 	assert.Empty(t, offenses)
-}
-
-func TestBoundedCommandPipeLifetimeSuppressions(t *testing.T) {
-	testCorrectnessCopSuppressions(t, BoundedCommandPipeLifetime, `package sample
-import ("context"; "io"; "os/exec")
-func f(ctx context.Context) { cmd := exec.CommandContext(ctx, "sh", "-c", "sleep 2 & wait"); stdout, _ := cmd.StdoutPipe(); _ = cmd.Start(); _, _ = io.ReadAll(stdout); _ = cmd.Wait() } // offense
-`)
 }

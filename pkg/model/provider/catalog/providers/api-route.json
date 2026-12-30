@@ -1,5 +1,6 @@
 {
   "name": "api-route",
+  "display_name": "API Route",
   "merge_consecutive_messages": true,
   "api_type": "openai",
   "base_url": "https://global.api-route.com/v1",

@@ -162,7 +162,7 @@ func WithRoot(dir string) CreateOption {
 func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Worktree, error) {
 	cfg := resolveCreateConfig(opts)
 
-	root, err := repoRoot(ctx, dir)
+	root, commonDir, err := repoPaths(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -192,10 +192,6 @@ func Create(ctx context.Context, dir, name string, opts ...CreateOption) (*Workt
 		addArgs = append(addArgs, cfg.base)
 	}
 
-	commonDir, err := repoCommonDir(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
 	unlockAdds, err := lockAdds(ctx, commonDir)
 	if err != nil {
 		return nil, fmt.Errorf("creating git worktree: %w", err)
@@ -239,7 +235,7 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 		return nil, err
 	}
 
-	root, err := repoRoot(ctx, dir)
+	root, commonDir, err := repoPaths(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -257,10 +253,6 @@ func CreatePR(ctx context.Context, dir, ref string, opts ...CreateOption) (*Work
 	// Create the worktree first (detached at HEAD), then let gh check out the
 	// PR head into it. gh resolves the PR's head branch, adds a fork remote
 	// when needed, and sets upstream tracking so pushes return to the PR.
-	commonDir, err := repoCommonDir(ctx, dir)
-	if err != nil {
-		return nil, err
-	}
 	unlockAdds, err := lockAdds(ctx, commonDir)
 	if err != nil {
 		return nil, fmt.Errorf("creating git worktree: %w", err)
@@ -396,6 +388,37 @@ func validateName(name string) error {
 		return fmt.Errorf("%w: %q must be a single path segment", ErrInvalidName, name)
 	}
 	return nil
+}
+
+// repoPaths returns both the worktree root and the canonical common git
+// directory key in a single git invocation, falling back to separate
+// repoRoot / repoCommonDir probes when older git echoes --path-format=absolute.
+func repoPaths(ctx context.Context, dir string) (root, commonDir string, err error) {
+	out, err := gitOutput(ctx, dir, "rev-parse", "--show-toplevel", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", "", ctxErr
+		}
+		if _, ok := errors.AsType[*exec.ExitError](err); ok {
+			return "", "", ErrNotGitRepository
+		}
+		return "", "", err
+	}
+	lines := strings.Split(out, "\n")
+	if len(lines) == 2 {
+		if abs, ok := absoluteCommonDir(lines[1]); ok {
+			return filepath.Clean(strings.TrimSpace(lines[0])), commonDirKey(abs), nil
+		}
+	}
+	root, err = repoRoot(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	commonDir, err = repoCommonDir(ctx, dir)
+	if err != nil {
+		return "", "", err
+	}
+	return root, commonDir, nil
 }
 
 // repoRoot returns the worktree root of the git repository containing dir,

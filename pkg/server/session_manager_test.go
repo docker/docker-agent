@@ -133,10 +133,6 @@ func (s *delayedTitleStream) Recv() (chat.MessageStreamResponse, error) {
 
 func (s *delayedTitleStream) Close() {}
 
-// SupportsModelSwitching reports false by default. Tests that exercise
-// the /models endpoints embed fakeRuntime and override this.
-func (f *fakeRuntime) SupportsModelSwitching() bool { return false }
-
 func newTestSessionManager(t *testing.T, sess *session.Session, fake runtime.Runtime) *SessionManager {
 	t.Helper()
 
