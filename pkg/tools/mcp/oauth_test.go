@@ -12,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -1533,26 +1534,24 @@ type unmanagedOAuthTestServer struct {
 	prmHeaders http.Header
 }
 
-func newUnmanagedOAuthTestServer(t *testing.T) *unmanagedOAuthTestServer {
-	t.Helper()
-	srv := &unmanagedOAuthTestServer{}
+func (srv *unmanagedOAuthTestServer) handler(baseURL func() string) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/.well-known/oauth-protected-resource", func(w http.ResponseWriter, r *http.Request) {
 		srv.prmHeaders = r.Header.Clone()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(protectedResourceMetadata{
-			Resource:             srv.URL,
-			AuthorizationServers: []string{srv.URL},
+			Resource:             baseURL(),
+			AuthorizationServers: []string{baseURL()},
 		})
 	})
 	mux.HandleFunc("/.well-known/oauth-authorization-server", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(AuthorizationServerMetadata{
-			Issuer:                srv.URL,
-			AuthorizationEndpoint: srv.URL + "/authorize",
-			TokenEndpoint:         srv.URL + "/token",
-			RegistrationEndpoint:  srv.URL + "/register",
+			Issuer:                baseURL(),
+			AuthorizationEndpoint: baseURL() + "/authorize",
+			TokenEndpoint:         baseURL() + "/token",
+			RegistrationEndpoint:  baseURL() + "/register",
 		})
 	})
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -1576,11 +1575,16 @@ func newUnmanagedOAuthTestServer(t *testing.T) *unmanagedOAuthTestServer {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		w.Header().Set("WWW-Authenticate", `Bearer resource="`+srv.URL+`/.well-known/oauth-protected-resource"`)
+		w.Header().Set("WWW-Authenticate", `Bearer resource="`+baseURL()+`/.well-known/oauth-protected-resource"`)
 		w.WriteHeader(http.StatusUnauthorized)
 	})
+	return mux
+}
 
-	srv.Server = httptest.NewServer(mux)
+func newUnmanagedOAuthTestServer(t *testing.T) *unmanagedOAuthTestServer {
+	t.Helper()
+	srv := &unmanagedOAuthTestServer{}
+	srv.Server = httptest.NewServer(srv.handler(func() string { return srv.URL }))
 	return srv
 }
 
@@ -2227,41 +2231,48 @@ func TestUnmanagedOAuthFlow_DriveFlow_AbortsOnParentCtxCancellation(t *testing.T
 func TestUnmanagedOAuthFlow_DriveFlow_TimesOutWhenNoReplyArrives(t *testing.T) {
 	t.Parallel()
 
-	srv := newUnmanagedOAuthTestServer(t)
-	defer srv.Close()
+	synctest.Test(t, func(t *testing.T) {
+		srv := &unmanagedOAuthTestServer{}
+		var baseURL string
+		var tr *http.Transport
+		var cleanup func()
+		baseURL, tr, cleanup = newPipeHTTPServer(t, srv.handler(func() string { return baseURL }))
+		defer cleanup()
 
-	const redirectURI = "https://example.test/oauth/cb"
-	capture := &elicitCaptured{}
-	// Block until the test's t.Context is cancelled (after the
-	// roundtrip has returned). This emulates a silent client
-	// disconnect: requestElicitation honors its ctx and returns when
-	// elicCtx hits its deadline, surfacing the deadline-exceeded
-	// error on elicCh.
-	capture.replyFn = func(req *gomcp.ElicitParams) tools.ElicitationResult {
-		<-t.Context().Done()
-		return tools.ElicitationResult{Action: tools.ElicitationActionDecline}
-	}
-	transport, _ := newUnmanagedTestTransport(t, srv.URL, redirectURI, capture)
-	// Short per-transport wait so the timeout fires quickly; no global
-	// mutation, so this test stays parallel-safe.
-	transport.waitTimeout = 200 * time.Millisecond
+		const redirectURI = "https://example.test/oauth/cb"
+		releaseReply := make(chan struct{})
+		defer close(releaseReply)
+		capture := &elicitCaptured{}
+		// Block until releaseReply is closed (after the roundtrip has returned).
+		// This emulates a silent client disconnect: requestElicitation honors
+		// its ctx and returns when elicCtx hits its deadline, surfacing the
+		// deadline-exceeded error on elicCh.
+		capture.replyFn = func(req *gomcp.ElicitParams) tools.ElicitationResult {
+			<-releaseReply
+			return tools.ElicitationResult{Action: tools.ElicitationActionDecline}
+		}
+		transport, _ := newUnmanagedTestTransport(t, baseURL, redirectURI, capture)
+		transport.base = tr
+		transport.oauthHTTPClient = &http.Client{Transport: tr}
+		transport.waitTimeout = 200 * time.Millisecond
 
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, strings.NewReader("{}"))
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL, strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
 
-	resp, rtErr := transport.RoundTrip(req)
-	if resp != nil {
-		_ = resp.Body.Close()
-	}
-	require.Error(t, rtErr)
-	assert.True(t,
-		strings.Contains(rtErr.Error(), "timed out") ||
-			strings.Contains(rtErr.Error(), "context deadline exceeded"),
-		"expected timeout error, got: %v", rtErr,
-	)
-	assert.Equal(t, int32(0), srv.tokenCalls.Load(),
-		"token endpoint must NOT be hit on timeout")
+		resp, rtErr := transport.RoundTrip(req)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		require.Error(t, rtErr)
+		assert.True(t,
+			strings.Contains(rtErr.Error(), "timed out") ||
+				strings.Contains(rtErr.Error(), "context deadline exceeded"),
+			"expected timeout error, got: %v", rtErr,
+		)
+		assert.Equal(t, int32(0), srv.tokenCalls.Load(),
+			"token endpoint must NOT be hit on timeout")
+	})
 }
 
 // TestRegisterClient_GrantTypesIncludeRefreshToken verifies that dynamic

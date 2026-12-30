@@ -2,9 +2,10 @@ package mcp
 
 import (
 	"net/http"
-	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gomcp "github.com/modelcontextprotocol/go-sdk/mcp"
@@ -45,30 +46,42 @@ func TestRemoteClientStandaloneSSEOpensGetStream(t *testing.T) {
 		t.Run(map[bool]string{false: "disabled", true: "enabled"}[enabled], func(t *testing.T) {
 			t.Parallel()
 
-			var gets atomic.Int32
-			handler := gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server {
-				return gomcp.NewServer(&gomcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
-			}, nil)
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Method == http.MethodGet {
-					gets.Add(1)
+			synctest.Test(t, func(t *testing.T) {
+				var gets atomic.Int32
+				gotGET := make(chan struct{})
+				var gotGETOnce sync.Once
+				handler := gomcp.NewStreamableHTTPHandler(func(*http.Request) *gomcp.Server {
+					return gomcp.NewServer(&gomcp.Implementation{Name: "test", Version: "1.0.0"}, nil)
+				}, nil)
+				baseURL, tr, cleanup := newPipeHTTPServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet {
+						gets.Add(1)
+						gotGETOnce.Do(func() { close(gotGET) })
+					}
+					handler.ServeHTTP(w, r)
+				}))
+				defer cleanup()
+
+				client := newRemoteClient(baseURL, "streamable-http", nil, NewInMemoryTokenStore(), nil, true, nil)
+				client.baseTransport = tr
+				client.SetStandaloneSSE(enabled)
+				_, err := client.Initialize(t.Context(), nil)
+				require.NoError(t, err)
+				defer func() { _ = client.Close(t.Context()) }()
+
+				if enabled {
+					select {
+					case <-gotGET:
+					case <-time.After(5 * time.Second):
+						t.Fatal("standalone SSE GET stream was not opened")
+					}
+					assert.Positive(t, gets.Load())
+					return
 				}
-				handler.ServeHTTP(w, r)
-			}))
-			t.Cleanup(srv.Close)
-
-			client := newRemoteClient(srv.URL, "streamable-http", nil, NewInMemoryTokenStore(), nil, true, nil)
-			client.SetStandaloneSSE(enabled)
-			_, err := client.Initialize(t.Context(), nil)
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = client.Close(t.Context()) })
-
-			if enabled {
-				assert.Eventually(t, func() bool { return gets.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
-				return
-			}
-			time.Sleep(200 * time.Millisecond) //nolint:forbidigo // Absence of a GET stream can only be asserted after a real-time grace period.
-			assert.Zero(t, gets.Load())
+				synctest.Sleep(200 * time.Millisecond)
+				synctest.Wait()
+				assert.Zero(t, gets.Load())
+			})
 		})
 	}
 }

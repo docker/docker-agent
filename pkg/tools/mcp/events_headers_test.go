@@ -10,6 +10,7 @@ import (
 )
 
 func TestParseEventParamHeaderBindings(t *testing.T) {
+	t.Parallel()
 	deepUnannotated := map[string]any{"type": "string"}
 	deepValid := map[string]any{"type": "string", "x-mcp-header": "DeepLeaf"}
 	deepInvalid := map[string]any{"type": "number", "x-mcp-header": "BadDeep"}
@@ -91,6 +92,7 @@ func TestParseEventParamHeaderBindings(t *testing.T) {
 }
 
 func TestExtractEventParamHeaders(t *testing.T) {
+	t.Parallel()
 	bindings := []eventParamHeaderBinding{
 		{path: []string{"plain"}, header: "Plain", valueType: "string"},
 		{path: []string{"empty"}, header: "Empty", valueType: "string"},
@@ -143,6 +145,7 @@ func TestExtractEventParamHeaders(t *testing.T) {
 }
 
 func TestNormalizeEventArgumentsAndByteCap(t *testing.T) {
+	t.Parallel()
 	for _, invalid := range []string{`[]`, `"str"`, `{"filter":{"tenant":"a"},"filter":{}}`, `{"a":1,"a":2}`} {
 		_, err := normalizeEventArguments(json.RawMessage(invalid))
 		require.Error(t, err, invalid)

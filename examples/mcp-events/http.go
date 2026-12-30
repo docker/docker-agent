@@ -11,13 +11,18 @@ import (
 	"time"
 )
 
-func runHTTP(ctx context.Context, address string) error {
+func runHTTP(ctx context.Context, address string, tickUnit time.Duration) error {
 	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", address)
 	if err != nil {
 		return err
 	}
 	slog.InfoContext(ctx, "MCP Events demo listening", "url", fmt.Sprintf("http://%s/mcp", listener.Addr()))
-	srv := &http.Server{Handler: http.HandlerFunc(serveHTTP), ReadHeaderTimeout: 5 * time.Second}
+	srv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			serveHTTP(w, r, tickUnit)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	stopped := context.AfterFunc(ctx, func() { _ = srv.Close() })
 	defer stopped()
 	err = srv.Serve(listener)
@@ -27,7 +32,7 @@ func runHTTP(ctx context.Context, address string) error {
 	return err
 }
 
-func serveHTTP(w http.ResponseWriter, r *http.Request) {
+func serveHTTP(w http.ResponseWriter, r *http.Request, tickUnit time.Duration) {
 	started := time.Now()
 	if r.URL.Path != "/mcp" {
 		slog.Info("HTTP request rejected", "method", r.Method, "status", http.StatusNotFound)
@@ -53,7 +58,7 @@ func serveHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	s := &server{writer: w, streams: make(map[string]context.CancelFunc)}
+	s := &server{writer: w, tickUnit: tickUnit, streams: make(map[string]context.CancelFunc)}
 	if req.Method == "events/stream" {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")

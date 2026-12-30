@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"sync"
@@ -17,17 +18,20 @@ import (
 )
 
 const (
-	extension        = "io.modelcontextprotocol/events"
-	subscriptionMeta = "io.modelcontextprotocol/subscriptionId"
+	extension          = "io.modelcontextprotocol/events"
+	subscriptionMeta   = "io.modelcontextprotocol/subscriptionId"
+	maxIntervalSeconds = 60
+	maxTickUnit        = time.Duration(math.MaxInt64 / maxIntervalSeconds)
 )
 
 // A small wire-level server keeps this demo dependency-free. The official Go
 // SDK does not yet expose custom server notifications for the Events draft.
 type server struct {
-	mu      sync.Mutex
-	writer  io.Writer
-	streams map[string]context.CancelFunc
-	workers sync.WaitGroup
+	mu       sync.Mutex
+	writer   io.Writer
+	tickUnit time.Duration
+	streams  map[string]context.CancelFunc
+	workers  sync.WaitGroup
 }
 
 type request struct {
@@ -38,23 +42,27 @@ type request struct {
 
 func main() {
 	listen := flag.String("listen", "", "Serve Streamable HTTP at this address instead of stdio (e.g. 127.0.0.1:8080)")
+	tickUnit := flag.Duration("tick-unit", time.Second, "Duration of one interval_seconds unit")
 	flag.Parse()
+	if *tickUnit <= 0 || *tickUnit > maxTickUnit {
+		log.Fatalf("-tick-unit must be in (0, %s]", maxTickUnit)
+	}
 	var err error
 	if *listen != "" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		err = runHTTP(ctx, *listen)
+		err = runHTTP(ctx, *listen, *tickUnit)
 		stop()
 	} else {
-		err = run(context.Background(), os.Stdin, os.Stdout)
+		err = run(context.Background(), os.Stdin, os.Stdout, *tickUnit)
 	}
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, reader io.Reader, writer io.Writer) error {
+func run(ctx context.Context, reader io.Reader, writer io.Writer, tickUnit time.Duration) error {
 	ctx, cancel := context.WithCancel(ctx)
-	s := &server{writer: writer, streams: make(map[string]context.CancelFunc)}
+	s := &server{writer: writer, tickUnit: tickUnit, streams: make(map[string]context.CancelFunc)}
 	defer func() { cancel(); s.workers.Wait() }()
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 4096), 1024*1024)
@@ -107,7 +115,7 @@ func (s *server) handle(ctx context.Context, req request) error {
 			"name": "demo.message", "description": "A simulated external notification. Emits a finite number of messages, then closes the stream.",
 			"delivery": []string{"push"},
 			"inputSchema": map[string]any{"type": "object", "properties": map[string]any{
-				"interval_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": 60, "default": 5},
+				"interval_seconds": map[string]any{"type": "integer", "minimum": 1, "maximum": maxIntervalSeconds, "default": 5},
 				"count":            map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "default": 3},
 			}, "additionalProperties": false},
 			"payloadSchema": map[string]any{"type": "object", "properties": map[string]any{"message": map[string]any{"type": "string"}, "sequence": map[string]any{"type": "integer"}}, "required": []string{"message", "sequence"}},
@@ -121,7 +129,7 @@ func (s *server) handle(ctx context.Context, req request) error {
 			} `json:"arguments"`
 		}
 		p.Arguments.Interval, p.Arguments.Count = 5, 3
-		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name != "demo.message" || p.Arguments.Interval < 1 || p.Arguments.Interval > 60 || p.Arguments.Count < 1 || p.Arguments.Count > 100 {
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name != "demo.message" || p.Arguments.Interval < 1 || p.Arguments.Interval > maxIntervalSeconds || p.Arguments.Count < 1 || p.Arguments.Count > 100 {
 			return s.failure(req.ID, -32602, "Expected demo.message, interval_seconds 1..60, count 1..100")
 		}
 		lifetime, cancel := context.WithCancel(ctx)
@@ -179,7 +187,13 @@ func (s *server) stream(ctx context.Context, id json.RawMessage, interval, count
 	if err := s.notify("notifications/events/active", id, map[string]any{"cursor": nil, "truncated": false}); err != nil {
 		return err
 	}
-	ticker := time.NewTicker(time.Duration(interval) * time.Second)
+	tickUnit := s.tickUnit
+	if tickUnit <= 0 {
+		tickUnit = time.Second
+	} else if tickUnit > maxTickUnit {
+		tickUnit = maxTickUnit
+	}
+	ticker := time.NewTicker(time.Duration(interval) * tickUnit)
 	defer ticker.Stop()
 	heartbeat := time.NewTicker(30 * time.Second)
 	defer heartbeat.Stop()

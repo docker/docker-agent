@@ -23,6 +23,7 @@ import (
 )
 
 func TestHTTPEventSubscriptions(t *testing.T) {
+	t.Parallel()
 	for _, owned := range []bool{false, true} {
 		t.Run(fmt.Sprintf("sessionOwned=%t", owned), func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -155,6 +156,7 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 }
 
 func TestHTTPEventBody(t *testing.T) {
+	t.Parallel()
 	cancelCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	sub := &eventSubscription{wireID: "7", cancel: cancel, messages: make(chan *jsonrpc.Request, 2)}
@@ -216,6 +218,7 @@ func TestHTTPEventBody(t *testing.T) {
 }
 
 func TestHTTPEventToolsReconnectAndUniqueIDs(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -293,6 +296,7 @@ func TestHTTPEventToolsReconnectAndUniqueIDs(t *testing.T) {
 }
 
 func TestHTTPEventOversizedRequestRejected(t *testing.T) {
+	t.Parallel()
 	transport := &eventHTTPTransport{
 		base:   http.DefaultTransport,
 		events: &eventClient{subscriptions: make(map[string]*eventSubscription)},
@@ -309,6 +313,7 @@ func TestHTTPEventOversizedRequestRejected(t *testing.T) {
 }
 
 func TestEventOnlyToolsetMethodNotFoundAndCallTimeout(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -381,6 +386,7 @@ func TestEventOnlyToolsetMethodNotFoundAndCallTimeout(t *testing.T) {
 }
 
 func TestEncodeMCPHeaderName(t *testing.T) {
+	t.Parallel()
 	assert.Equal(t, "demo.message", encodeMCPHeaderName("demo.message"))
 	assert.Equal(t, "=?base64?IGRlbW8=?=", encodeMCPHeaderName(" demo"))
 	assert.Equal(t, "=?base64?ZGVtbyA=?=", encodeMCPHeaderName("demo "))
@@ -389,6 +395,7 @@ func TestEncodeMCPHeaderName(t *testing.T) {
 }
 
 func TestHTTPEventResumedGET(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -475,6 +482,7 @@ func TestHTTPEventResumedGET(t *testing.T) {
 }
 
 func TestHTTPEventErrorSanitization(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -526,6 +534,7 @@ func TestHTTPEventErrorSanitization(t *testing.T) {
 }
 
 func TestHTTPEventHeartbeatReconnectWithCursor(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -660,6 +669,7 @@ func newEventParamTestServer(
 }
 
 func TestHTTPEventDiscoveryFiltersInvalidAnnotations(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -698,6 +708,7 @@ func TestHTTPEventDiscoveryFiltersInvalidAnnotations(t *testing.T) {
 }
 
 func TestHTTPEventParamHeadersWireAndReconnect(t *testing.T) {
+	t.Parallel()
 	schema := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -826,6 +837,7 @@ func TestHTTPEventParamHeadersWireAndReconnect(t *testing.T) {
 }
 
 func TestHTTPEventHeaderMismatchRefreshAndRetry(t *testing.T) {
+	t.Parallel()
 	t.Run("initial subscribe refreshes once", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 		defer cancel()
@@ -955,6 +967,7 @@ func TestHTTPEventHeaderMismatchRefreshAndRetry(t *testing.T) {
 }
 
 func TestEventParamHeaderRetentionByteCap(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 

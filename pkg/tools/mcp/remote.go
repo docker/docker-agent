@@ -32,6 +32,7 @@ type remoteMCPClient struct {
 	unmanagedOAuthRedirectURI string
 	oauthConfig               *latest.RemoteOAuthConfig
 	allowPrivateIPs           bool
+	baseTransport             http.RoundTripper // optional override for tests
 	// standaloneSSE opts in to the streamable transport's standalone SSE GET
 	// stream. Off by default: some remote servers hang when the client opens
 	// the persistent stream (see commit 332f5928, go-sdk issue #633). Servers
@@ -358,7 +359,10 @@ func (c *remoteMCPClient) expandHeaders(ctx context.Context, headers map[string]
 }
 
 func (c *remoteMCPClient) headerTransport() http.RoundTripper {
-	base := httpclient.TransportForAllowPrivateIPs(c.allowPrivateIPs)
+	base := c.baseTransport
+	if base == nil {
+		base = httpclient.TransportForAllowPrivateIPs(c.allowPrivateIPs)
+	}
 	origin := c.url
 	if path, ok := unixSocketPath(c.url); ok {
 		t := http.DefaultTransport.(*http.Transport).Clone()
