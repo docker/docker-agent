@@ -3,6 +3,7 @@ package paths_test
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,10 +68,14 @@ func TestGetHomeDirUsesPlatformNativeHome(t *testing.T) {
 }
 
 func TestGetCacheDirDefault(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", t.TempDir())
 	t.Setenv("LocalAppData", t.TempDir())
 	t.Setenv("XDG_CACHE_HOME", "")
+	if runtime.GOOS == "plan9" {
+		t.Setenv("home", home)
+	}
 
 	cacheDir, err := os.UserCacheDir()
 	require.NoError(t, err)
@@ -83,6 +88,9 @@ func TestFallbackToTempDir(t *testing.T) {
 	t.Setenv("USERPROFILE", "")
 	t.Setenv("LocalAppData", "")
 	t.Setenv("XDG_CACHE_HOME", "")
+	if runtime.GOOS == "plan9" {
+		t.Setenv("home", "")
+	}
 
 	tempDir := os.TempDir()
 
