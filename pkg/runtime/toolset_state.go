@@ -14,27 +14,41 @@ import (
 	"github.com/docker/docker-agent/pkg/tools"
 )
 
-type hydratedExtraKey struct {
-	agent   string
-	toolset tools.Stateful
-}
-
 type sessionToolsetScope struct {
 	mu      sync.Mutex
 	refs    int
 	retired bool
-	// hydrated holds the agents whose persisted state was restored into this
+	// hydrated holds the agents whose own persisted state was restored into this
 	// live scope. Each agent is restored once, before its first holder uses
 	// it: restoring again would replace activations made since. Guarded by mu.
 	hydrated map[string]struct{}
-	// hydratedExtra tracks session-injected ExtraToolSets restored per agent into
-	// this live scope so joining callers carrying new ExtraToolSets still hydrate
-	// them for every agent even if base agents were already hydrated without extras.
+	// hydratedExtra tracks session-injected ExtraToolSets restored into this
+	// live scope so joining callers carrying new ExtraToolSets still hydrate
+	// them once at session scope without letting another agent's empty state
+	// overwrite an active restoration. Guarded by mu.
+	hydratedExtra map[tools.Stateful]struct{}
+	// extraReleasers records every StateReleaser carried via ExtraToolSets by
+	// any holder of this scope so early-exiting callers do not leak extra state
+	// when a later holder without ExtraToolSets releases the final reference.
 	// Guarded by mu.
-	hydratedExtra map[hydratedExtraKey]struct{}
+	extraReleasers map[tools.StateReleaser]struct{}
 	// saveMu serializes snapshotting and publishing toolset state so a save
 	// that snapshots earlier cannot overwrite a later one.
 	saveMu sync.Mutex
+}
+
+func (e *sessionToolsetScope) trackExtraReleasers(extra []tools.ToolSet) {
+	for _, root := range extra {
+		tools.Walk(root, func(ts tools.ToolSet) bool {
+			if rel, ok := ts.(tools.StateReleaser); ok {
+				if e.extraReleasers == nil {
+					e.extraReleasers = make(map[tools.StateReleaser]struct{})
+				}
+				e.extraReleasers[rel] = struct{}{}
+			}
+			return true
+		})
+	}
 }
 
 func toolsetStateAttributeKey(agentName, stateKey string) string {
@@ -50,6 +64,7 @@ func collectStatefulToolSets(a *agent.Agent, extras []tools.ToolSet) []tools.Sta
 
 	var result []tools.Stateful
 	seen := make(map[tools.Stateful]struct{})
+	seenKeys := make(map[string]struct{})
 	for _, root := range sets {
 		tools.Walk(root, func(ts tools.ToolSet) bool {
 			s, ok := ts.(tools.Stateful)
@@ -60,6 +75,12 @@ func collectStatefulToolSets(a *agent.Agent, extras []tools.ToolSet) []tools.Sta
 				return true
 			}
 			seen[s] = struct{}{}
+			if key := s.StateKey(); key != "" {
+				if _, keyExists := seenKeys[key]; keyExists {
+					return true
+				}
+				seenKeys[key] = struct{}{}
+			}
 			result = append(result, s)
 			return true
 		})
@@ -67,35 +88,67 @@ func collectStatefulToolSets(a *agent.Agent, extras []tools.ToolSet) []tools.Sta
 	return result
 }
 
-// restoreAgentToolsetState applies sess's saved toolset state for a to the
-// live toolsets (using extra rather than sess.ExtraToolSets so fresh store
-// reloads still restore session-injected toolsets). With rebase, toolsets that
-// implement [tools.StateRebaser] keep what they hold that a run checkpoint does
-// not own.
-func (r *LocalRuntime) restoreAgentToolsetState(ctx context.Context, sess *session.Session, a *agent.Agent, extra []tools.ToolSet, rebase bool) {
-	if sess == nil || a == nil {
-		return
-	}
-	r.restoreStatefulToolSets(ctx, sess, a, collectStatefulToolSets(a, extra), rebase)
-}
-
 func (r *LocalRuntime) restoreStatefulToolSets(ctx context.Context, sess *session.Session, a *agent.Agent, statefuls []tools.Stateful, rebase bool) {
 	if sess == nil || a == nil || len(statefuls) == 0 {
 		return
 	}
 
-	scopedCtx := tools.WithStateScope(ctx, sess.ID)
 	attrs := sess.AttributesSnapshot()
 	for _, s := range statefuls {
 		key := toolsetStateAttributeKey(a.Name(), s.StateKey())
-		restore := s.RestoreState
-		if rebaser, ok := s.(tools.StateRebaser); ok && rebase {
-			restore = rebaser.RebaseState
+		r.restoreOneStateful(ctx, sess.ID, a.Name(), s, attrs[key], rebase)
+	}
+}
+
+func (r *LocalRuntime) restoreOneStateful(ctx context.Context, sessID, agentName string, s tools.Stateful, payload string, rebase bool) {
+	scopedCtx := tools.WithStateScope(ctx, sessID)
+	restore := s.RestoreState
+	if rebaser, ok := s.(tools.StateRebaser); ok && rebase {
+		restore = rebaser.RebaseState
+	}
+	if err := restore(scopedCtx, payload); err != nil {
+		slog.WarnContext(ctx, "Failed to restore toolset state",
+			"session_id", sessID, "agent", agentName, "toolset", s.StateKey(), "error", err)
+	}
+}
+
+func (r *LocalRuntime) extraStatefulPayload(sess *session.Session, attrs map[string]string, agents []*agent.Agent, stateKey string) (string, string) {
+	preferred := r.streamStartAgentName(sess)
+	if preferred != "" {
+		if val := attrs[toolsetStateAttributeKey(preferred, stateKey)]; val != "" {
+			return preferred, val
 		}
-		if err := restore(scopedCtx, attrs[key]); err != nil {
-			slog.WarnContext(ctx, "Failed to restore toolset state",
-				"session_id", sess.ID, "agent", a.Name(), "toolset", s.StateKey(), "error", err)
+	}
+	for _, a := range agents {
+		if a == nil {
+			continue
 		}
+		if val := attrs[toolsetStateAttributeKey(a.Name(), stateKey)]; val != "" {
+			return a.Name(), val
+		}
+	}
+	if preferred != "" {
+		return preferred, ""
+	}
+	for _, a := range agents {
+		if a != nil {
+			return a.Name(), ""
+		}
+	}
+	return "", ""
+}
+
+// restoreExtraToolSets restores session-scoped ExtraToolSets once per toolset
+// instead of once per agent so an empty attribute map for a sibling agent
+// cannot overwrite another agent's persisted activation.
+func (r *LocalRuntime) restoreExtraToolSets(ctx context.Context, source *session.Session, agents []*agent.Agent, extraStatefuls []tools.Stateful, rebase bool) {
+	if source == nil || len(extraStatefuls) == 0 {
+		return
+	}
+	attrs := source.AttributesSnapshot()
+	for _, s := range extraStatefuls {
+		owner, payload := r.extraStatefulPayload(source, attrs, agents, s.StateKey())
+		r.restoreOneStateful(ctx, source.ID, owner, s, payload, rebase)
 	}
 }
 
@@ -406,48 +459,50 @@ func (r *LocalRuntime) hydrationSource(sess, fresh *session.Session) *session.Se
 // non-resumed hydration), fresh is authoritative over a potentially stale
 // caller sess. entry.mu must be held.
 func (r *LocalRuntime) hydrateLocked(ctx context.Context, entry *sessionToolsetScope, sess, fresh *session.Session, agents []*agent.Agent, continuing bool) {
-	extraStatefuls := collectStatefulToolSets(nil, sess.ExtraToolSets)
+	source := sess
+	if !continuing {
+		source = r.hydrationSource(sess, fresh)
+	}
 	for _, a := range agents {
 		if a == nil {
 			continue
 		}
-		_, hydrated := entry.hydrated[a.Name()]
-		source := sess
-		if !continuing {
-			source = r.hydrationSource(sess, fresh)
-		}
-		if hydrated && !continuing {
-			var missing []tools.Stateful
-			for _, s := range extraStatefuls {
-				if _, ok := entry.hydratedExtra[hydratedExtraKey{agent: a.Name(), toolset: s}]; !ok {
-					missing = append(missing, s)
-				}
-			}
-			if len(missing) > 0 {
-				r.restoreStatefulToolSets(ctx, source, a, missing, false)
-				if entry.hydratedExtra == nil {
-					entry.hydratedExtra = make(map[hydratedExtraKey]struct{}, len(missing))
-				}
-				for _, s := range missing {
-					entry.hydratedExtra[hydratedExtraKey{agent: a.Name(), toolset: s}] = struct{}{}
-				}
-			}
+		if _, hydrated := entry.hydrated[a.Name()]; hydrated && !continuing {
 			continue
 		}
 		// Rebasing a scope that holds nothing restores; one that holds a
 		// shared toolset's state for another agent keeps its slash-command part.
-		r.restoreAgentToolsetState(ctx, source, a, sess.ExtraToolSets, continuing)
+		r.restoreStatefulToolSets(ctx, source, a, collectStatefulToolSets(a, nil), continuing)
 		if entry.hydrated == nil {
 			entry.hydrated = make(map[string]struct{})
 		}
 		entry.hydrated[a.Name()] = struct{}{}
-		if len(extraStatefuls) > 0 {
-			if entry.hydratedExtra == nil {
-				entry.hydratedExtra = make(map[hydratedExtraKey]struct{}, len(extraStatefuls))
+	}
+	extraStatefuls := collectStatefulToolSets(nil, sess.ExtraToolSets)
+	if len(extraStatefuls) == 0 {
+		return
+	}
+	var toRestore []tools.Stateful
+	if continuing {
+		toRestore = extraStatefuls
+	} else {
+		for _, s := range extraStatefuls {
+			if _, ok := entry.hydratedExtra[s]; !ok {
+				toRestore = append(toRestore, s)
 			}
-			for _, s := range extraStatefuls {
-				entry.hydratedExtra[hydratedExtraKey{agent: a.Name(), toolset: s}] = struct{}{}
-			}
+		}
+	}
+	if len(toRestore) > 0 {
+		teamAgents := r.teamAgents()
+		if len(teamAgents) == 0 {
+			teamAgents = agents
+		}
+		r.restoreExtraToolSets(ctx, source, teamAgents, toRestore, continuing)
+		if entry.hydratedExtra == nil {
+			entry.hydratedExtra = make(map[tools.Stateful]struct{}, len(toRestore))
+		}
+		for _, s := range toRestore {
+			entry.hydratedExtra[s] = struct{}{}
 		}
 	}
 }
@@ -462,24 +517,19 @@ func hasStatefulToolSet(agents []*agent.Agent, extra []tools.ToolSet) bool {
 }
 
 func (r *LocalRuntime) hasUnhydratedStatefulAgent(entry *sessionToolsetScope, sess *session.Session, agents []*agent.Agent) bool {
-	var extraStatefuls []tools.Stateful
-	if len(sess.ExtraToolSets) > 0 {
-		extraStatefuls = collectStatefulToolSets(nil, sess.ExtraToolSets)
-	}
 	for _, a := range agents {
 		if a == nil {
 			continue
 		}
-		if _, hydrated := entry.hydrated[a.Name()]; hydrated {
-			for _, s := range extraStatefuls {
-				if _, ok := entry.hydratedExtra[hydratedExtraKey{agent: a.Name(), toolset: s}]; !ok {
-					return true
-				}
-			}
-			continue
-		}
-		if len(collectStatefulToolSets(a, sess.ExtraToolSets)) > 0 {
+		if _, hydrated := entry.hydrated[a.Name()]; !hydrated && len(collectStatefulToolSets(a, nil)) > 0 {
 			return true
+		}
+	}
+	if len(sess.ExtraToolSets) > 0 {
+		for _, s := range collectStatefulToolSets(nil, sess.ExtraToolSets) {
+			if _, ok := entry.hydratedExtra[s]; !ok {
+				return true
+			}
 		}
 	}
 	return false
@@ -546,7 +596,9 @@ func (r *LocalRuntime) hydrateSessionAgent(ctx context.Context, sess *session.Se
 				fresh = r.freshHydrationSession(ctx, sess, agents, false)
 				continue
 			}
-			r.restoreAgentToolsetState(ctx, r.hydrationSource(sess, fresh), a, sess.ExtraToolSets, false)
+			src := r.hydrationSource(sess, fresh)
+			r.restoreStatefulToolSets(ctx, src, a, collectStatefulToolSets(a, nil), false)
+			r.restoreExtraToolSets(ctx, src, r.teamAgents(), collectStatefulToolSets(nil, sess.ExtraToolSets), false)
 			return
 		}
 		entry.mu.Lock()
@@ -636,6 +688,7 @@ func (r *LocalRuntime) acquireSessionToolsetScope(ctx context.Context, sess *ses
 			continue
 		}
 		entry.refs++
+		entry.trackExtraReleasers(sess.ExtraToolSets)
 		r.hydrateLocked(tools.WithStateScope(ctx, sessID), entry, sess, fresh, agents, continuing)
 		entry.mu.Unlock()
 		return fresh, seq
@@ -665,7 +718,7 @@ func (r *LocalRuntime) releaseSessionToolsetScope(ctx context.Context, sess *ses
 		return
 	}
 
-	r.releaseToolsetStateAcrossTeam(tools.WithStateScope(ctx, sessID), sess)
+	r.releaseToolsetStateAcrossTeam(tools.WithStateScope(ctx, sessID), sess, entry.extraReleasers)
 	entry.retired = true
 	r.retireSessionToolsetScope(sessID, entry)
 }
@@ -678,23 +731,24 @@ func (r *LocalRuntime) retireSessionToolsetScope(sessID string, entry *sessionTo
 	}
 }
 
-func (r *LocalRuntime) releaseToolsetStateAcrossTeam(scopedCtx context.Context, sess *session.Session) {
+func (r *LocalRuntime) releaseToolsetStateAcrossTeam(scopedCtx context.Context, sess *session.Session, extraReleasers map[tools.StateReleaser]struct{}) {
 	if tools.StateScope(scopedCtx) == "" {
 		return
 	}
 	seen := make(map[tools.StateReleaser]struct{})
+	release := func(rel tools.StateReleaser) {
+		if _, exists := seen[rel]; exists {
+			return
+		}
+		seen[rel] = struct{}{}
+		rel.ReleaseState(scopedCtx)
+	}
 	releaseList := func(sets []tools.ToolSet) {
 		for _, root := range sets {
 			tools.Walk(root, func(ts tools.ToolSet) bool {
-				rel, ok := ts.(tools.StateReleaser)
-				if !ok {
-					return true
+				if rel, ok := ts.(tools.StateReleaser); ok {
+					release(rel)
 				}
-				if _, exists := seen[rel]; exists {
-					return true
-				}
-				seen[rel] = struct{}{}
-				rel.ReleaseState(scopedCtx)
 				return true
 			})
 		}
@@ -705,6 +759,9 @@ func (r *LocalRuntime) releaseToolsetStateAcrossTeam(scopedCtx context.Context, 
 				releaseList(a.ToolSets())
 			}
 		}
+	}
+	for rel := range extraReleasers {
+		release(rel)
 	}
 	if sess != nil {
 		releaseList(sess.ExtraToolSets)
@@ -718,13 +775,11 @@ func (r *LocalRuntime) RestoreSessionToolsetState(ctx context.Context, sess *ses
 		return
 	}
 	scopedCtx := tools.WithStateScope(ctx, sess.ID)
-	for _, name := range r.team.AgentNames() {
-		a, err := r.team.Agent(name)
-		if err != nil || a == nil {
-			continue
-		}
-		r.restoreAgentToolsetState(scopedCtx, sess, a, sess.ExtraToolSets, false)
+	agents := r.teamAgents()
+	for _, a := range agents {
+		r.restoreStatefulToolSets(scopedCtx, sess, a, collectStatefulToolSets(a, nil), false)
 	}
+	r.restoreExtraToolSets(scopedCtx, sess, agents, collectStatefulToolSets(nil, sess.ExtraToolSets), false)
 }
 
 // mergeScopes numbers the throwaway scopes of mergeStoredToolsetState, so two

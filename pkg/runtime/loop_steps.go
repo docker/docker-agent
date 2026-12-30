@@ -67,6 +67,7 @@ func (r *LocalRuntime) newStreamRun(ctx context.Context, sess *session.Session, 
 	sink := streamDisplaySink{next: &channelSink{ch: events}, id: streamID}
 	ctx = context.WithValue(ctx, scratchpadRootKey{}, liveEntry.treeRootID)
 	ctx = tools.WithStateScope(ctx, sess.ID)
+	ctx = tools.WithoutStateCallID(ctx)
 
 	// Seed the cagent session ID at the run-loop boundary so any
 	// gateway-bound HTTP call originating from this loop can correlate

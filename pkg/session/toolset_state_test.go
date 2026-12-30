@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -284,4 +285,173 @@ func TestPreserveStoreMetadataFrom_PriorSafetyPolicyAndTurnUpdate(t *testing.T) 
 			assert.True(t, loaded.ToolsApproved)
 		})
 	}
+}
+
+func TestClearDirtyStateUpTo_PreservesPostSnapshotMutations(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	sqlStore, err := newSQLiteStoreForTest(t, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlStore.(*SQLiteSessionStore).Close()) })
+
+	stores := []struct {
+		name  string
+		store Store
+	}{
+		{name: "in-memory", store: NewInMemorySessionStore()},
+		{name: "sqlite", store: sqlStore},
+	}
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sess := New(WithUserMessage("hi"))
+			require.NoError(t, tc.store.AddSession(ctx, sess))
+
+			sess.SetAttribute("k1", "v1")
+			sess.SetSafetyPolicy(SafetyPolicyStrict)
+
+			updater, ok := tc.store.(turnSessionGenUpdater)
+			require.True(t, ok)
+			snapGen, didSaveToolset, err := updater.updateTurnSession(ctx, sess, false, false)
+			require.NoError(t, err)
+
+			// Simulate concurrent host/turn mutations landing after snapshotting
+			// and before clearDirtyStateUpTo runs.
+			sess.SetAttribute("k1", "v1-updated")
+			sess.SetAttribute("k2", "v2")
+			sess.SetPermissions(&PermissionsConfig{Allow: []string{"bash"}})
+
+			sess.clearDirtyStateUpTo(snapGen, didSaveToolset)
+
+			// Post-snapshot dirty markers remain intact, while SafetyPolicy (at snapGen) cleared.
+			_, hasK1 := sess.dirtyAttrs["k1"]
+			_, hasK2 := sess.dirtyAttrs["k2"]
+			assert.True(t, hasK1, "re-dirtied attribute k1 after snapshot must stay dirty")
+			assert.True(t, hasK2, "new attribute k2 after snapshot must stay dirty")
+			assert.Equal(t, dirtyPermissions, sess.dirtyFields, "only post-snapshot dirty fields must stay dirty")
+
+			// A store merge onto sess picks up the store's newer SafetyPolicy (cleared
+			// at snapGen) while keeping k1-updated, k2, and Permissions (post-snapshot dirty).
+			freshStore, err := tc.store.GetSession(ctx, sess.ID)
+			require.NoError(t, err)
+			freshStore.SetSafetyPolicy(SafetyPolicyAutonomous)
+
+			sess.PreserveStoreMetadataFrom(freshStore)
+			assert.Equal(t, "v1-updated", sess.AttributesSnapshot()["k1"])
+			assert.Equal(t, "v2", sess.AttributesSnapshot()["k2"])
+			assert.Equal(t, []string{"bash"}, sess.ClonePermissions().Allow)
+			assert.Equal(t, SafetyPolicyAutonomous, sess.GetSafetyPolicy())
+
+			// Race smoke check for concurrent UpdateTurnMetadata and mutations.
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				for range 20 {
+					_ = UpdateTurnMetadata(ctx, tc.store, sess, false)
+				}
+			})
+			wg.Go(func() {
+				for range 20 {
+					sess.SetAttribute("race_attr", "v")
+				}
+			})
+			wg.Wait()
+		})
+	}
+}
+
+func TestRollbackTurnMetadata_ResetsDiscardedStepState(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	sqlStore, err := newSQLiteStoreForTest(t, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlStore.(*SQLiteSessionStore).Close()) })
+
+	stores := []struct {
+		name  string
+		store Store
+	}{
+		{name: "in-memory", store: NewInMemorySessionStore()},
+		{name: "sqlite", store: sqlStore},
+	}
+
+	for _, tc := range stores {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			stored := New(WithUserMessage("hi"))
+			stored.SetAttribute("host.note", "keep-me")
+			stored.ClearDirtyState()
+			stored.SetUsage(120, 45)
+			stored.Cost = 0.25
+			stored.PrepareInstructionContext([]InstructionSource{{Key: "core/agents", Content: "step-2 instructions", Available: true}})
+			require.NoError(t, tc.store.AddSession(ctx, stored))
+			require.NoError(t, tc.store.SetSessionStarred(ctx, stored.ID, true))
+
+			// Checkpoint-restored session had lower usage, zero cost, and nil InstructionContext.
+			rolledBack := New(WithUserMessage("hi"))
+			rolledBack.ID = stored.ID
+			rolledBack.Origin = stored.Origin
+			rolledBack.SetUsage(10, 5)
+			rolledBack.Cost = 0
+			rolledBack.InstructionContext = nil
+			rolledBack.SetToolsetState("root", "deferred", `[{"name":"kept"}]`)
+
+			require.NoError(t, RollbackTurnMetadata(ctx, tc.store, rolledBack, true))
+
+			reloaded, err := tc.store.GetSession(ctx, stored.ID)
+			require.NoError(t, err)
+			assert.True(t, reloaded.Starred, "rollback must preserve Starred")
+			assert.Equal(t, "keep-me", reloaded.AttributesSnapshot()["host.note"], "rollback must preserve host attributes")
+			inTok, outTok := reloaded.Usage()
+			assert.Equal(t, int64(10), inTok)
+			assert.Equal(t, int64(5), outTok)
+			assert.InDelta(t, 0.0, reloaded.Cost, 1e-9)
+			assert.Nil(t, reloaded.InstructionContext, "rollback must clear step-2 InstructionContext when checkpoint had nil")
+			assert.JSONEq(t, `[{"name":"kept"}]`, reloaded.AttributesSnapshot()[ToolsetAttributeKey("root", "deferred")])
+		})
+	}
+}
+
+func TestUpdateTurnMetadata_PreservesAttachedFileAdditionAndDirtyToolset(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	mem := NewInMemorySessionStore()
+	base := New(WithUserMessage("hi"))
+	require.NoError(t, mem.AddSession(ctx, base))
+
+	stale := base.Clone()
+	stale.ClearDirtyState()
+	stale.AddAttachedFile("/tmp/report.txt")
+	require.NoError(t, UpdateTurnMetadata(ctx, mem, stale, false))
+
+	reloadedMem, err := mem.GetSession(ctx, base.ID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"/tmp/report.txt"}, reloadedMem.AttachedFilesSnapshot(),
+		"AddAttachedFile must mark dirtyAttachedFiles so InMemory UpdateTurnSession persists it")
+
+	dbPath := filepath.Join(t.TempDir(), "sessions.db")
+	sqlStore, err := newSQLiteStoreForTest(t, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlStore.(*SQLiteSessionStore).Close()) })
+
+	sess := New(WithUserMessage("hi"))
+	require.NoError(t, sqlStore.AddSession(ctx, sess))
+	sess.ClearDirtyState()
+
+	sess.SetToolsetState("root", "deferred", `[{"name":"activated_tool"}]`)
+	require.NoError(t, UpdateTurnMetadata(ctx, sqlStore, sess, false))
+	assert.True(t, sess.hasDirtyToolset(), "UpdateTurnMetadata(..., saveToolset=false) must not clear dirtyToolset")
+
+	runs := sqlStore.(RunStore)
+	require.NoError(t, runs.BeginRun(ctx, sess, nil, []byte(`{"version":1,"phase":"starting"}`)))
+	assert.False(t, sess.hasDirtyToolset(), "BeginRun must persist and clear dirtyToolset")
+
+	reloadedSQL, err := sqlStore.GetSession(ctx, sess.ID)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"name":"activated_tool"}]`, reloadedSQL.AttributesSnapshot()[ToolsetAttributeKey("root", "deferred")])
 }

@@ -410,9 +410,14 @@ func (s *InMemorySessionStore) SetSessionStarred(_ context.Context, id string, s
 
 // UpdateTurnSession merges dirty metadata and attributes of session onto any
 // existing in-memory session without overwriting Starred or non-dirty fields.
-func (s *InMemorySessionStore) UpdateTurnSession(_ context.Context, session *Session, saveToolset bool) error {
+func (s *InMemorySessionStore) UpdateTurnSession(ctx context.Context, session *Session, saveToolset bool) error {
+	_, _, err := s.updateTurnSession(ctx, session, saveToolset, false)
+	return err
+}
+
+func (s *InMemorySessionStore) updateTurnSession(_ context.Context, session *Session, saveToolset, rollback bool) (uint64, bool, error) {
 	if session.ID == "" {
-		return ErrEmptyID
+		return 0, false, ErrEmptyID
 	}
 
 	session.mu.RLock()
@@ -420,8 +425,7 @@ func (s *InMemorySessionStore) UpdateTurnSession(_ context.Context, session *Ses
 	newSession.Evals = session.Evals
 	newSession.AttachedFiles = slices.Clone(session.AttachedFiles)
 	priorSafety := session.PriorSafetyPolicy
-	dirtyFields := session.dirtyFields
-	dirtyAttrs := maps.Clone(session.dirtyAttrs)
+	dirty := session.dirtySnapshotLocked()
 	session.mu.RUnlock()
 
 	s.titleMu.Lock()
@@ -431,7 +435,7 @@ func (s *InMemorySessionStore) UpdateTurnSession(_ context.Context, session *Ses
 	if !exists {
 		newSession.PriorSafetyPolicy = priorSafety
 		s.sessions.Store(session.ID, newSession)
-		return nil
+		return dirty.gen, true, nil
 	}
 	if existing == session {
 		// Decouple stored snapshot from live session pointer (matching
@@ -441,57 +445,64 @@ func (s *InMemorySessionStore) UpdateTurnSession(_ context.Context, session *Ses
 		decoupled := existing.storeSnapshotLocked(existing.persistenceCostLocked())
 		decoupled.Evals = existing.Evals
 		decoupled.AttachedFiles = slices.Clone(existing.AttachedFiles)
-		decoupled.PriorSafetyPolicy = priorSafety
 		decoupled.Messages = make([]Item, len(existing.Messages))
 		copy(decoupled.Messages, existing.Messages)
+		decoupledGen := existing.dirtyGen
 		existing.mu.RUnlock()
 		s.sessions.Store(session.ID, decoupled)
-		return nil
+		return decoupledGen, true, nil
 	}
 
 	existing.mu.Lock()
 	defer existing.mu.Unlock()
 	if existing.Origin != newSession.Origin {
-		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+		return 0, false, fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 	}
 	existing.setTitleStateLocked(mergeTitleState(existing.titleStateLocked(), newSession.titleStateLocked()))
-	existing.InputTokens = max(existing.InputTokens, newSession.InputTokens)
-	existing.OutputTokens = max(existing.OutputTokens, newSession.OutputTokens)
-	existing.Cost = max(existing.Cost, newSession.Cost)
-	if dirtyFields&dirtySafety != 0 {
+	if rollback {
+		existing.InputTokens = newSession.InputTokens
+		existing.OutputTokens = newSession.OutputTokens
+		existing.Cost = newSession.Cost
+		existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
+	} else {
+		existing.InputTokens = max(existing.InputTokens, newSession.InputTokens)
+		existing.OutputTokens = max(existing.OutputTokens, newSession.OutputTokens)
+		existing.Cost = max(existing.Cost, newSession.Cost)
+		if existing.InstructionContext == nil && newSession.InstructionContext != nil {
+			existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
+		}
+	}
+	if dirty.fields&dirtySafety != 0 {
 		existing.SafetyPolicy = newSession.SafetyPolicy
 		existing.PriorSafetyPolicy = priorSafety
 		existing.ToolsApproved = newSession.ToolsApproved
-	} else if dirtyFields&dirtyToolsApproved != 0 {
+	} else if dirty.fields&dirtyToolsApproved != 0 {
 		existing.ToolsApproved = newSession.ToolsApproved
 		if newSession.ToolsApproved && existing.SafetyPolicy == "" {
 			existing.SafetyPolicy = SafetyPolicyAutonomous
 		}
 	}
-	if dirtyFields&dirtyPermissions != 0 {
+	if dirty.fields&dirtyPermissions != 0 {
 		existing.Permissions = newSession.Permissions.Clone()
 	}
-	if dirtyFields&dirtyModels != 0 {
+	if dirty.fields&dirtyModels != 0 {
 		existing.AgentModelOverrides = cloneStringMap(newSession.AgentModelOverrides)
 		existing.CustomModelsUsed = slices.Clone(newSession.CustomModelsUsed)
 	}
-	if dirtyFields&dirtyMaxIterations != 0 {
+	if dirty.fields&dirtyMaxIterations != 0 {
 		existing.MaxIterations = newSession.MaxIterations
 	}
-	if dirtyFields&dirtyWorkingDir != 0 {
+	if dirty.fields&dirtyWorkingDir != 0 {
 		existing.WorkingDir = newSession.WorkingDir
 	}
-	if dirtyFields&dirtySendUserMessage != 0 {
+	if dirty.fields&dirtySendUserMessage != 0 {
 		existing.SendUserMessage = newSession.SendUserMessage
 	}
-	if dirtyFields&dirtyAttachedFiles != 0 {
+	if dirty.fields&dirtyAttachedFiles != 0 {
 		existing.AttachedFiles = slices.Clone(newSession.AttachedFiles)
 	}
-	if existing.InstructionContext == nil && newSession.InstructionContext != nil {
-		existing.InstructionContext = cloneInstructionContext(newSession.InstructionContext)
-	}
-	existing.Attributes = mergeTurnAttributes(existing.Attributes, newSession.Attributes, dirtyAttrs, saveToolset)
-	return nil
+	existing.Attributes = mergeTurnAttributes(existing.Attributes, newSession.Attributes, dirty.attrs, saveToolset)
+	return dirty.gen, saveToolset, nil
 }
 
 // UpdateToolsetAttributes updates only runtime-managed toolset attributes on
@@ -1466,32 +1477,43 @@ func (s *SQLiteSessionStore) updateSessionTx(ctx context.Context, tx *sql.Tx, se
 // an existing SQLite row inside a single write transaction without overwriting
 // independent columns such as starred or non-dirty host attributes.
 func (s *SQLiteSessionStore) UpdateTurnSession(ctx context.Context, session *Session, saveToolset bool) error {
+	_, _, err := s.updateTurnSession(ctx, session, saveToolset, false)
+	return err
+}
+
+func (s *SQLiteSessionStore) updateTurnSession(ctx context.Context, session *Session, saveToolset, rollback bool) (uint64, bool, error) {
 	if session.ID == "" {
-		return ErrEmptyID
+		return 0, false, ErrEmptyID
 	}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.updateTurnSessionTx(ctx, tx, session, saveToolset); err != nil {
-		return err
+	snapGen, didSaveToolset, err := s.updateTurnSessionTx(ctx, tx, session, saveToolset, false, rollback)
+	if err != nil {
+		return 0, false, err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return snapGen, didSaveToolset, nil
 }
 
-func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx, session *Session, saveToolset bool) error {
+func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx, session *Session, saveToolset, autoToolset, rollback bool) (uint64, bool, error) {
 	session.mu.RLock()
 	snapshot := session.storeSnapshotLocked(session.persistenceCostLocked())
-	dirtyFields := session.dirtyFields
-	dirtyAttrs := maps.Clone(session.dirtyAttrs)
+	dirty := session.dirtySnapshotLocked()
 	session.mu.RUnlock()
+	if autoToolset && dirty.fields&dirtyToolset != 0 {
+		saveToolset = true
+	}
 
 	fields, err := sessionPersistedFieldsOf(snapshot)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 
 	// Acquire the write lock first via ON CONFLICT DO NOTHING so concurrent
@@ -1512,48 +1534,51 @@ func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx
 		snapshot.CreatedAt.Format(time.RFC3339), snapshot.Starred, fields.PermissionsJSON, fields.AgentModelOverridesJSON,
 		fields.CustomModelsUsedJSON, false, fields.ParentID, fields.InstructionContextJSON, fields.AttributesJSON)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	inserted, err := insertRes.RowsAffected()
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if inserted > 0 {
-		return nil
+		return dirty.gen, true, nil
 	}
 
 	var storedOrigin string
 	var rawAttrs sql.NullString
 	if err := tx.QueryRowContext(ctx, "SELECT origin, attributes FROM sessions WHERE id = ?", snapshot.ID).Scan(&storedOrigin, &rawAttrs); err != nil {
-		return err
+		return 0, false, err
 	}
 	if storedOrigin != snapshot.Origin {
-		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+		return 0, false, fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 	}
 
 	existingAttrs := make(map[string]string)
 	if rawAttrs.Valid && rawAttrs.String != "" && rawAttrs.String != "{}" {
 		if err := json.Unmarshal([]byte(rawAttrs.String), &existingAttrs); err != nil {
-			return fmt.Errorf("decoding session %q attributes: %w", session.ID, err)
+			return 0, false, fmt.Errorf("decoding session %q attributes: %w", session.ID, err)
+		}
+		if existingAttrs == nil {
+			existingAttrs = make(map[string]string)
 		}
 	}
-	mergedAttrs := mergeTurnAttributes(existingAttrs, snapshot.Attributes, dirtyAttrs, saveToolset)
+	mergedAttrs := mergeTurnAttributes(existingAttrs, snapshot.Attributes, dirty.attrs, saveToolset)
 	encodedAttrs := "{}"
 	if len(mergedAttrs) > 0 {
 		bytes, err := json.Marshal(mergedAttrs)
 		if err != nil {
-			return fmt.Errorf("encoding session %q attributes: %w", session.ID, err)
+			return 0, false, fmt.Errorf("encoding session %q attributes: %w", session.ID, err)
 		}
 		encodedAttrs = string(bytes)
 	}
 
-	updateSafety := dirtyFields&dirtySafety != 0
-	updateToolsApproved := dirtyFields&(dirtyToolsApproved|dirtySafety) != 0
-	updatePermissions := dirtyFields&dirtyPermissions != 0
-	updateModels := dirtyFields&dirtyModels != 0
-	updateMaxIterations := dirtyFields&dirtyMaxIterations != 0
-	updateWorkingDir := dirtyFields&dirtyWorkingDir != 0
-	updateSendUserMessage := dirtyFields&dirtySendUserMessage != 0
+	updateSafety := dirty.fields&dirtySafety != 0
+	updateToolsApproved := dirty.fields&(dirtyToolsApproved|dirtySafety) != 0
+	updatePermissions := dirty.fields&dirtyPermissions != 0
+	updateModels := dirty.fields&dirtyModels != 0
+	updateMaxIterations := dirty.fields&dirtyMaxIterations != 0
+	updateWorkingDir := dirty.fields&dirtyWorkingDir != 0
+	updateSendUserMessage := dirty.fields&dirtySendUserMessage != 0
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE sessions SET
@@ -1574,16 +1599,16 @@ func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx
 		   title_refined = MAX(title_refined, ?),
 		   tools_approved = CASE WHEN ? THEN ? ELSE tools_approved END,
 		   safety_policy = CASE WHEN ? THEN ? WHEN ? AND ? AND safety_policy = '' THEN 'autonomous' ELSE safety_policy END,
-		   input_tokens = MAX(input_tokens, ?),
-		   output_tokens = MAX(output_tokens, ?),
-		   cost = MAX(cost, ?),
+		   input_tokens = CASE WHEN ? THEN ? ELSE MAX(input_tokens, ?) END,
+		   output_tokens = CASE WHEN ? THEN ? ELSE MAX(output_tokens, ?) END,
+		   cost = CASE WHEN ? THEN ? ELSE MAX(cost, ?) END,
 		   send_user_message = CASE WHEN ? THEN ? ELSE send_user_message END,
 		   max_iterations = CASE WHEN ? THEN ? ELSE max_iterations END,
 		   working_dir = CASE WHEN ? THEN ? ELSE working_dir END,
 		   permissions = CASE WHEN ? THEN ? ELSE permissions END,
 		   agent_model_overrides = CASE WHEN ? THEN ? ELSE agent_model_overrides END,
 		   custom_models_used = CASE WHEN ? THEN ? ELSE custom_models_used END,
-		   instruction_context = CASE WHEN COALESCE(instruction_context, '') = '' THEN ? ELSE instruction_context END,
+		   instruction_context = CASE WHEN ? OR COALESCE(instruction_context, '') = '' THEN ? ELSE instruction_context END,
 		   attributes = ?
 		 WHERE id = ? AND origin = ?`,
 		string(snapshot.titleSource), string(snapshot.titleSource), snapshot.Title, snapshot.titleVersion, snapshot.titleVersion, snapshot.Title, snapshot.Title,
@@ -1592,28 +1617,30 @@ func (s *SQLiteSessionStore) updateTurnSessionTx(ctx context.Context, tx *sql.Tx
 		updateToolsApproved, snapshot.ToolsApproved,
 		updateSafety, string(snapshot.SafetyPolicy),
 		!updateSafety && updateToolsApproved, snapshot.ToolsApproved,
-		snapshot.InputTokens, snapshot.OutputTokens, snapshot.Cost,
+		rollback, snapshot.InputTokens, snapshot.InputTokens,
+		rollback, snapshot.OutputTokens, snapshot.OutputTokens,
+		rollback, snapshot.Cost, snapshot.Cost,
 		updateSendUserMessage, snapshot.SendUserMessage,
 		updateMaxIterations, snapshot.MaxIterations,
 		updateWorkingDir, snapshot.WorkingDir,
 		updatePermissions, fields.PermissionsJSON,
 		updateModels, fields.AgentModelOverridesJSON,
 		updateModels, fields.CustomModelsUsedJSON,
-		fields.InstructionContextJSON,
+		rollback, fields.InstructionContextJSON,
 		encodedAttrs,
 		snapshot.ID, snapshot.Origin,
 	)
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	rowsAffected, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return 0, false, err
 	}
 	if rowsAffected == 0 {
-		return fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
+		return 0, false, fmt.Errorf("update session %q: %w", session.ID, ErrOriginMismatch)
 	}
-	return nil
+	return dirty.gen, saveToolset, nil
 }
 
 // SetSessionStarred sets the starred status of a session.
@@ -1660,13 +1687,23 @@ func (s *SQLiteSessionStore) UpdateAgentToolsetAttributes(ctx context.Context, s
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var storedOrigin string
-	var rawAttrs sql.NullString
-	err = tx.QueryRowContext(ctx, "SELECT origin, attributes FROM sessions WHERE id = ?", sessionID).Scan(&storedOrigin, &rawAttrs)
-	if errors.Is(err, sql.ErrNoRows) {
+	// Acquire the write lock first so concurrent writers cannot race between
+	// reading origin/attributes and upgrading to a SQLite RESERVED lock.
+	lockRes, err := tx.ExecContext(ctx, "UPDATE sessions SET origin = origin WHERE id = ?", sessionID)
+	if err != nil {
+		return err
+	}
+	rowsAffected, err := lockRes.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if rowsAffected == 0 {
 		return ErrNotFound
 	}
-	if err != nil {
+
+	var storedOrigin string
+	var rawAttrs sql.NullString
+	if err := tx.QueryRowContext(ctx, "SELECT origin, attributes FROM sessions WHERE id = ?", sessionID).Scan(&storedOrigin, &rawAttrs); err != nil {
 		return err
 	}
 	if storedOrigin != origin {
@@ -1677,6 +1714,9 @@ func (s *SQLiteSessionStore) UpdateAgentToolsetAttributes(ctx context.Context, s
 	if rawAttrs.Valid && rawAttrs.String != "" && rawAttrs.String != "{}" {
 		if err := json.Unmarshal([]byte(rawAttrs.String), &merged); err != nil {
 			return fmt.Errorf("decoding session %q attributes: %w", sessionID, err)
+		}
+		if merged == nil {
+			merged = make(map[string]string)
 		}
 	}
 	for k := range merged {

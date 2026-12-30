@@ -31,9 +31,18 @@ func StateScope(ctx context.Context) string {
 // call's recorded result.
 func WithStateCallID(ctx context.Context, callID string) context.Context {
 	if callID == "" {
-		return ctx
+		return WithoutStateCallID(ctx)
 	}
 	return context.WithValue(ctx, stateCallIDKey{}, callID)
+}
+
+// WithoutStateCallID clears any inherited per-call journal correlation ID so
+// nested streams or unjournaled tool calls commit activations immediately.
+func WithoutStateCallID(ctx context.Context) context.Context {
+	if StateCallID(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, stateCallIDKey{}, "")
 }
 
 // StateCallID returns the tool call identifier bound to ctx, or "".

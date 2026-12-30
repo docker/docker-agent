@@ -92,6 +92,7 @@ type activationState struct {
 	activatedTools   map[string]tools.Tool
 	activatedBy      map[string]string
 	pendingRestore   map[string]string
+	sourceGroups     map[string]int
 	uncommittedCalls map[string]map[string]struct{}
 	// direct holds the names add_tool activated or confirmed under
 	// tools.WithDirectActivation, as a slash command does. RebaseState keeps
@@ -109,6 +110,7 @@ func newActivationState() *activationState {
 		activatedTools:   make(map[string]tools.Tool),
 		activatedBy:      make(map[string]string),
 		pendingRestore:   make(map[string]string),
+		sourceGroups:     make(map[string]int),
 		uncommittedCalls: make(map[string]map[string]struct{}),
 		direct:           make(map[string]struct{}),
 		rev:              make(map[string]uint64),
@@ -137,6 +139,10 @@ func (s *activationState) addUncommittedCall(name, callID string) {
 type persistedActivation struct {
 	Name   string `json:"name"`
 	Source string `json:"source,omitempty"`
+	// SourceGroup records the number of declarations sharing Source's base
+	// identity when greater than 1, preventing a removed declaration from
+	// silently renumbering a survivor into its saved "#N" slot.
+	SourceGroup int `json:"source_group,omitempty"`
 	// Direct marks an activation made outside a run's tool calls.
 	Direct bool `json:"direct,omitempty"`
 	// Rev tracks the binding revision across checkpoints and saved rows.
@@ -218,11 +224,19 @@ func (d *ToolSet) SnapshotState(ctx context.Context) (string, error) {
 	entries := make([]persistedActivation, 0, len(names))
 	for _, name := range names {
 		_, direct := state.direct[name]
+		sourceID := byName[name]
+		var sourceGroup int
+		if _, active := state.activatedTools[name]; active && len(state.uncommittedCalls[name]) == 0 {
+			sourceGroup = d.sourceGroupSizeLocked(sourceID)
+		} else {
+			sourceGroup = state.sourceGroups[name]
+		}
 		entries = append(entries, persistedActivation{
-			Name:   name,
-			Source: byName[name],
-			Direct: direct,
-			Rev:    state.rev[name],
+			Name:        name,
+			Source:      sourceID,
+			SourceGroup: sourceGroup,
+			Direct:      direct,
+			Rev:         state.rev[name],
 		})
 	}
 
@@ -271,6 +285,9 @@ func stateFromActivations(entries []persistedActivation) *activationState {
 			continue
 		}
 		state.pendingRestore[entry.Name] = entry.Source
+		if entry.SourceGroup > 1 {
+			state.sourceGroups[entry.Name] = entry.SourceGroup
+		}
 		if entry.Direct {
 			state.direct[entry.Name] = struct{}{}
 		}
@@ -306,6 +323,7 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 			}
 			if tool, ok := prev.activatedTools[name]; ok && len(prev.uncommittedCalls[name]) == 0 {
 				delete(next.pendingRestore, name)
+				delete(next.sourceGroups, name)
 				next.activatedTools[name] = tool
 				next.activatedBy[name] = prev.activatedBy[name]
 				next.direct[name] = struct{}{}
@@ -315,6 +333,11 @@ func (d *ToolSet) RebaseState(ctx context.Context, data string) error {
 			if source, ok := prev.pendingRestore[name]; ok {
 				if _, nextDirect := next.direct[name]; source != "" || !nextDirect {
 					next.pendingRestore[name] = source
+					if sg := prev.sourceGroups[name]; sg > 1 {
+						next.sourceGroups[name] = sg
+					} else {
+						delete(next.sourceGroups, name)
+					}
 				}
 				next.direct[name] = struct{}{}
 				next.rev[name] = max(next.rev[name], prev.rev[name])
@@ -365,23 +388,42 @@ func (d *ToolSet) reconcilePendingLocked(state *activationState) {
 			// A run's call took it up: see handleAddTool.
 			continue
 		}
-		sourceID, ok := d.restoreSourceLocked(name, sourceID)
+		sourceID, ok := d.restoreSourceLocked(name, sourceID, state.sourceGroups[name])
 		if !ok {
 			continue
 		}
 		if outcome, _ := d.activateFromLocked(state, name, sourceID); outcome != outcomeNotFound {
 			delete(state.pendingRestore, name)
+			delete(state.sourceGroups, name)
 		}
 	}
+}
+
+func (d *ToolSet) sourceGroupSizeLocked(sourceID string) int {
+	i := strings.LastIndex(sourceID, "#")
+	if i < 0 {
+		return 0
+	}
+	base := sourceID[:i]
+	count := 0
+	for _, source := range d.sources {
+		if source.base == base {
+			count++
+		}
+	}
+	if count <= 1 {
+		return 0
+	}
+	return count
 }
 
 // restoreSourceLocked returns the source a pending restore of name binds to.
 // The "#N" of sourceID says only where its source was declared among those of
 // the same identity, which a changed configuration may not keep: the name
 // binds to the one source of that identity, or to the one of them offering
-// it once all are listed. While that is unknown, or more than one offers it,
-// ok is false.
-func (d *ToolSet) restoreSourceLocked(name, sourceID string) (string, bool) {
+// it once all are listed. While that is unknown, a previously ambiguous group
+// shrank (shifting "#N" indices), or more than one offers it, ok is false.
+func (d *ToolSet) restoreSourceLocked(name, sourceID string, savedGroup int) (string, bool) {
 	i := strings.LastIndex(sourceID, "#")
 	if i < 0 {
 		return sourceID, true
@@ -392,10 +434,12 @@ func (d *ToolSet) restoreSourceLocked(name, sourceID string) (string, bool) {
 			group = append(group, source)
 		}
 	}
-	switch len(group) {
-	case 0:
+	switch {
+	case len(group) == 0:
 		return sourceID, true
-	case 1:
+	case savedGroup > 1 && len(group) < savedGroup:
+		return "", false
+	case len(group) == 1:
 		// Only one declaration remains: verify it matches the saved occurrence
 		// (same#1 removed leaving same#0 must stay pending).
 		if group[0].id != sourceID {
@@ -438,7 +482,61 @@ func (d *ToolSet) pendingRestoreCopy(ctx context.Context) map[string]string {
 	if state == nil || len(state.pendingRestore) == 0 {
 		return nil
 	}
-	return maps.Clone(state.pendingRestore)
+	var filtered map[string]string
+	for name, sourceID := range state.pendingRestore {
+		if !d.pendingCanBindLocked(name, sourceID, state.sourceGroups[name]) {
+			continue
+		}
+		if filtered == nil {
+			filtered = make(map[string]string, len(state.pendingRestore))
+		}
+		filtered[name] = sourceID
+	}
+	return filtered
+}
+
+func (d *ToolSet) pendingCanBindLocked(name, sourceID string, savedGroup int) bool {
+	if sourceID == "" {
+		return true
+	}
+	i := strings.LastIndex(sourceID, "#")
+	if i < 0 {
+		for _, source := range d.sources {
+			if source.id == sourceID && source.defers(name) {
+				return true
+			}
+		}
+		return false
+	}
+	var group []*deferredSource
+	for _, source := range d.sources {
+		if source.base == sourceID[:i] {
+			group = append(group, source)
+		}
+	}
+	switch {
+	case len(group) == 0:
+		return false
+	case savedGroup > 1 && len(group) < savedGroup:
+		return false
+	case len(group) == 1:
+		return group[0].id == sourceID && group[0].defers(name)
+	}
+	listedOffers := 0
+	anyDefers := false
+	for _, source := range group {
+		if !source.defers(name) {
+			continue
+		}
+		anyDefers = true
+		if source.listed && slices.ContainsFunc(source.snapshot, func(tool tools.Tool) bool { return tool.Name == name }) {
+			listedOffers++
+			if listedOffers > 1 {
+				return false
+			}
+		}
+	}
+	return anyDefers
 }
 
 func (d *ToolSet) AddSource(toolset tools.ToolSet, deferAll bool, toolNames []string) {
@@ -819,12 +917,14 @@ func (d *ToolSet) CommitCallState(ctx context.Context, callID string) {
 		return
 	}
 	for name, callers := range state.uncommittedCalls {
-		if _, ok := callers[callID]; ok {
-			delete(state.uncommittedCalls, name)
-			delete(state.pendingRestore, name)
-			delete(state.direct, name)
-			state.rev[name]++
+		if _, ok := callers[callID]; !ok {
+			continue
 		}
+		delete(state.uncommittedCalls, name)
+		delete(state.pendingRestore, name)
+		delete(state.sourceGroups, name)
+		delete(state.direct, name)
+		state.rev[name]++
 	}
 }
 
@@ -884,6 +984,7 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 		case callID == "":
 			if outcome != outcomeNotFound {
 				delete(state.pendingRestore, args.Name)
+				delete(state.sourceGroups, args.Name)
 			}
 			if outcome == outcomeAlreadyActive {
 				delete(state.uncommittedCalls, args.Name)
@@ -897,6 +998,7 @@ func (d *ToolSet) handleAddTool(ctx context.Context, args AddToolArgs) (*tools.T
 			state.addUncommittedCall(args.Name, callID)
 		case outcome == outcomeAlreadyActive:
 			delete(state.pendingRestore, args.Name)
+			delete(state.sourceGroups, args.Name)
 		}
 	} else if sourceID, found, ok := d.findDeferredToolLocked(args.Name, ""); ok {
 		state = d.ensureStateLocked(ctx)

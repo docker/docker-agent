@@ -1274,7 +1274,7 @@ func TestDeferredToolset_DiscardedCallKeepsTheRestoreItTookUp(t *testing.T) {
 	dt.CommitCallState(ctx, "call_3")
 	snap, err = dt.SnapshotState(ctx)
 	require.NoError(t, err)
-	assert.JSONEq(t, `[{"name":"x","source":"same#0","rev":1}]`, snap)
+	assert.JSONEq(t, `[{"name":"x","source":"same#0","source_group":2,"rev":1}]`, snap)
 }
 
 // Reversing the precedence case: a slash command saved x on source-a (direct),

@@ -191,25 +191,21 @@ func (r *DurableRuntime) giveUp(ctx context.Context, sess *session.Session, why 
 	return why
 }
 
-// endRun stores sess, which stands at its run's last finished step, and
-// drops the run's record. The record goes last: until the store holds the
-// session, the record is all that says where it stood.
-func (r *LocalRuntime) endRun(ctx context.Context, sess *session.Session) error {
-	if err := session.UpdateTurnMetadata(ctx, r.sessionStore, sess, true); err != nil {
-		return fmt.Errorf("storing session %q: %w", sess.ID, err)
-	}
-	if err := r.runs.EndRun(ctx, sess.ID); err != nil {
-		return fmt.Errorf("dropping the run record of session %q: %w", sess.ID, err)
-	}
-	return nil
-}
-
 // endRunKeepingCommands ends the run of sess, which holds the run's state as
 // its checkpoint left it, keeping what slash commands activated in the live
-// scope meanwhile.
+// scope meanwhile and rolling back token/instruction-context metadata to the
+// checkpoint values rather than letting monotonic turn guards keep discarded
+// step metadata. The record goes last: until the store holds the session, the
+// record is all that says where it stood.
 func (r *LocalRuntime) endRunKeepingCommands(ctx context.Context, sess *session.Session) error {
 	return r.storeWithLiveToolsetState(ctx, sess, true, func(bool) error {
-		return r.endRun(ctx, sess)
+		if err := session.RollbackTurnMetadata(ctx, r.sessionStore, sess, true); err != nil {
+			return fmt.Errorf("storing session %q: %w", sess.ID, err)
+		}
+		if err := r.runs.EndRun(ctx, sess.ID); err != nil {
+			return fmt.Errorf("dropping the run record of session %q: %w", sess.ID, err)
+		}
+		return nil
 	})
 }
 
@@ -277,6 +273,8 @@ type sessionState struct {
 	InstructionContext *session.InstructionContextState `json:"instruction_context,omitempty"`
 	InputTokens        int64                            `json:"input_tokens,omitempty"`
 	OutputTokens       int64                            `json:"output_tokens,omitempty"`
+	Cost               float64                          `json:"cost,omitempty"`
+	HasCost            bool                             `json:"has_cost,omitempty"`
 	SafetyPolicy       session.SafetyPolicy             `json:"safety_policy,omitempty"`
 	PriorSafetyPolicy  session.SafetyPolicy             `json:"prior_safety_policy,omitempty"`
 	Permissions        *session.PermissionsConfig       `json:"permissions,omitempty"`
@@ -305,15 +303,21 @@ func sessionStateOf(sess *session.Session) sessionState {
 		PriorSafetyPolicy:  sess.GetPriorSafetyPolicy(),
 		Permissions:        sess.ClonePermissions(),
 		Attributes:         toolsetAttributesOf(sess.AttributesSnapshot()),
+		HasCost:            true,
 		HasToolsetState:    true,
 	}
-	state.InputTokens, state.OutputTokens = sess.Usage()
+	state.InputTokens, state.OutputTokens, state.Cost = sess.TokensAndCost()
 	return state
 }
 
 func (state sessionState) restore(sess *session.Session) {
 	sess.InstructionContext = state.InstructionContext
-	sess.SetUsage(state.InputTokens, state.OutputTokens)
+	if state.HasCost {
+		sess.SetTokensAndCost(state.InputTokens, state.OutputTokens, state.Cost)
+	} else {
+		sess.SetUsage(state.InputTokens, state.OutputTokens)
+		sess.SyncCost()
+	}
 	sess.RestoreSafetyState(state.SafetyPolicy, state.PriorSafetyPolicy)
 	sess.SetPermissions(state.Permissions)
 	toolsetAttrs := toolsetAttributesOf(state.Attributes)

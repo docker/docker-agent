@@ -139,7 +139,7 @@ func (s *Session) SetToolsetState(agentName, stateKey, snapshot string) bool {
 	if encoded, err := json.Marshal(entries); err == nil {
 		s.Attributes[histKey] = string(encoded)
 	}
-	s.dirtyFields |= dirtyToolset
+	s.markDirtyFieldLocked(dirtyToolset)
 	return true
 }
 
@@ -227,7 +227,7 @@ func replaceToolsetAttributesLocked(s *Session, agentName string, attrs map[stri
 		}
 		s.Attributes[k] = v
 	}
-	s.dirtyFields |= dirtyToolset
+	s.markDirtyFieldLocked(dirtyToolset)
 }
 
 // ReplaceToolsetAttributesForAgent updates only runtime-managed toolset
@@ -328,7 +328,7 @@ func (s *Session) MergeToolsetHistoryFrom(other *Session) {
 			fromSelf int // 0 = from other, 1 = from s (authoritative on At ties)
 		}
 		seen := make(map[historyPosKey]struct{}, len(existing))
-		merged := make([]taggedEntry, 0, len(existing)+len(otherEntries))
+		merged := make([]taggedEntry, 0, len(existing))
 		for _, e := range existing {
 			seen[posOf(e)] = struct{}{}
 			merged = append(merged, taggedEntry{entry: e, fromSelf: 1})
@@ -478,23 +478,52 @@ type TurnSessionUpdater interface {
 	UpdateTurnSession(ctx context.Context, sess *Session, saveToolset bool) error
 }
 
+type turnSessionGenUpdater interface {
+	updateTurnSession(ctx context.Context, sess *Session, saveToolset, rollback bool) (uint64, bool, error)
+}
+
 // UpdateTurnMetadata persists only the turn/caller-changed fields and dirty
 // attributes of sess (preserving concurrent Starred, unrelated host attributes,
 // and stored toolset attributes when saveToolset is false) via TurnSessionUpdater
 // when implemented, falling back to store.UpdateSession, and clears dirty markers
-// on success.
+// up to the snapshotted generation on success (leaving dirtyToolset intact when
+// saveToolset is false).
 func UpdateTurnMetadata(ctx context.Context, store Store, sess *Session, saveToolset bool) error {
-	if updater, ok := store.(TurnSessionUpdater); ok {
-		if err := updater.UpdateTurnSession(ctx, sess, saveToolset); err != nil {
+	return persistTurnMetadata(ctx, store, sess, saveToolset, false)
+}
+
+// RollbackTurnMetadata persists a checkpoint-restored session via
+// turnSessionGenUpdater with rollback=true (falling back to store.UpdateSession)
+// so discarded tokens, cost, and instruction context are rolled back instead
+// of preserved by monotonic MAX/COALESCE guards, while keeping Starred and
+// untouched host attributes intact.
+func RollbackTurnMetadata(ctx context.Context, store Store, sess *Session, saveToolset bool) error {
+	return persistTurnMetadata(ctx, store, sess, saveToolset, true)
+}
+
+func persistTurnMetadata(ctx context.Context, store Store, sess *Session, saveToolset, rollback bool) error {
+	if updater, ok := store.(turnSessionGenUpdater); ok {
+		snapGen, didSaveToolset, err := updater.updateTurnSession(ctx, sess, saveToolset, rollback)
+		if err != nil {
 			return err
 		}
-		sess.ClearDirtyState()
+		sess.clearDirtyStateUpTo(snapGen, didSaveToolset)
 		return nil
+	}
+	snapGen := sess.dirtyGeneration()
+	if !rollback {
+		if updater, ok := store.(TurnSessionUpdater); ok {
+			if err := updater.UpdateTurnSession(ctx, sess, saveToolset); err != nil {
+				return err
+			}
+			sess.clearDirtyStateUpTo(snapGen, saveToolset)
+			return nil
+		}
 	}
 	if err := store.UpdateSession(ctx, sess); err != nil {
 		return err
 	}
-	sess.ClearDirtyState()
+	sess.clearDirtyStateUpTo(snapGen, true)
 	return nil
 }
 
@@ -508,7 +537,7 @@ func (s *Session) hasDirtyToolset() bool {
 }
 
 func mergeTurnAttributes(existing, caller map[string]string, dirtyAttrs map[string]struct{}, saveToolset bool) map[string]string {
-	merged := make(map[string]string, len(existing)+len(dirtyAttrs))
+	merged := make(map[string]string, len(existing))
 	for k, v := range existing {
 		if saveToolset && IsToolsetAttributeKey(k) {
 			continue

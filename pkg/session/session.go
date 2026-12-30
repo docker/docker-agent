@@ -402,11 +402,14 @@ type Session struct {
 	allowAgentHandoffs bool
 	handoffAgent       string
 
-	// dirtyAttrs and dirtyFields record caller-mutated metadata written on this
-	// Session in memory so PreserveStoreMetadataFrom keeps caller turn state
-	// (e.g. ag-ui.batches, narrowed SafetyPolicy, limits) while preserving store updates.
-	dirtyAttrs  map[string]struct{}
-	dirtyFields dirtyField
+	// dirtyGen, dirtyAttrs, dirtyFields, and dirtyFieldGens record caller-mutated
+	// metadata written on this Session in memory with per-mutation generation
+	// stamps so PreserveStoreMetadataFrom keeps caller turn state while
+	// UpdateTurnMetadata/BeginRun only clear markers up to the persisted snapshot.
+	dirtyGen       uint64
+	dirtyAttrs     map[string]uint64
+	dirtyFields    dirtyField
+	dirtyFieldGens [dirtyFieldBitCount]uint64
 
 	// Hook-routed conversations switch agents per session, never through the
 	// shared runtime agent, so the shared entry agent survives every request.
@@ -1449,6 +1452,7 @@ func (s *Session) AddAttachedFile(absPath string) {
 		return
 	}
 	s.AttachedFiles = append(s.AttachedFiles, absPath)
+	s.markDirtyFieldLocked(dirtyAttachedFiles)
 }
 
 // RemoveAttachedFile removes absPath from the session's attached files and
@@ -1463,7 +1467,7 @@ func (s *Session) RemoveAttachedFile(absPath string) bool {
 		return false
 	}
 	s.AttachedFiles = slices.Delete(s.AttachedFiles, i, i+1)
-	s.dirtyFields |= dirtyAttachedFiles
+	s.markDirtyFieldLocked(dirtyAttachedFiles)
 	return true
 }
 
@@ -1496,6 +1500,46 @@ const (
 	dirtyAttachedFiles
 )
 
+const dirtyFieldBitCount = 9
+
+type dirtySnapshot struct {
+	gen    uint64
+	fields dirtyField
+	attrs  map[string]struct{}
+}
+
+// DirtyMarker captures a Session's dirty-field tracking before an optimistic
+// in-memory mutation so rollback on persistence failure can restore only the
+// mutated fields without clobbering concurrent mutations or resurrecting cleared bits.
+type DirtyMarker struct {
+	fields dirtyField
+}
+
+// CaptureDirtyState snapshots the Session's current dirty field markers.
+func (s *Session) CaptureDirtyState() DirtyMarker {
+	if s == nil {
+		return DirtyMarker{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return DirtyMarker{
+		fields: s.dirtyFields,
+	}
+}
+
+func (s *Session) restoreFieldDirtyMaskLocked(m DirtyMarker, mask dirtyField) {
+	for i := range dirtyFieldBitCount {
+		bit := dirtyField(1 << i)
+		if mask&bit == 0 {
+			continue
+		}
+		if m.fields&bit == 0 {
+			s.dirtyFields &^= bit
+			s.dirtyFieldGens[i] = 0
+		}
+	}
+}
+
 // ClearDirtyState resets dirty-attribute and dirty-field markers after
 // persisting sess to a store so subsequent reused-session runs pick up fresh store state.
 func (s *Session) ClearDirtyState() {
@@ -1506,13 +1550,86 @@ func (s *Session) ClearDirtyState() {
 	defer s.mu.Unlock()
 	s.dirtyAttrs = nil
 	s.dirtyFields = 0
+	s.dirtyFieldGens = [dirtyFieldBitCount]uint64{}
+}
+
+// clearDirtyStateUpTo clears dirty-attribute and dirty-field markers whose
+// recording generation is at or before maxGen, preserving concurrent mutations
+// applied after a persistence snapshot was captured and keeping dirtyToolset
+// intact when savedToolset is false.
+func (s *Session) clearDirtyStateUpTo(maxGen uint64, savedToolset bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for k, gen := range s.dirtyAttrs {
+		if !savedToolset && IsToolsetAttributeKey(k) {
+			continue
+		}
+		if gen <= maxGen {
+			delete(s.dirtyAttrs, k)
+		}
+	}
+	if len(s.dirtyAttrs) == 0 {
+		s.dirtyAttrs = nil
+	}
+	for i := range dirtyFieldBitCount {
+		bit := dirtyField(1 << i)
+		if bit == dirtyToolset && !savedToolset {
+			continue
+		}
+		if s.dirtyFields&bit != 0 && s.dirtyFieldGens[i] <= maxGen {
+			s.dirtyFields &^= bit
+			s.dirtyFieldGens[i] = 0
+		}
+	}
+}
+
+func (s *Session) dirtyGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.dirtyGen
+}
+
+func (s *Session) dirtySnapshotLocked() dirtySnapshot {
+	var attrs map[string]struct{}
+	if len(s.dirtyAttrs) > 0 {
+		attrs = make(map[string]struct{}, len(s.dirtyAttrs))
+		for k := range s.dirtyAttrs {
+			attrs[k] = struct{}{}
+		}
+	}
+	return dirtySnapshot{
+		gen:    s.dirtyGen,
+		fields: s.dirtyFields,
+		attrs:  attrs,
+	}
+}
+
+func (s *Session) markDirtyFieldLocked(mask dirtyField) {
+	if mask == 0 {
+		return
+	}
+	s.dirtyGen++
+	gen := s.dirtyGen
+	s.dirtyFields |= mask
+	for i := range dirtyFieldBitCount {
+		if mask&(1<<i) != 0 {
+			s.dirtyFieldGens[i] = gen
+		}
+	}
 }
 
 func (s *Session) markDirtyAttrLocked(key string) {
+	s.dirtyGen++
 	if s.dirtyAttrs == nil {
-		s.dirtyAttrs = make(map[string]struct{})
+		s.dirtyAttrs = make(map[string]uint64)
 	}
-	s.dirtyAttrs[key] = struct{}{}
+	s.dirtyAttrs[key] = s.dirtyGen
 }
 
 // SetAttribute sets a session attribute. Empty keys are ignored because they
@@ -1598,7 +1715,7 @@ func WithMaxIterations(maxIterations int) Opt {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.MaxIterations = maxIterations
-		s.dirtyFields |= dirtyMaxIterations
+		s.markDirtyFieldLocked(dirtyMaxIterations)
 	}
 }
 
@@ -1647,7 +1764,7 @@ func WithAgentLimits(a *agent.Agent) Opt {
 		s.MaxConsecutiveToolCalls = a.MaxConsecutiveToolCalls()
 		s.MaxOldToolCallTokens = a.MaxOldToolCallTokens()
 		s.MaxToolResultTokens = a.MaxToolResultTokens()
-		s.dirtyFields |= dirtyMaxIterations
+		s.markDirtyFieldLocked(dirtyMaxIterations)
 	}
 }
 
@@ -1662,7 +1779,7 @@ func WithWorkingDir(workingDir string) Opt {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.WorkingDir = workingDir
-		s.dirtyFields |= dirtyWorkingDir
+		s.markDirtyFieldLocked(dirtyWorkingDir)
 	}
 }
 
@@ -1689,11 +1806,12 @@ func WithToolsApproved(toolsApproved bool) Opt {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.ToolsApproved = toolsApproved
-		s.dirtyFields |= dirtyToolsApproved
+		mask := dirtyToolsApproved
 		if toolsApproved && s.SafetyPolicy == "" {
 			s.SafetyPolicy = SafetyPolicyAutonomous
-			s.dirtyFields |= dirtySafety
+			mask |= dirtySafety
 		}
+		s.markDirtyFieldLocked(mask)
 	}
 }
 
@@ -1713,7 +1831,7 @@ func WithSafetyPolicy(policy SafetyPolicy) Opt {
 		defer s.mu.Unlock()
 		s.SafetyPolicy = policy
 		s.ToolsApproved = policy == SafetyPolicyAutonomous
-		s.dirtyFields |= dirtySafety | dirtyToolsApproved
+		s.markDirtyFieldLocked(dirtySafety | dirtyToolsApproved)
 	}
 }
 
@@ -1748,7 +1866,7 @@ func WithSendUserMessage(sendUserMessage bool) Opt {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.SendUserMessage = sendUserMessage
-		s.dirtyFields |= dirtySendUserMessage
+		s.markDirtyFieldLocked(dirtySendUserMessage)
 	}
 }
 
@@ -1757,7 +1875,7 @@ func WithPermissions(perms *PermissionsConfig) Opt {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.Permissions = perms.Clone()
-		s.dirtyFields |= dirtyPermissions
+		s.markDirtyFieldLocked(dirtyPermissions)
 	}
 }
 
@@ -2175,7 +2293,19 @@ func (s *Session) AgentModelOverride(agentName string) (string, bool) {
 func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dirtyFields |= dirtyModels
+	s.markDirtyFieldLocked(dirtyModels)
+	s.setAgentModelOverrideLocked(agentName, modelRef)
+}
+
+// SyncCommittedAgentModelOverride mirrors an override already committed to the
+// session store onto s without marking dirtyModels or disturbing other dirty state.
+func (s *Session) SyncCommittedAgentModelOverride(agentName, modelRef string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setAgentModelOverrideLocked(agentName, modelRef)
+}
+
+func (s *Session) setAgentModelOverrideLocked(agentName, modelRef string) {
 	if modelRef == "" {
 		delete(s.AgentModelOverrides, agentName)
 		return
@@ -2193,9 +2323,19 @@ func (s *Session) SetAgentModelOverride(agentName, modelRef string) {
 func (s *Session) ReplaceModelState(overrides map[string]string, customModels []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dirtyFields |= dirtyModels
+	s.markDirtyFieldLocked(dirtyModels)
 	s.AgentModelOverrides = cloneStringMap(overrides)
 	s.CustomModelsUsed = slices.Clone(customModels)
+}
+
+// RollbackModelState reverts model state to overrides/customModels while
+// restoring only dirtyModels dirtiness captured before the optimistic mutation.
+func (s *Session) RollbackModelState(overrides map[string]string, customModels []string, before DirtyMarker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.AgentModelOverrides = cloneStringMap(overrides)
+	s.CustomModelsUsed = slices.Clone(customModels)
+	s.restoreFieldDirtyMaskLocked(before, dirtyModels)
 }
 
 // now returns the session's current time, falling back to time.Now for

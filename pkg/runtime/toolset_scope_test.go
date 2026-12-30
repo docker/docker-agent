@@ -21,6 +21,7 @@ import (
 	"github.com/docker/docker-agent/pkg/team"
 	"github.com/docker/docker-agent/pkg/tools"
 	"github.com/docker/docker-agent/pkg/tools/builtin/deferred"
+	"github.com/docker/docker-agent/pkg/tools/builtin/transfertask"
 )
 
 // setStatefulToolSet keeps a set of activated tool names per state scope.
@@ -3213,4 +3214,167 @@ func TestLocalRuntime_CallerVsConcurrentStoreMetadataColumnsAndMidRunSync(t *tes
 		resumed.ToggleYolo()
 		assert.Equal(t, session.SafetyPolicyStrict, resumed.GetSafetyPolicy())
 	})
+
+	t.Run("transfer_task child stream clears inherited call ID so deferred add_tool commits", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		helperDT := deferred.New()
+		helperDT.AddSource(&describedStaticToolSet{
+			desc: "helper-src",
+			list: []tools.Tool{{Name: "child_secret_tool", Description: "child_secret_tool", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+
+		var sawChildToolInTurn2 atomic.Bool
+		helperQueue := &queueProvider{
+			id: "test/mock-model",
+			streams: []chat.MessageStream{
+				newStreamBuilder().
+					AddToolCallName("child_add_1", deferred.ToolNameAddTool).
+					AddToolCallArguments("child_add_1", `{"name":"child_secret_tool"}`).
+					AddToolCallStopWithUsage(1, 1).
+					Build(),
+				newStreamBuilder().AddContent("helper done").AddStopWithUsage(1, 1).Build(),
+			},
+		}
+		var turnCount atomic.Int32
+		helperModel := &captureToolsQueueProvider{
+			queueProvider: helperQueue,
+			onRequest: func(names []string) {
+				if turnCount.Add(1) == 2 && slices.Contains(names, "child_secret_tool") {
+					sawChildToolInTurn2.Store(true)
+				}
+			},
+		}
+		helper := agent.New("helper", "helper",
+			agent.WithModel(helperModel),
+			agent.WithToolSets(helperDT),
+		)
+
+		root := agent.New("root", "root",
+			agent.WithModel(&queueProvider{
+				id: "test/mock-model",
+				streams: []chat.MessageStream{
+					newStreamBuilder().
+						AddToolCallName("parent_transfer", "transfer_task").
+						AddToolCallArguments("parent_transfer", `{"agent":"helper","task":"activate child_secret_tool","expected_output":"done"}`).
+						AddToolCallStopWithUsage(1, 1).
+						Build(),
+					newStreamBuilder().AddContent("root done").AddStopWithUsage(1, 1).Build(),
+				},
+			}),
+			agent.WithToolSets(transfertask.New()),
+			agent.WithSubAgents(helper),
+		)
+		rt := durableRuntime(t, store, root, helper)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithUserMessage("run child"), session.WithToolsApproved(true))
+		require.NoError(t, store.AddSession(ctx, sess))
+		drain(rt.RunStream(ctx, sess))
+
+		assert.True(t, sawChildToolInTurn2.Load(), "child stream turn 2 must see child_secret_tool")
+		reloaded, err := store.GetSession(ctx, sess.ID)
+		require.NoError(t, err)
+		sub := lastAttachedSubSession(reloaded)
+		require.NotNil(t, sub)
+		assert.Contains(t, sub.Attributes[session.ToolsetAttributeKey("helper", "deferred")], `"child_secret_tool"`,
+			"child stream add_tool must commit instead of staying uncommitted under parent transfer_task call ID")
+	})
+
+	t.Run("multi-agent ExtraToolSets preserve active state even when sibling agent has empty state", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		extraDT := deferred.New()
+		extraDT.AddSource(&describedStaticToolSet{
+			desc: "root-extra-src",
+			list: []tools.Tool{{Name: "root_extra", Description: "root_extra", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+
+		var sawRootExtra atomic.Bool
+		// Name sibling "alpha" so alphabetically "alpha" sorts before "root" in team.AgentNames().
+		alpha := agent.New("alpha", "alpha",
+			agent.WithModel(&captureToolsProvider{
+				stream: newStreamBuilder().AddContent("alpha-ok").AddStopWithUsage(1, 1).Build(),
+			}),
+		)
+		root := agent.New("root", "root",
+			agent.WithModel(&captureToolsProvider{
+				onRequest: func(names []string) {
+					if slices.Contains(names, "root_extra") {
+						sawRootExtra.Store(true)
+					}
+				},
+				stream: newStreamBuilder().AddContent("root-ok").AddStopWithUsage(1, 1).Build(),
+			}),
+			agent.WithSubAgents(alpha),
+		)
+		rt := durableRuntime(t, store, root, alpha)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithUserMessage("msg-1"), session.WithToolsApproved(true), session.WithAgentName("root"))
+		sess.SetToolsetState("root", "deferred", `[{"name":"root_extra","source":"root-extra-src#0","direct":true,"rev":1}]`)
+		sess.ExtraToolSets = []tools.ToolSet{extraDT}
+		require.NoError(t, store.AddSession(ctx, sess))
+
+		drain(rt.RunStream(ctx, sess))
+		assert.True(t, sawRootExtra.Load(), "empty sibling agent must not clobber root's ExtraToolSets restoration")
+	})
+
+	t.Run("early-exiting ExtraToolSets holder still gets released when last no-extra holder exits", func(t *testing.T) {
+		t.Parallel()
+		store := durableStore(t)
+		extraDT := deferred.New()
+		extraDT.AddSource(&describedStaticToolSet{
+			desc: "extra-rel-src",
+			list: []tools.Tool{{Name: "extra_tool", Description: "extra_tool", Parameters: map[string]any{"type": "object"}}},
+		}, true, nil)
+
+		root := agent.New("root", "root",
+			agent.WithModel(&captureToolsProvider{
+				stream: newStreamBuilder().AddContent("ok").AddStopWithUsage(1, 1).Build(),
+			}),
+		)
+		rt := durableRuntime(t, store, root)
+		t.Cleanup(func() { require.NoError(t, rt.Close()) })
+
+		sess := session.New(session.WithUserMessage("msg-1"), session.WithToolsApproved(true))
+		sess.SetToolsetState("root", "deferred", `[{"name":"extra_tool","source":"extra-rel-src#0","direct":true,"rev":1}]`)
+
+		withExtra := sess.Clone()
+		withExtra.ExtraToolSets = []tools.ToolSet{extraDT}
+		noExtra := sess.Clone()
+		noExtra.ExtraToolSets = nil
+
+		rt.acquireSessionToolsetScope(ctx, withExtra, []*agent.Agent{root}, false)
+		rt.acquireSessionToolsetScope(ctx, noExtra, []*agent.Agent{root}, false)
+
+		// Extra-carrying holder releases first while noExtra still keeps the scope alive.
+		rt.releaseSessionToolsetScope(ctx, withExtra)
+		snapBeforeLastRelease, err := extraDT.SnapshotState(tools.WithStateScope(ctx, sess.ID))
+		require.NoError(t, err)
+		assert.NotEmpty(t, snapBeforeLastRelease)
+
+		// Last holder has ExtraToolSets == nil; releasing it must still clean up extraDT's scope.
+		rt.releaseSessionToolsetScope(ctx, noExtra)
+		snapAfterLastRelease, err := extraDT.SnapshotState(tools.WithStateScope(ctx, sess.ID))
+		require.NoError(t, err)
+		assert.Empty(t, snapAfterLastRelease, "ExtraToolSets state must be released when the final scope holder exits")
+	})
+}
+
+type captureToolsQueueProvider struct {
+	*queueProvider
+
+	onRequest func([]string)
+}
+
+func (p *captureToolsQueueProvider) CreateChatCompletionStream(ctx context.Context, messages []chat.Message, toolList []tools.Tool) (chat.MessageStream, error) {
+	if p.onRequest != nil {
+		names := make([]string, 0, len(toolList))
+		for _, tl := range toolList {
+			names = append(names, tl.Name)
+		}
+		p.onRequest(names)
+	}
+	return p.queueProvider.CreateChatCompletionStream(ctx, messages, toolList)
 }

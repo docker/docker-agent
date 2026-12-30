@@ -69,8 +69,8 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	saveToolset := sess.hasDirtyToolset()
-	if err := s.updateTurnSessionTx(ctx, tx, sess, saveToolset); err != nil {
+	snapGen, didSaveToolset, err := s.updateTurnSessionTx(ctx, tx, sess, false, true, false)
+	if err != nil {
 		return fmt.Errorf("storing session: %w", err)
 	}
 	var stored, conversation int
@@ -115,7 +115,7 @@ func (s *SQLiteSessionStore) BeginRun(ctx context.Context, sess *Session, input 
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	sess.ClearDirtyState()
+	sess.clearDirtyStateUpTo(snapGen, didSaveToolset)
 	return nil
 }
 

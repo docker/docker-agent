@@ -255,4 +255,44 @@ func TestDeferredToolset_RemoteSourceIdentityAcrossRotationAndPaths(t *testing.T
 
 		assert.Equal(t, "from /mcp-a", activatedDescription(t, dt2))
 	})
+
+	t.Run("removing first duplicate-base declaration keeps survivor pending instead of rebinding shifted index", func(t *testing.T) {
+		t.Parallel()
+		// Two distinct declarations sharing the same base identity: alpha#0 and beta#1.
+		const dupURL = "https://dup.example.com/mcp"
+		alpha := remoteSource(dupURL, "from alpha", nil)
+		beta := remoteSource(dupURL, "from beta", nil)
+
+		dt1 := New()
+		dt1.AddSource(alpha, true, nil)
+		dt1.AddSource(beta, true, nil)
+		_, err := dt1.handleAddTool(ctx, AddToolArgs{Name: "shared_tool"})
+		require.NoError(t, err)
+		snap, err := dt1.SnapshotState(ctx)
+		require.NoError(t, err)
+
+		// Reload with alpha removed: beta now occupies slot #0, but because SourceGroup shrank
+		// from 2 to 1 we cannot assume beta was the original declaration (nor probe beta).
+		betaReloaded := &countingRemoteSource{ToolSet: beta}
+		dt2 := New()
+		dt2.AddSource(betaReloaded, true, nil)
+		require.NoError(t, dt2.RestoreState(ctx, snap))
+
+		assert.Empty(t, activatedDescription(t, dt2), "removing alpha must keep shared_tool pending rather than binding renumbered beta#0")
+		assert.Equal(t, 0, betaReloaded.calls, "shrunk duplicate-base survivor must not be probed on Tools()")
+		assert.Contains(t, snap, `"source_group":2`)
+	})
+}
+
+type countingRemoteSource struct {
+	tools.ToolSet
+
+	calls int
+}
+
+func (c *countingRemoteSource) Unwrap() tools.ToolSet { return c.ToolSet }
+
+func (c *countingRemoteSource) Tools(ctx context.Context) ([]tools.Tool, error) {
+	c.calls++
+	return c.ToolSet.Tools(ctx)
 }

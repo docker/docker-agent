@@ -1791,7 +1791,7 @@ func (c *call) addMessage(ctx context.Context, msg *chat.Message, res *tools.Too
 // A tool the journal could not take note of does not run.
 func (c *call) journalStart(ctx context.Context, exec func(ctx context.Context) (*tools.ToolCallResult, time.Duration, error)) (*tools.ToolCallResult, time.Duration, error) {
 	if c.d.Journal == nil {
-		return exec(ctx)
+		return exec(tools.WithoutStateCallID(ctx))
 	}
 	// A run that was cancelled since the call was approved notes nothing
 	// more. Its tool must not run unnoted: it would run a second time when
