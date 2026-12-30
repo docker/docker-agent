@@ -559,8 +559,10 @@ func assertChannelClosed(t *testing.T, ch <-chan Event) []Event {
 func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
 	t.Parallel()
 
+	var hookScope tools.HandlerScope
 	reg := hooks.NewRegistry()
 	require.NoError(t, reg.RegisterBuiltin("notify_oauth", func(ctx context.Context, _ *hooks.Input, _ []string) (*hooks.Output, error) {
+		hookScope, _ = tools.HandlerScopeFrom(ctx)
 		tools.NotifyScopedOAuthSuccess(ctx)
 		return &hooks.Output{}, nil
 	}))
@@ -587,9 +589,9 @@ func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, dr.Close()) })
 
-	parentOAuthCalled := false
+	parentOAuthCalls := 0
 	ctx := tools.WithHandlerScope(t.Context(), tools.HandlerScope{
-		OAuthSuccess: func() { parentOAuthCalled = true },
+		OAuthSuccess: func() { parentOAuthCalls++ },
 	})
 
 	sess := session.New()
@@ -604,14 +606,10 @@ func TestStreamRun_Teardown_PanicPreservesRunRecord(t *testing.T) {
 	drained := assertChannelClosed(t, events)
 
 	// session_end must see this stream's HandlerScope rather than the parent's.
-	assert.False(t, parentOAuthCalled, "parent stream OAuthSuccess callback should not be invoked")
-	var gotAuth bool
-	for _, ev := range drained {
-		if _, ok := ev.(*AuthorizationEvent); ok {
-			gotAuth = true
-		}
-	}
-	assert.True(t, gotAuth, "expected session_end hook to notify this stream's HandlerScope")
+	assert.NotNil(t, hookScope.Elicitation, "only this stream's HandlerScope handles elicitations")
+	assert.Equal(t, 1, parentOAuthCalls, "a stopped stream must hand the sign-in to its parent")
+	require.NotEmpty(t, drained)
+	assert.IsType(t, &StreamStoppedEvent{}, drained[len(drained)-1])
 
 	// Durable run record must remain unsettled after a panic.
 	runs := store.(session.RunStore)

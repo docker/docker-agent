@@ -90,7 +90,7 @@ func (r *LocalRuntime) emitHookDrivenShutdown(
 // is bounded rather than unbounded). Consumers must still rely on the channel
 // close, not on receiving StreamStopped, as the one guaranteed terminal
 // signal.
-func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event, beforeClose func()) {
+func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.Session, streamID, reason string, finishReason chat.FinishReason, prevElicitationCh chan Event, events chan<- Event, releaseRootStream func()) {
 	a := r.resolveSessionAgent(sess)
 
 	if ctx.Err() != nil && reason == "" {
@@ -127,8 +127,10 @@ func (r *LocalRuntime) finalizeEventChannel(ctx context.Context, sess *session.S
 	if !sess.IsSubSession() && r.apps != nil {
 		r.apps.end()
 	}
-	if beforeClose != nil {
-		beforeClose()
+	// Decrement activeRootStreams before closing events so closing the channel
+	// happens-before consumers observe stream completion.
+	if releaseRootStream != nil {
+		releaseRootStream()
 	}
 	r.elicitation.restoreAndClose(events, prevElicitationCh)
 }

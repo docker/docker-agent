@@ -14,6 +14,8 @@ import (
 
 	"github.com/docker/docker-agent/pkg/agent"
 	"github.com/docker/docker-agent/pkg/chat"
+	"github.com/docker/docker-agent/pkg/config/latest"
+	"github.com/docker/docker-agent/pkg/hooks"
 	"github.com/docker/docker-agent/pkg/session"
 	"github.com/docker/docker-agent/pkg/skills"
 	"github.com/docker/docker-agent/pkg/team"
@@ -450,6 +452,77 @@ func TestRunSkillSignInOutlivesToolBatch(t *testing.T) {
 				assert.Equal(t, !tc.cancel, started)
 				assert.False(t, inFlight, "the sign-in must end once authorized or canceled")
 				assert.EqualValues(t, 1, signIn.starts.Load())
+			})
+		})
+	}
+}
+
+// The user signs in while a session_end hook runs, after StreamStopped.
+func TestRunSkillSignInDuringSessionEndHook(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name                       string
+		fork                       bool
+		wantStream, wantBackground int
+	}{
+		{name: "hook of the fork", fork: true, wantStream: 1},
+		{name: "hook of the root run", wantBackground: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				signIn := &signInExtra{authorized: make(chan struct{})}
+				managed := tools.NewStartable(signIn)
+				st := skillstool.New([]skills.Skill{{Name: "triage", Context: "fork", InlineContent: "Triage."}}, "")
+				st.SetForkToolSets(map[string][]tools.ToolSet{"triage": {managed}})
+
+				sess := session.New(session.WithUserMessage("go"), session.WithToolsApproved(true))
+				var pending, started bool
+				reg := hooks.NewRegistry()
+				require.NoError(t, reg.RegisterBuiltin("sign_in", func(_ context.Context, in *hooks.Input, _ []string) (*hooks.Output, error) {
+					if (in.SessionID != sess.ID) == tc.fork {
+						_, pending = managed.TryState()
+						close(signIn.authorized)
+						time.Sleep(time.Second) //nolint:forbidigo // fake time in a synctest bubble
+						started, _ = managed.TryState()
+					}
+					return &hooks.Output{}, nil
+				}))
+
+				answer := func(content string) chat.MessageStream {
+					return newStreamBuilder().AddContent(content).AddStopWithUsage(1, 1).Build()
+				}
+				root := agent.New("root", "", agent.WithToolSets(st),
+					agent.WithHooks(&latest.HooksConfig{SessionEnd: []latest.HookDefinition{{Type: "builtin", Command: "sign_in"}}}),
+					agent.WithModel(&queueProvider{id: "test/root", streams: []chat.MessageStream{
+						newStreamBuilder().AddToolCallWithStop("skill", "run_skill", `{"name":"triage","task":"go"}`).Build(),
+						answer("fork done"), answer("done"),
+					}}))
+				r, err := NewLocalRuntime(t.Context(), team.New(team.WithAgents(root)), WithModelStore(mockModelStore{}),
+					WithSessionCompaction(false), WithHooksRegistry(reg))
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, r.Close()) })
+
+				countAuthorized := func(events []Event) (n int) {
+					for _, ev := range events {
+						if _, ok := ev.(*AuthorizationEvent); ok {
+							n++
+						}
+					}
+					return n
+				}
+				var background, streamed []Event
+				r.OnBackgroundEvent(func(ev Event) { background = append(background, ev) })
+				for ev := range r.RunStream(t.Context(), sess) {
+					streamed = append(streamed, ev)
+				}
+
+				assert.True(t, pending, "the sign-in must still be pending when the hook runs")
+				assert.True(t, started)
+				assert.Equal(t, tc.wantStream, countAuthorized(streamed))
+				assert.Equal(t, tc.wantBackground, countAuthorized(background))
+				require.NotEmpty(t, streamed)
+				assert.IsType(t, &StreamStoppedEvent{}, streamed[len(streamed)-1], "nothing may follow the terminal event")
 			})
 		})
 	}

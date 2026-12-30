@@ -149,6 +149,8 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		spanReason = turnEndReasonError
 	}
 	sr.ar.finish(spanReason, sr.finishReason)
+	// StreamStopped must stay the last event, even while session_end hooks run.
+	sr.late.close()
 	sr.r.finalizeEventChannel(
 		trace.ContextWithSpan(ctx, sr.sessionSpan),
 		sr.sess,
@@ -157,19 +159,10 @@ func (sr *streamRun) teardown(ctx context.Context, crash any) {
 		sr.finishReason,
 		sr.prevElicitationCh,
 		sr.events,
-		sr.beforeClose,
+		sr.releaseRootStream,
 	)
 	if crash != nil {
 		panic(crash)
-	}
-}
-
-func (sr *streamRun) beforeClose() {
-	sr.late.close()
-	// Decrement activeRootStreams before closing events so closing the channel
-	// happens-before consumers observe stream completion.
-	if sr.releaseRootStream != nil {
-		sr.releaseRootStream()
 	}
 }
 
