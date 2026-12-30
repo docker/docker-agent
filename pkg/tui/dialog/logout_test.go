@@ -20,7 +20,7 @@ import (
 
 	messagecomponents "github.com/docker/docker-agent/pkg/tui/components/messages"
 	"github.com/docker/docker-agent/pkg/tui/components/notification"
-	"github.com/docker/docker-agent/pkg/tui/dialog/internal/testutil"
+	"github.com/docker/docker-agent/pkg/tui/internal/testutil"
 )
 
 func chatgptLogoutTestProvider(status *LoginStatus, logout func(context.Context, any) (bool, error)) LoginProvider {

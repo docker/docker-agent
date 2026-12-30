@@ -745,3 +745,56 @@ func TestRenderLayoutPreviewPositions(t *testing.T) {
 	narrow := ansi.Strip(renderLayoutPreview(messages.LayoutSettings{SidebarPosition: messages.SidebarTop}, previewMinWidth))
 	assert.Contains(t, narrow, "session")
 }
+
+func TestSettingsContentExpandGroupSpacing(t *testing.T) {
+	t.Parallel()
+
+	content := settingsContent{width: 40}
+	content.addRow(0, 2, "row0-a\nrow0-b")
+	content.addGroup("Group 1", 40)
+	content.addRow(1, 2, "row1")
+	content.addGroup("Group 2", 40)
+	content.addRow(2, 2, "row2-a\nrow2-b")
+
+	// Before expansion:
+	// 0: row0-a
+	// 1: row0-b
+	// 2: "" (break 0)
+	// 3: Group 1
+	// 4: row1
+	// 5: "" (break 1)
+	// 6: Group 2
+	// 7: row2-a (selected)
+	// 8: row2-b (selected)
+	assert.Equal(t, []int{2, 5}, content.groupBreaks)
+	assert.Equal(t, [2]int{0, 2}, content.rowSpans[0])
+	assert.Equal(t, [2]int{4, 5}, content.rowSpans[1])
+	assert.Equal(t, [2]int{7, 9}, content.rowSpans[2])
+	assert.Equal(t, 7, content.selectedStart)
+	assert.Equal(t, 8, content.selectedEnd)
+
+	content.expandGroupSpacing()
+
+	// After expansion:
+	// 0: row0-a
+	// 1: row0-b
+	// 2: ""
+	// 3: ""
+	// 4: Group 1
+	// 5: row1
+	// 6: ""
+	// 7: ""
+	// 8: Group 2
+	// 9: row2-a (selected)
+	// 10: row2-b (selected)
+	assert.Len(t, content.lines, 11)
+	assert.Empty(t, content.lines[2])
+	assert.Empty(t, content.lines[3])
+	assert.Empty(t, content.lines[6])
+	assert.Empty(t, content.lines[7])
+	assert.Equal(t, [2]int{0, 2}, content.rowSpans[0])
+	assert.Equal(t, [2]int{5, 6}, content.rowSpans[1])
+	assert.Equal(t, [2]int{9, 11}, content.rowSpans[2])
+	assert.Equal(t, 9, content.selectedStart)
+	assert.Equal(t, 10, content.selectedEnd)
+}

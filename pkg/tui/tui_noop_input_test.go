@@ -40,6 +40,7 @@ func fillScrollableRoot(root *appModel) {
 }
 
 func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		msg  tea.Msg
@@ -48,6 +49,7 @@ func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
 		{name: "key", msg: tea.KeyPressMsg{Code: tea.KeyPgUp}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root := populateScrollableRoot(t)
 			root.focusedPanel = PanelContent
 			_ = root.activeTab.chatPage.FocusMessages()
@@ -63,6 +65,7 @@ func TestEffectiveScrollInputRendersImmediately(t *testing.T) {
 }
 
 func TestStreamChunkRendersBeforeRecoveryClick(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		wrap func(tea.Msg) tea.Msg
@@ -73,6 +76,7 @@ func TestStreamChunkRendersBeforeRecoveryClick(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			root, _, _ := wallClockRoot(t, 120, 40)
 			seed := session.NewAgentMessage("root", &chat.Message{Role: chat.MessageRoleAssistant, Content: "first chunk"})
 			root.application.Session().Messages = append(root.application.Session().Messages, session.NewMessageItem(seed))
@@ -128,6 +132,7 @@ func (w *cacheProgramWriter) snapshot() string {
 }
 
 func TestActualProgramWritesAfterEffectiveIdleInput(t *testing.T) {
+	t.Parallel()
 	root := populateScrollableRoot(t)
 	model := &cacheProgramModel{root: root}
 	writer := &cacheProgramWriter{}
@@ -156,6 +161,7 @@ func TestActualProgramWritesAfterEffectiveIdleInput(t *testing.T) {
 }
 
 func TestNoOpPointerAndWheelReuseRootCache(t *testing.T) {
+	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
 	root.focusedPanel = PanelContent
 	_ = root.activeTab.chatPage.FocusMessages()

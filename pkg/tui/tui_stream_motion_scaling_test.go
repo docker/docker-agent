@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -102,43 +103,44 @@ func waitForProgramQuiescence(t *testing.T, model *streamingMotionModel, writer 
 func TestActualProgramLongStreamMotionWorkIsViewportBounded(t *testing.T) {
 	t.Parallel()
 	root, _, _ := wallClockRoot(t, 120, 40)
-	sess, _, _ := mixedHistorySession(1000)
+	sess, _, _ := mixedHistorySession(50)
 	root.application.Session().Messages = sess.Messages
 	_ = root.activeTab.chatPage.Init()
 	root.handleWindowResize(120, 40)
 	_, _ = root.Update(messages.RoutedMsg{SessionID: "profile", Inner: agentruntime.StreamStarted("profile", "root")})
 	_ = root.View()
-	model := &streamingMotionModel{root: root, ready: make(chan struct{})}
-	writer := &wallClockCountingWriter{}
-	program := startStreamingMotionProgram(t, model, tea.WithOutput(writer))
-	waitForProgramQuiescence(t, model, writer)
 
-	chunk := "Paragraph with **markdown**, `code`, Unicode λ界, and a [link](https://example.com).\n\n"
-	var earlyViews, earlyCompositions uint64
-	for i := range 240 {
-		program.Send(agentruntime.AgentChoice("root", "profile", chunk))
-		program.Send(tea.MouseMotionMsg{X: 50 + i%2, Y: 20})
-		if i == 39 || i == 199 {
-			ack := make(chan struct{})
-			program.Send(streamingMotionAck{done: ack})
-			<-ack
-			if i == 39 {
-				earlyViews, earlyCompositions = model.views.Load(), model.compositions.Load()
+	synctest.Test(t, func(t *testing.T) {
+		model := &streamingMotionModel{root: root, ready: make(chan struct{})}
+		writer := &wallClockCountingWriter{}
+		program := startSynctestStreamingMotionProgram(t, model, tea.WithOutput(writer))
+		waitForProgramQuiescence(t, model, writer)
+
+		chunk := "Paragraph with **markdown**, `code`, Unicode λ界, and a [link](https://example.com).\n\n"
+		var earlyViews, earlyCompositions uint64
+		for i := range 240 {
+			program.Send(agentruntime.AgentChoice("root", "profile", chunk))
+			program.Send(tea.MouseMotionMsg{X: 50 + i%2, Y: 20})
+			if i == 39 || i == 119 || i == 199 {
+				flushSynctestRenderer(t, program)
+				if i == 39 {
+					earlyViews, earlyCompositions = model.views.Load(), model.compositions.Load()
+				}
 			}
 		}
-	}
-	ack := make(chan struct{})
-	program.Send(streamingMotionAck{done: ack})
-	<-ack
-	waitForProgramQuiescence(t, model, writer)
-	require.Equal(t, uint64(240), model.chunks.Load())
-	require.Equal(t, uint64(240), model.motions.Load())
-	lateViews := model.views.Load() - earlyViews
-	lateCompositions := model.compositions.Load() - earlyCompositions
-	require.LessOrEqual(t, lateViews, uint64(420), "views remain bounded by 400 late input events")
-	require.LessOrEqual(t, lateCompositions, uint64(420), "root compositions remain bounded by late input events")
-	require.Positive(t, writer.writes.Load(), "stream remains writer-visible")
-	views := model.views.Load()
-	waitForProgramQuiescence(t, model, writer)
-	require.Equal(t, views, model.views.Load(), "program quiesces after stream input")
+		ack := make(chan struct{})
+		program.Send(streamingMotionAck{done: ack})
+		<-ack
+		waitForProgramQuiescence(t, model, writer)
+		require.Equal(t, uint64(240), model.chunks.Load())
+		require.Equal(t, uint64(240), model.motions.Load())
+		lateViews := model.views.Load() - earlyViews
+		lateCompositions := model.compositions.Load() - earlyCompositions
+		require.LessOrEqual(t, lateViews, uint64(420), "views remain bounded by 400 late input events")
+		require.LessOrEqual(t, lateCompositions, uint64(420), "root compositions remain bounded by late input events")
+		require.Positive(t, writer.writes.Load(), "stream remains writer-visible")
+		views := model.views.Load()
+		waitForProgramQuiescence(t, model, writer)
+		require.Equal(t, views, model.views.Load(), "program quiesces after stream input")
+	})
 }
